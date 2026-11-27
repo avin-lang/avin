@@ -2470,6 +2470,95 @@ main()
 A `Uuid` implements `FromParam` in [`avin.net.http`](#avinnethttp), so `paramAs[Uuid]` and
 `queryAs[Uuid]` read one from a route or query parameter, an invalid one answering `400`.
 
+## `avin.cbor`
+
+CBOR (RFC 8949), written in Avin: a value tree, a reader and a writer that work a piece at a time
+over an `avin.io.Reader` and an `avin.io.ByteWriter`, and encoders and decoders derived for a
+program's own types, which work as [`derives`](/spec/derivation/) does for any library trait.
+
+```avin
+import avin.cbor
+import avin.cbor.{CborDecoder, CborEncoder, CborOptions}
+
+data Address(street: string, city: string) derives CborEncoder, CborDecoder
+
+data Person(name: string, age: int, home: Option[Address]) derives CborEncoder, CborDecoder
+
+main()
+  val bytes = cbor.encode(Person("Ada", 36, Some(Address("1 Main", "Oslo"))))
+  println(cbor.decode[Person](bytes))
+  // bytes from outside: with the default limits, or tighter ones
+  val limits = CborOptions(maxDepth = 16, maxSize = 4096)
+  println(cbor.decode[Person](bytes, limits).isOk)
+```
+
+| Member | Meaning |
+| --- | --- |
+| `Cbor` | The value tree: `Num(long)`, `BigUnsigned(bits)` and `BigNegative(bits)` for an integer beyond a `long` (the 64-bit argument), `Bytes`, `Text`, `Arr`, `Dict(entries)` (every entry, in order), `Tagged(tag, value)` (an unknown tag is kept), `Simple(n)`, `Bool`, `Null`, `Undefined`, and `Half`, `Single` and `Double` for the three float widths, each keeping the width it was read at. |
+| `parse(bytes \| reader, options) -> Result[Cbor, CborError]` | One document and nothing after it. Indefinite-length strings, arrays and maps are read as their definite values. |
+| `encode(value, deterministic = false) -> Array[byte]` | Any `CborEncoder`: shortest integers and lengths, definite lengths, a `real` at the shortest float width that holds it. |
+| `encodeTo(sink, value) -> Result[unit, IoError]` | The same bytes written to a `ByteWriter` 64 KiB at a time; the first failure of the sink is the `Err`. |
+| `decode[A](bytes \| reader \| tree, options) -> Result[A, CborError]` | Any `CborDecoder`; the error names the path of the value at fault (`home.city`, `items[2]`) and the byte offset. |
+| `toTree(value)`, `encodeTree(tree, deterministic)` | A value as a tree; a tree as bytes. |
+| `Cbor.dateTime(text)`, `Cbor.epoch(seconds)`, `Cbor.epochFraction(seconds)`, `Cbor.integer(BigInt)` | Tags 0 and 1, and an integer as a number or, beyond a `long`, a tag 2 or 3 bignum. `asDateTime`, `asEpoch` and `asInteger` read them back. |
+| `CborReader`, `CborWriter` | The pull reader (`beginArray`, `nextElement`, `beginMap`, `nextKey`, `readText`, `readLong`, `readReal`, `readValue`, `skipValue`, `hasMore`, `finish`) and the push writer (`integer`, `textString`, `byteString`, `beginArray(n)`, `beginMap(n)`, `tag`, `half`, `single`, `double`, `float`, `value`, `finish`) that derived code is written with; several documents may follow one another in one stream. |
+
+A derived type is a map of its fields by name: `@CborKey("name")` renames a field or variant,
+`@CborOmit` leaves a field out, `@CborOmitNone` leaves an `Option` out where it is `None`, and a type of
+several variants writes the variant's name first under `"type"` (`@CborTag("kind")` renames it). An
+`Option` is `null` when `None`; a `null` or `undefined` reads as `None`; a key a type has no field for
+is skipped, a key written twice is an error. `Vector`, `List`, `HashMap` and `TreeMap` (any key type
+that encodes), `Array[byte]` (a byte string), `Cbor` and the integers, `real`, `bool` and `string` have
+instances. An `Option[Option[A]]` written as `Some(None)` reads back `None`, as `null` does not say how
+many options deep it is.
+
+**Limits.** `CborOptions` bounds what a reader accepts: `maxDepth` 128 (arrays, maps and tags nested),
+`maxItems` 1,048,576 (elements or entries in one array or map), `maxBytes` 16 MiB (one string, and the
+chunks of an indefinite one together) and `maxSize` 64 MiB (the whole document). A length that
+promises more than the input holds is an `Err` before anything is allocated for it, and a reader of a
+`Reader` holds only the bytes that have arrived. Text that is not UTF-8 is an `Err` naming its offset;
+in an indefinite-length text string each chunk must be UTF-8 on its own.
+
+**Deterministic encoding (RFC 8949 section 4.2).** `encode(value, deterministic = true)` and
+`encodeTree(tree, true)` write every float at its shortest exact width (a NaN as `f97e00`) and sort
+each map's entries by their encoded keys, so equal values give equal bytes. `CborOptions(strict =
+true)` is the matching reader: it refuses an integer or length not in its shortest form, an
+indefinite length, a float wider than it needs, a NaN other than `f97e00`, and map keys out of order or
+repeated (checked for a tree and for the text keys a derived decoder reads), and the default reading
+accepts all of them.
+
+## `avin.msgpack`
+
+MessagePack, written in Avin, with the same shape as `avin.cbor`: a tree, a pull reader and a push
+writer over `avin.io`, derived encoders and decoders, limits, and strict and deterministic modes.
+
+```avin
+import avin.msgpack
+import avin.msgpack.{Msgpack, MsgpackDecoder, MsgpackEncoder}
+
+data Reading(sensor: string, value: real, at: long) derives MsgpackEncoder, MsgpackDecoder
+
+main()
+  val bytes = msgpack.encode(Reading("t1", 21.5, 1700000000))
+  println(msgpack.decode[Reading](bytes))
+  // the timestamp extension, in the shortest of its three forms
+  val stamp = Msgpack.timestamp(1700000000, 123456789)
+  println(stamp.asTimestamp)
+```
+
+| Member | Meaning |
+| --- | --- |
+| `Msgpack` | `Nil`, `Bool`, `Num(long)`, `BigUint(bits)` (2^63 to 2^64 - 1), `Single`, `Double`, `Str`, `Bin`, `Arr`, `Dict(entries)` and `Ext(kind, data)`. Every format of the specification is read, whatever its size; a tree is written in the shortest format that holds each integer, string, array, map and extension. The byte `0xC1` is never used and is an `Err`. |
+| `parse`, `encode`, `encodeTo`, `decode`, `toTree`, `encodeTree` | As in `avin.cbor`, with `MsgpackEncoder`, `MsgpackDecoder`, `MsgpackOptions` and `MsgpackError`. |
+| `Msgpack.timestamp(seconds, nanos = 0)`, `asTimestamp` | The extension of type -1: 4 bytes where there are no nanoseconds and the seconds fit 32 bits unsigned, 8 where they fit 34 bits, else 12. `asTimestamp` reads any of the three, and is `None` for a length that is not one of them or for a billion nanoseconds or more. |
+| `MsgpackReader`, `MsgpackWriter` | The pull reader and push writer, with `readBytes` for `bin`, `readText` for `str`, `takeNil`, and `integer`, `textString`, `binary`, `ext`, `float` and the rest. |
+
+The limits are those of `avin.cbor` (`MsgpackOptions`: `maxDepth` 128, `maxItems` 1,048,576, `maxBytes`
+16 MiB, `maxSize` 64 MiB), and a length beyond the input is as much an `Err` before any allocation. With
+`strict`, the reader accepts only the shortest format of every integer and length, the shortest float
+width, the one quiet NaN and map keys in the encoded order without repeats. `deterministic` writing
+shortens a float to a single where it is exact and sorts maps by their encoded keys.
+
 ## `avin.diff`
 
 The differences between two sequences, found with Myers' O(ND) algorithm in its linear-space form
@@ -2756,8 +2845,11 @@ perhaps in another order. A date outside the years 0 to 9999, which TOML cannot 
 **The derivations are those of JSON, on a tree**: a value is a table of its fields, by name; a type
 of several variants also carries its variant's name under the key `type`, written first. `@TomlKey(
 "name")` renames a field or a variant, `@TomlTag("kind")` the discriminator, and `@TomlOmit` leaves a
-field out both ways. A field absent from the input takes its default, or `None` for an `Option`, or
-is an error naming it; a key no field has is skipped. TOML has no null, so a field holding `None` is
+field out both ways. A field absent from the input takes its default, or its type's
+[`Missable`](/spec/derivation/#absent-fields-missable) answer (`None` for an `Option`, and a type's
+own where it writes one), or is an error naming it; a key no field has is skipped. `TomlDecoder`
+requires `Missable`, as CBOR's and MessagePack's decoders do, so the formats share one answer and a
+program may import any of them together. TOML has no null, so a field holding `None` is
 left out, and a `None` anywhere else, as an array's element, is an error. The built-in encoders and
 decoders are `bool`, `int` (an integer that fits), `long`, `real` (from a float or an integer),
 `string`, `Toml`, `Zoned`, `Instant` (written in UTC), `DateTime`, `Date`, `Time`, `Option`, `Vector`,
@@ -4902,23 +4994,26 @@ traps on text that is not, with the error's message and the text, as `Regex(p)` 
 A `Url` is a `data` type of its components: `scheme`, `userInfo`, `host`, `port` (an `Option[int]`),
 `path`, `query` and `fragment`, each optional one an `Option`. **An empty component is not an absent
 one**: `http://h?` has the query `Some("")` and `http://h` has `None`; `file:///etc` has the host
-`Some("")` and `mailto:a@b.c`, which has no authority, `None`. Components are kept as they were
+`Some("")` and `mailto:a@b.c`, which has no authority, `None`. Components other than the host are kept as they were
 written, percent-escapes and all, and `Url.decode` turns one into text. A host is a name, an IPv4
-address, or an address in brackets, kept with them: an IPv6 address, with an optional zone written
+address, or an address in brackets, kept as written: an IPv6 address, with an optional zone written
 `%25` and its name (`[fe80::1%25eth0]`), or an address of a later form (`[v7.x]`). A component may
 hold characters beyond ASCII other than controls and spaces, kept as they are, except the host.
 
-**A host name beyond ASCII is held in the ASCII form DNS carries**, as the WHATWG URL standard holds
-it: a name holding a character beyond ASCII, written as it is or in percent-escapes, or a label
-beginning `xn--` in any case, is taken through [`idna.toAscii`](#internationalized-domain-names)
-with its defaults, so `Url("http://Bücher.example/")` has the host `xn--bcher-kva.example` and
+**A host name is percent-decoded first, and held in the ASCII form DNS carries**, in the order the
+WHATWG URL standard gives: its escapes are decoded, so `Url("http://ex%41mple.com/")` has the host
+`example.com` and `%31%32%37.0.0.1` is `127.0.0.1`; a name then holding a character beyond ASCII,
+written as it is or in escapes, or a label beginning `xn--` in any case, is taken through
+[`idna.toAscii`](#internationalized-domain-names) with its defaults, and any other name is put in
+lower case. An escape that is not well formed is `BadPercent`, and one decoding to a character a
+name may not hold (`%20`, `%2F`, `%00`, `%25`) is `BadHost`. So `Url("http://Bücher.example/")` has the host `xn--bcher-kva.example` and
 equals `Url("http://xn--bcher-kva.example/")`. A name that is not a valid one, or whose ASCII form
 holds a character a name may not (`℀` is mapped to `a/c`), is `BadHost`. `parse`, `resolve` and
 `withHost` all hold the ASCII form, so the HTTP and WebSocket clients look the name up, connect to
 it, send it as `Host:` and, over TLS, send it as the server name and verify the certificate against
-it. An ASCII name with no `xn--` label is kept as written, escapes and all.
+it. An ASCII name with no escape and no `xn--` label is kept as written, in lower case.
 
-The scheme and host are held in lower case (a zone's name and a host's percent-escapes as written),
+The scheme and host are held in lower case (an address's zone name as written),
 and a port that is the scheme's default is held as `None`, so URLs differing only in those are
 equal, and a `Url` displays as the text it was read from with exactly those differences:
 `Url("HTTP://Example.COM:80/A")` displays as `http://example.com/A`.
