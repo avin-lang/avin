@@ -1,0 +1,170 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.container.map
+import sysl.fs.{make_temp_dir, remove_dir_all}
+
+// A compilation lets go of everything it made once its result is dropped, so a process that compiles
+// one program after another (the corpus runner, the language server, a watching build) holds no more
+// after the tenth than after the second. Each test compiles twice, so whatever the first compilations
+// set up once is there, then reads the bytes the allocator holds for live blocks, compiles several
+// times more, and reads them again.
+//
+// The reading is `heap_in_use`, which is zero where the platform does not say; there the tests pass
+// without measuring.
+
+private const Sum: string = "main() =\n  val xs = [1, 2, 3]\n  println(xs.map(x -> x + 1).sum)\n  0\n"
+
+private const Shapes: string = "trait Figure\n  area() -> int\n\nclass Box(val side: int): Figure\n  override area() -> int = side * side\n\ndata Tree\n  Leaf\n  Node(left: Tree, value: int, right: Tree)\n\nsize(t: Tree) -> int\nsize(Leaf) = 0\nsize(Node(l, _, r)) = size(l) + 1 + size(r)\n\nmain() =\n  val figure: Figure = Box(3)\n  println(figure.area() + size(Node(Leaf, 1, Leaf)))\n  0\n"
+
+private const Text: string = "main() =\n  val words = [\"a\", \"bb\", \"ccc\"]\n  var total = 0\n  for w in words\n    total += w.length\n  println(s\"$total letters\")\n  0\n"
+
+private const Wrong: string = "main() =\n  val n: int = \"seven\"\n  println(n.missing)\n  0\n"
+
+// One compilation in a process of several retains the whole typed program where it leaks: megabytes.
+// What is allowed for is the allocator's own bookkeeping, which moves by tens of kilobytes.
+private const Allowed: i64 = 262144
+
+private const Rounds: int = 5
+
+private program(n: int) -> Buf[ProgramFile] =
+    single_file(source_of("program.avin", if n % 3 == 0 then Sum elif n % 3 == 1 then Shapes else Text))
+
+// Fails unless the bytes in use have grown by no more than `Allowed` a round since `before`.
+private assert_settled(before: u64, what: string)
+    val grown = i64(heap_in_use()) - i64(before)
+    assert(grown <= Allowed * i64(Rounds), s"$what retained $grown bytes over $Rounds rounds")
+
+@test("compiling several programs in one process retains nothing from the second program on")
+programs_are_let_go_of()
+    val tc = repository_toolchain()
+    for n in 0..<2
+        assert_eq(compile_program(tc, program(n), false, buf(), buf()).diagnostics, "")
+    val before = heap_in_use()
+    for n in 2..<2 + Rounds
+        val compiled = compile_program(tc, program(n), false, buf(), buf())
+        assert_eq(compiled.diagnostics, "")
+        assert(compiled.llvm.unwrap().len > 0)
+    assert_settled(before, "compiling")
+
+@test("checking several programs in one process retains nothing from the second program on")
+checked_programs_are_let_go_of()
+    val tc = repository_toolchain()
+    for n in 0..<2
+        assert_eq(check_only(tc, program(n), false, buf()), "")
+    val before = heap_in_use()
+    for n in 2..<2 + Rounds
+        assert_eq(check_only(tc, program(n), false, buf()), "")
+    assert_settled(before, "checking")
+
+@test("a program that does not compile is let go of with its diagnostics")
+refused_programs_are_let_go_of()
+    val tc = repository_toolchain()
+    val files = single_file(source_of("wrong.avin", Wrong))
+    for _ in 0..<2
+        assert(compile_program(tc, files, false, buf(), buf()).diagnostics != "")
+    val before = heap_in_use()
+    for _ in 0..<Rounds
+        val compiled = compile_program(tc, single_file(source_of("wrong.avin", Wrong)), false, buf(), buf())
+        assert(compiled.diagnostics.contains("wrong.avin"))
+        assert(compiled.llvm is None)
+    assert_settled(before, "a refused program")
+
+@test("a program of many modules is let go of")
+modules_are_let_go_of()
+    val tc = repository_toolchain()
+    for _ in 0..<2
+        assert_eq(compile_program(tc, program_files("tests/programs/run/modules").unwrap(), false, buf(), buf()).diagnostics, "")
+    val before = heap_in_use()
+    for _ in 0..<Rounds
+        val files = program_files("tests/programs/run/modules").unwrap()
+        assert(files.len() >= 5)
+        assert_eq(compile_program(tc, files, false, buf(), buf()).diagnostics, "")
+    assert_settled(before, "a program of many modules")
+
+// Compiles `program(n)` and links it at `optimization` into `dir`.
+private build(tc: Toolchain, dir: string, n: int, optimization: string)
+    val compiled = compile_program(tc, program(n), false, buf(), buf())
+    assert_eq(compiled.diagnostics, "")
+    link(tc, compiled.llvm.unwrap(), compiled.archive, s"$dir/program$n", optimization, compiled.c_link).unwrap()
+
+@test("a program compiled and linked is let go of at -O0 and at -O2")
+linked_programs_are_let_go_of()
+    val tc = repository_toolchain()
+    val dir = make_temp_dir("avin-retained").unwrap()
+    defer _ = remove_dir_all(dir)
+    for level in ["-O0", "-O2"]
+        for n in 0..<2
+            build(tc, dir, n, level)
+        val before = heap_in_use()
+        for n in 2..<2 + Rounds
+            build(tc, dir, n, level)
+        assert_settled(before, "a build at " + level)
+
+// A checked program, and the conformances as lowering reads them.
+private checked(text: string) -> TProgram
+    val tc = repository_toolchain()
+    val loaded = load_units(tc.library_dir(), single_file(source_of("program.avin", text)), false, src -> src) match
+        Ok(l) -> l
+        Err(m) -> panic(m)
+    val result = check_program(loaded.units, loaded.root_module, false)
+    if result.has_errors() then panic(result.render())
+    result.program.unwrap()
+
+private facts(p: TProgram) -> Conformances = Conformances(p.classes, p.data, p.builtins, p.conditional, p.instances, p.core, p.bounds, None, map(), None, buf())
+
+// Every class and data type of `p` at arguments drawn from a few built-in types, and those types.
+private every_type(p: TProgram) -> Buf[&Type]
+    var pool: Buf[&Type] = buf()
+    pool.push(int_type())
+    pool.push(Str)
+    pool.push(Bool)
+    var pair: Buf[&Type] = buf()
+    pair.push(int_type())
+    pair.push(Str)
+    pool.push(Tuple(pair))
+    var out: Buf[&Type] = buf()
+    for t in pool
+        out.push(t)
+    for k in 0..<p.classes.len()
+        var args: Buf[&Type] = buf()
+        for i in 0..<p.classes[k].decl.type_params.len()
+            args.push(pool[i % pool.len()])
+        out.push(Class(k, p.classes[k].name, args))
+    for d in 0..<p.data.len()
+        var args: Buf[&Type] = buf()
+        for i in 0..<p.data[d].decl.type_params.len()
+            args.push(pool[i % pool.len()])
+        out.push(Data(d, p.data[d].name, args))
+    out
+
+// The conformances handed to a question are the question's to let go of, whatever it answers: a
+// class with no superclass, asked for an ancestor it does not have, runs out of superclasses with
+// them in hand.
+@test("a conformance question lets go of the conformances it was handed, whatever its answer")
+questions_let_go_of_their_conformances()
+    val p = checked(Shapes)
+    val types = every_type(p)
+    var rootless = 0
+    for k in 0..<p.classes.len()
+        if p.classes[k].superclass is None then rootless += 1
+    assert(rootless > 0)
+    assert(rootless < p.classes.len(), "no class of the program has a superclass")
+    for pass in 0..<2
+        val before = heap_in_use()
+        var found = 0
+        var missing = 0
+        for t in types
+            for k in 0..<p.classes.len()
+                if holding_ancestor(facts(p), t, k) is Some(_) then found += 1 else missing += 1
+                _ = bound_ancestor(facts(p), t, k)
+                _ = holding_ancestors(facts(p), t, k)
+        assert(found > 0)
+        assert(missing > found)
+        for t in types
+            for b in types
+                _ = meets_bound(facts(p), t, b)
+                _ = view_as(facts(p), t, b)
+        if pass == 1 then assert_settled(before, "the conformance questions")
