@@ -1,0 +1,171 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{current_dir, exists}
+import sysl.process.{Exited, Var, capture}
+
+// `avin test <package> <filter> --prefix` run by a built `avin`, in a package laid out as an
+// application is: a manifest, a `main.avin`, a library module under `dev/`, and a `tests` directory
+// of two files. The executable is the one the module's `@setup_all` builds (runner_watch_tests.sysl),
+// built by `sysl build` rather than linked into the test program, and is run as a process from the package's own directory, the way a
+// shell runs it.
+// Each run is checked for its exit status, for the lines it prints, and for every result line
+// carrying the name of the file the test is written in.
+
+/** The package the runs test, in the repository's fixtures. */
+private const Package: string = "tests/fixtures/prefix_package"
+
+private struct PrefixRun
+    exit: int
+    lines: Buf[string]
+    shown: string
+
+/** Runs the module's `avin` as `avin test . <args…>` from the fixture package's directory: answers
+ * its exit status (-1 when it did not exit, as when it traps), its lines, and all it printed, for a
+ * failing check's message. Whatever it writes to its error stream fails the check. */
+private prefix_run(args: []const string) -> PrefixRun
+    val root = current_dir().unwrap()
+    val bin = root + "/" + WatchDir + "/avin"
+    assert(exists(bin), "the module's executable was not built")
+    var full: Buf[string] = buf()
+    full.push("test")
+    full.push(".")
+    for a in args
+        full.push(a)
+    var env: Buf[Var] = buf()
+    env.push(Var("AVIN_ROOT", root))
+    val ran = capture(bin, full.view(), dir = root + "/" + Package, env = env.view(), stderr = true, timeout = 600000).unwrap()
+    val err = ran.err.unwrap_or("")
+    val shown = ran.text + err
+    assert_eq(err, "", shown)
+    val exit = ran.status match
+        Exited(code) -> code
+        _ -> -1
+    var lines: Buf[string] = buf()
+    for line in ran.text.lines()
+        lines.push(line)
+    PrefixRun(exit, lines, shown)
+
+/** Checks every line of `run`: the first is the `running` heading; a blank line or a file's name
+ * starts a group; the last is the summary; and every other line is a result line, which begins with
+ * the name of the file its group heads, a colon and a space. */
+private all_prefixed(run: PrefixRun)
+    val lines = run.lines
+    assert(lines.len() >= 3, run.shown)
+    assert(lines[0].starts_with("running "), run.shown)
+    assert(lines[lines.len() - 1].contains(" passed, "), run.shown)
+    var file = ""
+    for i in 1..<(lines.len() - 1)
+        val line = lines[i]
+        if line == ""
+            file = ""
+        elif file == ""
+            assert(line == "tests/count.avin" || line == "tests/split.avin", s"line $i is not a file's name:\n${run.shown}")
+            file = line
+        else
+            assert(line.starts_with(file + ": "), s"line $i is not prefixed with $file:\n${run.shown}")
+
+@test("--prefix with a filter that matches one test runs it alone and prefixes its line, run by a built avin from the package's directory")
+prefix_one_match()
+    for level in ["-O0", "-O2"]
+        val run = prefix_run(["counts the words", "--prefix", level])
+        assert_eq(run.exit, 0, run.shown)
+        all_prefixed(run)
+        assert_eq(run.lines[0], "running 1 of 6 tests", run.shown)
+        assert_eq(run.lines[1], "", run.shown)
+        assert_eq(run.lines[2], "tests/count.avin", run.shown)
+        assert(run.lines[3].starts_with("tests/count.avin:   ok    counts the words of a line  "), run.shown)
+        assert_eq(run.lines[4], "", run.shown)
+        assert(run.lines[5].starts_with("1 passed, 0 failed — "), run.shown)
+        assert_eq(run.lines.len(), 6, run.shown)
+
+@test("--prefix with no filter runs every test, prefixing each result, skip, failure and printed line with its file")
+prefix_no_filter()
+    for level in ["-O0", "-O2"]
+        val run = prefix_run(["--prefix", level])
+        assert_eq(run.exit, 1, run.shown)
+        all_prefixed(run)
+        val l = run.lines
+        assert_eq(l[0], "running 6 tests", run.shown)
+        assert_eq(l[2], "tests/count.avin", run.shown)
+        assert(l[3].starts_with("tests/count.avin:   ok    counts the words of a line  "), run.shown)
+        assert(l[4].starts_with("tests/count.avin:   ok    counts no words in an empty line  "), run.shown)
+        assert(l[5].starts_with("tests/count.avin:   skip  counts words across tabs "), run.shown)
+        assert(l[5].ends_with("  ignored: tabs are not separators yet"), run.shown)
+        assert_eq(l[6], "", run.shown)
+        assert_eq(l[7], "tests/split.avin", run.shown)
+        assert(l[8].starts_with("tests/split.avin:   ok    splits a line on its commas  "), run.shown)
+        assert(l[9].starts_with("tests/split.avin:   FAIL  fails on purpose  "), run.shown)
+        assert_eq(l[10], "tests/split.avin:         assertion failed: two fields are not three at split.avin:12:3", run.shown)
+        assert_eq(l[11], "tests/split.avin:         > before the failure", run.shown)
+        assert(l[12].starts_with("tests/split.avin:   FAIL  panics on purpose  "), run.shown)
+        assert_eq(l[13], "tests/split.avin:         index out of range at split.avin:17:11", run.shown)
+        assert_eq(l[14], "", run.shown)
+        assert(l[15].starts_with("3 passed, 2 failed, 1 ignored — "), run.shown)
+        assert_eq(l.len(), 16, run.shown)
+
+@test("--prefix with a filter that matches nothing prints only the heading and the summary, and passes")
+prefix_no_match()
+    val run = prefix_run(["nothing matches this", "--prefix"])
+    assert_eq(run.exit, 0, run.shown)
+    all_prefixed(run)
+    assert_eq(run.lines[0], "running 0 of 6 tests", run.shown)
+    assert_eq(run.lines[1], "", run.shown)
+    assert(run.lines[2].starts_with("0 passed, 0 failed — "), run.shown)
+    assert_eq(run.lines.len(), 3, run.shown)
+
+@test("--prefix with a filter that matches several tests, in one file or by the file's name, prefixes each")
+prefix_several_matches()
+    val by_name = prefix_run(["counts", "--prefix"])
+    assert_eq(by_name.exit, 0, by_name.shown)
+    all_prefixed(by_name)
+    assert_eq(by_name.lines[0], "running 3 of 6 tests", by_name.shown)
+    assert(by_name.lines[3].starts_with("tests/count.avin:   ok    counts the words of a line  "), by_name.shown)
+    assert(by_name.lines[4].starts_with("tests/count.avin:   ok    counts no words in an empty line  "), by_name.shown)
+    assert(by_name.lines[5].starts_with("tests/count.avin:   skip  counts words across tabs "), by_name.shown)
+    assert(by_name.lines[7].starts_with("2 passed, 0 failed, 1 ignored — "), by_name.shown)
+    assert_eq(by_name.lines.len(), 8, by_name.shown)
+    // A filter matching tests in both files groups them under each file.
+    val across = prefix_run(["a line", "--prefix"])
+    assert_eq(across.exit, 0, across.shown)
+    all_prefixed(across)
+    assert_eq(across.lines[0], "running 2 of 6 tests", across.shown)
+    assert(across.lines[3].starts_with("tests/count.avin:   ok    counts the words of a line  "), across.shown)
+    assert_eq(across.lines[5], "tests/split.avin", across.shown)
+    assert(across.lines[6].starts_with("tests/split.avin:   ok    splits a line on its commas  "), across.shown)
+    assert(across.lines[8].starts_with("2 passed, 0 failed — "), across.shown)
+    // The file's name selects all its tests.
+    val by_file = prefix_run(["split.avin", "--prefix"])
+    assert_eq(by_file.exit, 1, by_file.shown)
+    all_prefixed(by_file)
+    assert_eq(by_file.lines[0], "running 3 of 6 tests", by_file.shown)
+    assert_eq(by_file.lines[2], "tests/split.avin", by_file.shown)
+    assert(by_file.lines[10].starts_with("1 passed, 2 failed — "), by_file.shown)
+    assert_eq(by_file.lines.len(), 11, by_file.shown)
+
+@test("--prefix with a filter matching a test that fails prefixes its failure and what it printed, and exits 1")
+prefix_failing_test()
+    val run = prefix_run(["fails on purpose", "--prefix"])
+    assert_eq(run.exit, 1, run.shown)
+    all_prefixed(run)
+    assert_eq(run.lines[0], "running 1 of 6 tests", run.shown)
+    assert_eq(run.lines[2], "tests/split.avin", run.shown)
+    assert(run.lines[3].starts_with("tests/split.avin:   FAIL  fails on purpose  "), run.shown)
+    assert_eq(run.lines[4], "tests/split.avin:         assertion failed: two fields are not three at split.avin:12:3", run.shown)
+    assert_eq(run.lines[5], "tests/split.avin:         > before the failure", run.shown)
+    assert(run.lines[7].starts_with("0 passed, 1 failed — "), run.shown)
+    assert_eq(run.lines.len(), 8, run.shown)
+
+@test("--prefix with a filter matching a test that traps prefixes the trap's message, and the runner itself exits 1")
+prefix_trapping_test()
+    for level in ["-O0", "-O2"]
+        val run = prefix_run(["panics on purpose", "--prefix", level])
+        assert_eq(run.exit, 1, run.shown)
+        all_prefixed(run)
+        assert_eq(run.lines[0], "running 1 of 6 tests", run.shown)
+        assert_eq(run.lines[2], "tests/split.avin", run.shown)
+        assert(run.lines[3].starts_with("tests/split.avin:   FAIL  panics on purpose  "), run.shown)
+        assert_eq(run.lines[4], "tests/split.avin:         index out of range at split.avin:17:11", run.shown)
+        assert(run.lines[6].starts_with("0 passed, 1 failed — "), run.shown)
+        assert_eq(run.lines.len(), 7, run.shown)
