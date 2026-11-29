@@ -6409,7 +6409,8 @@ private place_traits(c: *Checker)
 // A built-in type's method table, kept by the first of its conformances: at each position of a
 // trait it conforms to, the method of the type's impl that implements it. A built-in value is no
 // object, so it cannot take a trait's default body, which is shared by objects of every conforming
-// type; its impl implements every method of the trait.
+// type; its impl implements every method of the trait. A static member's default belongs to no
+// value, so the table holds it where the impl gives none.
 private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
     if conformed.len() == 0 then return
     val ty = c.builtins[b].ty
@@ -6436,14 +6437,14 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
             for m in c.builtin_methods
                 val receiver = c.symbols[m].receiver.unwrap()
                 if own is None && builtin_covers(receiver, ty) && (if several then c.symbols[m].decl.name == name && c.symbols[m].static_member else same_method(c, receiver, m, methods[j])) then own = Some(m)
+            // A static member's default body is compiled for the type, as for any other, since no
+            // value is involved; at several type arguments the type gives each member itself.
+            if own is None && c.symbols[methods[j]].static_member && !is_abstract_method(c.symbols[methods[j]])
+                table[c.classes[t].base + j] = Some(methods[j])
+                continue
             if several && own is None then continue
             // An opaque type takes the trait's default bodies, which run on its value boxed.
             if own is None && *ty is Opaque(_, _, _, _) && !is_abstract_method(c.symbols[methods[j]]) && !is_trait_field(c, methods[j])
-                table[c.classes[t].base + j] = Some(methods[j])
-                continue
-            // A static member's default body is compiled for the type, as for any other, since no
-            // value is involved.
-            if own is None && c.symbols[methods[j]].static_member && !is_abstract_method(c.symbols[methods[j]])
                 table[c.classes[t].base + j] = Some(methods[j])
                 continue
             own match
@@ -7876,9 +7877,9 @@ private check_conformance_members(c: *Checker, self_type: &Type, t: &Type, unit:
             None ->
                 // A static member with a default body is given by the trait where the type gives none.
                 // A type implementing the trait at several type arguments has one member per
-                // instance, which one default compiled for the type cannot be, so it gives each; and so
-                // does a built-in type, whose table holds no default of such a trait.
-                if c.symbols[tm].static_member && !is_abstract_method(c.symbols[tm]) && !is_builtin_or_opaque(self_type) && from_sources(c, self_type, tid).len() <= 1 then continue
+                // instance, which one default compiled for the type cannot be, so it gives each. A
+                // built-in type takes the default as any other type does.
+                if c.symbols[tm].static_member && !is_abstract_method(c.symbols[tm]) && from_sources(c, self_type, tid).len() <= 1 then continue
                 var shown = ""
                 val want = c.symbols[tm].params
                 for i in 1..<want.len()
@@ -24260,6 +24261,11 @@ private receiver_type_args(c: *Checker, receiver_type: &Type, m: usize) -> Buf[&
         if c.symbols[m].owner_class is Some(k)
             if is_constructor_trait(c, k)
                 if *constructor_bound(c, k) is Class(_, _, holes) then return holes
+    // A trait's static default a built-in type takes is seen at the arguments its impl states.
+    if c.symbols[m].owner_class is Some(k)
+        if is_builtin_or_opaque(t) && ancestor_type(c.classes, c.data, t, k) is None
+            if trait_view(c, t, k) is Some(up)
+                if *up is Class(_, _, a) then return a
     c.symbols[m].owner_class match
         Some(k) -> *ancestor_type(c.classes, c.data, t, k).unwrap_or(t) match
             Class(_, _, a) -> a
