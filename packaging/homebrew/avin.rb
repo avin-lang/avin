@@ -37,10 +37,9 @@ class Avin < Formula
   # and descriptors closed across a program's start come from Sysl 0.9.8; `exec` and
   # waiting for a child by its pid, and a missing process told as not found, from Sysl 0.9.9; and the
   # members of a process group and the children of a process from Sysl 0.9.10. The runtime's
-  # package is built with Sysl 0.14.3 and names that release; Sysl 0.14.2 miscompiles a closure that
-  # captures a reassigned variable together with a parameter. A dependency cannot name a least
-  # version, so it is checked here.
-  MINIMUM_SYSL = "0.14.3".freeze
+  # package is built with Sysl 0.15.0 and names that release, as does the collector it links
+  # (gc 0.5.0). A dependency cannot name a least version, so it is checked here.
+  MINIMUM_SYSL = "0.15.0".freeze
 
   def install
     sysl = Formula["sysl-lang/tap/sysl"]
