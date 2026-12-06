@@ -15143,9 +15143,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   rather than with its own declaration; (2) a new keyword or annotation (`@shared class`) — new
   syntax where the annotation's argument words already carry `named:`, `blocking` and C handles'
   `shared`; (3) keeping the owner check and only changing the reference type — sound, but useless for
-  the context one server or client shares across threads that motivated it. **Review with the user**:
-  C handles' `shared` has no count of uses in flight, so a `close()` there may race a call on another
-  thread.
+  the context one server or client shares across threads that motivated it.
+- Settled on the user's delegation 2026-12-06 (branch `c-shared-close`): **a `shared` C handle counts
+  its calls in flight, as a shared Sysl handle does**, so `close()` on one thread never gives the C
+  object back under a call another thread is still making
+  ([handles](/spec/c-bindings/#handles)). Its object
+  has a seventh word, an atomic count, two for each call and one more once closed, which only the C
+  unit's glue touches: each call takes a use before it reads the C pointer, refused once the handle
+  is closed, and ends it after everything it does with that pointer (its arguments' conversions,
+  `keeps:`, `consumes:`, a field's read or write); `close()` sets the closed bit and gives the object
+  back where no call is in flight, and otherwise the last call to end does; the Avin objects the
+  handle keeps are let go only then. The finalizer gives back what is left, as before, since no call
+  can be in flight on an object the collector frees. An owned handle is unchanged: one thread uses it,
+  so a call and `close()` never overlap. Alternatives weighed: (1) the shared Sysl handle's cell off
+  the heap, freed by the finalizer — a C handle's object is already the C unit's to lay out, so one
+  more word in it is cheaper and leaves nothing to free; (2) emitting the
+  count's compare-and-set loop in lowering — the machine instructions have no atomic add or or, so
+  the glue's `__atomic` builtins say it in three short functions; (3) a lock per handle — it would
+  serialize the calls `shared` exists to let run at once.
 
 ## Proposed
 

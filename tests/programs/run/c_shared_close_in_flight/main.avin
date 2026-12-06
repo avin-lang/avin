@@ -1,0 +1,109 @@
+// expect: exit 0
+// A `shared` C handle may be closed on one thread while calls on others are still using its C
+// object: `close()` gives the object back at once where no call is in flight, and otherwise the last
+// call to end gives it back, so no call ever sees it freed. Each call here stays in flight in C until
+// the program lets it go, and the fixture stops the process if the object it holds was freed while it
+// waited; the counts of references given back and objects freed show when the object went back. The
+// call is a binding's parameter, a method's receiver and a handle in an `Option`; one call or sixteen;
+// closed from the main thread or another, once or twice; many rounds; and handles never closed,
+// whose finalizer gives them back. The corpus runs this with the collector at every allocation, at
+// -O0 and -O2.
+import avin.threads.spawn
+import fixture.{SharedObject, holdEntered, holdGo, holdMaybe, holdReset, holdShared, newShared, objects}
+
+// The references given back and the objects freed.
+line() -> string
+  val c = objects()
+  s"${c.released} ${c.freed}"
+
+// Allocates until every object has been freed, or gives up after a bound.
+settle() -> bool
+  var n = 0
+  while objects().freed < objects().created && n < 1000000
+    val v = [n, n + 1]
+    n += v(1) - v(0)
+  objects().freed == objects().created
+
+main()
+  // No call in flight: `close()` gives the object back at once.
+  val a = newShared(1)
+  println(a.value())
+  a.close()
+  println(line())
+  // A binding's call in flight on another thread while the main thread closes the handle.
+  holdReset()
+  val b = newShared(2)
+  val tb = spawn(() -> holdShared(b, 60000))
+  println(holdEntered(1, 60000))
+  b.close()
+  println(line())
+  holdGo()
+  println(tb.join())
+  println(line())
+  // The receiver of a method in flight.
+  holdReset()
+  val c = newShared(3)
+  val tc = spawn(() -> c.hold(60000))
+  println(holdEntered(1, 60000))
+  c.close()
+  println(line())
+  holdGo()
+  println(tc.join())
+  println(line())
+  // A handle in an `Option`, and `None`, which holds nothing.
+  holdReset()
+  val d = newShared(4)
+  val td = spawn(() -> holdMaybe(Some(d), 60000))
+  println(holdEntered(1, 60000))
+  d.close()
+  println(line())
+  holdGo()
+  println(td.join())
+  println(line())
+  println(holdMaybe(None, 60000))
+  // Sixteen calls in flight, as parameters and receivers, while another thread closes the handle.
+  holdReset()
+  val e = newShared(5)
+  val calls = Vector.tabulate(16, i -> spawn(() -> if i % 2 == 0 then holdShared(e, 60000) else e.hold(60000)))
+  println(holdEntered(16, 60000))
+  spawn(() -> e.close()).join()
+  println(line())
+  holdGo()
+  var total = 0
+  for t in calls
+    total += t.join()
+  println(total)
+  println(line())
+  // Closed twice while a call is in flight: given back once, by the call.
+  holdReset()
+  val f = newShared(6)
+  val tf = spawn(() -> holdShared(f, 60000))
+  println(holdEntered(1, 60000))
+  f.close()
+  f.close()
+  println(line())
+  holdGo()
+  println(tf.join())
+  f.close()
+  println(line())
+  // Many rounds, a fresh handle each, closed by the main thread or by a thread of its own.
+  var good = 0
+  for round in 0 ..< 20
+    holdReset()
+    val g = newShared(round)
+    val tg = spawn(() -> holdShared(g, 60000))
+    if holdEntered(1, 60000) == 1
+      if round % 2 == 0 then g.close() else spawn(() -> g.close()).join()
+      holdGo()
+      if tg.join() == round then good += 1
+  println(good)
+  println(line())
+  // Handles never closed, used by calls on other threads, are given back by their finalizers.
+  holdReset()
+  holdGo()
+  for round in 0 ..< 10
+    val h = newShared(round)
+    _ = spawn(() -> holdShared(h, 60000) + h.hold(60000)).join()
+  println(settle())
+  val counts = objects()
+  println(s"${counts.created} ${counts.released} ${counts.freed}")

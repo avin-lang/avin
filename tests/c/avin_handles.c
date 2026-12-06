@@ -82,6 +82,31 @@ fx_object *fx_object_none(int value) { return value == 0 ? 0 : fx_object_new(val
 
 int fx_object_check(fx_object *o, int want) { return fx_object_value(o) - want; }
 
+static int hold_entered;
+static int hold_go;
+
+void fx_hold_reset(void) {
+    __atomic_store_n(&hold_entered, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&hold_go, 0, __ATOMIC_SEQ_CST);
+}
+
+void fx_hold_go(void) { __atomic_store_n(&hold_go, 1, __ATOMIC_SEQ_CST); }
+
+int fx_hold_wait_entered(int n, int timeout_ms) {
+    for (int waited = 0; waited < timeout_ms; waited++) {
+        if (__atomic_load_n(&hold_entered, __ATOMIC_SEQ_CST) >= n) return 1;
+        usleep(1000);
+    }
+    return __atomic_load_n(&hold_entered, __ATOMIC_SEQ_CST) >= n;
+}
+
+int fx_object_hold(const fx_object *o, int timeout_ms) {
+    if (o) check_object(o, "an object used after it was freed");
+    __atomic_fetch_add(&hold_entered, 1, __ATOMIC_SEQ_CST);
+    for (int waited = 0; waited < timeout_ms && !__atomic_load_n(&hold_go, __ATOMIC_SEQ_CST); waited++) usleep(1000);
+    return o ? fx_object_value(o) : -2;
+}
+
 fx_object *fx_object_lend(fx_object *o) {
     check_object(o, "an object lent after it was freed");
     return o;

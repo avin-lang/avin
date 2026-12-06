@@ -30,6 +30,14 @@ fx_object *fx_object_none(int value);
 int fx_object_check(fx_object *o, int want);
 /* The object, lent: no reference is taken for the caller. */
 fx_object *fx_object_lend(fx_object *o);
+/* A call that stays in flight: it counts itself entered, waits until `fx_hold_go` is called or
+ * `timeout_ms` passes, and then answers the object's value, stopping the process if the object was
+ * freed while it waited; null answers -2. `fx_hold_reset` clears the count and the go-ahead, and
+ * `fx_hold_wait_entered` waits until `n` calls are in flight, answering whether they are. */
+int fx_object_hold(const fx_object *o, int timeout_ms);
+void fx_hold_reset(void);
+void fx_hold_go(void);
+int fx_hold_wait_entered(int n, int timeout_ms);
 
 /* A library owning the faces made in it, which frees every face still in it when its last reference
  * goes, as a FreeType library does; a face given back after that is freed twice. */
