@@ -1,0 +1,93 @@
+module avintest.shared
+
+import sysl.buf.{Buf, buf}
+import sysl.sync.Atomic
+import sysl.time.sleep
+
+/** How many counters have been given back, by any thread. */
+var counters_given_back: Atomic[i64] = Atomic(0)
+
+/** A total any thread may add to at once, so it is held by a `&sync` reference. Its `*self` members
+ * write only its atomic total, as a context's options are set once under a lock of its own. */
+@unchecked(Share)
+struct Counter
+    total: Atomic[i64]
+    start: i64
+
+    /** Adds `n` to the total. */
+    add(&sync self, n: i64)
+        _ = self.total.add(n)
+
+    /** The total. */
+    get(&sync self) -> i64 = self.total.load()
+
+    /** The total, read through a pointer. */
+    peek(*self) -> i64 = self.total.load()
+
+    /** What the counter started at. */
+    first(self) -> i64 = self.start
+
+    /** Waits `ms` milliseconds, then adds `n`, and answers the total. */
+    slow_add(&sync self, n: i64, ms: i64) -> i64
+        sleep(ms)
+        self.total.add(n) + n
+
+    /** A counter of its own starting at this one's total. */
+    fork(&sync self) -> &sync Counter = Counter(Atomic(self.total.load()), self.total.load())
+
+impl Drop for Counter
+    drop(self)
+        _ = counters_given_back.add(1)
+
+/** A counter starting at `n`. */
+counter(n: i64) -> &sync Counter = Counter(Atomic(n), n)
+
+/** A counter starting at `n`, or none where `n` is negative. */
+maybe_counter(n: i64) -> Option[&sync Counter] = if n < 0 then None else Some(counter(n))
+
+/** `n` counters, starting at 0, 1, … */
+counters(n: i64) -> Buf[&sync Counter]
+    var out: Buf[&sync Counter] = buf()
+    for i in 0..<n
+        out.push(counter(i))
+    out
+
+/** How many counters have been given back. */
+given_back() -> i64 = counters_given_back.load()
+
+/** The total of `c`. */
+total_of(c: &sync Counter) -> i64 = c.total.load()
+
+/** The total of `c`, read through a pointer. */
+peek_total(c: *Counter) -> i64 = c.total.load()
+
+/** The sum of the totals of `cs`. */
+sum_all(cs: []&sync Counter) -> i64
+    var sum = 0i64
+    for c in cs
+        sum += c.total.load()
+    sum
+
+/** The total of the counter `make` answers. */
+total_made(make: () -> &sync Counter) -> i64 = make().total.load()
+
+/** A counter and its label, as one value. */
+struct Labelled
+    counter: &sync Counter
+    label: string
+
+/** The labelled counter's label and total. */
+describe(l: Labelled) -> string = l.label + "=" + l.counter.total.load().to_string()
+
+/** A total held by an ordinary `&`, whose count is not atomic. */
+struct Plain
+    total: i64
+
+    /** The total. */
+    get(self) -> i64 = self.total
+
+/** A plain total of `n`. */
+plain(n: i64) -> &Plain = Plain(n)
+
+/** The total of `p`. */
+plain_total(p: &Plain) -> i64 = p.total
