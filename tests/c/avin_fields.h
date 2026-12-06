@@ -180,6 +180,13 @@ void fxf_record_u64_max(fxf_record *r);
  * does; `fxf_record_set_count` changes how many there are, no more than five. */
 void fxf_record_copy_values(const fxf_record *r, int *into);
 void fxf_record_set_count(fxf_record *r, int count);
+/* A call that stays in flight until `fxf_hold_go`, or `timeout_ms` milliseconds, then reads the
+ * record's `i32`, stopping the process if the record was freed while it waited.
+ * `fxf_hold_wait_entered` waits until `n` such calls have entered, answering whether they did. */
+int fxf_record_hold(const fxf_record *r, int timeout_ms);
+void fxf_hold_reset(void);
+void fxf_hold_go(void);
+int fxf_hold_wait_entered(int n, int timeout_ms);
 /* The values a writer stored, read back by C. */
 long long fxf_record_sum(const fxf_record *r);
 /* The record's box, size metrics and corners as text, read by C, in a buffer of the record's own. */

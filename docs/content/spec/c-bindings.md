@@ -594,7 +594,9 @@ A handle is the [Sysl handle](/spec/sysl-bindings/#handles) over a C pointer, an
   that pointer. `close()`, from any thread, gives the object back at once where no call is in flight,
   and otherwise the last call to end gives it back, letting go of what the handle keeps only then.
   A call begun after `close()` stops the program, `` `Pool` is closed ``, though an earlier call is
-  still running.
+  still running. `consumes:` never names a shared handle, which C could then free under another
+  thread's call: a shared handle is given up by `close()`, and C holds one through `keeps:`
+  ([proposed](/spec/decisions/#proposed)).
 - **A handle is compared by identity**, and has no `Display` of its own.
 - **A handle's own method without a body is a C binding** whose prototype takes the receiver first,
   named `self`, and the method's parameters after it, by position; a method with a body is an
