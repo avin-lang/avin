@@ -11827,18 +11827,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `Nil` and `Max` keep their capitalized names, which the type already had.
 - Settled on the user's delegation 2026-11-24 (branch `crypto-sign`): **signatures, keys,
   authenticated encryption, HKDF, SHA-224/384 and HMAC-SHA-1/224/384 in `avin.crypto`.**
-  - **The signing and the ciphers are OpenSSL's libcrypto, through a Sysl package the standard
-    library carries** (`library/sysl-packages/avincrypto`, named by directory in `library.hocon`), not
-    through `sysl:openssl` 0.2.5's `sign.sysl`. That file is shaped for JOSE (an `Algorithm` enum that
-    fixes P-521 to SHA-512 and answers ECDSA as `r || s`, PEM only) and has no Ed25519, no key
-    generation, no DER, no AEAD; extending it meant a release of another repository for every change.
-    The package is a small set of stateless calls over bytes, linked only into a program that reaches
-    one (as TLS is). Alternatives weighed: extending `sysl:openssl` (the better long-term home; the
-    package can move there unchanged, which needs only the binding targets renamed); `@c` bindings in
+  - **The signing and the ciphers are OpenSSL's libcrypto, through `sysl:openssl`** (since 0.4.1, the
+    release the library's TLS uses too; the library carries no Sysl package of its own). The calls are a
+    small set of stateless functions over bytes, linked only into a program that reaches one (as TLS
+    is). Alternatives weighed: a Sysl package of the library's own (`sysl:openssl` 0.2.5's `sign.sysl`
+    was shaped for JOSE, with no Ed25519, key generation, DER or AEAD, until 0.4.1 grew them); `@c` bindings in
     the library (the library's manifest has no `c-libraries`, and out-parameters such as `EVP_PKEY **`
     want Sysl's pointers anyway); Ed25519 from `sysl:monocypher` and the rest from OpenSSL (two
-    libraries for one module). Confirmed by the user 2026-11-26 (shipped in 0.0.39): the package stays
-    as built; moving it into a `sysl:openssl` release is not decided here.
+    libraries for one module). Shipped in 0.0.39 on a package of the library's own; the binding
+    targets moved to `sysl:openssl` 0.4.1 with no change to `avin.crypto`'s API.
   - **A key is a value, held as its DER and parsed again at each use** (`opaque type PrivateKey =
     KeyParts`, the kind and the PKCS#8 or SubjectPublicKeyInfo bytes). A key read at startup is then
     used by every thread at once, needs no `close`, and has no finalizer. The price is one DER parse
