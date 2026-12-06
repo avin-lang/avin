@@ -593,7 +593,11 @@ struct TraitImpl
  * by matching the receiver's static type against it.
  *
  * An `extension`, added by an impl outside the module of the type or trait it adds to, is seen only
- * by code of that module and by files importing the module or a declaration of it. */
+ * by code of that module and by files importing the module or a declaration of it.
+ *
+ * `own` marks a member of an impl of a trait for a trait type, whose conformance is the trait type's
+ * own: a receiver has it where its static type is that trait, and not where it is a type implementing
+ * the trait. */
 struct TraitMethod
     function: usize
     trait_id: usize
@@ -601,6 +605,7 @@ struct TraitMethod
     on_trait: bool
     target: &Type
     extension: bool
+    own: bool
 
 /** One name a member export presents, or one wildcard export, of a class (`class_id`) or of a data
  * type an impl of it exports from (`data_id`): `x.name` on a value of the type is `x.via.member`.
@@ -2154,6 +2159,21 @@ private constructor_impl_written_out(c: *Checker, unit: usize, d: &ImplDecl) -> 
     val trait_expr = TypeExpr(written_trait.span, Named(trait_path, args))
     ImplDecl(d.span, params, Some(trait_expr), target, d.members, d.template, d.derived)
 
+/** The name of the constructor trait impl `d` names before `for`, where it names one: a trait whose
+ * methods write `Self` with type arguments, or a generic trait for types named without its
+ * arguments, which stands for a constructor's impl. A generic trait written at its arguments,
+ * `impl Into[int] for Shape`, is a trait for types. */
+private written_constructor_trait_name(c: *Checker, unit: usize, d: &ImplDecl) -> Option[string]
+    val written = d.trait_name?
+    val trait_path = written.kind match
+        Named(p, _) -> p
+        _ -> return None
+    val bare = written.kind match
+        Named(_, args) -> args.len() == 0
+        _ -> false
+    val k = c.class_types.get(resolve_name(c, unit, trait_path))?
+    if is_constructor_trait(c, k) || (bare && bounds_constructors(c, k)) then Some(c.classes[k].name) else None
+
 /** Names joined with commas: `A, B`. */
 private join_names(names: Buf[string]) -> string
     var out = ""
@@ -2227,8 +2247,13 @@ private resolve_impl(c: *Checker, unit: usize, module_name: string, written_decl
     elif c.class_types.get(key) is Some(id)
         if is_trait(c, id)
             if d.trait_name is None then resolve_trait_impl(c, unit, module_name, d, id)
-            elif names_static_only_trait(c, unit, d) then resolve_instance_impl(c, unit, module_name, d, path, c.classes[id].module_name, true)
-            else c.note(unit, d.target.span, s"`$path` is a trait; an impl of a trait is for a data type, a class, an object or a built-in type")
+            // A trait type's impl is its own conformance, at the trait type's parameters. Named
+            // without them, a generic trait is a constructor, which only a data type or a class is
+            // for a constructor trait.
+            elif written_constructor_trait_name(c, unit, written_decl) is Some(name) then c.note(unit, d.target.span, s"`$path` is a trait, and only a data type or a class implements the constructor trait `$name`")
+            elif written.len() == 0 && c.classes[id].decl.type_params.len() > 0
+                c.note(unit, d.target.span, s"`$path` is a trait, named here without its type parameters; an impl of a trait for a trait type names them, as in `impl[T] Show for $path[T]`, and only a data type or a class implements a constructor trait")
+            else resolve_instance_impl(c, unit, module_name, d, path, c.classes[id].module_name, true)
             return invalid
         owner = class_owner(id)
         home = c.classes[id].module_name
@@ -2621,6 +2646,14 @@ private resolve_instance_impl(c: *Checker, unit: usize, module_name: string, d: 
         c.note(unit, d.target.span, s"neither `$path` nor `${type_name(t)}` is declared in this module; an impl belongs in the module of its type or of its trait")
         return
     // Equality, hashing, sending and crossing to Sysl are a type's at every instance alike.
+    // A value of a trait type has these through the type it is of at run time, so the trait type
+    // states none of its own.
+    if own
+        if *t is Class(k, _, _)
+            for name in ["Eq", "Hash", "Display", "Debug", "Sendable", "Boundary"]
+                if is_class_named(c, k, qualified(CoreModule, name))
+                    c.note(unit, written_trait_span(d), s"a value of the trait `$path` is of a type implementing it and has that type's `$name`, so an impl of `$name` is for the types implementing `$path`, not for the trait")
+                    return
     if *t is Class(k, _, _)
         for name in ["Eq", "Hash", "Sendable", "Boundary"]
             if is_class_named(c, k, qualified(CoreModule, name))
@@ -2811,7 +2844,10 @@ private declare_trait_method(c: *Checker, i: usize, f: &Function, public: bool, 
     c.bodies.push(None)
     c.locals.push(buf())
     declare_defaults(c, id)
-    c.trait_methods.push(TraitMethod(id, k, impl_params, block.on_trait, target, block.extension))
+    val own = block.instance match
+        Some(n) -> c.instances[n].own
+        None -> false
+    c.trait_methods.push(TraitMethod(id, k, impl_params, block.on_trait, target, block.extension, own))
     if block.instance is Some(n)
         var methods = c.instances[n].methods
         methods.push(id)
@@ -2889,6 +2925,7 @@ trait_method_of(c: *Checker, m: usize) -> Option[TraitMethod]
 private added_applies(c: *Checker, t: &Type, tm: TraitMethod) -> bool
     if tm.on_trait then return trait_view(c, t, tm.trait_id) is Some(_)
     val x = zonk(c, t)
+    if tm.own then return same_head(tm.target, x)
     *tm.target match
         Data(d, _, _) -> *x match
             Data(e, _, _) -> d == e
@@ -2918,6 +2955,7 @@ added_args(c: *Checker, t: &Type, tm: TraitMethod) -> Option[Buf[&Type]]
     var binds: Buf[Option[&Type]] = buf()
     for _ in 0..<tm.impl_params
         binds.push(None)
+    if tm.own && !same_head(tm.target, zonk(c, t)) then return None
     if !match_target(c, tm.target, t, tm.function, &binds, true) then return None
     var out: Buf[&Type] = buf()
     for b in binds
@@ -4548,8 +4586,10 @@ private is_trait_class(f: Conformances, t: &Type) -> bool = *t match
     Class(k, _, _) -> f.classes[k].decl.modifier == "trait"
     _ -> false
 
+// A trait type's own conformance is no way to see a value: the value is of some type implementing
+// the trait type, and is of the conformance's trait only where that type is.
 private view_as_type(f: Conformances, x: &Type, to: &Type) -> &Type = *to match
-    Class(k, name, ys) -> holding_ancestor(f, x, k) match
+    Class(k, name, ys) -> holding_ancestor_from(f, x, k, false) match
         Some(up) -> *up match
             Class(_, _, xs) -> Class(k, name, vary_args(f, f.classes[k].decl.type_params, xs, ys))
             _ -> up
@@ -6369,7 +6409,8 @@ private place_traits(c: *Checker)
 // A built-in type's method table, kept by the first of its conformances: at each position of a
 // trait it conforms to, the method of the type's impl that implements it. A built-in value is no
 // object, so it cannot take a trait's default body, which is shared by objects of every conforming
-// type; its impl implements every method of the trait.
+// type; its impl implements every method of the trait. A static member's default belongs to no
+// value, so the table holds it where the impl gives none.
 private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
     if conformed.len() == 0 then return
     val ty = c.builtins[b].ty
@@ -6396,14 +6437,14 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
             for m in c.builtin_methods
                 val receiver = c.symbols[m].receiver.unwrap()
                 if own is None && builtin_covers(receiver, ty) && (if several then c.symbols[m].decl.name == name && c.symbols[m].static_member else same_method(c, receiver, m, methods[j])) then own = Some(m)
+            // A static member's default body is compiled for the type, as for any other, since no
+            // value is involved; at several type arguments the type gives each member itself.
+            if own is None && c.symbols[methods[j]].static_member && !is_abstract_method(c.symbols[methods[j]])
+                table[c.classes[t].base + j] = Some(methods[j])
+                continue
             if several && own is None then continue
             // An opaque type takes the trait's default bodies, which run on its value boxed.
             if own is None && *ty is Opaque(_, _, _, _) && !is_abstract_method(c.symbols[methods[j]]) && !is_trait_field(c, methods[j])
-                table[c.classes[t].base + j] = Some(methods[j])
-                continue
-            // A static member's default body is compiled for the type, as for any other, since no
-            // value is involved.
-            if own is None && c.symbols[methods[j]].static_member && !is_abstract_method(c.symbols[methods[j]])
                 table[c.classes[t].base + j] = Some(methods[j])
                 continue
             own match
@@ -6460,6 +6501,7 @@ private build_instance_table(c: *Checker, n: usize, conformed: Buf[usize])
         _ -> return
     val outer_seen = c.seen_instance
     var used: Buf[usize] = buf()
+    var unmet: Buf[usize] = buf()
     for t in conformed
         val methods = c.classes[t].methods
         for j in 0..<methods.len()
@@ -6494,12 +6536,35 @@ private build_instance_table(c: *Checker, n: usize, conformed: Buf[usize])
                         c.seen_instance = outer_seen
                         used.push(m)
                         c.note(c.symbols[m].unit, c.symbols[m].decl.name_span, s"`${c.symbols[m].name}` implements `${c.symbols[methods[j]].name}`, $text")
-                    elif t != k then ()
+                    elif t != k
+                        // A trait the impl's trait requires is the trait type's through this impl, or
+                        // through what the trait type requires or states of its own.
+                        // A static member's default belongs to no value, so it is the trait type's.
+                        if x.own && c.symbols[methods[j]].static_member && !is_abstract_method(c.symbols[methods[j]]) && !own_elsewhere(c, n, t) then table[c.classes[t].base + j] = Some(methods[j])
+                        elif x.own && !contains_id(unmet, t) && !own_elsewhere(c, n, t)
+                            unmet.push(t)
+                            c.note(x.unit, x.span, s"`$name_of` does not implement ${c.classes[t].name}'s `$name`, which `${c.classes[k].name}` requires; a trait type's impl implements every method of the trait and of those it requires")
+                    // A default body is shared by the objects of every type conforming to the trait,
+                    // and calls the trait's other methods through the object's table. A value of a
+                    // trait type is an object of some implementing type, which need not conform, so
+                    // the trait type's impl implements every method of a value.
+                    elif x.own && !c.symbols[methods[j]].static_member && !is_abstract_method(c.symbols[methods[j]]) && !is_trait_field(c, methods[j])
+                        c.note(x.unit, x.span, s"`$name_of` does not implement ${c.classes[t].name}'s `$name`; a trait type takes no default bodies, so its impl implements every method of the trait")
                     elif !is_abstract_method(c.symbols[methods[j]]) && !is_trait_field(c, methods[j]) then table[c.classes[t].base + j] = Some(methods[j])
                     else
                         val what = if is_trait_field(c, methods[j]) then s"`val $name`" else s"`$name`"
                         c.note(x.unit, x.span, s"`$name_of` does not implement ${c.classes[t].name}'s $what")
     c.instances[n].table = table
+
+/** Whether the trait type of own conformance `n` is a `t` without that conformance: through the
+ * traits it requires, or through another impl for the trait type. */
+private own_elsewhere(c: *Checker, n: usize, t: usize) -> bool
+    val x = c.instances[n]
+    if ancestor_type(c.classes, c.data, x.ty, t) is Some(_) then return true
+    for e in 0..<c.instances.len()
+        if e == n || !c.instances[e].own || !same_head(c.instances[e].ty, x.ty) then continue
+        if ancestor_type(c.classes, c.data, c.instances[e].trait_type, t) is Some(_) then return true
+    false
 
 /** The instance of trait `t`, the impl's trait or one it requires, that the instance conformance `n`
  * states, naming the impl's parameters as method `m` does: what `Self` and the trait's parameters
@@ -7810,6 +7875,11 @@ private check_conformance_members(c: *Checker, self_type: &Type, t: &Type, unit:
                 if result_mismatch(c, self_type, m, tm) is Some(text) then c.note(c.symbols[m].unit, c.symbols[m].decl.name_span, s"`$name` implements `$name` of ${type_name(t)}, $text")
                 elif bound_mismatch(c, self_type, m, tm) is Some(text) then c.note(c.symbols[m].unit, c.symbols[m].decl.name_span, s"`$name` implements `$name` of ${type_name(t)}, $text")
             None ->
+                // A static member with a default body is given by the trait where the type gives none.
+                // A type implementing the trait at several type arguments has one member per
+                // instance, which one default compiled for the type cannot be, so it gives each. A
+                // built-in type takes the default as any other type does.
+                if c.symbols[tm].static_member && !is_abstract_method(c.symbols[tm]) && from_sources(c, self_type, tid).len() <= 1 then continue
                 var shown = ""
                 val want = c.symbols[tm].params
                 for i in 1..<want.len()
@@ -12440,6 +12510,11 @@ private check_c_ownership(c: *Checker, unit: usize, f: &Function, a: Annotation,
                 if which == 0 && made is None && receiver_class is None
                     c.note(unit, a.span, s"`keeps:` makes the handle a binding answers keep what it names, and `${f.name}` answers no handle and is no method of one")
                     continue
+            // C taking a shared handle's object would free it under a call another thread has in
+            // flight on it, and a later `close()` there would give it back a second time.
+            if which == 1 && class_index is Some(k) && c_class_shared(c.classes[k].decl)
+                c.note(unit, a.span, s"`consumes:` names `$name`, a `${c.classes[k].name}`, which is `shared`: another thread may be in a call on it while C takes its object; a `shared` handle is given up by `close()`, and C keeps one by a reference of its own, with `keeps:`")
+                continue
             if which == 0 && class_index is Some(k) then kept_classes.push(k)
     // A class whose `release:` names what it keeps is made only where exactly one is kept.
     if made is Some(k)
@@ -12701,21 +12776,53 @@ private holds_handle(c: *Checker, t: &Type) -> bool = *t match
 handle_target(d: &ClassDecl) -> Option[string]
     if d.object then return None
     for a in d.annotations
-        if a.name == "sysl" && a.args.len() >= 1 && a.args[0].name is None && (a.args.len() == 1 || a.args.len() == 2 && names_handle(a.args[1]))
+        if a.name == "sysl" && a.args.len() >= 1 && a.args[0].name is None && handle_words_only(a)
             if a.args[0].value.kind is StringLit(path) then return Some(path)
     None
 
 // Whether an argument of a handle's `@sysl` is `named: …`, after the Sysl type.
 private names_handle(arg: AnnotationArg) -> bool = arg.name == Some("named")
 
+// Whether an argument of a handle's `@sysl` is the word `shared`, after the Sysl type.
+private shares_handle(arg: AnnotationArg) -> bool
+    if arg.name is Some(_) then return false
+    arg.value.kind match
+        Name(word) -> word == "shared"
+        _ -> false
+
+// Whether every argument of the handle's `@sysl` `a` after the Sysl type is `named: …` or `shared`,
+// each at most once.
+private handle_words_only(a: &Annotation) -> bool
+    var named = false
+    var shared = false
+    for i in 1..<a.args.len()
+        if names_handle(a.args[i]) && !named then named = true
+        elif shares_handle(a.args[i]) && !shared then shared = true
+        else return false
+    true
+
 /** The name a handle's traps give it, `own` unless its `@sysl` says another after the Sysl type with
  * `named: "Name"`: a handle that a library value of another type keeps, for that value, is named
  * for the type its user holds. */
 handle_trap_name(d: &ClassDecl, own: string) -> string
+    if handle_target(d) is None then return own
     for a in d.annotations
-        if a.name == "sysl" && a.args.len() == 2 && names_handle(a.args[1])
-            if a.args[1].value.kind is StringLit(n) then return n
+        if a.name != "sysl" then continue
+        for i in 1..<a.args.len()
+            if names_handle(a.args[i])
+                if a.args[i].value.kind is StringLit(n) then return n
     own
+
+/** Whether a class declared with `@sysl` is a **shared** handle, its `@sysl` saying `shared` after
+ * the Sysl type: its Sysl value is held by a `&sync` reference, whose count is atomic, so any thread
+ * may use it and its owner is never checked. */
+sysl_handle_shared(d: &ClassDecl) -> bool
+    if handle_target(d) is None then return false
+    for a in d.annotations
+        if a.name != "sysl" then continue
+        for i in 1..<a.args.len()
+            if shares_handle(a.args[i]) then return true
+    false
 
 // A class declared with `@sysl("module.Name")` is a handle on that Sysl type: its objects are made by
 // the bindings that return one and hold the Sysl value and nothing else, so the class has no
@@ -12729,13 +12836,15 @@ private check_handle_declaration(c: *Checker, unit: usize, d: &ClassDecl)
         if a.name != "sysl" then continue
         annotated = true
         var target: Option[string] = None
-        if (a.args.len() == 1 || a.args.len() == 2 && names_handle(a.args[1])) && a.args[0].name is None
+        if handle_words_only(a) && a.args.len() >= 1 && a.args[0].name is None
             if a.args[0].value.kind is StringLit(p) then target = Some(p)
-        if target is Some(_) && a.args.len() == 2
-            val given = a.args[1]
-            if given.value.kind is StringLit(n)
-                if !is_type_name(n) then c.note(unit, given.value.span, s"`named` gives the name a handle's traps use, a type's name, as in `named: \"Child\"`; `$n` is not one")
-            else c.note(unit, given.value.span, "`named` takes a string, the name a handle's traps use, as in `named: \"Child\"`")
+        if target is Some(_)
+            for i in 1..<a.args.len()
+                val given = a.args[i]
+                if !names_handle(given) then continue
+                if given.value.kind is StringLit(n)
+                    if !is_type_name(n) then c.note(unit, given.value.span, s"`named` gives the name a handle's traps use, a type's name, as in `named: \"Child\"`; `$n` is not one")
+                else c.note(unit, given.value.span, "`named` takes a string, the name a handle's traps use, as in `named: \"Child\"`")
         target match
             Some(p) ->
                 val (path, arguments) = instance_parts(p)
@@ -12745,7 +12854,7 @@ private check_handle_declaration(c: *Checker, unit: usize, d: &ClassDecl)
                 for t in arguments
                     if !instance_argument(t)
                         c.note(unit, a.span, s"`${t.trim()}` cannot be a type argument of the Sysl type a handle is on: each is one Sysl type, an integer of 8, 16, 32 or 64 bits, `byte`, `real`, `char`, `bool`, `unit`, `string`, or an `Option`, a `Result` or a tuple of these")
-            None -> c.note(unit, a.span, "`@sysl` on a class takes one string, the module and name of the Sysl type it is a handle on, as in `@sysl(\"sysl.checksum.Crc32\")`")
+            None -> c.note(unit, a.span, "`@sysl` on a class takes one string, the module and name of the Sysl type it is a handle on, as in `@sysl(\"sysl.checksum.Crc32\")`, and after it at most `named: \"Name\"` and the word `shared`, each once")
     if !annotated then return
     // A generic handle's type parameters are the Sysl type's, in order, so each of its instances is a
     // handle on that instance of the Sysl type.
@@ -13630,7 +13739,9 @@ resolve_type(c: *Checker, unit: usize, t: &TypeExpr) -> &Type = t.kind match
         // mentions `Self`.
         val as_bound = c.bound_context
         c.bound_context = false
-        if c.generic is Some(scope)
+        if c.generic is Some(current)
+            // A note may grow the checker, so the scope is held by a reference of its own.
+            val scope = current
             for i in 0..<scope.params.len()
                 if scope.params[i].name == path
                     val holes = scope.params[i].holes.len()
@@ -14869,6 +14980,12 @@ private impl_member(c: *Checker, name: string) -> Option[MemberRef]
             if field_visible(c, c.classes[k].fields[i]) then return Some(FieldOf(i))
         val own = methods_named(c, k, name)
         if own.len() > 0 then return Some(MethodOf(own[0]))
+    // An impl of a trait for a trait type works on a value of that trait, whose `val`s and methods
+    // are in scope.
+    if trait_receiver(c, t) is Some(k)
+        if trait_field_named(c, k, name) is Some(m) then return Some(TraitFieldOf(m))
+        val own = methods_named(c, k, name)
+        if own.len() > 0 then return Some(MethodOf(own[0]))
     if receiver_method(c, t, name) is Some(m)
         if method_visible(c, m) then return Some(MethodOf(m))
     // Inside a method an impl adds to a trait, the receiver is a `Self`: the trait's `val`s and
@@ -14888,8 +15005,15 @@ private bare_methods(c: *Checker, name: string) -> Buf[usize]
             // A `Self`, or an application of a constructor parameter, has its bounds' methods.
             var own = if is_trait_self(t) || *t is Applied(_, _) then bound_methods(c, t, name) else visible_methods(c, receiver_methods(c, t, name))
             if fields_class(c) is Some(k) then own = methods_named(c, k, name)
+            elif trait_receiver(c, t) is Some(k) then own = methods_named(c, k, name)
             with_trait_methods(c, t, name, own)
         None -> buf()
+
+/** The trait a receiver of type `t` is a value of, where `t` is a trait type: the receiver of a method
+ * of an impl of a trait for that trait type. */
+private trait_receiver(c: *Checker, t: &Type) -> Option[usize] = *t match
+    Class(k, _, _) -> if is_trait(c, k) then Some(k) else None
+    _ -> None
 
 /** Whether receiver type `t` is the `Self` of a method an impl adds to a trait: a type parameter, but
  * not the integer family's. */
@@ -19471,11 +19595,13 @@ private collection_literal(c: *Checker, e: &Expr, shape: string, items: Buf[&Exp
             var t = check_expr(c, item, agreement_hint(c, item, agreed))
             // An element that is an `Option[Nothing]` converts to the other elements' option, and the
             // elements before one of another option, to that, as the arms of a `match` do.
-            if agreed is Some(so_far)
+            if agreed is Some(first)
+                var so_far = first
                 t = none_as(c, t, so_far)
                 if converts_none(c, so_far, t.ty)
                     for i in 0..<checked.len()
                         if checked[i] is Some(before) then checked[i] = Some(none_as(c, before, t.ty))
+                    so_far = t.ty
                     agreed = Some(t.ty)
                 // So does an element that is a function yielding `Nothing`, to the others' function
                 // type, and the elements before one of another function type, to that.
@@ -23353,7 +23479,16 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
             if bound.len() == 0 then no_constructor_static(c, at, t, name)
             else c.note(unit_of(c), at, s"`${type_name(t)}.$name` has several overloads, and nothing here says which is meant")
             return Some(TExpr(at, ErrorType, UnitConst))
-        return None
+        // `T.plain` is a function value of its bound's static member, as `T.plain(x)` calls it; each
+        // instance of the code makes it of its type argument's member. With none, the error is the
+        // call's.
+        if bound.len() == 0 then return Some(static_call(c, at, at, target, ty, name, buf(), None, expected, false))
+        // In a method's default body, which every type implementing the trait shares, `Self` is no
+        // one type whose member `Self.plain` could be a value of: the error is the call's too.
+        if c.self_trait is Some(k)
+            if *t is TypeVar(owner, _, _)
+                if owner == self_owner(k) && !is_constructor_trait(c, k) && !in_static(c) then return Some(static_call(c, at, at, target, ty, name, buf(), None, expected, false))
+        return Some(bound_static_value(c, at, TExpr(target.span, t, TypeReceiver), name, bound, expected))
     if *t is Constructor(_, _)
         val found = constructor_statics(c, at, t, name)
         if found.len() == 1 then return Some(method_value(c, at, TExpr(target.span, t, TypeReceiver), found[0], None, expected))
@@ -23377,6 +23512,20 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
                     if fits then return Some(method_value(c, at, receiver, m, None, expected))
     c.note(unit_of(c), at, s"`${type_name(t)}.$name` has several overloads, and nothing here says which is meant; give it a function type, as in `val f: (int) -> int = ${type_name(t)}.$name`")
     Some(TExpr(at, ErrorType, UnitConst))
+
+/** `T.name` without a call, `ms` the static members of that name `T`'s bounds declare: a function value
+ * of the one meant, an overload chosen by the function type expected as on a value. A trait `T` is
+ * bounded by at several type arguments has one member per instance, which only a call's arguments
+ * choose between, so as a value it is an error. */
+private bound_static_value(c: *Checker, at: Span, receiver: &TExpr, name: string, ms: Buf[usize], expected: Option[&Type]) -> &TExpr
+    if ms.len() == 1
+        if c.symbols[ms[0]].owner_class is Some(k)
+            if implemented_several_times(c, k) && c.symbols[ms[0]].decl.type_params.len() == 0
+                if from_sources(c, receiver.ty, k).len() > 1
+                    val t = type_name(receiver.ty)
+                    c.note(unit_of(c), at, s"`$t` is bounded by several instances of `${c.classes[k].decl.name}`, whose `$name` only a call's arguments choose between, so `$t.$name` is no function value; write a lambda, as in `x -> $t.$name(x)`")
+                    return TExpr(at, ErrorType, UnitConst)
+    overloaded_method_value(c, at, receiver, name, ms, None, expected)
 
 // `bare` is a read of a member declared without a parameter list, `T.values`, where no parentheses
 // were written.
@@ -24159,6 +24308,11 @@ private receiver_type_args(c: *Checker, receiver_type: &Type, m: usize) -> Buf[&
         if c.symbols[m].owner_class is Some(k)
             if is_constructor_trait(c, k)
                 if *constructor_bound(c, k) is Class(_, _, holes) then return holes
+    // A trait's static default a built-in type takes is seen at the arguments its impl states.
+    if c.symbols[m].owner_class is Some(k)
+        if is_builtin_or_opaque(t) && ancestor_type(c.classes, c.data, t, k) is None
+            if trait_view(c, t, k) is Some(up)
+                if *up is Class(_, _, a) then return a
     c.symbols[m].owner_class match
         Some(k) -> *ancestor_type(c.classes, c.data, t, k).unwrap_or(t) match
             Class(_, _, a) -> a

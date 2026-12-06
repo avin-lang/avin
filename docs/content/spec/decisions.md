@@ -174,14 +174,53 @@ a decision changes, this page and the chapter change together.
   Set[A]`. It holds of the trait type itself, as the type a call names (`Set[int].newBuilder()`) or
   a bound's argument, and is not inherited by the trait's implementers (a `HashSet[A]` has its own
   or none) nor reached through a type parameter bounded by the trait type, whose argument may be
-  any implementer. An impl of a trait with a member of a value for a trait type is still refused
-  with the old message. Why: a collection literal typed by a trait (`val s: Set[int] = {1, 2}`)
+  any implementer. An impl of a trait with a member of a value for a trait type follows the same
+  rule (the next entry). Why: a collection literal typed by a trait (`val s: Set[int] = {1, 2}`)
   needs a builder the trait type names, and a trait's conformance cannot be its implementers'
   (each builds its own collection). It is built on the impls for instances of a type, matched
   against the trait type exactly rather than through its subtypes. Alternatives: inheriting it
   (wrong: `HashSet`'s literal would build through `Set`'s builder); a companion object's
   `newBuilder` reached by name (the convention `Buildable` replaces). Tests:
   `trait_own_static_conformance`, `trait_own_static_refusals`, `programs/run/static_trait_modules`.
+- Decided by the user 2026-11-26 (a library trait can be implemented for a trait type), its rules
+  **Proposed** (branch `impl-for-trait`): **a trait type may implement any trait, as its own
+  conformance**, `impl[K: JsonMapKey, A: JsonEncoder] JsonEncoder for Map[K, A]`. The rule for
+  all-static traits above carries over unchanged: the conformance holds of the trait type itself,
+  where the static type is the trait (the receiver of a call, a bound's argument, a field's type, a
+  type argument however nested), is not inherited by the types implementing the trait, and is not
+  reached through a type parameter bounded by the trait type. So a `HashMap` with its own impl and
+  `Map`'s impl never both hold of one type, and "two impls of one trait never both hold of a type;
+  there is no more specific wins" stands as written; two impls for one trait type, or one for a
+  trait that already requires the trait, are overlaps under the existing check. The impl's methods
+  take the value as the trait and reach the trait's own members through the object's table; they
+  themselves are called directly, since the static type names them. Why: the type a map literal
+  gets, `Map[string, A]`, has to be encodable by a library, and each implementing type keeps one
+  answer of its own. Three points the existing rules did not decide, each taking the simplest
+  answer:
+  - **Types implementing the trait do not get the trait type's impl.** *Alternatives*: letting it
+    reach every implementing type that has no impl of its own, with the type's own impl preferred,
+    which would serve a program's own `class Cache : Map[K, A]` without an impl or a widening, but
+    brings "more specific wins" into impl resolution, makes a type's conformance depend on impls
+    its module never sees, and needs a rule for a type implementing two traits that each have an
+    impl. **Review with the user**: whether that reach is wanted; today such a value is encoded by
+    typing it as the trait (`val m: Map[string, int] = cache`).
+  - **A value of the trait type is no value of the conformance's trait** (`val e: JsonEncoder = m`
+    is refused unless `Map` requires it), and the impl gives every method of a value, default bodies
+    included. Its object is of some implementing type, whose method table has that type's own
+    entries for the trait or none, so the trait type's impl cannot be found from the object.
+    *Alternatives*: wrapping the value in an object that carries the trait type's impl, which costs
+    an allocation at each conversion and gives the wrapped value another identity and run-time
+    type. **Review with the user**: whether the conversion is worth that.
+  - **The static type decides**: a `HashMap` held as a `Map[string, int]` is encoded by `Map`'s
+    impl, and held as a `HashMap` by its own, as a method an impl adds to a trait is chosen.
+    *Alternatives*: dispatching on the object's type where it has an impl, which only the
+    inheriting design above can do. **Review with the user** with the first point.
+  `Eq`, `Hash`, `Display`, `Debug`, `Sendable` and `Boundary` stay a value's through its own type,
+  and an impl of one for a trait type is refused saying so. Tests: `trait_type_impl`,
+  `trait_type_impl_generic`, `trait_type_impl_refusals`, `trait_type_impl_values`,
+  `trait_type_impl_missing`, `trait_type_impl_derived` (run and reject),
+  `trait_type_impl_generic_trait`, `programs/run/trait_type_impl_modules`,
+  `programs/reject/trait_type_impl_modules`, and two in `bound_tests.sysl`.
 - A type pattern matches an object whose type conforms to the pattern's type through variance, as
   the checker's subtyping does: a `List[Dog]` held as an `Any` matches `List[Animal]`.
 - Settled by the user 2026-11-04: [lower bounds](/spec/generics/#lower-bounds) on a function's or a
@@ -6278,13 +6317,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   field silently nullable.
 - **`Option[Option[A]]`**: `Some(None)` and `None` both write `null` and read back as `None`. *Why*:
   JSON has one null. *Alternatives*: refusing to derive for nested options.
-- **Maps** are `HashMap[K, A]` and `TreeMap[K, A]` with `K: JsonMapKey`, a trait the package
-  implements for `string`, `int` and `long` (the digits, read back only from what `toLongOption`
-  reads); a key written twice keeps its last value. *Why*: an impl of a trait is for a data type or
-  a class, not for the `Map` trait, and must take its type's parameters in order, so `Map[string, A]`
-  cannot be named. *Alternatives*: string keys only. **Review with the user**: a field typed as the
-  `Map` trait (what a map literal is typed as) cannot derive the JSON traits; covering it needs the
-  language to let a library trait be implemented for a trait type.
+- **Maps** are `Map[K, A]`, `HashMap[K, A]` and `TreeMap[K, A]` with `K: JsonMapKey`, a trait the
+  package implements for `string`, `int` and `long` (the digits, read back only from what
+  `toLongOption` reads); a key written twice keeps its last value. A field typed as the `Map` trait
+  (what a map literal is typed as) is covered by the trait type's own impl
+  ([impl](/spec/declarations/#impl)): it writes whatever map the value is, in that map's order, and
+  reads a hash map, the map a literal of the type builds (`Map.newBuilder`). Each of the three
+  types has its own impl, since a trait type's impl is not its implementers'; a program's own map
+  class is given one, or is held in a field typed `Map[K, A]`. *Alternatives*: string keys only;
+  reading a `Map` as a `TreeMap`, which would order the keys but not match what a literal builds.
 - **Unknown keys are skipped** and a field written twice is an error (as the chapter says); a second
   discriminator key after the first is an unknown key. A missing field's error is at the object's
   closing brace, with the object's path. The nesting limit counts a skipped value's containers too.
@@ -9990,6 +10031,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `receive`. Why: an actor's parameters are carried to it by its behaviour, so the section is checked
   where the actor is declared, once, with the message every other parameter gets. Alternatives
   weighed: none that keeps one rule for actor parameters.
+- Settled on the user's delegation 2026-11-20 (branch `bound-static-value`): **a static member
+  reached through a type parameter's bound, named without a call, is a function value of it**
+  (`xs.map(T.parse)` in `f[T: Parse]`), exactly as on a known type: an overload is chosen by the
+  function type expected, a member declared with `()` needs one, a `using` section is filled where the
+  value is taken, and each instance makes the value of its type argument's member. `T.parse` had
+  reported "`T` is not defined", against the chapter's "a static member named without a call is a
+  function value" and generics' "takes every form a method call takes: … the method as a value"; a
+  name no bound declares now gets the call's errors ("`T` has no static member", "a method of a value
+  of `T`"). The one choice: **where `T` is bounded by one generic trait at several type arguments
+  (`T: Make[int] & Make[string]`), `T.make` is an error** pointing at the lambda `x -> T.make(x)`.
+  Why: a call chooses the instance by its arguments, which a value has none of, and choosing by the
+  expected function type would be a second rule for the rare case where a lambda says it plainly.
+  Alternatives weighed: choosing the instance by the expected function type's parameters (more code
+  and a rule no other value form has); taking the first instance (silently wrong for the others).
+  Review with the user: whether the several-instance case should choose by the expected type.
 - Settled on the user's delegation 2026-11-19 (branch `given-6`): **an editor sees each argument a
   call's `using` section was filled with at the call's name.** Hover on the name shows the
   function's signature, then "Filled from givens:" and one line per filled parameter as it would be
@@ -11771,18 +11827,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `Nil` and `Max` keep their capitalized names, which the type already had.
 - Settled on the user's delegation 2026-11-24 (branch `crypto-sign`): **signatures, keys,
   authenticated encryption, HKDF, SHA-224/384 and HMAC-SHA-1/224/384 in `avin.crypto`.**
-  - **The signing and the ciphers are OpenSSL's libcrypto, through a Sysl package the standard
-    library carries** (`library/sysl-packages/avincrypto`, named by directory in `library.hocon`), not
-    through `sysl:openssl` 0.2.5's `sign.sysl`. That file is shaped for JOSE (an `Algorithm` enum that
-    fixes P-521 to SHA-512 and answers ECDSA as `r || s`, PEM only) and has no Ed25519, no key
-    generation, no DER, no AEAD; extending it meant a release of another repository for every change.
-    The package is a small set of stateless calls over bytes, linked only into a program that reaches
-    one (as TLS is). Alternatives weighed: extending `sysl:openssl` (the better long-term home; the
-    package can move there unchanged, which needs only the binding targets renamed); `@c` bindings in
+  - **The signing and the ciphers are OpenSSL's libcrypto, through `sysl:openssl`** (since 0.4.1, the
+    release the library's TLS uses too; the library carries no Sysl package of its own). The calls are a
+    small set of stateless functions over bytes, linked only into a program that reaches one (as TLS
+    is). Alternatives weighed: a Sysl package of the library's own (`sysl:openssl` 0.2.5's `sign.sysl`
+    was shaped for JOSE, with no Ed25519, key generation, DER or AEAD, until 0.4.1 grew them); `@c` bindings in
     the library (the library's manifest has no `c-libraries`, and out-parameters such as `EVP_PKEY **`
     want Sysl's pointers anyway); Ed25519 from `sysl:monocypher` and the rest from OpenSSL (two
-    libraries for one module). Confirmed by the user 2026-11-26 (shipped in 0.0.39): the package stays
-    as built; moving it into a `sysl:openssl` release is not decided here.
+    libraries for one module). Shipped in 0.0.39 on a package of the library's own; the binding
+    targets moved to `sysl:openssl` 0.4.1 with no change to `avin.crypto`'s API.
   - **A key is a value, held as its DER and parsed again at each use** (`opaque type PrivateKey =
     KeyParts`, the kind and the PKCS#8 or SubjectPublicKeyInfo bytes). A key read at startup is then
     used by every thread at once, needs no `close`, and has no finalizer. The price is one DER parse
@@ -15067,11 +15120,58 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the name that reaches DNS, `Host:`, SNI and certificate verification is the decoded one.
   Alternative weighed and dropped: keeping an ASCII name's escapes as written (the earlier rule),
   which sent the undecoded name to DNS and let two spellings of one host compare unequal.
+- Settled on the user's delegation 2026-12-05 (branch `sync-handle`): **a Sysl handle on a value
+  held by a `&sync` reference is declared `shared`** — `@sysl("sh.sysl.openssl.Server", shared)`,
+  the word after the Sysl type, beside an optional `named:`, each at most once
+  ([handles](/spec/sysl-bindings/#handles)). The shim holds a shared handle's value by a `&sync`
+  reference, everywhere it names the type, and Sysl checks that against the bindings, refusing a
+  handle without `shared` on a `&sync` value and a `shared` one on an ordinary `&`, with a diagnostic
+  saying which to declare. A shared handle's owner is never checked, at a method, a parameter, a
+  mirror's field, a collection's element or `close()`; handing it to another thread moves nothing.
+  Its object points at a cell, freed only by the finalizer, holding the reference and a count of the
+  uses in flight (two each, one more once closed): every use takes a share of its own under that
+  count, so a `close()` racing a call on another thread never gives the value back under it; `close()`
+  gives it back where no use is in flight, else the last use does. Where no share outlives the call —
+  a mirror's field, a collection's element, a callback's answer — the handle never goes in as a
+  pointer to its value. Alternatives weighed: (1) inferring `&sync` from the Sysl type the bindings
+  name, with no word — Avin's checker never reads Sysl types, and whether the owner is checked is
+  decided while compiling Avin, before the shim is built, so it would have needed a second build of
+  every shim to learn it, and a class's thread rules would change with a binding's Sysl signature
+  rather than with its own declaration; (2) a new keyword or annotation (`@shared class`) — new
+  syntax where the annotation's argument words already carry `named:`, `blocking` and C handles'
+  `shared`; (3) keeping the owner check and only changing the reference type — sound, but useless for
+  the context one server or client shares across threads that motivated it.
+- Settled on the user's delegation 2026-12-06 (branch `c-shared-close`): **a `shared` C handle counts
+  its calls in flight, as a shared Sysl handle does**, so `close()` on one thread never gives the C
+  object back under a call another thread is still making
+  ([handles](/spec/c-bindings/#handles)). Its object
+  has a seventh word, an atomic count, two for each call and one more once closed, which only the C
+  unit's glue touches: each call takes a use before it reads the C pointer, refused once the handle
+  is closed, and ends it after everything it does with that pointer (its arguments' conversions,
+  `keeps:`, `consumes:`, a field's read or write); `close()` sets the closed bit and gives the object
+  back where no call is in flight, and otherwise the last call to end does; the Avin objects the
+  handle keeps are let go only then. The finalizer gives back what is left, as before, since no call
+  can be in flight on an object the collector frees. An owned handle is unchanged: one thread uses it,
+  so a call and `close()` never overlap. Alternatives weighed: (1) the shared Sysl handle's cell off
+  the heap, freed by the finalizer — a C handle's object is already the C unit's to lay out, so one
+  more word in it is cheaper and leaves nothing to free; (2) emitting the
+  count's compare-and-set loop in lowering — the machine instructions have no atomic add or or, so
+  the glue's `__atomic` builtins say it in three short functions; (3) a lock per handle — it would
+  serialize the calls `shared` exists to let run at once.
+- Settled on the user's delegation 2026-12-06 (branch `c-shared-close`): **`consumes:` never names a `shared` C handle**
+  ([handles](/spec/c-bindings/#handles)). The checker refuses it on a parameter, one in an `Option`
+  and `self`, naming the class and saying that a shared handle is given up by `close()` and kept by
+  C through `keeps:`. Taking the object hands C a reference a call on another thread may still be
+  using: C may free it under that call, and the handle's count would later give it back a second
+  time. Refused, as built. Alternatives weighed: (1) a consuming call that takes the
+  object only when its own use is the one in flight (the count at two), and stops the program
+  otherwise — sound, but whether a program stops would depend on what other threads happen to be
+  doing at that instant; (2) a consuming call that waits for the other calls to end — it could wait
+  for ever on a blocking call that is itself waiting on this thread, and it still leaves the calls
+  that start afterwards to be refused. No binding in the library or the tests consumes a shared
+  handle. Tests: `tests/reject/c_shared_consumes.avin`.
 
 ## Proposed
-
-Nothing is waiting for a decision: every choice above was settled on the user's delegation or by the
-user, and the entries still marked "Review with the user" name a point to talk through.
 
 ## Open
 

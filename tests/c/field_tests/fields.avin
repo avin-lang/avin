@@ -7,7 +7,8 @@
 import avin.threads.{Channel, spawn}
 
 import fields.{
-  Base, Counts, Derived, Middle, Record, bases, drain, extraOf, holder, holders, link, newBase, newDerived, newMiddle,
+  Base, Counts, Derived, Middle, Record, SharedRecord, bases, drain, extraOf, holder, holders, link, linkShared, newBase,
+  newDerived, newMiddle, newSharedRecord, recordHoldEntered, recordHoldGo, recordHoldReset,
   newRecord, records, same, sameDerived, sink, valueOfBase, valueOfDerived, valueOfMiddle, valueOr
 }
 
@@ -579,3 +580,106 @@ enumFieldClosed()
   val v = newView()
   v.close()
   v.shade()
+
+// A `shared` record's field accessors take a use of the record as its calls do, and end it once the
+// field is read or written: close() gives the record back at once when no use is in flight, and
+// otherwise the last use to end does.
+
+@test("a `shared` record's fields of every kind are read and written, each use ended, so close() gives it back at once")
+sharedFields()
+  val r = newSharedRecord()
+  val r2 = newSharedRecord()
+  r2.setI32(42)
+  linkShared(r, Some(r2), None, None)
+  assertEq(line(records()), "2 1 0 0")
+  r.setI32(7)
+  assertEq(r.i32(), 7)
+  assertEq(r.name(), Some("nombre ü 日本 😀"))
+  assertEq(r.value(0), 10)
+  assertEq(r.value(4), 50)
+  assert(r2.next().isEmpty)
+  val n = r.next().get
+  assertEq(n.i32(), 42)
+  assertEq(line(records()), "2 2 0 0")
+  n.close()
+  r2.close()
+  assertEq(line(records()), "2 2 2 0")
+  r.close()
+  assertEq(line(records()), "2 2 4 2")
+
+// Reads and writes `r`'s fields 200 times: the sum of the values read.
+private readMany(r: SharedRecord, i: int) -> int
+  var total = 0
+  for k in 0 ..< 200
+    r.setI32(i)
+    _ = r.i32()
+    _ = r.name()
+    total += r.value(k % 5)
+  total
+
+@test("fields of a `shared` record read and written from eight threads at once end every use they take")
+sharedFieldsThreads()
+  val r = newSharedRecord()
+  val workers = Vector.tabulate(8, i -> spawn(() -> readMany(r, i)))
+  var total = 0
+  for t in workers
+    total += t.join()
+  assertEq(total, 48000)
+  assertEq(line(records()), "1 0 0 0")
+  r.close()
+  assertEq(line(records()), "1 0 1 1")
+
+@test("a `shared` record closed while a call on another thread uses it is given back when that call ends, its fields used meanwhile")
+sharedFieldsInFlight()
+  recordHoldReset()
+  val r = newSharedRecord()
+  r.setI32(9)
+  val t = spawn(() -> r.hold(60000))
+  assertEq(recordHoldEntered(1, 60000), 1)
+  assertEq(r.i32(), 9)
+  r.setI32(11)
+  assertEq(r.value(2), 30)
+  assertEq(readMany(r, 11), 6000)
+  r.close()
+  assertEq(line(records()), "1 0 0 0")
+  r.close()
+  assertEq(line(records()), "1 0 0 0")
+  recordHoldGo()
+  assertEq(t.join(), 11)
+  assertEq(line(records()), "1 0 1 1")
+
+// A record closed while a call on another thread is still using it: closed for every new use at once.
+private closedInFlight() -> SharedRecord
+  recordHoldReset()
+  val r = newSharedRecord()
+  _ = spawn(() -> r.hold(60000))
+  assertEq(recordHoldEntered(1, 60000), 1)
+  r.close()
+  assertEq(line(records()), "1 0 0 0")
+  r
+
+@test(should_trap: "`SharedRecord` is closed")
+sharedClosedFieldRead()
+  closedInFlight().i32()
+
+@test(should_trap: "`SharedRecord` is closed")
+sharedClosedFieldWrite()
+  closedInFlight().setI32(1)
+
+@test(should_trap: "`SharedRecord` is closed")
+sharedClosedFieldIndexed()
+  closedInFlight().value(0)
+
+@test(should_trap: "`SharedRecord` is closed")
+sharedClosedFieldString()
+  closedInFlight().name()
+
+@test(should_trap: "`SharedRecord` is closed")
+sharedClosedFieldHandle()
+  val r = newSharedRecord()
+  r.close()
+  r.next()
+
+@test(should_trap: "index `i` of `SharedRecord.value` out of range")
+sharedFieldIndexOutOfRange()
+  newSharedRecord().value(5)

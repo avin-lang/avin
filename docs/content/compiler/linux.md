@@ -45,7 +45,7 @@ place that assumes macOS, and each Linux branch the items below have to prove on
 | **Standard library** | | |
 | `library/avin/process/process.avin:243-254` | `os()` is Sysl's `os()` | Answers `Linux`; the tests already branch on it |
 | `library/avin/time/zone.avin:487-520` | The tz database at `TZDIR` or `/usr/share/zoneinfo`, the host's zone at `/etc/localtime` | The same paths; a minimal container has no tz database, so the Linux image installs `tzdata` |
-| `library/avin/net/tls` | OpenSSL found by `pkg-config` | `libssl-dev`; the certificate store is the distribution's |
+| `library/avin/net/tls`, `library/avin/crypto` | OpenSSL found by `pkg-config` | `libssl-dev`; the certificate store is the distribution's |
 | `library/avin/signal/signal.avin:16-37` | Eight signals by number | The eight are the same numbers on Linux |
 | **Tests** | | |
 | `static_link_tests.sysl` (24 lines) | `.dylib`, `-dynamiclib`, `-install_name`, `otool -L`; the end-to-end cases return early off macOS | The same cases on Linux with `.so`, `-shared`, `-Wl,-soname` and `readelf -d` |

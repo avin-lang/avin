@@ -37,7 +37,8 @@ struct ShimSource
 
 /** A data type's `@sysl` mirror of the Sysl enum or struct `target`, declared at `span`; or, where
  * `finalizer` names the shim's finalizer for it, a class's `@sysl` handle on the Sysl type
- * `target`, at the type `arguments` where it is an instance of a generic handle class. */
+ * `target`, at the type `arguments` where it is an instance of a generic handle class. A `shared`
+ * handle holds its Sysl value by a `&sync` reference. */
 struct Mirrored
     name: string
     target: string
@@ -45,6 +46,7 @@ struct Mirrored
     span: Span
     finalizer: string
     arguments: Buf[&Crossing]
+    shared: bool
 
 /** Lines of a shim that a mirror answers for, by its position: its import, or one conversion. */
 struct MirrorLines
@@ -56,7 +58,7 @@ struct MirrorLines
  * the Sysl packages `sysl` the program's manifests name. */
 shim_manifest(runtime_dir: string, sysl: Buf[SyslPackage]) -> string
     var out = str_builder()
-    out.push("package { name = \"avin-shims\", version = \"0.1.0\", sysl = \"0.14.0\" }\n")
+    out.push("package { name = \"avin-shims\", version = \"0.1.0\", sysl = \"0.16.0\" }\n")
     out.push("dependencies {\n  avin-runtime { path = " + hocon_text(runtime_dir) + " }\n")
     for p in sysl
         val entry = p.origin match
@@ -124,7 +126,7 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
     var last: Buf[usize] = buf()
     // A handle is imported as a mirror is, and its part of the shim is its own.
     for h in handles
-        w.mirrors.push(Mirrored(h.name, h.target, h.unit, h.span, h.finalizer, h.arguments))
+        w.mirrors.push(Mirrored(h.name, h.target, h.unit, h.span, h.finalizer, h.arguments, h.shared))
     for b in bindings
         for p in b.params
             gather(&w, p, false)
@@ -169,6 +171,11 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
     if holds then put(&w, "import avin.rt.handle_claim\n")
     if converts then put(&w, "import avin.rt.{Frame, allocate, array_elements, array_held, array_length, descriptor_of, new_array}\nimport sysl.raw.ptr_cast\nimport sysl.slices.copy\n")
     elif handles.len() > 0 then put(&w, "import sysl.raw.ptr_cast\n")
+    // A shared handle counts the uses of its reference in flight atomically.
+    var shares = false
+    for h in handles
+        if h.shared then shares = true
+    if shares then put(&w, "import sysl.sync.Atomic\n")
     var blocks = false
     // A handle's method that blocks and answers bytes copies them into a buffer of the shim's own.
     var owns_bytes = false
@@ -258,7 +265,12 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
             if handle_elements(p) is Some(_) then args.push(s"in_${function_of(&w, p, false).unwrap()}(ctx, a$k, ep$k)")
             elif p.form is Callback(_, _, _, _, _) then args.push(callback_lambda(&w, b, i, k))
             elif p.form is Handle(_)
-                handles.push(PassedHandle(args.len(), handle_index(&w, p), s"a$k", s"${i}_$k"))
+                val m = handle_index(&w, p)
+                // A shared handle's share is taken once, into a local the call outlives.
+                if is_shared(&w, m)
+                    put_later.push(s"\n    val t$k = take_$m(ctx, a$k)")
+                    handles.push(PassedHandle(args.len(), m, s"t$k", s"${i}_$k", true))
+                else handles.push(PassedHandle(args.len(), m, s"a$k", s"${i}_$k", false))
                 args.push("")
             // An array of bytes is lent to the Sysl function as a view of its own storage, which the
             // collector never moves and the frame below keeps, so what the function writes is in the
@@ -290,7 +302,10 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
                 put(&w, s"e${k}_$j")
             put(&w, s"]\n    val ep$k: **u8 = ptr_cast(&es$k)")
         receiver match
-            Some(m) -> put(&w, s"\n    val s = cell_$m(a0)")
+            // A shared handle's method takes a share of its own, which `close()` takes none of.
+            Some(m) ->
+                if !is_shared(&w, m) then put(&w, s"\n    val s = cell_$m(a0)")
+                elif !(b.reach is Release) then put(&w, s"\n    val s = Use_$m(take_$m(ctx, a0))")
             // A mirror's value is put in a box of its own, which every receiver a Sysl method takes
             // reads: `self` copies it, `&self` shares the box, and `*self` writes into the box,
             // never into the mirror, which is a value.
@@ -478,7 +493,7 @@ private callback_lambda(w: *ShimWriter, b: &MirBinding, i: usize, k: usize) -> s
     for j in 0..<params.len()
         if j > 0 then names = names + ", "
         names = names + s"q$j"
-        if typed then names = names + ": " + (if params[j].form is Handle(_) then "&" + sysl_type(w, params[j]) else sysl_types(w, params[j])[0])
+        if typed then names = names + ": " + (if params[j].form is Handle(_) then reference_type(w, handle_index(w, params[j])) else sysl_types(w, params[j])[0])
         call = call + s", q$j"
     call = call + ")"
     // A handle is answered as the closure's type asks: a pointer to the value, the value or a counted
@@ -490,7 +505,7 @@ private callback_lambda(w: *ShimWriter, b: &MirBinding, i: usize, k: usize) -> s
 // The Sysl type the answer of a callback with result `r` is converted to.
 private callback_answer(w: *ShimWriter, r: &Crossing) -> string
     if r.form is Plain then return sysl_side(r.ty)
-    if r.form is Handle(_) then return s"&mirror_${handle_index(w, r)}"
+    if r.form is Handle(_) then return reference_type(w, handle_index(w, r))
     sysl_type(w, r)
 
 // The functions that run the callback binding `b`, the `i`th, is given for its parameter `k`, generic
@@ -558,7 +573,7 @@ private callback_functions(w: *ShimWriter, b: &MirBinding, i: usize, k: usize)
     put(w, s"    val r = $call\n    ctx.top = held.frame.prev\n")
     if result.form is Handle(_)
         val m = handle_index(w, result)
-        put(w, s"    cell_$m(held_$m(ctx, r)).r\n")
+        put(w, if is_shared(w, m) then s"    take_$m(ctx, r)\n" else s"    cell_$m(held_$m(ctx, r)).r\n")
     elif integral && *result.ty is Real then put(w, "    real_in(r)\n")
     elif integral then put(w, "    integer_to(ctx, r, integer_name[R]())\n")
     else put(w, "    " + into_expr(w, result, "r", "ep", base) + "\n")
@@ -589,21 +604,28 @@ private struct PassedHandle
     mirror: usize
     name: string
     site: string
+    /** Whether `name` is a local holding a share of a shared handle's reference, taken already,
+     * rather than the handle's object. */
+    taken: bool
 
 // The helpers that give the handle `h` to the one place in Sysl it goes: `pass_` reads it from its
 // object and `give_` from a reference already taken, each as the type `P` the place asks for, the
 // counted reference itself, a pointer to the value or the value. Sysl settles `P` from that place
 // and checks the helper's body against it, so the helpers are written beside the binding or the
-// mirror they serve, and a handle the place does not take is reported there.
+// mirror they serve, and a handle the place does not take is reported there. A shared handle's
+// share is always taken already; `share_` gives it where no local outlives the call, as a mirror's
+// field, so never as a pointer.
 private site_helpers(w: *ShimWriter, h: &PassedHandle)
     val m = h.mirror
-    put(w, s"\nprivate pass_${h.site}[P](p: *u8) -> P\n    val s = cell_$m(p)\n    if const P::Kind == Kind.Ref\n        s.r\n    elif const P::Kind == Kind.Pointer\n        &*s.r\n    else\n        *s.r\n")
-    put(w, s"\nprivate give_${h.site}[P](r: &mirror_$m) -> P\n    if const P::Kind == Kind.Ref\n        r\n    elif const P::Kind == Kind.Pointer\n        &*r\n    else\n        *r\n")
+    val r = reference_type(w, m)
+    if !h.taken then put(w, s"\nprivate pass_${h.site}[P](p: *u8) -> P\n    val s = cell_$m(p)\n    if const P::Kind == Kind.Ref\n        s.r\n    elif const P::Kind == Kind.Pointer\n        &*s.r\n    else\n        *s.r\n")
+    put(w, s"\nprivate give_${h.site}[P](r: $r) -> P\n    if const P::Kind == Kind.Ref\n        r\n    elif const P::Kind == Kind.Pointer\n        &*r\n    else\n        *r\n")
+    if h.taken then put(w, s"\nprivate share_${h.site}[P](r: $r) -> P\n    if const P::Kind == Kind.Ref\n        r\n    else\n        *r\n")
 
 // Sysl's words for a handle a place in Sysl does not take, `function 'avin.shims.pass_3_1' should
 // return &A, but its body yields &B`, said of the handle; any other message as it is.
 private site_message(message: string) -> string
-    if !message.starts_with("function 'avin.shims.pass_") && !message.starts_with("function 'avin.shims.give_") then return message
+    if !message.starts_with("function 'avin.shims.pass_") && !message.starts_with("function 'avin.shims.give_") && !message.starts_with("function 'avin.shims.share_") then return message
     val halves = message.split("' should return ")
     if halves.len != 2 then return message
     val types = halves[1].split(", but its body yields ")
@@ -626,7 +648,11 @@ private call_arms(w: *ShimWriter, b: &MirBinding, callee: string, args: Buf[stri
                 if h.arg != k then continue
                 // A call that waits takes the handle's reference before it, into a local whose type
                 // is known, and the value the parameter asks for is made from that local at the call.
-                if has_mirror(traits, h.mirror) then arg = s"cell_${h.mirror}(${h.name}).r"
+                // A shared handle's share, taken already, is given from its local.
+                if h.taken
+                    arg = h.name
+                    if !has_mirror(traits, h.mirror) then wrapper = s"give_${h.site}"
+                elif has_mirror(traits, h.mirror) then arg = s"cell_${h.mirror}(${h.name}).r"
                 elif b.blocking
                     arg = s"cell_${h.mirror}(${h.name}).r"
                     wrapper = s"give_${h.site}"
@@ -907,7 +933,7 @@ private gather(w: *ShimWriter, c: &Crossing, out: bool)
     if function_of(w, c, out) is Some(_) then return
     if out then w.outs.push(c) else w.ins.push(c)
     if c.form is Mirror(name, target, unit, span, _)
-        if mirror_of(w, c) is None then w.mirrors.push(Mirrored(name, target, unit, span, "", buf()))
+        if mirror_of(w, c) is None then w.mirrors.push(Mirrored(name, target, unit, span, "", buf(), false))
     if c.form is Elements(element, _) then gather(w, element, out)
     for v in c.variants
         for f in v.fields
@@ -916,7 +942,7 @@ private gather(w: *ShimWriter, c: &Crossing, out: bool)
 // Every mirror `c`'s type is spelled with, imported where it is not yet.
 private import_mirrors(w: *ShimWriter, c: &Crossing)
     if c.form is Mirror(name, target, unit, span, _)
-        if mirror_of(w, c) is None then w.mirrors.push(Mirrored(name, target, unit, span, "", buf()))
+        if mirror_of(w, c) is None then w.mirrors.push(Mirrored(name, target, unit, span, "", buf(), false))
         return
     for v in c.variants
         for f in v.fields
@@ -947,6 +973,13 @@ private mirror_of(w: *ShimWriter, c: &Crossing) -> Option[usize]
 // The position of the handle `c`'s type is.
 private handle_index(w: *ShimWriter, c: &Crossing) -> usize = mirror_of(w, c).unwrap()
 
+// The Sysl type of the counted reference the handle at position `m` holds: a `&sync` one, whose
+// count is atomic, where the handle is `shared`, and an ordinary `&` one otherwise.
+private reference_type(w: *ShimWriter, m: usize) -> string = (if w.mirrors[m].shared then "&sync " else "&") + s"mirror_$m"
+
+// Whether the handle at position `m` is `shared`.
+private is_shared(w: *ShimWriter, m: usize) -> bool = w.mirrors[m].shared
+
 // What a handle's object is to Sysl: a word naming its Sysl value, which is zero, naming nothing, from
 // when the object is made until the value is stored, and again once `close()` has given it back, and
 // a word naming its owner. The first word is the counted reference to the value itself, except where
@@ -964,6 +997,9 @@ private handle_index(w: *ShimWriter, c: &Crossing) -> usize = mirror_of(w, c).un
 // collection of the handles is a binding's parameter, they are `listed`: the shares the collection's
 // conversion takes are made the slice the Sysl parameter asks for.
 private handle_lines(w: *ShimWriter, m: usize, passed: bool, held: bool, listed: bool)
+    if is_shared(w, m)
+        shared_handle_lines(w, m, passed, listed)
+        return
     val start = w.line + 1
     val name = w.mirrors[m].name
     put(w, s"\n// The handle `$name`'s object.\nprivate struct Slot_$m\n    word: *u8\n    owner: u64\n")
@@ -982,6 +1018,37 @@ private handle_lines(w: *ShimWriter, m: usize, passed: bool, held: bool, listed:
     if listed
         put(w, s"\nprivate given_all_$m[E](s: []&mirror_$m) -> []E\n    if const E::Kind == Kind.Ref\n        s\n    else\n        var b: Buf[E] = buf()\n        for r in s do b.push(given_$m(r))\n        b.into_view()\n")
         put(w, s"\nprivate given_reading_$m[E](s: []&mirror_$m) -> []const E = given_all_$m[E](s)\n")
+    w.passing.push(MirrorLines(m, helpers, w.line - 1))
+
+// What a `shared` handle's object is to Sysl: the same two words as any handle's, the first always
+// pointing at a cell of its own, made with the object and freed only by its finalizer, which holds
+// the `&sync` reference and counts the uses in flight. Any thread may use the handle, so no use reads
+// the reference in place: each takes a share of its own (`take_`), counted in, so that a `close()` on
+// another thread at the same moment never gives the reference back under it. The count is two for
+// each use, and one more once `close()` has been called; `close()` gives the reference back where no
+// use is in flight, and otherwise the last use to end does. A use begun after `close()` stops the
+// program; a handle's owner is never checked. A shared handle goes into Sysl as its `&sync` reference,
+// a copy of its value, or, as a binding's own parameter or the receiver of its method, a pointer to the
+// value, which the share the call took keeps alive until it returns.
+private shared_handle_lines(w: *ShimWriter, m: usize, passed: bool, listed: bool)
+    val start = w.line + 1
+    val name = w.mirrors[m].name
+    put(w, s"\n// The shared handle `$name`'s object.\nprivate struct Slot_$m\n    word: *u8\n    owner: u64\n")
+    put(w, s"\n// Where the shared handle `$name`'s reference is kept, with twice the uses in flight, and one more\n// once it is closed.\nprivate struct Cell_$m\n    r: &sync mirror_$m\n    uses: Atomic[u64]\n")
+    put(w, s"\n// A share of the shared handle `$name`'s reference, taken for one call.\nprivate struct Use_$m\n    r: &sync mirror_$m\n")
+    put(w, s"\nprivate const wide_$m() -> bool = sizeof(&sync mirror_$m) > sizeof(*u8)\n")
+    put(w, s"\nprivate cell_$m(p: *u8) -> *Cell_$m\n    val s: *Slot_$m = ptr_cast(p)\n    ptr_cast(s.word)\n")
+    put(w, s"\nprivate hold_$m[V](ctx: *Context, o: *u8, v: V)\n    val s: *Slot_$m = ptr_cast(o)\n    s.word = shim_calloc(1usize, sizeof(Cell_$m))\n    if s.word == null then stop_in_binding(ctx, \"out of memory\")\n    cell_$m(o).r = v\n    s.owner = ctx.owner\n")
+    put(w, s"\nprivate take_$m(ctx: *Context, p: *u8) -> &sync mirror_$m\n    val s: *Slot_$m = ptr_cast(p)\n    if s.word == null then stop_in_binding(ctx, \"`$name` is closed\")\n    val c = cell_$m(p)\n    var seen = c.uses.load()\n    while true\n        if seen % 2u64 == 1u64 then stop_in_binding(ctx, \"`$name` is closed\")\n        val was = c.uses.cas(seen, seen + 2u64)\n        if was == seen then break\n        seen = was\n    val r: &sync mirror_$m = c.r\n    if c.uses.sub(2u64) == 3u64 then release(c.r)\n    r\n")
+    put(w, s"\nprivate give_back_$m(p: *u8)\n    val s: *Slot_$m = ptr_cast(p)\n    if s.word == null then return\n    if cell_$m(p).uses.or(1u64) == 0u64 then release(cell_$m(p).r)\n")
+    put(w, s"\n@export(\"${w.mirrors[m].finalizer}\")\nfinalize_$m(p: *u8, heap: *u8)\n    val s: *Slot_$m = ptr_cast(p)\n    if s.word == null then return\n    release(cell_$m(p).r)\n    shim_free(s.word)\n    s.word = null\n")
+    w.mirror_lines.push(MirrorLines(m, start, w.line - 1))
+    if !passed then return
+    val helpers = w.line + 1
+    put(w, s"\nprivate given_$m[P](r: &sync mirror_$m) -> P\n    if const P::Kind == Kind.Ref\n        r\n    else\n        *r\n")
+    if listed
+        put(w, s"\nprivate given_all_$m[E](s: []&sync mirror_$m) -> []E\n    if const E::Kind == Kind.Ref\n        s\n    else\n        var b: Buf[E] = buf()\n        for r in s do b.push(given_$m(r))\n        b.into_view()\n")
+        put(w, s"\nprivate given_reading_$m[E](s: []&sync mirror_$m) -> []const E = given_all_$m[E](s)\n")
     w.passing.push(MirrorLines(m, helpers, w.line - 1))
 
 // The Sysl type a value of `c`'s type is converted to. A collection goes into Sysl as a slice, and an
@@ -1066,7 +1133,7 @@ private spellings(w: *ShimWriter, c: &Crossing, generic: bool, n: *Buf[string]) 
         // A handle is made of a Sysl value of its type or of a counted reference to one.
         Handle(_) ->
             out.push(sysl_type(w, c))
-            out.push("&" + sysl_type(w, c))
+            out.push(reference_type(w, handle_index(w, c)))
         _ -> out.push(sysl_type(w, c))
     out
 
@@ -1180,8 +1247,9 @@ private in_function(w: *ShimWriter, k: usize)
                     put(w, indent + s"val q$i: *${crossing_c_side(f.crossing)} = ptr_cast(usize(p) + ${offset}usize)\n")
                     if f.crossing.form is Handle(_)
                         val m = handle_index(w, f.crossing)
-                        put(w, indent + s"val h$i = held_$m(ctx, q$i[0])\n")
-                        val h = PassedHandle(args.len(), m, s"h$i", s"in_${k}_${t}_$i")
+                        val shared = is_shared(w, m)
+                        put(w, indent + s"val h$i = " + (if shared then "take_" else "held_") + s"$m(ctx, q$i[0])\n")
+                        val h = PassedHandle(args.len(), m, s"h$i", s"in_${k}_${t}_$i", shared)
                         handles.push(h)
                         sites.push(h)
                         if !has_mirror(types, m) then types.push(m)
@@ -1213,7 +1281,10 @@ private construction_arms(w: *ShimWriter, c: &Crossing, v: CrossVariant, args: B
             var arg = args[k]
             for h in handles
                 if h.arg != k then continue
-                arg = if has_mirror(traits, h.mirror) then s"cell_${h.mirror}(${h.name}).r" else s"pass_${h.site}(${h.name})"
+                arg = if h.taken
+                    if has_mirror(traits, h.mirror) then h.name else s"share_${h.site}(${h.name})"
+                elif has_mirror(traits, h.mirror) then s"cell_${h.mirror}(${h.name}).r"
+                else s"pass_${h.site}(${h.name})"
             given.push(arg)
         put(w, indent + prefix + construction(w, c, v, given) + "\n")
         return
@@ -1309,7 +1380,7 @@ private in_elements(w: *ShimWriter, k: usize, c: &Crossing, element: &Crossing, 
     val own = if vector then 4usize else 1usize
     // A collection of handles becomes the shares of their Sysl values, each handle checked as one
     // passed by itself is.
-    val shared = if element.form is Handle(_) then s"&mirror_${handle_index(w, element)}" else sysl_type(w, element)
+    val shared = if element.form is Handle(_) then reference_type(w, handle_index(w, element)) else sysl_type(w, element)
     put(w, s"\n// ${type_name(c.ty)} into Sysl.\nprivate in_$k(ctx: *Context, p: *u8, ds: **u8) -> []$shared\n")
     put(w, s"    var b: Buf[$shared] = buf()\n")
     var indent = "    "
@@ -1330,7 +1401,7 @@ private in_elements(w: *ShimWriter, k: usize, c: &Crossing, element: &Crossing, 
         put(w, indent + s"val e: *${crossing_c_side(element)} = ptr_cast(array_elements(a))\n")
         val made = if element.form is Handle(_)
             val m = handle_index(w, element)
-            s"cell_$m(held_$m(ctx, e[i])).r"
+            if is_shared(w, m) then s"take_$m(ctx, e[i])" else s"cell_$m(held_$m(ctx, e[i])).r"
         else into_expr(w, element, "e[i]", "ds", own)
         put(w, indent + "for i in 0..<array_length(a) do b.push(" + made + ")\n")
     put(w, "    b.into_view()\n")
@@ -1636,7 +1707,7 @@ shim_diagnostics(output: string, shim: ShimSource, bindings: Buf[MirBinding], un
         if passing is Some(j)
             val mirror = shim.mirrors[j]
             var r = report()
-            r.add(error(mirror.span, s"the Sysl handle `${mirror.name}` is passed to a Sysl parameter that does not take `${mirror.target}`: ${listed_message(message)}"))
+            r.add(error(mirror.span, s"the Sysl handle `${mirror.name}` is passed to a Sysl parameter that does not take `${mirror.target}`: ${count_message(listed_message(message), Some(mirror))}"))
             rendered = once(rendered, r.render(units[mirror.unit].src))
         elif m is Some(j)
             val mirror = shim.mirrors[j]
@@ -1648,7 +1719,7 @@ shim_diagnostics(output: string, shim: ShimSource, bindings: Buf[MirBinding], un
                 continue
             var r = report()
             val what = if mirror.finalizer == "" then "mirror" else "handle"
-            r.add(error(mirror.span, s"the Sysl $what `${mirror.name}` does not match `${mirror.target}`: ${site_message(message)}"))
+            r.add(error(mirror.span, s"the Sysl $what `${mirror.name}` does not match `${mirror.target}`: ${count_message(site_message(message), Some(mirror))}"))
             rendered = once(rendered, r.render(units[mirror.unit].src))
         else
             k match
@@ -1666,7 +1737,7 @@ shim_diagnostics(output: string, shim: ShimSource, bindings: Buf[MirBinding], un
                     // binding's parameter has to say.
                     if message.contains("shared between two domains") && (message.contains("avin.rt.Callback") || message.contains("'&Callback'"))
                         message = "Sysl may call the function it is given from another thread, so the parameter that takes it is marked `@threaded`"
-                    message = site_message(nested_integer_message(listed_message(callback_parameter_message(message))))
+                    message = count_message(site_message(nested_integer_message(listed_message(callback_parameter_message(message)))), None)
                     var r = report()
                     r.add(error(b.span, s"the Sysl binding `${b.name}` does not match `${b.target}`: $message"))
                     rendered = once(rendered, r.render(units[b.unit].src))
@@ -1674,6 +1745,17 @@ shim_diagnostics(output: string, shim: ShimSource, bindings: Buf[MirBinding], un
         message = ""
     if unplaced || rendered == "" then return "avin: Sysl could not build the bindings' shims:\n" + output
     rendered
+
+// Sysl's diagnostic `message`, or where it says a `&sync` reference and an ordinary one are distinct
+// types, which a handle meets where it is declared `shared` and Sysl holds the value by an ordinary
+// `&`, or the other way round, what to declare instead, said of the handle `mirror` where it is known.
+private count_message(message: string, mirror: Option[Mirrored]) -> string
+    if !message.contains("are distinct types") || !message.contains("&sync ") then return message
+    mirror match
+        Some(h) ->
+            if h.shared then s"the handle is `shared`, so it holds a `&sync` reference, whose count is atomic, and Sysl holds `${h.target}` by an ordinary `&`: declare the handle without `shared`"
+            else s"Sysl holds `${h.target}` by a `&sync` reference, whose count is atomic, and the handle holds an ordinary `&`: declare it `shared`, as in `@sysl(\"${h.target}\", shared)`"
+        None -> s"a handle holds a `&sync` reference only where it is declared `shared`, as in `@sysl(\"…\", shared)`, and an ordinary `&` otherwise, as Sysl holds the value: $message"
 
 // The diagnostics `rendered` with `more` after them, unless they already hold it: Sysl reports a
 // mirror's or a handle's type at each line of the shim that names it, which says one thing.

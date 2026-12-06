@@ -153,6 +153,8 @@ struct CUnitHandle
     key: Option[string]
     /** The C integers its `holds:` declares, which its `release:` uses by name. */
     holds: Buf[CHolds]
+    /** Whether its `@c` says `shared`: any thread may use its handles, each call counted in flight. */
+    shared: bool
 
 /** A field accessor as the C unit compiles its glue: the method's name, the index of its symbol, which
  * names its glue, the field, the names of its indices and the bound of each, whether it writes the
@@ -442,7 +444,7 @@ c_unit_handles(program: TProgram, files: Buf[ProgramFile], library: usize) -> Bu
                 val kd = program.classes[j].decl
                 if c_handle_type(kd) is Some(kt)
                     kept = Some(CUnitKept(name.name, j, kt, c_kept_pinned(program.classes, k)))
-        out.push(CUnitHandle(program.classes[k].name, k, ty.text, ty.ty is CTypedef(_), c_class_text(d, "release").unwrap_or(""), c_class_text(d, "retain"), kept, program.classes[k].unit, d.name_span, package_of(program.classes[k].unit, files, library), c_class_as(d), c_unit_fields(program, k), c_class_text(d, "forget"), c_class_text(d, "attach"), c_class_text(d, "key"), c_class_holds(d)))
+        out.push(CUnitHandle(program.classes[k].name, k, ty.text, ty.ty is CTypedef(_), c_class_text(d, "release").unwrap_or(""), c_class_text(d, "retain"), kept, program.classes[k].unit, d.name_span, package_of(program.classes[k].unit, files, library), c_class_as(d), c_unit_fields(program, k), c_class_text(d, "forget"), c_class_text(d, "attach"), c_class_text(d, "key"), c_class_holds(d), c_class_shared(d)))
     out
 
 // The kind of C type a field read or written as the scalar `avin` is.
@@ -1111,10 +1113,11 @@ c_unit_source_of(parts: CUnitParts, libraries: Buf[CLibrary]) -> CUnitSource
     val values = value_table(&out, &lines, parts)
     CUnitSource(out.finish(), lines, measured, values)
 
-// The glue of the handle classes. A handle's object is six words: its C pointer, null once given
+// The glue of the handle classes. A handle's object is seven words: its C pointer, null once given
 // back; its owner; the C references it holds to what it keeps, a list off the heap; the Avin objects
-// it keeps and the view it lent last, which the collector traces; and for a class with `attach:`, the
-// number of the runtime's record of what it keeps, which C holds too. For each class `i` the unit defines
+// it keeps and the view it lent last, which the collector traces; for a class with `attach:`, the
+// number of the runtime's record of what it keeps, which C holds too; and for a `shared` class, the
+// count of its uses in flight. For each class `i` the unit defines
 // `avin_c_give_back_i`, which gives the object's reference back through `release:` and then each C
 // reference it holds, in the order they were taken, and `avin_c_finalize_i`, the collector's
 // finalizer of its objects, which does the same; with `retain:`, `avin_c_retain_i`, which takes a
@@ -1224,6 +1227,21 @@ private handle_glue(out: *StrBuilder, lines: *Buf[CUnitLine], handles: Buf[CUnit
             glue(out, lines, s"    return (long long)($a);", GlueLine(i, "attach"))
             glue(out, lines, "}", Plain)
         glue(out, lines, s"void avin_c_finalize_$n(void *o, void *heap) { (void)heap; avin_c_give_back_$n((void **)o); }", Plain)
+        // A shared handle's seventh word counts its uses in flight: two for each call, one more once
+        // it is closed. `avin_c_enter_i` takes a use and answers the C pointer, or null where the
+        // handle is closed; `avin_c_leave_i` ends one, and `avin_c_close_i` closes the handle: each
+        // gives the C object back where no other use is left, and answers whether it did.
+        if h.shared
+            glue(out, lines, s"void *avin_c_enter_$n(void **o) {", Plain)
+            glue(out, lines, "    long long *uses = (long long *)&o[6];", Plain)
+            glue(out, lines, "    long long seen = __atomic_load_n(uses, __ATOMIC_SEQ_CST);", Plain)
+            glue(out, lines, "    do { if (seen & 1) return 0; } while (!__atomic_compare_exchange_n(uses, &seen, seen + 2, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));", Plain)
+            glue(out, lines, "    void *p = o[0];", Plain)
+            glue(out, lines, s"    if (!p && __atomic_sub_fetch(uses, 2, __ATOMIC_SEQ_CST) == 1) avin_c_give_back_$n(o);", Plain)
+            glue(out, lines, "    return p;", Plain)
+            glue(out, lines, "}", Plain)
+            glue(out, lines, s"int avin_c_leave_$n(void **o) { if (__atomic_sub_fetch((long long *)&o[6], 2, __ATOMIC_SEQ_CST) != 1) return 0; avin_c_give_back_$n(o); return 1; }", Plain)
+            glue(out, lines, s"int avin_c_close_$n(void **o) { if (__atomic_fetch_or((long long *)&o[6], 1, __ATOMIC_SEQ_CST) != 0) return 0; avin_c_give_back_$n(o); return 1; }", Plain)
     // Each `as:` conversion, `avin_c_as_<class>_<entry>`, makes the other pointer from the handle's,
     // and passes null on as null; its type is checked to be the one the entry names.
     for i in 0..<handles.len()

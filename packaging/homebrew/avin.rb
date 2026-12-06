@@ -20,8 +20,9 @@ class Avin < Formula
   # LLVM's archiver with it.
   depends_on "sysl-lang/tap/sysl"
 
-  # TLS -- `avin.net.tls` and `https` in `avin.net.http` -- binds the Sysl package `openssl`, which
-  # links the machine's OpenSSL, found by pkg-config, and trusts its certificate store.
+  # TLS -- `avin.net.tls` and `https` in `avin.net.http` -- and `avin.crypto`'s signing and sealing
+  # bind the Sysl package `openssl`, which links the machine's OpenSSL, found by pkg-config, and
+  # trusts its certificate store.
   depends_on "openssl@3"
 
   # `avin.compress` links the system zlib. macOS ships one; Linux takes it from here.
@@ -37,9 +38,9 @@ class Avin < Formula
   # and descriptors closed across a program's start come from Sysl 0.9.8; `exec` and
   # waiting for a child by its pid, and a missing process told as not found, from Sysl 0.9.9; and the
   # members of a process group and the children of a process from Sysl 0.9.10. The runtime's
-  # package is built with Sysl 0.14.0 and names that release. A dependency cannot name a least
-  # version, so it is checked here.
-  MINIMUM_SYSL = "0.14.0".freeze
+  # package is built with Sysl 0.16.0 and names that release; the collector it links is gc 0.5.0.
+  # A dependency cannot name a least version, so it is checked here.
+  MINIMUM_SYSL = "0.16.0".freeze
 
   def install
     sysl = Formula["sysl-lang/tap/sysl"]
