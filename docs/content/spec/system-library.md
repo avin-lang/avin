@@ -615,7 +615,7 @@ The reasons name what the user wrote, as they wrote it:
 | Command line | Reason |
 | --- | --- |
 | `--x`, `-x` | ``unknown option `--x` ``, ``unknown option `-x` `` |
-| `--verbose=yes` | `` `--verbose` takes no value `` |
+| `--verbose=yes`, `--help=yes`, `--version=1` | `` `--verbose` takes no value `` (each names its own option) |
 | `--out` at the end | `` `--out` needs a value `` |
 | `--count abc`, `--count 2147483648` | `` `--count` needs an int, not `abc` `` |
 | `--scale fast` | `` `--scale` needs a number, not `fast` `` |

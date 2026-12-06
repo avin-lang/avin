@@ -1,0 +1,114 @@
+// A handle declared `shared` stands for a Sysl value held by a `&sync` reference, whose count is
+// atomic: any thread may use it, at once, with no owner to check. It is made by a binding as any
+// handle is, alone, in an `Option` or in a collection, or by its own method; it goes into Sysl as the
+// receiver of its methods, a binding's parameter as the `&sync` reference or a pointer to the value,
+// an element of a collection, a mirror's field and a callback's answer; and `close()`, from any
+// thread, gives its value back once.
+import avin.threads.spawn
+
+@sysl("avintest.shared.Counter", shared)
+class Counter
+  add(n: long)
+  get() -> long
+  peek() -> long
+  first() -> long
+  @sysl(blocking)
+  slowAdd(n: long, ms: long) -> long
+  fork() -> Counter
+  twice() -> long = get() * 2
+
+@sysl("avintest.shared.Counter", named: "Tally", shared)
+class Tally
+  get() -> long
+
+@sysl("avintest.shared.counter")
+counter(n: long) -> Counter
+
+@sysl("avintest.shared.counter")
+tally(n: long) -> Tally
+
+@sysl("avintest.shared.maybe_counter")
+maybeCounter(n: long) -> Option[Counter]
+
+@sysl("avintest.shared.counters")
+counters(n: long) -> Vector[Counter]
+
+@sysl("avintest.shared.given_back")
+givenBack() -> long
+
+@sysl("avintest.shared.total_of")
+totalOf(c: Counter) -> long
+
+@sysl("avintest.shared.peek_total")
+peekTotal(c: Counter) -> long
+
+@sysl("avintest.shared.sum_all")
+sumAll(cs: Vector[Counter]) -> long
+
+@sysl("avintest.shared.sum_all")
+sumArray(cs: Array[Counter]) -> long
+
+@sysl("avintest.shared.total_made")
+totalMade(make: () -> Counter) -> long
+
+@sysl("avintest.shared.Labelled")
+data Labelled(counter: Counter, label: string)
+
+@sysl("avintest.shared.describe")
+describe(l: Labelled) -> string
+
+main()
+  val c = counter(5)
+  println(s"${c.get()} ${c.peek()} ${c.first()} ${c.twice()} ${totalOf(c)} ${peekTotal(c)}")
+  // Eight threads add to one counter at once, through its methods and as a binding's parameter.
+  val threads = Vector.tabulate(8, i ->
+    spawn(() ->
+      for _ in 0 ..< 1000
+        c.add(1)
+      _ = c.slowAdd(10, 1)
+      totalOf(c) + peekTotal(c) - totalOf(c)))
+  for t in threads
+    _ = t.join()
+  println(c.get())
+  // The handle is still the main thread's to use, and another thread's after it.
+  c.add(1)
+  println(spawn(() -> c.get()).join())
+  // A handle made on one thread and used on another, and the other way round.
+  val made = spawn(() -> counter(40)).join()
+  made.add(2)
+  println(made.get())
+  println(spawn(() -> c.fork()).join().get())
+  // In an `Option` and in collections, both ways.
+  maybeCounter(3) match
+    Some(m) -> println(m.get())
+    None -> println("none")
+  println(maybeCounter(-1).isEmpty)
+  val cs = counters(4)
+  println(s"${cs.length} ${sumAll(cs)} ${sumArray(Array(c, made))}")
+  println(spawn(() -> sumAll(cs)).join())
+  // As a mirror's field, and as what a callback answers.
+  println(describe(Labelled(made, "made")))
+  println(spawn(() -> describe(Labelled(c, "c"))).join())
+  println(totalMade(() -> made))
+  println(spawn(() -> totalMade(() -> c.fork())).join())
+  // Another name for the traps changes nothing else.
+  val t = tally(9)
+  println(spawn(() -> t.get()).join())
+  // `close()` gives the value back once, from whichever thread calls it.
+  val before = givenBack()
+  val gone = counter(1)
+  spawn(() -> gone.close()).join()
+  gone.close()
+  println(givenBack() - before)
+  for k in cs
+    k.close()
+  println(givenBack() - before)
+  // Handles nothing holds any longer are collected, each value given back by its finalizer, on
+  // whichever thread made them.
+  var collected = false
+  for i in 0 ..< 20000
+    val many = counters(5)
+    many(4).add(1)
+    if i % 1000 == 0 then _ = spawn(() -> counter(long(i)).get()).join()
+    if givenBack() - before > 1000 then collected = true
+  println(collected)

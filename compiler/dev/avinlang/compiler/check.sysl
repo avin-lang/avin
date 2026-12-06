@@ -12767,21 +12767,53 @@ private holds_handle(c: *Checker, t: &Type) -> bool = *t match
 handle_target(d: &ClassDecl) -> Option[string]
     if d.object then return None
     for a in d.annotations
-        if a.name == "sysl" && a.args.len() >= 1 && a.args[0].name is None && (a.args.len() == 1 || a.args.len() == 2 && names_handle(a.args[1]))
+        if a.name == "sysl" && a.args.len() >= 1 && a.args[0].name is None && handle_words_only(a)
             if a.args[0].value.kind is StringLit(path) then return Some(path)
     None
 
 // Whether an argument of a handle's `@sysl` is `named: …`, after the Sysl type.
 private names_handle(arg: AnnotationArg) -> bool = arg.name == Some("named")
 
+// Whether an argument of a handle's `@sysl` is the word `shared`, after the Sysl type.
+private shares_handle(arg: AnnotationArg) -> bool
+    if arg.name is Some(_) then return false
+    arg.value.kind match
+        Name(word) -> word == "shared"
+        _ -> false
+
+// Whether every argument of the handle's `@sysl` `a` after the Sysl type is `named: …` or `shared`,
+// each at most once.
+private handle_words_only(a: &Annotation) -> bool
+    var named = false
+    var shared = false
+    for i in 1..<a.args.len()
+        if names_handle(a.args[i]) && !named then named = true
+        elif shares_handle(a.args[i]) && !shared then shared = true
+        else return false
+    true
+
 /** The name a handle's traps give it, `own` unless its `@sysl` says another after the Sysl type with
  * `named: "Name"`: a handle that a library value of another type keeps, for that value, is named
  * for the type its user holds. */
 handle_trap_name(d: &ClassDecl, own: string) -> string
+    if handle_target(d) is None then return own
     for a in d.annotations
-        if a.name == "sysl" && a.args.len() == 2 && names_handle(a.args[1])
-            if a.args[1].value.kind is StringLit(n) then return n
+        if a.name != "sysl" then continue
+        for i in 1..<a.args.len()
+            if names_handle(a.args[i])
+                if a.args[i].value.kind is StringLit(n) then return n
     own
+
+/** Whether a class declared with `@sysl` is a **shared** handle, its `@sysl` saying `shared` after
+ * the Sysl type: its Sysl value is held by a `&sync` reference, whose count is atomic, so any thread
+ * may use it and its owner is never checked. */
+sysl_handle_shared(d: &ClassDecl) -> bool
+    if handle_target(d) is None then return false
+    for a in d.annotations
+        if a.name != "sysl" then continue
+        for i in 1..<a.args.len()
+            if shares_handle(a.args[i]) then return true
+    false
 
 // A class declared with `@sysl("module.Name")` is a handle on that Sysl type: its objects are made by
 // the bindings that return one and hold the Sysl value and nothing else, so the class has no
@@ -12795,13 +12827,15 @@ private check_handle_declaration(c: *Checker, unit: usize, d: &ClassDecl)
         if a.name != "sysl" then continue
         annotated = true
         var target: Option[string] = None
-        if (a.args.len() == 1 || a.args.len() == 2 && names_handle(a.args[1])) && a.args[0].name is None
+        if handle_words_only(a) && a.args.len() >= 1 && a.args[0].name is None
             if a.args[0].value.kind is StringLit(p) then target = Some(p)
-        if target is Some(_) && a.args.len() == 2
-            val given = a.args[1]
-            if given.value.kind is StringLit(n)
-                if !is_type_name(n) then c.note(unit, given.value.span, s"`named` gives the name a handle's traps use, a type's name, as in `named: \"Child\"`; `$n` is not one")
-            else c.note(unit, given.value.span, "`named` takes a string, the name a handle's traps use, as in `named: \"Child\"`")
+        if target is Some(_)
+            for i in 1..<a.args.len()
+                val given = a.args[i]
+                if !names_handle(given) then continue
+                if given.value.kind is StringLit(n)
+                    if !is_type_name(n) then c.note(unit, given.value.span, s"`named` gives the name a handle's traps use, a type's name, as in `named: \"Child\"`; `$n` is not one")
+                else c.note(unit, given.value.span, "`named` takes a string, the name a handle's traps use, as in `named: \"Child\"`")
         target match
             Some(p) ->
                 val (path, arguments) = instance_parts(p)
@@ -12811,7 +12845,7 @@ private check_handle_declaration(c: *Checker, unit: usize, d: &ClassDecl)
                 for t in arguments
                     if !instance_argument(t)
                         c.note(unit, a.span, s"`${t.trim()}` cannot be a type argument of the Sysl type a handle is on: each is one Sysl type, an integer of 8, 16, 32 or 64 bits, `byte`, `real`, `char`, `bool`, `unit`, `string`, or an `Option`, a `Result` or a tuple of these")
-            None -> c.note(unit, a.span, "`@sysl` on a class takes one string, the module and name of the Sysl type it is a handle on, as in `@sysl(\"sysl.checksum.Crc32\")`")
+            None -> c.note(unit, a.span, "`@sysl` on a class takes one string, the module and name of the Sysl type it is a handle on, as in `@sysl(\"sysl.checksum.Crc32\")`, and after it at most `named: \"Name\"` and the word `shared`, each once")
     if !annotated then return
     // A generic handle's type parameters are the Sysl type's, in order, so each of its instances is a
     // handle on that instance of the Sysl type.
@@ -13696,7 +13730,9 @@ resolve_type(c: *Checker, unit: usize, t: &TypeExpr) -> &Type = t.kind match
         // mentions `Self`.
         val as_bound = c.bound_context
         c.bound_context = false
-        if c.generic is Some(scope)
+        if c.generic is Some(current)
+            // A note may grow the checker, so the scope is held by a reference of its own.
+            val scope = current
             for i in 0..<scope.params.len()
                 if scope.params[i].name == path
                     val holes = scope.params[i].holes.len()
@@ -19550,11 +19586,13 @@ private collection_literal(c: *Checker, e: &Expr, shape: string, items: Buf[&Exp
             var t = check_expr(c, item, agreement_hint(c, item, agreed))
             // An element that is an `Option[Nothing]` converts to the other elements' option, and the
             // elements before one of another option, to that, as the arms of a `match` do.
-            if agreed is Some(so_far)
+            if agreed is Some(first)
+                var so_far = first
                 t = none_as(c, t, so_far)
                 if converts_none(c, so_far, t.ty)
                     for i in 0..<checked.len()
                         if checked[i] is Some(before) then checked[i] = Some(none_as(c, before, t.ty))
+                    so_far = t.ty
                     agreed = Some(t.ty)
                 // So does an element that is a function yielding `Nothing`, to the others' function
                 // type, and the elements before one of another function type, to that.

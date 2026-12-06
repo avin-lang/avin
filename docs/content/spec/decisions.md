@@ -15123,6 +15123,29 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the name that reaches DNS, `Host:`, SNI and certificate verification is the decoded one.
   Alternative weighed and dropped: keeping an ASCII name's escapes as written (the earlier rule),
   which sent the undecoded name to DNS and let two spellings of one host compare unequal.
+- Settled on the user's delegation 2026-12-05 (branch `sync-handle`): **a Sysl handle on a value
+  held by a `&sync` reference is declared `shared`** — `@sysl("sh.sysl.openssl.Server", shared)`,
+  the word after the Sysl type, beside an optional `named:`, each at most once
+  ([handles](/spec/sysl-bindings/#handles)). The shim holds a shared handle's value by a `&sync`
+  reference, everywhere it names the type, and Sysl checks that against the bindings, refusing a
+  handle without `shared` on a `&sync` value and a `shared` one on an ordinary `&`, with a diagnostic
+  saying which to declare. A shared handle's owner is never checked, at a method, a parameter, a
+  mirror's field, a collection's element or `close()`; handing it to another thread moves nothing.
+  Its object points at a cell, freed only by the finalizer, holding the reference and a count of the
+  uses in flight (two each, one more once closed): every use takes a share of its own under that
+  count, so a `close()` racing a call on another thread never gives the value back under it; `close()`
+  gives it back where no use is in flight, else the last use does. Where no share outlives the call —
+  a mirror's field, a collection's element, a callback's answer — the handle never goes in as a
+  pointer to its value. Alternatives weighed: (1) inferring `&sync` from the Sysl type the bindings
+  name, with no word — Avin's checker never reads Sysl types, and whether the owner is checked is
+  decided while compiling Avin, before the shim is built, so it would have needed a second build of
+  every shim to learn it, and a class's thread rules would change with a binding's Sysl signature
+  rather than with its own declaration; (2) a new keyword or annotation (`@shared class`) — new
+  syntax where the annotation's argument words already carry `named:`, `blocking` and C handles'
+  `shared`; (3) keeping the owner check and only changing the reference type — sound, but useless for
+  the context one server or client shares across threads that motivated it. **Review with the user**:
+  C handles' `shared` has no count of uses in flight, so a `close()` there may race a call on another
+  thread.
 
 ## Proposed
 
