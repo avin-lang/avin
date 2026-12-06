@@ -15158,21 +15158,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   count's compare-and-set loop in lowering — the machine instructions have no atomic add or or, so
   the glue's `__atomic` builtins say it in three short functions; (3) a lock per handle — it would
   serialize the calls `shared` exists to let run at once.
-
-## Proposed
-
-- Proposed 2026-12-06 (branch `c-shared-close`): **`consumes:` never names a `shared` C handle**
+- Settled on the user's delegation 2026-12-06 (branch `c-shared-close`): **`consumes:` never names a `shared` C handle**
   ([handles](/spec/c-bindings/#handles)). The checker refuses it on a parameter, one in an `Option`
   and `self`, naming the class and saying that a shared handle is given up by `close()` and kept by
   C through `keeps:`. Taking the object hands C a reference a call on another thread may still be
   using: C may free it under that call, and the handle's count would later give it back a second
-  time. Recommendation: refuse, as built. Alternatives weighed: (1) a consuming call that takes the
+  time. Refused, as built. Alternatives weighed: (1) a consuming call that takes the
   object only when its own use is the one in flight (the count at two), and stops the program
   otherwise — sound, but whether a program stops would depend on what other threads happen to be
   doing at that instant; (2) a consuming call that waits for the other calls to end — it could wait
   for ever on a blocking call that is itself waiting on this thread, and it still leaves the calls
   that start afterwards to be refused. No binding in the library or the tests consumes a shared
   handle. Tests: `tests/reject/c_shared_consumes.avin`.
+
+## Proposed
 
 ## Open
 
