@@ -811,9 +811,10 @@ private layout_made(l: *Lowering, t: &Type) -> DataLayout
                 // handle's; its third is the C references it holds to the handles it keeps, which
                 // the C unit's glue keeps off the heap; its fourth and fifth, which the collector
                 // traces, the Avin objects it keeps and the view it lent last; and its sixth the
-                // number of the record `attach:` gave C. Its finalizer is the C unit's.
+                // number of the record `attach:` gave C; a `shared` one's seventh counts its uses in
+                // flight. Its finalizer is the C unit's.
                 elif c_handle_type(k.decl) is Some(target)
-                    l.descriptors[shape.descriptor].size = CHandleSize
+                    l.descriptors[shape.descriptor].size = if c_class_shared(k.decl) then CSharedHandleSize else CHandleSize
                     l.descriptors[shape.descriptor].refs.push(CHandleKept)
                     l.descriptors[shape.descriptor].refs.push(CHandleLent)
                     l.c_handles.push(MirHandle(k.name, target, s"avin_c_finalize_$id", shape.descriptor, k.unit, k.decl.name_span, buf(), c_class_shared(k.decl)))
@@ -4139,6 +4140,8 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
     var scalars: Buf[CScalar] = buf()
     var copies: Buf[Operand] = buf()
     var outs: Buf[COutSlot] = buf()
+    // Each shared handle passed holds a use, ended after everything the call does with its pointer.
+    var shares: Buf[CShare] = buf()
     val skipped = symbol.params.len() - symbol.decl.params.len()
     val result_type = concrete(l, symbol.result.unwrap_or(Unit))
     val errno = c_binding_flag(symbol.decl, "errno")
@@ -4281,6 +4284,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
             optionals[i] = h.optional
             scalars.push(CAddress)
             val pointer = c_handle_pointer(l, object, h.class_index, h.optional, at)
+            if c_class_shared(l.program.classes[h.class_index].decl) then shares.push(CShare(object, h.class_index, h.optional))
             args.push(pointer)
             passed.push(c_converted(l, pointer, h.class_index, q.text))
             continue
@@ -4361,6 +4365,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         c_release_structs(l, symbol, structs, arrays)
         c_free_records(l, record_slots)
         c_consumes(l, symbol, calls)
+        c_leave_shares(l, shares)
         val value = load(l, slot).unwrap()
         l.library = outer
         finish(l, Return(Some(value)))
@@ -4395,6 +4400,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         c_release_structs(l, symbol, structs, arrays)
         c_free_records(l, record_slots)
         c_consumes(l, symbol, calls)
+        c_leave_shares(l, shares)
         val value = load(l, slot).unwrap()
         l.library = outer
         finish(l, Return(Some(value)))
@@ -4428,6 +4434,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         c_release_structs(l, symbol, structs, arrays)
         c_free_records(l, record_slots)
         c_consumes(l, symbol, calls)
+        c_leave_shares(l, shares)
         val value = load(l, slot).unwrap()
         l.library = outer
         finish(l, Return(Some(value)))
@@ -4491,6 +4498,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
     c_keeps(l, symbol, calls, made, made_optional, None)
     c_free_records(l, record_slots)
     c_consumes(l, symbol, calls)
+    c_leave_shares(l, shares)
     var values: Buf[Option[Operand]] = buf()
     if !(*answered is Unit) then values.push(first)
     for v in read.values
@@ -5340,8 +5348,10 @@ private c_mirror_answer(l: *Lowering, x: Operand, d: usize, s: CScalar, who: str
     load(l, slot).unwrap()
 
 // The size of a C handle's object, and the offsets of its owner, the C references it holds and the
-// Avin objects it keeps (see `layout`).
+// Avin objects it keeps (see `layout`). A `shared` handle's object has a seventh word, the count of
+// its uses in flight, which only the C unit's glue reads and writes.
 private const CHandleSize: usize = 48
+private const CSharedHandleSize: usize = 56
 private const CHandleOwner: usize = 8
 private const CHandleKept: usize = 24
 private const CHandleLent: usize = 32
@@ -5381,17 +5391,52 @@ private c_close_class(l: *Lowering, symbol: FunctionSymbol) -> Option[usize]
 
 // `close()` of a C handle gives its object back through the class's `release`, and then the C
 // references it holds, and lets go of the Avin objects it keeps; a handle already closed holds
-// nothing to give back. Only the code that owns the handle may close it, unless it is `shared`.
+// nothing to give back. Only the code that owns the handle may close it, unless it is `shared`: then
+// a call on another thread may be using it, and the last call to end gives it back instead.
 private c_close_body(l: *Lowering, symbol: FunctionSymbol, k: usize)
     val outer = l.library
     l.library = true
     val object = Value(l.param_values[0].unwrap())
-    if !c_class_shared(l.program.classes[k].decl) then check_owner(l, object, k, symbol.decl.name_span)
-    c_close_lent(l, object)
-    c_glue_call(l, s"avin_c_give_back_$k", [object])
-    l.insts.push(Store(field_address(l, object, FieldSlot(CHandleKept, MRef)), NullAddress))
+    if c_class_shared(l.program.classes[k].decl)
+        c_close_lent(l, object)
+        c_shared_step(l, s"avin_c_close_$k", object)
+    else
+        check_owner(l, object, k, symbol.decl.name_span)
+        c_close_lent(l, object)
+        c_glue_call(l, s"avin_c_give_back_$k", [object])
+        l.insts.push(Store(field_address(l, object, FieldSlot(CHandleKept, MRef)), NullAddress))
     l.library = outer
     finish(l, Return(None))
+
+// Calls the glue `name` on the shared handle `object`, `avin_c_close_i` or `avin_c_leave_i`, which
+// answers whether it gave the C object back; where it did, the handle lets go of the Avin objects it
+// keeps, which a call in flight could still have needed until then.
+private c_shared_step(l: *Lowering, name: string, object: Operand)
+    var params: Buf[CScalar] = buf()
+    params.push(CAddress)
+    var args: Buf[Operand] = buf()
+    args.push(object)
+    val released = fresh(l, MInt(32))
+    l.insts.push(Call(Some(released), CFunction(name, params, Some(CSigned(32))), args))
+    val yes = new_block(l)
+    val join = new_block(l)
+    finish_into(l, Branch(compare(l, CmpNe, Value(released), ConstInt(32, 0)), yes, join), yes)
+    l.insts.push(Store(field_address(l, object, FieldSlot(CHandleKept, MRef)), NullAddress))
+    finish_into(l, Jump(join), join)
+
+/** A use of a shared C handle a call has taken, which it ends once nothing it did needs the C object:
+ * the handle's object, of class `class_index`, and whether it is in an `Option`, perhaps null. */
+private struct CShare
+    object: Operand
+    class_index: usize
+    optional: bool
+
+// Ends each use of a shared handle in `shares`.
+private c_leave_shares(l: *Lowering, shares: Buf[CShare])
+    for s in shares
+        val join = c_if_present(l, s.object, s.optional)
+        c_shared_step(l, s"avin_c_leave_${s.class_index}", s.object)
+        c_end_present(l, join)
 
 // Calls the C unit's glue function `name`, which takes pointers and answers nothing.
 private c_glue_call(l: *Lowering, name: string, args: []Operand)
@@ -5418,8 +5463,18 @@ private c_handle_pointer(l: *Lowering, object: Operand, k: usize, optional: bool
     finish_into(l, Jump(join), join)
     load(l, slot).unwrap()
 
+// A shared handle's pointer is read by taking a use of it, which the caller ends (`c_leave_shares`).
 private c_checked_pointer(l: *Lowering, object: Operand, k: usize, at: Span) -> Operand
-    if !c_class_shared(l.program.classes[k].decl) then check_owner(l, object, k, at)
+    if c_class_shared(l.program.classes[k].decl)
+        var params: Buf[CScalar] = buf()
+        params.push(CAddress)
+        var args: Buf[Operand] = buf()
+        args.push(object)
+        val entered = fresh(l, MPtr)
+        l.insts.push(Call(Some(entered), CFunction(s"avin_c_enter_$k", params, Some(CAddress)), args))
+        trap_if(l, compare(l, CmpEq, Value(entered), NullAddress), s"`${trap_name(l, k)}` is closed", at)
+        return Value(entered)
+    check_owner(l, object, k, at)
     val word = load_field(l, object, FieldSlot(0, MPtr))
     trap_if(l, compare(l, CmpEq, word, NullAddress), s"`${trap_name(l, k)}` is closed", at)
     word
@@ -5459,6 +5514,9 @@ private c_field_body(l: *Lowering, symbol: FunctionSymbol, n: usize, field: CFie
     val k = symbol.owner_class.unwrap()
     val object = Value(l.param_values[0].unwrap())
     val pointer = c_checked_pointer(l, object, k, at)
+    // A shared handle's use lasts until the field is read or written, and what was read made.
+    var shares: Buf[CShare] = buf()
+    if c_class_shared(l.program.classes[k].decl) then shares.push(CShare(object, k, false))
     // Reading or writing a field is a use of the handle, which closes the view it lent last.
     c_close_lent(l, object)
     val result_type = concrete(l, symbol.result.unwrap_or(Unit))
@@ -5490,6 +5548,7 @@ private c_field_body(l: *Lowering, symbol: FunctionSymbol, n: usize, field: CFie
             args.push(memory)
             l.insts.push(Call(None, CFunction(c_field_glue(n, "set"), params, None), args))
             c_free_struct_memory(l, memory)
+            c_leave_shares(l, shares)
             l.library = outer
             finish(l, Return(None))
             return
@@ -5504,6 +5563,7 @@ private c_field_body(l: *Lowering, symbol: FunctionSymbol, n: usize, field: CFie
             None -> c_argument(l, Value(l.param_values[last].unwrap()), t, s, c_integer_name(field_type, s).replace_all(c_field_type_name(n), s"the field `${field.expr}`"), at)
         args.push(written)
         l.insts.push(Call(None, CFunction(c_field_glue(n, "set"), params, None), args))
+        c_leave_shares(l, shares)
         l.library = outer
         finish(l, Return(None))
         return
@@ -5521,6 +5581,7 @@ private c_field_body(l: *Lowering, symbol: FunctionSymbol, n: usize, field: CFie
         classes.push(k)
         val call = CCall(who, buf(), objects, classes, buf(), 1, false, buf())
         val value = c_view_answer(l, call, result_type, m, Value(answer), Value(length), who, at)
+        c_leave_shares(l, shares)
         l.library = outer
         finish(l, Return(Some(value)))
         return
@@ -5535,6 +5596,7 @@ private c_field_body(l: *Lowering, symbol: FunctionSymbol, n: usize, field: CFie
         l.insts.push(Call(None, CFunction(get, params, None), args))
         val value = c_struct_read(l, d, memory, s"read from the field `${field.expr}` of `${trap_name(l, k)}`", at)
         c_free_struct_memory(l, memory)
+        c_leave_shares(l, shares)
         l.library = outer
         finish(l, Return(Some(value)))
         return
@@ -5543,6 +5605,7 @@ private c_field_body(l: *Lowering, symbol: FunctionSymbol, n: usize, field: CFie
         val answer = fresh(l, MPtr)
         l.insts.push(Call(Some(answer), CFunction(get, c_field_params(indices.len()), Some(CAddress)), c_field_args(pointer, indices)))
         val value = c_text_answer(l, Value(answer), result_type, form, None, who, at)
+        c_leave_shares(l, shares)
         l.library = outer
         finish(l, Return(value))
         return
@@ -5551,6 +5614,7 @@ private c_field_body(l: *Lowering, symbol: FunctionSymbol, n: usize, field: CFie
         l.insts.push(Call(Some(answer), CFunction(get, c_field_params(indices.len()), Some(CAddress)), c_field_args(pointer, indices)))
         val call = CCall(who, buf(), buf(), buf(), buf(), symbol.params.len() - symbol.decl.params.len(), true, buf())
         val value = c_handle_answer(l, symbol, call, Value(answer), result_type, h, at)
+        c_leave_shares(l, shares)
         l.library = outer
         finish(l, Return(Some(value)))
         return
@@ -5562,6 +5626,7 @@ private c_field_body(l: *Lowering, symbol: FunctionSymbol, n: usize, field: CFie
     val value = mirror match
         Some(d) -> c_mirror_answer(l, Value(answer), d, s, s"the field `${field.expr}` of `${trap_name(l, k)}` held", at)
         None -> c_answer(l, Value(answer), s, result_type, at)
+    c_leave_shares(l, shares)
     l.library = outer
     finish(l, Return(Some(value)))
 

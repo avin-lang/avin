@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static long counts[3][4];
 
@@ -242,6 +243,32 @@ void fxf_record_unref(fxf_record *r) {
         if (r->base) fxf_base_close(r->base);
         if (r->derived) fxf_base_close(&r->derived->middle.base);
     }
+}
+
+static int hold_entered;
+static int hold_go;
+
+void fxf_hold_reset(void) {
+    __atomic_store_n(&hold_entered, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&hold_go, 0, __ATOMIC_SEQ_CST);
+}
+
+void fxf_hold_go(void) { __atomic_store_n(&hold_go, 1, __ATOMIC_SEQ_CST); }
+
+int fxf_hold_wait_entered(int n, int timeout_ms) {
+    for (int waited = 0; waited < timeout_ms; waited++) {
+        if (__atomic_load_n(&hold_entered, __ATOMIC_SEQ_CST) >= n) return 1;
+        usleep(1000);
+    }
+    return __atomic_load_n(&hold_entered, __ATOMIC_SEQ_CST) >= n;
+}
+
+int fxf_record_hold(const fxf_record *r, int timeout_ms) {
+    check_record(r, "a record used after it was freed");
+    __atomic_fetch_add(&hold_entered, 1, __ATOMIC_SEQ_CST);
+    for (int waited = 0; waited < timeout_ms && !__atomic_load_n(&hold_go, __ATOMIC_SEQ_CST); waited++) usleep(1000);
+    check_record(r, "a record freed while a call was using it");
+    return r->i32;
 }
 
 void fxf_record_link(fxf_record *r, fxf_record *next, fxf_base base, fxf_derived derived) {
