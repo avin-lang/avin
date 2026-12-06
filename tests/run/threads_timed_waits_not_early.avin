@@ -1,0 +1,46 @@
+// expect: exit 0
+// A timed wait that gives up has waited at least its timeout on the monotonic clock, however far
+// into a millisecond it began: semaphores, wait groups, futures, pools and channels, with timeouts of
+// a fraction of a millisecond, one and forty milliseconds, over many repetitions.
+import avin.threads.{Channel, Pool, Promise, Semaphore, WaitGroup, spawn}
+import avin.time.{Duration, micros, millis, monotonic}
+
+class Conn(val id: int): Sendable
+
+// How many of `rounds` timed waits ended before `timeout` had passed.
+early(rounds: int, timeout: Duration, wait: () -> bool) -> int
+  var n = 0
+  for i in 0..rounds
+    val start = monotonic().micros
+    val got = wait()
+    if got || monotonic().micros - start < timeout.micros then n += 1
+  n
+
+main()
+  val sem = Semaphore(0, 1)
+  val wg = WaitGroup()
+  wg.add(1)
+  val promise = Promise[int]()
+  val pool = Pool[Conn, string](() -> Ok(Conn(1)), maxSize = 1)
+  val idle = Channel[int](1)
+  val unbuffered = Channel[int](0)
+  val full = Channel[int](1)
+  full.send(1)
+  val held = Channel[int](1)
+  val holding = Channel[int](1)
+  val holder = spawn(() ->
+    pool.use(c ->
+      holding.send(c.id)
+      _ = held.receive()
+      c.id))
+  _ = holding.receive()
+  for t in [micros(300), millis(1), millis(40)]
+    val rounds = if t.micros > 5000 then 5 else 300
+    println(s"${t.micros}us semaphore ${early(rounds, t, () -> sem.acquireFor(t))}")
+    println(s"${t.micros}us waitGroup ${early(rounds, t, () -> wg.waitFor(t))}")
+    println(s"${t.micros}us future ${early(rounds, t, () -> promise.future.await(t).isDefined)}")
+    println(s"${t.micros}us pool ${early(rounds, t, () -> pool.use(t, c -> c.id) is Ok(_))}")
+    println(s"${t.micros}us receive ${early(rounds, t, () -> idle.receive(t).isDefined)}")
+    println(s"${t.micros}us unbuffered receive ${early(rounds, t, () -> unbuffered.receive(t).isDefined)}")
+    println(s"${t.micros}us send ${early(rounds, t, () -> full.send(2, t))}")
+  held.send(1)
