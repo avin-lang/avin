@@ -1,0 +1,65 @@
+// expect: exit 0
+// A timed wait that gives up has waited at least its timeout on the monotonic clock, for the waits
+// that count time in other ways than the pool and the semaphore do: a sleep, a select's `after`, a
+// bounded actor mailbox's timed send, a socket read's timeout, and a timer channel. Timeouts of a
+// fraction of a millisecond, one and forty milliseconds, over many repetitions; each count is the
+// waits that ended early.
+import avin.actors.{ActorRef, Bounded, DropNewest, spawn}
+import avin.io.IoError
+import avin.net.{TcpListener, TcpStream}
+import avin.threads.{Channel, Future, Promise, after, sleep}
+import avin.time.{Duration, micros, millis, monotonic}
+
+data Msg
+  Hold(started: Promise[unit], release: Future[unit])
+  Note(n: int)
+
+actor Holder receives Msg
+  receive
+    Hold(started, release) ->
+      started.complete(())
+      release.await()
+    Note(_) -> ()
+
+// How many of `rounds` runs of `wait` returned before `timeout` had passed.
+early(rounds: int, timeout: Duration, wait: () -> unit) -> int
+  var n = 0
+  for i in 0 ..< rounds
+    val start = monotonic().micros
+    wait()
+    if monotonic().micros - start < timeout.micros then n += 1
+  n
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+selecting(c: Channel[int], t: Duration)
+  select
+    c.receive() as Some(_) -> ()
+    after t -> ()
+
+reading(conn: TcpStream, t: Duration)
+  _ = conn.setTimeout(t)
+  _ = conn.read(16)
+
+main()
+  val c = Channel[int](1)
+  val r = spawn(Holder(), mailbox = Bounded(1, DropNewest))
+  val started = Promise[unit]()
+  val release = Promise[unit]()
+  r.tell(Hold(started, release.future))
+  started.future.await()
+  r.tell(Note(1))
+  val listener = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = listener.port()
+  val conn = ok(TcpStream.connect("127.0.0.1", port))
+  for t in [micros(300), millis(1), millis(40)]
+    val rounds = if t.micros > 5000 then 5 else 300
+    println(s"${t.micros}us sleep ${early(rounds, t, () -> sleep(t))}")
+    println(s"${t.micros}us select ${early(rounds, t, () -> selecting(c, t))}")
+    println(s"${t.micros}us ticker ${early(rounds, t, () -> _ = after(t).receive())}")
+    println(s"${t.micros}us actor send ${early(rounds, t, () -> _ = r.send(Note(2), t))}")
+    println(s"${t.micros}us socket read ${early(rounds / 5 + 1, t, () -> reading(conn, t))}")
+  release.complete(())
+  println(listener.port() > 0)
