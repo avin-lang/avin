@@ -11827,18 +11827,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `Nil` and `Max` keep their capitalized names, which the type already had.
 - Settled on the user's delegation 2026-11-24 (branch `crypto-sign`): **signatures, keys,
   authenticated encryption, HKDF, SHA-224/384 and HMAC-SHA-1/224/384 in `avin.crypto`.**
-  - **The signing and the ciphers are OpenSSL's libcrypto, through a Sysl package the standard
-    library carries** (`library/sysl-packages/avincrypto`, named by directory in `library.hocon`), not
-    through `sysl:openssl` 0.2.5's `sign.sysl`. That file is shaped for JOSE (an `Algorithm` enum that
-    fixes P-521 to SHA-512 and answers ECDSA as `r || s`, PEM only) and has no Ed25519, no key
-    generation, no DER, no AEAD; extending it meant a release of another repository for every change.
-    The package is a small set of stateless calls over bytes, linked only into a program that reaches
-    one (as TLS is). Alternatives weighed: extending `sysl:openssl` (the better long-term home; the
-    package can move there unchanged, which needs only the binding targets renamed); `@c` bindings in
+  - **The signing and the ciphers are OpenSSL's libcrypto, through `sysl:openssl`** (since 0.4.1, the
+    release the library's TLS uses too; the library carries no Sysl package of its own). The calls are a
+    small set of stateless functions over bytes, linked only into a program that reaches one (as TLS
+    is). Alternatives weighed: a Sysl package of the library's own (`sysl:openssl` 0.2.5's `sign.sysl`
+    was shaped for JOSE, with no Ed25519, key generation, DER or AEAD, until 0.4.1 grew them); `@c` bindings in
     the library (the library's manifest has no `c-libraries`, and out-parameters such as `EVP_PKEY **`
     want Sysl's pointers anyway); Ed25519 from `sysl:monocypher` and the rest from OpenSSL (two
-    libraries for one module). Confirmed by the user 2026-11-26 (shipped in 0.0.39): the package stays
-    as built; moving it into a `sysl:openssl` release is not decided here.
+    libraries for one module). Shipped in 0.0.39 on a package of the library's own; the binding
+    targets moved to `sysl:openssl` 0.4.1 with no change to `avin.crypto`'s API.
   - **A key is a value, held as its DER and parsed again at each use** (`opaque type PrivateKey =
     KeyParts`, the kind and the PKCS#8 or SubjectPublicKeyInfo bytes). A key read at startup is then
     used by every thread at once, needs no `close`, and has no finalizer. The price is one DER parse
@@ -15123,6 +15120,29 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the name that reaches DNS, `Host:`, SNI and certificate verification is the decoded one.
   Alternative weighed and dropped: keeping an ASCII name's escapes as written (the earlier rule),
   which sent the undecoded name to DNS and let two spellings of one host compare unequal.
+- Settled on the user's delegation 2026-12-05 (branch `sync-handle`): **a Sysl handle on a value
+  held by a `&sync` reference is declared `shared`** — `@sysl("sh.sysl.openssl.Server", shared)`,
+  the word after the Sysl type, beside an optional `named:`, each at most once
+  ([handles](/spec/sysl-bindings/#handles)). The shim holds a shared handle's value by a `&sync`
+  reference, everywhere it names the type, and Sysl checks that against the bindings, refusing a
+  handle without `shared` on a `&sync` value and a `shared` one on an ordinary `&`, with a diagnostic
+  saying which to declare. A shared handle's owner is never checked, at a method, a parameter, a
+  mirror's field, a collection's element or `close()`; handing it to another thread moves nothing.
+  Its object points at a cell, freed only by the finalizer, holding the reference and a count of the
+  uses in flight (two each, one more once closed): every use takes a share of its own under that
+  count, so a `close()` racing a call on another thread never gives the value back under it; `close()`
+  gives it back where no use is in flight, else the last use does. Where no share outlives the call —
+  a mirror's field, a collection's element, a callback's answer — the handle never goes in as a
+  pointer to its value. Alternatives weighed: (1) inferring `&sync` from the Sysl type the bindings
+  name, with no word — Avin's checker never reads Sysl types, and whether the owner is checked is
+  decided while compiling Avin, before the shim is built, so it would have needed a second build of
+  every shim to learn it, and a class's thread rules would change with a binding's Sysl signature
+  rather than with its own declaration; (2) a new keyword or annotation (`@shared class`) — new
+  syntax where the annotation's argument words already carry `named:`, `blocking` and C handles'
+  `shared`; (3) keeping the owner check and only changing the reference type — sound, but useless for
+  the context one server or client shares across threads that motivated it. **Review with the user**:
+  C handles' `shared` has no count of uses in flight, so a `close()` there may race a call on another
+  thread.
 
 ## Proposed
 

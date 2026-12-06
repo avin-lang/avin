@@ -16,7 +16,6 @@ module avin.crypto
 import avin.encoding.{toBase64, fromBase64}
 
 // What a key is.
-@sysl("avincrypto.KeyKind")
 data KeyKind
   // An Ed25519 key (RFC 8032).
   Ed25519Key
@@ -37,7 +36,6 @@ impl Display for KeyKind
 // A signature scheme: the kind of key, the digest, and for RSA the padding. TLS 1.3 and JOSE name the
 // same ones (`ed25519`, `ecdsa_secp256r1_sha256`, `rsa_pss_rsae_sha256`, `rsa_pkcs1_sha256`; EdDSA,
 // ES256, PS256, RS256).
-@sysl("avincrypto.Scheme")
 data SignatureScheme
   // Ed25519, which hashes inside the signature with SHA-512: a 64-byte signature.
   Ed25519
@@ -103,23 +101,72 @@ impl Error for CryptoError
     Unauthentic -> "the message does not authenticate"
     CryptoFailure(text) -> text
 
-// Why the Sysl side refused.
-@sysl("avincrypto.Refusal")
-private data Refusal
-  BadKey(reason: string)
-  Mismatch(reason: string)
-  Unauthentic
-  Failed(message: string)
+// What OpenSSL says went wrong: its verdict on the call, the top of its error queue, and both in words.
+@sysl("sh.sysl.openssl.Error")
+private data Failure(reason: int, code: long, message: string, verify: long)
 
-// The `CryptoError` a refusal is.
-private errorOf(r: Refusal) -> CryptoError = r match
-  BadKey(reason) -> InvalidKey(reason)
-  Mismatch(reason) -> CryptoFailure(reason)
-  Unauthentic -> CryptoError.Unauthentic
-  Failed(message) -> CryptoFailure(message)
+// The `CryptoError` a failed OpenSSL call is.
+private failed(f: Failure) -> CryptoError = CryptoFailure(f.message)
 
-// A key as the Sysl side gives it: its kind and its DER, PKCS#8 or SubjectPublicKeyInfo.
-@sysl("avincrypto.Key")
+// The `CryptoError` a key that could not be read is.
+private unreadable(f: Failure) -> CryptoError = InvalidKey(f.message)
+
+// What OpenSSL says a key is, as OpenSSL names its kinds.
+@sysl("sh.sysl.openssl.KeyKind")
+private data NativeKind
+  Rsa(bits: int)
+  RsaPss(bits: int)
+  EcP256
+  EcP384
+  EcP521
+  Ed25519
+  EcOther(curve: string)
+  Other
+
+// OpenSSL's names for the signature algorithms.
+@sysl("sh.sysl.openssl.Algorithm")
+private data NativeAlgorithm
+  Rs256
+  Rs384
+  Rs512
+  Ps256
+  Ps384
+  Ps512
+  Es256
+  Es384
+  Es512
+  EdDsa
+
+// The algorithm OpenSSL names for a scheme.
+private nativeOf(scheme: SignatureScheme) -> NativeAlgorithm = scheme match
+  Ed25519 -> NativeAlgorithm.EdDsa
+  EcdsaP256Sha256 -> Es256
+  EcdsaP384Sha384 -> Es384
+  RsaPkcs1Sha256 -> Rs256
+  RsaPkcs1Sha384 -> Rs384
+  RsaPkcs1Sha512 -> Rs512
+  RsaPssSha256 -> Ps256
+  RsaPssSha384 -> Ps384
+  RsaPssSha512 -> Ps512
+
+// The smallest and the largest RSA modulus read or made, in bits.
+private val MinRsaBits = 2048
+private val MaxRsaBits = 16384
+
+// A key as the OpenSSL side gives it: kept only while one call uses it.
+@sysl("sh.sysl.openssl.PrivateKey")
+private class NativePrivate
+  kind() -> NativeKind
+  der() -> Result[Vector[byte], Failure]
+  publicKey() -> Result[NativePublic, Failure]
+
+@sysl("sh.sysl.openssl.PublicKey")
+private class NativePublic
+  kind() -> NativeKind
+  der() -> Result[Vector[byte], Failure]
+  raw() -> Result[Vector[byte], Failure]
+
+// A key as this module gives it: its kind and its DER, PKCS#8 or SubjectPublicKeyInfo.
 private data KeyParts(kind: KeyKind, der: Vector[byte])
 
 // A private key: it signs, and it has a public key. Its text shows its kind and nothing of the key;
@@ -129,43 +176,155 @@ opaque type PrivateKey = KeyParts
 // A public key: it checks signatures. Two public keys are equal when they are the same key.
 opaque type PublicKey = KeyParts
 
-@sysl("avincrypto.read_private")
-private readPrivate(der: Vector[byte]) -> Result[KeyParts, Refusal]
+@sysl("sh.sysl.openssl.private_key_der")
+private nativePrivateKey(der: Vector[byte]) -> Result[NativePrivate, Failure]
 
-@sysl("avincrypto.read_public")
-private readPublic(der: Vector[byte]) -> Result[KeyParts, Refusal]
+@sysl("sh.sysl.openssl.public_key_der")
+private nativePublicKey(der: Vector[byte]) -> Result[NativePublic, Failure]
 
-@sysl("avincrypto.public_of")
-private publicOf(der: Vector[byte]) -> Result[KeyParts, Refusal]
+@sysl("sh.sysl.openssl.generate_key", blocking)
+private nativeGenerate(kind: NativeKind) -> Result[NativePrivate, Failure]
 
-@sysl("avincrypto.generate", blocking)
-private generate(kind: KeyKind) -> Result[KeyParts, Refusal]
+@sysl("sh.sysl.openssl.ed25519_private_key")
+private nativeEd25519Private(seed: Vector[byte]) -> Result[NativePrivate, Failure]
 
-@sysl("avincrypto.ed25519_private")
-private ed25519Private(seed: Vector[byte]) -> Result[KeyParts, Refusal]
+@sysl("sh.sysl.openssl.ed25519_public_key")
+private nativeEd25519Public(raw: Vector[byte]) -> Result[NativePublic, Failure]
 
-@sysl("avincrypto.ed25519_public")
-private ed25519Public(raw: Vector[byte]) -> Result[KeyParts, Refusal]
+@sysl("sh.sysl.openssl.sign_der")
+private nativeSign(key: NativePrivate, algorithm: NativeAlgorithm, message: Vector[byte]) -> Result[Vector[byte], Failure]
 
-@sysl("avincrypto.ed25519_raw")
-private ed25519Raw(der: Vector[byte]) -> Result[Vector[byte], Refusal]
+@sysl("sh.sysl.openssl.verify_der")
+private nativeVerify(
+    key: NativePublic,
+    algorithm: NativeAlgorithm,
+    message: Vector[byte],
+    signature: Vector[byte]
+) -> Result[bool, Failure]
 
-@sysl("avincrypto.sign")
-private rawSign(der: Vector[byte], scheme: SignatureScheme, message: Vector[byte]) -> Result[Vector[byte], Refusal]
+@sysl("sh.sysl.openssl.ecdsa_raw")
+private nativeEcdsaFixed(algorithm: NativeAlgorithm, der: Vector[byte]) -> Option[Vector[byte]]
 
-@sysl("avincrypto.verify")
+@sysl("sh.sysl.openssl.ecdsa_der")
+private nativeEcdsaDer(algorithm: NativeAlgorithm, fixed: Vector[byte]) -> Option[Vector[byte]]
+
+// The kind of key `kind` is, or why this module does not read it.
+private kindOf(kind: NativeKind) -> Result[KeyKind, CryptoError] = kind match
+  NativeKind.Ed25519 -> Ok(Ed25519Key)
+  EcP256 -> Ok(EcP256Key)
+  EcP384 -> Ok(EcP384Key)
+  EcP521 -> Err(InvalidKey("the key is on secp521r1, and the elliptic curves read are P-256 and P-384"))
+  EcOther(curve) -> Err(InvalidKey(s"the key is on $curve, and the elliptic curves read are P-256 and P-384"))
+  RsaPss(_) -> Err(InvalidKey("the RSA key is restricted to PSS (RSASSA-PSS); RSA keys are read as rsaEncryption keys"))
+  Rsa(bits) ->
+    if bits < MinRsaBits then Err(InvalidKey(s"the RSA key has $bits bits, under the 2048 read"))
+    else if bits > MaxRsaBits then Err(InvalidKey(s"the RSA key has $bits bits, over the 16384 read"))
+    else Ok(RsaKey(bits))
+  Other -> Err(InvalidKey("the key is of a kind not read: the kinds read are Ed25519, ECDSA over P-256 and P-384, and RSA"))
+
+// The parts of the private key a handle holds, and the handle closed.
+private privateParts(key: NativePrivate) -> Result[KeyParts, CryptoError]
+  val result = kindOf(key.kind()) match
+    Err(e) -> Err(e)
+    Ok(kind) -> key.der() match
+      Err(f) -> Err(failed(f))
+      Ok(der) -> Ok(KeyParts(kind, der))
+  key.close()
+  result
+
+// The parts of the public key a handle holds, and the handle closed.
+private publicParts(key: NativePublic) -> Result[KeyParts, CryptoError]
+  val result = kindOf(key.kind()) match
+    Err(e) -> Err(e)
+    Ok(kind) -> key.der() match
+      Err(f) -> Err(failed(f))
+      Ok(der) -> Ok(KeyParts(kind, der))
+  key.close()
+  result
+
+private readPrivate(der: Vector[byte]) -> Result[KeyParts, CryptoError] =
+  if der.isEmpty then Err(InvalidKey("there are no bytes to read a private key from"))
+  else nativePrivateKey(der) match
+    Err(f) -> Err(unreadable(f))
+    Ok(key) -> privateParts(key)
+
+private readPublic(der: Vector[byte]) -> Result[KeyParts, CryptoError] =
+  if der.isEmpty then Err(InvalidKey("there are no bytes to read a public key from"))
+  else nativePublicKey(der) match
+    Err(f) -> Err(unreadable(f))
+    Ok(key) -> publicParts(key)
+
+private publicOf(der: Vector[byte]) -> Result[KeyParts, CryptoError] = nativePrivateKey(der) match
+  Err(f) -> Err(unreadable(f))
+  Ok(key) ->
+    val half = key.publicKey()
+    key.close()
+    half match
+      Err(f) -> Err(failed(f))
+      Ok(pub) -> publicParts(pub)
+
+private nativeKindOf(kind: KeyKind) -> NativeKind = kind match
+  Ed25519Key -> NativeKind.Ed25519
+  EcP256Key -> EcP256
+  EcP384Key -> EcP384
+  RsaKey(bits) -> Rsa(bits)
+
+private generate(kind: KeyKind) -> Result[KeyParts, CryptoError]
+  kind match
+    RsaKey(bits) ->
+      if bits < MinRsaBits || bits > MaxRsaBits then
+        return Err(InvalidKey(s"an RSA key of $bits bits is not made: the sizes made are 2048 to 16384 bits"))
+    _ -> ()
+  nativeGenerate(nativeKindOf(kind)) match
+    Err(f) -> Err(failed(f))
+    Ok(key) -> privateParts(key)
+
+private ed25519Private(seed: Vector[byte]) -> Result[KeyParts, CryptoError] = nativeEd25519Private(seed) match
+  Err(f) -> Err(unreadable(f))
+  Ok(key) -> privateParts(key)
+
+private ed25519Public(raw: Vector[byte]) -> Result[KeyParts, CryptoError] = nativeEd25519Public(raw) match
+  Err(f) -> Err(unreadable(f))
+  Ok(key) -> publicParts(key)
+
+private ed25519Raw(der: Vector[byte]) -> Result[Vector[byte], CryptoError] = nativePublicKey(der) match
+  Err(f) -> Err(unreadable(f))
+  Ok(key) ->
+    val raw = key.raw()
+    key.close()
+    raw match
+      Err(f) -> Err(failed(f))
+      Ok(bytes) -> Ok(bytes)
+
+private rawSign(der: Vector[byte], scheme: SignatureScheme, message: Vector[byte]) -> Result[Vector[byte], CryptoError] =
+  nativePrivateKey(der) match
+    Err(f) -> Err(unreadable(f))
+    Ok(key) ->
+      val signature = nativeSign(key, nativeOf(scheme), message)
+      key.close()
+      signature match
+        Err(f) -> Err(failed(f))
+        Ok(bytes) -> Ok(bytes)
+
 private rawVerify(
     der: Vector[byte],
     scheme: SignatureScheme,
     message: Vector[byte],
     signature: Vector[byte]
-) -> Result[bool, Refusal]
+) -> Result[bool, CryptoError] = nativePublicKey(der) match
+  Err(f) -> Err(unreadable(f))
+  Ok(key) ->
+    val verdict = nativeVerify(key, nativeOf(scheme), message, signature)
+    key.close()
+    verdict match
+      Err(f) -> Err(failed(f))
+      Ok(b) -> Ok(b)
 
-@sysl("avincrypto.ecdsa_fixed")
-private rawEcdsaFixed(der: Vector[byte], scheme: SignatureScheme) -> Option[Vector[byte]]
+private rawEcdsaFixed(der: Vector[byte], scheme: SignatureScheme) -> Option[Vector[byte]] =
+  nativeEcdsaFixed(nativeOf(scheme), der)
 
-@sysl("avincrypto.ecdsa_der")
-private rawEcdsaDer(fixed: Vector[byte], scheme: SignatureScheme) -> Option[Vector[byte]]
+private rawEcdsaDer(fixed: Vector[byte], scheme: SignatureScheme) -> Option[Vector[byte]] =
+  nativeEcdsaDer(nativeOf(scheme), fixed)
 
 // -- reading and writing keys --------------------------------------------------------------------------
 
@@ -174,12 +333,12 @@ private rawEcdsaDer(fixed: Vector[byte], scheme: SignatureScheme) -> Option[Vect
 // not sign with.
 privateKeyFromDer(der: Vector[byte]) -> Result[PrivateKey, CryptoError] = readPrivate(der) match
   Ok(parts) -> Ok(PrivateKey(parts))
-  Err(r) -> Err(errorOf(r))
+  Err(r) -> Err(r)
 
 // The public key in `der`, a SubjectPublicKeyInfo (`BEGIN PUBLIC KEY` in PEM), and nothing after it.
 publicKeyFromDer(der: Vector[byte]) -> Result[PublicKey, CryptoError] = readPublic(der) match
   Ok(parts) -> Ok(PublicKey(parts))
-  Err(r) -> Err(errorOf(r))
+  Err(r) -> Err(r)
 
 // The private key in PEM text: the first `PRIVATE KEY`, `RSA PRIVATE KEY` or `EC PRIVATE KEY` block,
 // with any text around it, other blocks included (the `EC PARAMETERS` some tools write first). An
@@ -201,17 +360,17 @@ publicKeyFromPem(pem: string) -> Result[PublicKey, CryptoError] =
 // made, the collector carries on for the program's other threads.
 generatePrivateKey(kind: KeyKind) -> PrivateKey = generate(kind) match
   Ok(parts) -> PrivateKey(parts)
-  Err(r) -> fail(s"generatePrivateKey: ${errorOf(r).message}")
+  Err(r) -> fail(s"generatePrivateKey: ${r.message}")
 
 // The Ed25519 private key whose 32-byte seed (RFC 8032's private key) is `seed`.
 ed25519PrivateKey(seed: Vector[byte]) -> Result[PrivateKey, CryptoError] = ed25519Private(seed) match
   Ok(parts) -> Ok(PrivateKey(parts))
-  Err(r) -> Err(errorOf(r))
+  Err(r) -> Err(r)
 
 // The Ed25519 public key whose 32-byte encoding (RFC 8032's, a JWK's `x`) is `raw`.
 ed25519PublicKey(raw: Vector[byte]) -> Result[PublicKey, CryptoError] = ed25519Public(raw) match
   Ok(parts) -> Ok(PublicKey(parts))
-  Err(r) -> Err(errorOf(r))
+  Err(r) -> Err(r)
 
 // The body of the first PEM block in `text` whose label is one of `labels`, decoded. A block labelled
 // `encrypted`, met before one of `labels`, or a body with RFC 1421 headers (`Proc-Type`), is refused
@@ -258,7 +417,7 @@ impl PrivateKey
   // The key's public half.
   publicKey -> PublicKey = publicOf(repr.der) match
     Ok(parts) -> PublicKey(parts)
-    Err(r) -> fail(s"PrivateKey.publicKey: ${errorOf(r).message}")
+    Err(r) -> fail(s"PrivateKey.publicKey: ${r.message}")
 
   // The key as PKCS#8 DER, the private key itself in the clear.
   toDer() -> Vector[byte] = repr.der
@@ -275,7 +434,7 @@ impl PrivateKey
     if !scheme.fits(repr.kind) then return Err(KeyMismatch(repr.kind, scheme))
     rawSign(repr.der, scheme, message) match
       Ok(signature) -> Ok(signature)
-      Err(r) -> Err(errorOf(r))
+      Err(r) -> Err(r)
 
   // The signature over the UTF-8 bytes of `message`.
   sign(scheme: SignatureScheme, message: string) -> Result[Vector[byte], CryptoError] = sign(scheme, message.bytes)
@@ -309,7 +468,7 @@ impl PublicKey
     if !scheme.fits(repr.kind) then return Err(KeyMismatch(repr.kind, scheme))
     rawVerify(repr.der, scheme, message, signature) match
       Ok(verdict) -> Ok(verdict)
-      Err(r) -> Err(errorOf(r))
+      Err(r) -> Err(r)
 
   // Whether `signature` is this key's signature over the UTF-8 bytes of `message`.
   verify(scheme: SignatureScheme, message: string, signature: Vector[byte]) -> Result[bool, CryptoError] =

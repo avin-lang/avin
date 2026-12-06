@@ -20,8 +20,9 @@ class Avin < Formula
   # LLVM's archiver with it.
   depends_on "sysl-lang/tap/sysl"
 
-  # TLS -- `avin.net.tls` and `https` in `avin.net.http` -- binds the Sysl package `openssl`, which
-  # links the machine's OpenSSL, found by pkg-config, and trusts its certificate store.
+  # TLS -- `avin.net.tls` and `https` in `avin.net.http` -- and `avin.crypto`'s signing and sealing
+  # bind the Sysl package `openssl`, which links the machine's OpenSSL, found by pkg-config, and
+  # trusts its certificate store.
   depends_on "openssl@3"
 
   # `avin.compress` links the system zlib. macOS ships one; Linux takes it from here.

@@ -563,6 +563,40 @@ parseBigInt(s: string) -> Option[BigInt]
   keeps its handles from one message to the next whichever thread runs it. The check is one compare
   of two words, the handle's owner and the running code's, which the runtime sets when it starts
   running something else.
+- **A `shared` handle has no owner.** A Sysl value that every thread may use at once is held by a
+  `&sync` reference, whose count is atomic, and its handle says so with the word `shared` after the
+  Sysl type ([decided](/spec/decisions/#settled)):
+
+  ```avin
+  @sysl("sh.sysl.openssl.Server", shared)
+  class TlsServer
+
+  @sysl("sh.sysl.openssl.server")
+  tlsServer(certificate: Array[byte], key: Array[byte]) -> Result[TlsServer, TlsError]
+  ```
+
+  Its owner is never checked, so any thread may call its methods, pass it to a binding or close it,
+  and handing it to another thread hands nothing over. A shared handle is everything else a handle
+  is: made only by a binding, alone, in an `Option`, a `Result`, a tuple or a collection, or by its own
+  method; passed to Sysl as a receiver, a parameter, an element of a collection, a mirror's field or a
+  callback's answer; compared by identity; given back by `close()` or its finalizer. Each use takes a
+  share of the reference for itself, so a `close()` on another thread at the same moment never gives
+  the value back under a call: `close()` gives it back at once where no call is using it, and
+  otherwise the last such call does as it returns. A use begun once the handle is closed stops the
+  program, as on any handle; closing it again does nothing. A shared handle goes into Sysl as its
+  `&sync` reference, a copy of its value, or, as a binding's own parameter or the receiver of its
+  method, a pointer to the value; a mirror's field, an element of a collection or a callback's answer
+  never goes as a pointer, since no share outlives the call there.
+
+  Sysl checks the word against the value: a handle without `shared` on a value Sysl holds by a
+  `&sync`, or a `shared` one on a value it holds by an ordinary `&`, is refused at the class:
+
+  ```text
+  error: the Sysl handle `TlsServer` does not match `sh.sysl.openssl.Server`: Sysl holds `sh.sysl.openssl.Server` by a `&sync` reference, whose count is atomic, and the handle holds an ordinary `&`: declare it `shared`, as in `@sysl("sh.sysl.openssl.Server", shared)`
+  ```
+
+  Only `shared` lifts the owner: an ordinary handle keeps every rule above, whichever threads a
+  shared handle beside it reaches.
 - **A trap names the handle by its class**, unless the class's `@sysl` gives it another name after
   the Sysl type, `named: "Name"`, a type's name ([proposed](/spec/decisions/#proposed)). A library
   value that keeps a handle only to carry its owner names the handle for itself, so the trap names
