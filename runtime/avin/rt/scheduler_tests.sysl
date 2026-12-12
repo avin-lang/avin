@@ -1190,6 +1190,47 @@ worker_keeps_stacks()
     assert(worker_stacks_taken.load() > taken)
     assert(trims_skipped.load() > skipped)
 
+@test("threads that park on a lock high on stacks they never used deeply are not listed for the monitor, and none is trimmed")
+shallow_parks_are_not_listed()
+    val me = thread_attach()
+    with_joints(me)
+    storm.lock = lock_new(me)
+    joints.slots[63] = storm.lock
+    val listed = trim_listings.load()
+    val trimmed = stacks_trimmed.load()
+    for round in 0..<5
+        storm.count = 0
+        storm.done.store(0)
+        start_n(me, 60, &storm_body, ptr_cast(&storm))
+        join_n(me, 60)
+        assert_eq(storm.count, 12000u64)
+    assert_eq(trim_listings.load(), listed)
+    assert_eq(stacks_trimmed.load(), trimmed)
+    joints.slots[63] = null
+    without_joints(me)
+    thread_detach(me)
+
+@test("a thread is given its stack by the worker that first runs it: threads started from a thread that is no worker, round after round, reserve no more stacks than threads run at once")
+stacks_are_given_at_first_run()
+    counting.runs.store(0)
+    val me = thread_attach()
+    with_joints(me)
+    // One round fills the workers' own stacks.
+    start_n(me, 60, &count_run, ptr_cast(&counting))
+    join_n(me, 60)
+    val reserved = stacks_reserved.load()
+    val taken = worker_stacks_taken.load()
+    for round in 0..<20
+        start_n(me, 60, &count_run, ptr_cast(&counting))
+        join_n(me, 60)
+    without_joints(me)
+    thread_detach(me)
+    assert_eq(counting.runs.load(), 1260u32)
+    // Every thread ran on a stack its worker kept or shared, though the thread that started them
+    // keeps none: a worker reserves one only where it has run none before.
+    assert(stacks_reserved.load() - reserved <= 64)
+    assert(worker_stacks_taken.load() - taken >= 1200 - 64)
+
 @test("a new stack's marker words commit no page its thread's first frames would not: they lie in the page under its top wherever a page holds the kept bytes")
 marker_words_commit_no_second_page()
     for size in [LeastStack, 65536 * 4, 1048576]

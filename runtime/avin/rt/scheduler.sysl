@@ -114,6 +114,11 @@ struct Lwt
     trim_next: *Lwt
     /** Whether the thread is pinned to the main thread: it runs there only, on the main scheduler. */
     pinned: bool
+    /** How large a stack the thread asked for: it is given one when a worker first runs it, and
+     * `low` is null until then. */
+    stack_size: usize
+    /** Where its stack's marker words are (`kept_base`), or 0 while it has no stack. */
+    kept: usize
 
 @assert(offsetof(Lwt, context) == 0, "a lightweight thread's context is the start of its storage")
 @assert(offsetof(Lwt, run) == offsetof(Lwt, root) + sizeof(Frame), "a frame's slots follow its header")
@@ -257,7 +262,7 @@ runs_lightweight(ctx: *Context) -> bool = ctx.carrier != null && ctx.carrier.wor
 
 /** Starts a lightweight thread, `p`, which is attached and safe: makes it ready. */
 start_lightweight(p: *Lwt)
-    roster.lock_raw()
+    lock_briefly(&roster)
     lwts_started += 1
     p.id = lwts_started
     p.all_prev = last_lwt
@@ -389,10 +394,30 @@ private pause_micros(us: long)
     val until = now_micros() + us
     while now_micros() < until do ()
 
+/** How many times a thread tries for `sched` before it sleeps for it, where it wants it only to link
+ * or unlink a thread on the shared queue. */
+private const QueueSpins: u32 = 64
+
+// Takes `sched` for a few instructions' work on the shared queue. The lock is held as briefly by
+// nearly every thread that takes it, so one that finds it busy tries again a few times before it
+// sleeps: a sleep and the wake that ends it cost far more than the wait they spare.
+private lock_queue() = lock_briefly(&sched)
+
+// Takes `m` as `lock_queue` takes `sched`: `roster` is held as briefly, by every thread that starts or ends.
+private lock_briefly(m: *Mutex[unit])
+    var tries: u32 = 0
+    while tries < QueueSpins
+        m.try_lock_raw() match
+            Some(_) -> return
+            None -> ()
+        spin_hint()
+        tries += 1
+    m.lock_raw()
+
 // Puts `p` at the back of the shared queue.
 private put_shared(p: *Lwt)
     p.next = null
-    sched.lock_raw()
+    lock_queue()
     if shared_tail == null then shared_head = p else shared_tail.next = p
     shared_tail = p
     _ = shared_len.add(1)
@@ -428,7 +453,7 @@ private spill(k: *Carrier, p: *Lwt, h: u32) -> bool
     val last = lwt_at(batch[usize(n - 1)])
     last.next = p
     p.next = null
-    sched.lock_raw()
+    lock_queue()
     if shared_tail == null then shared_head = first else shared_tail.next = first
     shared_tail = p
     _ = shared_len.add(u64(n) + 1)
@@ -448,7 +473,7 @@ private take_local(k: *Carrier) -> *Lwt
 // On `k`'s own thread: takes the oldest thread on the shared queue, or null, and with it into `k`'s
 // ring, where `more` and the ring is empty, `k`'s share of the rest, at most half a ring.
 private take_shared(k: *Carrier, more: bool) -> *Lwt
-    sched.lock_raw()
+    lock_queue()
     val p = shared_head
     if p == null
         sched.unlock_raw()
@@ -641,7 +666,7 @@ private work_loop(started: *Atomic[u64]) -> unit
 // Gives back the storage of `p`, which has ended: it goes once nothing can find it among the threads
 // started.
 private retire(p: *Lwt)
-    roster.lock_raw()
+    lock_briefly(&roster)
     forget_lwt(p)
     roster.unlock_raw()
     p.me = None
@@ -798,6 +823,7 @@ private run_on(k: *Carrier, p: *Lwt, back: *Context) -> *Lwt
     k.busy.store(1)
     if monitor_resting.load() != 0 then wake_monitor()
     set_current(&p.context)
+    if p.low == null then first_stack(k, p)
     use_stack_guard(p.low)
     fiber.switch(&k.home, &p.fiber)
     use_stack_guard(k.own_low)
@@ -809,7 +835,7 @@ private run_on(k: *Carrier, p: *Lwt, back: *Context) -> *Lwt
         // Listed for the monitor to trim its stack before anything can wake it, so the thread cannot
         // have ended, and its storage gone, by the time it is on the list.
         p.settled.store(1)
-        if p.trim_listed.load() == 0 then list_for_trim(p)
+        if p.trim_listed.load() == 0 && !parked_shallow(p) then list_for_trim(p)
         // A thread already cancelled when it parks in a cancellable wait is made ready at once, its
         // wait ended as cancelled, with no timer set. Otherwise its timer is set before anything can
         // end the wait: under the guard of what it waits on, and, in a cancellable wait, under the
@@ -1446,9 +1472,12 @@ private take_fitting(kept: *Buf[&fiber.Stack], size: usize) -> Option[&fiber.Sta
     None
 
 /** A stack of at least `size` bytes, or `None` where the system refuses one. */
-take_stack(size: usize) -> Option[&fiber.Stack]
-    val k = current_worker()
-    if k != null
+take_stack(size: usize) -> Option[&fiber.Stack] = stack_for(current_worker(), size)
+
+// A stack of at least `size` bytes for a thread on `k`'s own thread, or on a thread with no stacks
+// of its own where `k` is null.
+private stack_for(k: *Carrier, size: usize) -> Option[&fiber.Stack]
+    if k != null && k.queues
         take_fitting(&k.stacks, size) match
             Some(s) ->
                 _ = worker_stacks_taken.add(1)
@@ -1462,9 +1491,27 @@ take_stack(size: usize) -> Option[&fiber.Stack]
         None -> ()
     fiber.Stack.reserve(size) match
         Ok(s) ->
+            _ = stacks_reserved.add(1)
             mark_kept(s.high())
             Some(s)
         Err(_) -> None
+
+// Gives `p`, about to run for the first time on `k`, its stack and the fiber that begins on it. A
+// thread has no stack until a worker first runs it, so threads started faster than they are run wait
+// as their records alone, and the stack usually comes from the worker's own, with no lock. Where the
+// system refuses a stack the program stops at once: no thread is left to report it from.
+private first_stack(k: *Carrier, p: *Lwt)
+    val st = stack_for(k, p.stack_size) match
+        Some(st) -> st
+        None ->
+            eprints("avin: cannot start a thread: the system refused one\n")
+            trap()
+    // A stack kept from an ended thread may be larger than this one asked for, so its own bounds,
+    // not the size asked for, say where it ends.
+    p.low = st.low()
+    p.fiber = fiber.Context.start(st, &lwt_entry, p)
+    p.kept = kept_base(st.high())
+    p.stack = Some(st)
 
 // Keeps the stack of `p`, a thread that has ended on `k`, for another: among `k`'s own while those
 // are few, else among the shared ones while those are few. A stack's count is not atomic, so once one
@@ -1545,6 +1592,11 @@ extern "avin_rt_stack_here" stack_here() -> *u8
 private const MarkWords: usize = 32
 private const Mark: usize = 0x6b65707462656c6f
 
+/** How many times a parked thread has been listed for the monitor to trim. */
+var trim_listings: Atomic[u64] = Atomic(0)
+/** How many stacks have been reserved from the system. */
+var stacks_reserved: Atomic[u64] = Atomic(0)
+
 /** How many trims of a stack the marker words have saved. */
 var trims_skipped: Atomic[u64] = Atomic(0)
 
@@ -1556,12 +1608,22 @@ private mark_at(base: usize)
 
 // Whether the marker words from `base` up are as `mark_at` wrote them.
 private intact_at(base: usize) -> bool
+    if !marks_at(base) then return false
+    _ = trims_skipped.add(1)
+    true
+
+private marks_at(base: usize) -> bool
     for i in 0..<MarkWords
         val w: *usize = ptr_cast(base + i * 8)
         if *w != Mark
             return false
-    _ = trims_skipped.add(1)
     true
+
+// Whether `p`, which has just parked, stands within the kept pages of a stack it has never used
+// below them: nothing of it could be given back, so it is not listed for the monitor at all, and a
+// thread that only passes values back and forth parks with no lock taken.
+private parked_shallow(p: *Lwt) -> bool =
+    p.kept != 0 && usize(p.park_top) >= p.kept + MarkWords * 8 && marks_at(p.kept)
 
 /** Where the marker words of a whole stack whose top is `top` are: the low edge of the pages kept
  * for it, which begin at the first page boundary at or above `TrimKeep` below the top. A stack's top
@@ -1600,6 +1662,7 @@ private release_below(low: *u8, top: *u8, keep: usize)
 
 // Puts `p`, parked and not listed, at the back of the list, and wakes the monitor if it rests.
 private list_for_trim(p: *Lwt)
+    _ = trim_listings.add(1)
     trim_lock.lock()
     append_trim(p)
     p.trim_listed.store(1)
