@@ -184,7 +184,13 @@ ready. What a program can rely on:
   its worker at its next safepoint poll, which compiled code makes on every back edge of a loop and
   before every call that may recur, and goes to the back of the ready queue. A thread that computes
   without ever waiting therefore shares its processor rather than holding it, even in a tight loop
-  that calls nothing, and a thread that does not overrun its slice pays nothing for it.
+  that calls nothing, and a thread that does not overrun its slice pays nothing for it. Every loop
+  form, `for` over anything, a comprehension, a library combinator, and recursion of every kind,
+  direct, mutual, through a trait or a function value, and generic, reaches such a poll. Three
+  things run between polls: a binding to Sysl or C that is not declared `blocking`, which holds its
+  worker until it returns; one runtime operation on a large value, such as copying an array, which
+  takes time bounded by the value's size; and a thread [pinned to the main
+  thread](#pinned-to-the-main-thread), which is never sliced.
 - **A call that blocks its operating system thread does not starve the others.** A Sysl binding
   [declared `blocking`](/spec/sysl-bindings/#calls-that-wait) or a wait for a `lazy val` being
   initialized elsewhere holds the worker it runs on, but once such a call has held its worker

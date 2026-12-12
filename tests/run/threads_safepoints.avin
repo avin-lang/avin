@@ -1,0 +1,197 @@
+// expect: exit 0
+// env: AVIN_GC_STRESS=0
+// Every construct that can run for unbounded time reaches a safepoint poll, so a thread spinning in it
+// gives up its worker once it has overrun its slice while another thread is ready. For each
+// construct, twice as many threads as processors, plus two, spin in it until told to stop, allocating
+// nothing and making no call that waits, so every worker is held by one; then a thread started after
+// them plays eight rounds with the main thread, and every round must come back within a second (at
+// about 10 ms a slice it takes a few tens of milliseconds). A construct with no poll would hold its
+// workers for ever: the round would time out and the line would say so.
+import avin.threads.{Atomic, Channel, spawn}
+import avin.process
+import avin.time
+
+// The loop statements.
+
+whileLoop(stop: Atomic[bool]) -> long
+  var n: long = 0
+  while !stop.load() do n += 1
+  n
+
+loopBreak(stop: Atomic[bool]) -> long
+  var n: long = 0
+  loop
+    if stop.load() then break
+    n += 1
+  n
+
+doWhile(stop: Atomic[bool]) -> long
+  var n: long = 0
+  do n += 1 while !stop.load()
+  n
+
+// The inner loop never ends on its own; the outer one only runs again once it has.
+nested(stop: Atomic[bool]) -> long
+  var n: long = 0
+  while !stop.load()
+    while !stop.load() do n += 1
+  n
+
+whileContinue(stop: Atomic[bool]) -> long
+  var n: long = 0
+  while !stop.load()
+    n += 1
+    if n % 2 == 0 then continue
+    n += 2
+  n
+
+// `for` over a range, with the default step and another, and over an iterator that never ends.
+
+forRange(stop: Atomic[bool]) -> long
+  val end: long = 1000000000000000000
+  var n: long = 0
+  for i in long(0) ..< end
+    if stop.load() then break
+    n += i % 3
+  n
+
+forRangeBy(stop: Atomic[bool]) -> long
+  val end: long = 1000000000000000000
+  var n: long = 0
+  for i in end .. long(0) by -7
+    if stop.load() then break
+    n += i % 3
+  n
+
+class Forever(private var n: long): Iterator[long]
+  override hasNext() -> bool = true
+  override next() -> long
+    n += 1
+    n
+
+forIterator(stop: Atomic[bool]) -> long
+  var n: long = 0
+  for x in Forever(0)
+    if stop.load() then break
+    n += x % 3
+  n
+
+// A comprehension over that iterator, which is lazy, and library combinators taking closures.
+
+comprehension(stop: Atomic[bool]) -> long
+  val odd = for x in Forever(0) if x % 2 == 1 yield x * 3
+  var n: long = 0
+  for x in odd
+    if stop.load() then break
+    n += x % 5
+  n
+
+combinators(stop: Atomic[bool]) -> long =
+  Forever(0).map(x -> x * 2).filter(x -> x % 3 != 0).find(_ -> stop.load()).getOrElse(-1)
+
+rangeExists(stop: Atomic[bool]) -> long =
+  val end: long = 1000000000000000000
+  if (long(0) ..< end).exists(_ -> stop.load()) then 1 else 0
+
+// Recursion with no loop at all: tail calls of a function to itself and between two, through a
+// function value, through a trait, and a call tree with 2^62 leaves, each level a plain call.
+
+selfTail(stop: Atomic[bool], n: long) -> long = if stop.load() then n else selfTail(stop, n + 1)
+
+mutualPing(stop: Atomic[bool], n: long) -> long = if stop.load() then n else mutualPong(stop, n + 1)
+mutualPong(stop: Atomic[bool], n: long) -> long = if stop.load() then n else mutualPing(stop, n + 1)
+
+data Hop(run: (Hop, Atomic[bool], long) -> long)
+
+throughValue(stop: Atomic[bool]) -> long
+  val hop = Hop((me, s, n) -> if s.load() then n else me.run(me, s, n + 1))
+  hop.run(hop, stop, 0)
+
+// A lambda that captures a `var` keeps a frame per call even in tail position, so this one recurses
+// as a call tree, each level reaching the next through the variable.
+capturedVar(stop: Atomic[bool]) -> long
+  var step: (int) -> long = d -> 1
+  step = d -> if d == 0 || stop.load() then 1 else step(d - 1) + step(d - 1)
+  step(62)
+
+trait Walker
+  walk(stop: Atomic[bool], n: long) -> long
+
+class Left: Walker
+  override walk(stop: Atomic[bool], n: long) -> long = if stop.load() then n else stride(Right(), stop, n + 1)
+
+class Right: Walker
+  override walk(stop: Atomic[bool], n: long) -> long = if stop.load() then n else stride(Left(), stop, n + 1)
+
+stride(w: Walker, stop: Atomic[bool], n: long) -> long = w.walk(stop, n)
+
+tree(stop: Atomic[bool], depth: int) -> long =
+  if depth == 0 || stop.load() then 1 else tree(stop, depth - 1) + tree(stop, depth - 1)
+
+// The same tree, each level reaching the next only through a function value.
+treeVia(stop: Atomic[bool], depth: int, f: (Atomic[bool], int) -> long) -> long =
+  if depth == 0 || stop.load() then 1 else f(stop, depth - 1) + f(stop, depth - 1)
+
+treeHop(stop: Atomic[bool], depth: int) -> long = treeVia(stop, depth, treeHop)
+
+// Generic instances: a loop, and a tail recursion, in a function made for each type it is used at.
+
+genericLoop[T](stop: Atomic[bool], x: T, same: (T, T) -> bool) -> long
+  var n: long = 0
+  while !stop.load()
+    if same(x, x) then n += 1
+  n
+
+genericTail[T](stop: Atomic[bool], x: T, n: long) -> long = if stop.load() then n else genericTail(stop, x, n + 1)
+
+// Starts the spinners, each running `spin`, plays eight rounds with a thread started after them, and
+// stops them.
+contend(name: string, @sendable spin: (Atomic[bool]) -> long) -> string
+  val stop = Atomic(false)
+  val spinners = (0 ..< 2 * process.processors() + 2).map(_ -> spawn(() -> spin(stop))).toVector
+  val ping = Channel[int]()
+  val pong = Channel[int]()
+  val player = spawn(() ->
+    for n in ping do pong.send(n + 1)
+    "played")
+  var rounds = 0
+  var stalled = false
+  while rounds < 8 && !stalled
+    ping.send(rounds)
+    pong.receive(time.seconds(1)) match
+      Some(_) -> rounds += 1
+      None -> stalled = true
+  stop.store(true)
+  ping.close()
+  val played = player.join()
+  val ended = spinners.map(t -> t.join()).forall(n -> n >= 0)
+  if stalled then s"$name: stalled after $rounds rounds" else s"$name: $played $rounds rounds, spinners ended $ended"
+
+main() -> int
+  println(contend("while", whileLoop))
+  println(contend("loop", loopBreak))
+  println(contend("do while", doWhile))
+  println(contend("nested while", nested))
+  println(contend("while with continue", whileContinue))
+  println(contend("for over a range", forRange))
+  println(contend("for over a range by a step", forRangeBy))
+  println(contend("for over an iterator", forIterator))
+  println(contend("for comprehension", comprehension))
+  println(contend("iterator combinators", combinators))
+  println(contend("range exists", rangeExists))
+  println(contend("tail call to itself", s -> selfTail(s, 0)))
+  println(contend("mutual tail calls", s -> mutualPing(s, 0)))
+  println(contend("tail calls through a function value", throughValue))
+  println(contend("call tree through a captured var", capturedVar))
+  println(contend("tail calls through a trait", s -> stride(Left(), s, 0)))
+  println(contend("call tree", s -> tree(s, 62)))
+  println(contend("call tree through a function value", s -> treeHop(s, 62)))
+  println(contend("lambda body loop", s ->
+    var n: long = 0
+    while !s.load() do n += 1
+    n))
+  println(contend("generic loop at int", s -> genericLoop(s, 7, (a: int, b: int) -> a == b)))
+  println(contend("generic loop at string", s -> genericLoop(s, "x", (a: string, b: string) -> a == b)))
+  println(contend("generic tail call at int", s -> genericTail(s, 7, 0)))
+  println(contend("generic tail call at string", s -> genericTail(s, "x", 0)))
+  0
