@@ -4362,7 +4362,9 @@ group, finds no `User`.
 server make themselves for an error status: `Router(routes, errors)` its `404` and `405`, and
 `http.serve(…, errors)` every status of the table below. The status sent is the one given, whatever
 the page answered, and a `405` still carries its `Allow` header. `http.plainError`, the default, answers the
-status's reason phrase as plain text.
+status's reason phrase as plain text. `http.rendered(page, status)` is that rendering, the page's headers
+and body under `status` and its reason phrase, for code that answers an error status of its own as
+the router and the server do; `http.isTail(part)` answers whether a pattern's segment is a `*name`.
 
 **What a middleware sees of a request.** `request.remote: Option[string]` is the client's IP address,
 written numerically without its port (`127.0.0.1`, `::1`), over TCP and over TLS alike; `None` for a
