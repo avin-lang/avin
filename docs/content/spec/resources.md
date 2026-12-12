@@ -95,7 +95,8 @@ is refused.
   binding as any block is, and **kept by C for as long as C likes**: a font's bytes handed to
   FreeType's `FT_New_Memory_Face` outlive every Avin object. Each call answers a new block over the
   same memory, owned by the code that called, as any block is.
-- **A resource's block is read-only.** `update`, `fill` and `write` on it stop the program:
+- **A resource's block is read-only.** `update`, `fill` and `write` on it stop the program, whatever
+  they would write, a `fill` of no bytes too:
 
   ```text
   avin: trap: the `ByteBlock` of an embedded resource is read-only at main.avin:7:3
@@ -119,9 +120,9 @@ is refused.
 
 ## How the build keeps them
 
-**The resources never pass through the compiler.** The driver writes a small text for the
-assembler, naming each file by its absolute path (`.incbin`) and holding the table of names,
-addresses and lengths, sorted by name, and clang assembles it into one object for the program,
+**The resources never pass through the compiler.** The driver writes a small C file whose assembly
+names each file by its absolute path (`.incbin`) and has the assembler measure its length, with the
+table of names and addresses, sorted by name, and clang makes one object of it for the program,
 linked with it. The bytes go into the read-only data of the executable (`__TEXT,__const` on macOS,
 `.rodata` on Linux), each resource aligned to 16 bytes and followed by a zero byte that is not part
 of it. The object registers its table with the runtime before `main`; a program with no resources
@@ -131,7 +132,9 @@ links no such object and pays nothing.
   hash of its bytes, the machine, the compiler's version and `clang --version`. A build whose
   resources are unchanged finds the object and assembles nothing, whatever else changed; an edited,
   added or removed file changes the key and is assembled anew, which takes clang milliseconds per
-  megabyte. Two programs embedding the same files share one object.
+  megabyte. Two programs embedding the same files share one object. A file edited while the object
+  is being assembled stops the build, naming it, rather than leave an object whose bytes its key
+  does not name.
 - **The build is reproducible**: the order is the names' byte order, and nothing of a file but its
   name and bytes is kept: no time, owner, mode or absolute path.
 - **`avin run` and `avin test` build the program again when a resource changes**: a resource's
@@ -141,8 +144,9 @@ links no such object and pays nothing.
   them**, a path that is not there or a symbolic link, and embed nothing. Resource names are
   strings: a name the program asks for and no package holds is `None` when it runs, not an error of
   the build, since which packages are present is the program's to decide.
-- **The build's log of its phases** has a line `phase=resources`, with the number of files, their
-  bytes, and whether the object was assembled or found.
+- **The build's log of its phases** has, for a program with resources, a line `phase=resources`
+  with the number of files, their bytes, and whether the object was assembled or found
+  (`files=12 bytes=3483921 assembled=0`).
 - **Under [`avin vendor`](/spec/packages/#vendoring) and for a fetched package** the resources are
   files of the package like any other, covered by its hash in `avin.sum`.
 

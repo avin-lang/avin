@@ -15178,9 +15178,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `<package>/<path>`, so two packages cannot collide. `bytes(name)` answers an `Option[ByteBlock]`
   over the executable's own read-only memory, which C may keep for the life of the process and
   whose writes stop the program; `text`, `size`, `exists` and `list(prefix)` complete the module.
-  The driver writes an assembler text of `.incbin` lines and a sorted table, clang assembles it
-  into one object kept in the build cache by a key over the names and the hashes of the bytes, and
-  the object registers its table with the runtime before `main`. Alternatives weighed: (1) byte
+  The driver writes a C file whose assembly holds the `.incbin` lines and the lengths the assembler
+  measures, with a sorted table, clang makes of it one object kept in the build cache by a key over
+  the names and the hashes of the bytes, and the object registers its table with the runtime before
+  `main`. Decided while building: every write to a resource's block traps, a `fill` of no bytes
+  included, so the rule has no case to remember; the build's log has its `phase=resources` line only
+  for a program with resources, so a program without them logs the phases it always did; a file
+  edited while the object is assembled stops the build, since the assembler reads the file after
+  the key has hashed it; and the object is assembled from a file named by its key, so it is the same
+  bytes wherever it is built. The section names for Linux (`.rodata`) are written and not yet run
+  there. Alternatives weighed: (1) byte
   arrays as source literals, as the regex tables are — the compiler would read megabytes on every
   build, and the bytes would be copied into the collected heap; (2) a new class for constant
   memory, passed only where a prototype says `const` — the most exact types, but a third kind of C
