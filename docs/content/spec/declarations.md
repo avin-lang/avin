@@ -2065,6 +2065,17 @@ past its limit is stopped and fails, reading `timed out after Ns`. An ignored te
 its reason, `skip  name  ignored: why`, starts no process, runs none of its module's hooks and fails
 nothing; the summary counts it, `3 passed, 1 failed, 1 ignored`.
 
+Only the description names a test. The text `should_trap` carries is what the trap must print, and
+the text `ignore` carries is a reason: neither is a name, whatever else the annotation holds. So
+every test, passing, failing or ignored, is listed by its description when it has one and by its
+function's name when it has none, and a filter looks in those and never in that text:
+
+| written above `pastTheEnd()` | listed as |
+|---|---|
+| `@test("stops past the end", should_trap: "index out of range")` | `stops past the end` |
+| `@test(should_trap: "index out of range")` | `pastTheEnd` |
+| `@test(should_trap)`, `@test(timeout: 5)`, `@test(ignore: "why")` | `pastTheEnd` |
+
 `avin test <program> <filter>` runs only the tests the filter selects. A filter selects a test when
 the filter's text is found in any of three places:
 
