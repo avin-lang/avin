@@ -15280,6 +15280,181 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   for ever on a blocking call that is itself waiting on this thread, and it still leaves the calls
   that start afterwards to be refused. No binding in the library or the tests consumes a shared
   handle. Tests: `tests/reject/c_shared_consumes.avin`.
+- Settled on the user's delegation 2026-12-12 (branch `embed`): **a package embeds files in the
+  program by naming them in `resources`, and `avin.resources` reads them in place**
+  ([embedded resources](/spec/resources/)). The manifest names files, directories (whole trees) and
+  `*` patterns, relative to the package, with symbolic links, `..` and absolute paths refused;
+  `test-resources` are embedded in the package's own tests alone. A resource's name is
+  `<package>/<path>`, so two packages cannot collide. `bytes(name)` answers an `Option[ByteBlock]`
+  over the executable's own read-only memory, which C may keep for the life of the process and
+  whose writes stop the program; `text`, `size`, `exists` and `list(prefix)` complete the module.
+  The driver writes a C file whose assembly holds the `.incbin` lines and the lengths the assembler
+  measures, with a sorted table, clang makes of it one object kept in the build cache by a key over
+  the names and the hashes of the bytes, and the object registers its table with the runtime before
+  `main`. Decided while building: every write to a resource's block traps, a `fill` of no bytes
+  included, so the rule has no case to remember; the build's log has its `phase=resources` line only
+  for a program with resources, so a program without them logs the phases it always did; a file
+  edited while the object is assembled stops the build, since the assembler reads the file after
+  the key has hashed it; and the object is assembled from a file named by its key, so it is the same
+  bytes wherever it is built. The section names for Linux (`.rodata`) are written and not yet run
+  there. Alternatives weighed: (1) byte
+  arrays as source literals, as the regex tables are — the compiler would read megabytes on every
+  build, and the bytes would be copied into the collected heap; (2) a new class for constant
+  memory, passed only where a prototype says `const` — the most exact types, but a third kind of C
+  memory through every rule of the C bindings, for one maker of such memory; a read-only
+  `ByteBlock` keeps one kind and stops a write where it happens; (3) a `ByteView`, read-only by its
+  type — a view is never passed back to C, so FreeType could not keep a font without a copy;
+  (4) writable data, so a block's writes work — two threads' blocks over one resource would write
+  the same memory unchecked, and a resource would no longer be what the package shipped; (5) names
+  without the package, resolved by the package of the calling code — shorter, but it needs the
+  compiler to know the caller's package at each call, and a program could not read a dependency's
+  resource by saying whose it is; (6) one object for each package, shared between programs —
+  assembling is milliseconds, and one table keeps the lookup a single binary search; (7) following
+  symbolic links that stay inside the package — a checkout on a machine without them holds
+  different bytes. Review with the user.
+- Settled on the user's delegation 2026-12-12 (branch `c-kept-handles`): **`close()` on a C handle
+  another handle keeps as its Avin object closes it to the program and gives nothing back; the C
+  object goes back when the last keeper lets go, after that keeper's own**
+  ([handles](/spec/c-bindings/#closing-a-handle-another-keeps)). *Why*: it was a use after free. A
+  holder with `attach:` (a Cairo font face over a FreeType face), and a holder of a handle with no
+  `retain`, keep the Avin object only, so the kept handle's `close()` freed the C object under the
+  keeper, whose next use died with signal 11. A keeper is a holder's handle, until it has given its
+  own object back, or the record `attach:` gave C, until C's destroy on whichever thread; each is
+  counted in a cell off the heap, and the handle's give-back (its `release`, the C references it
+  holds, its record) is handed to the cell and run by the last keeper's letting go; its `forget:`
+  runs at the `close()`.
+  The closed handle goes on holding the Avin objects it keeps until it is collected. A `shared`
+  handle waits for its calls in flight first, then for its keepers. A handle with a `retain` kept
+  by a holder with no `attach:` was already held by a C reference, and is unchanged. **The
+  collector's finalizer waits for no keeper**: an object it frees is one no live holder reaches,
+  so handles that keep each other, closed or not, are given back once unreachable, in the
+  collector's order, as before. **A keeper the handle itself keeps from the collector through
+  `kept:` is waited for by nobody**: a branch its root keeps, which keeps the root by `kept:`,
+  is given back at its `close()`, since the root could never be collected while the branch waited;
+  and a handle a `kept:` names still gives back at its own `close()`, its holder's `release` told
+  by the null name, as settled before. *Alternatives weighed*: (1) stopping the program at the
+  `close()` of a kept handle — sound, but a program closing a face it has handed to Cairo is
+  doing nothing wrong, and whether it stops would depend on what C still holds; (2) taking a C
+  reference through `retain` for the record — covers only classes with a `retain`, and leaves the
+  same fault for the rest; (3) the finalizer waiting for keepers too, which would order every
+  collection (holder first) but never gives back handles that keep each other. The handle object
+  grows from six words (seven when `shared`) to eight. Review with the user: whether a handle a
+  `kept:` names should wait as well, instead of answering null to its holder's `release` — libssh2's
+  `libssh2_session_free` frees the channels, so there the null is right, but a channel used after
+  its session's `close()` is still C's to fault. Tests: `tests/programs/run/c_kept_handle_closed`
+  (every keeping form, both orders, twice, two keepers, a chain, threads, cycles, collection),
+  `c_kept_handle_closed_trap`, and the glue in `cbinding_tests.sysl`.
+- Settled on the user's delegation 2026-12-12 (branch `c-kept-handles`): **`forget:` may be a C
+  expression in `self` alone, one call that stops every function the handle keeps**
+  ([callbacks](/spec/c-bindings/#callbacks)). *Why*: Cairo's only way to stop a stream surface's
+  write function is `cairo_surface_finish(self)`, which takes no `userdata`, and the checker
+  refused it; the cairo package could bind no stream surface. It runs once, before `release`, where
+  the handle keeps a function not yet forgotten, and not where it keeps none; an expression naming
+  neither `self` nor `userdata` is still refused. *Alternative*: requiring `userdata` and having
+  the binding write `((void)userdata, cairo_surface_finish(self))` — it would finish the surface
+  once for each function, and says nothing true.
+- Settled on the user's delegation 2026-12-12 (branch `c-kept-handles`): **`forget:` runs at
+  `close()`, where the functions it makes C call run; given back anywhere else, a handle's
+  functions are muted first** ([callbacks](/spec/c-bindings/#callbacks)). Finishing a stream calls
+  its write function, so `forget:` and `release` may call back. At `close()` that is an ordinary
+  callback in the program's own call. A finalizer runs with every thread stopped and can run no
+  Avin code, and a keeper's letting go may be C's destroy on a thread of its own: there each record
+  the handle keeps is muted, and the trampoline of a muted record answers zero without entering the
+  runtime. `forget:` runs at the `close()` even of a handle another keeps, so the program's
+  `close()` always delivers what finishing delivers, and each function is forgotten once.
+  *Alternatives weighed*: (1) stopping the program when C calls back during a finalizer — a
+  collection would then end a program for forgetting a `close()`, at a moment it does not choose;
+  (2) not running `forget:` in a finalizer — C would keep a pointer to a freed record; (3) putting
+  finalized handles on a queue the program's threads drain, where callbacks could run — it delays
+  every release behind a thread that may never reach a safe place, for the sake of handles the
+  program forgot. Review with the user: a stream surface collected unclosed silently loses the tail
+  of its document; a warning on standard error at that moment is the alternative to silence. Tests:
+  `tests/programs/run/c_forget_whole_object`, `tests/reject/c_callback_keeps.avin`, and the glue in
+  `cbinding_tests.sysl`.
+- **The scheduler: a run queue and a run-next slot for each worker, work stealing, spinning before
+  sleep, `AVIN_WORKERS`.** Settled on the user's delegation 2026-12-11 (branch `scheduler`). The
+  measurements that asked for it: every thread made ready went through one queue under one lock and
+  cost a wake of an operating system thread, and the programs that pass messages ran 3 to 27 times
+  slower than they should. As built: each worker has a ring of 256 ready threads that it alone puts
+  into and takes from, with no lock, and a **run-next slot**; a thread made ready by a running
+  lightweight thread goes in that thread's worker's slot and runs there next, in what is left of the
+  waker's slice, and the thread it displaces goes to the back of the ring. **The main thread has a
+  ring too**, for the threads its own code makes ready: it puts into it with no lock and takes
+  nothing from it, and the workers steal from it as from each other, look at it every 61st
+  thread they take, and with an empty ring take from it and from the shared queue in turn, so a
+  shared queue that never empties, as it does not while more threads yield than there are workers,
+  does not keep the main thread's threads waiting (`tests/run/threads_time_slicing.avin`); a program's first threads are started from the main thread, and a lock taken
+  for each was where a thread starting many slept. Threads made ready from anywhere else (a timer,
+  the poller, a thread a foreign callback attached), a full ring's older half and a thread that
+  yields go on one shared queue, which a worker looks at when its ring is empty and every 61st thread
+  it takes. A worker with nothing **steals** half of the main thread's ring or of another worker's,
+  starting at a worker chosen at random, and, as a last resort, a thread from a run-next slot. It
+  **spins** this way for 8 rounds, at most half the workers at once, then sleeps; a thread put in a queue
+  calls a sleeping worker only while none is spinning, and a worker that finds work while it was the
+  last spinning calls the next. A thread alone in a run-next slot calls nobody: it runs when its
+  waker waits, and the monitor calls a worker for it at its next tick (a millisecond) where the waker
+  computes on. Fairness of the slot: once the monitor has asked a worker to yield (a slice of 10 ms
+  spent with threads waiting), the slot's thread goes to the back of the ring instead of running
+  next. Each worker keeps up to 32 stacks of threads that ended on it; a stack never used below its
+  kept 16 KiB is kept with no call to the system, known by marker words at the low edge of the kept
+  bytes, and a parked thread trimmed once is not trimmed again where it parks at the same depth with
+  its markers whole. The marker words begin the pages kept, the first page boundary at or above
+  16 KiB below the stack's top, so writing them commits no page a thread's first frames would not.
+  **A thread is given its stack by the worker that first runs it**, not when it is started: threads
+  started faster than they run wait as their records alone, and the stack comes from the worker's
+  own with no lock; where the system refuses a stack then, the program stops at once with the same
+  message and runs no exit hook, since no thread is left to run one from (**to review with the
+  user**: the alternative, reserving at the start, costs every start a lock and holds a stack for
+  every thread not yet run). A thread parked within the kept pages of a stack whose markers are whole
+  is not listed for the monitor at all. The time a lightweight thread's wait began, which the thread
+  dump prints, is that of its worker's slice, at most a slice early, instead of a reading of the
+  clock at every wait. A thread that wants the scheduler's lock only to link or unlink a thread on
+  the shared queue tries for it 64 times before it sleeps, and so does one that wants the heap lock;
+  a sleeping worker is woken with the scheduler's lock let go. **An ended thread's record is kept**
+  for the next thread started, its context still among the contexts and holding no root: each
+  worker keeps up to 128 and moves 64 at a time to at most 4096 shared ones, so starting and ending
+  a thread take no heap lock, and the thread dump puts its lines in the order of the threads'
+  numbers, since a record no longer stands where its thread does among the threads started. A
+  thread's end empties its context while it is still running, which a collection waits for, and
+  only then wakes its joiners, so a joined thread still keeps nothing alive. **A lock** free when a
+  thread comes for it is taken in one step whatever marks it carries, and a thread spinning for one
+  reads the clock only after its first 32 looks: under contention every taking had gone the slow
+  way and read the clock. **A channel of capacity zero keeps the party** its plain receives wait
+  as, and the one its plain sends wait as, so a waiting hand-off allocates neither a party nor a
+  condition (168 bytes a round before, 8 after, for a receive and a send that both wait). A
+  hand-over of a value of at most 16 objects takes no storage from the system. The two counts were
+  chosen by measurement, the five programs of the bench repository's `concurrency/` timed in turn,
+  five runs each, the median in seconds at every core (CPU seconds in brackets), on a machine that
+  was not quiet, so the columns compare with each other and not with other tables:
+
+  | program | 8 rounds | 24 rounds | 64 rounds | 16 tries | 64 tries | 256 tries |
+  |---|---|---|---|---|---|---|
+  | spawn | 0.97 (2.84) | 1.03 (3.18) | 1.05 (3.40) | 0.99 (2.86) | 1.03 (3.18) | 1.07 (3.59) |
+  | spawn, 4 workers | 0.80 (1.59) | 0.97 (2.57) | 1.05 (3.03) | 1.00 (2.71) | 0.97 (2.57) | 1.02 (2.98) |
+  | pingpong | 0.18 (0.18) | 0.18 (0.18) | 0.19 (0.19) | 0.18 (0.17) | 0.18 (0.18) | 0.18 (0.17) |
+  | ring | 6.05 (6.25) | 5.98 (6.22) | 6.18 (6.46) | 6.00 (6.21) | 5.98 (6.22) | 5.82 (6.00) |
+  | fanout | 0.77 (2.88) | 0.79 (3.91) | 0.80 (4.13) | 0.69 (3.20) | 0.79 (3.91) | 0.80 (3.62) |
+  | fanout, 4 workers | 0.54 (1.66) | 0.55 (1.75) | 0.65 (2.14) | 0.58 (1.84) | 0.55 (1.75) | 0.50 (1.66) |
+  | mutex | 0.08 (0.08) | 0.09 (0.11) | 0.11 (0.19) | 0.09 (0.11) | 0.09 (0.11) | 0.09 (0.12) |
+
+  Eight rounds are never slower than more and spend less of the processors; the tries show no
+  order, and stay at 64. `AVIN_WORKERS=n` sets the worker count. Rationale: the wake of an operating
+  system thread and the shared lock were the whole cost; a slot keeps a pair of communicating threads
+  on one processor with warm caches. Alternatives weighed: (1) one queue with a spinning lock —
+  removes the sleeps but not the contention, and keeps no locality; (2) calling a worker for every
+  thread made ready, the slot included — a pair handing values back and forth would then be pulled
+  apart by a woken worker at every hand-off; the millisecond bound on a slot's thread is the price,
+  and is **to review with the user** if a server's latency shows it; (3) marker words against exact
+  knowledge of how deep a stack was used — exact knowledge needs a check in every function's entry;
+  frames that pass 256 bytes of markers without a write leave pages committed that a trim would
+  have given back, a saving missed and never a fault. Open after this: a thread still costs at
+  least one page of stack (16 KiB where pages are that size), which is what a million live threads
+  weigh; on systems with 4 KiB pages the markers commit one page more per stack. Tests:
+  `runtime/avin/rt/scheduler_tests.sysl` (the setting, a loaded worker relieved, the slot bounded,
+  no wake lost, a worker's kept stacks, the main thread's ring stolen from and full, records reused,
+  shared, clean and released, a wait's date), `sync_tests.sysl` and `owners_tests.sysl`,
+  `tests/run/scheduler_workers_{one,two,default,bad_setting}.avin`,
+  `tests/run/channel_rendezvous_party_reuse.avin`, `tests/run/threads_stack_refused.avin`.
 - Settled on the user's delegation 2026-12-11 (branch `safepoints`): **every construct of compiled
   code that can run unboundedly reaches a poll, and what cannot be sliced is named in the
   chapter** ([threads](/spec/threads/#lightweight-threads)). An audit found the polls complete: code
@@ -15302,6 +15477,93 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   exact roots everywhere); polling inside the runtime's long loops (a cost on every bulk operation
   for a case bounded by the data's size). Tests: `tests/run/threads_safepoints.avin`, one spinning
   probe per construct at both optimization levels, beside `tests/run/threads_time_slicing.avin`.
+- Settled on the user's delegation 2026-12-12 (branch `build-excludes-tests`): **the `tests`
+  directory at a program's root belongs to `avin test`, and a command that makes or runs the program
+  itself does not read it** ([packages](/spec/packages/#the-tests-directory)). `avin build`,
+  `avin run`, `avin emit-llvm` and `avin repl` do not enter the directory: nothing in it is parsed,
+  checked, compiled, linked or initialized, so a shipped program holds none of its tests, a test
+  module's values are never computed in it, and a test file that does not parse cannot stop a build.
+  `avin test` builds the program with it, and `avin check`, `avin parse`, `avin doc` and the language
+  server read it as before. The rule keys on the directory, as it already did for a dependency: only
+  the directory named `tests` at the root of the package, or of a program with no manifest, is the
+  program's tests, with everything under it; a directory of that name deeper (`util/tests`, the
+  module `util.tests`) is an ordinary module of the program. A module of the program that imports
+  one under `tests` therefore checks and does not build, the build saying the module is not found.
+  *Why*: before this, `avin build` compiled the `tests` module into the executable and ran its
+  module-level initializers at every start, and one broken test file failed the build of a program
+  it is no part of; a dependency's `tests` directory was already left out, so the root package was
+  the one place the tests leaked into a program. *Alternatives*: (1) reading the directory and
+  leaving it out after checking, as a `@tests` file is — every build would still fail on a broken
+  test, and the tests' imports would be held to what the program's features turn on; (2) keying on
+  the module name, wherever its directory is — a module `tests` below the root has always been an
+  ordinary one, and a dependency's is left out by its directory; (3) a manifest key naming the
+  tests' directory — a setting for what one fixed name already says. **Review with the user.** Two
+  points deserve a look: `avin repl` is counted among the commands that run the program, so a
+  session cannot import a helper from `tests`; and `avin check` accepts a program module importing
+  from `tests`, which `avin build` then refuses — refusing it at the import, as a `@tests` file's
+  names are refused, would make `check` and `build` agree. Tests:
+  `compiler/dev/avinlang/compiler/tests_directory_tests.sysl`.
+
+- Settled on the user's delegation 2026-12-11 (branch `field-types`): **derivation describes a
+  type's fields with their types, without a value** ([describing a type](/spec/derivation/#describing-a-type)).
+  Two things, both built. (a) `Shaped` gains `T.walkShape(visitor)`, the walk with no value: for every
+  variant in order, the visitor's `variant`, its hook `field[F: Bound](f: FieldShape) -> Self` once per
+  field with `F` the field's own type, then `finish`. The hook reaches `F`'s static members through
+  its bound, so a derived trait's static member describes a type recursively, each call direct, with
+  the fields held to the bound at the `derives` entry as the other walks hold them. The visitor
+  implements the new `ShapeTypeVisitor`, a trait apart from `ShapeVisitor` so one type cannot be asked
+  for two hooks named `field`. (b) `FieldShape` gains `fieldType: FieldType`, the declared type as
+  constant data: `FieldType(name, moduleName, arguments, parameter)`, with `text()` and `isOption()`.
+  Aliases are seen through, opaque types are not; a built-in type has the empty module; a tuple, a
+  function type and a union are named `tuple`, `function` and `union` with their parts as arguments;
+  a field typed by its own type's parameter is marked `parameter`, since a shape is one for every
+  instance. A recursive type is the template's to cut, by the names the shapes give; the compiler
+  expands nothing, since the hook calls an ordinary static member. Alternatives weighed: (1) only the
+  data — a library would have to look types up by name at run time to describe a nested type, which
+  the chapter rules out, and a parameter's instance would be unknown; (2) only the walk — code that
+  wants a field's type as data (a column type, a name in a document) would need a trait implemented
+  for every type it could meet; (3) the type's name as a string in `FieldShape` — arguments would
+  have to be parsed back out. Cost: every shaped type's read-only data grows by one `FieldType` per
+  field. Review with the user: it is new language surface — the names `walkShape`,
+  `ShapeTypeVisitor`, `fieldType`, `moduleName`; the lower-case form names; whether `FieldType` should
+  also say that a named type is a data type, a class or a trait. Tests: `tests/run/derive_walk_shape.avin`,
+  `tests/run/shape_field_types.avin`, `tests/reject/derive_walk_shape.avin`,
+  `tests/reject/derive_walk_shape_template.avin`.
+
+- Settled on the user's delegation 2026-12-11 (branch `lambda-overload`): **a lambda's written
+  parameter types take part in choosing an overload**
+  ([overloads](/spec/declarations/#default-and-named-arguments)). A lambda argument counted for a
+  candidate by its number of parameters alone, so `on((id: long) -> 3)` beside `on(h: (string) ->
+  int)` and `on[A](h: (A) -> int)` chose the first, as the more specific, and then refused the
+  lambda, and beside `on(h: (long) -> int)` it was ambiguous. A candidate now stays only where
+  each written type fits the parameter its function type gives it, by the rule a lambda checked
+  against one function type already follows. The neighbours:
+  - A lambda that writes some of its parameter types chooses by those; the others decide nothing.
+  - A lambda has no written result type. Its body's type chooses as before, among the candidates
+    its written parameters leave.
+  - A written type may be wider than the candidate's parameter (`(a: Animal) -> …` for a
+    `(Dog) -> int`), as function types vary; a narrower one does not fit. Where `(Dog) -> int` and
+    `(Animal) -> int` both take it, the ordinary rule picks `(Animal) -> int`, the more specific
+    function type.
+  - A generic candidate takes its type argument from the written type, and where a concrete
+    candidate fits too the concrete one wins, by the existing rule. A bound on the type parameter
+    does not remove the candidate: it is checked once the overload is chosen, as for every other
+    argument. Alternative weighed: letting an unmet bound remove the candidate, which would make
+    lambdas the one argument bounds choose by.
+  - Placeholder lambdas and `match` functions write no types and are counted as before. A lambda
+    taking a tuple apart is compared element by element.
+  - Named functions, method references and function values have their types before the choice and
+    were already compared in full.
+  - No candidate left: `no overload of … accepts these arguments`, now ending `the lambda given
+    takes `(x: int)``. A written type that names nothing removes no candidate and is reported once.
+  Tests: `tests/run/overload_lambda_written_types.avin`,
+  `tests/reject/overload_lambda_written_types.avin`,
+  `tests/reject/overload_lambda_written_bounds.avin`.
+
+- Settled on the user's delegation 2026-12-11 (branch `lambda-overload`): **parents joined with
+  `&` after `:` are refused with the list to write.** `trait X: A & B` reported "`this` is not a
+  trait"; it now says the parents are separated by commas and shows `: A, B`, for a trait and a
+  class. Test: `tests/reject/parents_joined_with_and.avin`.
 
 ## Proposed
 

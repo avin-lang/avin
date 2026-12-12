@@ -1,0 +1,311 @@
+module dev.avinlang.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.fs.{entries, exists, link_metadata, make_dir_all, pending_name, publish_file, read_bytes, remove_file, write_text}
+import sysl.process.capture
+import sysl.slices.sort
+import sysl.text.{StrBuilder, from_utf8_lossy, from_utf8_unchecked, is_utf8, str_builder}
+import sysl.unicode.fold
+
+// **The resources a program embeds.** Each package of a program names files and directory trees in
+// its manifest's `resources`; the build puts their bytes into the executable, and `avin.resources`
+// reads them where they lie. A resource's name is its package's name, a `/`, and its path from the
+// package's directory.
+//
+// The bytes never pass through the compiler. The build writes a C file whose assembly names each
+// file by its absolute path (`.incbin`), in the read-only data of the object, each resource aligned
+// to 16 bytes and followed by a zero byte that is not part of it; beside them a table of the names
+// and addresses, sorted by name, and the lengths, which the assembler measures. A constructor hands
+// the table to the runtime before `main`. Clang makes one object of it, kept under `resources/` in
+// the user's cache by a key over each resource's name and the hash of its bytes, the target, the
+// compiler's version and `clang --version`, and linked with the program. A program with no resources
+// has no such object.
+
+/** The format of the keys of resource objects, changed when what a key covers or the object holds
+ * changes. */
+const ResourceFormat: string = "avin-resources-1"
+
+/** The most bytes a resource may have: a block's length is an `int`. */
+const ResourceLimit: long = 2147483647
+
+/** One resource of a program: its name, and the file whose bytes it is, by its absolute path. */
+struct ResourceFile
+    name: string
+    file: string
+
+/** What building a program's resources gave: the object, or none for a program with no resources;
+ * how many files it holds and how many bytes; and whether clang assembled it rather than the cache
+ * supplied it. */
+struct Resources
+    object: Option[string]
+    files: int
+    bytes: long
+    assembled: bool
+
+/** The resources `packages` embed, sorted by name, each file once; with `testing`, those of
+ * `test-resources` too. What a manifest names that cannot be embedded is an error naming the entry
+ * and its package. */
+resource_files(packages: Buf[PackageResources], testing: bool) -> Result[Buf[ResourceFile], string] = resource_files_within(packages, testing, ResourceLimit)
+
+/** `resource_files`, refusing a resource of more than `limit` bytes. */
+resource_files_within(packages: Buf[PackageResources], testing: bool, limit: long) -> Result[Buf[ResourceFile], string]
+    var found: Map[string, string] = map()
+    var names: Buf[string] = buf()
+    for p in packages
+        var listed: Buf[string] = buf()
+        for e in p.entries
+            listed.push(e)
+        if testing
+            for e in p.test
+                listed.push(e)
+        for written in listed
+            var here: Buf[string] = buf()
+            entry_files(p, written, &here)?
+            for rel in here
+                val name = p.package + "/" + rel
+                val file = p.dir + "/" + rel
+                if found.get(name) is Some(_) then continue
+                if !is_utf8(name.bytes) then return Err(s"error: the resource `${from_utf8_lossy(name.bytes)}` of package `${p.package}` has a name that is not valid UTF-8, and a resource is read by its name, a string: `${from_utf8_lossy(file.bytes)}`\n")
+                val size = link_metadata(file) match
+                    Ok(m) -> m.size
+                    Err(e) -> return Err(s"avin: $file: ${e.to_string()}\n")
+                if size > limit then return Err(s"error: the resource `$rel` of package `${p.package}` has $size bytes, and a resource has at most $limit, the longest a `ByteBlock` can be: `$file`\n")
+                found.put(name, file)
+                names.push(name)
+    sort(names.view_mut())
+    // Two names that differ only in case cannot both be checked out on every machine.
+    var folded: Map[string, string] = map()
+    var out: Buf[ResourceFile] = buf()
+    for name in names
+        val key = fold(name)
+        if folded.get(key) is Some(other)
+            return Err(s"error: the resources `$other` and `$name` differ only in case, and a checkout on a machine whose file names ignore case holds only one of them: rename one\n")
+        folded.put(key, name)
+        out.push(ResourceFile(name, found.get(name).unwrap_or("")))
+    Ok(out)
+
+/** Checks that every resource of `packages` can be embedded, as a build needs, embedding none: what
+ * `avin check` says of them. */
+check_resources(packages: Buf[PackageResources], testing: bool) -> Result[unit, string]
+    _ = resource_files(packages, testing)?
+    Ok(())
+
+/** What the build key of a program that `avin run` and `avin test` keep says of its resources: each
+ * with its file, its size and its modification time, so a file edited, added or removed builds the
+ * program anew. */
+resource_stamps(packages: Buf[PackageResources], testing: bool) -> string
+    if packages.len() == 0 then return ""
+    val files = resource_files(packages, testing) match
+        Ok(f) -> f
+        Err(message) -> return message
+    var out = str_builder()
+    for f in files
+        out.push("resource " + f.name + " " + f.file + " " + stamp_of_resource(f.file) + "\n")
+    out.finish()
+
+// A file's size and modification time, or `-` for one that is gone.
+private stamp_of_resource(file: string) -> string = link_metadata(file) match
+    Ok(m) -> m.size.to_string() + " " + m.modified.us.to_string()
+    Err(_) -> "-"
+
+// The files the entry `written` of `p` embeds, as paths from the package's directory, into `out`: a
+// file, every file under a directory, or what a pattern's matches embed so.
+private entry_files(p: PackageResources, written: string, out: *Buf[string]) -> Result[unit, string]
+    var matched: Buf[string] = buf()
+    expand_entry(p, written.split("/"), 0, "", &matched)?
+    if matched.len() == 0
+        return Err(s"error: the resources `$written` of package `${p.package}` are not there: `${p.dir}/$written`\n")
+    val before = out.len()
+    for rel in matched
+        val full = if rel == "" then p.dir else p.dir + "/" + rel
+        val is_tree = link_metadata(full) match
+            Ok(m) -> m.is_dir()
+            Err(_) -> false
+        if is_tree then tree_files(p, rel, out)? else out.push(rel)
+    if out.len() == before
+        return Err(s"error: the resources `$written` of package `${p.package}` hold no file to embed: `${p.dir}/$written`\n")
+    Ok(())
+
+// What `segments` from `i` name below `at` (a path from the package's directory, "" for the directory
+// itself): each file or directory there is, a pattern's matches sorted. A `*` matches within one
+// name, and never a name beginning with `.` unless the segment does too.
+private expand_entry(p: PackageResources, segments: []string, i: usize, at: string, matched: *Buf[string]) -> Result[unit, string]
+    var k = i
+    while k < segments.len && (segments[k] == "" || segments[k] == ".")
+        k += 1
+    if k == segments.len
+        matched.push(at)
+        return Ok(())
+    val segment = segments[k]
+    if !segment.contains("*") then return step_entry(p, segments, k + 1, joined(at, segment), matched)
+    val here = if at == "" then p.dir else p.dir + "/" + at
+    var names = entries(here) match
+        Ok(n) -> n
+        Err(_) -> return Ok(())
+    sort(names.view_mut())
+    for name in names
+        if name.starts_with(".") && !segment.starts_with(".") then continue
+        if !glob_matches(segment.bytes, 0, name.bytes, 0) then continue
+        step_entry(p, segments, k + 1, joined(at, name), matched)?
+    Ok(())
+
+// What the rest of an entry, `segments` from `i`, names at `next`, a path from the package's
+// directory: nothing where nothing is there; a symbolic link, and at the entry's end anything that is
+// neither a file nor a directory, is refused.
+private step_entry(p: PackageResources, segments: []string, i: usize, next: string, matched: *Buf[string]) -> Result[unit, string]
+    val full = p.dir + "/" + next
+    val meta = link_metadata(full) match
+        Ok(m) -> m
+        Err(_) -> return Ok(())
+    if meta.is_link() then return Err(link_refused(p, next))
+    if meta.is_dir() then return expand_entry(p, segments, i, next, matched)
+    var last = true
+    for k in i..<segments.len
+        if segments[k] != "" && segments[k] != "." then last = false
+    if !last then return Ok(())
+    if !meta.is_file() then return Err(special_refused(p, next))
+    matched.push(next)
+    Ok(())
+
+// Every file under the directory `rel` of `p`, at any depth, sorted within each directory. A name
+// beginning with `.` is passed over, and so is a directory holding a manifest, which is another
+// package.
+private tree_files(p: PackageResources, rel: string, out: *Buf[string]) -> Result[unit, string]
+    val full = if rel == "" then p.dir else p.dir + "/" + rel
+    var names = entries(full).map_err(e -> s"avin: $full: ${e.to_string()}\n")?
+    sort(names.view_mut())
+    for name in names
+        if name.starts_with(".") then continue
+        val next = joined(rel, name)
+        val file = p.dir + "/" + next
+        val meta = link_metadata(file).map_err(e -> s"avin: $file: ${e.to_string()}\n")?
+        if meta.is_link() then return Err(link_refused(p, next))
+        if meta.is_dir()
+            if exists(file + "/" + ManifestName) then continue
+            tree_files(p, next, out)?
+        elif meta.is_file()
+            out.push(next)
+        else return Err(special_refused(p, next))
+    Ok(())
+
+private joined(at: string, name: string) -> string = if at == "" then name else at + "/" + name
+
+private link_refused(p: PackageResources, rel: string) -> string =
+    s"error: the resource `$rel` of package `${p.package}` is a symbolic link, and a package embeds only files of its own: `${p.dir}/$rel`\n"
+
+private special_refused(p: PackageResources, rel: string) -> string =
+    s"error: the resource `$rel` of package `${p.package}` is neither a file nor a directory, and a package embeds only files: `${p.dir}/$rel`\n"
+
+/** The object holding the resources of `packages`, assembled once into the toolchain's cache, or
+ * taken from it where no resource's name or bytes have changed; none for a program with no
+ * resources. With `testing`, those of `test-resources` are embedded too. */
+ensure_resources(tc: Toolchain, packages: Buf[PackageResources], testing: bool) -> Result[Resources, string]
+    if packages.len() == 0 then return Ok(Resources(None, 0, 0, false))
+    val files = resource_files(packages, testing)?
+    if files.len() == 0 then return Ok(Resources(None, 0, 0, false))
+    val version = capture(tc.clang, ["--version"], timeout = 60000) match
+        Ok(r) -> r.text
+        Err(e) -> return Err("avin: " + missing_tool(tc.clang, e.to_string()) + "\n")
+    val cache = resource_cache(tc)
+    make_dir_all(cache).map_err(e -> s"avin: $cache: ${e.to_string()}\n")?
+    var key = str_builder()
+    key.push(ResourceFormat + "\n" + Version + "\n" + version + "\n" + tc.target + "\n")
+    var total: long = 0
+    var stamps: Buf[string] = buf()
+    for f in files
+        // Stamped before it is read: the assembler reads the file again, and must read these bytes.
+        stamps.push(stamp_of_resource(f.file))
+        val bytes = read_bytes(f.file).map_err(e -> s"avin: ${f.file}: ${e.to_string()}\n")?
+        total += long(bytes.len)
+        key.push(f.name + "\n" + content_key(from_utf8_unchecked(bytes)) + "\n")
+    val named = content_key(key.finish())
+    val object = tc.entry_in(cache, named, ".o")
+    val count = int(files.len())
+    // Found in the cache, it is touched, so a sweep sees it in use.
+    if touch_entry(object) then return Ok(Resources(Some(object), count, total, false))
+    // The source is named by the key, so the object clang makes of it is the same wherever and
+    // whenever it is assembled.
+    val source = tc.entry_in(cache, named, ".c")
+    val writing = pending_name(source)
+    write_text(writing, resource_source(tc.target, files)).map_err(e -> s"avin: $writing: ${e.to_string()}\n")?
+    publish_file(writing, source).map_err(e -> s"avin: $source: ${e.to_string()}\n")?
+    val pending = pending_name(object)
+    val ran = capture(tc.clang, ["-c", "-fno-color-diagnostics", "-o", pending, "-x", "c", source], stderr = true, timeout = 600000) match
+        Ok(r) -> r
+        Err(e) ->
+            _ = remove_file(source)
+            return Err("avin: " + missing_tool(tc.clang, e.to_string()) + "\n")
+    _ = remove_file(source)
+    if !ran.status.ok()
+        _ = remove_file(pending)
+        return Err("error: the program's resources do not assemble:\n" + ran.err.unwrap_or("") + ran.text)
+    // A file edited while the object was assembled is in it with bytes the key does not name.
+    for i in 0..<files.len()
+        if stamp_of_resource(files[i].file) != stamps[i]
+            _ = remove_file(pending)
+            return Err(s"error: the resource `${files[i].name}` changed while the program was built: build it again: `${files[i].file}`\n")
+    publish_file(pending, object).map_err(e -> s"avin: $object: ${e.to_string()}\n")?
+    Ok(Resources(Some(object), count, total, true))
+
+/** Where the cache keeps the resource objects. */
+resource_cache(tc: Toolchain) -> string = tc.cache + "/resources"
+
+/** The C file the resources `files`, sorted by name, are assembled from for the machine `target`:
+ * the bytes of each, included by the assembler from its file into the object's read-only data and
+ * followed by a zero byte; the lengths, measured by the assembler; the table of names and addresses;
+ * and the constructor that hands them to the runtime. */
+resource_source(target: string, files: Buf[ResourceFile]) -> string
+    val macos = target.ends_with("-macos")
+    // A C name is a symbol with `_` before it in a Mach-O object, and itself in an ELF one; a label
+    // the assembler keeps to itself begins `L` in the one and `.L` in the other.
+    val symbol = if macos then "_avin_resource_" else "avin_resource_"
+    val local = if macos then "Lavin_resource_end_" else ".Lavin_resource_end_"
+    var out = str_builder()
+    out.push("__asm__(\n")
+    asm_line(&out, if macos then ".section __TEXT,__const" else ".section .rodata,\"a\",%progbits")
+    for i in 0..<files.len()
+        asm_line(&out, ".p2align 4")
+        asm_line(&out, s"$symbol$i:")
+        asm_line(&out, ".incbin \"" + asm_quoted(files[i].file) + "\"")
+        asm_line(&out, s"$local$i:")
+        asm_line(&out, ".byte 0")
+    asm_line(&out, ".p2align 3")
+    asm_line(&out, s"${symbol}sizes:")
+    for i in 0..<files.len()
+        asm_line(&out, s".quad $local$i - $symbol$i")
+    asm_line(&out, if macos then ".text" else ".previous")
+    out.push(");\n")
+    out.push("struct avin_resource { const char *name; const unsigned char *data; };\n")
+    out.push("extern const unsigned long long avin_resource_sizes[];\n")
+    for i in 0..<files.len()
+        out.push(s"extern const unsigned char avin_resource_$i[];\n")
+    out.push("static const struct avin_resource avin_resources[] = {\n")
+    for i in 0..<files.len()
+        out.push("    { \"" + c_quoted(files[i].name) + s"\", avin_resource_$i },\n")
+    out.push("};\n")
+    out.push("void avin_rt_resources_register(const struct avin_resource *resources, const unsigned long long *sizes, unsigned long long count);\n")
+    out.push(s"__attribute__((constructor)) static void avin_resources_register(void) { avin_rt_resources_register(avin_resources, avin_resource_sizes, ${files.len()}ull); }\n")
+    out.finish()
+
+// One line of the file's assembly, as a C string of its own.
+private asm_line(out: *StrBuilder, line: string)
+    out.push("    \"" + c_quoted(line) + "\\n\"\n")
+
+// `text` inside an assembler's string: a quote, a backslash and every byte that is not a plain
+// printing character by its octal code, which the assembler reads back as the byte.
+private asm_quoted(text: string) -> string = c_quoted(text)
+
+// `text` inside a C string: every byte that is not a plain printing character by its octal code, so
+// nothing in a name ends the string, begins a trigraph, or is read in another encoding.
+private c_quoted(text: string) -> string
+    var out = str_builder()
+    for b in text.bytes
+        if b == 34u8 || b == 92u8 || b == 63u8 || b < 32u8 || b > 126u8 then push_octal(&out, b) else out.push_char(char(b))
+    out.finish()
+
+private push_octal(out: *StrBuilder, b: u8)
+    out.push_char('\\')
+    out.push_char(char(48u8 + (b >> 6)))
+    out.push_char(char(48u8 + ((b >> 3) & 7u8)))
+    out.push_char(char(48u8 + (b & 7u8)))

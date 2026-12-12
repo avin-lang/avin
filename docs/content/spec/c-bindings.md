@@ -560,7 +560,9 @@ A handle is the [Sysl handle](/spec/sysl-bindings/#handles) over a C pointer, an
 
 - **Only a binding makes a handle**, and **each handle owns one reference** to its C object, given
   back by `release` exactly once: by `close()`, or by the collector's finalizer when the object is
-  freed. Closing again does nothing; a closed handle used stops the program at the call.
+  freed. Closing again does nothing; a closed handle used stops the program at the call. A handle
+  another keeps is closed by `close()` and given back
+  [when its last keeper lets go](#closing-a-handle-another-keeps).
 - **`release` and `retain` name a C function of the handle's pointer, or a C expression in `self`**,
   compiled in the C unit's glue and type-checked there by clang.
 - **A pointer C answers is owned by default**: the handle takes the reference the call gave. A
@@ -669,7 +671,8 @@ it keeps something; a C result that is null still stops the program.
 The record belongs to one handle object: a later `keeps:` through the same handle adds to it, and the
 handle lets go of it when its reference goes back, by `close()` or its finalizer, while C keeps it until
 `destroy`. On such a class every kept object, a handle or a `ByteBlock`, is held as the Avin object, so
-a kept handle's own reference lives as long as the record. `key:` may be left out, and `key` is then the
+a kept handle's own reference lives as long as the record, though the program
+[closes the handle](#closing-a-handle-another-keeps) first. `key:` may be left out, and `key` is then the
 address of a `char` of the class's own; `attach:` must name `self`, `data` and `destroy`, `key:` comes
 only with `attach:`, and a `shared` class has no `attach:`, since the handle's owner alone updates the
 record ([proposed](/spec/decisions/#proposed)).
@@ -754,6 +757,45 @@ never collected**: a session whose handle keeps, as its Avin object, a channel t
 this way is reachable from the channel's root for as long as both are open, and both are given back
 once either is closed ([proposed](/spec/decisions/#proposed)). The handle is kept by one root for each
 holder, and a holder closed lets go of its own at once.
+
+### Closing a handle another keeps
+
+**`close()` on a handle another handle keeps as its Avin object closes it to the program, and
+gives nothing back while a keeper is left**: the C object goes back when the last keeper lets go,
+after that keeper's own. A FreeType face a Cairo font face was made from may be closed as soon as
+the program has no more use for it, and Cairo goes on drawing with it:
+
+```avin
+val face = open(path)?
+val font = fontFace(face)?
+face.close()
+// `font` still draws; `FT_Done_Face` runs when Cairo destroys the font face.
+```
+
+- **A keeper** is a holder's handle, until it has given back its own object — by its `close()` or
+  its finalizer — or, for a holder whose class has `attach:`, the record C holds, until C's
+  `destroy`, on whichever thread C calls it. A handle kept by several goes back with the last.
+- **The closed handle is closed**: a use of it stops the program as any closed handle's does, and
+  closing it again does nothing. Its [`forget:`](#callbacks) runs at the `close()`, so C calls the
+  functions it keeps no more; the rest waits whole: its `release` runs, then the C references it
+  holds go back and its own record is let go, when the last keeper lets go. Until then the handle
+  goes on holding the Avin objects it keeps, until it is collected.
+- **A chain goes back outermost first**: a box keeping a holder keeping a face, the holder and the
+  face closed, gives back the box, then the holder, then the face, at the box's `close()`.
+- **A `shared` handle** closed while calls are in flight and a keeper is left waits for the calls,
+  then for the keeper.
+- **A handle held by a C reference is not waiting**: one whose class declares `retain`, kept by a
+  holder with no `attach:`, gives back its own reference at `close()`, and the holder's keeps the C
+  object. A handle C took through `consumes:` is C's, and gives nothing back.
+- **The collector waits for no keeper.** A handle it frees is one no live holder reaches, so its
+  finalizer gives back at once, with whatever an earlier `close()` left waiting: handles that keep
+  each other, closed or not, are given back once the program reaches none of them, in the
+  collector's order.
+- **A keeper the handle itself keeps from the collector, through `kept:`, is not waited for**: the
+  root of a branch that names it with `kept:` could never be collected while the branch waited, so
+  such a branch gives back at its `close()`. A handle a `kept:` names gives back at its own
+  `close()` too, and its holder's `release` is passed null, as above
+  ([proposed](/spec/decisions/#proposed)).
 
 ### Values a handle holds
 
@@ -1568,13 +1610,37 @@ on(event: string, @threaded listener: (Properties, EventData) -> unit)
 - **A callback C calls only during the binding** is released when the binding returns. **A callback C
   keeps** is bound with `keeps:` naming its parameter: the record is held by the receiver (or the
   handle the binding makes), so the closure lives as long as that handle. When the handle is
-  released, its class's `forget:` expression is run for each callback it holds, with `userdata` the
-  record's address, before `release` — MLT's `mlt_events_disconnect` — so a C object something else
+  closed or collected, its class's `forget:` expression is run for each callback it holds, with
+  `userdata` the record's address, before `release` — MLT's `mlt_events_disconnect` — so a C object something else
   keeps alive cannot call into a freed record; a `forget:` that is a C function's name alone is
   called `name(self, userdata)`. A handle class that keeps callbacks and declares no `forget` is
   refused, as is a binding whose `keeps:` names a function with no handle to keep it, and a
   `consumes:` naming a function. The record roots the function until then, so a kept function that
   captures its own holder keeps both until `close()` ([proposed](/spec/decisions/#proposed)).
+- **A `forget:` in `self` alone stops every function the handle keeps with one call**
+  ([proposed](/spec/decisions/#proposed)). Some libraries have no call that takes one function
+  back: a Cairo stream surface writes through its function until the surface is finished, and
+  `cairo_surface_finish` takes no `userdata`. Such a class says
+
+  ```avin
+  @c(type: "cairo_surface_t *", release: "cairo_surface_destroy", forget: "cairo_surface_finish(self)")
+  class StreamSurface
+  ```
+
+  and the expression runs once, before `release`, where the handle keeps a function, and not at
+  all where it keeps none. An expression naming neither `self` nor `userdata` is refused.
+- **`forget:` runs at `close()`, and the functions it makes C call run there**, in the program's
+  own call: finishing a stream surface writes the rest of the document through its function, which
+  may allocate and call C as any callback does. It runs at the `close()` even of a handle
+  [another keeps](#closing-a-handle-another-keeps), whose `release` waits. Each function is
+  forgotten once.
+- **No function runs while a handle is given back anywhere else**: by the collector's finalizer,
+  which runs no Avin code, or by a keeper's letting go, on whichever thread. The functions the
+  handle keeps are muted first, and a call C makes of one then answers zero at once — nothing for
+  `void`, a zero status, a null pointer — while `forget:` and `release` run as they do at
+  `close()`. So a handle whose `forget:` or `release` delivers something through its functions is
+  one the program closes: a stream surface collected unclosed is finished and freed, and the bytes
+  Cairo wrote while finishing it are dropped ([proposed](/spec/decisions/#proposed)).
 - **Any C call may run a callback C keeps**, so in a program that passes C a function every call of
   a C library function is one during which the collector may run.
 - **A callback belongs to the code that gave it**, and a call from any other thread stops the program,
