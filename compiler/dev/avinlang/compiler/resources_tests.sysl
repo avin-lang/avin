@@ -1,0 +1,659 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_lossy
+import sysl.fs.{exists, make_dir_all, make_temp_dir, read_bytes, read_text, remove_dir_all, remove_file, symlink, write_bytes, write_text}
+import sysl.path.parent
+import sysl.process.{Stdio, Var, capture}
+
+// The resources a package embeds (`resources`, `test-resources`): how the manifest reads them, which
+// files they name and which they refuse, the object they are assembled into and how it is kept, and
+// programs built with them. Programs that read their resources at -O0 and -O2 under collections at
+// every allocation are in the corpus too: `tests/programs/run/resources_*` and
+// `tests/run/resources_none.avin`.
+//
+// Not verified on Linux, which the Linux work is to run: `resource_source` for an ELF target is
+// asserted as text here (`.rodata`, no `_` before a symbol, `.L` labels), and every test that builds
+// a program runs for the machine the tests run on.
+
+private put(file: string, text: string)
+    make_dir_all(parent(file).unwrap()).unwrap()
+    write_text(file, text).unwrap()
+
+private put_bytes(file: string, bytes: Buf[u8])
+    make_dir_all(parent(file).unwrap()).unwrap()
+    write_bytes(file, bytes.view()).unwrap()
+
+private manifest(name: string, rest: string) -> string = s"package {\n  name = \"$name\"\n  version = \"0.1.0\"\n}\n$rest"
+
+// The message reading a manifest of `text` fails with, or "read".
+private manifest_error(text: string) -> string
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_text(dir + "/avin.hocon", text).unwrap()
+    read_manifest(dir) match
+        Ok(_) -> "read"
+        Err(message) -> message
+
+private manifest_of(text: string) -> Manifest
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_text(dir + "/avin.hocon", text).unwrap()
+    read_manifest(dir).unwrap()
+
+private written(entries: Buf[ResourceEntry]) -> string
+    var out = ""
+    for e in entries
+        out = out + (if out == "" then "" else " ") + e.written + (if e.condition == "" then "" else "?" + e.condition)
+    out
+
+// A package `name` at `dir` whose manifest holds `keys` and whose `main.avin` is `main`.
+private package_at(dir: string, name: string, keys: string, main: string)
+    put(dir + "/avin.hocon", s"package { name = \"$name\", version = \"0.1.0\" }\n$keys\n")
+    put(dir + "/main.avin", main)
+
+private const Quiet: string = "main() = ()\n"
+
+private loaded(dir: string) -> Buf[PackageResources] = load_package_with(dir, default_fetching(), default_features()).unwrap().resources
+
+// The names of the resources of the package at `dir`, joined by spaces, or the error.
+private names_at(dir: string, testing: bool) -> string = resource_files(loaded(dir), testing) match
+    Ok(files) ->
+        var out = ""
+        for f in files
+            out = out + (if out == "" then "" else " ") + f.name
+        out
+    Err(message) -> message
+
+// A toolchain like the repository's whose cache is its own, at `dir`.
+private own_cache(dir: string) -> Toolchain
+    val repo = repository_toolchain()
+    Toolchain(repo.root, dir + "/cache", repo.clang, repo.sysl, repo.pkg_config, dir + "/builds", repo.target)
+
+private struct Built
+    status: int
+    said: string
+    noted: string
+
+private avin(tc: Toolchain, dir: string, args: []const string) -> Built
+    var said = ""
+    var noted = ""
+    val status = run_cli_with(args, Some(tc), s -> said = said + s + "\n", s -> noted = noted + s + "\n", Stdio.ToPath(dir + "/run.out"), Stdio.ToPath(dir + "/run.err"))
+    Built(status, said, noted)
+
+// What `avin run` of the package at `package` prints.
+private ran(dir: string, package: string) -> string
+    val b = avin(repository_toolchain(), dir, ["avin", "run", package])
+    assert_eq(b.status, 0, b.noted)
+    read_text(dir + "/run.out").unwrap()
+
+// Builds the package at `package` at `level` and answers what the program prints, run with the
+// collector at every allocation.
+private built_prints(dir: string, package: string, level: string) -> string
+    val program = dir + "/program" + level
+    val b = avin(repository_toolchain(), dir, ["avin", "build", package, "-o", program, level])
+    assert_eq(b.status, 0, b.noted)
+    val r = capture(program, [], env = [Var("AVIN_GC_STRESS", "1")], stderr = true, timeout = 300000).unwrap()
+    assert(r.status.ok(), r.err.unwrap_or("") + r.text)
+    r.text
+
+private refused(b: Built, wanted: string)
+    assert_eq(b.status, 1, b.noted)
+    assert(b.noted.contains(wanted), b.noted)
+
+@test("resources and test-resources are lists of paths in the package, an entry a path or a block of paths for some machines, read in order")
+resources_read()
+    val m = manifest_of(manifest("typeset", "resources = [\"fonts\", \"patterns/hyph-*.tex\", \"grammar.json\", { if = \"macos\", paths = [\"mac\", \"mac2/*.icns\"] }, { if = \"linux && x86_64\", paths = [\"elf\"] }]\ntest-resources = [\"fixtures\"]\n"))
+    assert_eq(written(m.resources), "fonts patterns/hyph-*.tex grammar.json mac?macos mac2/*.icns?macos elf?linux && x86_64")
+    assert_eq(written(m.test_resources), "fixtures")
+    // A manifest with neither embeds nothing.
+    val none = manifest_of(manifest("plain", ""))
+    assert_eq(none.resources.len(), 0)
+    assert_eq(none.test_resources.len(), 0)
+    assert_eq(manifest_of(manifest("empty", "resources = []\n")).resources.len(), 0)
+    // Each machine reads the entries whose condition holds there.
+    assert_eq(written(on_machine(m, "aarch64-macos").resources), "fonts patterns/hyph-*.tex grammar.json mac?macos mac2/*.icns?macos")
+    assert_eq(written(on_machine(m, "x86_64-linux").resources), "fonts patterns/hyph-*.tex grammar.json elf?linux && x86_64")
+    assert_eq(written(on_machine(m, "aarch64-linux").resources), "fonts patterns/hyph-*.tex grammar.json")
+    assert_eq(written(on_machine(m, "aarch64-linux").test_resources), "fixtures")
+
+@test("resources that are not a list of paths, leave the package, hold `**`, or are a block without `if` or `paths`, are errors at the entry, for both keys")
+resources_errors()
+    for key in ["resources", "test-resources"]
+        assert(manifest_error(manifest("a", s"$key = \"fonts\"\n")).contains(s"`$key` is a list of the files and directories embedded in the program"))
+        assert(manifest_error(manifest("a", s"$key = [3]\n")).contains(s"`$key` is a list of the files and directories embedded in the program"))
+        assert(manifest_error(manifest("a", s"$key = [\"\"]\n")).contains(s"`$key` is a list of the files and directories embedded in the program"))
+        assert(manifest_error(manifest("a", s"$key = [\"/etc/fonts\"]\n")).contains("`/etc/fonts` is absolute, and a package's paths are relative to its directory"))
+        assert(manifest_error(manifest("a", s"$key = [\"../fonts\"]\n")).contains("`../fonts` leaves the package's directory"))
+        assert(manifest_error(manifest("a", s"$key = [\"a/../../fonts\"]\n")).contains("`a/../../fonts` leaves the package's directory"))
+        assert(manifest_error(manifest("a", s"$key = [\"fonts/**\"]\n")).contains("`fonts/**` holds `**`, and a `*` matches within one name: a directory already means every file under it"))
+        assert(manifest_error(manifest("a", s"$key = [\"fonts/**/*.otf\"]\n")).contains("holds `**`"))
+        assert(manifest_error(manifest("a", s"$key = [{ paths = [\"mac\"] }]\n")).contains(s"a block of `$key` says which machines embed its `paths`"))
+        assert(manifest_error(manifest("a", s"$key = [{ if = \"macos\" }]\n")).contains(s"a block of `$key` names the `paths` its machines embed"))
+        assert(manifest_error(manifest("a", s"$key = [{ if = \"macos\", paths = [] }]\n")).contains(s"a block of `$key` names the `paths` its machines embed"))
+        assert(manifest_error(manifest("a", s"$key = [{ if = \"macos\", path = [\"mac\"] }]\n")).contains(s"`path` is not a key of an entry of `$key`, which holds `if` and `paths`"))
+        assert(manifest_error(manifest("a", s"$key = [{ if = \"macos\", paths = [\"../mac\"] }]\n")).contains("`../mac` leaves the package's directory"))
+        assert(manifest_error(manifest("a", s"$key = [{ if = \"macos\", paths = [\"/mac\"] }]\n")).contains("`/mac` is absolute"))
+        assert(manifest_error(manifest("a", s"$key = [{ if = \"macos\", paths = [\"mac/**\"] }]\n")).contains("`mac/**` holds `**`"))
+        assert(manifest_error(manifest("a", s"$key = [{ if = \"macoss\", paths = [\"mac\"] }]\n")).contains("macoss"))
+        assert(manifest_error(manifest("a", s"$key = [{ if = 3, paths = [\"mac\"] }]\n")).contains("`if` is a condition written as a string"))
+    // The keys of a manifest name them.
+    assert(manifest_error(manifest("a", "resource = [\"fonts\"]\n")).contains("`resource` is not a key of avin.hocon, which holds `package`, `dependencies`, `sysl-dependencies`, `c-libraries`, `static-c-libraries`, `c-linking`, `resources`, `test-resources`, `features` and `workspace`"))
+
+@test("resources belong to a package: a workspace with no package block and a program of one file are refused where they say them")
+resources_need_a_package()
+    val workspace = manifest_error("workspace = [\"member\"]\nresources = [\"fonts\"]\n")
+    assert(workspace.contains("a workspace with no `package` block has no name to keep resources under: name them in the member that embeds them"), workspace)
+    assert(workspace.contains(":2:1"), workspace)
+    val tests = manifest_error("workspace = [\"member\"]\ntest-resources = [\"fixtures\"]\n")
+    assert(tests.contains("a workspace with no `package` block has no tests of its own to embed resources in"), tests)
+    // A workspace's root that is a package too embeds its own.
+    assert_eq(manifest_error("package { name = \"root\", version = \"0.1.0\" }\nworkspace = [\"member\"]\nresources = [\"fonts\"]\n"), "read")
+    for key in ["resources", "test-resources"]
+        val src = source_of("/x/tool.avin", s"// avin.hocon\n// $key = [\"fonts\"]\nmain() = ()\n")
+        val got = script_manifest("/x", src, script_header(src).unwrap().unwrap())
+        assert(got is Err(_))
+        val e = got.unwrap_err()
+        assert(e.message.contains(s"`$key` belongs to a package, whose name its resources are kept under, and a program of one file has none"), e.message)
+        assert_eq(src.locate(e.span.start).line, 2)
+    // A program of one file, and a directory of files with no manifest, have no resources.
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    put(dir + "/tool.avin", Quiet)
+    assert_eq(load_program(dir + "/tool.avin", default_fetching()).unwrap().resources.len(), 0)
+    put(dir + "/many/main.avin", Quiet)
+    assert_eq(load_program(dir + "/many", default_fetching()).unwrap().resources.len(), 0)
+
+@test("a resource's name is its package's name and its path: a file, every file of a tree, a pattern's files and trees, sorted by name, each once")
+resource_names()
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    for f in ["grammar.json", "fonts/Body.otf", "fonts/italic/Body-Italic.otf", "fonts/a.otf", "patterns/hyph-en.tex", "patterns/hyph-de.tex", "patterns/readme.md", "themes/dark/a.css", "themes/dark/deep/b.css", "themes/light/a.css", "themes/notes.txt", "Zebra.txt", "zebra/x.txt"]
+        put(app + "/" + f, f)
+    package_at(app, "typeset", "resources = [\"grammar.json\"]", Quiet)
+    assert_eq(names_at(app, false), "typeset/grammar.json")
+    // A directory is its whole tree, and names are in byte order: an upper-case letter before a lower.
+    package_at(app, "typeset", "resources = [\"fonts\"]", Quiet)
+    assert_eq(names_at(app, false), "typeset/fonts/Body.otf typeset/fonts/a.otf typeset/fonts/italic/Body-Italic.otf")
+    // The order written does not matter, and a file named twice, by itself, its tree and a pattern, is one.
+    package_at(app, "typeset", "resources = [\"zebra\", \"fonts/a.otf\", \"Zebra.txt\", \"fonts\", \"fonts/*.otf\", \"./fonts/\", \"fonts//a.otf\"]", Quiet)
+    assert_eq(names_at(app, false), "typeset/Zebra.txt typeset/fonts/Body.otf typeset/fonts/a.otf typeset/fonts/italic/Body-Italic.otf typeset/zebra/x.txt")
+    // A `*` matches within one name, files and directories alike, and a directory it matches is a tree.
+    package_at(app, "typeset", "resources = [\"patterns/hyph-*.tex\"]", Quiet)
+    assert_eq(names_at(app, false), "typeset/patterns/hyph-de.tex typeset/patterns/hyph-en.tex")
+    package_at(app, "typeset", "resources = [\"themes/*\"]", Quiet)
+    assert_eq(names_at(app, false), "typeset/themes/dark/a.css typeset/themes/dark/deep/b.css typeset/themes/light/a.css typeset/themes/notes.txt")
+    package_at(app, "typeset", "resources = [\"themes/*/a.css\", \"*/hyph-e*.tex\", \"gram*.json\"]", Quiet)
+    assert_eq(names_at(app, false), "typeset/grammar.json typeset/patterns/hyph-en.tex typeset/themes/dark/a.css typeset/themes/light/a.css")
+    // A `*` does not cross a `/`.
+    package_at(app, "typeset", "resources = [\"themes*a.css\"]", Quiet)
+    assert(names_at(app, false).contains("error: the resources `themes*a.css` of package `typeset` are not there"), names_at(app, false))
+
+@test("a tree passes over hidden names and other packages; a hidden file is embedded by naming it, and a `*` matches one only where the pattern begins with a dot")
+resource_hidden_and_nested()
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    for f in ["data/a.txt", "data/.DS_Store", "data/.git/config", "data/sub/.hidden", "data/sub/b.txt", "data/vendored/avin.hocon", "data/vendored/in.txt", "data/vendored/deep/in.txt", ".env", ".config/x.txt"]
+        put(app + "/" + f, f)
+    package_at(app, "app", "resources = [\"data\"]", Quiet)
+    assert_eq(names_at(app, false), "app/data/a.txt app/data/sub/b.txt")
+    package_at(app, "app", "resources = [\"data\", \".env\", \"data/.DS_Store\", \".config\", \"data/.git\"]", Quiet)
+    assert_eq(names_at(app, false), "app/.config/x.txt app/.env app/data/.DS_Store app/data/.git/config app/data/a.txt app/data/sub/b.txt")
+    package_at(app, "app", "resources = [\"data/*\"]", Quiet)
+    // A pattern's match is embedded as named: the other package's directory, matched by name, is a tree.
+    assert_eq(names_at(app, false), "app/data/a.txt app/data/sub/b.txt app/data/vendored/deep/in.txt app/data/vendored/in.txt")
+    package_at(app, "app", "resources = [\"data/.*\"]", Quiet)
+    assert_eq(names_at(app, false), "app/data/.DS_Store app/data/.git/config")
+    package_at(app, "app", "resources = [\"data/sub/*\"]", Quiet)
+    assert_eq(names_at(app, false), "app/data/sub/b.txt")
+    // The package's own directory, named, is its tree: its sources and manifest are files like any.
+    package_at(app, "app", "resources = [\".\"]", Quiet)
+    assert_eq(names_at(app, false), "app/avin.hocon app/data/a.txt app/data/sub/b.txt app/main.avin")
+
+@test("a path that is not there, a pattern matching nothing and a directory with no file are errors naming the entry, its package and the path")
+resource_missing()
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    put(app + "/fonts/a.otf", "a")
+    make_dir_all(app + "/hollow/inner").unwrap()
+    put(app + "/dots/.only", "hidden")
+    package_at(app, "typeset", "resources = [\"font\"]", Quiet)
+    assert_eq(names_at(app, false), s"error: the resources `font` of package `typeset` are not there: `${loaded(app)[0].dir}/font`\n")
+    package_at(app, "typeset", "resources = [\"fonts\", \"fonts/b.otf\"]", Quiet)
+    assert(names_at(app, false).starts_with("error: the resources `fonts/b.otf` of package `typeset` are not there: `"), names_at(app, false))
+    package_at(app, "typeset", "resources = [\"fonts/*.ttf\"]", Quiet)
+    assert(names_at(app, false).starts_with("error: the resources `fonts/*.ttf` of package `typeset` are not there: `"), names_at(app, false))
+    // A file is not a directory to look in.
+    package_at(app, "typeset", "resources = [\"fonts/a.otf/x\"]", Quiet)
+    assert(names_at(app, false).starts_with("error: the resources `fonts/a.otf/x` of package `typeset` are not there"), names_at(app, false))
+    package_at(app, "typeset", "resources = [\"hollow\"]", Quiet)
+    assert(names_at(app, false).starts_with("error: the resources `hollow` of package `typeset` hold no file to embed: `"), names_at(app, false))
+    package_at(app, "typeset", "resources = [\"dots\"]", Quiet)
+    assert(names_at(app, false).starts_with("error: the resources `dots` of package `typeset` hold no file to embed"), names_at(app, false))
+    // The absolute directory is the package's, made absolute and normal.
+    assert(!loaded(app)[0].dir.contains("/./") && loaded(app)[0].dir.starts_with("/"), loaded(app)[0].dir)
+
+@test("a symbolic link is refused, named, met in a tree, matched by a pattern or on the way to a file, whatever it points at")
+resource_links()
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    put(app + "/fonts/body.otf", "body")
+    put(app + "/real/x.txt", "x")
+    put(dir + "/outside.txt", "outside")
+    symlink("body.otf", app + "/fonts/current.otf").unwrap()
+    symlink("real", app + "/linked").unwrap()
+    symlink("../outside.txt", app + "/out.txt").unwrap()
+    symlink("nowhere", app + "/dangling").unwrap()
+    val there = loaded_dir(app)
+    package_at(app, "typeset", "resources = [\"fonts/current.otf\"]", Quiet)
+    assert_eq(names_at(app, false), s"error: the resource `fonts/current.otf` of package `typeset` is a symbolic link, and a package embeds only files of its own: `$there/fonts/current.otf`\n")
+    package_at(app, "typeset", "resources = [\"fonts\"]", Quiet)
+    assert(names_at(app, false).starts_with("error: the resource `fonts/current.otf` of package `typeset` is a symbolic link"), names_at(app, false))
+    package_at(app, "typeset", "resources = [\"fonts/c*.otf\"]", Quiet)
+    assert(names_at(app, false).starts_with("error: the resource `fonts/current.otf` of package `typeset` is a symbolic link"), names_at(app, false))
+    package_at(app, "typeset", "resources = [\"linked\"]", Quiet)
+    assert(names_at(app, false).starts_with("error: the resource `linked` of package `typeset` is a symbolic link"), names_at(app, false))
+    package_at(app, "typeset", "resources = [\"linked/x.txt\"]", Quiet)
+    assert(names_at(app, false).starts_with("error: the resource `linked` of package `typeset` is a symbolic link"), names_at(app, false))
+    package_at(app, "typeset", "resources = [\"out.txt\"]", Quiet)
+    assert(names_at(app, false).starts_with("error: the resource `out.txt` of package `typeset` is a symbolic link"), names_at(app, false))
+    package_at(app, "typeset", "resources = [\"dangling\"]", Quiet)
+    assert(names_at(app, false).starts_with("error: the resource `dangling` of package `typeset` is a symbolic link"), names_at(app, false))
+    // The files beside the links are embedded by name.
+    package_at(app, "typeset", "resources = [\"fonts/body.otf\", \"real\"]", Quiet)
+    assert_eq(names_at(app, false), "typeset/fonts/body.otf typeset/real/x.txt")
+
+// The absolute directory of a package at `app`, as its resources are read from it.
+private loaded_dir(app: string) -> string
+    package_at(app, "probe", "resources = [\"avin.hocon\"]", Quiet)
+    loaded(app)[0].dir
+
+@test("a resource longer than a block can be is refused, naming it and its length")
+resource_limit()
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    put(app + "/small.txt", "12345")
+    put(app + "/large.txt", "123456")
+    package_at(app, "app", "resources = [\"small.txt\"]", Quiet)
+    assert(resource_files_within(loaded(app), false, 5) is Ok(_))
+    package_at(app, "app", "resources = [\"small.txt\", \"large.txt\"]", Quiet)
+    val over = resource_files_within(loaded(app), false, 5)
+    assert(over is Err(_))
+    assert(over.unwrap_err().starts_with("error: the resource `large.txt` of package `app` has 6 bytes, and a resource has at most 5, the longest a `ByteBlock` can be: `"), over.unwrap_err())
+    assert_eq(ResourceLimit, 2147483647)
+
+@test("test-resources are embedded only with testing, only for the package the program is, and a file in both lists is one resource")
+test_resources_only_in_tests()
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    put(app + "/shipped.txt", "shipped")
+    put(app + "/fixtures/f.txt", "fixture")
+    put(dir + "/lib/lib/lib.avin", "module lib\n\none() -> int = 1\n")
+    put(dir + "/lib/avin.hocon", "package { name = \"lib\", version = \"0.1.0\" }\nresources = [\"own.txt\"]\ntest-resources = [\"only-in-libs-tests.txt\"]\n")
+    put(dir + "/lib/own.txt", "own")
+    put(dir + "/lib/only-in-libs-tests.txt", "theirs")
+    package_at(app, "app", "dependencies {\n  lib { path = \"../lib\" }\n}\nresources = [\"shipped.txt\"]\ntest-resources = [\"fixtures\", \"shipped.txt\"]", Quiet)
+    assert_eq(names_at(app, false), "app/shipped.txt lib/own.txt")
+    assert_eq(names_at(app, true), "app/fixtures/f.txt app/shipped.txt lib/own.txt")
+    // The dependency's own tests embed its test resources.
+    assert_eq(names_at(dir + "/lib", true), "lib/only-in-libs-tests.txt lib/own.txt")
+    assert_eq(names_at(dir + "/lib", false), "lib/own.txt")
+    // A test resource that is not there is an error of the tests, and none of the program.
+    package_at(app, "app", "resources = [\"shipped.txt\"]\ntest-resources = [\"missing\"]", Quiet)
+    assert_eq(names_at(app, false), "app/shipped.txt")
+    assert(names_at(app, true).starts_with("error: the resources `missing` of package `app` are not there"), names_at(app, true))
+    // A package with test resources alone has no resources object outside its tests.
+    package_at(app, "app", "test-resources = [\"fixtures\"]", Quiet)
+    val tc = own_cache(dir)
+    assert(ensure_resources(tc, loaded(app), false).unwrap().object is None)
+    assert(ensure_resources(tc, loaded(app), true).unwrap().object is Some(_))
+
+@test("two resources of a program whose names differ only in case are refused, and names that differ otherwise are not")
+resource_case()
+    var first: Buf[string] = buf()
+    first.push("Fonts/a.otf")
+    var second: Buf[string] = buf()
+    second.push("fonts/A.otf")
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    // Two packages' directories stand in for a checkout whose file names keep case: each holds one.
+    put(dir + "/one/Fonts/a.otf", "a")
+    put(dir + "/two/fonts/A.otf", "A")
+    var packages: Buf[PackageResources] = buf()
+    packages.push(PackageResources("typeset", dir + "/one", first, buf()))
+    packages.push(PackageResources("typeset", dir + "/two", second, buf()))
+    val got = resource_files(packages, false)
+    assert(got is Err(_))
+    assert_eq(got.unwrap_err(), "error: the resources `typeset/Fonts/a.otf` and `typeset/fonts/A.otf` differ only in case, and a checkout on a machine whose file names ignore case holds only one of them: rename one\n")
+    // Unicode letters fold too.
+    put(dir + "/three/É.txt", "e")
+    put(dir + "/four/é.txt", "e")
+    var third: Buf[string] = buf()
+    third.push("É.txt")
+    var fourth: Buf[string] = buf()
+    fourth.push("é.txt")
+    var accented: Buf[PackageResources] = buf()
+    accented.push(PackageResources("t", dir + "/three", third, buf()))
+    accented.push(PackageResources("t", dir + "/four", fourth, buf()))
+    assert(resource_files(accented, false).unwrap_err().contains("differ only in case"))
+    // Names that differ by more than case are two resources.
+    var plain: Buf[PackageResources] = buf()
+    plain.push(PackageResources("typeset", dir + "/one", first, buf()))
+    plain.push(PackageResources("other", dir + "/two", second, buf()))
+    assert_eq(resource_files(plain, false).unwrap().len(), 2)
+
+@test("the file the resources are assembled from names each by its path, in the read-only data of its machine's objects, with the names and paths escaped")
+resource_source_text()
+    var files: Buf[ResourceFile] = buf()
+    files.push(ResourceFile("app/a \"q\" \\ ?.txt", "/tmp/dir with \"q\" \\ é/a.txt"))
+    files.push(ResourceFile("app/naïve-日本.txt", "/tmp/naïve-日本.txt"))
+    val mac = resource_source("aarch64-macos", files)
+    assert(mac.contains("\".section __TEXT,__const\\n\""), mac)
+    assert(mac.contains("\"_avin_resource_0:\\n\""), mac)
+    assert(mac.contains("\"Lavin_resource_end_1:\\n\""), mac)
+    assert(mac.contains("\".quad Lavin_resource_end_0 - _avin_resource_0\\n\""), mac)
+    assert(mac.contains("\".p2align 4\\n\""), mac)
+    assert(mac.contains("\".byte 0\\n\""), mac)
+    assert(mac.contains("\".text\\n\""), mac)
+    // Each byte of a name that is not a plain printing character is an octal escape of C's.
+    assert(mac.contains("{ \"app/a \\042q\\042 \\134 \\077.txt\", avin_resource_0 },"), mac)
+    assert(mac.contains("{ \"app/na\\303\\257ve-\\346\\227\\245\\346\\234\\254.txt\", avin_resource_1 },"), mac)
+    // A path is escaped for the assembler, and that for C.
+    assert(mac.contains("\".incbin \\042/tmp/dir with \\134042q\\134042 \\134134 \\134303\\134251/a.txt\\042\\n\""), mac)
+    assert(mac.contains("avin_rt_resources_register(avin_resources, avin_resource_sizes, 2ull);"), mac)
+    // No byte of the file is outside ASCII, whatever the names hold.
+    for b in mac.bytes
+        assert(b < 128u8)
+    for target in ["x86_64-linux", "aarch64-linux"]
+        val elf = resource_source(target, files)
+        assert(elf.contains("\".section .rodata,\\042a\\042,%progbits\\n\""), elf)
+        assert(elf.contains("\"avin_resource_0:\\n\""), elf)
+        assert(!elf.contains("\"_avin_resource_0:"), elf)
+        assert(elf.contains("\".quad .Lavin_resource_end_1 - avin_resource_1\\n\""), elf)
+        assert(elf.contains("\".previous\\n\""), elf)
+        assert(!elf.contains("__TEXT"), elf)
+
+@test("the resources object is assembled once and then found, assembled anew when a file is edited, added, removed or renamed, and shared by two checkouts of one package")
+resource_cache()
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = own_cache(dir)
+    val app = dir + "/app"
+    put(app + "/fonts/a.otf", "first")
+    put(app + "/fonts/b.otf", "second")
+    package_at(app, "typeset", "resources = [\"fonts\"]", Quiet)
+    val first = ensure_resources(tc, loaded(app), false).unwrap()
+    assert(first.assembled)
+    assert_eq(first.files, 2)
+    assert_eq(first.bytes, 11)
+    assert(exists(first.object.unwrap()))
+    assert(first.object.unwrap().starts_with(resource_cache(tc) + "/" + tc.target + "-"), first.object.unwrap())
+    // Unchanged, nothing is assembled, and the object is the one kept; the source it was made of is gone.
+    val again = ensure_resources(tc, loaded(app), false).unwrap()
+    assert(!again.assembled)
+    assert_eq(again.object.unwrap(), first.object.unwrap())
+    assert_eq(again.files, 2)
+    assert_eq(again.bytes, 11)
+    assert(!exists(first.object.unwrap()[0..<first.object.unwrap().bytes.len - 2] + ".c"))
+    // The program's own text is no part of the key.
+    package_at(app, "typeset", "resources = [\"fonts\"]", "main() = println(1)\n")
+    assert(!ensure_resources(tc, loaded(app), false).unwrap().assembled)
+    // Nor is how the manifest names the same files.
+    package_at(app, "typeset", "resources = [\"fonts/*.otf\", \"fonts/a.otf\"]", Quiet)
+    assert_eq(ensure_resources(tc, loaded(app), false).unwrap().object.unwrap(), first.object.unwrap())
+    // An edited file, of the same length, is assembled anew; back, the first object is found.
+    put(app + "/fonts/a.otf", "FIRST")
+    val edited = ensure_resources(tc, loaded(app), false).unwrap()
+    assert(edited.assembled)
+    assert(edited.object.unwrap() != first.object.unwrap())
+    put(app + "/fonts/a.otf", "first")
+    val back = ensure_resources(tc, loaded(app), false).unwrap()
+    assert(!back.assembled)
+    assert_eq(back.object.unwrap(), first.object.unwrap())
+    // A file added, removed, and renamed with the same bytes.
+    put(app + "/fonts/c.otf", "")
+    val added = ensure_resources(tc, loaded(app), false).unwrap()
+    assert(added.assembled)
+    assert_eq(added.files, 3)
+    assert_eq(added.bytes, 11)
+    remove_file(app + "/fonts/c.otf").unwrap()
+    assert(!ensure_resources(tc, loaded(app), false).unwrap().assembled)
+    remove_file(app + "/fonts/b.otf").unwrap()
+    put(app + "/fonts/z.otf", "second")
+    val renamed = ensure_resources(tc, loaded(app), false).unwrap()
+    assert(renamed.assembled)
+    assert(renamed.object.unwrap() != first.object.unwrap())
+    remove_file(app + "/fonts/z.otf").unwrap()
+    put(app + "/fonts/b.otf", "second")
+    // The same package checked out elsewhere embeds the same object, found.
+    val copy = dir + "/elsewhere/deeper/app"
+    put(copy + "/fonts/a.otf", "first")
+    put(copy + "/fonts/b.otf", "second")
+    package_at(copy, "typeset", "resources = [\"fonts\"]", Quiet)
+    val copied = ensure_resources(tc, loaded(copy), false).unwrap()
+    assert(!copied.assembled)
+    assert_eq(copied.object.unwrap(), first.object.unwrap())
+    // The same files in a package of another name are other resources.
+    package_at(copy, "typeset2", "resources = [\"fonts\"]", Quiet)
+    assert(ensure_resources(tc, loaded(copy), false).unwrap().assembled)
+    // A program with no resources has no object, and a cache nothing was assembled into is not made.
+    package_at(copy, "plain", "", Quiet)
+    val plain = ensure_resources(own_cache(dir + "/unused"), loaded(copy), false).unwrap()
+    assert(plain.object is None)
+    assert_eq(plain.files, 0)
+    assert(!exists(dir + "/unused/cache/resources"))
+
+@test("the object is the same bytes wherever the package is and whenever it is assembled: nothing of a file but its name and bytes is in it, and the key carries the target")
+resource_object_reproducible()
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    val one = dir + "/one/app"
+    val two = dir + "/two/much/deeper/app"
+    for app in [one, two]
+        put(app + "/data/a.bin", "aaaa")
+        put(app + "/data/b.bin", "bb")
+        package_at(app, "app", "resources = [\"data\"]", Quiet)
+    // The second checkout's files are written in the other order, and so newer the other way round.
+    put(two + "/data/a.bin", "aaaa")
+    val first = ensure_resources(own_cache(dir + "/c1"), loaded(one), false).unwrap()
+    val second = ensure_resources(own_cache(dir + "/c2"), loaded(two), false).unwrap()
+    assert(first.assembled && second.assembled)
+    val a = read_bytes(first.object.unwrap()).unwrap()
+    val b = read_bytes(second.object.unwrap()).unwrap()
+    assert_eq(a.len, b.len)
+    for i in 0..<a.len
+        assert_eq(a[i], b[i])
+    // The object holds neither checkout's path.
+    val text = from_utf8_lossy(a)
+    assert(!text.contains(dir), "the object names the directory it was assembled from")
+    assert(text.contains("app/data/a.bin"))
+    // For another target in one cache it is another entry, named by its target.
+    val repo = repository_toolchain()
+    val other = if repo.target == "aarch64-macos" then "x86_64-linux" else "aarch64-macos"
+    val there = Toolchain(repo.root, dir + "/c1/cache", repo.clang, repo.sysl, repo.pkg_config, dir + "/c1/builds", other)
+    val files = resource_files(loaded(one), false).unwrap()
+    assert(resource_source(other, files) != resource_source(repo.target, files))
+    assert(!exists(resource_cache(there) + "/" + other + "-" + first.object.unwrap()[(resource_cache(there) + "/" + repo.target + "-").bytes.len..]))
+
+private import_text() -> string = "import avin.resources\n\n"
+
+@test("binary resources with zero bytes and bytes that are no UTF-8, an empty file and one of several megabytes are read byte for byte at -O0 and -O2 under collections at every allocation")
+binary_and_large_resources()
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    var blob: Buf[u8] = buf()
+    for b in [0u8, 1u8, 255u8, 0u8, 195u8, 40u8, 10u8, 0u8]
+        blob.push(b)
+    put_bytes(app + "/blob.bin", blob)
+    var nul: Buf[u8] = buf()
+    for b in [97u8, 0u8, 98u8]
+        nul.push(b)
+    put_bytes(app + "/nul.txt", nul)
+    put_bytes(app + "/empty.bin", buf())
+    // Three megabytes and one byte, so its length is no multiple of the alignment.
+    var big: Buf[u8] = buf()
+    var sum: long = 0
+    val n = 3 * 1024 * 1024 + 1
+    for i in 0..<n
+        val b = u8(i % 251)
+        big.push(b)
+        sum += long(b)
+    put_bytes(app + "/big.bin", big)
+    package_at(app, "app", "resources = [\"blob.bin\", \"nul.txt\", \"empty.bin\", \"big.bin\"]", import_text() + "total(name: string) -> int\n  val b = resources.bytes(name).get\n  var sum = 0\n  for i in 0 ..< b.length\n    sum = sum + int(b(i))\n  sum\n\nmain()\n  println(resources.list())\n  println(resources.size(\"app/blob.bin\"))\n  println(total(\"app/blob.bin\"))\n  println(resources.bytes(\"app/blob.bin\").get.copy())\n  println(resources.text(\"app/blob.bin\"))\n  println(resources.exists(\"app/blob.bin\"))\n  println(resources.text(\"app/nul.txt\").get.length)\n  println(resources.text(\"app/nul.txt\").get == \"a\\u{0}b\")\n  println(resources.text(\"app/empty.bin\") == Some(\"\"))\n  println(resources.size(\"app/empty.bin\"))\n  println(resources.size(\"app/big.bin\"))\n  println(total(\"app/big.bin\"))\n  val big = resources.bytes(\"app/big.bin\").get\n  println(big(big.length - 1))\n  println(big.slice(250, 254))\n")
+    val expected = s"[app/big.bin, app/blob.bin, app/empty.bin, app/nul.txt]\nSome(8)\n501\n[0, 1, 255, 0, 195, 40, 10, 0]\nNone\ntrue\n3\ntrue\ntrue\nSome(0)\nSome($n)\n$sum\n${(n - 1) % 251}\n[250, 0, 1, 2]\n"
+    for level in ["-O0", "-O2"]
+        assert_eq(built_prints(dir, app, level), expected)
+    // The executable is the whole program: with its files gone it reads them all the same.
+    remove_file(app + "/big.bin").unwrap()
+    remove_file(app + "/blob.bin").unwrap()
+    val alone = capture(dir + "/program-O2", [], dir = "/", stderr = true, timeout = 300000).unwrap()
+    assert_eq(alone.text, expected)
+
+@test("avin run and avin test build the program anew when a resource is edited, added or removed, and avin test embeds the test resources avin run leaves out")
+run_and_test_see_resources()
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    put(app + "/words/one.txt", "one")
+    put(app + "/fixtures/f.txt", "fixture")
+    package_at(app, "app", "resources = [\"words\"]\ntest-resources = [\"fixtures\"]", import_text() + "main()\n  for name in resources.list()\n    println(name + \" \" + resources.text(name).getOrElse(\"?\"))\n")
+    put(app + "/tests/reads.avin", import_text() + "@test(\"the tests read the fixture and what the program ships\")\nreadsFixture()\n  assertEq(resources.text(\"app/fixtures/f.txt\"), Some(\"fixture\"))\n  assertEq(resources.text(\"app/words/one.txt\"), Some(\"one\"))\n  assertEq(resources.list(\"app/fixtures/\").length, 1)\n")
+    assert_eq(ran(dir, app), "app/words/one.txt one\n")
+    assert_eq(ran(dir, app), "app/words/one.txt one\n")
+    // Edited to the same length, added, and removed.
+    put(app + "/words/one.txt", "uno")
+    assert_eq(ran(dir, app), "app/words/one.txt uno\n")
+    put(app + "/words/two.txt", "two")
+    assert_eq(ran(dir, app), "app/words/one.txt uno\napp/words/two.txt two\n")
+    remove_file(app + "/words/two.txt").unwrap()
+    assert_eq(ran(dir, app), "app/words/one.txt uno\n")
+    put(app + "/words/one.txt", "one")
+    val tested = avin(repository_toolchain(), dir, ["avin", "test", app])
+    assert_eq(tested.status, 0, tested.noted + tested.said)
+    assert(tested.said.contains("1 passed, 0 failed"), tested.said)
+    // An edited fixture fails the test: the tests were built anew with it.
+    put(app + "/fixtures/f.txt", "changed")
+    val failing = avin(repository_toolchain(), dir, ["avin", "test", app])
+    assert_eq(failing.status, 1, failing.said)
+    assert(failing.said.contains("0 passed, 1 failed"), failing.said)
+
+@test("avin check reports a resource that is not there or is a link, a test resource's too, and embeds nothing; avin build stops on the same errors")
+check_and_build_report()
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = own_cache(dir)
+    val app = dir + "/app"
+    put(app + "/fonts/a.otf", "a")
+    package_at(app, "typeset", "resources = [\"fonts\"]", Quiet)
+    val fine = avin(tc, dir, ["avin", "check", app])
+    assert_eq(fine.status, 0, fine.noted)
+    assert(!exists(resource_cache(tc)), "avin check assembled the resources")
+    package_at(app, "typeset", "resources = [\"font\"]", Quiet)
+    refused(avin(tc, dir, ["avin", "check", app]), "error: the resources `font` of package `typeset` are not there: `")
+    refused(avin(repository_toolchain(), dir, ["avin", "build", app, "-o", dir + "/program"]), "error: the resources `font` of package `typeset` are not there: `")
+    assert(!exists(dir + "/program"))
+    refused(avin(repository_toolchain(), dir, ["avin", "run", app]), "error: the resources `font` of package `typeset` are not there: `")
+    // A package is checked as its tests are built, so its test resources are checked too.
+    package_at(app, "typeset", "resources = [\"fonts\"]\ntest-resources = [\"fixtures\"]", Quiet)
+    refused(avin(tc, dir, ["avin", "check", app]), "error: the resources `fixtures` of package `typeset` are not there: `")
+    // The program itself builds: its tests' resources are no part of it.
+    val built = avin(repository_toolchain(), dir, ["avin", "build", app, "-o", dir + "/program"])
+    assert_eq(built.status, 0, built.noted)
+    symlink("a.otf", app + "/fonts/current.otf").unwrap()
+    package_at(app, "typeset", "resources = [\"fonts\"]", Quiet)
+    refused(avin(tc, dir, ["avin", "check", app]), "error: the resource `fonts/current.otf` of package `typeset` is a symbolic link, and a package embeds only files of its own: `")
+    refused(avin(repository_toolchain(), dir, ["avin", "build", app, "-o", dir + "/linked"]), "is a symbolic link")
+    // A dependency's resources are checked with the program's.
+    remove_file(app + "/fonts/current.otf").unwrap()
+    put(dir + "/lib/avin.hocon", "package { name = \"lib\", version = \"0.1.0\" }\nresources = [\"gone.txt\"]\n")
+    put(dir + "/lib/lib/lib.avin", "module lib\n\none() -> int = 1\n")
+    package_at(app, "typeset", "dependencies {\n  lib { path = \"../lib\" }\n}\nresources = [\"fonts\"]", Quiet)
+    refused(avin(tc, dir, ["avin", "check", app]), "error: the resources `gone.txt` of package `lib` are not there: `")
+    assert(!exists(resource_cache(tc)))
+
+@test("a build's log has a resources line with the files, their bytes and whether the object was assembled, and none for a program with no resources")
+resources_phase_logged()
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = own_cache(dir)
+    val app = dir + "/app"
+    put(app + "/a.txt", "12345")
+    put(app + "/b.txt", "678")
+    package_at(app, "app", "resources = [\"a.txt\", \"b.txt\"]", Quiet)
+    val program = load_package_with(app, default_fetching(), default_features()).unwrap()
+    var lines: Buf[string] = buf()
+    for round in 0..<2
+        val file = dir + s"/build$round.log"
+        open_build_log(Some(file)).unwrap()
+        val compiled = compile_program(tc, program.files, false, program.sysl, program.c, resources = program.resources)
+        close_build_log()
+        assert_eq(compiled.diagnostics, "")
+        // The object is linked with the program.
+        var linked = false
+        for o in compiled.c_link
+            if o.starts_with(resource_cache(tc) + "/") then linked = true
+        assert(linked)
+        for line in read_text(file).unwrap().split("\n")
+            if line.starts_with("phase=resources ") then lines.push(line)
+    assert_eq(lines.len(), 2)
+    assert(lines[0].ends_with(" files=2 bytes=8 assembled=1"), lines[0])
+    assert(lines[1].ends_with(" files=2 bytes=8 assembled=0"), lines[1])
+    // A program with no resources links no such object and logs no such phase.
+    package_at(app, "app", "", Quiet)
+    val plain = load_package_with(app, default_fetching(), default_features()).unwrap()
+    val file = dir + "/plain.log"
+    open_build_log(Some(file)).unwrap()
+    val compiled = compile_program(tc, plain.files, false, plain.sysl, plain.c, resources = plain.resources)
+    close_build_log()
+    assert_eq(compiled.diagnostics, "")
+    assert(!read_text(file).unwrap().contains("phase=resources"))
+    for o in compiled.c_link
+        assert(!o.starts_with(resource_cache(tc) + "/"), o)
+
+@test("an entry with an `if` is embedded on the machines it names: the program holds this machine's and not another's, whose files need not be there")
+resources_by_machine()
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    val here = if repository_toolchain().target.ends_with("-macos") then "macos" else "linux"
+    val elsewhere = if here == "macos" then "linux" else "macos"
+    put(app + "/common.txt", "common")
+    put(app + "/here/h.txt", "here")
+    package_at(app, "app", s"resources = [\"common.txt\", { if = \"$here\", paths = [\"here\"] }, { if = \"$elsewhere\", paths = [\"not-on-this-machine\"] }]", import_text() + "main() = println(resources.list())\n")
+    assert_eq(names_at(app, false), "app/common.txt app/here/h.txt")
+    assert_eq(ran(dir, app), "[app/common.txt, app/here/h.txt]\n")
+    // Read for the other machine, the entries are the other's.
+    val there = load_package_with(app, default_fetching(), choice_for(default_features(), if here == "macos" then "x86_64-linux" else "aarch64-macos")).unwrap()
+    assert_eq(there.resources.len(), 1)
+    assert_eq(there.resources[0].entries.len(), 2)
+    assert_eq(there.resources[0].entries[1], "not-on-this-machine")
+
+@test("a program reads the resources of every package it is built with, each under its package's name, and two packages' files of one path are two resources")
+dependency_resources()
+    val dir = make_temp_dir("avin-res").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    put(dir + "/lib/avin.hocon", "package { name = \"lib\", version = \"0.1.0\" }\ndependencies {\n  deep { path = \"../deep\" }\n}\nresources = [\"data\"]\n")
+    put(dir + "/lib/lib/lib.avin", "module lib\n\nimport avin.resources\nimport deep\n\nown() -> string = resources.text(\"lib/data/config.txt\").getOrElse(\"?\") + \"+\" + deep.own()\n")
+    put(dir + "/lib/data/config.txt", "lib's")
+    put(dir + "/deep/avin.hocon", "package { name = \"deep\", version = \"0.1.0\" }\nresources = [\"data/config.txt\"]\n")
+    put(dir + "/deep/deep/deep.avin", "module deep\n\nimport avin.resources\n\nown() -> string = resources.text(\"deep/data/config.txt\").getOrElse(\"?\")\n")
+    put(dir + "/deep/data/config.txt", "deep's")
+    put(app + "/data/config.txt", "app's")
+    package_at(app, "app", "dependencies {\n  lib { path = \"../lib\" }\n}\nresources = [\"data\"]", import_text() + "import lib\n\nmain()\n  println(resources.list())\n  println(resources.text(\"app/data/config.txt\"))\n  println(resources.text(\"lib/data/config.txt\"))\n  println(resources.text(\"deep/data/config.txt\"))\n  println(lib.own())\n  println(resources.list(\"lib/\"))\n")
+    assert_eq(names_at(app, false), "app/data/config.txt deep/data/config.txt lib/data/config.txt")
+    val expected = "[app/data/config.txt, deep/data/config.txt, lib/data/config.txt]\nSome(app's)\nSome(lib's)\nSome(deep's)\nlib's+deep's\n[lib/data/config.txt]\n"
+    for level in ["-O0", "-O2"]
+        assert_eq(built_prints(dir, app, level), expected)
+    // The library, built as the program, reads its own by the same names.
+    put(dir + "/lib/main.avin", "import lib\n\nmain() = println(lib.own())\n")
+    assert_eq(ran(dir, dir + "/lib"), "lib's+deep's\n")
