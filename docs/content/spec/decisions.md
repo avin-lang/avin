@@ -15259,6 +15259,35 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   other case, past ASCII, `--prefix`, either optimization, an ignored test, no tests, two filters,
   an empty filter), `prefix_binary_tests.sysl` (a built `avin`, both optimizations), `cli_tests.sysl`
   (the help).
+- Settled on the user's delegation 2026-12-12 (branch `test-runner`): **a test asserts that source
+  does not compile with `avin.testing`'s `assertRefused(source, message)` and
+  `assertRefused(source, message, line)`, beside `assertCompiles(source)` and `refusals(source)`,
+  through `avin check <program> --snippet <file>`** ([tests](/spec/declarations/#asserting-what-the-compiler-refuses)).
+  The snippet is checked as one more module of the program, named `snippet`, given its header by the
+  compiler, so it imports the program's modules and dependencies and sees their public names only;
+  it is checked with the program's tests and the run's features, and never built or run. The message
+  is matched as a substring, the line counted from the snippet's first; a snippet that compiles, or
+  is refused for other reasons, fails the test listing every error with its line. The compiler asked
+  is the one running the tests: `avin test` puts `AVIN_TEST_CHECK` (its own executable, `check`, the
+  program's absolute path and the feature and linking flags, a word a line) in each test's
+  environment, so whatever `avin` is first on `PATH` is never consulted; a process not started by
+  `avin test` stops at the first such assertion saying so. `--snippet` answers each error as a
+  tab-separated line (line, column, file, message) and exits 0 whether or not there are errors, so a
+  failure to check (an unreadable file, a fault outside the sources) is told apart by status 1. Why:
+  a framework written in Avin wanted to pin "a block verb outside a router block is an error", and
+  a package had no way to test its own compile-time rules with the installed toolchain. Alternatives
+  weighed: (1) reject-style files under a package's `tests/` with `// error:` headers, as the
+  compiler's own corpus is written — a second kind of test with its own discovery, filter and
+  report rules, and the snippet's expectation far from the test that explains it; (2) a compiler
+  API linked into the test binary — every test binary would carry the compiler; (3) running `avin`
+  by name — a test would be held to whichever toolchain is first on `PATH`, not the one that built
+  it. **Review with the user.** A test that checks snippets starts a compiler process per assertion
+  (each a full check of the program), so a suite of many is slow; and the snippet sees the program's
+  `@tests` declarations, which a snippet meant as ordinary program code would not. Tests:
+  `snippet_tests.sysl` (refused, compiles, visibility of the package's, a dependency's and the root
+  module's private names, a syntax error, past ASCII, a header of its own, two errors, a program of
+  one file and of a directory, features, the usage, the environment, `-O0` and `-O2`, filtered runs
+  and `--prefix`, a decoy `avin` first on `PATH`, a process not started by `avin test`).
 - Settled on the user's delegation 2026-12-12 (branch `test-filter-names`): **`avin test`'s filter
   also matches the name of a test's function.** A filter selects a test when its text is found,
   letter for letter and in the same case, anywhere in the test's description, in the name of its

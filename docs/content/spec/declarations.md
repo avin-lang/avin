@@ -2118,6 +2118,46 @@ A filter that selects only ignored tests selected them, and the run reports them
 filter, a program that has no tests reports `running 0 tests` and passes. `avin test` takes one
 filter; a second is refused with the usage, and an empty one (`""`) is no filter.
 
+### Asserting what the compiler refuses
+
+A package states what it will not accept as a test like any other. The module `avin.testing` hands a
+piece of Avin source, a snippet, to the compiler running the tests and asserts the errors it reports:
+
+```text
+import avin.testing.{assertRefused}
+
+@test("an area is not a string")
+areaIsAnInt()
+  assertRefused("import shapes.area\n\nlabel() -> string = area(2, 3)\n", "yields int, not string")
+```
+
+| function | the test fails unless |
+|---|---|
+| `assertRefused(source: string, message: string)` | an error the compiler reports holds `message`, letter for letter |
+| `assertRefused(source: string, message: string, line: int)` | …and is at line `line` of the snippet, its first line being 1 |
+| `assertCompiles(source: string)` | the compiler reports no error: the legal neighbour of a refused snippet |
+| `refusals(source: string) -> Vector[Refusal]` | (asserts nothing) every error, in the order `avin check` reports them |
+
+`Refusal(line: int, column: int, file: string, message: string)` is one error: its place, counted from
+1; its file, `""` for the snippet itself and the file's path for an error the snippet causes in a file
+of the program; and its message, the sentence after `error: `. A snippet that compiles fails
+`assertRefused` saying so, and one refused for other reasons fails it showing the text asked for and
+every error reported, each with its line.
+
+The snippet is checked as one more module of the program under test, a module of its own named
+`snippet`, written without a `module` header: it imports the program's modules, its dependencies and
+the standard library as any module of the program does, sees the public names of the modules it
+imports and none of their private ones, and is checked as `avin check` checks the program, with the
+program's tests and the features the run was given. Nothing in it is built or run.
+
+The compiler asked is the one running the tests, whatever `avin` is first on `PATH`: `avin test` gives
+each test's process the variable `AVIN_TEST_CHECK`, the command that checks a snippet against the
+program (the running executable, `check`, the program's absolute path and the run's feature and
+linking flags, a word a line), and the test runs it with `--snippet <file>` added. `avin check
+<program> --snippet <file>` prints each error on a line, its line, column, file and message with tabs
+between them, and exits with 0 whether or not there were any. A process not started by `avin test`
+has no compiler to ask, and a test that checks a snippet there stops saying so.
+
 ### Hooks
 
 Four more annotations each mark a top-level function `avin test` calls around a module's tests:
