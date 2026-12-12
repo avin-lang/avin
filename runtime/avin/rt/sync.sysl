@@ -65,6 +65,10 @@ const LockSpinsPerLook: i32 = 32
  * where the lock has not been handed over in the last `LockFairAfter` either. */
 const LockFairAfter: long = 1000
 
+/** How many times a thread spinning for a lock has read the clock, which a thread that takes a lock
+ * free when it comes for it, or within its first `LockSpinsPerLook` looks, never does. */
+var lock_clock_reads: Atomic[u64] = Atomic(0)
+
 /** A free lock, which threads waiting for it wait on as `kind`. */
 new_park_lock(kind: u32) -> ParkLock = ParkLock(new_wait_queue_for(kind), Atomic(0), 0)
 
@@ -107,7 +111,7 @@ lock_acquire(ctx: *Context, p: *u8)
 // Takes the lock `p`: at once where it is free, and otherwise once it comes free or is handed over.
 private take_lock(ctx: *Context, p: *u8)
     val l: *ParkLock = ptr_cast(p)
-    if l.state.cas(0, LockHeld) == 0 then return
+    if take_free(l) then return
     var r = Holding(Frame(ctx.top, 1), p, null)
     ctx.top = &r.frame
     take_contended(ctx, l)
@@ -116,7 +120,15 @@ private take_lock(ctx: *Context, p: *u8)
 /** Takes the lock `l`, which is not on the collected heap: at once where it is free, and otherwise once
  * it comes free or is handed over. A lightweight thread waiting for it parks. */
 hold_park_lock(ctx: *Context, l: *ParkLock)
-    if l.state.cas(0, LockHeld) != 0 then take_contended(ctx, l)
+    if !take_free(l) then take_contended(ctx, l)
+
+// Takes the lock `l` where one look finds it free, answering whether it did. A lock free with threads
+// parked on it, or one awake for it, is taken as readily as one nobody waits for: its marks stay as
+// they are, so a thread that takes and lets go of a lock others wait for pays for no more than the two
+// steps, and reads no clock.
+private take_free(l: *ParkLock) -> bool
+    val s = l.state.load()
+    (s & LockHeld) == 0 && l.state.cas(s, s | LockHeld) == s
 
 /** Takes the lock `l`, which is not on the collected heap, where it is free, answering whether it
  * did; never waits. A lock free with threads still parked on it is taken too. */
@@ -136,7 +148,9 @@ private take_contended(ctx: *Context, l: *ParkLock)
     var woken = false
     var since: long = 0
     var spins: i32 = 0
-    var spin_until = now_micros() + LockSpinMicros
+    // The time the spinning ends, read from the clock at the first look that needs it (0 until then),
+    // so a thread that takes the lock within its first `LockSpinsPerLook` looks reads no clock.
+    var spin_until: long = 0
     loop
         val s = l.state.load()
         if (s & LockHeld) == 0
@@ -154,7 +168,11 @@ private take_contended(ctx: *Context, l: *ParkLock)
                 continue
             spin_hint()
             spins += 1
-            if spins % LockSpinsPerLook == 0 && now_micros() >= spin_until then spins = -1
+            if spins % LockSpinsPerLook == 0
+                _ = lock_clock_reads.add(1)
+                val now = now_micros()
+                if spin_until == 0 then spin_until = now + LockSpinMicros
+                else if now >= spin_until then spins = -1
             continue
         l.waiting.guard.lock()
         if !mark_parked(l, woken)
@@ -170,7 +188,7 @@ private take_contended(ctx: *Context, l: *ParkLock)
         if w.handed then return
         woken = true
         spins = 0
-        spin_until = now_micros() + LockSpinMicros
+        spin_until = 0
 
 // Under the guard of the lock `l`: sets `LockParked` where the lock is held, answering whether it is,
 // so a thread about to park on it is sure to be woken by the one letting it go; where the thread is
@@ -205,7 +223,6 @@ private let_lock_go(p: *u8) = let_park_lock_go(ptr_cast(p))
  * not been handed over in the last `LockFairAfter`, to that thread, which then holds it. Where a
  * thread that will try for it is awake already (`LockWoken`), or none waits, the lock is only let go. */
 let_park_lock_go(l: *ParkLock)
-    if l.state.cas(LockHeld, 0) == LockHeld then return
     if let_go_waking_nobody(l) then return
     l.waiting.guard.lock()
     val w = l.waiting.head

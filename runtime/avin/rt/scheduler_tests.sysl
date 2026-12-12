@@ -163,6 +163,77 @@ lock_waiters_park()
     assert_eq(gc.live(&space), 0usize)
     thread_detach(me)
 
+// A count every thread adds to under one lock, and how many times each adds.
+private struct Hammered
+    lock: *u8
+    count: u64
+    rounds: usize
+
+private var hammered: Hammered = Hammered(null, 0, 0)
+
+private hammer(c: *Context, run: *u8) -> unit
+    val s: *Hammered = ptr_cast(run)
+    for _ in 0..<s.rounds
+        lock_acquire(c, s.lock)
+        s.count += 1
+        lock_release(c, s.lock)
+
+@test("threads on every worker taking one lock over and over lose no addition and no wake, and leave it free")
+lock_hammered_loses_nothing()
+    val me = thread_attach()
+    with_joints(me)
+    joints.slots[63] = lock_new(me)
+    hammered.lock = joints.slots[63]
+    hammered.count = 0
+    hammered.rounds = 20000
+    val n = crowd() - 1
+    start_n(me, n, &hammer, ptr_cast(&hammered))
+    join_n(me, n)
+    assert_eq(hammered.count, u64(n) * 20000)
+    val l: *ParkLock = ptr_cast(hammered.lock)
+    assert_eq(l.state.load(), 0u32)
+    assert(l.waiting.head == null)
+    joints.slots[63] = null
+    hammered.lock = null
+    without_joints(me)
+    collect(me)
+    assert_eq(gc.live(&space), 0usize)
+    thread_detach(me)
+
+@test("threads waiting for a lock another takes and lets go without pause each get it all the same")
+lock_taken_without_pause_starves_nobody()
+    val me = thread_attach()
+    with_joints(me)
+    joints.slots[63] = lock_new(me)
+    contended.lock = joints.slots[63]
+    contended.taken.store(0)
+    lock_acquire(me, contended.lock)
+    val n = crowd() - 1
+    start_n(me, n, &take_contended, ptr_cast(&contended))
+    sleep(millis(20))
+    assert_eq(contended.taken.load(), 0u32)
+    // The test's thread lets the lock go and comes straight back for it, overtaking the waiters each
+    // time it finds the lock free, until every waiter has had it or ten seconds have passed.
+    val limit = now_micros() + 10000000
+    var rounds: u64 = 0
+    while contended.taken.load() < u32(n) && now_micros() < limit
+        lock_release(me, contended.lock)
+        lock_acquire(me, contended.lock)
+        rounds += 1
+    lock_release(me, contended.lock)
+    join_n(me, n)
+    assert_eq(contended.taken.load(), u32(n))
+    assert(rounds > 0)
+    val l: *ParkLock = ptr_cast(contended.lock)
+    assert_eq(l.state.load(), 0u32)
+    assert(l.waiting.head == null)
+    joints.slots[63] = null
+    contended.lock = null
+    without_joints(me)
+    collect(me)
+    assert_eq(gc.live(&space), 0usize)
+    thread_detach(me)
+
 // A condition lightweight threads wait on with a time limit.
 private struct Timed
     lock: *u8
