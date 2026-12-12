@@ -72,12 +72,41 @@ hand_over(ctx: *Context, root: *u8, from: long, to: long)
     if root == null then return
     val f = u64(from)
     val t = u64(to)
+    // The values visited: the first `NearSeen` in `near`, and all of them in `seen` once there are
+    // more. Most values handed over, a closure and the few objects it holds, are fewer, and are
+    // handed over with no storage taken from the system.
+    var near: [16]usize = [0usize; 16]
+    var visited: usize = 0
     var seen: Set[usize] = set()
-    var work: Buf[usize] = buf()
-    work.push(usize(root))
-    while work.len() > 0
-        val p: *u8 = ptr_cast(work.pop().unwrap())
-        if !seen.add(usize(p)) then continue
+    var follow = Follower([0usize; 32], 0, buf())
+    follow.near[0] = usize(root)
+    follow.count = 1
+    loop
+        var at: usize = 0
+        if follow.far.len() > 0
+            at = follow.far.pop().unwrap()
+        elif follow.count > 0
+            follow.count -= 1
+            at = follow.near[follow.count]
+        else
+            break
+        var again = false
+        if visited <= NearSeen
+            for i in 0..<visited
+                if near[i] == at then again = true
+            if !again
+                if visited < NearSeen
+                    near[visited] = at
+                else
+                    for i in 0..<NearSeen
+                        _ = seen.add(near[i])
+                    _ = seen.add(at)
+                    _ = hand_overs_far.add(1)
+                visited += 1
+        else
+            again = !seen.add(at)
+        if again then continue
+        val p: *u8 = ptr_cast(at)
         val d = descriptor_of(p)
         if d.record != null
             val record: *TypeRecord = ptr_cast(d.record)
@@ -86,14 +115,29 @@ hand_over(ctx: *Context, root: *u8, from: long, to: long)
             val word: *Atomic[u64] = ptr_cast(usize(p) + HandleOwnerOffset)
             _ = word.cas(f, t)
             continue
-        var follow = Follower(&work)
         scan_object(p, &follow)
 
+/** How many values a hand-over visits before it keeps them in storage taken from the system. */
+const NearSeen: usize = 16
+/** How many values a hand-over holds still to visit before it keeps more in storage taken from the
+ * system. */
+const NearWork: usize = 32
+
+/** How many hand-overs have visited more than `NearSeen` values. */
+var hand_overs_far: Atomic[u64] = Atomic(0)
+
 // The marker of a hand-over: each reference it reads, unless null, is a value still to visit, kept
-// by its address, as `seen` keeps those visited.
+// by its address: the first `NearWork` waiting at once in `near`, any more in `far`.
 private struct Follower
-    work: *Buf[usize]
+    near: [32]usize
+    count: usize
+    far: Buf[usize]
 
 impl Marker for Follower
     mark(*self, p: *u8)
-        if p != null then self.work.push(usize(p))
+        if p == null then return
+        if self.count < NearWork
+            self.near[self.count] = usize(p)
+            self.count += 1
+        else
+            self.far.push(usize(p))
