@@ -15696,6 +15696,33 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   plus 60 seconds for each such hook; and a runner that is itself stopped (`SIGSTOP`, a job manager's
   pause) stops an overdue test only once it runs again. Review with the user: whether a hook run
   after a timed-out test should take that test's limit in place of 60 seconds.
+- Proposed 2026-12-12 (branch `string-offsets`): **a string's numbers are of two named kinds, and
+  a search's byte offset has its own slicing methods, `sliceFrom(from)` and `sliceUntil(until)`.**
+  Byte offsets stay the one kind of place (UTF-8, O(1) slicing): the searches and a regex match's
+  `start`/`end` answer one; `slice`, `sliceFrom`, `sliceUntil`, `charAt`, `byteAt` and
+  `startsWith(p, at)` take one. `take`, `drop`, `takeRight`, `dropRight`, `splitAt` and the padding
+  widths keep counting characters (the 2026-11-04 decision). `sliceFrom`/`sliceUntil` are
+  `slice(from, byteLength)`/`slice(0, until)` and trap as `slice` does, so a search's -1 traps
+  where `drop` clamps it to the whole string. Every doc comment of a method taking or answering a
+  position says "byte offset" or "characters", and the [`string`](/spec/types/#string) section names
+  the two kinds. WHY: `s.drop(s.indexOf(x))` read naturally and answered the wrong text whenever a
+  character beyond ASCII came before the match (marshal met it with `…`); a sweep of the avin-lang
+  repos found the same shape in the library's own `time/zone.avin` (a TZ path with such a character
+  before `zoneinfo/` gave the wrong zone name, now fixed with a test) and at five call sites in
+  marshal (`drop(x.lastIndexOf("/") + 1)` for a base name, in `snapshot.avin`, `runner/runner.avin`
+  twice, `memory.avin`, `learning.avin`), each wrong for a path with such a character. ALTERNATIVES:
+  (1) `take`/`drop` counting bytes, so every number a string method takes is one kind: every
+  existing call site of the shape above becomes right with no edit, but `take(3)` for "three
+  characters" then answers fewer or traps inside a character, and it reverses a user decision;
+  (2) a distinct offset type answered by the searches, so `drop(indexOf(x))` does not type-check: the
+  only design that makes the mistake impossible rather than discouraged, but it touches every
+  search, `-1` and every arithmetic on an offset (`at + 1`, `at + needle.byteLength`), in the library
+  and every consumer; (3) searches that answer text (`before(x)`, `after(x)`, `afterLast(x)`) so no
+  offset is handed out for the common case: convenient, but `indexOf` and `drop` would still
+  compose wrongly beside them. Review with the user: the mistake still type-checks; (1) or (2) are
+  the ways to make it impossible, at the cost each names. Tests: `tests/run/string_offsets_compose.avin`,
+  `tests/run/trap_slice_{from,until}_{not_found,inside_char,past_end}.avin`,
+  `tests/run/time_local_zone_path_beyond_ascii.avin`.
 
 ## Open
 
