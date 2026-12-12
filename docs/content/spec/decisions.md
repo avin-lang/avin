@@ -15504,7 +15504,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   module; 49 classes of the standard library took it. *Alternatives weighed*: `private class` with
   a public trait in front (two declarations per type); a sealed factory annotation. **Review with
   the user**: the syntax, and that `ServerRequest` got a companion `apply` because tests and
-  examples construct requests.
+  examples construct requests, and `avin.cli`'s `Parser` one, `Parser(name, about, version)`,
+  because every program using it does.
 - Settled on the user's delegation 2026-12-12 (branch `build-excludes-tests`): **the `tests`
   directory at a program's root belongs to `avin test`, and a command that makes or runs the program
   itself does not read it** ([packages](/spec/packages/#the-tests-directory)). `avin build`,
