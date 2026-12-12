@@ -1,0 +1,145 @@
+// expect: exit 0
+// Values of contextual function types and the features around them: a function and a method with a
+// `using` section taken as a value where a contextual function type is expected keep the section,
+// and fill it where taken otherwise; a value of the type named where one is expected is passed as it
+// is, and any other name is the block's value; an inner block's given hides an outer one of the same
+// type, and the block's section hides the givens around it; a closure made in a block keeps its given
+// after the block ends; `return` and `?` leave the block; a by-name parameter, a `@sendable` type, a
+// field, a vector, an overload chosen by the block, a contextual parameter varying as a positional one
+// does, a generic positional parameter, a value returned at the type, and a local function and an
+// object's method keeping their sections.
+
+open class Logger(val name: string)
+  describe() -> string = s"logger $name"
+
+class FileLogger(path: string): Logger(path)
+  override describe() -> string = s"file $name"
+
+class Tx(val id: int)
+  var done: Vector[string] = Vector()
+
+insert(row: int, using tx: Tx) = tx.done = tx.done :+ s"row $row"
+
+current(using tx: Tx) -> int = tx.id
+
+tagged(prefix: string, using tx: Tx) -> string = s"$prefix${tx.id}"
+
+class Table(val name: string)
+  rows(using tx: Tx) -> string = s"$name@${tx.id}"
+  add(row: int, using tx: Tx) = tx.done = tx.done :+ s"$name $row"
+
+object Counter
+  count(using tx: Tx) -> int = tx.done.size
+
+transaction[R](id: int, body: (using Tx) -> R) -> R
+  given tx = Tx(id)
+  body()
+
+withLogger(body: (using FileLogger) -> string) -> string
+  given log = FileLogger("app.log")
+  body()
+
+describeAny(f: (using Logger) -> string) -> string = withLogger(f)
+
+lazily(make: -> (using Tx) -> int) -> int
+  given tx = Tx(70)
+  val f = make
+  f() + make()
+
+onThread(body: @sendable (using Tx) -> int) -> int
+  given tx = Tx(80)
+  body()
+
+data Job(name: string, run: (using Tx) -> string)
+
+run(n: int) -> string = s"int $n"
+
+run(body: (using Tx) -> string) -> string
+  given tx = Tx(90)
+  s"block ${body()}"
+
+mapAll[A](items: Vector[A], f: (A, using Tx) -> string) -> Vector[string]
+  given tx = Tx(4)
+  items.map(a -> f(a))
+
+contextual() -> (using Tx) -> string
+  return tagged("r")
+
+firstPositive(xs: Vector[int]) -> Option[int]
+  transaction(50)
+    for x in xs
+      if x > 0 then return Some(x + current())
+    None
+
+halved(n: int) -> Option[int] = if n % 2 == 0 then Some(n / 2) else None
+
+quartered(n: int) -> Option[int] = transaction(60)
+  val h = halved(n)?
+  val q = halved(h)?
+  Some(q + current())
+
+main()
+  val kept: (using Tx) -> int = current
+  val keptRows: (int, using Tx) -> unit = insert
+  given tx = Tx(1)
+  val filled: () -> int = current
+  println(transaction(2, kept))
+  println(filled())
+  val t = Tx(3)
+  keptRows(5, using t)
+  keptRows(6)
+  println(t.done)
+  println(tx.done)
+  val table = Table("users")
+  val method: (using Tx) -> string = table.rows
+  val methodRows: (int, using Tx) -> unit = table.add
+  println(transaction(4, method))
+  methodRows(7)
+  println(tx.done)
+  val objectCount: (using Tx) -> int = Counter.count
+  println(objectCount())
+  local(using tx: Tx) -> string = s"local ${tx.id}"
+  val localValue: (using Tx) -> string = local
+  println(transaction(5, localValue))
+  val rows = Vector(1, 2)
+  println(transaction(6, rows))
+  val nested = transaction(10)
+    val outer = current()
+    val inner = transaction(11)
+      current() * 100
+    outer + inner + current()
+  println(nested)
+  println(transaction(12, current()))
+  val later: Vector[() -> int] = transaction(13)
+    Vector(() -> current(), () -> current() + 1)
+  for f in later do println(f())
+  val made: (using Tx) -> () -> string = () -> () -> tagged("m")
+  val thunk = transaction(14, made)
+  println(thunk())
+  println(firstPositive(Vector(-1, 0, 5, 9)))
+  println(firstPositive(Vector(-1)))
+  println(quartered(12))
+  println(quartered(6))
+  println(lazily(current() + 1))
+  println(onThread(current() * 2))
+  val jobs = Vector(Job("a", tagged("a")), Job("b", tagged("b")))
+  for j in jobs do println(s"${j.name}: ${transaction(20, j.run)}")
+  val second = transaction(21)
+    val job = jobs(1)
+    job.run()
+  println(second)
+  println(run(3))
+  println(run(tagged("x")))
+  val viaBlock = run
+    tagged("y")
+  println(viaBlock)
+  println(mapAll(Vector("p", "q"), tagged))
+  println(mapAll(Vector(1, 2), (n, using tx) -> s"${n + tx.id}"))
+  val passedOn = contextual()
+  println(transaction(30, passedOn))
+  val yielded = transaction(31, contextual())
+  println(yielded(using Tx(32)))
+  println(describeAny(summon().describe()))
+  println(withLogger(summon().describe()))
+
+summon(using log: Logger) -> Logger = log

@@ -788,6 +788,9 @@ struct Checker
      * asks this way whether its name is a value with an extractor method. */
     muted: usize
     muted_notes: usize
+    /** While above zero, a name, member or type application is being tried as a value of a contextual
+     * function type (`checks_as`), so it is not made a block's body meanwhile. */
+    trying_reference: usize
     /** Types held to `Sendable` before the type of a field they hold was known, held to it again once
      * every body is checked. */
     late_sendables: Buf[LateSendable]
@@ -1285,7 +1288,7 @@ private export_problem(c: *Checker, own: string, e: Import) -> (string, Span)
  * `completing`, a name written in the program as a stand-in for the one being typed, the check also
  * records what could be written there, in `Checked.completions`. */
 check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "") -> Checked
-    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf())
+    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf())
     // The core library's impls for tuples are a file made for the program, after the program's own:
     // see `tuples.sysl`.
     val given = c.units.len()
@@ -4693,6 +4696,12 @@ private view_part(f: Conformances, x: &Type, to: &Type) -> &Type
 
 // A part in a contravariant position: `to` where it may be seen as `x`, otherwise `x`.
 private view_contra(f: Conformances, x: &Type, to: &Type) -> &Type
+    // A contextual parameter varies as a positional one does, and stays contextual: a function of a
+    // given `Logger` is one of a given `FileLogger`.
+    if *x is Contextual(a)
+        return *to match
+            Contextual(b) -> Contextual(view_contra(f, a, b))
+            _ -> x
     if conforms(x, to) && !(*x is Nothing) then return x
     if conforms(view_part(f, to, x), x) then to else x
 
@@ -13881,7 +13890,19 @@ resolve_type(c: *Checker, unit: usize, t: &TypeExpr) -> &Type = t.kind match
         var types: Buf[&Type] = buf()
         for p in params
             val ty = resolve_type(c, unit, p.ty)
-            if p.by_name then types.push(ByName(ty)) else types.push(ty)
+            if p.contextual
+                // A contextual parameter of a function type is a given in the body of a lambda made at
+                // the type, so it is held to the types a given may have, as a `using` parameter is.
+                if p.by_name
+                    c.note(unit, p.ty.span, "a contextual parameter is a value already made, so it is not by-name: write `using T`, not `using -> T`")
+                    types.push(Contextual(ErrorType))
+                    continue
+                // A refused type is reported once and kept, so nothing that names it reports again.
+                val problem = given_type_problem(c, ty, "a contextual parameter")
+                if problem != "" then c.note(unit, p.ty.span, problem)
+                types.push(Contextual(ty))
+            elif p.by_name then types.push(ByName(ty))
+            else types.push(ty)
         Function(types, resolve_type(c, unit, result), sendable)
     Union(members) -> resolve_union(c, unit, t, members)
     Hole ->
@@ -15185,9 +15206,45 @@ private check_value(c: *Checker, e: &Expr, wanted: Option[&Type], used: bool) ->
         Some(w) -> w
         None -> return check_form(c, e, None, used)
     if *zonk(c, want) is Union(_) then return union_value(c, e, zonk(c, want), used)
+    if contextual_block_wanted(c, e, zonk(c, want)) then return lambda_expr(c, e, buf(), e, Some(zonk(c, want)), false)
     if !(*zonk(c, want) is AnyType) then return to_trait(c, none_as(c, results_as(c, to_sendable(c, check_form(c, e, expected, used), want), want), want), zonk(c, want))
     val passes =e.kind is Block(_, _) || e.kind is If(_, _, _) || e.kind is Match(_, _) || e.kind is While(_, _, _) || e.kind is Loop(_) || e.kind is DoWhile(_, _, _)
     to_any(c, check_form(c, e, if passes then expected else None, used))
+
+// Whether `e`, expected as `want`, is the body of a lambda made at that type: `want` is a function type
+// whose parameters are all contextual, and `e` is neither a lambda nor a function value already. A
+// name, a member or a type application is one where it checks as a function value (`body`,
+// `self.handler`, `insert`, `s.current`), of `want` or of a type the error then names; any other
+// expression, a call, a block, a literal, is the body, its section's
+// parameters givens in it. So an indented block after `db.transaction` is the body of a
+// `(using Tx) -> R`, and a call such as `db.transaction(insert(row))` is too.
+private contextual_block_wanted(c: *Checker, e: &Expr, want: &Type) -> bool
+    val ps = *want match
+        Function(ps, _, _) -> ps
+        _ -> return false
+    if ps.len() == 0 || contextual_count(ps) != ps.len() || c.trying_reference > 0 then return false
+    e.kind match
+        Lambda(_, _) -> false
+        MatchFunction(_) -> false
+        Name(_) -> !checks_as(c, e, want)
+        Member(_, _) -> !checks_as(c, e, want)
+        TypeApply(_, _) -> !checks_as(c, e, want)
+        _ -> true
+
+/** Whether `e` checks against `want`, with nothing reported, as a function value: one of `want`, or of
+ * another function type, which is then reported as the wrong type rather than made a block's value.
+ * Nothing it settles is kept. */
+private checks_as(c: *Checker, e: &Expr, want: &Type) -> bool
+    val saved = save_vars(c)
+    val sendables = c.late_sendables.len()
+    var ok = false
+    c.trying_reference += 1
+    if muted_check(c, e, Some(want)) is Some(t) then ok = *zonk(c, strict(t.ty)) is Function(_, _, _) || fits(c, strict(t.ty), want)
+    c.trying_reference -= 1
+    restore_vars(c, saved)
+    while c.late_sendables.len() > sendables
+        c.late_sendables.pop()
+    ok
 
 /** `typed` as the `@sendable` function type `want`, where it makes a function value: a lambda, a
  * reference to a function or a method value. Made where a `@sendable` function is expected, it is
@@ -16091,7 +16148,11 @@ private overloaded_method_value(c: *Checker, at: Span, receiver: &TExpr, name: s
     var compared: Buf[Buf[&Type]] = buf()
     for m in ms
         val s = method_signature(c, receiver, m, ErrorType)
-        val view = before_section(substitute_all(s.params, s.owner, s.known), s.section)
+        val all = substitute_all(s.params, s.owner, s.known)
+        var view = before_section(all, s.section)
+        if keeps_section(c, expected, view.len(), s.section)
+            for i in view.len()..<all.len()
+                view.push(Contextual(all[i]))
         if accepts(c, view, s.owner, s.type_params.len(), params)
             fitting.push(m)
             compared.push(view)
@@ -16230,10 +16291,17 @@ private method_value(c: *Checker, at: Span, receiver: &TExpr, m: usize, explicit
                 unify(c, type_args[known.len() + i], written[i])
     var params: Buf[&Type] = buf()
     var names: Buf[string] = buf()
-    // A `using` section is filled where the value is made, so the value takes the parameters before it.
+    // A `using` section is filled where the value is made, so the value takes the parameters before it,
+    // unless a function type with a section of the same length is expected, which the value then keeps.
+    val before = target.params.len() - 1 - section
+    val keeps = keeps_section(c, expected, before, section)
     for i in 1..<target.params.len() - section
         params.push(with_self(c, m, receiver.ty, target.params[i]))
         names.push(target.param_names[i])
+    if keeps
+        for i in target.params.len() - section..<target.params.len()
+            params.push(Contextual(with_self(c, m, receiver.ty, target.params[i])))
+            names.push(target.param_names[i])
     val declared: &Type = Function(substitute_all(marked_value_params(c, m, 1, params, expected), target.type_owner, type_args), substitute(with_self(c, m, receiver.ty, result), target.type_owner, type_args), sendable_wanted(c, expected))
     if expected is Some(want) then unify(c, declared, want)
     var solved: Buf[&Type] = buf()
@@ -16263,9 +16331,14 @@ private method_value(c: *Checker, at: Span, receiver: &TExpr, m: usize, explicit
         // The closure calls the method as a call written here would, so its section is filled from
         // the givens in scope here, which the closure captures, or from the section's defaults.
         val passed = passed_on(at, closure, names, repeated_at(target.decl))
+        // A kept section's parameters are passed on by name, the one way an argument reaches one.
+        var passed_args: Buf[Argument] = buf()
+        for i in 0..<passed.args.len()
+            val a = passed.args[i]
+            passed_args.push(if keeps && i >= before then Argument(a.span, Some(names[i]), a.value, false) else a)
         val outer = c.current
         c.current = id
-        val call = method_call(c, at, at, held_receiver, m, passed.args, None, Some(closure.result), false, passed.checked)
+        val call = method_call(c, at, at, held_receiver, m, passed_args, None, Some(closure.result), false, passed.checked)
         c.current = outer
         c.bodies[id] = Some(call)
     else
@@ -16292,8 +16365,10 @@ private struct ValueClosure
 private value_closure(c: *Checker, at: Span, ty: &Type, names: Buf[string]) -> ValueClosure
     var params: Buf[&Type] = buf()
     var result: &Type = ErrorType
+    // A contextual parameter of the type is an ordinary one of the closure, which its caller fills.
     if *ty is Function(ps, r, _)
-        params = ps
+        for p in ps
+            params.push(uncontextual(p))
         result = r
     val enclosing = c.symbols[c.current]
     val decl = Function(buf(), at, at, "lambda", buf(), buf(), None, None, buf(), false)
@@ -22796,14 +22871,22 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         val value = argument_value(args[j])
         var delayed = false
         var agree = true
+        // A candidate expecting a function type whose parameters are all contextual makes most
+        // expressions a block's body, so the argument is tried against each candidate instead.
+        var block_body = false
         val shared = argument_type(c, bound_signatures[0], views[0], bindings[0], args, j).unwrap()
         for k in 0..<bound.len()
             val p = argument_type(c, bound_signatures[k], views[k], bindings[k], args, j).unwrap()
             if *p is ByName(_) then delayed = true
+            if *zonk(c, strict(p)) is Function(ps, _, _)
+                if ps.len() > 0 && contextual_count(ps) == ps.len() then block_body = true
             if bound_signatures[k].type_params.len() > bound_signatures[k].known.len() || !same_type(p, shared) then agree = false
         if takes_parameter_type(value) || is_literal(value) then typed.push(None)
         elif delayed then typed.push(Some(delayed_unchosen(c, args[j], if agree then Some(strict(shared)) else None)))
         elif agree then typed.push(Some(check_expr(c, value, Some(shared))))
+        elif block_body
+            typed.push(None)
+            trials.push(j)
         elif bound.len() < 2 && !holds_literal(value) then typed.push(Some(check_expr(c, value, None)))
         else
             // Checked by itself first; one that needs the parameter's type to be checked at all, a
@@ -23217,7 +23300,7 @@ private open_argument_fits(value: &Expr, p: &Type) -> bool
     if is_literal(value) then return literal_fits(value, p)
     value.kind match
         Lambda(params, _) -> *p match
-            Function(ps, _, _) -> ps.len() == params.len() || ps.len() == 1 && params.len() >= 2 && tuple_elements(ps[0]).len() == params.len()
+            Function(ps, _, _) -> ps.len() == params.len() || (contextual_count(ps) > 0 && ps.len() - contextual_count(ps) == params.len()) || ps.len() == 1 && params.len() >= 2 && tuple_elements(ps[0]).len() == params.len()
             _ -> false
         MatchFunction(_) -> *p match
             Function(ps, _, _) -> ps.len() == 1
@@ -23245,6 +23328,10 @@ private lambda_ready(c: *Checker, value: &Expr, param: Option[&Type]) -> bool
                             if params[i].declared is None && has_unknowns(zonk(c, ps[i])) then return false
                         true
                     elif ps.len() == 1 && params.len() >= 2 then !has_unknowns(zonk(c, ps[0]))
+                    elif contextual_count(ps) > 0 && ps.len() - contextual_count(ps) == params.len()
+                        for i in 0..<params.len()
+                            if params[i].declared is None && has_unknowns(zonk(c, ps[i])) then return false
+                        true
                     else true
                 Var(_) -> false
                 _ -> true
@@ -24653,6 +24740,14 @@ private bind_arguments(c: *Checker, at: Span, s: Signature, args: Buf[Argument],
                 else targets.push(None)
             Some(n) ->
                 named = true
+                // `using` before an argument is for a function value, whose section has no names.
+                if n == contextual_argument()
+                    if report && (j == 0 || !is_contextual_argument(args[j - 1]))
+                        val how = if s.section > 0 then s"passes each of its `using` section by name: `${s.names[s.params.len() - s.section]} = …`" else "has no `using` section"
+                        c.note(unit, a.span, s"`using` before an argument passes the contextual parameters of a function value; `${s.name}` $how")
+                    fits = false
+                    targets.push(None)
+                    continue
                 var k: Option[usize] = None
                 for i in 0..<s.names.len()
                     if s.names[i] == n && n != "_" then k = Some(i)
@@ -25711,7 +25806,11 @@ private named_function_value(c: *Checker, at: Span, name: string, explicit: Opti
     var compared: Buf[Buf[&Type]] = buf()
     for id in ids
         val f = c.symbols[id]
-        val taken = before_section(f.params, section_size(f.decl))
+        val section = section_size(f.decl)
+        var taken = before_section(f.params, section)
+        if keeps_section(c, expected, taken.len(), section)
+            for i in taken.len()..<f.params.len()
+                taken.push(Contextual(f.params[i]))
         if accepts(c, taken, f.type_owner, f.type_params.len(), params)
             fitting.push(id)
             compared.push(taken)
@@ -25795,10 +25894,17 @@ private function_value(c: *Checker, at: Span, id: usize, explicit: Option[Buf[&T
             val written = resolve_written_args(c, unit, types, type_params, known.len())
             for i in 0..<types.len()
                 unify(c, type_args[known.len() + i], written[i])
-    // A `using` section is filled where the value is made, so the value takes the parameters before it.
+    // A `using` section is filled where the value is made, so the value takes the parameters before it;
+    // where a function type with a section of the same length is expected, the value keeps its own,
+    // whose parameters whoever calls it fills.
     val section = section_size(target.decl)
     val taken = before_section(target.params, section)
-    val declared: &Type = Function(marked_value_params(c, id, 0, taken, expected), result, sendable_wanted(c, expected))
+    val keeps = keeps_section(c, expected, taken.len(), section)
+    var value_params = marked_value_params(c, id, 0, taken, expected)
+    if keeps
+        for i in taken.len()..<target.params.len()
+            value_params.push(Contextual(target.params[i]))
+    val declared: &Type = Function(value_params, result, sendable_wanted(c, expected))
     val ty = substitute(declared, target.type_owner, type_args)
     if expected is Some(want) then unify(c, ty, want)
     hold_marked_params(c, unit, at, id, 0, ty)
@@ -25813,7 +25919,7 @@ private function_value(c: *Checker, at: Span, id: usize, explicit: Option[Buf[&T
     // The type arguments, written or taken from the expected type, are held to their bounds as a
     // call's are.
     hold_to_bounds(c, unit, at, s"`${target.name}`", target.type_owner, type_params, solved, known.len())
-    if section == 0
+    if section == 0 || keeps
         c.symbols[id].value = true
         return TExpr(at, zonk(c, ty), FunctionValue(id, solved))
     // With a section, the value is a closure calling the function as a call written here would: its
@@ -25836,6 +25942,18 @@ private function_value(c: *Checker, at: Span, id: usize, explicit: Option[Buf[&T
     c.current = outer
     c.bodies[closure.id] = Some(call)
     TExpr(at, made, FunctionValue(closure.id, buf()))
+
+/** Whether a function or method of `before` parameters and a `using` section of `section`, taken as a
+ * value where `expected` is, keeps its section: `expected` is a function type of as many positional
+ * parameters and a section of as many. The types are then held to each other as any value's are. */
+private keeps_section(c: *Checker, expected: Option[&Type], before: usize, section: usize) -> bool
+    if section == 0 then return false
+    val want = expected match
+        Some(w) -> zonk(c, w)
+        None -> return false
+    *want match
+        Function(ps, _, _) -> ps.len() == before + section && contextual_count(ps) == section
+        _ -> false
 
 /** `params` without their last `count`, a `using` section: the parameters a function value takes. */
 private before_section(params: Buf[&Type], count: usize) -> Buf[&Type]
@@ -25860,19 +25978,29 @@ private call_checked(c: *Checker, at: Span, callee_span: Span, f: &TExpr, args: 
     val ty = zonk(c, f.ty)
     // Only a declaration's parameters have names and defaults; a function value is called with its
     // arguments by position.
+    // Arguments written after `using` pass the contextual parameters of the function's type.
+    var written: Buf[Argument] = buf()
+    var passed: Buf[Argument] = buf()
     for a in args
-        if a.name is Some(n) then c.note(unit, a.span, s"a function value takes its arguments by position, so `$n` cannot be named")
+        if is_contextual_argument(a) then passed.push(a)
+        elif a.name is Some(n) then c.note(unit, a.span, s"a function value takes its arguments by position, so `$n` cannot be named")
+        else written.push(a)
     *ty match
         Function(params, result, _) ->
+            val section = contextual_count(params)
+            val before = params.len() - section
             var wanted: Buf[Option[&Type]] = buf()
-            for p in params
-                wanted.push(Some(p))
+            for i in 0..<before
+                wanted.push(Some(params[i]))
             var none: Buf[usize] = buf()
-            val typed = check_arguments(c, args, wanted, buf(), &none)
-            if args.len() != params.len()
-                c.note(unit, at, s"this function takes ${count(params.len(), "argument")}, not ${args.len()}")
-            elif args.len() > 0 && args[args.len() - 1].block && !takes_block(params[params.len() - 1])
-                c.note(unit, args[args.len() - 1].span, s"the indented block after the call is given to the last parameter of this function, which is ${type_name(params[params.len() - 1])}: a trailing block is given only to a by-name parameter (`-> T`) or a function")
+            var typed = check_arguments(c, written, wanted, buf(), &none)
+            if written.len() != before
+                val besides = if section > 0 then " before its `using` section" else ""
+                c.note(unit, at, s"this function takes ${count(before, "argument")}$besides, not ${written.len()}")
+            elif written.len() > 0 && written[written.len() - 1].block && !takes_block(params[before - 1])
+                c.note(unit, written[written.len() - 1].span, s"the indented block after the call is given to the last parameter of this function, which is ${type_name(params[before - 1])}: a trailing block is given only to a by-name parameter (`-> T`) or a function")
+            for t in contextual_value_arguments(c, at, ty, params, before, passed)
+                typed.push(t)
             var r = zonk(c, result)
             for t in typed
                 if *t.ty is Nothing then r = Nothing
@@ -25886,6 +26014,50 @@ private call_checked(c: *Checker, at: Span, callee_span: Span, f: &TExpr, args: 
             for a in args
                 check_ignored(c, a.value)
             TExpr(at, if *ty is Nothing then Nothing else ErrorType, UnitConst)
+
+// The arguments a call of a function value of type `ty` passes its `using` section, the parameters of
+// `params` from `before` on: those written after `using`, all of them in order, or else, for each, the
+// given in the nearest scope that fits it, found as a call of a function with a `using` section finds
+// one (`fitting_givens`). With no given, or two at the nearest level, the call is an error saying what
+// to write. A function type has no defaults, so nothing else fills one.
+private contextual_value_arguments(c: *Checker, at: Span, ty: &Type, params: Buf[&Type], before: usize, passed: Buf[Argument]) -> Buf[&TExpr]
+    val unit = unit_of(c)
+    val section = params.len() - before
+    var out: Buf[&TExpr] = buf()
+    if passed.len() > 0
+        if section == 0
+            c.note(unit, passed[0].span, s"`using` passes the contextual parameters of a function value, and `${type_name(ty)}` has no `using` section")
+            for a in passed
+                check_ignored(c, a.value)
+            return out
+        var wanted: Buf[Option[&Type]] = buf()
+        for i in before..<params.len()
+            wanted.push(Some(uncontextual(zonk(c, params[i]))))
+        var none: Buf[usize] = buf()
+        val typed = check_arguments(c, passed, wanted, buf(), &none)
+        if passed.len() != section
+            c.note(unit, passed[0].span, s"the `using` section of `${type_name(ty)}` takes ${count(section, "argument")}, not ${passed.len()}: an argument after `using` passes each of them, in order")
+        return typed
+    for i in before..<params.len()
+        val want = uncontextual(zonk(c, params[i]))
+        if *want is ErrorType
+            out.push(TExpr(at, ErrorType, UnitConst))
+            continue
+        val shown = type_name(want)
+        val found = fitting_givens(c, at, want)
+        if found.len() == 1
+            out.push(given_read(c, at, found[0]))
+            continue
+        if found.len() > 1
+            var each: Buf[string] = buf()
+            for g in found
+                val kind = type_name(zonk(c, g.ty))
+                each.push(s"`${g.name}` (${article(kind)} `$kind`, ${place_of(c, g.unit, unit, g.span)})")
+            val how_many = if found.len() == 2 then "two" elif found.len() == 3 then "three" else s"${found.len()}"
+            c.note(unit, at, s"$how_many givens fit the contextual `$shown` of this `${type_name(ty)}` here: ${spoken_list(each)}; pass one after `using`, as in `(using ${found[0].name})`")
+        else c.note(unit, at, s"this `${type_name(ty)}` needs ${article(shown)} `$shown` for its `using` section, and no given of that type is in scope: declare one (`given … = …`), take one as `using`, import one, or pass one after `using`, as in `(using …)`${given_import_hint(c, want)}")
+        out.push(TExpr(at, ErrorType, UnitConst))
+    out
 
 // Whether a lambda's parameter declared `declared` may stand where `wanted` is expected though the two
 // differ: a function of an `Animal` is a function of a `Dog`, on the terms a function type's
@@ -25908,12 +26080,24 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
     var wanted_result: Option[&Type] = None
     var mismatched = false
     var untyped = false
+    // Expected a function type with a `using` section, a lambda written with only the parameters
+    // before it takes the section's as givens of its body, with no names of their own.
+    var hidden = 0usize
     if expected is Some(want)
         val known = zonk(c, want)
         if *known is Function(ps, r, _)
+            val section = contextual_count(ps)
             if ps.len() == params.len()
                 wanted = ps
                 wanted_result = Some(r)
+            elif section > 0 && ps.len() - section == params.len()
+                wanted = ps
+                wanted_result = Some(r)
+                hidden = section
+            elif section > 0
+                val before = ps.len() - section
+                c.note(unit, e.span, s"expected a function of ${count(before, "parameter")} before its `using` section, but this lambda takes ${params.len()}: ${if section == 1 then "the section's parameter is a given" else "the section's parameters are givens"} of its body unless written after `using`")
+                mismatched = true
             else
                 val elements = tuple_elements(zonk(c, if ps.len() == 1 then ps[0] else Unit))
                 if params.len() >= 2 && elements.len() == params.len()
@@ -25926,6 +26110,14 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
                 else
                     c.note(unit, e.span, s"expected a function of ${count(ps.len(), "parameter")}, but this lambda takes ${params.len()}")
                 mismatched = true
+    // The parameters of a `using` section take values of their types, and are givens in the body.
+    var section_at: Buf[bool] = buf()
+    var unwrapped: Buf[&Type] = buf()
+    for w in wanted
+        val z = zonk(c, w)
+        section_at.push(*z is Contextual(_))
+        unwrapped.push(uncontextual(z))
+    wanted = unwrapped
     var types: Buf[&Type] = buf()
     var names: Buf[string] = buf()
     var local_types: Buf[&Type] = buf()
@@ -25935,6 +26127,11 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
         names.push(p.name)
         var ty: &Type = ErrorType
         var local: Option[&Type] = None
+        if i < section_at.len() && section_at[i] && !p.contextual
+            val shown = type_name(wanted[i])
+            val example = if params.len() == 1 then s"using ${p.name} ->" else s"(…, using ${p.name}) ->"
+            c.note(unit, p.span, s"`${p.name}` stands for the contextual `$shown` of `${type_name(zonk(c, expected.unwrap()))}`: write it after `using`, as in `$example`, or leave it out, and the body finds the `$shown` as a given")
+            mismatched = true
         p.declared match
             Some(d) ->
                 ty = resolve_type(c, unit, d)
@@ -25966,6 +26163,12 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
                     if placeholder_lambda(params) then untyped = true
         types.push(ty)
         local_types.push(local.unwrap_or(ty))
+    // The section's parameters a lambda leaves out follow its own, each named by its type as it is
+    // written in the section, a name no program can write, so a diagnostic shows where it comes from.
+    for k in params.len()..<params.len() + hidden
+        names.push("using " + type_name(wanted[k]))
+        types.push(wanted[k])
+        local_types.push(wanted[k])
     var result: Option[&Type] = None
     // A result still partly unknown is inferred from the body, which is checked against its known
     // shape; one wholly unknown says nothing.
@@ -25996,10 +26199,12 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
     c.body.deferring = false
     c.body.block_start = mark
     var param_locals: Buf[usize] = buf()
-    for i in 0..<params.len()
-        param_locals.push(declare_local(c, params[i].span, names[i], local_types[i], false))
-        // A parameter after `using` is a given in the body.
-        if params[i].contextual then c.body.givens.push(GivenLocal(param_locals[i], params[i].span, mark))
+    for i in 0..<params.len() + hidden
+        val written = i < params.len()
+        val at = if written then params[i].span else e.span
+        param_locals.push(declare_local(c, at, names[i], local_types[i], false))
+        // A parameter after `using`, written or left out, is a given in the body.
+        if !written || params[i].contextual then c.body.givens.push(GivenLocal(param_locals[i], at, mark))
     c.symbols[id].param_locals = param_locals
     note_refined_function(c, id)
     check_body(c, id, body, hint)
@@ -26023,7 +26228,11 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
         if wanted_result is Some(r) then unify(c, r, yields)
     // A lambda written where a `@sendable` function is expected is converted to one where it is made,
     // which holds what it captures and what it reaches to the rules for one (`check_sendable_arguments`).
-    val ty: &Type = if mismatched || untyped then ErrorType else Function(types, yields, sendable_wanted(c, expected))
+    // A parameter expected contextual stays contextual in the lambda's type.
+    var value_params: Buf[&Type] = buf()
+    for i in 0..<types.len()
+        value_params.push(if i < section_at.len() && section_at[i] then Contextual(types[i]) else types[i])
+    val ty: &Type = if mismatched || untyped then ErrorType else Function(value_params, yields, sendable_wanted(c, expected))
     TExpr(e.span, ty, FunctionValue(id, buf()))
 
 /** Whether `t` is an `Option` or a `Result` known in all but its value: a `?` or a `return` in a
@@ -28123,6 +28332,9 @@ private solve_pair(c: *Checker, s: *Solving, a: &Type, b: &Type)
         ByName(r) -> *y match
             ByName(q) -> solve_pair(c, s, r, q)
             _ -> s.contradiction = true
+        Contextual(r) -> *y match
+            Contextual(q) -> solve_pair(c, s, r, q)
+            _ -> s.contradiction = true
         Data(i, _, xs) -> *y match
             Data(j, _, ys) -> if i == j then solve_pairs(c, s, xs, ys) else s.contradiction = true
             _ -> s.contradiction = true
@@ -28655,6 +28867,9 @@ private unify_as_written(c: *Checker, a: &Type, b: &Type) -> bool
             _ -> false
         ByName(r) -> *y match
             ByName(q) -> unify(c, r, q)
+            _ -> false
+        Contextual(r) -> *y match
+            Contextual(q) -> unify(c, r, q)
             _ -> false
         Data(i, _, xs) -> *y match
             Data(j, _, ys) -> i == j && unify_all(c, xs, ys)
