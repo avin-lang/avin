@@ -4098,6 +4098,11 @@ private superclass_of(c: *Checker, unit: usize, id: usize, parent: &Expr) -> Opt
     if !is_open(c, sid)
         c.note(unit, named.span, s"`$name` is final; declare it `open` or `abstract` to extend it")
         return None
+    // A subclass's constructor runs its superclass's, so a private one is extended only in its
+    // module; the class the compiler writes for an actor names its superclass by `core_path`.
+    if s.decl.private_constructor && s.module_name != c.files[unit].module_name && !name.starts_with(CorePrefix)
+        c.note(unit, named.span, s"${private_constructor_message(c, sid)}, so only that module extends `$name`")
+        return None
     var args: Buf[&Type] = buf()
     for t in written
         args.push(resolve_type(c, unit, t))
@@ -16437,6 +16442,13 @@ private has_unset_field(c: *Checker, k: usize) -> bool
         if f.unset then return true
     false
 
+/** Whether class `k`'s constructor is private, `class K private (…)`, and the code being checked is
+ * outside the module that declares the class, so it neither makes a `K` nor extends it. */
+private constructor_hidden(c: *Checker, k: usize) -> bool = c.classes[k].decl.private_constructor && !in_module(c, c.classes[k].module_name)
+
+private private_constructor_message(c: *Checker, k: usize) -> string =
+    s"the constructor of `${c.classes[k].name}` is private to ${module_label(c.classes[k].module_name)}"
+
 // An abstract class has a constructor its subclasses' constructors run, but cannot be called to make
 // an object of its own; reports whether `id` is one.
 private abstract_constructor(c: *Checker, id: usize, at: Span) -> bool
@@ -16459,6 +16471,9 @@ private abstract_constructor(c: *Checker, id: usize, at: Span) -> bool
     // it, so only that code, the class's and its companion's, makes one: see `field_unset`.
     if has_unset_field(c, k) && !inside_class(c, k)
         c.note(unit_of(c), at, s"`${c.classes[k].name}` keeps fields its own code fills in, so only the class and its companion make one")
+        return true
+    if constructor_hidden(c, k)
+        c.note(unit_of(c), at, private_constructor_message(c, k))
         return true
     if !is_abstract_class(c, k) then return false
     if is_trait(c, k) then c.note(unit_of(c), at, s"`${c.classes[k].name}` is a trait, so it cannot be instantiated; instantiate a class that conforms to it")
@@ -17900,22 +17915,19 @@ private check_exposure(c: *Checker)
             if f.owner != k then continue
             val ty = f.ty.unwrap_or(ErrorType)
             if f.public then note_exposure(c, cls.unit, f.span, s"${cls.name}.${f.name}", "its type", ty, s"`${f.name}` private")
-            elif f.param then note_exposure(c, cls.unit, f.span, cls.name, s"its constructor's parameter `${f.name}`", ty, kept)
+            elif f.param && !cls.decl.private_constructor then note_exposure(c, cls.unit, f.span, cls.name, s"its constructor's parameter `${f.name}`", ty, s"the constructor private, `class ${cls.name} private (…)`")
         for s in cls.state
             if s.field.public then note_exposure(c, cls.unit, s.field.span, s"${cls.name}.${s.field.name}", "its type", s.field.ty.unwrap_or(ErrorType), s"`${cls.name}` private")
         for m in cls.methods
             if !c.symbols[m].public || contains_id(c.trait_setters, m) || contains_id(c.field_getters, m) || contains_id(c.field_setters, m) then continue
             check_signature_exposure(c, m, 1, cls.decl.type_params.len(), s"${cls.name}.${c.symbols[m].decl.name}")
-    // Data types: their variants' fields, the traits they conform to and the methods impls add.
+    // Data types: the traits they conform to and the methods impls add.
     for d in 0..<c.data.len()
         val data = c.data[d]
         if declared_private(c, data.module_name, data.name) then continue
         val kept = s"`${data.name}` private"
         var refused = false
-        for v in data.variants
-            for i in 0..<v.fields.len()
-                val fname = if i < v.field_names.len() then v.field_names[i] else "_"
-                if !refused then refused = refuse_exposure(c, data.unit, v.span, data.name, s"the field `$fname` of `${v.name}`", v.fields[i], kept)
+        // A variant's fields are not held to the rule: a data type has no way to keep one private.
         for t in data.traits
             if !refused then refused = refuse_exposure(c, data.unit, data.decl.span, data.name, s"the trait `${type_name(t)}` it conforms to", t, kept)
         for m in data.methods
@@ -22816,6 +22828,7 @@ private callable_constructors(c: *Checker, ids: Buf[usize]) -> Buf[usize]
         val k = c.symbols[id].owner_class.unwrap()
         if is_array_class(c.classes[k]) || is_abstract_class(c, k) then continue
         if has_unset_field(c, k) && !inside_class(c, k) then continue
+        if constructor_hidden(c, k) then continue
         out.push(id)
     out
 
