@@ -592,10 +592,18 @@ shared_handle_glue_source()
     assert(text.contains("void *avin_c_enter_3(void **o) {\n    long long *uses = (long long *)&o[6];\n"), text)
     assert(text.contains("    do { if (seen & 1) return 0; } while (!__atomic_compare_exchange_n(uses, &seen, seen + 2, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));\n"), text)
     // The last use after `close()` gives the object back, and `close()` does where no use is in flight.
-    assert(text.contains("int avin_c_leave_3(void **o) { if (__atomic_sub_fetch((long long *)&o[6], 2, __ATOMIC_SEQ_CST) != 1) return 0; avin_c_give_back_3(o); return 1; }"), text)
-    assert(text.contains("int avin_c_close_3(void **o) { if (__atomic_fetch_or((long long *)&o[6], 1, __ATOMIC_SEQ_CST) != 0) return 0; avin_c_give_back_3(o); return 1; }"), text)
+    assert(text.contains("int avin_c_leave_3(void **o) { if (__atomic_sub_fetch((long long *)&o[6], 2, __ATOMIC_SEQ_CST) != 1) return 0; return avin_c_give_back_3(o); }"), text)
+    assert(text.contains("int avin_c_close_3(void **o) { if (__atomic_fetch_or((long long *)&o[6], 1, __ATOMIC_SEQ_CST) != 0) return 0; return avin_c_give_back_3(o); }"), text)
     // The count's functions follow the give-back they call.
-    assert(text.index_of("void avin_c_give_back_3(").unwrap() < text.index_of("void *avin_c_enter_3(").unwrap(), text)
+    assert(text.index_of("int avin_c_give_back_3(").unwrap() < text.index_of("void *avin_c_enter_3(").unwrap(), text)
+    // A handle another keeps as its Avin object leaves its give-back to the last keeper, shared or
+    // not; its finalizer gives back at once, with what a `close()` left for later.
+    for n in ["3", "4"]
+        assert(text.contains(s"int avin_c_give_back_$n(void **o) {\n    if (avin_c_pending(o) || (o[0] && avin_c_defer(o))) return 0;\n    if (o[0]) {\n"), text)
+        assert(text.contains(s"    avin_c_drain(o);\n    avin_c_cell_done(o);\n    return 1;\n}\n"), text)
+        assert(text.contains(s"void avin_c_keep_object_$n(void **o, void **kept) { avin_c_hold(o, avin_c_cell_keep(kept, avin_c_give_back_$n), avin_c_no_take, avin_c_unkeep); }\n"), text)
+        assert(text.contains(s"void avin_c_keep_attached_$n(void **o, void **kept) { avin_c_tie(o[5], avin_c_cell_keep(kept, avin_c_give_back_$n)); }\n"), text)
+        assert(text.contains(s"void avin_c_finalize_$n(void *o, void *heap) { (void)heap; void **later = avin_c_orphan((void **)o); if (later) { (void)avin_c_give_back_$n(later); free(later); } (void)avin_c_give_back_$n((void **)o); }\n"), text)
     assert(!text.contains("avin_c_enter_4"), text)
     assert(!text.contains("avin_c_leave_4"), text)
     assert(!text.contains("avin_c_close_4"), text)
@@ -1418,9 +1426,12 @@ attach_glue()
     val unit = c_unit_source(buf(), handles, libc(headers))
     val text = unit.text
     assert(text.contains("void avin_rt_c_attach_destroy(void *data);\nvoid avin_rt_c_attach_drop(void *id);\n"), text)
-    assert(text.contains("static cairo_user_data_key_t avin_c_key_2;\nlong long avin_c_attach_2(void *p, long long avin_id) {\n    cairo_surface_t * self = (cairo_surface_t *)p;\n    void *data = (void *)(__INTPTR_TYPE__)avin_id;\n    cairo_user_data_key_t *key = &avin_c_key_2;\n    void (*destroy)(void *) = avin_rt_c_attach_destroy;\n    (void)key; (void)destroy;\n    return (long long)(cairo_surface_set_user_data(self, key, data, destroy));\n}\n"), text)
+    assert(text.contains("static cairo_user_data_key_t avin_c_key_2;\nlong long avin_c_attach_2(void *p, long long avin_id) {\n    cairo_surface_t * self = (cairo_surface_t *)p;\n    void *data = (void *)(__INTPTR_TYPE__)avin_id;\n    cairo_user_data_key_t *key = &avin_c_key_2;\n    void (*destroy)(void *) = avin_c_attach_destroy;\n    (void)key; (void)destroy;\n    return (long long)(cairo_surface_set_user_data(self, key, data, destroy));\n}\n"), text)
     assert(text.contains("static char avin_c_key_3;\n"), text)
-    assert(text.contains("    if (o[5]) { avin_rt_c_attach_drop(o[5]); o[5] = 0; }\n"), text)
+    // C's destroy lets go of the handles the record keeps before the runtime's record; the handle
+    // does where C destroyed the record first.
+    assert(text.contains("static void avin_c_attach_destroy(void *data) { avin_c_untie(data); avin_rt_c_attach_destroy(data); }\n"), text)
+    assert(text.contains("    if (o[5]) { if (!avin_rt_c_attach_held(o[5])) avin_c_untie(o[5]); avin_rt_c_attach_drop(o[5]); o[5] = 0; }\n"), text)
     assert(!text.contains("avin_c_attach_4"), text)
     assert_eq(unit.lines.len(), text.split("\n").len)
 
