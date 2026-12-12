@@ -15265,6 +15265,41 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-12 (built on branch `test-timeout`): **A test's time limit is kept by stopping the
+  test's process, and a test's process prints without a buffer**
+  ([tests](/spec/declarations/#tests)). Each test already runs in a process of its own, leading a
+  process group; at its limit the runner sends `SIGTERM`, then `SIGKILL` 200 ms later to one still
+  running, then stops what is left of the group. Nothing in the test has to cooperate, so the limit
+  holds while the test computes without a safepoint, waits on a channel, a lock, a child or a socket,
+  or is held in a system call (a named pipe opened with no writer); a test is reported `timed out
+  after Ns` within 200 ms of its limit plus the machine's scheduling, the later tests run and the run
+  exits 1. This stays as it was, and is now pinned case by case in `runner_timeout_tests.sysl`. Two
+  things change. **A test stopped at its limit has its descendants listed before it is stopped**,
+  and each, with the process group it leads, is stopped after it (`SIGTERM`, 200 ms, `SIGKILL`): a
+  child the test started in a group of its own (`Command.inNewGroup`) was out of reach of the signal
+  to the test's group and, its parent gone, tied to nothing, so it ran on past the end of `avin test`.
+  To list them while they are still the test's, the runner watches a limited test every 5 ms rather
+  than leaving the wait to the system layer. A test that returns while a child it moved into a group
+  of its own still runs leaves that child running, as any program does: the runner cannot see it
+  start, and looking for one at every return would cost each test a scan of the machine's processes.
+  And **standard output in a test's process is flushed at each write**, where a program's is
+  buffered away from a terminal. *Why*: a test stopped at its limit is ended by a signal and never
+  flushes, so everything it had printed, which is what tells where it hung, was missing under
+  `timed out after Ns` although the report promises what the test printed. *Alternatives weighed*: a
+  watchdog thread inside the test's process that abandons the test's thread (a thread held in a
+  system call or a loop with no safepoint cannot be made to stop, so the limit would be a wish, and
+  the abandoned thread would run on into the next test); flushing from a `SIGTERM` handler (the
+  buffer is not safe to touch from a handler that interrupted a write, and a test that watches
+  `SIGTERM` itself is killed with no handler run); a thread that waits for `SIGTERM` and flushes
+  (the 200 ms grace bounds it, and `SIGKILL` still loses the output of a test that ignores
+  `SIGTERM`); line buffering (a `print` with no newline before the hang is still lost). The cost is
+  one system call for each print in a test, which no test's speed turns on. Known limits: the hooks
+  run apart (`@teardown` after a timed-out test, `@setup_all`, `@teardown_all`) each have the run's
+  60 seconds and not the test's limit, so one hanging test whose teardown hangs too takes its limit
+  plus 60 seconds for each such hook; and a runner that is itself stopped (`SIGSTOP`, a job manager's
+  pause) stops an overdue test only once it runs again. Review with the user: whether a hook run
+  after a timed-out test should take that test's limit in place of 60 seconds.
+
 ## Open
 
 - Whether constructor traits may carry parameters that are not holes (an error type fixed per
