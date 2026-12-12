@@ -1,0 +1,101 @@
+// expect: exit 0
+// A channel of capacity zero keeps the party its plain receives wait as, and the one its plain sends
+// wait as, so a thread that waits on it over and over makes neither a party nor a condition each
+// time: what a thread allocates across a thousand waiting receives and a thousand waiting sends is
+// far less than a thousand parties. The kept party is one thread's at a time: two receivers, or two
+// senders, waiting at once each have their own, and every value goes to one receiver. A wait that
+// its time ends, or a cancellation, leaves the kept party for the next wait, which is handed the
+// next value and nothing of the last.
+import avin.threads.{Channel, scope, sleep, spawn, withTimeout}
+import avin.time.{millis, seconds}
+
+@sysl("avin.rt.allocated_bytes")
+allocatedBytes() -> long
+
+// Hands `x` to a receiver already waiting on `ch`, however long one takes to come.
+giveToWaiter(ch: Channel[int], x: int)
+  while !ch.trySend(x) do ()
+
+// Takes the value of a sender already waiting on `ch`, however long one takes to come.
+takeFromWaiter(ch: Channel[int]) -> int
+  while true
+    ch.tryReceive() match
+      Some(x) -> return x
+      None -> ()
+  0
+
+main() -> int
+  val rounds = 1000
+  val a = Channel[int](0)
+  val b = Channel[int](0)
+
+  // The thread waits in every receive and in every send: its partner only ever completes a wait.
+  val echo = spawn(() ->
+    // The first round makes the channels' own parties; the rest are counted.
+    b.send(a.receive().get)
+    val before = allocatedBytes()
+    var sum: long = 0
+    for _ in 1 ..< rounds
+      val x = a.receive().get
+      sum += long(x)
+      b.send(x + 1)
+    (allocatedBytes() - before, sum))
+  var back: long = 0
+  for i in 0 ..< rounds
+    giveToWaiter(a, i)
+    back += long(takeFromWaiter(b))
+  val (bytes, sum) = echo.join()
+  println("echoed", sum, back)
+  // A party and its condition are over a hundred bytes; a round's two waits now cost a fraction.
+  println("a waiting receive and a waiting send allocate under 64 bytes a round", bytes / long(rounds - 1) < 64)
+
+  // Two receivers waiting at once, then two senders: each wait has a party of its own.
+  val r1 = spawn(() -> a.receive().get)
+  val r2 = spawn(() -> a.receive().get)
+  giveToWaiter(a, 10)
+  giveToWaiter(a, 20)
+  println("two receivers", r1.join() + r2.join())
+  val s1 = spawn(() -> b.send(100))
+  val s2 = spawn(() -> b.send(200))
+  println("two senders", takeFromWaiter(b) + takeFromWaiter(b))
+  s1.join()
+  s2.join()
+
+  // Many threads receiving at once from one channel, each value to one of them.
+  val many = (0 ..< 8).map(_ -> spawn(() ->
+    var got: long = 0
+    for _ in 0 ..< 250
+      got += long(a.receive().get)
+    got)).toVector
+  for i in 0 ..< 2000 do a.send(i)
+  println("eight receivers", many.map(t -> t.join()).sum)
+
+  // A receive whose time runs out leaves the kept party clean: the next receive gets the next value.
+  println("timed out", a.receive(10.millis), a.tryReceive())
+  val late = spawn(() -> a.receive().get)
+  giveToWaiter(a, 7)
+  println("after a timeout", late.join())
+  // A send whose time runs out: its value is gone, and the next send's is what a receiver gets.
+  println("send timed out", b.send(1, 10.millis))
+  val giver = spawn(() -> b.send(8))
+  println("after a send's timeout", takeFromWaiter(b), b.tryReceive())
+  giver.join()
+
+  // A cancelled wait leaves the kept party for the next, receiving and sending.
+  println("cancelled receive", withTimeout(20.millis, _ -> a.receive()))
+  val next = spawn(() -> a.receive().get)
+  giveToWaiter(a, 9)
+  println("after a cancelled receive", next.join())
+  println("cancelled send", withTimeout(20.millis, _ ->
+    b.send(5)
+    true))
+  val again = spawn(() -> b.send(11))
+  println("after a cancelled send", takeFromWaiter(b), b.tryReceive())
+  again.join()
+
+  // Closing ends a wait as the kept party; nothing waits on a closed channel.
+  val ended = spawn(() -> a.receive())
+  sleep(20.millis)
+  a.close()
+  println("closed", ended.join(), a.receive())
+  0

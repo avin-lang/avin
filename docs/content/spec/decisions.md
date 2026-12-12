@@ -15331,6 +15331,90 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   of its document; a warning on standard error at that moment is the alternative to silence. Tests:
   `tests/programs/run/c_forget_whole_object`, `tests/reject/c_callback_keeps.avin`, and the glue in
   `cbinding_tests.sysl`.
+- **The scheduler: a run queue and a run-next slot for each worker, work stealing, spinning before
+  sleep, `AVIN_WORKERS`.** Settled on the user's delegation 2026-12-11 (branch `scheduler`). The
+  measurements that asked for it: every thread made ready went through one queue under one lock and
+  cost a wake of an operating system thread, and the programs that pass messages ran 3 to 27 times
+  slower than they should. As built: each worker has a ring of 256 ready threads that it alone puts
+  into and takes from, with no lock, and a **run-next slot**; a thread made ready by a running
+  lightweight thread goes in that thread's worker's slot and runs there next, in what is left of the
+  waker's slice, and the thread it displaces goes to the back of the ring. **The main thread has a
+  ring too**, for the threads its own code makes ready: it puts into it with no lock and takes
+  nothing from it, and the workers steal from it as from each other, look at it every 61st
+  thread they take, and with an empty ring take from it and from the shared queue in turn, so a
+  shared queue that never empties, as it does not while more threads yield than there are workers,
+  does not keep the main thread's threads waiting (`tests/run/threads_time_slicing.avin`); a program's first threads are started from the main thread, and a lock taken
+  for each was where a thread starting many slept. Threads made ready from anywhere else (a timer,
+  the poller, a thread a foreign callback attached), a full ring's older half and a thread that
+  yields go on one shared queue, which a worker looks at when its ring is empty and every 61st thread
+  it takes. A worker with nothing **steals** half of the main thread's ring or of another worker's,
+  starting at a worker chosen at random, and, as a last resort, a thread from a run-next slot. It
+  **spins** this way for 8 rounds, at most half the workers at once, then sleeps; a thread put in a queue
+  calls a sleeping worker only while none is spinning, and a worker that finds work while it was the
+  last spinning calls the next. A thread alone in a run-next slot calls nobody: it runs when its
+  waker waits, and the monitor calls a worker for it at its next tick (a millisecond) where the waker
+  computes on. Fairness of the slot: once the monitor has asked a worker to yield (a slice of 10 ms
+  spent with threads waiting), the slot's thread goes to the back of the ring instead of running
+  next. Each worker keeps up to 32 stacks of threads that ended on it; a stack never used below its
+  kept 16 KiB is kept with no call to the system, known by marker words at the low edge of the kept
+  bytes, and a parked thread trimmed once is not trimmed again where it parks at the same depth with
+  its markers whole. The marker words begin the pages kept, the first page boundary at or above
+  16 KiB below the stack's top, so writing them commits no page a thread's first frames would not.
+  **A thread is given its stack by the worker that first runs it**, not when it is started: threads
+  started faster than they run wait as their records alone, and the stack comes from the worker's
+  own with no lock; where the system refuses a stack then, the program stops at once with the same
+  message and runs no exit hook, since no thread is left to run one from (**to review with the
+  user**: the alternative, reserving at the start, costs every start a lock and holds a stack for
+  every thread not yet run). A thread parked within the kept pages of a stack whose markers are whole
+  is not listed for the monitor at all. The time a lightweight thread's wait began, which the thread
+  dump prints, is that of its worker's slice, at most a slice early, instead of a reading of the
+  clock at every wait. A thread that wants the scheduler's lock only to link or unlink a thread on
+  the shared queue tries for it 64 times before it sleeps, and so does one that wants the heap lock;
+  a sleeping worker is woken with the scheduler's lock let go. **An ended thread's record is kept**
+  for the next thread started, its context still among the contexts and holding no root: each
+  worker keeps up to 128 and moves 64 at a time to at most 4096 shared ones, so starting and ending
+  a thread take no heap lock, and the thread dump puts its lines in the order of the threads'
+  numbers, since a record no longer stands where its thread does among the threads started. A
+  thread's end empties its context while it is still running, which a collection waits for, and
+  only then wakes its joiners, so a joined thread still keeps nothing alive. **A lock** free when a
+  thread comes for it is taken in one step whatever marks it carries, and a thread spinning for one
+  reads the clock only after its first 32 looks: under contention every taking had gone the slow
+  way and read the clock. **A channel of capacity zero keeps the party** its plain receives wait
+  as, and the one its plain sends wait as, so a waiting hand-off allocates neither a party nor a
+  condition (168 bytes a round before, 8 after, for a receive and a send that both wait). A
+  hand-over of a value of at most 16 objects takes no storage from the system. The two counts were
+  chosen by measurement, the five programs of the bench repository's `concurrency/` timed in turn,
+  five runs each, the median in seconds at every core (CPU seconds in brackets), on a machine that
+  was not quiet, so the columns compare with each other and not with other tables:
+
+  | program | 8 rounds | 24 rounds | 64 rounds | 16 tries | 64 tries | 256 tries |
+  |---|---|---|---|---|---|---|
+  | spawn | 0.97 (2.84) | 1.03 (3.18) | 1.05 (3.40) | 0.99 (2.86) | 1.03 (3.18) | 1.07 (3.59) |
+  | spawn, 4 workers | 0.80 (1.59) | 0.97 (2.57) | 1.05 (3.03) | 1.00 (2.71) | 0.97 (2.57) | 1.02 (2.98) |
+  | pingpong | 0.18 (0.18) | 0.18 (0.18) | 0.19 (0.19) | 0.18 (0.17) | 0.18 (0.18) | 0.18 (0.17) |
+  | ring | 6.05 (6.25) | 5.98 (6.22) | 6.18 (6.46) | 6.00 (6.21) | 5.98 (6.22) | 5.82 (6.00) |
+  | fanout | 0.77 (2.88) | 0.79 (3.91) | 0.80 (4.13) | 0.69 (3.20) | 0.79 (3.91) | 0.80 (3.62) |
+  | fanout, 4 workers | 0.54 (1.66) | 0.55 (1.75) | 0.65 (2.14) | 0.58 (1.84) | 0.55 (1.75) | 0.50 (1.66) |
+  | mutex | 0.08 (0.08) | 0.09 (0.11) | 0.11 (0.19) | 0.09 (0.11) | 0.09 (0.11) | 0.09 (0.12) |
+
+  Eight rounds are never slower than more and spend less of the processors; the tries show no
+  order, and stay at 64. `AVIN_WORKERS=n` sets the worker count. Rationale: the wake of an operating
+  system thread and the shared lock were the whole cost; a slot keeps a pair of communicating threads
+  on one processor with warm caches. Alternatives weighed: (1) one queue with a spinning lock —
+  removes the sleeps but not the contention, and keeps no locality; (2) calling a worker for every
+  thread made ready, the slot included — a pair handing values back and forth would then be pulled
+  apart by a woken worker at every hand-off; the millisecond bound on a slot's thread is the price,
+  and is **to review with the user** if a server's latency shows it; (3) marker words against exact
+  knowledge of how deep a stack was used — exact knowledge needs a check in every function's entry;
+  frames that pass 256 bytes of markers without a write leave pages committed that a trim would
+  have given back, a saving missed and never a fault. Open after this: a thread still costs at
+  least one page of stack (16 KiB where pages are that size), which is what a million live threads
+  weigh; on systems with 4 KiB pages the markers commit one page more per stack. Tests:
+  `runtime/avin/rt/scheduler_tests.sysl` (the setting, a loaded worker relieved, the slot bounded,
+  no wake lost, a worker's kept stacks, the main thread's ring stolen from and full, records reused,
+  shared, clean and released, a wait's date), `sync_tests.sysl` and `owners_tests.sysl`,
+  `tests/run/scheduler_workers_{one,two,default,bad_setting}.avin`,
+  `tests/run/channel_rendezvous_party_reuse.avin`, `tests/run/threads_stack_refused.avin`.
 - Settled on the user's delegation 2026-12-11 (branch `safepoints`): **every construct of compiled
   code that can run unboundedly reaches a poll, and what cannot be sliced is named in the
   chapter** ([threads](/spec/threads/#lightweight-threads)). An audit found the polls complete: code
