@@ -88,7 +88,7 @@ packages, the runtime's archives and the shims.
 
 The cache keeps itself within a limit, with nothing for a person to do. Each program's directory
 under `build/` (and under `test-builds/`, where the compiler's own tests build) is an entry, and so
-is each object, archive or record under `units/`, `runtime/`, `shims/`, `cunit/` and `csources/`; an entry's modification
+is each object, archive or record under `units/`, `runtime/`, `shims/`, `cunit/`, `csources/` and `resources/`; an entry's modification
 time is its last use, since every build touches what it takes from the cache, a program's directory
 when its build starts and again before each test `avin test` runs. Every command that builds sweeps
 the cache at most once in ten minutes, whichever process does it (a `last-sweep` stamp in the
@@ -109,7 +109,7 @@ debris, the packages and other versions' caches; `avin cache trim` sweeps now; `
 removes all of it, `--older-than 30m`/`12h`/`7d` only what no build has used for that long, and
 `--packages` the fetched packages too, and `--target <target>` only the entries built for that
 machine. **Every entry is named by the machine it was built for**: `<target>-<key>` under `units/`,
-`shims/`, `cunit/` and `csources/`, `libavinrt-<target>-<key>.a` under `runtime/`, and
+`shims/`, `cunit/`, `csources/` and `resources/`, `libavinrt-<target>-<key>.a` under `runtime/`, and
 `<name>-<target>-<key>` for a program's directory under `build/` (whose instance cache and
 executables are inside it); the key carries the target too, so builds for two machines in one cache
 never find each other's entries. A machine with no cache directory keeps the compiler's own
