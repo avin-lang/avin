@@ -15249,8 +15249,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   lightweight thread goes in that thread's worker's slot and runs there next, in what is left of the
   waker's slice, and the thread it displaces goes to the back of the ring. **The main thread has a
   ring too**, for the threads its own code makes ready: it puts into it with no lock and takes
-  nothing from it, and the workers steal from it as from each other, and look at it every 61st
-  thread they take; a program's first threads are started from the main thread, and a lock taken
+  nothing from it, and the workers steal from it as from each other, look at it every 61st
+  thread they take, and with an empty ring take from it and from the shared queue in turn, so a
+  shared queue that never empties, as it does not while more threads yield than there are workers,
+  does not keep the main thread's threads waiting (`tests/run/threads_time_slicing.avin`); a program's first threads are started from the main thread, and a lock taken
   for each was where a thread starting many slept. Threads made ready from anywhere else (a timer,
   the poller, a thread a foreign callback attached), a full ring's older half and a thread that
   yields go on one shared queue, which a worker looks at when its ring is empty and every 61st thread
