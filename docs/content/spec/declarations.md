@@ -202,7 +202,11 @@ Choosing an overload works as follows:
   wider one, which is what the lambda needs to be given as that function at all, and a generic
   candidate takes its type argument from the written type. So beside `on(h: (string) -> int)` and
   `on[A](h: (A) -> int)`, `on((id: long) -> 3)` calls the generic one and `on((s: string) -> 3)` the
-  first, as the more specific; beside `on(h: (string) -> int)` and `on(h: (long) -> int)`, the
+  first, as the more specific; a lambda that writes no type, `on(x -> 3)` or `on(_ -> 3)`, fits both
+  and calls the first too, the one that is not generic, whose function gives `x` its type. A
+  function type named by an alias is that type, so `on(h: Handler)` with
+  `type Handler = (string) -> int` is chosen and passed over as the type written out is. Beside
+  `on(h: (string) -> int)` and `on(h: (long) -> int)`, the
   written type chooses, and `on(x -> 3)`, which writes none, is ambiguous. A parameter with no
   written type decides nothing, so `(a, b: long) -> a` chooses by `b` alone; a placeholder lambda
   (`_ + 1`) and a `match` function write none. A call whose lambda no candidate takes for its
