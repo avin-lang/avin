@@ -385,11 +385,24 @@ conforms to traits through `impl` (`Eq`, `Hash`, `Ord`, `Display`). A type patte
   (`s"${x}"`) or `x.toString()`, both of which use `Display`.
 - Ordering is by code point, which for UTF-8 is byte order.
 
-The library's methods on `string`. Offsets and lengths count bytes and are `int`; a string holds at
-most the largest `int` bytes. Every offset a search answers is one where a character begins, or the
-end, so it can be given to `charAt` or `slice` again, and a search from an offset inside a
+The library's methods on `string`. They take and answer two kinds of number, both `int`, and each
+method's row below says which:
+
+- A **byte offset** is a place in the encoding, from 0 to `byteLength`. The searches (`indexOf`,
+  `lastIndexOf`, `indexWhere`, `lastIndexWhere`, and a regex match's `start` and `end`) answer one;
+  `slice`, `sliceFrom`, `sliceUntil`, `charAt`, `byteAt` and `startsWith(p, at)` take one. A string
+  holds at most the largest `int` bytes.
+- A **character count** is a number of characters. `charCount` answers one; `take`, `drop`,
+  `takeRight`, `dropRight`, `splitAt` and the padding widths take one.
+
+The two agree only where every character before the place is ASCII, so a search's answer is given
+to `sliceFrom` or `sliceUntil`, never to `drop` or `take`: in `"step… done"`, `indexOf("done")` is 8
+(the ellipsis is three bytes), `sliceFrom(8)` is `done`, and `drop(8)` is `ne`, the text past eight
+characters. Every offset a search answers is one where a character begins, or the end, so it can be
+given to `charAt`, `slice`, `sliceFrom` or `sliceUntil` again, and a search from an offset inside a
 character never traps: it starts from the next character, or searching back, from the one the
-offset is inside.
+offset is inside. A search's -1 given to a method taking a byte offset traps, where `drop` and
+`take` would clamp it.
 
 | Method | Result |
 | --- | --- |
@@ -399,7 +412,8 @@ offset is inside.
 | `startsWith(p)`, `endsWith(p)`, `contains(p)` | Whether `p` occurs at the start, the end, anywhere; the empty string occurs in every string |
 | `startsWith(p, at)` | Whether `p` occurs at byte offset `at`; false when it would reach outside the string, and the empty string occurs only where a character begins or at the end |
 | `byteAt(at)`, `charAt(at)` | The byte at offset `at`, and the character whose encoding begins there; each traps when `at` is outside the string, and `charAt` also when `at` is inside a character's encoding |
-| `slice(from, until)` | The bytes from `from` up to `until`; traps unless `0 <= from <= until <= byteLength()` and both offsets are character boundaries |
+| `slice(from, until)` | The bytes from byte offset `from` up to byte offset `until`; traps unless `0 <= from <= until <= byteLength()` and both offsets are character boundaries |
+| `sliceFrom(from)`, `sliceUntil(until)` | The text from byte offset `from` to the end, and before byte offset `until`: `slice(from, byteLength)` and `slice(0, until)`, trapping as `slice` does, a search's -1 included. `s.sliceFrom(s.indexOf(x))` is the text from the first `x` |
 | `toUpper`, `toLower` | Each character's simple case mapping, one character for one, as `char`'s methods of the same names map it: `"straße".toUpper` is `STRAßE` |
 | `normalize(form)`, `isNormalized(form)` | The string in a Unicode normalization form, `Nfc`, `Nfd`, `Nfkc` or `Nfkd`, and whether it is in it already ([Normalization](#normalization)) |
 | `strip`, `stripLeading`, `stripTrailing` | Without the Unicode `White_Space` characters at both ends, the start, the end |
@@ -429,8 +443,8 @@ offset is inside.
 | `padStartWidth(w, c)`, `padEndWidth(w, c)` | At least `w` columns of a terminal wide, `c` (default `' '`) repeated before, after as often as it fits, and a space for a column a wide `c` leaves over; a string already that wide is unchanged, and a `c` that takes no column traps when padding is needed |
 | `truncateWidth(w, e)` | At most `w` columns wide: the string itself when it fits, or else as many whole clusters from the start as fit with the ellipsis `e` (default `"…"`) after them; an ellipsis wider than `w` is left off, and a `w` of 0 or less keeps nothing |
 | `equalsIgnoreCase(o)` | Whether the two are equal after each character's simple lower-case mapping |
-| `take(n)`, `drop(n)` | The first `n` characters, all but the first `n`; `n` counts characters, not bytes, and is clamped to the string, so 0 or less takes none |
-| `takeRight(n)`, `dropRight(n)` | The last `n` characters, all but the last `n` |
+| `take(n)`, `drop(n)` | The first `n` characters, all but the first `n`; `n` is a character count, not a byte offset, and is clamped to the string, so 0 or less takes none. The text before or from a search's answer is `sliceUntil`'s or `sliceFrom`'s |
+| `takeRight(n)`, `dropRight(n)` | The last `n` characters, all but the last `n`; `n` is a character count |
 | `toInt()`, `toLong()` | The number written in decimal: an optional `-` or `+`, then one or more ASCII digits and nothing else; a trap, `For input string: "…"`, otherwise or when it does not fit the type |
 | `toReal()` | The number written as a decimal fraction, correctly rounded: an optional sign, digits with an optional point, an optional exponent (`3.25`, `-.5`, `1e10`); a trap, as `toInt`'s, for anything else, including white space, `nan`, `inf`, hexadecimal, and a number too large to be finite |
 | `toIntOption()`, `toLongOption()`, `toRealOption()` | `Some` of the number `toInt`, `toLong` or `toReal` reads, and `None` where it would trap |
@@ -444,7 +458,7 @@ offset is inside.
 | `find(p)` | `Some` of the first character satisfying `p`, or `None` |
 | `takeWhile(p)`, `dropWhile(p)` | The longest prefix whose characters all satisfy `p`, and the string without it |
 | `span(p)`, `partition(p)` | A pair of strings: the longest prefix satisfying `p` and the rest; the characters that satisfy `p` and those that do not |
-| `splitAt(n)` | The pair of the first `n` characters and the rest; `n` is clamped as `take`'s is |
+| `splitAt(n)` | The pair of the first `n` characters and the rest; `n` is a character count, clamped as `take`'s is |
 | `tail`, `init` | All but the first, and all but the last, character; each traps on the empty string |
 | `charIterator()` | The characters as an `Iterator[char]` that decodes one character for each `next()`, making no vector |
 | `split(c)`, `split(sep, limit)`, `split(c, limit)` | `split` with a `char` separator; and with at most `limit` pieces, the last holding the rest of the text with its separators. A `limit` of 0 or less sets none, 1 gives the whole string, and an empty string separator traps |
