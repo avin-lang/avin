@@ -11,7 +11,7 @@ module avin.net
 import avin.actors.{Stop, spawn as startActor}
 import avin.io
 import avin.io.IoError
-import avin.threads.{Atomic, Channel, Executor, Mutex, Promise, scope, sleep, spawn}
+import avin.threads.{Atomic, Channel, Mutex, Promise, scope, sleep, spawn}
 import avin.time.{Duration, millis}
 
 // What the threads waiting on a server's gate wait for a change of, under its mutex.
@@ -216,10 +216,7 @@ private running[S: ByteStream, L: Listener[S]](
 ) -> TcpServer
   val gate = Gate(maxConnections)
   val server = TcpServer(gate, port)
-  // The connections' actors run on workers of the server's own, one for each connection held,
-  // so a connection parked on its socket never keeps another waiting for a worker.
-  val workers = Executor.fixed(maxConnections)
-  spawn(() -> acceptAll(listener, server, gate, serve, failed, timeout, workers))
+  spawn(() -> acceptAll(listener, server, gate, serve, failed, timeout))
   server
 
 // What a server accepts connections from: a `TcpListener`, whose connections are `TcpStream`s, or
@@ -264,8 +261,7 @@ private acceptAll[S: ByteStream, L: Listener[S]](
     gate: Gate,
     serve: @sendable (S, TcpServer) -> unit,
     failed: @sendable (S) -> unit,
-    timeout: Duration,
-    workers: Executor
+    timeout: Duration
 )
   loop
     val room = gate.room()
@@ -291,7 +287,10 @@ private acceptAll[S: ByteStream, L: Listener[S]](
           s.setTimeout(timeout) match
             Ok(_) ->
               gate.entered()
-              val ref = startActor(Connection(s, server, serve, failed), onFailure = Stop, executor = workers)
+              // The actor's one turn is a lightweight thread of its own, started without a wait:
+              // no pool's lock or queue stands between the acceptor and the connection's code,
+              // and a connection parked on its socket keeps no other waiting.
+              val ref = startActor(Connection(s, server, serve, failed), onFailure = Stop)
               ref.ended().onComplete(_ -> gate.left())
             Err(_) -> _ = s.close()
           while !failing && waiting.length < room
@@ -302,7 +301,6 @@ private acceptAll[S: ByteStream, L: Listener[S]](
         // A failure to accept, such as running out of descriptors, passes; try again shortly.
         if failing then sleep(millis(10))
   _ = listener.close()
-  workers.shutdown()
   gate.acceptorEnded()
 
 // One connection, served by the server's code in the actor's first turn, after which the actor ends.
