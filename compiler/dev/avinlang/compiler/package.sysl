@@ -2030,16 +2030,18 @@ load_program(path: string, fetching: Fetching) -> Result[LoadedProgram, string] 
 
 /** The program `path` names, as `load_program` reads it, a package with the features `choice` turns
  * on. `linking`, when given, is how the command line says to link the program's C libraries, `true`
- * for statically, in place of its manifest's default. */
-load_program_with(path: string, fetching: Fetching, choice: FeatureChoice, linking: Option[bool] = None) -> Result[LoadedProgram, string]
+ * for statically, in place of its manifest's default. Without `tests`, the program is read as the
+ * commands that build or run the program itself read it: the `tests` directory at its root, which is
+ * `avin test`'s, is not entered, so nothing in it is read. */
+load_program_with(path: string, fetching: Fetching, choice: FeatureChoice, linking: Option[bool] = None, tests: bool = true) -> Result[LoadedProgram, string]
     if enclosing_package(path)? is Some(dir)
         // The package's directory is named as it was given, when it was given.
         val root = if dir == absolute_path(path) then path else dir
-        return load_package_with(root, fetching, choice, linking)
+        return load_package_with(root, fetching, choice, linking, tests)
     if choice.names.len() > 0
         return Err(s"avin: `--features` names features of a package, and $path is in none")
     if is_dir(path)
-        val every = program_files(path).map_err(message -> "avin: " + message)?
+        val every = package_files_skipping(path, false, if tests then buf() else tests_directory()).map_err(message -> "avin: " + message)?
         if every.len() == 0 then return Err(s"avin: $path: no `.avin` or `.lavin` files in the program")
         refuse_headers(every, s"is one of the files of the program at $path, and only a program of one file names its dependencies in a header: give the program an $ManifestName and name them there")?
         var program = LoadedProgram(path, files_on(every, choice.target), None, buf(), buf(), choice.target, buf(), buf())
@@ -2194,11 +2196,12 @@ private refuse_headers(files: Buf[ProgramFile], why: string) -> Result[unit, str
 load_package(root: string, fetching: Fetching) -> Result[LoadedProgram, string] = load_package_with(root, fetching, default_features())
 
 /** The package at `root` as `load_package` reads it, with the features `choice` turns on. A module a
- * feature that is off lists is not read, and each file carries the imports its gate does not allow. */
-load_package_with(root: string, fetching: Fetching, choice: FeatureChoice, linking: Option[bool] = None) -> Result[LoadedProgram, string]
+ * feature that is off lists is not read, and each file carries the imports its gate does not allow.
+ * Without `tests`, the package's `tests` directory is not entered, as `load_program_with` says. */
+load_package_with(root: string, fetching: Fetching, choice: FeatureChoice, linking: Option[bool] = None, tests: bool = true) -> Result[LoadedProgram, string]
     val res = resolve_with(root, fetching, false, choice)?
     record_sums(res)?
-    val here = assembled(root, res, None)?
+    val here = assembled(root, res, None, tests)?
     var program = LoadedProgram(root, here.files, Some(res.packages[0].name), sysl_packages(res)?, linked_c_libraries(res, linking)?, res.target, buf(), program_resources(res))
     // Where anything differs by machine, the package is read for each of its targets too: an import
     // is checked against every machine its file is read on, and `avin check` checks each.
@@ -2214,7 +2217,7 @@ load_package_with(root: string, fetching: Fetching, choice: FeatureChoice, linki
                     views.push(MachineView(t, buf(), message))
                     continue
             _ = record_sums(there)
-            assembled(root, there, None) match
+            assembled(root, there, None, tests) match
                 Ok(a) -> views.push(MachineView(t, a.files, ""))
                 Err(message) -> views.push(MachineView(t, buf(), message))
         with_machines(&program, views)
@@ -2224,7 +2227,7 @@ load_package_with(root: string, fetching: Fetching, choice: FeatureChoice, linki
 // which are `own` for a program of one file and otherwise the files of the package at `root`.
 // `linking` is the command line's word on how to link the C libraries, as `load_program_with` takes it.
 private assemble(root: string, res: Resolution, own: Option[Buf[ProgramFile]], linking: Option[bool] = None) -> Result[LoadedProgram, string]
-    val files = assembled(root, res, own)?.files
+    val files = assembled(root, res, own, true)?.files
     val sysl = sysl_packages(res)?
     val c = linked_c_libraries(res, linking)?
     Ok(LoadedProgram(root, files, if own is Some(_) then None else Some(res.packages[0].name), sysl, c, res.target, buf(), program_resources(res)))
@@ -2235,9 +2238,21 @@ private struct Assembled
     files: Buf[ProgramFile]
     varies: bool
 
+/** The directory at a program's root that holds its tests, and the module it names. Only the
+ * directory of that name at the root is the program's tests: one deeper is an ordinary module. */
+const TestsDirectory: string = "tests"
+
+// The modules a program is read without when its tests are not: the one its `tests` directory names,
+// which takes those under it.
+private tests_directory() -> Buf[string]
+    var out: Buf[string] = buf()
+    out.push(TestsDirectory)
+    out
+
 // The files of the program resolution `res` reads, as `assemble` reads them, each package's files
-// those read on the machine it was resolved for.
-private assembled(root: string, res: Resolution, own: Option[Buf[ProgramFile]]) -> Result[Assembled, string]
+// those read on the machine it was resolved for. Without `tests`, the `tests` directory of the package
+// at `root` is not entered.
+private assembled(root: string, res: Resolution, own: Option[Buf[ProgramFile]], tests: bool) -> Result[Assembled, string]
     // Each package's files, read without the modules its features that are off list, then the modules
     // each holds, which are what an import of an optional dependency is checked against.
     var each: Buf[Buf[ProgramFile]] = buf()
@@ -2251,7 +2266,8 @@ private assembled(root: string, res: Resolution, own: Option[Buf[ProgramFile]]) 
         if i == 0 && own is Some(_)
             read = own.unwrap()
         else
-            val off = gated_off(p.manifest.features, p.features)
+            var off = gated_off(p.manifest.features, p.features)
+            if i == 0 && !tests then off.push(TestsDirectory)
             read = package_files_skipping(if i == 0 then root else p.dir, i > 0, off).map_err(message -> "avin: " + message)?
             if i == 0
                 refuse_headers(read, s"is in the package `${p.name}`, whose dependencies are named in its $ManifestName: name them there")?

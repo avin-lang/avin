@@ -1,0 +1,265 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.path.parent
+import sysl.process.{Stdio, capture}
+
+// The `tests` directory at a program's root is `avin test`'s: `avin build`, `avin run`, `avin
+// emit-llvm` and `avin repl` do not read it, `avin test` builds it and `avin check` checks it. Only the
+// directory of that name at the root is the program's tests.
+
+private struct Told
+    status: int
+    said: string
+    noted: string
+    out: string
+
+private drive(dir: string, args: []const string) -> Told
+    var said = ""
+    var noted = ""
+    val out = dir + "/run.out"
+    val status = run_cli_with(args, Some(repository_toolchain()), s -> said = said + s + "\n", s -> noted = noted + s + "\n", Stdio.ToPath(out), Stdio.Inherit)
+    Told(status, said, noted, read_text(out).unwrap_or(""))
+
+// Writes `text` to `file`, making the directories above it.
+private lay(file: string, text: string)
+    make_dir_all(parent(file).unwrap()).unwrap()
+    write_text(file, text).unwrap()
+
+const InitializerRan: string = "test module initializer ran"
+
+// A test module whose initializer says that it ran, with a test of the module's value and one that
+// uses the program's own module `probe`.
+const NoisyTests: string = "module tests\n\nimport probe.greeting\n\nnoisy() -> string\n  println(\"test module initializer ran\")\n  \"x\"\n\nprivate val state = noisy()\n\n@test(\"state is x\")\nstateIsX()\n  assertEq(state, \"x\")\n\n@test\ngreets()\n  assertEq(greeting(), \"hello\")\n"
+
+// A test file that does not parse.
+const BrokenTests: string = "module tests\n\n@test\nbroken(\n"
+
+// The modules of the program `probe` at `root`, without its tests: `main`, which says hello through
+// its module `probe`.
+private probe_modules(root: string)
+    lay(root + "/main.avin", "import probe.greeting\n\nmain()\n  println(greeting())\n")
+    lay(root + "/probe/probe.avin", "module probe\n\ngreeting() -> string = \"hello\"\n")
+
+// The package `probe` in `dir`, whose `tests` directory holds `tests`.
+private probe_package(dir: string, tests: string) -> string
+    val root = dir + "/probe"
+    lay(root + "/avin.hocon", "package {\n  name = \"probe\"\n  version = \"0.0.1\"\n}\n")
+    probe_modules(root)
+    lay(root + "/tests/probe_tests.avin", tests)
+    root
+
+// The paths of the program's own files under `root`, each on a line.
+private own_names(program: LoadedProgram, root: string) -> string
+    var out = ""
+    for f in program.files
+        if !f.dependency && f.src.name.starts_with(root + "/") then out = out + f.src.name[root.bytes.len + 1..] + "\n"
+    out
+
+@test("avin build: the built program does not run a test module's initializer, at -O0 and -O2")
+build_leaves_out_the_tests_initializer()
+    val dir = make_temp_dir("avin-tests-dir").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = probe_package(dir, NoisyTests)
+    for level in ["-O0", "-O2"]
+        val built = drive(dir, ["avin", "build", root, "-o", dir + "/probe" + level, level])
+        assert_eq(built.noted, "")
+        assert_eq(built.status, 0)
+        val ran = capture(dir + "/probe" + level, timeout = 20000).unwrap()
+        assert(ran.status.ok())
+        assert_eq(ran.text, "hello\n")
+
+@test("avin build: a test file that does not parse does not fail the build, and fails avin test and avin check")
+build_does_not_parse_the_tests()
+    val dir = make_temp_dir("avin-tests-dir").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = probe_package(dir, BrokenTests)
+    val built = drive(dir, ["avin", "build", root, "-o", dir + "/out", "-O0"])
+    assert_eq(built.noted, "")
+    assert_eq(built.status, 0)
+    assert_eq(capture(dir + "/out", timeout = 20000).unwrap().text, "hello\n")
+    val tested = drive(dir, ["avin", "test", root, "-O0"])
+    assert_eq(tested.status, 1)
+    assert(tested.noted.contains("tests/probe_tests.avin"), tested.noted)
+    val checked = drive(dir, ["avin", "check", root])
+    assert_eq(checked.status, 1)
+    assert(checked.noted.contains("tests/probe_tests.avin"), checked.noted)
+
+@test("avin run: the program runs without its test module's initializer, and with a test file that does not parse")
+run_leaves_out_the_tests()
+    val dir = make_temp_dir("avin-tests-dir").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = probe_package(dir, NoisyTests)
+    val ran = drive(dir, ["avin", "run", root, "-O0"])
+    assert_eq(ran.noted, "")
+    assert_eq(ran.out, "hello\n")
+    assert_eq(ran.status, 0)
+    lay(root + "/tests/broken.avin", BrokenTests)
+    val again = drive(dir, ["avin", "run", root, "-O0"])
+    assert_eq(again.noted, "")
+    assert_eq(again.out, "hello\n")
+    assert_eq(again.status, 0)
+
+@test("avin test: the tests directory's tests are found and run, and use the program's own modules")
+test_runs_the_tests()
+    val dir = make_temp_dir("avin-tests-dir").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = probe_package(dir, NoisyTests)
+    // The program is built first, so the tests are built beside a program that was built without them.
+    assert_eq(drive(dir, ["avin", "run", root, "-O0"]).out, "hello\n")
+    val tested = drive(dir, ["avin", "test", root, "-O0"])
+    assert_eq(tested.noted, "")
+    assert_eq(tested.status, 0)
+    assert(tested.said.starts_with("running 2 tests\n"), tested.said)
+    assert(tested.said.contains("tests/probe_tests.avin"), tested.said)
+    assert(tested.said.contains("state is x"), tested.said)
+    assert(tested.said.contains("greets"), tested.said)
+    // And the program still runs without them after its tests were built.
+    assert_eq(drive(dir, ["avin", "run", root, "-O0"]).out, "hello\n")
+
+@test("a directory under tests is the tests' too: build and run leave it out, and avin test runs it")
+nested_tests_directory()
+    val dir = make_temp_dir("avin-tests-dir").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = probe_package(dir, NoisyTests)
+    lay(root + "/tests/deep/deeper/deep_tests.avin", "module tests.deep.deeper\n\nimport probe.greeting\n\nloud() -> int\n  println(\"nested initializer ran\")\n  5\n\nprivate val five = loud()\n\n@test\nfiveIsFive()\n  assertEq(five, 5)\n")
+    val ran = drive(dir, ["avin", "run", root, "-O0"])
+    assert_eq(ran.noted, "")
+    assert_eq(ran.out, "hello\n")
+    val built = drive(dir, ["avin", "build", root, "-o", dir + "/out", "-O0"])
+    assert_eq(built.status, 0, built.noted)
+    assert_eq(capture(dir + "/out", timeout = 20000).unwrap().text, "hello\n")
+    val tested = drive(dir, ["avin", "test", root, "-O0"])
+    assert_eq(tested.status, 0, tested.noted)
+    assert(tested.said.starts_with("running 3 tests\n"), tested.said)
+    assert(tested.said.contains("fiveIsFive"), tested.said)
+    // A nested test file that does not parse stops the tests and not the program.
+    lay(root + "/tests/deep/broken.avin", "module tests.deep\n\n@test\nbroken(\n")
+    assert_eq(drive(dir, ["avin", "run", root, "-O0"]).out, "hello\n")
+    assert_eq(drive(dir, ["avin", "test", root, "-O0"]).status, 1)
+
+@test("only the tests directory at the root is the program's tests: a module named tests deeper is built and initialized")
+tests_module_below_the_root()
+    val dir = make_temp_dir("avin-tests-dir").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = dir + "/app"
+    lay(root + "/avin.hocon", "package {\n  name = \"app\"\n  version = \"0.0.1\"\n}\n")
+    lay(root + "/util/tests/samples.avin", "module util.tests\n\nloud() -> int\n  println(\"util.tests initializer ran\")\n  7\n\nprivate val kept = loud()\n\nseven() -> int = kept\n")
+    lay(root + "/main.avin", "import util.tests.seven\n\nmain()\n  println(s\"${seven()}\")\n")
+    val ran = drive(dir, ["avin", "run", root, "-O0"])
+    assert_eq(ran.noted, "")
+    assert_eq(ran.out, "util.tests initializer ran\n7\n")
+    val built = drive(dir, ["avin", "build", root, "-o", dir + "/out", "-O0"])
+    assert_eq(built.status, 0, built.noted)
+    assert_eq(capture(dir + "/out", timeout = 20000).unwrap().text, "util.tests initializer ran\n7\n")
+    val program = load_program_with(root, default_fetching(), default_features(), None, false).unwrap()
+    assert_eq(own_names(program, root), "util/tests/samples.avin\nmain.avin\n")
+
+@test("a program with no manifest: build and run leave out the tests directory at its root, and avin test runs it")
+directory_program_tests()
+    val dir = make_temp_dir("avin-tests-dir").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = dir + "/loose"
+    probe_modules(root)
+    lay(root + "/tests/probe_tests.avin", NoisyTests)
+    lay(root + "/tests/broken/broken.avin", "module tests.broken\n\nwrong() -> int = \"no\"\n")
+    val ran = drive(dir, ["avin", "run", root, "-O0"])
+    assert_eq(ran.noted, "")
+    assert_eq(ran.out, "hello\n")
+    val built = drive(dir, ["avin", "build", root, "-o", dir + "/out", "-O0"])
+    assert_eq(built.status, 0, built.noted)
+    assert_eq(capture(dir + "/out", timeout = 20000).unwrap().text, "hello\n")
+    // The type error under `tests` is the tests' and the checker's.
+    val tested = drive(dir, ["avin", "test", root, "-O0"])
+    assert_eq(tested.status, 1)
+    assert(tested.noted.contains("tests/broken/broken.avin"), tested.noted)
+    val checked = drive(dir, ["avin", "check", root])
+    assert_eq(checked.status, 1)
+    assert(checked.noted.contains("tests/broken/broken.avin"), checked.noted)
+    remove_dir_all(root + "/tests/broken").unwrap()
+    val passing = drive(dir, ["avin", "test", root, "-O0"])
+    assert_eq(passing.status, 0, passing.noted)
+    assert(passing.said.starts_with("running 2 tests\n"), passing.said)
+
+@test("avin emit-llvm: the module written holds nothing of the tests directory")
+emit_leaves_out_the_tests()
+    val dir = make_temp_dir("avin-tests-dir").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = probe_package(dir, NoisyTests)
+    lay(root + "/tests/broken.avin", BrokenTests)
+    val emitted = drive(dir, ["avin", "emit-llvm", root, "-o", dir + "/probe.ll"])
+    assert_eq(emitted.noted, "")
+    assert_eq(emitted.status, 0)
+    val text = read_text(dir + "/probe.ll").unwrap()
+    assert(text.contains("hello"))
+    assert(!text.contains(InitializerRan))
+
+@test("the files a program is read with: every one with its tests, and none under the root's tests directory without")
+files_read_with_and_without_tests()
+    val dir = make_temp_dir("avin-tests-dir").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = probe_package(dir, NoisyTests)
+    lay(root + "/tests/deep/deep_tests.avin", "module tests.deep\n")
+    lay(root + "/probe/tests/inner.avin", "module probe.tests\n")
+    val with_tests = load_program_with(root, default_fetching(), default_features()).unwrap()
+    assert_eq(own_names(with_tests, root), "probe/probe.avin\nprobe/tests/inner.avin\ntests/deep/deep_tests.avin\ntests/probe_tests.avin\nmain.avin\n")
+    val without = load_program_with(root, default_fetching(), default_features(), None, false).unwrap()
+    assert_eq(own_names(without, root), "probe/probe.avin\nprobe/tests/inner.avin\nmain.avin\n")
+    // A path under the tests directory names the package, which a build reads without them all the same.
+    val named = load_program_with(root + "/tests/probe_tests.avin", default_fetching(), default_features(), None, false).unwrap()
+    assert_eq(own_names(named, root), "probe/probe.avin\nprobe/tests/inner.avin\nmain.avin\n")
+    // With no manifest, the same.
+    val loose = dir + "/loose"
+    probe_modules(loose)
+    lay(loose + "/tests/probe_tests.avin", NoisyTests)
+    lay(loose + "/probe/tests/inner.avin", "module probe.tests\n")
+    assert_eq(own_names(load_program_with(loose, default_fetching(), default_features()).unwrap(), loose), "probe/probe.avin\nprobe/tests/inner.avin\ntests/probe_tests.avin\nmain.avin\n")
+    assert_eq(own_names(load_program_with(loose, default_fetching(), default_features(), None, false).unwrap(), loose), "probe/probe.avin\nprobe/tests/inner.avin\nmain.avin\n")
+
+@test("a program whose only files are its tests has nothing to build, and its tests still run")
+only_tests()
+    val dir = make_temp_dir("avin-tests-dir").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = dir + "/bare"
+    lay(root + "/tests/bare_tests.avin", "module tests\n\n@test\nonePlusOne()\n  assertEq(1 + 1, 2)\n")
+    val built = drive(dir, ["avin", "build", root, "-o", dir + "/out"])
+    assert_eq(built.status, 1)
+    assert_eq(built.noted, s"avin: $root: no `.avin` or `.lavin` files in the program\n")
+    val tested = drive(dir, ["avin", "test", root, "-O0"])
+    assert_eq(tested.status, 0, tested.noted)
+    assert(tested.said.starts_with("running 1 test\n"), tested.said)
+
+@test("a module of the program that imports from tests checks, and a build does not find the module")
+program_importing_its_tests()
+    val dir = make_temp_dir("avin-tests-dir").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = dir + "/app"
+    lay(root + "/avin.hocon", "package {\n  name = \"app\"\n  version = \"0.0.1\"\n}\n")
+    lay(root + "/tests/helpers.avin", "module tests\n\ntwice(n: int) -> int = n * 2\n")
+    lay(root + "/main.avin", "import tests.twice\n\nmain()\n  println(s\"${twice(2)}\")\n")
+    assert_eq(drive(dir, ["avin", "check", root]).status, 0)
+    for command in ["build", "run"]
+        val refused = if command == "build" then drive(dir, ["avin", "build", root, "-o", dir + "/out"]) else drive(dir, ["avin", "run", root])
+        assert_eq(refused.status, 1)
+        assert(refused.noted.starts_with("error: unknown module `tests`\n"), refused.noted)
+        assert(refused.noted.contains("main.avin:1:8\n"), refused.noted)
+
+@test("avin repl: a session in a package reads its modules without its tests directory")
+repl_leaves_out_the_tests()
+    val dir = make_temp_dir("avin-tests-dir").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = probe_package(dir, NoisyTests)
+    lay(root + "/tests/broken.avin", BrokenTests)
+    val tc = repository_toolchain()
+    var s = repl_session(tc, root).unwrap()
+    var said = ""
+    val out: &Fn(string) -> unit = text -> said = said + text
+    var going = true
+    for line in "import probe.greeting\ngreeting()\n".lines()
+        if going then going = repl_line(&s, line, out)
+    if going then repl_finish(&s, out)
+    _ = remove_dir_all(s.scratch)
+    _ = remove_dir_all(build_cache(tc.builds, s.file))
+    _ = remove_dir_all(parent(parent(s.file).unwrap()).unwrap())
+    assert_eq(said, "res0: string = \"hello\"\n")
