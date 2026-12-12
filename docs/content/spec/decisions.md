@@ -2833,6 +2833,40 @@ their words are reserved.
     only one), against a keyword or a `Sendable`-bounded spelling; and whether two overloads
     differing only in the mark should be refused or resolved to the plain one for a lambda.
 
+- Settled on the user's delegation 2026-12-13 (branch `sendable-vals`): **a `val` declared with no
+  type whose value is a lambda, a function reference or a method value takes the `@sendable`
+  function type where that value passes the `@sendable` checks** ([function
+  types](/spec/types/#function-types), [what is shared](/spec/threads/#what-is-shared)). Reported by
+  kanzora's fettle work: `val f = (h: int) -> work(h)` passed to an `f: @sendable int -> int`
+  parameter was refused, though the same lambda written at the call, or the `val` with the type
+  written, was accepted.
+  - The checks are exactly those a lambda made where a `@sendable` function is expected gets (one
+    implementation): what it captures is sendable and no `var`, and what it reaches through the
+    whole program is no module-level mutable state. Otherwise the `val` takes the plain type, as
+    before. Local `val`s, local `lazy val`s (the lazy-local entry already holds a captured lazy
+    value to its value's type and its initializer's captures, which this fits) and module-level
+    `val`s and `lazy val`s are decided alike; a `var` keeps the plain type, since it may be assigned
+    another function.
+  - Since module-level state is known only once every body is checked, the decision is made then:
+    each such `val` is taken to pass, one that fails goes back to the plain type, and this repeats
+    until none changes, so `val`s that use one another (a `val` capturing another, module-level
+    values calling each other) are decided together. A use that needed the `@sendable` type (a
+    `@sendable` parameter, `spawn`, `Future`, a `@sendable` field, a type argument bounded by
+    `Sendable`) is read as one where it is checked, and is reported afterwards if the `val` keeps
+    the plain type; elsewhere a use reads the plain type it always did. The error is at the use and
+    names the `val`, its line, and the capture or the module-level state that keeps it plain; a
+    `@sendable` closure capturing such a `val` says the same.
+  - `@sendable (A) -> B` is a subtype of `(A) -> B`, so nothing that compiled before changes meaning.
+    Overloads that differ only in the mark are still one overload; resolution erases the mark. Hover
+    shows `@sendable` on a `val` that takes it.
+  - *Alternatives*: a better diagnostic only, pointing at the missing annotation (leaves the plain
+    case, the one the report hit, refused for no reason a reader can see); requiring the annotation
+    (sound, but a lambda written in place and the same lambda named one line earlier stay two
+    different things); inferring the mark into every function type (refused in `sendable-functions`
+    above: unification and overloads would see two types per signature).
+  - A binding's `@threaded` parameter is not changed: it is checked during the body's check, before
+    the decision, and keeps taking only what it took before.
+
 - Settled on the user's delegation 2026-11-05 (built on branch `state-machines`): **State machines, the choices [the chapter](/spec/actors/#state-machines) leaves open** (branch
   `state-machines`, 2026-11-05). A machine is read into its `Door.State` data type and a final class
   holding the current state, so it needs no runtime. Decided:

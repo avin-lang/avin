@@ -866,6 +866,10 @@ struct Checker
     /** The inference variables of type arguments whose parameters have bounds, each with the
      * parameter and its bounds as a diagnostic names them: see `bounded_var`. */
     bounded: Buf[BoundedVar]
+    /** Every `val` that takes the `@sendable` function type where its value allows it, and each
+     * one's index there by `sendable_val_key`. */
+    sendable_vals: Buf[SendableVal]
+    sendable_val_keys: Map[string, usize]
 
     note(*self, unit: usize, at: Span, message: string)
         if self.muted > 0
@@ -903,6 +907,29 @@ struct LazyInitializer
     index: usize
     function: usize
     receiver: usize
+
+/** A `val` declared with no type whose value is a lambda, a function reference or a method value:
+ * it takes the `@sendable` function type where that value passes the checks one made as such does
+ * (`settle_sendable_vals`). `root` and `local` name a local, by `"<root>:<local>"`, or `global` a
+ * module-level value; `lazy` says the local is a `lazy val` kept in its cell. `state` is
+ * `SendableUndecided`, `SendableTaken` or `SendableRefused`, and `reason`, once refused, says why. */
+struct SendableVal
+    root: usize
+    local: usize
+    global: Option[usize]
+    lazy: bool
+    name: string
+    unit: usize
+    span: Span
+    state: int
+    reason: string
+    /** The value: a local's as its declaration checked it; a module-level one's and a `lazy val`'s
+     * are found once every body is checked. */
+    value: Option[&TExpr]
+
+const SendableUndecided: int = 0
+const SendableTaken: int = 1
+const SendableRefused: int = 2
 
 /** A local `lazy val` named `name`, declared at `span` of `unit`, and the lambda computing it. */
 struct LocalLazy
@@ -1298,7 +1325,7 @@ private export_problem(c: *Checker, own: string, e: Import) -> (string, Span)
  * `completing`, a name written in the program as a stand-in for the one being typed, the check also
  * records what could be written there, in `Checked.completions`. */
 check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "") -> Checked
-    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf(), buf())
+    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf(), buf(), buf(), map())
     // The core library's impls for tuples are a file made for the program, after the program's own:
     // see `tuples.sysl`.
     val given = c.units.len()
@@ -1409,6 +1436,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     check_sendable_declarations(&c)
     check_late_sendables(&c)
     check_initialization(&c)
+    settle_sendable_vals(&c)
     check_sendable_arguments(&c)
     for id in 0..<c.data.len()
         check_data_implementations(&c, id)
@@ -9638,6 +9666,179 @@ struct SendUse
     param: bool
     captured: bool
 
+// A `val` declared with no type whose value is a lambda, a function reference or a method value takes
+// the `@sendable` function type where that value passes the checks one made where a `@sendable`
+// function is expected gets: it captures only sendable values and no `var`, and reaches no
+// module-level state a thread may not. A local `val`, a local `lazy val` and a module-level `val` or
+// `lazy val` are decided alike; a `var` keeps the plain type, since it may be assigned another
+// function. Each is taken to pass at first, so values that use one another are decided together, and
+// one that fails goes back to its plain type until none changes. A read that needed the `@sendable`
+// type (`to_sendable`) of one that keeps the plain type is reported there, with why.
+private settle_sendable_vals(c: *Checker)
+    val k = c.core.trait_named("Sendable") match
+        Some(k) -> k
+        None -> return
+    for g in 0..<c.globals.len()
+        if !sendable_global_candidate(c, g) then continue
+        val global = c.globals[g]
+        val init = global.init
+        if init >= c.bodies.len() then continue
+        val body = c.bodies[init] match
+            Some(b) -> b
+            None -> continue
+        if !plain_function_made(c, c.locals[init], body) then continue
+        if has_unknowns(zonk(c, c.symbols[init].result.unwrap_or(ErrorType))) then continue
+        note_sendable_val(c, SendableVal(init, 0, Some(g), global.lazy, global.name, global.unit, global.span, SendableUndecided, "", Some(body)))
+    var candidates: Buf[usize] = buf()
+    for i in 0..<c.sendable_vals.len()
+        var v = c.sendable_vals[i]
+        // A declaration checked again leaves its first record behind; only the last one counts.
+        val last = c.sendable_val_keys.get(sendable_val_key(v.root, v.local, v.global)).unwrap_or(c.sendable_vals.len())
+        if last != i then continue
+        if v.lazy && v.global is None
+            // A local `lazy val`'s value is the body of the lambda computing it.
+            val f = c.lazy_locals.get(sendable_val_key(v.root, v.local, None)).unwrap_or(c.symbols.len())
+            if f < c.bodies.len()
+                if c.bodies[f] is Some(b)
+                    if plain_function_made(c, c.locals[v.root], b) then v.value = Some(b)
+        if v.value is None then continue
+        c.sendable_vals[i] = v
+        set_sendable_val_type(c, v, true)
+        candidates.push(i)
+    if candidates.len() > 0
+        var graph = reach_graph(c)
+        val reach = &graph
+        var changed = true
+        while changed
+            changed = false
+            for i in candidates
+                var v = c.sendable_vals[i]
+                if v.state != SendableUndecided then continue
+                if sendable_val_problem(c, v, k, reach) is Some(why)
+                    v.state = SendableRefused
+                    v.reason = why
+                    c.sendable_vals[i] = v
+                    set_sendable_val_type(c, v, false)
+                    changed = true
+        for i in candidates
+            var v = c.sendable_vals[i]
+            if v.state != SendableUndecided then continue
+            v.state = SendableTaken
+            c.sendable_vals[i] = v
+            index_sendable_val(c, v)
+    report_unsendable_reads(c)
+
+/** Gives value `v` the `@sendable` form of its function type, or the plain one. */
+private set_sendable_val_type(c: *Checker, v: SendableVal, sendable: bool)
+    if v.global is Some(g)
+        val init = c.globals[g].init
+        c.symbols[init].result = Some(sendable_form(zonk(c, c.symbols[init].result.unwrap_or(ErrorType)), sendable))
+        return
+    var locals = c.locals[v.root]
+    if v.local >= locals.len() then return
+    val l = locals[v.local]
+    var t = zonk(c, l.ty)
+    if v.lazy
+        // A local `lazy val` is kept in a cell, whose one type argument is its value's type.
+        t = *t match
+            Class(id, head, args) ->
+                var made: Buf[&Type] = buf()
+                for a in args
+                    made.push(sendable_form(zonk(c, a), sendable))
+                Class(id, head, made)
+            _ -> t
+    else t = sendable_form(t, sendable)
+    locals[v.local] = TLocal(l.name, t, l.mutable, l.owner)
+    c.locals[v.root] = locals
+
+private sendable_form(t: &Type, sendable: bool) -> &Type = *t match
+    Function(ps, r, _) -> Function(ps, r, sendable)
+    _ -> t
+
+/** Why value `v` is not `@sendable`, said after "its value": the first use from around it the rules
+ * for one do not allow, or the module-level state it reaches. */
+private sendable_val_problem(c: *Checker, v: SendableVal, k: usize, reach: *ReachGraph) -> Option[string]
+    val value = v.value match
+        Some(e) -> e
+        None -> return None
+    val root = v.root
+    val r = c.symbols[root]
+    val outer_generic = c.generic
+    c.generic = if r.type_params.len() > 0 then Some(GenericScope(r.type_owner, r.type_params)) else None
+    var held: Buf[HeldArgument] = buf()
+    var problem: Option[string] = None
+    if first_send_problem(c, root, value, SendableMark, k, &held) is Some(why)
+        problem = Some(s"may use only sendable values from around it, but $why")
+    elif module_state_path(c, sent_part(c, root, value), k, reach) is Some(why)
+        problem = Some(s"may run on another thread, which shares the program's module-level state, but $why")
+    c.generic = outer_generic
+    problem
+
+/** The value of local `local` of function `root` that keeps the plain function type although it may
+ * have taken the `@sendable` one, refused for `reason`. */
+private refused_sendable_local(c: *Checker, root: usize, local: usize) -> Option[SendableVal]
+    val i = c.sendable_val_keys.get(sendable_val_key(root, local, None))?
+    val v = c.sendable_vals[i]
+    if v.state == SendableRefused then Some(v) else None
+
+/** Module-level value `g`, where it keeps the plain function type although it may have taken the
+ * `@sendable` one. */
+private refused_sendable_global(c: *Checker, g: usize) -> Option[SendableVal]
+    val i = c.sendable_val_keys.get(sendable_val_key(0, 0, Some(g)))?
+    val v = c.sendable_vals[i]
+    if v.state == SendableRefused then Some(v) else None
+
+// Reports each read made as a `@sendable` function (`to_sendable`) of a value that keeps its plain
+// type: it was read where a `@sendable` function is expected, which it is not.
+private report_unsendable_reads(c: *Checker)
+    for id in 0..<c.symbols.len()
+        if id >= c.bodies.len() then break
+        val body = c.bodies[id] match
+            Some(b) -> b
+            None -> continue
+        val root = c.symbols[id].root.unwrap_or(id)
+        scan_unsendable_reads(c, c.symbols[id].unit, root, body)
+
+private scan_unsendable_reads(c: *Checker, unit: usize, root: usize, e: &TExpr)
+    if is_sendable_function(zonk(c, e.ty))
+        e.kind match
+            Local(x) -> unsendable_local_read(c, unit, root, x, e)
+            LazyLocal(cell, _, _, _) ->
+                if cell.kind is Local(x) then unsendable_local_read(c, unit, root, x, e)
+            Global(g) -> unsendable_global_read(c, unit, g, e)
+            LazyGlobal(g, _, _) -> unsendable_global_read(c, unit, g, e)
+            _ -> ()
+    for x in texpr_children(e)
+        scan_unsendable_reads(c, unit, root, x)
+
+private unsendable_local_read(c: *Checker, unit: usize, root: usize, x: usize, e: &TExpr)
+    if refused_sendable_local(c, root, x) is Some(v)
+        c.note(unit, e.span, unsendable_read(c, unit, v, e.ty))
+
+private unsendable_global_read(c: *Checker, unit: usize, g: usize, e: &TExpr)
+    if !sendable_global_candidate(c, g) then return
+    val global = c.globals[g]
+    if is_sendable_function(zonk(c, c.symbols[global.init].result.unwrap_or(ErrorType))) then return
+    if refused_sendable_global(c, g) is Some(v)
+        c.note(unit, e.span, unsendable_read(c, unit, v, e.ty))
+        return
+    val kind = if global.lazy then "lazy val" else "val"
+    c.note(unit, e.span, s"`${global.name}`, declared with no type (${place_of(c, global.unit, unit, global.span)}), is not ${quoted_type(zonk(c, e.ty))} as expected here: a module-level `$kind` takes the `@sendable` function type only where its value is a lambda, a function reference or a method value, and this one's is not, so its type does not say what it captures")
+
+/** The error for a read of value `v`, which keeps its plain type, where `wanted`, a `@sendable`
+ * function type, is expected. */
+private unsendable_read(c: *Checker, unit: usize, v: SendableVal, wanted: &Type) -> string =
+    s"`${v.name}`, declared with no type (${place_of(c, v.unit, unit, v.span)}), is not ${quoted_type(zonk(c, wanted))} as expected here: its value ${v.reason}"
+
+/** Shows value `v`, which takes the `@sendable` function type, with that type wherever the definition
+ * index recorded it. */
+private index_sendable_val(c: *Checker, v: SendableVal)
+    if c.index is None then return
+    if v.global is Some(_)
+        index_retype_sendable(c, v.unit, name_in(c.units[v.unit].src, v.span, v.name))
+        return
+    if index_local_place(c, v.root, v.local) is Some(place) then index_retype_sendable(c, place.unit, place.span)
+
 private check_sendable_arguments(c: *Checker)
     val k = c.core.trait_named("Sendable") match
         Some(k) -> k
@@ -9693,18 +9894,7 @@ private sendable_made(c: *Checker, unit: usize, e: &TExpr) -> string = actor_sta
 
 /** Whether `e` makes a function value of a `@sendable` function type: a lambda, a function
  * reference or a method value written where one is expected, which is held to the rules for one. */
-private made_sendable(c: *Checker, root: usize, e: &TExpr) -> bool
-    if !is_sendable_function(zonk(c, e.ty)) then return false
-    e.kind match
-        FunctionValue(_, _) -> true
-        // A method value: the receiver held in a local of no name, then the closure capturing it.
-        Block(items) ->
-            if items.len() == 0 || items.len() > 2 || !(items[items.len() - 1].kind is FunctionValue(_, _)) then return false
-            if items.len() == 1 then return true
-            items[0].kind match
-                Let(x, _) -> x < c.locals[root].len() && c.locals[root][x].name == ""
-                _ -> false
-        _ -> false
+private made_sendable(c: *Checker, root: usize, e: &TExpr) -> bool = is_sendable_function(zonk(c, e.ty)) && makes_function_value(c.locals[root], e)
 
 // Whether `e` is a method value whose receiver is held in a local of no name before the closure
 // capturing it.
@@ -9847,6 +10037,9 @@ private send_use_problem(c: *Checker, root: usize, u: SendUse, mark: int, k: usi
         if is_lazy_cell(c, t)
             if *zonk(c, t) is Class(_, _, args) then t = args[0]
         if mark == SendableMark && u.captured && l.mutable then return Some(s"it captures `$name`, a `var`, which the closure would share with the code that made it; copy it into a `val`, or share it through an `Atomic` or a `Mutex`")
+        // A `val` that could have taken the `@sendable` function type says why it did not.
+        if refused_sendable_local(c, root, u.index) is Some(v)
+            return Some(s"it uses `$name`, which is not `@sendable`: declared with no type (${place_of(c, v.unit, c.symbols[root].unit, v.span)}), its value ${v.reason}")
         // A closure that captures a local `lazy val` carries its initializer with it, which may run
         // wherever the closure first reads the value, so what the initializer captures is held to
         // the same rules.
@@ -10483,6 +10676,8 @@ private module_state_problem(c: *Checker, g: usize, k: usize) -> Option[string]
     sendability(conformances(c), t, k) match
         CannotSend(why) ->
             if global.object is Some(_) then return Some(s"the object `${global.name}`, ${nested_reason(why)}")
+            // A `val` that could have taken the `@sendable` function type says why it did not.
+            if refused_sendable_global(c, g) is Some(v) then return Some(s"`${global.name}`, a module-level value declared with no type, which is not `@sendable`: its value ${v.reason}")
             Some(s"`${global.name}`, a module-level value holding ${quoted_type(t)}, ${nested_reason(why)}")
         _ -> None
 
@@ -15299,7 +15494,39 @@ private to_sendable(c: *Checker, typed: &TExpr, want: &Type) -> &TExpr
                 made.push(items[i])
             made.push(TExpr(last.span, as_sendable(zonk(c, last.ty)), last.kind))
             TExpr(typed.span, as_sendable(t), Block(made))
-        _ -> typed
+        // A `val` that may take the `@sendable` type is read as one here; whether it does is settled
+        // once every body is checked, and a read that needed it is reported then if it does not.
+        _ -> if may_be_sendable_val(c, typed) then TExpr(typed.span, as_sendable(t), typed.kind) else typed
+
+/** Whether `read` reads a `val` declared with no type that may take the `@sendable` function type:
+ * a local whose value is a lambda, a function reference or a method value, or a module-level value
+ * (whose value may not be checked yet, so `settle_sendable_vals` decides). */
+private may_be_sendable_val(c: *Checker, read: &TExpr) -> bool = read.kind match
+    Local(x) -> c.sendable_val_keys.get(sendable_val_key(c.body.root, x, None)) is Some(_)
+    LazyLocal(cell, _, _, _) -> cell.kind match
+        Local(x) -> c.sendable_val_keys.get(sendable_val_key(c.body.root, x, None)) is Some(_)
+        _ -> false
+    Global(g) -> sendable_global_candidate(c, g)
+    LazyGlobal(g, _, _) -> sendable_global_candidate(c, g)
+    _ -> false
+
+/** Whether `e` names a `val` that may take the `@sendable` function type (`may_be_sendable_val`), so
+ * that, passed for a type argument bounded by `Sendable`, it is read as one, as a lambda is made
+ * one there. */
+private names_sendable_val(c: *Checker, e: &Expr) -> bool
+    val name = e.kind match
+        Name(n) -> n
+        _ -> return false
+    if lookup_local(c, name) is Some(x) then return c.sendable_val_keys.get(sendable_val_key(c.body.root, x, None)) is Some(_)
+    if param_index(c, name) is Some(_) || class_member(c, name) is Some(_) then return false
+    global_named(c, name) match
+        Some(g) -> sendable_global_candidate(c, g)
+        None -> false
+
+/** Whether module-level value `g` is a `val` or a `lazy val` declared with no type. */
+private sendable_global_candidate(c: *Checker, g: usize) -> bool
+    val global = c.globals[g]
+    !global.mutable && !global.given && global.object is None && c.symbols[global.init].decl.result is None
 
 /** `typed` as an `Any`: put in a box where its type needs one. An unknown type is decided as
  * `Any`. */
@@ -17835,8 +18062,38 @@ private binding_expr(c: *Checker, e: &Expr, name: string, declared: Option[&Type
     if names_refined_variant(c, refined_type(c, ty), name)
         return destructured(c, e, Pattern(e.span, Name(name)), ty, typed, mutable)
     val index = declare_local(c, e.span, name, ty, mutable)
+    if declared is None && !mutable && plain_function_made(c, c.body.locals, typed)
+        note_sendable_val(c, SendableVal(c.body.root, index, None, false, name, unit, e.span, SendableUndecided, "", Some(typed)))
     // A binding whose value never finishes does not finish either.
     TExpr(e.span, if *typed.ty is Nothing then Nothing else Unit, Let(index, typed))
+
+/** Whether `typed` makes a function value of a plain function type: a lambda, a function reference
+ * or a method value, the receiver held in a local of no name (in `locals`) and then the closure
+ * capturing it. */
+private plain_function_made(c: *Checker, locals: Buf[TLocal], typed: &TExpr) -> bool
+    if !(*zonk(c, typed.ty) is Function(_, _, false)) then return false
+    makes_function_value(locals, typed)
+
+/** Whether `e` makes a function value: a lambda, a function reference or a method value, the
+ * receiver held in a local of no name (in `locals`) and then the closure capturing it. */
+private makes_function_value(locals: Buf[TLocal], e: &TExpr) -> bool = e.kind match
+    FunctionValue(_, _) -> true
+    Block(items) ->
+        if items.len() == 0 || items.len() > 2 || !(items[items.len() - 1].kind is FunctionValue(_, _)) then return false
+        if items.len() == 1 then return true
+        items[0].kind match
+            Let(x, _) -> x < locals.len() && locals[x].name == ""
+            _ -> false
+    _ -> false
+
+/** The key `sendable_val_keys` holds a local of function `root` by, or a module-level value. */
+private sendable_val_key(root: usize, local: usize, global: Option[usize]) -> string = global match
+    Some(g) -> s"g:$g"
+    None -> s"$root:$local"
+
+private note_sendable_val(c: *Checker, v: SendableVal)
+    c.sendable_val_keys.put(sendable_val_key(v.root, v.local, v.global), c.sendable_vals.len())
+    c.sendable_vals.push(v)
 
 /** The givens of modules and objects, once every value's type is known: each of a type a given may
  * have, and at most one of each type at a module's top level (all its files together) and in an
@@ -18055,6 +18312,8 @@ private lazy_binding_expr(c: *Checker, e: &Expr, name: string, declared: Option[
     if declared is None && has_unknowns(zonk(c, ty))
         c.note(unit, e.span, s"cannot infer the type of `$name`; declare it, as in `lazy val $name: int = 0`")
         give_up_unknowns(c, zonk(c, ty))
+    if declared is None && *zonk(c, ty) is Function(_, _, false) && typed.kind is FunctionValue(_, _)
+        note_sendable_val(c, SendableVal(c.body.root, index, None, true, name, unit, e.span, SendableUndecided, "", None))
     val cell = TExpr(e.span, cell_type, Local(index))
     var items: Buf[&TExpr] = buf()
     items.push(TExpr(e.span, Unit, Let(index, TExpr(e.span, cell_type, New))))
@@ -25418,7 +25677,7 @@ private sendable_lambda_args(c: *Checker, owner: usize, type_params: Buf[TypePar
             if sendable_trait_of(c, b) is Some(_) then bounded = true
         if !bounded then continue
         for j in 0..<targets.len()
-            if j >= args.len() || !takes_parameter_type(argument_value(args[j])) then continue
+            if j >= args.len() || !(takes_parameter_type(argument_value(args[j])) || names_sendable_val(c, argument_value(args[j]))) then continue
             if targets[j] is Some(t)
                 if *t is Var(w)
                     if w == v && !contains_index(out, v) then out.push(v)
@@ -25824,6 +26083,11 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                             // is made `@sendable` where the chosen one expects that, as it would
                             // have been had it been checked against that parameter.
                             t = to_sendable(c, t, p)
+                            // So is a `val` that may take the `@sendable` type, passed for a type
+                            // argument bounded by `Sendable`.
+                            if *p is Var(v)
+                                if contains_index(c.sendable_args, v) && may_be_sendable_val(c, t)
+                                    if *zonk(c, t.ty) is Function(_, _, false) then t = TExpr(t.span, as_sendable(zonk(c, t.ty)), t.kind)
                             t = to_trait(c, t, zonk(c, p))
                             // A value given for a union parameter is injected where it is written.
                             if *zonk(c, p) is Union(_) then t = inject(c, t, zonk(c, p))
@@ -26573,6 +26837,11 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
     c.sendable_match = sendable && arg.value.kind is MatchFunction(_)
     var value = check_expr(c, arg.value, wanted)
     c.sendable_match = outer_match
+    if param is Some(p)
+        if *p is Var(v)
+            if contains_index(c.sendable_args, v) && may_be_sendable_val(c, value)
+                val t = zonk(c, value.ty)
+                if *t is Function(_, _, false) then value = TExpr(value.span, as_sendable(t), value.kind)
     if sendable && value.kind is FunctionValue(_, _)
         val t = zonk(c, value.ty)
         if *t is Function(_, _, false) then value = TExpr(value.span, as_sendable(t), value.kind)
@@ -26704,7 +26973,7 @@ private sendable_hint(c: *Checker, wanted: &Type, found: &Type) -> string
         Function(ps, r, true) -> Function(ps, r, false)
         _ -> return ""
     if !(*f is Function(_, _, false)) || !conforms(f, plain) then return ""
-    "; the value's type does not say what it captures, so it is not `@sendable`: a lambda, a function or a method written where a `@sendable` function is expected is one"
+    "; the value's type does not say what it captures, so it is not `@sendable`: a lambda, a function or a method written where a `@sendable` function is expected is one, as is a `val` declared with no type that holds one and passes the same checks"
 
 /** Why two branches yielding `a` and `b` agree on no type, where the reason is that they share several
  * unrelated traits and no single most specific one: ", which share Swims and Flies but …", or

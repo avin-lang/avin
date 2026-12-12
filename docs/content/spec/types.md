@@ -723,12 +723,28 @@ and a method value written where a `@sendable` function type is expected are mad
 checked there as a thread's body is. Inside a function, a parameter marked
 [`@sendable`](/spec/threads/#what-is-shared) that takes a function holds a `@sendable` function.
 
+**A `val` declared with no type whose value is a lambda, a reference to a function or a method value
+takes the `@sendable` function type where that value passes the same checks**: it captures only
+sendable values and no `var`, and reaches no module-level mutable state. Otherwise it takes the plain
+type. A local `val`, a local `lazy val` and a module-level `val` or `lazy val` are decided alike; a
+`var` always takes the plain type, since it may be assigned another function. Values that use one
+another are decided together, so a `val` capturing another such `val` is `@sendable` where both are.
+Since the `@sendable` type is a subtype of the plain one, a `val` that takes it is used everywhere
+the plain type was. Where one that keeps the plain type is used as a `@sendable` function, the error
+is at that use, and names the `val`, the line it is declared on, and the capture or the module-level
+state that keeps it plain.
+
 ```text
 val step: @sendable (int) -> int = (x) -> x + 1 // checked: captures nothing
 val named: @sendable (int) -> int = double // checked: what `double` reaches
 val plain: (int) -> int = step // a @sendable function is a plain one
 val back: @sendable (int) -> int = plain // error: `plain`'s type does not say what it captures
 adder(n: int) -> @sendable (int) -> int = (x) -> x + n
+val inc = (x: int) -> x + 1     // @sendable (int) -> int: captures nothing
+var count = 0
+val add = (x: int) -> x + count // (int) -> int: captures a `var`
+spawn(() -> inc(1))             // inc is captured as a sendable value
+spawn(() -> add(1))             // error: it uses `add`, which is not `@sendable`: ... it captures `count`, a `var`
 ```
 
 Two overloads that differ only in whether a function parameter is `@sendable` are the same
