@@ -240,6 +240,25 @@ lsp_type_error()
     assert_eq(lsp_one(&server, lsp_change(uri, "main()\n    val x: int = 1\n")), lsp_publish_of(uri, ""))
     remove_dir_all(dir).unwrap_or(())
 
+@test("lsp: the editor reports what `avin check` does of a private type in a public signature, a private member and a private constructor")
+lsp_visibility_errors()
+    val dir = make_temp_dir("avin-lsp").unwrap()
+    val uri = lsp_file_uri(lsp_normal(dir + "/t.avin"))
+    var server = lsp_ready()
+    // The same file, message and place as `diagnostic_place_tests`' `exposure_is_shown_at_the_type`,
+    // which asks the checker directly.
+    val exposing = "private class Token()\n\nmake() -> Token = Token()\n\nmain() = ()\n"
+    val message = "`make` is public, but its result mentions `Token`, which is private to the root module; make `Token` public or `make` private"
+    assert_eq(lsp_one(&server, lsp_open(uri, exposing)), lsp_publish_of(uri, lsp_error_of(2, 10, 2, 15, message)))
+    assert_eq(lsp_one(&server, lsp_change(uri, "private class Token()\n\nprivate make() -> Token = Token()\n\nmain() = ()\n")), lsp_publish_of(uri, ""))
+    val member = "import avin.threads.Atomic\n\nmain() = println(Atomic(1).heldByValue())\n"
+    assert_eq(lsp_one(&server, lsp_change(uri, member)),
+        lsp_publish_of(uri, lsp_error_of(2, 27, 2, 38, "`heldByValue` of `Atomic` is private to module `avin.threads`")))
+    val made = "import avin.fs.File\n\nmain()\n    val f = File(1)\n"
+    val out = lsp_one(&server, lsp_change(uri, made))
+    assert(out.contains("the constructor of `File` is private to module `avin.fs`"))
+    remove_dir_all(dir).unwrap_or(())
+
 @test("lsp: a mistake in another file of the program is published for that file, and cleared")
 lsp_diagnostics_across_files()
     val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
@@ -668,6 +687,7 @@ lsp_completion_member_exports()
     assert(lsp_offers(wild, "bump"))
     assert(lsp_offers(wild, "total"))
     assert(lsp_offers(wild, "count"))
+    // An export presents public members only, even where the private ones are in reach directly.
     assert(!lsp_offers(wild, "secret"))
     assert(!lsp_offers(wild, "doubled"))
 
@@ -1018,10 +1038,15 @@ lsp_completion_members()
     assert_eq(lsp_item(items, "speak").detail, "Animal.speak() -> string")
     assert_eq(lsp_item(items, "speak").doc, "What it says.")
     assert_eq(lsp_item(items, "speak").sort, "1_speak")
-    // A private method is not the caller's to call, and a local is not a member.
-    assert(!lsp_offers(items, "secret"))
+    // A private method is its module's to call, so this file's code is offered it; a local is not a
+    // member.
+    assert(lsp_offers(items, "secret"))
     assert(!lsp_offers(items, "total"))
     assert(!lsp_offers(items, "val"))
+    // Another module's private member is not offered.
+    val far = lsp_complete_in("t.avin", "import avin.threads.Atomic\n\nmain()\n    val a = Atomic(1)\n    a.\n", 4, 6, false)
+    assert(lsp_offers(far, "load"))
+    assert(!lsp_offers(far, "heldByValue"))
 
 @test("lsp: completion after a dot offers the fields of a type that derives a template and the methods the template provides")
 lsp_completion_derived()
