@@ -45,6 +45,12 @@ class Channel[T](val capacity: int = unbounded): Iterable[T]
   private val senders = Deque[Party[T]]()
   private val receivers = Deque[Party[T]]()
   private val closing = Condition(lock, ReceiveWait)
+  // The party a plain receive waits as, and the one a plain send does, each made by the first such
+  // wait and used again by every later one that finds no thread waiting as it; under the lock. So a
+  // channel that one thread at a time waits on, as a link between two threads is, makes one party and
+  // one condition for all its waits.
+  private var ownReceiver: Option[Party[T]] = None
+  private var ownSender: Option[Party[T]] = None
   // Whether the last look for a party to complete passed over a select still trying its arms; under
   // the lock.
   private var busy = false
@@ -248,13 +254,14 @@ class Channel[T](val capacity: int = unbounded): Iterable[T]
     if deadline < 0
       lock.release()
       return false
-    val me = Party[T](Some(x), None, 0, HandOffWait)
+    val me = sendingParty(x)
     senders.append(me)
     if busy then poke(receivers, None)
     awaitParty(me, deadline)
     val sent = me.done
     val shut = closed
     if !sent then withdraw(senders, me)
+    me.vacate()
     lock.release()
     if !sent && shut then fail("a send to a closed channel")
     sent
@@ -271,18 +278,43 @@ class Channel[T](val capacity: int = unbounded): Iterable[T]
     if now.isDefined || deadline < 0
       lock.release()
       return now
-    val me = Party[T](None, None, 0, ReceiveWait)
+    val me = receivingParty()
     receivers.append(me)
     if busy then poke(senders, None)
     awaitParty(me, deadline)
     if !me.done then withdraw(receivers, me)
     val got = if me.done then me.value else None
+    me.vacate()
     lock.release()
     got
 
+  // The party a plain receive waits as, under the lock: the channel's own where no thread is waiting
+  // as it, which the first such wait makes, and a new one otherwise.
+  private receivingParty() -> Party[T]
+    if ownReceiver is Some(p)
+      if p.taken then return Party[T](None, None, 0, ReceiveWait)
+      p.taken = true
+      return p
+    val p = Party[T](None, None, 0, ReceiveWait)
+    p.taken = true
+    ownReceiver = Some(p)
+    p
+
+  // The party a plain send of `x` waits as, under the lock, as `receivingParty` finds a receive's.
+  private sendingParty(x: T) -> Party[T]
+    if ownSender is Some(p)
+      if p.taken then return Party[T](Some(x), None, 0, HandOffWait)
+      p.taken = true
+      p.value = Some(x)
+      return p
+    val p = Party[T](Some(x), None, 0, HandOffWait)
+    p.taken = true
+    ownSender = Some(p)
+    p
+
   // Waits, under the lock, until `me` is done, the channel is closed, or `deadline` passes where it is
   // positive. A cancellation of the thread takes `me` off the channel first, so no hand-off reaches a
-  // thread that has stopped.
+  // thread that has stopped, and leaves it for the next wait where it is the channel's own.
   private awaitParty(me: Party[T], deadline: long)
     while !me.done && !closed
       var millis: long = -1
@@ -294,6 +326,7 @@ class Channel[T](val capacity: int = unbounded): Iterable[T]
         if !me.done
           withdraw(senders, me)
           withdraw(receivers, me)
+        me.vacate()
         lock.releaseCancelled()
 
   // Hands `x` to the first receiver waiting that can take it now, under the lock, as `partner` finds
@@ -510,6 +543,16 @@ private class Clock[T](var due: long, val period: long, val stamp: (long) -> T):
 private class Party[T](var value: Option[T], val wait: Option[Selecting], val index: int, kind: int)
   val condition: Any = if wait.isDefined then conditionNew() else conditionNewKind(kind)
   var done = false
+  // Whether a thread is waiting as this party, where it is the one its channel keeps for its plain
+  // receives or its plain sends.
+  var taken = false
+
+  // Ends a plain wait as this party: it holds no value, is not done, and is no thread's, so where it
+  // is its channel's own the next plain wait uses it.
+  vacate()
+    value = None
+    done = false
+    taken = false
 
   // Whether a thread may complete the hand-off now: 1 where it may, a plain waiter or a select this
   // claims; 0 where it is a select still trying its arms; -1 where it is a select whose wait has ended.

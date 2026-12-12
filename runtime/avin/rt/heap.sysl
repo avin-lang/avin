@@ -1,6 +1,7 @@
 module avin.rt
 
 import sh.sysl.gc
+import sysl.buf.{Buf, buf}
 import sysl.env
 import sysl.fiber
 import sysl.raw.ptr_cast
@@ -166,11 +167,45 @@ struct Carrier
     /** Where a socket receive on the thread puts the bytes before they are copied out at their own
      * length (`sockets.sysl`), grown to the largest receive asked for, up to a limit. */
     receiving: []u8
+    /** Whether the carrier is a worker with a run queue of its own, which the main scheduler's carrier
+     * and an attached thread's are not (`scheduler.sysl`). */
+    queues: bool
+    /** The worker's run queue: a ring of ready lightweight threads, each slot a thread's address. The
+     * worker alone puts at `ring_tail` and takes at `ring_head`; any other worker steals at
+     * `ring_head`. */
+    ring: [256]usize
+    ring_head: Atomic[u32]
+    ring_tail: Atomic[u32]
+    /** The thread the worker runs next, ahead of its ring: the one its running thread last made
+     * ready, or 0. */
+    run_next: Atomic[usize]
+    /** Whether the thread the worker is about to run came from `run_next`, and so runs on in the
+     * slice of the thread that made it ready. */
+    inherits: bool
+    /** How many threads the worker has taken to run, which sends it to the shared queue now and then. */
+    picks: u32
+    /** Whether the worker is looking for work with none of its own, counted among the spinning. */
+    spinning: bool
+    /** Under the scheduler's lock: the next worker asleep with no work, whether this one has been
+     * called to look for work again, and what it sleeps on. */
+    idle_next: *Carrier
+    called: bool
+    call: Condvar
+    /** The state of the worker's choice of whom to steal from. */
+    seed: u64
+    /** Stacks of threads that ended on the worker, kept for the threads it starts next; only the
+     * worker's own thread touches them. */
+    stacks: Buf[&fiber.Stack]
+    /** Records of threads that ended on the worker, kept for the threads started on it next, linked
+     * through `Lwt.next`, and how many (`scheduler.sysl`). The worker's own thread touches them, and
+     * a thread holding the scheduler's lock while the worker is listed asleep. */
+    records: *Lwt
+    record_count: usize
 
 /** A carrier holding no chunk, for an attached thread or, with `worker`, for a worker of the
  * scheduler. It keeps itself alive until `me` is cleared. */
 new_carrier(worker: bool) -> *Carrier
-    val k: &Carrier = Carrier(gc.chunk(), null, None, worker, fiber.Context.new(), AfterNothing, null, null, 0, null, Atomic(0), Atomic(0), Atomic(0), 0, false, Atomic(0), Atomic(0), null, null, [])
+    val k: &Carrier = Carrier(gc.chunk(), null, None, worker, fiber.Context.new(), AfterNothing, null, null, 0, null, Atomic(0), Atomic(0), Atomic(0), 0, false, Atomic(0), Atomic(0), null, null, [], false, [0usize; 256], Atomic(0), Atomic(0), Atomic(0), false, 0, false, null, false, Condvar.new(), 0, buf(), null, 0)
     k.me = Some(k)
     ptr_cast(&*k)
 
@@ -476,10 +511,34 @@ safepoint_cancellable(c: *Context)
 /** Takes the heap lock for `c`'s thread, safe while it waits, since the holder may be collecting.
  * Once it holds the lock no collection is in progress, so `mark_running` returns at once. */
 lock_heap(c: *Context)
-    if heap_lock.try_lock() then return
+    if try_heap_briefly() then return
     mark_safe(c)
     heap_lock.lock()
     mark_running(c)
+
+/** How many times a thread tries for the heap lock before it sleeps for it. */
+const HeapSpins: u32 = 64
+
+/** How many times a thread has slept for the heap lock after trying `HeapSpins` times. */
+var heap_lock_sleeps: Atomic[u64] = Atomic(0)
+
+/** Tries for the heap lock `HeapSpins` times, answering whether it was taken. Nearly every thread
+ * that takes the lock holds it for a few instructions, to link or unlink a context or claim a chunk,
+ * so a thread that finds it busy most often has it within a few tries, where a sleep and the wake
+ * that ends it cost far more than the wait they spare. */
+try_heap_briefly() -> bool
+    var tries: u32 = 0
+    while tries < HeapSpins
+        if heap_lock.try_lock() then return true
+        spin_hint()
+        tries += 1
+    _ = heap_lock_sleeps.add(1)
+    false
+
+/** Takes the heap lock from a thread that is safe for the collector already, or has no context:
+ * after `try_heap_briefly`, sleeping for it. */
+lock_heap_safe()
+    if !try_heap_briefly() then heap_lock.lock()
 
 private others_safe(c: *Context) -> bool
     var o = contexts

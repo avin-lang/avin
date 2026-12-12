@@ -202,7 +202,7 @@ emit_llvm_cached(program: MirProgram, texts: Map[string, string], caching: bool)
     for i in 0..<program.c_trampolines.len()
         emit_trampoline(&out, program, i)
     if program.c_trampolines.len() > 0
-        out.push("declare ptr @avin_rt_c_callback_enter(ptr, ptr)\ndeclare void @avin_rt_c_callback_leave(ptr)\n")
+        out.push("declare ptr @avin_rt_c_callback_enter(ptr, ptr)\ndeclare void @avin_rt_c_callback_leave(ptr)\ndeclare i32 @avin_rt_c_callback_muted(ptr)\n")
     out.push("\n")
     out.push("declare ptr @avin_rt_start(i32, ptr)\n")
     out.push("declare i32 @avin_rt_finish(ptr, i32)\n")
@@ -1293,7 +1293,8 @@ private emit_invoker(out: *StrBuilder, name: string, machine: Buf[MirType], answ
         None -> out.push(s"  call ${cc}void %code($args)\n  ret void\n}\n")
 
 // The trampoline `program.c_trampolines[i]`, which C calls with its own convention through a function
-// pointer: it begins the call on the calling thread with the `userdata`, the callback's record, as
+// pointer: it answers zero at once where the callback's record is muted; otherwise it begins the
+// call on the calling thread with the `userdata`, the callback's record, as
 // `avin_rt_c_callback_enter`, which answers the context and writes what ending the call needs in room
 // of the trampoline's frame; runs the function that converts and calls, with the program's
 // convention; ends the call; and answers what that function answered, a `float` rounded from the
@@ -1306,6 +1307,13 @@ private emit_trampoline(out: *StrBuilder, program: MirProgram, i: usize)
         if j > 0 then out.push(", ")
         out.push(foreign_type(t.params[j]) + foreign_extension(t.params[j]) + s" %a$j")
     out.push(") {\nentry:\n  %entered = alloca [8 x i64], align 8\n")
+    // A muted record's function runs no more: its handle is being given back where no Avin code may
+    // run, and C's call answers zero.
+    out.push(s"  %muted = call i32 @avin_rt_c_callback_muted(ptr %a${t.userdata})\n  %quiet = icmp ne i32 %muted, 0\n  br i1 %quiet, label %mute, label %run\nmute:\n")
+    t.result match
+        Some(s) -> out.push("  ret " + foreign_type(s) + " zeroinitializer\n")
+        None -> out.push("  ret void\n")
+    out.push("run:\n")
     out.push(s"  %ctx = call ptr @avin_rt_c_callback_enter(ptr %a${t.userdata}, ptr %entered)\n")
     var args = s"ptr %ctx, ptr %a${t.userdata}"
     for j in 0..<t.params.len()
