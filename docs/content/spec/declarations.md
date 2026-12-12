@@ -197,7 +197,22 @@ Choosing an overload works as follows:
   parameter, so each candidate tries them against its own: the literal fits a parameter whose type
   can hold its value (`int`, `long`, the other widths, `byte`, `real`), and the lambda a parameter
   that is a function of as many parameters, or a function of one tuple of as many elements, which
-  the lambda [takes apart](/spec/types/#tuples). A candidate that has a lambda take a tuple apart is
+  the lambda [takes apart](/spec/types/#tuples). The parameter types a lambda writes decide too: a
+  candidate stays only where each written type is the type its function gives that parameter or a
+  wider one, which is what the lambda needs to be given as that function at all, and a generic
+  candidate takes its type argument from the written type. So beside `on(h: (string) -> int)` and
+  `on[A](h: (A) -> int)`, `on((id: long) -> 3)` calls the generic one and `on((s: string) -> 3)` the
+  first, as the more specific; a lambda that writes no type, `on(x -> 3)` or `on(_ -> 3)`, fits both
+  and calls the first too, the one that is not generic, whose function gives `x` its type. A
+  function type named by an alias is that type, so `on(h: Handler)` with
+  `type Handler = (string) -> int` is chosen and passed over as the type written out is. Beside
+  `on(h: (string) -> int)` and `on(h: (long) -> int)`, the
+  written type chooses, and `on(x -> 3)`, which writes none, is ambiguous. A parameter with no
+  written type decides nothing, so `(a, b: long) -> a` chooses by `b` alone; a placeholder lambda
+  (`_ + 1`) and a `match` function write none. A call whose lambda no candidate takes for its
+  written types is an error that lists the overloads and the lambda's parameters as written. A
+  type parameter's bound is checked once the overload is chosen and is no reason to choose another.
+  A candidate that has a lambda take a tuple apart is
   chosen only where no candidate takes it as written. Where the candidates left all give a lambda
   the same parameter types, known without their own type arguments, and differ only in the result
   they need of it, the lambda is checked once, with those parameter types and its result left to its

@@ -15490,6 +15490,41 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `tests/run/shape_field_types.avin`, `tests/reject/derive_walk_shape.avin`,
   `tests/reject/derive_walk_shape_template.avin`.
 
+- Settled on the user's delegation 2026-12-11 (branch `lambda-overload`): **a lambda's written
+  parameter types take part in choosing an overload**
+  ([overloads](/spec/declarations/#default-and-named-arguments)). A lambda argument counted for a
+  candidate by its number of parameters alone, so `on((id: long) -> 3)` beside `on(h: (string) ->
+  int)` and `on[A](h: (A) -> int)` chose the first, as the more specific, and then refused the
+  lambda, and beside `on(h: (long) -> int)` it was ambiguous. A candidate now stays only where
+  each written type fits the parameter its function type gives it, by the rule a lambda checked
+  against one function type already follows. The neighbours:
+  - A lambda that writes some of its parameter types chooses by those; the others decide nothing.
+  - A lambda has no written result type. Its body's type chooses as before, among the candidates
+    its written parameters leave.
+  - A written type may be wider than the candidate's parameter (`(a: Animal) -> …` for a
+    `(Dog) -> int`), as function types vary; a narrower one does not fit. Where `(Dog) -> int` and
+    `(Animal) -> int` both take it, the ordinary rule picks `(Animal) -> int`, the more specific
+    function type.
+  - A generic candidate takes its type argument from the written type, and where a concrete
+    candidate fits too the concrete one wins, by the existing rule. A bound on the type parameter
+    does not remove the candidate: it is checked once the overload is chosen, as for every other
+    argument. Alternative weighed: letting an unmet bound remove the candidate, which would make
+    lambdas the one argument bounds choose by.
+  - Placeholder lambdas and `match` functions write no types and are counted as before. A lambda
+    taking a tuple apart is compared element by element.
+  - Named functions, method references and function values have their types before the choice and
+    were already compared in full.
+  - No candidate left: `no overload of … accepts these arguments`, now ending `the lambda given
+    takes `(x: int)``. A written type that names nothing removes no candidate and is reported once.
+  Tests: `tests/run/overload_lambda_written_types.avin`,
+  `tests/reject/overload_lambda_written_types.avin`,
+  `tests/reject/overload_lambda_written_bounds.avin`.
+
+- Settled on the user's delegation 2026-12-11 (branch `lambda-overload`): **parents joined with
+  `&` after `:` are refused with the list to write.** `trait X: A & B` reported "`this` is not a
+  trait"; it now says the parents are separated by commas and shows `: A, B`, for a trait and a
+  class. Test: `tests/reject/parents_joined_with_and.avin`.
+
 ## Proposed
 
 ## Open
