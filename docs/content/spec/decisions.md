@@ -15170,6 +15170,31 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   for ever on a blocking call that is itself waiting on this thread, and it still leaves the calls
   that start afterwards to be refused. No binding in the library or the tests consumes a shared
   handle. Tests: `tests/reject/c_shared_consumes.avin`.
+- Settled on the user's delegation 2026-12-12 (branch `embed`): **a package embeds files in the
+  program by naming them in `resources`, and `avin.resources` reads them in place**
+  ([embedded resources](/spec/resources/)). The manifest names files, directories (whole trees) and
+  `*` patterns, relative to the package, with symbolic links, `..` and absolute paths refused;
+  `test-resources` are embedded in the package's own tests alone. A resource's name is
+  `<package>/<path>`, so two packages cannot collide. `bytes(name)` answers an `Option[ByteBlock]`
+  over the executable's own read-only memory, which C may keep for the life of the process and
+  whose writes stop the program; `text`, `size`, `exists` and `list(prefix)` complete the module.
+  The driver writes an assembler text of `.incbin` lines and a sorted table, clang assembles it
+  into one object kept in the build cache by a key over the names and the hashes of the bytes, and
+  the object registers its table with the runtime before `main`. Alternatives weighed: (1) byte
+  arrays as source literals, as the regex tables are — the compiler would read megabytes on every
+  build, and the bytes would be copied into the collected heap; (2) a new class for constant
+  memory, passed only where a prototype says `const` — the most exact types, but a third kind of C
+  memory through every rule of the C bindings, for one maker of such memory; a read-only
+  `ByteBlock` keeps one kind and stops a write where it happens; (3) a `ByteView`, read-only by its
+  type — a view is never passed back to C, so FreeType could not keep a font without a copy;
+  (4) writable data, so a block's writes work — two threads' blocks over one resource would write
+  the same memory unchecked, and a resource would no longer be what the package shipped; (5) names
+  without the package, resolved by the package of the calling code — shorter, but it needs the
+  compiler to know the caller's package at each call, and a program could not read a dependency's
+  resource by saying whose it is; (6) one object for each package, shared between programs —
+  assembling is milliseconds, and one table keeps the lookup a single binary search; (7) following
+  symbolic links that stay inside the package — a checkout on a machine without them holds
+  different bytes. Review with the user.
 
 ## Proposed
 
