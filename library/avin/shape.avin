@@ -20,7 +20,38 @@ data VariantShape(
     annotations: Vector[Annotation]
 )
 
-data FieldShape(name: string, index: int, hasDefault: bool, annotations: Vector[Annotation])
+data FieldShape(
+    name: string,
+    index: int,
+    hasDefault: bool,
+    annotations: Vector[Annotation],
+    fieldType: FieldType
+)
+
+// The type a field is declared with, as data: `name` is the type's name and `moduleName` the module that
+// declares it, `arguments` its type arguments in order. A built-in type (`int`, `string`, `Any`) has
+// the empty module. A type that has no name is named for its form, in lower case, with the empty
+// module: `tuple` with its items, `function` with its parameters and then its result, `union` with its
+// members. A type alias is seen through. `parameter` is set where the field's type is one of its own
+// type's parameters, `A` in `data Box[A](value: A)`: the shape is one for every instance of the type,
+// so it names the parameter, not what an instance puts there.
+data FieldType(name: string, moduleName: string, arguments: Vector[FieldType], parameter: bool)
+
+impl FieldType
+  // Whether the type is the core library's `Option`.
+  isOption() -> bool = name == "Option" && moduleName == "avin"
+
+  // The type as source writes it: `Map[string, Vector[int]]`, `(int, string)`, `(int) -> bool`,
+  // `int | string`.
+  text() -> string
+    if moduleName == "" && name == "tuple" then return "(" + listed(arguments, ", ") + ")"
+    if moduleName == "" && name == "union" then return listed(arguments, " | ")
+    if moduleName == "" && name == "function"
+      val last = arguments.length - 1
+      return "(" + listed(arguments.take(last), ", ") + ") -> " + arguments(last).text()
+    if arguments.length == 0 then name else name + "[" + listed(arguments, ", ") + "]"
+
+private listed(items: Vector[FieldType], separator: string) -> string = items.map(a -> a.text()).mkString(separator)
 
 // Each shape answers `annotation[A]()`, the first of its annotations of type `A`, and `has(a)`,
 // whether `a` is among them by `==`.
@@ -53,16 +84,28 @@ private firstAnnotation[A: Annotation](items: Vector[Annotation]) -> Option[A]
 //   variant, the visitor's `field` once per field with both values' fields.
 // - `build` makes a value from what `builder` supplies: the variant, then the fields in any order, a
 //   field never supplied taking its default or the builder's `missing`.
+// - `walkShape` takes no value: it calls `visitor.variant`, the visitor's `field` once per field at the
+//   field's own type, and `finish`, for every variant of the type in declaration order.
 trait Shaped
   static shape() -> TypeShape
   static variantOf(value: Self) -> VariantShape
   static walk[V: ShapeVisitor](value: Self, visitor: V) -> V
   static walkPair[V: ShapePairVisitor](a: Self, b: Self, visitor: V) -> V
   static build[B: ShapeBuilder[E], E](builder: B) -> Result[Self, E]
+  static walkShape[V: ShapeTypeVisitor](visitor: V) -> V
 
 // A visitor of one value's fields. Its type also declares `field[F: Bound](f: FieldShape, value: F) ->
 // Self`, with one type parameter of its own, whose bound each field's type must meet.
 trait ShapeVisitor
+  variant(v: VariantShape) -> Self
+
+  // Called after the variant's last field; a visitor that has nothing to end keeps this one.
+  finish(v: VariantShape) -> Self = self
+
+// A visitor of a type's fields where there is no value. Its type also declares `field[F: Bound](f:
+// FieldShape) -> Self`: `F` is the field's type, whose static members the hook reaches through
+// `Bound`.
+trait ShapeTypeVisitor
   variant(v: VariantShape) -> Self
 
   // Called after the variant's last field; a visitor that has nothing to end keeps this one.
