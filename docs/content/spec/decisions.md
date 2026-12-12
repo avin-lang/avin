@@ -15240,12 +15240,31 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   for ever on a blocking call that is itself waiting on this thread, and it still leaves the calls
   that start afterwards to be refused. No binding in the library or the tests consumes a shared
   handle. Tests: `tests/reject/c_shared_consumes.avin`.
+- Settled on the user's delegation 2026-12-12 (branch `test-runner`): **a filter that matches no
+  test fails the run.** `avin test <program> <filter>` whose filter selects none of the program's
+  tests runs nothing, writes nothing to standard output, writes ``avin: no test matches `<filter>` ``
+  to standard error and exits with 1, the status of a run with a failing test (2 stays the status of
+  a command that is not well formed) ([tests](/spec/declarations/#tests)). A filter that selects only
+  ignored tests selected them and passes; with no filter, a program without tests still reports
+  `running 0 tests` and passes; a filter given to a program without tests matches nothing. `avin
+  test` takes one filter, a second being refused with the usage, so there is no rule for several.
+  Why: a filter that matched nothing printed `0 passed` and exited 0, so a mistyped filter in a
+  script or a gate read as a green run that had tested nothing; reported by programs written in
+  Avin. It replaces "a filter found nowhere runs nothing and passes", which branch
+  `test-filter-names` recorded as the behaviour of the day. Alternatives weighed: (1) keeping exit 0
+  and adding a warning — a gate reads the status, not the text; (2) exit status 2 — the command is
+  well formed, and it is the tests that were not found; (3) still printing `running 0 of N tests` —
+  a line that reads as a report of a run. **Review with the user.** A script that runs `avin test`
+  with a filter that may legitimately match nothing now fails. Tests: `runner_tests.sysl` (nowhere,
+  other case, past ASCII, `--prefix`, either optimization, an ignored test, no tests, two filters,
+  an empty filter), `prefix_binary_tests.sysl` (a built `avin`, both optimizations), `cli_tests.sysl`
+  (the help).
 - Settled on the user's delegation 2026-12-12 (branch `test-filter-names`): **`avin test`'s filter
   also matches the name of a test's function.** A filter selects a test when its text is found,
   letter for letter and in the same case, anywhere in the test's description, in the name of its
   `@test` function, or in its file's path as the report shows it from the program's directory; a
   filter found in a file's path selects every test of that file; a test found in several ways runs
-  once; a filter found nowhere runs nothing and passes ([tests](/spec/declarations/#tests)). Why: the
+  once ([tests](/spec/declarations/#tests); what a filter found nowhere does is the entry above). Why: the
   filter matched a described test by its description and file only, so `avin test . readsAWord`,
   the name read off the source, ran nothing and said so only as `running 0 of N tests`. The
   description and file rules stay as they were, so no filter that selected a test before selects

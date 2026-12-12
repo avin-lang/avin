@@ -600,8 +600,7 @@ test_filter()
     assert(by_file.said.starts_with("running 2 of 5 tests\n"))
     assert(by_file.said.contains("\n1 passed, 1 failed — "))
     val none = session(dir, ["avin", "test", root, "nothing matches this"])
-    assert_eq(none.status, 0)
-    assert(none.said.starts_with("running 0 of 5 tests\n\n0 passed, 0 failed — "))
+    matched_nothing(none, "nothing matches this")
 
 // A program of two files for the filter: in `names/shape.avin` a test with a description and one
 // named by its function, and a function that is no test; in `other.avin` the same two kinds.
@@ -650,7 +649,7 @@ test_filter_by_file()
     // The path is the one the report shows, from the program's directory: the directories above it
     // are no part of it.
     val above = session(dir, ["avin", "test", root, "tree/"])
-    assert(above.said.starts_with("running 0 of 4 tests\n\n0 passed, 0 failed — "), above.said)
+    matched_nothing(above, "tree/")
 
 @test("a filter found in a test function's name runs that test, whether or not the test has a description")
 test_filter_by_function()
@@ -673,21 +672,68 @@ test_filter_by_function()
     assert(undescribed.said.starts_with("running 1 of 4 tests\n\nother.avin\n  ok    plain  "), undescribed.said)
     // A function that is not a test selects nothing, though a test calls it.
     val helper = session(dir, ["avin", "test", root, "helperOnly"])
-    assert(helper.said.starts_with("running 0 of 4 tests\n\n0 passed, 0 failed — "), helper.said)
+    matched_nothing(helper, "helperOnly")
     // Nor does the module a test is in.
     val by_module = session(dir, ["avin", "test", root, "names.squareArea"])
-    assert(by_module.said.starts_with("running 0 of 4 tests\n\n0 passed, 0 failed — "), by_module.said)
+    matched_nothing(by_module, "names.squareArea")
 
-@test("a filter found nowhere, or only in another case, runs no test and passes")
+// A run whose filter selected no test: it fails with status 1, reports nothing on standard output,
+// and names the filter on standard error.
+private matched_nothing(run: Session, filter: string)
+    assert_eq(run.status, 1, s"$filter:\n${run.said}")
+    assert_eq(run.said, "", filter)
+    assert_eq(run.noted, s"avin: no test matches `$filter`\n", filter)
+
+@test("a filter found nowhere, or only in another case, runs no test, names the filter on standard error and exits 1")
 test_filter_matching_nothing()
     val dir = make_temp_dir("avin-test").unwrap()
     defer _ = remove_dir_all(dir)
     val root = dir + "/tree"
     write_filter_tree(root)
-    for filter in ["nothing matches this", "Measures", "SQUAREAREA", "squarearea", "Other.avin", "Names/"]
-        val run = session(dir, ["avin", "test", root, filter])
-        assert_eq(run.status, 0, run.said)
-        assert(run.said.starts_with("running 0 of 4 tests\n\n0 passed, 0 failed — "), s"$filter:\n${run.said}")
+    for filter in ["nothing matches this", "Measures", "SQUAREAREA", "squarearea", "Other.avin", "Names/", "carré ñ", "`", "  "]
+        matched_nothing(session(dir, ["avin", "test", root, filter]), filter)
+    // With `--prefix`, before or after the filter, and at either optimization, it is the same line.
+    matched_nothing(session(dir, ["avin", "test", root, "nowhere", "--prefix"]), "nowhere")
+    matched_nothing(session(dir, ["avin", "test", root, "--prefix", "-O0", "nowhere"]), "nowhere")
+    // A filter that selects a test leaves standard error empty and exits as the tests do.
+    val found = session(dir, ["avin", "test", root, "plain"])
+    assert_eq(found.status, 0, found.said)
+    assert_eq(found.noted, "")
+    assert(found.said.starts_with("running 1 of 4 tests\n"), found.said)
+    // A filter that selects only an ignored test selected one: the run reports it and passes.
+    val ignored = dir + "/ignored.avin"
+    write_text(ignored, "@test(ignore: \"later\")\nlater()\n    assert(true)\n").unwrap()
+    val skipped = session(dir, ["avin", "test", ignored, "later"])
+    assert_eq(skipped.status, 0, skipped.said)
+    assert_eq(skipped.noted, "")
+    assert(skipped.said.starts_with("running 1 test\n"), skipped.said)
+
+@test("avin test takes one filter: a second is refused with the usage, and an empty one selects every test")
+test_one_filter()
+    val dir = make_temp_dir("avin-test").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = dir + "/tree"
+    write_filter_tree(root)
+    // Two filters are not "either" or "both": the command is refused before anything is built.
+    refused_usage(dir, ["avin", "test", root, "plain", "outline"])
+    refused_usage(dir, ["avin", "test", root, "plain", "nowhere"])
+    // An empty filter is no filter, so it cannot fail to match.
+    val empty = session(dir, ["avin", "test", root, ""])
+    assert_eq(empty.status, 0, empty.said)
+    assert_eq(empty.noted, "")
+    assert(empty.said.starts_with("running 4 tests\n"), empty.said)
+
+@test("a filter given to a program with no tests matches nothing and exits 1; with no filter the same program runs none and passes")
+test_filter_without_tests()
+    val dir = make_temp_dir("avin-test").unwrap()
+    defer _ = remove_dir_all(dir)
+    val empty = dir + "/empty.avin"
+    write_text(empty, "main() = 0\n").unwrap()
+    val bare = session(dir, ["avin", "test", empty])
+    assert_eq(bare.status, 0)
+    assert_eq(bare.noted, "")
+    assert(bare.said.starts_with("running 0 tests\n\n0 passed, 0 failed — "), bare.said)
+    matched_nothing(session(dir, ["avin", "test", empty, "main"]), "main")
 
 @test("a filter found in a description, a function's name and a file path at once runs each test it finds once")
 test_filter_matching_several_kinds()

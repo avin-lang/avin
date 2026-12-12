@@ -167,7 +167,9 @@ when it names an existing file or directory, and the filter otherwise: `avin tes
 the current directory's tests, and `avin test . low` filters when a path called `low` also exists.
 A filter runs the tests that have its text, in the same case, anywhere in their description, in the
 name of their function, or in their file's path as the report shows it; one found in a file's path
-runs every test of that file ([tests](/spec/declarations/#tests)).
+runs every test of that file ([tests](/spec/declarations/#tests)). A filter found in no test is a
+mistyped filter rather than a run that passed: `avin test` writes ``avin: no test matches `low bund` ``
+to standard error and exits with 1.
 
 The report is written as the tests finish, at most twice a second, so a log read while the run is
 alive is current. SIGTERM or SIGINT writes out the rest at once, lists every test and build still in

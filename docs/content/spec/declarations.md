@@ -2077,9 +2077,20 @@ the filter's text is found in any of three places:
 The text is matched letter for letter, in the same case, anywhere in the place: `Reads` and
 `readsaword` select nothing here, and no character stands for anything but itself. A filter found in
 a file's path selects every test of that file. A test selected in more than one way runs once. Tests
-are reported as they are without a filter, a test with a description under its description. A filter
-that selects nothing runs nothing, reports `running 0 of N tests`, and passes. The module a test is
-in, and the functions a test calls, are no part of what is matched.
+are reported as they are without a filter, a test with a description under its description. The
+module a test is in, and the functions a test calls, are no part of what is matched.
+
+A filter that selects no test fails the run: nothing is run and nothing is reported on standard
+output, standard error names the filter, and the exit status is 1, the status of a run with a
+failing test.
+
+```text
+avin: no test matches `readsaword`
+```
+
+A filter that selects only ignored tests selected them, and the run reports them and passes. With no
+filter, a program that has no tests reports `running 0 tests` and passes. `avin test` takes one
+filter; a second is refused with the usage, and an empty one (`""`) is no filter.
 
 ### Hooks
 
