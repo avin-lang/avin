@@ -3658,7 +3658,8 @@ uses it again.
 | `TcpListener.bind(host: string, port: int, options: ListenOptions = ListenOptions()) -> Result[TcpListener, IoError]` | Listens on the host's first address (`127.0.0.1` for this machine alone, `0.0.0.0` for all of its addresses); port `0` lets the platform choose. It is given `options` before it binds. |
 | `l.port() -> int` | The port it listens on. |
 | `l.options -> ListenOptions`, `l.reusePort() -> Result[bool, IoError]` | The options it was bound with, and whether it shares its port, as the system says. |
-| `l.accept() -> Result[TcpStream, IoError]` | Waits for the next connection, which is given `options.connections`. |
+| `l.accept() -> Result[TcpStream, IoError]` | Waits for the next connection, which is given `options.connections`. A connection its client ended while it waited in the queue, which the system refuses options, is closed and passed over, and the next one waited for. |
+| `l.acceptReady() -> Result[Option[TcpStream], IoError]` | The next connection where one is already queued, given `options.connections`, and `None` where there is none; it never waits, and passes over an ended connection as `accept` does. |
 | `l.close() -> Result[unit, IoError]` | Stops listening and answers `Ok`; closing again does nothing. |
 
 ```text
@@ -3698,7 +3699,8 @@ the system, so what a read answers is what the socket has.
   both on (see [HTTP server](#http-server)).
 - **Keep-alive times are whole seconds**, a part of one counting as one: `millis(1500)` is two.
   An `idle` or `interval` of zero or less, or a `count` less than one, traps where the options are
-  used; a value past the platform's own limit is its `Err`.
+  used; a value past the platform's own limit is its `Err`, from `bind` for a listener's
+  `connections`, which the listener is given too, so no accepted connection is refused them.
 - **The system may give a buffer of another size than asked**: Linux doubles it and caps it,
   macOS caps it. `connect` sets the buffer sizes before it connects and a listener before it
   listens, so a large receive buffer is in place when the connection's window is agreed. A
@@ -4079,7 +4081,7 @@ main()
 | --- | --- |
 | `TcpServer.start(host, port, serve: @sendable (TcpStream, TcpServer) -> unit, maxConnections = 1024, timeout = Duration.Zero, failed: @sendable (TcpStream) -> unit = _ -> (), listen = ListenOptions()) -> Result[TcpServer, IoError]` | Listens as `TcpListener.bind` does with the [options](#socket-options) `listen`, and serves each connection by `serve`, given the connection and the server. |
 | `TcpServer.startUnix(path, serve: @sendable (UnixStream, TcpServer) -> unit, maxConnections = 1024, timeout = Duration.Zero, failed: @sendable (UnixStream) -> unit = _ -> (), backlog = 128, replacing = false) -> Result[TcpServer, IoError]` | Listens at a Unix socket as `UnixListener.bind` does with `backlog`, or `bindReplacing` where `replacing`, and serves each connection as `start` does. The socket file stays once it stops. |
-| `trait Listener[S: ByteStream]: Sendable, io.Close` | What a server accepts from, with `accept() -> Result[S, IoError]`: `TcpListener` is a `Listener[TcpStream]`, `UnixListener` a `Listener[UnixStream]`. |
+| `trait Listener[S: ByteStream]: Sendable, io.Close` | What a server accepts from, with `accept() -> Result[S, IoError]`, which waits for the next connection, and `acceptReady() -> Result[Option[S], IoError]`, which answers the next one where it is already queued and `None` where there is none, never waiting: `TcpListener` is a `Listener[TcpStream]`, `UnixListener` a `Listener[UnixStream]`. |
 | `s.port() -> int` | The port it listens on, the one the platform chose for port 0; zero for a Unix socket's. |
 | `s.connections() -> int` | How many connections it holds now. |
 | `s.isStopping() -> bool` | Whether it has been asked to stop, for code serving a connection to finish early. |
@@ -4100,6 +4102,11 @@ main()
 - **At most `maxConnections` are held at once.** The next connection waits unaccepted, in the
   listener's backlog, until one ends; a limit less than one traps. Each connection's timeout is
   `timeout` when `serve` begins, none for zero, and `serve` may change it.
+- **A burst of connections is taken at the pace it arrives.** The system queues only so many
+  connections for a listener (its `backlog`, lowered to the system's own limit) and refuses the
+  ones that find the queue full. The acceptor waits for a connection, takes every one already
+  queued behind it with `acceptReady`, and goes on taking those that arrive while it hands the
+  earlier ones to their actors, while the server has room.
 - **A graceful shutdown.** `stop()` stops accepting at once: the acceptor's parked `accept` is
   [cancelled](/spec/threads/#cancellation), no connection being made to wake it, and the listener
   is closed, so a new connection is refused. The connections held go on until `serve` returns;
