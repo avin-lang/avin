@@ -2,6 +2,7 @@ module avin.rt
 @tests
 
 import sh.sysl.gc
+import sysl.buf.{Buf, buf}
 import sysl.raw.ptr_cast
 import sysl.sync.*
 import sysl.threads.yield_now as os_yield
@@ -634,10 +635,21 @@ private struct Ending
     ended: Atomic[u32]
     joined: Atomic[u32]
     joint: *u8
+    /** The ending thread's context, and whether the joiner found it holding no root when its join
+     * answered: 1 where it did, 2 where it did not. */
+    context: Atomic[usize]
+    emptied: Atomic[u32]
 
-private var ending: Ending = Ending(Atomic(0), Atomic(0), Atomic(0), Atomic(0), Atomic(0), null)
+private var ending: Ending = Ending(Atomic(0), Atomic(0), Atomic(0), Atomic(0), Atomic(0), null, Atomic(0), Atomic(0))
+
+private context_at(at: usize) -> *Context = ptr_cast(at)
+private object_at(at: usize) -> *u8 = ptr_cast(at)
 
 private end_on_go(c: *Context, run: *u8) -> unit
+    ending.context.store(usize(c))
+    // A request context of its own, which the thread must not keep alive past its end either: the
+    // object it runs, which its frame holds too.
+    c.request = object_at(usize(run))
     ending.running.store(1)
     while ending.go.load() == 0
         sleep(millis(1))
@@ -646,13 +658,16 @@ private end_on_go(c: *Context, run: *u8) -> unit
 private join_ending(c: *Context, run: *u8) -> unit
     ending.joining.store(1)
     thread_join(c, ending.joint)
+    val e = context_at(ending.context.load())
+    ending.emptied.store(if e.top == null && e.request == null && e.trap_reason == null && e.defer_count == 0 then 1 else 2)
     ending.joined.store(1)
 
 private end_at_once(c: *Context, run: *u8) -> unit
     ()
 
-@test("a join answers only once the ended thread is detached, so its frames are no longer roots")
+@test("a join answers only once the ended thread's context holds no root: no frame, no request context, no trap")
 join_answers_after_detach()
+    ending.emptied.store(0)
     ending.running.store(0)
     ending.joining.store(0)
     ending.go.store(0)
@@ -666,19 +681,19 @@ join_answers_after_detach()
     joints.slots[2] = null
     ending.joint = joints.slots[0]
     joints.slots[1] = thread_start(me, null, LeastStack, ptr_cast(&join_ending))
-    // Both run on workers before the heap lock is taken, since a worker starting links its carrier
-    // under it; the joiner is given time to park in its join.
+    // The joiner is given time to park in its join, and has not answered while the thread runs.
     assert(raised_within(&ending.running, 5000))
     assert(raised_within(&ending.joining, 5000))
     sleep(millis(20))
-    // While the heap lock is held the ended thread cannot detach, so its join must not answer.
+    assert_eq(ending.joined.load(), 0u32)
+    // A thread's end takes no heap lock: it ends, and its join answers, while the lock is held.
     heap_lock.lock()
     ending.go.store(1)
     assert(raised_within(&ending.ended, 5000))
-    sleep(millis(50))
-    assert_eq(ending.joined.load(), 0u32)
-    heap_lock.unlock()
     assert(raised_within(&ending.joined, 5000))
+    heap_lock.unlock()
+    assert_eq(ending.emptied.load(), 1u32)
+    ending.context.store(0)
     thread_join(me, joints.slots[0])
     thread_join(me, joints.slots[1])
     joints.slots[0] = null
@@ -688,6 +703,145 @@ join_answers_after_detach()
     collect(me)
     assert_eq(gc.live(&space), 0usize)
     thread_detach(me)
+
+// A thread that starts `rounds` threads one after another, joining each before it starts the next.
+private struct Serial
+    rounds: usize
+
+private var serial: Serial = Serial(0)
+
+private start_in_turn(c: *Context, run: *u8) -> unit
+    val s: *Serial = ptr_cast(run)
+    for _ in 0..<s.rounds
+        thread_join(c, thread_start(c, null, LeastStack, ptr_cast(&end_at_once)))
+
+// How many threads have checked the record they started on, and how many found a mark in it.
+private struct Clean
+    seen: Atomic[u32]
+    dirty: Atomic[u32]
+
+private var clean: Clean = Clean(Atomic(0), Atomic(0))
+
+// Counts the record it runs on as dirty unless it is as a new thread's is at its first run, then
+// leaves marks in it of the kinds a thread leaves.
+private check_record(c: *Context, run: *u8) -> unit
+    val p: *Lwt = ptr_cast(c)
+    var ok = c.request == null && c.allocated == 0 && c.uncancellable == 0
+    ok = ok && c.trap_reason == null && c.recovery == null && c.defer_count == 0
+    ok = ok && p.runs.load() == 1 && p.cancelled.load() == 0 && p.cancel_waiter == null && !p.pinned
+    ok = ok && p.trim_top == null && p.trim_mark == 0 && p.park_top == null && p.next == null
+    if !ok then _ = clean.dirty.add(1)
+    _ = clean.seen.add(1)
+    c.allocated = 777
+    c.uncancellable = 2
+    p.trim_seen = 9
+
+private check_in_turn(c: *Context, run: *u8) -> unit
+    val s: *Serial = ptr_cast(run)
+    for _ in 0..<s.rounds
+        thread_join(c, thread_start(c, null, LeastStack, ptr_cast(&check_record)))
+
+@test("a thread started on a worker where another has ended starts on the record that one left")
+records_are_reused()
+    val me = thread_attach()
+    with_joints(me)
+    serial.rounds = 400
+    val made = records_made.load()
+    val reused = records_reused.load()
+    joints.slots[0] = thread_start(me, ptr_cast(&serial), LeastStack, ptr_cast(&start_in_turn))
+    thread_join(me, joints.slots[0])
+    joints.slots[0] = null
+    // Each thread ends before the next starts, most often on the worker that starts the next, which
+    // then takes its record: far fewer records are made than threads started.
+    val new = records_made.load() - made
+    val again = records_reused.load() - reused
+    assert_eq(new + again, 401u64)
+    assert(again > 0)
+    without_joints(me)
+    collect(me)
+    assert_eq(gc.live(&space), 0usize)
+    thread_detach(me)
+
+@test("a worker holding twice its share of records moves the newer half to the shared ones, which any thread starts on")
+records_are_shared()
+    val me = thread_attach()
+    with_joints(me)
+    // Every thread started from this one, which is no worker's, ends on a worker; once enough have,
+    // one worker's records spill, and this thread starts on them.
+    val reused = records_reused.load()
+    val n = if crowd() < 63 then crowd() else 63usize
+    var rounds = 0
+    while records_reused.load() == reused && rounds < 20000
+        for i in 0..<n
+            joints.slots[i] = thread_start(me, null, LeastStack, ptr_cast(&end_at_once))
+        join_n(me, n)
+        rounds += 1
+    assert(records_reused.load() > reused)
+    without_joints(me)
+    collect(me)
+    assert_eq(gc.live(&space), 0usize)
+    thread_detach(me)
+
+@test("a thread that starts on a kept record starts as a new one does: nothing of the last thread is left in it")
+reused_record_is_clean()
+    val me = thread_attach()
+    with_joints(me)
+    // Each thread checks the record it starts on and then leaves marks in it; most start on the
+    // record the one before left.
+    val reused = records_reused.load()
+    clean.seen.store(0)
+    clean.dirty.store(0)
+    serial.rounds = 400
+    joints.slots[0] = thread_start(me, ptr_cast(&serial), LeastStack, ptr_cast(&check_in_turn))
+    thread_join(me, joints.slots[0])
+    joints.slots[0] = null
+    assert(records_reused.load() > reused)
+    assert_eq(clean.seen.load(), 400u32)
+    assert_eq(clean.dirty.load(), 0u32)
+    without_joints(me)
+    collect(me)
+    assert_eq(gc.live(&space), 0usize)
+    thread_detach(me)
+
+@test("kept records are given back to the system on request, and their contexts leave the list of contexts")
+records_are_released()
+    val me = thread_attach()
+    with_joints(me)
+    serial.rounds = 50
+    joints.slots[0] = thread_start(me, ptr_cast(&serial), LeastStack, ptr_cast(&start_in_turn))
+    thread_join(me, joints.slots[0])
+    joints.slots[0] = null
+    without_joints(me)
+    thread_detach(me)
+    assert(release_records(10000))
+    assert_eq(records_made.load(), records_freed.load())
+    assert(contexts == null)
+
+@test("the lines of a thread dump are put in the order of the threads' numbers, each number keeping its line")
+dump_lines_oldest_first()
+    var ids: Buf[u64] = buf()
+    var lines: Buf[string] = buf()
+    oldest_first(&ids, &lines)
+    assert_eq(ids.len(), 0usize)
+    val scrambled: [9]u64 = [7u64, 3, 9, 1, 8, 2, 6, 4, 5]
+    for i in 0..<9
+        ids.push(scrambled[i])
+        lines.push("line " + scrambled[i].to_string())
+    oldest_first(&ids, &lines)
+    for i in 0..<9
+        assert_eq(ids[i], u64(i) + 1)
+        assert_eq(lines[i], "line " + (u64(i) + 1).to_string())
+    // In order already, they stay as they are; one line stays one line.
+    oldest_first(&ids, &lines)
+    for i in 0..<9
+        assert_eq(ids[i], u64(i) + 1)
+    var one: Buf[u64] = buf()
+    var one_line: Buf[string] = buf()
+    one.push(42)
+    one_line.push("only")
+    oldest_first(&one, &one_line)
+    assert_eq(one[0], 42u64)
+    assert_eq(one_line[0], "only")
 
 @test("a joined thread keeps neither its closure nor its joint alive at the first collection after the join")
 joined_threads_keep_nothing()

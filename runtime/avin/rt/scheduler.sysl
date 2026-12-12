@@ -6,7 +6,7 @@ import sysl.fiber
 import sysl.raw.ptr_cast
 import sysl.sync.*
 import sysl.threads.{Condvar, Mutex, SleepLock, spawn}
-import sysl.time.monotonic
+import sysl.time.{millis, monotonic, sleep}
 
 // Lightweight threads. Every thread a program starts is a lightweight thread: a context with a stack
 // of its own, reserved large and committed only as it is touched, which the scheduler runs on one of
@@ -189,12 +189,22 @@ var steals: Atomic[u64] = Atomic(0)
 var spills: Atomic[u64] = Atomic(0)
 var next_runs: Atomic[u64] = Atomic(0)
 var worker_calls: Atomic[u64] = Atomic(0)
-/** Every lightweight thread started and not yet given back, oldest first, and the last number given
- * one; under `roster`. */
+/** Every thread's record made and not yet given back, whether a thread is using it or it is kept for
+ * the next (`PhasePooled`), in the order they were made; under `roster`. */
 private var roster: Mutex[unit] = Mutex.new(())
 private var first_lwt: *Lwt = null
 private var last_lwt: *Lwt = null
-private var lwts_started: u64 = 0
+/** The last number given a thread. */
+private var lwts_started: Atomic[u64] = Atomic(0)
+/** The records kept for any thread to start with, linked through `Lwt.next` under `roster`, and how
+ * many, read anywhere. */
+private var shared_records: *Lwt = null
+private var shared_record_count: Atomic[u64] = Atomic(0)
+/** How many records have been made, how many times a thread has started on a kept one, and how many
+ * have been given back to the system. */
+var records_made: Atomic[u64] = Atomic(0)
+var records_reused: Atomic[u64] = Atomic(0)
+var records_freed: Atomic[u64] = Atomic(0)
 /** The main scheduler's ready queue: the pinned threads ready, which only the main thread runs. */
 private var main_head: *Lwt = null
 private var main_tail: *Lwt = null
@@ -214,6 +224,10 @@ private const SharedEvery: u32 = 61
 /** The most stacks a worker keeps for the threads it starts, and the most kept for every worker. */
 private const WorkerStacks: usize = 32
 private const SpareStacks: usize = 256
+/** How many records a worker moves to the shared ones at once, when it holds twice as many, and the
+ * most the shared ones hold. */
+const WorkerRecords: usize = 64
+const SharedRecords: u64 = 4096
 
 /** How many workers the setting `text` asks for: a number from 1 to `MostWorkers`, or `fallback`
  * where it is absent, not a number, or zero. */
@@ -244,6 +258,8 @@ const PhaseRunning: u32 = 1
 const PhaseParked: u32 = 2
 /** Ended, its worker not yet done with it. */
 const PhaseEnding: u32 = 3
+/** A record no thread is using: kept for the next thread to start, or not yet started. */
+const PhasePooled: u32 = 4
 
 /** How many workers have been started, for a program that looks at how its threads are carried. */
 scheduler_workers() -> long = long(workers_started.load())
@@ -262,15 +278,179 @@ runs_lightweight(ctx: *Context) -> bool = ctx.carrier != null && ctx.carrier.wor
 
 /** Starts a lightweight thread, `p`, which is attached and safe: makes it ready. */
 start_lightweight(p: *Lwt)
+    p.id = lwts_started.add(1) + 1
+    make_ready(p)
+
+/** A record for a new thread, attached, safe and holding nothing: one kept from a thread that ended,
+ * from the calling worker's own where it has any and else from the shared ones, or a new one, which
+ * `fresh` then says. A kept record's context never left the list of contexts, so a thread that starts
+ * on one takes neither the heap lock nor, from a worker's own, any lock at all. */
+take_record(fresh: *bool) -> *Lwt
+    *fresh = false
+    val k = current_worker()
+    var p: *Lwt = null
+    if k != null && k.records != null
+        p = k.records
+        k.records = p.next
+        k.record_count -= 1
+    elif shared_record_count.load() != 0
+        lock_briefly(&roster)
+        p = shared_records
+        if p != null
+            shared_records = p.next
+            _ = shared_record_count.sub(1)
+        roster.unlock_raw()
+    if p != null
+        renew(p)
+        _ = records_reused.add(1)
+        return p
+    *fresh = true
+    val s: &Lwt = Lwt(new_context(), Frame(null, 2), null, null, null, fiber.Context.new(), None, null, null, None, Atomic(0), SleepLock.new(), null, 0, null, null, Atomic(PhasePooled), null, Atomic(0), Atomic(0), 0, null, 0, Atomic(0), Atomic(0), null, null, false, 0, 0)
+    s.me = Some(s)
+    _ = records_made.add(1)
+    ptr_cast(&*s)
+
+/** Lists `p`, a new record whose context is attached, among the records made. */
+enroll_record(p: *Lwt)
     lock_briefly(&roster)
-    lwts_started += 1
-    p.id = lwts_started
     p.all_prev = last_lwt
     p.all_next = null
     if last_lwt == null then first_lwt = p else last_lwt.all_next = p
     last_lwt = p
     roster.unlock_raw()
-    make_ready(p)
+
+// Makes `p`, a kept record, as a new one is: every field but those that link it among the contexts
+// and the records, and the storage of its deferred statements, which the next thread uses.
+private renew(p: *Lwt)
+    val c = &p.context
+    c.top = null
+    c.caller = null
+    c.owner = fresh_owner()
+    c.carrier = null
+    c.recovery = null
+    c.doubt = 0
+    c.waiter = new_waiter()
+    c.cancel_point = null
+    c.uncancellable = 0
+    c.waits.store(0)
+    c.waits_since.store(0)
+    c.defer_count = 0
+    c.request = null
+    c.allocated = 0
+    c.trap_reason = null
+    p.root.prev = null
+    p.run = null
+    p.joint = null
+    p.runner = null
+    p.low = null
+    p.next = null
+    p.cancelled.store(0)
+    p.cancel_waiter = null
+    p.park_top = null
+    p.settled.store(0)
+    p.runs.store(0)
+    p.trim_seen = 0
+    p.trim_top = null
+    p.trim_mark = 0
+    p.pinned = false
+    p.stack_size = 0
+    p.kept = 0
+
+// Keeps the record of `p`, which has ended on `k`'s own thread and holds no stack, for another thread:
+// among `k`'s own, and once those are twice `WorkerRecords`, the newer half among the shared ones. A
+// carrier with no queue of its own, the main scheduler's, keeps none.
+private retire(k: *Carrier, p: *Lwt)
+    p.context.carrier = null
+    p.phase.store(PhasePooled)
+    if !k.queues
+        p.next = null
+        share_records(p, p, 1)
+        return
+    p.next = k.records
+    k.records = p
+    k.record_count += 1
+    if k.record_count < 2 * WorkerRecords then return
+    var last = p
+    var n: usize = 1
+    while n < WorkerRecords
+        last = last.next
+        n += 1
+    k.records = last.next
+    k.record_count -= WorkerRecords
+    last.next = null
+    share_records(p, last, WorkerRecords)
+
+// Moves the `n` kept records from `first` to `last` to the shared ones, or gives them back to the
+// system where the shared ones would hold more than `SharedRecords`.
+private share_records(first: *Lwt, last: *Lwt, n: usize)
+    lock_briefly(&roster)
+    if shared_record_count.load() + u64(n) <= SharedRecords
+        last.next = shared_records
+        shared_records = first
+        _ = shared_record_count.add(u64(n))
+        roster.unlock_raw()
+        return
+    roster.unlock_raw()
+    free_records(first)
+
+// Gives the kept records from `first` on back to the system: their contexts leave the list of
+// contexts, under the heap lock, and they the list of records. The calling thread is safe for the
+// collector or has no context.
+private free_records(first: *Lwt)
+    lock_heap_safe()
+    var p = first
+    while p != null
+        unlink(&p.context)
+        p = p.next
+    heap_lock.unlock()
+    lock_briefly(&roster)
+    p = first
+    while p != null
+        forget_lwt(p)
+        p = p.next
+    roster.unlock_raw()
+    p = first
+    while p != null
+        val rest = p.next
+        p.next = null
+        _ = records_freed.add(1)
+        p.me = None
+        p = rest
+
+/** For the runtime's own tests: gives every kept record back to the system, the shared ones and
+ * those of every worker, once every worker counted is asleep; answers whether they were within
+ * `ms` milliseconds. A worker listed asleep touches its records only once it is called, under
+ * `sched`, so they are taken from it under `sched`. */
+release_records(ms: int) -> bool
+    var waited: int = 0
+    loop
+        sched.lock_raw()
+        if idle_count.load() == active.load()
+            var all: *Lwt = null
+            var k = idle_workers
+            while k != null
+                while k.records != null
+                    val p = k.records
+                    k.records = p.next
+                    p.next = all
+                    all = p
+                k.record_count = 0
+                k = k.idle_next
+            sched.unlock_raw()
+            roster.lock_raw()
+            while shared_records != null
+                val p = shared_records
+                shared_records = p.next
+                p.next = all
+                all = p
+            shared_record_count.store(0)
+            roster.unlock_raw()
+            if all != null then free_records(all)
+            return true
+        sched.unlock_raw()
+        if waited >= ms then return false
+        sleep(millis(1))
+        waited += 1
 
 /** Whether no lightweight thread is running or ready, on the workers or on the main scheduler: every
  * one started is parked, or there is none. */
@@ -285,17 +465,42 @@ scheduler_quiet() -> bool
  * doing: with how long it has waited where `timed`, and leaving idle workers out where not. */
 lightweight_lines(now: long, timed: bool) -> Buf[string]
     var lines: Buf[string] = buf()
+    var ids: Buf[u64] = buf()
     roster.lock_raw()
     var p = first_lwt
     while p != null
         val phase = p.phase.load()
         val waits = p.context.waits.load()
-        if timed || phase != PhaseParked || !idle_worker(waits)
+        if phase != PhasePooled && (timed || phase != PhaseParked || !idle_worker(waits))
             val pin = if p.pinned then ", pinned to the main thread" else ""
             lines.push("  thread " + p.id.to_string() + pin + ": " + phase_text(p, phase, waits, now, timed) + "\n")
+            ids.push(p.id)
         p = p.all_next
     roster.unlock_raw()
+    oldest_first(&ids, &lines)
     lines
+
+// Puts `lines` in the order of `ids`, the least first: a record a second thread started on is listed
+// where it was made, not where that thread comes among the threads started. The gaps shrink from
+// half the count to one, each pass an insertion sort over elements a gap apart, so lines already in
+// order, as they are while no record has been used twice, cost one look each.
+oldest_first(ids: *Buf[u64], lines: *Buf[string])
+    val n = ids.len()
+    var gap = n / 2
+    while gap > 0
+        var i = gap
+        while i < n
+            val id = (*ids)[i]
+            val line = (*lines)[i]
+            var j = i
+            while j >= gap && (*ids)[j - gap] > id
+                (*ids)[j] = (*ids)[j - gap]
+                (*lines)[j] = (*lines)[j - gap]
+                j -= gap
+            (*ids)[j] = id
+            (*lines)[j] = line
+            i += 1
+        gap /= 2
 
 /** How many lightweight threads are parked now, for a program that waits until its threads are. */
 lightweight_parked() -> long
@@ -316,7 +521,7 @@ private phase_text(p: *Lwt, phase: u32, waits: u32, now: long, timed: bool) -> s
     val k = p.context.carrier
     if k != null && k.blocked.load() != 0 then "running, in a blocking call" else "running"
 
-// Under `roster`: takes `p`, which has ended, out of the threads started.
+// Under `roster`: takes `p`, which no thread uses, out of the records made.
 private forget_lwt(p: *Lwt)
     if p.all_prev == null then first_lwt = p.all_next else p.all_prev.all_next = p.all_next
     if p.all_next == null then last_lwt = p.all_prev else p.all_next.all_prev = p.all_prev
@@ -664,15 +869,7 @@ private work_loop(started: *Atomic[u64]) -> unit
     loop
         val p = next_ready(k)
         val ended = run_on(k, p, null)
-        if ended != null then retire(ended)
-
-// Gives back the storage of `p`, which has ended: it goes once nothing can find it among the threads
-// started.
-private retire(p: *Lwt)
-    lock_briefly(&roster)
-    forget_lwt(p)
-    roster.unlock_raw()
-    p.me = None
+        if ended != null then retire(k, ended)
 
 // On `k`'s own thread: the thread `k` runs next from what it holds or the shared queue, or null. The
 // run-next slot comes first, and its thread runs on in the slice of the one that made it ready; once
@@ -729,6 +926,13 @@ private rejoin(k: *Carrier)
         return
     sched.unlock_raw()
     hand_over(k)
+    // A spare may rest for the rest of the program, so the records it keeps go to the shared ones.
+    while k.records != null
+        val p = k.records
+        k.records = p.next
+        k.record_count -= 1
+        p.next = null
+        share_records(p, p, 1)
     sched.lock_raw()
     spares += 1
     while spare_calls == 0
@@ -929,11 +1133,7 @@ private run_main_ready() -> long
         sched.unlock_raw()
         val final = p == last
         val ended = run_on(main_carrier, p, &main_context)
-        if ended != null
-            roster.lock_raw()
-            forget_lwt(ended)
-            roster.unlock_raw()
-            ended.me = None
+        if ended != null then retire(main_carrier, ended)
         ran += 1
         if final then return ran
 
@@ -946,18 +1146,25 @@ lwt_entry(p: *Lwt) -> unit
     _ = run_cancellable(c, p.run, p.runner)
     lwt_finish(p)
 
-// Ends `p`: detaches its context, wakes its joiners, and switches away for the last time; its worker
-// gives its stack back. A join answers only once the thread's frames are no longer roots, so a joined
-// thread keeps nothing alive, neither its closure nor its joint. The joint is still touched after the
-// unlink, so both are done under the heap lock: no collection runs between them, and the joint, which
-// nothing may reach any more once its joiners have let go of it, outlives its last use.
+// Ends `p`: empties its context, wakes its joiners, and switches away for the last time; its worker
+// gives its stack back and keeps its record. A join answers only once the thread's context holds no
+// root, so a joined thread keeps nothing alive, neither its closure nor its joint nor its request
+// context. The context stays among the contexts, empty, for the next thread to start on the record,
+// so ending takes no heap lock. The joint is still touched once nothing of the thread's reaches it:
+// the thread is running until it has done with it, and a collection waits for every running thread,
+// so none comes between, and the joint, which nothing may reach any more once its joiners have let go
+// of it, outlives its last use.
 private lwt_finish(p: *Lwt)
     val c = &p.context
+    val joint = p.joint
+    c.top = null
+    c.request = null
+    c.trap_reason = null
+    c.defer_count = 0
+    p.run = null
+    p.joint = null
+    joint_finished(joint)
     mark_safe(c)
-    lock_heap_safe()
-    unlink(c)
-    joint_finished(p.joint)
-    heap_lock.unlock()
     cancel_finished(p)
     p.phase.store(PhaseEnding)
     val k = c.carrier

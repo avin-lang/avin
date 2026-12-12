@@ -59,27 +59,39 @@ thread_start_main(ctx: *Context, run: *u8, stack: long, runner: *u8) -> *u8
 // this makes is let go here, before it is published: from then on only its worker changes them.
 private prepare_thread(ctx: *Context, run: *u8, stack: long, runner: *u8) -> *Lwt
     val size: usize = if stack < LeastStack then usize(LeastStack) else usize(stack)
-    val s: &Lwt = Lwt(new_context(), Frame(null, 2), run, null, runner, fiber.Context.new(), None, null, null, None, Atomic(0), SleepLock.new(), null, 0, null, null, Atomic(PhaseReady), null, Atomic(0), Atomic(0), 0, null, 0, Atomic(0), Atomic(0), null, null, false, size, 0)
-    s.me = Some(s)
-    val p: *Lwt = ptr_cast(&*s)
-    // The new thread's frame is the caller's top frame until the thread's context is attached, so the
-    // closure and the joint are roots while the joint is allocated and the heap lock is awaited.
+    var fresh = false
+    val p = take_record(&fresh)
+    p.run = run
+    p.runner = runner
+    p.stack_size = size
+    // The new thread's frame is the caller's top frame until it is the thread's own, so the closure
+    // and the joint are roots while the joint is allocated and, for a new record, the heap lock is
+    // awaited.
     p.root.prev = ctx.top
     ctx.top = &p.root
     p.joint = allocate(ctx, &joint_descriptor)
     val j: *Joint = ptr_cast(p.joint)
     *j = Joint(new_wait_queue_for(WaitsOnJoin), false, p)
+    if !fresh
+        // A kept record's context is among the contexts already, holding nothing. The caller is
+        // running, and a collection waits for every running thread, so none sees the frame between
+        // its leaving the caller's context and its becoming the thread's.
+        ctx.top = p.root.prev
+        p.root.prev = null
+        p.context.top = &p.root
+        return p
     lock_heap(ctx)
     ctx.top = p.root.prev
     p.root.prev = null
     p.context.top = &p.root
     link_context(&p.context)
     heap_lock.unlock()
+    enroll_record(p)
     p
 
 /** Marks the thread `joint` was given back for as ended, and wakes every thread waiting for it. The
- * ending thread calls it under the heap lock, once its context is detached, so a join answers only when
- * the thread keeps nothing alive. */
+ * ending thread calls it once its context holds no root, and running still, so a join answers only
+ * when the thread keeps nothing alive. */
 joint_finished(joint: *u8)
     val j: *Joint = ptr_cast(joint)
     j.waiting.guard.lock()
