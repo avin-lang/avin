@@ -2076,7 +2076,13 @@ not empty. After it come, each at most once:
 
 So `@test("keeps both arms", should_trap: "index out of range", timeout: 5, ignore: "the parser drops
 the second arm")` is one annotation. A timeout is a whole number of seconds from 0 to 2147483. A test
-past its limit is stopped and fails, reading `timed out after Ns`. An ignored test is reported with
+past its limit is stopped and fails, reading `timed out after Ns`, with what it had printed by then
+under it. The limit holds whatever the test is doing, since the runner stops the test's whole
+process: computing, waiting on a channel, a lock, a child or a connection, or held in a call to the
+system such as opening a named pipe nobody writes. A program still running a fifth of a second after
+it is asked to stop is killed, so a test is reported within that of its limit, and the tests after
+it run. What the test started goes with it, a program it started in a process group of its own too.
+An ignored test is reported with
 its reason, `skip  name  ignored: why`, starts no process, runs none of its module's hooks and fails
 nothing; the summary counts it, `3 passed, 1 failed, 1 ignored`.
 

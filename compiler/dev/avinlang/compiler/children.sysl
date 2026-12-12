@@ -2,7 +2,7 @@ module dev.avinlang.compiler
 
 import sysl.fs.IoError
 import sysl.buf.{Buf, buf}
-import sysl.process.{Group, Output, Status, Stdio, Var, foreground_group, pid, process_group, spawn, start}
+import sysl.process.{Group, Output, Status, Stdio, Var, children, foreground_group, pid, process_group, spawn, start}
 import sysl.signal
 import sysl.sync.SpinLock
 import sysl.time.{millis, monotonic, sleep}
@@ -83,17 +83,74 @@ stop_group(pgid: int) -> bool
 /** Runs `program` with `args` and `env`, reading `stdin`, as the leader of a process group of its own,
  * and captures its standard output and error as `capture` does. A program still running after
  * `timeout` milliseconds (0 for no limit) is stopped and `TimedOut`; once it has ended, anything it
- * started that is still running is stopped with `stop_group`. While it runs its group is recorded, so
- * a runner that is interrupted kills it. */
+ * started that is still running is stopped with `stop_group`. One stopped at its limit has its
+ * descendants listed first, and each, with any group it leads, is stopped too (`stop_strays`), so a
+ * program it moved into a process group of its own does not outlive it. While it runs its group is
+ * recorded, so a runner that is interrupted kills it. */
 run_contained(program: string, args: []const string, env: []const Var, stdin: Stdio, timeout: int) -> Result[Output, IoError]
     val watched = runner_env(env)
+    val began = monotonic().us / 1000
     var child = start(program, args, env = watched.view(), stderr = true, timeout = timeout, stdin = stdin, group = Group.New)?
     val pgid = child.group()
     val slot = track_group(pgid)
+    var strays: Buf[int] = buf()
+    if timeout > 0
+        // Watched until it ends or its time is up. One whose time is up has what it started listed
+        // while they are still its descendants, before it is stopped: a program it moved into a group
+        // of its own is out of reach of the signal to the group, and once its parent is gone nothing
+        // ties it to this one any more.
+        loop
+            child.try_wait() match
+                Ok(Some(_)) -> break
+                Ok(None) -> ()
+                Err(_) -> break
+            if monotonic().us / 1000 - began >= i64(timeout)
+                descendants(child.pid(), &strays)
+                break
+            sleep(millis(5))
     val waited = child.wait()
     _ = stop_group(pgid)
+    stop_strays(strays.view())
     untrack_group(slot)
     waited
+
+/** How many descendants of a stopped program are looked for at most. */
+const StrayLimit: usize = 4096
+
+/** Adds to `into` every live descendant of process `root`, children before their own children, up to
+ * `StrayLimit` of them in all. */
+descendants(root: int, into: *Buf[int])
+    var next = into.len()
+    var parent = root
+    loop
+        if children(parent) is Ok(found)
+            for c in found
+                if into.len() < StrayLimit then into.push(c)
+        if next >= into.len() then break
+        parent = into[next]
+        next += 1
+
+/** Stops each process in `pids`, and the process group each one that leads a group leads: `SIGTERM`,
+ * up to `GroupGrace` milliseconds for them to end, then `SIGKILL` to what is left. A process that has
+ * ended already is skipped. */
+stop_strays(pids: []const int)
+    if pids.len == 0 then return
+    for p in pids
+        _ = signal.send(-i64(p), signal.TERM)
+        _ = signal.send(i64(p), signal.TERM)
+    var waited = 0
+    while waited < GroupGrace && any_alive(pids)
+        sleep(millis(5))
+        waited += 5
+    for p in pids
+        _ = signal.send(-i64(p), signal.KILL)
+        _ = signal.send(i64(p), signal.KILL)
+
+/** Whether any process in `pids`, or any group one of them leads, still has a process in it. */
+private any_alive(pids: []const int) -> bool
+    for p in pids
+        if signal.send(i64(p), 0) is Ok(_) || group_alive(p) then return true
+    false
 
 /** The variable a runner names itself in, by process id, for the programs it starts. An Avin program
  * started with it, by the process it names, watches that process and ends -- with everything in its

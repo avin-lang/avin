@@ -90,6 +90,67 @@ great_grandchild()
     assert_eq(pids.len(), 1)
     assert(gone(pids[0]))
 
+// `set -m` runs each job the shell puts in the background in a process group of its own, out of reach
+// of a signal to the shell's group.
+
+@test("a program that runs past its limit with a child in a group of its own leaves neither behind")
+outstays_its_limit_with_a_child_in_its_own_group()
+    val (ended, pids, _) = contained_shell("set -m; sleep 100000 & printf '%s %s ' $$ $! >> $F; wait", 1000)
+    assert_eq(ended, TimedOut.to_string())
+    assert_eq(pids.len(), 2)
+    assert(gone(pids[0]))
+    assert(gone(pids[1]))
+
+@test("a child in a group of its own that has started one of its own goes with it, the program having run past its limit")
+outstays_its_limit_with_a_grouped_child_and_its_child()
+    val (ended, pids, _) = contained_shell("set -m; sh -c 'sleep 100000 & printf \"%s \" $! >> $F; wait' & printf '%s %s ' $$ $! >> $F; wait", 1000)
+    assert_eq(ended, TimedOut.to_string())
+    assert_eq(pids.len(), 3)
+    for p in pids do assert(gone(p))
+
+@test("a child in a group of its own that ignores SIGTERM is killed once the grace has passed")
+outstays_its_limit_with_a_grouped_child_that_ignores_term()
+    val (ended, pids, took) = contained_shell("set -m; (trap '' TERM; exec sleep 100000) & printf '%s ' $! >> $F; wait", 1000)
+    assert_eq(ended, TimedOut.to_string())
+    assert_eq(pids.len(), 1)
+    assert(gone(pids[0]))
+    assert(took >= 1000 + GroupGrace, s"took ${took}ms")
+
+@test("a program that ends inside its limit is answered as soon as it ends, and stops nothing")
+ends_inside_its_limit()
+    val (ended, _, took) = contained_shell("sleep 0.2; exit 4", 5000)
+    assert_eq(ended, Exited(4).to_string())
+    assert(took < 2000, s"took ${took}ms")
+
+@test("the descendants of a program are found children first, and a process with none adds nothing")
+finds_descendants()
+    var none: Buf[int] = buf()
+    descendants(999999, &none)
+    assert_eq(none.len(), 0)
+    var child = start("/bin/sh", ["-c", "sleep 100000 & wait"], group = Group.New).unwrap()
+    var found: Buf[int] = buf()
+    var waited = 0
+    while found.len() == 0 && waited < 5000
+        descendants(child.pid(), &found)
+        if found.len() == 0
+            sleep(millis(20))
+            waited += 20
+    assert_eq(found.len(), 1)
+    stop_strays(found.view())
+    assert(gone(found[0]))
+    _ = signal.send(-i64(child.group()), signal.KILL)
+    _ = child.wait()
+
+@test("stopping no strays does nothing, and a stray that has ended already is skipped")
+stops_no_strays()
+    stop_strays([])
+    var child = start("/bin/sh", ["-c", "exit 0"], group = Group.New).unwrap()
+    val p = child.pid()
+    _ = child.wait()
+    val began = monotonic().us / 1000
+    stop_strays([p])
+    assert(monotonic().us / 1000 - began < i64(GroupGrace))
+
 @test("a program that starts nothing ends as it would have: its status, output, error and input are its own")
 contained_output()
     val out = run_contained("/bin/sh", ["-c", "echo out; echo err >&2; cat; exit 3"], [], FromPath("/dev/null"), 10000).unwrap()
