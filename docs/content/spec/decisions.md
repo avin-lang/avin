@@ -10415,7 +10415,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   line when the next line is shallower than the block; at the first comma of the line that closes
   the bracket (the rule of 2026-11-19 above); or at the closing bracket, on the block's last line or
   on a line of its own. It holds in a call's arguments, positional and named, in a collection
-  literal, a tuple and an index, for a block that is not the last item, for several blocks in one
+  literal and a tuple, for a block that is not the last item, for several blocks in one
   list and for blocks nested in each other. The same ends hold for a lambda whose body spans lines
   (`xs.map(e ->` / indented body / `)`), which a second consumer wrote and was told *"indentation
   does not match an enclosing block"* when the closing bracket or the next argument stood shallower

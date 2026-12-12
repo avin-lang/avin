@@ -499,7 +499,7 @@ ends a complete operand (a name, a literal, a call, the test of an `if` or `whil
 `for`) or is an `else`, and the indented line starts with a name, a keyword that begins a statement
 or a literal. The block is what it would be outside the brackets: the trailing block of the call
 that ends the line, or the body of the form the line heads. It is an argument, positional or named
-(`compiled(app = router` and a block), an item of a collection literal or a tuple, or an index;
+(`compiled(app = router` and a block), or an item of a collection literal or a tuple;
 several stand in one list, and they nest.
 
 The block ends:
