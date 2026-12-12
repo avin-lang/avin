@@ -15171,6 +15171,32 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   that start afterwards to be refused. No binding in the library or the tests consumes a shared
   handle. Tests: `tests/reject/c_shared_consumes.avin`.
 
+- Settled on the user's delegation 2026-12-11 (branch `field-types`): **derivation describes a
+  type's fields with their types, without a value** ([describing a type](/spec/derivation/#describing-a-type)).
+  Two things, both built. (a) `Shaped` gains `T.walkShape(visitor)`, the walk with no value: for every
+  variant in order, the visitor's `variant`, its hook `field[F: Bound](f: FieldShape) -> Self` once per
+  field with `F` the field's own type, then `finish`. The hook reaches `F`'s static members through
+  its bound, so a derived trait's static member describes a type recursively, each call direct, with
+  the fields held to the bound at the `derives` entry as the other walks hold them. The visitor
+  implements the new `ShapeTypeVisitor`, a trait apart from `ShapeVisitor` so one type cannot be asked
+  for two hooks named `field`. (b) `FieldShape` gains `fieldType: FieldType`, the declared type as
+  constant data: `FieldType(name, moduleName, arguments, parameter)`, with `text()` and `isOption()`.
+  Aliases are seen through, opaque types are not; a built-in type has the empty module; a tuple, a
+  function type and a union are named `tuple`, `function` and `union` with their parts as arguments;
+  a field typed by its own type's parameter is marked `parameter`, since a shape is one for every
+  instance. A recursive type is the template's to cut, by the names the shapes give; the compiler
+  expands nothing, since the hook calls an ordinary static member. Alternatives weighed: (1) only the
+  data — a library would have to look types up by name at run time to describe a nested type, which
+  the chapter rules out, and a parameter's instance would be unknown; (2) only the walk — code that
+  wants a field's type as data (a column type, a name in a document) would need a trait implemented
+  for every type it could meet; (3) the type's name as a string in `FieldShape` — arguments would
+  have to be parsed back out. Cost: every shaped type's read-only data grows by one `FieldType` per
+  field. Review with the user: it is new language surface — the names `walkShape`,
+  `ShapeTypeVisitor`, `fieldType`, `moduleName`; the lower-case form names; whether `FieldType` should
+  also say that a named type is a data type, a class or a trait. Tests: `tests/run/derive_walk_shape.avin`,
+  `tests/run/shape_field_types.avin`, `tests/reject/derive_walk_shape.avin`,
+  `tests/reject/derive_walk_shape_template.avin`.
+
 ## Proposed
 
 ## Open
