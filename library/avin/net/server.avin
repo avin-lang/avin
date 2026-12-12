@@ -11,58 +11,78 @@ module avin.net
 import avin.actors.{Stop, spawn as startActor}
 import avin.io
 import avin.io.IoError
-import avin.threads.{Channel, Executor, Mutex, Promise, scope, sleep, spawn}
+import avin.threads.{Atomic, Channel, Executor, Mutex, Promise, scope, sleep, spawn}
 import avin.time.{Duration, millis}
 
-// The counts a server's acceptor, its connections and its handle share.
+// What the threads waiting on a server's gate wait for a change of, under its mutex.
 private class Counts()
-  // Connections admitted and not yet ended.
-  var live = 0
-  // Whether the server has been asked to stop.
-  var stopping = false
   // Whether the acceptor is still running.
   var accepting = true
-  // The waits stopping cancels, by number: each promise is completed `true` by `stop`, or `false`
-  // by its own wait once that answers, whichever comes first.
-  var waits = HashMap.empty[long, Promise[bool]]()
-  // The number the next such wait is given.
-  var nextWait: long = 0
 
-// The shared state of one server, changed under its mutex, each change told to the threads waiting.
+// Some of the waits stopping cancels, by number: each promise is completed `true` by `stop`, or
+// `false` by its own wait once that answers, whichever comes first.
+private class Waits()
+  var waiting = HashMap.empty[long, Promise[bool]]()
+
+// How many groups a server's cancellable waits are kept in, each under a mutex of its own.
+private val waitGroups = 64
+
+// The shared state of one server. What every connection reads and changes for every request (how
+// many connections there are, whether the server is stopping, the waits stopping cancels) is kept
+// off the one mutex: the counts are atomics, and the waits are spread over groups with a mutex
+// each. So the acceptor never queues behind the connections' requests to count a connection, and
+// connections seldom queue behind each other. The mutex serves only the threads that wait for a
+// change: the acceptor for room, and `join` for the end.
 private class Gate(private val max: int): Sendable
+  // Connections admitted and not yet ended.
+  private val live = Atomic(0)
+  // Whether the server has been asked to stop.
+  private val stopping = Atomic(false)
+  // The number the last cancellable wait was given.
+  private val lastWait = Atomic[long](0)
+  private val waits: Vector[Mutex[Waits]] = Vector.tabulate(waitGroups, _ -> Mutex(Waits()))
   private val counts = Mutex(Counts())
   private val changed = counts.condition()
   // Closed by `stop`, so a select waiting on it wakes when the server is asked to stop.
   val stopSignal = Channel[unit]()
 
-  // Waits for room for one more connection; false once the server is stopping. Only the acceptor
-  // adds connections, so the room is still there when it has accepted one.
-  hasRoom() -> bool
+  // Waits for room for at least one more connection and answers how many more there is room for;
+  // zero once the server is stopping. Only the acceptor adds connections, so the room is still
+  // there when it has accepted that many.
+  room() -> int
     val most = max
     val signal = changed
-    counts.with(c ->
-      while c.live >= most && !c.stopping do signal.wait()
-      !c.stopping)
+    val count = live
+    val stop = stopping
+    counts.with(_ ->
+      while count.load() >= most && !stop.load() do signal.wait()
+      if stop.load() then 0 else most - count.load())
 
   // Counts a connection accepted.
-  entered() = counts.with(c -> c.live += 1)
+  entered()
+    _ = live.add(1)
 
-  // Counts a connection as ended.
+  // Counts a connection as ended, and tells the threads waiting where it is what they wait for:
+  // room where the server was full, the last connection's end, or any end once it is stopping.
+  // The count changes before the mutex is taken, and a waiter reads it holding the mutex, so no
+  // waiter misses the change.
   left()
-    val signal = changed
-    counts.with(c ->
-      c.live -= 1
-      signal.notifyAll())
+    val now = live.sub(1)
+    if now == max - 1 || now == 0 || stopping.load()
+      val signal = changed
+      counts.with(_ -> signal.notifyAll())
 
-  // Asks the server to stop, and tells every wait it cancels; stopping again does nothing.
+  // Asks the server to stop, and tells every wait it cancels; stopping again does nothing. A wait
+  // registers under its group's mutex only where the server is not yet stopping, so each one is
+  // either cancelled here or never begun.
   stop()
+    if stopping.swap(true) then return
+    for group in waits
+      group.with(w ->
+        for (_, woken) in w.waiting do woken.tryComplete(true)
+        w.waiting = HashMap.empty[long, Promise[bool]]())
     val signal = changed
-    counts.with(c ->
-      if !c.stopping
-        c.stopping = true
-        for (_, woken) in c.waits do woken.tryComplete(true)
-        c.waits = HashMap.empty[long, Promise[bool]]()
-        signal.notifyAll())
+    counts.with(_ -> signal.notifyAll())
     stopSignal.close()
 
   // Runs `wait` on a thread of its own, in a scope this thread runs, and answers its result, or
@@ -71,14 +91,15 @@ private class Gate(private val max: int): Sendable
   // are handed back once the scope has ended.
   untilStopped[T: Sendable](@sendable wait: () -> T) -> Option[T]
     val woken = Promise[bool]()
-    val number = counts.with(c ->
-      if c.stopping then None
+    val n = lastWait.add(1)
+    val group = waits(int(n % long(waitGroups)))
+    val stop = stopping
+    val begun = group.with(w ->
+      if stop.load() then false
       else
-        val n = c.nextWait
-        c.nextWait += 1
-        c.waits = c.waits.updated(n, woken)
-        Some(n))
-    if number.isEmpty then return None
+        w.waiting = w.waiting.updated(n, woken)
+        true)
+    if !begun then return None
     val waiter = scope(s ->
       val t = s.spawn(() ->
         val answer = wait()
@@ -86,8 +107,7 @@ private class Gate(private val max: int): Sendable
         answer)
       if woken.future.await() then s.cancel()
       t)
-    val n = number.getOrElse(0)
-    counts.with(c -> c.waits = c.waits.removed(n))
+    group.with(w -> w.waiting = w.waiting.removed(n))
     waiter.result()
 
   // The acceptor has closed the listener and ended.
@@ -100,13 +120,14 @@ private class Gate(private val max: int): Sendable
   // Waits until the acceptor has ended and every connection with it.
   awaitEnd()
     val signal = changed
+    val count = live
     counts.with(c ->
-      while c.accepting || c.live > 0 do signal.wait()
+      while c.accepting || count.load() > 0 do signal.wait()
       ())
 
-  isStopping() -> bool = counts.with(c -> c.stopping)
+  isStopping() -> bool = stopping.load()
 
-  live() -> int = counts.with(c -> c.live)
+  held() -> int = live.load()
 
 // A running server, made by `TcpServer.start`. It may be shared between threads: any of them may ask
 // it to stop and wait for it.
@@ -115,7 +136,7 @@ class TcpServer(private val gate: Gate, private val boundPort: int): Sendable
   port() -> int = boundPort
 
   // How many connections it holds now.
-  connections() -> int = gate.live()
+  connections() -> int = gate.held()
 
   // Whether it has been asked to stop: code serving a connection asks this to finish early.
   isStopping() -> bool = gate.isStopping()
@@ -207,10 +228,36 @@ trait Listener[S: ByteStream]: Sendable, io.Close
   // Waits for the next connection.
   accept() -> Result[S, IoError]
 
+  // The next connection where one is already waiting to be accepted, or `None` where there is none
+  // yet. It never waits.
+  acceptReady() -> Result[Option[S], IoError]
+
+// The most connections the acceptor takes in one wait before it hands them to their actors.
+private val acceptBatch = 256
+
+// The connections waiting at `listener`, at most `most` of them: it waits for the first, then takes
+// every one already queued behind it without waiting again, so a burst of connections is taken as
+// fast as the system hands them over and its queue does not overflow. The flag is whether an accept
+// failed, which ends the taking. Only the first accept waits, so only it can be cancelled, and it
+// answers nothing then: no connection taken is lost.
+private acceptSome[S: ByteStream, L: Listener[S]](listener: L, most: int) -> (Vector[S], bool)
+  var taken = Vector.empty[S]()
+  listener.accept() match
+    Ok(s) -> taken = taken :+ s
+    Err(_) -> return (taken, true)
+  while taken.length < most
+    listener.acceptReady() match
+      Ok(Some(s)) -> taken = taken :+ s
+      Ok(None) -> break
+      Err(_) -> return (taken, true)
+  (taken, false)
+
 // The acceptor's life: admit, accept and hand each connection to an actor of its own until the server
-// stops, then close the listener. Each `accept` waits through `untilStopped`, so stopping cancels it
-// where it is parked; what follows an accept runs on the acceptor's own thread, which nothing cancels,
-// so every connection counted is handed to its actor.
+// stops, then close the listener. Each wait for connections goes through `untilStopped`, so stopping
+// cancels it where it is parked; what follows it runs on the acceptor's own thread, which nothing
+// cancels, so every connection counted is handed to its actor. One wait takes every connection
+// already queued, and the acceptor goes on taking the ones that arrive while it hands those over, up
+// to the room the server has, so accepting keeps pace with a burst of them.
 private acceptAll[S: ByteStream, L: Listener[S]](
     listener: L,
     server: TcpServer,
@@ -220,25 +267,40 @@ private acceptAll[S: ByteStream, L: Listener[S]](
     timeout: Duration,
     workers: Executor
 )
-  while gate.hasRoom()
-    gate.untilStopped(() -> listener.accept()) match
+  loop
+    val room = gate.room()
+    if room == 0 then break
+    val most = if room < acceptBatch then room else acceptBatch
+    gate.untilStopped(() -> acceptSome[S, L](listener, most)) match
       None -> break
-      Some(Ok(s)) ->
+      Some((taken, acceptFailed)) ->
         // A connection turned away, or the listener once accepting is over, is closed with
         // nothing left to tell anyone, so a failure to close it is dropped.
         if gate.isStopping()
-          _ = s.close()
+          for s in taken do _ = s.close()
           break
-        s.setTimeout(timeout) match
-          Ok(_) ->
-            gate.entered()
-            val ref = startActor(Connection(s, server, serve, failed), onFailure = Stop, executor = workers)
-            ref.ended().onComplete(_ -> gate.left())
-          Err(_) -> _ = s.close()
-      Some(Err(_)) ->
-        if gate.isStopping() then break
+        // Starting a connection's actor takes longer than a connection takes to arrive, so the
+        // connections queued meanwhile are taken between one actor's start and the next, while
+        // there is room: the system's queue is emptied however long the handing over lasts.
+        var waiting = taken
+        var failing = acceptFailed
+        var next = 0
+        while next < waiting.length
+          val s = waiting(next)
+          next += 1
+          s.setTimeout(timeout) match
+            Ok(_) ->
+              gate.entered()
+              val ref = startActor(Connection(s, server, serve, failed), onFailure = Stop, executor = workers)
+              ref.ended().onComplete(_ -> gate.left())
+            Err(_) -> _ = s.close()
+          while !failing && waiting.length < room
+            listener.acceptReady() match
+              Ok(Some(more)) -> waiting = waiting :+ more
+              Ok(None) -> break
+              Err(_) -> failing = true
         // A failure to accept, such as running out of descriptors, passes; try again shortly.
-        sleep(millis(10))
+        if failing then sleep(millis(10))
   _ = listener.close()
   workers.shutdown()
   gate.acceptorEnded()

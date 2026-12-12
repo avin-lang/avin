@@ -128,6 +128,10 @@ private receive(s: Socket, max: int, limitMs: int) -> Result[Array[byte], SyslEr
 @sysl("avin.rt.socket_accept")
 private acceptOn(s: ListenSocket) -> Result[(Socket, Address), SyslError]
 
+// The next connection where one is already queued, never waiting for one.
+@sysl("avin.rt.socket_accept_ready")
+private acceptReadyOn(s: ListenSocket) -> Result[Option[(Socket, Address)], SyslError]
+
 @sysl("avin.rt.socket_send_some")
 private sendSome(s: Socket, bytes: Array[byte], limitMs: int) -> Result[long, SyslError]
 
@@ -538,11 +542,25 @@ class TcpListener(
     val here = s"$host:$boundPort"
     if closed then return Err(IoError(io.Other("the listener is closed"), "accept on", here))
     afterWait(acceptOn(conn)) match
-      Ok((c, a)) ->
-        optioned(c, chosen.connections) match
-          Ok(_) -> Ok(TcpStream(c, ReadAhead(Array.empty[byte](), 0), false, 0, s"a client of $here", Some(a.text())))
-          Err(e) -> Err(failed("set the options of", s"a client of $here")(e))
+      Ok((c, a)) -> accepted(c, a, here)
       Err(e) -> Err(failed("accept on", here)(e))
+
+  // The next connection where one is already waiting to be accepted, given the options'
+  // `connections` as `accept` gives them, or `None` where there is none yet. It never waits.
+  override acceptReady() -> Result[Option[TcpStream], IoError]
+    mine()
+    val here = s"$host:$boundPort"
+    if closed then return Err(IoError(io.Other("the listener is closed"), "accept on", here))
+    acceptReadyOn(conn) match
+      Ok(Some((c, a))) -> accepted(c, a, here).map(s -> Some(s))
+      Ok(None) -> Ok(None)
+      Err(e) -> Err(failed("accept on", here)(e))
+
+  // The connection on the accepted socket `c`, from `a`, with the options' `connections`.
+  private accepted(c: Socket, a: Address, here: string) -> Result[TcpStream, IoError]
+    optioned(c, chosen.connections) match
+      Ok(_) -> Ok(TcpStream(c, ReadAhead(Array.empty[byte](), 0), false, 0, s"a client of $here", Some(a.text())))
+      Err(e) -> Err(failed("set the options of", s"a client of $here")(e))
 
   // Stops listening; closing again does nothing. An `accept` afterwards answers an error.
   override close() -> Result[unit, IoError]

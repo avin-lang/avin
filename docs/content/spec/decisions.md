@@ -15170,6 +15170,25 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   for ever on a blocking call that is itself waiting on this thread, and it still leaves the calls
   that start afterwards to be refused. No binding in the library or the tests consumes a shared
   handle. Tests: `tests/reject/c_shared_consumes.avin`.
+- Settled on the user's delegation 2026-12-11 (branch `http-resets`): **a server takes every
+  connection already queued in one wait, and its connections' requests share no lock with its
+  acceptor** ([servers](/spec/system-library/#servers)). The system queues a bounded number of
+  connections for a listener (macOS lowers any `backlog` to `kern.ipc.somaxconn`, 128 by default)
+  and refuses the ones that find the queue full, so a server keeps its connections only by
+  accepting as fast as they arrive. A `Listener` gains `acceptReady() -> Result[Option[S], IoError]`,
+  the next connection where one is already queued and never a wait; the acceptor waits for the
+  first connection, takes every one queued behind it, and goes on taking the ones that arrive
+  between one connection's hand-over to its actor and the next, up to the room `maxConnections`
+  leaves. The server's count of connections and its stopping flag are atomics, and the waits
+  `idle` registers for `stop()` to cancel are spread over 64 groups with a mutex each, where one
+  mutex served them all: every request of every connection took that mutex four times, and the
+  acceptor queued behind them to count each connection it accepted. `backlog` keeps its default of
+  128: a larger one changes nothing where the system's limit is 128, and the fix is the pace of
+  accepting. Alternatives weighed: (1) a larger default backlog alone — lowered by the system, so
+  no effect on macOS; (2) one long-lived accepting thread cancelled by `stop()` — a cancellation
+  between an accept and the connection's hand-over would lose the connection; a batch whose only
+  wait is its first accept cannot. Tests: `tests/run/net_accept_ready.avin`, the runtime's
+  `accept_ready_never_waits`.
 
 ## Proposed
 

@@ -4079,7 +4079,7 @@ main()
 | --- | --- |
 | `TcpServer.start(host, port, serve: @sendable (TcpStream, TcpServer) -> unit, maxConnections = 1024, timeout = Duration.Zero, failed: @sendable (TcpStream) -> unit = _ -> (), listen = ListenOptions()) -> Result[TcpServer, IoError]` | Listens as `TcpListener.bind` does with the [options](#socket-options) `listen`, and serves each connection by `serve`, given the connection and the server. |
 | `TcpServer.startUnix(path, serve: @sendable (UnixStream, TcpServer) -> unit, maxConnections = 1024, timeout = Duration.Zero, failed: @sendable (UnixStream) -> unit = _ -> (), backlog = 128, replacing = false) -> Result[TcpServer, IoError]` | Listens at a Unix socket as `UnixListener.bind` does with `backlog`, or `bindReplacing` where `replacing`, and serves each connection as `start` does. The socket file stays once it stops. |
-| `trait Listener[S: ByteStream]: Sendable, io.Close` | What a server accepts from, with `accept() -> Result[S, IoError]`: `TcpListener` is a `Listener[TcpStream]`, `UnixListener` a `Listener[UnixStream]`. |
+| `trait Listener[S: ByteStream]: Sendable, io.Close` | What a server accepts from, with `accept() -> Result[S, IoError]`, which waits for the next connection, and `acceptReady() -> Result[Option[S], IoError]`, which answers the next one where it is already queued and `None` where there is none, never waiting: `TcpListener` is a `Listener[TcpStream]`, `UnixListener` a `Listener[UnixStream]`. |
 | `s.port() -> int` | The port it listens on, the one the platform chose for port 0; zero for a Unix socket's. |
 | `s.connections() -> int` | How many connections it holds now. |
 | `s.isStopping() -> bool` | Whether it has been asked to stop, for code serving a connection to finish early. |
@@ -4100,6 +4100,11 @@ main()
 - **At most `maxConnections` are held at once.** The next connection waits unaccepted, in the
   listener's backlog, until one ends; a limit less than one traps. Each connection's timeout is
   `timeout` when `serve` begins, none for zero, and `serve` may change it.
+- **A burst of connections is taken at the pace it arrives.** The system queues only so many
+  connections for a listener (its `backlog`, lowered to the system's own limit) and refuses the
+  ones that find the queue full. The acceptor waits for a connection, takes every one already
+  queued behind it with `acceptReady`, and goes on taking those that arrive while it hands the
+  earlier ones to their actors, while the server has room.
 - **A graceful shutdown.** `stop()` stops accepting at once: the acceptor's parked `accept` is
   [cancelled](/spec/threads/#cancellation), no connection being made to wake it, and the listener
   is closed, so a new connection is refused. The connections held go on until `serve` returns;
