@@ -276,12 +276,12 @@ compile_files(tc: Toolchain, files: Buf[ProgramFile]) -> Compilation = compile_p
 //
 // With the instance cache open (`open_incremental`), the build reads and writes it; in its `verify`
 // mode the program is then built again without it, and the two texts must be the same.
-compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], debug: bool = false) -> Compilation
+compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], debug: bool = false, resources: Buf[PackageResources] = buf()) -> Compilation
     val mode = incremental_now()
-    if mode != IncrementalVerify then return compile_with(tc, files, testing, sysl, c, mode == IncrementalOn, debug)
-    val cached = compile_with(tc, files, testing, sysl, c, true, debug)
+    if mode != IncrementalVerify then return compile_with(tc, files, testing, sysl, c, mode == IncrementalOn, debug, resources)
+    val cached = compile_with(tc, files, testing, sysl, c, true, debug, resources)
     if cached.diagnostics != "" then return cached
-    val clean = compile_with(tc, files, testing, sysl, c, false, debug)
+    val clean = compile_with(tc, files, testing, sysl, c, false, debug, resources)
     if clean.diagnostics != "" then return clean
     val differs = first_difference(cached.llvm.unwrap_or(""), clean.llvm.unwrap_or(""))
     if differs != "" then return Compilation(differs, None, None, buf(), buf())
@@ -293,8 +293,8 @@ compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf
 // Each phase lets go of what no later phase reads, so its memory is free for the next: the parsed
 // units once the shims are built, and once the text is written, the MIR but for what the cache
 // stores of it, and the cache's text entries.
-private compile_with(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], caching: bool, debug: bool) -> Compilation
-    var lowered = lower_units(tc, files, testing, c, caching, debug) match
+private compile_with(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], caching: bool, debug: bool, resources: Buf[PackageResources]) -> Compilation
+    var lowered = lower_units(tc, files, testing, c, caching, debug, resources) match
         Ok(l) -> l
         Err(diagnostics) -> return Compilation(diagnostics, None, None, buf(), buf())
     var archive: Option[string] = None
@@ -746,7 +746,7 @@ private modules_under(modules: Map[string, bool], prefix: string) -> string
 // The library's modules a compilation reads are the prelude and those imported, and every module in
 // it is the core library's, `avin` or under it; the program's own modules may not be. A program's
 // C unit is built between checking and lowering, which converts at the widths it measured.
-private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary], caching: bool, debug: bool = false) -> Result[Lowered, string]
+private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary], caching: bool, debug: bool = false, resources: Buf[PackageResources] = buf()) -> Result[Lowered, string]
     val front = check_units(tc, files, testing)?
     var program = front.program
     val loaded = front.loaded
@@ -761,12 +761,16 @@ private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Bu
     // what they define.
     val c_sources = ensure_c_sources(tc, c)?
     began = phase_done("cunit", began)
+    // The resources the program's packages embed, in one object of their own.
+    val embedded = ensure_resources(tc, resources, testing)?
+    if resources.len() > 0 then began = phase_done("resources", began, s"files=${embedded.files} bytes=${embedded.bytes} assembled=${if embedded.assembled then 1 else 0}")
     program.c_measures = c_unit.measures
     program.c_values = c_unit.values
     var c_link: Buf[string] = buf()
     if c_unit.object is Some(o) then c_link.push(o)
     for o in c_sources.objects
         c_link.push(o)
+    if embedded.object is Some(o) then c_link.push(o)
     for flag in c_unit.link
         c_link.push(flag)
     var store = if caching then read_instance_store(incremental_directory()) else instance_store_at("")
@@ -789,10 +793,11 @@ private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Bu
 /** A program through checking and its C unit: the diagnostics of a program that is wrong, or "" for a
  * program that checks. The C unit is built, as a build builds it, so a binding its headers refuse is
  * reported by `avin check` as by a build; the shims of its Sysl bindings are not. */
-check_only(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary]) -> string
+check_only(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary], resources: Buf[PackageResources] = buf()) -> string
     val front = check_units(tc, files, testing) match
         Ok(f) -> f
         Err(diagnostics) -> return diagnostics
+    if check_resources(resources, testing) is Err(message) then return message
     ensure_c_unit_of(tc, c_parts(front.program, files, front.loaded.library), c, front.program.sources) match
         Ok(_) -> ""
         Err(diagnostics) -> diagnostics
@@ -828,10 +833,11 @@ end MachineReport
 /** A program through checking for the machine `target`, with the standard library's files read there,
  * as `check_only` checks it for the machine the compiler runs on. The C unit is built only for that
  * machine: checking for another reads and type-checks, and needs no other machine's tools. */
-check_for(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary], target: string) -> MachineReport
+check_for(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary], target: string, resources: Buf[PackageResources] = buf()) -> MachineReport
     val front = check_units_for(tc, files, testing, target) match
         Ok(f) -> f
         Err(r) -> return r
+    if check_resources(resources, testing) is Err(message) then return MachineReport(buf(), message)
     if target != host_target() then return MachineReport(buf(), "")
     ensure_c_unit_of(tc, c_parts(front.program, files, front.loaded.library), c, front.program.sources) match
         Ok(_) -> MachineReport(buf(), "")
