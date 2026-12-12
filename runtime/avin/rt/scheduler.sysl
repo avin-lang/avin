@@ -19,10 +19,12 @@ import sysl.time.{millis, monotonic, sleep}
 // from with no lock, and a run-next slot. A thread made ready by a running lightweight thread goes in
 // the run-next slot of that thread's worker and runs there next, in what is left of the waker's slice,
 // with no worker woken; the thread it displaces goes to the back of the ring. A thread made ready by
-// anything else, the main thread, a timer, the poller, goes on one shared queue, as do a full ring's
+// the main thread's own code goes at the back of a ring the main thread has for the purpose, which it
+// puts into with no lock and takes nothing from. A thread made ready by anything else, a timer, the
+// poller, a thread a foreign callback attached, goes on one shared queue, as do a full ring's
 // older half and a thread that yields. A worker with nothing of its own takes from the shared queue
-// and then steals half of another worker's ring, choosing where to start at random, so a parked
-// thread may resume on another worker. It spins this way for a bounded number of rounds, at most half
+// and then steals half of the main thread's ring or of another worker's, choosing which worker to
+// start at at random, so a parked thread may resume on another worker. It spins this way for a bounded number of rounds, at most half
 // the workers at once, and then sleeps. A thread put in a queue calls a sleeping worker only while
 // none is spinning, so a burst of wakes costs one call, and the workers called wake one another.
 //
@@ -573,7 +575,8 @@ private ready_from(k: *Carrier, p: *Lwt, next: bool)
     _ = live.add(1)
     _ = wakes.add(1)
     if k == null
-        put_shared(p)
+        val l = lending_ring()
+        if l != null then put_local(l, p) else put_shared(p)
         call_worker()
         return
     if next
@@ -585,6 +588,44 @@ private ready_from(k: *Carrier, p: *Lwt, next: bool)
     else
         put_local(k, p)
     call_worker()
+
+// The main thread's ring. The main thread is no worker, but a program's first threads, and often most
+// of them, are started from it, so it has a ring as a worker has: a thread its own code makes ready
+// goes at the back of that ring with no lock taken, a full ring spills its older half to the shared
+// queue, and the workers steal from it as they steal from each other, and look at it every
+// `SharedEvery` threads as they do the shared queue. The main thread takes nothing from it. The ring
+// is a carrier of its own, made at the first thread the main thread makes ready and never given
+// back, so a worker may look at it for as long as the program lasts. One thread puts in it: the main
+// thread's own code, or the thread whose context `lender` names where it names one.
+private var lending: Atomic[usize] = Atomic(0)
+private var lender: Atomic[usize] = Atomic(0)
+
+// The ring the calling thread lends from, or null where it is not the thread that lends.
+private lending_ring() -> *Carrier
+    val who = lender.load()
+    val me = current_context
+    if who == 0 && me != &main_context || who != 0 && usize(me) != who then return null
+    val at = lending.load()
+    if at != 0 then return carrier_at(at)
+    val k = new_carrier(false)
+    lending.store(usize(k))
+    k
+
+/** For the runtime's own tests: has the thread of `c` be the one that lends, in the main thread's
+ * place, or the main thread again where `c` is null. The ring must be empty when the lender changes. */
+set_lender(c: *Context)
+    lender.store(usize(c))
+
+// Takes the oldest thread in `v`'s ring, from any thread, or null.
+private steal_one(v: *Carrier) -> *Lwt
+    loop
+        val h = v.ring_head.load()
+        val t = v.ring_tail.load()
+        if t == h then return null
+        val got = atomic_load(&v.ring[usize(h % RingSize)], SeqCst)
+        if v.ring_head.cas(h, h +% 1) == h
+            _ = steals.add(1)
+            return lwt_at(got)
 
 /** For the runtime's own tests: 1 has `make_ready` pause before it counts the thread, which widens the
  * moment in which a wake not yet counted would be missed by a look for a deadlock. */
@@ -741,6 +782,10 @@ private next_choice(k: *Carrier) -> u64
 // at random, and, where `slots`, from their run-next slots once every ring is empty. Null where
 // nothing is found.
 private steal(k: *Carrier, slots: bool) -> *Lwt
+    val lent = carrier_at(lending.load())
+    if lent != null
+        val p = steal_half(k, lent)
+        if p != null then return p
     val first = carrier_at(workers.load())
     var n: u64 = 0
     var v = first
@@ -774,6 +819,8 @@ private steal(k: *Carrier, slots: bool) -> *Lwt
 // Whether a thread waits in any queue: the shared one, a worker's ring, or a run-next slot.
 private work_waits() -> bool
     if shared_len.load() != 0 then return true
+    val lent = carrier_at(lending.load())
+    if lent != null && lent.ring_head.load() != lent.ring_tail.load() then return true
     var v = carrier_at(workers.load())
     while v != null
         if v.ring_head.load() != v.ring_tail.load() || v.run_next.load() != 0 then return true
@@ -878,9 +925,14 @@ private work_loop(started: *Atomic[u64]) -> unit
 // a slice. Every `SharedEvery` threads the shared queue comes first.
 private own_work(k: *Carrier) -> *Lwt
     k.picks = k.picks +% 1
-    if k.picks % SharedEvery == 0 && shared_len.load() != 0
-        val p = take_shared(k, false)
-        if p != null then return p
+    if k.picks % SharedEvery == 0
+        if shared_len.load() != 0
+            val p = take_shared(k, false)
+            if p != null then return p
+        val lent = carrier_at(lending.load())
+        if lent != null
+            val p = steal_one(lent)
+            if p != null then return p
     if k.run_next.load() != 0
         val held = k.run_next.swap(0)
         if held != 0

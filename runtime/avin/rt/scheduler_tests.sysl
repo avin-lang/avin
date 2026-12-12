@@ -843,6 +843,109 @@ dump_lines_oldest_first()
     assert_eq(one[0], 42u64)
     assert_eq(one_line[0], "only")
 
+@test("the thread that lends puts the threads it starts in its own ring, which the workers steal from, and each runs once")
+lender_ring_is_stolen_from()
+    counting.runs.store(0)
+    counting.lightweight.store(0)
+    val me = thread_attach()
+    set_lender(me)
+    with_joints(me)
+    val stolen = steals.load()
+    val spilled = spills.load()
+    val n = crowd()
+    for _ in 0..<50
+        start_n(me, n, &count_run, ptr_cast(&counting))
+        join_n(me, n)
+    set_lender(null)
+    assert_eq(counting.runs.load(), u32(n) * 50)
+    assert_eq(counting.lightweight.load(), u32(n) * 50)
+    // None went by the shared queue: the ring never held more than a round's threads, so every one
+    // was taken from it by a worker.
+    assert_eq(spills.load(), spilled)
+    assert(steals.load() - stolen >= u64(n) * 50)
+    without_joints(me)
+    collect(me)
+    assert_eq(gc.live(&space), 0usize)
+    thread_detach(me)
+
+// Threads that hold their workers, safe for the collector, while `hold` is raised.
+private struct Grip
+    hold: Atomic[u32]
+    running: Atomic[u32]
+    ended: Atomic[u32]
+
+private var grip: Grip = Grip(Atomic(0), Atomic(0), Atomic(0))
+
+private hold_worker(c: *Context, run: *u8) -> unit
+    mark_safe(c)
+    _ = grip.running.add(1)
+    while grip.hold.load() != 0 do spin_hint()
+    mark_running(c)
+    _ = grip.ended.add(1)
+
+// Waits, polling, until `count` reaches `n`, for at most `ms` milliseconds; answers whether it did.
+private reached_within(count: *Atomic[u32], n: u32, ms: int) -> bool
+    for _ in 0..<ms
+        if count.load() >= n then return true
+        sleep(millis(1))
+    count.load() >= n
+
+@test("the lender's ring, full while every worker is held, spills its older half and the next thread to the shared queue, and every thread still runs once")
+lender_ring_spills()
+    counting.runs.store(0)
+    counting.lightweight.store(0)
+    grip.hold.store(1)
+    grip.running.store(0)
+    grip.ended.store(0)
+    val me = thread_attach()
+    set_lender(me)
+    val busy = u32(worker_target())
+    for _ in 0..<busy
+        _ = thread_start(me, null, LeastStack, ptr_cast(&hold_worker))
+    assert(reached_within(&grip.running, busy, 10000))
+    // With no worker free to steal, the ring takes 256 threads; the next finds it full.
+    val spilled = spills.load()
+    for _ in 0..<256
+        _ = thread_start(me, ptr_cast(&counting), LeastStack, ptr_cast(&count_run))
+    assert_eq(spills.load(), spilled)
+    _ = thread_start(me, ptr_cast(&counting), LeastStack, ptr_cast(&count_run))
+    assert_eq(spills.load() - spilled, 129u64)
+    for _ in 0..<100
+        _ = thread_start(me, ptr_cast(&counting), LeastStack, ptr_cast(&count_run))
+    assert_eq(spills.load() - spilled, 129u64)
+    grip.hold.store(0)
+    assert(reached_within(&counting.runs, 357, 10000))
+    assert(reached_within(&grip.ended, busy, 10000))
+    assert_eq(counting.runs.load(), 357u32)
+    assert_eq(counting.lightweight.load(), 357u32)
+    set_lender(null)
+    collect(me)
+    thread_detach(me)
+
+@test("a thread that is not the one that lends puts the threads it starts on the shared queue, and the lender's ring is left alone")
+only_the_lender_lends()
+    counting.runs.store(0)
+    counting.lightweight.store(0)
+    grip.hold.store(1)
+    grip.running.store(0)
+    grip.ended.store(0)
+    val me = thread_attach()
+    val busy = u32(worker_target())
+    for _ in 0..<busy
+        _ = thread_start(me, null, LeastStack, ptr_cast(&hold_worker))
+    assert(reached_within(&grip.running, busy, 10000))
+    // Far more than a ring holds, with no worker free: nothing spills, since none is in a ring.
+    val spilled = spills.load()
+    for _ in 0..<400
+        _ = thread_start(me, ptr_cast(&counting), LeastStack, ptr_cast(&count_run))
+    assert_eq(spills.load(), spilled)
+    grip.hold.store(0)
+    assert(reached_within(&counting.runs, 400, 10000))
+    assert(reached_within(&grip.ended, busy, 10000))
+    assert_eq(counting.runs.load(), 400u32)
+    collect(me)
+    thread_detach(me)
+
 @test("a joined thread keeps neither its closure nor its joint alive at the first collection after the join")
 joined_threads_keep_nothing()
     val me = thread_attach()
