@@ -599,11 +599,11 @@ shared_handle_glue_source()
     // A handle another keeps as its Avin object leaves its give-back to the last keeper, shared or
     // not; its finalizer gives back at once, with what a `close()` left for later.
     for n in ["3", "4"]
-        assert(text.contains(s"int avin_c_give_back_$n(void **o) {\n    if (avin_c_pending(o) || (o[0] && avin_c_defer(o))) return 0;\n    if (o[0]) {\n"), text)
+        assert(text.contains(s"int avin_c_give_back_$n(void **o) {\n    if (avin_c_pending(o)) return 0;\n    if (o[0] && avin_c_defer(o)) return 0;\n    if (o[0]) {\n"), text)
         assert(text.contains(s"    avin_c_drain(o);\n    avin_c_cell_done(o);\n    return 1;\n}\n"), text)
         assert(text.contains(s"void avin_c_keep_object_$n(void **o, void **kept) { avin_c_hold(o, avin_c_cell_keep(kept, avin_c_give_back_$n), avin_c_no_take, avin_c_unkeep); }\n"), text)
         assert(text.contains(s"void avin_c_keep_attached_$n(void **o, void **kept) { avin_c_tie(o[5], avin_c_cell_keep(kept, avin_c_give_back_$n)); }\n"), text)
-        assert(text.contains(s"void avin_c_finalize_$n(void *o, void *heap) { (void)heap; void **later = avin_c_orphan((void **)o); if (later) { (void)avin_c_give_back_$n(later); free(later); } (void)avin_c_give_back_$n((void **)o); }\n"), text)
+        assert(text.contains(s"void avin_c_finalize_$n(void *o, void *heap) { (void)heap; void **later = avin_c_orphan((void **)o); if (later) { avin_c_mute(later); (void)avin_c_give_back_$n(later); free(later); } avin_c_mute((void **)o); (void)avin_c_give_back_$n((void **)o); }\n"), text)
     assert(!text.contains("avin_c_enter_4"), text)
     assert(!text.contains("avin_c_leave_4"), text)
     assert(!text.contains("avin_c_close_4"), text)
@@ -1358,14 +1358,26 @@ forget_glue()
     var handles: Buf[CUnitHandle] = buf()
     handles.push(CUnitHandle("Registry", 2, "cb_registry *", false, "cb_registry_unref", None, None, 0, Span(0, 0), "p", buf(), buf(), Some("cb_registry_forget"), None, None, buf(), false))
     handles.push(CUnitHandle("Spelled", 3, "cb_registry *", false, "cb_registry_unref", None, None, 0, Span(0, 0), "p", buf(), buf(), Some("forget_it(self, 1, userdata)"), None, None, buf(), false))
+    handles.push(CUnitHandle("Whole", 4, "cb_registry *", false, "cb_registry_unref", None, None, 0, Span(0, 0), "p", buf(), buf(), Some("cb_registry_finish(self)"), None, None, buf(), false))
+    handles.push(CUnitHandle("Quiet", 5, "cb_registry *", false, "cb_registry_unref", None, None, 0, Span(0, 0), "p", buf(), buf(), None, None, None, buf(), false))
     var headers: Buf[string] = buf()
     headers.push("<r.h>")
     val unit = c_unit_source(buf(), handles, libc(headers))
     val text = unit.text
     assert(text.contains("void avin_c_keep_callback(void **o, void *record) { avin_c_hold(o, record, avin_c_no_take, avin_rt_c_callback_drop); }"), text)
-    assert(text.contains("if (k->take == avin_c_no_take) continue; k->take(k->pointer);"), text)
-    assert(text.contains("            void *userdata = k->pointer;\n            (void)(cb_registry_forget(self, userdata));\n        }\n        (void)(cb_registry_unref(self));\n"), text)
-    assert(text.contains("            (void)(forget_it(self, 1, userdata));\n"), text)
+    assert(text.contains("if (k->take == avin_c_no_take || k->take == avin_c_forgotten) continue; k->take(k->pointer);"), text)
+    // Each function is forgotten once, with its `userdata`, by a function of the class's own.
+    assert(text.contains("static void avin_c_forget_2(void **o) {\n    cb_registry * self = (cb_registry *)o[0];\n    for (struct avin_c_kept *k = o[2]; k; k = k->next) {\n        if (k->drop != avin_rt_c_callback_drop || k->take == avin_c_forgotten) continue;\n        k->take = avin_c_forgotten;\n        void *userdata = k->pointer;\n        (void)(cb_registry_forget(self, userdata));\n    }\n}\n"), text)
+    assert(text.contains("        (void)(forget_it(self, 1, userdata));\n"), text)
+    // An expression in `self` alone runs once for the handle, where it keeps a function not yet forgotten.
+    assert(text.contains("static void avin_c_forget_4(void **o) {\n    cb_registry * self = (cb_registry *)o[0];\n    int any = 0;\n    for (struct avin_c_kept *k = o[2]; k; k = k->next) {\n        if (k->drop != avin_rt_c_callback_drop || k->take == avin_c_forgotten) continue;\n        k->take = avin_c_forgotten;\n        any = 1;\n    }\n    if (any) (void)(cb_registry_finish(self));\n}\n"), text)
+    // C is told before the object goes back, and before the handle waits for a keeper.
+    assert(text.contains("int avin_c_give_back_4(void **o) {\n    if (avin_c_pending(o)) return 0;\n    if (o[0]) avin_c_forget_4(o);\n    if (o[0] && avin_c_defer(o)) return 0;\n    if (o[0]) {\n"), text)
+    assert(text.contains("int avin_c_give_back_5(void **o) {\n    if (avin_c_pending(o)) return 0;\n    if (o[0] && avin_c_defer(o)) return 0;\n    if (o[0]) {\n"), text)
+    assert(!text.contains("avin_c_forget_5"), text)
+    // A finalizer, and a keeper's letting go, mute the functions first: no Avin code runs there.
+    assert(text.contains("void avin_c_finalize_4(void *o, void *heap) { (void)heap; void **later = avin_c_orphan((void **)o); if (later) { avin_c_mute(later); (void)avin_c_give_back_4(later); free(later); } avin_c_mute((void **)o); (void)avin_c_give_back_4((void **)o); }\n"), text)
+    assert(text.contains("if (later) { avin_c_mute(later); c->give_back(later); free(later); }"), text)
     assert_eq(unit.lines.len(), text.split("\n").len)
 
 @test("every rule of callbacks holds against the fixture, at -O0 and -O2")

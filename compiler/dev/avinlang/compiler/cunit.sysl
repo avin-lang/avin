@@ -1142,7 +1142,12 @@ private handle_glue(out: *StrBuilder, lines: *Buf[CUnitLine], handles: Buf[CUnit
     glue(out, lines, "static void avin_c_no_take(void *p) { (void)p; }", Plain)
     // What a handle holds that is no C reference — a callback's record, an Avin object kept from the
     // collector, a value `holds:` declares — takes nothing, and is never held by another for it.
-    glue(out, lines, "static void avin_c_hold_all(void **o, void **kept) { for (struct avin_c_kept *k = kept[2]; k; k = k->next) { if (k->take == avin_c_no_take) continue; k->take(k->pointer); avin_c_hold(o, k->pointer, k->take, k->drop); } }", Plain)
+    // A function C was told to forget is marked, and told no more; one muted runs no more, its
+    // handle given back where no Avin code may run.
+    glue(out, lines, "static void avin_c_forgotten(void *p) { (void)p; }", Plain)
+    glue(out, lines, "void avin_rt_c_callback_mute(void *record);", Plain)
+    glue(out, lines, "static void avin_c_mute(void **o) { for (struct avin_c_kept *k = o[2]; k; k = k->next) if (k->drop == avin_rt_c_callback_drop) avin_rt_c_callback_mute(k->pointer); }", Plain)
+    glue(out, lines, "static void avin_c_hold_all(void **o, void **kept) { for (struct avin_c_kept *k = kept[2]; k; k = k->next) { if (k->take == avin_c_no_take || k->take == avin_c_forgotten) continue; k->take(k->pointer); avin_c_hold(o, k->pointer, k->take, k->drop); } }", Plain)
     glue(out, lines, "void avin_c_keep_callback(void **o, void *record) { avin_c_hold(o, record, avin_c_no_take, avin_rt_c_callback_drop); }", Plain)
     glue(out, lines, "static struct avin_c_kept *avin_c_entry(void **o, void (*drop)(void *)) { for (struct avin_c_kept *k = o[2]; k; k = k->next) if (k->drop == drop) return k; return 0; }", Plain)
     glue(out, lines, "static void *avin_c_held(void **o, void (*drop)(void *)) { struct avin_c_kept *k = avin_c_entry(o, drop); return k ? k->pointer : 0; }", Plain)
@@ -1165,7 +1170,7 @@ private handle_glue(out: *StrBuilder, lines: *Buf[CUnitLine], handles: Buf[CUnit
     glue(out, lines, "static void avin_c_lock(void) { while (__atomic_exchange_n(&avin_c_cells, 1, __ATOMIC_SEQ_CST)) { } }", Plain)
     glue(out, lines, "static void avin_c_unlock(void) { __atomic_store_n(&avin_c_cells, 0, __ATOMIC_SEQ_CST); }", Plain)
     glue(out, lines, "static void *avin_c_cell_keep(void **kept, int (*give_back)(void **)) { struct avin_c_cell *made = calloc(1, sizeof *made); if (!made) abort(); avin_c_lock(); struct avin_c_cell *c = kept[7]; if (!c) { c = made; made = 0; c->open = 1; c->give_back = give_back; kept[7] = c; } c->keepers++; avin_c_unlock(); free(made); return c; }", Plain)
-    glue(out, lines, "static void avin_c_unkeep(void *p) { struct avin_c_cell *c = p; void **later = 0; int gone = 0; avin_c_lock(); if (--c->keepers == 0) { later = c->later; c->later = 0; gone = !c->open; } avin_c_unlock(); if (later) { c->give_back(later); free(later); } if (gone) free(c); }", Plain)
+    glue(out, lines, "static void avin_c_unkeep(void *p) { struct avin_c_cell *c = p; void **later = 0; int gone = 0; avin_c_lock(); if (--c->keepers == 0) { later = c->later; c->later = 0; gone = !c->open; } avin_c_unlock(); if (later) { avin_c_mute(later); c->give_back(later); free(later); } if (gone) free(c); }", Plain)
     // A keeper the handle itself keeps from the collector, through its class's `kept:`, would never
     // let go while the handle waited for it: where every keeper is one, the handle waits for none.
     glue(out, lines, "static long long avin_c_mutual(void **o) { long long n = 0; for (struct avin_c_kept *k = o[2]; k; k = k->next) { if (k->drop != avin_rt_c_unpin) continue; void **holder = k->pointer; for (struct avin_c_kept *e = holder[2]; e; e = e->next) if (e->drop == avin_c_unkeep && e->pointer == o[7]) n++; } return n; }", Plain)
@@ -1219,8 +1224,34 @@ private handle_glue(out: *StrBuilder, lines: *Buf[CUnitLine], handles: Buf[CUnit
             glue(out, lines, s"    struct avin_c_kept *k = avin_c_entry(o, avin_c_held_${n}_$j);", Plain)
             glue(out, lines, s"    if (k) k->pointer = avin_p; else avin_c_hold(o, avin_p, avin_c_no_take, avin_c_held_${n}_$j);", Plain)
             glue(out, lines, "}", Plain)
+        // `avin_c_forget_i` tells C to stop calling the functions the handle keeps, each once: with
+        // each one's `userdata`, or, where `forget:` is an expression in `self` alone, once for the
+        // handle where it keeps any. It runs before the object goes back, and at `close()` though
+        // a keeper is left, so the functions it makes C call run in the program's own call.
+        if h.forget is Some(f)
+            glue(out, lines, s"static void avin_c_forget_$n(void **o) {", Plain)
+            glue(out, lines, s"    $t self = ($t)o[0];", Plain)
+            if is_c_identifier(f.trim()) || c_uses_name(f, "userdata")
+                glue(out, lines, "    for (struct avin_c_kept *k = o[2]; k; k = k->next) {", Plain)
+                glue(out, lines, "        if (k->drop != avin_rt_c_callback_drop || k->take == avin_c_forgotten) continue;", Plain)
+                glue(out, lines, "        k->take = avin_c_forgotten;", Plain)
+                glue(out, lines, "        void *userdata = k->pointer;", Plain)
+                val forget = if is_c_identifier(f.trim()) then f.trim() + "(self, userdata)" else f
+                glue(out, lines, s"        (void)($forget);", GlueLine(i, "forget"))
+                glue(out, lines, "    }", Plain)
+            else
+                glue(out, lines, "    int any = 0;", Plain)
+                glue(out, lines, "    for (struct avin_c_kept *k = o[2]; k; k = k->next) {", Plain)
+                glue(out, lines, "        if (k->drop != avin_rt_c_callback_drop || k->take == avin_c_forgotten) continue;", Plain)
+                glue(out, lines, "        k->take = avin_c_forgotten;", Plain)
+                glue(out, lines, "        any = 1;", Plain)
+                glue(out, lines, "    }", Plain)
+                glue(out, lines, s"    if (any) (void)($f);", GlueLine(i, "forget"))
+            glue(out, lines, "}", Plain)
         glue(out, lines, s"int avin_c_give_back_$n(void **o) {", Plain)
-        glue(out, lines, "    if (avin_c_pending(o) || (o[0] && avin_c_defer(o))) return 0;", Plain)
+        glue(out, lines, "    if (avin_c_pending(o)) return 0;", Plain)
+        if h.forget is Some(_) then glue(out, lines, s"    if (o[0]) avin_c_forget_$n(o);", Plain)
+        glue(out, lines, "    if (o[0] && avin_c_defer(o)) return 0;", Plain)
         glue(out, lines, "    if (o[0]) {", Plain)
         glue(out, lines, s"        $t self = ($t)o[0];", Plain)
         h.kept match
@@ -1233,14 +1264,6 @@ private handle_glue(out: *StrBuilder, lines: *Buf[CUnitLine], handles: Buf[CUnit
             glue(out, lines, s"        ${v.ty} ${v.name} = (${v.init});", GlueLine(i, "holds"))
             glue(out, lines, s"        if (avin_c_entry(o, avin_c_held_${n}_$j)) ${v.name} = (${v.ty})(__INTPTR_TYPE__)avin_c_held(o, avin_c_held_${n}_$j);", Plain)
         glue(out, lines, "        o[0] = 0;", Plain)
-        // C is told to stop calling each callback the handle keeps before the object goes back.
-        if h.forget is Some(f)
-            glue(out, lines, "        for (struct avin_c_kept *k = o[2]; k; k = k->next) {", Plain)
-            glue(out, lines, "            if (k->drop != avin_rt_c_callback_drop) continue;", Plain)
-            glue(out, lines, "            void *userdata = k->pointer;", Plain)
-            val forget = if is_c_identifier(f.trim()) then f.trim() + "(self, userdata)" else f
-            glue(out, lines, s"            (void)($forget);", GlueLine(i, "forget"))
-            glue(out, lines, "        }", Plain)
         glue(out, lines, s"        (void)($release);", GlueLine(i, "release"))
         glue(out, lines, "    }", Plain)
         glue(out, lines, "    avin_c_drain(o);", Plain)
@@ -1267,7 +1290,7 @@ private handle_glue(out: *StrBuilder, lines: *Buf[CUnitLine], handles: Buf[CUnit
             glue(out, lines, "    (void)key; (void)destroy;", Plain)
             glue(out, lines, s"    return (long long)($a);", GlueLine(i, "attach"))
             glue(out, lines, "}", Plain)
-        glue(out, lines, s"void avin_c_finalize_$n(void *o, void *heap) { (void)heap; void **later = avin_c_orphan((void **)o); if (later) { (void)avin_c_give_back_$n(later); free(later); } (void)avin_c_give_back_$n((void **)o); }", Plain)
+        glue(out, lines, s"void avin_c_finalize_$n(void *o, void *heap) { (void)heap; void **later = avin_c_orphan((void **)o); if (later) { avin_c_mute(later); (void)avin_c_give_back_$n(later); free(later); } avin_c_mute((void **)o); (void)avin_c_give_back_$n((void **)o); }", Plain)
         // A shared handle's seventh word counts its uses in flight: two for each call, one more once
         // it is closed. `avin_c_enter_i` takes a use and answers the C pointer, or null where the
         // handle is closed; `avin_c_leave_i` ends one, and `avin_c_close_i` closes the handle: each

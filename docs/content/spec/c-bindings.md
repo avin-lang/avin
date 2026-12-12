@@ -776,10 +776,10 @@ face.close()
   its finalizer — or, for a holder whose class has `attach:`, the record C holds, until C's
   `destroy`, on whichever thread C calls it. A handle kept by several goes back with the last.
 - **The closed handle is closed**: a use of it stops the program as any closed handle's does, and
-  closing it again does nothing. What it would have given back waits whole: its `forget:` and
-  `release` run, then the C references it holds go back and its own record is let go, when the last
-  keeper lets go. Until then C may still call the functions it keeps, and the handle goes on holding
-  the Avin objects it keeps, until it is collected.
+  closing it again does nothing. Its [`forget:`](#callbacks) runs at the `close()`, so C calls the
+  functions it keeps no more; the rest waits whole: its `release` runs, then the C references it
+  holds go back and its own record is let go, when the last keeper lets go. Until then the handle
+  goes on holding the Avin objects it keeps, until it is collected.
 - **A chain goes back outermost first**: a box keeping a holder keeping a face, the holder and the
   face closed, gives back the box, then the holder, then the face, at the box's `close()`.
 - **A `shared` handle** closed while calls are in flight and a keeper is left waits for the calls,
@@ -1610,13 +1610,37 @@ on(event: string, @threaded listener: (Properties, EventData) -> unit)
 - **A callback C calls only during the binding** is released when the binding returns. **A callback C
   keeps** is bound with `keeps:` naming its parameter: the record is held by the receiver (or the
   handle the binding makes), so the closure lives as long as that handle. When the handle is
-  released, its class's `forget:` expression is run for each callback it holds, with `userdata` the
-  record's address, before `release` — MLT's `mlt_events_disconnect` — so a C object something else
+  closed or collected, its class's `forget:` expression is run for each callback it holds, with
+  `userdata` the record's address, before `release` — MLT's `mlt_events_disconnect` — so a C object something else
   keeps alive cannot call into a freed record; a `forget:` that is a C function's name alone is
   called `name(self, userdata)`. A handle class that keeps callbacks and declares no `forget` is
   refused, as is a binding whose `keeps:` names a function with no handle to keep it, and a
   `consumes:` naming a function. The record roots the function until then, so a kept function that
   captures its own holder keeps both until `close()` ([proposed](/spec/decisions/#proposed)).
+- **A `forget:` in `self` alone stops every function the handle keeps with one call**
+  ([proposed](/spec/decisions/#proposed)). Some libraries have no call that takes one function
+  back: a Cairo stream surface writes through its function until the surface is finished, and
+  `cairo_surface_finish` takes no `userdata`. Such a class says
+
+  ```avin
+  @c(type: "cairo_surface_t *", release: "cairo_surface_destroy", forget: "cairo_surface_finish(self)")
+  class StreamSurface
+  ```
+
+  and the expression runs once, before `release`, where the handle keeps a function, and not at
+  all where it keeps none. An expression naming neither `self` nor `userdata` is refused.
+- **`forget:` runs at `close()`, and the functions it makes C call run there**, in the program's
+  own call: finishing a stream surface writes the rest of the document through its function, which
+  may allocate and call C as any callback does. It runs at the `close()` even of a handle
+  [another keeps](#closing-a-handle-another-keeps), whose `release` waits. Each function is
+  forgotten once.
+- **No function runs while a handle is given back anywhere else**: by the collector's finalizer,
+  which runs no Avin code, or by a keeper's letting go, on whichever thread. The functions the
+  handle keeps are muted first, and a call C makes of one then answers zero at once — nothing for
+  `void`, a zero status, a null pointer — while `forget:` and `release` run as they do at
+  `close()`. So a handle whose `forget:` or `release` delivers something through its functions is
+  one the program closes: a stream surface collected unclosed is finished and freed, and the bytes
+  Cairo wrote while finishing it are dropped ([proposed](/spec/decisions/#proposed)).
 - **Any C call may run a callback C keeps**, so in a program that passes C a function every call of
   a C library function is one during which the collector may run.
 - **A callback belongs to the code that gave it**, and a call from any other thread stops the program,

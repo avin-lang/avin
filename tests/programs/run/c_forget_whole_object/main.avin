@@ -1,0 +1,150 @@
+// expect: exit 0
+// A `forget:` in `self` alone stops every function its handle keeps with one call: here finishing a
+// stream, which is the C library's only way, and which calls the stream's functions as it goes. It
+// runs once, before `release`, where the handle keeps a function, and not where it keeps none. At
+// `close()` the functions C calls run, in the program's own call, allocating as they go. A stream
+// collected unclosed is finished too, but its functions are muted first, since no Avin code runs
+// in a finalizer: C's calls answer zero. A stream closed while a holder keeps it is finished at its
+// `close()`, and freed, its functions muted, when the holder lets go. The corpus runs this with the
+// collector at every allocation, at -O0 and -O2.
+
+@c(type: "fs_stream *", release: "fs_stream_free", forget: "fs_stream_finish(self)")
+class Stream
+  @c(
+      "void fs_stream_on_write(fs_stream *self, int (*write)(userdata void *ud, int n), userdata void *ud)",
+      keeps: "write"
+  )
+  onWrite(write: int -> int)
+
+  @c(
+      "void fs_stream_on_done(fs_stream *self, void (*done)(userdata void *ud, int total), userdata void *ud)",
+      keeps: "done"
+  )
+  onDone(done: int -> unit)
+
+  @c("void fs_stream_write(fs_stream *self, int n)")
+  write(n: int)
+
+  @c("int fs_stream_finish(fs_stream *self)")
+  finish() -> int
+
+@c("fs_stream *fs_stream_new(void)")
+stream() -> Stream
+
+@c(type: "fs_holder *", release: "fs_holder_free")
+class Holder
+  @c("void fs_holder_write(fs_holder *self, int n)")
+  write(n: int)
+
+@c("fs_holder *fs_holder_new(fs_stream *s)", keeps: "s")
+holderOf(s: Stream) -> Holder
+
+@c("int fs_made(void)")
+made() -> int
+
+@c("int fs_freed(void)")
+freed() -> int
+
+@c("int fs_finishes(void)")
+finishes() -> int
+
+@c("int fs_calls(void)")
+calls() -> int
+
+@c("int fs_answers(void)")
+answers() -> int
+
+@c("int fs_faults(void)")
+faults() -> int
+
+// What the write function was handed, kept as text, and what it answers C.
+took(got: Buffer[string], n: int) -> int
+  got.append(s"w$n")
+  n + 1
+
+show(what: string, got: Buffer[string]) =
+  println(s"$what: ${got.toVector} finishes ${finishes()} calls ${calls()} answers ${answers()} freed ${freed()}")
+
+// Closed: the stream is finished once, its write function run with what was written, and again as
+// the stream is freed; closing it again does nothing.
+closed()
+  val got = Buffer[string]()
+  val s = stream()
+  s.onWrite(n -> took(got, n))
+  s.write(3)
+  s.write(4)
+  s.close()
+  show("closed", got)
+  s.close()
+  show("closed again", got)
+
+// A stream keeping no function is not finished by `forget:`.
+keepingNothing()
+  val got = Buffer[string]()
+  val s = stream()
+  s.write(2)
+  s.close()
+  show("keeping no function", got)
+
+// Two functions kept: one call stops both.
+twoFunctions()
+  val got = Buffer[string]()
+  val s = stream()
+  s.onWrite(n -> took(got, n))
+  s.onDone(total -> got.append(s"done $total"))
+  s.write(5)
+  s.close()
+  show("two functions", got)
+
+// Finished by the program first: `close()` finishes it again, which calls nothing.
+finishedFirst()
+  val got = Buffer[string]()
+  val s = stream()
+  s.onWrite(n -> took(got, n))
+  s.write(6)
+  println(s.finish())
+  show("finished by the program", got)
+  s.close()
+  show("then closed", got)
+
+// Kept by a holder: finished at its own `close()`, where its function runs; freed when the holder
+// lets go, where C's last call of the function is muted.
+kept()
+  val got = Buffer[string]()
+  val s = stream()
+  s.onWrite(n -> took(got, n))
+  val h = holderOf(s)
+  h.write(9)
+  s.close()
+  show("closed, its holder open", got)
+  h.write(1)
+  h.close()
+  show("holder closed", got)
+
+// Dropped unclosed, with something written.
+dropped(got: Buffer[string], i: int)
+  val s = stream()
+  s.onWrite(n -> took(got, n))
+  if i % 2 == 0 then s.onDone(total -> got.append(s"done $total"))
+  s.write(1)
+
+// Allocates until everything made has been freed, or gives up after a bound.
+settle() -> bool
+  var n = 0
+  while freed() < made() && n < 1000000
+    val v = [n, n + 1]
+    n += v(1) - v(0)
+  freed() == made()
+
+main()
+  closed()
+  keepingNothing()
+  twoFunctions()
+  finishedFirst()
+  kept()
+  val got = Buffer[string]()
+  for i in 0 ..< 100
+    dropped(got, i)
+  println(settle())
+  show("collected", got)
+  println(faults())
