@@ -1,0 +1,210 @@
+// expect: exit 0
+// stderr: actor numbers vary
+// A request's failure observers, registered with `onFailed`: a middleware's gauge brought down and
+// its counter right where the handler it covers traps; a server whose requests register nothing
+// answering as it always did; three nested observers run innermost first, each seeing the response
+// the ones inside it decided; a response replaced, with a header an outer observer adds kept and
+// one an inner observer added lost to an outer replacement; what an observer is told of the failure,
+// the request as the server read it whatever copy registered; an observer that traps, and one whose
+// answer cannot be written, passed over, the others run; registrations dropped once their request is
+// answered, the next request on the connection beginning with none; a request the server answers
+// itself with no trap telling no observer; the metrics counting the status the observers decided;
+// and a request made without a server registering nothing.
+import avin.io.IoError
+import avin.net.{TcpServer, TcpStream}
+import avin.net.http
+import avin.net.http.{FailureObserver, Handler, Response, Route, Router, ServerMetrics, ServerRequest}
+import avin.threads.{Atomic, sleep}
+import avin.time
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// Everything the server sends for `text` until it closes the connection.
+exchange(server: TcpServer, text: string) -> string
+  val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(c.setTimeout(time.seconds(10)))
+  ok(c.writeText(text))
+  val got = string.fromUtf8Lossy(ok(c.readAll())).replace("\r\n", "|")
+  _ = c.close()
+  got
+
+get(server: TcpServer, target: string) -> string = exchange(
+  server,
+  s"GET $target HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+)
+
+served(handler: Handler) -> TcpServer = ok(http.serve("127.0.0.1", 0, handler, date = false))
+
+app(request: ServerRequest) -> Response = request.path match
+  "/boom" -> fail("boom")
+  _ -> Response.text(200, "fine")
+
+// The middleware of the report: a gauge of the requests inside it, and a counter of the failed.
+counted(inside: Atomic[int], failures: Atomic[int], next: Handler) -> Handler = request ->
+  inside.add(1)
+  defer inside.add(-1)
+  request.onFailed((_, response) ->
+    inside.add(-1)
+    failures.add(1)
+    response)
+  next(request)
+
+// A middleware whose observer notes what it was given and marks the response with its name.
+named(name: string, notes: Atomic[Vector[string]], next: Handler) -> Handler = request ->
+  request.onFailed((_, response) ->
+    val marks = response.headers.filter(h -> h.0.startsWith("X-")).map(h -> h.0).mkString(",")
+    notes.update(v -> v :+ s"$name: ${response.status} [$marks]")
+    response.withHeader(s"X-$name", "seen"))
+  next(request)
+
+// A middleware whose observer answers a response of its own.
+replacing(notes: Atomic[Vector[string]], next: Handler) -> Handler = request ->
+  request.onFailed((failure, _) ->
+    notes.update(v -> v :+ "replaced")
+    Response.json(503, s"{\"error\": \"${failure.reason.split(" at ")(0)}\"}").withHeader("X-Replaced", "yes"))
+  next(request)
+
+// A middleware whose observer is `observer`.
+observing(observer: FailureObserver, next: Handler) -> Handler = request ->
+  request.onFailed(observer)
+  next(request)
+
+taken(notes: Atomic[Vector[string]]) -> string = notes.swap(Vector.empty[string]()).mkString("; ")
+
+main()
+  // The report: the gauge is back to zero after a trap, and the failure counted once.
+  val inside = Atomic(0)
+  val failures = Atomic(0)
+  val gauged = served(counted(inside, failures, app))
+  println(get(gauged, "/fine"))
+  println(s"inside ${inside.load()} failures ${failures.load()}")
+  val observedAnswer = get(gauged, "/boom")
+  println(observedAnswer)
+  println(s"inside ${inside.load()} failures ${failures.load()}")
+  // Many, one after another: none leaks.
+  for _ in 0 ..< 20
+    _ = get(gauged, "/boom")
+  println(s"inside ${inside.load()} failures ${failures.load()}")
+  gauged.shutdown()
+
+  // Nothing registered: the server's `500`, as it always was, which an observer that answers the
+  // response it was given leaves as it is.
+  val plain = served(app)
+  val plainAnswer = get(plain, "/boom")
+  println(plainAnswer)
+  println(s"the same bytes: ${plainAnswer == observedAnswer}")
+  plain.shutdown()
+
+  // Three nested: innermost first, each seeing the marks of those inside it.
+  val notes = Atomic(Vector.empty[string]())
+  val nested = served(named("outer", notes, named("middle", notes, named("inner", notes, app))))
+  println(get(nested, "/boom"))
+  println(taken(notes))
+  println(get(nested, "/fine"))
+  println(s"no trap, no observer: [${taken(notes)}]")
+  nested.shutdown()
+
+  // A response replaced by an inner observer: the outer one's header is on it.
+  val inner = served(named("outer", notes, replacing(notes, named("inner", notes, app))))
+  println(get(inner, "/boom"))
+  println(taken(notes))
+  inner.shutdown()
+  // Replaced by the outermost: what the inner ones added is gone.
+  val outer = served(replacing(notes, named("middle", notes, named("inner", notes, app))))
+  println(get(outer, "/boom"))
+  println(taken(notes))
+  outer.shutdown()
+
+  // What an observer is told: the trap's message and the request as the server read it, though the
+  // copy that registered had another address, another header and a value; and a registration made
+  // by a route's handler, on the copy its router made.
+  val told: FailureObserver = (failure, response) ->
+    val r = failure.request
+    notes.update(v ->
+      v :+ s"${failure.reason.split(" at ")(0)} | ${r.method} ${r.target} ${r.path} ${r.version} | ${r.remote} | ${r.header("X-Asked")} ${r.header("X-Added")} | body ${r.body.length} | answerable ${failure.answerable} streaming ${failure.streaming}")
+    response
+  val rewriting: Handler = request ->
+    observing(told, app)(request.withRemote(Some("203.0.113.9")).withHeaderReplaced("X-Added", "later").withValue(7))
+  val rewritten = served(rewriting)
+  _ = exchange(rewritten, "POST /boom?x=1 HTTP/1.1\r\nHost: t\r\nX-Asked: yes\r\nContent-Length: 3\r\n\r\nabc")
+  println(taken(notes))
+  rewritten.shutdown()
+  val item: Handler = request ->
+    request.onFailed((_, response) -> response.withHeader("X-Item", "routed"))
+    fail(s"no item ${request.params}")
+  val router = Router([Route.get("/items/:id", item)])
+  val routed = served(router.handle)
+  println(get(routed, "/items/4"))
+  routed.shutdown()
+
+  // An observer that traps is reported and passed over, the response as it stood going on to the
+  // next; so is one whose answer the server cannot write.
+  val trapping: FailureObserver = (_, _) -> fail("the observer gave up")
+  val unwritable: FailureObserver = (_, response) -> Response(99, "Odd", response.headers, response.body)
+  val guarded = served(
+    named(
+      "outer",
+      notes,
+      observing(trapping, named("middle", notes, observing(unwritable, named("inner", notes, app))))
+    )
+  )
+  println(get(guarded, "/boom"))
+  println(taken(notes))
+  // Every observer trapping: the server's own answer.
+  val hopeless = served(observing(trapping, observing(trapping, app)))
+  println(get(hopeless, "/boom"))
+  hopeless.shutdown()
+  guarded.shutdown()
+
+  // Two requests on one connection: the first registers and is answered, the second traps having
+  // registered nothing, and the first's observer is not told.
+  val once: Handler = request ->
+    if request.path == "/fine" then request.onFailed((_, response) ->
+      notes.update(v -> v :+ "the first request's observer")
+      response.withHeader("X-Leaked", "yes"))
+    app(request)
+  val kept = served(once)
+  println(exchange(kept, "GET /fine HTTP/1.1\r\nHost: t\r\n\r\nGET /boom HTTP/1.1\r\nHost: t\r\n\r\n"))
+  println(s"told: [${taken(notes)}]")
+  // And the second registering too: only its own.
+  val both = served(named("each", notes, app))
+  println(exchange(both, "GET /fine HTTP/1.1\r\nHost: t\r\n\r\nGET /boom HTTP/1.1\r\nHost: t\r\n\r\n"))
+  println(taken(notes))
+  both.shutdown()
+  kept.shutdown()
+
+  // No trap, no failure: a client gone before its answer, and a request the server refuses itself,
+  // tell no observer.
+  val slow: Handler = request ->
+    sleep(time.millis(50))
+    app(request)
+  val quiet = ok(http.serve("127.0.0.1", 0, named("quiet", notes, slow), date = false, maxBodyBytes = 4))
+  val gone = ok(TcpStream.connect("127.0.0.1", quiet.port()))
+  ok(gone.writeText("GET /fine HTTP/1.1\r\nHost: t\r\n\r\n"))
+  _ = gone.close()
+  println(exchange(quiet, "POST /fine HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\n0123456789"))
+  println(get(quiet, "/fine"))
+  quiet.shutdown()
+  println(s"told: [${taken(notes)}]")
+
+  // The metrics count the status the observers decided, and the request is no longer in flight.
+  val metrics = ServerMetrics()
+  val measured = ok(
+    http.serve("127.0.0.1", 0, replacing(notes, app), date = false, metrics = Some(metrics))
+  )
+  println(get(measured, "/boom"))
+  println(get(measured, "/fine"))
+  measured.shutdown()
+  println(s"in flight ${metrics.inFlight}")
+  for line in metrics.render.split("\n")
+    if line.startsWith("http_server_requests_total") then println(line)
+  _ = taken(notes)
+
+  // Without a server there is no handling to trap: nothing is registered, and nothing is told.
+  val alone = ServerRequest("GET", "/")
+  alone.onFailed((_, response) ->
+    notes.update(v -> v :+ "alone")
+    response)
+  println(s"alone: [${taken(notes)}]")
