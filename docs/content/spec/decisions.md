@@ -15272,6 +15272,65 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   assembling is milliseconds, and one table keeps the lookup a single binary search; (7) following
   symbolic links that stay inside the package — a checkout on a machine without them holds
   different bytes. Review with the user.
+- Settled on the user's delegation 2026-12-12 (branch `c-kept-handles`): **`close()` on a C handle
+  another handle keeps as its Avin object closes it to the program and gives nothing back; the C
+  object goes back when the last keeper lets go, after that keeper's own**
+  ([handles](/spec/c-bindings/#closing-a-handle-another-keeps)). *Why*: it was a use after free. A
+  holder with `attach:` (a Cairo font face over a FreeType face), and a holder of a handle with no
+  `retain`, keep the Avin object only, so the kept handle's `close()` freed the C object under the
+  keeper, whose next use died with signal 11. A keeper is a holder's handle, until it has given its
+  own object back, or the record `attach:` gave C, until C's destroy on whichever thread; each is
+  counted in a cell off the heap, and the handle's give-back (its `release`, the C references it
+  holds, its record) is handed to the cell and run by the last keeper's letting go; its `forget:`
+  runs at the `close()`.
+  The closed handle goes on holding the Avin objects it keeps until it is collected. A `shared`
+  handle waits for its calls in flight first, then for its keepers. A handle with a `retain` kept
+  by a holder with no `attach:` was already held by a C reference, and is unchanged. **The
+  collector's finalizer waits for no keeper**: an object it frees is one no live holder reaches,
+  so handles that keep each other, closed or not, are given back once unreachable, in the
+  collector's order, as before. **A keeper the handle itself keeps from the collector through
+  `kept:` is waited for by nobody**: a branch its root keeps, which keeps the root by `kept:`,
+  is given back at its `close()`, since the root could never be collected while the branch waited;
+  and a handle a `kept:` names still gives back at its own `close()`, its holder's `release` told
+  by the null name, as settled before. *Alternatives weighed*: (1) stopping the program at the
+  `close()` of a kept handle — sound, but a program closing a face it has handed to Cairo is
+  doing nothing wrong, and whether it stops would depend on what C still holds; (2) taking a C
+  reference through `retain` for the record — covers only classes with a `retain`, and leaves the
+  same fault for the rest; (3) the finalizer waiting for keepers too, which would order every
+  collection (holder first) but never gives back handles that keep each other. The handle object
+  grows from six words (seven when `shared`) to eight. Review with the user: whether a handle a
+  `kept:` names should wait as well, instead of answering null to its holder's `release` — libssh2's
+  `libssh2_session_free` frees the channels, so there the null is right, but a channel used after
+  its session's `close()` is still C's to fault. Tests: `tests/programs/run/c_kept_handle_closed`
+  (every keeping form, both orders, twice, two keepers, a chain, threads, cycles, collection),
+  `c_kept_handle_closed_trap`, and the glue in `cbinding_tests.sysl`.
+- Settled on the user's delegation 2026-12-12 (branch `c-kept-handles`): **`forget:` may be a C
+  expression in `self` alone, one call that stops every function the handle keeps**
+  ([callbacks](/spec/c-bindings/#callbacks)). *Why*: Cairo's only way to stop a stream surface's
+  write function is `cairo_surface_finish(self)`, which takes no `userdata`, and the checker
+  refused it; the cairo package could bind no stream surface. It runs once, before `release`, where
+  the handle keeps a function not yet forgotten, and not where it keeps none; an expression naming
+  neither `self` nor `userdata` is still refused. *Alternative*: requiring `userdata` and having
+  the binding write `((void)userdata, cairo_surface_finish(self))` — it would finish the surface
+  once for each function, and says nothing true.
+- Settled on the user's delegation 2026-12-12 (branch `c-kept-handles`): **`forget:` runs at
+  `close()`, where the functions it makes C call run; given back anywhere else, a handle's
+  functions are muted first** ([callbacks](/spec/c-bindings/#callbacks)). Finishing a stream calls
+  its write function, so `forget:` and `release` may call back. At `close()` that is an ordinary
+  callback in the program's own call. A finalizer runs with every thread stopped and can run no
+  Avin code, and a keeper's letting go may be C's destroy on a thread of its own: there each record
+  the handle keeps is muted, and the trampoline of a muted record answers zero without entering the
+  runtime. `forget:` runs at the `close()` even of a handle another keeps, so the program's
+  `close()` always delivers what finishing delivers, and each function is forgotten once.
+  *Alternatives weighed*: (1) stopping the program when C calls back during a finalizer — a
+  collection would then end a program for forgetting a `close()`, at a moment it does not choose;
+  (2) not running `forget:` in a finalizer — C would keep a pointer to a freed record; (3) putting
+  finalized handles on a queue the program's threads drain, where callbacks could run — it delays
+  every release behind a thread that may never reach a safe place, for the sake of handles the
+  program forgot. Review with the user: a stream surface collected unclosed silently loses the tail
+  of its document; a warning on standard error at that moment is the alternative to silence. Tests:
+  `tests/programs/run/c_forget_whole_object`, `tests/reject/c_callback_keeps.avin`, and the glue in
+  `cbinding_tests.sysl`.
 - Settled on the user's delegation 2026-12-11 (branch `safepoints`): **every construct of compiled
   code that can run unboundedly reaches a poll, and what cannot be sliced is named in the
   chapter** ([threads](/spec/threads/#lightweight-threads)). An audit found the polls complete: code

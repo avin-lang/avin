@@ -1,0 +1,338 @@
+// expect: exit 0
+// A handle another handle keeps as its Avin object may be closed by the program while its keeper
+// lives: `close()` then closes the handle and gives nothing back, and the C object goes back when
+// the last keeper lets go, after that keeper's own. The C library here marks what is given back,
+// counts every use of an object after that as a fault, and logs the order objects went back in.
+// Every keeping form: a binding answering the holder, a method's receiver, a holder with `attach:`
+// (over a handle with no `retain`, and with one, as a Cairo font face keeps a FreeType face), a
+// function C keeps, and a handle C takes; closed before and after its keeper, twice, by two keepers,
+// down a chain, from other threads for a `shared` handle, in a cycle, and dropped unclosed. The
+// corpus runs this with the collector at every allocation, at -O0 and -O2.
+import avin.threads.spawn
+
+@c(type: "kh_thing *", release: "kh_thing_free", forget: "kh_thing_forget")
+class Thing
+  @c("int kh_thing_value(kh_thing *self)")
+  value() -> int
+
+  @c(
+      "void kh_thing_listen(kh_thing *self, void (*listener)(userdata void *ud, int value), userdata void *ud)",
+      keeps: "listener"
+  )
+  listen(listener: int -> unit)
+
+@c("kh_thing *kh_thing_new(int id)")
+thing(id: int) -> Thing
+
+@c(type: "kh_counted *", release: "kh_counted_unref", retain: "kh_counted_ref")
+class Counted
+  @c("int kh_counted_value(kh_counted *self)")
+  value() -> int
+
+@c("kh_counted *kh_counted_new(int id)")
+counted(id: int) -> Counted
+
+@c(type: "kh_pool *", release: "kh_pool_free", shared)
+class Pool
+  @c("int kh_pool_value(kh_pool *self)")
+  value() -> int
+
+@c("kh_pool *kh_pool_new(int id)")
+pool(id: int) -> Pool
+
+@c(type: "kh_holder *", release: "kh_holder_free")
+class Holder
+  @c("void kh_holder_set(kh_holder *self, kh_thing *t)", keeps: "t")
+  set(t: Thing)
+
+  @c("void kh_holder_set_counted(kh_holder *self, kh_counted *c)", keeps: "c")
+  setCounted(c: Counted)
+
+  @c("void kh_holder_set_pool(kh_holder *self, kh_pool *p)", keeps: "p")
+  setPool(p: Pool)
+
+  @c("void kh_holder_set_box(kh_holder *self, kh_box *b)", keeps: "b")
+  setBox(b: Box)
+
+  @c("void kh_holder_take(kh_holder *self, kh_thing *t)", consumes: "t")
+  take(t: Thing)
+
+  @c("int kh_holder_sum(kh_holder *self)")
+  sum() -> int
+
+  @c("int kh_holder_poke(kh_holder *self, int value)")
+  poke(value: int) -> int
+
+@c("kh_holder *kh_holder_new(int id, kh_thing *t)", keeps: "t")
+holderOf(id: int, t: Option[Thing]) -> Holder
+
+@c(type: "kh_box *", release: "kh_box_free")
+class Box
+  @c("int kh_box_sum(kh_box *self)")
+  sum() -> int
+
+@c("kh_box *kh_box_new(int id, kh_holder *h)", keeps: "h")
+boxOf(id: int, h: Holder) -> Box
+
+@c(
+    type: "kh_owner *",
+    release: "kh_owner_unref",
+    retain: "kh_owner_ref",
+    attach: "kh_owner_set_user_data(self, key, data, destroy)",
+    key: "kh_key"
+)
+class Owner
+  @c("int kh_owner_sum(kh_owner *self)")
+  sum() -> int
+
+@c("kh_owner *kh_owner_new(int id, kh_thing *t)", keeps: "t")
+ownerOf(id: int, t: Thing) -> Owner
+
+@c("kh_owner *kh_owner_new_counted(int id, kh_counted *c)", keeps: "c")
+ownerOfCounted(id: int, c: Counted) -> Owner
+
+@c("void kh_hold(kh_owner *o)")
+hold(o: Owner)
+
+@c("void kh_let_go(int threaded)")
+letGo(threaded: int)
+
+@c("int kh_made(void)")
+made() -> int
+
+@c("int kh_freed(void)")
+freed() -> int
+
+@c("int kh_faults(void)")
+faults() -> int
+
+@c("const char *kh_log(void)")
+wentBack() -> string
+
+// What went back since the last line, in order, and the faults so far.
+show(what: string) = println(s"$what: [${wentBack()}] faults ${faults()}")
+
+// A binding answering the holder: the thing closed first, twice, goes back after its holder.
+closedBeforeHolder()
+  val t = thing(1)
+  val h = holderOf(1, Some(t))
+  t.close()
+  show("thing closed, its holder open")
+  println(h.sum())
+  t.close()
+  show("closed again")
+  h.close()
+  show("holder closed")
+  t.close()
+  show("closed once more")
+
+// The holder closed first: the thing is still the program's, and goes back at its own `close()`.
+closedAfterHolder()
+  val t = thing(2)
+  val h = holderOf(2, Some(t))
+  h.close()
+  show("holder closed first")
+  println(t.value())
+  t.close()
+  show("thing closed")
+
+// A method's receiver keeps each thing it is handed; a holder of `None` keeps nothing.
+receiverKeeps()
+  val a = thing(3)
+  val b = thing(4)
+  val h = holderOf(3, None)
+  h.set(a)
+  h.set(b)
+  a.close()
+  b.close()
+  show("both closed, the receiver open")
+  println(h.sum())
+  h.close()
+  show("receiver closed")
+
+// Two holders of one thing: it goes back with the second.
+twoHolders()
+  val t = thing(5)
+  val a = holderOf(5, Some(t))
+  val b = holderOf(6, Some(t))
+  t.close()
+  a.close()
+  show("first holder closed")
+  println(b.sum())
+  b.close()
+  show("second holder closed")
+
+// A box keeps a holder that keeps a thing: each closed inside goes back after what keeps it.
+chain()
+  val t = thing(7)
+  val h = holderOf(7, Some(t))
+  val b = boxOf(7, h)
+  h.close()
+  t.close()
+  show("holder and thing closed, the box open")
+  println(b.sum())
+  b.close()
+  show("box closed")
+
+// A `shared` handle closed on other threads, once and then by eight at once, while a holder keeps it.
+sharedKept()
+  val p = pool(8)
+  val h = holderOf(8, None)
+  h.setPool(p)
+  spawn(() -> p.close()).join()
+  show("pool closed on another thread")
+  println(h.sum())
+  for t in Vector.tabulate(8, i -> spawn(() -> p.close()))
+    t.join()
+  h.close()
+  show("its holder closed")
+
+// A handle with a `retain` is kept by a C reference: its `close()` drops the program's alone.
+countedKept()
+  val c = counted(9)
+  val h = holderOf(9, None)
+  h.setCounted(c)
+  c.close()
+  show("counted closed, its holder open")
+  println(h.sum())
+  h.close()
+  show("holder closed")
+
+// A thing one holder keeps and another takes: taken, it is closed and C's to free.
+consumed()
+  val t = thing(10)
+  val a = holderOf(10, Some(t))
+  val b = holderOf(11, None)
+  b.take(t)
+  t.close()
+  show("taken and closed")
+  println(a.sum())
+  a.close()
+  show("its keeper closed")
+  b.close()
+  show("its taker closed")
+
+// A thing keeping a function, closed while a holder keeps it, forgets the function at its
+// `close()`: C calls it no more, though the thing lives on for its holder.
+callbackKept()
+  val t = thing(12)
+  var heard = 0
+  t.listen(v -> heard += v)
+  val h = holderOf(12, Some(t))
+  println(h.poke(5))
+  t.close()
+  println(h.poke(7))
+  println(heard)
+  h.close()
+  show("holder of a listening thing closed")
+
+// A holder with `attach:` keeps until C destroys its record: here at the holder's `close()`.
+attached()
+  val t = thing(13)
+  val o = ownerOf(13, t)
+  t.close()
+  show("thing closed, its owner open")
+  println(o.sum())
+  o.close()
+  show("owner closed")
+
+// The shape of a Cairo font face over a FreeType face: the kept handle has a `retain` of its own.
+attachedCounted()
+  val c = counted(14)
+  val o = ownerOfCounted(14, c)
+  c.close()
+  show("counted closed, its owner open")
+  println(o.sum())
+  o.close()
+  show("owner closed")
+
+// C holds the owner past its handle, and lets go on this thread or on one of its own.
+attachedPastTheHandle(id: int, threaded: int)
+  val t = thing(id)
+  val o = ownerOf(id, t)
+  hold(o)
+  o.close()
+  t.close()
+  show("owner and thing closed, C holding the owner")
+  letGo(threaded)
+  show("C let go")
+
+// The owner closed first, and a thing an owner and a holder both keep.
+attachedAfter()
+  val t = thing(17)
+  val o = ownerOf(17, t)
+  o.close()
+  show("owner closed first")
+  println(t.value())
+  t.close()
+  show("thing closed")
+  val u = thing(18)
+  val p = ownerOf(18, u)
+  val h = holderOf(18, Some(u))
+  u.close()
+  p.close()
+  show("owner closed, a holder left")
+  println(h.sum())
+  h.close()
+  show("holder closed")
+
+// Many rounds of each shape.
+rounds() -> int
+  var sum = 0
+  for i in 0 ..< 300
+    val t = thing(100)
+    val h = holderOf(100, Some(t))
+    val o = ownerOf(100, t)
+    t.close()
+    sum += h.sum() + o.sum()
+    if i % 2 == 0
+      h.close()
+      o.close()
+    else
+      o.close()
+      h.close()
+  sum
+
+// Dropped: a closed thing with its holder and its owner, never closed; a holder and a box keeping
+// each other, closed or not, which only the collector gives back.
+dropped(i: int)
+  val t = thing(200)
+  val h = holderOf(200, Some(t))
+  val o = ownerOf(200, t)
+  if i % 2 == 0 then t.close()
+  val k = holderOf(201, None)
+  val b = boxOf(201, k)
+  k.setBox(b)
+  if i % 3 == 0 then b.close()
+  if i % 3 == 1
+    k.close()
+    b.close()
+
+// Allocates until everything made has gone back, or gives up after a bound.
+settle() -> bool
+  var n = 0
+  while freed() < made() && n < 1000000
+    val v = [n, n + 1]
+    n += v(1) - v(0)
+  freed() == made()
+
+main()
+  closedBeforeHolder()
+  closedAfterHolder()
+  receiverKeeps()
+  twoHolders()
+  chain()
+  sharedKept()
+  countedKept()
+  consumed()
+  callbackKept()
+  attached()
+  attachedCounted()
+  attachedPastTheHandle(15, 0)
+  attachedPastTheHandle(16, 1)
+  attachedAfter()
+  println(rounds())
+  println(s"${made() - freed()} left, faults ${faults()}")
+  for i in 0 ..< 200
+    dropped(i)
+  println(settle())
