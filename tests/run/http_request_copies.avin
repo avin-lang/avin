@@ -1,0 +1,142 @@
+// expect: exit 0
+// Every member of `ServerRequest` that answers a changed copy changes what it names and leaves the
+// rest of the request as it was: its method, target, headers, body, version, parameters, client's
+// address, route, server, carried values, the connection a streamed body is read from, and the
+// decoding `withBodyDecoded` asked for. Each member is a case of its own, on a request a real server
+// read, once with its body held and once with it streamed; the first case, `none`, changes nothing
+// and shows the request the others start from. `withBody` alone gives up more than it names: the
+// body is then held, so the connection and the decoding go with the old one.
+import avin.compress.{Gzip, gzip}
+import avin.io.IoError
+import avin.net.{TcpServer, TcpStream}
+import avin.net.http
+import avin.net.http.{Response, Route, Router, ServerRequest}
+import avin.threads.Promise
+import avin.time
+
+data Tag(name: string)
+
+data Other(name: string)
+
+val plain = "the body, as the client wrote it before it was compressed"
+
+// The body on the wire.
+packed() -> Array[byte] = gzip(plain.utf8)
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+val members = [
+  "none", "withParams", "routed", "withHeaderReplaced", "withoutHeader", "withHeaderRemoved", "withBody",
+  "withBodyDecoded", "withRemote", "withValue"
+]
+
+// The request the case of `member` starts from: the one the server read and the router bound,
+// carrying a value and, but where the member is the one that asks for it, a decoding.
+startOf(member: string, arrived: ServerRequest) -> ServerRequest =
+  val carrying = arrived.withValue(Tag("carried"))
+  if member == "withBodyDecoded" then carrying else carrying.withBodyDecoded(Gzip)
+
+// The copy the member answers.
+changed(member: string, r: ServerRequest) -> ServerRequest = member match
+  "withParams" -> r.withParams([("id", "bound")])
+  "routed" -> r.routed("/other/:id", [("id", "bound")])
+  "withHeaderReplaced" -> r.withHeaderReplaced("X-A", "replaced")
+  "withoutHeader" -> r.withoutHeader("x-a")
+  "withHeaderRemoved" -> r.withHeaderRemoved("x-a")
+  "withBody" -> r.withBody("new".utf8)
+  "withBodyDecoded" -> r.withBodyDecoded(Gzip)
+  "withRemote" -> r.withRemote(Some("203.0.113.9"))
+  "withValue" -> r.withValue(Other("second"))
+  _ -> r
+
+// The body the request holds.
+held(r: ServerRequest) -> string =
+  if r.body.length == 0 then "empty"
+  else if r.text == string.fromUtf8Lossy(packed()) then "as sent"
+  else s"`${r.text}`"
+
+// What can be read of a request without reading its body or stopping its server.
+fields(r: ServerRequest) -> Vector[(string, string)] = [
+  ("method", r.method),
+  ("target", r.target),
+  ("headers", s"${r.headers}"),
+  ("body", held(r)),
+  ("version", r.version),
+  ("params", s"${r.params}"),
+  ("remote", s"${r.remote}"),
+  ("route", s"${r.route}"),
+  ("values", s"${r.value[Tag]()} ${r.value[Other]()}"),
+  ("source", if r.bodyStreamed then "the connection" else "none")
+]
+
+// The decoding, as reading the body shows it: `gzip` where what is read is what the client
+// compressed, `none` where the body is read as it is.
+decodingOf(r: ServerRequest) -> string = r.bodyReader().readAll() match
+  Ok(read) -> if string.fromUtf8Lossy(read) == plain then "gzip" else "none"
+  Err(e) -> s"failed (${e.message})"
+
+// Answers what the member changed: every field of the copy that is not the starting request's, or
+// for `none` every field. The body is read through the copy alone, the readers of a request and of
+// its copies sharing one body, and the server is stopped by the handler to learn whether the copy
+// knows it, so each case has a server of its own.
+report(member: string, arrived: ServerRequest, serving: Promise[TcpServer]) -> Response
+  val start = startOf(member, arrived)
+  val copy = changed(member, start)
+  val startDecoding = if member == "withBodyDecoded" then "none" else "gzip"
+  val before = fields(start) ++ [("server", "known"), ("decoding", startDecoding)]
+  val decoding = decodingOf(copy)
+  serving.future.await().stop()
+  val server = if copy.isStopping() then "known" else "lost"
+  val after = fields(copy) ++ [("server", server), ("decoding", decoding)]
+  val lines = Buffer[string]()
+  for i in 0 ..< after.length
+    val (name, now) = after(i)
+    val was = before(i).1
+    if member == "none" then lines.addOne(s"  $name: $now")
+    else if now != was then lines.addOne(s"  $name: $was => $now")
+  Response.text(200, lines.toVector.mkString("\n"))
+
+// Sends `head` and `body` on a connection of its own and answers what the server sends back.
+exchange(server: TcpServer, head: string, body: Array[byte]) -> string
+  val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(c.setTimeout(time.seconds(5)))
+  _ = c.writeText(head)
+  _ = c.write(body)
+  val out = Buffer[byte]()
+  loop
+    c.read(65536) match
+      Ok(got) ->
+        if got.length == 0 then break
+        out.addAll(got)
+      Err(_) -> break
+  val all = string.fromUtf8Lossy(out.toArray())
+  val line = all.slice(0, all.indexOf("\r\n"))
+  s"$line\n${all.slice(all.indexOf("\r\n\r\n") + 4, all.byteLength)}"
+
+val common = "POST /c/7?q=1 HTTP/1.1\r\nHost: t\r\nX-A: 1\r\nx-a: 2\r\nX-B: 3\r\nConnection: close\r\n"
+
+// One case: a server whose only route hands the request to `report`, and one request to it.
+run(member: string, streamed: bool)
+  val serving = Promise[TcpServer]()
+  val route = Route.post("/c/:id", r -> report(member, r, serving))
+  val router = Router([if streamed then route.streaming() else route])
+  val server = ok(http.serve("127.0.0.1", 0, router.handle, date = false, streamsBody = router.streamsBody))
+  serving.complete(server)
+  val sent = packed()
+  val answer =
+    if streamed
+      val framed = Buffer[byte]()
+      framed.addAll(s"${sent.length.toRadix(16)}\r\n".utf8)
+      framed.addAll(sent)
+      framed.addAll("\r\n0\r\n\r\n".utf8)
+      exchange(server, common + "Transfer-Encoding: chunked\r\n\r\n", framed.toArray())
+    else exchange(server, common + s"Content-Length: ${sent.length}\r\n\r\n", sent)
+  println(s"$member, body ${if streamed then "streamed" else "held"}: $answer")
+  server.shutdown()
+
+main()
+  for member in members
+    run(member, false)
+    run(member, true)
