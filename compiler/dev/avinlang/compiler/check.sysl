@@ -954,7 +954,8 @@ const CoreModule: string = "avin"
 
 /** What begins the name code the compiler writes gives a core library declaration. No source spells
  * a name holding `::`, so `core_path(name)` reaches the core library's `name` whatever the file's own
- * declarations, imports and type parameters call `name`. */
+ * declarations, imports and type parameters call `name`, and whether or not it is `private`: the
+ * code a `select` or an actor is read into names what the core library keeps to itself. */
 const CorePrefix: string = "avin::"
 
 /** The name by which compiler-written code refers to the core library's declaration `name`. */
@@ -1419,6 +1420,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     check_lazy_field_cycles(&c)
     check_local_lazy_cycles(&c)
     check_givens(&c)
+    check_exposure(&c)
     val init = initializer(&c, initialization_order(&c, direct), testing)
     // A program without `main` is told so in its last file.
     var main_unit = given - 1
@@ -4723,18 +4725,25 @@ is_reference(t: &Type) -> bool = *t match
         true
     _ -> false
 
-/** Whether a field may be used from the code being checked: a public one, or a private one from
- * code of the class that declares it or of its companion. */
-field_visible(c: *Checker, f: FieldSymbol) -> bool = f.public || inside_class(c, f.owner)
+/** Whether the code being checked belongs to module `module_name`, so it may use what the module
+ * declares `private`: a declaration, or a member of one of its types. */
+in_module(c: *Checker, module_name: string) -> bool = c.files[unit_of(c)].module_name == module_name
 
-/** Whether a method may be called from the code being checked. */
+/** Whether a field may be used from the code being checked: a public one, or a private one from
+ * code of the module of the class that declares it. The class's own code is its module's wherever
+ * it is checked: the body of a derive template made for the class is checked in the template's
+ * file. */
+field_visible(c: *Checker, f: FieldSymbol) -> bool = f.public || in_module(c, c.classes[f.owner].module_name) || inside_class(c, f.owner)
+
+/** Whether a method may be called from the code being checked: a public one, or a private one from
+ * code of the module that declares it. A private method an impl adds is private to the impl's
+ * module, an extension's included. */
 private method_visible(c: *Checker, m: usize) -> bool
-    if c.symbols[m].public then return true
-    // A private method an impl adds to a trait is called from the methods impls add to that trait.
-    // One an impl adds to a type built from its parameters is private to the type's own impls.
-    // A private method of an extension is private to the extension's module.
+    if c.symbols[m].public || in_module(c, c.symbols[m].module_name) then return true
+    // Code made for a type from a derive template is the type's own, though it is checked in the
+    // template's file: it calls the private methods of the type and of the impls adding to it.
     if trait_method_of(c, m) is Some(tm)
-        if tm.extension then return c.files[unit_of(c)].module_name == c.symbols[m].module_name
+        if tm.extension then return false
         if tm.on_trait
             return trait_method_of(c, c.body.root) match
                 Some(here) -> here.on_trait && here.trait_id == tm.trait_id
@@ -4744,6 +4753,11 @@ private method_visible(c: *Checker, m: usize) -> bool
         None -> c.symbols[m].receiver match
             Some(t) -> inside_impl(c, t)
             None -> false
+
+/** What is said of the private member `name` of the type named `owner`, which module `module_name`
+ * declares, where code of another module uses it. */
+private private_member_message(name: string, owner: string, module_name: string) -> string =
+    s"`$name` of `$owner` is private to ${module_label(module_name)}"
 
 /** Whether the code being checked is a method an impl adds to the data or built-in type of `t`, or
  * code of a data type's companion object, so it may call that type's private methods. */
@@ -5579,7 +5593,7 @@ private refuse_private_trait_method(c: *Checker, at: Span, t: &Type, name: strin
             return true
         if method_visible(c, m) then continue
         if tm.extension then c.note(unit_of(c), at, s"`$name` is private to $home, whose impl adds it to `${impls_owner(c, m)}`")
-        else c.note(unit_of(c), at, s"`$name` is private to the impls of `${impls_owner(c, m)}`")
+        else c.note(unit_of(c), at, private_member_message(name, impls_owner(c, m), c.symbols[m].module_name))
         return true
     false
 
@@ -14877,14 +14891,16 @@ private lookup_functions(c: *Checker, name: string) -> Buf[usize]
     top_level_functions(c, unit_of(c), name)
 
 // The top-level functions a bare name refers to in a file: those of the module it resolves to, and
-// of another module only the public ones.
+// of another module only the public ones. A name the compiler wrote (`core_path`) is not held to
+// visibility: the code a `select` or an actor is read into calls the core library's private
+// functions, which no name a program can spell reaches.
 private top_level_functions(c: *Checker, unit: usize, name: string) -> Buf[usize]
     var found: Buf[usize] = buf()
     val key = resolve_name(c, unit, name)
     val ids = c.scope.get(key) match
         Some(ids) -> ids
         None -> return found
-    if key == qualified(c.files[unit].module_name, name) then return ids
+    if key == qualified(c.files[unit].module_name, name) || name.starts_with(CorePrefix) then return ids
     for id in ids
         if c.symbols[id].public then found.push(id)
     found
@@ -16201,8 +16217,8 @@ private member_method_value(c: *Checker, at: Span, object: &TExpr, m: usize, exp
     if !method_visible(c, m)
         val name = c.symbols[m].decl.name
         c.symbols[m].owner_class match
-            Some(k) -> c.note(unit_of(c), at, s"`$name` is private to `${c.classes[k].name}`")
-            None -> c.note(unit_of(c), at, s"`$name` is private to the impls of `${impls_owner(c, m)}`")
+            Some(k) -> c.note(unit_of(c), at, private_member_message(name, c.classes[k].name, c.symbols[m].module_name))
+            None -> c.note(unit_of(c), at, private_member_message(name, impls_owner(c, m), c.symbols[m].module_name))
         return TExpr(at, ErrorType, UnitConst)
     method_value(c, at, object, m, explicit, expected)
 
@@ -16745,7 +16761,7 @@ private class_member_value(c: *Checker, at: Span, object: &TExpr, k: usize, name
     val cls = c.classes[k]
     if class_field(c, k, name) is Some(i)
         if !field_visible(c, cls.fields[i])
-            c.note(unit_of(c), at, s"`$name` is private to `${c.classes[cls.fields[i].owner].name}`")
+            c.note(unit_of(c), at, private_member_message(name, c.classes[cls.fields[i].owner].name, c.classes[cls.fields[i].owner].module_name))
             return TExpr(at, ErrorType, UnitConst)
         return field_read(c, at, at, object, k, i, is_self(c, object))
     if trait_field_named(c, k, name) is Some(m) then return trait_field_read(c, at, object, m, expected)
@@ -16870,7 +16886,7 @@ private find_forward(c: *Checker, t: &Type, name: string, depth: usize, at: Opti
     NoForward
 
 /** Export `f`, where the code being checked may use it: a public one anywhere, a private one in its
- * own type's code. */
+ * type's module. */
 private forward_admitted(c: *Checker, f: usize, name: string, at: Option[Span]) -> ForwardFound
     val fw = c.forwards[f]
     if fw.decl.public then return Through(f)
@@ -16878,10 +16894,10 @@ private forward_admitted(c: *Checker, f: usize, name: string, at: Option[Span]) 
         Some(s) -> s
         None -> return NoForward
     var inside = false
-    if fw.class_id is Some(k) then inside = inside_class(c, k)
-    if fw.data_id is Some(id) then inside = inside_impl(c, own_type(c.data[id], id))
+    if fw.class_id is Some(k) then inside = in_module(c, c.classes[k].module_name) || inside_class(c, k)
+    if fw.data_id is Some(id) then inside = in_module(c, c.data[id].module_name) || inside_impl(c, own_type(c.data[id], id))
     if inside then return Through(f)
-    c.note(unit_of(c), span, s"`$name` is exported privately by `${forward_owner_name(c, f)}`, so only its own code uses it")
+    c.note(unit_of(c), span, s"`$name` is exported privately by `${forward_owner_name(c, f)}`, so only its module uses it")
     ForwardRefused
 
 /** What export `f` reads from `object`: its field, or the call of its method of no parameter list.
@@ -16929,8 +16945,8 @@ visible_forwards(c: *Checker, t: &Type) -> Buf[usize]
             if c.forwards[f].decl.public then out.push(f)
             else
                 var inside = false
-                if c.forwards[f].class_id is Some(k) then inside = inside_class(c, k)
-                if c.forwards[f].data_id is Some(id) then inside = inside_impl(c, own_type(c.data[id], id))
+                if c.forwards[f].class_id is Some(k) then inside = in_module(c, c.classes[k].module_name) || inside_class(c, k)
+                if c.forwards[f].data_id is Some(id) then inside = in_module(c, c.data[id].module_name) || inside_impl(c, own_type(c.data[id], id))
                 if inside then out.push(f)
     out
 
@@ -17001,8 +17017,8 @@ private class_forward_via(c: *Checker, unit: usize, k: usize, x: MemberExport) -
         i -= 1
         val f = cls.fields[i]
         if f.name != x.via then continue
-        if f.owner != k && !f.public
-            c.note(unit, x.via_span, s"`${x.via}` is private to `${c.classes[f.owner].name}`, so `${cls.name}` cannot export members of it")
+        if f.owner != k && !f.public && c.classes[f.owner].module_name != cls.module_name
+            c.note(unit, x.via_span, s"${private_member_message(x.via, c.classes[f.owner].name, c.classes[f.owner].module_name)}, so `${cls.name}` cannot export members of it")
             return None
         if f.ty is None
             c.note(unit, x.via_span, s"the type of `${x.via}` is needed to export members of it; declare it, as in `val ${x.via}: Vector[int] = …`")
@@ -17041,8 +17057,8 @@ private method_forward_via(c: *Checker, unit: usize, x: MemberExport, m: usize, 
         return None
     if k is Some(own)
         if !s.public && s.owner_class != Some(own) && s.owner_class is Some(o)
-            if !is_trait(c, o)
-                c.note(unit, x.via_span, s"`${x.via}` is private to `${c.classes[o].name}`, so `${c.classes[own].name}` cannot export members of it")
+            if !is_trait(c, o) && c.classes[o].module_name != c.classes[own].module_name
+                c.note(unit, x.via_span, s"${private_member_message(x.via, c.classes[o].name, c.classes[o].module_name)}, so `${c.classes[own].name}` cannot export members of it")
                 return None
     val result = s.result match
         Some(r) -> r
@@ -17770,6 +17786,153 @@ private binding_expr(c: *Checker, e: &Expr, name: string, declared: Option[&Type
     // A binding whose value never finishes does not finish either.
     TExpr(e.span, if *typed.ty is Nothing then Nothing else Unit, Let(index, typed))
 
+/** A private type a signature mentions: its name and the module that declares it. */
+private struct PrivatePart
+    name: string
+    module_name: string
+
+/** Whether module `module_name` declares the top-level `name` private. */
+private declared_private(c: *Checker, module_name: string, name: string) -> bool = c.private_names.get(qualified(module_name, name)) is Some(_)
+
+/** The first private type `t` mentions, anywhere inside it: itself, a type argument, a tuple's or a
+ * union's member, a function type's parameter or result, by name and contextual ones included. An
+ * opaque type's representation is not mentioned: only its module sees it. */
+private private_part(c: *Checker, t: &Type) -> Option[PrivatePart]
+    *t match
+        Tuple(items) -> return private_among(c, items)
+        Function(params, result, _) ->
+            if private_among(c, params) is Some(p) then return Some(p)
+            return private_part(c, result)
+        ByName(inner) -> return private_part(c, inner)
+        Contextual(inner) -> return private_part(c, inner)
+        Data(id, _, args) ->
+            if declared_private(c, c.data[id].module_name, c.data[id].name) then return Some(PrivatePart(c.data[id].name, c.data[id].module_name))
+            return private_among(c, args)
+        Class(id, _, args) ->
+            if declared_private(c, c.classes[id].module_name, c.classes[id].name) then return Some(PrivatePart(c.classes[id].name, c.classes[id].module_name))
+            return private_among(c, args)
+        Union(members) -> return private_among(c, members)
+        Opaque(id, _, args, _) ->
+            if declared_private(c, c.aliases[id].module_name, c.aliases[id].decl.name) then return Some(PrivatePart(c.aliases[id].decl.name, c.aliases[id].module_name))
+            return private_among(c, args)
+        Constructor(body, _) -> return private_part(c, body)
+        Applied(head, args) ->
+            if private_part(c, head) is Some(p) then return Some(p)
+            return private_among(c, args)
+        _ -> return None
+
+private private_among(c: *Checker, types: Buf[&Type]) -> Option[PrivatePart]
+    for t in types
+        if private_part(c, t) is Some(p) then return Some(p)
+    None
+
+// Reports the public declaration `name` where `t`, the type of the part of its signature `place`
+// names ("its result", "its parameter `x`"), mentions a private type. `kept` is what making the
+// declaration private means for it: "`f` private".
+private refuse_exposure(c: *Checker, unit: usize, at: Span, name: string, place: string, t: &Type, kept: string) -> bool
+    val p = private_part(c, zonk(c, t)) match
+        Some(p) -> p
+        None -> return false
+    c.note(unit, at, s"`$name` is public, but $place mentions `${p.name}`, which is private to ${module_label(p.module_name)}; make `${p.name}` public or $kept")
+    true
+
+private note_exposure(c: *Checker, unit: usize, at: Span, name: string, place: string, t: &Type, kept: string)
+    if refuse_exposure(c, unit, at, name, place, t, kept) then return
+
+// A function's or method's signature: its parameters from `first` on, its result and the bounds of
+// its own type parameters, those from `own` on. One exposure is reported for a declaration.
+private check_signature_exposure(c: *Checker, id: usize, first: usize, own: usize, name: string)
+    val symbol = c.symbols[id]
+    val kept = s"`${symbol.decl.name}` private"
+    for j in first..<symbol.params.len()
+        val written = j - first
+        val span = if written < symbol.decl.params.len() then symbol.decl.params[written].span else symbol.decl.name_span
+        val pname = if j < symbol.param_names.len() then symbol.param_names[j] else "_"
+        if refuse_exposure(c, symbol.unit, span, name, s"its parameter `$pname`", symbol.params[j], kept) then return
+    val result_span = symbol.decl.result match
+        Some(r) -> r.span
+        None -> symbol.decl.name_span
+    if refuse_exposure(c, symbol.unit, result_span, name, "its result", symbol.result.unwrap_or(ErrorType), kept) then return
+    for j in own..<symbol.type_params.len()
+        val tp = symbol.type_params[j]
+        for b in bounds_at(c, symbol.type_owner, symbol.type_params, j)
+            if refuse_exposure(c, symbol.unit, tp.span, name, s"the bound of its type parameter `${tp.name}`", b, kept) then return
+        if upper_at(c, symbol.type_owner, symbol.type_params, j) is Some(u)
+            if refuse_exposure(c, symbol.unit, tp.span, name, s"the bound of its type parameter `${tp.name}`", u, kept) then return
+        if lower_at(c, symbol.type_owner, symbol.type_params, j) is Some(l)
+            if refuse_exposure(c, symbol.unit, tp.span, name, s"the lower bound of its type parameter `${tp.name}`", l, kept) then return
+
+/** A declaration is no more visible than the types of its signature: a public function, method,
+ * value, field, constructor, alias or trait member whose written or inferred type mentions a private
+ * type is refused, and so is a public class, trait or data type that extends or conforms to a
+ * private one. Another module could otherwise hold, pass on and take apart values of a type its
+ * module kept to itself. A private declaration, and a member of a private type, names what it
+ * likes, as does every body. */
+private check_exposure(c: *Checker)
+    // Top-level functions.
+    for id in 0..<c.symbols.len()
+        val symbol = c.symbols[id]
+        if !symbol.public || symbol.lambda || symbol.constructor || symbol.root is Some(_) || symbol.default_param is Some(_) then continue
+        if symbol.owner_class is Some(_) || symbol.receiver is Some(_) then continue
+        val named = c.scope.get(qualified(symbol.module_name, symbol.name)) match
+            Some(ids) -> contains_id(ids, id)
+            None -> false
+        if named then check_signature_exposure(c, id, 0, 0, symbol.name)
+    // Classes, traits and objects: what they extend and conform to, their type parameters' bounds,
+    // their constructor's parameters, their public fields and methods.
+    for k in 0..<c.classes.len()
+        val cls = c.classes[k]
+        if declared_private(c, cls.module_name, cls.name) then continue
+        val at = cls.decl.name_span
+        val kept = s"`${cls.name}` private"
+        var refused = false
+        if cls.superclass is Some(sup) then refused = refuse_exposure(c, cls.unit, at, cls.name, "its superclass", sup, kept)
+        for t in cls.traits
+            if !refused then refused = refuse_exposure(c, cls.unit, at, cls.name, s"the trait `${type_name(t)}` it conforms to", t, kept)
+        for f in cls.functions
+            if !refused then refused = refuse_exposure(c, cls.unit, at, cls.name, s"the function type `${type_name(f)}` it conforms to", f, kept)
+        for j in 0..<cls.decl.type_params.len()
+            val tp = cls.decl.type_params[j]
+            for b in bounds_at(c, class_owner(k), cls.decl.type_params, j)
+                if !refused then refused = refuse_exposure(c, cls.unit, tp.span, cls.name, s"the bound of its type parameter `${tp.name}`", b, kept)
+        for i in cls.inherited..<cls.fields.len()
+            val f = cls.fields[i]
+            if f.owner != k then continue
+            val ty = f.ty.unwrap_or(ErrorType)
+            if f.public then note_exposure(c, cls.unit, f.span, s"${cls.name}.${f.name}", "its type", ty, s"`${f.name}` private")
+            elif f.param then note_exposure(c, cls.unit, f.span, cls.name, s"its constructor's parameter `${f.name}`", ty, kept)
+        for s in cls.state
+            if s.field.public then note_exposure(c, cls.unit, s.field.span, s"${cls.name}.${s.field.name}", "its type", s.field.ty.unwrap_or(ErrorType), s"`${cls.name}` private")
+        for m in cls.methods
+            if !c.symbols[m].public || contains_id(c.trait_setters, m) || contains_id(c.field_getters, m) || contains_id(c.field_setters, m) then continue
+            check_signature_exposure(c, m, 1, cls.decl.type_params.len(), s"${cls.name}.${c.symbols[m].decl.name}")
+    // Data types: their variants' fields, the traits they conform to and the methods impls add.
+    for d in 0..<c.data.len()
+        val data = c.data[d]
+        if declared_private(c, data.module_name, data.name) then continue
+        val kept = s"`${data.name}` private"
+        var refused = false
+        for v in data.variants
+            for i in 0..<v.fields.len()
+                val fname = if i < v.field_names.len() then v.field_names[i] else "_"
+                if !refused then refused = refuse_exposure(c, data.unit, v.span, data.name, s"the field `$fname` of `${v.name}`", v.fields[i], kept)
+        for t in data.traits
+            if !refused then refused = refuse_exposure(c, data.unit, data.decl.span, data.name, s"the trait `${type_name(t)}` it conforms to", t, kept)
+        for m in data.methods
+            if c.symbols[m].public then check_signature_exposure(c, m, 1, data.decl.type_params.len(), s"${data.name}.${c.symbols[m].decl.name}")
+    // The methods impls add to built-in types.
+    for m in c.builtin_methods
+        if c.symbols[m].public then check_signature_exposure(c, m, 1, 0, c.symbols[m].decl.name)
+    // Module-level values.
+    for g in c.globals
+        if g.object is Some(_) || declared_private(c, g.module_name, g.name) then continue
+        note_exposure(c, g.unit, g.span, g.name, "its type", c.symbols[g.init].result.unwrap_or(ErrorType), s"`${g.name}` private")
+    // Type aliases: an alias is its body under another name. An opaque type's representation is its
+    // module's alone, so it may be private.
+    for a in c.aliases
+        if a.decl.opaque || a.state != 2 || declared_private(c, a.module_name, a.decl.name) then continue
+        note_exposure(c, a.unit, a.decl.name_span, a.decl.name, "its body", a.body, s"`${a.decl.name}` private")
+
 /** The givens of modules and objects, once every value's type is known: each of a type a given may
  * have, and at most one of each type at a module's top level (all its files together) and in an
  * object's body. A class, trait or actor body declares none: its context comes as `using` parameters
@@ -18259,7 +18422,7 @@ private field_place(c: *Checker, target: &Expr) -> Option[FieldPlace]
             return None
     val field = cls.fields[index]
     if !field_visible(c, field)
-        c.note(unit, target.span, s"`$name` is private to `${c.classes[field.owner].name}`")
+        c.note(unit, target.span, private_member_message(name, c.classes[field.owner].name, c.classes[field.owner].module_name))
         return None
     if !field.mutable
         if field.param then c.note(unit, target.span, s"`$name` is a class parameter, which cannot be assigned; declare it `var` to make it a mutable field")
@@ -23900,7 +24063,7 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
             if infix && !takes_one_argument(c, ms) then return infix_arity_error(c, at, name_span, target, name, ms, args)
             return call_method(c, at, name_span, object, name, ms, args, explicit, expected, false)
         if method_named(c, k, name) is Some(m)
-            c.note(unit, name_span, s"`$name` is private to `${c.classes[c.symbols[m].owner_class.unwrap()].name}`")
+            c.note(unit, name_span, private_member_message(name, c.classes[c.symbols[m].owner_class.unwrap()].name, c.symbols[m].module_name))
             for a in args
                 check_ignored(c, a.value)
             return TExpr(at, ErrorType, UnitConst)
@@ -23928,7 +24091,7 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
     val ms = in_scope_on_context(c, zonk(c, object.ty), with_trait_methods(c, object.ty, name, visible_methods(c, all)))
     if all.len() > 0 || ms.len() > 0
         if ms.len() == 0
-            c.note(unit, name_span, s"`$name` is private to the impls of `${type_name(c.symbols[all[0]].receiver.unwrap())}`")
+            c.note(unit, name_span, private_member_message(name, type_name(c.symbols[all[0]].receiver.unwrap()), c.symbols[all[0]].module_name))
             for a in args
                 check_ignored(c, a.value)
             return TExpr(at, ErrorType, UnitConst)
