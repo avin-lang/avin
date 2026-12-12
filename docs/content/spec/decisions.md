@@ -15525,6 +15525,48 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   trait"; it now says the parents are separated by commas and shows `: A, B`, for a trait and a
   class. Test: `tests/reject/parents_joined_with_and.avin`.
 
+- Settled on the user's delegation 2026-12-12 (branch `request-failed`): **a request's failure
+  observers, `request.onFailed(observer)`, are how code in a handler chain learns that the handling
+  it covers trapped.** A trap still runs no deferred statement and is still caught by nothing; the
+  server, which already answered a trapped connection `500` from its failed hook, now runs there the
+  observers that request registered, innermost (last registered) first, as unwinding would have run
+  them. `FailureObserver = @sendable (RequestFailure, Response) -> Response`: each is given the
+  failure and the response decided so far, starting from the server's own `500`, and answers the
+  response to send. `RequestFailure(reason, request, answerable, streaming)`: the trap's message; the
+  request as the server read it (head and `remote`, no body, server or values); whether the response
+  can still be sent; whether the trap came while a streamed body was written. Decided with it:
+  - **Registrations are the request's, not the copy's**: they live in a per-connection watch carried
+    among the request's values, which every copy (`withValue`, `withRemote`, a router's copy) keeps,
+    and are let go once the response is written, so a kept-alive connection's next request begins
+    with none.
+  - **Not answerable is two flags, not an `Option` response**: observers always get and answer a
+    `Response`, so one written for the answerable case needs no second shape; `answerable` says
+    whether it is sent, `streaming` whether the chain's `defer`s already ran (a trap while
+    streaming comes after the chain returned). Over TLS a trapped connection is never answerable,
+    as before (its TLS state went with the code that trapped). Alternative weighed: `Option[Response]`
+    given and answered, which makes every observer handle `None` to add a header.
+  - **Header rule**: the response flows outward, so an outer observer's header survives an inner
+    replacement, and an outer replacement drops what inner observers added.
+  - **Only a trap is a failure.** Timeouts, a client gone, a body over its limit and the server's
+    own refusals (`400`, `408`, `413`, `503`, …) are not traps, answer no handler's request through
+    the failed path, and tell no observer.
+  - **Observers run in actors started from a thread of their own**, since the connection's actor is
+    ending and only an actor's trap is contained: an observer that traps is reported
+    (`avin: trap in Observing#n: …`) and the rest run with the response as it stood; a response the
+    server cannot write (a status outside 200 to 599, a bad header) is that observer's trap.
+  - **`ServerMetrics`' flights share the mechanism's table** (`Answering`, replacing `Flights`): one
+    per-connection record holds the flight and the observers, so the failed hook settles both in one
+    place, the flight counted as the status the observers decided. `Metrics.middleware` registers an
+    observer, so its gauge no longer stays one higher after a trap and the request is counted.
+  - **Cost**: a request that registers nothing, under a server without metrics, takes no lock and
+    allocates nothing for this (a watch per connection, its head noted by reference per request).
+  Review with the user: registration takes the server-wide lock that `ServerMetrics` already takes
+  per request, so `accessLog` and `Cors` were left not registering (a trapped request is still not
+  access-logged, and the `500` still carries no CORS headers) rather than add that lock to every
+  request they cover; and the shape of `RequestFailure` (two flags) before a framework builds on it.
+  Tests: `tests/run/http_request_failed.avin`, `tests/run/http_request_failed_streams.avin`,
+  `tests/run/http_metrics_trapped.avin`.
+
 ## Proposed
 
 ## Open
