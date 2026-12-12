@@ -1,0 +1,330 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env.get
+import sysl.fs.{canonicalize, current_dir, exists, make_dir_all, make_temp_dir, remove_dir_all, set_permissions, write_text}
+import sysl.path.parent
+import sysl.process.{Exited, Stdio, Var, capture}
+
+// `avin check <program> --snippet <file>`, through the command line in memory, and `avin.testing`'s
+// assertions, in a package's own tests run by a built `avin`: the executable the module's
+// `@setup_all` builds (runner_watch_tests.sysl), since a test asks the compiler that runs it.
+
+// Writes `text` to `file`, making the directories above it.
+private put_file(file: string, text: string)
+    make_dir_all(parent(file).unwrap()).unwrap()
+    write_text(file, text).unwrap()
+
+// The package `shapes` in `dir`, depending by path on the package `tally` beside it: each with a
+// public and a private function, `shapes` with a class and a `main.avin` whose root module holds a
+// private function of its own.
+private write_packages(dir: string)
+    put_file(dir + "/tally/avin.hocon", "package {\n  name = \"tally\"\n  version = \"0.1.0\"\n  description = \"counts\"\n}\n")
+    put_file(dir + "/tally/tally/tally.avin", "module tally\n\ncount(words: Vector[string]) -> int = words.length\n\nprivate secret() -> int = 1\n")
+    put_file(dir + "/shapes/avin.hocon", "package {\n  name = \"shapes\"\n  version = \"0.1.0\"\n  description = \"areas\"\n}\ndependencies {\n  tally { path = \"../tally\" }\n}\n")
+    put_file(dir + "/shapes/shapes/area.avin", "module shapes\n\narea(w: int, h: int) -> int = w * h\n\nprivate hidden(n: int) -> int = n + 1\n\nclass Box(val w: int)\n")
+    put_file(dir + "/shapes/main.avin", "import shapes.area\n\nprivate rootOnly() -> int = 1\n\nmain() -> int = area(0, rootOnly())\n")
+
+private struct Checked
+    status: int
+    said: string
+    noted: string
+
+// `avin check <program> --snippet <file>` for a file holding `text`, and `more` after it.
+private check_text(dir: string, program: string, text: string, more: []const string) -> Checked
+    val file = dir + "/snippet-under-test"
+    write_text(file, text).unwrap()
+    var args: Buf[string] = buf()
+    for a in ["avin", "check", program, "--snippet", file]
+        args.push(a)
+    for a in more
+        args.push(a)
+    check_args(args.view())
+
+private check_args(args: []const string) -> Checked
+    var said = ""
+    var noted = ""
+    val status = run_cli_in(".", args, Some(repository_toolchain()), s -> said = said + s + "\n", s -> noted = noted + s + "\n", Stdio.Inherit, Stdio.Inherit)
+    Checked(status, said, noted)
+
+// The lines a check of `text` against the package `shapes` answers, the check having been made.
+private errors_of(dir: string, text: string) -> string
+    val run = check_text(dir, dir + "/shapes", text, [])
+    assert_eq(run.noted, "", text)
+    assert_eq(run.status, 0, text)
+    run.said
+
+@test("a snippet that compiles answers no lines: it imports the package's modules and its dependency's, and its own names clash with none of theirs")
+snippet_compiles()
+    val dir = make_temp_dir("avin-snippet").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_packages(dir)
+    assert_eq(errors_of(dir, "import shapes.{area, Box}\nimport tally.count\n\nuse() -> int = area(1, 2) + count([\"a\"]) + Box(3).w\n"), "")
+    assert_eq(errors_of(dir, "import shapes\nimport tally\n\nuse() -> int = shapes.area(1, 2) + tally.count([])\n"), "")
+    // The standard library, as any module of the program reads it.
+    assert_eq(errors_of(dir, "import avin.process\n\nwho() -> long = process.pid()\n"), "")
+    // An empty snippet, and one of comments only, are modules with nothing in them.
+    assert_eq(errors_of(dir, ""), "")
+    assert_eq(errors_of(dir, "// nothing here\n"), "")
+    // The snippet is a module of its own: `area` and `main` are its names here, and the package's
+    // are untouched.
+    assert_eq(errors_of(dir, "area(w: int) -> int = w\n\nmain() -> int = area(1)\n"), "")
+    // Text with no final line break.
+    assert_eq(errors_of(dir, "one() -> int = 1"), "")
+
+@test("a refused snippet answers each error as its line, column, an empty file and the message, the lines counted from the snippet's first")
+snippet_refused()
+    val dir = make_temp_dir("avin-snippet").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_packages(dir)
+    assert_eq(errors_of(dir, "import shapes.area\n\nlabel() -> string = area(2, 3)\n"), "3\t21\t\t`label` yields int, not string\n")
+    // On the snippet's first line.
+    assert_eq(errors_of(dir, "label() -> string = 3\n"), "1\t21\t\t`label` yields int, not string\n")
+    assert_eq(errors_of(dir, "label() -> int = missing"), "1\t18\t\t`missing` is not defined\n")
+    // Two errors, each on its own line.
+    val two = errors_of(dir, "import shapes.area\n\na() -> string = area(1, 2)\n\nb() -> int = missing\n")
+    assert_eq(two.lines().len, 2, two)
+    assert(two.contains("3\t17\t\t`a` yields int, not string\n"), two)
+    assert(two.contains("5\t14\t\t`missing` is not defined\n"), two)
+    // More errors than `avin check` shows are all answered.
+    var many = ""
+    for i in 0..<9
+        many = many + s"f$i() -> int = missing$i\n"
+    val nine = errors_of(dir, many)
+    assert_eq(nine.lines().len, 9, nine)
+    for i in 0..<9
+        assert(nine.contains(s"${i + 1}\t15\t\t`missing$i` is not defined\n"), nine)
+
+@test("a snippet sees the public names of the modules it imports and no private one: of the package, of its dependency, or of the root module")
+snippet_visibility()
+    val dir = make_temp_dir("avin-snippet").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_packages(dir)
+    assert_eq(errors_of(dir, "import shapes\n\nuse() -> int = shapes.hidden(3)\n"), "3\t16\t\t`hidden` is private to module `shapes`\n")
+    assert_eq(errors_of(dir, "import shapes.{area, hidden}\n"), "1\t22\t\t`hidden` is private to module `shapes`\n")
+    assert_eq(errors_of(dir, "import tally\n\nuse() -> int = tally.secret()\n"), "3\t16\t\t`secret` is private to module `tally`\n")
+    // The root module has no name to import, and its names are not the snippet's.
+    assert_eq(errors_of(dir, "use() -> int = rootOnly()\n"), "1\t16\t\t`rootOnly` is not defined\n")
+    // The public neighbours of each are accepted.
+    assert_eq(errors_of(dir, "import shapes\nimport tally\n\nuse() -> int = shapes.area(3, 1) + tally.count([])\n"), "")
+
+@test("a snippet that does not parse, one past ASCII, and one with a header of its own are answered by their own lines")
+snippet_shapes()
+    val dir = make_temp_dir("avin-snippet").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_packages(dir)
+    val syntax = errors_of(dir, "import shapes.area\n\nuse( -> int = area(1, 2)\n")
+    assert(syntax.lines().len >= 1, syntax)
+    for line in syntax.lines()
+        assert(line.starts_with("3\t"), syntax)
+    assert(syntax.contains("\t\texpected "), syntax)
+    // Characters past ASCII in a comment, a name and a string leave the line as written.
+    assert_eq(errors_of(dir, "// café ñ 日本\nnaïve() -> string = \"é日本\"\n"), "")
+    val past = errors_of(dir, "// café ñ 日本\nnaïve() -> int = \"é\".byteLength + missing\n")
+    assert_eq(past.lines().len, 1, past)
+    assert(past.starts_with("2\t"), past)
+    assert(past.ends_with("\t\t`missing` is not defined\n"), past)
+    // A snippet is written without a header: one it writes is a second header, and refused.
+    val headed = errors_of(dir, "module snippet\n\none() -> int = 1\n")
+    assert(headed.lines().len >= 1, headed)
+    assert(headed.starts_with("1\t"), headed)
+
+@test("avin check --snippet checks against a program of a directory and of one file, with the feature flags a test run was given")
+snippet_programs()
+    val dir = make_temp_dir("avin-snippet").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_packages(dir)
+    // A directory with no manifest: its modules are imported as a package's are.
+    put_file(dir + "/tree/geom/clamp.avin", "module geom\n\nclamp(n: int) -> int = if n < 0 then 0 else n\n\nprivate inner() -> int = 2\n")
+    put_file(dir + "/tree/main.avin", "import geom.clamp\n\nmain() -> int = clamp(1)\n")
+    val tree = check_text(dir, dir + "/tree", "import geom.clamp\n\nuse() -> string = clamp(3)\n", [])
+    assert_eq(tree.noted, "")
+    assert_eq(tree.status, 0)
+    assert_eq(tree.said, "3\t19\t\t`use` yields int, not string\n")
+    assert_eq(check_text(dir, dir + "/tree", "import geom\n\nuse() -> int = geom.inner()\n", []).said, "3\t16\t\t`inner` is private to module `geom`\n")
+    assert_eq(check_text(dir, dir + "/tree", "import geom.clamp\n\nuse() -> int = clamp(3)\n", []).said, "")
+    // A program of one file has no module to import; the snippet is checked beside it.
+    write_text(dir + "/one.avin", "private own() -> int = 1\n\nmain() -> int = own()\n").unwrap()
+    val one = check_text(dir, dir + "/one.avin", "use() -> string = 3\n", [])
+    assert_eq(one.noted, "")
+    assert_eq(one.status, 0)
+    assert_eq(one.said, "1\t19\t\t`use` yields int, not string\n")
+    assert_eq(check_text(dir, dir + "/one.avin", "use() -> int = 3\n", []).said, "")
+    // The flags of a test run are taken, after the snippet or before it.
+    for flag in ["--all-features", "--no-default-features"]
+        val flagged = check_text(dir, dir + "/shapes", "import shapes.area\n\nuse() -> string = area(1, 1)\n", [flag])
+        assert_eq(flagged.status, 0, flagged.noted)
+        assert_eq(flagged.said, "3\t19\t\t`use` yields int, not string\n")
+    // A path inside the package names the package.
+    val inside = check_text(dir, dir + "/shapes/shapes", "import shapes.area\n\nuse() -> int = area(1, 1)\n", [])
+    assert_eq(inside.status, 0, inside.noted)
+    assert_eq(inside.said, "")
+
+// A command refused with the usage before anything is read.
+private not_taken(args: []const string)
+    val refused = check_args(args)
+    assert_eq(refused.status, 2)
+    assert_eq(refused.said, "")
+    assert(refused.noted.starts_with("usage: avin "))
+
+@test("avin check --snippet is refused with the usage where it does not belong, and fails for a file it cannot read")
+snippet_usage()
+    val dir = make_temp_dir("avin-snippet").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_packages(dir)
+    val file = dir + "/s"
+    write_text(file, "one() -> int = 1\n").unwrap()
+    val shapes = dir + "/shapes"
+    not_taken(["avin", "check", shapes, "--snippet"])
+    not_taken(["avin", "check", shapes, "--snippet", file, "--bindings"])
+    not_taken(["avin", "check", shapes, "--target", "x86_64-linux", "--snippet", file])
+    not_taken(["avin", "check", shapes, "--snippet", file, "--snippet", file])
+    not_taken(["avin", "test", shapes, "--snippet", file])
+    not_taken(["avin", "run", shapes, "--snippet", file])
+    not_taken(["avin", "build", shapes, "--snippet", file])
+    val missing = check_args(["avin", "check", shapes, "--snippet", dir + "/nowhere"])
+    assert_eq(missing.status, 1)
+    assert_eq(missing.said, "")
+    assert(missing.noted.starts_with(s"avin: $dir/nowhere: "), missing.noted)
+    // A program that cannot be loaded fails as `avin check` fails for it.
+    val no_program = check_args(["avin", "check", dir + "/absent", "--snippet", file])
+    assert(no_program.status != 0)
+    assert_eq(no_program.said, "")
+    // The help names it.
+    val help = check_args(["avin", "--help"])
+    assert(help.said.contains("avin check [<program>] --snippet <file> [<features>] [<linking>]\n"))
+    assert(help.said.contains("`--snippet` checks <file> as one more module of the program, the module `snippet`"))
+
+@test("avin test tells a test's process the command that checks a snippet: this executable, check, the program's absolute path, and the flags")
+snippet_environment()
+    val dir = make_temp_dir("avin-snippet").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_packages(dir)
+    var flags: Buf[string] = buf()
+    val bare = snippet_check_env(dir + "/shapes", flags)
+    assert_eq(bare.len(), 1)
+    assert_eq(bare[0].name, "AVIN_TEST_CHECK")
+    val words = bare[0].value.split("\n")
+    assert_eq(words.len(), 3)
+    assert(words[0].starts_with("/"), words[0])
+    assert(exists(words[0]))
+    assert_eq(words[1], "check")
+    assert_eq(words[2], canonicalize(dir + "/shapes").unwrap())
+    flags.push("--features")
+    flags.push("a,b")
+    flags.push("--static-c-libraries")
+    val flagged = snippet_check_env(dir + "/shapes", flags)[0].value.split("\n")
+    assert_eq(flagged.len(), 6)
+    assert_eq(flagged[3], "--features")
+    assert_eq(flagged[4], "a,b")
+    assert_eq(flagged[5], "--static-c-libraries")
+
+// The tests of the package `shapes` that assert what the compiler refuses: in the order they are
+// declared, seven that pass and four that fail.
+private const RefusalTests: string = "module tests\n\nimport avin.testing.{assertRefused, assertCompiles, refusals}\n\n@test(\"an area is not a string\")\nareaIsAnInt()\n  assertRefused(\"import shapes.area\\n\\nlabel() -> string = area(2, 3)\\n\", \"yields int, not string\")\n\n@test(\"the wrong message fails\")\nwrongMessage()\n  assertRefused(\"import shapes.area\\n\\nlabel() -> string = area(2, 3)\\n\", \"is not defined\")\n\n@test(\"a snippet that compiles fails\")\ncompilesInstead()\n  assertRefused(\"import shapes.area\\n\\nlabel() -> int = area(2, 3)\\n\", \"yields int\")\n\n@test(\"a private name is refused\")\nprivateName()\n  assertRefused(\"import shapes\\n\\nuse() -> int = shapes.hidden(3)\\n\", \"`hidden` is private to module `shapes`\", 3)\n\n@test(\"a syntax error is refused\")\nsyntaxError()\n  assertRefused(\"use( -> int = 1\\n\", \"expected\", 1)\n\n@test(\"two errors are both reported\")\ntwoErrors()\n  val source = \"import shapes.area\\n\\na() -> string = area(1, 2)\\n\\nb() -> int = missing\\n\"\n  assertRefused(source, \"yields int, not string\", 3)\n  assertRefused(source, \"`missing` is not defined\", 5)\n  val found = refusals(source)\n  assertEq(found.length, 2)\n  assertEq(found(0).file, \"\")\n  assertEq(found.map(r -> r.line).sorted, [3, 5])\n\n@test(\"text past ASCII is checked as written\")\npastAscii()\n  assertRefused(\"// café ñ 日本\\nnaïve() -> string = \\\"é\\\" + missing\\n\", \"`missing` is not defined\", 2)\n  assertCompiles(\"naïve() -> string = \\\"é日本\\\"\\n\")\n\n@test(\"the wrong line fails\")\nwrongLine()\n  assertRefused(\"import shapes.area\\n\\nlabel() -> string = area(2, 3)\\n\", \"yields int, not string\", 2)\n\n@test(\"a dependency's names are imported\")\ndependencyNames()\n  assertCompiles(\"import tally.count\\n\\nn() -> int = count([\\\"a\\\", \\\"b\\\"])\\n\")\n  assertRefused(\"import tally\\n\\nn() -> int = tally.secret()\\n\", \"`secret` is private to module `tally`\")\n\n@test(\"a refused snippet does not compile\")\nrefusedNotCompiles()\n  assertCompiles(\"label() -> int = missing\\n\")\n\n@test\nbareName()\n  assertRefused(\"x() -> int = \\\"s\\\"\\n\", \"yields string, not int\")\n"
+
+private struct TestRun
+    exit: int
+    lines: Buf[string]
+    err: string
+    shown: string
+
+// Runs the module's `avin` with `args` from the directory `from`, with `env` beside the repository as
+// its toolchain: its exit status (-1 when it did not exit), its lines, its error stream, and both.
+private built_avin(from: string, args: []const string, more: []const Var) -> TestRun
+    val root = current_dir().unwrap()
+    val bin = root + "/" + WatchDir + "/avin"
+    assert(exists(bin), "the module's executable was not built")
+    var env: Buf[Var] = buf()
+    env.push(Var("AVIN_ROOT", root))
+    for v in more
+        env.push(v)
+    val ran = capture(bin, args, dir = from, env = env.view(), stderr = true, timeout = 600000).unwrap()
+    val err = ran.err.unwrap_or("")
+    val exit = ran.status match
+        Exited(code) -> code
+        _ -> -1
+    var lines: Buf[string] = buf()
+    for line in ran.text.lines()
+        lines.push(line)
+    TestRun(exit, lines, err, ran.text + err)
+
+@test("a package's tests assert what the compiler refuses, at -O0 and -O2: a refusal with the text passes, and the wrong text, the wrong line and a snippet that compiles fail saying what was reported")
+refusals_in_tests()
+    val dir = make_temp_dir("avin-snippet").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_packages(dir)
+    put_file(dir + "/shapes/tests/refusals.avin", RefusalTests)
+    for level in ["-O0", "-O2"]
+        val run = built_avin(dir + "/shapes", ["test", ".", level], [])
+        assert_eq(run.err, "", run.shown)
+        assert_eq(run.exit, 1, run.shown)
+        val l = run.lines
+        assert_eq(l[0], "running 11 tests", run.shown)
+        assert_eq(l[2], "tests/refusals.avin", run.shown)
+        assert(l[3].starts_with("  ok    an area is not a string  "), run.shown)
+        assert(l[4].starts_with("  FAIL  the wrong message fails  "), run.shown)
+        assert(l[5].starts_with("        assertion failed: no error holds \"is not defined\"; the compiler reported \"`label` yields int, not string\" at line 3 at refusals.avin:11:3"), run.shown)
+        assert(l[6].starts_with("  FAIL  a snippet that compiles fails  "), run.shown)
+        assert(l[7].starts_with("        assertion failed: the snippet compiles, and an error holding \"yields int\" was expected at refusals.avin:15:3"), run.shown)
+        assert(l[8].starts_with("  ok    a private name is refused  "), run.shown)
+        assert(l[9].starts_with("  ok    a syntax error is refused  "), run.shown)
+        assert(l[10].starts_with("  ok    two errors are both reported  "), run.shown)
+        assert(l[11].starts_with("  ok    text past ASCII is checked as written  "), run.shown)
+        assert(l[12].starts_with("  FAIL  the wrong line fails  "), run.shown)
+        assert(l[13].starts_with("        assertion failed: no error holds \"yields int, not string\" at line 2; the compiler reported \"`label` yields int, not string\" at line 3 at refusals.avin:43:3"), run.shown)
+        assert(l[14].starts_with("  ok    a dependency's names are imported  "), run.shown)
+        assert(l[15].starts_with("  FAIL  a refused snippet does not compile  "), run.shown)
+        assert(l[16].starts_with("        assertion failed: the snippet was expected to compile; the compiler reported \"`missing` is not defined\" at line 1 at refusals.avin:52:3"), run.shown)
+        assert(l[17].starts_with("  ok    bareName  "), run.shown)
+        assert_eq(l[18], "", run.shown)
+        assert(l[19].starts_with("7 passed, 4 failed — "), run.shown)
+        assert_eq(l.len(), 20, run.shown)
+
+@test("a test that checks a snippet runs alone under a filter, by its description, its function or its file, and with --prefix")
+refusals_filtered()
+    val dir = make_temp_dir("avin-snippet").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_packages(dir)
+    put_file(dir + "/shapes/tests/refusals.avin", RefusalTests)
+    val described = built_avin(dir + "/shapes", ["test", ".", "a private name", "-O0"], [])
+    assert_eq(described.err, "", described.shown)
+    assert_eq(described.exit, 0, described.shown)
+    assert_eq(described.lines[0], "running 1 of 11 tests", described.shown)
+    assert(described.lines[3].starts_with("  ok    a private name is refused  "), described.shown)
+    val by_function = built_avin(dir + "/shapes", ["test", ".", "bareName", "--prefix"], [])
+    assert_eq(by_function.exit, 0, by_function.shown)
+    assert(by_function.lines[3].starts_with("tests/refusals.avin:   ok    bareName  "), by_function.shown)
+    val failing = built_avin(dir + "/shapes", ["test", ".", "wrongLine", "--prefix"], [])
+    assert_eq(failing.exit, 1, failing.shown)
+    assert(failing.lines[3].starts_with("tests/refusals.avin:   FAIL  the wrong line fails  "), failing.shown)
+    assert(failing.lines[4].starts_with("tests/refusals.avin:         assertion failed: no error holds \"yields int, not string\" at line 2; "), failing.shown)
+    // From another directory, the package named by its path.
+    val elsewhere = built_avin(dir, ["test", "shapes", "dependency"], [])
+    assert_eq(elsewhere.exit, 0, elsewhere.shown)
+    assert(elsewhere.lines[3].starts_with("  ok    a dependency's names are imported  "), elsewhere.shown)
+
+@test("a test asks the compiler that runs it, not the avin found first on PATH")
+refusals_ask_their_own_compiler()
+    val dir = make_temp_dir("avin-snippet").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_packages(dir)
+    put_file(dir + "/shapes/tests/refusals.avin", RefusalTests)
+    // An `avin` that answers nothing and fails, ahead of every other on the path.
+    put_file(dir + "/bin/avin", "#!/bin/sh\nexit 7\n")
+    set_permissions(dir + "/bin/avin", 0o755).unwrap()
+    val run = built_avin(dir + "/shapes", ["test", ".", "an area is not a string"], [Var("PATH", dir + "/bin:" + get("PATH").unwrap_or(""))])
+    assert_eq(run.err, "", run.shown)
+    assert_eq(run.exit, 0, run.shown)
+    assert(run.lines[3].starts_with("  ok    an area is not a string  "), run.shown)
+
+@test("a program not started by avin test has no compiler to ask: checking a snippet stops it saying so")
+refusals_outside_a_test_run()
+    val dir = make_temp_dir("avin-snippet").unwrap()
+    defer _ = remove_dir_all(dir)
+    put_file(dir + "/asks.avin", "import avin.testing.assertCompiles\n\nmain()\n  assertCompiles(\"one() -> int = 1\\n\")\n  println(\"not reached\")\n")
+    val run = built_avin(dir, ["run", "asks.avin"], [])
+    assert(run.exit != 0, run.shown)
+    assert_eq(run.lines.len(), 0, run.shown)
+    assert(run.err.contains("a snippet is checked by the `avin test` that runs the test, and this process was not started by one"), run.shown)

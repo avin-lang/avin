@@ -1,0 +1,92 @@
+module avin.testing
+
+// Assertions about source the compiler must refuse. A package states what it will not accept, "this
+// verb outside its block is an error", as a test like any other: the test hands a piece of Avin
+// source to the compiler that built it and asserts the errors it reports.
+//
+//     import avin.testing.{assertRefused}
+//
+//     @test("an area is not a string")
+//     areaIsAnInt()
+//       assertRefused("import dev.acme.shapes.{area}\n\nlabel() -> string = area(2, 3)\n", "yields int, not string")
+//
+// The snippet is checked as one more module of the program under test, a module of its own named
+// `snippet`: it imports the program's modules, the packages the program depends on and the standard
+// library as any module of the program does, it sees the public names of the modules it imports and
+// none of their private ones, and it is written without a `module` header. It is checked exactly as
+// `avin check` checks the program, and nothing in it is ever run.
+//
+// The compiler asked is the one running the tests: `avin test` tells each test's process which
+// executable it is and how it named the program (the variable `AVIN_TEST_CHECK`), so a snippet is
+// held to the same language, standard library and features as the tests themselves, whatever `avin`
+// is first on `PATH`. A test started any other way has no compiler to ask, and these functions stop
+// it saying so.
+
+import avin.fs
+import avin.process
+import avin.process.Command
+
+// One error the compiler reports for a snippet: the line and column it is at, both counted from 1;
+// the file it is in, which is "" for the snippet itself and the file's path for an error the snippet
+// causes in a file of the program; and its message, the sentence after `error: `.
+data Refusal(line: int, column: int, file: string, message: string)
+
+// The variable `avin test` gives a test's process: the command that checks a snippet, a word a line.
+private val CheckVariable = "AVIN_TEST_CHECK"
+
+// The errors the compiler reports for `source` checked as a module of the program under test, in
+// the order `avin check` reports them and all of them, however many; empty when it compiles. Stops
+// the test when it was not started by `avin test`, or when the compiler could not be run.
+refusals(source: string) -> Vector[Refusal]
+  val command = process.env(CheckVariable) match
+    Some(words) if words != "" -> words.split("\n")
+    _ -> fail("a snippet is checked by the `avin test` that runs the test, and this process was not started by one")
+  val dir = fs.createTempDir("avin-snippet") match
+    Ok(d) -> d
+    Err(e) -> fail(s"the snippet could not be written: ${e.message}")
+  val file = dir + "/snippet"
+  val written = fs.writeText(file, source)
+  if written is Err(e)
+    _ = fs.removeDirAll(dir)
+    fail(s"the snippet could not be written: ${e.message}")
+  val arguments = command.drop(1) :+ "--snippet" :+ file
+  val answer = Command(command(0), arguments*).output()
+  _ = fs.removeDirAll(dir)
+  answer match
+    Ok(text) -> text.lines.filter(line -> line != "").map(refusalOf)
+    Err(e) -> fail(s"the snippet could not be checked: ${e.message}")
+
+// The error one line of the compiler's answer holds: its line, column, file and message, with tabs
+// between them.
+private refusalOf(line: string) -> Refusal
+  val fields = line.split("\t", 4)
+  if fields.length != 4 then fail(s"the snippet's check answered a line that is not an error: $line")
+  Refusal(fields(0).toInt(), fields(1).toInt(), fields(2), fields(3))
+
+// The errors as a failed assertion lists them: each message in quotes with its place, `"…" at line
+// 3`, or `"…" at src/a.avin:3` for one outside the snippet.
+private listed(found: Vector[Refusal]) -> string =
+  found.map(r -> if r.file == "" then s"\"${r.message}\" at line ${r.line}" else s"\"${r.message}\" at ${r.file}:${r.line}").mkString(", ")
+
+// Stops the test unless the compiler refuses `source` with an error whose message holds `message`,
+// letter for letter. A snippet that compiles fails the test saying so; one refused for other reasons
+// fails it showing the text asked for and every error reported.
+assertRefused(source: string, message: string)
+  val found = refusals(source)
+  if found.isEmpty then fail(s"assertion failed: the snippet compiles, and an error holding \"$message\" was expected")
+  if !found.exists(r -> r.message.contains(message))
+    fail(s"assertion failed: no error holds \"$message\"; the compiler reported ${listed(found)}")
+
+// Stops the test unless the compiler refuses `source` with an error whose message holds `message`
+// at line `line` of the snippet, its first line being 1.
+assertRefused(source: string, message: string, line: int)
+  val found = refusals(source)
+  if found.isEmpty then fail(s"assertion failed: the snippet compiles, and an error holding \"$message\" at line $line was expected")
+  if !found.exists(r -> r.file == "" && r.line == line && r.message.contains(message))
+    fail(s"assertion failed: no error holds \"$message\" at line $line; the compiler reported ${listed(found)}")
+
+// Stops the test unless the compiler accepts `source`: the legal neighbour of a snippet that must be
+// refused. One it refuses fails the test showing every error reported.
+assertCompiles(source: string)
+  val found = refusals(source)
+  if !found.isEmpty then fail(s"assertion failed: the snippet was expected to compile; the compiler reported ${listed(found)}")
