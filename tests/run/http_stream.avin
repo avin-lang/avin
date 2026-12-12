@@ -12,7 +12,7 @@
 import avin.io.IoError
 import avin.net.{TcpServer, TcpStream}
 import avin.net.http
-import avin.net.http.{BodyWriter, EventWriter, Response, Route, Router, ServerRequest}
+import avin.net.http.{BodyWriter, EventWriter, Handler, Response, ServerRequest, plainError}
 import avin.threads.{Atomic, Channel, Promise, sleep, spawn}
 import avin.time
 import avin.time.{Duration, millis, monotonic}
@@ -60,67 +60,44 @@ main()
   val gate = Channel[string]()
   val ran = Atomic(0)
   val ended = Promise[string]()
-  val router = Router(
-    [
-      Route.get("/chunks", _ -> Response.stream(200, "text/plain", w -> _ = each(w, ["hello", "", "world"]))),
-      Route.get("/nothing", _ -> Response.stream(200, "text/plain", _ -> ())),
-      Route.get("/sized", _ -> Response.stream(200, "text/plain", 10, w -> _ = each(w, ["01234", "56789"]))),
-      Route.get("/short", _ -> Response.stream(200, "text/plain", 10, w -> _ = w.write("abc"))),
-      Route.get("/past", _ -> Response.stream(200, "text/plain", 5, w -> _ = each(w, ["abc", "defg"]))),
-      Route.get("/empty", _ -> Response.stream(200, "text/plain", 0, _ -> ())),
-      Route.get("/badevent", _ -> Response.events(es -> _ = es.send("x", event = Some("a\nb")))),
-      Route.get("/badid", _ -> Response.events(es -> _ = es.send("x", id = Some("1\r2")))),
-      Route.get(
-        "/counted",
-        _ -> Response.stream(200, "text/plain", w ->
-          ran.add(1)
-          _ = w.write("x"))
-      ),
-      Route.get(
-        "/none",
-        _ -> Response.stream(204, "text/plain", _ ->
-          ran.add(1)
-          ())
-      ),
-      Route.get(
-        "/unicode",
-        _ -> Response.stream(200, "text/plain; charset=utf-8", w -> _ = each(w, ["日本", "語✓"]))
-      ),
-      Route.get(
-        "/trap",
-        _ -> Response.stream(200, "text/plain", w ->
-          _ = w.write("begun")
-          val zero = ran.load() - ran.load()
-          _ = w.write(s"${1 / zero}"))
-      ),
-      // Each write is sent at once: the second part is made only once the client has read the first.
-      Route.get(
-        "/paced",
-        _ -> Response.stream(200, "text/plain", w ->
-          _ = w.write("first")
-          val next = w.untilStopped(() -> gate.receive()).flatten.getOrElse("?")
-          _ = w.write(next))
-      ),
-      Route.get(
-        "/events",
-        _ -> Response.events(es ->
-          _ = es.retry(millis(1500))
-          _ = es.send("one")
-          _ = es.send("two\nlines", event = Some("note"), id = Some("7"))
-          _ = es.send("crlf\r\nand\rcr")
-          _ = es.send("")
-          _ = es.comment("a remark")
-          _ = es.send("Grüße ✓", event = Some("ünïcode")))
-      ),
-      // Waits for events from `gate`, keep-alive comments going out every 40 ms meanwhile.
-      Route.get("/feed", _ -> Response.events(millis(40), es -> feed(es, gate, ended))),
-      Route.get(
-        "/quiet",
-        _ -> Response.events(Duration.Zero, es -> _ = es.send(es.untilStopped(() -> "at once").getOrElse("?")))
-      )
-    ]
-  )
-  val server = ok(http.serve("127.0.0.1", 0, router.handle, date = false))
+  val handler: Handler = r -> r.path match
+    "/chunks" -> Response.stream(200, "text/plain", w -> _ = each(w, ["hello", "", "world"]))
+    "/nothing" -> Response.stream(200, "text/plain", _ -> ())
+    "/sized" -> Response.stream(200, "text/plain", 10, w -> _ = each(w, ["01234", "56789"]))
+    "/short" -> Response.stream(200, "text/plain", 10, w -> _ = w.write("abc"))
+    "/past" -> Response.stream(200, "text/plain", 5, w -> _ = each(w, ["abc", "defg"]))
+    "/empty" -> Response.stream(200, "text/plain", 0, _ -> ())
+    "/badevent" -> Response.events(es -> _ = es.send("x", event = Some("a\nb")))
+    "/badid" -> Response.events(es -> _ = es.send("x", id = Some("1\r2")))
+    "/counted" -> Response.stream(200, "text/plain", w ->
+      ran.add(1)
+      _ = w.write("x"))
+    "/none" -> Response.stream(204, "text/plain", _ ->
+      ran.add(1)
+      ())
+    "/unicode" -> Response.stream(200, "text/plain; charset=utf-8", w -> _ = each(w, ["日本", "語✓"]))
+    "/trap" -> Response.stream(200, "text/plain", w ->
+      _ = w.write("begun")
+      val zero = ran.load() - ran.load()
+      _ = w.write(s"${1 / zero}"))
+    // Each write is sent at once: the second part is made only once the client has read the first.
+    "/paced" -> Response.stream(200, "text/plain", w ->
+      _ = w.write("first")
+      val next = w.untilStopped(() -> gate.receive()).flatten.getOrElse("?")
+      _ = w.write(next))
+    "/events" -> Response.events(es ->
+      _ = es.retry(millis(1500))
+      _ = es.send("one")
+      _ = es.send("two\nlines", event = Some("note"), id = Some("7"))
+      _ = es.send("crlf\r\nand\rcr")
+      _ = es.send("")
+      _ = es.comment("a remark")
+      _ = es.send("Grüße ✓", event = Some("ünïcode")))
+    // Waits for events from `gate`, keep-alive comments going out every 40 ms meanwhile.
+    "/feed" -> Response.events(millis(40), es -> feed(es, gate, ended))
+    "/quiet" -> Response.events(Duration.Zero, es -> _ = es.send(es.untilStopped(() -> "at once").getOrElse("?")))
+    _ -> plainError(404)
+  val server = ok(http.serve("127.0.0.1", 0, handler, date = false))
 
   // A chunked body: no chunk for the empty write, the empty chunk at the end, and the connection kept
   // for the next request, which is answered too.
@@ -206,25 +183,18 @@ main()
 
   // A shutdown ends a waiting feed at once, its last chunk sent, and `shutdown` returns promptly.
   val ending = Promise[string]()
-  val ender = Router(
-    [
-      Route.get(
-        "/feed",
-        _ -> Response.events(es ->
-          val got = es.untilStopped(() -> Channel[string]().receive())
-          _ = ending.tryComplete(s"stopped feed got: $got, stopping: ${es.isStopping()}"))
-      ),
+  val ender: Handler = r ->
+    if r.path == "/feed"
+      Response.events(es ->
+        val got = es.untilStopped(() -> Channel[string]().receive())
+        _ = ending.tryComplete(s"stopped feed got: $got, stopping: ${es.isStopping()}"))
+    else
       // A stream that never waits: once the server stops, its writes fail and it ends.
-      Route.get(
-        "/busy",
-        _ -> Response.stream(200, "text/plain", w ->
-          var n = 0
-          while w.write("x").isOk do n += 1
-          _ = w.write("never"))
-      )
-    ]
-  )
-  val stopping = ok(http.serve("127.0.0.1", 0, ender.handle, date = false))
+      Response.stream(200, "text/plain", w ->
+        var n = 0
+        while w.write("x").isOk do n += 1
+        _ = w.write("never"))
+  val stopping = ok(http.serve("127.0.0.1", 0, ender, date = false))
   val f = open(stopping)
   ok(f.writeText(get("/feed")))
   println(head(f))

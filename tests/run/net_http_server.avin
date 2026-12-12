@@ -3,12 +3,12 @@
 // one connection, pipelined ones answered in order, HTTP/1.0's closing by default and keeping alive
 // on request, `Connection: close` from either side, `HEAD` and `204` without bodies, bodies by
 // `Content-Length` and chunked, `Expect`, every malformed request the server refuses with `400`,
-// `505`, `501` or `417`, routing by method and path with `404` and `405`, Unicode and escaped paths,
-// query parameters, and an absolute target. Each response is shown with its line ends as `|`.
+// `505`, `501` or `417`, Unicode and escaped paths and their decoded segments, query parameters,
+// and an absolute target. Each response is shown with its line ends as `|`.
 import avin.io.IoError
 import avin.net.{TcpServer, TcpStream}
 import avin.net.http
-import avin.net.http.{Response, Route, Router, ServerRequest}
+import avin.net.http.{Response, ServerRequest, plainError}
 import avin.time
 
 ok[T](r: Result[T, IoError]) -> T = r match
@@ -45,28 +45,27 @@ response(c: TcpStream, headOnly: bool = false) -> string
   out.write(string.fromUtf8Lossy(body.toArray()))
   out.text
 
-// The router every request below is served by.
-routes() -> Router = Router(
-  [
-    Route.get("/", _ -> Response.text(200, "root")),
-    Route.get("/hello", _ -> Response.text(200, "hello")),
-    Route.post("/echo", r -> Response.bytes(200, r.body, r.header("content-type").getOrElse("none"))),
-    Route.put("/echo", r -> Response.text(201, s"put ${r.body.length}")),
-    Route.get("/users/:id", r -> Response.text(200, s"user ${r.param("id")}")),
-    Route.get("/users/:id/files/:name", r -> Response.text(200, s"${r.param("id")}:${r.param("name")}")),
-    Route.get("/café/:what", r -> Response.text(200, s"path ${r.path} what ${r.param("what")} segments ${r.segments}")),
-    Route.get("/query", r -> Response.text(200, s"${r.query} ${r.queryParams}")),
-    Route.get("/target", r -> Response.text(200, s"${r.method} ${r.target} ${r.version} ${r.path}")),
-    Route.get("/nothing", _ -> Response.empty(204)),
-    Route.get("/close", _ -> Response.text(200, "bye").withHeader("Connection", "close")),
-    Route.get("/own-length", _ -> Response.text(200, "four").withHeader("Content-Length", "99")),
-    Route.delete("/users/:id", r -> Response.text(200, s"deleted ${r.param("id")}"))
-  ]
-)
+// The handler every request below is served by, choosing by the decoded segments.
+answer(r: ServerRequest) -> Response
+  val s = r.segments
+  if s.length == 2 && s(0) == "users" then return Response.text(200, s"user ${s(1)}")
+  if s.length == 2 && s(0) == "café"
+    return Response.text(200, s"path ${r.path} what ${s(1)} segments ${r.segments}")
+  r.path match
+    "/" -> Response.text(200, "root")
+    "/hello" -> Response.text(200, "hello")
+    "/echo" ->
+      if r.method == "PUT" then Response.text(201, s"put ${r.body.length}")
+      else Response.bytes(200, r.body, r.header("content-type").getOrElse("none"))
+    "/query" -> Response.text(200, s"${r.query} ${r.queryParams}")
+    "/target" -> Response.text(200, s"${r.method} ${r.target} ${r.version} ${r.path}")
+    "/nothing" -> Response.empty(204)
+    "/close" -> Response.text(200, "bye").withHeader("Connection", "close")
+    "/own-length" -> Response.text(200, "four").withHeader("Content-Length", "99")
+    _ -> plainError(404)
 
 main()
-  val router = routes()
-  val server = ok(http.serve("127.0.0.1", 0, router.handle, date = false))
+  val server = ok(http.serve("127.0.0.1", 0, answer, date = false))
 
   // Several requests kept alive on one connection, one at a time.
   val kept = open(server)
@@ -175,19 +174,6 @@ main()
     )
   )
   println(whole(server, "GET /hello HTTP/1.1\nHost: t\nConnection: close\n\n"))
-
-  // Routing: parameters, `404`, `405` naming the methods with `HEAD` beside `GET`, a parameter
-  // that does not match an empty segment, and a trailing slash that is a segment of its own.
-  for request in [
-    "GET /users/7/files/a.txt",
-    "GET /nowhere",
-    "POST /hello",
-    "PATCH /users/7",
-    "GET /users/",
-    "GET /hello/",
-    "OPTIONS /echo"
-  ]
-    println(whole(server, s"$request HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"))
 
   // Unicode: an escaped path, the same written raw, an escaped `/` that stays inside its segment,
   // decoded query parameters, and an absolute target.

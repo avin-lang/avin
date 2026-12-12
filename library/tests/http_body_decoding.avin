@@ -1,0 +1,100 @@
+// A buffered request's body read through `withBodyDecoded`, away from a connection: decompressed
+// within the reader's limit, counted decompressed, in gzip, zlib and raw deflate; and the decoding
+// kept by every changed copy of the request but `withBody`'s. Streamed request bodies, which need a
+// connection, are in tests/run/http_decoding.avin.
+import avin.compress.{Gzip, RawDeflate, Zlib, compress, gzip}
+import avin.net.http.ServerRequest
+
+// The UTF-8 bytes of `text`.
+bytesOfText(text: string) -> Array[byte] = text.utf8
+
+// `bytes` read as UTF-8.
+textOfBytes(bytes: Array[byte]) -> string = string.fromUtf8Lossy(bytes)
+
+// `unwrap` is compress.avin's: the files of library/tests are one module.
+
+// A body worth compressing: 2,400 bytes of text.
+val big: string = "hello world ".repeat(200)
+
+@test("a buffered body read through withBodyDecoded decompresses within the reader's limit, counted decompressed")
+bodyDecoded()
+  val packed = gzip(bytesOfText(big))
+  val r = ServerRequest("POST", "/", Vector.empty[(string, string)](), packed).withBodyDecoded(Gzip)
+  assertEq(textOfBytes(r.bodyReader().readAll().unwrap()), big)
+  assertEq(r.bodyReader().length, None)
+  assertEq(r.body.length, packed.length)
+  // The limit counts decompressed bytes: exactly the length passes, one less fails.
+  val exact = ServerRequest("POST", "/", Vector.empty[(string, string)](), packed).withBodyDecoded(Gzip)
+  assertEq(exact.bodyReader(2400).readAll().map(b -> b.length), Ok(2400))
+  val short = ServerRequest("POST", "/", Vector.empty[(string, string)](), packed).withBodyDecoded(Gzip)
+  assertEq(
+    short.bodyReader(2399).readAll().mapErr(e -> e.message),
+    Err("cannot decompress: the decompressed data is longer than its limit of 2399 bytes")
+  )
+  // Raw deflate and zlib, read a byte at a time.
+  val z = ServerRequest(
+    "POST",
+    "/",
+    Vector.empty[(string, string)](),
+    compress(bytesOfText("zlib body"), Zlib)
+  ).withBodyDecoded(Zlib)
+  val reader = z.bodyReader()
+  val out = Buffer[byte]()
+  loop
+    val got = reader.read(1).unwrap()
+    if got.length == 0 then break
+    assertEq(got.length, 1)
+    out.addAll(got)
+  assertEq(textOfBytes(out.toArray()), "zlib body")
+  val rawDeflate = ServerRequest(
+    "POST",
+    "/",
+    Vector.empty[(string, string)](),
+    compress(bytesOfText("raw"), RawDeflate)
+  ).withBodyDecoded(RawDeflate)
+  assertEq(textOfBytes(rawDeflate.bodyReader().readAll().unwrap()), "raw")
+  // withBody replaces the body and drops the decoding; withoutHeader drops every header of a name.
+  val replaced = r.withBody(bytesOfText("new")).withoutHeader("X-A")
+  assertEq(textOfBytes(replaced.bodyReader().readAll().unwrap()), "new")
+  val headed = ServerRequest("GET", "/", [("X-A", "1"), ("x-a", "2"), ("X-B", "3")]).withoutHeader("X-A")
+  assertEq(headed.headers, [("X-B", "3")])
+
+@test("a corrupt or truncated buffered body read through withBodyDecoded fails the read")
+bodyDecodedBroken()
+  val packed = gzip(bytesOfText(big))
+  val cut = ServerRequest("POST", "/", Vector.empty[(string, string)](), packed.slice(0, packed.length - 5))
+  assert(cut.withBodyDecoded(Gzip).bodyReader().readAll().isErr)
+  val corrupt = ServerRequest("POST", "/", Vector.empty[(string, string)](), bytesOfText("not compressed at all"))
+  assert(corrupt.withBodyDecoded(Gzip).bodyReader().readAll().isErr)
+  val empty = ServerRequest("POST", "/", Vector.empty[(string, string)](), Array.empty[byte]())
+  assert(empty.withBodyDecoded(Gzip).bodyReader().readAll().isErr)
+
+// Whether `r`'s body, the gzip of `big`, is read decompressed.
+private readsDecoded(r: ServerRequest) -> bool =
+  r.bodyReader().readAll().map(b -> textOfBytes(b) == big).getOrElse(false)
+
+@test("a decoding withBodyDecoded asked for is kept by every changed copy of the request but withBody's")
+bodyDecodingKept()
+  val packed = gzip(bytesOfText(big))
+  val made = () -> ServerRequest("POST", "/", [("X-A", "1"), ("X-B", "2")], packed).withBodyDecoded(Gzip)
+  assertEq(readsDecoded(made()), true)
+  assertEq(readsDecoded(made().withRemote(Some("203.0.113.9"))), true)
+  assertEq(readsDecoded(made().withRemote(None)), true)
+  assertEq(readsDecoded(made().withHeaderRemoved("X-A")), true)
+  assertEq(readsDecoded(made().withHeaderRemoved("X-Absent")), true)
+  assertEq(readsDecoded(made().withoutHeader("X-A")), true)
+  assertEq(readsDecoded(made().withHeaderReplaced("X-A", "3")), true)
+  assertEq(readsDecoded(made().withParams([("id", "7")])), true)
+  assertEq(readsDecoded(made().routed("/:id", [("id", "7")])), true)
+  assertEq(readsDecoded(made().withValue(7)), true)
+  // What a trusted-proxy middleware does to a request: the client's address and a value, or the
+  // headers stripped.
+  assertEq(readsDecoded(made().withRemote(Some("203.0.113.9")).withValue("learned")), true)
+  assertEq(readsDecoded(made().withHeaderRemoved("X-A").withHeaderRemoved("X-B")), true)
+  // Asked for after the copy, and before it, the body is decoded once.
+  val plainRequest = ServerRequest("POST", "/", Vector.empty[(string, string)](), packed)
+  assertEq(readsDecoded(plainRequest.withRemote(None)), false)
+  assertEq(readsDecoded(plainRequest.withRemote(None).withBodyDecoded(Gzip)), true)
+  // `withBody` alone drops it, the new body being read as it is.
+  val replaced = made().withBody(bytesOfText("new")).withRemote(None).withHeaderRemoved("X-A")
+  assertEq(textOfBytes(replaced.bodyReader().readAll().unwrap()), "new")

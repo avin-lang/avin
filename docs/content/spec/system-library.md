@@ -3037,9 +3037,6 @@ stops the program it reports on.
 | `fileSink(path, recheck = seconds(1)) -> Result[Sink, IoError]` | Appends to `path`, creating it; an `Err` where it cannot be opened. The file stays open behind a lock, and each line is one write, handed to the platform before the record's call returns. At most once every `recheck` (before every line where it is zero or less) the sink looks at what `path` names, and opens it again where a rotator moved the file away or put another in its place. |
 | `writerSink(target: Mutex[W])` | Any `Writer`, each line written whole under its mutex. |
 
-The access log of [`avin.net.http`](#http-server) writes through a logger as well: see
-`http.accessLog(logger)` there.
-
 ## `avin.cache`
 
 Bounded caches of computed values that one program's threads share: an `LruCache`, which drops the
@@ -3314,8 +3311,7 @@ twice, a name made again, or a `maxSeries` below one traps where the family is m
 | `number(v) -> string` | A number as the format writes it. |
 | `TextContentType` | `text/plain; version=0.0.4; charset=utf-8`. |
 
-[`avin.net.http`](#http-server) serves a registry (`metricsHandler`, `metricsRoute`) and keeps its
-request metrics in one (`Metrics`, `ServerMetrics`).
+[`avin.net.http`](#http-server) keeps a server's own counts in one (`ServerMetrics`).
 
 ## `avin.reactive`
 
@@ -4124,21 +4120,28 @@ serveLines(s: TcpStream, server: TcpServer)
 ### HTTP server
 
 `http.serve` is an HTTP/1.1 server on a `TcpServer`, each request answered by a handler from a
-`ServerRequest` to a `Response`; a `Router` is a handler that chooses another by method and path:
+`ServerRequest` to a `Response`:
 
 ```text
 import avin.net.http
-import avin.net.http.{Response, Route, Router}
+import avin.net.http.{Response, ServerRequest, plainError}
+
+answer(r: ServerRequest) -> Response = r.path match
+  "/hello" -> Response.text(200, "hello\n")
+  "/echo" -> Response.bytes(200, r.body, "application/octet-stream")
+  _ -> plainError(404)
 
 main()
-  val router = Router(
-    [
-      Route.get("/hello/:name", r -> Response.text(200, s"hello, ${r.param("name")}\n")),
-      Route.post("/echo", r -> Response.bytes(200, r.body, "application/octet-stream"))
-    ]
-  )
-  http.serve("0.0.0.0", 8080, router.handle).ok.get.join()
+  http.serve("0.0.0.0", 8080, answer).ok.get.join()
 ```
+
+The system library holds the server and the vocabulary every HTTP program shares: requests,
+responses, handlers, the server's own limits and metrics. Policy lives in packages: routing
+(`Router` and route patterns), CORS, compression of responses, the access log, request metrics by
+route, rate limiting, trusted proxies, health checks and graceful drain, and static files are
+[turbine](https://github.com/turbineserver)'s, each built on the types below. A router hands each
+request on as `request.routed(pattern, params)`, which a handler reads through `param`, `paramAs` and
+`route`.
 
 `type Handler = @sendable (ServerRequest) -> Response` names what answers a request.
 `http.serve(host, port, handler: Handler, maxConnections = 1024,
@@ -4236,15 +4239,11 @@ attribute wins, and an unknown attribute, an `Expires` that is not an HTTP-date,
 a bad name or value, a broken prefix rule, or `SameSite=None` / `Partitioned` without `Secure` is an
 `Err`, and `response.cookies()` skips it. A cookie jar is not part of this.
 
-`Route(method, pattern, handler)`, or `Route.get`, `post`, `put`, `delete` and `patch`, routes a
-method and a pattern; a method that is not a token or a pattern not beginning with `/` traps.
-`Router(routes)` tries its routes in order. A pattern's segments match a request's decoded segments
-one for one, a segment `:name` matching any one that is not empty and binding it, so Unicode paths
-route whether escaped or not. A last segment `*name` matches the rest of the path, none of it or
-several segments, binding them joined by `/` (`/files/*path` binds `a/b` for `/files/a/b`, and `""`
-for `/files` and `/files/`); a `*name` before the last segment traps, and a bare `*` is a literal. A `GET` route answers `HEAD` too where no `HEAD` route matches. A path
-no route matches is answered `404`, and one that routes match for other methods only `405`, with
-`Allow` naming those methods, `HEAD` beside `GET`.
+**Routes bound.** `request.routed(pattern, params)` is the request as the route of `pattern` takes
+it, binding `params` (name and value pairs, in order) and setting `route` to `pattern`; routing again
+replaces both, and every other field is kept. `request.withParams(params)` binds parameters and keeps
+`route`. A router is a package's (turbine's `Router`); the library gives it the decoded `segments` to
+match and `routed` to hand on what it matched.
 
 **Typed parameters.** `paramAs[T](name)` reads a route parameter as a `T` and `queryAs[T](name)` a
 query parameter, its first where it is given more than once, each answering `Result[T,
@@ -4259,8 +4258,7 @@ client, as in ``the query parameter `n` is `x`, which is not an int``.
 **Handlers that fail.** `ToResponse` is a failure a handler can answer with, its `toResponse()` the
 response telling the client. `Response` implements it as itself and `ParamError` as a `400` with its
 message; a program's own error type may too. `fromResult(answer)` makes a `Handler` of a function
-answering `Result[Response, ToResponse]`, an `Err` answered with its failure's response, and each of
-`Route.get`, `post`, `put`, `delete` and `patch` has an overload taking such a function, so `?` ends a
+answering `Result[Response, ToResponse]`, an `Err` answered with its failure's response, so `?` ends a
 handler early:
 
 ```text
@@ -4269,7 +4267,7 @@ half(r: ServerRequest) -> Result[Response, ToResponse]
   if n % 2 != 0 then return Err(Response.text(422, "odd\n"))
   Ok(Response.text(200, s"${n / 2}\n"))
 
-val route = Route.get("/half/:n", half)
+val handler: Handler = fromResult(half)
 ```
 
 **Forms.** `request.form()` reads an `application/x-www-form-urlencoded` body as a `Form`: its
@@ -4314,13 +4312,8 @@ upload(r: ServerRequest) -> Result[Response, ToResponse]
   Ok(Response.text(200, s"$title: $size bytes\n"))
 ```
 
-**Groups and middleware.** `type Handler = @sendable (ServerRequest) -> Response`; a middleware is a
-`(Handler) -> Handler`. `route.wrap(middleware)` passes a route's handler through one, wrapping again
-putting the newer outside, so it runs first; `route.under(prefix)` puts a route's pattern after
-`prefix`, a pattern of `/` becoming the prefix itself. `Route.group(prefix, routes, middleware = h ->
-h)` answers each of `routes` under `prefix` and wrapped by `middleware`, and groups nest, an inner
-group's middleware running inside the outer's. A prefix begins with `/`, does not end with one and
-may bind parameters as a pattern does; one that does not hold traps.
+**Middleware.** `type Handler = @sendable (ServerRequest) -> Response`; a middleware is a
+`(Handler) -> Handler`, a plain function, so `outer(inner(handler))` runs `outer` first.
 
 **Values a middleware hands on.** `request.withValue(value)` answers the request carrying `value`,
 and `request.value[T]()` answers `Some` of the value the request carries as its `T`, `None` where it
@@ -4331,14 +4324,14 @@ second value of one type replaces the first, a value handed on as an `int` is no
 on as a trait's type is read as that trait and not as its class, and `Vector[int]` is not
 `Vector[string]`. Two values of one type are handed on as two types of the program's own, a
 `data RequestId(value: string)` beside a `data TraceId(value: string)`. The values go wherever the
-request goes: through a router's binding of parameters, groups, nested middleware (an inner one
-replacing what an outer one handed on, if it hands on the same type) and the streamed and
-event-stream handlers, whose `write` reads the request it was made from. An authenticating
-middleware hands its user to the handlers inside it:
+request goes: through `routed`'s binding of parameters, nested middleware (an inner one replacing
+what an outer one handed on, if it hands on the same type) and the streamed and event-stream
+handlers, whose `write` reads the request it was made from. An authenticating middleware hands its
+user to the handlers inside it:
 
 ```text
 import avin.net.http
-import avin.net.http.{Handler, Response, Route, Router, ServerRequest}
+import avin.net.http.{Handler, Response, ServerRequest}
 
 data User(name: string)
 
@@ -4349,29 +4342,28 @@ auth(next: Handler) -> Handler = r -> r.header("Authorization") match
 
 me(r: ServerRequest) -> Response = r.value[User]() match
   Some(u) -> Response.text(200, s"hello, ${u.name}\n")
-  None -> Response.text(500, "the route is outside `auth`\n")
+  None -> Response.text(500, "the handler is outside `auth`\n")
 
 main()
-  val router = Router(Route.group("/api", [Route.get("/me", me)], auth) :+ Route.get("/me", me))
-  http.serve("0.0.0.0", 8080, router.handle).ok.get.join()
+  val secured = auth(me)
+  http.serve("0.0.0.0", 8080, r -> if r.path == "/api/me" then secured(r) else me(r)).ok.get.join()
 ```
 
-`GET /api/me` with an `Authorization` header is answered `hello` and the token; `/me`, outside the
-group, finds no `User`.
+`GET /api/me` with an `Authorization` header is answered `hello` and the token; `/me`, outside
+`auth`, finds no `User`.
 
-**Error pages.** `type ErrorPage = @sendable (int) -> Response` renders the responses a router and a
-server make themselves for an error status: `Router(routes, errors)` its `404` and `405`, and
-`http.serve(…, errors)` every status of the table below. The status sent is the one given, whatever
-the page answered, and a `405` still carries its `Allow` header. `http.plainError`, the default, answers the
-status's reason phrase as plain text. `http.rendered(page, status)` is that rendering, the page's headers
-and body under `status` and its reason phrase, for code that answers an error status of its own as
-the router and the server do; `http.isTail(part)` answers whether a pattern's segment is a `*name`.
+**Error pages.** `type ErrorPage = @sendable (int) -> Response` renders the responses a server makes
+itself for an error status: `http.serve(…, errors)` every status of the table below, and a router a
+package provides its `404` and `405`. The status sent is the one given, whatever the page answered.
+`http.plainError`, the default, answers the status's reason phrase as plain text.
+`http.rendered(page, status)` is that rendering, the page's headers and body under `status` and its
+reason phrase, for code that answers an error status of its own as the server does.
 
 **What a middleware sees of a request.** `request.remote: Option[string]` is the client's IP address,
 written numerically without its port (`127.0.0.1`, `::1`), over TCP and over TLS alike; `None` for a
 request made without a connection. `request.route: Option[string]` is the whole pattern of the route
-a router chose (`/api/users/:id` under its groups; a `GET` route's for a `HEAD` it answers), `None`
-until one has, so a middleware wrapped around a whole router's `handle` sees `None`.
+a router chose, as `routed` set it (`/api/users/:id`), `None` until one has, so a middleware wrapped
+around a whole router sees `None`.
 `request.withHeaderReplaced(name, value)` is the request with every header of `name`, any case,
 replaced by one, added last, a name that is not a token or a value holding a line break trapping.
 `request.withoutHeader(name)` is the request without its headers of `name`, any case, and
@@ -4413,7 +4405,7 @@ comes after the handler chain returned, its deferred statements run, so an obser
 `defer` does skips it there; the head is sent by then, so the connection is not answerable, and over
 TLS it never is (below). The observers run all the same where it is not, so what they count and log
 is right, and what they answer is not sent. Registrations are the request's however it was copied
-(`withValue`, `withRemote`, a router's copy), and are dropped once its response is written, so the
+(`withValue`, `withRemote`, `routed`), and are dropped once its response is written, so the
 next request on a kept-alive connection begins with none; a request made without a server
 registers nothing. Only a trap is a failure: a client gone, a timeout, a body over its limit and
 every answer the server makes itself (`400`, `408`, `413`, `503`, …) tell no observer. Observers run
@@ -4424,235 +4416,59 @@ as it stood. A request that registers nothing, under a server keeping no metrics
 makes no allocation for them; a registration takes the server's lock once, and the request's
 answer once more.
 
-**Access log.** `http.accessLog(sink = standardError, format = PlainLines, clock = monotonic, ids =
-newRequestId)` is a middleware writing one line to `sink`, a `@sendable (string) -> unit` called once
-a line with no line end, for each request once its handler has answered:
-
-```text
-GET /items/7 200 12 1.5ms id=4f1c…e2 remote=127.0.0.1
-{"id":"4f1c…e2","method":"GET","path":"/items/7","status":200,"bytes":12,"micros":1500,"remote":"127.0.0.1"}
-```
-
-The first is `PlainLines`, the second `JsonLines`. The path is the decoded one, its spaces, quotes,
-backslashes and control characters written `%XX` in a plain line and escaped as JSON in a JSON one;
-`bytes` is the body's length, or a streamed body's length said beforehand, `-` or `null` where it is
-not known, as is an address. The request id is the client's `X-Request-Id` where
-`http.isRequestId` takes it (1 to 128 ASCII letters, digits and `-._:+/=@`), and a new one from `ids`
-otherwise, 32 hexadecimal digits from `SecureRandom` by default; the handler reads it in the request's
-`X-Request-Id`, which replaces any the client sent, and the response carries it back unless the
-handler set its own. The default sink writes each line to standard error in one write, so lines from
-several connections never interleave. The time is read from `clock`, a `@sendable () -> Duration`,
-before and after the handler. A handler that traps writes no line.
-
-`http.accessLog(logger, clock = monotonic, ids = newRequestId)` is the same middleware writing
-through an [`avin.log`](#avinlog) `Logger`: an `Info` record `request` for each request, its fields
-`id`, `method`, `path`, `status`, `bytes`, `micros` and `remote` after the logger's own, a length or
-an address not known left out, in the logger's format. A logger that leaves out `Info` records
-makes none, though the request id is still found, passed on and answered.
-
-```text
-2026-11-23T10:20:30.5Z INFO  request svc=web id=4f1c…e2 method=GET path=/items/7 status=200 bytes=12 micros=1500 remote=127.0.0.1
-```
-
-**Metrics.** Request metrics are families of an [`avin.metrics`](#avinmetrics) `Registry`, so a
-program's own counters are served beside them. `Metrics(buckets = defaultBuckets, clock = monotonic,
-registry = Registry(), maxSeries = 10000)` counts the requests its `middleware` passes on:
-`http_requests_total` by `method`, `route` (the route's pattern, `""` where none was chosen) and
-`status` class (`2xx`); `http_request_duration_seconds`, a histogram of `buckets` (5 ms to 10 s by
-default), a time equal to a bound counted in that bound's bucket, with its `_sum` and `_count`; and
-the gauge `http_requests_in_flight`. A method HTTP defines (`GET`, `HEAD`, `POST`, `PUT`, `DELETE`,
-`CONNECT`, `OPTIONS`, `TRACE`, `PATCH`) is its own label and any other is `_other`
-(`methodLabel(method)`), so made-up methods make no new series; each family holds at most
-`maxSeries` series, the rest counted in its overflow series. `render` is the registry in the
-Prometheus text exposition format, every family in it; `handler` answers it as `200` of the type
-`MetricsContentType` (`text/plain; version=0.0.4; charset=utf-8`), and `route(pattern = "/metrics")`
-mounts it; `metricsHandler(registry)` and `metricsRoute(registry, pattern = "/metrics")` serve any
-registry. `observe(method, route, status, took)` counts a request answered another way, and
-`inFlight` is the gauge's value. Buckets not in increasing order, or one not above zero, trap, and so
-does a second `Metrics` in one registry.
-
-**The server's own metrics.** `ServerMetrics(buckets = defaultBuckets, clock = monotonic, registry =
-Registry())`, given to `serve` as `metrics = Some(…)`, counts every request the server reads, by
-method and status class, in `http_server_requests_total`; the time from the request read to its
-response written, a streamed body included, in `http_server_request_duration_seconds` by method;
-the requests being answered in `http_server_requests_in_flight`; and the requests refused before
-any handler saw them (`400`, `408`, `413`, `414`, `431`) in `http_server_rejected_total` by status
-code. A handler that traps is counted as answering `500`, its time and its place in flight ending
-with its connection, over TCP and TLS alike, so this gauge is exact where a middleware's cannot be;
-an upgrade is counted as its `101`.
-`started(method) -> InFlight` and `rejected(status)` count a request served another way; an
-`InFlight`'s first `finish(status)` counts it and answers `true`, any later one nothing.
+**The server's own metrics.** The server's counts are families of an
+[`avin.metrics`](#avinmetrics) `Registry`, so a program's own counters are served beside them.
+`ServerMetrics(buckets = …, clock = monotonic, registry = Registry())`, given to `serve` as
+`metrics = Some(…)`, counts every request the server reads, by method and status class (`2xx`), in
+`http_server_requests_total`; the time from the request read to its response written, a streamed
+body included, in `http_server_request_duration_seconds` by method, a histogram of `buckets` (5 ms
+to 10 s unless given others), a time equal to a bound counted in that bound's bucket; the requests
+being answered in `http_server_requests_in_flight`; and the requests refused before any handler saw
+them (`400`, `408`, `413`, `414`, `431`) in `http_server_rejected_total` by status code. A method
+HTTP defines (`GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `CONNECT`, `OPTIONS`, `TRACE`, `PATCH`) is its
+own label and any other is `_other` (`http.methodLabel(method)`), so made-up methods make no new
+series. A handler that traps is counted as answering the status the server sends for it, `500`
+unless a failure observer decided another (below), and `500` where the connection cannot be
+answered (over TLS, or with a streamed body begun); its time and its place in flight end with its
+connection, so the gauge is exact however many handlers trap. An upgrade is counted as its `101`.
+`render` is the registry in the Prometheus text exposition format, which a program serves from a
+handler of its own (turbine's metrics package mounts one, beside its request metrics by route);
+`inFlight` is the gauge's value. `started(method) -> InFlight` and `rejected(status)` count a
+request served another way; an `InFlight`'s first `finish(status)` counts it and answers `true`, any
+later one nothing. Buckets not in increasing order, or one not above zero, trap, and so does a
+second `ServerMetrics` in one registry. `type Clock = @sendable () -> Duration` names the clock.
 
 ```text
 val registry = Registry()
 val orders = registry.counter("shop_orders_total", "Orders placed, by payment.", ["payment"])
-val metrics = Metrics(registry = registry)
-val router = Router(Route.group("/api", routes, metrics.middleware) :+ metricsRoute(registry))
-val server = http.serve("0.0.0.0", 8080, router.handle, metrics = Some(ServerMetrics(registry = registry)))
+val metrics = ServerMetrics(registry = registry)
+val handler: Handler = r -> if r.path == "/metrics" then Response.text(200, metrics.render) else app(r)
+val server = http.serve("0.0.0.0", 8080, handler, metrics = Some(metrics))
 ```
 
-Wrapping a group or a route labels each request by its route; wrapping a router's `handle` counts the
-`404`s and `405`s too, every request labelled `""`. A handler that traps under `serve` is counted by
-the middleware as answering the response the server sends for it, and leaves its gauge, through the
-failure observer the middleware registers for each request (below); a trap while a streamed body is
-written comes after the middleware counted the request, and is not counted again.
+**Decoded request bodies.** `request.withBodyDecoded(format)` is the request whose `bodyReader`
+decompresses its body from `format` ([`avin.compress`](#avincompress)'s `Gzip`, `Zlib` or
+`RawDeflate`) as it reads it: `bodyReader(maxBytes)` reads it decompressed, its limit counting the
+decompressed bytes, and the compressed ones are read within that limit, a sixty-fourth of it and 64
+KiB more. A body that is corrupt, ends early or decompresses past the limit fails the read; of a
+streamed request, the server answers it `400`, `400` and `413`, as it answers a body it could not
+read. The readers of one request share its decompression. Every changed copy of the request keeps the
+decoding but `withBody`'s, whose new body is read as it is. Which codings a server takes, and what it
+answers to the others, is a policy (turbine's compress package reads `Content-Encoding` and answers
+`415`); the client's own decoding of responses is under [Client](#client).
 
-**Rate limiting.** `RateLimiter(rate, per, burst = rate, key = clientAddress, maxKeys = 10000, clock =
-monotonic, errors = plainError)` gives each key a token bucket of `burst` tokens filled again at
-`rate` every `per`. Its `middleware` takes a token for each request, keyed by `key` (the client's
-address by default, `""` for a request with none), and answers one finding its bucket empty `429`,
-rendered by `errors`, with `Retry-After` the seconds until the next token, rounded up and at least
-one. `admit(key) -> Result[unit, Duration]` takes a token directly, `Err` saying how long until the
-next. At most `maxKeys` buckets are held (`size` says how many): making one more forgets every bucket
-full again, which a new one would equal, and where none is, the one nearest to full. A rate, burst
-or `maxKeys` below one traps, and so does a `per` too short to give each token a whole microsecond.
-The buckets are [`avin.resilience`](#avinresilience)'s `RateLimiter`, which limits work of any kind.
-The three middlewares compose as any do: `h -> metrics.middleware(limiter.middleware(h))` counts the
-`429`s the limiter answers.
+**Behind a proxy.** `Forwarding(peer, address, scheme, host)` is what a trusted-proxy middleware
+(turbine's `trustedProxies`) learned from a reverse proxy: the socket's `peer`, the client's
+`address`, and the `scheme` (`http` or `https`) and `host` the client used, where the headers gave
+well-formed ones. Such a middleware hands it on with `withValue` and sets `remote` to the client
+with `withRemote`; `request.forwarding` reads it, `request.scheme` is its scheme, and `request.host`
+its host, else the request's `Host` header. A request no such middleware passed has no
+`forwarding`, so `scheme` is `None` and `host` the `Host` header.
 
-**CORS.** `Cors(origins = ["*"], allowOrigin = _ -> false, methods = ["GET", "HEAD", "POST"], headers =
-[], exposed = [], credentials = false, maxAge = None)` is a policy whose `middleware` lets a page from
-another origin read responses. An origin is allowed if `origins` holds it (compared exactly), holds
-`"*"`, or `allowOrigin` says so; `allows(origin)` asks. An allowed request's response gets
-`Access-Control-Allow-Origin` (`*` where the policy is `*` without credentials, else the origin,
-with `Vary: Origin` merged into any `Vary` the handler set, once, and left alone where it is `*`),
-`Access-Control-Allow-Credentials: true` where `credentials`, and `Access-Control-Expose-Headers`
-where `exposed` names some. A request with no `Origin`, or from one not allowed, is handled as it
-is, with no CORS header. A preflight (`OPTIONS` with `Origin` and `Access-Control-Request-Method`)
-is answered `204` and never reaches the handler; from an allowed origin asking for a method in
-`methods` and headers in `headers` (compared without regard to case; any, where `headers` is empty,
-echoed back) it carries `Access-Control-Allow-Methods`, `-Allow-Headers`, `-Max-Age` (whole
-seconds) and the origin and credentials headers; asking for more, or from an origin not allowed, it
-carries none. `*` together with `credentials`, and a negative `maxAge`, trap where the policy is
-made.
-
-**Compression.** `Compression(level = 6, minBytes = 1024, maxDecodedBytes = 1048576,
-decodesRequests = true, compressible = compressibleType)` is a policy whose `middleware` compresses
-responses for the clients that accept it and decompresses the request bodies clients compressed,
-by [`avin.compress`](#avincompress).
-
-```text
-val compression = Compression()
-http.serve("0.0.0.0", 8080, compression.middleware(router.handle), streamsBody = router.streamsBody)
-```
-
-- **Negotiation.** The request's `Accept-Encoding` is read with its q-values: `gzip` (or `x-gzip`)
-  and `deflate` (the zlib format), `*` standing for any coding the header does not name, names and
-  `q` in any case, and an entry whose q-value is malformed (above 1, more than three decimals)
-  dropped. A coding is used where its q-value is above zero and no lower than identity's, which is 1
-  unless the header names `identity`, or `*`, with another; `gzip` wins a tie with `deflate`. A
-  header that refuses identity (`identity;q=0`, or `*;q=0` without `identity`) and accepts neither
-  coding is answered `406`, with `Vary: Accept-Encoding`, before the handler is called. A request
-  with no `Accept-Encoding` is answered as the handler answers it.
-- **What is left alone.** A response to `HEAD`; a `101`, `204`, `206` or `304`; one carrying a
-  `Content-Range`, a `Content-Encoding` of its own or `Cache-Control: no-transform`; one whose media
-  type `compressible` says is not worth compressing; and one with a body under `minBytes` (a streamed
-  one only where its length is given) are sent as the handler answered them, without `Vary`. A
-  request that refuses identity has its response compressed whatever its type and size.
-  `compressibleType(mediaType)` is the default: false for images other than SVG, BMP and icons, for
-  video, audio and fonts other than TrueType and OpenType, for archives and compressed files
-  (`application/zip`, `gzip`, `zstd`, `x-bzip2`, `x-xz`, `x-7z-compressed`, `vnd.rar`, `epub+zip`),
-  PDF and `application/octet-stream`; true for every other type and for none. It is given the type
-  in lower case without its parameters.
-- **What a compressed response carries.** Every other response says `Vary: Accept-Encoding`, merged
-  into any `Vary` it has, once, and left alone where it is `*`. Where a coding was chosen its body is
-  compressed at `level`, `Content-Encoding` names the coding, any `Content-Length` it gave is
-  dropped (the server writes the length of what it sends), and a strong `ETag` is made weak (`"v1"`
-  becomes `W/"v1"`, a weak one staying as it is), the bytes no longer being the ones the tag names. A
-  buffered body that compressing does not make smaller is sent as it was. A streamed body is
-  compressed as the handler writes it, each write sent at once as the compressed bytes of everything
-  written so far (a zlib sync flush, so the client decompresses it on arrival and server-sent events
-  stay events), and goes chunked, or to an HTTP/1.0 client to the connection's end.
-- **Request bodies.** Where `decodesRequests`, a request whose `Content-Encoding` is `gzip`, `x-gzip`
-  or `deflate` reaches the handler decompressed, without its `Content-Encoding`; `identity` is
-  dropped. A buffered body is decompressed whole within `maxDecodedBytes`, its `Content-Length` made
-  the decompressed length; one that is corrupt or ends early is answered `400`, one that decompresses
-  past the limit `413`, and the handler is not called. A streamed body is decompressed as the handler
-  reads it, by `request.withBodyDecoded(format)`: `bodyReader(maxBytes)` reads it decompressed, its
-  limit counting the decompressed bytes and the compressed ones read within that limit, a
-  sixty-fourth of it and 64 KiB more; a body that fails to decompress is answered by the server `400`,
-  or `413` past the limit, as it answers a body it could not read. The readers of one request share
-  its decompression. Any other coding, or more than one, is answered `415` with `Accept-Encoding:
-  gzip, deflate`. An empty body is passed on empty.
-- A level outside 0 to 9, or a `minBytes` or `maxDecodedBytes` below zero, traps where the policy is
-  made. brotli and zstd are not offered.
-
-**Trusted proxies.** `TrustedProxies(trusted = [], maxHops = 32)` is a middleware (`.middleware`)
-that reads where a request came from behind a reverse proxy. `trusted` is a list of CIDR blocks
-(`Cidr` texts: `10.0.0.0/8`, `2001:db8::/32`, or one address); a block that is not one traps where
-the middleware is made, as does a `maxHops` below one. Forwarding headers are believed only from a
-connection whose address is in `trusted`; on any other request (or one with no known address) they
-are removed, so `Forwarded` and the `X-Forwarded-` headers are never a client's claim downstream.
-From a trusted peer, `Forwarded` (RFC 7239: `for`, `proto`, `host`, quoted values, several
-elements) is read where present, else `X-Forwarded-For`, `-Proto` and `-Host`; several header lines
-are one list and empty entries are skipped. The client is found by walking the addresses from the
-nearest hop towards the first, each trusted address being another proxy and the first untrusted
-one the client, so entries a client prepended are never believed. An address is IPv4, IPv6 (in
-brackets or not) with an optional port that is dropped, and is given in its shortest form, IPv4-mapped
-as IPv4. The scheme (`http` or `https`) and the host (a name or IP literal with an optional port)
-are those the outermost trusted proxy wrote, in lower case; an invalid one is not given. An entry
-walked that is not an address (`unknown`, `_hidden`), more than `maxHops` entries, or malformed
-`Forwarded` syntax makes the headers worthless: the client is the peer and no scheme or host is
-given. The request handed on has `remote` set to the client, and `forwarding` (`Option[Forwarding]`:
-`peer`, `address`, `scheme`, `host`), `scheme` and `host` (the forwarded one, else the `Host`
-header) answer on every `ServerRequest`; `withRemote` and `withHeaderRemoved` make the changed
-copies. `Cidr(text)` has `network`, `prefix` and `contains(address)`; an IPv4 address and its
-`::ffff:` form are one address, the bits past the prefix are ignored, and a zone or a prefix out of
-range traps. `trusted.isTrusted(address)` asks the list.
-
-```avin
-import avin.net.http.{Handler, Response, ServerRequest, TrustedProxies}
-
-main()
-  val proxies = TrustedProxies(["10.0.0.0/8"])
-  val handler: Handler = r -> Response.text(200, s"${r.remote.getOrElse("-")} ${r.scheme.getOrElse("http")}")
-  val app = proxies.middleware(handler)
-  val headers = [("X-Forwarded-For", "6.6.6.6, 203.0.113.9"), ("X-Forwarded-Proto", "https")]
-  println(app(ServerRequest("GET", "/", headers, remote = Some("10.0.0.5"))).text)
-  println(app(ServerRequest("GET", "/", headers, remote = Some("198.51.100.7"))).text)
-```
-
-This prints `203.0.113.9 https`, then `198.51.100.7 http`: the second peer is not a proxy.
-
-**Health and graceful drain.** `http.health(checks = [], live = [], ready = true, livePath =
-"/livez", readyPath = "/readyz")` answers what a supervisor asks. `http.check(name, probe, timeout =
-seconds(2))` is a named check: `probe` answers `Ok(())` or `Err(reason)` and runs on a thread of its
-own; every check of a route is started at once, each is given its `timeout` counted from its start,
-and one still running by then is reported as timed out and left to end by itself. A probe answers its
-failures as `Err`: a trap in it stops the program, as any thread's does. A `name` that is empty or
-holds a control character, a `timeout` of zero or less, and a path not beginning with `/` trap.
-`health.live(request)` and `health.ready(request)` are handlers, and `health.routes()` the two `GET`
-routes for a `Router`. Liveness runs the `live` checks (none by default: a process that answers is
-alive), readiness the `checks`; each answers `200` where every check passes and `503` otherwise, with
-`Cache-Control: no-store`. The body is plain text: `ok` or `failed`, and with `?verbose` one line a
-check before it, `[+] db ok`, `[-] cache failed: connection refused` or `[-] slow timed out after
-50ms`, a reason cut to one line of at most 200 characters. `health.setReady(false)` makes readiness
-answer `503` at once without running its checks (`[-] ready failed: not ready` in the verbose form),
-and `setReady(true)` undoes it; `ready = false` starts a program not ready; `isReady()` asks.
-
-`http.drain(server, health = None, deadline = seconds(30), grace = Duration.Zero)` stops a server in
-the order a load balancer needs: `health` stops being ready, the server waits `grace` still
-accepting, so the balancer sees it, then stops accepting, and the requests in flight have `deadline`
-to finish. It answers whether every connection had ended by then; where not, the stragglers go on
-running and the caller decides whether to end the program. `http.serve` itself handles no signal.
-`http.drainOnSignal(server, health = None, deadline, grace, signals = [Terminate, Interrupt])`
-watches the signals, waits for one (or for the server to be stopped by other code), then drains,
-answering `Result[bool, IoError]`. While it waits the signals no longer end the program.
-
-```avin
-import avin.net.http
-import avin.net.http.{Response, Route, Router}
-import avin.time.seconds
-
-main()
-  val db = http.check("db", () -> Ok(()))
-  val health = http.health([db])
-  val hello = Route.get("/", _ -> Response.text(200, "hello\n"))
-  val router = Router(hello +: health.routes())
-  http.serve("127.0.0.1", 8080, router.handle) match
-    Ok(server) -> println(http.drainOnSignal(server, Some(health), grace = seconds(5)))
-    Err(e) -> println(e.message)
-```
+**Stopping.** `http.serve` itself handles no signal. A program stops its server with the
+`TcpServer`'s `stop`, `join` and `shutdown` ([Servers](#servers)); health checks and a drain in the
+order a load balancer needs, readiness withdrawn before the listener closes, are turbine's health
+package's.
 
 **Reopening the log.** A file sink opened by `fileSink` follows a log rotator by itself, looking
 again every `recheck`. A rotator that signals the program wants the file reopened at once:
@@ -4676,8 +4492,9 @@ connection. A `BodyWriter` is an [`io.ByteWriter`](#bytewriter) by `write(bytes)
 handler's `write` a writer from `BodyWriter.through(writer)`: a `BodyWriter` of the same body, saying
 the server is stopping as the real one does, whose writes go to `writer` as they are rather than to
 the connection. `writer` transforms each write and writes the result to the real `BodyWriter`; once
-the handler's `write` returns, the middleware writes what its transform still holds. `Compression`
-compresses a stream so:
+the handler's `write` returns, the middleware writes what its transform still holds. A compressing
+middleware, given a `ByteWriter` of its own (`Flushing`, writing each write through
+`Encoder.writeFlushed`), compresses a stream so:
 
 ```text
 Some(body) -> StreamedBody(None, out ->
@@ -4693,59 +4510,6 @@ id holding a line break trapping; `comment(text)` sends a comment, which a clien
 `retry(delay)` tells the client how long to wait before reconnecting. `Response.events(keepAlive,
 write)` sets how often a comment is sent while `untilStopped` waits, fifteen seconds by default and
 none for zero, so a client that has gone is noticed and one still there keeps the stream open.
-
-**Static files.** `FileServer(root, index = Some("index.html"), listing = false, dotfiles = false,
-linksOutside = false, cacheControl = None, types = MimeTypes.standard, chunkBytes = 65536, errors =
-plainError)` serves the files under the directory `root`; `server.at(prefix)` is the `GET` route
-`prefix/*path` serving them below `prefix` (`at("/")` serves every path), and `server.handle` is the
-handler itself, which serves the whole request path. It answers `GET` and `HEAD`, any other method
-`405` with `Allow: GET, HEAD`:
-
-```text
-import avin.net.http
-import avin.net.http.{FileServer, Router}
-
-main()
-  val site = FileServer("public", cacheControl = Some("public, max-age=3600"))
-  http.serve("0.0.0.0", 8080, Router([site.at("/static")]).handle).ok.get.join()
-```
-
-A file is answered `200` with its type, its length, `Accept-Ranges: bytes`, a weak `ETag`
-(`W/"<size>-<modified>"`, the size in bytes and the modification time in microseconds, both in
-hexadecimal), its `Last-Modified` as an HTTP-date, and `Cache-Control` where `cacheControl` gives
-one. Its body is streamed from the file `chunkBytes` at a time with `Response.stream`, so memory does
-not grow with the file; `HEAD` has the same headers and no body, and does not open the file.
-
-Conditional requests follow RFC 9110 §13.2.2: an `If-Match` that does not match strongly, or with no
-`If-Match` an `If-Unmodified-Since` the file has changed since, answers `412`; an `If-None-Match` that
-matches weakly, or with no `If-None-Match` an `If-Modified-Since` the file has not changed since
-(compared in whole seconds), answers `304` with the `ETag`, `Last-Modified` and `Cache-Control` and
-no body. A date that is not an HTTP-date is ignored. Because the tag is weak, only `If-Match: *`
-matches it strongly. A `Range` is honoured on `GET` after the conditions: one byte range (`bytes=0-0`,
-`bytes=500-`, `bytes=-500`, a last position past the end held at the end, the unit compared without
-regard to case) is answered `206` with `Content-Range: bytes first-last/length`; one starting at or
-past the end, or a suffix of zero bytes, `416` with `Content-Range: bytes */length`. A `Range`
-that is malformed, of another unit or of several ranges is ignored and the whole file is sent `200`.
-An `If-Range` keeps the range only where it is the file's `Last-Modified` exactly, a date at least a
-second old; an entity tag there never matches the weak tag, so the whole file is sent.
-
-A path naming a directory without its final `/` is redirected there with `301`, the query kept; a
-directory is answered with its `index` file, or, without one, with an HTML listing of its entries
-where `listing`, otherwise `404`. The path is refused `400` where a decoded segment is `.` or `..` or
-holds `/`, `\` or NUL (so `%2e%2e`, `%2F` and `%00` are refused as plainly written ones are); a name
-beginning with `.` anywhere in the path is `404` unless `dotfiles`; a path whose links resolve
-outside `root` is `403` unless `linksOutside`, a directory's index file included; a file that cannot
-be read is `403`; a missing one, a file asked for with a final `/`, and anything that is neither file
-nor directory are `404`. Empty segments (`//`) are passed over. The error responses are rendered by
-`errors`.
-
-`MimeTypes.standard` gives the types of the web by a file's extension, compared without regard to
-case: pages, styles and scripts (`text/html`, `text/css`, `text/javascript`, each with `;
-charset=utf-8`, as every `text/` type there is), data (`application/json`, `xml`, `yaml`, `wasm`,
-...), images, fonts, audio, video and archives, and `application/octet-stream` for a name it does not
-know or one with no extension (`.bashrc` has none). `types.typeOf(name)`, `types.get(extension)`,
-`types.with(extension, contentType)` (an empty extension, one holding `.` or `/`, or a type holding a
-line break traps) and `types.withFallback(contentType)` read and extend a table.
 
 **Waiting in a handler.** `request.isStopping()` says whether the server that read the request is
 stopping, and `request.untilStopped(wait)` runs `wait`, a `@sendable () -> T`, on a thread of its own
@@ -4784,10 +4548,9 @@ lost to a reset and a client that goes on trickling is closed all the same.
 | `503` | A request read once the server is stopping |
 | `505` | A version other than 1.0 and 1.1 |
 
-**Streamed request bodies.** A route made with `route.streaming()` (kept through `wrap`, `under` and
-`group`) takes its body as a stream, once the server is told so: `serve(…, streamsBody =
-router.streamsBody)`, a `@sendable (ServerRequest) -> bool` asked of each request once its head is
-read, answering for the route `handle` would choose (a `GET` one for `HEAD`). The handler is called
+**Streamed request bodies.** A request takes its body as a stream where the server is told so:
+`serve(…, streamsBody)`, a `@sendable (ServerRequest) -> bool` asked of each request once its head
+is read (a router answers it for the route it would choose). The handler is called
 with the body still on the connection, `request.bodyStreamed` true and `request.body` empty, and
 reads it through `request.bodyReader(maxBytes = 104857600)`, a `BodyReader`: an `io.Reader` whose
 `read(max)` answers up to `max` bytes, waiting for at least one, and an empty array at the end, by
@@ -4805,7 +4568,7 @@ unanswered where the client went. A body left unread when the handler returns is
 where at most 64 KiB of it is left, so the connection carries the next request; one longer, one
 whose client was never told to continue, or one under a streamed response is not, and the
 connection is closed after the response, so no byte of a body is ever read as a request. A request
-made without a server, or whose route did not ask, has a `bodyReader` over its buffered body, so a
+made without a server, or one `streamsBody` did not take, has a `bodyReader` over its buffered body, so a
 handler written for a stream serves both.
 
 `request.multipartReader(limits)` reads a streamed (or buffered) `multipart/form-data` body a part at
@@ -4821,7 +4584,7 @@ fault fails alike; and a delimiter's line may carry at most 1024 spaces and tabs
 
 ```avin
 import avin.net.http
-import avin.net.http.{Response, Route, Router, ServerRequest, ToResponse}
+import avin.net.http.{Response, ServerRequest, ToResponse, fromResult}
 
 // Counts an upload's file bytes as they arrive, holding at most 64 KiB of it at once.
 upload(r: ServerRequest) -> Result[Response, ToResponse]
@@ -4839,8 +4602,7 @@ upload(r: ServerRequest) -> Result[Response, ToResponse]
   Ok(Response.text(200, s"$total bytes\n"))
 
 main()
-  val router = Router([Route.post("/upload", upload).streaming()])
-  http.serve("127.0.0.1", 0, router.handle, streamsBody = router.streamsBody) match
+  http.serve("127.0.0.1", 0, fromResult(upload), streamsBody = r -> r.path == "/upload") match
     Ok(server) ->
       println("serving")
       server.shutdown()
@@ -4908,7 +4670,7 @@ connection is closed when `take` returns, and a `take` that traps closes it with
 
 ```text
 import avin.net.http
-import avin.net.http.{Binary, Route, Router, Text, WebSocket, webSocket}
+import avin.net.http.{Binary, Text, WebSocket, webSocket}
 
 echo(ws: WebSocket)
   loop
@@ -4918,8 +4680,7 @@ echo(ws: WebSocket)
       Err(_) -> return
 
 main()
-  val router = Router([Route.get("/echo", r -> webSocket(r, echo))])
-  http.serve("0.0.0.0", 8080, router.handle).ok.get.join()
+  http.serve("0.0.0.0", 8080, r -> webSocket(r, echo)).ok.get.join()
 ```
 
 `webSocket(request, session, protocols = [], maxMessageBytes = 1048576, closeTimeout = seconds(5),
@@ -4976,7 +4737,7 @@ answers why it closed. A broadcast chat server puts each session's sender in a r
 
 ```text
 import avin.net.http
-import avin.net.http.{Route, Router, Text, WebSocket, WebSocketSender, webSocket}
+import avin.net.http.{Text, WebSocket, WebSocketSender, webSocket}
 import avin.threads.Mutex
 
 class Room(): Sendable
@@ -5003,8 +4764,7 @@ chat(ws: WebSocket, room: Room)
 
 main()
   val room = Room()
-  val router = Router([Route.get("/chat", r -> webSocket(r, ws -> chat(ws, room)))])
-  http.serve("0.0.0.0", 8080, router.handle).ok.get.join()
+  http.serve("0.0.0.0", 8080, r -> webSocket(r, ws -> chat(ws, room))).ok.get.join()
 ```
 
 A send answers `Ok` once its message is queued while the WebSocket is open; one the WebSocket closes

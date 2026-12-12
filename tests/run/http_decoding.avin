@@ -1,0 +1,225 @@
+// expect: exit 0
+// Content codings read by the system library on a real server, the server's handlers compressing
+// their own answers: the client asking for `gzip` and decompressing, a request asking for none
+// answered plain, one sending its own `Accept-Encoding` given the body raw; the client's limit on
+// what it decompresses, by `withDecoding` and by `maxResponseBytes`; a pooled client reading
+// compressed bodies whole and streamed, a redirect, `HEAD`, and a stream left partly read; and
+// request bodies a handler reads decoded through `withBodyDecoded`, chunked and by length, in
+// pieces, at and past its limit, as a bomb, cut short and corrupt, each failed read answered by the
+// server.
+import avin.compress.{Encoder, Format, Gzip, TooLarge, Zlib, compress, decompress, gzip}
+import avin.io.IoError
+import avin.net.{TcpServer, TcpStream}
+import avin.net.http
+import avin.net.http.{Client, Decoding, Request, Response, ServerRequest}
+import avin.time
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// The value of a result the program expects to succeed; its error's message stops the program.
+impl[T, E: Error] Result[T, E]
+  unwrap() -> T = self match
+    Ok(v) -> v
+    Err(e) -> fail(e.message)
+
+val big: string = "hello world ".repeat(200)
+
+// The pieces `/stream` writes.
+val pieces: Vector[string] = Vector.tabulate(40, i -> s"piece $i of the stream, ${"padding ".repeat(i)}\n")
+
+// The coding a request's `Accept-Encoding` names first of `gzip` and `deflate`, if either.
+accepted(r: ServerRequest) -> Option[Format]
+  val asked = r.header("Accept-Encoding").getOrElse("")
+  if asked.contains("gzip") then Some(Gzip) else if asked.contains("deflate") then Some(Zlib) else None
+
+// The name of a content coding.
+codingName(f: Format) -> string = if f == Gzip then "gzip" else "deflate"
+
+// `text` answered `status`, compressed where the request accepts a coding.
+packed(r: ServerRequest, status: int, text: string) -> Response = accepted(r) match
+  Some(f) -> Response.bytes(status, compress(text.utf8, f), "text/plain").withHeader("Content-Encoding", codingName(f))
+  None -> Response.text(status, text)
+
+// `pieces` streamed, each compressed and flushed as it is written where the request accepts a coding.
+streamed(r: ServerRequest) -> Response = accepted(r) match
+  Some(f) -> Response.stream(200, "text/plain", w ->
+    val encoder = Encoder(w, f)
+    for p in pieces
+      if encoder.writeFlushed(p.utf8).isErr then return
+    _ = encoder.finish()).withHeader("Content-Encoding", codingName(f))
+  None -> Response.stream(200, "text/plain", w ->
+    for p in pieces
+      if w.write(p).isErr then break)
+
+// Reads the gzip body decoded, a piece of `size` at a time within `limit` decompressed bytes, and
+// answers its length and a sum of its bytes; a failed read is answered by the server, whatever this
+// answers.
+upload(r: ServerRequest) -> Response
+  val limit = r.queryAs[long]("limit", long(104857600)).getOrElse(long(0))
+  val size = r.queryAs[int]("size", 7).getOrElse(7)
+  val reader = r.withBodyDecoded(Gzip).bodyReader(limit)
+  var total: long = 0
+  var sum = 0
+  loop
+    reader.read(size) match
+      Ok(got) ->
+        if got.length == 0 then break
+        if got.length > size then return Response.text(500, "a piece over its size")
+        total += long(got.length)
+        for b in got
+          sum = (sum + int(b)) % 65521
+      Err(_) -> return Response.text(200, "ignored")
+  Response.text(200, s"read $total bytes, sum $sum")
+
+answer(r: ServerRequest) -> Response = r.path match
+  "/big" -> packed(r, 200, big)
+  "/stream" -> streamed(r)
+  // A redirect whose own body is compressed, to `/big`.
+  "/moved" -> packed(r, 302, big).withHeader("Location", "/big")
+  "/upload" -> upload(r)
+  _ -> Response.text(404, "none")
+
+started() -> TcpServer = ok(
+  http.serve(
+    "127.0.0.1",
+    0,
+    answer,
+    readTimeout = time.seconds(2),
+    maxBodyBytes = 1048576,
+    date = false,
+    streamsBody = r -> r.path == "/upload"
+  )
+)
+
+// Everything the server sends until it closes.
+rest(c: TcpStream) -> Array[byte]
+  val out = Buffer[byte]()
+  loop
+    c.read(65536) match
+      Ok(got) ->
+        if got.length == 0 then break
+        out.addAll(got)
+      Err(_) -> break
+  out.toArray()
+
+// Sends `head` and then `body`, and answers all the server sends back before it closes.
+exchange(server: TcpServer, head: string, body: Array[byte] = Array.empty[byte]()) -> Array[byte]
+  val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(c.setTimeout(time.seconds(5)))
+  ok(c.write(head.utf8))
+  if body.length > 0 then ok(c.write(body))
+  rest(c)
+
+// Where the head of a reply ends: the index just past its empty line.
+headEnd(reply: Array[byte], from: int = 0) -> int
+  for i in from ..< reply.length - 3
+    if reply(i) == byte(13) && reply(i + 1) == byte(10) && reply(i + 2) == byte(13) && reply(i + 3) == byte(10)
+      return i + 4
+  fail("no end of the head")
+
+// The status line of a reply.
+statusOf(reply: Array[byte]) -> string = string.fromUtf8Lossy(reply.slice(0, headEnd(reply))).split("\r\n")(0)
+
+textOf(b: Array[byte]) -> string = string.fromUtf8Lossy(b)
+
+post(target: string, body: Array[byte]) -> string =
+  s"POST $target HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: ${body.length}\r\nContent-Encoding: gzip\r\n\r\n"
+
+// `n` in lower-case hexadecimal.
+hex(n: int) -> string
+  val digits = "0123456789abcdef"
+  if n < 16 then digits.slice(n, n + 1) else hex(n / 16) + digits.slice(n % 16, n % 16 + 1)
+
+// `body` as chunks of `size` bytes and the empty one that ends them.
+chunked(body: Array[byte], size: int) -> Array[byte]
+  val out = Buffer[byte]()
+  var at = 0
+  while at < body.length
+    val end = if body.length - at > size then at + size else body.length
+    out.addAll(s"${hex(end - at)}\r\n".utf8)
+    out.addAll(body.slice(at, end))
+    out.addAll("\r\n".utf8)
+    at = end
+  out.addAll("0\r\n\r\n".utf8)
+  out.toArray()
+
+main()
+  val server = started()
+  val base = s"http://127.0.0.1:${server.port()}"
+
+  // The client asks for gzip and decompresses; the body is the handler's, the coding headers gone.
+  val fetched = http.get(s"$base/big").unwrap()
+  println(
+    s"client: ${fetched.status} ${fetched.text == big} ${fetched.header("Content-Encoding")} ${fetched.header("Content-Length")}"
+  )
+  // A request asking for none gets the body plain; one sending its own Accept-Encoding gets it raw.
+  val plain = http.send(Request("GET", s"$base/big").withoutDecoding()).unwrap()
+  println(s"no decoding: ${plain.text == big} ${plain.header("Content-Encoding")} ${plain.header("Content-Length")}")
+  val raw = http.send(Request("GET", s"$base/big").withHeader("Accept-Encoding", "deflate")).unwrap()
+  println(s"own header: ${raw.header("Content-Encoding")} ${textOf(decompress(raw.body, Zlib).unwrap()) == big}")
+  // The client's own limit on what it decompresses.
+  val limited = http.send(Request("GET", s"$base/big").withDecoding(100))
+  val tooLarge = limited match
+    Err(Decoding(TooLarge(n))) -> s"TooLarge($n)"
+    _ -> "another answer"
+  println(s"client limit: $tooLarge ${limited.mapErr(e -> e.message).map(r -> r.status)}")
+  println(s"client limit met: ${http.send(Request("GET", s"$base/big").withDecoding(2400)).map(r -> r.body.length)}")
+  val viaClient = http.get(s"$base/stream").unwrap()
+  println(s"stream by the client: ${viaClient.text == pieces.mkString("")} ${viaClient.header("Content-Encoding")}")
+
+  // A pooled client: bodies decompressed whole and streamed, a redirect followed, all on one kept
+  // connection, each compressed body read to its end before the connection is used again.
+  val client = Client()
+  println(s"pooled: ${client.send(Request("GET", s"$base/big")).map(r -> r.text == big)}")
+  val read = client.stream(Request("GET", s"$base/stream"), r ->
+    val out = Buffer[byte]()
+    loop
+      val got = r.body.read(7).unwrap()
+      if got.length == 0 then break
+      out.addAll(got)
+    s"${r.header("Content-Encoding")} ${r.header("Content-Length")} ${textOf(out.toArray()) == pieces.mkString("")} ${r.body.isComplete}")
+  println(s"pooled stream: ${read.unwrap()}")
+  println(s"pooled redirect: ${client.send(Request("GET", s"$base/moved")).map(r -> s"${r.status} ${r.text == big}")}")
+  val headed = client.send(Request("HEAD", s"$base/big")).unwrap()
+  println(s"pooled HEAD: ${headed.header("Content-Encoding")} ${headed.body.length}")
+  val afterAll = client.stats()
+  println(s"pooled connections: opened ${afterAll.opened}, reused ${afterAll.reused}")
+  // A stream left partly read closes its connection, and the next request opens another.
+  _ = client.stream(Request("GET", s"$base/stream"), r -> r.body.read(5))
+  _ = client.send(Request("GET", s"$base/big"))
+  println(s"after a partial read: opened ${client.stats().opened}")
+  // The client's maxResponseBytes counts the decompressed bytes, not the 52 that came.
+  println(
+    s"pooled limit: ${Client(maxResponseBytes = 100).send(Request("GET", s"$base/big")).mapErr(e -> e.message).map(r -> r.status)}"
+  )
+  println(
+    s"pooled raw: ${client.send(Request("GET", s"$base/big").withoutDecoding()).map(r -> r.header("Content-Encoding"))}"
+  )
+  client.close()
+
+  // Request bodies read decoded: chunked and by length, in pieces, decompressed as the handler
+  // reads, its limit counting decompressed bytes.
+  val data = "0123456789".repeat(1000).utf8
+  val zipped = gzip(data)
+  for size in [1, 7, 512, 65536]
+    val reply = exchange(
+      server,
+      s"POST /upload?size=$size HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n",
+      chunked(zipped, size)
+    )
+    println(s"upload in pieces of $size: ${textOf(reply.slice(headEnd(reply), reply.length))}")
+  val sized = exchange(server, post("/upload", zipped), zipped)
+  println(s"upload by length: ${textOf(sized.slice(headEnd(sized), sized.length))}")
+  val atLimit = exchange(server, post("/upload?limit=10000", zipped), zipped)
+  println(s"upload at its limit: ${textOf(atLimit.slice(headEnd(atLimit), atLimit.length))}")
+  println(s"upload past its limit: ${statusOf(exchange(server, post("/upload?limit=9999", zipped), zipped))}")
+  val bomb = gzip(Array.fill(5000000, byte(0)), 9)
+  println(
+    s"bomb: ${bomb.length < 10000} ${statusOf(exchange(server, post("/upload?limit=1000000&size=65536", bomb), bomb))}"
+  )
+  val cut = zipped.slice(0, zipped.length - 5)
+  println(s"cut short: ${statusOf(exchange(server, post("/upload", cut), cut))}")
+  println(s"corrupt: ${statusOf(exchange(server, post("/upload", data.slice(0, 100)), data.slice(0, 100)))}")
+  server.stop()

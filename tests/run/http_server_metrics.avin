@@ -5,14 +5,14 @@
 // an upgrade's `101`; the requests refused before any handler (`400`, `408`, `413`, `414`, `431`) by
 // status; a request held by its handler in flight until it is answered; a handler that traps counted
 // as answering `500`, over TCP and over TLS, the gauge back to zero; `started` and `finish` called
-// directly, a second `finish` counting nothing; and the registry served beside the routes it counts,
-// shared with a program's own counter.
+// directly, a second `finish` counting nothing; and the registry, shared with a program's own
+// counter, served by the handler as `render` gives it.
 import avin.fs
 import avin.io.IoError
 import avin.metrics.Registry
 import avin.net.{TcpServer, TcpStream}
 import avin.net.http
-import avin.net.http.{Request, Response, Route, Router, ServerMetrics}
+import avin.net.http.{Handler, Request, Response, ServerMetrics, plainError}
 import avin.net.tls.{TlsClient, TlsServer}
 import avin.threads.{Channel, spawn}
 import avin.time
@@ -52,22 +52,20 @@ main()
   val sm = ServerMetrics(registry = registry)
   val hold = Channel[unit](0)
   val entered = Channel[unit](1)
-  val router = Router(
-    [
-      Route.get("/", _ -> Response.text(200, "home\r\n")),
-      Route.post("/made", _ -> Response.empty(201)),
-      Route.get("/trap", r -> Response.text(200, s"${1 / r.body.length}")),
-      Route.get("/stream", _ -> Response.stream(200, "text/plain", w -> _ = w.write("ab"))),
-      Route.get("/upgrade", _ -> Response.upgrade("h2c", _ -> ())),
-      Route.get("/hold", _ -> holding(entered, hold)),
-      sm.route()
-    ]
-  )
+  val handler: Handler = r -> r.path match
+    "/" -> if r.method == "GET" then Response.text(200, "home\r\n") else plainError(405)
+    "/made" -> Response.empty(201)
+    "/trap" -> Response.text(200, s"${1 / r.body.length}")
+    "/stream" -> Response.stream(200, "text/plain", w -> _ = w.write("ab"))
+    "/upgrade" -> Response.upgrade("h2c", _ -> ())
+    "/hold" -> holding(entered, hold)
+    "/metrics" -> Response.text(200, sm.render)
+    _ -> plainError(404)
   val server = ok(
     http.serve(
       "127.0.0.1",
       0,
-      router.handle,
+      handler,
       maxHeaderBytes = 256,
       maxBodyBytes = 4,
       requestTimeout = time.millis(300),
@@ -119,7 +117,7 @@ main()
     Ok(s) -> s
     Err(e) -> fail(e.message)
   val tlsMetrics = ServerMetrics()
-  val secure = ok(http.serve("127.0.0.1", 0, router.handle, tls = Some(identity), metrics = Some(tlsMetrics)))
+  val secure = ok(http.serve("127.0.0.1", 0, handler, tls = Some(identity), metrics = Some(tlsMetrics)))
   val client = TlsClient().trust(fixture("ca.pem"))
   val fine = http.send(Request("GET", s"https://localhost:${secure.port()}/").withTls(client))
   println(fine.map(r -> r.status).isOk)

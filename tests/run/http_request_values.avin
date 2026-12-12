@@ -3,15 +3,15 @@
 // absent before one is handed on; the original request unchanged; a second value of one type
 // replacing the first; two types side by side; the type as the exact key (an `int` is no `long`, a
 // trait's value no class's, `Vector[int]` no `Vector[string]`, `Option[User]` no `User`); values kept
-// through a router's binding of parameters, through groups and nested middleware (the inner one
-// overriding the outer's), through `route.wrap`, and absent in a group without the middleware; a
-// `Result` handler ending early without one; a router's error page answering where a middleware
-// outside it handed on a value; and, on a real server, an auth middleware handing a user to plain,
+// through `routed`'s binding of parameters, through nested middleware (the inner one overriding the
+// outer's), and absent where the middleware is not; a `Result` handler ending early without one; a
+// `404` answering where a middleware outside handed on a value; and, on a real server, an auth
+// middleware handing a user to plain,
 // streamed and server-sent-event handlers, concurrent clients each seeing their own, and a value
 // carried onto another thread by `untilStopped`.
 import avin.io.IoError
 import avin.net.http
-import avin.net.http.{Handler, Response, Route, Router, ServerRequest, ToResponse}
+import avin.net.http.{Handler, Response, ServerRequest, ToResponse, fromResult}
 import avin.threads.spawn
 
 data User(name: string)
@@ -99,23 +99,26 @@ connectionless()
   val elsewhere = spawn(() -> user.map(u -> u.name.toUpper))
   println(s"on another thread: ${elsewhere.join()}")
 
+plainId(r: ServerRequest) -> Response =
+  Response.text(200, s"${r.param("id")} ${r.value[User]().map(u -> u.name)} ${r.value[RequestId]().map(i -> i.value)}")
+
+// Each request bound as a router binds it (`routed`, after any middleware outside), then handed to
+// its handler inside the middleware of its group: `auth` around `/api`, `impersonate` inside it
+// around `/api/admin`, and `tagged` outside `auth` around `/wrapped`.
+dispatched(r: ServerRequest) -> Response
+  val s = r.segments
+  if s.length == 2 && s(0) == "plain" then return plainId(r.routed("/plain/:id", [("id", s(1))]))
+  if s.length == 2 && s(0) == "profile" then return fromResult(profile)(r.routed("/profile/:id", [("id", s(1))]))
+  if r.path == "/api/me" then return auth(whoAmI)(r.routed("/api/me", []))
+  if s.length == 3 && s(0) == "api" && s(1) == "profile"
+    return auth(fromResult(profile))(r.routed("/api/profile/:id", [("id", s(2))]))
+  if r.path == "/api/admin/me" then return auth(impersonate(whoAmI))(r.routed("/api/admin/me", []))
+  if r.path == "/wrapped" then return tagged(auth(whoAmI))(r.routed("/wrapped", []))
+  Response.text(404, "page 404")
+
 routed()
-  val open = [
-    Route.get(
-      "/plain/:id",
-      r -> Response.text(
-        200,
-        s"${r.param("id")} ${r.value[User]().map(u -> u.name)} ${r.value[RequestId]().map(i -> i.value)}"
-      )
-    ),
-    Route.get("/profile/:id", profile)
-  ]
-  val admin = Route.group("/admin", [Route.get("/me", whoAmI)], impersonate)
-  val api = Route.group("/api", [Route.get("/me", whoAmI), Route.get("/profile/:id", profile)] ++ admin, auth)
-  val wrapped = Route.get("/wrapped", whoAmI).wrap(auth).wrap(tagged)
-  val router = Router(open ++ api :+ wrapped, status -> Response.text(status, s"page $status"))
-  // A middleware outside the router hands a value on to every route, through the parameters bound.
-  val outside: Handler = tagged(router.handle)
+  // A middleware outside the binding hands a value on to every handler, through the parameters bound.
+  val outside: Handler = tagged(dispatched)
   val tries = [
     ("/plain/7", None),
     ("/profile/7", None),
@@ -133,8 +136,7 @@ routed()
       Some(t) -> Vector(("Authorization", t))
       None -> Vector.empty[(string, string)]()
     val request = ServerRequest("GET", path, headers)
-    println(s"$path $token -> ${shown(router.handle(request))} | outside: ${shown(outside(request))}")
-  println(s"405 through it: ${shown(outside(ServerRequest("POST", "/api/me")))}")
+    println(s"$path $token -> ${shown(dispatched(request))} | outside: ${shown(outside(request))}")
 
 nameOf(r: ServerRequest) -> string = r.value[User]().map(u -> u.name).getOrElse("?")
 
@@ -153,14 +155,13 @@ later(r: ServerRequest) -> Response
   Response.text(200, s"${upper.flatten}")
 
 served()
-  val routes = [
-    Route.get("/me", whoAmI),
-    Route.get("/stream", streamed),
-    Route.get("/events", events),
-    Route.get("/later", later)
-  ]
-  val router = Router(Route.group("/s", routes, auth) :+ Route.get("/open", whoAmI))
-  val server = ok(http.serve("127.0.0.1", 0, tagged(router.handle)))
+  val inside: Handler = r -> r.path match
+    "/s/me" -> whoAmI(r)
+    "/s/stream" -> streamed(r)
+    "/s/events" -> events(r)
+    _ -> later(r)
+  val secured = auth(inside)
+  val server = ok(http.serve("127.0.0.1", 0, tagged(r -> if r.path == "/open" then whoAmI(r) else secured(r))))
   val base = s"http://127.0.0.1:${server.port()}"
   for path in ["/s/me", "/s/stream", "/s/events", "/s/later", "/open"]
     val r = ok(http.get(base + path, Vector(("Authorization", "dee"))))

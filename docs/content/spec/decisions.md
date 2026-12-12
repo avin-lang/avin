@@ -15565,9 +15565,52 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   access-logged, and the `500` still carries no CORS headers) rather than add that lock to every
   request they cover; and the shape of `RequestFailure` (two flags) before a framework builds on it.
   Tests: `tests/run/http_request_failed.avin`, `tests/run/http_request_failed_streams.avin`,
-  `tests/run/http_metrics_trapped.avin`.
+  `tests/run/http_server_metrics_trapped.avin` (it replaced `http_metrics_trapped.avin` when
+  `Metrics` left the library, below).
 
 ## Proposed
+
+- Proposed 2026-12-12 (branch `stdlib-part-a`): **the HTTP policy modules leave the system library
+  for turbine.** A module stays in the system library only where it passes the user's four-part
+  test (2026-12-11): it is **shared vocabulary** every program speaking the protocol needs, it is
+  **stable**, it holds **no policy**, and it has **no outside C dependency**. Each of these is a
+  policy a server chooses, configures and replaces, and turbine (`turbineserver`, released for every
+  one) now owns it:
+  - `Router`, `Route` (`get` … `patch`, `group`, `under`, `wrap`, `streaming`) and `isTail` → turbine's
+    `Router` and its router block (`dev.turbineserver.turbine`).
+  - `Cors` → `dev.turbineserver.cors`.
+  - `Health`, `Check`, `health`, `check`, `drain`, `drainOnSignal` → `dev.turbineserver.health`.
+  - `accessLog` (both forms), `LogFormat`, `PlainLines`, `JsonLines`, `LogSink`, `standardError`,
+    `RequestIdHeader`, `newRequestId`, `isRequestId` → `dev.turbineserver.access_log`.
+  - `FileServer`, `MimeTypes` → `dev.turbineserver.static`.
+  - `Compression`, `compressibleType` (response compression and the server's request decoding
+    policy) → `dev.turbineserver.compress`.
+  - `TrustedProxies`, `Cidr` → turbine's `trustedProxies`.
+  - `RateLimiter` (the middleware) and `clientAddress` → `dev.turbineserver.rate_limit`, over
+    `dev.avinlang.resilience`.
+  - `Metrics` (the middleware, `handler`, `route`, `observe`), `metricsHandler`, `metricsRoute`,
+    `MetricsContentType`, `defaultBuckets` → `dev.turbineserver.metrics`.
+
+  What stays, as vocabulary turbine builds on: the server and its limits; `ServerRequest` with
+  `routed`, `withParams`, `params`, `param`, `paramAs`, `route` and `segments` (a router outside the
+  library binds through them); `Handler`, `ErrorPage`, `plainError`, `rendered`, `ToResponse`,
+  `fromResult`, `ParamError`; `Forwarding` with `forwarding`, `scheme` and `host` (what a
+  trusted-proxy middleware hands on); `withBodyDecoded` and the client's decoding of responses
+  (`withDecoding`, `withoutDecoding`), which a client cannot do without and which choose no policy;
+  and `ServerMetrics`, `InFlight`, `methodLabel` and `Clock`, since `serve`'s `metrics` counts what
+  only the server sees (its own refusals, a trapped handler's `500` with an exact gauge). Its default
+  buckets became private, `ServerMetrics.handler` and `.route` went with `metricsHandler`, and
+  `render` is what a program serves. `avin.metrics`, `avin.resilience` and `avin.net.http.proxy` (the
+  client's outbound proxy) stay. Alternatives weighed: keeping `Router` as vocabulary (rejected: a
+  pattern syntax, its matching order and its `404`/`405` answers are choices a framework makes, and
+  turbine's router already differs); deprecating first (rejected: pre-1.0, no installed user but
+  the org's own packages, whose uses are listed in the branch's report). Tests no longer able to use
+  a router were rewritten over plain handlers and `routed`; `tests/run/http_decoding.avin` keeps the
+  client's decoding and `withBodyDecoded` over a connection, and `http_server_metrics_trapped.avin`
+  proves the in-flight gauge returns to zero after traps, many on one server, one on a kept-alive
+  connection, one an observer decided and one while streaming.
+  Review with the user: `pg`, `jwt` and `json` use `Router`/`Route` in their tests and READMEs and
+  must move to turbine's router (or plain handlers) before they build against this avin.
 
 ## Open
 

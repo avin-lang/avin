@@ -17,7 +17,7 @@ import avin.net.{ByteStream, TcpServer, TcpStream}
 import avin.net.http
 
 import avin.net.http.{
-  Binary, Closed, Message, Response, Route, Router, ServerRequest, Text, Upgraded, WebSocket, WebSocketError, acceptKey,
+  Binary, Closed, Handler, Message, Response, ServerRequest, Text, Upgraded, WebSocket, WebSocketError, acceptKey,
   webSocket
 }
 
@@ -142,15 +142,14 @@ unmasked(all: Array[byte]) -> string
     at += 6 + n
   out.toVector.mkString(", ")
 
-// A route answering the handshake by hand, then writing `frames` as a server would not check them.
-rawRoute(target: string, frames: Vector[Array[byte]], heard: Channel[string]) -> Route
-  val kept = frames.map(f -> f.toVector)
-  Route.get(
-    target,
-    r -> Response.upgrade("websocket", u -> raw(u, kept, heard)).withHeader(
-      "Sec-WebSocket-Accept",
-      acceptKey(r.header("Sec-WebSocket-Key").getOrElse(""))
-    )
+// Immutable copies of `all`, which a handler may share across threads.
+frames(all: Vector[Array[byte]]) -> Vector[Vector[byte]] = all.map(f -> f.toVector)
+
+// The handshake of `r` answered by hand, then `frames` written as a server would not check them.
+rawAnswer(r: ServerRequest, frames: Vector[Vector[byte]], heard: Channel[string]) -> Response
+  Response.upgrade("websocket", u -> raw(u, frames, heard)).withHeader(
+    "Sec-WebSocket-Accept",
+    acceptKey(r.header("Sec-WebSocket-Key").getOrElse(""))
   )
 
 val hello = "Hello".utf8
@@ -167,32 +166,34 @@ main()
   val mid = Buffer[byte]()
   mid.addAll(bytes([0x82, 0x7e, 0x01, 0x00]))
   mid.addAll(Array.fill(256, byte(9)))
-  val router = Router(
+  // The frames each raw answer writes, as immutable copies a handler may share across threads.
+  val helloFrames = frames([bytes([0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]), done])
+  val fragmentFrames = frames(
     [
-      Route.get("/echo", r -> webSocket(r, ws -> echo(ws, heard))),
-      Route.get("/small", r -> webSocket(r, ws -> echo(ws, heard), maxMessageBytes = 16)),
-      Route.get("/none", r -> webSocket(r, ws -> echo(ws, heard), maxMessageBytes = 0)),
-      Route.get("/trap", r -> webSocket(r, ws ->
-        _ = ws.receive()
-        fail("the session gave up"))),
-      rawRoute("/raw/hello", [bytes([0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]), done], heard),
-      rawRoute(
-        "/raw/fragments",
-        [
-          bytes([0x01, 0x03, 0x48, 0x65, 0x6c]),
-          bytes([0x89, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]),
-          bytes([0x80, 0x02, 0x6c, 0x6f]),
-          done
-        ],
-        heard
-      ),
-      rawRoute("/raw/lengths", [mid.toArray(), bigFrame.toArray(), done], heard),
-      rawRoute("/raw/masked", [masked(0x81, hello)], heard),
-      rawRoute("/raw/close", [bytes([0x88, 0x03, 0x03, 0xe8, 0x78])], heard),
-      rawRoute("/raw/gone", Vector.empty[Array[byte]](), heard)
+      bytes([0x01, 0x03, 0x48, 0x65, 0x6c]),
+      bytes([0x89, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]),
+      bytes([0x80, 0x02, 0x6c, 0x6f]),
+      done
     ]
   )
-  val server = http.serve("127.0.0.1", 0, router.handle).ok.get
+  val lengthFrames = frames([mid.toArray(), bigFrame.toArray(), done])
+  val maskedFrames = frames([masked(0x81, hello)])
+  val closeFrames = frames([bytes([0x88, 0x03, 0x03, 0xe8, 0x78])])
+  val handler: Handler = r -> r.path match
+    "/echo" -> webSocket(r, ws -> echo(ws, heard))
+    "/small" -> webSocket(r, ws -> echo(ws, heard), maxMessageBytes = 16)
+    "/none" -> webSocket(r, ws -> echo(ws, heard), maxMessageBytes = 0)
+    "/trap" -> webSocket(r, ws ->
+      _ = ws.receive()
+      fail("the session gave up"))
+    "/raw/hello" -> rawAnswer(r, helloFrames, heard)
+    "/raw/fragments" -> rawAnswer(r, fragmentFrames, heard)
+    "/raw/lengths" -> rawAnswer(r, lengthFrames, heard)
+    "/raw/masked" -> rawAnswer(r, maskedFrames, heard)
+    "/raw/close" -> rawAnswer(r, closeFrames, heard)
+    "/raw/gone" -> rawAnswer(r, Vector.empty[Vector[byte]](), heard)
+    _ -> Response.text(404, "none")
+  val server = http.serve("127.0.0.1", 0, handler).ok.get
 
   // The handshake and RFC 6455's masked `Hello` in one write: the server reads the frame it had read
   // ahead with the request, and echoes it unmasked.

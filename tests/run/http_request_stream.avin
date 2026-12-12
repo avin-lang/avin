@@ -1,8 +1,8 @@
 // expect: exit 0
-// Request bodies streamed to the handlers that ask for them: `Route.streaming()` with
-// `serve(…, streamsBody = router.streamsBody)` hands the handler its request with the body unread,
+// Request bodies streamed to the handlers that ask for them: `serve(…, streamsBody)`, answering true
+// for their paths, hands the handler its request with the body unread,
 // read through `bodyReader(maxBytes)` a piece at a time, by `Content-Length` or chunked, while the
-// routes that did not ask keep the buffered body and its `maxBodyBytes`. Hostile clients: bad chunk
+// paths that did not ask keep the buffered body and its `maxBodyBytes`. Hostile clients: bad chunk
 // sizes and framing, bodies over the handler's limit (before any `100 Continue`, and chunked as they
 // grow), a client slower than `readTimeout` and one slower than `requestTimeout`, a client that stops
 // mid-body, and requests pipelined after a body the handler read partly or not at all, short enough
@@ -13,7 +13,7 @@
 import avin.io.IoError
 import avin.net.{StreamWriter, TcpServer, TcpStream}
 import avin.net.http
-import avin.net.http.{BodyReader, MultipartLimits, Multipart, Part, Response, Route, Router, ServerRequest}
+import avin.net.http.{BodyReader, MultipartLimits, Multipart, Part, Response, ServerRequest, plainError}
 import avin.threads.{Atomic, sleep, spawn}
 import avin.time
 import avin.time.{Duration, millis, monotonic}
@@ -99,32 +99,33 @@ echo(r: ServerRequest) -> Response
       if got.length == 0 then break
       if w.write(got).isErr then break)
 
-val router = Router(
-  [
-    Route.post("/count", counted).streaming(),
-    Route.post("/partial", partial).streaming(),
-    Route.post("/none", _ -> Response.text(201, "unread")).streaming(),
-    Route.post("/upload", upload).streaming(),
-    Route.post("/echo", echo).streaming(),
-    Route.get("/stream-get", r -> Response.text(200, s"get ${r.bodyStreamed} ${r.bodyReader().length}")).streaming(),
-    Route.post("/buffered", r -> Response.text(200, s"buffered ${r.body.length} ${r.bodyStreamed}")),
-    Route.get("/hello", _ -> Response.text(200, "hello")),
-    Route.get("/evil", _ ->
-      _ = evil.add(1)
-      Response.text(200, "evil"))
-  ]
-)
+answer(r: ServerRequest) -> Response = r.path match
+  "/count" -> counted(r)
+  "/partial" -> partial(r)
+  "/none" -> Response.text(201, "unread")
+  "/upload" -> upload(r)
+  "/echo" -> echo(r)
+  "/stream-get" -> Response.text(200, s"get ${r.bodyStreamed} ${r.bodyReader().length}")
+  "/buffered" -> Response.text(200, s"buffered ${r.body.length} ${r.bodyStreamed}")
+  "/hello" -> Response.text(200, "hello")
+  "/evil" ->
+    _ = evil.add(1)
+    Response.text(200, "evil")
+  _ -> plainError(404)
+
+// The paths whose handlers read their bodies as they arrive.
+val streamedPaths = ["/count", "/partial", "/none", "/upload", "/echo", "/stream-get"]
 
 started() -> TcpServer = ok(
   http.serve(
     "127.0.0.1",
     0,
-    router.handle,
+    answer,
     readTimeout = millis(400),
     maxBodyBytes = 16,
     date = false,
     requestTimeout = time.seconds(1),
-    streamsBody = router.streamsBody
+    streamsBody = r -> streamedPaths.contains(r.path)
   )
 )
 

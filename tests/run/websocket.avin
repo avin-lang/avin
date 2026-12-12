@@ -14,8 +14,8 @@ import avin.net.{TcpServer, TcpStream}
 import avin.net.http
 
 import avin.net.http.{
-  BadHandshake, Binary, Broken, Closed, Message, Refused, Response, Route, Router, ServerRequest, Text, Unreachable,
-  WebSocket, WebSocketError, acceptKey, webSocket
+  BadHandshake, Binary, Broken, Closed, Handler, Message, Refused, Response, ServerRequest, Text, Unreachable,
+  WebSocket, WebSocketError, acceptKey, plainError, webSocket
 }
 
 import avin.net.http.{BadUrl, Io, Unsupported}
@@ -84,51 +84,37 @@ handshake(target: string, extra: string, version: string = "HTTP/1.1", method: s
 
 main()
   val heard = Channel[string]()
-  val router = Router(
-    [
-      Route.get("/echo", r -> webSocket(r, ws -> echo(ws, heard))),
-      Route("POST", "/echo", r -> webSocket(r, ws -> echo(ws, heard))),
-      Route.get(
-        "/closer",
-        r -> webSocket(r, ws ->
-          _ = ws.send("closing soon")
-          _ = heard.send(s"closer: ${sent(ws.close(4000, "done"))}, open ${ws.isOpen()}")
-          _ = heard.send(s"closer after: ${sent(ws.send("late"))}, ${sent(ws.close())}"))
-      ),
-      Route.get("/returns", r -> webSocket(r, ws -> _ = ws.send("one"))),
-      Route.get(
-        "/proto",
-        r -> webSocket(r, ws -> _ = ws.send(ws.protocol.getOrElse("none")), protocols = ["chat", "superchat"])
-      ),
-      Route.get(
-        "/pinger",
-        r -> webSocket(r, ws ->
-          _ = ws.ping("p?".utf8)
-          _ = ws.send("go")
-          _ = heard.send(s"pinger: ${got(ws.receive())}"))
-      ),
-      Route.get(
-        "/patient",
-        r -> webSocket(r, ws ->
-          val first = ws.receive(millis(100))
-          _ = heard.send(s"patient first: ${first.map(m -> m.map(said))}")
-          _ = ws.send("ready")
-          val second = ws.receive(time.seconds(10))
-          _ = heard.send(s"patient second: ${second.map(m -> m.map(said))}")
-          _ = heard.send(s"patient now: ${ws.receive(millis(0)).map(m -> m.map(said))}"))
-      ),
-      Route.get("/fake", _ -> Response.upgrade("websocket", _ -> ())),
-      Route.get("/h2c", r -> Response.upgrade("h2c", _ -> ()).withHeader(
-          "Sec-WebSocket-Accept",
-          acceptKey(r.header("Sec-WebSocket-Key").getOrElse(""))
-      )),
-      Route.get("/stranger", r -> Response.upgrade("websocket", _ -> ()).withHeader(
-          "Sec-WebSocket-Accept",
-          acceptKey(r.header("Sec-WebSocket-Key").getOrElse(""))
-        ).withHeader("Sec-WebSocket-Protocol", "x"))
-    ]
-  )
-  val server = http.serve("127.0.0.1", 0, router.handle, date = false).ok.get
+  val handler: Handler = r -> r.path match
+    // Any method: `webSocket` answers one other than `GET` with `405`.
+    "/echo" -> webSocket(r, ws -> echo(ws, heard))
+    "/closer" -> webSocket(r, ws ->
+      _ = ws.send("closing soon")
+      _ = heard.send(s"closer: ${sent(ws.close(4000, "done"))}, open ${ws.isOpen()}")
+      _ = heard.send(s"closer after: ${sent(ws.send("late"))}, ${sent(ws.close())}"))
+    "/returns" -> webSocket(r, ws -> _ = ws.send("one"))
+    "/proto" -> webSocket(r, ws -> _ = ws.send(ws.protocol.getOrElse("none")), protocols = ["chat", "superchat"])
+    "/pinger" -> webSocket(r, ws ->
+      _ = ws.ping("p?".utf8)
+      _ = ws.send("go")
+      _ = heard.send(s"pinger: ${got(ws.receive())}"))
+    "/patient" -> webSocket(r, ws ->
+      val first = ws.receive(millis(100))
+      _ = heard.send(s"patient first: ${first.map(m -> m.map(said))}")
+      _ = ws.send("ready")
+      val second = ws.receive(time.seconds(10))
+      _ = heard.send(s"patient second: ${second.map(m -> m.map(said))}")
+      _ = heard.send(s"patient now: ${ws.receive(millis(0)).map(m -> m.map(said))}"))
+    "/fake" -> Response.upgrade("websocket", _ -> ())
+    "/h2c" -> Response.upgrade("h2c", _ -> ()).withHeader(
+      "Sec-WebSocket-Accept",
+      acceptKey(r.header("Sec-WebSocket-Key").getOrElse(""))
+    )
+    "/stranger" -> Response.upgrade("websocket", _ -> ()).withHeader(
+      "Sec-WebSocket-Accept",
+      acceptKey(r.header("Sec-WebSocket-Key").getOrElse(""))
+    ).withHeader("Sec-WebSocket-Protocol", "x")
+    _ -> plainError(404)
+  val server = http.serve("127.0.0.1", 0, handler, date = false).ok.get
   val base = s"ws://127.0.0.1:${server.port()}"
 
   // Messages echoed: text, binary, empty ones, Unicode, and lengths of 125, 126, 65535 and 65536
@@ -244,26 +230,19 @@ main()
 
   // A server stopping closes with 1001 a session waiting to receive and one sending, each closing
   // after the client answers its close.
-  val stopping = Router(
-    [
-      Route.get(
-        "/waiting",
-        r -> webSocket(r, ws ->
-          _ = ws.send("waiting")
-          _ = heard.send(s"waiting: ${got(ws.receive())}"))
-      ),
-      Route.get(
-        "/sending",
-        r -> webSocket(r, ws ->
-          var r = ws.send("tick")
-          while r.isOk
-            sleep(millis(10))
-            r = ws.send("tick")
-          _ = heard.send(s"sending: ${sent(r)}, stopping ${ws.isStopping()}"))
-      )
-    ]
-  )
-  val second = http.serve("127.0.0.1", 0, stopping.handle).ok.get
+  val stopping: Handler = r ->
+    if r.path == "/waiting"
+      webSocket(r, ws ->
+        _ = ws.send("waiting")
+        _ = heard.send(s"waiting: ${got(ws.receive())}"))
+    else
+      webSocket(r, ws ->
+        var r = ws.send("tick")
+        while r.isOk
+          sleep(millis(10))
+          r = ws.send("tick")
+        _ = heard.send(s"sending: ${sent(r)}, stopping ${ws.isStopping()}"))
+  val second = http.serve("127.0.0.1", 0, stopping).ok.get
   val waiting = connected(s"ws://127.0.0.1:${second.port()}/waiting")
   val sending = connected(s"ws://127.0.0.1:${second.port()}/sending")
   println(got(waiting.receive()))
