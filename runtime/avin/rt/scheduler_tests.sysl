@@ -235,6 +235,64 @@ lock_taken_without_pause_starves_nobody()
     assert_eq(gc.live(&space), 0usize)
     thread_detach(me)
 
+// A thread that notes when its worker's slice began and then waits for a lock the test holds.
+private struct Dated
+    lock: *u8
+    slice: Atomic[long]
+    context: Atomic[usize]
+    waiting: Atomic[u32]
+
+private var dated: Dated = Dated(null, Atomic(0), Atomic(0), Atomic(0))
+
+private wait_dated(c: *Context, run: *u8) -> unit
+    dated.slice.store(c.carrier.slice_start.load())
+    dated.context.store(usize(c))
+    dated.waiting.store(1)
+    lock_acquire(c, dated.lock)
+    lock_release(c, dated.lock)
+
+@test("a lightweight thread's wait is dated from when its worker's slice began, and any other thread's from the clock")
+waits_are_dated()
+    dated.waiting.store(0)
+    val me = thread_attach()
+    with_joints(me)
+    joints.slots[63] = lock_new(me)
+    dated.lock = joints.slots[63]
+    val before = now_micros()
+    lock_acquire(me, dated.lock)
+    joints.slots[0] = thread_start(me, null, LeastStack, ptr_cast(&wait_dated))
+    assert(raised_within(&dated.waiting, 5000))
+    // Parked: its wait keeps the date for as long as it lasts, however long that is.
+    val c = context_at(dated.context.load())
+    var waited = 0
+    while c.waits.load() == 0 && waited < 5000
+        sleep(millis(1))
+        waited += 1
+    assert_eq(c.waits.load(), WaitsOnLock)
+    sleep(millis(20))
+    assert_eq(c.waits_since.load(), dated.slice.load())
+    // The slice began after the thread was started and before it waited: not a reading of the
+    // clock at the wait, which is later, and never one from before the thread could run.
+    assert(dated.slice.load() >= before)
+    assert(dated.slice.load() <= now_micros())
+    lock_release(me, dated.lock)
+    thread_join(me, joints.slots[0])
+    // A thread that is no worker's dates its wait from the clock.
+    val early = now_micros()
+    begin_waiting(me, WaitsOnLock, false)
+    val since = me.waits_since.load()
+    end_waiting(me)
+    assert(since >= early)
+    assert(since <= now_micros())
+    assert_eq(me.waits.load(), 0u32)
+    joints.slots[0] = null
+    joints.slots[63] = null
+    dated.lock = null
+    without_joints(me)
+    collect(me)
+    assert_eq(gc.live(&space), 0usize)
+    thread_detach(me)
+
 // A condition lightweight threads wait on with a time limit.
 private struct Timed
     lock: *u8
