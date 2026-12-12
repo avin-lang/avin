@@ -15262,6 +15262,32 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   exact roots everywhere); polling inside the runtime's long loops (a cost on every bulk operation
   for a case bounded by the data's size). Tests: `tests/run/threads_safepoints.avin`, one spinning
   probe per construct at both optimization levels, beside `tests/run/threads_time_slicing.avin`.
+- Settled on the user's delegation 2026-12-12 (branch `build-excludes-tests`): **the `tests`
+  directory at a program's root belongs to `avin test`, and a command that makes or runs the program
+  itself does not read it** ([packages](/spec/packages/#the-tests-directory)). `avin build`,
+  `avin run`, `avin emit-llvm` and `avin repl` do not enter the directory: nothing in it is parsed,
+  checked, compiled, linked or initialized, so a shipped program holds none of its tests, a test
+  module's values are never computed in it, and a test file that does not parse cannot stop a build.
+  `avin test` builds the program with it, and `avin check`, `avin parse`, `avin doc` and the language
+  server read it as before. The rule keys on the directory, as it already did for a dependency: only
+  the directory named `tests` at the root of the package, or of a program with no manifest, is the
+  program's tests, with everything under it; a directory of that name deeper (`util/tests`, the
+  module `util.tests`) is an ordinary module of the program. A module of the program that imports
+  one under `tests` therefore checks and does not build, the build saying the module is not found.
+  *Why*: before this, `avin build` compiled the `tests` module into the executable and ran its
+  module-level initializers at every start, and one broken test file failed the build of a program
+  it is no part of; a dependency's `tests` directory was already left out, so the root package was
+  the one place the tests leaked into a program. *Alternatives*: (1) reading the directory and
+  leaving it out after checking, as a `@tests` file is — every build would still fail on a broken
+  test, and the tests' imports would be held to what the program's features turn on; (2) keying on
+  the module name, wherever its directory is — a module `tests` below the root has always been an
+  ordinary one, and a dependency's is left out by its directory; (3) a manifest key naming the
+  tests' directory — a setting for what one fixed name already says. **Review with the user.** Two
+  points deserve a look: `avin repl` is counted among the commands that run the program, so a
+  session cannot import a helper from `tests`; and `avin check` accepts a program module importing
+  from `tests`, which `avin build` then refuses — refusing it at the import, as a `@tests` file's
+  names are refused, would make `check` and `build` agree. Tests:
+  `compiler/dev/avinlang/compiler/tests_directory_tests.sysl`.
 
 ## Proposed
 
