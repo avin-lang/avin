@@ -2065,6 +2065,22 @@ past its limit is stopped and fails, reading `timed out after Ns`. An ignored te
 its reason, `skip  name  ignored: why`, starts no process, runs none of its module's hooks and fails
 nothing; the summary counts it, `3 passed, 1 failed, 1 ignored`.
 
+`avin test <program> <filter>` runs only the tests the filter selects. A filter selects a test when
+the filter's text is found in any of three places:
+
+| where | for `readsAWord` above, were it in `tests/words.avin` |
+|---|---|
+| the test's description | `reads a word`, `a wo` |
+| the name of its function, whether or not it has a description | `readsAWord`, `AWord` |
+| its file's path, as the report shows it from the program's directory | `tests/words.avin`, `words`, `tests/` |
+
+The text is matched letter for letter, in the same case, anywhere in the place: `Reads` and
+`readsaword` select nothing here, and no character stands for anything but itself. A filter found in
+a file's path selects every test of that file. A test selected in more than one way runs once. Tests
+are reported as they are without a filter, a test with a description under its description. A filter
+that selects nothing runs nothing, reports `running 0 of N tests`, and passes. The module a test is
+in, and the functions a test calls, are no part of what is matched.
+
 ### Hooks
 
 Four more annotations each mark a top-level function `avin test` calls around a module's tests:

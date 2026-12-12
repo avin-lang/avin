@@ -141,12 +141,12 @@ private push_files(text: *StrBuilder, files: Buf[ProgramFile])
 // The record kept beside a cached executable: its key on the first line, then a line for each test,
 // its fields separated by tabs, each with its backslashes, tabs and line breaks escaped: the line
 // number, file, module, `should_trap`, `ignore` and `timeout` (empty for none, and otherwise the
-// value after `=`), the module's four hooks, and the name.
+// value after `=`), the module's four hooks, the function's name, and the name.
 private write_record(key: string, tests: Buf[TestEntry]) -> string
     var out = str_builder()
     out.push(key + "\n")
     for t in tests
-        val fields = [t.line.to_string(), t.file, t.module_name, optional(t.should_trap), optional(t.ignore), optional(seconds_of(t.timeout)),t.setup, t.teardown, t.setup_all, t.teardown_all, t.name]
+        val fields = [t.line.to_string(), t.file, t.module_name, optional(t.should_trap), optional(t.ignore), optional(seconds_of(t.timeout)),t.setup, t.teardown, t.setup_all, t.teardown_all, t.function, t.name]
         for j in 0..<fields.len
             if j > 0 then out.push("\t")
             out.push(escaped(fields[j]))
@@ -193,7 +193,7 @@ private read_record(text: string, key: string) -> Option[Buf[TestEntry]]
     var tests: Buf[TestEntry] = buf()
     for i in 1..<lines.len
         val raw = lines[i].split("\t")
-        if raw.len != 11 then return None
+        if raw.len != 12 then return None
         var f: Buf[string] = buf()
         for field in raw
             f.push(unescaped(field))
@@ -205,7 +205,7 @@ private read_record(text: string, key: string) -> Option[Buf[TestEntry]]
             timeout = parse_int(seconds) match
                 Ok(n) -> Some(int(n))
                 Err(_) -> return None
-        tests.push(TestEntry(f[10], f[1], line, f[2], read_optional(f[3]), read_optional(f[4]), timeout, f[6], f[7], f[8], f[9]))
+        tests.push(TestEntry(f[11], f[10], f[1], line, f[2], read_optional(f[3]), read_optional(f[4]), timeout, f[6], f[7], f[8], f[9]))
     Some(tests)
 
 /** Runs `binary` with `args`, its output going where `stdout` and `stderr` say, and answers the
@@ -223,8 +223,14 @@ run_binary(binary: string, args: []const string, stdout: Stdio, stderr: Stdio) -
  * unless the test gives a limit of its own; and how long each test hook may run. */
 const TestTimeout: int = 60000
 
-/** Runs the tests of `built` whose name, or the file they are written in, contains `filter`, each in
- * a process of its own, so a test that traps stops only itself. The report goes through `say`: the
+/** Whether `filter` selects `test`: it is empty, or it is found, letter for letter and in the same
+ * case, in the test's name, in the name of its function, or in its file as the report names it from
+ * `root`. A file's name that holds the filter selects every test of the file. */
+filter_selects(filter: string, test: TestEntry, root: string) -> bool =
+    filter == "" || test.name.contains(filter) || test.function.contains(filter) || shown_file(test.file, root).contains(filter)
+
+/** Runs the tests of `built` that `filter` selects (`filter_selects`), each once and in a process of
+ * its own, so a test that traps stops only itself. The report goes through `say`: the
  * tests grouped by file, in the order they are declared, each `ok` or `FAIL` with its name and how
  * long it took, or `skip` with the reason an ignored test is not run; under a failure, why it failed
  * and everything it printed, each line after `> `; a hook that failed on a row of its own; then how
@@ -233,8 +239,7 @@ const TestTimeout: int = 60000
 run_tests(built: Built, root: string, filter: string, prefix: bool, say: string -> unit) -> int
     var selected: Buf[usize] = buf()
     for i in 0..<built.tests.len()
-        val t = built.tests[i]
-        if filter == "" || t.name.contains(filter) || shown_file(t.file, root).contains(filter) then selected.push(i)
+        if filter_selects(filter, built.tests[i], root) then selected.push(i)
     val total = built.tests.len()
     val count = selected.len()
     val noun = if total == 1 then "test" else "tests"

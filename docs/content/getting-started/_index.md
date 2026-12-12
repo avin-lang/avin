@@ -165,6 +165,9 @@ test — passed, failed, trapped or timed out — and with `avin test` itself, h
 With no program named, `avin test` tests the current directory. Its first argument is the program
 when it names an existing file or directory, and the filter otherwise: `avin test "low bound"` filters
 the current directory's tests, and `avin test . low` filters when a path called `low` also exists.
+A filter runs the tests that have its text, in the same case, anywhere in their description, in the
+name of their function, or in their file's path as the report shows it; one found in a file's path
+runs every test of that file ([tests](/spec/declarations/#tests)).
 
 The report is written as the tests finish, at most twice a second, so a log read while the run is
 alive is current. SIGTERM or SIGINT writes out the rest at once, lists every test and build still in

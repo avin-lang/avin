@@ -15170,6 +15170,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   for ever on a blocking call that is itself waiting on this thread, and it still leaves the calls
   that start afterwards to be refused. No binding in the library or the tests consumes a shared
   handle. Tests: `tests/reject/c_shared_consumes.avin`.
+- Settled on the user's delegation 2026-12-12 (branch `test-filter-names`): **`avin test`'s filter
+  also matches the name of a test's function.** A filter selects a test when its text is found,
+  letter for letter and in the same case, anywhere in the test's description, in the name of its
+  `@test` function, or in its file's path as the report shows it from the program's directory; a
+  filter found in a file's path selects every test of that file; a test found in several ways runs
+  once; a filter found nowhere runs nothing and passes ([tests](/spec/declarations/#tests)). Why: the
+  filter matched a described test by its description and file only, so `avin test . readsAWord`,
+  the name read off the source, ran nothing and said so only as `running 0 of N tests`. The
+  description and file rules stay as they were, so no filter that selected a test before selects
+  fewer now. Alternatives weighed: (1) whole-word or exact matching for function names — a second
+  rule beside the one for descriptions, and `avin test . parse` to run a family of tests would stop
+  working for functions; (2) ignoring case — `Map` and `map` name different things in a program,
+  and today's filters are exact; (3) matching the module-qualified name (`words.readsAWord`) — the
+  file's path already narrows by place, and a dotted filter would be a third spelling of it. Tests:
+  `runner_tests.sysl` (each kind, several at once, none, other case, `--prefix`, the kept record),
+  `cli_tests.sysl` (the help).
 
 ## Proposed
 
