@@ -10416,7 +10416,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the bracket (the rule of 2026-11-19 above); or at the closing bracket, on the block's last line or
   on a line of its own. It holds in a call's arguments, positional and named, in a collection
   literal, a tuple and an index, for a block that is not the last item, for several blocks in one
-  list and for blocks nested in each other. What keeps its meaning: a line that ends with an infix
+  list and for blocks nested in each other. The same ends hold for a lambda whose body spans lines
+  (`xs.map(e ->` / indented body / `)`), which a second consumer wrote and was told *"indentation
+  does not match an enclosing block"* when the closing bracket or the next argument stood shallower
+  than the body but not at an enclosing block's depth. What keeps its meaning: a line that ends with an infix
   method's name (`a max` / `b`: the next line is the argument, as it was), with an operator, a
   comma or an opening bracket; a next line that starts with an operator, `.`, a bracket or a word
   that carries the expression on (`else`, `elif`, `then`, `match`, `is`, `do`, `yield`, `using`,
@@ -10434,7 +10437,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   operand (`(b` / `add 2)`) is still reported as the infix call it looks like, and an indented line
   under an operand that takes no block (`f(1` / `2)`) is reported as a block nothing takes, with
   what to write. `avin fmt` keeps such a block a step under the line that opens it and keeps the
-  lines of a statement whose comma ends a block. Alternatives weighed: keeping the restriction
+  lines of a statement whose comma ends a block, with the block a step under the items that follow
+  the comma. Alternatives weighed: keeping the restriction
   with a better diagnostic (cheap, and leaves the `val` detour); requiring a marker such as a
   trailing `:` or `do` to open a block inside brackets (explicit, but a second way to write a
   trailing block that exists nowhere else); letting a block's first line start with `(`, `[`, `-`

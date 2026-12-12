@@ -510,6 +510,15 @@ The block ends:
 - at the first comma of the line that closes the bracket, as a lambda's body does above;
 - at the closing bracket, on the block's last line or on a line of its own.
 
+A lambda whose body spans lines, written as an argument, ends the same ways:
+
+```text
+val totals = pair(e ->
+    val y = e * 10
+    y + 1,
+  e -> e)
+```
+
 Everything else inside brackets reads as it did. A line that ends with an operator, a comma, an
 opening bracket or an infix method's name is not finished, and the next line continues it. A line
 that starts with an operator, a `.`, a bracket, or `else`, `elif`, `then`, `match`, `is`, `do`,
