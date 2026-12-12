@@ -15730,6 +15730,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
         TExpr(e.span, ErrorType, UnitConst)
     Ascribe(value, ty) -> ascribe_expr(c, e, value, ty)
     Checked(slot) -> c.checked_slots[slot]
+    FieldTypeOf(owner, variant, field) -> field_type_value(c, e.span, owner, variant, field, expected)
     Member(target, name) ->
         // The rewritten use is judged as this one is, by the caller, so it is checked as used.
         if module_use(c, e) is Some(q) then check_form(c, q, expected, true)
@@ -29529,7 +29530,7 @@ private derived_alias(c: *Checker, name: string) -> bool
 
 /** The static members `Shaped` gives a template's `T`. */
 private is_shaped_member(name: string) -> bool =
-    name == "shape" || name == "variantOf" || name == "walk" || name == "walkPair" || name == "build"
+    name == "shape" || name == "variantOf" || name == "walk" || name == "walkPair" || name == "build" || name == "walkShape"
 
 /** Records `message` for the `derives` entry of the impl at `x` in `derived`, once. */
 private derived_note(c: *Checker, x: usize, message: string)
@@ -29605,7 +29606,7 @@ private shaped_call(c: *Checker, at: Span, name_span: Span, name: string, args: 
     var typed: Buf[&TExpr] = buf()
     for a in args
         typed.push(check_expr(c, a.value, None))
-    val wanted: usize = if name == "shape" then 0 elif name == "variantOf" || name == "build" then 1 elif name == "walk" then 2 else 3
+    val wanted: usize = if name == "shape" then 0 elif name == "variantOf" || name == "build" || name == "walkShape" then 1 elif name == "walk" then 2 else 3
     if typed.len() != wanted || *target is ErrorType
         c.note(unit_of(c), name_span, s"`$name` takes ${count(wanted, "argument")}")
         return TExpr(at, ErrorType, UnitConst)
@@ -29620,6 +29621,7 @@ private shaped_call(c: *Checker, at: Span, name_span: Span, name: string, args: 
     elif name == "variantOf" then written = Some(variant_of_code(at, c.derived[x].site.data, type_name_written, variants, slots[0]))
     elif name == "walk" then written = walk_code(c, x, at, target, variants, slots[0], slots[1], typed[1].ty)
     elif name == "walkPair" then written = walk_pair_code(c, x, at, target, variants, slots[0], slots[1], slots[2], typed[2].ty)
+    elif name == "walkShape" then written = walk_shape_code(c, x, at, variants, slots[0], typed[0].ty)
     else written = build_code(c, x, at, target, variants, slots[0], typed[0].ty)
     val code = written match
         Some(e) -> e
@@ -29793,6 +29795,81 @@ private walk_pair_code(c: *Checker, x: usize, at: Span, target: &Type, variants:
         arms.push(Arm(Pattern(at, Wildcard), None, method_call(at, local(at, "__shape_visitor"), "variants", two(variant_a, variant_b), None)))
     items.push(Expr(at, Match(Expr(at, Tuple(two(first, second))), arms)))
     Some(block_of(at, items))
+
+// `T.walkShape(visitor)`: for each variant of the type in order, the visitor's `variant`, then its
+// `field` once per field at the field's own type, with no value, then its `finish`, each call on what
+// the one before returned.
+private walk_shape_code(c: *Checker, x: usize, at: Span, variants: Buf[ShapeVariant], visitor: &Expr, visitor_type: &Type) -> Option[&Expr]
+    val hook = shape_hook(c, x, zonk(c, visitor_type), "field", "visitor", "field[F: Bound](f: FieldShape)")?
+    if !fields_meet_hook(c, x, variants, hook) then return None
+    val site = c.derived[x].site
+    var chain = visitor
+    for i in 0..<variants.len()
+        val v = variants[i]
+        chain = method_call(at, chain, "variant", one(shape_name_expr(at, site.type_name, Some(i), None)), None)
+        for j in 0..<v.fields.len()
+            chain = method_call(at, chain, "field", one(shape_name_expr(at, site.type_name, Some(i), Some(j))), Some(resolved(c, at, v.fields[j].ty)))
+        chain = method_call(at, chain, "finish", one(shape_name_expr(at, site.type_name, Some(i), None)), None)
+    Some(chain)
+
+// The `FieldType` a field's shape holds: the declared type of the field at `field` of the variant at
+// `variant` of the type named `owner` in the module being checked, written as the value describing it.
+private field_type_value(c: *Checker, at: Span, owner: string, variant: usize, field: usize, expected: Option[&Type]) -> &TExpr
+    val key = qualified(c.units[unit_of(c)].file.module_name, owner)
+    var ty: &Type = ErrorType
+    var variants: Buf[ShapeVariant] = buf()
+    if c.types.get(key) is Some(id) then variants = shape_variants(c, Data(id, owner, buf()))
+    elif c.class_types.get(key) is Some(k) then variants = shape_variants(c, Class(k, owner, buf()))
+    if variant < variants.len() && field < variants[variant].fields.len() then ty = variants[variant].fields[field].ty
+    check_expr(c, field_type_code(c, at, zonk(c, ty)), expected)
+
+// A type as a `FieldType` value: a named type by its name and the module declaring it, a built-in one
+// with no module, a type parameter marked as one, and a tuple, a function type or a union named for
+// its form with its parts as arguments.
+private field_type_code(c: *Checker, at: Span, t: &Type) -> &Expr
+    var name = type_name(t)
+    var home = ""
+    var parts: Buf[&Type] = buf()
+    var parameter = false
+    *t match
+        Tuple(items) ->
+            name = "tuple"
+            parts = items
+        Function(params, result, _) ->
+            name = "function"
+            for p in params
+                parts.push(p)
+            parts.push(result)
+        Union(members) ->
+            name = "union"
+            parts = members
+        Data(id, n, xs) ->
+            name = n
+            home = c.data[id].module_name
+            parts = xs
+        Class(k, n, xs) ->
+            name = n
+            home = c.classes[k].module_name
+            parts = xs
+        Opaque(a, n, xs, _) ->
+            name = n
+            home = c.aliases[a].module_name
+            parts = xs
+        TypeVar(_, _, _) -> parameter = true
+        Applied(head, xs) ->
+            name = type_name(head)
+            parameter = *head is TypeVar(_, _, _)
+            parts = xs
+        _ -> ()
+    var described: Buf[&Expr] = buf()
+    for p in parts
+        described.push(field_type_code(c, at, zonk(c, p)))
+    var args: Buf[&Expr] = buf()
+    args.push(Expr(at, StringLit(name)))
+    args.push(Expr(at, StringLit(home)))
+    args.push(Expr(at, ListLit(described)))
+    args.push(Expr(at, BoolLit(parameter)))
+    plain_call(at, core_path("FieldType"), args)
 
 /** A type already resolved, written where code expects a type expression. */
 private resolved(c: *Checker, at: Span, t: &Type) -> &TypeExpr

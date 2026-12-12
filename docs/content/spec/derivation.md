@@ -49,7 +49,19 @@ data VariantShape(
     annotations: Vector[Annotation]
 )
 
-data FieldShape(name: string, index: int, hasDefault: bool, annotations: Vector[Annotation])
+data FieldShape(
+    name: string,
+    index: int,
+    hasDefault: bool,
+    annotations: Vector[Annotation],
+    fieldType: FieldType
+)
+
+data FieldType(name: string, moduleName: string, arguments: Vector[FieldType], parameter: bool)
+
+impl FieldType
+  isOption() -> bool // whether it is the core library's Option
+  text() -> string // as source writes it: Map[string, Vector[int]]
 
 trait Annotation
 
@@ -63,6 +75,16 @@ impl FieldShape // and the same on TypeShape and VariantShape
 - **A class's shape** has one variant, of the class's name, whose fields are its constructor
   parameters, plain, `val` and `var` alike, in order: what the built-in derivations read. Fields
   its body declares take no part. A repeated parameter is a field of type `Vector[T]`.
+- **A field's shape holds its declared type**, `fieldType`, as data: the type's name, the module
+  declaring it and its type arguments, each a `FieldType` in turn.
+  - A built-in type (`int`, `string`, `Any`) has the empty module; the core library's types have
+    `avin`.
+  - A type with no name is named for its form, in lower case, with the empty module: `tuple` with
+    its items, `function` with its parameters and then its result, `union` with its members.
+  - A type alias is seen through; an opaque type is itself.
+  - `parameter` is set where the type is one of its own type's parameters, `A` in `data Box[A](value:
+    A)`: a shape is one for every instance of the type, so it names the parameter, not what an
+    instance puts there. The walk below reaches the instance's type.
 - **A shape is constant data.** The shapes of a type, its variants and its fields are module values
   private to the type's module, built only of literals, so the compiler makes them itself and writes
   them as read-only data: nothing runs before `main` to make them, and code reading a field of one
@@ -110,6 +132,7 @@ trait Shaped
   static walk[V: ShapeVisitor](value: Self, visitor: V) -> V
   static walkPair[V: ShapePairVisitor](a: Self, b: Self, visitor: V) -> V
   static build[B: ShapeBuilder[E], E](builder: B) -> Result[Self, E]
+  static walkShape[V: ShapeTypeVisitor](visitor: V) -> V
 ```
 
 ### Walking a value
@@ -151,6 +174,58 @@ trait ShapePairVisitor
   variants(a: VariantShape, b: VariantShape) -> Self
   // and field[F: Bound](f: FieldShape, a: F, b: F) -> Self
 ```
+
+### Describing a type
+
+`T.walkShape(v)` walks the type with no value in hand: for every variant, in declaration order, it
+calls `v.variant`, then `v.field` once per field, then `v.finish`, each call taking the visitor the
+one before returned. It is what a static member of a derived trait is written with: a description of
+a type made before any value of it exists.
+
+```text
+trait ShapeTypeVisitor
+  variant(v: VariantShape) -> Self
+  finish(v: VariantShape) -> Self = self
+  // and field[F: Bound](f: FieldShape) -> Self
+
+// for data Shape = Circle(radius: real) | Rect(width: real, height: real), the compiler writes:
+visitor.variant(CIRCLE).field[real](CIRCLE_RADIUS).finish(CIRCLE)
+  .variant(RECT).field[real](RECT_WIDTH).field[real](RECT_HEIGHT).finish(RECT)
+```
+
+The hook takes no value: its `F` is the field's type, and what it does with `F` goes through `Bound`,
+so a static member of the bound describes the field's type, a call compiled for that type:
+
+```text
+trait Schema
+  static schema(seen: Vector[string]) -> string
+
+impl[A: Schema] Schema for Option[A]
+  static schema(seen: Vector[string]) -> string = A.schema(seen) + "?"
+
+derive Schema for T
+  static schema(seen: Vector[string]) -> string =
+    val name = T.shape().name
+    if seen.exists(n -> n == name) then return name
+    T.walkShape(SchemaWriter(seen :+ name, name + " =", 0)).text
+
+impl SchemaWriter
+  field[F: Schema](f: FieldShape) -> SchemaWriter =
+    SchemaWriter(seen, text + " " + f.name + ": " + F.schema(seen), count + 1)
+```
+
+- The hook is found, and each field held to its bound, as a value walk's is: a visitor type without
+  it and a field whose type misses the bound are errors at the `derives` entry.
+- A generic type is described at each instance: in `Box[int]` the hook's `F` for `value: A` is
+  `int`, while `f.fieldType` names the parameter `A`.
+- **A recursive type is the template's to end.** The hook's call of `F`'s static member is an
+  ordinary call, so nothing is expanded while compiling, and a description that follows `Tree` into
+  `Tree` for ever is a loop like any other. A template ends it by the names its shapes give, as
+  above, writing a type met again by name.
+- A class is described as a data type of one variant is, an open or abstract one included.
+
+Code that wants only data reads it from the shape, with no hook: `f.fieldType.name`,
+`f.fieldType.arguments`, `f.fieldType.isOption()`.
 
 ### Building a value
 
@@ -623,7 +698,8 @@ reported as any such pair is.
 - **No code is generated from a library's text.** A template is ordinary Avin, checked once; the
   compiler writes only the walk and the build, whose shape it already knows.
 - **No reading of types at run time.** A shape is constant data about one type; nothing looks a type
-  up by name or enumerates the program's types.
+  up by name or enumerates the program's types. A `FieldType` names a field's type and leads to no
+  shape: a nested type is described through the walk, at its own type.
 - **No compile-time evaluation of library code.** A template cannot reject a misuse of its
   annotations while compiling, such as `@JsonOmit` on a field with no default; that failure shows
   when a value is decoded.
