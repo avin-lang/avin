@@ -149,8 +149,14 @@ fetchAll(urls: Vector[string]) -> Result[Vector[string], string]
 ## Lightweight threads
 
 Every thread a program starts is a lightweight thread: the runtime runs it on one of a few operating
-system threads of its own, its **workers**, about one for each processor, started as threads become
-ready. What a program can rely on:
+system threads of its own, its **workers**, one for each processor unless the program is told
+otherwise, started as threads become ready. What a program can rely on:
+
+- **The number of workers can be set.** The environment variable `AVIN_WORKERS`, read when the
+  program starts, says how many workers run threads at once: `AVIN_WORKERS=1` runs every thread on
+  one worker, one after another, and `AVIN_WORKERS=4` on four. A value that is not a number from 1
+  to 1024 is passed over (one above 1024 is taken as 1024), and the program has a worker for each
+  processor.
 
 - **Threads are cheap.** A thread's stack is reserved at its full size and the system commits its
   pages only as the thread first touches them, so a thread that has not recursed deeply costs a page
@@ -160,15 +166,24 @@ ready. What a program can rely on:
   touched, so the runtime gives pages back: a thread that has stayed parked for about a millisecond
   (a tick of the runtime's monitor, with no run between) returns every page below where it parked
   but the 16 KiB just under it, and the stack of an ended thread kept for the next returns all but
-  its top 16 KiB. A
+  its top 16 KiB. A stack that was never used below the 16 KiB kept is not
+  asked about again: the runtime marks the low edge of what it keeps and gives pages back only
+  once the marks have been written over. A
   thread that recursed a hundred thousand calls deep and then waits costs, while it waits, what a
   shallow one does; woken, it recurses as deep again on pages committed afresh. A thread parked
   only briefly, as one handing values back and forth parks, has run again before its tick and is
   not trimmed, so a park costs nothing more.
 - **A wait parks only its thread.** A thread that waits for a lock, a condition, a channel, a join, a
   future or a promise is set aside, and its worker runs another ready thread meanwhile; the thread
-  that ends the wait makes it ready again. Ready threads run in the order they became ready, and a
-  thread may resume on a different worker from the one it waited on. A timed wait parks the same way
+  that ends the wait makes it ready again. A thread made ready by a running thread, by a send, an
+  unlock, a `spawn`, runs next on that thread's worker, as soon as the thread itself waits, and in
+  what is left of its time slice, so two threads that hand values back and forth run one after the
+  other on one worker with no operating system thread woken. Each worker keeps the threads made
+  ready on it in a queue of its own, in the order they became ready; a worker with nothing to run
+  takes threads from the others, so a thread may resume on a different worker from the one it
+  waited on, and no ready thread waits while a worker is free for longer than about a millisecond.
+  Threads that keep waking each other never hold their worker's queue back for more than a time
+  slice. A timed wait parks the same way
   and is made ready when its time runs out, and so does a `sleep`: ten thousand threads sleeping at
   once hold no worker between them and all wake in about one sleep. Threads whose times run out
   together are made ready soonest first, two due at the same moment in the order they began to wait.

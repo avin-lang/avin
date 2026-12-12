@@ -100,6 +100,10 @@ struct Lwt
      * a tick. */
     runs: Atomic[u64]
     trim_seen: u64
+    /** Where the thread's stack stood when the monitor last trimmed it, or null, and where the
+     * marker words were written below it then, or 0 where they were not. */
+    trim_top: *u8
+    trim_mark: usize
     /** 1 while the monitor gives back the pages below `park_top`; a worker waits it out before it
      * runs the thread. */
     trimming: Atomic[u32]
@@ -1457,7 +1461,9 @@ take_stack(size: usize) -> Option[&fiber.Stack]
         Some(s) -> return Some(s)
         None -> ()
     fiber.Stack.reserve(size) match
-        Ok(s) -> Some(s)
+        Ok(s) ->
+            mark_kept(s.high())
+            Some(s)
         Err(_) -> None
 
 // Keeps the stack of `p`, a thread that has ended on `k`, for another: among `k`'s own while those
@@ -1465,10 +1471,13 @@ take_stack(size: usize) -> Option[&fiber.Stack]
 // is kept its count changes only on its worker's thread or under `stack_lock`: every handle to it is
 // let go before the next thread can reach it.
 // Its pages are given back first, all but the top `TrimKeep` bytes, so a kept stack holds no more than
-// a fresh one soon will, whatever depth its last thread reached.
+// a fresh one soon will, whatever depth its last thread reached; a stack whose marker words are whole
+// was never used below those bytes, and is kept as it is, with no call to the system.
 private give_stack(k: *Carrier, p: *Lwt)
     p.stack match
-        Some(s) -> release_stack(s.low(), s.high())
+        Some(s) -> if !kept_intact(s.high())
+            release_stack(s.low(), s.high())
+            mark_kept(s.high())
         None -> ()
     if k.queues && k.stacks.len() < WorkerStacks
         p.stack match
@@ -1525,6 +1534,50 @@ var refuse_stack_releases: Atomic[u32] = Atomic(0)
 
 extern "avin_rt_stack_release" c_release_stack(low: *u8, top: *u8, keep: usize) -> i32
 extern "avin_rt_stack_here" stack_here() -> *u8
+
+// The marker words. Giving pages back is a call to the system, and most threads never use their
+// stacks below the bytes a trim keeps. So `MarkWords` words at the low edge of the kept bytes are
+// written with `Mark` whenever a stack is new or has just been trimmed: frames that reach below the
+// kept bytes are laid through those words and change them, and while every one still reads `Mark`
+// the pages below hold nothing, and the trim is skipped. Frames that pass all of them without a
+// write, a single frame with a buffer wider than the words that it never fills, leave pages
+// committed that a trim would have given back: a saving missed, never a fault.
+private const MarkWords: usize = 32
+private const Mark: usize = 0x6b65707462656c6f
+
+/** How many trims of a stack the marker words have saved. */
+var trims_skipped: Atomic[u64] = Atomic(0)
+
+// Writes the marker words from `base` up.
+private mark_at(base: usize)
+    for i in 0..<MarkWords
+        val w: *usize = ptr_cast(base + i * 8)
+        *w = Mark
+
+// Whether the marker words from `base` up are as `mark_at` wrote them.
+private intact_at(base: usize) -> bool
+    for i in 0..<MarkWords
+        val w: *usize = ptr_cast(base + i * 8)
+        if *w != Mark
+            return false
+    _ = trims_skipped.add(1)
+    true
+
+// A whole stack's marker words are at the low edge of the `TrimKeep` bytes below its top, `top`.
+private mark_kept(top: *u8)
+    mark_at(usize(top) / 8 * 8 - TrimKeep)
+
+private kept_intact(top: *u8) -> bool = intact_at(usize(top) / 8 * 8 - TrimKeep)
+
+/** How far below where a parked thread's stack stands its marker words are written: room for the
+ * calls the thread makes on its way back to the same wait. */
+private const ParkMargin: usize = 4096
+
+// Where the marker words of a thread parked at `top` go: `ParkMargin` below it, or 0 where that is
+// in the page below the one `top` is in, which marking would commit.
+private park_mark(top: *u8) -> usize
+    val base = usize(top) / 8 * 8 - ParkMargin
+    if base / page_size == (usize(top) - 1) / page_size then base else 0
 
 // Gives back the pages of the stack from `low` to `TrimKeep` below `top`. A refusal is counted and
 // otherwise ignored: the pages stay committed, and trimming is only a saving.
@@ -1600,7 +1653,14 @@ private trim_parked()
     trim_lock.unlock()
     for i in 0..<trim_batch.len()
         val q = trim_batch[i]
-        release_stack(q.low, q.park_top)
-        _ = stacks_trimmed.add(1)
+        // A thread parked where it was last trimmed, its marker words whole, has used nothing below
+        // them since.
+        val again = q.trim_mark != 0 && q.park_top == q.trim_top && intact_at(q.trim_mark)
+        if !again
+            release_stack(q.low, q.park_top)
+            q.trim_top = q.park_top
+            q.trim_mark = park_mark(q.park_top)
+            if q.trim_mark != 0 then mark_at(q.trim_mark)
+            _ = stacks_trimmed.add(1)
         q.trimming.store(0)
     trim_batch.clear()

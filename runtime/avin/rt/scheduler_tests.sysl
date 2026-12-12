@@ -1008,3 +1008,184 @@ main_step_elsewhere()
     assert_eq(pinning.elsewhere.load(), 0u32)
     without_joints(me)
     no_longer_main()
+
+@test("the worker setting is a number from 1 to the most allowed, and anything else leaves the processors' count")
+worker_setting()
+    assert_eq(worker_setting_of(None, 8), 8usize)
+    assert_eq(worker_setting_of(Some("1"), 8), 1usize)
+    assert_eq(worker_setting_of(Some("2"), 8), 2usize)
+    assert_eq(worker_setting_of(Some("64"), 8), 64usize)
+    assert_eq(worker_setting_of(Some("0"), 8), 8usize)
+    assert_eq(worker_setting_of(Some(""), 8), 8usize)
+    assert_eq(worker_setting_of(Some("many"), 8), 8usize)
+    assert_eq(worker_setting_of(Some("-3"), 8), 8usize)
+    assert_eq(worker_setting_of(Some("999999"), 8), MostWorkers)
+    assert_eq(worker_target(), processors())
+
+// A frame of the joints of the threads one lightweight thread starts.
+private struct Brood
+    frame: Frame
+    slots: [600]*u8
+
+@assert(offsetof(Brood, slots) == sizeof(Frame), "a frame's slots follow its header")
+
+private struct Loaded
+    ran: Atomic[u32]
+    carriers: Atomic[u32]
+    first: Atomic[usize]
+
+private var loaded: Loaded = Loaded(Atomic(0), Atomic(0), Atomic(0))
+
+// Works for a fifth of a millisecond, and notes whether it ran on a worker other than the first seen.
+private busy_child(c: *Context, run: *u8) -> unit
+    val s: *Loaded = ptr_cast(run)
+    val k = usize(c.carrier)
+    if s.first.cas(0, k) != 0 && s.first.load() != k then _ = s.carriers.add(1)
+    val until = now_micros() + 200
+    while now_micros() < until do ()
+    _ = s.ran.add(1)
+
+// Starts 600 threads from one lightweight thread, more than its worker's ring and run-next slot hold,
+// and joins them all.
+private load_one_worker(c: *Context, run: *u8) -> unit
+    var brood: Brood = Brood(Frame(null, 600), [null; 600])
+    brood.frame.prev = c.top
+    c.top = &brood.frame
+    for i in 0..<600usize
+        brood.slots[i] = thread_start(c, ptr_cast(&loaded), LeastStack, ptr_cast(&busy_child))
+    for i in 0..<600usize
+        thread_join(c, brood.slots[i])
+        brood.slots[i] = null
+    c.top = brood.frame.prev
+
+@test("threads one worker is loaded with beyond its ring spill to the shared queue or are stolen, every one runs, and other workers steal where there are any")
+loaded_worker_is_relieved()
+    loaded.ran.store(0)
+    loaded.carriers.store(0)
+    loaded.first.store(0)
+    val stolen = steals.load()
+    val spilled = spills.load()
+    val me = thread_attach()
+    with_joints(me)
+    start_n(me, 1, &load_one_worker, ptr_cast(&loaded))
+    join_n(me, 1)
+    without_joints(me)
+    thread_detach(me)
+    assert_eq(loaded.ran.load(), 600u32)
+    // 600 threads do not fit one ring of 256 and one slot: the rest left the worker one way or the other.
+    assert(steals.load() - stolen + (spills.load() - spilled) > 0)
+    if worker_target() > 1
+        assert(steals.load() > stolen)
+        assert(loaded.carriers.load() > 0)
+
+private struct Relay
+    lock: *u8
+    turn: *u8
+    ball: u32
+    rounds: Atomic[u32]
+    stop: Atomic[u32]
+    third_ran: Atomic[u32]
+
+private var relay: Relay = Relay(null, null, 0, Atomic(0), Atomic(0), Atomic(0))
+
+// One of two threads that hand a ball back and forth for as long as the test lets them, each waking
+// the other and waiting at once: `side` is whose turn it takes.
+private rally_side(c: *Context, s: *Relay, side: u32)
+    lock_acquire(c, s.lock)
+    while s.stop.load() == 0
+        while s.ball != side && s.stop.load() == 0
+            _ = condition_wait_for(c, s.turn, s.lock, 50)
+        s.ball = 1 - side
+        _ = s.rounds.add(1)
+        condition_notify_all(c, s.turn)
+    lock_release(c, s.lock)
+
+private rally_zero(c: *Context, run: *u8) -> unit = rally_side(c, ptr_cast(run), 0)
+private rally_one(c: *Context, run: *u8) -> unit = rally_side(c, ptr_cast(run), 1)
+
+private third_runs(c: *Context, run: *u8) -> unit
+    val s: *Relay = ptr_cast(run)
+    s.third_ran.store(1)
+
+@test("two threads that wake each other in turn through the run-next slot run from it, and a third thread made ready meanwhile still runs")
+run_next_is_bounded()
+    val me = thread_attach()
+    with_joints(me)
+    relay.lock = lock_new(me)
+    joints.slots[60] = relay.lock
+    relay.turn = condition_new(me)
+    joints.slots[61] = relay.turn
+    relay.ball = 0
+    relay.rounds.store(0)
+    relay.stop.store(0)
+    relay.third_ran.store(0)
+    val before = next_runs.load()
+    joints.slots[0] = thread_start(me, ptr_cast(&relay), LeastStack, ptr_cast(&rally_zero))
+    joints.slots[1] = thread_start(me, ptr_cast(&relay), LeastStack, ptr_cast(&rally_one))
+    while relay.rounds.load() < 2000 do sleep(millis(1))
+    joints.slots[2] = thread_start(me, ptr_cast(&relay), LeastStack, ptr_cast(&third_runs))
+    assert(raised_within(&relay.third_ran, 5000))
+    relay.stop.store(1)
+    join_n(me, 3)
+    assert(next_runs.load() > before)
+    joints.slots[60] = null
+    joints.slots[61] = null
+    without_joints(me)
+    thread_detach(me)
+
+private struct Storm
+    lock: *u8
+    count: u64
+    done: Atomic[u32]
+
+private var storm: Storm = Storm(null, 0, Atomic(0))
+
+// Takes a contended lock two hundred times, yielding now and then, so threads park and are woken from
+// every worker at once.
+private storm_body(c: *Context, run: *u8) -> unit
+    val s: *Storm = ptr_cast(run)
+    for i in 0..<200
+        lock_acquire(c, s.lock)
+        s.count += 1
+        lock_release(c, s.lock)
+        if i % 16 == 0 then yield_now(c)
+    _ = s.done.add(1)
+
+@test("no wake is lost: sixty threads that park on one lock and are woken from every worker all finish, round after round")
+no_wake_is_lost()
+    val me = thread_attach()
+    with_joints(me)
+    storm.lock = lock_new(me)
+    joints.slots[63] = storm.lock
+    for round in 0..<40
+        storm.count = 0
+        storm.done.store(0)
+        start_n(me, 60, &storm_body, ptr_cast(&storm))
+        join_n(me, 60)
+        assert_eq(storm.done.load(), 60u32)
+        assert_eq(storm.count, 12000u64)
+        // The workers go to sleep between rounds, so each round begins by waking them.
+        if round % 8 == 0 then sleep(millis(2))
+    joints.slots[63] = null
+    without_joints(me)
+    thread_detach(me)
+
+private start_and_end_many(c: *Context, run: *u8) -> unit
+    for _ in 0..<200
+        val j = thread_start(c, ptr_cast(&counting), LeastStack, ptr_cast(&count_run))
+        thread_join(c, j)
+
+@test("a thread started by a lightweight thread takes a stack its worker kept from one that ended there, and a stack never used below its kept bytes is kept with no trim")
+worker_keeps_stacks()
+    counting.runs.store(0)
+    val taken = worker_stacks_taken.load()
+    val skipped = trims_skipped.load()
+    val me = thread_attach()
+    with_joints(me)
+    start_n(me, 1, &start_and_end_many, ptr_cast(&counting))
+    join_n(me, 1)
+    without_joints(me)
+    thread_detach(me)
+    assert_eq(counting.runs.load(), 200u32)
+    assert(worker_stacks_taken.load() > taken)
+    assert(trims_skipped.load() > skipped)

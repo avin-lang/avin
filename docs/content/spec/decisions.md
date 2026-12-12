@@ -15170,6 +15170,42 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   for ever on a blocking call that is itself waiting on this thread, and it still leaves the calls
   that start afterwards to be refused. No binding in the library or the tests consumes a shared
   handle. Tests: `tests/reject/c_shared_consumes.avin`.
+- **The scheduler: a run queue and a run-next slot for each worker, work stealing, spinning before
+  sleep, `AVIN_WORKERS`.** Settled on the user's delegation 2026-12-11 (branch `scheduler`). The
+  measurements that asked for it: every thread made ready went through one queue under one lock and
+  cost a wake of an operating system thread, and the programs that pass messages ran 3 to 27 times
+  slower than they should. As built: each worker has a ring of 256 ready threads that it alone puts
+  into and takes from, with no lock, and a **run-next slot**; a thread made ready by a running
+  lightweight thread goes in that thread's worker's slot and runs there next, in what is left of the
+  waker's slice, and the thread it displaces goes to the back of the ring. Threads made ready from
+  anywhere else (the main thread, a timer, the poller), a full ring's older half and a thread that
+  yields go on one shared queue, which a worker looks at when its ring is empty and every 61st thread
+  it takes. A worker with nothing **steals** half of another worker's ring, starting at a worker
+  chosen at random, and, as a last resort, a thread from a run-next slot. It **spins** this way for a
+  bounded number of rounds, at most half the workers at once, then sleeps; a thread put in a queue
+  calls a sleeping worker only while none is spinning, and a worker that finds work while it was the
+  last spinning calls the next. A thread alone in a run-next slot calls nobody: it runs when its
+  waker waits, and the monitor calls a worker for it at its next tick (a millisecond) where the waker
+  computes on. Fairness of the slot: once the monitor has asked a worker to yield (a slice of 10 ms
+  spent with threads waiting), the slot's thread goes to the back of the ring instead of running
+  next. Each worker keeps up to 32 stacks of threads that ended on it; a stack never used below its
+  kept 16 KiB is kept with no call to the system, known by marker words at the low edge of the kept
+  bytes, and a parked thread trimmed once is not trimmed again where it parks at the same depth with
+  its markers whole. `AVIN_WORKERS=n` sets the worker count. Rationale: the wake of an operating
+  system thread and the shared lock were the whole cost; a slot keeps a pair of communicating threads
+  on one processor with warm caches. Alternatives weighed: (1) one queue with a spinning lock —
+  removes the sleeps but not the contention, and keeps no locality; (2) calling a worker for every
+  thread made ready, the slot included — a pair handing values back and forth would then be pulled
+  apart by a woken worker at every hand-off; the millisecond bound on a slot's thread is the price,
+  and is **to review with the user** if a server's latency shows it; (3) marker words against exact
+  knowledge of how deep a stack was used — exact knowledge needs a check in every function's entry;
+  frames that pass 256 bytes of markers without a write leave pages committed that a trim would
+  have given back, a saving missed and never a fault. Open after this: a thread still costs at
+  least one page of stack (16 KiB where pages are that size), which is what a million live threads
+  weigh; on systems with 4 KiB pages the markers commit one page more per stack. Tests:
+  `runtime/avin/rt/scheduler_tests.sysl` (the setting, a loaded worker relieved, the slot bounded,
+  no wake lost, a worker's kept stacks), `tests/run/scheduler_workers_{one,two,default,bad_setting}.avin`.
+
 
 ## Proposed
 
