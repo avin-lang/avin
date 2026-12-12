@@ -3658,7 +3658,8 @@ uses it again.
 | `TcpListener.bind(host: string, port: int, options: ListenOptions = ListenOptions()) -> Result[TcpListener, IoError]` | Listens on the host's first address (`127.0.0.1` for this machine alone, `0.0.0.0` for all of its addresses); port `0` lets the platform choose. It is given `options` before it binds. |
 | `l.port() -> int` | The port it listens on. |
 | `l.options -> ListenOptions`, `l.reusePort() -> Result[bool, IoError]` | The options it was bound with, and whether it shares its port, as the system says. |
-| `l.accept() -> Result[TcpStream, IoError]` | Waits for the next connection, which is given `options.connections`. |
+| `l.accept() -> Result[TcpStream, IoError]` | Waits for the next connection, which is given `options.connections`. A connection its client ended while it waited in the queue, which the system refuses options, is closed and passed over, and the next one waited for. |
+| `l.acceptReady() -> Result[Option[TcpStream], IoError]` | The next connection where one is already queued, given `options.connections`, and `None` where there is none; it never waits, and passes over an ended connection as `accept` does. |
 | `l.close() -> Result[unit, IoError]` | Stops listening and answers `Ok`; closing again does nothing. |
 
 ```text
@@ -3698,7 +3699,8 @@ the system, so what a read answers is what the socket has.
   both on (see [HTTP server](#http-server)).
 - **Keep-alive times are whole seconds**, a part of one counting as one: `millis(1500)` is two.
   An `idle` or `interval` of zero or less, or a `count` less than one, traps where the options are
-  used; a value past the platform's own limit is its `Err`.
+  used; a value past the platform's own limit is its `Err`, from `bind` for a listener's
+  `connections`, which the listener is given too, so no accepted connection is refused them.
 - **The system may give a buffer of another size than asked**: Linux doubles it and caps it,
   macOS caps it. `connect` sets the buffer sizes before it connects and a listener before it
   listens, so a large receive buffer is in place when the connection's window is agreed. A

@@ -1,0 +1,61 @@
+// expect: exit 0
+// A server that runs out of descriptors keeps listening and recovers. The program runs itself again
+// limited to 64 descriptors, starts a server allowed far more connections than that, and opens
+// connections to it until the process has no descriptor left, so the server's accepts fail for want
+// of one. Once those connections are closed, the server accepts again: ten clients after them are
+// each answered, and the server ends holding none.
+import avin.io.IoError
+import avin.net.{TcpServer, TcpStream}
+import avin.process
+import avin.process.Command
+import avin.threads.sleep
+import avin.time.{millis, monotonic}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+pong(s: TcpStream)
+  loop
+    s.readLine() match
+      Ok(Some(_)) -> if s.writeText("pong\n").isErr then return
+      _ -> return
+
+// Waits until `server` holds `n` connections, for at most a minute.
+holding(server: TcpServer, n: int) -> bool
+  val deadline = monotonic() + millis(60000)
+  while server.connections() != n
+    if monotonic() > deadline then return false
+    sleep(millis(1))
+  true
+
+limited()
+  val server = ok(TcpServer.start("127.0.0.1", 0, (s, _) -> pong(s), maxConnections = 1024))
+  var clients = Vector.empty[TcpStream]()
+  var refused = false
+  while !refused && clients.length < 200
+    TcpStream.connect("127.0.0.1", server.port()) match
+      Ok(c) -> clients = clients :+ c
+      Err(_) -> refused = true
+  // Give the acceptor time to meet the limit.
+  sleep(millis(200))
+  println(s"out of descriptors: $refused, server held fewer than the clients: ${server.connections() < clients.length}")
+  for c in clients do _ = c.close()
+  println(s"back to none: ${holding(server, 0)}")
+  var answered = 0
+  for _ in 0 ..< 10
+    val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+    ok(c.writeText("ping\n"))
+    if ok(c.readLine()) == Some("pong") then answered += 1
+    _ = c.close()
+  println(s"answered after: $answered of 10")
+  server.shutdown()
+  println(s"stopped holding ${server.connections()}")
+
+main()
+  if process.args() == ["limited"]
+    limited()
+    return
+  // The limit is set by the shell, which then becomes this program.
+  val ran = Command("/bin/sh", "-c", "ulimit -n 64 && exec \"$0\" limited", process.programName()).run()
+  println(ran.map(s -> s.isSuccess))

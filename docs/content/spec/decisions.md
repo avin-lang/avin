@@ -15259,6 +15259,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   between an accept and the connection's hand-over would lose the connection; a batch whose only
   wait is its first accept cannot. Tests: `tests/run/net_accept_ready.avin`, the runtime's
   `accept_ready_never_waits`.
+  **A connection its client ends while it is queued is passed over, not answered as an error.**
+  Under 4096 connections every accept failure the acceptor met was `EINVAL` from setting
+  `TCP_NODELAY` on such a connection (macOS refuses options to a socket that can neither send nor
+  receive), and the acceptor, taking each for the listener failing, paused 10 ms each time while the
+  queue overflowed. `accept` and `acceptReady` now close a connection the system refuses its
+  `connections` options and take the next. So that this hides no mistake in the options, `bind`
+  gives the listener `noDelay` and `keepAlive` too: a value the system refuses fails `bind`, and
+  once it listens the only connection refused them is an ended one. The acceptor's 10 ms pause stays
+  for the failures of accepting itself, such as running out of descriptors. Alternatives weighed:
+  (1) telling an ended connection by its error number — macOS answers `EINVAL`, the same as a value
+  past its limit; (2) answering the error and having the server tell the kinds apart — every other
+  user of `accept` would meet the same false failures. Tests:
+  `tests/programs/run/net_accept_reset`, `tests/run/net_server_out_of_descriptors.avin`.
 - Settled on the user's delegation 2026-12-12 (branch `embed`): **a package embeds files in the
   program by naming them in `resources`, and `avin.resources` reads them in place**
   ([embedded resources](/spec/resources/)). The manifest names files, directories (whole trees) and

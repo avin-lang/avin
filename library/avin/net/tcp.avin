@@ -92,6 +92,11 @@ private class ListenSocket
   sendBuffer() -> Result[int, SyslError]
   setRecvBuffer(bytes: int) -> Result[unit, SyslError]
   recvBuffer() -> Result[int, SyslError]
+  setNoDelay(on: bool) -> Result[unit, SyslError]
+  setKeepalive(on: bool) -> Result[unit, SyslError]
+  setKeepaliveIdle(seconds: int) -> Result[unit, SyslError]
+  setKeepaliveInterval(seconds: int) -> Result[unit, SyslError]
+  setKeepaliveCount(probes: int) -> Result[unit, SyslError]
   bind(to: Address) -> Result[unit, SyslError]
   listen(backlog: int) -> Result[unit, SyslError]
   local() -> Result[Address, SyslError]
@@ -536,31 +541,44 @@ class TcpListener(
     conn.reusePort().mapErr(failed("read the options of", here))
 
   // Waits for the next connection, and gives it the options' `connections`. A connection the system
-  // refuses them is closed, and its error answered.
+  // refuses them is one its client has already ended (`bind` gave the same options to the listener,
+  // so a value the system refuses failed there): it is closed and the next one is waited for.
   override accept() -> Result[TcpStream, IoError]
     mine()
     val here = s"$host:$boundPort"
-    if closed then return Err(IoError(io.Other("the listener is closed"), "accept on", here))
-    afterWait(acceptOn(conn)) match
-      Ok((c, a)) -> accepted(c, a, here)
-      Err(e) -> Err(failed("accept on", here)(e))
+    loop
+      if closed then return Err(IoError(io.Other("the listener is closed"), "accept on", here))
+      afterWait(acceptOn(conn)) match
+        Ok((c, a)) ->
+          accepted(c, a, here) match
+            Some(s) -> return Ok(s)
+            None -> ()
+        Err(e) -> return Err(failed("accept on", here)(e))
+    Err(IoError(io.Other("the listener is closed"), "accept on", here))
 
   // The next connection where one is already waiting to be accepted, given the options'
-  // `connections` as `accept` gives them, or `None` where there is none yet. It never waits.
+  // `connections` as `accept` gives them, or `None` where there is none yet. It never waits; a
+  // connection already ended by its client is closed and passed over, as `accept` does.
   override acceptReady() -> Result[Option[TcpStream], IoError]
     mine()
     val here = s"$host:$boundPort"
     if closed then return Err(IoError(io.Other("the listener is closed"), "accept on", here))
-    acceptReadyOn(conn) match
-      Ok(Some((c, a))) -> accepted(c, a, here).map(s -> Some(s))
-      Ok(None) -> Ok(None)
-      Err(e) -> Err(failed("accept on", here)(e))
+    loop
+      acceptReadyOn(conn) match
+        Ok(Some((c, a))) ->
+          accepted(c, a, here) match
+            Some(s) -> return Ok(Some(s))
+            None -> ()
+        Ok(None) -> return Ok(None)
+        Err(e) -> return Err(failed("accept on", here)(e))
+    Ok(None)
 
-  // The connection on the accepted socket `c`, from `a`, with the options' `connections`.
-  private accepted(c: Socket, a: Address, here: string) -> Result[TcpStream, IoError]
+  // The connection on the accepted socket `c`, from `a`, with the options' `connections`, or `None`
+  // where the system refuses them, `c` closed: the client has already ended it.
+  private accepted(c: Socket, a: Address, here: string) -> Option[TcpStream]
     optioned(c, chosen.connections) match
-      Ok(_) -> Ok(TcpStream(c, ReadAhead(Array.empty[byte](), 0), false, 0, s"a client of $here", Some(a.text())))
-      Err(e) -> Err(failed("set the options of", s"a client of $here")(e))
+      Ok(_) -> Some(TcpStream(c, ReadAhead(Array.empty[byte](), 0), false, 0, s"a client of $here", Some(a.text())))
+      Err(_) -> None
 
   // Stops listening; closing again does nothing. An `accept` afterwards answers an error.
   override close() -> Result[unit, IoError]
