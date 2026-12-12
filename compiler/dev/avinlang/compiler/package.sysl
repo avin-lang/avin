@@ -98,6 +98,26 @@ struct Manifest
      * every target. */
     targets: Buf[string]
     targets_span: Span
+    /** The files and directory trees the package embeds in a program built with it, as `resources`
+     * lists them, and those it embeds only in its own tests, as `test-resources` does. */
+    resources: Buf[ResourceEntry]
+    test_resources: Buf[ResourceEntry]
+
+/** One path of a manifest's `resources` or `test-resources`: as written, relative to the package's
+ * directory, and the machines it is embedded on, as its block's `if` writes them, or empty for every
+ * machine. */
+struct ResourceEntry
+    written: string
+    condition: string
+
+/** The resources one package of a program embeds: the package's name, which begins each resource's
+ * name, its directory, made absolute, and the paths its manifest lists for the machine built for;
+ * `test` are those of `test-resources`, held only for the package the program is. */
+struct PackageResources
+    package: string
+    dir: string
+    entries: Buf[string]
+    test: Buf[string]
 
 /** How a program links its C libraries, as its root package's `c-linking` block says beyond its
  * default: the C libraries it links statically and those it links dynamically, each named
@@ -192,7 +212,7 @@ read_manifest_named(dir: string, name: string) -> Result[Manifest, string]
 manifest_from(dir: string, src: Source, running: string) -> Result[Manifest, Diagnostic]
     val doc = parse_hocon(src)?
     if later_avin_required(doc.root, running) is Some(d) then return Err(d)
-    var m = Manifest(dir, src, false, "", "", "", "", Span(0, 0), buf(), buf(), false, buf(), buf(), buf(), false, no_linking(), buf(), Span(0, 0))
+    var m = Manifest(dir, src, false, "", "", "", "", Span(0, 0), buf(), buf(), false, buf(), buf(), buf(), false, no_linking(), buf(), Span(0, 0), buf(), buf())
     read_fields(&m, doc.root)?
     Ok(m)
 
@@ -230,6 +250,8 @@ private read_fields(m: *Manifest, root: Value) -> Result[unit, Diagnostic]
     var c_libraries = Span(0, 0)
     var static_c_libraries = Span(0, 0)
     var c_linking = Span(0, 0)
+    var resources = Span(0, 0)
+    var test_resources = Span(0, 0)
     for f in root.fields()
         if f.key == "package"
             m.has_package = true
@@ -257,8 +279,14 @@ private read_fields(m: *Manifest, root: Value) -> Result[unit, Diagnostic]
         elif f.key == "c-linking"
             c_linking = f.key_span
             read_c_linking(m, f, static_c_libraries.end > 0usize)?
+        elif f.key == "resources"
+            resources = f.key_span
+            m.resources = read_resources(f)?
+        elif f.key == "test-resources"
+            test_resources = f.key_span
+            m.test_resources = read_resources(f)?
         else
-            return Err(error(f.key_span, s"`${f.key}` is not a key of $ManifestName, which holds `package`, `dependencies`, `sysl-dependencies`, `c-libraries`, `static-c-libraries`, `c-linking`, `features` and `workspace`"))
+            return Err(error(f.key_span, s"`${f.key}` is not a key of $ManifestName, which holds `package`, `dependencies`, `sysl-dependencies`, `c-libraries`, `static-c-libraries`, `c-linking`, `resources`, `test-resources`, `features` and `workspace`"))
     if !m.has_package && !m.has_workspace
         return Err(error(Span(0, 0), s"$ManifestName has no `package` block: a package is named and versioned, `package { name = \"geom\", version = \"0.1.0\" }`"))
     if !m.has_package && m.dependencies.len() > 0
@@ -271,6 +299,10 @@ private read_fields(m: *Manifest, root: Value) -> Result[unit, Diagnostic]
         return Err(error(static_c_libraries, "a workspace with no `package` block builds no program of its own, so it has nothing to link statically: say `static-c-libraries` in the member that is the program"))
     if !m.has_package && c_linking.end > 0usize
         return Err(error(c_linking, "a workspace with no `package` block builds no program of its own, so it has nothing to link: say `c-linking` in the member that is the program"))
+    if !m.has_package && resources.end > 0usize
+        return Err(error(resources, "a workspace with no `package` block has no name to keep resources under: name them in the member that embeds them"))
+    if !m.has_package && test_resources.end > 0usize
+        return Err(error(test_resources, "a workspace with no `package` block has no tests of its own to embed resources in: name them in the member whose tests read them"))
     for i in 0..<m.c_libraries.len()
         m.c_libraries[i].package = m.name
     if !m.has_package && m.features.len() > 0
@@ -513,7 +545,57 @@ on_machine(m: Manifest, target: string) -> Manifest
     out.dependencies = dependencies
     out.sysl_dependencies = sysl
     out.c_libraries = libraries
+    out.resources = resources_on(m.resources, target)
+    out.test_resources = resources_on(m.test_resources, target)
     out
+
+private resources_on(entries: Buf[ResourceEntry], target: string) -> Buf[ResourceEntry]
+    var out: Buf[ResourceEntry] = buf()
+    for e in entries
+        if condition_holds(e.condition, target) then out.push(e)
+    out
+
+// The entries of a `resources` or `test-resources` list: each a path, or a block of `paths` with an
+// `if` saying which machines embed them. A path is relative to the package's directory and inside
+// it, and holds no `**`, since a directory already means its whole tree.
+private read_resources(f: Field) -> Result[Buf[ResourceEntry], Diagnostic]
+    val key = f.key
+    val wrong = s"`$key` is a list of the files and directories embedded in the program, each relative to the package's directory, a `*` matching within one name, `$key = [\"fonts\", \"patterns/hyph-*.tex\"]`; an entry may be a block for some machines, `{ if = \"macos\", paths = [\"mac\"] }`"
+    if !f.value.is_arr() then return Err(error(f.value.span, wrong))
+    var out: Buf[ResourceEntry] = buf()
+    for v in f.value.items()
+        if v.is_obj()
+            var condition = ""
+            var said = false
+            var paths: Buf[string] = buf()
+            for g in v.fields()
+                if g.key == "if"
+                    condition = read_condition(g)?
+                    said = true
+                elif g.key == "paths"
+                    paths = package_paths(g, wrong)?
+                    for w in g.value.items()
+                        resource_stars(w, w.as_text().unwrap_or(""))?
+                else return Err(error(g.key_span, s"`${g.key}` is not a key of an entry of `$key`, which holds `if` and `paths`"))
+            if !said then return Err(error(v.span, s"a block of `$key` says which machines embed its `paths`, `{ if = \"macos\", paths = [\"mac\"] }`: paths every machine embeds are written as they are"))
+            if paths.len() == 0 then return Err(error(v.span, s"a block of `$key` names the `paths` its machines embed, `{ if = \"macos\", paths = [\"mac\"] }`"))
+            for p in paths
+                out.push(ResourceEntry(p, condition))
+            continue
+        val p = v.as_text() match
+            Some(t) -> t
+            None -> return Err(error(v.span, wrong))
+        if p.trim() == "" then return Err(error(v.span, wrong))
+        if is_absolute(p) then return Err(error(v.span, s"`$p` is absolute, and a package's paths are relative to its directory, so it builds wherever it is fetched"))
+        for segment in p.split("/")
+            if segment == ".." then return Err(error(v.span, s"`$p` leaves the package's directory, and a package's paths stay inside it, so it builds wherever it is fetched"))
+        resource_stars(v, p)?
+        out.push(ResourceEntry(p, ""))
+    Ok(out)
+
+private resource_stars(v: Value, p: string) -> Result[unit, Diagnostic]
+    if p.contains("**") then return Err(error(v.span, s"`$p` holds `**`, and a `*` matches within one name: a directory already means every file under it, so name the directory"))
+    Ok(())
 
 // A list of paths each relative to the package's directory and inside it: not empty, not absolute,
 // and with no `..` segment, so the package links the same files wherever it is fetched. `wrong`
@@ -1254,6 +1336,10 @@ private takes_by_condition(m: Manifest) -> bool
         if l.condition != "" then return true
     for f in m.features
         if f.condition != "" then return true
+    for e in m.resources
+        if e.condition != "" then return true
+    for e in m.test_resources
+        if e.condition != "" then return true
     false
 
 // The first target a package listing `targets` builds for where `condition` takes a dependency
@@ -1824,6 +1910,25 @@ struct LoadedProgram
      * its root lists, each set of machines that read it alike once, in the order listed; empty where
      * nothing differs, and it is checked for `target` alone. */
     machines: Buf[Buf[string]]
+    /** What each of its packages embeds, the packages that embed nothing left out. */
+    resources: Buf[PackageResources]
+
+/** What the packages of the resolution `res` embed on its machine, in the order resolved: each
+ * package's `resources`, and for the first, which the program is, its `test-resources` too. */
+program_resources(res: Resolution) -> Buf[PackageResources]
+    var out: Buf[PackageResources] = buf()
+    for i in 0..<res.packages.len()
+        val p = res.packages[i]
+        var entries: Buf[string] = buf()
+        for e in p.manifest.resources
+            entries.push(e.written)
+        var test: Buf[string] = buf()
+        if i == 0usize
+            for e in p.manifest.test_resources
+                test.push(e.written)
+        if entries.len() == 0 && test.len() == 0 then continue
+        out.push(PackageResources(p.name, normalize(absolute_path(p.manifest.dir)), entries, test))
+    out
 
 /** A Sysl package a program's bindings may reach: its name in the shim package's manifest, and where
  * it comes from, a directory made absolute. */
@@ -1937,7 +2042,7 @@ load_program_with(path: string, fetching: Fetching, choice: FeatureChoice, linki
         val every = program_files(path).map_err(message -> "avin: " + message)?
         if every.len() == 0 then return Err(s"avin: $path: no `.avin` or `.lavin` files in the program")
         refuse_headers(every, s"is one of the files of the program at $path, and only a program of one file names its dependencies in a header: give the program an $ManifestName and name them there")?
-        var program = LoadedProgram(path, files_on(every, choice.target), None, buf(), buf(), choice.target, buf())
+        var program = LoadedProgram(path, files_on(every, choice.target), None, buf(), buf(), choice.target, buf(), buf())
         // A program with no manifest builds for every target, each reading the files read there.
         if any_machine_file(every)
             var views: Buf[MachineView] = buf()
@@ -2023,8 +2128,10 @@ private blanks(n: usize) -> string
  * always: a program of one file is in no workspace and has no features to turn one on. */
 script_manifest(dir: string, src: Source, h: ScriptHeader) -> Result[Manifest, Diagnostic]
     val doc = parse_hocon(h.hocon)?
-    var m = Manifest(dir, src, true, "", "", "", "", Span(0, 0), buf(), buf(), false, buf(), buf(), buf(), false, no_linking(), buf(), Span(0, 0))
+    var m = Manifest(dir, src, true, "", "", "", "", Span(0, 0), buf(), buf(), false, buf(), buf(), buf(), false, no_linking(), buf(), Span(0, 0), buf(), buf())
     for f in doc.root.fields()
+        if f.key == "resources" || f.key == "test-resources"
+            return Err(error(f.key_span, s"`${f.key}` belongs to a package, whose name its resources are kept under, and a program of one file has none: make the program a package, with an $ManifestName"))
         if f.key != "dependencies"
             return Err(error(f.key_span, s"`${f.key}` is not a key of a dependencies header, which holds only `dependencies`: a program that needs more is a package, with an $ManifestName"))
         read_dependencies(f, false, &m.dependencies)?
@@ -2041,7 +2148,7 @@ script_manifest(dir: string, src: Source, h: ScriptHeader) -> Result[Manifest, D
 load_script(path: string, src: Source, fetching: Fetching, linking: Option[bool] = None) -> Result[LoadedProgram, string]
     val res = script_resolution(path, src, fetching)? match
         Some(r) -> r
-        None -> return Ok(LoadedProgram(path, single_file(src), None, buf(), buf(), host_target(), buf()))
+        None -> return Ok(LoadedProgram(path, single_file(src), None, buf(), buf(), host_target(), buf(), buf()))
     record_sums(res)?
     assemble(path, res, Some(single_file(src)), linking)
 
@@ -2092,7 +2199,7 @@ load_package_with(root: string, fetching: Fetching, choice: FeatureChoice, linki
     val res = resolve_with(root, fetching, false, choice)?
     record_sums(res)?
     val here = assembled(root, res, None)?
-    var program = LoadedProgram(root, here.files, Some(res.packages[0].name), sysl_packages(res)?, linked_c_libraries(res, linking)?, res.target, buf())
+    var program = LoadedProgram(root, here.files, Some(res.packages[0].name), sysl_packages(res)?, linked_c_libraries(res, linking)?, res.target, buf(), program_resources(res))
     // Where anything differs by machine, the package is read for each of its targets too: an import
     // is checked against every machine its file is read on, and `avin check` checks each.
     if here.varies
@@ -2120,7 +2227,7 @@ private assemble(root: string, res: Resolution, own: Option[Buf[ProgramFile]], l
     val files = assembled(root, res, own)?.files
     val sysl = sysl_packages(res)?
     val c = linked_c_libraries(res, linking)?
-    Ok(LoadedProgram(root, files, if own is Some(_) then None else Some(res.packages[0].name), sysl, c, res.target, buf()))
+    Ok(LoadedProgram(root, files, if own is Some(_) then None else Some(res.packages[0].name), sysl, c, res.target, buf(), program_resources(res)))
 
 /** The files a resolution reads on its machine, and whether anything in it differs by machine: a file
  * read only on some machines, or a manifest taking an entry by a condition. */

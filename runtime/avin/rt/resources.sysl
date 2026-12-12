@@ -1,0 +1,106 @@
+module avin.rt
+
+import sysl.text.is_utf8
+
+// The resources a program embeds. The build puts each file's bytes into the read-only data of an
+// object of the program, with a table of their names and addresses, sorted by name, and their
+// lengths; the object's constructor hands the table here before `main`. Nothing is copied: a
+// resource is read where the executable holds it, for as long as the process lives. A program with
+// no resources registers nothing, and every question here answers that there is none.
+
+/** One resource as the program's object lists it: its name, ending in a zero byte, and the address of
+ * its bytes. */
+struct ResourceRecord
+    name: *u8
+    data: *u8
+
+private var resource_records: *ResourceRecord = null
+private var resource_sizes: *u64 = null
+private var resource_total: usize = 0
+
+/** Takes the table of the program's resources: `count` records sorted by name, and each one's length.
+ * The program's resources object calls it from its constructor, before `main`, with no context. */
+@export("avin_rt_resources_register")
+resources_register(records: *ResourceRecord, sizes: *u64, count: u64)
+    resource_records = records
+    resource_sizes = sizes
+    resource_total = usize(count)
+
+// How the name of a record compares with the `n` bytes at `x`: negative where it comes first in byte
+// order, zero where they are the same, positive where it comes after.
+private compare_name(record: *u8, x: *u8, n: usize) -> int
+    var i = 0usize
+    while i < n
+        val b = record[i]
+        if b == 0 then return -1
+        if b != x[i] then return if b < x[i] then -1 else 1
+        i += 1
+    if record[n] == 0 then 0 else 1
+
+// The index of the first resource whose name does not come before the string `name`.
+private first_from(name: *u8) -> usize
+    val n = text_length(name)
+    val x = text_bytes(name)
+    var low = 0usize
+    var high = resource_total
+    while low < high
+        val middle = low + (high - low) / 2
+        if compare_name(resource_records[middle].name, x, n) < 0 then low = middle + 1 else high = middle
+    low
+
+private in_range(index: i32) -> bool = index >= 0 && usize(index) < resource_total
+
+/** The address of the bytes of the resource numbered `index`, and how many there are. */
+resource_data(index: i32) -> *u8 = resource_records[usize(index)].data
+
+resource_length(index: i32) -> i64 = i64(resource_sizes[usize(index)])
+
+/** How many resources the program has. */
+@export("avin_rt_resource_count")
+resource_count(ctx: *Context) -> i32 = i32(resource_total)
+
+/** The number of the resource named `name`, or -1 where there is none. */
+@export("avin_rt_resource_find")
+resource_find(ctx: *Context, name: *u8) -> i32
+    val at = first_from(name)
+    if at < resource_total && compare_name(resource_records[at].name, text_bytes(name), text_length(name)) == 0 then i32(at) else -1
+
+/** The number of the first resource whose name does not come before `name` in byte order, which is
+ * the count of resources where every name does. */
+@export("avin_rt_resource_from")
+resource_from(ctx: *Context, name: *u8) -> i32 = i32(first_from(name))
+
+/** The name of the resource numbered `index`, a new string. */
+@export("avin_rt_resource_name")
+resource_name(ctx: *Context, index: i32) -> *u8
+    if !in_range(index) then return published(new_text(ctx, 0))
+    val from = resource_records[usize(index)].name
+    var n = 0usize
+    while from[n] != 0
+        n += 1
+    val p = new_text(ctx, n)
+    val to = text_bytes(p)
+    for i in 0..<n do to[i] = from[i]
+    published(p)
+
+/** How many bytes the resource numbered `index` has. */
+@export("avin_rt_resource_size")
+resource_size(ctx: *Context, index: i32) -> i32 = if in_range(index) then i32(resource_length(index)) else 0
+
+/** Whether the bytes of the resource numbered `index` are valid UTF-8, and so a string. */
+@export("avin_rt_resource_is_text")
+resource_is_text(ctx: *Context, index: i32) -> bool
+    if !in_range(index) then return false
+    is_utf8(resource_data(index)[0..<usize(resource_length(index))])
+
+/** The bytes of the resource numbered `index` as a new string, which they are when
+ * `avin_rt_resource_is_text` says so. */
+@export("avin_rt_resource_text")
+resource_text(ctx: *Context, index: i32) -> *u8
+    if !in_range(index) then return published(new_text(ctx, 0))
+    val n = usize(resource_length(index))
+    val from = resource_data(index)
+    val p = new_text(ctx, n)
+    val to = text_bytes(p)
+    for i in 0..<n do to[i] = from[i]
+    published(p)

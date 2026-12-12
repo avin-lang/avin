@@ -49,7 +49,17 @@ c_memory_check(ctx: *Context, p: *u8, site: *TrapSite)
     elif m.owner != ctx.owner && !handle_claim(ctx, p)
         if m.foreign_reason != null then stop_at_caller_with(ctx, site, m.foreign_reason)
         refuse(ctx, site, "`ByteBlock` belongs to another thread")
-    if m.closed != 0 then stop_at_caller_with(ctx, site, m.closed_reason)
+    if m.closed == ViewClosed then stop_at_caller_with(ctx, site, m.closed_reason)
+
+/** What `closed` holds for a view its lender's next use closed, and for the block of an embedded
+ * resource, which is open, may be read and passed to C, and is never written or freed: its bytes are
+ * the executable's own. */
+const ViewClosed: i64 = 1
+const BlockReadOnly: i64 = 2
+
+// Stops the program at the call where `m` is the block of an embedded resource, which no code writes.
+private refuse_write(ctx: *Context, m: *CMemory, site: *TrapSite)
+    if m.closed == BlockReadOnly then refuse(ctx, site, "the `ByteBlock` of an embedded resource is read-only")
 
 /** How many bytes the view or block `p` has. */
 @export("avin_rt_c_view_length")
@@ -70,6 +80,7 @@ c_view_apply(ctx: *Context, p: *u8, index: i32, site: *TrapSite) -> u8
 c_view_update(ctx: *Context, p: *u8, index: i32, value: u8, site: *TrapSite)
     c_memory_check(ctx, p, site)
     val m = memory_of(p)
+    refuse_write(ctx, m, site)
     if index < 0 || i64(index) >= m.length then refuse(ctx, site, "index out of range")
     m.address[usize(index)] = value
 
@@ -92,6 +103,7 @@ c_view_slice(ctx: *Context, p: *u8, from: i32, until: i32, d: *Descriptor, site:
 c_view_fill(ctx: *Context, p: *u8, from: i32, until: i32, value: u8, site: *TrapSite)
     c_memory_check(ctx, p, site)
     val m = memory_of(p)
+    refuse_write(ctx, m, site)
     if from < 0 || from > until || i64(until) > m.length then refuse(ctx, site, "slice out of range")
     for i in usize(from)..<usize(until) do m.address[i] = value
 
@@ -101,6 +113,7 @@ c_view_write(ctx: *Context, p: *u8, at: i32, bytes: *u8, site: *TrapSite)
     c_memory_check(ctx, p, site)
     array_check(ctx, bytes, site)
     val m = memory_of(p)
+    refuse_write(ctx, m, site)
     val n = array_length(bytes)
     if at < 0 || i64(at) + i64(n) > m.length then refuse(ctx, site, "write out of range")
     val from = array_elements(bytes)
@@ -122,11 +135,23 @@ c_block_new(ctx: *Context, length: i32, d: *Descriptor, site: *TrapSite) -> *u8
     *m = CMemory(bytes, ctx.owner, i64(length), 0, null, null, null)
     published(p)
 
-/** The collector's finalizer of a block: its bytes are freed, as nothing reaches them any more. */
+/** A new block, laid out by `d`, over the bytes of the embedded resource numbered `index`, where they
+ * lie in the executable: read-only, owned by the code running, and never freed. The library asks
+ * only for a resource there is. */
+@export("avin_rt_c_block_resource")
+c_block_resource(ctx: *Context, index: i32, d: *Descriptor, site: *TrapSite) -> *u8
+    if index < 0 || index >= resource_count(ctx) then refuse(ctx, site, "no embedded resource has that number")
+    val p = allocate(ctx, d)
+    val m = memory_of(p)
+    *m = CMemory(resource_data(index), ctx.owner, resource_length(index), BlockReadOnly, null, null, null)
+    published(p)
+
+/** The collector's finalizer of a block: its bytes are freed, as nothing reaches them any more. The
+ * bytes of an embedded resource are the executable's, and stay. */
 @export("avin_rt_c_block_finalize")
 c_block_finalize(p: *u8, heap: *u8)
     val m = memory_of(p)
-    if m.address != null then block_free(m.address)
+    if m.address != null && m.closed != BlockReadOnly then block_free(m.address)
     m.address = null
 
 // What a handle of a class with `attach:` keeps, tied to the C object's lifetime rather than the
