@@ -10402,6 +10402,46 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   every `.avin` file in the avin-lang repos found none relying on the old reading, and code that did
   now fails to compile (an argument count or a lambda's type). **Review with the user**: it changes
   the meaning of code that compiled before.
+- Settled on the user's delegation 2026-12-12 (branch `block-in-parens`): **anything that is written
+  as an expression on a line of its own is written as an item inside parentheses or brackets too, a
+  block included.** An opening `(` or `[` does not switch layout off for a block that starts on a
+  later line: inside brackets, a line indented more deeply than the line before it, which ends a
+  complete operand (`router`, `retry(3)`, `s.spawn`, the test of `if n > 2`, the source of
+  `for x in xs`) or is an `else`, opens a block, the call's
+  [trailing block](/spec/operators-and-control-flow/#trailing-blocks) or the form's body:
+  `compiled(` / `router` / `get("/x", handler))`. The block's first line starts with a name, a
+  keyword that begins a statement or a literal. The block ends at a shallower line, which is one of
+  the bracket's own lines again at whatever depth it stands; at a comma that ends the block's last
+  line when the next line is shallower than the block; at the first comma of the line that closes
+  the bracket (the rule of 2026-11-19 above); or at the closing bracket, on the block's last line or
+  on a line of its own. It holds in a call's arguments, positional and named, in a collection
+  literal, a tuple and an index, for a block that is not the last item, for several blocks in one
+  list and for blocks nested in each other. What keeps its meaning: a line that ends with an infix
+  method's name (`a max` / `b`: the next line is the argument, as it was), with an operator, a
+  comma or an opening bracket; a next line that starts with an operator, `.`, a bracket or a word
+  that carries the expression on (`else`, `elif`, `then`, `match`, `is`, `do`, `yield`, `using`,
+  `with`, `in`, `as`, `end`); and a next line no deeper than the one before it. It supersedes the
+  chapter's *"Inside brackets a line break is not significant, so a call written inside another
+  call's parentheses takes no block"*, which stated a consequence of the layout rule and was not
+  argued for as a choice. Why: the first consumer, a server framework, wrote
+  `val app = compiled(` / `router` / `get("/x", handler))` twice, was told *"an infix call starts on
+  its receiver's line: end that line with `get`"*, a diagnostic about a mistake it had not made, and
+  bound the router to a `val` to get on; a block that is an argument on its own line and not in
+  parentheses is a rule with no reason a reader could guess. Every program these shapes cover was
+  an error before (a name or a literal at the start of a line after a complete operand was the
+  infix-call error or `expected )`), so no program changes its meaning; the run and reject corpora
+  and the library are unchanged and green. A line of a name and one operand indented under an
+  operand (`(b` / `add 2)`) is still reported as the infix call it looks like, and an indented line
+  under an operand that takes no block (`f(1` / `2)`) is reported as a block nothing takes, with
+  what to write. `avin fmt` keeps such a block a step under the line that opens it and keeps the
+  lines of a statement whose comma ends a block. Alternatives weighed: keeping the restriction
+  with a better diagnostic (cheap, and leaves the `val` detour); requiring a marker such as a
+  trailing `:` or `do` to open a block inside brackets (explicit, but a second way to write a
+  trailing block that exists nowhere else); letting a block's first line start with `(`, `[`, `-`
+  or `!` too (it would change `f(g` / `(x))`, which is the call `g(x)` today). **Review with the
+  user**: a block's first line inside brackets cannot start with a bracket or a prefix operator,
+  where one on a statement's line can; the user may prefer that reading changed, or the block
+  marked.
 - Settled on the user's delegation 2026-11-19 (branch `link-control`; the user: *"It should be as
   flexible as possible. Avin isn't just for me, it's for anyone who would enjoy using it."*): **a
   program chooses how each C library is linked in its root manifest's `c-linking` block, and a C
