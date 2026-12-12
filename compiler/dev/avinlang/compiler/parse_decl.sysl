@@ -453,15 +453,25 @@ private parse_type_operand(p: *Parser) -> &TypeExpr
                 inner
     if p.accept("(")
         var params: Buf[FunctionTypeParam] = buf()
+        // `using` before a parameter's type begins the type's contextual section, which holds every
+        // parameter after it: `(Row, using Tx, Log) -> unit`.
+        var contextual = false
+        var section: Option[Span] = None
         if !p.at(")")
             loop
+                // `using -> T` is read as the section too, for the checker to say it is not by-name.
+                if !contextual && (using_ahead(p, 0) || (p.at("using") && p.ahead(1) == "->"))
+                    section = Some(p.toks.here())
+                    p.toks.advance()
+                    contextual = true
                 val by_name = p.accept("->")
-                params.push(FunctionTypeParam(parse_type(p), by_name))
+                params.push(FunctionTypeParam(parse_type(p), by_name, contextual))
                 if !p.accept(",") || p.at(")") then break
         p.expect(")")
         if p.accept("->")
             val result = parse_type(p)
             return TypeExpr(start.to(result.span), Function(params, result, false))
+        if section is Some(at) then p.report.add(error(at, "`using` begins the contextual section of a function type, as in `(using Tx) -> R`; a tuple type has none"))
         var items: Buf[&TypeExpr] = buf()
         for param in params
             if param.by_name then p.report.add(error(param.ty.span, "only a function type's parameter may be by-name"))
@@ -489,7 +499,7 @@ private type_tail(p: *Parser, start: Span, head: &TypeExpr) -> &TypeExpr
         t = TypeExpr(start.to(p.ended()), Union(members))
     if !p.accept("->") then return t
     var params: Buf[FunctionTypeParam] = buf()
-    params.push(FunctionTypeParam(t, false))
+    params.push(FunctionTypeParam(t, false, false))
     val result = parse_type(p)
     TypeExpr(start.to(result.span), Function(params, result, false))
 

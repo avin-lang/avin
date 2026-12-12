@@ -9914,7 +9914,77 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   arguments only (as for names and defaults), and lexical capture keeps one rule for every closure.
   Alternatives weighed: contextual function types (`(using Tx) -> R`, a new kind of type); a
   `given tx` statement in the lambda's body (a second way). Review with the user: contextual
-  function types are what would make `db.transaction { insert(row) }` need no parameter.
+  function types are what would make `db.transaction { insert(row) }` need no parameter. (Reviewed:
+  the part that refused contextual function types was reversed by the user 2026-12-11, the next
+  entry; the rest stands.)
+- Settled by the user 2026-12-11 (reversing the refusal in the entry above; built on branch
+  `context-fn`): **contextual function types.** A function type may end with a `using` section,
+  `(using Tx) -> R`, `(Row, using Tx) -> unit`; an expression or a trailing block where one whose
+  parameters are all contextual is expected is the body of a lambda whose section is givens in it;
+  a call of such a value fills the section from the givens where the call is written, as a call of
+  a function with a `using` section does. Why: builder blocks in libraries (`db.transaction`, an API
+  server's `router` block, the tui and html builders) otherwise need `using r ->` on every block, and
+  the feature keeps every rule the chapter's soundness section protects: the section's types are a
+  `using` parameter's types, the call resolves lexically, and the block's section is a level of its
+  own. The old entry's rationale (a function value is called by position, one rule for closures) is
+  kept as its history; the alternatives it weighed, a `given tx` statement in a lambda's body, stay
+  refused.
+- Settled on the user's delegation 2026-12-11 (branch `context-fn`): **the spelling is `using` in the
+  function type's parameter list**, `(A, using Tx, Log) -> R`, marking every parameter after it, as
+  a parameter list's section is spelled; a section may hold several types, and `@sendable` comes
+  before the list as for any function type. A tuple type takes no `using`. Why: one spelling for a
+  section wherever it is written. Alternatives weighed: a distinct arrow (`Tx ?-> R`, a second
+  notation for the same section); `using` on each type (repetition).
+- Settled on the user's delegation 2026-12-11 (branch `context-fn`): **which expression becomes a
+  block's body.** Where a function type whose parameters are all contextual is expected, a lambda
+  checks as itself; a name, a member or a type application checks as itself where it is a function
+  value of any function type (tried once with nothing reported; one of another type is then an error
+  naming both), and is the body otherwise; every other expression, a call included, is the body.
+  Why: passing a value of the type on, `transaction(db, body)`, must not wrap it, and a call or block
+  must be wrapped; a reference is the only form that can be either. A call is not tried, since its
+  arguments may hold blocks of their own, and trying each would check nested blocks twice per level.
+  Alternatives weighed: wrapping every expression and calling a contextual value read in the body
+  where its result is expected (an implicit call with no parentheses, which Avin refuses for methods
+  too); wrapping only trailing blocks (the inline form would differ from the block form). Review with
+  the user: a name of a non-function value is a body, so `transaction(db, rows)` yields `rows`, while
+  a call returning a function, `transaction(db, makeBody())`, is a body yielding that function.
+- Settled on the user's delegation 2026-12-11 (branch `context-fn`): **a lambda at a contextual
+  function type** may write only the parameters before the section, whose parameters are then givens
+  with no names (`row -> insert(row)` for `(Row, using Tx) -> unit`), or every parameter, the
+  section's after `using`; a section parameter written without `using` is an error saying to add it
+  or leave it out. Outside such a type, a lambda's `using` parameters stay positional in its type, as
+  before. Why: the parameter's mode is visible where it is written. Alternatives weighed: accepting
+  `tx ->` for a contextual parameter (a given with no `using` in sight).
+- Settled on the user's delegation 2026-12-11 (branch `context-fn`): **the block is a lambda's body**:
+  `return` and `?` leave the block, `break` and `continue` cannot leave it. Why: writing `using tx ->`
+  or not must not change what the block means. Alternatives weighed: refusing `return` as a delayed
+  argument does (then the two forms differ). Review with the user: a reader may expect `return` in a
+  `transaction` block to leave the enclosing function.
+- Settled on the user's delegation 2026-12-11 (branch `context-fn`): **explicit passing is `using`
+  before the arguments**, `body(using tx)`, `each(row, using tx, log)`, passing the whole section in
+  order; only for function values, whose section has no names, and refused at a declared function,
+  whose section is passed by name. Why: a function value has no names to pass by, and positional
+  passing would let an argument meant for one parameter land on another, which the section's design
+  refuses. `using` marks an argument only when a name follows it and ends the argument or begins a
+  member, call or type application, so `using tx -> body` stays a lambda and a value named `using`
+  stays usable. Alternatives weighed: passing every parameter by position when all are written (an
+  argument count deciding a mode); only a nearer given (no direct way).
+- Settled on the user's delegation 2026-12-11 (branch `context-fn`): **a function or method taken as
+  a value keeps its section** where a contextual function type of as many positional and contextual
+  parameters is expected, and fills it where taken otherwise, as before; a kept section's defaults
+  are not used, since a call of the value has none. Why: `val f: (Row, using Tx) -> unit = insert`
+  should take the transaction at each call. Alternatives weighed: never keeping (the type could not
+  be met by a named function without a lambda).
+- Settled on the user's delegation 2026-12-11 (branch `context-fn`): **modes are part of the type;
+  contextual parameters vary as positional ones.** `(using Tx) -> R` and `(Tx) -> R` are different
+  types with no conversion between them; a `(using Logger) -> R` is a `(using FileLogger) -> R`. A
+  contextual parameter of a function type names no type parameter (so `(using Codec[T]) -> R` is an
+  error in generic code, and so is a type alias whose contextual parameter names the alias's own
+  parameter), is a given's type, and is not by-name; the result and positional parameters may be
+  generic, `transaction[R](body: (using Tx) -> R) -> R`. Why: the chapter's soundness rules hold for
+  the section as for a declared one; by-name and positional modes already work this way.
+  Alternatives weighed: converting `(Tx) -> R` to `(using Tx) -> R` (a value would change mode by
+  being passed).
 - Settled on the user's delegation 2026-11-19 (proposed 2026-11-13 on branch `given-design`; to be
   built at step 5 of the plan): **a given does not cross `spawn` by itself**; a
   closure that uses one captures it and is checked as any capture (sendability, no `var`). Why: a
