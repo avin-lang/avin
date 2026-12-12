@@ -863,6 +863,9 @@ struct Checker
     forwards: Buf[Forward]
     /** The methods exports by name implement traits' methods with: see `forward_trait_methods`. */
     forwarders: Buf[Forwarder]
+    /** The inference variables of type arguments whose parameters have bounds, each with the
+     * parameter and its bounds as a diagnostic names them: see `bounded_var`. */
+    bounded: Buf[BoundedVar]
 
     note(*self, unit: usize, at: Span, message: string)
         if self.muted > 0
@@ -884,6 +887,13 @@ end Checker
 struct CappedVar
     id: usize
     upper: &Type
+
+/** An inference variable `id` of a type argument whose parameter `param` has the bounds `bounds`,
+ * written as a diagnostic names them: `In`, `In & Out`. */
+struct BoundedVar
+    id: usize
+    param: string
+    bounds: string
 
 /** The `lazy val` field at `index` of class `owner`, which declares it, the function its
  * initializer is checked as, and the local of the class body that holds the object, `self`, which
@@ -1288,7 +1298,7 @@ private export_problem(c: *Checker, own: string, e: Import) -> (string, Span)
  * `completing`, a name written in the program as a stand-in for the one being typed, the check also
  * records what could be written there, in `Checked.completions`. */
 check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "") -> Checked
-    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf())
+    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf(), buf())
     // The core library's impls for tuples are a file made for the program, after the program's own:
     // see `tuples.sysl`.
     val given = c.units.len()
@@ -15782,6 +15792,14 @@ private untyped_param(name: string, more: bool) -> string
     if name.starts_with("yield ") then return untyped_generator(name)
     s"cannot infer the type of `$name`; write it, as in `($name: int$rest) -> body`"
 
+/** `untyped_param` for a parameter whose type is a call's type argument held to bounds, which no
+ * example type is known to meet: the diagnostic names the bounds the written type conforms to. */
+private untyped_bounded_param(name: string, of: BoundedVar) -> string
+    val held = s"where `T` is a type that conforms to `${of.bounds}`, the bound of `${of.param}`"
+    if name.starts_with("_$") then return s"cannot infer the type of this `_`; write the lambda out with the type, as in `(x: T) -> body`, $held"
+    if name.starts_with("yield ") then return untyped_generator(name)
+    s"cannot infer the type of `$name`; write it, as in `($name: T) -> body`, $held"
+
 /** The diagnostic for the function a `for` with `yield` makes of a generator, whose parameter is
  * named `yield item N` and then, for a generator that binds one name, that name: the user wrote the
  * generator and its source, so the diagnostic names them and suggests typing the source. */
@@ -25174,6 +25192,7 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
                 later_wanted.clear()
     var open = open_type_args(c, type_args, known.len())
     constrain_lowers(c, owner, type_params, known.len(), type_args, &open)
+    note_bounded_vars(c, owner, type_params, known.len(), type_args, &open)
     // Binding has placed, or reported, each spliced sequence, which is checked as the sequence it is.
     var passed_args: Buf[Argument] = buf()
     for a in args
@@ -25532,6 +25551,31 @@ private default_type_args(c: *Checker, s: Signature, default: usize, solved: Buf
 // a written type argument or the expected type, is held to its bound once the call is solved.
 // An open type argument bounded by a type parameter, `J` for `[J: I]`, is capped by the type the call
 // gives `I` (see `lower_bound`).
+// Remembers each open type argument whose parameter has bounds, so a lambda parameter left with that
+// type argument for its type is told the bound its written type must meet (`untyped_param`).
+private note_bounded_vars(c: *Checker, owner: usize, type_params: Buf[TypeParam], from: usize, type_args: Buf[&Type], open: *Buf[usize])
+    for i in from..<type_params.len()
+        if *type_args[i] is Var(v)
+            if open_index(open, v) is None then continue
+            var text = ""
+            for b in bounds_at(c, owner, type_params, i)
+                if text != "" then text = text + " & "
+                text = text + type_name(b)
+            if text != "" then c.bounded.push(BoundedVar(v, type_params[i].name, text))
+
+/** The type parameter and its bounds, as a diagnostic names them, that the unknown type `t` is the
+ * open type argument of: the latest call's, where a variable was opened more than once. */
+private bounded_var(c: *Checker, t: &Type) -> Option[BoundedVar]
+    val v = *t match
+        Var(v) -> v
+        _ -> return None
+    var i = c.bounded.len()
+    while i > 0
+        i = i - 1
+        if *zonk(c, Var(c.bounded[i].id)) is Var(w)
+            if w == v then return Some(c.bounded[i])
+    None
+
 private constrain_lowers(c: *Checker, owner: usize, type_params: Buf[TypeParam], from: usize, type_args: Buf[&Type], open: *Buf[usize])
     for i in from..<type_params.len()
         if upper_at(c, owner, type_params, i) is Some(u)
@@ -26188,7 +26232,9 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
                     ty = known
                     open_params.push(i)
                 elif !mismatched
-                    c.note(unit, p.span, untyped_param(p.name, false))
+                    bounded_var(c, known) match
+                        Some(of) -> c.note(unit, p.span, untyped_bounded_param(p.name, of))
+                        None -> c.note(unit, p.span, untyped_param(p.name, false))
                     // A placeholder lambda written where no function is expected is reported
                     // once, here, rather than again as a function of errors meeting that type.
                     if placeholder_lambda(params) then untyped = true
