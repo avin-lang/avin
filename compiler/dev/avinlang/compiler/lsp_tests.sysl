@@ -2423,3 +2423,34 @@ lsp_completion_keywords_of_sites()
         assert_eq(completion_keywords(start, completion_word(start, 1), site).len(), 0)
     val value = completion_keywords(start, completion_word(start, 1), ValueSite)
     assert(value.len() > 2)
+
+@test("lsp: a file of a package reads `avin.package` as a build does, a value's definition is the package's manifest, it is not renamed, and a program with no manifest is told at the import that it is in no package")
+lsp_package_info()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    defer _ = remove_dir_all(dir)
+    make_dir_all(dir + "/app").unwrap()
+    write_text(dir + "/app/avin.hocon", "package {\n  name = \"app\"\n  version = \"1.2.3\"\n}\n").unwrap()
+    val file = dir + "/app/main.avin"
+    val text = "import avin.package\n\nmain()\n  println(package.version)\n"
+    write_text(file, text).unwrap()
+    val uri = lsp_file_uri(file)
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    val hover = lsp_one(&server, lsp_request(2, "textDocument/hover", lsp_test_at(uri, 3, 20)))
+    assert(hover.contains("val version: string"), hover)
+    assert(hover.contains("The package's version, as its manifest gives it."), hover)
+    assert_eq(lsp_one(&server, lsp_request(3, "textDocument/definition", lsp_test_at(uri, 3, 20))),
+        lsp_location_of(3, lsp_file_uri(dir + "/app/avin.hocon"), 0, 0, 0, 0))
+    val renamed = lsp_one(&server, lsp_request(4, "textDocument/prepareRename", lsp_test_at(uri, 3, 20)))
+    assert(renamed.contains("this name is declared in the core library or a dependency, which a rename does not change"), renamed)
+    // The types are a build's: a version is a string.
+    val wrong = lsp_one(&server, lsp_change(uri, "import avin.package\n\nmain()\n  val n: int = package.version\n  println(n)\n"))
+    assert(wrong.contains("\"severity\":1"), wrong)
+    assert(wrong.contains("string"), wrong)
+    assert_eq(lsp_one(&server, lsp_change(uri, text)), lsp_publish_of(uri, ""))
+    // A program of one file is in no package.
+    val script = dir + "/tool.avin"
+    write_text(script, text).unwrap()
+    val script_uri = lsp_file_uri(script)
+    assert_eq(lsp_one(&server, lsp_open(script_uri, text)),
+        lsp_publish_of(script_uri, lsp_error_of(0, 7, 0, 19, "`avin.package` is the package's own name, version and description, as its avin.hocon gives them, and this program has no avin.hocon: it is in no package")))

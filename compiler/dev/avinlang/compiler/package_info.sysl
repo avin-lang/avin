@@ -1,0 +1,98 @@
+module dev.avinlang.compiler
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.str_builder
+
+// What a package says of itself, read by its own code. `import avin.package` gives a file the module
+// of the package the file belongs to: three values, `name`, `version` and `description`, each the
+// text its manifest's `package` block gives, with "" for a description it leaves out. The build
+// writes that module for every package of a program, as Avin source, so the values are compile-time
+// constants like any module-level `val` of a literal, the text is part of what a build is keyed by,
+// and `avin check`, the language server and the REPL read what a build reads.
+//
+// Each package's module has a name of its own under `avin.package`, which no source file writes: an
+// import of `avin.package`, or of a value of it, is turned to the name of the importing file's
+// package's module once the file is parsed (`read_package_info`). A file of a program with no
+// manifest belongs to no package, and its import of `avin.package` is an error.
+
+/** The module a file reads its package's name, version and description from. */
+const PackageModule: string = "avin.package"
+
+/** The name of the module written for the package `name`: `avin.package.` and the name, with `_` for
+ * each `_` doubled and `_0` for each `-`, so two packages never share one and each is a module name. */
+package_info_module(name: string) -> string
+    var out = str_builder()
+    out.push(PackageModule + ".of_")
+    for k in 0..<name.bytes.len
+        val b = name.bytes[k]
+        if b == u8('_')
+            out.push("__")
+        elif b == u8('-')
+            out.push("_0")
+        else
+            out.push_char(char(b))
+    out.finish()
+
+/** Whether `module_name` is a module written for a package. */
+is_package_info_module(module_name: string) -> bool = module_name.starts_with(PackageModule + ".of_")
+
+/** Whether an import of `path` reads `avin.package`: the module, or a value of it. */
+reads_package_info(path: string) -> bool = path == PackageModule || path.starts_with(PackageModule + ".")
+
+/** The source of the module written for the package `package`, whose manifest names it `name` at
+ * `version` and describes it as `description`. */
+package_info_source(package: string, name: string, version: string, description: string) -> string
+    var out = str_builder()
+    out.push("module " + package_info_module(package) + "\n\n")
+    out.push("// The package's name, as its manifest gives it.\n")
+    out.push("val name: string = " + avin_string(name) + "\n\n")
+    out.push("// The package's version, as its manifest gives it.\n")
+    out.push("val version: string = " + avin_string(version) + "\n\n")
+    out.push("// The package's description, or \"\" where its manifest gives none.\n")
+    out.push("val description: string = " + avin_string(description) + "\n")
+    out.finish()
+
+/** The file of the module written for the package `package` at the directory `dir`. It is named as a
+ * file beside the manifest, which is not there: nothing reads it from the disk. It is compiled with
+ * its package wherever the package is, so it is a dependency's file even in the program's own
+ * package: it is no file of the package's to document or to list. */
+package_info_file(package: string, dir: string, name: string, version: string, description: string) -> ProgramFile
+    val text = package_info_source(package, name, version, description)
+    ProgramFile(source_of(dir + "/" + PackageInfoFile, text), Some(package_info_module(package)), true, buf(), package)
+
+/** The name of the file a package's module is shown as being in. No source file a package holds has
+ * it: `hocon` is nothing a file's name asks of the machine, so the loader refuses such a file. */
+const PackageInfoFile: string = "avin.hocon.avin"
+
+/** The manifest whose package the module in the file `file` was written for, or `None` where `file`
+ * is no such module's. */
+package_info_manifest(file: string) -> Option[string]
+    val ending = "/" + PackageInfoFile
+    if !file.ends_with(ending) then return None
+    Some(file[0..<file.bytes.len - ending.bytes.len] + "/" + ManifestName)
+
+/** The module written for each package of `files`, by the package's name. */
+package_info_modules(files: Buf[ProgramFile]) -> Map[string, string]
+    var out: Map[string, string] = map()
+    for f in files
+        if f.module_name is Some(m)
+            if is_package_info_module(m) then out.put(f.package, m)
+    out
+
+/** What a file of a program with no manifest is told where it imports `avin.package`. */
+const NoPackage: string = "`avin.package` is the package's own name, version and description, as its avin.hocon gives them, and this program has no avin.hocon: it is in no package"
+
+/** Turns each import and export of `avin.package` in `file`, a file of the package whose module is
+ * `own`, to that module: `import avin.package` binds `package` to it, and `import
+ * avin.package.version` its `version`. */
+read_package_info(file: *SourceFile, own: string)
+    var imports = file.imports
+    for k in 0..<imports.len()
+        if reads_package_info(imports[k].path) then imports[k].path = own + imports[k].path[PackageModule.bytes.len..]
+    file.imports = imports
+    var exports = file.exports
+    for k in 0..<exports.len()
+        if reads_package_info(exports[k].path) then exports[k].path = own + exports[k].path[PackageModule.bytes.len..]
+    file.exports = exports

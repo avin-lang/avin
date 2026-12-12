@@ -15336,6 +15336,35 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   assembling is milliseconds, and one table keeps the lookup a single binary search; (7) following
   symbolic links that stay inside the package — a checkout on a machine without them holds
   different bytes. Review with the user.
+- Settled on the user's delegation 2026-12-12 (branch `package-info`): **a package's code reads its
+  own name, version and description from `avin.package`, three strings fixed when the program is
+  built** ([what a package reads of itself](/spec/packages/#what-a-package-reads-of-itself)). The
+  build writes a module of three `val`s for every package of a program, from its manifest's
+  `package` block, and an import of `avin.package` in a file reads the module of the package the
+  file is in: decided file by file as the files are read, so a dependency reads its own version
+  whichever program it is built into, and never by who calls. The values are ordinary module-level
+  constants; the module's text is among the files a build is keyed by, so an edited version builds
+  the program anew; `avin check`, the language server and the REPL read the same module. A package
+  shows its users its version with `export avin.package.{version}`. A program with no manifest (one
+  file, a directory, a REPL session outside a package) is in no package, and its import is an
+  error rather than three empty strings, so a `--version` cannot print nothing unnoticed. Why: marshal
+  and fettle each kept a version constant by hand beside the manifest's. Decided while building:
+  `description` is `""` where the manifest gives none; each package's module has a name of its own
+  under `avin.package` that no source can write, so no file reads another package's values except
+  through an export; the language server answers a value's definition with the manifest, and does
+  not rename it; and the version stays the manifest's three numbers, so text after them
+  (`1.2.3-rc.1`) is still refused there, a matter for version selection and not for this module.
+  Alternatives weighed: (1) functions resolved by the caller's package at each call, as an
+  intrinsic — every way a function is named, passed and inlined would need the rule, where a
+  module of values needs none; (2) a module named for the package, `avin.packages.shapes` — nothing
+  to resolve, and a program could read a dependency's version, but a package's own module is
+  commonly imported under the package's name, so the two would bind one name in most files, and a
+  name with `-` has no module name; (3) empty strings for a program with no manifest — a
+  program would run and say nothing of its version; (4) a keyword or an annotation filled in by the
+  compiler — a new form for what a module of three values says; (5) reading the manifest as the
+  program starts — the manifest is not shipped. Review with the user: whether a package-less
+  program should read empty strings instead of being refused, and whether versions should take
+  text after their three numbers.
 - Settled on the user's delegation 2026-12-12 (branch `c-kept-handles`): **`close()` on a C handle
   another handle keeps as its Avin object closes it to the program and gives nothing back; the C
   object goes back when the last keeper lets go, after that keeper's own**
