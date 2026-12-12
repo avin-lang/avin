@@ -38,6 +38,22 @@ shapes/.avin/              builds, only on a machine with no cache directory; no
 The manifest is optional: a directory or a single file with none above it is a program as it always
 was, and needs no ceremony.
 
+### The tests directory
+
+**The `tests` directory at a program's root belongs to `avin test`.** `avin test` builds the program
+with it and runs the `@test` functions it finds; `avin check` checks it with the rest. A command that
+makes or runs the program itself (`avin build`, `avin run`, `avin emit-llvm`, `avin repl`) does not
+enter the directory: nothing under it is parsed, checked, compiled, linked or initialized. So the
+executable `avin build` writes holds none of the tests, a test module's module-level values are never
+computed in the program, and a test file that does not parse stops `avin test` and `avin check` and
+never a build.
+
+The rule is the directory's: `tests` at the root of the package, or of a program with no manifest,
+with every directory under it (`tests/plain/` is the module `tests.plain`, and is the tests' too). A
+directory named `tests` anywhere deeper, such as `shapes/tests/`, is the ordinary module
+`shapes.tests`, built and initialized with the program. The program's own modules do not import from
+`tests`: a build does not find the module.
+
 ## The manifest
 
 `package` names the package and gives its version; both are required, and `description`, `avin`
