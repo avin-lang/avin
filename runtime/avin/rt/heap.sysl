@@ -506,10 +506,34 @@ safepoint_cancellable(c: *Context)
 /** Takes the heap lock for `c`'s thread, safe while it waits, since the holder may be collecting.
  * Once it holds the lock no collection is in progress, so `mark_running` returns at once. */
 lock_heap(c: *Context)
-    if heap_lock.try_lock() then return
+    if try_heap_briefly() then return
     mark_safe(c)
     heap_lock.lock()
     mark_running(c)
+
+/** How many times a thread tries for the heap lock before it sleeps for it. */
+const HeapSpins: u32 = 64
+
+/** How many times a thread has slept for the heap lock after trying `HeapSpins` times. */
+var heap_lock_sleeps: Atomic[u64] = Atomic(0)
+
+/** Tries for the heap lock `HeapSpins` times, answering whether it was taken. Nearly every thread
+ * that takes the lock holds it for a few instructions, to link or unlink a context or claim a chunk,
+ * so a thread that finds it busy most often has it within a few tries, where a sleep and the wake
+ * that ends it cost far more than the wait they spare. */
+try_heap_briefly() -> bool
+    var tries: u32 = 0
+    while tries < HeapSpins
+        if heap_lock.try_lock() then return true
+        spin_hint()
+        tries += 1
+    _ = heap_lock_sleeps.add(1)
+    false
+
+/** Takes the heap lock from a thread that is safe for the collector already, or has no context:
+ * after `try_heap_briefly`, sleeping for it. */
+lock_heap_safe()
+    if !try_heap_briefly() then heap_lock.lock()
 
 private others_safe(c: *Context) -> bool
     var o = contexts
