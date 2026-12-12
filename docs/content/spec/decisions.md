@@ -15170,6 +15170,28 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   for ever on a blocking call that is itself waiting on this thread, and it still leaves the calls
   that start afterwards to be refused. No binding in the library or the tests consumes a shared
   handle. Tests: `tests/reject/c_shared_consumes.avin`.
+- Settled on the user's delegation 2026-12-11 (branch `safepoints`): **every construct of compiled
+  code that can run unboundedly reaches a poll, and what cannot be sliced is named in the
+  chapter** ([threads](/spec/threads/#lightweight-threads)). An audit found the polls complete: code
+  generation polls before every terminator with a back edge of the final control flow, so every
+  loop form (`while`, `loop`, `do … while`, nested loops, `continue`, `for` over a range, a stepped
+  range or an iterator, comprehensions, and the library's combinators, written in Avin) polls on its
+  back edge; and before every call that may close a cycle of the call graph, with calls through
+  function values and method tables reaching every function whose address is taken, so direct,
+  mutual, trait-dispatched, function-value and generic recursion, tail or not, polls once a level.
+  Polls are relaxed atomic loads with a call on the cold path, which the optimizer neither removes
+  nor hoists, and the self tail call it turns into a loop keeps the poll that preceded it. No poll
+  was added, so no loop costs more. What runs between polls for longer than a slice, by design: a
+  Sysl or C binding not declared `blocking` (it cannot be interrupted, and is not counted as blocked,
+  so it holds its worker until it returns; `blocking` lets another worker take its place), a single
+  runtime operation over a large value (copying, filling or comparing an array or a string, which
+  is bounded by the value's size), and a thread pinned to the main thread, which nothing slices.
+  *Why*: a poll inside foreign code or a runtime primitive would need the roots exact there, which
+  they are only at Avin's safepoints; a pinned thread shares the main thread with its frames, which
+  a slice would not make fairer. *Alternatives*: interrupting by a signal at any instruction (needs
+  exact roots everywhere); polling inside the runtime's long loops (a cost on every bulk operation
+  for a case bounded by the data's size). Tests: `tests/run/threads_safepoints.avin`, one spinning
+  probe per construct at both optimization levels, beside `tests/run/threads_time_slicing.avin`.
 
 ## Proposed
 
