@@ -4190,7 +4190,8 @@ presenting the `TlsServer`'s certificate, each of its waits lasting at most `rea
 serves its requests over the `TlsStream` exactly as over TCP, kept alive and pipelined alike. A
 connection whose handshake fails, a client speaking plain HTTP among them, is closed, and the server
 goes on. A handler that traps on a TLS connection has it closed without the `500`, since the answer
-would have to be written through TLS the handler's turn held. `tls` is a `TlsSource`, a `TlsServer`
+would have to be written through TLS the handler's turn held; its request's failure observers run,
+told the connection is not answerable. `tls` is a `TlsSource`, a `TlsServer`
 or a `ReloadableTlsServer`, whose settings each handshake takes as it begins, so a reload while the
 server runs changes the connections that follow and leaves those open as they were. Settings that
 offer no application protocol of their own offer `http/1.1` by ALPN, so a client offering `h2` and
@@ -4379,6 +4380,50 @@ buffered one; both leave the request they were called on as it was. A
 `ByteStream`'s `remoteAddress` is where `remote` comes from: the other end's address for a
 `TcpStream`, accepted or connected, and a `TlsStream`, and `None` for a `UnixStream`.
 
+**When a handler traps.** A trap runs no deferred statement and nothing catches it, so a middleware
+that must undo or record something whatever becomes of the handler it covers (a gauge to bring
+down, a line to log, headers every answer carries, an error page of its own) registers a failure
+observer before it calls the handler: `request.onFailed(observer: FailureObserver)`, where
+`FailureObserver` is `@sendable (RequestFailure, Response) -> Response`. Where the handling of that
+request traps, `serve` runs its observers, the last registered first, as the calls would have
+returned; each is given the failure and the response decided so far, the server's own `500` (its
+error page's) to begin with, and answers the response to send: the same, one made from it, or
+another. The server sends the last answer and closes the connection, and its metrics count the
+status sent. An outer observer sees what the inner ones answered, so a header it adds is on the
+response whatever an inner one replaced, and a response it replaces loses what the inner ones added.
+The response is sent as an error page's is, its status, reason, headers and body; a streamed body
+or an upgrade in it is not used, and one the server cannot write (a status outside 200 to 599, a
+header it cannot carry) is a trap in that observer.
+
+```text
+counted(inside: Atomic[int], next: Handler) -> Handler = request ->
+  inside.add(1)
+  defer inside.add(-1)
+  request.onFailed((failure, response) ->
+    if !failure.streaming then inside.add(-1)
+    response)
+  next(request)
+```
+
+`RequestFailure` holds `reason`, the trap's message; `request`, the request as the server read it,
+before any middleware changed it (its method, target, headers, version and `remote`, without its
+body, its server or the values handed on); `answerable`, whether the response can still be sent; and
+`streaming`, whether the trap came while the response's body was streamed. A trap while streaming
+comes after the handler chain returned, its deferred statements run, so an observer doing what a
+`defer` does skips it there; the head is sent by then, so the connection is not answerable, and over
+TLS it never is (below). The observers run all the same where it is not, so what they count and log
+is right, and what they answer is not sent. Registrations are the request's however it was copied
+(`withValue`, `withRemote`, a router's copy), and are dropped once its response is written, so the
+next request on a kept-alive connection begins with none; a request made without a server
+registers nothing. Only a trap is a failure: a client gone, a timeout, a body over its limit and
+every answer the server makes itself (`400`, `408`, `413`, `503`, …) tell no observer. Observers run
+on the server's side once the code that trapped is gone, each in an actor, so they reach only what
+they captured (an `Atomic`, a logger) and what they are given; one that traps is reported as a
+handler's trap is, `avin: trap in Observing#9: …`, and the observers after it run with the response
+as it stood. A request that registers nothing, under a server keeping no metrics, takes no lock and
+makes no allocation for them; a registration takes the server's lock once, and the request's
+answer once more.
+
 **Access log.** `http.accessLog(sink = standardError, format = PlainLines, clock = monotonic, ids =
 newRequestId)` is a middleware writing one line to `sink`, a `@sendable (string) -> unit` called once
 a line with no line end, for each request once its handler has answered:
@@ -4447,9 +4492,10 @@ val server = http.serve("0.0.0.0", 8080, router.handle, metrics = Some(ServerMet
 ```
 
 Wrapping a group or a route labels each request by its route; wrapping a router's `handle` counts the
-`404`s and `405`s too, every request labelled `""`. A handler that traps is not counted by the
-middleware, and leaves its gauge one higher, since a trap runs nothing after it; the server's own
-metrics count it.
+`404`s and `405`s too, every request labelled `""`. A handler that traps under `serve` is counted by
+the middleware as answering the response the server sends for it, and leaves its gauge, through the
+failure observer the middleware registers for each request (below); a trap while a streamed body is
+written comes after the middleware counted the request, and is not counted again.
 
 **Rate limiting.** `RateLimiter(rate, per, burst = rate, key = clientAddress, maxKeys = 10000, clock =
 monotonic, errors = plainError)` gives each key a token bucket of `burst` tokens filled again at
@@ -4733,7 +4779,7 @@ lost to a reset and a client that goes on trickling is closed all the same.
 | `414` | A request line longer than `maxHeaderBytes` |
 | `417` | An `Expect` other than `100-continue` |
 | `431` | The request line and headers together, with their line ends, or a chunked body's trailers, longer than `maxHeaderBytes`, or more than `maxHeaders` header lines |
-| `500` | The handler traps: it fails its connection alone, as a `TcpServer`'s `serve` does (over TLS, or once a streamed response's head is sent, the connection is closed unanswered) |
+| `500` | The handler traps: it fails its connection alone, as a `TcpServer`'s `serve` does (over TLS, or once a streamed response's head is sent, the connection is closed unanswered); the request's failure observers decide the response sent in its place |
 | `501` | A transfer coding besides `chunked` |
 | `503` | A request read once the server is stopping |
 | `505` | A version other than 1.0 and 1.1 |
