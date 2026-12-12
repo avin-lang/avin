@@ -138,6 +138,76 @@ hand_over_empty_mapped_array()
     hand_over(&owning, a, 3, 4)
     end()
 
+// A chain of `n` nodes, each holding a handle `owner` owns and the node before it, the first holding
+// the last where `cycle`: the last node, kept in slot 0. Slots 1 and 2 are used while it is made.
+private made_chain(n: usize, owner: u64, cycle: bool) -> *u8
+    var first: *u8 = null
+    roots.slots[0] = null
+    for i in 0..<n
+        val h = made_handle(owner, 1)
+        val p = made_node(h, roots.slots[0], 2)
+        if i == 0 then first = p
+        roots.slots[0] = p
+    roots.slots[1] = null
+    roots.slots[2] = null
+    if cycle
+        val fields: **u8 = ptr_cast(first)
+        fields[1] = roots.slots[0]
+    roots.slots[0]
+
+// How many of the handles of the chain from `p`, `n` nodes long, `owner` owns.
+private owned_in_chain(p: *u8, n: usize, owner: u64) -> usize
+    var count: usize = 0
+    var at = p
+    for _ in 0..<n
+        val fields: **u8 = ptr_cast(at)
+        if *owner_word(fields[0]) == owner then count += 1
+        at = fields[1]
+    count
+
+@test("handing over a value of as many objects as it visits with no storage of the system's, one fewer and one more, moves every handle")
+hand_over_at_the_near_bound()
+    begin()
+    // A chain of n nodes is 2n values: 14, 16 and 18, on either side of the sixteen kept near.
+    for n in 7..<10
+        val far = hand_overs_far.load()
+        val chain = made_chain(usize(n), 5, false)
+        hand_over(&owning, chain, 5, 9)
+        assert_eq(owned_in_chain(chain, usize(n), 9), usize(n))
+        assert_eq(hand_overs_far.load() - far, if n == 9 then 1u64 else 0u64)
+    end()
+
+@test("handing over a long chain that ends in a cycle visits each object once and moves every handle one owner owns")
+hand_over_long_cycle()
+    begin()
+    val chain = made_chain(200, 5, true)
+    // One handle another owner owns, in the middle of the chain, is left.
+    val fields: **u8 = ptr_cast(chain)
+    *owner_word(fields[0]) = 6
+    hand_over(&owning, chain, 5, 9)
+    assert_eq(owned_in_chain(chain, 200, 9), 199usize)
+    assert_eq(*owner_word(fields[0]), 6u64)
+    // Handed over again, nothing is left to move, and it still ends.
+    hand_over(&owning, chain, 5, 7)
+    assert_eq(owned_in_chain(chain, 200, 9), 199usize)
+    end()
+
+@test("handing over an array wider than the values kept waiting near moves every element's handle, a repeated one once")
+hand_over_wide_array()
+    begin()
+    for width in [1usize, 31, 32, 33, 100]
+        val a = new_array(&owning, &refs_array, width)
+        roots.slots[3] = a
+        val elements: **u8 = ptr_cast(array_elements(a))
+        for i in 0..<width
+            // Every third element repeats the one before it.
+            if i % 3 == 2 then elements[i] = elements[i - 1] else elements[i] = made_handle(3, 4)
+        roots.slots[4] = null
+        hand_over(&owning, a, 3, 4)
+        for i in 0..<width
+            assert_eq(*owner_word(elements[i]), 4u64)
+    end()
+
 @test("a handle in transit is taken by its first user; one another owns is not")
 claiming_takes_only_what_is_in_transit()
     begin()
