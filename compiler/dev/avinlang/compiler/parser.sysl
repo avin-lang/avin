@@ -56,7 +56,15 @@ struct Parser
 
     expect(*self, word: string)
         if !self.accept(word)
-            self.report.add(expected(self.toks.here(), s"`$word`", found_at(self.src, self.toks.here())))
+            // Inside brackets a line indented under one that ends an operand opens a block; where
+            // the closing bracket is due instead, nothing on the line above takes that block.
+            if self.at_block_start() && (word == ")" || word == "]" || word == "}")
+                self.report.add(error(self.toks.here(), block_nothing_takes(word)))
+            else self.report.add(expected(self.toks.here(), s"`$word`", found_at(self.src, self.toks.here())))
+
+    /** Whether the parser is at the start of an indented block, or just past its `Indent`. */
+    at_block_start(self) -> bool =
+        self.at_kind(Indent) || self.toks.position > 0 && self.toks.items[self.toks.position - 1].value == Indent
 
     accept_kind(*self, kind: Token) -> bool
         if !self.at_kind(kind) then return false
@@ -683,6 +691,11 @@ private infix(left: &Expr, t: Spanned[Token], p: *Parser) -> &Expr
             val right = expression(p, binding(t))
             Expr(left.span.to(right.span), Binary(binary_op(op), left, right, t.span))
 
+/** What is said of an indented line inside brackets where the closing bracket `closer` is due: the
+ * line is a block, and the line before it ends nothing that takes one. */
+block_nothing_takes(closer: string) -> string =
+    s"a line indented under the one before it is a block, and nothing on the line before takes one: a call takes a trailing block, and `if`, `while`, `for` and `match` their bodies; write the line at the depth of the line before it to continue the expression, or after a `,` as the next item, before the `$closer`"
+
 // `a max b` calls `max` on `a` with `b`. The argument follows on the same line, or, when the line
 // ends with the method's name, as an indented block on the next. There is no postfix form, so a name
 // with nothing that can start an argument after it is an error.
@@ -929,6 +942,7 @@ private misread_item(p: *Parser, callee: Option[string], value: &Expr, reported:
         val last = p.toks.peek_at(arrow - 1).unwrap().span
         val shown = from_utf8_unchecked(p.src.text(first.to(last)))
         if p.report.len() == reported then p.report.add(error(at.to(last), s"a lambda's parameter with a type is written in parentheses: `($item: $shown) -> …`"))
+    elif p.at_block_start() then p.report.add(error(at, block_nothing_takes(")")))
     else p.report.add(expected(at, "`)`", found_at(p.src, at)))
     var depth = 0
     loop
@@ -1131,6 +1145,21 @@ private bare_call(p: *Parser, callee: &Expr) -> &Expr
 private trailing_block(p: *Parser, parenthesized: bool) -> Option[&Expr]
     if p.in_header then return None
     if p.at_kind(Indent)
+        if p.in_list && infix_line_ahead(p)
+            // Inside brackets nothing after the call reads the indented line, so it is reported
+            // here, and skipped with the lines under it.
+            val name = p.toks.peek_at(1).unwrap()
+            p.report.add(error(name.span, s"an infix call starts on its receiver's line: end that line with `${p.spelling(name)}` to put the argument on the next"))
+            var depth = 0usize
+            loop
+                val t = p.toks.advance() match
+                    Some(t) -> t
+                    None -> break
+                if t.value == Indent then depth += 1
+                if t.value == Dedent
+                    depth -= 1
+                    if depth == 0 then break
+            return None
         if infix_line_ahead(p) || p.continues_line() is Some(_) then return None
         return Some(parse_body(p, false))
     if p.at_kind(Word) && !is_keyword(p.ahead(0)) && p.ahead(1) == "->" && arrow_ends_line(p, 1)
