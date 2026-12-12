@@ -15191,7 +15191,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   next. Each worker keeps up to 32 stacks of threads that ended on it; a stack never used below its
   kept 16 KiB is kept with no call to the system, known by marker words at the low edge of the kept
   bytes, and a parked thread trimmed once is not trimmed again where it parks at the same depth with
-  its markers whole. `AVIN_WORKERS=n` sets the worker count. Rationale: the wake of an operating
+  its markers whole. The marker words begin the pages kept, the first page boundary at or above
+  16 KiB below the stack's top, so writing them commits no page a thread's first frames would not.
+  **A thread is given its stack by the worker that first runs it**, not when it is started: threads
+  started faster than they run wait as their records alone, and the stack comes from the worker's
+  own with no lock; where the system refuses a stack then, the program stops at once with the same
+  message and runs no exit hook, since no thread is left to run one from (**to review with the
+  user**: the alternative, reserving at the start, costs every start a lock and holds a stack for
+  every thread not yet run). A thread parked within the kept pages of a stack whose markers are whole
+  is not listed for the monitor at all. The time a lightweight thread's wait began, which the thread
+  dump prints, is that of its worker's slice, at most a slice early, instead of a reading of the
+  clock at every wait. A thread that wants the scheduler's lock only to link or unlink a thread on
+  the shared queue tries for it 64 times before it sleeps. `AVIN_WORKERS=n` sets the worker count. Rationale: the wake of an operating
   system thread and the shared lock were the whole cost; a slot keeps a pair of communicating threads
   on one processor with warm caches. Alternatives weighed: (1) one queue with a spinning lock —
   removes the sleeps but not the contention, and keeps no locality; (2) calling a worker for every
