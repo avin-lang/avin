@@ -577,7 +577,7 @@ its samples), `conformance_holds`, `same_type` and `collect_ancestors`.
 
 Designed in [contextual parameters](/spec/contextual-parameters/), its choices
 [settled](/spec/decisions/#settled). Steps 1 and 2 are done (branch `given-1`), step 3 too (branch
-`given-3`), step 4 (branch `given-4`), step 5 (branch `given-5`) and step 6 (branch `given-6`). A filled argument becomes an ordinary
+`given-3`), step 4 (branch `given-4`), step 5 (branch `given-5`), step 6 (branch `given-6`) and step 7 (branch `context-fn`). A filled argument becomes an ordinary
 argument in the checker's output, so lowering, emission and the runtime change nothing; every step
 is in the front end and tooling. Each step is one agent, gated on its own with the files it names.
 
@@ -677,6 +677,19 @@ is in the front end and tooling. Each step is one agent, gated on its own with t
    `lsp_references_filled_call`, `lsp_semantic_tokens_filled_call`, `lsp_definition_given_levels`,
    `lsp_definition_given_other_file`, `lsp_signature_using_section`, `lsp_completion_given_using`,
    `lsp_completion_keywords_of_sites`).
+7. **Contextual function types** (the user's reversal of 2026-12-11). **Done** (branch
+   `context-fn`): `(A, using T) -> R` parses into `FunctionTypeParam.contextual` and resolves to a
+   `Contextual(T)` parameter of the function type, held to `given_type_problem`; `body(using tx)`
+   parses as arguments named `contextual_argument()`. `check_value` makes an expression expected at
+   an all-contextual function type a lambda's body (`contextual_block_wanted`, a reference tried
+   first by `checks_as`); `lambda_expr` takes a section's parameters as unnamed givens where a
+   lambda writes only the positional ones; `call_checked` fills a function value's section
+   (`contextual_value_arguments`); `function_value` and `method_value` keep a section where one is
+   expected (`keeps_section`); overload choice tries such an argument against each candidate.
+   Lowering passes a contextual parameter as its type (`mir_type`). Tests:
+   `tests/run/context_fn_{blocks,values,words,stress,threads}.avin`,
+   `tests/reject/context_fn_{types,syntax,calls,lambdas,sharing,kept}.avin`,
+   `tests/programs/run/context_fn_modules`.
 
 **The test matrix.** Each claim of the chapter is a test; these are the cases the steps owe.
 

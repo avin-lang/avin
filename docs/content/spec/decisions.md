@@ -9914,7 +9914,77 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   arguments only (as for names and defaults), and lexical capture keeps one rule for every closure.
   Alternatives weighed: contextual function types (`(using Tx) -> R`, a new kind of type); a
   `given tx` statement in the lambda's body (a second way). Review with the user: contextual
-  function types are what would make `db.transaction { insert(row) }` need no parameter.
+  function types are what would make `db.transaction { insert(row) }` need no parameter. (Reviewed:
+  the part that refused contextual function types was reversed by the user 2026-12-11, the next
+  entry; the rest stands.)
+- Settled by the user 2026-12-11 (reversing the refusal in the entry above; built on branch
+  `context-fn`): **contextual function types.** A function type may end with a `using` section,
+  `(using Tx) -> R`, `(Row, using Tx) -> unit`; an expression or a trailing block where one whose
+  parameters are all contextual is expected is the body of a lambda whose section is givens in it;
+  a call of such a value fills the section from the givens where the call is written, as a call of
+  a function with a `using` section does. Why: builder blocks in libraries (`db.transaction`, an API
+  server's `router` block, the tui and html builders) otherwise need `using r ->` on every block, and
+  the feature keeps every rule the chapter's soundness section protects: the section's types are a
+  `using` parameter's types, the call resolves lexically, and the block's section is a level of its
+  own. The old entry's rationale (a function value is called by position, one rule for closures) is
+  kept as its history; the alternatives it weighed, a `given tx` statement in a lambda's body, stay
+  refused.
+- Settled on the user's delegation 2026-12-11 (branch `context-fn`): **the spelling is `using` in the
+  function type's parameter list**, `(A, using Tx, Log) -> R`, marking every parameter after it, as
+  a parameter list's section is spelled; a section may hold several types, and `@sendable` comes
+  before the list as for any function type. A tuple type takes no `using`. Why: one spelling for a
+  section wherever it is written. Alternatives weighed: a distinct arrow (`Tx ?-> R`, a second
+  notation for the same section); `using` on each type (repetition).
+- Settled on the user's delegation 2026-12-11 (branch `context-fn`): **which expression becomes a
+  block's body.** Where a function type whose parameters are all contextual is expected, a lambda
+  checks as itself; a name, a member or a type application checks as itself where it is a function
+  value of any function type (tried once with nothing reported; one of another type is then an error
+  naming both), and is the body otherwise; every other expression, a call included, is the body.
+  Why: passing a value of the type on, `transaction(db, body)`, must not wrap it, and a call or block
+  must be wrapped; a reference is the only form that can be either. A call is not tried, since its
+  arguments may hold blocks of their own, and trying each would check nested blocks twice per level.
+  Alternatives weighed: wrapping every expression and calling a contextual value read in the body
+  where its result is expected (an implicit call with no parentheses, which Avin refuses for methods
+  too); wrapping only trailing blocks (the inline form would differ from the block form). Review with
+  the user: a name of a non-function value is a body, so `transaction(db, rows)` yields `rows`, while
+  a call returning a function, `transaction(db, makeBody())`, is a body yielding that function.
+- Settled on the user's delegation 2026-12-11 (branch `context-fn`): **a lambda at a contextual
+  function type** may write only the parameters before the section, whose parameters are then givens
+  with no names (`row -> insert(row)` for `(Row, using Tx) -> unit`), or every parameter, the
+  section's after `using`; a section parameter written without `using` is an error saying to add it
+  or leave it out. Outside such a type, a lambda's `using` parameters stay positional in its type, as
+  before. Why: the parameter's mode is visible where it is written. Alternatives weighed: accepting
+  `tx ->` for a contextual parameter (a given with no `using` in sight).
+- Settled on the user's delegation 2026-12-11 (branch `context-fn`): **the block is a lambda's body**:
+  `return` and `?` leave the block, `break` and `continue` cannot leave it. Why: writing `using tx ->`
+  or not must not change what the block means. Alternatives weighed: refusing `return` as a delayed
+  argument does (then the two forms differ). Review with the user: a reader may expect `return` in a
+  `transaction` block to leave the enclosing function.
+- Settled on the user's delegation 2026-12-11 (branch `context-fn`): **explicit passing is `using`
+  before the arguments**, `body(using tx)`, `each(row, using tx, log)`, passing the whole section in
+  order; only for function values, whose section has no names, and refused at a declared function,
+  whose section is passed by name. Why: a function value has no names to pass by, and positional
+  passing would let an argument meant for one parameter land on another, which the section's design
+  refuses. `using` marks an argument only when a name follows it and ends the argument or begins a
+  member, call or type application, so `using tx -> body` stays a lambda and a value named `using`
+  stays usable. Alternatives weighed: passing every parameter by position when all are written (an
+  argument count deciding a mode); only a nearer given (no direct way).
+- Settled on the user's delegation 2026-12-11 (branch `context-fn`): **a function or method taken as
+  a value keeps its section** where a contextual function type of as many positional and contextual
+  parameters is expected, and fills it where taken otherwise, as before; a kept section's defaults
+  are not used, since a call of the value has none. Why: `val f: (Row, using Tx) -> unit = insert`
+  should take the transaction at each call. Alternatives weighed: never keeping (the type could not
+  be met by a named function without a lambda).
+- Settled on the user's delegation 2026-12-11 (branch `context-fn`): **modes are part of the type;
+  contextual parameters vary as positional ones.** `(using Tx) -> R` and `(Tx) -> R` are different
+  types with no conversion between them; a `(using Logger) -> R` is a `(using FileLogger) -> R`. A
+  contextual parameter of a function type names no type parameter (so `(using Codec[T]) -> R` is an
+  error in generic code, and so is a type alias whose contextual parameter names the alias's own
+  parameter), is a given's type, and is not by-name; the result and positional parameters may be
+  generic, `transaction[R](body: (using Tx) -> R) -> R`. Why: the chapter's soundness rules hold for
+  the section as for a declared one; by-name and positional modes already work this way.
+  Alternatives weighed: converting `(Tx) -> R` to `(using Tx) -> R` (a value would change mode by
+  being passed).
 - Settled on the user's delegation 2026-11-19 (proposed 2026-11-13 on branch `given-design`; to be
   built at step 5 of the plan): **a given does not cross `spawn` by itself**; a
   closure that uses one captures it and is checked as any capture (sendability, no `var`). Why: a
@@ -15189,6 +15259,112 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   between an accept and the connection's hand-over would lose the connection; a batch whose only
   wait is its first accept cannot. Tests: `tests/run/net_accept_ready.avin`, the runtime's
   `accept_ready_never_waits`.
+- **The scheduler: a run queue and a run-next slot for each worker, work stealing, spinning before
+  sleep, `AVIN_WORKERS`.** Settled on the user's delegation 2026-12-11 (branch `scheduler`). The
+  measurements that asked for it: every thread made ready went through one queue under one lock and
+  cost a wake of an operating system thread, and the programs that pass messages ran 3 to 27 times
+  slower than they should. As built: each worker has a ring of 256 ready threads that it alone puts
+  into and takes from, with no lock, and a **run-next slot**; a thread made ready by a running
+  lightweight thread goes in that thread's worker's slot and runs there next, in what is left of the
+  waker's slice, and the thread it displaces goes to the back of the ring. **The main thread has a
+  ring too**, for the threads its own code makes ready: it puts into it with no lock and takes
+  nothing from it, and the workers steal from it as from each other, look at it every 61st
+  thread they take, and with an empty ring take from it and from the shared queue in turn, so a
+  shared queue that never empties, as it does not while more threads yield than there are workers,
+  does not keep the main thread's threads waiting (`tests/run/threads_time_slicing.avin`); a program's first threads are started from the main thread, and a lock taken
+  for each was where a thread starting many slept. Threads made ready from anywhere else (a timer,
+  the poller, a thread a foreign callback attached), a full ring's older half and a thread that
+  yields go on one shared queue, which a worker looks at when its ring is empty and every 61st thread
+  it takes. A worker with nothing **steals** half of the main thread's ring or of another worker's,
+  starting at a worker chosen at random, and, as a last resort, a thread from a run-next slot. It
+  **spins** this way for 8 rounds, at most half the workers at once, then sleeps; a thread put in a queue
+  calls a sleeping worker only while none is spinning, and a worker that finds work while it was the
+  last spinning calls the next. A thread alone in a run-next slot calls nobody: it runs when its
+  waker waits, and the monitor calls a worker for it at its next tick (a millisecond) where the waker
+  computes on. Fairness of the slot: once the monitor has asked a worker to yield (a slice of 10 ms
+  spent with threads waiting), the slot's thread goes to the back of the ring instead of running
+  next. Each worker keeps up to 32 stacks of threads that ended on it; a stack never used below its
+  kept 16 KiB is kept with no call to the system, known by marker words at the low edge of the kept
+  bytes, and a parked thread trimmed once is not trimmed again where it parks at the same depth with
+  its markers whole. The marker words begin the pages kept, the first page boundary at or above
+  16 KiB below the stack's top, so writing them commits no page a thread's first frames would not.
+  **A thread is given its stack by the worker that first runs it**, not when it is started: threads
+  started faster than they run wait as their records alone, and the stack comes from the worker's
+  own with no lock; where the system refuses a stack then, the program stops at once with the same
+  message and runs no exit hook, since no thread is left to run one from (**to review with the
+  user**: the alternative, reserving at the start, costs every start a lock and holds a stack for
+  every thread not yet run). A thread parked within the kept pages of a stack whose markers are whole
+  is not listed for the monitor at all. The time a lightweight thread's wait began, which the thread
+  dump prints, is that of its worker's slice, at most a slice early, instead of a reading of the
+  clock at every wait. A thread that wants the scheduler's lock only to link or unlink a thread on
+  the shared queue tries for it 64 times before it sleeps, and so does one that wants the heap lock;
+  a sleeping worker is woken with the scheduler's lock let go. **An ended thread's record is kept**
+  for the next thread started, its context still among the contexts and holding no root: each
+  worker keeps up to 128 and moves 64 at a time to at most 4096 shared ones, so starting and ending
+  a thread take no heap lock, and the thread dump puts its lines in the order of the threads'
+  numbers, since a record no longer stands where its thread does among the threads started. A
+  thread's end empties its context while it is still running, which a collection waits for, and
+  only then wakes its joiners, so a joined thread still keeps nothing alive. **A lock** free when a
+  thread comes for it is taken in one step whatever marks it carries, and a thread spinning for one
+  reads the clock only after its first 32 looks: under contention every taking had gone the slow
+  way and read the clock. **A channel of capacity zero keeps the party** its plain receives wait
+  as, and the one its plain sends wait as, so a waiting hand-off allocates neither a party nor a
+  condition (168 bytes a round before, 8 after, for a receive and a send that both wait). A
+  hand-over of a value of at most 16 objects takes no storage from the system. The two counts were
+  chosen by measurement, the five programs of the bench repository's `concurrency/` timed in turn,
+  five runs each, the median in seconds at every core (CPU seconds in brackets), on a machine that
+  was not quiet, so the columns compare with each other and not with other tables:
+
+  | program | 8 rounds | 24 rounds | 64 rounds | 16 tries | 64 tries | 256 tries |
+  |---|---|---|---|---|---|---|
+  | spawn | 0.97 (2.84) | 1.03 (3.18) | 1.05 (3.40) | 0.99 (2.86) | 1.03 (3.18) | 1.07 (3.59) |
+  | spawn, 4 workers | 0.80 (1.59) | 0.97 (2.57) | 1.05 (3.03) | 1.00 (2.71) | 0.97 (2.57) | 1.02 (2.98) |
+  | pingpong | 0.18 (0.18) | 0.18 (0.18) | 0.19 (0.19) | 0.18 (0.17) | 0.18 (0.18) | 0.18 (0.17) |
+  | ring | 6.05 (6.25) | 5.98 (6.22) | 6.18 (6.46) | 6.00 (6.21) | 5.98 (6.22) | 5.82 (6.00) |
+  | fanout | 0.77 (2.88) | 0.79 (3.91) | 0.80 (4.13) | 0.69 (3.20) | 0.79 (3.91) | 0.80 (3.62) |
+  | fanout, 4 workers | 0.54 (1.66) | 0.55 (1.75) | 0.65 (2.14) | 0.58 (1.84) | 0.55 (1.75) | 0.50 (1.66) |
+  | mutex | 0.08 (0.08) | 0.09 (0.11) | 0.11 (0.19) | 0.09 (0.11) | 0.09 (0.11) | 0.09 (0.12) |
+
+  Eight rounds are never slower than more and spend less of the processors; the tries show no
+  order, and stay at 64. `AVIN_WORKERS=n` sets the worker count. Rationale: the wake of an operating
+  system thread and the shared lock were the whole cost; a slot keeps a pair of communicating threads
+  on one processor with warm caches. Alternatives weighed: (1) one queue with a spinning lock —
+  removes the sleeps but not the contention, and keeps no locality; (2) calling a worker for every
+  thread made ready, the slot included — a pair handing values back and forth would then be pulled
+  apart by a woken worker at every hand-off; the millisecond bound on a slot's thread is the price,
+  and is **to review with the user** if a server's latency shows it; (3) marker words against exact
+  knowledge of how deep a stack was used — exact knowledge needs a check in every function's entry;
+  frames that pass 256 bytes of markers without a write leave pages committed that a trim would
+  have given back, a saving missed and never a fault. Open after this: a thread still costs at
+  least one page of stack (16 KiB where pages are that size), which is what a million live threads
+  weigh; on systems with 4 KiB pages the markers commit one page more per stack. Tests:
+  `runtime/avin/rt/scheduler_tests.sysl` (the setting, a loaded worker relieved, the slot bounded,
+  no wake lost, a worker's kept stacks, the main thread's ring stolen from and full, records reused,
+  shared, clean and released, a wait's date), `sync_tests.sysl` and `owners_tests.sysl`,
+  `tests/run/scheduler_workers_{one,two,default,bad_setting}.avin`,
+  `tests/run/channel_rendezvous_party_reuse.avin`, `tests/run/threads_stack_refused.avin`.
+- Settled on the user's delegation 2026-12-11 (branch `safepoints`): **every construct of compiled
+  code that can run unboundedly reaches a poll, and what cannot be sliced is named in the
+  chapter** ([threads](/spec/threads/#lightweight-threads)). An audit found the polls complete: code
+  generation polls before every terminator with a back edge of the final control flow, so every
+  loop form (`while`, `loop`, `do … while`, nested loops, `continue`, `for` over a range, a stepped
+  range or an iterator, comprehensions, and the library's combinators, written in Avin) polls on its
+  back edge; and before every call that may close a cycle of the call graph, with calls through
+  function values and method tables reaching every function whose address is taken, so direct,
+  mutual, trait-dispatched, function-value and generic recursion, tail or not, polls once a level.
+  Polls are relaxed atomic loads with a call on the cold path, which the optimizer neither removes
+  nor hoists, and the self tail call it turns into a loop keeps the poll that preceded it. No poll
+  was added, so no loop costs more. What runs between polls for longer than a slice, by design: a
+  Sysl or C binding not declared `blocking` (it cannot be interrupted, and is not counted as blocked,
+  so it holds its worker until it returns; `blocking` lets another worker take its place), a single
+  runtime operation over a large value (copying, filling or comparing an array or a string, which
+  is bounded by the value's size), and a thread pinned to the main thread, which nothing slices.
+  *Why*: a poll inside foreign code or a runtime primitive would need the roots exact there, which
+  they are only at Avin's safepoints; a pinned thread shares the main thread with its frames, which
+  a slice would not make fairer. *Alternatives*: interrupting by a signal at any instruction (needs
+  exact roots everywhere); polling inside the runtime's long loops (a cost on every bulk operation
+  for a case bounded by the data's size). Tests: `tests/run/threads_safepoints.avin`, one spinning
+  probe per construct at both optimization levels, beside `tests/run/threads_time_slicing.avin`.
 
 ## Proposed
 

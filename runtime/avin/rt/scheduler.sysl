@@ -1,19 +1,32 @@
 module avin.rt
 
 import sysl.buf.{Buf, buf}
+import sysl.env
 import sysl.fiber
 import sysl.raw.ptr_cast
 import sysl.sync.*
 import sysl.threads.{Condvar, Mutex, SleepLock, spawn}
-import sysl.time.monotonic
+import sysl.time.{millis, monotonic, sleep}
 
 // Lightweight threads. Every thread a program starts is a lightweight thread: a context with a stack
 // of its own, reserved large and committed only as it is touched, which the scheduler runs on one of
-// its workers, operating system threads about one per processor that it starts as work arrives. A
-// lightweight thread that waits, for a lock, a condition, a join, a time, parks: it is marked safe,
-// switches back to its worker's own stack, and the worker runs the next ready thread. Whatever wakes it
-// puts it at the back of one ready queue, which every worker takes from, so it may resume on another
-// worker.
+// its workers, operating system threads about one per processor, or as many as `AVIN_WORKERS` says,
+// that it starts as work arrives. A lightweight thread that waits, for a lock, a condition, a join, a
+// time, parks: it is marked safe, switches back to its worker's own stack, and the worker runs the
+// next ready thread.
+//
+// Each worker has a run queue of its own, a ring of 256 threads that it alone puts into and takes
+// from with no lock, and a run-next slot. A thread made ready by a running lightweight thread goes in
+// the run-next slot of that thread's worker and runs there next, in what is left of the waker's slice,
+// with no worker woken; the thread it displaces goes to the back of the ring. A thread made ready by
+// the main thread's own code goes at the back of a ring the main thread has for the purpose, which it
+// puts into with no lock and takes nothing from. A thread made ready by anything else, a timer, the
+// poller, a thread a foreign callback attached, goes on one shared queue, as do a full ring's
+// older half and a thread that yields. A worker with nothing of its own takes from the shared queue
+// and then steals half of the main thread's ring or of another worker's, choosing which worker to
+// start at at random, so a parked thread may resume on another worker. It spins this way for a bounded number of rounds, at most half
+// the workers at once, and then sleeps. A thread put in a queue calls a sleeping worker only while
+// none is spinning, so a burst of wakes costs one call, and the workers called wake one another.
 //
 // A worker switches only at the runtime's own safepoints: a wait, a yield answered at a poll, the end
 // of a thread. The context switching away is safe before it switches, so a collection that starts
@@ -89,6 +102,10 @@ struct Lwt
      * a tick. */
     runs: Atomic[u64]
     trim_seen: u64
+    /** Where the thread's stack stood when the monitor last trimmed it, or null, and where the
+     * marker words were written below it then, or 0 where they were not. */
+    trim_top: *u8
+    trim_mark: usize
     /** 1 while the monitor gives back the pages below `park_top`; a worker waits it out before it
      * runs the thread. */
     trimming: Atomic[u32]
@@ -99,6 +116,11 @@ struct Lwt
     trim_next: *Lwt
     /** Whether the thread is pinned to the main thread: it runs there only, on the main scheduler. */
     pinned: bool
+    /** How large a stack the thread asked for: it is given one when a worker first runs it, and
+     * `low` is null until then. */
+    stack_size: usize
+    /** Where its stack's marker words are (`kept_base`), or 0 while it has no stack. */
+    kept: usize
 
 @assert(offsetof(Lwt, context) == 0, "a lightweight thread's context is the start of its storage")
 @assert(offsetof(Lwt, run) == offsetof(Lwt, root) + sizeof(Frame), "a frame's slots follow its header")
@@ -125,41 +147,109 @@ const AfterYield: u32 = 2
 /** The thread ended: give its stack and storage back. */
 const AfterEnd: u32 = 3
 
-// The scheduler's state, all under `sched`: the ready queue, the workers and how they are counted.
-// `active` counts the workers counted against `target`: each running a thread, idle, or about to
-// start; a worker the monitor has released while it blocks, and a spare, are not counted.
+// The scheduler's state. Each worker has a run queue of its own (`Carrier.ring`) and a run-next slot;
+// what is under `sched` is what the workers share and touch only now and then: the shared queue, the
+// workers asleep, and how the workers are counted. `active` counts the workers counted against
+// `target`: each running a thread, looking for one, asleep, or about to start; a worker the monitor
+// has released while it blocks, and a spare, are not counted.
 private var sched: Mutex[unit] = Mutex.new(())
-private var work: Condvar = Condvar.new()
 private var spare_call: Condvar = Condvar.new()
-private var ready_head: *Lwt = null
-private var ready_tail: *Lwt = null
-private var target: usize = 0
-private var active: usize = 0
-private var idle: usize = 0
+/** The shared queue: threads made ready by a thread that is no worker's (the main thread, the
+ * monitor, the poller), threads a full ring spilled, and threads that yielded. Linked through
+ * `Lwt.next` under `sched`; `shared_len` is its length, read anywhere. */
+private var shared_head: *Lwt = null
+private var shared_tail: *Lwt = null
+private var shared_len: Atomic[u64] = Atomic(0)
+/** How many workers run lightweight threads at once: `AVIN_WORKERS`, or the processors. */
+private var target: usize = worker_setting_of(env.get("AVIN_WORKERS"), usize(processors()))
+private var active: Atomic[u64] = Atomic(0)
 private var spares: usize = 0
 private var spare_calls: usize = 0
 private var monitoring: bool = false
-/** Every worker, newest first, linked through `worker_next`. A worker is linked once, whole. */
-private var workers: *Carrier = null
+/** The workers asleep with no work, newest first, under `sched`, and how many, read anywhere. */
+private var idle_workers: *Carrier = null
+private var idle_count: Atomic[u64] = Atomic(0)
+/** How many workers are spinning: awake with no thread, looking for one. While any is, a thread made
+ * ready wakes nobody. */
+private var spinners: Atomic[u64] = Atomic(0)
+/** How many threads, not pinned, are ready or running: a thread is counted from when it is made
+ * ready until its worker has parked it or given it back. */
+private var live: Atomic[u64] = Atomic(0)
+/** Every worker, newest first, linked through `worker_next`: the address of the first. A worker is
+ * linked once, whole, under `sched`, and never unlinked, so the list is read with no lock. */
+private var workers: Atomic[usize] = Atomic(0)
 /** How many workers have been started, which only grows. */
 var workers_started: Atomic[u64] = Atomic(0)
 /** How many times the monitor has released a worker held by a blocking call. */
 var releases: Atomic[u64] = Atomic(0)
 /** How many times a lightweight thread has yielded at a poll. */
 var yields: Atomic[u64] = Atomic(0)
-/** Every lightweight thread started and not yet given back, oldest first, and the last number given
- * one. */
+/** How many threads one worker has taken from another's ring or run-next slot, how many a full ring
+ * has spilled to the shared queue, how many have run from a run-next slot, and how many times a
+ * sleeping worker has been called or a new one started. */
+var steals: Atomic[u64] = Atomic(0)
+var spills: Atomic[u64] = Atomic(0)
+var next_runs: Atomic[u64] = Atomic(0)
+var worker_calls: Atomic[u64] = Atomic(0)
+/** Every thread's record made and not yet given back, whether a thread is using it or it is kept for
+ * the next (`PhasePooled`), in the order they were made; under `roster`. */
+private var roster: Mutex[unit] = Mutex.new(())
 private var first_lwt: *Lwt = null
 private var last_lwt: *Lwt = null
-private var lwts_started: u64 = 0
-/** How many workers have taken a thread to run and not yet come back for another. */
-private var running_now: usize = 0
+/** The last number given a thread. */
+private var lwts_started: Atomic[u64] = Atomic(0)
+/** The records kept for any thread to start with, linked through `Lwt.next` under `roster`, and how
+ * many, read anywhere. */
+private var shared_records: *Lwt = null
+private var shared_record_count: Atomic[u64] = Atomic(0)
+/** How many records have been made, how many times a thread has started on a kept one, and how many
+ * have been given back to the system. */
+var records_made: Atomic[u64] = Atomic(0)
+var records_reused: Atomic[u64] = Atomic(0)
+var records_freed: Atomic[u64] = Atomic(0)
 /** The main scheduler's ready queue: the pinned threads ready, which only the main thread runs. */
 private var main_head: *Lwt = null
 private var main_tail: *Lwt = null
 /** The carrier the main thread runs pinned threads on, made by the first one it starts; only the main
  * thread reads it. */
 private var main_carrier: *Carrier = null
+
+/** How many slots a worker's ring has. */
+const RingSize: u32 = 256
+/** The most workers `AVIN_WORKERS` may ask for. */
+const MostWorkers: usize = 1024
+/** How many times a spinning worker looks everywhere for a thread before it sleeps. */
+private const SpinRounds: u32 = 8
+/** After how many threads taken a worker looks at the shared queue first, so a busy ring never
+ * starves it. */
+private const SharedEvery: u32 = 61
+/** The most stacks a worker keeps for the threads it starts, and the most kept for every worker. */
+private const WorkerStacks: usize = 32
+private const SpareStacks: usize = 256
+/** How many records a worker moves to the shared ones at once, when it holds twice as many, and the
+ * most the shared ones hold. */
+const WorkerRecords: usize = 64
+const SharedRecords: u64 = 4096
+
+/** How many workers the setting `text` asks for: a number from 1 to `MostWorkers`, or `fallback`
+ * where it is absent, not a number, or zero. */
+worker_setting_of(text: Option[string], fallback: usize) -> usize
+    val n = text match
+        Some(t) -> setting_number(t, fallback)
+        None -> fallback
+    if n == 0 then fallback elif n > MostWorkers then MostWorkers else n
+
+/** How many workers run lightweight threads at once. */
+worker_target() -> long = long(target)
+
+/** For the runtime's own tests: sets how many workers run lightweight threads at once from now on,
+ * and answers what it was. Workers already counted stay. */
+set_worker_target(n: usize) -> usize
+    sched.lock_raw()
+    val was = target
+    target = if n == 0 then 1 else n
+    sched.unlock_raw()
+    was
 
 // A lightweight thread's phase, for the thread dump.
 /** In the ready queue. */
@@ -170,6 +260,8 @@ const PhaseRunning: u32 = 1
 const PhaseParked: u32 = 2
 /** Ended, its worker not yet done with it. */
 const PhaseEnding: u32 = 3
+/** A record no thread is using: kept for the next thread to start, or not yet started. */
+const PhasePooled: u32 = 4
 
 /** How many workers have been started, for a program that looks at how its threads are carried. */
 scheduler_workers() -> long = long(workers_started.load())
@@ -186,24 +278,188 @@ now_micros() -> long = monotonic().us
 /** Whether `ctx` is a lightweight thread's, running on a worker. */
 runs_lightweight(ctx: *Context) -> bool = ctx.carrier != null && ctx.carrier.worker
 
-/** Starts a lightweight thread, `p`, which is attached and safe: puts it at the back of the ready
- * queue. */
+/** Starts a lightweight thread, `p`, which is attached and safe: makes it ready. */
 start_lightweight(p: *Lwt)
-    sched.lock_raw()
-    lwts_started += 1
-    p.id = lwts_started
+    p.id = lwts_started.add(1) + 1
+    make_ready(p)
+
+/** A record for a new thread, attached, safe and holding nothing: one kept from a thread that ended,
+ * from the calling worker's own where it has any and else from the shared ones, or a new one, which
+ * `fresh` then says. A kept record's context never left the list of contexts, so a thread that starts
+ * on one takes neither the heap lock nor, from a worker's own, any lock at all. */
+take_record(fresh: *bool) -> *Lwt
+    *fresh = false
+    val k = current_worker()
+    var p: *Lwt = null
+    if k != null && k.records != null
+        p = k.records
+        k.records = p.next
+        k.record_count -= 1
+    elif shared_record_count.load() != 0
+        lock_briefly(&roster)
+        p = shared_records
+        if p != null
+            shared_records = p.next
+            _ = shared_record_count.sub(1)
+        roster.unlock_raw()
+    if p != null
+        renew(p)
+        _ = records_reused.add(1)
+        return p
+    *fresh = true
+    val s: &Lwt = Lwt(new_context(), Frame(null, 2), null, null, null, fiber.Context.new(), None, null, null, None, Atomic(0), SleepLock.new(), null, 0, null, null, Atomic(PhasePooled), null, Atomic(0), Atomic(0), 0, null, 0, Atomic(0), Atomic(0), null, null, false, 0, 0)
+    s.me = Some(s)
+    _ = records_made.add(1)
+    ptr_cast(&*s)
+
+/** Lists `p`, a new record whose context is attached, among the records made. */
+enroll_record(p: *Lwt)
+    lock_briefly(&roster)
     p.all_prev = last_lwt
     p.all_next = null
     if last_lwt == null then first_lwt = p else last_lwt.all_next = p
     last_lwt = p
-    sched.unlock_raw()
-    make_ready(p)
+    roster.unlock_raw()
+
+// Makes `p`, a kept record, as a new one is: every field but those that link it among the contexts
+// and the records, and the storage of its deferred statements, which the next thread uses.
+private renew(p: *Lwt)
+    val c = &p.context
+    c.top = null
+    c.caller = null
+    c.owner = fresh_owner()
+    c.carrier = null
+    c.recovery = null
+    c.doubt = 0
+    c.waiter = new_waiter()
+    c.cancel_point = null
+    c.uncancellable = 0
+    c.waits.store(0)
+    c.waits_since.store(0)
+    c.defer_count = 0
+    c.request = null
+    c.allocated = 0
+    c.trap_reason = null
+    p.root.prev = null
+    p.run = null
+    p.joint = null
+    p.runner = null
+    p.low = null
+    p.next = null
+    p.cancelled.store(0)
+    p.cancel_waiter = null
+    p.park_top = null
+    p.settled.store(0)
+    p.runs.store(0)
+    p.trim_seen = 0
+    p.trim_top = null
+    p.trim_mark = 0
+    p.pinned = false
+    p.stack_size = 0
+    p.kept = 0
+
+// Keeps the record of `p`, which has ended on `k`'s own thread and holds no stack, for another thread:
+// among `k`'s own, and once those are twice `WorkerRecords`, the newer half among the shared ones. A
+// carrier with no queue of its own, the main scheduler's, keeps none.
+private retire(k: *Carrier, p: *Lwt)
+    p.context.carrier = null
+    p.phase.store(PhasePooled)
+    if !k.queues
+        p.next = null
+        share_records(p, p, 1)
+        return
+    p.next = k.records
+    k.records = p
+    k.record_count += 1
+    if k.record_count < 2 * WorkerRecords then return
+    var last = p
+    var n: usize = 1
+    while n < WorkerRecords
+        last = last.next
+        n += 1
+    k.records = last.next
+    k.record_count -= WorkerRecords
+    last.next = null
+    share_records(p, last, WorkerRecords)
+
+// Moves the `n` kept records from `first` to `last` to the shared ones, or gives them back to the
+// system where the shared ones would hold more than `SharedRecords`.
+private share_records(first: *Lwt, last: *Lwt, n: usize)
+    lock_briefly(&roster)
+    if shared_record_count.load() + u64(n) <= SharedRecords
+        last.next = shared_records
+        shared_records = first
+        _ = shared_record_count.add(u64(n))
+        roster.unlock_raw()
+        return
+    roster.unlock_raw()
+    free_records(first)
+
+// Gives the kept records from `first` on back to the system: their contexts leave the list of
+// contexts, under the heap lock, and they the list of records. The calling thread is safe for the
+// collector or has no context.
+private free_records(first: *Lwt)
+    lock_heap_safe()
+    var p = first
+    while p != null
+        unlink(&p.context)
+        p = p.next
+    heap_lock.unlock()
+    lock_briefly(&roster)
+    p = first
+    while p != null
+        forget_lwt(p)
+        p = p.next
+    roster.unlock_raw()
+    p = first
+    while p != null
+        val rest = p.next
+        p.next = null
+        _ = records_freed.add(1)
+        p.me = None
+        p = rest
+
+/** For the runtime's own tests: gives every kept record back to the system, the shared ones and
+ * those of every worker, once every worker counted is asleep; answers whether they were within
+ * `ms` milliseconds. A worker listed asleep touches its records only once it is called, under
+ * `sched`, so they are taken from it under `sched`. */
+release_records(ms: int) -> bool
+    var waited: int = 0
+    loop
+        sched.lock_raw()
+        if idle_count.load() == active.load()
+            var all: *Lwt = null
+            var k = idle_workers
+            while k != null
+                while k.records != null
+                    val p = k.records
+                    k.records = p.next
+                    p.next = all
+                    all = p
+                k.record_count = 0
+                k = k.idle_next
+            sched.unlock_raw()
+            roster.lock_raw()
+            while shared_records != null
+                val p = shared_records
+                shared_records = p.next
+                p.next = all
+                all = p
+            shared_record_count.store(0)
+            roster.unlock_raw()
+            if all != null then free_records(all)
+            return true
+        sched.unlock_raw()
+        if waited >= ms then return false
+        sleep(millis(1))
+        waited += 1
 
 /** Whether no lightweight thread is running or ready, on the workers or on the main scheduler: every
  * one started is parked, or there is none. */
 scheduler_quiet() -> bool
+    if live.load() != 0 then return false
     sched.lock_raw()
-    val quiet = running_now == 0 && ready_head == null && main_head == null
+    val quiet = live.load() == 0 && main_head == null
     sched.unlock_raw()
     quiet
 
@@ -211,27 +467,52 @@ scheduler_quiet() -> bool
  * doing: with how long it has waited where `timed`, and leaving idle workers out where not. */
 lightweight_lines(now: long, timed: bool) -> Buf[string]
     var lines: Buf[string] = buf()
-    sched.lock_raw()
+    var ids: Buf[u64] = buf()
+    roster.lock_raw()
     var p = first_lwt
     while p != null
         val phase = p.phase.load()
         val waits = p.context.waits.load()
-        if timed || phase != PhaseParked || !idle_worker(waits)
+        if phase != PhasePooled && (timed || phase != PhaseParked || !idle_worker(waits))
             val pin = if p.pinned then ", pinned to the main thread" else ""
             lines.push("  thread " + p.id.to_string() + pin + ": " + phase_text(p, phase, waits, now, timed) + "\n")
+            ids.push(p.id)
         p = p.all_next
-    sched.unlock_raw()
+    roster.unlock_raw()
+    oldest_first(&ids, &lines)
     lines
+
+// Puts `lines` in the order of `ids`, the least first: a record a second thread started on is listed
+// where it was made, not where that thread comes among the threads started. The gaps shrink from
+// half the count to one, each pass an insertion sort over elements a gap apart, so lines already in
+// order, as they are while no record has been used twice, cost one look each.
+oldest_first(ids: *Buf[u64], lines: *Buf[string])
+    val n = ids.len()
+    var gap = n / 2
+    while gap > 0
+        var i = gap
+        while i < n
+            val id = (*ids)[i]
+            val line = (*lines)[i]
+            var j = i
+            while j >= gap && (*ids)[j - gap] > id
+                (*ids)[j] = (*ids)[j - gap]
+                (*lines)[j] = (*lines)[j - gap]
+                j -= gap
+            (*ids)[j] = id
+            (*lines)[j] = line
+            i += 1
+        gap /= 2
 
 /** How many lightweight threads are parked now, for a program that waits until its threads are. */
 lightweight_parked() -> long
-    sched.lock_raw()
+    roster.lock_raw()
     var n: long = 0
     var p = first_lwt
     while p != null
         if p.phase.load() == PhaseParked then n += 1
         p = p.all_next
-    sched.unlock_raw()
+    roster.unlock_raw()
     n
 
 // What `p`, in `phase`, is doing.
@@ -242,42 +523,115 @@ private phase_text(p: *Lwt, phase: u32, waits: u32, now: long, timed: bool) -> s
     val k = p.context.carrier
     if k != null && k.blocked.load() != 0 then "running, in a blocking call" else "running"
 
-// Under `sched`: takes `p`, which has ended, out of the threads started.
+// Under `roster`: takes `p`, which no thread uses, out of the records made.
 private forget_lwt(p: *Lwt)
     if p.all_prev == null then first_lwt = p.all_next else p.all_prev.all_next = p.all_next
     if p.all_next == null then last_lwt = p.all_prev else p.all_next.all_prev = p.all_prev
     p.all_prev = null
     p.all_next = null
 
-/** Puts `p`, a parked or new lightweight thread, at the back of the ready queue, and has a worker
- * take it: an idle one, or a new one while fewer than the target are counted. The wake is counted
- * under `sched`, with the thread put on the queue: the main thread's look for a deadlock reads the
- * count, then whether anything is running or ready, under `sched`, so it sees the thread ready or a
- * count that has moved, never a quiet scheduler and an unmoved count while the thread is on its way. */
+private lwt_at(at: usize) -> *Lwt = ptr_cast(at)
+private carrier_at(at: usize) -> *Carrier = ptr_cast(at)
+
+// The worker whose lightweight thread the calling code is, or null: on the main thread, a pinned
+// thread, the monitor, the poller, an attached thread, and in a worker's own loop.
+@noinline
+private current_worker() -> *Carrier
+    val c = current_context
+    if c == null then return null
+    val k = c.carrier
+    if k == null || !k.queues then return null
+    k
+
+/** Makes `p`, a parked or new lightweight thread, ready. Made ready by a lightweight thread running
+ * on a worker, it goes in that worker's run-next slot and runs there next, with no worker woken; the
+ * thread the slot held moves to the back of the worker's ring. Made ready by anything else, it goes
+ * on the shared queue. A worker is called, or one more started while fewer than the target are
+ * counted, only where a thread now waits in a queue and no worker is spinning.
+ *
+ * The thread is counted live, and then the wake is counted, before it is put anywhere: the main
+ * thread's look for a deadlock reads the wakes, then whether any thread is live, then the wakes
+ * again, so it sees the thread live or a count that has moved, never a quiet scheduler and an
+ * unmoved count while the thread is on its way. */
 make_ready(p: *Lwt)
     if ready_pause.load() != 0 then pause_micros(300)
-    p.phase.store(PhaseReady)
-    sched.lock_raw()
-    _ = wakes.add(1)
-    p.next = null
     if p.pinned
+        p.phase.store(PhaseReady)
+        sched.lock_raw()
+        _ = wakes.add(1)
+        p.next = null
         // A pinned thread waits for the main thread, which is woken where it is blocked in a wait.
         if main_tail == null then main_head = p else main_tail.next = p
         main_tail = p
         sched.unlock_raw()
         wake_blocked()
         return
-    if ready_tail == null then ready_head = p else ready_tail.next = p
-    ready_tail = p
-    val start = more_hands()
-    sched.unlock_raw()
-    if start then start_worker()
+    ready_from(current_worker(), p, true)
 
-/** For the runtime's own tests: 1 has `make_ready` pause before it takes `sched`, which widens the
- * moment in which a wake counted outside `sched` would have been missed by a look for a deadlock. */
+// Makes `p`, not pinned, ready from `k`'s own thread, or from a thread with no ring where `k` is
+// null: in `k`'s run-next slot where `next`, else at the back of its ring.
+private ready_from(k: *Carrier, p: *Lwt, next: bool)
+    p.phase.store(PhaseReady)
+    _ = live.add(1)
+    _ = wakes.add(1)
+    if k == null
+        val l = lending_ring()
+        if l != null then put_local(l, p) else put_shared(p)
+        call_worker()
+        return
+    if next
+        val before = k.run_next.swap(usize(p))
+        // Alone in the slot it wakes nobody: it runs as soon as the thread that woke it waits, and
+        // the monitor calls a worker for it at its next tick where that thread computes on.
+        if before == 0 then return
+        put_local(k, lwt_at(before))
+    else
+        put_local(k, p)
+    call_worker()
+
+// The main thread's ring. The main thread is no worker, but a program's first threads, and often most
+// of them, are started from it, so it has a ring as a worker has: a thread its own code makes ready
+// goes at the back of that ring with no lock taken, a full ring spills its older half to the shared
+// queue, and the workers steal from it as they steal from each other, and look at it every
+// `SharedEvery` threads as they do the shared queue. The main thread takes nothing from it. The ring
+// is a carrier of its own, made at the first thread the main thread makes ready and never given
+// back, so a worker may look at it for as long as the program lasts. One thread puts in it: the main
+// thread's own code, or the thread whose context `lender` names where it names one.
+private var lending: Atomic[usize] = Atomic(0)
+private var lender: Atomic[usize] = Atomic(0)
+
+// The ring the calling thread lends from, or null where it is not the thread that lends.
+private lending_ring() -> *Carrier
+    val who = lender.load()
+    val me = current_context
+    if who == 0 && me != &main_context || who != 0 && usize(me) != who then return null
+    val at = lending.load()
+    if at != 0 then return carrier_at(at)
+    val k = new_carrier(false)
+    lending.store(usize(k))
+    k
+
+/** For the runtime's own tests: has the thread of `c` be the one that lends, in the main thread's
+ * place, or the main thread again where `c` is null. The ring must be empty when the lender changes. */
+set_lender(c: *Context)
+    lender.store(usize(c))
+
+// Takes the oldest thread in `v`'s ring, from any thread, or null.
+private steal_one(v: *Carrier) -> *Lwt
+    loop
+        val h = v.ring_head.load()
+        val t = v.ring_tail.load()
+        if t == h then return null
+        val got = atomic_load(&v.ring[usize(h % RingSize)], SeqCst)
+        if v.ring_head.cas(h, h +% 1) == h
+            _ = steals.add(1)
+            return lwt_at(got)
+
+/** For the runtime's own tests: 1 has `make_ready` pause before it counts the thread, which widens the
+ * moment in which a wake not yet counted would be missed by a look for a deadlock. */
 var ready_pause: Atomic[u32] = Atomic(0)
 
-/** For the runtime's own tests: has `make_ready` pause, or no longer pause, before it takes `sched`. */
+/** For the runtime's own tests: has `make_ready` pause, or no longer pause, before it counts. */
 set_ready_pause(on: bool)
     ready_pause.store(if on then 1 else 0)
 
@@ -286,20 +640,237 @@ private pause_micros(us: long)
     val until = now_micros() + us
     while now_micros() < until do ()
 
-// Under `sched`, with a thread ready: wakes an idle worker, or counts one more toward the target,
-// waking a spare or answering `true` for the caller to start a new worker once it has let `sched` go.
-private more_hands() -> bool
-    if idle > 0
-        work.notify_one()
-        return false
-    if target == 0 then target = usize(processors())
-    if active >= target then return false
-    active += 1
-    if spares > 0
-        spare_calls += 1
-        spare_call.notify_one()
-        return false
+/** How many times a thread tries for `sched` before it sleeps for it, where it wants it only to link
+ * or unlink a thread on the shared queue. */
+private const QueueSpins: u32 = 64
+
+// Takes `sched` for a few instructions' work on the shared queue. The lock is held as briefly by
+// nearly every thread that takes it, so one that finds it busy tries again a few times before it
+// sleeps: a sleep and the wake that ends it cost far more than the wait they spare.
+private lock_queue() = lock_briefly(&sched)
+
+// Takes `m` as `lock_queue` takes `sched`: `roster` is held as briefly, by every thread that starts or ends.
+private lock_briefly(m: *Mutex[unit])
+    var tries: u32 = 0
+    while tries < QueueSpins
+        m.try_lock_raw() match
+            Some(_) -> return
+            None -> ()
+        spin_hint()
+        tries += 1
+    m.lock_raw()
+
+// Puts `p` at the back of the shared queue.
+private put_shared(p: *Lwt)
+    p.next = null
+    lock_queue()
+    if shared_tail == null then shared_head = p else shared_tail.next = p
+    shared_tail = p
+    _ = shared_len.add(1)
+    sched.unlock_raw()
+
+// On `k`'s own thread: puts `p` at the back of `k`'s ring. A full ring spills its older half, and
+// `p` after it, to the shared queue.
+private put_local(k: *Carrier, p: *Lwt)
+    loop
+        val h = k.ring_head.load()
+        val t = k.ring_tail.load()
+        if t -% h < RingSize
+            atomic_store(&k.ring[usize(t % RingSize)], usize(p), SeqCst)
+            k.ring_tail.store(t +% 1)
+            return
+        if spill(k, p, h) then return
+
+// On `k`'s own thread, its ring full from `h`: moves the older half of the ring, then `p`, to the
+// back of the shared queue, in order, unless a worker stole from the ring meanwhile.
+private spill(k: *Carrier, p: *Lwt, h: u32) -> bool
+    val n = RingSize / 2
+    var batch: [128]usize = [0usize; 128]
+    var i: u32 = 0
+    while i < n
+        batch[usize(i)] = atomic_load(&k.ring[usize((h +% i) % RingSize)], SeqCst)
+        i += 1
+    if k.ring_head.cas(h, h +% n) != h then return false
+    i = 0
+    while i + 1 < n
+        lwt_at(batch[usize(i)]).next = lwt_at(batch[usize(i + 1)])
+        i += 1
+    val first = lwt_at(batch[0])
+    val last = lwt_at(batch[usize(n - 1)])
+    last.next = p
+    p.next = null
+    lock_queue()
+    if shared_tail == null then shared_head = first else shared_tail.next = first
+    shared_tail = p
+    _ = shared_len.add(u64(n) + 1)
+    sched.unlock_raw()
+    _ = spills.add(u64(n) + 1)
     true
+
+// On `k`'s own thread: takes the oldest thread in `k`'s ring, or null.
+private take_local(k: *Carrier) -> *Lwt
+    loop
+        val h = k.ring_head.load()
+        val t = k.ring_tail.load()
+        if t == h then return null
+        val v = atomic_load(&k.ring[usize(h % RingSize)], SeqCst)
+        if k.ring_head.cas(h, h +% 1) == h then return lwt_at(v)
+
+// On `k`'s own thread: takes the oldest thread on the shared queue, or null, and with it into `k`'s
+// ring, where `more` and the ring is empty, `k`'s share of the rest, at most half a ring.
+private take_shared(k: *Carrier, more: bool) -> *Lwt
+    lock_queue()
+    val p = shared_head
+    if p == null
+        sched.unlock_raw()
+        return null
+    shared_head = p.next
+    var taken: u64 = 1
+    if more && k.ring_head.load() == k.ring_tail.load()
+        var want = (shared_len.load() - 1) / u64(target)
+        if want > u64(RingSize / 2) then want = u64(RingSize / 2)
+        var t = k.ring_tail.load()
+        while want > 0 && shared_head != null
+            val q = shared_head
+            shared_head = q.next
+            q.next = null
+            atomic_store(&k.ring[usize(t % RingSize)], usize(q), SeqCst)
+            t = t +% 1
+            want -= 1
+            taken += 1
+        k.ring_tail.store(t)
+    if shared_head == null then shared_tail = null
+    _ = shared_len.sub(taken)
+    sched.unlock_raw()
+    p.next = null
+    p
+
+// On `k`'s own thread, its ring empty: steals half of `v`'s ring, the older half, into `k`'s, and
+// answers one of the threads stolen, or null where `v`'s ring is empty.
+private steal_half(k: *Carrier, v: *Carrier) -> *Lwt
+    loop
+        val h = v.ring_head.load()
+        val t = v.ring_tail.load()
+        var n = t -% h
+        n = n - n / 2
+        if n == 0 then return null
+        // More than half a ring: the two counts were read on either side of a change.
+        if n > RingSize / 2 then continue
+        val mine = k.ring_tail.load()
+        var i: u32 = 0
+        while i < n
+            val moved = atomic_load(&v.ring[usize((h +% i) % RingSize)], SeqCst)
+            atomic_store(&k.ring[usize((mine +% i) % RingSize)], moved, SeqCst)
+            i += 1
+        if v.ring_head.cas(h, h +% n) == h
+            _ = steals.add(u64(n))
+            n -= 1
+            val got = atomic_load(&k.ring[usize((mine +% n) % RingSize)], SeqCst)
+            if n > 0 then k.ring_tail.store(mine +% n)
+            return lwt_at(got)
+
+// The next number of `k`'s own sequence, which chooses whom it steals from first.
+private next_choice(k: *Carrier) -> u64
+    var x = k.seed
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    k.seed = x
+    x
+
+// On `k`'s own thread, its ring empty: steals from the other workers' rings, starting at one chosen
+// at random, and, where `slots`, from their run-next slots once every ring is empty. Null where
+// nothing is found.
+private steal(k: *Carrier, slots: bool) -> *Lwt
+    val lent = carrier_at(lending.load())
+    if lent != null
+        val p = steal_half(k, lent)
+        if p != null then return p
+    val first = carrier_at(workers.load())
+    var n: u64 = 0
+    var v = first
+    while v != null
+        n += 1
+        v = v.worker_next
+    if n < 2 then return null
+    var skip = next_choice(k) % n
+    var start = first
+    while skip > 0
+        start = start.worker_next
+        skip -= 1
+    v = start
+    loop
+        if v != k
+            val p = steal_half(k, v)
+            if p != null then return p
+        v = if v.worker_next == null then first else v.worker_next
+        if v == start then break
+    if !slots then return null
+    loop
+        if v != k
+            val held = v.run_next.load()
+            if held != 0 && v.run_next.cas(held, 0) == held
+                _ = steals.add(1)
+                return lwt_at(held)
+        v = if v.worker_next == null then first else v.worker_next
+        if v == start then break
+    null
+
+// Whether a thread waits in any queue: the shared one, a worker's ring, or a run-next slot.
+private work_waits() -> bool
+    if shared_len.load() != 0 then return true
+    val lent = carrier_at(lending.load())
+    if lent != null && lent.ring_head.load() != lent.ring_tail.load() then return true
+    var v = carrier_at(workers.load())
+    while v != null
+        if v.ring_head.load() != v.ring_tail.load() || v.run_next.load() != 0 then return true
+        v = v.worker_next
+    false
+
+// Has one more worker look for work, unless one is spinning already: calls a sleeping worker, or
+// counts one more toward the target, calling a spare or starting a new worker. The worker called
+// is counted as spinning here, before it wakes, so the next thread made ready calls no other.
+//
+// No wake is lost. A worker going to sleep counts itself asleep and then looks at every queue; a
+// thread is put in its queue before this looks at the counts. So either this sees the sleeper, or
+// the sleeper sees the thread. And a spinning worker stops being counted before its last look, so
+// either this sees no spinner, or that look sees the thread.
+private call_worker()
+    if spinners.load() != 0 then return
+    if idle_count.load() == 0 && active.load() >= u64(target) then return
+    if spinners.cas(0, 1) != 0 then return
+    call_spinner()
+
+// With one spinner counted for it: gives the count to a sleeping worker, a spare, or a new worker,
+// or takes it back where there is none to call and the target is met.
+private call_spinner()
+    lock_queue()
+    val k = idle_workers
+    if k != null
+        idle_workers = k.idle_next
+        k.idle_next = null
+        _ = idle_count.sub(1)
+        k.called = true
+        sched.unlock_raw()
+        // The worker is woken with `sched` let go, so no thread waits for the queue behind the wake.
+        // It reads `called` under `sched`, so it sees the call whether or not it sleeps yet, and a
+        // worker is never given back, so its condition outlives the call.
+        k.call.notify_one()
+        _ = worker_calls.add(1)
+        return
+    if active.load() < u64(target)
+        _ = active.add(1)
+        _ = worker_calls.add(1)
+        if spares > 0
+            spare_calls += 1
+            spare_call.notify_one()
+            sched.unlock_raw()
+            return
+        sched.unlock_raw()
+        start_worker()
+        return
+    sched.unlock_raw()
+    _ = spinners.sub(1)
 
 // Starts a worker thread, and the monitor with the first.
 private start_worker()
@@ -326,75 +897,186 @@ private cannot_schedule() -> never
     trap()
 
 // A worker's life: it links its carrier where every collection retires its chunk, then runs ready
-// threads for as long as the program lasts.
+// threads for as long as the program lasts. It starts counted as spinning, by whoever started it.
 private work_loop(started: *Atomic[u64]) -> unit
     val k = new_carrier(true)
+    k.queues = true
+    k.spinning = true
+    k.seed = u64(now_micros()) * 2 + 1
     install_stack_guard()
     k.own_low = stack_guard_low()
     heap_lock.lock()
     link_carrier(k)
     heap_lock.unlock()
     sched.lock_raw()
-    k.worker_next = workers
-    workers = k
+    k.worker_next = carrier_at(workers.load())
+    workers.store(usize(k))
     sched.unlock_raw()
     _ = started.add(1)
-    var ended: *Lwt = null
-    var ran = false
     loop
-        val p = next_ready(k, ran, ended)
-        ran = true
-        ended = run_on(k, p, null)
+        val p = next_ready(k)
+        val ended = run_on(k, p, null)
+        if ended != null then retire(k, ended)
+
+// On `k`'s own thread: the thread `k` runs next from what it holds or the shared queue, or null. The
+// run-next slot comes first, and its thread runs on in the slice of the one that made it ready; once
+// the monitor has asked the worker to yield, the slice is spent, and the slot's thread goes to the
+// back of the ring instead, so threads that wake each other in turn never keep the ring waiting past
+// a slice. Every `SharedEvery` threads the shared queue comes first.
+private own_work(k: *Carrier) -> *Lwt
+    k.picks = k.picks +% 1
+    if k.picks % SharedEvery == 0
+        if shared_len.load() != 0
+            val p = take_shared(k, false)
+            if p != null then return p
+        val lent = carrier_at(lending.load())
+        if lent != null
+            val p = steal_one(lent)
+            if p != null then return p
+    if k.run_next.load() != 0
+        val held = k.run_next.swap(0)
+        if held != 0
+            if k.yield_wanted.load() == 0
+                k.inherits = true
+                _ = next_runs.add(1)
+                return lwt_at(held)
+            put_local(k, lwt_at(held))
+    val p = take_local(k)
+    if p != null then return p
+    // With its ring empty the worker takes from the main thread's ring and from the shared queue in
+    // turn where both hold threads, so the threads the main thread makes ready are not kept waiting
+    // by a shared queue that never empties, as it does not while more threads yield than there are
+    // workers.
+    val lent = carrier_at(lending.load())
+    if lent != null && lent.ring_head.load() != lent.ring_tail.load()
+        if shared_len.load() == 0 || k.picks % 2 == 0
+            val q = steal_half(k, lent)
+            if q != null then return q
+    if shared_len.load() != 0 then return take_shared(k, true)
+    null
 
 // The next thread for `k` to run, waiting while there is none. A worker the monitor released rejoins
-// the count here, or rests as a spare until it is called where the count is full. Where `ran`, the
-// worker is back from running a thread, `ended` where that thread ended: it is given back here. A
-// worker that leaves no thread running or ready has the main thread look for a deadlock, where it
-// waits.
-private next_ready(k: *Carrier, ran: bool, ended: *Lwt) -> *Lwt
-    sched.lock_raw()
-    if ended != null then forget_lwt(ended)
-    if ran
-        running_now -= 1
-        if running_now == 0 && ready_head == null && main_watching.load() != 0
-            sched.unlock_raw()
-            poke_main()
-            sched.lock_raw()
-    if ended != null
-        // Its storage goes once nothing can find it among the threads started.
-        sched.unlock_raw()
-        ended.me = None
-        sched.lock_raw()
+// the count here, or rests as a spare until it is called where the count is full. A worker with no
+// thread of its own spins, where few enough do: it looks at the shared queue and steals from the
+// other workers for a bounded number of rounds. Then it stops being counted as spinning, looks
+// everywhere once more, and sleeps until it is called. A worker that was spinning and found a thread
+// calls another where it was the last spinning, so workers wake one after another while work arrives.
+private next_ready(k: *Carrier) -> *Lwt
     loop
-        if k.released
-            k.released = false
-            if active < target
-                active += 1
-            else
-                spares += 1
-                while spare_calls == 0
-                    spare_call.wait(&sched)
-                spare_calls -= 1
-                spares -= 1
-        if ready_head != null
-            val p = ready_head
-            ready_head = p.next
-            if ready_head == null then ready_tail = null
-            p.next = null
-            running_now += 1
-            val start = if ready_head != null then more_hands() else false
-            sched.unlock_raw()
-            if start then start_worker()
+        if k.released then rejoin(k)
+        var p = own_work(k)
+        if p == null then p = search(k)
+        if p != null
+            if k.spinning
+                k.spinning = false
+                if spinners.sub(1) == 1 then call_worker()
             return p
-        idle += 1
-        work.wait(&sched)
-        idle -= 1
+        sleep_idle(k)
+
+// A worker the monitor released, back from its blocking call: it is counted again where the target is
+// not met, and otherwise hands what it holds to the shared queue and rests as a spare until called.
+private rejoin(k: *Carrier)
+    sched.lock_raw()
+    if !k.released
+        sched.unlock_raw()
+        return
+    k.released = false
+    if active.load() < u64(target)
+        _ = active.add(1)
+        sched.unlock_raw()
+        return
+    sched.unlock_raw()
+    hand_over(k)
+    // A spare may rest for the rest of the program, so the records it keeps go to the shared ones.
+    while k.records != null
+        val p = k.records
+        k.records = p.next
+        k.record_count -= 1
+        p.next = null
+        share_records(p, p, 1)
+    sched.lock_raw()
+    spares += 1
+    while spare_calls == 0
+        spare_call.wait(&sched)
+    spare_calls -= 1
+    spares -= 1
+    sched.unlock_raw()
+    // Whoever called the spare counted it as spinning.
+    k.spinning = true
+
+// On `k`'s own thread: moves every thread `k` holds to the shared queue, and has a worker look.
+private hand_over(k: *Carrier)
+    var any = false
+    val held = k.run_next.swap(0)
+    if held != 0
+        put_shared(lwt_at(held))
+        any = true
+    loop
+        val p = take_local(k)
+        if p == null then break
+        put_shared(p)
+        any = true
+    if any then call_worker()
+
+// On `k`'s own thread, with nothing of its own: spins for a thread, where few enough workers do, and
+// then looks once more, no longer counted as spinning. Null where there is nothing anywhere.
+private search(k: *Carrier) -> *Lwt
+    if !k.spinning && 2 * (spinners.load() + 1) <= u64(target)
+        k.spinning = true
+        _ = spinners.add(1)
+    if k.spinning
+        var round: u32 = 0
+        while round < SpinRounds
+            if shared_len.load() != 0
+                val p = take_shared(k, true)
+                if p != null then return p
+            val p = steal(k, false)
+            if p != null then return p
+            var pause: u32 = 0
+            while pause <= round * 4
+                spin_hint()
+                pause += 1
+            round += 1
+        val p = steal(k, true)
+        if p != null then return p
+        k.spinning = false
+        _ = spinners.sub(1)
+    if shared_len.load() != 0
+        val p = take_shared(k, true)
+        if p != null then return p
+    steal(k, true)
+
+// On `k`'s own thread, not spinning and with nothing found: sleeps until called, unless a thread waits
+// in some queue once `k` is counted asleep. A worker called wakes counted as spinning.
+private sleep_idle(k: *Carrier)
+    sched.lock_raw()
+    k.called = false
+    k.idle_next = idle_workers
+    idle_workers = k
+    _ = idle_count.add(1)
+    if work_waits()
+        // Still the newest asleep: nothing links or calls a worker but under `sched`.
+        idle_workers = k.idle_next
+        k.idle_next = null
+        _ = idle_count.sub(1)
+        sched.unlock_raw()
+        return
+    while !k.called
+        k.call.wait(&sched)
+    sched.unlock_raw()
+    k.spinning = true
+
+// A thread not pinned has parked or ended: it is live no longer. The worker that leaves no thread
+// live has the main thread look for a deadlock, where it waits.
+private thread_left()
+    if live.sub(1) == 1 && main_watching.load() != 0 then poke_main()
 
 // Runs `p` on `k` until it switches back, then does what it asked for, and answers `p` where it ended,
 // for the worker to give back, or null. The worker's own code never moves between threads, so it is
 // where the thread-local context is set: to `back` again once the thread has switched back, null on a
 // worker and the main thread's context on the main scheduler.
 private run_on(k: *Carrier, p: *Lwt, back: *Context) -> *Lwt
+    val counted = !p.pinned
     p.context.carrier = k
     p.phase.store(PhaseRunning)
     // The monitor trims a stack only while it sees the thread parked with its parking finished: once
@@ -403,11 +1085,13 @@ private run_on(k: *Carrier, p: *Lwt, back: *Context) -> *Lwt
     p.settled.store(0)
     p.runs.store(p.runs.load() + 1)
     while p.trimming.load() != 0 do spin_hint()
-    k.slice_start.store(now_micros())
+    // A thread from the run-next slot runs on in the slice of the thread that made it ready.
+    if k.inherits then k.inherits = false else k.slice_start.store(now_micros())
     k.yield_wanted.store(0)
     k.busy.store(1)
     if monitor_resting.load() != 0 then wake_monitor()
     set_current(&p.context)
+    if p.low == null then first_stack(k, p)
     use_stack_guard(p.low)
     fiber.switch(&k.home, &p.fiber)
     use_stack_guard(k.own_low)
@@ -419,7 +1103,7 @@ private run_on(k: *Carrier, p: *Lwt, back: *Context) -> *Lwt
         // Listed for the monitor to trim its stack before anything can wake it, so the thread cannot
         // have ended, and its storage gone, by the time it is on the list.
         p.settled.store(1)
-        if p.trim_listed.load() == 0 then list_for_trim(p)
+        if p.trim_listed.load() == 0 && !parked_shallow(p) then list_for_trim(p)
         // A thread already cancelled when it parks in a cancellable wait is made ready at once, its
         // wait ended as cancelled, with no timer set. Otherwise its timer is set before anything can
         // end the wait: under the guard of what it waits on, and, in a cancellable wait, under the
@@ -430,12 +1114,20 @@ private run_on(k: *Carrier, p: *Lwt, back: *Context) -> *Lwt
         k.after_guard = null
         k.after_waiter = null
         k.after_cancel = null
-        if cancelled then make_ready(p)
+        if cancelled
+            if counted then ready_from(k, p, false) else make_ready(p)
+        if counted then thread_left()
     elif after == AfterYield
-        make_ready(p)
+        if counted
+            // It stays live, and waits behind every thread on the shared queue.
+            p.phase.store(PhaseReady)
+            put_shared(p)
+            if k.ring_head.load() != k.ring_tail.load() then call_worker()
+        else make_ready(p)
     elif after == AfterEnd
         if p.trim_listed.load() != 0 then unlist_for_trim(p)
-        give_stack(p)
+        give_stack(k, p)
+        if counted then thread_left()
         return p
     null
 
@@ -502,11 +1194,7 @@ private run_main_ready() -> long
         sched.unlock_raw()
         val final = p == last
         val ended = run_on(main_carrier, p, &main_context)
-        if ended != null
-            sched.lock_raw()
-            forget_lwt(ended)
-            sched.unlock_raw()
-            ended.me = None
+        if ended != null then retire(main_carrier, ended)
         ran += 1
         if final then return ran
 
@@ -519,18 +1207,25 @@ lwt_entry(p: *Lwt) -> unit
     _ = run_cancellable(c, p.run, p.runner)
     lwt_finish(p)
 
-// Ends `p`: detaches its context, wakes its joiners, and switches away for the last time; its worker
-// gives its stack back. A join answers only once the thread's frames are no longer roots, so a joined
-// thread keeps nothing alive, neither its closure nor its joint. The joint is still touched after the
-// unlink, so both are done under the heap lock: no collection runs between them, and the joint, which
-// nothing may reach any more once its joiners have let go of it, outlives its last use.
+// Ends `p`: empties its context, wakes its joiners, and switches away for the last time; its worker
+// gives its stack back and keeps its record. A join answers only once the thread's context holds no
+// root, so a joined thread keeps nothing alive, neither its closure nor its joint nor its request
+// context. The context stays among the contexts, empty, for the next thread to start on the record,
+// so ending takes no heap lock. The joint is still touched once nothing of the thread's reaches it:
+// the thread is running until it has done with it, and a collection waits for every running thread,
+// so none comes between, and the joint, which nothing may reach any more once its joiners have let go
+// of it, outlives its last use.
 private lwt_finish(p: *Lwt)
     val c = &p.context
+    val joint = p.joint
+    c.top = null
+    c.request = null
+    c.trap_reason = null
+    c.defer_count = 0
+    p.run = null
+    p.joint = null
+    joint_finished(joint)
     mark_safe(c)
-    heap_lock.lock()
-    unlink(c)
-    joint_finished(p.joint)
-    heap_lock.unlock()
     cancel_finished(p)
     p.phase.store(PhaseEnding)
     val k = c.carrier
@@ -570,7 +1265,8 @@ answer_yield(c: *Context)
     settle_yield()
     yield_now(c)
 
-/** Puts the lightweight thread `ctx` belongs to at the back of the ready queue and runs the next. */
+/** Puts the lightweight thread `ctx` belongs to at the back of the shared queue, or of the main
+ * scheduler's where it is pinned, and runs the next. */
 yield_now(ctx: *Context)
     _ = yields.add(1)
     mark_safe(ctx)
@@ -583,13 +1279,11 @@ yield_now(ctx: *Context)
 // Lowers the `Yield` bit once no worker is asked to yield, so the other threads' polls stop calling
 // in. The monitor raises it again at its next tick where a thread still overruns.
 private settle_yield()
-    sched.lock_raw()
-    var k = workers
+    var k = carrier_at(workers.load())
     var wanted = false
     while k != null
         if k.yield_wanted.load() != 0 then wanted = true
         k = k.worker_next
-    sched.unlock_raw()
     if !wanted then _ = requested.and(~Yield)
 
 // One thread waiting: on a lock, a condition, a join or a time. It lives in the waiting thread's
@@ -970,9 +1664,7 @@ private monitor_loop(started: *Atomic[u64]) -> unit
         trim_parked()
 
 private any_busy() -> bool
-    sched.lock_raw()
-    var k = workers
-    sched.unlock_raw()
+    var k = carrier_at(workers.load())
     while k != null
         if k.busy.load() != 0 then return true
         k = k.worker_next
@@ -990,13 +1682,13 @@ private fire_timers(now: long)
         val l = w.lwt
         if w.state.cas(WaitPending, WaitTimedOut) == WaitPending then make_ready(l)
 
-// Asks each worker whose thread has overrun its slice while another is ready to yield, and releases
-// each worker that has stayed blocked for a whole tick while threads are ready.
+// Asks each worker whose thread has overrun its slice while another waits in a queue to yield,
+// releases each worker that has stayed blocked for a whole tick while threads wait, and has a worker
+// look where threads wait and none is spinning: a thread alone in a run-next slot, whose waker
+// computes on, is found this way.
 private oversee(now: long)
-    sched.lock_raw()
-    val first = workers
-    val waiting = ready_head != null
-    sched.unlock_raw()
+    val first = carrier_at(workers.load())
+    val waiting = work_waits()
     val stopping = stop_requested()
     var wanted = false
     var k = first
@@ -1013,52 +1705,104 @@ private oversee(now: long)
         k.seen_blocks = b
         k = k.worker_next
     if wanted then _ = requested.or(Yield) else _ = requested.and(~Yield)
+    if waiting && !stopping then call_worker()
 
 // Stops counting `k`, held by a blocking call, against the target, and has another worker take the
-// ready threads.
+// threads that wait: what `k` holds in its ring and its run-next slot is stolen by it.
 private release_worker(k: *Carrier)
     sched.lock_raw()
-    var start = false
+    var freed = false
     if !k.released
         k.released = true
-        active -= 1
+        _ = active.sub(1)
         _ = releases.add(1)
-        if ready_head != null then start = more_hands()
+        freed = true
     sched.unlock_raw()
-    if start then start_worker()
+    if freed then call_worker()
 
 // The default stacks of threads that have ended, kept for the next threads to start, so a program
-// that starts many short threads maps a stack only now and then.
+// that starts many short threads maps a stack only now and then. Each worker keeps a few of its own,
+// which its own thread alone touches: a thread started by a lightweight thread takes one from the
+// worker it runs on with no lock. The rest, and the stacks of threads started from anywhere else,
+// are shared under `stack_lock`.
 private var stack_lock: SleepLock = SleepLock.new()
 private var spare_stacks: Buf[&fiber.Stack] = buf()
-private const SpareStacks: usize = 64
+/** How many threads have started on a stack kept by the worker that started them. */
+var worker_stacks_taken: Atomic[u64] = Atomic(0)
 
-/** A stack of at least `size` bytes, or `None` where the system refuses one. */
-take_stack(size: usize) -> Option[&fiber.Stack]
-    stack_lock.lock()
-    var i = spare_stacks.len()
+// Takes from `kept` a stack that fits `size`: at least that, and under twice it.
+private take_fitting(kept: *Buf[&fiber.Stack], size: usize) -> Option[&fiber.Stack]
+    var i = kept.len()
     while i > 0
         i -= 1
-        if spare_stacks[i].len() >= size && spare_stacks[i].len() < size * 2
-            val s = spare_stacks[i]
-            spare_stacks[i] = spare_stacks[spare_stacks.len() - 1]
-            _ = spare_stacks.pop()
-            stack_lock.unlock()
+        if kept[i].len() >= size && kept[i].len() < size * 2
+            val s = kept[i]
+            kept[i] = kept[kept.len() - 1]
+            _ = kept.pop()
             return Some(s)
+    None
+
+/** A stack of at least `size` bytes, or `None` where the system refuses one. */
+take_stack(size: usize) -> Option[&fiber.Stack] = stack_for(current_worker(), size)
+
+// A stack of at least `size` bytes for a thread on `k`'s own thread, or on a thread with no stacks
+// of its own where `k` is null.
+private stack_for(k: *Carrier, size: usize) -> Option[&fiber.Stack]
+    if k != null && k.queues
+        take_fitting(&k.stacks, size) match
+            Some(s) ->
+                _ = worker_stacks_taken.add(1)
+                return Some(s)
+            None -> ()
+    stack_lock.lock()
+    val kept = take_fitting(&spare_stacks, size)
     stack_lock.unlock()
+    kept match
+        Some(s) -> return Some(s)
+        None -> ()
     fiber.Stack.reserve(size) match
-        Ok(s) -> Some(s)
+        Ok(s) ->
+            _ = stacks_reserved.add(1)
+            mark_kept(s.high())
+            Some(s)
         Err(_) -> None
 
-// Keeps the stack of `p`, a thread that has ended, for another, while there are few kept. A stack's
-// count is not atomic, so once one is kept its count changes only under `stack_lock`: every handle
-// to it is let go before the lock is.
-// Its pages are given back first, all but the top `TrimKeep` bytes, so a kept stack holds no more than
-// a fresh one soon will, whatever depth its last thread reached.
-private give_stack(p: *Lwt)
+// Gives `p`, about to run for the first time on `k`, its stack and the fiber that begins on it. A
+// thread has no stack until a worker first runs it, so threads started faster than they are run wait
+// as their records alone, and the stack usually comes from the worker's own, with no lock. Where the
+// system refuses a stack the program stops at once: no thread is left to report it from.
+private first_stack(k: *Carrier, p: *Lwt)
+    val st = stack_for(k, p.stack_size) match
+        Some(st) -> st
+        None ->
+            eprints("avin: cannot start a thread: the system refused one\n")
+            trap()
+    // A stack kept from an ended thread may be larger than this one asked for, so its own bounds,
+    // not the size asked for, say where it ends.
+    p.low = st.low()
+    p.fiber = fiber.Context.start(st, &lwt_entry, p)
+    p.kept = kept_base(st.high())
+    p.stack = Some(st)
+
+// Keeps the stack of `p`, a thread that has ended on `k`, for another: among `k`'s own while those
+// are few, else among the shared ones while those are few. A stack's count is not atomic, so once one
+// is kept its count changes only on its worker's thread or under `stack_lock`: every handle to it is
+// let go before the next thread can reach it.
+// Its pages are given back first, all below its marker words, so a kept stack holds no more than
+// a fresh one soon will, whatever depth its last thread reached; a stack whose marker words are whole
+// was never used below them, and is kept as it is, with no call to the system.
+private give_stack(k: *Carrier, p: *Lwt)
     p.stack match
-        Some(s) -> release_stack(s.low(), s.high())
+        Some(s) -> if !kept_intact(s.high())
+            release_below(s.low(), s.high(), usize(s.high()) - kept_base(s.high()))
+            mark_kept(s.high())
         None -> ()
+    if k.queues && k.stacks.len() < WorkerStacks
+        p.stack match
+            Some(s) -> k.stacks.push(s)
+            None -> ()
+        p.stack = None
+        return
     stack_lock.lock()
     keep_stack(p)
     stack_lock.unlock()
@@ -1109,14 +1853,87 @@ var refuse_stack_releases: Atomic[u32] = Atomic(0)
 extern "avin_rt_stack_release" c_release_stack(low: *u8, top: *u8, keep: usize) -> i32
 extern "avin_rt_stack_here" stack_here() -> *u8
 
+// The marker words. Giving pages back is a call to the system, and most threads never use their
+// stacks below the bytes a trim keeps. So `MarkWords` words at the low edge of the kept bytes are
+// written with `Mark` whenever a stack is new or has just been trimmed: frames that reach below the
+// kept bytes are laid through those words and change them, and while every one still reads `Mark`
+// the pages below hold nothing, and the trim is skipped. Frames that pass all of them without a
+// write, a single frame with a buffer wider than the words that it never fills, leave pages
+// committed that a trim would have given back: a saving missed, never a fault.
+private const MarkWords: usize = 32
+private const Mark: usize = 0x6b65707462656c6f
+
+/** How many times a parked thread has been listed for the monitor to trim. */
+var trim_listings: Atomic[u64] = Atomic(0)
+/** How many stacks have been reserved from the system. */
+var stacks_reserved: Atomic[u64] = Atomic(0)
+
+/** How many trims of a stack the marker words have saved. */
+var trims_skipped: Atomic[u64] = Atomic(0)
+
+// Writes the marker words from `base` up.
+private mark_at(base: usize)
+    for i in 0..<MarkWords
+        val w: *usize = ptr_cast(base + i * 8)
+        *w = Mark
+
+// Whether the marker words from `base` up are as `mark_at` wrote them.
+private intact_at(base: usize) -> bool
+    if !marks_at(base) then return false
+    _ = trims_skipped.add(1)
+    true
+
+private marks_at(base: usize) -> bool
+    for i in 0..<MarkWords
+        val w: *usize = ptr_cast(base + i * 8)
+        if *w != Mark
+            return false
+    true
+
+// Whether `p`, which has just parked, stands within the kept pages of a stack it has never used
+// below them: nothing of it could be given back, so it is not listed for the monitor at all, and a
+// thread that only passes values back and forth parks with no lock taken.
+private parked_shallow(p: *Lwt) -> bool =
+    p.kept != 0 && usize(p.park_top) >= p.kept + MarkWords * 8 && marks_at(p.kept)
+
+/** Where the marker words of a whole stack whose top is `top` are: the low edge of the pages kept
+ * for it, which begin at the first page boundary at or above `TrimKeep` below the top. A stack's top
+ * is a little under a page boundary, so the bytes `TrimKeep` below it are in another page than the
+ * same count of pages would suggest: words written there would commit a page for every new stack
+ * that its thread may never use. Where a page is wider than `TrimKeep` and the boundary is past the
+ * top, the words are `TrimKeep` below the top, in the top page. */
+kept_base(top: *u8) -> usize
+    val t = usize(top) / 8 * 8
+    val edge = (t - TrimKeep + page_size - 1) / page_size * page_size
+    if edge + MarkWords * 8 <= t then edge else t - TrimKeep
+
+private mark_kept(top: *u8)
+    mark_at(kept_base(top))
+
+private kept_intact(top: *u8) -> bool = intact_at(kept_base(top))
+
+/** How far below where a parked thread's stack stands its marker words are written: room for the
+ * calls the thread makes on its way back to the same wait. */
+private const ParkMargin: usize = 4096
+
+// Where the marker words of a thread parked at `top` go: `ParkMargin` below it, or 0 where that is
+// in the page below the one `top` is in, which marking would commit.
+private park_mark(top: *u8) -> usize
+    val base = usize(top) / 8 * 8 - ParkMargin
+    if base / page_size == (usize(top) - 1) / page_size then base else 0
+
 // Gives back the pages of the stack from `low` to `TrimKeep` below `top`. A refusal is counted and
 // otherwise ignored: the pages stay committed, and trimming is only a saving.
-private release_stack(low: *u8, top: *u8)
-    val refused = if refuse_stack_releases.load() != 0 then true else c_release_stack(low, top, TrimKeep) != 0
+private release_stack(low: *u8, top: *u8) = release_below(low, top, TrimKeep)
+
+// Gives back the pages of the stack from `low` to `keep` below `top`, counting a refusal.
+private release_below(low: *u8, top: *u8, keep: usize)
+    val refused = if refuse_stack_releases.load() != 0 then true else c_release_stack(low, top, keep) != 0
     if refused then _ = stack_releases_refused.add(1)
 
 // Puts `p`, parked and not listed, at the back of the list, and wakes the monitor if it rests.
 private list_for_trim(p: *Lwt)
+    _ = trim_listings.add(1)
     trim_lock.lock()
     append_trim(p)
     p.trim_listed.store(1)
@@ -1183,7 +2000,14 @@ private trim_parked()
     trim_lock.unlock()
     for i in 0..<trim_batch.len()
         val q = trim_batch[i]
-        release_stack(q.low, q.park_top)
-        _ = stacks_trimmed.add(1)
+        // A thread parked where it was last trimmed, its marker words whole, has used nothing below
+        // them since.
+        val again = q.trim_mark != 0 && q.park_top == q.trim_top && intact_at(q.trim_mark)
+        if !again
+            release_stack(q.low, q.park_top)
+            q.trim_top = q.park_top
+            q.trim_mark = park_mark(q.park_top)
+            if q.trim_mark != 0 then mark_at(q.trim_mark)
+            _ = stacks_trimmed.add(1)
         q.trimming.store(0)
     trim_batch.clear()

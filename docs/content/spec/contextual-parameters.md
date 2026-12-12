@@ -186,18 +186,87 @@ its module because it can only add a method a call names; a given changes what a
   is resolved, and a given it fills a call with is captured as any value it reads is.
 - **A lambda's parameters after `using` are givens in its body**: `db.transaction(using tx ->
   insert(row))`, `(a, using tx: Transaction) -> …`, and as a trailing lambda,
-  `db.transaction using tx ->` with its body indented below. They are positional parameters of the function value all the same: the lambda's
-  type is `(Transaction) -> unit`, and whoever calls it passes the transaction.
-- **A function type has no `using` section**, as it has no names and no defaults: a function value is
-  called with positional arguments only, all of them.
+  `db.transaction using tx ->` with its body indented below. Where no
+  [contextual function type](#contextual-function-types) is expected they are positional parameters
+  of the function value all the same: the lambda's type is `(Transaction) -> unit`, and whoever calls
+  it passes the transaction.
 - **A function or method taken as a value has its section filled where it is taken**:
   `rows.foreach(insert)` with a given `tx` in scope is `rows.foreach(row -> insert(row))`, the
   transaction captured there. Where none is in scope it is the error a call would be. The value's
-  type is the parameters before the section, `(Row) -> unit` for `insert`, so a value never takes the
-  section explicitly; a lambda does, `(row, tx) -> insert(row, tx = tx)`. A contextual parameter no
-  given fills takes its default at each call of the value, as the lambda would. A method whose
-  parameters are all in its section is called with `()`, so `s.current` is its value only where a
-  function type is expected.
+  type is the parameters before the section, `(Row) -> unit` for `insert`; a lambda passes the
+  section explicitly, `(row, tx) -> insert(row, tx = tx)`. A contextual parameter no given fills
+  takes its default at each call of the value, as the lambda would. A method whose parameters are all
+  in its section is called with `()`, so `s.current` is its value only where a function type is
+  expected. Where a contextual function type with a section as long as its own is expected, the value
+  keeps its section instead (below).
+
+## Contextual function types
+
+A function type may end with a `using` section of its own, as a parameter list does: `(using Tx) -> R`
+takes a `Tx` from the givens where it is called, `(Row, using Tx) -> unit` a `Row` by position and
+then a `Tx`, and `(using Tx, Log) -> R` two. `using` marks every parameter after it, and holds only
+types: a function type has no names and no defaults. `@sendable (using Tx) -> R` is one too.
+
+```text
+transaction[R](db: Db, body: (using Tx) -> R) -> R
+  given tx = db.begin()
+  val result = body()
+  tx.commit()
+  result
+
+saveAll(db: Db, rows: Vector[Row])
+  transaction(db)
+    for row in rows do insert(row)
+    log("saved ${rows.size}")
+```
+
+- **An expression written where a function type whose parameters are all contextual is expected is
+  the body of a lambda**, whose contextual parameters are givens in it, at the level of a lambda's
+  `using` parameters. The indented block after `transaction(db)` is that body, so is an expression in
+  the call's parentheses, `transaction(db, insert(row))`, a declared value's
+  (`val job: (using Tx) -> int = count()`) and a `return`'s. A lambda is not one, and checks as
+  itself, so `() -> f` at `(using Tx) -> R` is the lambda of no positional parameters, yielding `f`.
+  Nor is a name, a member or a type application that is a function value (`body`, `self.handler`,
+  `insert`, `s.current`): it is passed as it is, and one of another function type is an error naming
+  both types. Any other name is the body: `transaction(db, rows)` yields `rows`. A call is always the
+  body, whatever it yields: `transaction(db, makeBody())` yields the function `makeBody()` returns,
+  which is passed on instead by naming it, `val body = makeBody()` and then `transaction(db, body)`.
+- **A lambda written with only the parameters before the section takes the section's as givens**:
+  with `eachRow(db: Db, body: (Row, using Tx) -> unit)`, `eachRow(db) row ->` with its body indented
+  below, or `eachRow(db, row -> insert(row))`. A lambda may also write the section's parameters, after
+  `using`, to name them: `using tx ->`, `(row, using tx) ->`. A parameter written for a contextual one
+  without `using` is an error, and so is a lambda of any other number of parameters.
+- **The block is a lambda's body, with a lambda's rules**: `return` leaves it with its value, `?`
+  leaves it with the failure, and `break` and `continue` do not leave it. Writing `using tx ->` before
+  it or not changes nothing but whether the given has a name.
+- **A call of a value of the type fills the section as a call of a function with a `using` section
+  does**, from the given in the nearest scope that fits each parameter (above), resolved where the
+  call is written. `body()` in `transaction` passes its `tx`. A function type has no defaults, so a
+  call no given answers is an error, and so are two givens at the nearest level. The section is passed
+  explicitly with `using` before its arguments, all of them in order: `body(using tx)`,
+  `each(row, using tx, log)`. `using` before a declared function's arguments is an error: those are
+  passed by name, `tx = …`.
+- **A function or method taken as a value keeps its section where a contextual function type is
+  expected** whose positional parameters and section are as many as its own: with
+  `insert(row: Row, using tx: Tx)`, `val f: (Row, using Tx) -> unit = insert` takes the transaction
+  at each call of `f`, not where `f` is made. The value's contextual parameters are then held to the
+  expected ones as any parameters are, and their defaults are not used: a call of the value has no
+  defaults to fall back on.
+- **Modes are part of the type.** `(using Tx) -> R` and `(Tx) -> R` are different types, as `(-> T)`
+  and `(T)` are: a value of one is never one of the other, so a function taking a `Tx` by position
+  is passed where a contextual one is expected as a lambda, `using tx -> f(tx)`. A contextual
+  parameter varies as a positional one does: a `(using Logger) -> R` is a `(using FileLogger) -> R`.
+- **Each contextual parameter of a function type is held to the rules of a `using` parameter's type**:
+  a type a given may have, naming no type parameter, and not by-name. So `(using int) -> R`,
+  `(using Codec[T]) -> R` in a generic function or class and `(using -> Tx) -> R` are errors. The
+  result and the positional parameters may name type parameters as any function type's do, so
+  `transaction[R](body: (using Tx) -> R) -> R` is generic in what the block yields, and each instance
+  resolves the block's calls where the block is written.
+- **The type is a function type** for everything else: a given or a contextual parameter is not of
+  one, `[T: Ord]` is not met by one, and a value of it is captured, stored and sent as any function
+  value is. A lambda made where a `@sendable` contextual function type is expected is held to the
+  rules for one; its contextual parameters are its own parameters, not captures, so they are checked
+  where the value is called, as an argument is.
 
 ## Generic code
 
@@ -233,6 +302,14 @@ Each error is at the place a reader would change, and says what to write:
   type is fixed where its function is declared, and what `T` needs is a bound: `[T: Codec]`".
 - *a built-in type*: "a given is of a class, object, trait or data type: `int` would be given
   wherever an `int` is asked for; give it a type of its own (`data Retries(count: int)`)".
+- *no given for a function value*: "this `(using Tx) -> int` needs a `Tx` for its `using` section,
+  and no given of that type is in scope: declare one (`given … = …`), take one as `using`, import one,
+  or pass one after `using`, as in `(using …)`".
+- *a lambda's parameter for a contextual one*: "`tx` stands for the contextual `Tx` of
+  `(using Tx) -> int`: write it after `using`, as in `using tx ->`, or leave it out, and the body finds
+  the `Tx` as a given".
+- *`using` at a declared function*: "`using` before an argument passes the contextual parameters of a
+  function value; `insert` passes each of its `using` section by name: `tx = …`".
 
 ## Why it is sound
 
@@ -272,6 +349,15 @@ reason for each.
   that reads it captures it, and the thread, task and actor checks see that capture as any other. A
   non-sendable given cannot reach another thread through a contextual parameter, and a `var` is
   never a given, so no box is shared by accident.
+- **Contextual function types keep every rule above.** A contextual parameter of a function type is
+  held to a `using` parameter's types, so it names no type parameter and is nominal; a call of the
+  value fills it by the same lexical walk, where the call is written; and the block made at the type
+  resolves its own calls where it is written, its section a level of its own between its body and
+  the scope around it, so an inner block's `Tx` hides an outer one and nothing of the caller's scope
+  leaks in. The block's section is its parameters, passed by the one call that runs it, so a thread,
+  task or actor sees a contextual value only as an argument or a capture, which the sharing rules
+  check. The mode is part of the type, so no value becomes contextual, or stops being so, by being
+  passed.
 - **Visible where it acts.** A file sees another module's given only by naming it in its imports, so
   adding a given to a library module cannot change what any existing call in another file
   receives; at worst a newly named import makes a call ambiguous, which is an error, not a silent
@@ -284,7 +370,11 @@ written argument; a given is a `val`. **At compile time, little and bounded:** e
 parameter at a call looks through the levels above, usually a handful, each holding a few givens,
 and tests each with the conformance the checker already decides for arguments. Nothing is searched
 recursively, no instance is made to find a given, and no choice is retried, since a given has no
-type parameters and no contextual parameters of its own to resolve.
+type parameters and no contextual parameters of its own to resolve. A value of a contextual function
+type is a closure as any function value is, and its section is passed as arguments; a block made at
+the type is a lambda, which allocates as one does when it captures, and nothing when it does not. A
+name written where such a type is expected is checked once more, with nothing reported, to tell a
+function value from a block's body.
 
 ## What this does not do
 
@@ -293,5 +383,8 @@ type parameters and no contextual parameters of its own to resolve.
 - **No givens that are functions**, built from other givens on demand, and no chains of them: a given
   computed from others is declared with a value that uses them, `given reqLog = log.child(id)`.
 - **No generic givens and no givens for bounds** (above).
-- **No contextual function types**: a function value's type is its positional parameters.
+- **No context that a function value finds by itself**: a value of a
+  [contextual function type](#contextual-function-types) receives its section from the call, which
+  resolves it where the call is written; a block made at the type sees the givens of the scope it is
+  written in and its own section, nothing of the caller's beyond what the call passes.
 - **No dynamically scoped context**: what a call receives is decided where it is written.

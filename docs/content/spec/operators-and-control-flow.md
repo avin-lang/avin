@@ -491,7 +491,10 @@ A [by-name](/spec/by-name/) parameter (`body: -> T`) takes the block as its dela
 evaluated at each read of the parameter and not at the call, so `retry(3)` runs `fetch(url)` as many
 times as `retry` reads `body`. A function parameter takes a lambda whose body is the block: its
 parameters end the call's line before `->`, one name (`f ->`) or a parenthesized list
-(`(x, y) ->`, `(x: int) ->`), as an ordinary lambda's would be written.
+(`(x, y) ->`, `(x: int) ->`), as an ordinary lambda's would be written. A parameter of a
+[contextual function type](/spec/contextual-parameters/#contextual-function-types) takes a block
+with no parameters written as a lambda's body, its `using` section givens in it (`transaction(db)`
+and a block, for `(using Tx) -> R`), and one with only the positional parameters written likewise.
 
 A callee with no other arguments is written without parentheses: a name, a member or a type
 application, then the block, or one parameter name and `->`:
