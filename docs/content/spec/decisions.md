@@ -15904,7 +15904,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   less one parked threads to help, and a thread waiting out a stop (at a safepoint poll, or on finding
   the heap lock held by a collection) marks until the mark is done, then waits for the resume as
   before. The collector waits for every helper to leave before the world resumes. A collection with
-  nobody stopped marks alone with plain stores, whatever the setting. A thread with under 16 KiB of
+  nobody stopped marks alone with plain stores, whatever the setting, and so does one whose heap held
+  under 8 MiB at the last collection (`ParallelFloor`): such a mark takes well under a millisecond,
+  which waking helpers only lengthens. Without the floor a program under `AVIN_GC_STRESS=1`, which
+  collects at every allocation, ran about a fifth slower (`net_read_carriers`: 47 s to 55–65 s, past
+  the corpus's limit on a loaded machine); with it, as fast as before. A thread with under 16 KiB of
   stack left below it does not help. The setting: unset, 0 or not a number is the default; it is
   held to the processors, since gc's markers spin while they wait for work, and to 64; 1 marks on the
   collector alone. Eight because past it a mark gains little (gc's own bench: 100 MB, 15.9 ms at one

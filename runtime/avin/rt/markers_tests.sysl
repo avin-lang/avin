@@ -101,7 +101,7 @@ private var shared_root: Slot = Slot(Frame(null, 1), null)
 // Starts the holders around a shared chain rooted on `me`, runs `rounds` collections from `me` with
 // `n` markers, and answers how many of them a helper joined, checking after each that exactly the
 // chains are live. Ends with the holders joined and the heap empty.
-private collections_helped(me: *Context, n: usize, rounds: usize, by_lock: bool) -> usize
+private collections_helped(me: *Context, n: usize, rounds: usize, by_lock: bool, floor: usize = 0) -> usize
     push_slot(me, &shared_root)
     build_chain(me, &shared_root, Length, null, false)
     var threads: [4]Option[Thread] = [None; 4]
@@ -115,6 +115,7 @@ private collections_helped(me: *Context, n: usize, rounds: usize, by_lock: bool)
             _ = os_yield()
     val saved = markers
     markers = n
+    parallel_floor = floor
     val before = helped_marks
     for _ in 0..<rounds
         collect(me)
@@ -125,6 +126,7 @@ private collections_helped(me: *Context, n: usize, rounds: usize, by_lock: bool)
             assert(gc.markers_joined(&space) <= n)
     val helped = helped_marks - before
     markers = saved
+    parallel_floor = ParallelFloor
     for i in 0..<Holders
         holders[i].halt.store(1)
     enter_safe(me)
@@ -165,6 +167,33 @@ heap_lock_waiters_help_mark()
     assert(collections_helped(me, 5, 40, true) > 0)
     thread_detach(me)
 
+@test("a heap that held less than the floor at the last collection marks alone, threads parked or not")
+small_heaps_mark_alone()
+    val me = thread_attach()
+    // A floor of a tebibyte, which the five chains of 40000 cells never reach.
+    assert_eq(collections_helped(me, 5, 10, false, 1usize << 40), 0usize)
+    assert_eq(ParallelFloor, 8388608usize)
+    thread_detach(me)
+
+@test("the markers of a collection are the setting only with others stopped and the floor reached")
+markers_for_a_collection()
+    val saved = markers
+    markers = 6
+    assert_eq(parallel_floor, ParallelFloor)
+    assert_eq(markers_for(true, ParallelFloor), 6usize)
+    assert_eq(markers_for(true, ParallelFloor * 10), 6usize)
+    assert_eq(markers_for(true, ParallelFloor - 1), 1usize)
+    assert_eq(markers_for(true, 0), 1usize)
+    assert_eq(markers_for(false, ParallelFloor), 1usize)
+    assert_eq(markers_for(false, 0), 1usize)
+    parallel_floor = 0
+    assert_eq(markers_for(true, 0), 6usize)
+    assert_eq(markers_for(false, 0), 1usize)
+    parallel_floor = ParallelFloor
+    markers = 1
+    assert_eq(markers_for(true, ParallelFloor * 10), 1usize)
+    markers = saved
+
 @test("a collection with nobody stopped marks alone whatever the markers")
 nobody_stopped_marks_alone()
     val me = thread_attach()
@@ -172,12 +201,14 @@ nobody_stopped_marks_alone()
     build_chain(me, &shared_root, 1000, null, false)
     val saved = markers
     markers = 8
+    parallel_floor = 0
     val before = helped_marks
     collect(me)
     assert_eq(gc.markers_joined(&space), 0usize)
     assert_eq(helped_marks, before)
     assert_eq(gc.live(&space), 1000usize)
     markers = saved
+    parallel_floor = ParallelFloor
     pop_slot(me, &shared_root)
     collect(me)
     assert_eq(gc.live(&space), 0usize)
@@ -206,6 +237,7 @@ private build_under_stress(b: *Builder) -> unit
 private stress_with_markers(n: usize)
     val saved = markers
     markers = n
+    parallel_floor = 0
     stress = true
     builders_attached.store(0)
     var threads: [4]Option[Thread] = [None; 4]
@@ -219,6 +251,7 @@ private stress_with_markers(n: usize)
         assert(builders[i].ok, "a builder's chain lost cells")
     stress = false
     markers = saved
+    parallel_floor = ParallelFloor
     collect_now()
     assert_eq(gc.live(&space), 0usize)
 
