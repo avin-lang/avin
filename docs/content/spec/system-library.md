@@ -3991,6 +3991,8 @@ negative `timeout` traps.
 | `c.versions(min: TlsVersion, max: TlsVersion)`, `server.versions(min, max)` | The settings speaking the protocol versions from `min` to `max`, both included; `Tls12` to `Tls13` by default. A `min` newer than `max` traps. |
 | `protocols`, `minVersion`, `maxVersion` | The settings' fields, also parameters of `TlsClient(…)` and `TlsServer(…)` after their own, defaulted; one made directly with a name ALPN cannot carry, or `minVersion` newer than `maxVersion`, traps at its first connection. |
 | `s.protocol -> Option[string]`, `s.version -> TlsVersion` | The application protocol the two ends agreed on, `None` where one offered none or the server chose none, and the protocol version spoken; still known after `close` and `split`. |
+| `s.exportKeyingMaterial(label: string, context: Option[Array[byte]], length: int) -> Result[Array[byte], IoError]` | `length` bytes exported from the session's secrets for `label` and `context` (RFC 5705), the same at both ends of the connection; see [keying material](#keying-material-and-channel-binding). An empty label, a length below one or a context over 65535 bytes traps. |
+| `s.channelBinding() -> Result[Array[byte], IoError]` | The connection's RFC 9266 `tls-exporter` channel binding, 32 bytes, on a TLS 1.3 connection; an `Err` on a TLS 1.2 one. |
 | `TlsVersion`: `Tls12`, `Tls13`; `v.name` | A protocol version, its `name` and display `TLS 1.2` or `TLS 1.3`. Nothing older can be named. |
 | `trait TlsSource`, `source.current -> TlsServer` | Where a server's settings come from, asked as each connection's handshake begins. A `TlsServer` is its own, the same every time. |
 | `ReloadableTlsServer(initial: TlsServer)`, `r.reload(next: TlsServer)`, `r.reload(certificate, key) -> Result[unit, TlsError]` | Settings that may be replaced while a server runs, from any thread. Each connection keeps the settings it began with, so a reload changes the connections that follow and none already open. `reload(certificate, key)` keeps the protocols and versions; `Credentials`, the settings unchanged, where the two cannot be used together. |
@@ -4010,6 +4012,41 @@ ALPN. Where both do, the server chooses the first of its own the client offered,
 and where none is offered by both the handshake fails as `Handshake`, as RFC 7301 asks; where either
 offers none, or the server chooses none, the connection's `protocol` is `None` and it goes on.
 Names are compared byte for byte: `h2` is not `H2`, nor `h2c`.
+
+#### Keying material and channel binding
+
+**A connection exports keying material**: `exportKeyingMaterial(label, context, length)` derives
+`length` bytes from the TLS session's secrets (RFC 5705; RFC 8446 section 7.5). The client and the
+server of one connection derive the same bytes for the same label, context and length, and any other
+label, context or connection derives others, so a protocol run inside the connection can prove both
+ends hold the same session. Under TLS 1.3 no context (`None`) and an empty one derive the same bytes
+and the length is part of the derivation, so 16 bytes are not the start of 32; under TLS 1.2 `None`
+and `Some(empty)` derive different bytes, and the two ends must make the same choice, and a shorter
+export is the start of a longer one. The `Err` is an `IoError` of kind `Other` beginning `TLS:` where
+TLS refuses the export: under TLS 1.2 a label the protocol keeps for itself (`client finished`,
+`server finished`, `master secret`, `key expansion`, `extended master secret`), under TLS 1.3 more
+bytes than the cipher suite's hash derives, 255 times its length. A closed or split connection
+answers the error any other operation on it answers: export what is needed before `split`.
+
+**`channelBinding()` is RFC 9266's `tls-exporter`**: the 32 bytes exported for the label
+`EXPORTER-Channel-Binding` with no context, which SCRAM's `-PLUS` mechanisms bind an authentication
+to. RFC 9266 allows it under TLS 1.2 only where the handshake used the extended master secret (RFC
+7627), and a connection cannot confirm that it did, so only a TLS 1.3 connection answers one; a TLS
+1.2 connection answers an `Err` of kind `Other` beginning `TLS:`. A server that needs channel
+binding narrows its `versions` to TLS 1.3. The choices are [proposed](/spec/decisions/#proposed).
+
+```text
+import avin.io.IoError
+import avin.net.tls.{TlsError, TlsStream}
+
+main() -> Result[unit, TlsError | IoError]
+  val s = TlsStream.connect("example.com", 443)?
+  defer s.close()
+  val binding = s.channelBinding()?
+  val token = s.exportKeyingMaterial("EXPORTER-my-protocol", Some("session 1".utf8), 16)?
+  println(s"${binding.length} and ${token.length} bytes")
+  Ok(())
+```
 
 **Reloading a certificate.** A `ReloadableTlsServer` holds a server's settings and may be
 replaced while it serves, a renewed certificate for instance; `http.serve` takes one as its `tls`,

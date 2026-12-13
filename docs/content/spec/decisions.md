@@ -15954,6 +15954,35 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-13 (branch `tls-exporter`): **a TLS connection exports keying material, and
+  answers its `tls-exporter` channel binding on TLS 1.3 only** ([TLS](/spec/system-library/#keying-material-and-channel-binding)).
+  `TlsStream.exportKeyingMaterial(label: string, context: Option[Array[byte]], length: int) ->
+  Result[Array[byte], IoError]` is RFC 5705's exporter at either end, through the `openssl`
+  package's `export_keying_material` (OpenSSL's `SSL_export_keying_material`); `channelBinding() ->
+  Result[Array[byte], IoError]` is RFC 9266's 32 bytes for `EXPORTER-Channel-Binding` with no
+  context. TernDB's Avin client needs the binding for SCRAM-SHA-256-PLUS. *Shape*: the context is an
+  `Option` because RFC 5705 tells no context from an empty one under TLS 1.2 (OpenSSL's
+  `use_context`); bytes are `Array[byte]`, as `read` and `write` take and answer; the errors are
+  `IoError`s, `Other("TLS: …")` for TLS's refusal and the closed or split connection's error
+  otherwise, as for every operation after the handshake (a `TlsStream` exists only once its
+  handshake is done, so "before the handshake" cannot arise). An empty label, a length below one and
+  a context over 65535 bytes (RFC 5705's 16-bit length; OpenSSL would truncate it under TLS 1.2)
+  trap, being mistakes in the program, as an empty ALPN name does. *TLS 1.2*: the exporter itself
+  works there (RFC 5705 is a TLS 1.2 RFC), and OpenSSL refuses the labels TLS 1.2 keeps for itself.
+  The channel binding is refused under TLS 1.2: RFC 9266 allows it there only with the extended
+  master secret (RFC 7627), and the `openssl` package exposes no `SSL_get_extms_support`, so a
+  connection cannot confirm it; refusing is the only sound answer without it. *Alternatives
+  weighed*: answering the binding under TLS 1.2 unconditionally (OpenSSL 3 negotiates the extended
+  master secret by default, but a peer that does not would leave the binding open to a
+  triple-handshake attack, silently); a `Vector[byte]` result (the library's byte APIs take and
+  answer arrays); `TlsError` for the export's failures (that type says why a connection could not
+  be made); exporting from a split connection's halves (they are generic `StreamReader` and
+  `StreamWriter`s; export before splitting). The binding needed an `Array[byte]` out of a Sysl
+  `Buf[u8]`, which the binding chapter's collection rule promised and the shim refused (its table
+  named slices only); the shim now takes a `Buf[u8]` as a result, in an `Option` or `Result`, and as
+  a collection's elements ([bindings](/spec/sysl-bindings/)). **Review with the user**: admitting
+  TLS 1.2 with a confirmed extended master secret once the `openssl` package exposes it.
+
 - Proposed 2026-12-13 (branch `new-exe-name`): **a package's default executable goes to
   `.avin/bin/<package>` under the package's root.** `avin build` without `-o` wrote a package's
   executable as `./<package>` in the working directory, which from inside a package `avin new` made

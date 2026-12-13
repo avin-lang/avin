@@ -183,6 +183,8 @@ private class Engine
   protocol() -> Option[string]
   // The protocol version the handshake settled on, or `None` before it is done.
   version() -> Option[SslVersion]
+  // `length` bytes derived from the session's secrets for `label` and `context` (RFC 5705).
+  exportKeyingMaterial(label: string, context: Option[Array[byte]], length: long) -> Result[Array[byte], TlsFailure]
 
 @sysl("sh.sysl.openssl.client")
 private newClientContext() -> Result[ClientContext, TlsFailure]
@@ -268,6 +270,17 @@ private checkProtocols(protocols: Vector[string])
       fail(s"the application protocol name \"$p\" of ${p.byteLength} bytes: it is 1 to 255 bytes long")
     wire += 1 + p.byteLength
   if wire > 65535 then fail(s"application protocol names of $wire bytes in all: ALPN carries at most 65535")
+
+// Traps where an export of keying material is asked for with no label, a length below one, or a
+// context longer than the 65535 bytes RFC 5705 can carry.
+private checkExport(label: string, context: Option[Array[byte]], length: int)
+  if label.isEmpty then fail("keying material exported for an empty label: the label names what it is for")
+  if length < 1 then fail(s"keying material of $length bytes: an export is at least one byte long")
+  val bytes = context.map(c -> c.length).getOrElse(0)
+  if bytes > 65535 then fail(s"an export context of $bytes bytes: it is at most 65535 bytes long")
+
+// The label RFC 9266 gives `tls-exporter` channel binding.
+private val ChannelBindingLabel = "EXPORTER-Channel-Binding"
 
 // Traps where `min` is newer than `max`, which leaves no version to speak.
 private checkVersions(min: TlsVersion, max: TlsVersion)
@@ -519,6 +532,45 @@ class TlsStream private (
   version -> TlsVersion
     owner.held()
     if closed || halved then spoken.get else settledOn(engine.version())
+
+  // `length` bytes of keying material exported from the connection's TLS session for `label` and
+  // `context` (RFC 5705; RFC 8446 section 7.5). Both ends of one connection, client and server,
+  // derive the same bytes for the same label, context and length; another label, context or
+  // connection derives others. Under TLS 1.3 the length is part of the derivation, so a shorter
+  // export is not the start of a longer one; under TLS 1.2 it is.
+  // Under TLS 1.2 no context (`None`) and an empty one derive different bytes, so the two ends must
+  // make the same choice; TLS 1.3 treats them alike. The `Err` is an `IoError` of kind `Other`
+  // beginning `TLS:` where TLS refuses the export (under TLS 1.2 a label the protocol keeps for
+  // itself, such as `master secret`; under TLS 1.3 more bytes than the cipher suite's hash derives,
+  // 255 times its length), and the closed connection's error once it is closed or split. An empty
+  // label, a length below one or a context over 65535 bytes traps.
+  exportKeyingMaterial(label: string, context: Option[Array[byte]], length: int) -> Result[Array[byte], IoError]
+    owner.held()
+    checkExport(label, context, length)
+    if closed || halved then return Err(unusable("export keying material from", peer))
+    engine.exportKeyingMaterial(label, context, long(length)).mapErr(
+      f -> streamError(f, "export keying material from", peer)
+    )
+
+  // The connection's RFC 9266 `tls-exporter` channel binding: the 32 bytes exported for the label
+  // `EXPORTER-Channel-Binding` with no context, which an authentication run inside the connection
+  // (SCRAM's `-PLUS` mechanisms) binds itself to. Only a TLS 1.3 connection has one: RFC 9266 allows
+  // it under TLS 1.2 only with the extended master secret, which a connection cannot confirm, so a
+  // TLS 1.2 connection answers an `Err` of kind `Other` beginning `TLS:`, as a closed or split one
+  // answers the closed connection's error.
+  channelBinding() -> Result[Array[byte], IoError]
+    owner.held()
+    if closed || halved then return Err(unusable("take the channel binding of", peer))
+    val speaks = settledOn(engine.version())
+    if speaks != TlsVersion.Tls13
+      return Err(
+        IoError(
+          io.Other(s"TLS: tls-exporter channel binding needs TLS 1.3, and the connection speaks $speaks"),
+          "take the channel binding of",
+          peer
+        )
+      )
+    exportKeyingMaterial(ChannelBindingLabel, None, 32)
 
   // Keeps what the handshake settled, before the TLS state is released or handed to the halves.
   private keepSettled()
