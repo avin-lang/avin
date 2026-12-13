@@ -2116,7 +2116,36 @@ avin: no test matches `readsaword`
 
 A filter that selects only ignored tests selected them, and the run reports them and passes. With no
 filter, a program that has no tests reports `running 0 tests` and passes. `avin test` takes one
-filter; a second is refused with the usage, and an empty one (`""`) is no filter.
+filter; a second is refused with the usage, and an empty one (`""`) is no filter. A filter spelled as
+a source file's name, ending in `.avin` or `.lavin`, that selects nothing was most likely a path to a
+file that is not there, and the message says so: ``avin: no test matches `tests/word.avin`, and there
+is no file `tests/word.avin` ``.
+
+`avin test <path>` names a program as every command does, and a path inside a package is that
+package. So a source file of the package, or a directory holding some, narrows the run to the tests
+declared in it: the package is built whole, its `tests` directory one program with the rest, and only
+those tests run, the filter, when there is one, choosing among them. The first line names it:
+
+| run | first line |
+|---|---|
+| `avin test tests/words.avin` | `running 2 of 9 tests in tests/words.avin` |
+| `avin test tests/words.avin reads` | `running 1 of 9 tests in tests/words.avin` |
+| `avin test tests/plain` | `running 3 of 9 tests in tests/plain/` |
+| `avin test shapes/area.avin` | `running 1 of 9 tests in shapes/area.avin` |
+| `avin test .` from the package's directory, or `avin test` from anywhere in it | `running 9 tests` |
+
+A path in the package that holds none of its source files (`README.md`, `docs/`) is refused, nothing
+built, with status 1. A file or directory of source with no test in it fails as a filter that selects
+nothing does: ``avin: tests/helpers.avin holds none of the program's tests``; and a filter that
+selects none of its tests names both, ``avin: no test in tests/words.avin matches `area` ``. A file
+outside any package is a program of one file, whose every test runs.
+
+The files of the `tests` directory are one module, `tests`, as the files of any directory are one
+module, so their top-level names share one scope: a `val people` in one file and a function `people`
+in another are one name declared twice. The second is refused at its own place, naming the first's and
+saying why: ``error: `people` is already a function; first declared at tests/more.avin:3:1; the
+files of `tests/` are one module, `tests`, and share its top-level names, so the name is declared
+twice in it``.
 
 ### Asserting what the compiler refuses
 

@@ -15589,6 +15589,51 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   trait"; it now says the parents are separated by commas and shows `: A, B`, for a trait and a
   class. Test: `tests/reject/parents_joined_with_and.avin`.
 
+- Settled on the user's delegation 2026-12-13 (branch `test-file-args`): **`avin test <path>` with a
+  path inside a package runs only the tests in that file or directory, building the whole package,
+  and says so** ([tests](/spec/declarations/#tests)). A path inside a package already named the
+  package, so `avin test tests/x.avin` built and ran the whole suite, reporting `running 40 tests`
+  with no word that the file had been read as "this package"; reported by programs written in Avin
+  (fettle). Now a source file of the package (`.avin` or `.lavin`, in `tests/` or in the package's
+  own modules), or a directory holding some, selects the tests declared in it; the package is still
+  compiled whole, since the files of `tests/` are one program with it; the filter chooses among the
+  selected tests; and the first line reads `running 2 of 40 tests in tests/x.avin` (a directory ends
+  in `/`). The package's own directory, `.` from it, or no path at all, is the whole package as
+  before. A path inside the package that holds no source file of it (`README.md`, `docs/`) is refused
+  with status 1 before anything is built; a source file or directory with no test fails as a filter
+  that selects nothing does (`avin: tests/helpers.avin holds none of the program's tests`), and a
+  filter that selects none of the file's tests names both (``avin: no test in tests/x.avin matches
+  `f` ``). A path that does not exist is still the filter (the rule that tells a program from a filter
+  is unchanged); when it is spelled as a source file and selects nothing, the message adds `, and
+  there is no file `…``. Outside a package a file is a program of one file and runs every test it has,
+  as `avin run` runs it alone. Alternatives weighed: (1) a file selecting tests by passing its path as
+  a filter — a filter matches anywhere in a description, function name or path, so `tests/a.avin`
+  also selects a test whose description holds that text, and a path holding no source gets no error; (2) compiling only the
+  named file — the files of `tests/` are one module and may use each other's helpers, so a file alone
+  does not compile; (3) treating a file under the `tests` directory of a program with no manifest as
+  that program's — there is no manifest to say which directory is the root, and `avin run` of such a
+  file runs it alone. Tests: `runner_tests.sysl` (a file from outside and from inside the package and
+  from under it, before and after an option, both optimizations, `--prefix`, file plus filter, a
+  filter matching only elsewhere, `tests/`, `tests/plain/`, the package's directory, `.`, no path,
+  a literate file, a module file, a file with no tests, `README.md`, `docs/`, missing paths spelled
+  and not spelled as files, a file outside a package), `cli_tests.sysl` (the help).
+
+- Settled on the user's delegation 2026-12-13 (branch `test-file-args`): **a top-level name declared
+  in two files of one module says that the files share the module.** The files of a directory are
+  one module, and the `tests` directory stays one program and one module `tests`, so a `val people`
+  in one test file and a function `people` in another collide. The duplicate was already reported at
+  the second declaration naming the first's file and line; it now ends `; the files of `tests/` are
+  one module, `tests`, and share its top-level names, so the name is declared twice in it` (the
+  directory and module named for any module, `the files of the program's root directory are one
+  module and share its top-level names` for the root), for every kind of duplicate: value and
+  function, two values, two functions, two classes, two type aliases, two objects. A clash inside
+  one file says only where the first is. Alternatives weighed: making each test file a module of its
+  own (rejected: the decision that `tests/` is one program stays, and helpers are shared across its
+  files); saying it only for `tests/` (the cause is the same in every module). Tests:
+  `tests/programs/reject/dup_tests_files` (every kind, and `tests/plain/`),
+  `dup_value_values` (the root), `dup_nested_modules`, `tests_directory_tests.sysl` (both places
+  exactly, `check` and `test`, one file, no clash across modules).
+
 ## Proposed
 
 ## Open

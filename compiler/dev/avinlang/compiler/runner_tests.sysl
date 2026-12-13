@@ -3,7 +3,7 @@ module dev.avinlang.compiler
 
 import sh.sysl.parsing.source_of
 import sysl.buf.{Buf, buf}
-import sysl.fs.{canonicalize, exists, is_dir, make_dir_all, make_temp_dir, read_text, remove_dir_all, remove_file, write_text}
+import sysl.fs.{canonicalize, current_dir, exists, is_dir, make_dir_all, make_temp_dir, read_text, remove_dir_all, remove_file, set_current_dir, write_text}
 import sysl.process.Stdio
 
 // `avin run` and `avin test`, through the command line as a person types it, with the program's
@@ -20,6 +20,15 @@ private session(dir: string, args: []const string) -> Session = session_in(".", 
 
 // A session whose current directory, the program a command uses when it is given none, is `here`.
 private session_in(here: string, dir: string, args: []const string) -> Session = session_with(repository_toolchain(), here, dir, args)
+
+// A session run from the working directory `cwd`, as a person types a command there, so its relative
+// paths are read from `cwd`; the working directory is put back afterwards.
+private session_at(cwd: string, dir: string, args: []const string) -> Session
+    val tc = repository_toolchain()
+    val before = current_dir().unwrap()
+    set_current_dir(cwd).unwrap()
+    defer set_current_dir(before).unwrap()
+    session_with(tc, ".", dir, args)
 
 // A session with the toolchain `tc`.
 private session_with(tc: Toolchain, here: string, dir: string, args: []const string) -> Session
@@ -678,11 +687,14 @@ test_filter_by_function()
     matched_nothing(by_module, "names.squareArea")
 
 // A run whose filter selected no test: it fails with status 1, reports nothing on standard output,
-// and names the filter on standard error.
+// and names the filter on standard error, saying too that no file is there when the filter is spelled
+// as a source file's name.
 private matched_nothing(run: Session, filter: string)
     assert_eq(run.status, 1, s"$filter:\n${run.said}")
     assert_eq(run.said, "", filter)
-    assert_eq(run.noted, s"avin: no test matches `$filter`\n", filter)
+    val spelled = filter.ends_with(".avin") || filter.ends_with(".lavin")
+    val missing = if spelled then s", and there is no file `$filter`" else ""
+    assert_eq(run.noted, s"avin: no test matches `$filter`$missing\n", filter)
 
 @test("a filter found nowhere, or only in another case, runs no test, names the filter on standard error and exits 1")
 test_filter_matching_nothing()
@@ -1108,6 +1120,139 @@ usage_of_run_and_test()
     refused_usage(dir,["avin", "check", "x.avin", "-O2"])
     refused_usage(dir,["avin", "emit-llvm", "x.avin", "-o", "x.ll", "-O0"])
     refused_usage(dir,["avin", "build", "x.avin", "-O2", "-O0"])
+
+// The package `demo` in `dir`, as `avin new` makes it, with six tests: one in
+// `tests/demo_tests.avin`, two in `tests/other.avin`, one in `tests/plain/deep.avin`, one in the
+// literate `tests/notes.lavin` and one in the package's own module file `demo/extra.avin`; beside them
+// `tests/helpers.avin`, which holds no test, a `README.md` and a `docs` directory of no source.
+private write_scoped_package(dir: string) -> string
+    val root = dir + "/demo"
+    new_package(root, false).unwrap()
+    write_text(root + "/tests/other.avin", "module tests\n\n@test\noneOther()\n  assert(true)\n\n@test\ntwoOther()\n  assert(true)\n").unwrap()
+    make_dir_all(root + "/tests/plain").unwrap()
+    write_text(root + "/tests/plain/deep.avin", "module tests.plain\n\n@test\ndeepTest()\n  assert(true)\n").unwrap()
+    write_text(root + "/tests/notes.lavin", "A literate test file.\n\n    module tests\n\n    @test\n    literateTest()\n      assert(true)\n").unwrap()
+    write_text(root + "/tests/helpers.avin", "module tests\n\nhelperValue() -> int = 1\n").unwrap()
+    write_text(root + "/demo/extra.avin", "module demo\n\n@test\nextraInModule()\n  assert(true)\n").unwrap()
+    write_text(root + "/README.md", "# demo\n").unwrap()
+    make_dir_all(root + "/docs").unwrap()
+    write_text(root + "/docs/guide.md", "guide\n").unwrap()
+    root
+
+@test("avin test <file> in a package runs only that file's tests, builds the whole package, and names the file")
+test_file_in_a_package()
+    val dir = make_temp_dir("avin-scope").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = write_scoped_package(dir)
+    val named = session(dir, ["avin", "test", root + "/tests/other.avin"])
+    assert_eq(named.noted, "")
+    assert_eq(named.status, 0, named.said)
+    assert(named.said.starts_with("running 2 of 6 tests in tests/other.avin\n\ntests/other.avin\n  ok    oneOther  "), named.said)
+    assert(named.said.contains("\n  ok    twoOther  "), named.said)
+    assert(!named.said.contains("demo_tests"), named.said)
+    assert(named.said.contains("\n\n2 passed, 0 failed — "), named.said)
+    // Named from inside the package as a person types it, before or after an option, at -O0 and -O2.
+    for level in ["-O0", "-O2"]
+        val inside = session_at(root, dir, ["avin", "test", level, "tests/other.avin"])
+        assert_eq(inside.status, 0, inside.said)
+        assert(inside.said.starts_with("running 2 of 6 tests in tests/other.avin\n"), inside.said)
+        val after = session_at(root, dir, ["avin", "test", "tests/other.avin", level])
+        assert(after.said.starts_with("running 2 of 6 tests in tests/other.avin\n"), after.said)
+    // From a directory under the package, the path is still shown from the package's directory.
+    val below = session_at(root + "/tests", dir, ["avin", "test", "other.avin"])
+    assert(below.said.starts_with("running 2 of 6 tests in tests/other.avin\n"), below.said)
+    // `--prefix` keeps its form.
+    val prefixed = session(dir, ["avin", "test", root + "/tests/other.avin", "--prefix"])
+    assert(prefixed.said.contains("\ntests/other.avin:   ok    oneOther  "), prefixed.said)
+
+@test("avin test <file> takes a filter too, which chooses among that file's tests")
+test_file_and_filter()
+    val dir = make_temp_dir("avin-scope").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = write_scoped_package(dir)
+    val two = session(dir, ["avin", "test", root + "/tests/other.avin", "two"])
+    assert_eq(two.status, 0, two.said)
+    assert(two.said.starts_with("running 1 of 6 tests in tests/other.avin\n\ntests/other.avin\n  ok    twoOther  "), two.said)
+    // A filter that selects tests only in other files selects none here: the run fails, naming both.
+    val elsewhere = session(dir, ["avin", "test", root + "/tests/other.avin", "greets"])
+    assert_eq(elsewhere.status, 1)
+    assert_eq(elsewhere.said, "")
+    assert_eq(elsewhere.noted, "avin: no test in tests/other.avin matches `greets`\n")
+    // Without the file, the same filter selects its test.
+    assert_eq(session(dir, ["avin", "test", root, "greets"]).status, 0)
+
+@test("avin test <directory> in a package runs the tests of the files under it; the package's own directory runs all")
+test_directory_in_a_package()
+    val dir = make_temp_dir("avin-scope").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = write_scoped_package(dir)
+    val plain = session(dir, ["avin", "test", root + "/tests/plain"])
+    assert_eq(plain.status, 0, plain.said)
+    assert(plain.said.starts_with("running 1 of 6 tests in tests/plain/\n\ntests/plain/deep.avin\n  ok    deepTest  "), plain.said)
+    // The tests directory: every test but the one in the package's own module.
+    val tests = session(dir, ["avin", "test", root + "/tests"])
+    assert(tests.said.starts_with("running 5 of 6 tests in tests/\n"), tests.said)
+    assert(!tests.said.contains("extraInModule"), tests.said)
+    val inside = session_at(root, dir, ["avin", "test", "tests"])
+    assert(inside.said.starts_with("running 5 of 6 tests in tests/\n"), inside.said)
+    // The package's directory, by its path or as `.`, or no path at all, is the whole package.
+    assert(session(dir, ["avin", "test", root]).said.starts_with("running 6 tests\n"))
+    assert(session_at(root, dir, ["avin", "test", "."]).said.starts_with("running 6 tests\n"))
+    assert(session_in(root + "/tests", dir, ["avin", "test"]).said.starts_with("running 6 tests\n"))
+
+@test("avin test <file> runs a literate file's tests, and those of a module file of the package")
+test_file_literate_and_module()
+    val dir = make_temp_dir("avin-scope").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = write_scoped_package(dir)
+    val literate = session(dir, ["avin", "test", root + "/tests/notes.lavin"])
+    assert_eq(literate.status, 0, literate.said)
+    assert(literate.said.starts_with("running 1 of 6 tests in tests/notes.lavin\n\ntests/notes.lavin\n  ok    literateTest  "), literate.said)
+    val in_module = session(dir, ["avin", "test", root + "/demo/extra.avin"])
+    assert_eq(in_module.status, 0, in_module.said)
+    assert(in_module.said.starts_with("running 1 of 6 tests in demo/extra.avin\n\ndemo/extra.avin\n  ok    extraInModule  "), in_module.said)
+
+@test("avin test on a path in a package with no tests in it, or no source, fails and runs nothing")
+test_path_without_tests()
+    val dir = make_temp_dir("avin-scope").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = write_scoped_package(dir)
+    // A source file of the package with no test in it.
+    val helpers = session(dir, ["avin", "test", root + "/tests/helpers.avin"])
+    assert_eq(helpers.status, 1)
+    assert_eq(helpers.said, "")
+    assert_eq(helpers.noted, "avin: tests/helpers.avin holds none of the program's tests\n")
+    // A file of the package that is no source of it is refused before anything is built.
+    val readme = session(dir, ["avin", "test", root + "/README.md"])
+    assert_eq(readme.status, 1)
+    assert_eq(readme.said, "")
+    assert_eq(readme.noted, s"avin: $root/README.md is not a source file of the package at $root: `avin test <file>` runs the tests of one of the package's `.avin` or `.lavin` files\n")
+    val docs = session(dir, ["avin", "test", root + "/docs"])
+    assert_eq(docs.status, 1)
+    assert_eq(docs.said, "")
+    assert_eq(docs.noted, s"avin: $root/docs holds no source file of the package at $root, so it has no tests to run\n")
+    // A path that does not exist is the filter, which matches nothing and says no such file is there.
+    val missing = session_at(root, dir, ["avin", "test", "tests/nosuch.avin"])
+    matched_nothing(missing, "tests/nosuch.avin")
+    val missing_literate = session_at(root, dir, ["avin", "test", "nosuch.lavin"])
+    matched_nothing(missing_literate, "nosuch.lavin")
+    // A missing name that is not spelled as a source file says only that nothing matches.
+    matched_nothing(session_at(root, dir,["avin", "test", "tests/nosuch"]), "tests/nosuch")
+
+@test("avin test <file> outside a package runs that file as a program of one file, every test of it")
+test_file_outside_a_package()
+    val dir = make_temp_dir("avin-scope").unwrap()
+    defer _ = remove_dir_all(dir)
+    make_dir_all(dir + "/plain/tests").unwrap()
+    write_text(dir + "/plain/main.avin", "main() = 0\n\n@test\ninMain()\n  assert(true)\n").unwrap()
+    write_text(dir + "/plain/tests/t.avin", "module tests\n\n@test\nfirstInFile()\n  assert(true)\n\n@test\nsecondInFile()\n  assert(true)\n").unwrap()
+    val file = session(dir, ["avin", "test", dir + "/plain/tests/t.avin"])
+    assert_eq(file.status, 0, file.said)
+    assert(file.said.starts_with("running 2 tests\n\nt.avin\n"), file.said)
+    assert(!file.said.contains("inMain"), file.said)
+    // The directory with no manifest is the program, its tests directory with it.
+    val program = session(dir, ["avin", "test", dir + "/plain"])
+    assert(program.said.starts_with("running 3 tests\n"), program.said)
 
 private refused_usage(dir: string, args: []const string)
     val run = session(dir, args)
