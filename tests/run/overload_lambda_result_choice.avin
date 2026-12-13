@@ -1,0 +1,100 @@
+// expect: exit 0
+// A lambda's body takes part in choosing an overload: a candidate whose function result the body's
+// type does not fit is removed before the most specific candidate is chosen, so a router's generic
+// `get` takes a handler answering a string where the concrete `get`, wanting a `Response`, cannot.
+
+class ServerRequest(path: string)
+  pathText() -> string = path
+
+data Response(status: int, body: string)
+
+trait Input
+  static read(r: ServerRequest) -> Self
+
+impl Input for ServerRequest
+  static read(r: ServerRequest) -> ServerRequest = r
+
+impl Input for string
+  static read(r: ServerRequest) -> string = r.pathText()
+
+trait Reply
+  toReply() -> Response
+
+impl Reply for Response
+  toReply() -> Response = self
+
+impl Reply for string
+  toReply() -> Response = Response(200, self)
+
+impl Reply for int
+  toReply() -> Response = Response(self, "")
+
+type Handler = @sendable (ServerRequest) -> Response
+
+class Router
+  get(pattern: string, h: Handler) -> string = s"concrete ${h(ServerRequest(pattern)).body}"
+  get[A: Input, O: Reply](pattern: string, @sendable h: (A) -> O) -> string =
+    val r = h(A.read(ServerRequest(pattern))).toReply()
+    s"generic ${r.status} ${r.body}"
+
+router() -> Router = Router()
+
+// Two concrete candidates told apart only by the result of the function they take.
+on(h: (int) -> string) -> string = "to string"
+on(h: (int) -> int) -> string = "to int"
+
+// Free functions, not methods, with the same two shapes.
+serve(h: (ServerRequest) -> Response) -> string = "concrete"
+serve[A: Input, O: Reply](h: (A) -> O) -> string = "generic"
+
+// A generic result that is not a bare type parameter, so the body is tried against it.
+opt(h: (ServerRequest) -> Option[int]) -> string = "ints"
+opt[A, O](h: (A) -> Option[O]) -> string = "any"
+
+pick[T](x: T) -> T = x
+
+toResponse(r: ServerRequest) -> Response = Response(200, r.pathText())
+toText(r: ServerRequest) -> string = r.pathText()
+
+main()
+  // The report: the body is a string, which only the generic candidate's `O` takes.
+  println(router().get("/x", (r: ServerRequest) -> "x"))
+  // A body fitting both: the concrete candidate is the more specific, and wins.
+  println(router().get("/y", (r: ServerRequest) -> Response(201, "y")))
+  // A body whose type is decided only by inference inside it.
+  println(router().get("/z", (r: ServerRequest) -> pick("z")))
+  println(router().get("/z", (r: ServerRequest) -> pick(Response(202, "z"))))
+  // A block body.
+  println(router().get("/b", (r: ServerRequest) ->
+    val p = r.pathText()
+    s"$p!"
+  ))
+  println(router().get("/b", (r: ServerRequest) ->
+    val p = r.pathText()
+    Response(203, p)
+  ))
+  // A written parameter type the generic candidate reads its `A` from.
+  println(router().get("/s", (s: string) -> s.charCount))
+  // A lambda with no written parameter type: only the concrete candidate gives it a type, and its
+  // body fits it.
+  println(router().get("/u", r -> Response(204, r.pathText())))
+  // Two concrete candidates told apart by the body alone, written and unwritten parameter types.
+  println(on((x: int) -> "a"))
+  println(on((x: int) -> x + 1))
+  println(on(x -> "a"))
+  println(on(x -> x + 1))
+  // Free functions.
+  println(serve((r: ServerRequest) -> "free"))
+  println(serve((r: ServerRequest) -> Response(200, "free")))
+  // A body that traps is `Nothing`, which every result takes, so the concrete candidate wins.
+  println(serve((r: ServerRequest) -> fail("never called")))
+  println(opt((r: ServerRequest) -> Some("s")))
+  println(opt((r: ServerRequest) -> Some(1)))
+  // Overloaded calls nested in the bodies: each level's body is the call inside it.
+  println(serve((a: ServerRequest) -> serve((b: ServerRequest) -> serve((c: ServerRequest) -> "deep"))))
+  println(serve((a: ServerRequest) -> Response(200, serve((b: ServerRequest) -> Response(200, "deep")))))
+  // Named functions and method values had their types before the choice, and choose as before.
+  println(serve(toResponse))
+  println(serve(toText))
+  println(router().get("/n", toResponse))
+  println(router().get("/n", toText))

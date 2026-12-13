@@ -39,7 +39,7 @@ A missing tool is reported by name, with what installs it.
 
 Working on the compiler, the library or the runtime needs:
 
-- Sysl 0.19.0, with a checkout of Sysl's `parsing` package at `../../sysl-lang/parsing` relative to
+- Sysl 0.20.1, with a checkout of Sysl's `parsing` package at `../../sysl-lang/parsing` relative to
   the repository: the repository is cloned into a directory named for its organization
   (`avin-lang/avin`), beside a `sysl-lang` directory holding `sysl-lang/parsing`
 - clang on `PATH`
@@ -168,6 +168,27 @@ test — passed, failed, trapped or timed out — and with `avin test` itself, h
 With no program named, `avin test` tests the current directory. Its first argument is the program
 when it names an existing file or directory, and the filter otherwise: `avin test "low bound"` filters
 the current directory's tests, and `avin test . low` filters when a path called `low` also exists.
+A filter runs the tests that have its text, in the same case, anywhere in their description, in the
+name of their function, or in their file's path as the report shows it; one found in a file's path
+runs every test of that file ([tests](/spec/declarations/#tests)). A filter found in no test is a
+mistyped filter rather than a run that passed: `avin test` writes ``avin: no test matches `low bund` ``
+to standard error and exits with 1.
+
+Inside a package, naming one of its source files or directories runs only the tests in it. The whole
+package is built, its `tests` directory being one program with it, and the first line says what ran:
+
+```sh
+cd my-package
+avin test tests/clamp_tests.avin
+avin test tests/clamp_tests.avin "low bound"
+```
+
+```text
+running 2 of 14 tests in tests/clamp_tests.avin
+```
+
+A path inside the package that holds none of its source, such as `README.md`, is refused, and one
+whose files hold no test fails the run as a filter that matches nothing does.
 
 The report is written as the tests finish, at most twice a second, so a log read while the run is
 alive is current. SIGTERM or SIGINT writes out the rest at once, lists every test and build still in
@@ -197,7 +218,10 @@ about running it: `should_trap` for a test that passes by trapping, `timeout: 5`
 own, `ignore: "why"` for one that is checked and not run. `@setup` and `@teardown` mark functions run
 around each of a module's tests, and `@setup_all` and `@teardown_all` once around them all. A file
 whose header says `@tests` holds fixtures and helpers only the tests may use, and only `avin test`
-builds. The [declarations chapter](/spec/declarations/#tests) has the details.
+builds. A test can also assert that a piece of source does not compile:
+`assertRefused(source, "yields int, not string")` from `avin.testing` checks the source as one more
+module of the program, with the compiler running the tests, and fails unless an error holds the text.
+The [declarations chapter](/spec/declarations/#tests) has the details.
 
 ## Packages
 

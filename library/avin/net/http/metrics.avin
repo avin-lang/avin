@@ -49,7 +49,9 @@ methodLabel(method: string) -> string = method match
 // bound not above zero, traps. A request being answered is counted in the gauge
 // `http_requests_in_flight`. A request no router chose a route for, as one is for a middleware
 // wrapped around a whole router's `handle`, has the route `""`. The time is read from `clock` before
-// and after the handler. Each family holds at most `maxSeries` series, as `avin.metrics` guards them.
+// and after the handler. A request whose handler traps under `serve` is counted, and leaves the gauge,
+// as answering the response the server sends for it, by a failure observer it registers
+// (`ServerRequest.onFailed`). Each family holds at most `maxSeries` series, as `avin.metrics` guards them.
 // Making two `Metrics` in one registry traps, as making any name twice does.
 class Metrics(
     val buckets: Vector[Duration] = defaultBuckets,
@@ -84,6 +86,16 @@ class Metrics(
   private measured(next: Handler, request: ServerRequest) -> Response
     active.inc()
     val start = clock()
+    val method = request.method
+    val route = request.route.getOrElse("")
+    // A handler that traps returns nothing here: the request is counted, and leaves the gauge, as
+    // answering what the server sends for it. One that traps while its body streams has returned,
+    // and was counted then.
+    request.onFailed((failure, response) ->
+      if !failure.streaming
+        active.dec()
+        observe(method, route, response.status, clock() - start)
+      response)
     val response = next(request)
     val took = clock() - start
     active.dec()

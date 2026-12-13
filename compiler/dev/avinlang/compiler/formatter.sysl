@@ -92,6 +92,9 @@ private struct FmtLine
     through: usize
     /** A line inside a text block that started on an earlier line, written out with that line. */
     covered: bool
+    /** A head line whose statement holds a comma that ends the blocks opened inside its brackets:
+     * what follows the comma stands on a later line, so the statement keeps its lines. */
+    keeps: bool
 
 // The file as the formatter reads it.
 private struct Fmt
@@ -220,7 +223,7 @@ private fmt_scan(doc: Source, program: Source, margin: usize) -> Result[Fmt, str
     val n = fmt_line_count(program)
     var lines: Buf[FmtLine] = buf()
     for i in 0..n
-        lines.push(FmtLine(0, 0, "", false, 0, false, 0, 0, 0, 0, 0, 0, i, false))
+        lines.push(FmtLine(0, 0, "", false, 0, false, 0, 0, 0, 0, 0, 0, i, false, false))
     var toks: Buf[FmtToken] = buf()
     var physical = 1usize
     // The line a token is written on: a token on the line a text block closes on is written after
@@ -274,7 +277,7 @@ private fmt_scan(doc: Source, program: Source, margin: usize) -> Result[Fmt, str
         if is_opener(toks[k].text) then open.push(k)
         elif is_closer(toks[k].text)
             if open.pop() is Some(o) then partner[o] = k
-    fmt_measure(&lines, toks, n)?
+    fmt_measure(&lines, toks, n, lexed.argument_blocks, lexed.closing_commas)?
     var f = Fmt(toks, lines, partner, buf(), margin)
     for k in 0..<f.toks.len()
         f.space.push(k > 0 && fmt_space(f, k))
@@ -284,7 +287,7 @@ end fmt_scan
 // Runs the lexer's layout over the lines, as the lexer does, and gives each line its new
 // indentation: a head line its block's, a line inside brackets its head line's and a step for each
 // bracket open since, and a comment line the indentation a line of code at its column would have.
-private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize) -> Result[unit, string]
+private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argument_blocks: Buf[usize], closing_commas: Buf[usize]) -> Result[unit, string]
     var lay = layout()
     var stack: Buf[usize] = buf()
     stack.push(0)
@@ -308,20 +311,40 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize) -> Resu
         lines[l].brackets = lay.brackets
         if head_next
             lines[l].head = true
+            // The head whose brackets a line is measured from when it leaves a block opened inside
+            // them at no enclosing block's depth: it is one of the brackets' own lines again.
+            var among: Option[usize] = None
             lay.line(lines[l].column) match
                 Same -> ()
                 Deeper ->
                     val top = stack[stack.len() - 1]
                     // A block opened inside brackets starts from the line that opened it.
-                    val base = if lay.brackets > 0 && prev_indent > top then prev_indent else top
+                    var base = if lay.brackets > 0 && prev_indent > top then prev_indent else top
+                    if lay.brackets > 0 && closed_by_comma(toks, lines[l].first, closing_commas)
+                        // The bracket's items after the comma stand shallower than the block, so
+                        // the block stands a step under them.
+                        val h = lines[owner]
+                        val items = h.indent + FormatCallIndent * (if lay.brackets > h.brackets then lay.brackets - h.brackets else 0)
+                        if items > base then base = items
                     stack.push(base + FormatIndent)
                     owners.push(owner)
                 Shallower(k) ->
                     for i in 0..<k
                         stack.pop()
                         owners.pop()
-                Ragged(_) -> return Err(s"line $l: indentation does not match an enclosing block")
-            lines[l].indent = stack[stack.len() - 1]
+                Ragged(k) ->
+                    if lay.significant() then return Err(s"line $l: indentation does not match an enclosing block")
+                    for i in 0..<k
+                        stack.pop()
+                        owner = owners.pop().unwrap()
+                    among = Some(owner)
+            lines[l].indent = among match
+                Some(o) ->
+                    val h = lines[o]
+                    val inner = if lines[l].brackets > lines[l].closers then lines[l].brackets - lines[l].closers else 0
+                    val rel = if inner > h.brackets then inner - h.brackets else 0
+                    h.indent + FormatCallIndent * rel
+                None -> stack[stack.len() - 1]
             lines[l].level = stack.len() - 1
             owner = l
             heads.push(l)
@@ -345,7 +368,16 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize) -> Resu
                 for i in 0..<closed
                     stack.pop()
                     owner = owners.pop().unwrap()
+            if t.text == "," && offset_listed(closing_commas, t.start)
+                // The comma ends the blocks opened inside its brackets, as the lexer read it.
+                val closed = lay.close_blocks_in_bracket()
+                for i in 0..<closed
+                    stack.pop()
+                    owner = owners.pop().unwrap()
+                if heads.len() > 0 then lines[heads[heads.len() - 1]].keeps = true
             if (t.kind == MatchKeyword || t.text == "->" || opens_select(toks, k)) && k == last then lay.opens_block()
+        // The next line opens a block inside brackets, indented under this line's operand.
+        if last + 1 < toks.len() && offset_listed(argument_blocks, toks[last + 1].start) then lay.opens_block()
         head_next = lay.significant()
     for c in waiting
         lines[c].indent = fmt_comment_indent(lay, stack, lines[c].column, 0)
@@ -359,6 +391,24 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize) -> Resu
             lines[h].next_level = 0
     Ok(())
 end fmt_measure
+
+// Whether the block opened inside brackets whose first token is `from` ends at a comma that ends
+// the blocks of its bracket, rather than at the bracket's close.
+private closed_by_comma(toks: Buf[FmtToken], from: usize, closing_commas: Buf[usize]) -> bool
+    var depth = 0usize
+    for k in from..<toks.len()
+        val t = toks[k]
+        if is_opener(t.text) then depth += 1
+        elif is_closer(t.text)
+            if depth == 0 then return false
+            depth -= 1
+        elif t.text == "," && depth == 0 && offset_listed(closing_commas, t.start) then return true
+    false
+
+private offset_listed(offsets: Buf[usize], offset: usize) -> bool
+    for o in offsets
+        if o == offset then return true
+    false
 
 // Whether token `k` is a `select` that opens the block of its arms, as the lexer reads it: any
 // `select` but the label of `end select`; the caller asks only of a line's last token.
@@ -701,6 +751,7 @@ private fmt_value_start(f: Fmt, l: usize) -> usize
 // comment inside it but at its end, and every bracket closed within it.
 private fmt_reflowable(f: Fmt, l: usize) -> Option[usize]
     val ln = f.lines[l]
+    if ln.keeps then return None
     val last = f.toks[ln.end - 1].line
     for i in l..last
         if f.lines[i].prose then return None

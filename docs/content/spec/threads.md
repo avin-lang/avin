@@ -300,9 +300,13 @@ it, so it is never captured for another thread, whatever its type: the closure c
 `val` first, or the two share an `Atomic`. A closure is checked by what it captures, the closures
 it makes and the local functions it calls included; a method value captures its object, so
 `spawn(counter.tick)` needs a sendable `counter`; and a by-name body, as `Future(body)` takes, is a
-closure too. A function value held in a `val` of a plain function type is not sendable, since its
-type does not say what it captures: the closure is written where it is passed, or the `val` is of a
-`@sendable` function type.
+closure too. A function value of a plain function type is not sendable, since its type does not say
+what it captures. A `val` declared with no type whose value is a lambda, a function reference or a
+method value takes the `@sendable` function type where that value passes these checks
+([function types](/spec/types/#function-types)), so `val f = (h: int) -> work(h)` is passed to
+`spawn` as the lambda written in place is; where it does not, its use as a `@sendable` function is an
+error naming the capture or the state that keeps it plain. A `var`, or a `val` of a written plain
+function type, is not sendable.
 
 **A `@sendable` function type says it.** `@sendable (A) -> B` ([function
 types](/spec/types/#function-types)) is the type of a function that may run on another thread, and

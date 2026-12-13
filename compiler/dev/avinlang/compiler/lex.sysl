@@ -7,7 +7,8 @@ import sysl.buf.{Buf, buf}
 // Tokens carry their operator family, which is what the expression parser's binding powers are
 // keyed on. Layout is decided here: an indented line opens a block (Indent), a line at the same
 // depth separates items (Newline), and a shallower line closes blocks (Dedent). Line breaks inside
-// brackets are not significant.
+// brackets are not significant, except in a block opened inside them: after `->`, `match` or `select`
+// ending a line, and on a line indented under one that ends a complete operand (`argument_block`).
 enum Token
     Word
     Number
@@ -63,6 +64,113 @@ end Token
 struct Lexed
     items: Tokens[Token]
     report: Report
+    /** The offset of the first token of each line that opens a block inside brackets because it is
+     * indented under a line that ends a complete operand. */
+    argument_blocks: Buf[usize]
+    /** The offset of each comma that ends its line and, with it, the blocks opened inside its
+     * brackets: the line after it is the brackets' own. */
+    closing_commas: Buf[usize]
+
+// The first line with code on it from the scanner's place, which is the start of a line: its
+// indentation, where its first token starts, and whether that token can begin a block's first line.
+private struct CodeLine
+    column: usize
+    offset: usize
+    begins_block: bool
+
+// Looks ahead to the next line with code on it, past blank and comment lines; the scanner stays
+// where it is.
+private next_code_line(s: *Scanner, text: []const u8, margin: usize) -> Option[CodeLine]
+    val from = s.mark()
+    var found: Option[CodeLine] = None
+    loop
+        val ind = measure_indent(s, 8)
+        if s.at_end() then break
+        if s.at_line_end() || s.starts_with("//".bytes)
+            s.skip_line()
+            continue
+        val column = if ind.columns > margin then ind.columns - margin else 0
+        val offset = s.mark()
+        var begins = false
+        if at_name_start(s)
+            read_name(s)
+            begins = !continues_expression(from_utf8_unchecked(text[offset..<s.mark()]))
+        else
+            val c = s.peek().unwrap()
+            begins = is_digit(c) || c == u8('"') || c == u8('\'')
+        found = Some(CodeLine(column, offset, begins))
+        break
+    s.reset(from)
+    found
+
+// A word that carries on the expression before it, so a line that starts with one is never the
+// first line of a block.
+private continues_expression(word: string) -> bool
+    for k in ["as", "do", "elif", "else", "end", "in", "is", "match", "then", "using", "with", "yield"]
+        if word == k then return true
+    false
+
+// Whether a token ends an operand by itself: a name, `self`, `super`, `true`, `false` or a literal.
+private operand_token(t: Spanned[Token], text: []const u8) -> bool
+    t.value match
+        Word ->
+            val w = from_utf8_unchecked(text[t.span.start..<t.span.end])
+            !is_keyword(w) || w == "self" || w == "super" || w == "true" || w == "false"
+        Number | RealNumber | Quoted | Interpolated | CharQuoted -> true
+        _ -> false
+
+private layout_token(t: Spanned[Token]) -> bool = t.value == Newline || t.value == Indent || t.value == Dedent
+
+private closer_token(t: Spanned[Token], text: []const u8) -> bool
+    if layout_token(t) || t.span.end != t.span.start + 1 then return false
+    val c = text[t.span.start]
+    c == u8(')') || c == u8(']') || c == u8('}')
+
+private opener_token(t: Spanned[Token], text: []const u8) -> bool
+    if layout_token(t) || t.span.end != t.span.start + 1 then return false
+    val c = text[t.span.start]
+    c == u8('(') || c == u8('[') || c == u8('{')
+
+/** Whether the tokens so far, at the end of a line inside brackets, end something an indented block
+ * can follow: a complete operand (`router`, `retry(3)`, the test of `if n > 2`, `for x in xs`), or
+ * an `else`. Operands that stand side by side are an infix call's receiver, method and argument in
+ * turn, so a line that ends on the method's name (`a max`) has not ended its operand: the argument is
+ * read from the next line as it always was. */
+private argument_block(out: Tokens[Token], text: []const u8) -> bool
+    var i = out.len()
+    if i == 0 then return false
+    val last = out.items[i - 1]
+    if last.value == Word && from_utf8_unchecked(text[last.span.start..<last.span.end]) == "else" then return true
+    var operands = 0usize
+    loop
+        // One operand, read backwards: a name or literal or a bracketed group, with the member
+        // accesses, calls and indexings that lead to it.
+        var any = false
+        loop
+            if i == 0 then break
+            val t = out.items[i - 1]
+            if closer_token(t, text)
+                var depth = 0usize
+                loop
+                    val b = out.items[i - 1]
+                    if closer_token(b, text) then depth += 1
+                    elif opener_token(b, text) then depth -= 1
+                    i -= 1
+                    if depth == 0 || i == 0 then break
+                any = true
+                // A group right after an operand is that operand's arguments or index.
+                if i > 0 && (operand_token(out.items[i - 1], text) || closer_token(out.items[i - 1], text)) then continue
+                break
+            if !operand_token(t, text) then break
+            i -= 1
+            any = true
+            if i > 0 && out.items[i - 1].value == Postfix && text[out.items[i - 1].span.start] == u8('.') && out.items[i - 1].span.end == out.items[i - 1].span.start + 1
+                i -= 1
+                continue
+            break
+        if !any then break
+        operands += 1
+    operands % 2 == 1
 
 // Whether nothing but blanks or a comment follows on the scanner's line; the scanner stays where it is.
 private ends_line(s: *Scanner) -> bool
@@ -385,6 +493,12 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
     var out: Tokens[Token] = tokens()
     var rep = report()
     var brackets: Buf[u8] = buf()
+    // The indentation of the line being read, or of the line a bracket closed on it was opened on
+    // where that is less: what a block indented under the line is deeper than.
+    var line_column: usize = 0
+    var bracket_columns: Buf[usize] = buf()
+    var argument_blocks: Buf[usize] = buf()
+    var closing_commas: Buf[usize] = buf()
     var head = lines
     var started = false
     // The token count just after an `end` word, so the `match` of `end match` is read as its label.
@@ -400,7 +514,8 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
                 continue
             if ind.is_mixed() then rep.add(error(s.here(), "mixed tabs and spaces in indentation"))
             val at = s.here()
-            lay.line(if ind.columns > margin then ind.columns - margin else 0) match
+            line_column = if ind.columns > margin then ind.columns - margin else 0
+            lay.line(line_column) match
                 Same ->
                     if started then out.push(Newline, at)
                 Deeper -> out.push(Indent, at)
@@ -408,7 +523,9 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
                     for i in 0..<n do out.push(Dedent, at)
                 Ragged(n) ->
                     for i in 0..<n do out.push(Dedent, at)
-                    rep.add(error(at, "indentation does not match an enclosing block"))
+                    // A line that leaves the blocks opened inside a bracket is one of the bracket's
+                    // own lines again, and their indentation means nothing.
+                    if lay.significant() then rep.add(error(at, "indentation does not match an enclosing block"))
             started = true
             head = false
         s.skip_blanks()
@@ -416,6 +533,14 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
         if s.at_end() then break
         if s.at_line_end()
             s.accept_newline()
+            if lines && !lay.significant()
+                // Inside brackets: a line indented under one that ends a complete operand opens a
+                // block, the operand's trailing block or the body of the form it heads.
+                if next_code_line(&s, text, margin) is Some(next)
+                    if next.begins_block && next.column > line_column && next.column > lay.margin() && argument_block(out, text)
+                        lay.opens_block()
+                        argument_blocks.push(next.offset)
+                    else line_column = next.column
             head = lines && lay.significant()
             continue
         val start = s.mark()
@@ -475,6 +600,7 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
             read_operator(&s)
             if c == u8('(') || c == u8('[') || c == u8('{')
                 brackets.push(c)
+                bracket_columns.push(line_column)
                 lay.open_bracket()
             if c == u8(')') || c == u8(']') || c == u8('}')
                 val want = if c == u8(')') then u8('(') elif c == u8(']') then u8('[') else u8('{')
@@ -482,6 +608,8 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
                     rep.add(error(s.span_from(start), "unmatched closing delimiter"))
                 else
                     val opener = brackets.pop().unwrap()
+                    val opened = bracket_columns.pop().unwrap()
+                    if opened < line_column then line_column = opened
                     if opener != want then rep.add(error(s.span_from(start), "mismatched closing delimiter"))
                 val closed = lay.close_bracket()
                 for i in 0..<closed do out.push(Dedent, s.span_from(start))
@@ -493,12 +621,31 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
                 // must stay insignificant.
                 if ends_line(&s) then lay.opens_block()
             if word == "=>" then rep.add(error(span, "function arrows are written `->`"))
+            if word == "," && lines && lay.brackets > 0 && lay.significant() && ends_line(&s)
+                // A comma that ends the last line of the blocks opened inside its brackets separates
+                // the brackets' items: the blocks end before it, as they do before a closing bracket.
+                var outermost: Option[usize] = None
+                var b = lay.blocks.len()
+                while b > 1 && lay.blocks[b - 1].brackets == lay.brackets
+                    outermost = Some(lay.blocks[b - 1].column)
+                    b -= 1
+                if outermost is Some(column)
+                    val here = s.mark()
+                    s.skip_line()
+                    val leaves = next_code_line(&s, text, margin) match
+                        Some(next) -> next.column < column
+                        None -> false
+                    s.reset(here)
+                    if leaves
+                        val closed = lay.close_blocks_in_bracket()
+                        for i in 0..<closed do out.push(Dedent, Span(span.start, span.start))
+                        closing_commas.push(span.start)
             out.push(operator_token(word), span)
     val at = s.here()
     if brackets.len() > 0 then rep.add(error(at, "unclosed delimiter"))
     val closed = lay.finish()
     for i in 0..<closed do out.push(Dedent, at)
-    Lexed(out, rep)
+    Lexed(out, rep, argument_blocks, closing_commas)
 end lex_range
 
 // Scans a numeric literal and reports whether it is a real. Integer digits are scanned without a

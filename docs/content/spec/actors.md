@@ -278,8 +278,9 @@ or a field that is not sendable, an `open` or `abstract` class, a [machine](#sta
 thread `Scope`, a value of a plain function type, and `Any`. A plain function value is not sendable
 because its type does not say what it captures, and a captured `var` is shared with the scope that
 made it; a closure given to another thread is checked instead by what it captures, where it is
-written, and one made as a `@sendable` function is checked where it is made ([what is
-shared](/spec/threads/#what-is-shared)). The error names the part that is not sendable:
+written, and one made as a `@sendable` function is checked where it is made, as is a `val`
+declared with no type that holds a lambda, a function reference or a method value, which takes the
+`@sendable` type where its value passes ([what is shared](/spec/threads/#what-is-shared)). The error names the part that is not sendable:
 
 ```text
 error: `JobMsg` cannot be sent between actors: its variant `Fill` holds a `Buffer[byte]`, which is mutable; send an immutable copy (`toVector`), or the buffer as an `Isolated[Buffer[byte]]`

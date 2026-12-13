@@ -1,0 +1,104 @@
+// expect: exit 0
+// A connection its client resets while it waits in the listener's queue is no failure of the
+// listener. The system refuses options to such a connection (macOS answers `EINVAL` to setting
+// `TCP_NODELAY` on it), so a listener whose `connections` ask for options once answered an error
+// from `accept` and `acceptReady` for it, and a server took that error for the listener failing and
+// paused. Now the ended connection is closed and passed over: every `accept` and `acceptReady`
+// succeeds and reaches the live connection behind the reset ones, with options and without, and a
+// server, a plain one and an HTTP one, serves the clients that come after a run of resets. A
+// keep-alive value the system refuses is refused by `bind`, where the listener is given the same
+// options, rather than by every connection it accepts.
+import avin.io.IoError
+import avin.net.{KeepAlive, ListenOptions, TcpListener, TcpOptions, TcpServer, TcpStream}
+import avin.net.http
+import avin.net.http.Response
+import avin.threads.sleep
+import avin.time.{millis, monotonic, seconds}
+
+@c("int nar_connect_and_reset(int port)")
+connectAndReset(port: int) -> int
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// The options an HTTP server's connections have.
+val Fast: TcpOptions = TcpOptions(noDelay = true, keepAlive = Some(KeepAlive()))
+
+resets(port: int, n: int)
+  for _ in 0 ..< n
+    if connectAndReset(port) != 0 then fail("the resetting client could not connect")
+
+// Takes connections from `next` until one says `hello`, closing every other, which can only be one
+// a resetting client ended; how many it took.
+untilLive(name: string, next: () -> Result[Option[TcpStream], IoError]) -> int
+  val deadline = monotonic() + millis(60000)
+  var taken = 0
+  loop
+    if monotonic() > deadline then fail(s"$name: the live connection never came")
+    next() match
+      Err(e) -> fail(s"$name: ${e.message}")
+      Ok(None) -> sleep(millis(1))
+      Ok(Some(s)) ->
+        taken += 1
+        val line = s.readLine()
+        _ = s.close()
+        if line == Ok(Some("hello")) then return taken
+        if taken > 4 then fail(s"$name: took $taken connections")
+
+listenerCase(name: string, options: TcpOptions, waiting: bool)
+  val l = ok(TcpListener.bind("127.0.0.1", 0, ListenOptions(connections = options)))
+  resets(l.port(), 3)
+  val live = ok(TcpStream.connect("127.0.0.1", l.port()))
+  ok(live.writeText("hello\n"))
+  val taken = if waiting then untilLive(
+    name,
+    () -> l.accept().map(s -> Some(s))
+  ) else untilLive(name, () -> l.acceptReady())
+  println(s"$name: reached the live connection, ${taken <= 4}")
+  println(s"$name: nothing more queued, ${ok(l.acceptReady()).isEmpty}")
+  _ = live.close()
+  ok(l.close())
+
+pong(s: TcpStream)
+  loop
+    s.readLine() match
+      Ok(Some(_)) -> if s.writeText("pong\n").isErr then return
+      _ -> return
+
+main()
+  listenerCase("accept with options", Fast, true)
+  listenerCase("acceptReady with options", Fast, false)
+  listenerCase("accept without options", TcpOptions(), true)
+  listenerCase("acceptReady without options", TcpOptions(), false)
+
+  // A server: fifty resets, then ten clients, each answered.
+  val server = ok(TcpServer.start("127.0.0.1", 0, (s, _) -> pong(s), listen = ListenOptions(connections = Fast)))
+  resets(server.port(), 50)
+  var answered = 0
+  for _ in 0 ..< 10
+    val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+    ok(c.writeText("ping\n"))
+    if ok(c.readLine()) == Some("pong") then answered += 1
+    _ = c.close()
+  println(s"server after resets answered $answered of 10")
+  server.shutdown()
+
+  // An HTTP server, whose connections have `Fast`'s options.
+  val web = ok(http.serve("127.0.0.1", 0, _ -> Response.text(200, "ok\n")))
+  resets(web.port(), 50)
+  val c = ok(TcpStream.connect("127.0.0.1", web.port()))
+  ok(c.writeText("GET / HTTP/1.1\r\nHost: reset\r\nConnection: close\r\n\r\n"))
+  var status = ""
+  ok(c.readLine()) match
+    Some(line) -> status = line
+    None -> ()
+  println(s"http after resets: $status")
+  _ = c.close()
+  web.shutdown()
+
+  // A keep-alive idle time past every platform's limit is refused where the listener binds.
+  val far = TcpOptions(keepAlive = Some(KeepAlive(idle = seconds(5000000))))
+  TcpListener.bind("127.0.0.1", 0, ListenOptions(connections = far)) match
+    Ok(_) -> println("bind past the limit: bound")
+    Err(_) -> println("bind past the limit: refused")

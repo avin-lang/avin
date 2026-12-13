@@ -1384,8 +1384,8 @@ Settled by the user on 2026-11-04:
   takes the error and answers a `Result` that may have another error type. `forall` is true of
   `None` and of an `Err`. `string` gains `chars`, `count`, `split`, `lines`, `isBlank`, `reverse`,
   `padStart`, `padEnd`, `equalsIgnoreCase`, `take`, `drop`, `takeRight` and `dropRight`, which count
-  characters where the older methods count bytes. `split` keeps every empty piece and traps on an
-  empty separator (no piece boundary is defined there). `lines` ends a line at `\n` or `\r\n`; a
+  characters where the older methods count bytes. `split` keeps every empty piece and, by an empty
+  separator, gives the characters (later settled: branch `split-empty`). `lines` ends a line at `\n` or `\r\n`; a
   terminator at the end starts no further line, the empty string has no lines, and a lone `\r`
   stays in its line. `take`, `drop`, `takeRight`, `dropRight` and the padding widths clamp rather
   than trap.
@@ -2832,6 +2832,40 @@ their words are reserved.
   - **Review with the user**: the spelling `@sendable (A) -> B` (an annotation in type position, the
     only one), against a keyword or a `Sendable`-bounded spelling; and whether two overloads
     differing only in the mark should be refused or resolved to the plain one for a lambda.
+
+- Settled on the user's delegation 2026-12-13 (branch `sendable-vals`): **a `val` declared with no
+  type whose value is a lambda, a function reference or a method value takes the `@sendable`
+  function type where that value passes the `@sendable` checks** ([function
+  types](/spec/types/#function-types), [what is shared](/spec/threads/#what-is-shared)). Reported by
+  kanzora's fettle work: `val f = (h: int) -> work(h)` passed to an `f: @sendable int -> int`
+  parameter was refused, though the same lambda written at the call, or the `val` with the type
+  written, was accepted.
+  - The checks are exactly those a lambda made where a `@sendable` function is expected gets (one
+    implementation): what it captures is sendable and no `var`, and what it reaches through the
+    whole program is no module-level mutable state. Otherwise the `val` takes the plain type, as
+    before. Local `val`s, local `lazy val`s (the lazy-local entry already holds a captured lazy
+    value to its value's type and its initializer's captures, which this fits) and module-level
+    `val`s and `lazy val`s are decided alike; a `var` keeps the plain type, since it may be assigned
+    another function.
+  - Since module-level state is known only once every body is checked, the decision is made then:
+    each such `val` is taken to pass, one that fails goes back to the plain type, and this repeats
+    until none changes, so `val`s that use one another (a `val` capturing another, module-level
+    values calling each other) are decided together. A use that needed the `@sendable` type (a
+    `@sendable` parameter, `spawn`, `Future`, a `@sendable` field, a type argument bounded by
+    `Sendable`) is read as one where it is checked, and is reported afterwards if the `val` keeps
+    the plain type; elsewhere a use reads the plain type it always did. The error is at the use and
+    names the `val`, its line, and the capture or the module-level state that keeps it plain; a
+    `@sendable` closure capturing such a `val` says the same.
+  - `@sendable (A) -> B` is a subtype of `(A) -> B`, so nothing that compiled before changes meaning.
+    Overloads that differ only in the mark are still one overload; resolution erases the mark. Hover
+    shows `@sendable` on a `val` that takes it.
+  - *Alternatives*: a better diagnostic only, pointing at the missing annotation (leaves the plain
+    case, the one the report hit, refused for no reason a reader can see); requiring the annotation
+    (sound, but a lambda written in place and the same lambda named one line earlier stay two
+    different things); inferring the mark into every function type (refused in `sendable-functions`
+    above: unification and overloads would see two types per signature).
+  - A binding's `@threaded` parameter is not changed: it is checked during the body's check, before
+    the decision, and keeps taking only what it took before.
 
 - Settled on the user's delegation 2026-11-05 (built on branch `state-machines`): **State machines, the choices [the chapter](/spec/actors/#state-machines) leaves open** (branch
   `state-machines`, 2026-11-05). A machine is read into its `Door.State` data type and a final class
@@ -10402,6 +10436,50 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   every `.avin` file in the avin-lang repos found none relying on the old reading, and code that did
   now fails to compile (an argument count or a lambda's type). **Review with the user**: it changes
   the meaning of code that compiled before.
+- Settled on the user's delegation 2026-12-12 (branch `block-in-parens`): **anything that is written
+  as an expression on a line of its own is written as an item inside parentheses or brackets too, a
+  block included.** An opening `(` or `[` does not switch layout off for a block that starts on a
+  later line: inside brackets, a line indented more deeply than the line before it, which ends a
+  complete operand (`router`, `retry(3)`, `s.spawn`, the test of `if n > 2`, the source of
+  `for x in xs`) or is an `else`, opens a block, the call's
+  [trailing block](/spec/operators-and-control-flow/#trailing-blocks) or the form's body:
+  `compiled(` / `router` / `get("/x", handler))`. The block's first line starts with a name, a
+  keyword that begins a statement or a literal. The block ends at a shallower line, which is one of
+  the bracket's own lines again at whatever depth it stands; at a comma that ends the block's last
+  line when the next line is shallower than the block; at the first comma of the line that closes
+  the bracket (the rule of 2026-11-19 above); or at the closing bracket, on the block's last line or
+  on a line of its own. It holds in a call's arguments, positional and named, in a collection
+  literal and a tuple, for a block that is not the last item, for several blocks in one
+  list and for blocks nested in each other. The same ends hold for a lambda whose body spans lines
+  (`xs.map(e ->` / indented body / `)`), which a second consumer wrote and was told *"indentation
+  does not match an enclosing block"* when the closing bracket or the next argument stood shallower
+  than the body but not at an enclosing block's depth. What keeps its meaning: a line that ends with an infix
+  method's name (`a max` / `b`: the next line is the argument, as it was), with an operator, a
+  comma or an opening bracket; a next line that starts with an operator, `.`, a bracket or a word
+  that carries the expression on (`else`, `elif`, `then`, `match`, `is`, `do`, `yield`, `using`,
+  `with`, `in`, `as`, `end`); and a next line no deeper than the one before it. It supersedes the
+  chapter's *"Inside brackets a line break is not significant, so a call written inside another
+  call's parentheses takes no block"*, which stated a consequence of the layout rule and was not
+  argued for as a choice. Why: the first consumer, a server framework, wrote
+  `val app = compiled(` / `router` / `get("/x", handler))` twice, was told *"an infix call starts on
+  its receiver's line: end that line with `get`"*, a diagnostic about a mistake it had not made, and
+  bound the router to a `val` to get on; a block that is an argument on its own line and not in
+  parentheses is a rule with no reason a reader could guess. Every program these shapes cover was
+  an error before (a name or a literal at the start of a line after a complete operand was the
+  infix-call error or `expected )`), so no program changes its meaning; the run and reject corpora
+  and the library are unchanged and green. A line of a name and one operand indented under an
+  operand (`(b` / `add 2)`) is still reported as the infix call it looks like, and an indented line
+  under an operand that takes no block (`f(1` / `2)`) is reported as a block nothing takes, with
+  what to write. `avin fmt` keeps such a block a step under the line that opens it and keeps the
+  lines of a statement whose comma ends a block, with the block a step under the items that follow
+  the comma. Alternatives weighed: keeping the restriction
+  with a better diagnostic (cheap, and leaves the `val` detour); requiring a marker such as a
+  trailing `:` or `do` to open a block inside brackets (explicit, but a second way to write a
+  trailing block that exists nowhere else); letting a block's first line start with `(`, `[`, `-`
+  or `!` too (it would change `f(g` / `(x))`, which is the call `g(x)` today). **Review with the
+  user**: a block's first line inside brackets cannot start with a bracket or a prefix operator,
+  where one on a statement's line can; the user may prefer that reading changed, or the block
+  marked.
 - Settled on the user's delegation 2026-11-19 (branch `link-control`; the user: *"It should be as
   flexible as possible. Avin isn't just for me, it's for anyone who would enjoy using it."*): **a
   program chooses how each C library is linked in its root manifest's `c-linking` block, and a C
@@ -15240,6 +15318,102 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   for ever on a blocking call that is itself waiting on this thread, and it still leaves the calls
   that start afterwards to be refused. No binding in the library or the tests consumes a shared
   handle. Tests: `tests/reject/c_shared_consumes.avin`.
+- Settled on the user's delegation 2026-12-12 (branch `test-runner`): **a filter that matches no
+  test fails the run.** `avin test <program> <filter>` whose filter selects none of the program's
+  tests runs nothing, writes nothing to standard output, writes ``avin: no test matches `<filter>` ``
+  to standard error and exits with 1, the status of a run with a failing test (2 stays the status of
+  a command that is not well formed) ([tests](/spec/declarations/#tests)). A filter that selects only
+  ignored tests selected them and passes; with no filter, a program without tests still reports
+  `running 0 tests` and passes; a filter given to a program without tests matches nothing. `avin
+  test` takes one filter, a second being refused with the usage, so there is no rule for several.
+  Why: a filter that matched nothing printed `0 passed` and exited 0, so a mistyped filter in a
+  script or a gate read as a green run that had tested nothing; reported by programs written in
+  Avin. It replaces "a filter found nowhere runs nothing and passes", which branch
+  `test-filter-names` recorded as the behaviour of the day. Alternatives weighed: (1) keeping exit 0
+  and adding a warning — a gate reads the status, not the text; (2) exit status 2 — the command is
+  well formed, and it is the tests that were not found; (3) still printing `running 0 of N tests` —
+  a line that reads as a report of a run. **Review with the user.** A script that runs `avin test`
+  with a filter that may legitimately match nothing now fails. Tests: `runner_tests.sysl` (nowhere,
+  other case, past ASCII, `--prefix`, either optimization, an ignored test, no tests, two filters,
+  an empty filter), `prefix_binary_tests.sysl` (a built `avin`, both optimizations), `cli_tests.sysl`
+  (the help).
+- Settled on the user's delegation 2026-12-12 (branch `test-runner`): **a test asserts that source
+  does not compile with `avin.testing`'s `assertRefused(source, message)` and
+  `assertRefused(source, message, line)`, beside `assertCompiles(source)` and `refusals(source)`,
+  through `avin check <program> --snippet <file>`** ([tests](/spec/declarations/#asserting-what-the-compiler-refuses)).
+  The snippet is checked as one more module of the program, named `snippet`, given its header by the
+  compiler, so it imports the program's modules and dependencies and sees their public names only;
+  it is checked with the program's tests and the run's features, and never built or run. The message
+  is matched as a substring, the line counted from the snippet's first; a snippet that compiles, or
+  is refused for other reasons, fails the test listing every error with its line. The compiler asked
+  is the one running the tests: `avin test` puts `AVIN_TEST_CHECK` (its own executable, `check`, the
+  program's absolute path and the feature and linking flags, a word a line) in each test's
+  environment, so whatever `avin` is first on `PATH` is never consulted; a process not started by
+  `avin test` stops at the first such assertion saying so. `--snippet` answers each error as a
+  tab-separated line (line, column, file, message) and exits 0 whether or not there are errors, so a
+  failure to check (an unreadable file, a fault outside the sources) is told apart by status 1. Why:
+  a framework written in Avin wanted to pin "a block verb outside a router block is an error", and
+  a package had no way to test its own compile-time rules with the installed toolchain. Alternatives
+  weighed: (1) reject-style files under a package's `tests/` with `// error:` headers, as the
+  compiler's own corpus is written — a second kind of test with its own discovery, filter and
+  report rules, and the snippet's expectation far from the test that explains it; (2) a compiler
+  API linked into the test binary — every test binary would carry the compiler; (3) running `avin`
+  by name — a test would be held to whichever toolchain is first on `PATH`, not the one that built
+  it. **Review with the user.** A test that checks snippets starts a compiler process per assertion
+  (each a full check of the program), so a suite of many is slow; and the snippet sees the program's
+  `@tests` declarations, which a snippet meant as ordinary program code would not. Tests:
+  `snippet_tests.sysl` (refused, compiles, visibility of the package's, a dependency's and the root
+  module's private names, a syntax error, past ASCII, a header of its own, two errors, a program of
+  one file and of a directory, features, the usage, the environment, `-O0` and `-O2`, filtered runs
+  and `--prefix`, a decoy `avin` first on `PATH`, a process not started by `avin test`).
+- Settled on the user's delegation 2026-12-12 (branch `test-filter-names`): **`avin test`'s filter
+  also matches the name of a test's function.** A filter selects a test when its text is found,
+  letter for letter and in the same case, anywhere in the test's description, in the name of its
+  `@test` function, or in its file's path as the report shows it from the program's directory; a
+  filter found in a file's path selects every test of that file; a test found in several ways runs
+  once ([tests](/spec/declarations/#tests); what a filter found nowhere does is the entry above). Why: the
+  filter matched a described test by its description and file only, so `avin test . readsAWord`,
+  the name read off the source, ran nothing and said so only as `running 0 of N tests`. The
+  description and file rules stay as they were, so no filter that selected a test before selects
+  fewer now. Alternatives weighed: (1) whole-word or exact matching for function names — a second
+  rule beside the one for descriptions, and `avin test . parse` to run a family of tests would stop
+  working for functions; (2) ignoring case — `Map` and `map` name different things in a program,
+  and today's filters are exact; (3) matching the module-qualified name (`words.readsAWord`) — the
+  file's path already narrows by place, and a dotted filter would be a third spelling of it. Tests:
+  `runner_tests.sysl` (each kind, several at once, none, other case, `--prefix`, the kept record),
+  `cli_tests.sysl` (the help).
+- Settled on the user's delegation 2026-12-11 (branch `http-resets`): **a server takes every
+  connection already queued in one wait, and its connections' requests share no lock with its
+  acceptor** ([servers](/spec/system-library/#servers)). The system queues a bounded number of
+  connections for a listener (macOS lowers any `backlog` to `kern.ipc.somaxconn`, 128 by default)
+  and refuses the ones that find the queue full, so a server keeps its connections only by
+  accepting as fast as they arrive. A `Listener` gains `acceptReady() -> Result[Option[S], IoError]`,
+  the next connection where one is already queued and never a wait; the acceptor waits for the
+  first connection, takes every one queued behind it, and goes on taking the ones that arrive
+  between one connection's hand-over to its actor and the next, up to the room `maxConnections`
+  leaves. The server's count of connections and its stopping flag are atomics, and the waits
+  `idle` registers for `stop()` to cancel are spread over 64 groups with a mutex each, where one
+  mutex served them all: every request of every connection took that mutex four times, and the
+  acceptor queued behind them to count each connection it accepted. `backlog` keeps its default of
+  128: a larger one changes nothing where the system's limit is 128, and the fix is the pace of
+  accepting. Alternatives weighed: (1) a larger default backlog alone — lowered by the system, so
+  no effect on macOS; (2) one long-lived accepting thread cancelled by `stop()` — a cancellation
+  between an accept and the connection's hand-over would lose the connection; a batch whose only
+  wait is its first accept cannot. Tests: `tests/run/net_accept_ready.avin`, the runtime's
+  `accept_ready_never_waits`.
+  **A connection its client ends while it is queued is passed over, not answered as an error.**
+  Under 4096 connections every accept failure the acceptor met was `EINVAL` from setting
+  `TCP_NODELAY` on such a connection (macOS refuses options to a socket that can neither send nor
+  receive), and the acceptor, taking each for the listener failing, paused 10 ms each time while the
+  queue overflowed. `accept` and `acceptReady` now close a connection the system refuses its
+  `connections` options and take the next. So that this hides no mistake in the options, `bind`
+  gives the listener `noDelay` and `keepAlive` too: a value the system refuses fails `bind`, and
+  once it listens the only connection refused them is an ended one. The acceptor's 10 ms pause stays
+  for the failures of accepting itself, such as running out of descriptors. Alternatives weighed:
+  (1) telling an ended connection by its error number — macOS answers `EINVAL`, the same as a value
+  past its limit; (2) answering the error and having the server tell the kinds apart — every other
+  user of `accept` would meet the same false failures. Tests:
+  `tests/programs/run/net_accept_reset`, `tests/run/net_server_out_of_descriptors.avin`.
 - Settled on the user's delegation 2026-12-12 (branch `embed`): **a package embeds files in the
   program by naming them in `resources`, and `avin.resources` reads them in place**
   ([embedded resources](/spec/resources/)). The manifest names files, directories (whole trees) and
@@ -15272,6 +15446,35 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   assembling is milliseconds, and one table keeps the lookup a single binary search; (7) following
   symbolic links that stay inside the package — a checkout on a machine without them holds
   different bytes. Review with the user.
+- Settled on the user's delegation 2026-12-12 (branch `package-info`): **a package's code reads its
+  own name, version and description from `avin.package`, three strings fixed when the program is
+  built** ([what a package reads of itself](/spec/packages/#what-a-package-reads-of-itself)). The
+  build writes a module of three `val`s for every package of a program, from its manifest's
+  `package` block, and an import of `avin.package` in a file reads the module of the package the
+  file is in: decided file by file as the files are read, so a dependency reads its own version
+  whichever program it is built into, and never by who calls. The values are ordinary module-level
+  constants; the module's text is among the files a build is keyed by, so an edited version builds
+  the program anew; `avin check`, the language server and the REPL read the same module. A package
+  shows its users its version with `export avin.package.{version}`. A program with no manifest (one
+  file, a directory, a REPL session outside a package) is in no package, and its import is an
+  error rather than three empty strings, so a `--version` cannot print nothing unnoticed. Why: marshal
+  and fettle each kept a version constant by hand beside the manifest's. Decided while building:
+  `description` is `""` where the manifest gives none; each package's module has a name of its own
+  under `avin.package` that no source can write, so no file reads another package's values except
+  through an export; the language server answers a value's definition with the manifest, and does
+  not rename it; and the version stays the manifest's three numbers, so text after them
+  (`1.2.3-rc.1`) is still refused there, a matter for version selection and not for this module.
+  Alternatives weighed: (1) functions resolved by the caller's package at each call, as an
+  intrinsic — every way a function is named, passed and inlined would need the rule, where a
+  module of values needs none; (2) a module named for the package, `avin.packages.shapes` — nothing
+  to resolve, and a program could read a dependency's version, but a package's own module is
+  commonly imported under the package's name, so the two would bind one name in most files, and a
+  name with `-` has no module name; (3) empty strings for a program with no manifest — a
+  program would run and say nothing of its version; (4) a keyword or an annotation filled in by the
+  compiler — a new form for what a module of three values says; (5) reading the manifest as the
+  program starts — the manifest is not shipped. Review with the user: whether a package-less
+  program should read empty strings instead of being refused, and whether versions should take
+  text after their three numbers.
 - Settled on the user's delegation 2026-12-12 (branch `c-kept-handles`): **`close()` on a C handle
   another handle keeps as its Avin object closes it to the program and gives nothing back; the C
   object goes back when the last keeper lets go, after that keeper's own**
@@ -15501,6 +15704,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - A lambda that writes some of its parameter types chooses by those; the others decide nothing.
   - A lambda has no written result type. Its body's type chooses as before, among the candidates
     its written parameters leave.
+    Fixed 2026-12-12 (branch `lambda-result-choice`): where those candidates also differed in
+    their parameter types, the body was not consulted, so `get(h: Handler)` beside
+    `get[A: Input, O: Reply](h: (A) -> O)` took the concrete candidate for `(r: Req) -> "x"` and
+    then refused the body. The body of a lambda writing every parameter type is now tried against
+    each candidate left, and one whose result it does not fit is removed before specificity
+    applies; where none fits, none is removed. A lambda leaving a parameter unwritten is counted as
+    before, since its body could otherwise choose by the parameter types the decision says decide
+    nothing (`pick(_ + 1)` stays ambiguous). A
+    candidate whose result is its own type parameter, named nowhere else, takes every body without
+    a trial, so nested overloaded calls are not checked once more per level for it. Tests:
+    `tests/run/overload_lambda_result_choice.avin`, `tests/reject/overload_lambda_result_choice.avin`.
   - A written type may be wider than the candidate's parameter (`(a: Animal) -> …` for a
     `(Dog) -> int`), as function types vary; a narrower one does not fit. Where `(Dog) -> int` and
     `(Animal) -> int` both take it, the ordinary rule picks `(Animal) -> int`, the more specific
@@ -15524,6 +15738,104 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `&` after `:` are refused with the list to write.** `trait X: A & B` reported "`this` is not a
   trait"; it now says the parents are separated by commas and shows `: A, B`, for a trait and a
   class. Test: `tests/reject/parents_joined_with_and.avin`.
+
+- Settled on the user's delegation 2026-12-12 (branch `request-failed`): **a request's failure
+  observers, `request.onFailed(observer)`, are how code in a handler chain learns that the handling
+  it covers trapped.** A trap still runs no deferred statement and is still caught by nothing; the
+  server, which already answered a trapped connection `500` from its failed hook, now runs there the
+  observers that request registered, innermost (last registered) first, as unwinding would have run
+  them. `FailureObserver = @sendable (RequestFailure, Response) -> Response`: each is given the
+  failure and the response decided so far, starting from the server's own `500`, and answers the
+  response to send. `RequestFailure(reason, request, answerable, streaming)`: the trap's message; the
+  request as the server read it (head and `remote`, no body, server or values); whether the response
+  can still be sent; whether the trap came while a streamed body was written. Decided with it:
+  - **Registrations are the request's, not the copy's**: they live in a per-connection watch carried
+    among the request's values, which every copy (`withValue`, `withRemote`, a router's copy) keeps,
+    and are let go once the response is written, so a kept-alive connection's next request begins
+    with none.
+  - **Not answerable is two flags, not an `Option` response**: observers always get and answer a
+    `Response`, so one written for the answerable case needs no second shape; `answerable` says
+    whether it is sent, `streaming` whether the chain's `defer`s already ran (a trap while
+    streaming comes after the chain returned). Over TLS a trapped connection is never answerable,
+    as before (its TLS state went with the code that trapped). Alternative weighed: `Option[Response]`
+    given and answered, which makes every observer handle `None` to add a header.
+  - **Header rule**: the response flows outward, so an outer observer's header survives an inner
+    replacement, and an outer replacement drops what inner observers added.
+  - **Only a trap is a failure.** Timeouts, a client gone, a body over its limit and the server's
+    own refusals (`400`, `408`, `413`, `503`, …) are not traps, answer no handler's request through
+    the failed path, and tell no observer.
+  - **Observers run in actors started from a thread of their own**, since the connection's actor is
+    ending and only an actor's trap is contained: an observer that traps is reported
+    (`avin: trap in Observing#n: …`) and the rest run with the response as it stood; a response the
+    server cannot write (a status outside 200 to 599, a bad header) is that observer's trap.
+  - **`ServerMetrics`' flights share the mechanism's table** (`Answering`, replacing `Flights`): one
+    per-connection record holds the flight and the observers, so the failed hook settles both in one
+    place, the flight counted as the status the observers decided. `Metrics.middleware` registers an
+    observer, so its gauge no longer stays one higher after a trap and the request is counted.
+  - **Cost**: a request that registers nothing, under a server without metrics, takes no lock and
+    allocates nothing for this (a watch per connection, its head noted by reference per request).
+  Review with the user: registration takes the server-wide lock that `ServerMetrics` already takes
+  per request, so `accessLog` and `Cors` were left not registering (a trapped request is still not
+  access-logged, and the `500` still carries no CORS headers) rather than add that lock to every
+  request they cover; and the shape of `RequestFailure` (two flags) before a framework builds on it.
+  Tests: `tests/run/http_request_failed.avin`, `tests/run/http_request_failed_streams.avin`,
+  `tests/run/http_metrics_trapped.avin`.
+- Settled on the user's delegation 2026-12-13 (branch `split-empty`): **`split` with an empty
+  separator splits into the characters.** `"abc".split("")` is `["a", "b", "c"]`, each piece one
+  whole UTF-8 character and never a byte, and `"".split("")` is `[]`, no pieces (where `"".split(",")`
+  is `[""]`). With a limit, the first `limit - 1` characters come alone and the rest is the last
+  piece; a limit of 0 or less sets none and 1 gives the whole string. It was a trap. Alternatives
+  weighed: keeping the trap (a mistake caught, but `split("")` is the natural way to ask for the
+  characters, and the trap gave no way to say so but `chars`); returning the
+  whole string as one piece (silent, and wrong for the question asked). The other needle-taking
+  methods already define an empty needle and are unchanged: `indexOf("")` is 0 (or `from`),
+  `lastIndexOf("")` the end, `contains("")`, `startsWith("")` and `endsWith("")` true, `replace`
+  with an empty `old` returns the string as it is. Tests: `tests/run/string_split_empty.avin`,
+  `library/tests/strings.avin`.
+- Settled on the user's delegation 2026-12-13 (branch `test-file-args`): **`avin test <path>` with a
+  path inside a package runs only the tests in that file or directory, building the whole package,
+  and says so** ([tests](/spec/declarations/#tests)). A path inside a package already named the
+  package, so `avin test tests/x.avin` built and ran the whole suite, reporting `running 40 tests`
+  with no word that the file had been read as "this package"; reported by programs written in Avin
+  (fettle). Now a source file of the package (`.avin` or `.lavin`, in `tests/` or in the package's
+  own modules), or a directory holding some, selects the tests declared in it; the package is still
+  compiled whole, since the files of `tests/` are one program with it; the filter chooses among the
+  selected tests; and the first line reads `running 2 of 40 tests in tests/x.avin` (a directory ends
+  in `/`). The package's own directory, `.` from it, or no path at all, is the whole package as
+  before. A path inside the package that holds no source file of it (`README.md`, `docs/`) is refused
+  with status 1 before anything is built; a source file or directory with no test fails as a filter
+  that selects nothing does (`avin: tests/helpers.avin holds none of the program's tests`), and a
+  filter that selects none of the file's tests names both (``avin: no test in tests/x.avin matches
+  `f` ``). A path that does not exist is still the filter (the rule that tells a program from a filter
+  is unchanged); when it is spelled as a source file and selects nothing, the message adds `, and
+  there is no file `…``. Outside a package a file is a program of one file and runs every test it has,
+  as `avin run` runs it alone. Alternatives weighed: (1) a file selecting tests by passing its path as
+  a filter — a filter matches anywhere in a description, function name or path, so `tests/a.avin`
+  also selects a test whose description holds that text, and a path holding no source gets no error; (2) compiling only the
+  named file — the files of `tests/` are one module and may use each other's helpers, so a file alone
+  does not compile; (3) treating a file under the `tests` directory of a program with no manifest as
+  that program's — there is no manifest to say which directory is the root, and `avin run` of such a
+  file runs it alone. Tests: `runner_tests.sysl` (a file from outside and from inside the package and
+  from under it, before and after an option, both optimizations, `--prefix`, file plus filter, a
+  filter matching only elsewhere, `tests/`, `tests/plain/`, the package's directory, `.`, no path,
+  a literate file, a module file, a file with no tests, `README.md`, `docs/`, missing paths spelled
+  and not spelled as files, a file outside a package), `cli_tests.sysl` (the help).
+
+- Settled on the user's delegation 2026-12-13 (branch `test-file-args`): **a top-level name declared
+  in two files of one module says that the files share the module.** The files of a directory are
+  one module, and the `tests` directory stays one program and one module `tests`, so a `val people`
+  in one test file and a function `people` in another collide. The duplicate was already reported at
+  the second declaration naming the first's file and line; it now ends `; the files of `tests/` are
+  one module, `tests`, and share its top-level names, so the name is declared twice in it` (the
+  directory and module named for any module, `the files of the program's root directory are one
+  module and share its top-level names` for the root), for every kind of duplicate: value and
+  function, two values, two functions, two classes, two type aliases, two objects. A clash inside
+  one file says only where the first is. Alternatives weighed: making each test file a module of its
+  own (rejected: the decision that `tests/` is one program stays, and helpers are shared across its
+  files); saying it only for `tests/` (the cause is the same in every module). Tests:
+  `tests/programs/reject/dup_tests_files` (every kind, and `tests/plain/`),
+  `dup_value_values` (the root), `dup_nested_modules`, `tests_directory_tests.sysl` (both places
+  exactly, `check` and `test`, one file, no clash across modules).
 
 ## Proposed
 
@@ -15551,6 +15863,68 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   where `.avin/` already holds every other build output, `avin doc`'s pages included (`.avin/doc`).
   Review with the user: packages made by `avin new` before this keep `/<name>` in their
   `.gitignore`, which still hides their module directory until edited.
+
+- Proposed 2026-12-12 (built on branch `test-timeout`): **A test's time limit is kept by stopping the
+  test's process, and a test's process prints without a buffer**
+  ([tests](/spec/declarations/#tests)). Each test already runs in a process of its own, leading a
+  process group; at its limit the runner sends `SIGTERM`, then `SIGKILL` 200 ms later to one still
+  running, then stops what is left of the group. Nothing in the test has to cooperate, so the limit
+  holds while the test computes without a safepoint, waits on a channel, a lock, a child or a socket,
+  or is held in a system call (a named pipe opened with no writer); a test is reported `timed out
+  after Ns` within 200 ms of its limit plus the machine's scheduling, the later tests run and the run
+  exits 1. This stays as it was, and is now pinned case by case in `runner_timeout_tests.sysl`. Two
+  things change. **A test stopped at its limit has its descendants listed before it is stopped**,
+  and each, with the process group it leads, is stopped after it (`SIGTERM`, 200 ms, `SIGKILL`): a
+  child the test started in a group of its own (`Command.inNewGroup`) was out of reach of the signal
+  to the test's group and, its parent gone, tied to nothing, so it ran on past the end of `avin test`.
+  To list them while they are still the test's, the runner watches a limited test every 5 ms rather
+  than leaving the wait to the system layer. A test that returns while a child it moved into a group
+  of its own still runs leaves that child running, as any program does: the runner cannot see it
+  start, and looking for one at every return would cost each test a scan of the machine's processes.
+  And **standard output in a test's process is flushed at each write**, where a program's is
+  buffered away from a terminal. *Why*: a test stopped at its limit is ended by a signal and never
+  flushes, so everything it had printed, which is what tells where it hung, was missing under
+  `timed out after Ns` although the report promises what the test printed. *Alternatives weighed*: a
+  watchdog thread inside the test's process that abandons the test's thread (a thread held in a
+  system call or a loop with no safepoint cannot be made to stop, so the limit would be a wish, and
+  the abandoned thread would run on into the next test); flushing from a `SIGTERM` handler (the
+  buffer is not safe to touch from a handler that interrupted a write, and a test that watches
+  `SIGTERM` itself is killed with no handler run); a thread that waits for `SIGTERM` and flushes
+  (the 200 ms grace bounds it, and `SIGKILL` still loses the output of a test that ignores
+  `SIGTERM`); line buffering (a `print` with no newline before the hang is still lost). The cost is
+  one system call for each print in a test, which no test's speed turns on. Known limits: the hooks
+  run apart (`@teardown` after a timed-out test, `@setup_all`, `@teardown_all`) each have the run's
+  60 seconds and not the test's limit, so one hanging test whose teardown hangs too takes its limit
+  plus 60 seconds for each such hook; and a runner that is itself stopped (`SIGSTOP`, a job manager's
+  pause) stops an overdue test only once it runs again. Review with the user: whether a hook run
+  after a timed-out test should take that test's limit in place of 60 seconds.
+- Proposed 2026-12-12 (branch `string-offsets`): **a string's numbers are of two named kinds, and
+  a search's byte offset has its own slicing methods, `sliceFrom(from)` and `sliceUntil(until)`.**
+  Byte offsets stay the one kind of place (UTF-8, O(1) slicing): the searches and a regex match's
+  `start`/`end` answer one; `slice`, `sliceFrom`, `sliceUntil`, `charAt`, `byteAt` and
+  `startsWith(p, at)` take one. `take`, `drop`, `takeRight`, `dropRight`, `splitAt` and the padding
+  widths keep counting characters (the 2026-11-04 decision). `sliceFrom`/`sliceUntil` are
+  `slice(from, byteLength)`/`slice(0, until)` and trap as `slice` does, so a search's -1 traps
+  where `drop` clamps it to the whole string. Every doc comment of a method taking or answering a
+  position says "byte offset" or "characters", and the [`string`](/spec/types/#string) section names
+  the two kinds. WHY: `s.drop(s.indexOf(x))` read naturally and answered the wrong text whenever a
+  character beyond ASCII came before the match (marshal met it with `…`); a sweep of the avin-lang
+  repos found the same shape in the library's own `time/zone.avin` (a TZ path with such a character
+  before `zoneinfo/` gave the wrong zone name, now fixed with a test) and at five call sites in
+  marshal (`drop(x.lastIndexOf("/") + 1)` for a base name, in `snapshot.avin`, `runner/runner.avin`
+  twice, `memory.avin`, `learning.avin`), each wrong for a path with such a character. ALTERNATIVES:
+  (1) `take`/`drop` counting bytes, so every number a string method takes is one kind: every
+  existing call site of the shape above becomes right with no edit, but `take(3)` for "three
+  characters" then answers fewer or traps inside a character, and it reverses a user decision;
+  (2) a distinct offset type answered by the searches, so `drop(indexOf(x))` does not type-check: the
+  only design that makes the mistake impossible rather than discouraged, but it touches every
+  search, `-1` and every arithmetic on an offset (`at + 1`, `at + needle.byteLength`), in the library
+  and every consumer; (3) searches that answer text (`before(x)`, `after(x)`, `afterLast(x)`) so no
+  offset is handed out for the common case: convenient, but `indexOf` and `drop` would still
+  compose wrongly beside them. Review with the user: the mistake still type-checks; (1) or (2) are
+  the ways to make it impossible, at the cost each names. Tests: `tests/run/string_offsets_compose.avin`,
+  `tests/run/trap_slice_{from,until}_{not_found,inside_char,past_end}.avin`,
+  `tests/run/time_local_zone_path_beyond_ascii.avin`.
 
 ## Open
 

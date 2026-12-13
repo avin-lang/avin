@@ -1,0 +1,92 @@
+// expect: exit 0
+// A `val` declared with no type whose value is a lambda, a function reference or a method value takes
+// the `@sendable` function type where that value may run on another thread: what it captures is
+// sendable and no `var`, and what it reaches is no module-level mutable state. Such a value is passed
+// to a `@sendable` parameter, to `spawn` and `Future`, stored in a `@sendable` field, captured by a
+// thread's body and by another such `val`, and given to a generic function, as a lambda written in
+// place is. A local `val`, a local `lazy val` and a module-level `val` and `lazy val` are decided
+// alike, in generic functions as in plain ones, nested lambdas included.
+import avin.threads.{Future, spawn}
+
+data Task(name: string, run: @sendable (int) -> int)
+
+class Job(val label: string, val step: @sendable () -> string)
+
+class Scale(val factor: int)
+  apply(x: int) -> int = x * factor
+
+work(h: int) -> int = h + 1
+
+fanOut(xs: List[int], f: @sendable (int) -> int) -> int = xs.map(f).sum
+
+fanOutAll[A](xs: List[A], f: @sendable (A) -> int) -> int = xs.map(f).sum
+
+background[T: Sendable](@sendable body: () -> T) -> T = spawn(body).join()
+
+needsSendable[T: Sendable](x: T) -> T = x
+
+// The two overloads differ in their second parameter, and each still takes the value it did.
+pick(f: @sendable (int) -> int, n: int) -> int = f(n)
+pick(f: (int) -> int, s: string) -> int = f(s.charCount)
+
+val bump = (h: int) -> work(h) * 10
+val named = work
+lazy val later = (h: int) -> h * 100
+
+inGeneric[T: Sendable](x: T, @sendable size: (T) -> int) -> int
+  val f = (h: int) -> h + size(x) - size(x)
+  fanOut(List(1, 2), f)
+
+main() -> int
+  // The value of the report: a lambda, a function reference and a method value.
+  val f = (h: int) -> work(h)
+  println(fanOut(List(1, 2), f))
+  val g = work
+  println(fanOut(List(1, 2), g))
+  val scale = Scale(3)
+  val m = scale.apply
+  println(fanOut(List(1, 2), m))
+  // Each passed to `spawn` and `Future`, and stored in a `@sendable` field.
+  println(spawn(() -> f(10)).join())
+  val finish = () -> "done"
+  println(spawn(finish).join())
+  println(Future(g(20)).await())
+  val task = Task("t", m)
+  println(task.run(4))
+  val job = Job("j", finish)
+  println(spawn(job.step).join())
+  println(Task("f", f).run(1) + Task("g", g).run(1))
+  // Generic functions take one, and so does a type argument bounded by `Sendable`.
+  println(fanOutAll(List("a", "bc"), (s: string) -> s.charCount))
+  val size = (s: string) -> s.charCount
+  println(fanOutAll(List("a", "bc"), size))
+  println(needsSendable(f)(5))
+  println(background(finish))
+  println(inGeneric("xyz", (s: string) -> s.charCount))
+  // Nested lambdas: the value of one is a lambda, and one captures another such value.
+  val adder = (x: int) -> (y: int) -> x + y
+  println(spawn(() -> adder(5)(6)).join())
+  val outer = (x: int) -> f(x) + g(x)
+  println(fanOut(List(1, 2), outer))
+  val twice = (x: int) -> outer(outer(x))
+  println(spawn(() -> twice(1)).join())
+  // A captured `val` copied from a `var` is a `val`.
+  var count = 3
+  count += 1
+  val frozen = count
+  val reader = (x: int) -> x + frozen
+  println(fanOut(List(1), reader))
+  // A local `lazy val`, and module-level values.
+  lazy val lazyF = (h: int) -> h - 1
+  println(fanOut(List(5), lazyF))
+  println(fanOut(List(1, 2), bump))
+  println(fanOut(List(1, 2), named))
+  println(fanOut(List(1, 2), later))
+  println(spawn(() -> bump(1) + later(1)).join())
+  // Overloads that differ in another parameter resolve as before.
+  println(pick(f, 1))
+  println(pick(f, "four"))
+  // Still a plain function where one is expected.
+  val plain: (int) -> int = f
+  println(plain(1))
+  0

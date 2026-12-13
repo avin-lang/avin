@@ -1,0 +1,116 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// A `val` declared with no type whose value is a lambda, a function reference or a method value
+// takes the `@sendable` function type where that value passes the checks one made where a
+// `@sendable` function is expected gets, and the plain type otherwise; a use that needed the
+// `@sendable` type of one that keeps the plain type is refused there, with why.
+
+private sv_checked(text: string) -> Result[MirProgram, string] = lower_source(repository_toolchain(), source_of("probe.avin", text))
+
+private sv_accepted(text: string)
+    sv_checked(text) match
+        Ok(_) -> ()
+        Err(message) -> panic(message)
+
+private sv_refused(text: string, expected: string)
+    sv_checked(text) match
+        Ok(_) -> panic("compiled, but should have been refused with: " + expected)
+        Err(message) -> if !message.contains(expected) then panic("expected `" + expected + "` in:\n" + message)
+
+private sv_header() -> string =
+    "import avin.threads.{Future, spawn}\n\nwork(h: int) -> int = h + 1\n\nfanOut(xs: List[int], f: @sendable (int) -> int) -> int = xs.map(f).sum\n\nclass Scale(val factor: int)\n  apply(x: int) -> int = x * factor\n\n"
+
+@test("the reported program: a local val of a lambda is passed for a @sendable parameter")
+sendable_val_reported_program()
+    sv_accepted(sv_header() + "main()\n  val f = (h: int) -> work(h)\n  println(fanOut(List(1, 2), f))\n")
+
+@test("a local val of a function reference and of a method value are @sendable")
+sendable_val_reference_and_method_value()
+    sv_accepted(sv_header() + "main()\n  val g = work\n  val m = Scale(2).apply\n  println(fanOut(List(1), g) + fanOut(List(1), m))\n")
+
+@test("a sendable val goes to spawn, a Future's body and a @sendable field")
+sendable_val_spawn_future_field()
+    sv_accepted(sv_header() + "class Job(val step: @sendable () -> int)\n\nmain()\n  val f = () -> work(1)\n  println(spawn(f).join() + Future(f()).await() + Job(f).step())\n")
+
+@test("a sendable val is captured by a thread's body and by another sendable val")
+sendable_val_captured()
+    sv_accepted(sv_header() + "main()\n  val f = (h: int) -> work(h)\n  val g = (h: int) -> f(h) * 2\n  println(spawn(() -> g(1)).join() + fanOut(List(1), g))\n")
+
+@test("a sendable val is passed for a type argument bounded by Sendable")
+sendable_val_bound()
+    sv_accepted(sv_header() + "needs[T: Sendable](x: T) -> T = x\n\nmain()\n  val f = (h: int) -> work(h)\n  println(needs(f)(1))\n")
+
+@test("a sendable val in a generic function, capturing a value of a Sendable-bounded type parameter")
+sendable_val_generic()
+    sv_accepted(sv_header() + "inner[T: Sendable](x: T) -> T\n  val f = () -> x\n  spawn(f).join()\n\nmain()\n  println(inner(\"s\") + inner(1).toString())\n")
+
+@test("a val in a generic function capturing an unbounded type parameter keeps the plain type")
+sendable_val_generic_unbounded()
+    sv_refused(sv_header() + "inner[T](x: T) -> T\n  val f = () -> x\n  spawn(f).join()\n\nmain()\n  println(inner(1))\n", "it uses `f`, which is not `@sendable`: declared with no type (line 11), its value may use only sendable values from around it, but it uses `x`, a `T`")
+
+@test("module-level vals and lazy vals are decided as local ones, and use one another")
+sendable_val_module_level()
+    sv_accepted(sv_header() + "val a = (h: int) -> work(h)\nval b = (h: int) -> a(h) + 1\nlazy val c = (h: int) -> b(h)\n\nmain()\n  println(fanOut(List(1), a) + fanOut(List(1), b) + fanOut(List(1), c) + spawn(() -> c(1)).join())\n")
+
+@test("a module-level lazy val reaching itself through a function is sendable")
+sendable_val_module_cycle()
+    sv_accepted(sv_header() + "lazy val even = (n: int) -> if n == 0 then 1 else odd(n - 1)\nodd(n: int) -> int = if n == 0 then 0 else even(n - 1)\n\nmain()\n  println(fanOut(List(4), even))\n")
+
+@test("a local lazy val of a lambda is @sendable")
+sendable_val_lazy_local()
+    sv_accepted(sv_header() + "main()\n  lazy val f = (h: int) -> work(h)\n  println(fanOut(List(1), f) + spawn(() -> f(1)).join())\n")
+
+@test("a val capturing a var is refused at its use, naming the var and the val's line")
+sendable_val_refused_var()
+    sv_refused(sv_header() + "main()\n  var n = 1\n  n += 1\n  val f = (h: int) -> h + n\n  println(fanOut(List(1), f))\n", "`f`, declared with no type (line 13), is not a `@sendable (int) -> int` as expected here: its value may use only sendable values from around it, but it captures `n`, a `var`")
+
+@test("a val capturing a value that is not sendable is refused, naming it")
+sendable_val_refused_value()
+    sv_refused(sv_header() + "main()\n  val b = Buffer[int]()\n  val f = (h: int) -> h + b.length\n  println(fanOut(List(1), f))\n", "but it uses `b`, a `Buffer[int]`, which is mutable")
+
+@test("a val reaching module-level mutable state is refused, naming the state")
+sendable_val_refused_state()
+    sv_refused(sv_header() + "var total = 0\n\nmain()\n  val f = (h: int) -> h + total\n  println(fanOut(List(1), f))\n", "its value may run on another thread, which shares the program's module-level state, but it reaches `total`, a module-level `var`")
+
+@test("a val reaching module-level state through a function it calls is refused")
+sendable_val_refused_state_through_call()
+    sv_refused(sv_header() + "var total = 0\n\nread() -> int = total\n\nmain()\n  val f = (h: int) -> h + read()\n  println(fanOut(List(1), f))\n", "`f`, declared with no type (line 15), is not a `@sendable (int) -> int` as expected here: its value may run on another thread")
+
+@test("a sendable closure capturing a refused val says why the val is not @sendable")
+sendable_val_refused_captured()
+    sv_refused(sv_header() + "main()\n  var n = 1\n  n += 1\n  val f = (h: int) -> h + n\n  println(spawn(() -> f(1)).join())\n", "it uses `f`, which is not `@sendable`: declared with no type (line 13), its value may use only sendable values from around it, but it captures `n`, a `var`")
+
+@test("a val capturing a refused val is refused in turn")
+sendable_val_refused_chain()
+    sv_refused(sv_header() + "main()\n  var n = 1\n  n += 1\n  val f = (h: int) -> h + n\n  val g = (h: int) -> f(h)\n  println(fanOut(List(1), g))\n", "`g`, declared with no type (line 14), is not a `@sendable (int) -> int` as expected here: its value may use only sendable values from around it, but it uses `f`, which is not `@sendable`")
+
+@test("a var holding a lambda keeps the plain type")
+sendable_val_var_plain()
+    sv_refused(sv_header() + "main()\n  var f = (h: int) -> work(h)\n  println(fanOut(List(1), f))\n", "expected @sendable (int) -> int, found (int) -> int; the value's type does not say what it captures")
+
+@test("a val of a written plain function type keeps it")
+sendable_val_written_plain()
+    sv_refused(sv_header() + "main()\n  val f: (int) -> int = (h: int) -> work(h)\n  println(fanOut(List(1), f))\n", "expected @sendable (int) -> int, found (int) -> int")
+
+@test("a val whose value is not a lambda, a reference or a method value keeps the plain type")
+sendable_val_other_value_plain()
+    sv_refused(sv_header() + "make() -> (int) -> int = (h: int) -> h\n\nmain()\n  val f = make()\n  println(fanOut(List(1), f))\n", "expected @sendable (int) -> int, found (int) -> int")
+
+@test("a module-level val whose value is a call keeps the plain type, and its use says why")
+sendable_val_module_other_value()
+    sv_refused(sv_header() + "make() -> (int) -> int = (h: int) -> h\n\nval f = make()\n\nmain()\n  println(fanOut(List(1), f))\n", "`f`, declared with no type (line 12), is not a `@sendable (int) -> int` as expected here: a module-level `val` takes the `@sendable` function type only where its value is a lambda, a function reference or a method value")
+
+@test("a refused val that no use needs as @sendable compiles as before")
+sendable_val_refused_unused()
+    sv_accepted(sv_header() + "main()\n  var n = 1\n  n += 1\n  val f = (h: int) -> h + n\n  val plain: (int) -> int = f\n  println(f(1) + plain(1) + List(1).map(f).sum)\n")
+
+@test("overloads that differ only in @sendable are still one overload")
+sendable_val_overloads_same()
+    sv_refused("take(f: @sendable (int) -> int) -> int = f(1)\ntake(f: (int) -> int) -> int = f(2)\n\nmain()\n  val f = (h: int) -> h\n  println(take(f))\n", "is declared more than once with the same parameter types")
+
+@test("overloads that differ in another parameter take a sendable val as before")
+sendable_val_overloads_other()
+    sv_accepted("pick(f: @sendable (int) -> int, n: int) -> int = f(n)\npick(f: (int) -> int, s: string) -> int = f(s.charCount)\n\nmain()\n  var k = 1\n  k += 1\n  val f = (h: int) -> h\n  val g = (h: int) -> h + k\n  println(pick(f, 1) + pick(f, \"ab\") + pick(g, \"ab\"))\n")

@@ -1,0 +1,87 @@
+// expect: exit 0
+// A listener's `acceptReady` never waits: with nothing queued it answers `None`, a connection already
+// queued is answered and is usable from both ends, with where it came from, each of several queued is
+// answered once and then `None` again, and a closed listener answers an error; a TCP listener and a
+// Unix one alike. A server whose connections all come before any is served, which it takes through
+// `acceptReady`, serves every one and holds them together.
+import avin.fs
+import avin.io.IoError
+import avin.net.{TcpListener, TcpServer, TcpStream, UnixListener, UnixStream}
+import avin.threads.sleep
+import avin.time.{millis, monotonic}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// Waits for a connection queued at a listener, asked by `ready`, which never waits itself.
+queued[S](ready: () -> Result[Option[S], IoError]) -> S
+  val deadline = monotonic() + millis(60000)
+  loop
+    ok(ready()) match
+      Some(s) -> return s
+      None ->
+        if monotonic() > deadline then fail("no connection was queued")
+        sleep(millis(1))
+
+// Answers each line with `pong` until the other end finishes.
+pong(s: TcpStream)
+  loop
+    s.readLine() match
+      Ok(Some(_)) -> if s.writeText("pong\n").isErr then return
+      _ -> return
+
+main()
+  val l = ok(TcpListener.bind("127.0.0.1", 0))
+  println(s"tcp nothing queued: ${ok(l.acceptReady()).isEmpty}")
+  val c = ok(TcpStream.connect("127.0.0.1", l.port()))
+  val a = queued(() -> l.acceptReady())
+  ok(c.writeText("over\n"))
+  println(s"tcp queued: ${ok(a.readLine())}, from ${a.remoteAddress.isDefined}")
+  ok(a.writeText("back\n"))
+  println(s"tcp answered: ${ok(c.readLine())}")
+  println(s"tcp nothing more: ${ok(l.acceptReady()).isEmpty}")
+  val c2 = ok(TcpStream.connect("127.0.0.1", l.port()))
+  val c3 = ok(TcpStream.connect("127.0.0.1", l.port()))
+  val a2 = queued(() -> l.acceptReady())
+  val a3 = queued(() -> l.acceptReady())
+  println(s"tcp two queued, then none: ${ok(l.acceptReady()).isEmpty}")
+  // `accept` still waits for the next one, after `acceptReady` found none.
+  val c4 = ok(TcpStream.connect("127.0.0.1", l.port()))
+  val a4 = ok(l.accept())
+  println(s"tcp accept after: ${a4.remoteAddress.isDefined}")
+  for s in [c, a, c2, a2, c3, a3, c4, a4] do _ = s.close()
+  ok(l.close())
+  println(s"tcp closed: ${l.acceptReady().isErr}")
+
+  val dir = ok(fs.createTempDir("avr"))
+  val sock = dir + "/u"
+  val ul = ok(UnixListener.bind(sock))
+  println(s"unix nothing queued: ${ok(ul.acceptReady()).isEmpty}")
+  val uc = ok(UnixStream.connect(sock))
+  val ua = queued(() -> ul.acceptReady())
+  ok(uc.writeText("over\n"))
+  println(s"unix queued: ${ok(ua.readLine())}")
+  ok(ua.writeText("back\n"))
+  println(s"unix answered: ${ok(uc.readLine())}")
+  println(s"unix nothing more: ${ok(ul.acceptReady()).isEmpty}")
+  _ = uc.close()
+  _ = ua.close()
+  ok(ul.close())
+  println(s"unix closed: ${ul.acceptReady().isErr}")
+  ok(fs.remove(sock))
+  ok(fs.removeDir(dir))
+
+  // Sixty-four connections made one after another, each answered, all held by the server at once:
+  // every one after the first of a wait is taken without waiting.
+  val server = ok(TcpServer.start("127.0.0.1", 0, (s, _) -> pong(s), maxConnections = 64))
+  var clients = Vector.empty[TcpStream]()
+  for _ in 0 ..< 64 do clients = clients :+ ok(TcpStream.connect("127.0.0.1", server.port()))
+  var answers = 0
+  for s in clients
+    ok(s.writeText("ping\n"))
+    if ok(s.readLine()) == Some("pong") then answers += 1
+  println(s"server answered $answers, holding ${server.connections()}")
+  for s in clients do _ = s.close()
+  server.shutdown()
+  println(s"server stopped holding ${server.connections()}")
