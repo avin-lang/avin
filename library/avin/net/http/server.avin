@@ -614,7 +614,7 @@ serveUnix(
     errors: ErrorPage = plainError,
     date: bool = true,
     requestTimeout: Duration = seconds(60),
-    backlog: int = 65535,
+    backlog: int = 128,
     replacing: bool = false,
     streamsBody: @sendable (ServerRequest) -> bool = bufferedBodies,
     headerTimeout: Duration = seconds(10),
@@ -1267,31 +1267,19 @@ private class Incoming(private val stream: ByteStream)
   headersRead()
     headersDue = Duration.Zero
 
-  // Whether a byte is waiting, or arrives within `limit`, zero for no limit. A server that stops ends
-  // the wait at once, and it answers false. The wait is a `select` on the connection's own thread, so
-  // a connection idle between requests costs no thread and no copy of what it reads.
+  // Whether a byte is waiting, or arrives within `limit`. The wait is the connection's idle one,
+  // through `server.idle`, so a server that stops ends it at once and it answers false.
   awaits(limit: Duration, server: TcpServer) -> bool
     if at < ahead.length then return true
+    if stream.setTimeout(limit).isErr then return false
     val s = stream
-    val stops = server.stopped()
-    if server.isStopping() then return false
-    val arrived = if limit > Duration.Zero
-      select
-        stops.receive() -> false
-        s.readable() -> true
-        after limit -> false
-    else
-      select
-        stops.receive() -> false
-        s.readable() -> true
-    if !arrived || s.setTimeout(limit).isErr then return false
-    s.read(8192) match
-      Ok(got) ->
-        if got.length == 0 then return false
-        ahead = got
+    server.idle(() -> s.read(8192).map(got -> got.toVector)) match
+      Some(Ok(got)) ->
+        if got.isEmpty then return false
+        ahead = got.toArray()
         at = 0
         true
-      Err(_) -> false
+      _ -> false
 
   // The next line without its terminator, `\r\n`, holding at most `room` bytes: a longer one is
   // answered `tooLong`. A line ended by a bare `\n`, or holding a control character other than a
