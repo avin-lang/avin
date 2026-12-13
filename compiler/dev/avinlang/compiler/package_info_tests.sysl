@@ -2,7 +2,7 @@ module dev.avinlang.compiler
 @tests
 
 import sysl.buf.{Buf, buf}
-import sysl.fs.{make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.fs.{entries, make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
 import sysl.path.parent
 import sysl.process.{Stdio, Var, capture}
 
@@ -304,7 +304,7 @@ values_are_constants()
     package_of(app, named("folded", "6.6.6") + "\n  description = \"folds\"")
     put(app + "/main.avin", "import avin.package\n\nvar counter: int = 0\n\nname() -> string = package.name\n\nversion() -> string = package.version\n\ndescription() -> string = package.description\n\ncounted() -> int = counter\n\nmain()\n  counter = 1\n  println(name() + version() + description())\n  println(counted())\n")
     val program = load_package(app, default_fetching()).unwrap()
-    val mir = lower_files(repository_toolchain(), program.files) match
+    val mir = lower_files(repository_toolchain(), program_sources(program)) match
         Ok(p) -> p
         Err(d) -> panic(d)
     assert_eq(loads(mir, "name"), 0)
@@ -313,7 +313,7 @@ values_are_constants()
     // A module-level `var` is storage, and reading it is a load: the count above counts.
     assert_eq(loads(mir, "counted"), 1)
 
-@test("the files a package is read as hold its module once, a dependency's file named beside its manifest, and a program of one file holds none")
+@test("a package's module is compiled with the program once per package, a dependency's file named beside its manifest, and is none of the program's files; a program of one file has none")
 files_of_a_package()
     val dir = make_temp_dir("avin-pkg").unwrap()
     defer _ = remove_dir_all(dir)
@@ -324,15 +324,42 @@ files_of_a_package()
     put(app + "/main.avin", "main() = ()\n")
     val program = load_package(app, default_fetching()).unwrap()
     var found = ""
-    for f in program.files
-        if is_package_info_module(f.module_name.unwrap_or(""))
-            assert(f.dependency)
-            assert(f.src.name.ends_with("/avin.hocon.avin"), f.src.name)
-            found = found + f.package + "=" + f.module_name.unwrap() + " "
+    for f in program.about
+        assert(is_package_info_module(f.module_name.unwrap_or("")))
+        assert(f.dependency)
+        assert(f.src.name.ends_with("/avin.hocon.avin"), f.src.name)
+        found = found + f.package + "=" + f.module_name.unwrap() + " "
     assert_eq(found, "lib=avin.package.of_lib app=avin.package.of_app ")
+    // The program's files are those its packages hold, and what is compiled is those and the modules.
+    assert_eq(program.files.len(), 2)
+    for f in program.files
+        assert(!is_package_info_module(f.module_name.unwrap_or("")), f.src.name)
+    assert_eq(program_sources(program).len(), 4)
     put(dir + "/tool.avin", "main() = ()\n")
     val script = load_program(dir + "/tool.avin", default_fetching()).unwrap()
     assert_eq(script.files.len(), 1)
+    assert_eq(script.about.len(), 0)
+
+@test("a package's module leaks into nothing that lists a program: `avin parse` shows its files alone, `avin doc` writes no page for it, and a package's C libraries and files keep their order")
+module_lists_nothing()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    package_of(dir + "/lib", named("lib", "3.1.4"))
+    put(dir + "/lib/lib/lib.avin", "module lib\n\nimport avin.package\n\n// The library's version.\nv() -> string = package.version\n")
+    package_of(app, named("app", "1.2.3"), "dependencies {\n  lib { path = \"../lib\" }\n}\n")
+    put(app + "/main.avin", "import avin.package\nimport lib\n\nmain() = println(package.version + lib.v())\n")
+    val parsed = avin(dir, ["avin", "parse", app])
+    assert_eq(parsed.status, 0, parsed.noted)
+    // `main` and `v`: the three values of each package's module are not among them.
+    assert_eq(parsed.said, "parsed 2 declarations\n")
+    val docs = avin(dir, ["avin", "doc", app, "-o", dir + "/out"])
+    assert_eq(docs.status, 0, docs.noted)
+    for n in entries(dir + "/out").unwrap()
+        assert(!n.contains("package"), n)
+    val program = load_package(app, default_fetching()).unwrap()
+    for f in program.files
+        assert_eq(f.package, if f.module_name.unwrap_or("") == "lib" then "lib" else "app")
 
 // A session started in `dir` and fed `script` a line at a time, and everything it wrote.
 private session(dir: string, script: string) -> string
