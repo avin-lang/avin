@@ -1384,8 +1384,8 @@ Settled by the user on 2026-11-04:
   takes the error and answers a `Result` that may have another error type. `forall` is true of
   `None` and of an `Err`. `string` gains `chars`, `count`, `split`, `lines`, `isBlank`, `reverse`,
   `padStart`, `padEnd`, `equalsIgnoreCase`, `take`, `drop`, `takeRight` and `dropRight`, which count
-  characters where the older methods count bytes. `split` keeps every empty piece and traps on an
-  empty separator (no piece boundary is defined there). `lines` ends a line at `\n` or `\r\n`; a
+  characters where the older methods count bytes. `split` keeps every empty piece and, by an empty
+  separator, gives the characters (later settled: branch `split-empty`). `lines` ends a line at `\n` or `\r\n`; a
   terminator at the end starts no further line, the empty string has no lines, and a lone `\r`
   stays in its line. `take`, `drop`, `takeRight`, `dropRight` and the padding widths clamp rather
   than trap.
@@ -15806,6 +15806,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   request they cover; and the shape of `RequestFailure` (two flags) before a framework builds on it.
   Tests: `tests/run/http_request_failed.avin`, `tests/run/http_request_failed_streams.avin`,
   `tests/run/http_metrics_trapped.avin`.
+- Settled on the user's delegation 2026-12-13 (branch `split-empty`): **`split` with an empty
+  separator splits into the characters.** `"abc".split("")` is `["a", "b", "c"]`, each piece one
+  whole UTF-8 character and never a byte, and `"".split("")` is `[]`, no pieces (where `"".split(",")`
+  is `[""]`). With a limit, the first `limit - 1` characters come alone and the rest is the last
+  piece; a limit of 0 or less sets none and 1 gives the whole string. It was a trap. Alternatives
+  weighed: keeping the trap (a mistake caught, but `split("")` is the natural way to ask for the
+  characters, and the trap gave no way to say so but `chars`); returning the
+  whole string as one piece (silent, and wrong for the question asked). The other needle-taking
+  methods already define an empty needle and are unchanged: `indexOf("")` is 0 (or `from`),
+  `lastIndexOf("")` the end, `contains("")`, `startsWith("")` and `endsWith("")` true, `replace`
+  with an empty `old` returns the string as it is. Tests: `tests/run/string_split_empty.avin`,
+  `library/tests/strings.avin`.
 
 ## Proposed
 
