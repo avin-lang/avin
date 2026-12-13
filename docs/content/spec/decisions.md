@@ -14898,6 +14898,64 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   above 100, since the collector stops every thread and marks on one, so the trade favours memory
   less than it would for a concurrent collector.
 
+- Settled on the user's delegation 2026-12-13 (branch `accept-burst`): **collections are paced by
+  the share of time they take as well as by what is live, an idle HTTP connection waits with no
+  thread of its own, and a listener's backlog defaults to the system's maximum.** Measured cause of
+  the HTTP server failing requests at 4096 connections under `oha` (4.4 % at 28k req/s, and 20–24 %
+  in this branch's own runs on a loaded machine): every collection stops every thread while one
+  marks, and with the 100 % pacing the hello-world server spent 65–70 % of its wall time stopped (a
+  ~20 ms collection every ~30 ms; 35 KB charged to the heap per request, 25 MB live), so the
+  acceptor stalled up to 200 ms and the 128-connection listen queue overflowed; starting an actor
+  costs ~2 µs on its own (a burst of 4096 in 10 ms). Three changes, each measured:
+  (1) `AVIN_GC_SHARE`, default 5: after a collection the budget is raised past `AVIN_GC_PERCENT`'s
+  to as much as the last cycle's allocation rate makes in the time that keeps collections to that
+  share of the program's time (the world-stopped time of the last collection × (100 − share) /
+  share), at most eight times the percentage's budget and half the heap's room; 0, or 100 and
+  above, turns it off. A program whose collections are cheap next to its allocation is paced as
+  before; at 4096 connections the budget rose from 24 MB to 198 MB and collections fell to ~20 % of
+  the time (the cap binds; sweep time grows with the heap). (2) `Incoming.awaits`, the wait for a
+  connection's next request, is a `select` on the connection's own thread (`stopped()`,
+  `readable()`, `after limit`) instead of `server.idle`, which started a thread, a scope, a promise
+  and a map entry per request and copied what was read through a `Vector`: half the threads parked
+  per idle connection and ~3 KB less per request. (3) a stream socket's `readable()` peeks one byte
+  (`recv(MSG_PEEK | MSG_DONTWAIT)`) instead of `poll`, which on macOS builds a kernel event queue at
+  every call and took a third of each worker's time once every request asked it. Backlog: `ListenOptions`,
+  `UnixListener.bind`/`bindReplacing`, `TcpServer.startUnix` and `http.serveUnix` default to 65535,
+  which the kernel lowers to its own limit (`net.core.somaxconn`, 4096 on current Linux;
+  `kern.ipc.somaxconn`, 128 on this macOS machine), so a burst waits rather than being dropped
+  wherever the system allows it. Result, same machine and method: 4096 connections 0.6 % failed at
+  52k req/s (from 20 %+ at ~28k); 1024 0.008 % at 78k; 64 0 at 90k. Alternatives weighed: a larger
+  `AVIN_GC_PERCENT` default (600–1000 % reached similar results but grows every program's heap
+  whatever its collections cost); reading `somaxconn` with a `sysctl` at bind time (the kernel
+  clamps a larger value already, with no platform code); keeping `server.idle` and fixing only the
+  collector's pacing (the thread per request also doubled the contexts every collection walks).
+  Not zero yet: ~31 KB is still charged per hello-world request (the request parse ~11 KB, the
+  response ~5 KB, and chunks charged whole when claimed), and each collection holds the world for
+  ~20 ms with one thread marking and sweeping, which is the gc library's to make parallel or
+  concurrent. Review with the user: the 5 % share and the eight-times cap trade memory for
+  throughput (a 4096-connection server's heap grows from ~50 MB to ~220 MB).
+  Proposed (same branch, 2026-12-13, after the merge train's gate failed two memory tests): **the
+  raise is bounded by what is live, and waits for the live data to settle.** As first built, the
+  cap was eight times the percentage's budget, which never falls below the 8 MiB floor, so a
+  streaming program holding ~15 KB live collected at 64 MiB instead of 8 MiB (resident +67 MB in
+  `json_stream_large`, which expects under 32 MiB; `timing_after_leak`, 12 KB live and paced to
+  ~37 MB, and `http_files_large`, failed the same way); and a burst of a million strings, growing from
+  2.6 MiB to 59 MiB live across four collections, raised the budget to 474 MiB, so the collection
+  that would have found the burst dropped never came within the program's remaining ~200 MB of
+  allocation and its pages were never given back (`gc_release_resident`). Now the ceiling is eight
+  times `AVIN_GC_PERCENT` of what is live (a heap under 1 MiB live at 100 % is never raised, and a
+  heap whose live data falls loses its raise at the collection that finds it), and there is no
+  raise at a collection whose live data is more than a quarter above what the one before left, so
+  a heap still building up keeps the percentage's budget and the collection after a drop comes
+  when it would have without pacing; the collection after that releases the pages. The
+  4096-connection server, 25 MB live once its connections are open, is raised from the second
+  second on as before (budget ~200 MB). Alternatives weighed: a time-based trigger (collect at the
+  percentage's budget once the paced gap has passed; the gap after a 100 ms collection is 1.9 s, so
+  it would not have found the drop either); halving the raise each collection (still delays the
+  collection after a drop by the raise in force); basing the release test on the percentage's
+  budget alone (gives back pages a raised steady heap takes straight back). Review with the user:
+  the quarter, which decides how fast a growing heap may be raised.
+
 - Settled on the user's delegation 2026-11-16 (branch `read-alloc`): **a stream's `read(max)`
   allocates what it answers, not `max`.** A TCP, Unix or split socket read receives into a buffer
   the runtime keeps per operating system thread (on its carrier), grown to the largest read asked
@@ -15953,6 +16011,34 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `tests/reject/conformance_restated_self.avin` (with `_indirect`).
 
 ## Proposed
+
+- Proposed 2026-12-13 (branch `gc-parallel`): **a collection's mark is shared by the threads its
+  stop has parked, up to `AVIN_GC_MARKERS`, default eight or the processors where there are fewer.**
+  The runtime moves to gc 0.6.0, which marks in parallel on threads its client brings. A collection
+  that stops other threads hands gc `AVIN_GC_MARKERS` marker slots; gc's wake hook asks that many
+  less one parked threads to help, and a thread waiting out a stop (at a safepoint poll, or on finding
+  the heap lock held by a collection) marks until the mark is done, then waits for the resume as
+  before. The collector waits for every helper to leave before the world resumes. A collection with
+  nobody stopped marks alone with plain stores, whatever the setting, and so does one whose heap held
+  under 8 MiB at the last collection (`ParallelFloor`): such a mark takes well under a millisecond,
+  which waking helpers only lengthens. Without the floor a program under `AVIN_GC_STRESS=1`, which
+  collects at every allocation, ran about a fifth slower (`net_read_carriers`: 47 s to 55–65 s, past
+  the corpus's limit on a loaded machine); with it, as fast as before. A thread with under 16 KiB of
+  stack left below it does not help. The setting: unset, 0 or not a number is the default; it is
+  held to the processors, since gc's markers spin while they wait for work, and to 64; 1 marks on the
+  collector alone. Eight because past it a mark gains little (gc's own bench: 100 MB, 15.9 ms at one
+  marker, 4.5 ms at eight) and every helper is a thread taken from the program for the stop.
+  Alternatives weighed: a pool of dedicated marker threads, which would help a program with one
+  thread too and wake as fast, but keeps eight more threads in every program and is not what the
+  stopped threads, already idle, can give for free; waking idle scheduler workers as well, left out
+  because a worker with nothing to run sleeps on its own condition variable and would need its own
+  hook into the stop. Weak passes, finalizers and the sweep stay on the collector. Review with the
+  user: gc 0.6.0 marks a list-shaped heap (a `List[List[int]]` of 2.2 million cells) several times
+  slower with more markers than with one (gc's own bench, built over a list of lists: 9.6 ms at one
+  marker, 45 ms at eight), against its README's promise that a chain is no slower than marking alone;
+  reported to gc with that bench as the reproducer. In avin the same heap's pauses rose from about
+  37 ms to 60–150 ms (medians) at eight markers on a loaded machine, while a wide heap of the same
+  size fell from about 18 ms to 8 ms (best). Until gc fixes the chain case the default should be 1.
 
 - Proposed 2026-12-13 (branch `new-exe-name`): **a package's default executable goes to
   `.avin/bin/<package>` under the package's root.** `avin build` without `-o` wrote a package's
