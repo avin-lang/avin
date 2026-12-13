@@ -15567,7 +15567,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   over a conformance (its own `zero`, `add` at the subclass), which needs a table per conforming
   class, and whether `Vector[Marked]().sum` should widen the receiver to `Iterable[Tally]` rather
   than be refused. Tests: `tests/run/bound_inherited_self_widened.avin`,
-  `tests/reject/bound_inherited_self.avin`, `tests/reject/conformance_restated_self.avin`.
+  `tests/reject/bound_inherited_self.avin` (with `_hierarchy`, `_traits` and `_positions`),
+  `tests/reject/conformance_restated_self.avin` (with `_indirect`).
 
 ## Proposed
 
