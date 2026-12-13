@@ -14847,6 +14847,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ~20 ms with one thread marking and sweeping, which is the gc library's to make parallel or
   concurrent. Review with the user: the 5 % share and the eight-times cap trade memory for
   throughput (a 4096-connection server's heap grows from ~50 MB to ~220 MB).
+  Proposed (same branch, 2026-12-13, after the merge train's gate failed two memory tests): **the
+  raise is bounded by what is live, and waits for the live data to settle.** As first built, the
+  cap was eight times the percentage's budget, which never falls below the 8 MiB floor, so a
+  streaming program holding ~15 KB live collected at 64 MiB instead of 8 MiB (resident +67 MB in
+  `json_stream_large`, which expects under 32 MiB); and a burst of a million strings, growing from
+  2.6 MiB to 59 MiB live across four collections, raised the budget to 474 MiB, so the collection
+  that would have found the burst dropped never came within the program's remaining ~200 MB of
+  allocation and its pages were never given back (`gc_release_resident`). Now the ceiling is eight
+  times `AVIN_GC_PERCENT` of what is live (a heap under 1 MiB live at 100 % is never raised, and a
+  heap whose live data falls loses its raise at the collection that finds it), and there is no
+  raise at a collection whose live data is more than a quarter above what the one before left, so
+  a heap still building up keeps the percentage's budget and the collection after a drop comes
+  when it would have without pacing; the collection after that releases the pages. The
+  4096-connection server, 25 MB live once its connections are open, is raised from the second
+  second on as before (budget ~200 MB). Alternatives weighed: a time-based trigger (collect at the
+  percentage's budget once the paced gap has passed; the gap after a 100 ms collection is 1.9 s, so
+  it would not have found the drop either); halving the raise each collection (still delays the
+  collection after a drop by the raise in force); basing the release test on the percentage's
+  budget alone (gives back pages a raised steady heap takes straight back). Review with the user:
+  the quarter, which decides how fast a growing heap may be raised.
 
 - Settled on the user's delegation 2026-11-16 (branch `read-alloc`): **a stream's `read(max)`
   allocates what it answers, not `max`.** A TCP, Unix or split socket read receives into a buffer
