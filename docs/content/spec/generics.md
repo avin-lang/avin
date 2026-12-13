@@ -182,7 +182,7 @@ Some([1, 2, 3])
   at its width. `T.MinValue` and `T.MaxValue` are the limits of the instance's width, of type `T` and
   folded to a constant in each instance (`-128` and `127` at `i8`); they read wherever `T` is in
   scope, a default argument's value included, and a type parameter without the `Integer` bound has
-  no limits. The bitwise operators `&`, `|`, `^`, `<<` and `>>` also work on such a `T`, both
+  no limits. The bitwise operators `&`, `|`, `^`, `<<`, `>>` and `>>>` also work on such a `T`, both
   operands of type `T` (`x >> T(1)`), as the machine's operators at each instance's width; a `T`
   with any other bound has them only as methods of those names. So do the wrapping operators `+%`,
   `-%`, `*%` and the saturating `+|`, `-|`, `*|` (and their compound forms), which a `T` with any other

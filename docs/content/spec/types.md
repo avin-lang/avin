@@ -63,7 +63,9 @@ wants other behaviour says so with an operator: `+%`, `-%` and `*%` wrap, and `+
 saturate at the bounds. Shifts never trap; a count at least as large as the width, or a negative
 count, shifts every bit out (`>>` keeps the sign, so `-1 >> 40` is `-1`).
 
-Integers are signed; there are no unsigned integer types. Binary data uses `byte`.
+Integers are signed; there are no unsigned integer types. Binary data uses `byte`, and code that
+treats an integer's bits as unsigned shifts them right with `>>>`, which brings zeros in at the top
+(`-1 >>> 28` is `15` on an `int`; see [operators](/spec/operators-and-control-flow/#operators)).
 
 The integer types are one family, `iN` for every width from `i1` to `i8388608`, and the closed core
 trait `Integer` has exactly them as members (`byte` is not one). The core library implements its
