@@ -23007,10 +23007,42 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
             if !takes_parameter_type(value) then typed[j] = Some(check_expr(c, value, Some(trial_expected(c, bound_signatures[survivors[0]], bindings[survivors[0]], args, j, written))))
         elif takes_parameter_type(value) then typed[j] = Some(check_expr(c, value, opened[j]))
         else typed[j] = Some(check_expr(c, value, None))
+    // The body of a lambda that writes every parameter type chooses among the candidates those types
+    // leave: where they expect functions with different results, it is tried against each, and one
+    // whose result the body's type does not fit is no candidate, so `get(h: (Req) -> Response)`
+    // beside `get[A, O](h: (A) -> O)` leaves the second for `(r: Req) -> "x"`. Its parameters have
+    // the types it writes in every trial, so only the result tells the trials apart; a parameter left
+    // unwritten decides nothing, as a placeholder's does. Where no candidate takes the body, none is
+    // dropped, and the lambda is checked by itself, so the error names the function it is.
+    var dropped: Buf[bool] = buf()
+    for k in 0..<bound.len()
+        dropped.push(false)
+    for j in 0..<args.len()
+        val value = argument_value(args[j])
+        if typed[j] is Some(_) || opened[j] is Some(_) || !writes_every_parameter(value) then continue
+        var tried = false
+        for t in trials
+            if t == j then tried = true
+        if tried then continue
+        var live: Buf[usize] = buf()
+        for k in 0..<bound.len()
+            if considered[k] && !dropped[k] && (only is None || only == Some(k)) then live.push(k)
+        if live.len() < 2 || !function_results_differ(c, bound_signatures, views, bindings, args, j, live) then continue
+        var taken: Buf[bool] = buf()
+        var any_taken = false
+        for k in live
+            val ok = free_result(c, bound_signatures[k], views[k], bindings[k], args, j, written.len()) || argument_trial(c, bound_signatures[k], bindings[k], args, j, written)
+            taken.push(ok)
+            if ok then any_taken = true
+        if any_taken
+            for i in 0..<live.len()
+                if !taken[i] then dropped[live[i]] = true
+        else typed[j] = Some(check_expr(c, value, None))
     for k in 0..<bound.len()
         if fixed_fits && bound_signatures[k].variadic then continue
         if direct_fits && untupling[k] then continue
         if only is Some(o) && o != k then continue
+        if dropped[k] then continue
         if !fits_call(c, bound_signatures[k], bindings[k], args, typed, written) then continue
         fitting.push(bound[k])
         var params: Buf[&Type] = buf()
@@ -23282,6 +23314,56 @@ private result_open_params(c: *Checker, signatures: Buf[Signature], views: Buf[B
         count += 1
     if count < 2 || !results_differ then return None
     Some(Function(shared, fresh_var(c), sendable))
+
+/** Whether the candidates `live` give argument `j` function types whose results are not all the same
+ * type, so that a lambda's body may fit some of them and not others. */
+private function_results_differ(c: *Checker,signatures: Buf[Signature], views: Buf[Buf[&Type]], bindings: Buf[Binding], args: Buf[Argument], j: usize, live: Buf[usize]) -> bool
+    var first: Option[&Type] = None
+    for k in live
+        val given = argument_type(c, signatures[k], views[k], bindings[k], args, j) match
+            Some(t) -> t
+            None -> return false
+        val r = *zonk(c, strict(given)) match
+            Function(_, result, _) -> zonk(c, result)
+            _ -> return false
+        first match
+            Some(f) -> if !same_type(f, r) then return true
+            None -> first = Some(r)
+    false
+
+// Whether candidate `s` gives argument `j` a function whose result is a type parameter of its own
+// that nothing else in the candidate's parameters names and no written type argument decides: every
+// body's type fits it, since a bound does not remove a candidate, so it takes the lambda without a
+// trial. Skipping that trial keeps a lambda nested in another's body from being checked once more
+// per level for the generic candidate of each.
+private free_result(c: *Checker, s: Signature, view: Buf[&Type], binding: Binding, args: Buf[Argument], j: usize, written: usize) -> bool
+    val given = argument_type(c, s, view, binding, args, j) match
+        Some(t) -> t
+        None -> return false
+    val f = zonk(c, strict(given))
+    val ps = *f match
+        Function(params, _, _) -> params
+        _ -> return false
+    val r = *f match
+        Function(_, result, _) -> zonk(c, result)
+        _ -> return false
+    val index = *r match
+        TypeVar(o, i, _) -> if o == s.owner && i >= s.known.len() + written then i else return false
+        _ -> return false
+    if any_names_param(ps, s.owner, index) then return false
+    var naming = 0
+    for p in view
+        if names_param(p, s.owner, index) then naming += 1
+    naming == 1
+
+/** Whether `value` is a lambda that writes the type of every parameter it takes. */
+private writes_every_parameter(value: &Expr) -> bool
+    val params = value.kind match
+        Lambda(ps, _) -> ps
+        _ -> return false
+    for p in params
+        if p.declared is None then return false
+    true
 
 /** `e` checked against `expected` with nothing reported: the checked expression where that reports
  * nothing, or None, with the inference variables and the deferred sendability checks as they were. */

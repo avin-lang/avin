@@ -15501,6 +15501,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - A lambda that writes some of its parameter types chooses by those; the others decide nothing.
   - A lambda has no written result type. Its body's type chooses as before, among the candidates
     its written parameters leave.
+    Fixed 2026-12-12 (branch `lambda-result-choice`): where those candidates also differed in
+    their parameter types, the body was not consulted, so `get(h: Handler)` beside
+    `get[A: Input, O: Reply](h: (A) -> O)` took the concrete candidate for `(r: Req) -> "x"` and
+    then refused the body. The body of a lambda writing every parameter type is now tried against
+    each candidate left, and one whose result it does not fit is removed before specificity
+    applies; where none fits, none is removed. A lambda leaving a parameter unwritten is counted as
+    before, since its body could otherwise choose by the parameter types the decision says decide
+    nothing (`pick(_ + 1)` stays ambiguous). A
+    candidate whose result is its own type parameter, named nowhere else, takes every body without
+    a trial, so nested overloaded calls are not checked once more per level for it. Tests:
+    `tests/run/overload_lambda_result_choice.avin`, `tests/reject/overload_lambda_result_choice.avin`.
   - A written type may be wider than the candidate's parameter (`(a: Animal) -> …` for a
     `(Dog) -> int`), as function types vary; a narrower one does not fit. Where `(Dog) -> int` and
     `(Animal) -> int` both take it, the ordinary rule picks `(Animal) -> int`, the more specific
