@@ -1,0 +1,164 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{current_dir, exists, make_dir_all, remove_dir_all, write_text}
+import sysl.process.{Exited, Status, Var, capture}
+import sysl.text.parse_int
+
+// A test's time limit holds whatever the test is doing when it runs out: `avin test` stops the test's
+// process, so a test held in a system call, waiting on a child, a channel, a lock or a socket, or
+// computing with nothing to wait for is reported `timed out after Ns` close to its limit, with what it
+// had printed; the tests after it run, nothing it started is left, and the run exits 1. Each case is a
+// program of two tests run by the executable the module builds once (runner_watch_tests.sysl): one
+// limited to a second that never returns, and one after it that passes.
+
+/** How long, in milliseconds, past its limit a test may be reported: the 200 the system layer gives a
+ * program asked to stop before it kills it, and room for a machine busy with other work. An idle
+ * machine reports a test that does not watch `SIGTERM` within about 10. */
+private const Over: int = 2000
+
+private const Header: string = "import avin.fs\nimport avin.process\n"
+
+// The test that passes, after the one that hangs.
+private const After: string = "\n@test(\"runs after it\")\nafter()\n  assert(1 + 1 == 2)\n"
+
+// The line that writes the test's process id to the file the check reads.
+private const WritesPid: string = "  fs.writeText(\"@PIDS@\", s\"${process.pid()}\\n\").ok.get\n"
+
+/** What `avin test` said of a program: its report, standard error after standard output; how it
+ * ended; and the process ids the program wrote. */
+private struct Stuck
+    text: string
+    status: Status
+    pids: Buf[int]
+
+// Runs `source` under `avin test` in a directory of its own named for `name`, with a named pipe
+// nobody writes there when `fifo`. `@PIDS@` in the source is the file the program writes process ids
+// to, and `@FIFO@` the pipe. The directory, the pipe with it, is removed afterwards.
+private run_program(name: string, source: string, fifo: bool) -> Stuck
+    val root = current_dir().unwrap() + "/" + WatchDir
+    assert(exists(root + "/avin"), "the module's executable was not built")
+    val dir = root + "/limit-" + name
+    _ = remove_dir_all(dir)
+    make_dir_all(dir).unwrap()
+    val pids = dir + "/pids"
+    val pipe = dir + "/pipe"
+    if fifo then assert(capture("/usr/bin/mkfifo", [pipe], timeout = 10000).unwrap().status.ok(), "the named pipe could not be made")
+    write_text(dir + "/hang.avin", source.replace_all("@PIDS@", pids).replace_all("@FIFO@", pipe)).unwrap()
+    var env: Buf[Var] = buf()
+    env.push(Var("AVIN_ROOT", current_dir().unwrap()))
+    val ran = capture(root + "/avin", ["test", dir + "/hang.avin"], env = env.view(), stderr = true, timeout = 600000).unwrap()
+    val found = pids_in(pids)
+    _ = remove_dir_all(dir)
+    Stuck(ran.text + ran.err.unwrap_or(""), ran.status, found)
+
+// Runs a test limited to one second whose body is `body`, after it has printed a line and a number,
+// and a test after it that passes.
+private stuck(name: string, imports: string, body: string, fifo: bool) -> Stuck =
+    run_program(name, Header + imports + "\n@test(\"hangs\", timeout: 1)\nhangs()\n  println(\"before the wait\")\n  println(7)\n" + body + After, fifo)
+
+// The milliseconds the report gives for the test `name`, or -1 where it has no line for it.
+private reported_ms(text: string, name: string) -> int
+    for line in text.lines()
+        if line.starts_with("  FAIL  " + name) || line.starts_with("  ok    " + name)
+            var last = ""
+            for word in line.split(" ")
+                if word != "" then last = word
+            if last.ends_with("ms") then return int(parse_int(last[0..<last.len - 2]).unwrap())
+    -1
+
+// Checks that the hanging test was reported timed out within `over` milliseconds of its second, with
+// what it printed; that the test after it ran; that the run exited 1; and that each of the `count`
+// processes the program named is gone.
+private check_stopped(s: Stuck, what: string, count: usize, over: int)
+    assert(s.text.contains("        timed out after 1s"), s"$what: not reported timed out: ${s.text}")
+    val ms = reported_ms(s.text, "hangs")
+    assert(1000 <= ms && ms <= 1000 + over, s"$what: reported after ${ms}ms: ${s.text}")
+    assert(s.text.contains("        > before the wait"), s"$what: the line it printed is missing: ${s.text}")
+    assert(s.text.contains("        > 7"), s"$what: the number it printed is missing: ${s.text}")
+    assert(s.text.contains("  ok    runs after it"), s"$what: the test after it did not run: ${s.text}")
+    assert(s.text.contains("1 passed, 1 failed"), s"$what: ${s.text}")
+    assert(s.status == Exited(1), s"$what: the run did not exit 1: ${s.text}")
+    assert(s.pids.len() == count, s"$what: the program wrote ${s.pids.len()} process ids, not $count: ${s.text}")
+    for pid in s.pids
+        assert(gone(pid), s"$what: process $pid outlived the run")
+
+@test("a test held opening a named pipe nobody writes times out on its limit")
+limit_holds_in_a_pipe_open()
+    val s = stuck("pipe", "", WritesPid + "  println(fs.readText(\"@FIFO@\").ok.get)\n", true)
+    check_stopped(s, "a named pipe", 1, Over)
+
+@test("a test joining a thread held opening a named pipe times out on its limit")
+limit_holds_in_a_threads_pipe_open()
+    val s = stuck("pipe-thread", "import avin.threads.spawn\n", WritesPid + "  val t = spawn(() -> fs.readText(\"@FIFO@\").ok.get)\n  println(t.join())\n", true)
+    check_stopped(s, "a named pipe on a thread", 1, Over)
+
+@test("a test waiting for a child that sleeps times out on its limit, and the child goes with it")
+limit_holds_waiting_for_a_child()
+    val body = "  val child = Command(\"/bin/sleep\", \"100000\").start().ok.get\n  fs.writeText(\"@PIDS@\", s\"${process.pid()} ${child.pid()}\\n\").ok.get\n  println(child.waitFor().ok.get)\n"
+    val s = stuck("child", "import avin.process.Command\n", body, false)
+    check_stopped(s, "a child", 2, Over)
+
+@test("a test waiting for a child in a process group of its own times out on its limit, and the child goes with it")
+limit_holds_waiting_for_a_grouped_child()
+    val body = "  val child = Command(\"/bin/sleep\", \"100000\").inNewGroup.start().ok.get\n  fs.writeText(\"@PIDS@\", s\"${process.pid()} ${child.pid()}\\n\").ok.get\n  println(child.waitFor().ok.get)\n"
+    val s = stuck("grouped-child", "import avin.process.Command\n", body, false)
+    check_stopped(s, "a child in its own group", 2, Over)
+
+@test("a test in a loop that allocates nothing and waits for nothing times out on its limit")
+limit_holds_in_a_loop()
+    val s = stuck("loop", "", WritesPid + "  var n = 0\n  while true\n    n = n + 0\n", false)
+    check_stopped(s, "a loop", 1, Over)
+
+@test("a test receiving from a channel nobody sends to, another thread alive, times out on its limit")
+limit_holds_in_a_receive()
+    val imports = "import avin.threads.Channel\nimport avin.threads.sleep\nimport avin.threads.spawn\nimport avin.time\n"
+    val body = WritesPid + "  val c: Channel[int] = Channel()\n  val t = spawn(() -> sleep(time.millis(1000000)))\n  println(c.receive())\n"
+    check_stopped(stuck("channel", imports, body, false), "a channel", 1, Over)
+
+@test("a test waiting for a lock another thread holds for ever times out on its limit")
+limit_holds_waiting_for_a_lock()
+    val imports = "import avin.threads.Mutex\nimport avin.threads.sleep\nimport avin.threads.spawn\nimport avin.time\n"
+    val body = WritesPid + "  val m = Mutex(0)\n  val t = spawn(() ->\n    m.with(v ->\n      sleep(time.millis(1000000))\n      v))\n  sleep(time.millis(200))\n  println(m.get())\n"
+    check_stopped(stuck("lock", imports, body, false), "a lock", 1, Over)
+
+@test("a test accepting on a listener nobody connects to times out on its limit")
+limit_holds_in_an_accept()
+    val body = WritesPid + "  val l = TcpListener.bind(\"127.0.0.1\", 0).ok.get\n  _ = l.accept()\n"
+    check_stopped(stuck("accept", "import avin.net.TcpListener\n", body, false), "an accept", 1, Over)
+
+@test("a test reading a connection nobody writes to times out on its limit")
+limit_holds_in_a_socket_read()
+    val body = WritesPid + "  val l = TcpListener.bind(\"127.0.0.1\", 0).ok.get\n  val c = TcpStream.connect(\"127.0.0.1\", l.port()).ok.get\n  println(c.readLine().ok.get)\n"
+    check_stopped(stuck("read", "import avin.net.TcpListener\nimport avin.net.TcpStream\n", body, false), "a socket read", 1, Over)
+
+@test("a test that watches the signal asking it to stop is killed, a fifth of a second past its limit")
+limit_holds_over_a_watched_stop()
+    val imports = "import avin.signal\nimport avin.threads.sleep\nimport avin.time\n"
+    val body = WritesPid + "  val w = signal.watch(signal.Terminate).ok.get\n  while true\n    sleep(time.millis(50))\n"
+    val s = stuck("watched", imports, body, false)
+    check_stopped(s, "a watched stop", 1, 200 + Over)
+    assert(reported_ms(s.text, "hangs") >= 1200, s"it was not given its fifth of a second to stop: ${s.text}")
+
+@test("a test that ends inside its limit passes, and the run exits 0")
+a_test_inside_its_limit_passes()
+    val source = "import avin.threads.sleep\nimport avin.time\n\n@test(\"ends in time\", timeout: 2)\nends()\n  sleep(time.millis(1200))\n"
+    val s = run_program("inside", source, false)
+    assert(s.text.contains("  ok    ends in time"), s.text)
+    assert(!s.text.contains("timed out"), s.text)
+    assert(s.text.contains("1 passed, 0 failed"), s.text)
+    assert(s.status == Exited(0), s.text)
+    val ms = reported_ms(s.text, "ends in time")
+    assert(1200 <= ms && ms < 2000 + Over, s"reported after ${ms}ms: ${s.text}")
+
+@test("a thread held opening a named pipe holds up no other: main goes on beside 64 of them, and a thread opens the pipe main waits on")
+a_pipe_open_holds_up_no_other_thread()
+    val imports = "import avin.fs\nimport avin.process.Command\nimport avin.threads.sleep\nimport avin.threads.spawn\nimport avin.time\n"
+    val beside = "\n@test(\"main beside 64 opens\", timeout: 30)\nbeside()\n  for n in 1 .. 64\n    val r = spawn(() -> fs.readText(\"@FIFO@\").ok.get)\n  for i in 1 .. 10\n    sleep(time.millis(50))\n"
+    val meets = "\n@test(\"a thread opens the other end\", timeout: 30)\nmeets()\n  val t = spawn(() ->\n    sleep(time.millis(300))\n    Command(\"/bin/sh\", \"-c\", \"echo done > @FIFO@\").run().ok.get)\n  assert(fs.readText(\"@FIFO@\").ok.get == \"done\\n\")\n"
+    val s = run_program("beside", imports + beside + meets, true)
+    assert(s.text.contains("  ok    main beside 64 opens"), s.text)
+    assert(s.text.contains("  ok    a thread opens the other end"), s.text)
+    assert(s.text.contains("2 passed, 0 failed"), s.text)
+    assert(s.status == Exited(0), s.text)

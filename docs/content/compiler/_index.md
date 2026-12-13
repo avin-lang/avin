@@ -116,7 +116,8 @@ never find each other's entries. A machine with no cache directory keeps the com
 machine's builds in `.avin/build/` and another machine's in `.avin/build/<target>/`. An entry an
 older compiler wrote has no target in its name, is never read and ages out like any unused entry;
 `avin cache info` lists the entries per target, those apart as `untargeted`. `avin build` is not a cache: it writes the
-executable where `-o` says, or in the working directory. Beside each
+executable where `-o` says, or for a package or a directory of modules in `.avin/bin/` under its
+root, or for a program of one file in the working directory. Beside each
 executable, `<name>-O2` or `<name>-tests-O2`, a record holds the key it was built for: a hash over the
 compiler's version and its executable's modification time, the kind of build and its optimization,
 the runtime's sources, the standard library's and the program's. A run whose key matches the record
@@ -624,19 +625,6 @@ grows with what is live, is spread over that much allocation. `AVIN_GC_PERCENT` 
 proportion: 200 lets the heap allocate twice what survived between collections, halving what
 marking costs per byte allocated for a heap that much larger; 0 collects at every 8 MiB whatever is
 live. It is a whole number in decimal digits, at most 100000; any other value is ignored.
-
-A collection stops every thread while one marks, so its time is lost to all of them at once. The
-budget is therefore also kept large enough that collections take at most 5 % of the program's time:
-after each one the heap may allocate as much as it did, at the rate it did over the last cycle, for
-as long as keeps that share, where that is more than the percentage allows, though never more than
-eight times the percentage of what is live or half the heap's room. A program allocating fast with
-much live, such as a server holding thousands of connections, collects less often for a larger heap;
-one whose collections are cheap, or that holds under 1 MiB live, is paced by the percentage alone.
-The raise waits while the heap is still growing (what a collection leaves live is more than a
-quarter above what the one before left), and it falls with what is live, so a program that builds up
-a burst of data and drops it collects when the percentage says, finds the drop, and gives the pages
-back at the collection after. `AVIN_GC_SHARE` sets the share in
-percent; 0, or 100 and above, turns it off.
 
 A collection gives free pages back to the operating system, so a program that drops a burst of
 data falls back from its peak resident size rather than keeping it: the whole pages of every free

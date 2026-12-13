@@ -1,0 +1,77 @@
+module dev.avinlang.compiler
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.env.current_exe
+import sysl.fs.{canonicalize, read_text}
+import sysl.process.Var
+
+// Checking a piece of source against a program: `avin check <program> --snippet <file>`, which is how
+// a test asks the compiler that runs it whether a snippet is refused (`avin.testing`).
+
+/** The module a snippet is checked in, one of its own beside the program's. */
+const SnippetModule: string = "snippet"
+
+/** The variable `avin test` gives each test's process: the command that checks a snippet against the
+ * program under test, a word a line, to which `--snippet <file>` is added. */
+const SnippetCheckVariable: string = "AVIN_TEST_CHECK"
+
+/** `avin check <program> --snippet <file>`: checks the text of `file` as one more module of
+ * `program`, the module `snippet`, with the program's tests as `avin test` builds them, and writes
+ * each error through `say` as a line of four fields with tabs between them: the line and column, the
+ * file, and the message. An error in the snippet has no file and is placed by the snippet's own
+ * lines; one the snippet causes in a file of the program names that file. Nothing is built or run.
+ *
+ * Answers 0 when the check was made, whether or not it found errors, and 1, saying why through
+ * `note`, when it could not be: the file cannot be read, or the program has a fault that is not in a
+ * source file. */
+check_snippet(tc: Toolchain, program: LoadedProgram, file: string, say: string -> unit, note: string -> unit) -> int
+    val text = read_text(file) match
+        Ok(t) -> t
+        Err(e) ->
+            note(s"avin: $file: ${e.to_string()}")
+            return 1
+    val report = check_for(tc, snippet_files(program.files, text), true, program.c, program.target)
+    if report.text != ""
+        note(report.text.trim_end())
+        return 1
+    for u in report.units
+        val own = u.src.name == SnippetModule
+        for i in 0..<u.report.len()
+            val d = u.report.at(i)
+            if !d.is_error() then continue
+            val at = u.src.locate(d.span.start)
+            // The snippet's lines are counted without the header it is given.
+            val line = if own && at.line > 1 then at.line - 1 else at.line
+            say(s"$line\t${at.col}\t${if own then "" else u.src.name}\t${one_line(d.message)}")
+    0
+
+/** The files of a program with `text` beside them as the module `snippet`, a file of the program's
+ * own package. A file placed in a module begins with the module's header, so the snippet is given
+ * one, on a line of its own before its first. */
+snippet_files(files: Buf[ProgramFile], text: string) -> Buf[ProgramFile]
+    var out: Buf[ProgramFile] = buf()
+    var package = ""
+    for f in files
+        out.push(f)
+        if !f.dependency then package = f.package
+    out.push(ProgramFile(source_of(SnippetModule, s"module $SnippetModule\n$text"), Some(SnippetModule), false, buf(), package))
+    out
+
+// A message on one line, with nothing in it that separates fields.
+private one_line(message: string) -> string = message.replace_all("\n", " ").replace_all("\t", " ")
+
+/** What `avin test` adds to the environment of each test it starts: the command that checks a snippet
+ * against the program at `path` with this compiler, so a test asks the compiler that built it and
+ * not whichever is found by name. `passed` are the feature and linking flags the tests were built
+ * with. Empty where the running executable cannot be named. */
+snippet_check_env(path: string, passed: Buf[string]) -> Buf[Var]
+    var env: Buf[Var] = buf()
+    val exe = current_exe() match
+        Some(e) -> e
+        None -> return env
+    var words = exe + "\ncheck\n" + canonicalize(path).unwrap_or(path)
+    for p in passed
+        words = words + "\n" + p
+    env.push(Var(SnippetCheckVariable, words))
+    env

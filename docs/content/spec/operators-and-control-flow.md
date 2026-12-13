@@ -108,7 +108,8 @@ val widest = current max
 ```
 
 A name that starts a line never continues the line above, inside brackets too: end the line with the
-name instead. A method named by a symbol is an operator and may start a
+name instead. Inside brackets a line that ends with the method's name takes its argument from the
+next line at any depth. A method named by a symbol is an operator and may start a
 [continuation line](#continuation-lines). An indented block after a call is the call's [trailing block](#trailing-blocks), except
 that one holding only a name and an operand is reported as this mistake.
 
@@ -463,13 +464,72 @@ sign(x: int) -> int
 
 Inside brackets a line break is not significant, so a line in a call's arguments may start with any
 operator at any depth, a method named by a symbol included. A block opened inside the brackets, a
-lambda's body, starts its own lines again, where a comma list is a tuple, until its last line: a
+lambda's body or a [block written as an item](#blocks-inside-brackets), starts its own lines again, where a comma list is a tuple, until its last line: a
 line that closes a bracket opened before the block ends the block at its first comma, and the
 items after that comma are the bracket's own. So `spawn(() ->` … `a + f(n), 67108864)` passes the
 lambda yielding `a + f(n)` and `67108864`, as `spawn(() -> a + f(n), 67108864)` does; a tuple the
 block yields there is written in parentheses, `(a, b))`, and a closing bracket on a line of its own
 leaves the line above a tuple. Blocks nested in the same brackets, an `if`'s, a `match`'s or an
 inner lambda's, all end at that comma.
+
+### Blocks inside brackets
+
+Anything that is written as an expression on a line of its own is written as an item inside
+parentheses or brackets too: a call with its [trailing block](#trailing-blocks), an `if` with
+indented branches, a `while` or a `for` with its body, a `match` with its arms.
+
+```text
+val app = compiled(
+  router
+    get("/x", handler)
+    get("/y", other))
+
+val sizes = [
+  measure
+    header(),
+  if wide
+    80
+  else
+    40
+]
+```
+
+Inside brackets, a line indented more deeply than the line before it opens a block when that line
+ends a complete operand (a name, a literal, a call, the test of an `if` or `while`, the source of a
+`for`) or is an `else`, and the indented line starts with a name, a keyword that begins a statement
+or a literal. The block is what it would be outside the brackets: the trailing block of the call
+that ends the line, or the body of the form the line heads. It is an argument, positional or named
+(`compiled(app = router` and a block), or an item of a collection literal or a tuple;
+several stand in one list, and they nest.
+
+The block ends:
+
+- at a shallower line, which is one of the bracket's own lines again, at whatever depth it stands;
+- at a comma that ends the block's last line, when the next line is shallower than the block: the
+  comma separates the bracket's items;
+- at the first comma of the line that closes the bracket, as a lambda's body does above;
+- at the closing bracket, on the block's last line or on a line of its own.
+
+A lambda whose body spans lines, written as an argument, ends the same ways:
+
+```text
+val totals = pair(e ->
+    val y = e * 10
+    y + 1,
+  e -> e)
+```
+
+Everything else inside brackets reads as it did. A line that ends with an operator, a comma, an
+opening bracket or an infix method's name is not finished, and the next line continues it. A line
+that starts with an operator, a `.`, a bracket, or `else`, `elif`, `then`, `match`, `is`, `do`,
+`yield`, `using`, `with`, `in`, `as` or `end` continues the line before it and is never a block's
+first line, so a block whose first line would start with `(`, `[`, `-` or `!` is written with a
+`val` on that line or bound before the call. A line no deeper than the line before it opens
+nothing.
+
+It is an error to indent a line under one that takes no block (`f(1` and `2)` below it): the line
+is written at the depth of the one before it, or after a comma. A block holding only a name and an
+operand is reported as the infix call it resembles, as it is after a statement.
 
 ### Trailing blocks
 
@@ -519,8 +579,8 @@ overloads are chosen with it: a candidate whose last parameter cannot take a blo
 
 A trailing block applies wherever an expression ends a line: a statement, a binding's value
 (`val r = retry(3)` and a block), an assignment, a `return` value, a lambda's or a `match` arm's
-body, the argument of an infix call, the operand of an operator. Inside brackets a line break is
-not significant, so a call written inside another call's parentheses takes no block. The forms that
+body, the argument of an infix call, the operand of an operator, and an item
+[inside brackets](#blocks-inside-brackets). The forms that
 already put an indented block after their line keep it:
 
 - The test of `if`, `elif`, `while` and `do … while`, a `for` source and its `if` guards, and a

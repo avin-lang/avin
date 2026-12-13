@@ -3687,7 +3687,7 @@ the system, so what a read answers is what the socket has.
 | --- | --- |
 | `data TcpOptions(noDelay = false, keepAlive: Option[KeepAlive] = None, sendBuffer = 0, receiveBuffer = 0)` | A connection's options. A buffer size of zero leaves the system's own. |
 | `data KeepAlive(idle = seconds(60), interval = seconds(10), count = 6)` | Probing an idle connection (`SO_KEEPALIVE`): the first probe after `idle` with nothing received, the next every `interval`, and `count` unanswered ones end the connection, its next read or write failing. |
-| `data ListenOptions(backlog = 65535, reuseAddress = true, reusePort = false, connections = TcpOptions())` | A listener's options. |
+| `data ListenOptions(backlog = 128, reuseAddress = true, reusePort = false, connections = TcpOptions())` | A listener's options. |
 | `s.setNoDelay(on: bool)`, `s.noDelay() -> Result[bool, IoError]` | Sending each write at once (`TCP_NODELAY`) rather than holding a small one back to join the next. |
 | `s.setKeepAlive(k: Option[KeepAlive])`, `s.keepAlive() -> Result[Option[KeepAlive], IoError]` | Probing while idle, or not for `None`; read back in whole seconds. |
 | `s.setSendBuffer(bytes: int)`, `s.sendBuffer() -> Result[int, IoError]` | The send buffer asked for, and the size the system gave. |
@@ -3710,9 +3710,7 @@ the system, so what a read answers is what the socket has.
   (`SO_REUSEPORT`) lets several listeners, in one program or several, bind the same address and
   port, each of them setting it, the system sharing the connections among them; one that does not
   set it is refused the port. **`backlog`** is how many connections the system queues before they
-  are accepted, lowered to the platform's own limit where it is larger, so the default of 65535 is
-  as many as the system allows (`net.core.somaxconn` on Linux, `kern.ipc.somaxconn` on macOS) and a
-  burst of connections waits for the acceptor rather than being dropped; less than one traps.
+  are accepted, lowered to the platform's own limit where it is larger; less than one traps.
 - Options no socket can be given trap before anything is looked up. A closed or split connection,
   and a closed listener, answers each option's read and change with an error.
 
@@ -3741,8 +3739,8 @@ safe for the collector, as TCP's are.
 | Function | Meaning |
 | --- | --- |
 | `UnixStream.connect(path: string) -> Result[UnixStream, IoError]` | A connection to the program listening at `path`; a path with nothing at it is `NotFound`, and a socket file nobody listens on any more is `ConnectionRefused`. |
-| `UnixListener.bind(path: string, backlog = 65535) -> Result[UnixListener, IoError]` | Listens at `path`, which must name nothing yet: a path already holding anything is `AlreadyExists`. The system queues up to `backlog` connections, lowered to its own limit; less than one traps. |
-| `UnixListener.bindReplacing(path: string, backlog = 65535) -> Result[UnixListener, IoError]` | As `bind`, but a socket file left behind by a program that is gone (a connection to it is refused) is removed first. A live listener's path and anything that is not a socket file is `AlreadyExists` and untouched. |
+| `UnixListener.bind(path: string, backlog = 128) -> Result[UnixListener, IoError]` | Listens at `path`, which must name nothing yet: a path already holding anything is `AlreadyExists`. The system queues up to `backlog` connections, lowered to its own limit; less than one traps. |
+| `UnixListener.bindReplacing(path: string, backlog = 128) -> Result[UnixListener, IoError]` | As `bind`, but a socket file left behind by a program that is gone (a connection to it is refused) is removed first. A live listener's path and anything that is not a socket file is `AlreadyExists` and untouched. |
 | `s.peerCredentials() -> Result[PeerCredentials, IoError]` | Who is at the other end, as the system vouches for it: `data PeerCredentials(user: long, group: long, process: Option[long])`, the ids `process.userId()` and `process.groupId()` answer and the peer's process id, `None` where the system does not say. How a server learns which user of the machine talks to it, with no password; a closed or split connection answers an error. |
 | `l.path() -> string` | The path it listens at. |
 | `l.accept() -> Result[UnixStream, IoError]` | Waits for the next connection. |
@@ -4082,7 +4080,7 @@ main()
 | Member | Meaning |
 | --- | --- |
 | `TcpServer.start(host, port, serve: @sendable (TcpStream, TcpServer) -> unit, maxConnections = 1024, timeout = Duration.Zero, failed: @sendable (TcpStream) -> unit = _ -> (), listen = ListenOptions()) -> Result[TcpServer, IoError]` | Listens as `TcpListener.bind` does with the [options](#socket-options) `listen`, and serves each connection by `serve`, given the connection and the server. |
-| `TcpServer.startUnix(path, serve: @sendable (UnixStream, TcpServer) -> unit, maxConnections = 1024, timeout = Duration.Zero, failed: @sendable (UnixStream) -> unit = _ -> (), backlog = 65535, replacing = false) -> Result[TcpServer, IoError]` | Listens at a Unix socket as `UnixListener.bind` does with `backlog`, or `bindReplacing` where `replacing`, and serves each connection as `start` does. The socket file stays once it stops. |
+| `TcpServer.startUnix(path, serve: @sendable (UnixStream, TcpServer) -> unit, maxConnections = 1024, timeout = Duration.Zero, failed: @sendable (UnixStream) -> unit = _ -> (), backlog = 128, replacing = false) -> Result[TcpServer, IoError]` | Listens at a Unix socket as `UnixListener.bind` does with `backlog`, or `bindReplacing` where `replacing`, and serves each connection as `start` does. The socket file stays once it stops. |
 | `trait Listener[S: ByteStream]: Sendable, io.Close` | What a server accepts from, with `accept() -> Result[S, IoError]`, which waits for the next connection, and `acceptReady() -> Result[Option[S], IoError]`, which answers the next one where it is already queued and `None` where there is none, never waiting: `TcpListener` is a `Listener[TcpStream]`, `UnixListener` a `Listener[UnixStream]`. |
 | `s.port() -> int` | The port it listens on, the one the platform chose for port 0; zero for a Unix socket's. |
 | `s.connections() -> int` | How many connections it holds now. |
@@ -4164,7 +4162,7 @@ each connection's `noDelay` on, since a response is written in pieces a client w
 WebSocket above all, which no idle timeout ends, is found out within two minutes. A server behind a
 proxy on the same machine serves at a Unix socket with **`http.serveUnix(path, handler, …)`**, which
 takes every parameter of `serve` but `host`, `port`, `tls`, `handshakeTimeout` and `listen`, and
-`backlog = 65535` and `replacing = false` as `TcpServer.startUnix` does; its requests' `remote` is
+`backlog = 128` and `replacing = false` as `TcpServer.startUnix` does; its requests' `remote` is
 `None`. **Each
 response carries a `Date` header** (RFC 9110 section 6.6.1), the time it is sent as an IMF-fixdate
 (`Sun, 06 Nov 1994 08:49:37 GMT`, as `Instant.toHttpDate()` writes it), on every status: a
@@ -4189,9 +4187,8 @@ one, a `maxBodyBytes` less than zero or a negative `requestTimeout`, `headerTime
 `handshakeTimeout` traps.
 A server taking bodies larger than the default `maxBodyBytes` from slow clients raises
 `requestTimeout` with it. The
-wait for a connection's next request, its first among them, is a `select` on the connection's own
-thread with an arm on `stopped()`, so it costs no thread of its own and a shutdown closes a
-connection waiting there at once, unanswered; a request already being read or answered
+wait for a connection's next request, its first among them, is made through `idle`, so a shutdown
+closes a connection waiting there at once, unanswered; a request already being read or answered
 finishes, its response saying `Connection: close`, and a request read once the server is stopping
 is answered `503`.
 
@@ -4200,7 +4197,8 @@ presenting the `TlsServer`'s certificate, each of its waits lasting at most `rea
 serves its requests over the `TlsStream` exactly as over TCP, kept alive and pipelined alike. A
 connection whose handshake fails, a client speaking plain HTTP among them, is closed, and the server
 goes on. A handler that traps on a TLS connection has it closed without the `500`, since the answer
-would have to be written through TLS the handler's turn held. `tls` is a `TlsSource`, a `TlsServer`
+would have to be written through TLS the handler's turn held; its request's failure observers run,
+told the connection is not answerable. `tls` is a `TlsSource`, a `TlsServer`
 or a `ReloadableTlsServer`, whose settings each handshake takes as it begins, so a reload while the
 server runs changes the connections that follow and leaves those open as they were. Settings that
 offer no application protocol of their own offer `http/1.1` by ALPN, so a client offering `h2` and
@@ -4372,7 +4370,9 @@ group, finds no `User`.
 server make themselves for an error status: `Router(routes, errors)` its `404` and `405`, and
 `http.serve(…, errors)` every status of the table below. The status sent is the one given, whatever
 the page answered, and a `405` still carries its `Allow` header. `http.plainError`, the default, answers the
-status's reason phrase as plain text.
+status's reason phrase as plain text. `http.rendered(page, status)` is that rendering, the page's headers
+and body under `status` and its reason phrase, for code that answers an error status of its own as
+the router and the server do; `http.isTail(part)` answers whether a pattern's segment is a `*name`.
 
 **What a middleware sees of a request.** `request.remote: Option[string]` is the client's IP address,
 written numerically without its port (`127.0.0.1`, `::1`), over TCP and over TLS alike; `None` for a
@@ -4386,6 +4386,50 @@ replaced by one, added last, a name that is not a token or a value holding a lin
 buffered one; both leave the request they were called on as it was. A
 `ByteStream`'s `remoteAddress` is where `remote` comes from: the other end's address for a
 `TcpStream`, accepted or connected, and a `TlsStream`, and `None` for a `UnixStream`.
+
+**When a handler traps.** A trap runs no deferred statement and nothing catches it, so a middleware
+that must undo or record something whatever becomes of the handler it covers (a gauge to bring
+down, a line to log, headers every answer carries, an error page of its own) registers a failure
+observer before it calls the handler: `request.onFailed(observer: FailureObserver)`, where
+`FailureObserver` is `@sendable (RequestFailure, Response) -> Response`. Where the handling of that
+request traps, `serve` runs its observers, the last registered first, as the calls would have
+returned; each is given the failure and the response decided so far, the server's own `500` (its
+error page's) to begin with, and answers the response to send: the same, one made from it, or
+another. The server sends the last answer and closes the connection, and its metrics count the
+status sent. An outer observer sees what the inner ones answered, so a header it adds is on the
+response whatever an inner one replaced, and a response it replaces loses what the inner ones added.
+The response is sent as an error page's is, its status, reason, headers and body; a streamed body
+or an upgrade in it is not used, and one the server cannot write (a status outside 200 to 599, a
+header it cannot carry) is a trap in that observer.
+
+```text
+counted(inside: Atomic[int], next: Handler) -> Handler = request ->
+  inside.add(1)
+  defer inside.add(-1)
+  request.onFailed((failure, response) ->
+    if !failure.streaming then inside.add(-1)
+    response)
+  next(request)
+```
+
+`RequestFailure` holds `reason`, the trap's message; `request`, the request as the server read it,
+before any middleware changed it (its method, target, headers, version and `remote`, without its
+body, its server or the values handed on); `answerable`, whether the response can still be sent; and
+`streaming`, whether the trap came while the response's body was streamed. A trap while streaming
+comes after the handler chain returned, its deferred statements run, so an observer doing what a
+`defer` does skips it there; the head is sent by then, so the connection is not answerable, and over
+TLS it never is (below). The observers run all the same where it is not, so what they count and log
+is right, and what they answer is not sent. Registrations are the request's however it was copied
+(`withValue`, `withRemote`, a router's copy), and are dropped once its response is written, so the
+next request on a kept-alive connection begins with none; a request made without a server
+registers nothing. Only a trap is a failure: a client gone, a timeout, a body over its limit and
+every answer the server makes itself (`400`, `408`, `413`, `503`, …) tell no observer. Observers run
+on the server's side once the code that trapped is gone, each in an actor, so they reach only what
+they captured (an `Atomic`, a logger) and what they are given; one that traps is reported as a
+handler's trap is, `avin: trap in Observing#9: …`, and the observers after it run with the response
+as it stood. A request that registers nothing, under a server keeping no metrics, takes no lock and
+makes no allocation for them; a registration takes the server's lock once, and the request's
+answer once more.
 
 **Access log.** `http.accessLog(sink = standardError, format = PlainLines, clock = monotonic, ids =
 newRequestId)` is a middleware writing one line to `sink`, a `@sendable (string) -> unit` called once
@@ -4455,9 +4499,10 @@ val server = http.serve("0.0.0.0", 8080, router.handle, metrics = Some(ServerMet
 ```
 
 Wrapping a group or a route labels each request by its route; wrapping a router's `handle` counts the
-`404`s and `405`s too, every request labelled `""`. A handler that traps is not counted by the
-middleware, and leaves its gauge one higher, since a trap runs nothing after it; the server's own
-metrics count it.
+`404`s and `405`s too, every request labelled `""`. A handler that traps under `serve` is counted by
+the middleware as answering the response the server sends for it, and leaves its gauge, through the
+failure observer the middleware registers for each request (below); a trap while a streamed body is
+written comes after the middleware counted the request, and is not counted again.
 
 **Rate limiting.** `RateLimiter(rate, per, burst = rate, key = clientAddress, maxKeys = 10000, clock =
 monotonic, errors = plainError)` gives each key a token bucket of `burst` tokens filled again at
@@ -4741,7 +4786,7 @@ lost to a reset and a client that goes on trickling is closed all the same.
 | `414` | A request line longer than `maxHeaderBytes` |
 | `417` | An `Expect` other than `100-continue` |
 | `431` | The request line and headers together, with their line ends, or a chunked body's trailers, longer than `maxHeaderBytes`, or more than `maxHeaders` header lines |
-| `500` | The handler traps: it fails its connection alone, as a `TcpServer`'s `serve` does (over TLS, or once a streamed response's head is sent, the connection is closed unanswered) |
+| `500` | The handler traps: it fails its connection alone, as a `TcpServer`'s `serve` does (over TLS, or once a streamed response's head is sent, the connection is closed unanswered); the request's failure observers decide the response sent in its place |
 | `501` | A transfer coding besides `chunked` |
 | `503` | A request read once the server is stopping |
 | `505` | A version other than 1.0 and 1.1 |

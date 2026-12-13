@@ -1,6 +1,6 @@
 ---
 title: Packages
-summary: avin.hocon, dependencies by git, path and workspace, version selection, avin.sum, workspaces, features, machines and files for one machine, members of a repository, vendoring, a program of one file's dependencies header, the standard library's modules, and the commands that make and keep them.
+summary: avin.hocon, `avin.package` giving a package its own name and version, dependencies by git, path and workspace, version selection, avin.sum, workspaces, features, machines and files for one machine, members of a repository, vendoring, a program of one file's dependencies header, the standard library's modules, and the commands that make and keep them.
 weight: 24
 ---
 
@@ -32,7 +32,8 @@ shapes/main.avin           the root module, with main
 shapes/shapes/area.avin    module shapes
 shapes/shapes/solid/*.avin module shapes.solid
 shapes/tests/*.avin        module tests, the package's own tests
-shapes/.avin/              builds, only on a machine with no cache directory; not source
+shapes/.avin/bin/shapes    the executable `avin build` writes without -o; not source
+shapes/.avin/build/        builds, only on a machine with no cache directory; not source
 ```
 
 The manifest is optional: a directory or a single file with none above it is a program as it always
@@ -106,6 +107,59 @@ error: `1.0` is not a version: a version is three numbers, `major.minor.patch`, 
 3 |   version = "1.0"
   |             ^^^^^
 ```
+
+### What a package reads of itself
+
+**A package's code reads its own name, version and description from `avin.package`**, so a program
+answers `--version` with what its manifest says and nothing is written twice:
+
+```avin
+import avin.package
+
+main()
+  println(s"${package.name} ${package.version}")
+```
+
+| Value | Holds |
+|---|---|
+| `name: string` | The manifest's `package.name` |
+| `version: string` | Its `package.version`, as written |
+| `description: string` | Its `package.description`, or `""` where the manifest gives none |
+
+- **The values are fixed when the program is built.** Each is a module-level `val` of a string
+  literal, a compile-time constant like any other: it has no storage, nothing is read as the program
+  starts or runs. The manifest is not shipped and not looked for.
+- **`avin.package` is the package of the file that imports it.** The build writes one such module
+  for every package of the program, and an import of `avin.package` in a file reads the module of
+  the package whose directory the file is in. So a dependency that prints its version prints its
+  own, whichever program it is built into, and the program's `package.version` is the program's.
+  This is decided file by file as the files are read, never by who calls: a function of a library
+  that answers `package.version` answers the library's to every caller.
+- **It is imported as any module is**: whole (`package.version`), under another name
+  (`import avin.package as about`), or by value (`import avin.package.{name, version}`). The text is
+  the manifest's byte for byte, so a description's quotes, backslashes and line breaks and the
+  characters of any script are what the program reads.
+- **A package shows its users its version by exporting it**: `export avin.package.{version}` in the
+  module `geometry` makes `geometry.version` the version of the package that module is in. Nothing
+  else reads another package's values: there is no name by which one package's file imports
+  another's.
+- **A build is made anew when any of the three changes.** They are part of what a build is keyed
+  by, so `avin run` after an edit to the manifest's `version` runs a program that prints the new
+  one; the package's tests are built anew as well.
+- **The package's tests read the package's values**, as the rest of its files do, and so does a
+  REPL session started in the package.
+- **`avin check` and the language server read what a build reads**: the same three strings.
+- **A program with no manifest is in no package**, and its import of `avin.package` is an error at
+  the import, in a program of one file (with a dependencies header or without), in a directory
+  program, and in a REPL session started outside a package:
+
+```text
+error: `avin.package` is the package's own name, version and description, as its avin.hocon gives them, and this program has no avin.hocon: it is in no package
+ --> tool.avin:1:8
+```
+
+  A [workspace](#workspaces)'s root with no `package` block compiles nothing, so the question does
+  not arise there; each member reads its own.
 
 ## Dependencies
 
@@ -877,7 +931,7 @@ source checkout. Its version is the compiler's. It is never a dependency: no man
   error at the import, listing the modules under the deepest prefix that exists:
 
 ```text
-error: the standard library has no module `avin.regx`; the modules under `avin` are `avin.actors`, `avin.c`, `avin.cache`, `avin.cbor`, `avin.cli`, `avin.collections`, `avin.compress`, `avin.crypto`, `avin.diff`, `avin.encoding`, `avin.fs`, `avin.html`, `avin.io`, `avin.log`, `avin.math`, `avin.metrics`, `avin.msgpack`, `avin.net`, `avin.process`, `avin.random`, `avin.regex`, `avin.resilience`, `avin.resources`, `avin.signal`, `avin.sqlite`, `avin.target`, `avin.threads`, `avin.time`, `avin.toml`, `avin.uuid`
+error: the standard library has no module `avin.regx`; the modules under `avin` are `avin.actors`, `avin.c`, `avin.cache`, `avin.cbor`, `avin.cli`, `avin.collections`, `avin.compress`, `avin.crypto`, `avin.diff`, `avin.encoding`, `avin.fs`, `avin.html`, `avin.io`, `avin.log`, `avin.math`, `avin.metrics`, `avin.msgpack`, `avin.net`, `avin.package`, `avin.process`, `avin.random`, `avin.regex`, `avin.resilience`, `avin.resources`, `avin.signal`, `avin.sqlite`, `avin.target`, `avin.testing`, `avin.threads`, `avin.time`, `avin.toml`, `avin.uuid`
  --> app/main.avin:1:8
 ```
 
@@ -922,14 +976,18 @@ without one, as before: a file being a [program of one file](#programs-of-one-fi
 names its dependencies.
 
 - `avin build`, `run`, `test`, `check`, `emit-llvm` and `parse` compile the whole package with its
-  dependencies. `avin build` names the executable after the package. A package without `main` is a
+  dependencies. `avin build` names the executable after the package and, without `-o`, writes it to
+  `.avin/bin/<package>` under the package's root, never beside the sources, where the package's own
+  module directory has the package's name; it says where it wrote. It refuses an executable path that
+  is a directory, or that is one of the program's source files (followed through links), whether
+  `-o` names it or the default does. A package without `main` is a
   library: `avin check` checks it, its tests included, and `avin run` and `avin build`, having no
   `main` to start from, refuse it.
 - `avin new <dir>` writes a program package named by the directory's last segment: its manifest,
   whose `avin` is the version of the Avin that wrote it, a module of that name (with `-` written `_`) holding one function, `main.avin` using it, a test of it in
-  `tests/`, and a `.gitignore` naming the executable `avin build` writes at the root (`/shapes`) and
-  `.avin/`. `avin new <dir> --lib` writes a library, the same without `main.avin`, its `.gitignore`
-  naming `.avin/` alone. It refuses a directory that exists and a name that is not a package's.
+  `tests/`, and a `.gitignore` naming `.avin/` alone, which holds the executable and every build and
+  no source, so no path a source of the package may take is ignored. `avin new <dir> --lib` writes a
+  library, the same without `main.avin`. It refuses a directory that exists and a name that is not a package's.
 - `avin clean [<path>]` removes the builds `avin run` and `avin test` keep for the package, which are
   in the user's cache directory, a directory per package and keyed by where the package is, so two
   checkouts of it never share one ([running and testing](/compiler/#running-and-testing)).

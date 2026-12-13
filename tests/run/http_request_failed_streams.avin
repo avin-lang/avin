@@ -1,0 +1,86 @@
+// expect: exit 0
+// stderr: actor numbers vary
+// A request's failure observers where the connection cannot be answered, and on the other
+// listeners: a trap while a response's body is streamed, its head already sent, runs the observers,
+// told the connection is not answerable and that the response was streaming, the
+// chain's deferred statements having run, and sends nothing of what they answer; a trap before the
+// streamed response is made is answered as any other; over TLS the observers run and the connection
+// is closed unanswered; on a Unix socket the response they decide is sent.
+import avin.fs
+import avin.io.IoError
+import avin.net.{TcpServer, TcpStream, UnixStream}
+import avin.net.http
+import avin.net.http.{Handler, Request, Response, ServerRequest}
+import avin.net.tls.{TlsClient, TlsServer}
+import avin.threads.Atomic
+import avin.time
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+app(request: ServerRequest) -> Response = request.path match
+  "/boom" -> fail("boom")
+  "/stream" -> Response.stream(200, "text/plain", w ->
+    _ = w.write("begun")
+    fail("the body gave up"))
+  _ -> Response.text(200, "fine")
+
+// A gauge of the requests inside, and a note of each failure; its observer answers a page of its own.
+watched(inside: Atomic[int], notes: Atomic[Vector[string]], next: Handler) -> Handler = request ->
+  inside.add(1)
+  defer inside.add(-1)
+  request.onFailed((failure, response) ->
+    // A trap while streaming comes after the handler returned, its `defer` run.
+    if !failure.streaming then inside.add(-1)
+    notes.update(v ->
+      v :+ s"${failure.request.path}: ${failure.reason.split(" at ")(0)}, answerable ${failure.answerable}, streaming ${failure.streaming}, given ${response.status}")
+    Response.text(502, "observed\n").withHeader("X-Observed", "yes"))
+  next(request)
+
+taken(notes: Atomic[Vector[string]]) -> string = notes.swap(Vector.empty[string]()).mkString("; ")
+
+main()
+  val inside = Atomic(0)
+  val notes = Atomic(Vector.empty[string]())
+  val handler = watched(inside, notes, app)
+
+  // While streaming: the head and what was written, then the connection's end, and no page.
+  val server = ok(http.serve("127.0.0.1", 0, handler, date = false))
+  for target in ["/stream", "/boom", "/fine"]
+    val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+    ok(c.setTimeout(time.seconds(10)))
+    ok(c.writeText(s"GET $target HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"))
+    println(string.fromUtf8Lossy(ok(c.readAll())).replace("\r\n", "|"))
+    _ = c.close()
+    println(s"inside ${inside.load()}: ${taken(notes)}")
+  server.shutdown()
+
+  // Over TLS: closed unanswered, the observers told so.
+  val identity = TlsServer.of(fixture("localhost.pem"), fixture("localhost.key")) match
+    Ok(s) -> s
+    Err(e) -> fail(e.message)
+  val secure = ok(http.serve("127.0.0.1", 0, handler, tls = Some(identity)))
+  val client = TlsClient().trust(fixture("ca.pem"))
+  println(http.send(Request("GET", s"https://localhost:${secure.port()}/fine").withTls(client)).map(r -> r.status))
+  println(http.send(Request("GET", s"https://localhost:${secure.port()}/boom").withTls(client)).isErr)
+  secure.shutdown()
+  println(s"inside ${inside.load()}: ${taken(notes)}")
+
+  // On a Unix socket: answered with what the observers decided.
+  val dir = ok(fs.createTempDir("avf"))
+  val sock = dir + "/http"
+  val local = ok(http.serveUnix(sock, handler, date = false))
+  val u = ok(UnixStream.connect(sock))
+  ok(u.writeText("GET /boom HTTP/1.1\r\nHost: t\r\n\r\n"))
+  println(string.fromUtf8Lossy(ok(u.readAll())).replace("\r\n", "|"))
+  _ = u.close()
+  local.shutdown()
+  println(s"inside ${inside.load()}: ${taken(notes)}")
+  ok(fs.remove(sock))
+  ok(fs.removeDir(dir))

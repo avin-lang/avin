@@ -1,0 +1,391 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{entries, make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.path.parent
+import sysl.process.{Stdio, Var, capture}
+
+// `avin.package`: a package's own name, version and description, read by its code as values fixed
+// when the program is built. Which module a file's import reads, what the module holds for every text
+// a manifest can give, that a build is made anew when the manifest's text changes, and what a program
+// with no manifest is told. The language server's reading is in `lsp_tests.sysl`.
+
+private put(file: string, text: string)
+    make_dir_all(parent(file).unwrap()).unwrap()
+    write_text(file, text).unwrap()
+
+// A package at `dir` whose `package` block holds `block` and whose manifest goes on with `rest`.
+private package_of(dir: string, block: string, rest: string = "")
+    put(dir + "/avin.hocon", s"package {\n$block\n}\n$rest")
+
+private named(name: string, version: string) -> string = s"  name = \"$name\"\n  version = \"$version\""
+
+private const Prints: string = "import avin.package\n\nmain()\n  println(package.name)\n  println(package.version)\n  println(package.description)\n"
+
+private struct Ran
+    status: int
+    said: string
+    noted: string
+
+private avin(dir: string, args: []const string) -> Ran
+    var said = ""
+    var noted = ""
+    val status = run_cli_with(args, Some(repository_toolchain()), s -> said = said + s + "\n", s -> noted = noted + s + "\n", Stdio.ToPath(dir + "/run.out"), Stdio.ToPath(dir + "/run.err"))
+    Ran(status, said, noted)
+
+// What `avin run` of the program at `program` prints.
+private ran(dir: string, program: string) -> string
+    val r = avin(dir, ["avin", "run", program])
+    assert_eq(r.status, 0, r.noted)
+    read_text(dir + "/run.out").unwrap()
+
+// Builds the program at `program` at `level` and answers what it prints, run with the collector at
+// every allocation.
+private built_prints(dir: string, program: string, level: string) -> string
+    val binary = dir + "/program" + level
+    val b = avin(dir, ["avin", "build", program, "-o", binary, level])
+    assert_eq(b.status, 0, b.noted)
+    val r = capture(binary, [], env = [Var("AVIN_GC_STRESS", "1")], stderr = true, timeout = 300000).unwrap()
+    assert(r.status.ok(), r.err.unwrap_or("") + r.text)
+    r.text
+
+// `command` of the program at `program` is refused with `wanted` in what it says.
+private refused(dir: string, command: string, program: string, wanted: string)
+    val r = avin(dir, ["avin", command, program])
+    assert_eq(r.status, 1, r.noted)
+    assert(r.noted.contains(wanted), r.noted)
+
+@test("a package's module is named by the package, `_` and `-` kept apart, and holds its three texts as literals that read back exactly")
+module_text()
+    assert_eq(package_info_module("shapes"), "avin.package.of_shapes")
+    assert_eq(package_info_module("geom-tools"), "avin.package.of_geom_0tools")
+    assert_eq(package_info_module("geom_tools"), "avin.package.of_geom__tools")
+    assert_eq(package_info_module("a_0b"), "avin.package.of_a__0b")
+    assert_eq(package_info_module("a-0b"), "avin.package.of_a_00b")
+    assert(valid_module_name(package_info_module("x9-_-y")))
+    assert(is_package_info_module("avin.package.of_shapes"))
+    assert(!is_package_info_module("avin.package"))
+    assert(!is_package_info_module("avin.packages.of_shapes"))
+    assert(reads_package_info("avin.package"))
+    assert(reads_package_info("avin.package.version"))
+    assert(!reads_package_info("avin.packages"))
+    assert(!reads_package_info("avin.process"))
+    assert_eq(avin_string(""), "\"\"")
+    assert_eq(avin_string("plain $x ${y} 'q'"), "\"plain $x ${y} 'q'\"")
+    assert_eq(avin_string("a\"b\\c"), "\"a\\\"b\\\\c\"")
+    assert_eq(avin_string("l1\nl2\r\tend"), "\"l1\\nl2\\u{0d}\\u{09}end\"")
+    assert_eq(avin_string("bell\u{7}esc\u{1b}del\u{7f}nul\u{0}"), "\"bell\\u{07}esc\\u{1b}del\u{7f}nul\\u{00}\"")
+    assert_eq(avin_string("naïve 日本 🎉"), "\"naïve 日本 🎉\"")
+    assert_eq(package_info_source("geom-tools", "geom-tools", "0.3.1", "Plane \"shapes\""), "module avin.package.of_geom_0tools\n\n// The package's name, as its manifest gives it.\nval name: string = \"geom-tools\"\n\n// The package's version, as its manifest gives it.\nval version: string = \"0.3.1\"\n\n// The package's description, or \"\" where its manifest gives none.\nval description: string = \"Plane \\\"shapes\\\"\"\n")
+
+@test("a program reads its own package's name, version and description at -O0 and -O2, and \"\" for a description its manifest leaves out")
+application_reads_its_own()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    package_of(app, named("probe", "2.5.1") + "\n  description = \"Tells what it is\"")
+    put(app + "/main.avin", Prints)
+    for level in ["-O0", "-O2"]
+        assert_eq(built_prints(dir, app, level), "probe\n2.5.1\nTells what it is\n")
+    val bare = dir + "/bare"
+    package_of(bare, named("bare", "0.0.1"))
+    put(bare + "/main.avin", "import avin.package\n\nmain()\n  println(package.name + \" \" + package.version + \" [\" + package.description + \"]\")\n  println(package.description.isEmpty)\n")
+    for level in ["-O0", "-O2"]
+        assert_eq(built_prints(dir, bare, level), "bare 0.0.1 []\ntrue\n")
+
+@test("every way of importing reads the same values: the module, the module under another name, one value, several values and a value renamed, in the root module and in a module of the package")
+import_forms()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    package_of(app, named("forms", "1.0.7") + "\n  description = \"d\"")
+    put(app + "/inner/a.avin", "module inner\n\nimport avin.package as about\n\nline() -> string = about.name + \"@\" + about.version\n")
+    put(app + "/inner/deep/b.avin", "module inner.deep\n\nimport avin.package.{name, version as v, description}\n\nline() -> string = s\"$name $v $description\"\n\nbanner() -> string = v match\n  \"1.0.7\" -> \"current\"\n  _ -> \"other\"\n")
+    put(app + "/main.avin", "import avin.package.version\nimport inner\nimport inner.deep\n\nval Banner: string = \"v\" + version\n\nmain()\n  println(version)\n  println(Banner)\n  println(inner.line())\n  println(deep.line())\n  println(deep.banner())\n  val f = () -> version.charCount\n  println(f())\n")
+    for level in ["-O0", "-O2"]
+        assert_eq(built_prints(dir, app, level), "1.0.7\nv1.0.7\nforms@1.0.7\nforms 1.0.7 d\ncurrent\n5\n")
+
+@test("a dependency reads its own package while the program reads its own, through a chain of packages, with packages whose names differ only by `-` and `_`")
+dependency_reads_its_own()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    package_of(dir + "/lib", named("lib", "3.1.4") + "\n  description = \"the library\"", "dependencies {\n  deep { path = \"../deep\" }\n}\n")
+    put(dir + "/lib/lib/lib.avin", "module lib\n\nimport avin.package\nimport deep\n\nabout() -> string = package.name + \" \" + package.version + \" (\" + package.description + \") over \" + deep.about()\n")
+    package_of(dir + "/deep", named("deep", "0.0.9"))
+    put(dir + "/deep/deep/deep.avin", "module deep\n\nimport avin.package\n\nabout() -> string = package.name + \" \" + package.version + \" (\" + package.description + \")\"\n")
+    package_of(dir + "/dash", named("my-kit", "7.0.0"))
+    put(dir + "/dash/dash/dash.avin", "module dash\n\nimport avin.package\n\nabout() -> string = package.name + \" \" + package.version\n")
+    package_of(dir + "/under", named("my_kit", "8.0.0"))
+    put(dir + "/under/under/under.avin", "module under\n\nimport avin.package\n\nabout() -> string = package.name + \" \" + package.version\n")
+    package_of(app, named("app", "1.2.3") + "\n  description = \"the program\"", "dependencies {\n  lib { path = \"../lib\" }\n  my-kit { path = \"../dash\" }\n  my_kit { path = \"../under\" }\n}\n")
+    put(app + "/main.avin", "import avin.package\nimport lib\nimport dash\nimport under\n\nmain()\n  println(package.name + \" \" + package.version + \" (\" + package.description + \")\")\n  println(lib.about())\n  println(dash.about())\n  println(under.about())\n")
+    val expected = "app 1.2.3 (the program)\nlib 3.1.4 (the library) over deep 0.0.9 ()\nmy-kit 7.0.0\nmy_kit 8.0.0\n"
+    for level in ["-O0", "-O2"]
+        assert_eq(built_prints(dir, app, level), expected)
+    // The library built as the program reads the same of itself.
+    put(dir + "/lib/main.avin", "import lib\n\nmain() = println(lib.about())\n")
+    assert_eq(ran(dir, dir + "/lib"), "lib 3.1.4 (the library) over deep 0.0.9 ()\n")
+
+@test("a package shows its users its version by exporting it, and no file reads another package's module by writing its name")
+exported_and_closed()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    package_of(dir + "/lib", named("lib", "3.1.4"))
+    put(dir + "/lib/lib/lib.avin", "module lib\n\nexport avin.package.{version, name as packageName}\n")
+    package_of(app, named("app", "1.2.3"), "dependencies {\n  lib { path = \"../lib\" }\n}\n")
+    put(app + "/main.avin", "import avin.package\nimport lib\n\nmain()\n  println(package.version)\n  println(lib.version)\n  println(lib.packageName)\n")
+    for level in ["-O0", "-O2"]
+        assert_eq(built_prints(dir, app, level), "1.2.3\n3.1.4\nlib\n")
+    put(app + "/main.avin", "import avin.package.of_lib\n\nmain() = println(of_lib.version)\n")
+    val r = avin(dir, ["avin", "check", app])
+    assert_eq(r.status, 1, r.noted)
+    assert(r.noted.contains("of_lib"), r.noted)
+    put(app + "/main.avin", "import avin.package\n\nmain() = println(package.licence)\n")
+    val missing = avin(dir, ["avin", "check", app])
+    assert_eq(missing.status, 1, missing.noted)
+    assert(missing.noted.contains("licence"), missing.noted)
+
+@test("avin run builds the program anew when the manifest's version, description or name changes, and not when nothing does")
+rebuilt_when_the_manifest_changes()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    package_of(dir + "/lib", named("lib", "0.1.0"))
+    put(dir + "/lib/lib/lib.avin", "module lib\n\nimport avin.package\n\nversion() -> string = package.version\n")
+    package_of(app, named("app", "1.0.0") + "\n  description = \"first\"", "dependencies {\n  lib { path = \"../lib\" }\n}\n")
+    put(app + "/main.avin", "import avin.package\nimport lib\n\nmain() = println(package.name + \" \" + package.version + \" \" + package.description + \" lib \" + lib.version())\n")
+    assert_eq(ran(dir, app), "app 1.0.0 first lib 0.1.0\n")
+    assert_eq(ran(dir, app), "app 1.0.0 first lib 0.1.0\n")
+    // The same length, so nothing but the text tells the two manifests apart.
+    package_of(app, named("app", "1.0.1") + "\n  description = \"first\"", "dependencies {\n  lib { path = \"../lib\" }\n}\n")
+    assert_eq(ran(dir, app), "app 1.0.1 first lib 0.1.0\n")
+    package_of(app, named("app", "1.0.1") + "\n  description = \"later\"", "dependencies {\n  lib { path = \"../lib\" }\n}\n")
+    assert_eq(ran(dir, app), "app 1.0.1 later lib 0.1.0\n")
+    package_of(app, named("apq", "1.0.1") + "\n  description = \"later\"", "dependencies {\n  lib { path = \"../lib\" }\n}\n")
+    assert_eq(ran(dir, app), "apq 1.0.1 later lib 0.1.0\n")
+    // A dependency's version, read only by the dependency.
+    package_of(dir + "/lib", named("lib", "0.1.1"))
+    assert_eq(ran(dir, app), "apq 1.0.1 later lib 0.1.1\n")
+    // Built executables follow too, at both levels.
+    package_of(app, named("apq", "2.0.0"), "dependencies {\n  lib { path = \"../lib\" }\n}\n")
+    for level in ["-O0", "-O2"]
+        assert_eq(built_prints(dir, app, level), "apq 2.0.0  lib 0.1.1\n")
+
+@test("a program with no manifest is in no package: a program of one file, one with a dependencies header, and a directory program are each refused at the import, while the header's dependency reads its own")
+no_package()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    val wanted = "`avin.package` is the package's own name, version and description, as its avin.hocon gives them, and this program has no avin.hocon: it is in no package"
+    put(dir + "/tool.avin", "import avin.package\n\nmain() = println(package.version)\n")
+    for command in ["run", "check", "build"]
+        refused(dir, command, dir + "/tool.avin", wanted)
+    val at = avin(dir, ["avin", "check", dir + "/tool.avin"])
+    assert(at.noted.contains("tool.avin:1:8"), at.noted)
+    put(dir + "/one.avin", "import avin.package.version\n\nmain() = println(version)\n")
+    refused(dir, "check", dir + "/one.avin", wanted)
+    put(dir + "/tree/main.avin", "import parts\n\nmain() = println(parts.v())\n")
+    put(dir + "/tree/parts/parts.avin", "module parts\n\nimport avin.package\n\nv() -> string = package.version\n")
+    refused(dir, "check", dir + "/tree", wanted)
+    refused(dir, "run", dir + "/tree", wanted)
+    // A program of one file with a header: its dependency is a package, and it is not.
+    package_of(dir + "/lib", named("lib", "4.4.4"))
+    put(dir + "/lib/lib/lib.avin", "module lib\n\nimport avin.package\n\nabout() -> string = package.name + \" \" + package.version\n")
+    put(dir + "/uses.avin", "// avin.hocon\n// dependencies {\n//   lib { path = \"lib\" }\n// }\n\nimport lib\n\nmain() = println(lib.about())\n")
+    assert_eq(ran(dir, dir + "/uses.avin"), "lib 4.4.4\n")
+    put(dir + "/asks.avin", "// avin.hocon\n// dependencies {\n//   lib { path = \"lib\" }\n// }\n\nimport lib\nimport avin.package\n\nmain() = println(lib.about() + package.name)\n")
+    refused(dir, "check", dir + "/asks.avin", wanted)
+    // A program with no manifest that never asks is untouched.
+    put(dir + "/quiet.avin", "main() = println(\"quiet\")\n")
+    assert_eq(ran(dir, dir + "/quiet.avin"), "quiet\n")
+
+@test("each member of a workspace reads its own package, and a workspace's root with no package block is still refused as holding no program")
+package_workspace_members()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    put(dir + "/avin.hocon", "workspace = [\"app\", \"lib\"]\n")
+    package_of(dir + "/lib", named("lib", "0.2.0"))
+    put(dir + "/lib/lib/lib.avin", "module lib\n\nimport avin.package\n\nabout() -> string = package.name + \" \" + package.version\n")
+    package_of(dir + "/app", named("app", "9.9.9"), "dependencies {\n  lib { workspace = true }\n}\n")
+    put(dir + "/app/main.avin", "import avin.package\nimport lib\n\nmain() = println(package.name + \" \" + package.version + \", \" + lib.about())\n")
+    assert_eq(ran(dir, dir + "/app"), "app 9.9.9, lib 0.2.0\n")
+    val root = avin(dir, ["avin", "run", dir])
+    assert_eq(root.status, 1, root.noted)
+    assert(!root.noted.contains("avin.package"), root.noted)
+
+@test("avin test of a package: its tests read the package's values, and are built anew when the version changes")
+tests_read_the_package()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    package_of(app, named("tested", "0.4.2") + "\n  description = \"under test\"")
+    put(app + "/main.avin", "main() = ()\n")
+    put(app + "/tests/about.avin", "module tests\n\nimport avin.package\n\n@test(\"the tests are in the package\")\nabout()\n  assertEq(package.name, \"tested\")\n  assertEq(package.version, \"0.4.2\")\n  assertEq(package.description, \"under test\")\n")
+    val passing = avin(dir, ["avin", "test", app])
+    assert_eq(passing.status, 0, passing.noted + passing.said)
+    assert(passing.said.contains("1 passed, 0 failed"), passing.said)
+    package_of(app, named("tested", "0.4.3") + "\n  description = \"under test\"")
+    val failing = avin(dir, ["avin", "test", app])
+    assert_eq(failing.status, 1, failing.said)
+    assert(failing.said.contains("0 passed, 1 failed"), failing.said)
+
+@test("the version comes through byte for byte at its longest, a version with text after its three numbers is still no version, and a description with quotes, backslashes, dollars, line breaks, a control character and other scripts comes through intact")
+texts_come_through()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    // The description as HOCON writes it, and the bytes it stands for.
+    val written = "say \\\"hi\\\" C:\\\\dir\\\\x $HOME ${x} $$ 'q' naïve 日本語 🎉 tab\\there\\nnext\\u0007end"
+    val meant = "say \"hi\" C:\\dir\\x $HOME ${x} $$ 'q' naïve 日本語 🎉 tab\there\nnext\u{7}end"
+    package_of(app, named("x9-_-y", "123456789.0.987654321") + s"\n  description = \"$written\"")
+    put(app + "/main.avin", "import avin.package\n\nmain()\n  println(package.name)\n  println(package.version)\n  println(package.version.charCount)\n  print(package.description)\n")
+    for level in ["-O0", "-O2"]
+        assert_eq(built_prints(dir, app, level), "x9-_-y\n123456789.0.987654321\n21\n" + meant)
+    for version in ["1.2.3-rc.1+5", "1.2.3-rc.1", "1.2.3+5", "1.2", "01.2.3"]
+        package_of(app, named("app", version))
+        val r = avin(dir, ["avin", "check", app])
+        assert_eq(r.status, 1, r.noted)
+        assert(r.noted.contains(s"`$version` is not a version: a version is three numbers, `major.minor.patch`, such as `0.1.0`"), r.noted)
+
+@test("avin check reads the types a build reads: a package's values are strings, a misuse is an error at its place, and nothing is built")
+check_reads_the_same()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    package_of(app, named("checked", "0.1.0"))
+    put(app + "/main.avin", "import avin.package\n\nmain()\n  val v: string = package.version\n  val n: string = package.name\n  val d: string = package.description\n  println(v + n + d)\n")
+    val clean = avin(dir, ["avin", "check", app])
+    assert_eq(clean.status, 0, clean.noted)
+    put(app + "/main.avin", "import avin.package\n\nmain()\n  val n: int = package.version\n  println(n)\n")
+    val wrong = avin(dir, ["avin", "check", app])
+    assert_eq(wrong.status, 1, wrong.noted)
+    assert(wrong.noted.contains("main.avin:4:"), wrong.noted)
+    assert(wrong.noted.contains("string"), wrong.noted)
+    // A package read for several machines, each with a file of its own, is checked for each.
+    package_of(app, named("checked", "0.1.0") + "\n  targets = [\"aarch64-macos\", \"x86_64-linux\"]")
+    put(app + "/sys/where.macos.avin", "module sys\n\nimport avin.package\n\nwhere() -> string = package.name + \" on macOS\"\n")
+    put(app + "/sys/where.linux.avin", "module sys\n\nimport avin.package\n\nwhere() -> string = package.name + \" on Linux\"\n")
+    put(app + "/main.avin", "import avin.package\nimport sys\n\nmain() = println(sys.where() + \" \" + package.version)\n")
+    val machines = avin(dir, ["avin", "check", app])
+    assert_eq(machines.status, 0, machines.noted)
+    put(app + "/sys/where.linux.avin", "module sys\n\nimport avin.package\n\nwhere() -> int = package.name\n")
+    val one = avin(dir, ["avin", "check", app])
+    assert_eq(one.status, 1, one.noted)
+    assert(one.noted.contains("where.linux.avin"), one.noted)
+    _ = remove_dir_all(app + "/sys")
+    package_of(app, named("checked", "0.1.0"))
+    // A value of it is a `val`: it is not assigned.
+    put(app + "/main.avin", "import avin.package\n\nmain()\n  package.version = \"9\"\n")
+    val assigned = avin(dir, ["avin", "check", app])
+    assert_eq(assigned.status, 1, assigned.noted)
+
+// The loads from memory the function `name` of the root module makes, its own slots aside.
+private loads(program: MirProgram, name: string) -> int
+    var n = 0
+    for f in program.functions
+        if f.symbol != "<program>." + name then continue
+        for block in f.blocks
+            for inst in block.insts
+                inst match
+                    Load(_, SlotAddress(_)) -> ()
+                    Load(_, _) -> n = n + 1
+                    AtomicLoad(_, _) -> n = n + 1
+                    _ -> ()
+        return n
+    panic("no function " + name)
+
+@test("a package's values are compile-time constants: a function reading one reads no memory, where one reading a module-level `var` does")
+values_are_constants()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    package_of(app, named("folded", "6.6.6") + "\n  description = \"folds\"")
+    put(app + "/main.avin", "import avin.package\n\nvar counter: int = 0\n\nname() -> string = package.name\n\nversion() -> string = package.version\n\ndescription() -> string = package.description\n\ncounted() -> int = counter\n\nmain()\n  counter = 1\n  println(name() + version() + description())\n  println(counted())\n")
+    val program = load_package(app, default_fetching()).unwrap()
+    val mir = lower_files(repository_toolchain(), program_sources(program)) match
+        Ok(p) -> p
+        Err(d) -> panic(d)
+    assert_eq(loads(mir, "name"), 0)
+    assert_eq(loads(mir, "version"), 0)
+    assert_eq(loads(mir, "description"), 0)
+    // A module-level `var` is storage, and reading it is a load: the count above counts.
+    assert_eq(loads(mir, "counted"), 1)
+
+@test("a package's module is compiled with the program once per package, a dependency's file named beside its manifest, and is none of the program's files; a program of one file has none")
+files_of_a_package()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    package_of(dir + "/lib", named("lib", "3.1.4"))
+    put(dir + "/lib/lib/lib.avin", "module lib\n\nv() -> int = 1\n")
+    package_of(app, named("app", "1.2.3"), "dependencies {\n  lib { path = \"../lib\" }\n}\n")
+    put(app + "/main.avin", "main() = ()\n")
+    val program = load_package(app, default_fetching()).unwrap()
+    var found = ""
+    for f in program.about
+        assert(is_package_info_module(f.module_name.unwrap_or("")))
+        assert(f.dependency)
+        assert(f.src.name.ends_with("/avin.hocon.avin"), f.src.name)
+        found = found + f.package + "=" + f.module_name.unwrap() + " "
+    assert_eq(found, "lib=avin.package.of_lib app=avin.package.of_app ")
+    // The program's files are those its packages hold, and what is compiled is those and the modules.
+    assert_eq(program.files.len(), 2)
+    for f in program.files
+        assert(!is_package_info_module(f.module_name.unwrap_or("")), f.src.name)
+    assert_eq(program_sources(program).len(), 4)
+    put(dir + "/tool.avin", "main() = ()\n")
+    val script = load_program(dir + "/tool.avin", default_fetching()).unwrap()
+    assert_eq(script.files.len(), 1)
+    assert_eq(script.about.len(), 0)
+
+@test("a package's module leaks into nothing that lists a program: `avin parse` shows its files alone, `avin doc` writes no page for it, and a package's C libraries and files keep their order")
+module_lists_nothing()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    package_of(dir + "/lib", named("lib", "3.1.4"))
+    put(dir + "/lib/lib/lib.avin", "module lib\n\nimport avin.package\n\n// The library's version.\nv() -> string = package.version\n")
+    package_of(app, named("app", "1.2.3"), "dependencies {\n  lib { path = \"../lib\" }\n}\n")
+    put(app + "/main.avin", "import avin.package\nimport lib\n\nmain() = println(package.version + lib.v())\n")
+    val parsed = avin(dir, ["avin", "parse", app])
+    assert_eq(parsed.status, 0, parsed.noted)
+    // `main` and `v`: the three values of each package's module are not among them.
+    assert_eq(parsed.said, "parsed 2 declarations\n")
+    val docs = avin(dir, ["avin", "doc", app, "-o", dir + "/out"])
+    assert_eq(docs.status, 0, docs.noted)
+    for n in entries(dir + "/out").unwrap()
+        assert(!n.contains("package"), n)
+    val program = load_package(app, default_fetching()).unwrap()
+    for f in program.files
+        assert_eq(f.package, if f.module_name.unwrap_or("") == "lib" then "lib" else "app")
+
+// A session started in `dir` and fed `script` a line at a time, and everything it wrote.
+private session(dir: string, script: string) -> string
+    val tc = repository_toolchain()
+    var s = repl_session(tc, dir).unwrap()
+    var said = ""
+    val out: &Fn(string) -> unit = text -> said = said + text
+    var going = true
+    for line in script.lines()
+        if going then going = repl_line(&s, line, out)
+    if going then repl_finish(&s, out)
+    _ = remove_dir_all(s.scratch)
+    _ = remove_dir_all(build_cache(tc.builds, s.file))
+    _ = remove_dir_all(parent(parent(s.file).unwrap()).unwrap())
+    said
+
+@test("a REPL session started in a package reads that package, and one started where there is no manifest is told it is in no package")
+repl_sessions()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    val app = dir + "/app"
+    package_of(app, named("live", "5.4.3") + "\n  description = \"in a session\"")
+    put(app + "/main.avin", "main() = ()\n")
+    val inside = session(app, "import avin.package\nprintln(package.name + \" \" + package.version + \" \" + package.description)\n")
+    assert(inside.contains("live 5.4.3 in a session"), inside)
+    make_dir_all(dir + "/empty").unwrap()
+    val outside = session(dir + "/empty", "import avin.package\nprintln(package.version)\n")
+    assert(outside.contains("this program has no avin.hocon: it is in no package"), outside)
+    assert(!outside.contains("5.4.3"), outside)

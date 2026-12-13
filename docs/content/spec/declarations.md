@@ -218,7 +218,14 @@ Choosing an overload works as follows:
   they need of it, the lambda is checked once, with those parameter types and its result left to its
   body, and then fits a candidate as any other argument's type does: a map's
   `map((k, v) -> Summary(k, v))` takes the overload whose function may answer anything, and
-  `map((k, v) -> (v, k))` the one that needs a pair, as the more specific. Every other argument is checked once, on its own, and
+  `map((k, v) -> (v, k))` the one that needs a pair, as the more specific. Where the candidates
+  left differ in their parameter types too, the body of a lambda that writes every parameter type
+  is tried against each one's function, and a candidate whose result the body's type does not fit
+  is no candidate, before the more specific is chosen (a parameter left unwritten still decides
+  nothing): beside `get(h: (Request) -> Response)` and `get[A: Input, O: Reply](h: (A)
+  -> O)`, `get((r: Request) -> "x")` calls the generic one, with `O` a `string`, and
+  `get((r: Request) -> Response(200, "x"))`, which both take, the first. Where no candidate takes
+  the body, none is removed, and the lambda is reported as the function it is. Every other argument is checked once, on its own, and
   only its type is tried against each candidate; when every candidate gives it the same parameter
   type it is checked against that type. Neither `int` and `long` nor `int` and `real` conforms to the
   other, so where no overload is the most specific an integer literal prefers its own type, `int`,
@@ -2076,9 +2083,122 @@ not empty. After it come, each at most once:
 
 So `@test("keeps both arms", should_trap: "index out of range", timeout: 5, ignore: "the parser drops
 the second arm")` is one annotation. A timeout is a whole number of seconds from 0 to 2147483. A test
-past its limit is stopped and fails, reading `timed out after Ns`. An ignored test is reported with
+past its limit is stopped and fails, reading `timed out after Ns`, with what it had printed by then
+under it. The limit holds whatever the test is doing, since the runner stops the test's whole
+process: computing, waiting on a channel, a lock, a child or a connection, or held in a call to the
+system such as opening a named pipe nobody writes. A program still running a fifth of a second after
+it is asked to stop is killed, so a test is reported within that of its limit, and the tests after
+it run. What the test started goes with it, a program it started in a process group of its own too.
+An ignored test is reported with
 its reason, `skip  name  ignored: why`, starts no process, runs none of its module's hooks and fails
 nothing; the summary counts it, `3 passed, 1 failed, 1 ignored`.
+
+Only the description names a test. The text `should_trap` carries is what the trap must print, and
+the text `ignore` carries is a reason: neither is a name, whatever else the annotation holds. So
+every test, passing, failing or ignored, is listed by its description when it has one and by its
+function's name when it has none, and a filter looks in those and never in that text:
+
+| written above `pastTheEnd()` | listed as |
+|---|---|
+| `@test("stops past the end", should_trap: "index out of range")` | `stops past the end` |
+| `@test(should_trap: "index out of range")` | `pastTheEnd` |
+| `@test(should_trap)`, `@test(timeout: 5)`, `@test(ignore: "why")` | `pastTheEnd` |
+
+`avin test <program> <filter>` runs only the tests the filter selects. A filter selects a test when
+the filter's text is found in any of three places:
+
+| where | for `readsAWord` above, were it in `tests/words.avin` |
+|---|---|
+| the test's description | `reads a word`, `a wo` |
+| the name of its function, whether or not it has a description | `readsAWord`, `AWord` |
+| its file's path, as the report shows it from the program's directory | `tests/words.avin`, `words`, `tests/` |
+
+The text is matched letter for letter, in the same case, anywhere in the place: `Reads` and
+`readsaword` select nothing here, and no character stands for anything but itself. A filter found in
+a file's path selects every test of that file. A test selected in more than one way runs once. Tests
+are reported as they are without a filter, a test with a description under its description. The
+module a test is in, and the functions a test calls, are no part of what is matched.
+
+A filter that selects no test fails the run: nothing is run and nothing is reported on standard
+output, standard error names the filter, and the exit status is 1, the status of a run with a
+failing test.
+
+```text
+avin: no test matches `readsaword`
+```
+
+A filter that selects only ignored tests selected them, and the run reports them and passes. With no
+filter, a program that has no tests reports `running 0 tests` and passes. `avin test` takes one
+filter; a second is refused with the usage, and an empty one (`""`) is no filter. A filter spelled as
+a source file's name, ending in `.avin` or `.lavin`, that selects nothing was most likely a path to a
+file that is not there, and the message says so: ``avin: no test matches `tests/word.avin`, and there
+is no file `tests/word.avin` ``.
+
+`avin test <path>` names a program as every command does, and a path inside a package is that
+package. So a source file of the package, or a directory holding some, narrows the run to the tests
+declared in it: the package is built whole, its `tests` directory one program with the rest, and only
+those tests run, the filter, when there is one, choosing among them. The first line names it:
+
+| run | first line |
+|---|---|
+| `avin test tests/words.avin` | `running 2 of 9 tests in tests/words.avin` |
+| `avin test tests/words.avin reads` | `running 1 of 9 tests in tests/words.avin` |
+| `avin test tests/plain` | `running 3 of 9 tests in tests/plain/` |
+| `avin test shapes/area.avin` | `running 1 of 9 tests in shapes/area.avin` |
+| `avin test .` from the package's directory, or `avin test` from anywhere in it | `running 9 tests` |
+
+A path in the package that holds none of its source files (`README.md`, `docs/`) is refused, nothing
+built, with status 1. A file or directory of source with no test in it fails as a filter that selects
+nothing does: ``avin: tests/helpers.avin holds none of the program's tests``; and a filter that
+selects none of its tests names both, ``avin: no test in tests/words.avin matches `area` ``. A file
+outside any package is a program of one file, whose every test runs.
+
+The files of the `tests` directory are one module, `tests`, as the files of any directory are one
+module, so their top-level names share one scope: a `val people` in one file and a function `people`
+in another are one name declared twice. The second is refused at its own place, naming the first's and
+saying why: ``error: `people` is already a function; first declared at tests/more.avin:3:1; the
+files of `tests/` are one module, `tests`, and share its top-level names, so the name is declared
+twice in it``.
+
+### Asserting what the compiler refuses
+
+A package states what it will not accept as a test like any other. The module `avin.testing` hands a
+piece of Avin source, a snippet, to the compiler running the tests and asserts the errors it reports:
+
+```text
+import avin.testing.{assertRefused}
+
+@test("an area is not a string")
+areaIsAnInt()
+  assertRefused("import shapes.area\n\nlabel() -> string = area(2, 3)\n", "yields int, not string")
+```
+
+| function | the test fails unless |
+|---|---|
+| `assertRefused(source: string, message: string)` | an error the compiler reports holds `message`, letter for letter |
+| `assertRefused(source: string, message: string, line: int)` | …and is at line `line` of the snippet, its first line being 1 |
+| `assertCompiles(source: string)` | the compiler reports no error: the legal neighbour of a refused snippet |
+| `refusals(source: string) -> Vector[Refusal]` | (asserts nothing) every error, in the order `avin check` reports them |
+
+`Refusal(line: int, column: int, file: string, message: string)` is one error: its place, counted from
+1; its file, `""` for the snippet itself and the file's path for an error the snippet causes in a file
+of the program; and its message, the sentence after `error: `. A snippet that compiles fails
+`assertRefused` saying so, and one refused for other reasons fails it showing the text asked for and
+every error reported, each with its line.
+
+The snippet is checked as one more module of the program under test, a module of its own named
+`snippet`, written without a `module` header: it imports the program's modules, its dependencies and
+the standard library as any module of the program does, sees the public names of the modules it
+imports and none of their private ones, and is checked as `avin check` checks the program, with the
+program's tests and the features the run was given. Nothing in it is built or run.
+
+The compiler asked is the one running the tests, whatever `avin` is first on `PATH`: `avin test` gives
+each test's process the variable `AVIN_TEST_CHECK`, the command that checks a snippet against the
+program (the running executable, `check`, the program's absolute path and the run's feature and
+linking flags, a word a line), and the test runs it with `--snippet <file>` added. `avin check
+<program> --snippet <file>` prints each error on a line, its line, column, file and message with tabs
+between them, and exits with 0 whether or not there were any. A process not started by `avin test`
+has no compiler to ask, and a test that checks a snippet there stops saying so.
 
 ### Hooks
 
