@@ -15897,6 +15897,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-13 (branch `gc-parallel`): **a collection's mark is shared by the threads its
+  stop has parked, up to `AVIN_GC_MARKERS`, default eight or the processors where there are fewer.**
+  The runtime moves to gc 0.6.0, which marks in parallel on threads its client brings. A collection
+  that stops other threads hands gc `AVIN_GC_MARKERS` marker slots; gc's wake hook asks that many
+  less one parked threads to help, and a thread waiting out a stop (at a safepoint poll, or on finding
+  the heap lock held by a collection) marks until the mark is done, then waits for the resume as
+  before. The collector waits for every helper to leave before the world resumes. A collection with
+  nobody stopped marks alone with plain stores, whatever the setting. A thread with under 16 KiB of
+  stack left below it does not help. The setting: unset, 0 or not a number is the default; it is
+  held to the processors, since gc's markers spin while they wait for work, and to 64; 1 marks on the
+  collector alone. Eight because past it a mark gains little (gc's own bench: 100 MB, 15.9 ms at one
+  marker, 4.5 ms at eight) and every helper is a thread taken from the program for the stop.
+  Alternatives weighed: a pool of dedicated marker threads, which would help a program with one
+  thread too and wake as fast, but keeps eight more threads in every program and is not what the
+  stopped threads, already idle, can give for free; waking idle scheduler workers as well, left out
+  because a worker with nothing to run sleeps on its own condition variable and would need its own
+  hook into the stop. Weak passes, finalizers and the sweep stay on the collector. Review with the
+  user: gc 0.6.0 marks a list-shaped heap (a `List[List[int]]` of 2.2 million cells) several times
+  slower with more markers than with one (gc's own bench, built over a list of lists: 9.6 ms at one
+  marker, 45 ms at eight), against its README's promise that a chain is no slower than marking alone;
+  reported to gc with that bench as the reproducer. In avin the same heap's pauses rose from about
+  37 ms to 60–150 ms (medians) at eight markers on a loaded machine, while a wide heap of the same
+  size fell from about 18 ms to 8 ms (best). Until gc fixes the chain case the default should be 1.
+
 - Proposed 2026-12-13 (branch `new-exe-name`): **a package's default executable goes to
   `.avin/bin/<package>` under the package's root.** `avin build` without `-o` wrote a package's
   executable as `./<package>` in the working directory, which from inside a package `avin new` made
