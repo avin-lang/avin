@@ -218,7 +218,14 @@ Choosing an overload works as follows:
   they need of it, the lambda is checked once, with those parameter types and its result left to its
   body, and then fits a candidate as any other argument's type does: a map's
   `map((k, v) -> Summary(k, v))` takes the overload whose function may answer anything, and
-  `map((k, v) -> (v, k))` the one that needs a pair, as the more specific. Every other argument is checked once, on its own, and
+  `map((k, v) -> (v, k))` the one that needs a pair, as the more specific. Where the candidates
+  left differ in their parameter types too, the body of a lambda that writes every parameter type
+  is tried against each one's function, and a candidate whose result the body's type does not fit
+  is no candidate, before the more specific is chosen (a parameter left unwritten still decides
+  nothing): beside `get(h: (Request) -> Response)` and `get[A: Input, O: Reply](h: (A)
+  -> O)`, `get((r: Request) -> "x")` calls the generic one, with `O` a `string`, and
+  `get((r: Request) -> Response(200, "x"))`, which both take, the first. Where no candidate takes
+  the body, none is removed, and the lambda is reported as the function it is. Every other argument is checked once, on its own, and
   only its type is tried against each candidate; when every candidate gives it the same parameter
   type it is checked against that type. Neither `int` and `long` nor `int` and `real` conforms to the
   other, so where no overload is the most specific an integer literal prefers its own type, `int`,
