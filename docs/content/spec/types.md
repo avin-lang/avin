@@ -419,7 +419,7 @@ offset is inside.
 | `bytes` | The bytes of the encoding, in order, as a `Vector[byte]` |
 | `utf8` | The bytes of the encoding in a new `Array[byte]`, `byteLength` of them, which the caller owns: each call makes another, so writing to one changes neither the string nor any other. It is what a file, a socket or a request body is written from, and `string.fromUtf8(s.utf8)` is `Ok(s)` |
 | `count(p)` | The number of characters satisfying `p` |
-| `split(sep)` | The pieces between the occurrences of `sep`, as a `Vector[string]`; empty pieces are kept (`",a,,b,".split(",")` has five pieces), and a string without `sep` is one piece. An empty `sep` traps |
+| `split(sep)` | The pieces between the occurrences of `sep`, as a `Vector[string]`; empty pieces are kept (`",a,,b,".split(",")` has five pieces), and a string without `sep` is one piece (`"".split(",")` is `[""]`). An empty `sep` gives the characters, each a one-character string (`"abc".split("")` is `["a", "b", "c"]`), and `"".split("")` is `[]` |
 | `lines` | The lines as a `Vector[string]`, each ended by `\n` or `\r\n` and shown without it; a terminator at the very end starts no further line, so `"a\nb\n".lines` is two lines and `""` has none. A `\r` not before `\n` stays in its line |
 | `isBlank` | Whether it has only `White_Space` characters, so the empty string is blank |
 | `reverse` | The characters in the opposite order |
@@ -447,7 +447,7 @@ offset is inside.
 | `splitAt(n)` | The pair of the first `n` characters and the rest; `n` is clamped as `take`'s is |
 | `tail`, `init` | All but the first, and all but the last, character; each traps on the empty string |
 | `charIterator()` | The characters as an `Iterator[char]` that decodes one character for each `next()`, making no vector |
-| `split(c)`, `split(sep, limit)`, `split(c, limit)` | `split` with a `char` separator; and with at most `limit` pieces, the last holding the rest of the text with its separators. A `limit` of 0 or less sets none, 1 gives the whole string, and an empty string separator traps |
+| `split(c)`, `split(sep, limit)`, `split(c, limit)` | `split` with a `char` separator; and with at most `limit` pieces, the last holding the rest of the text with its separators. A `limit` of 0 or less sets none, 1 gives the whole string, and an empty string separator gives the characters: the first `limit - 1` alone, then the rest as the last piece |
 | `stripLineEnd` | Without one `\n` or `\r\n` at its end; a lone `\r`, or no terminator, leaves it unchanged |
 | `compareIgnoreCase(o)` | The sign of the comparison after each character's simple lower-case mapping: negative, zero or positive |
 
