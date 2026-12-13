@@ -16054,7 +16054,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 ## Proposed
 
 - Proposed 2026-12-13 (branch `gc-parallel`): **a collection's mark is shared by the threads its
-  stop has parked, up to `AVIN_GC_MARKERS`, default eight or the processors where there are fewer.**
+  stop has parked, up to `AVIN_GC_MARKERS`; the default is one marker until gc marks a chain-shaped
+  heap no slower in parallel, and eight or the processors where there are fewer after that.**
   The runtime moves to gc 0.6.0, which marks in parallel on threads its client brings. A collection
   that stops other threads hands gc `AVIN_GC_MARKERS` marker slots; gc's wake hook asks that many
   less one parked threads to help, and a thread waiting out a stop (at a safepoint poll, or on finding
@@ -16079,7 +16080,31 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   marker, 45 ms at eight), against its README's promise that a chain is no slower than marking alone;
   reported to gc with that bench as the reproducer. In avin the same heap's pauses rose from about
   37 ms to 60–150 ms (medians) at eight markers on a loaded machine, while a wide heap of the same
-  size fell from about 18 ms to 8 ms (best). Until gc fixes the chain case the default should be 1.
+  size fell from about 18 ms to 8 ms (best). Until gc fixes the chain case the default is 1
+  (`DefaultMarkers` in `runtime/avin/rt/heap.sysl`); a program whose heap is wide opts in with
+  `AVIN_GC_MARKERS`.
+- Proposed 2026-12-13 (branch `stdin-fairness`): **threads reading standard input at once share it
+  as the lock decides, and no share is promised to a reader of an input that ends within a few
+  milliseconds** ([system library](/spec/system-library/#standard-input),
+  [threads](/spec/threads/#synchronization)). The lock over standard input is the library's lock: a waiter is
+  overtaken for about a millisecond before it is handed the lock, and a lock is handed over at most
+  once a millisecond, so with three waiters the last may wait about three. Found by the stdio test
+  "four threads reading at once", which asserted every one of four threads read some of a
+  200,000-byte input and failed about once in twenty runs at both levels: timed, all four threads
+  were waiting within 0.2 ms, one read alone until the first hand-over at about 1.2 ms, and the
+  whole input was gone at about 2 ms, before the second or third hand-over was due; no collection
+  ran. The lock kept every promise its chapter makes, so the test changed: that test keeps every byte
+  once and no piece split, and two tests pin the promise itself, every thread reading an input that
+  pauses five times for 50 ms (each pause ends in a hand-over, and a thread served queues behind
+  those not yet served) and one of 4,000,000 bytes read at full speed. *Alternatives weighed*: a
+  shorter `LockFairAfter`, or no once-a-millisecond limit on hand-overs, for standard input's lock
+  (every hand-over is a parked thread to schedule, which is what the limit exists to bound, and a
+  shorter bound only moves the size of input a thread can miss); strict first-come order for
+  standard input (each read would wait for a parked thread to be scheduled, the cost the library's
+  lock was designed to avoid, for a share no program reading input from several threads can rely on
+  anyway, since how much input there is and how fast it comes are outside it). Review with the user:
+  only if a program wants readers of standard input served in turn, which a `Pool` or a channel fed
+  by one reader gives it.
 
 - Proposed 2026-12-13 (branch `new-exe-name`): **a package's default executable goes to
   `.avin/bin/<package>` under the package's root.** `avin build` without `-o` wrote a package's

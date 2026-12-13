@@ -985,7 +985,9 @@ so a program reading a terminal sees each line as it is entered.
 iterator and `readAll` each take what they read in one step: a line goes whole to exactly one reader,
 never split between two or given to both, and a reader that finds the input ended gets `None`. A
 lightweight thread waiting for its turn, or for the input itself, parks and leaves its worker to the
-others. An iterator over standard input takes the line (or character) `hasNext` answers for and keeps
+others. Turns are taken as at a [mutex](/spec/threads/#synchronization): no reader is overtaken for
+more than about a millisecond once it is first in line, and none is promised a share of input that
+is all read within a few milliseconds. An iterator over standard input takes the line (or character) `hasNext` answers for and keeps
 it for `next`, so a `true` from `hasNext` is never undone by another thread; a `readLine` after
 `hasNext` reads the line after the one the iterator holds.
 
