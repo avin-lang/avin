@@ -721,8 +721,17 @@ class Savings(owner: string, balance: int, rate: real): Account(owner, balance),
 - **The class is its constructor.** The parameter list after the name is the constructor's
   parameter list, and there is no other constructor; a factory belongs in the companion `object`,
   whose `apply` methods the class's name also calls, as "A companion's `apply`" below describes.
-- **Class parameters are fields.** A plain parameter (`owner`) is a private, immutable field: every
-  method of the class can read it, and nothing outside can. `val` makes it a public read-only field
+- **A constructor may be private.** `class File private (handle: int)`, the word between the name
+  (and its type parameters, `class Box[T] private (item: T)`) and the parameter list, keeps the
+  constructor to the class's module: there `File(3)` makes one and a class extends it; in another
+  module calling it, taking it as a function value or extending the class is an error, "the
+  constructor of `File` is private to module `files`". The type itself stays public: other modules
+  name it, hold its values, call its methods and match on it with a type pattern or an extractor.
+  The module hands instances out through functions or the companion's `apply`, which the class's
+  name then calls from outside. A private constructor's parameters are the module's alone, so they
+  may be of private types, and `avin doc` shows the class as `class File private (…)`.
+- **Class parameters are fields.** A plain parameter (`owner`) is a private, immutable field: the
+  class's module can read it, and nothing outside can. `val` makes it a public read-only field
   and `var` a public mutable one (`balance` above); `private var` keeps a mutable one private.
 - **The class body is the constructor's body.** Everything in it that is not a member declaration —
   expressions, `if`, loops, calls — runs when an instance is created, top to bottom, together with
@@ -747,8 +756,11 @@ class Savings(owner: string, balance: int, rate: real): Account(owner, balance),
   `Box[string]("x")`. The class's name is also its constructor as a function value.
 - Outside the class, `obj.field` reads a public field, `obj.field = value` assigns a public `var`
   one, and `obj.method(args)` calls a method. A method or a field declared `private` in the body,
-  and a plain class parameter, are private to the class: its constructor and methods, and the
-  lambdas and local functions in them, may use them on any instance of the class.
+  and a plain class parameter, are private as every private declaration is: to the module that
+  declares the class. Any code of that module, in any of its files, reads, assigns and calls them
+  on any instance: the class's own methods, another class's, a top-level function. Outside the
+  module they do not exist: "`balance` of `Account` is private to module `bank`". A module under
+  another (`bank.vault`) is another module.
 - Inside the class, names resolve innermost first: a local, a parameter or a local function hides
   a member of the same name, and a member hides a top-level declaration. `self.balance` always
   reaches the field, so a method's parameter may share a field's name. In the class body, a class
@@ -910,7 +922,10 @@ class Square(label: string, side: int): Rect(label, side, side)
   `self`.
 - **A subclass has every field of its superclass**, first and in the superclass's order, then its
   own. A field cannot be overridden: a public field may not share the name of an inherited public
-  field or method. A private member stays private to the class that declares it.
+  field or method. A private member is private to the module of the class that declares it: a
+  subclass in that module uses it, by `self.name` or by its bare name, which hides a top-level
+  declaration of the same name as any member does; a subclass in another module does not see it,
+  and there the bare name is the top-level declaration's, or not defined.
 - **A method a subclass may override** is a public method of an `open` or `abstract` class. An
   override is marked `override`, takes the same parameter types (with the superclass's type
   arguments substituted) and yields the same result type or one seen as it with no conversion, since
@@ -1008,8 +1023,8 @@ s.map(x -> x * 10) // Vector(10, 20)
   exported as `size`, implements `Sized.size -> int` but yields string, not int"; a member that
   does not take the method's parameters, or is a field where the method takes some, is told the
   same way, and a generic member is judged by what it yields at the method's arguments.
-- **`private export` presents the members to the type's own code alone**, as a private method is;
-  elsewhere a use of one is an error saying so.
+- **`private export` presents the members to the type's module alone**, as a private method is;
+  in another module a use of one is an error saying so.
 - **An export is reached through a value**, `x.m` and `self.m`. Inside the type a bare `m` is not
   the export, so a wildcard never hides a top-level declaration from the type's own code: there the
   field itself is in scope, `items.length`. An export is not static, and `Type.m` does not reach one.
@@ -1372,7 +1387,7 @@ which belongs to no value, reaches it as it reaches any type.
 - **Inside an impl's methods the receiver is implicit**, as in a class: `self` is the value, the
   type's methods are in scope by bare name, and so are the fields of a `data` type with one variant,
   the fields `self.name` reaches. A type with several variants takes `self` apart with `match`.
-  A `private` method of an impl is callable only from the methods of that type.
+  A `private` method of an impl is callable only in the impl's module.
 - **The methods of `impl Trait for Type` implement the trait's methods**, so they are not marked
   `override`, and each must be a method of the trait or of a trait it requires. A default body the
   impl leaves alone stays, and every abstract method must be implemented. One method of a name and
@@ -1517,7 +1532,7 @@ object Config
 ```
 
 An `object` is a singleton value. An `object` with the same name as a class or `data` type in the same
-module is its companion and may access its private members. `object`s may extend a class and traits.
+module is its companion; like all of the module's code it uses the type's private members. `object`s may extend a class and traits.
 
 ```text
 object Default: Account("none", 0), Display
@@ -1791,7 +1806,10 @@ name.
 
 ## Visibility and modules
 
-Declarations are public unless marked `private` (visible in the module). A directory is a module;
+Declarations are public unless marked `private`. `private` has one meaning wherever it is written,
+on a top-level declaration, a class's field, parameter or method, an object's member, an impl's
+method, an export or a constructor: visible in the declaring module, in every file of it, and
+nowhere else. A module under another is another module. A directory is a module;
 `module a.b` heads each file. A **package** is a build unit with an `avin.hocon` manifest; a
 **project** lists packages ([packages](/spec/packages/)). `import a.b.{X, y as z}` brings names into a file, and `export a.b.{X}` makes another module's
 declaration one of the module's own names. The root module `avin`
@@ -1816,6 +1834,24 @@ import shapes.{Circle, area as circleArea}
 main() = println(s"${circleArea(Circle(2))}")
 ```
 
+- **A declaration is no more visible than the types of its signature.** A public function, method,
+  value, field, constructor, type alias or trait member whose type mentions a private type anywhere
+  inside it is an error: a parameter, a `using` parameter, a result written or inferred, a type
+  argument (`Vector[Token]`), a function type's parameter or result (`(using Block) -> unit`
+  included), a type parameter's bound. So is a public class, trait or `data` type that extends or
+  conforms to a private one, by its header or by an `impl`. The error names both and the two ways
+  out: "`build` is public, but its parameter `b` mentions `Block`, which is private to module
+  `router`; make `Block` public or `build` private"; for a constructor's parameter the second way
+  is a private constructor. Another module could otherwise hold, pass on and take apart values of
+  a type its module kept to itself. A private declaration names what it likes, as does every body,
+  and so do the members of a private type. The check is on the types themselves, so a private
+  alias of a public type exposes nothing, and an opaque type's representation may be private. The
+  rule holds in every module, a program's root module included. A `data` type's variant fields are
+  not yet held to it ([decisions](/spec/decisions/)).
+- **Code the compiler writes is not subject to visibility.** What `select`, an actor, a machine and
+  the other expansions put in a program names the standard library's private declarations
+  directly; the code a program writes inside an arm or a body is checked as any other. So the
+  library's parts that exist only for an expansion are private, and no program can call them.
 - **A program is a directory tree.** Each directory under the program's root is a module named by
   its path from the root, `geometry/shapes` being `geometry.shapes`, so a directory is named as a
   declaration is: letters, digits and `_`. Every file of a module begins with `module` and the

@@ -375,8 +375,9 @@ a decision changes, this page and the chapter change together.
 - Inside a class, a local, a parameter or a local function hides a member of the same name, and a
   member hides a top-level declaration; `self.name` always reaches the member. In the class body,
   a class parameter's name is its field, so it reads what an assignment to a `var` stored.
-- A private member is private to its class, not to one instance: the class's constructor and
-  methods, with the lambdas and local functions in them, may use it on any instance of the class.
+- A private member is private to its class's module, not to one instance or one class: any code of
+  the module may use it on any instance (the 2026-12-12 entry "`private` means the declaring
+  module" below widened this from the class's own code).
 - A class body cannot `return`. A field declared in the body without a type has its initializer's.
 - [Initialization](/spec/declarations/#initialization) is checked at compile time. Through the last
   field's initializer, a class or object body uses `self` only to read a field already set and to
@@ -630,7 +631,8 @@ a decision changes, this page and the chapter change together.
 - The collector is Sysl's `sh.sysl.gc`, shared with Slate. Its API may change if Slate changes with
   it.
 - The compiler's untyped AST, typed HIR, lowered IR and LLVM output are kept as distinct stages.
-- A class and its companion object use each other's private members, in both directions.
+- A class and its companion object use each other's private members, in both directions (as all
+  code of their module does, since 2026-12-12).
 - An initializer's dependencies count every lambda it makes as if it were called, and every function
   it calls in full, whatever branch is taken, so a cycle that no run could follow is still rejected.
 - Settled on the user's delegation 2026-11-15 (built on branch `concrete-impls`; replaces the
@@ -3772,7 +3774,8 @@ spelling is better, as each entry says.
   type (±290,000 years), cleaner to state, but enforceable only with constructors the module keeps
   to itself, which Avin does not have; classes with private state, boxed and with identity. A
   `Time` or `Zoned` built through its constructor with fields no maker would give is the cost.
-  **Review with the user**: a module-private constructor would close it.
+  **Review with the user**: a module-private constructor would close it; the language has had one
+  since 2026-12-12 ("A class's constructor may be private" below).
 - **Days and weeks are exact durations; a calendar day is `plusDays(n)` or `Period(0, n)`.** The
   settled list makes `days` and `weeks` durations, as Sysl 0.10.0's are, so `Period` holds months
   and days (Sysl's `Period(months, days)`), `months` and `years` make it, and `Date + Duration` does
@@ -4487,7 +4490,8 @@ spelling is better, as each entry says.
   the address, owner, length, closed flag, the two reasons they trap with and the lender; each
   operation is a call of the runtime that checks the code running, the closed flag and the bounds, and
   stops the program at the caller. *Why*: a class holding an address in an Avin field could be made by
-  its public constructor with any address, since Avin has no private constructors; a layout only the
+  its public constructor with any address, since Avin had no private constructors then (it has
+  since 2026-12-12); a layout only the
   compiler and the runtime fill keeps every address one C lent or Avin allocated. *Alternatives*: a
   Sysl handle per view (the view could not keep its lender, an Avin object, alive); inline MIR for
   every operation (more compiler, and a closed view's reason is a string the runtime reports anyway).
@@ -5571,7 +5575,8 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   member; inside the type the field itself is in scope. Alternative weighed: bare names reaching
   exports as members do.
 - Settled on the user's delegation 2026-11-19: **`private export` presents the members to the
-  type's own code** (its class and companion, or a data type's impls), as a private method is.
+  type's module**, as a private method is (the type's own code until 2026-12-12, when `private`
+  came to mean the declaring module everywhere).
 - Settled on the user's delegation 2026-11-19: **the editor follows an export**: completion after
   a dot offers the members a value's exports present, under the names presented, and
   go-to-definition (and hover) on a use, an alias or the export line reaches the member's
@@ -8038,7 +8043,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   its own code and its companion's.** `LazyList[int]()` from a program made a cell whose function,
   element and rest were zero bytes, and reading it crashed the program. The constructor of such a
   class is refused anywhere else: `` `LazyList` keeps fields its own code fills in, so only the class
-  and its companion make one``. WHY: Avin has no private constructors, and the unset fields are safe
+  and its companion make one``. WHY: Avin had no private constructors (it has since 2026-12-12; this
+  rule stays for the classes it covers), and the unset fields are safe
   only because the class's own code writes them before reading. ALTERNATIVES: module-private
   constructors in general (a language feature, reviewed separately for `Time`/`Zoned`); a constructor
   parameter of a private type (an extra field in every cell). Review with the user: it is a special
@@ -13961,7 +13967,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `select` is read into is checked in the program's file, so what it names is public, as the
   actor's `ActorContext` is; members have no module-wide visibility. Alternatives weighed: a member
   visibility private to the module (a language change of its own); intrinsics the compiler calls
-  directly (the arms are generic, and the channel logic belongs in Avin).
+  directly (the arms are generic, and the channel logic belongs in Avin). **Replaced 2026-12-12**
+  by "Code the compiler writes is not subject to visibility" below: the arm types, the `select…`
+  functions and the channel's arm operations are private, and a public method taking a private
+  type is now an error.
 - Settled on the user's delegation 2026-11-15 (built on branch `timing`): **`after` and `Ticker` are channels holding a clock, not a
   timer** ([Threads](/spec/threads/#timers-and-deadlines)). `after(d) -> Channel[Instant]` and
   `Ticker(period)` with its channel `ticks` give ordinary `Channel[Instant]`s whose next value's due
@@ -13977,8 +13986,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   timer that sends when it fires (needs the runtime to run Avin code from its timer thread, and a
   timer to cancel by finalizer when the channel is dropped); a receive-only `Timer` type (a second
   kind of select arm for the same wait). `Channel`'s `wakeAt`, `startClock` and `stopClock`, which
-  the select and the clocks call, are public as the select's names are, each taking a type private to
-  `avin.threads`, so no program can call them.
+  the select and the clocks call, are private to `avin.threads` (public behind a parameter of a
+  private type until 2026-12-12), so no program can call them.
 - Settled on the user's delegation 2026-11-15 (built on branch `timing`): **Nothing sends to a channel `after` or a `Ticker` made.** A
   `send`, `trySend`, timed send or select send arm on one traps; `close` is allowed and ends it, no
   value delivered after. Why: the channel is the clock's; a value sent into it would take the tick's
@@ -15640,6 +15649,66 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   exact roots everywhere); polling inside the runtime's long loops (a cost on every bulk operation
   for a case bounded by the data's size). Tests: `tests/run/threads_safepoints.avin`, one spinning
   probe per construct at both optimization levels, beside `tests/run/threads_time_slicing.avin`.
+- Settled on the user's delegation 2026-12-12 (built on branch `visibility`): **`private` means the
+  declaring module, everywhere** ([Visibility and modules](/spec/declarations/#visibility-and-modules)).
+  A private class member (a field, a plain class parameter, a method, an impl's method, a private
+  export) is used by any code of the module that declares the class, in any file, on any instance,
+  and by nothing outside: `` `balance` of `Account` is private to module `bank` ``. A module under
+  another is another module. *Replaces* "a private member is private to its class" (the class's
+  constructor and methods alone), "a private member stays private to the class that declares it"
+  for subclasses, and "`private export` presents the members to the type's own code". *Why*: one
+  word had two meanings, module-wide on a top-level declaration and class-wide on a member, so a
+  module's own functions could not read the state of the classes written beside them (turbine's
+  router wanted a builder function to fill a block's private `var`) and had to make it public to
+  every program. *Consequence, recorded*: a subclass in the same module now sees an ancestor's
+  private member by its bare name, where it hides a top-level declaration of that name as any
+  member does; a subclass in another module still gets the top-level one
+  (`tests/run/class_private_same_module.avin` pins which name wins). *Alternatives weighed*: a
+  second word for module-wide members (two words to learn for one idea); keeping class privacy and
+  adding "friend" functions (per-pair bookkeeping). **Review with the user**: it loosens what a
+  class keeps from its neighbours in a large module, and the bare-name shadowing in subclasses can
+  change which declaration an existing same-module subclass reads.
+- Settled on the user's delegation 2026-12-12 (built on branch `visibility`): **a declaration is no
+  more visible than the types of its signature.** A public function, method, value, field, public
+  constructor, transparent alias, trait member or `using` parameter whose written or inferred type
+  mentions a private type anywhere inside (type arguments, function types, contextual function
+  types, type parameter bounds) is an error naming the declaration, the private type and the two
+  ways out; so is a public class, trait or data type that extends or conforms to a private one. It
+  holds in every module, a single-file program's root module included. *Replaces* the silent
+  acceptance of such signatures, which the standard library used on purpose as a guard (see the
+  next entry). *Why*: turbine's `RouterBlock`, a private class, appeared in public signatures, and
+  another module then held one, read and assigned its fields: a private type gave no privacy.
+  *Alternatives weighed*: a warning (the leak stays possible); exempting the root module (a rule
+  with a hole where programs start). **Review with the user**: it is source-breaking; the standard
+  library, `packages/ui`, tests and examples were brought to it on the branch.
+- Settled on the user's delegation 2026-12-12 (built on branch `visibility`): **code the compiler
+  writes is not subject to visibility.** The expansions of `select`, actors, machines and the like
+  name the standard library through a prefix no program can spell, and a name so written reaches
+  private declarations; code a program writes inside an arm or a body is checked as usual.
+  *Replaces* "the library names a select is read into are public" (2026-11-15) and the guard it
+  relied on, a public method with a parameter of a private type, which the rule above refuses:
+  `SelectArm`, `SelectReceive`, `SelectSend`, `SelectReadable`, `SelectWritable`, the `select…`
+  functions, `Channel`'s `offerReceive`, `offerSend`, `offerTake`, `offerGive`, `passOn`, `wakeAt`,
+  `withdrawParty`, `startClock`, `stopClock`, `Condition.enlist` and `Check.start` are private.
+  `ActorContext` stays public: programs name it. *Why*: the guard was the only reason those names
+  were public. *Alternatives weighed*: intrinsics (the arm logic belongs in Avin); a third
+  visibility level for "the compiler's" (a word no program may write). **Review with the user**:
+  generated code is trusted by construction, so an expansion bug can reach library internals.
+- Settled on the user's delegation 2026-12-12 (built on branch `visibility`): **a class's
+  constructor may be private**: `class File private (handle: int)`, the word between the name and
+  type parameters and the parameter list. Outside the module, calling it, taking it as a function
+  value and extending the class are errors (`` the constructor of `File` is private to module
+  `files` ``); type patterns and extractors are unaffected, and a companion's `apply` answers the
+  class's name there. Its parameters may be of private types. `avin fmt` keeps `private (`,
+  `avin doc` and hover show `class File private (…)` without the parameters. *Replaces* "Avin has
+  no private constructors" in the entries on `Time`/`Zoned`, on views of foreign memory and on
+  `LazyList` (whose special rule stays). *Why*: the exposure rule would otherwise force every
+  handle-wrapping class to make its handle type public or stop being constructible by its own
+  module; 49 classes of the standard library took it. *Alternatives weighed*: `private class` with
+  a public trait in front (two declarations per type); a sealed factory annotation. **Review with
+  the user**: the syntax, and that `ServerRequest` got a companion `apply` because tests and
+  examples construct requests, and `avin.cli`'s `Parser` one, `Parser(name, about, version)`,
+  because every program using it does.
 - Settled on the user's delegation 2026-12-12 (branch `build-excludes-tests`): **the `tests`
   directory at a program's root belongs to `avin test`, and a command that makes or runs the program
   itself does not read it** ([packages](/spec/packages/#the-tests-directory)). `avin build`,
@@ -15967,8 +16036,36 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   connection, one an observer decided and one while streaming.
   Review with the user: `pg`, `jwt` and `json` use `Router`/`Route` in their tests and READMEs and
   must move to turbine's router (or plain handlers) before they build against this avin.
+- (branch `visibility`, 2026-12-12) **An `impl` of a private trait for a public type is refused**
+  as the header form is, and methods an impl adds to a public class, data type or built-in type are
+  held to the exposure rule under the name `Type.method`. Alternative: allow private conformances
+  (the type would meet bounds outside code cannot name).
+- (branch `visibility`, 2026-12-12) **The exposure rule looks through aliases**: a private alias of
+  a public type exposes nothing; a public alias of a private type is refused. An opaque type's
+  representation is not part of its signature.
+- (branch `visibility`, 2026-12-12) **The hint for a constructor's parameter is the private
+  constructor**: "make `P` public or the constructor private, `class K private (…)`".
+- (branch `visibility`, 2026-12-12) **`avin doc` and hover print a private constructor as
+  `private (…)`**, leaving its parameters out; public `val`/`var` parameters are still listed as
+  fields.
+- (branch `visibility`, 2026-12-12) **`Selector.receive` answers the public trait
+  `ReceiveEntry[T]`** (`received()`, `value()`) where it named `SelectReceive[T]`, now private.
+  Alternative: keep `SelectReceive` public for this one result.
+- (branch `visibility`, 2026-12-12) **`avin.reactive`'s `Node` and `Disposable` are public**: the
+  public `Readable` and `Scope` signatures name them. Alternative: private constructors and
+  private members throughout the graph (a hardening item of its own).
+- (branch `visibility`, 2026-12-12) **An export presents public members only, in the declaring
+  module too**: a wildcard export does not present a private member even to code that could read
+  it on the wrapped value directly, and completion offers none.
 
 ## Open
+
+- Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is
+  of a private type exposes it: `HashMap`, `HashSet`, `OrderedMap` and `OrderedSet` hold a
+  `HashTrie`, `TreeMap` and `TreeSet` a `SortedTree`. The check is off for variant fields until
+  this is decided (`tests/reject/exposure_data_field.avin` is ignored). Candidates: `private` on a
+  data field, with patterns unable to bind it outside the module; or making those six types
+  classes.
 
 - Whether constructor traits may carry parameters that are not holes (an error type fixed per
   trait, `MonadError[A, E]`), and whether composed constructors (`Option[List[_]]`) are wanted; both
