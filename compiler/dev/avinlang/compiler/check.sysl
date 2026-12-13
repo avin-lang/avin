@@ -23293,11 +23293,131 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
         if opaque_named(c, unit, name) is Some(id) then return opaque_wrap(c, at, named.span, id, args, explicit, expected)
         c.note(unit, named.span, alias_not_value(c, unit, name).unwrap_or(s"`$name` is not defined"))
         return TExpr(at, ErrorType, UnitConst)
-    if ids.len() == 1 then return call_function(c, at, named.span, ids[0], args, explicit, expected, buf())
-    val choice = choose_overload(c, at, named.span, name, ids, args, explicit)
-    choice.id match
-        Some(id) -> call_function(c, at, named.span, id, args, explicit, expected, choice.typed)
-        None -> TExpr(at, ErrorType, UnitConst)
+    // A call the functions in scope refuse may be one a function they hide would take: the error
+    // then says so, since nothing else tells the reader that function is out of reach.
+    val reported = c.reported_count
+    val shown_from = c.units[unit].report.len()
+    var called: &TExpr = TExpr(at, ErrorType, UnitConst)
+    if ids.len() == 1 then called = call_function(c, at, named.span, ids[0], args, explicit, expected, buf())
+    else
+        val choice = choose_overload(c, at, named.span, name, ids, args, explicit)
+        if choice.id is Some(id) then called = call_function(c, at, named.span, id, args, explicit, expected, choice.typed)
+    if c.reported_count > reported then note_hidden_function(c, unit, shown_from, at, named.span, name, ids, args, explicit)
+    called
+
+/** The functions of one name that a nearer scope's functions of that name hide, and where they are:
+ * `Local` for an enclosing block's, `TopLevel` for the module's or an import's, `Prelude` for the
+ * prelude's. */
+private struct HiddenLayer
+    ids: Buf[usize]
+    place: HiddenPlace
+
+private enum HiddenPlace
+    Local
+    TopLevel
+    Prelude
+
+// The functions a bare `name` would refer to if the scope whose functions it does refer to declared
+// none of it, scope by scope outward: each enclosing block that declares functions of the name, then
+// the top-level ones, then the prelude's where the top-level ones are not the prelude's.
+private hidden_layers(c: *Checker, unit: usize, name: string) -> Buf[HiddenLayer]
+    var layers: Buf[HiddenLayer] = buf()
+    if name.contains(".") || name.starts_with(CorePrefix) then return layers
+    var local = false
+    var i = c.body.functions.len()
+    while i > 0
+        i -= 1
+        if c.symbols[c.body.functions[i]].name == name
+            val start = c.body.function_starts[i]
+            if local
+                var found: Buf[usize] = buf()
+                for k in start..<i + 1
+                    if c.symbols[c.body.functions[k]].name == name then found.push(c.body.functions[k])
+                layers.push(HiddenLayer(found, Local))
+            local = true
+            i = start
+    val top = top_level_functions(c, unit, name)
+    val core = qualified(CoreModule, name)
+    if local && top.len() > 0 then layers.push(HiddenLayer(top, if resolve_name(c, unit, name) == core then Prelude else TopLevel))
+    if top.len() == 0 || resolve_name(c, unit, name) == core then return layers
+    if declared(c, core) && exported(c, core)
+        if c.scope.get(core) is Some(all)
+            var prelude: Buf[usize] = buf()
+            for id in all
+                if c.symbols[id].public then prelude.push(id)
+            if prelude.len() > 0 then layers.push(HiddenLayer(prelude, Prelude))
+    layers
+
+// Adds to the first error a refused call of `name` reported, from position `from` of the unit's
+// report, a note naming the function a nearer one of the name hides, where that one would take the
+// call: the rule that hides it is otherwise invisible at the call.
+private note_hidden_function(c: *Checker, unit: usize, from: usize, at: Span, name_span: Span, name: string, ids: Buf[usize], args: Buf[Argument], explicit: Option[Buf[&TypeExpr]])
+    if ids.len() == 0 || c.units[unit].report.len() <= from then return
+    for layer in hidden_layers(c, unit, name)
+        val taker = taking_function(c, at, name_span, name, layer.ids, args, explicit) match
+            Some(id) -> id
+            None -> continue
+        val note = hidden_function_note(c, unit, name, ids, taker, layer.place)
+        var items: Buf[Diagnostic] = buf()
+        for k in 0..<c.units[unit].report.len()
+            val d = c.units[unit].report.at(k)
+            items.push(if k == from then d.with_note(note) else d)
+        c.units[unit].report.items = items
+        return
+
+// The note naming hidden function `taker`, found at `place`, and the functions `ids` that hide it.
+private hidden_function_note(c: *Checker, unit: usize, name: string, ids: Buf[usize], taker: usize, place: HiddenPlace) -> string
+    val shown = overload_text(c, taker)
+    val local_hider = c.symbols[ids[0]].root is Some(_)
+    val whose = place match
+        Local -> "the enclosing block's "
+        TopLevel -> "the top-level "
+        Prelude -> "the prelude's "
+    val qualified_call = s"`import avin` and call it as `avin.$name`"
+    if local_hider
+        val remedy = if place is Prelude then s"rename the local one, or $qualified_call" else "rename the local one"
+        return s"$whose$shown would take these arguments, but the local `$name` of this block hides it: a block's local functions of a name hide every outer function of that name, whatever their parameter types; $remedy"
+    val module_name = c.symbols[ids[0]].module_name
+    if module_name == c.files[unit].module_name
+        return s"$whose$shown would take these arguments, but this module's own `$name` hides it: a module's functions of a name hide the prelude's of that name, whatever their parameter types; rename yours, or $qualified_call"
+    s"$whose$shown would take these arguments, but the `$name` imported from `$module_name` hides it: an imported function of a name hides the prelude's of that name, whatever their parameter types; import it under another name, or $qualified_call"
+
+// The one of `name`'s functions `ids` that a call with `args` chooses and checks against with nothing
+// reported, if there is one. The trial leaves the inference variables and the checks it would defer
+// as they were.
+private taking_function(c: *Checker, at: Span, name_span: Span, name: string, ids: Buf[usize], args: Buf[Argument], explicit: Option[Buf[&TypeExpr]]) -> Option[usize]
+    val saved = save_vars(c)
+    val sendables = c.late_sendables.len()
+    val holes = c.pending_holes.len()
+    val capped = c.capped.len()
+    val bounded = c.bounded.len()
+    val widening = c.widening.len()
+    c.muted = c.muted + 1
+    val before = c.muted_notes
+    var ty: &Type = ErrorType
+    var chosen: Option[usize] = None
+    if ids.len() == 1
+        chosen = Some(ids[0])
+        ty = call_function(c, at, name_span, ids[0], args, explicit, None, buf()).ty
+    else
+        val choice = choose_overload(c, at, name_span, name, ids, args, explicit)
+        if choice.id is Some(id)
+            chosen = Some(id)
+            ty = call_function(c, at, name_span, id, args, explicit, None, choice.typed).ty
+    c.muted = c.muted - 1
+    val took = if c.muted_notes == before && !(*zonk(c, ty) is ErrorType) then chosen else None
+    restore_vars(c, saved)
+    while c.late_sendables.len() > sendables
+        c.late_sendables.pop()
+    while c.pending_holes.len() > holes
+        c.pending_holes.pop()
+    while c.capped.len() > capped
+        c.capped.pop()
+    while c.bounded.len() > bounded
+        c.bounded.pop()
+    while c.widening.len() > widening
+        c.widening.pop()
+    took
 
 // A call of one function, with `typed` holding the arguments already checked, if any.
 private call_function(c: *Checker, at: Span, name_span: Span, id: usize, args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], typed: Buf[Option[&TExpr]]) -> &TExpr
