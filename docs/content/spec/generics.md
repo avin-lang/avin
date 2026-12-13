@@ -48,7 +48,17 @@ class SortedPair[T: Ordered](first: T, second: T)
   types written in declarations as at calls: a class or object through its header, its superclass
   and impls, a `data` type through its impls, a trait type to itself and the traits it requires, and
   a type parameter through its own bounds. The error names the argument, the bound and the
-  parameter. A bound's type arguments are inferred from the argument, as `A` in
+  parameter.
+- **A subclass meets a trait naming `Self` where a value is read out only as its superclass.** For a
+  trait such as `Add`, whose `add` and `zero` give a `Self`, the implementation a subclass inherits
+  gives the superclass, so the subclass is no `Self` for it. Where only the arguments decide a type
+  argument, at positions a value is read out of, it is taken as the class that conforms:
+  `total(Marked(1, "a"), Marked(2, "b"))`, for `total[T: Add](a: T, b: T) -> T` and a `Marked`
+  below a `Tally` implementing `Add`, takes `T` as `Tally` and answers a `Tally`. A written type
+  argument, the expected type, an invariant position or a type written in a declaration that makes
+  it the subclass is an error naming the superclass to give, and so is a type parameter bounded by
+  an open class, which may be a subclass. A trait taking `Self` only as a parameter or as the
+  receiver, as `Ord` and `Display` do, holds of the subclass itself. A bound's type arguments are inferred from the argument, as `A` in
   `drain[S: Source[A], A](s: S)` is from the source passed.
 - **A bound is a trait or a class**, and may name the declaration's other parameters. A trait whose
   methods mention `Self` is named only here, and in an impl's header. A function's or a method's own

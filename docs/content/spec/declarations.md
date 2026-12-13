@@ -1057,6 +1057,13 @@ val n: Named = t
 - A class conforms to the traits after its superclass in the `:` list, and to every trait those
   require; a subclass conforms to its superclass's traits. A trait is named there with its type
   arguments and without constructor arguments.
+- **A subclass conforms as its superclass.** The methods it inherits take and give the class that
+  conforms, so in a trait's methods called on it `Self` is that class: `Plain(1).lt(x)`, below a
+  `Rank` implementing `lt(other: Self)`, takes any `Rank`. A trait whose methods take `Self` other
+  than as the receiver is conformed to once in a hierarchy: a subclass naming it again, in its
+  header, by an impl or through a trait requiring it, is an error; it overrides the superclass's
+  methods instead. A trait naming `Self` where a value is read out, as `Add`'s `zero` does, is a
+  bound the subclass meets only as the superclass ([bounds](/spec/generics/#bounds)).
 - **Implementing a trait's method is overriding it**: the class's method is marked `override`,
   whether the trait's method is abstract or has a default body, and takes its parameter types and
   its result or a type conforming to it. A method the class inherits from its superclass implements
