@@ -1,0 +1,136 @@
+// expect: exit 0
+// The HTTP server reads a request and writes its response as the wire has them, however they lie in
+// the pieces read: a request sent a byte at a time (every line, and each `\r\n`, split across reads)
+// is read as the same request sent whole; a target with nothing to decode and one with escapes give
+// the same path, segments and query as reading them in full does; header values lose the spaces
+// and tabs at either end; `Content-Length` given twice alike is one length, and differing or
+// unreadable ones are refused; `Connection` options are found in any case, among others, with spaces
+// around them; and the response's head carries the handler's headers in order, the status line's
+// reason, the length the server counts in place of any the handler gave, no body for `HEAD`, `204`
+// or `304`, a large body whole, and `Connection: keep-alive` to an HTTP/1.0 client that asked.
+import avin.io.IoError
+import avin.net.{TcpServer, TcpStream}
+import avin.net.http
+import avin.net.http.{Response, ServerRequest}
+import avin.time
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// What the handler saw of a request, as text.
+echo(r: ServerRequest) -> Response
+  if r.path == "/empty" then return Response(204, "No Content", [("X-A", "1")], Array.empty[byte]())
+  if r.path == "/unchanged" then return Response(304, "Not Modified", Vector.empty[(string, string)](), "x".utf8)
+  if r.path == "/big" then return Response.text(200, "b".repeat(40000))
+  if r.path == "/own"
+    return Response(
+      201,
+      "Made Here",
+      [
+        ("Content-Length", "999"),
+        ("X-First", "a"),
+        ("Connection", "keep-alive"),
+        ("x-second", "b"),
+        ("Transfer-Encoding", "gzip")
+      ],
+      "made".utf8
+    )
+  val lines = Buffer[string]()
+  lines.addOne(s"${r.method} ${r.target} ${r.version}")
+  lines.addOne(s"path=${r.path} segments=${r.segments} query=${r.query}")
+  for (n, v) in r.headers
+    lines.addOne(s"[$n]=[$v]")
+  lines.addOne(s"body=${r.text}")
+  Response.text(200, lines.mkString("\n"))
+
+// Everything the server sends for `text`, written in pieces of `piece` bytes, until it closes.
+exchange(server: TcpServer, text: string, piece: int) -> string
+  val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(c.setTimeout(time.seconds(10)))
+  val bytes = text.utf8
+  var at = 0
+  while at < bytes.length
+    val end = if at + piece < bytes.length then at + piece else bytes.length
+    ok(c.write(bytes.slice(at, end)))
+    at = end
+  val got = string.fromUtf8Lossy(ok(c.readAll()))
+  _ = c.close()
+  got
+
+shown(text: string) -> string = text.replace("\r\n", "|")
+
+main()
+  val server = ok(http.serve("127.0.0.1", 0, echo, date = false))
+  val request = "POST /a/b?x=1&y=2 HTTP/1.1\r\nHost: t\r\nX-Pad: \t spaced \t\r\nX-Empty:\r\nContent-Length: 5\r\ncontent-length: 5\r\nConnection: close\r\n\r\nhello"
+  val whole = exchange(server, request, 100000)
+  println(shown(whole))
+  for piece in [1, 2, 3, 7]
+    println(s"in pieces of $piece, the same", exchange(server, request, piece) == whole)
+  // Escaped and plain targets.
+  for target in [
+    "/",
+    "//x//",
+    "/a/b/",
+    "/caf%C3%A9/x%2Fy?q=%20",
+    "/p;q=r:s@t!$&'()*+,=",
+    "/x?a?b=/c",
+    "/x?",
+    "http://h.example/abs/p?z"
+  ]
+    val got = exchange(server, s"GET $target HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", 100000)
+    val lines = got.split("\r\n\r\n")(1).split("\n")
+    println(lines(0), lines(1))
+  // Targets that are not targets, and framing that reads two ways.
+  for bad in [
+    "GET /a#f HTTP/1.1\r\nHost: t\r\n\r\n",
+    "GET a HTTP/1.1\r\nHost: t\r\n\r\n",
+    "GET /%zz HTTP/1.1\r\nHost: t\r\n\r\n",
+    "GET /%FF HTTP/1.1\r\nHost: t\r\n\r\n",
+    "GET  / HTTP/1.1\r\nHost: t\r\n\r\n",
+    "GET / HTTP/1.1 \r\nHost: t\r\n\r\n",
+    "GET / HTTP/1.1\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: t\r\nHOST: u\r\n\r\n",
+    "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
+    "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: x\r\n\r\n",
+    "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"
+  ]
+    println(shown(bad).take(40), exchange(server, bad, 100000).split("\r\n")(0))
+  // Connection options.
+  for (version, connection) in [
+    ("1.1", "close"),
+    ("1.1", "CLOSE"),
+    ("1.1", "keep-alive, Close"),
+    ("1.1", " upgrade ,  close  "),
+    ("1.1", "closed"),
+    ("1.1", ""),
+    ("1.0", "Keep-Alive"),
+    ("1.0", "foo,keep-alive"),
+    ("1.0", "close"),
+    ("1.0", "")
+  ]
+    val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+    ok(c.setTimeout(time.seconds(10)))
+    val asked = if connection.isEmpty then "" else s"Connection: $connection\r\n"
+    ok(c.writeText(s"GET /own HTTP/$version\r\nHost: t\r\n$asked\r\n"))
+    val first = string.fromUtf8Lossy(ok(c.read(65536)))
+    // A kept connection answers a second request; a closed one ends.
+    val second = if c.writeText(
+      s"GET /own HTTP/$version\r\nHost: t\r\nConnection: close\r\n\r\n"
+    ).isOk then c.readAll() else Ok(Array.empty[byte]())
+    val again = second match
+      Ok(bytes) -> string.fromUtf8Lossy(bytes).startsWith("HTTP/1.1 201")
+      Err(_) -> false
+    println(s"HTTP/$version [$connection]", shown(first), "kept", again)
+    _ = c.close()
+  // Bodiless responses and a large body.
+  println(shown(exchange(server, "HEAD /own HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", 100000)))
+  println(shown(exchange(server, "GET /empty HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", 100000)))
+  println(shown(exchange(server, "GET /unchanged HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", 100000)))
+  val big = exchange(server, "GET /big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", 100000)
+  val parts = big.split("\r\n\r\n")
+  println(shown(parts(0)), parts(1).byteLength, parts(1).forall(c -> c == 'b'))
+  val bigHead = exchange(server, "HEAD /big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", 100000)
+  println(shown(bigHead))
+  server.stop()
+  server.join()
