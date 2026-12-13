@@ -317,28 +317,179 @@ impl string
     if !c.isLower then return self
     c.toUpper.toString() + slice(encodedLength(c), byteLength)
 
-  // Each line without its leading margin: the control characters and spaces at its start followed
-  // by `|`, which are removed with the `|`. A line whose first character past those is not `|` is
-  // kept as it is, and the line terminators are kept.
+  // The string with its first character mapped to its lower case when that character is an
+  // upper-case one, and as it is otherwise.
+  decapitalize -> string
+    if isEmpty then return self
+    val c = charAt(0)
+    if !c.isUpper then return self
+    c.toLower.toString() + slice(encodedLength(c), byteLength)
+
+  // Each line without its leading margin: the blanks (spaces and tabs) at its start followed by
+  // `|`, which are removed with the `|`. A line whose first character past its blanks is not `|`
+  // is kept as it is, and the line terminators, `\n` and `\r\n`, are kept.
   stripMargin() -> string = stripMargin('|')
 
   // As `stripMargin()`, with `marginChar` marking the margin.
   stripMargin(marginChar: char) -> string
     val b = Vector.newBuilder[string]()
-    val n = byteLength
     var from = 0
-    while from < n
-      val at = find("\n", from)
-      val past = if at < 0 then n else at + 1
-      var i = from
-      while i < past && int(byteAt(i)) <= 0x20
-        i += 1
+    while from < byteLength
+      val past = lineEnd(from)
+      val i = blanksEnd(from, past)
       if i < past && charAt(i) == marginChar
         b.addOne(slice(i + encodedLength(marginChar), past))
       else
         b.addOne(slice(from, past))
       from = past
     b.result().mkString("")
+
+  // Each line that is not blank with `n` spaces in front of it. A blank line, holding nothing but
+  // spaces and tabs before its terminator, is kept as it is, and so are the line terminators. It
+  // traps when `n` is negative, as `repeat` does.
+  indent(n: int) -> string
+    val pad = " ".repeat(n)
+    if n == 0 then return self
+    val b = Vector.newBuilder[string]()
+    var from = 0
+    while from < byteLength
+      val past = lineEnd(from)
+      if blanksEnd(from, past) < contentEnd(from, past) then b.addOne(pad)
+      b.addOne(slice(from, past))
+      from = past
+    b.result().mkString("")
+
+  // Each line without the indentation the lines share: the least number of blanks (spaces and
+  // tabs, each one character) at the start of a line that is not blank. A blank line, holding
+  // nothing but blanks before its terminator, plays no part in that and loses up to as many; the
+  // line terminators are kept. Text whose lines share no indentation is returned as it is.
+  dedent -> string
+    var margin = -1
+    var from = 0
+    while from < byteLength
+      val past = lineEnd(from)
+      val start = blanksEnd(from, past)
+      if start < contentEnd(from, past) && (margin < 0 || start - from < margin) then margin = start - from
+      from = past
+    if margin <= 0 then return self
+    val b = Vector.newBuilder[string]()
+    from = 0
+    while from < byteLength
+      val past = lineEnd(from)
+      val start = blanksEnd(from, past)
+      b.addOne(slice(if start - from < margin then start else from + margin, past))
+      from = past
+    b.result().mkString("")
+
+  // At least `width` characters, `ch` repeated on both sides as often as it takes: half the padding
+  // before and half after, the odd one after. The width counts characters, not bytes, and a string
+  // already that long is returned as it is.
+  center(width: int, ch: char = ' ') -> string
+    val short = width - charCount
+    if short <= 0 then return self
+    val pad = ch.toString()
+    pad.repeat(short / 2) + self + pad.repeat(short - short / 2)
+
+  // At most `width` characters: the string itself when it is no longer, or else as many characters
+  // from the start as fit with `ellipsis` after them. When `ellipsis` is longer than `width` itself,
+  // the first `width` characters are kept with no ellipsis; a `width` of 0 or less keeps none. The
+  // width counts characters, as `take` does; `truncateWidth` counts a terminal's columns.
+  truncate(width: int, ellipsis: string = "…") -> string
+    if charCount <= width then return self
+    val room = width - ellipsis.charCount
+    if room >= 0 then take(room) + ellipsis else take(width)
+
+  // The first occurrence of `old` replaced by `new`, or the string as it is when there is none. An
+  // empty `old` occurs nowhere, as for `replace`.
+  replaceFirst(old: string, new: string) -> string
+    if old.isEmpty then return self
+    val at = find(old, 0)
+    if at < 0 then self else slice(0, at) + new + slice(at + old.byteLength, byteLength)
+
+  // The number of occurrences of `needle`, counted left to right and not overlapping, as `replace`
+  // finds them: `"aaaa".count("aa")` is 2. An empty needle occurs nowhere, so it counts 0.
+  count(needle: string) -> int
+    if needle.isEmpty then return 0
+    var total = 0
+    var at = find(needle, 0)
+    while at >= 0
+      total += 1
+      at = find(needle, at + needle.byteLength)
+    total
+
+  // The text before the first `needle`, or None when there is none: `"key=value".before("=")` is
+  // `Some("key")`. An empty needle is found at the start, so it gives `Some("")`.
+  before(needle: string) -> Option[string]
+    val at = find(needle, 0)
+    if at < 0 then None else Some(slice(0, at))
+
+  // The text after the first `needle`, or None when there is none: `"key=value".after("=")` is
+  // `Some("value")`. An empty needle is found at the start, so it gives the whole string.
+  after(needle: string) -> Option[string]
+    val at = find(needle, 0)
+    if at < 0 then None else Some(slice(at + needle.byteLength, byteLength))
+
+  // The text before the last `needle`, or None when there is none: `"a/b/c".beforeLast("/")` is
+  // `Some("a/b")`. An empty needle is found at the end, so it gives the whole string.
+  beforeLast(needle: string) -> Option[string]
+    val at = lastIndexOf(needle, byteLength)
+    if at < 0 then None else Some(slice(0, at))
+
+  // The text after the last `needle`, or None when there is none: `"a/b/c".afterLast("/")` is
+  // `Some("c")`, a path's base name. An empty needle is found at the end, so it gives `Some("")`.
+  afterLast(needle: string) -> Option[string]
+    val at = lastIndexOf(needle, byteLength)
+    if at < 0 then None else Some(slice(at + needle.byteLength, byteLength))
+
+  // The text before and after the first `separator`, or None when there is none:
+  // `"key=value=x".splitOnce("=")` is `Some(("key", "value=x"))`. An empty separator is found at the
+  // start, so it gives `Some(("", s))`.
+  splitOnce(separator: string) -> Option[(string, string)]
+    val at = find(separator, 0)
+    if at < 0 then None else Some((slice(0, at), slice(at + separator.byteLength, byteLength)))
+
+  // The text before and after the last `separator`, or None when there is none:
+  // `"archive.tar.gz".splitOnceLast(".")` is `Some(("archive.tar", "gz"))`. An empty separator is
+  // found at the end, so it gives `Some((s, ""))`.
+  splitOnceLast(separator: string) -> Option[(string, string)]
+    val at = lastIndexOf(separator, byteLength)
+    if at < 0 then None else Some((slice(0, at), slice(at + separator.byteLength, byteLength)))
+
+  // The words: the runs of characters that are not white space, as `strip` reads it, in order. No
+  // word is empty, so a blank string has none.
+  words -> Vector[string]
+    val b = Vector.newBuilder[string]()
+    val n = byteLength
+    var i = 0
+    while i < n
+      val c = charAt(i)
+      if isSpace(c)
+        i += encodedLength(c)
+      else
+        val start = i
+        while i < n && !isSpace(charAt(i))
+          i += encodedLength(charAt(i))
+        b.addOne(slice(start, i))
+    b.result()
+
+  // The byte offset just past the line that begins at byte offset `from`: past its `\n`, or the end
+  // of the string when the line has no terminator.
+  private lineEnd(from: int) -> int
+    val at = find("\n", from)
+    if at < 0 then byteLength else at + 1
+
+  // The byte offset just past the blanks, spaces and tabs, that begin at `from`, at most `past`.
+  private blanksEnd(from: int, past: int) -> int
+    var i = from
+    while i < past && (int(byteAt(i)) == int(' ') || int(byteAt(i)) == int('\t'))
+      i += 1
+    i
+
+  // The byte offset where the terminator of the line from `from` to `past` begins, `\n` or `\r\n`,
+  // or `past` when the line has none.
+  private contentEnd(from: int, past: int) -> int
+    if past == from || int(byteAt(past - 1)) != int('\n') then return past
+    if past - 2 >= from && int(byteAt(past - 2)) == int('\r') then past - 2 else past - 1
 
   // The first character; traps when the string is empty.
   head -> char

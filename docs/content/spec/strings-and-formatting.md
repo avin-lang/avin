@@ -54,6 +54,30 @@ line comes after the last line's break, and one written after content comes befo
 `""`, are text inside a block; the first `"""` closes it, so a block cannot end with a quote except as
 the escape `\"`. An unterminated block is reported at its opening delimiter.
 
+Where every line should say for itself where its text begins, a margin does it: each line starts with
+a `|`, and [`stripMargin()`](/spec/types/#string) removes the blanks before it and the `|` itself,
+keeping whatever indentation is written after. `stripMargin(c)` takes another margin character, and
+`dedent` and `indent(n)` remove or add indentation of text made at run time.
+
+```avin run
+main()
+  val usage = """
+    |Usage: tool [options]
+    |  -v  say more
+    |  -q  say less
+    """.stripMargin()
+  print(usage)
+  println("one\ntwo".indent(2))
+```
+
+```text output
+Usage: tool [options]
+  -v  say more
+  -q  say less
+  one
+  two
+```
+
 **Every prefix composes with the quote form**: `s"""`, `f"""`, `raw"""` and any `name"""`. A prefix
 says how a literal is read, the quote form how it was written. Holes, `$$` and `$"` are as in
 `name"…"`, and a hole may span lines, which are then code rather than text. The parts an interpolator
