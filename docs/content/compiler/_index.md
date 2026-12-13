@@ -630,9 +630,13 @@ A collection stops every thread while one marks, so its time is lost to all of t
 budget is therefore also kept large enough that collections take at most 5 % of the program's time:
 after each one the heap may allocate as much as it did, at the rate it did over the last cycle, for
 as long as keeps that share, where that is more than the percentage allows, though never more than
-eight times what the percentage allows or half the heap's room. A program allocating fast with much
-live, such as a server holding thousands of connections, collects less often for a larger heap; one
-whose collections are cheap is paced by the percentage alone. `AVIN_GC_SHARE` sets the share in
+eight times the percentage of what is live or half the heap's room. A program allocating fast with
+much live, such as a server holding thousands of connections, collects less often for a larger heap;
+one whose collections are cheap, or that holds under 1 MiB live, is paced by the percentage alone.
+The raise waits while the heap is still growing (what a collection leaves live is more than a
+quarter above what the one before left), and it falls with what is live, so a program that builds up
+a burst of data and drops it collects when the percentage says, finds the drop, and gives the pages
+back at the collection after. `AVIN_GC_SHARE` sets the share in
 percent; 0, or 100 and above, turns it off.
 
 A collection gives free pages back to the operating system, so a program that drops a burst of
