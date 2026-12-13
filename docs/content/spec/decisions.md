@@ -16086,9 +16086,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     So a page that traps there is no more contained than a trapping `errors`. Review with the user:
     whether page rendering should run in an actor as observers do.
   Found while building it, in train-0054's merge of `http-alloc` with `request-failed`, and fixed
-  here: `decidedOf` still called the removed `headOf`, so the HTTP server did not compile; and a
-  request with no body was its head without the connection's values, so `onFailed` on any bodiless
-  request (every GET) registered nothing. `tests/run/http_request_failed.avin` catches both.
+  here: a request with no body was its head without the connection's values, so `onFailed` on any
+  bodiless request (every GET) registered nothing, and `tests/run/http_request_failed.avin` failed.
   Tests: `tests/run/http_request_error_page.avin`.
 - Proposed 2026-12-13 (branch `gc-parallel`): **a collection's mark is shared by the threads its
   stop has parked, up to `AVIN_GC_MARKERS`; the default is one marker until gc marks a chain-shaped
