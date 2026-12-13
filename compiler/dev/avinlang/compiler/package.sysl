@@ -1912,6 +1912,19 @@ struct LoadedProgram
     machines: Buf[Buf[string]]
     /** What each of its packages embeds, the packages that embed nothing left out. */
     resources: Buf[PackageResources]
+    /** The module written for each of its packages, which the package's files read as `avin.package`
+     * (`package_info.sysl`): compiled with the program, and none of its files, so nothing that lists
+     * the program's files, modules or packages sees them. */
+    about: Buf[ProgramFile] = buf()
+
+/** The files a compilation of `program` reads: the modules written for its packages, then its files. */
+program_sources(program: LoadedProgram) -> Buf[ProgramFile]
+    var out: Buf[ProgramFile] = buf()
+    for f in program.about
+        out.push(f)
+    for f in program.files
+        out.push(f)
+    out
 
 /** What the packages of the resolution `res` embed on its machine, in the order resolved: each
  * package's `resources`, and for the first, which the program is, its `test-resources` too. */
@@ -2165,7 +2178,8 @@ script_resolution(path: string, src: Source, fetching: Fetching) -> Result[Optio
     Ok(Some(resolve_script(file, m, fetching)?))
 
 /** The files of the program of one file `path` with the editor's text `src`, and of every package its
- * header depends on, as the cache holds them: what the language server reads, fetching nothing. What
+ * header depends on, as the cache holds them, with the module written for each of those packages:
+ * what the language server reads, fetching nothing. What
  * is wrong is a diagnostic in the file: the header's own errors at their places, and the rest at its
  * `// avin.hocon` line. */
 script_files(path: string, src: Source) -> Result[Buf[ProgramFile], Diagnostic]
@@ -2176,7 +2190,7 @@ script_files(path: string, src: Source) -> Result[Buf[ProgramFile], Diagnostic]
     val m = script_manifest(parent(file).unwrap_or("/"), src, h)?
     val fetching = default_fetching()
     val res = resolve_script(file, m, Fetching(fetching.cache, fetching.base, false)).map_err(message -> error(h.marker, message.trim()))?
-    Ok(assemble(path, res, Some(single_file(src))).map_err(message -> error(h.marker, message.trim()))?.files)
+    Ok(program_sources(assemble(path, res, Some(single_file(src))).map_err(message -> error(h.marker, message.trim()))?))
 
 // Refuses the first of `files` written in Avin, not literate, that has a dependencies header: such a
 // file `why` says why it may not.
@@ -2202,7 +2216,7 @@ load_package_with(root: string, fetching: Fetching, choice: FeatureChoice, linki
     val res = resolve_with(root, fetching, false, choice)?
     record_sums(res)?
     val here = assembled(root, res, None, tests)?
-    var program = LoadedProgram(root, here.files, Some(res.packages[0].name), sysl_packages(res)?, linked_c_libraries(res, linking)?, res.target, buf(), program_resources(res))
+    var program = LoadedProgram(root, here.files, Some(res.packages[0].name), sysl_packages(res)?, linked_c_libraries(res, linking)?, res.target, buf(), program_resources(res), here.about)
     // Where anything differs by machine, the package is read for each of its targets too: an import
     // is checked against every machine its file is read on, and `avin check` checks each.
     if here.varies
@@ -2227,15 +2241,17 @@ load_package_with(root: string, fetching: Fetching, choice: FeatureChoice, linki
 // which are `own` for a program of one file and otherwise the files of the package at `root`.
 // `linking` is the command line's word on how to link the C libraries, as `load_program_with` takes it.
 private assemble(root: string, res: Resolution, own: Option[Buf[ProgramFile]], linking: Option[bool] = None) -> Result[LoadedProgram, string]
-    val files = assembled(root, res, own, true)?.files
+    val here = assembled(root, res, own, true)?
     val sysl = sysl_packages(res)?
     val c = linked_c_libraries(res, linking)?
-    Ok(LoadedProgram(root, files, if own is Some(_) then None else Some(res.packages[0].name), sysl, c, res.target, buf(), program_resources(res)))
+    Ok(LoadedProgram(root, here.files, if own is Some(_) then None else Some(res.packages[0].name), sysl, c, res.target, buf(), program_resources(res), here.about))
 
-/** The files a resolution reads on its machine, and whether anything in it differs by machine: a file
- * read only on some machines, or a manifest taking an entry by a condition. */
+/** The files a resolution reads on its machine, the module written for each of its packages, and
+ * whether anything in it differs by machine: a file read only on some machines, or a manifest taking
+ * an entry by a condition. */
 private struct Assembled
     files: Buf[ProgramFile]
+    about: Buf[ProgramFile]
     varies: bool
 
 /** The directory at a program's root that holds its tests, and the module it names. Only the
@@ -2283,6 +2299,7 @@ private assembled(root: string, res: Resolution, own: Option[Buf[ProgramFile]], 
         each_modules.push(names)
     if none then return Err(s"avin: $root: no `.avin` or `.lavin` files in the package")
     var files: Buf[ProgramFile] = buf()
+    var about: Buf[ProgramFile] = buf()
     var owners: Buf[string] = buf()
     // Dependencies' modules first, then the package's own files.
     for step in 0..<res.packages.len()
@@ -2295,10 +2312,9 @@ private assembled(root: string, res: Resolution, own: Option[Buf[ProgramFile]], 
                 if res.packages[k].dir == d then found = each_modules[k]
             optional_modules.push(found)
         // What the package says of itself, the module its files read as `avin.package`; a program of
-        // one file is no package and has none.
+        // one file is no package and has none. Its name is one no package's file can have.
         if !(i == 0 && own is Some(_))
-            files.push(package_info_file(p.name, if i == 0 then root else p.dir, p.manifest.name, p.manifest.version, p.manifest.description))
-            owners.push(p.name)
+            about.push(package_info_file(p.name, if i == 0 then root else p.dir, p.manifest.name, p.manifest.version, p.manifest.description))
         for f in each[i]
             var file = f
             file.fences = fences_of(p.manifest.features, f.module_name.unwrap_or(""), p.optional, optional_modules)
@@ -2317,7 +2333,7 @@ private assembled(root: string, res: Resolution, own: Option[Buf[ProgramFile]], 
             None ->
                 modules.push(module_name)
                 holders.push(owners[i])
-    Ok(Assembled(files, varies))
+    Ok(Assembled(files, about, varies))
 
 /** Every package's C libraries in the resolution `res`, the program's own first, each with how the
  * program links it. The root package, the program, decides for all of them: a library its
@@ -2406,14 +2422,15 @@ private library_names(c: Buf[CLibrary]) -> string
     out
 
 /** The files of the program tree at `root` as `program_files` finds them, or, when `root` holds a
- * manifest, of the package with every feature on and its dependencies without fetching any: what the
+ * manifest, of the package with every feature on and its dependencies without fetching any, with the
+ * module written for each package: what the
  * language server reads, which checks the machine it runs on. */
 program_tree_files(root: string) -> Result[Buf[ProgramFile], string]
     if !exists(root + "/" + ManifestName) then return Ok(files_on(program_files(root)?, host_target()))
     val fetching = default_fetching()
     val offline = Fetching(fetching.cache, fetching.base, false)
     load_package_with(root, offline, every_feature()) match
-        Ok(p) -> Ok(p.files)
+        Ok(p) -> Ok(program_sources(p))
         Err(message) -> Err(message.trim())
 
 // Scaffolding.
