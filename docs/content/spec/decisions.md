@@ -14851,7 +14851,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   raise is bounded by what is live, and waits for the live data to settle.** As first built, the
   cap was eight times the percentage's budget, which never falls below the 8 MiB floor, so a
   streaming program holding ~15 KB live collected at 64 MiB instead of 8 MiB (resident +67 MB in
-  `json_stream_large`, which expects under 32 MiB); and a burst of a million strings, growing from
+  `json_stream_large`, which expects under 32 MiB; `timing_after_leak`, 12 KB live and paced to
+  ~37 MB, and `http_files_large`, failed the same way); and a burst of a million strings, growing from
   2.6 MiB to 59 MiB live across four collections, raised the budget to 474 MiB, so the collection
   that would have found the burst dropped never came within the program's remaining ~200 MB of
   allocation and its pages were never given back (`gc_release_resident`). Now the ceiling is eight
