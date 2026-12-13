@@ -116,7 +116,8 @@ never find each other's entries. A machine with no cache directory keeps the com
 machine's builds in `.avin/build/` and another machine's in `.avin/build/<target>/`. An entry an
 older compiler wrote has no target in its name, is never read and ages out like any unused entry;
 `avin cache info` lists the entries per target, those apart as `untargeted`. `avin build` is not a cache: it writes the
-executable where `-o` says, or in the working directory. Beside each
+executable where `-o` says, or for a package or a directory of modules in `.avin/bin/` under its
+root, or for a program of one file in the working directory. Beside each
 executable, `<name>-O2` or `<name>-tests-O2`, a record holds the key it was built for: a hash over the
 compiler's version and its executable's modification time, the kind of build and its optimization,
 the runtime's sources, the standard library's and the program's. A run whose key matches the record

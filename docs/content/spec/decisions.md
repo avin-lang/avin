@@ -15527,6 +15527,31 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-13 (branch `new-exe-name`): **a package's default executable goes to
+  `.avin/bin/<package>` under the package's root.** `avin build` without `-o` wrote a package's
+  executable as `./<package>` in the working directory, which from inside a package `avin new` made
+  is the package's own module directory (`brisk/brisk/brisk.avin`), so a fresh package refused to
+  build ("`brisk` is a directory; name the executable with -o"), and the `.gitignore` `avin new`
+  wrote named `/brisk`, hiding that module directory from git: the package's first commit left out
+  its library module. Now a package's executable is `<root>/.avin/bin/<package>`, a directory of
+  modules without a manifest has `<dir>/.avin/bin/<directory>` (from the working directory it was the
+  program's own directory), and a program of one file keeps `./<file without extension>` in the
+  working directory, as the book's `./hello` shows. The path does not depend on where the command
+  runs, `avin build` says `built <path>` when it chose the path, and the directory is made on the
+  first build. `avin new` writes a `.gitignore` of `.avin/` alone for a program as for a library, so
+  it ignores no path a source may take. Collisions: a default or `-o` path that is a directory is
+  refused, as before; one that is a source file of the program (followed through links, the
+  dependencies' included) is refused with the file named, which closes `avin build tool` on a `#!`
+  script without an extension overwriting the script with the executable (its default was `./tool`)
+  and `-o` naming a module of a package; any other existing file there is replaced, as `-o` always
+  did. `avin clean` leaves `.avin/bin` alone: it removes what `run` and `test` cache, not what
+  `build` was asked for. Alternatives weighed: keeping the working directory and naming the
+  executable differently (`brisk-app`, `brisk.out`) still lands binaries among sources and depends on
+  where the command runs; a top-level `bin/` or `target/` is one more ignored name in every package,
+  where `.avin/` already holds every other build output, `avin doc`'s pages included (`.avin/doc`).
+  Review with the user: packages made by `avin new` before this keep `/<name>` in their
+  `.gitignore`, which still hides their module directory until edited.
+
 ## Open
 
 - Whether constructor traits may carry parameters that are not holes (an error type fixed per

@@ -52,7 +52,10 @@ sysl build compiler -o compiler/avin
 ./hello
 ```
 
-`avin build file.avin` writes `./file`, and `-o` chooses another path. `avin check` checks a program
+`avin build file.avin` writes `./file`, and `-o` chooses another path. A package's executable goes
+to `.avin/bin/<package>` under the package's root instead, and a directory of modules' to
+`.avin/bin/<directory>` under it, so it never lands beside the sources; `avin build` says where it
+wrote, and refuses a path that is a directory or one of the program's source files. `avin check` checks a program
 without building it, and `avin emit-llvm file.avin -o file.ll` writes its LLVM IR. A checkout's
 `compiler/avin` finds the standard library and runtime in the checkout; `AVIN_ROOT` names another
 location, and is only for development: an installed `avin` needs no setting.
@@ -223,7 +226,8 @@ dependencies {
 Every command takes a path anywhere in a package and compiles the whole package, with the packages
 it depends on: `avin run hello/main.avin` and `avin test hello/tests` both mean `hello`. A
 dependency's modules are imported by their own names. `avin build` names the executable after the
-package. Fetched packages are kept in the machine's cache, and `avin.sum` beside the manifest records
+package and writes it to `.avin/bin/` under the package's root (`hello/.avin/bin/hello`), which the
+`.gitignore` `avin new` writes ignores; `-o` chooses another path. Fetched packages are kept in the machine's cache, and `avin.sum` beside the manifest records
 what each one hashed to; commit it. `avin add github.com/owner/json@1.4.0` writes the dependency
 into the manifest and fetches it, and without `@1.4.0` takes the highest release. `avin tidy` rewrites it to exactly what the package uses, and
 `avin tidy --check` fails when it is not. The [packages chapter](/spec/packages/) has the rest.

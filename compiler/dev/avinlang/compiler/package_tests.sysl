@@ -3,7 +3,7 @@ module dev.avinlang.compiler
 
 import sh.sysl.parsing.{Span, source_of}
 import sysl.buf.{Buf, buf}
-import sysl.fs.{entries, exists, is_dir, make_dir_all, make_temp_dir, read_text, remove_dir_all, remove_file, write_text}
+import sysl.fs.{entries, exists, is_dir, make_dir_all, make_temp_dir, read_text, remove_dir_all, remove_file, symlink, write_text}
 import sysl.path.parent
 import sysl.process.{Stdio, capture}
 
@@ -403,9 +403,9 @@ new_packages()
     val made = avin(dir, ["avin", "new", dir + "/hello-app"])
     assert_eq(made.status, 0)
     assert_eq(made.said, s"created program package `hello-app` in $dir/hello-app\n")
-    // It ignores the executable `avin build` writes there, and the `.avin` a machine with no cache
-    // directory keeps its builds in.
-    assert_eq(read_text(dir + "/hello-app/.gitignore").unwrap(), "/hello-app\n.avin/\n")
+    // It ignores `.avin`, which holds the executable `avin build` writes and the builds a machine with
+    // no cache directory keeps, and nothing else.
+    assert_eq(read_text(dir + "/hello-app/.gitignore").unwrap(), ".avin/\n")
     assert(exists(dir + "/hello-app/hello_app/hello_app.avin"))
     val m = read_manifest(dir + "/hello-app").unwrap()
     assert_eq(m.name, "hello-app")
@@ -452,6 +452,175 @@ new_packages()
     assert_eq(avin(dir, ["avin", "new"]).status, 2)
     assert_eq(avin(dir, ["avin", "new", "a", "b"]).status, 2)
     assert_eq(avin(dir, ["avin", "new", "a", "--bin"]).status, 2)
+
+@test("a package avin new writes builds without -o, into .avin/bin under its root, its sources untouched")
+new_package_builds_by_default()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    // The package's module directory has the package's name, which the executable had.
+    assert_eq(avin(dir, ["avin", "new", dir + "/brisk"]).status, 0)
+    val module_file = read_text(dir + "/brisk/brisk/brisk.avin").unwrap()
+    for level in ["-O0", "-O2"]
+        val built = avin(dir, ["avin", "build", dir + "/brisk", level])
+        assert_eq(built.noted, "")
+        assert_eq(built.status, 0)
+        assert_eq(built.said, s"built $dir/brisk/.avin/bin/brisk\n")
+        val ran = capture(dir + "/brisk/.avin/bin/brisk", stderr = true, timeout = 10000).unwrap()
+        assert_eq(ran.text, "Hello, world!\n")
+        assert(is_dir(dir + "/brisk/brisk"))
+        assert_eq(read_text(dir + "/brisk/brisk/brisk.avin").unwrap(), module_file)
+    // Any path in the package means the package, and the executable lands in the same place.
+    remove_dir_all(dir + "/brisk/.avin").unwrap()
+    assert_eq(avin(dir, ["avin", "build", dir + "/brisk/main.avin", "-O0"]).said, s"built $dir/brisk/.avin/bin/brisk\n")
+    assert(exists(dir + "/brisk/.avin/bin/brisk"))
+    assert_eq(avin(dir, ["avin", "build", dir + "/brisk/brisk/", "-O0"]).status, 0)
+    // A dashed name keeps its dashes in the executable; its module directory has underscores.
+    assert_eq(avin(dir, ["avin", "new", dir + "/two-words"]).status, 0)
+    assert_eq(avin(dir, ["avin", "build", dir + "/two-words/", "-O0"]).said, s"built $dir/two-words/.avin/bin/two-words\n")
+    assert(exists(dir + "/two-words/.avin/bin/two-words"))
+    // `-o` still chooses the path, and the build names no path it was given.
+    val chosen = avin(dir, ["avin", "build", dir + "/brisk", "-o", dir + "/chosen", "-O0"])
+    assert_eq(chosen.status, 0)
+    assert_eq(chosen.said, "")
+    assert(exists(dir + "/chosen"))
+
+@test("avin new's .gitignore covers no file it writes, for a program and a library, dashed names included")
+new_package_ignores_no_source()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    for (name, library) in [("brisk", false), ("two-words", false), ("geom", true), ("a", false)]
+        val args: Buf[string] = buf()
+        for a in ["avin", "new", dir + "/" + name]
+            args.push(a)
+        if library then args.push("--lib")
+        assert_eq(avin(dir, args.view()).status, 0)
+        val root = dir + "/" + name
+        val patterns = read_text(root + "/.gitignore").unwrap().split("\n")
+        val written = files_under(root, "")
+        assert(written.len() >= 4)
+        for file in written
+            if file == ".gitignore" then continue
+            for p in patterns
+                if p != "" then assert(!ignored_by(p, file))
+        // What a build leaves is ignored: the executable, and the builds of a machine with no cache
+        // directory.
+        assert(ignored(patterns, s".avin/bin/$name"))
+        assert(ignored(patterns, ".avin/build/x"))
+        // A path a source may take later stays visible, the package's name at the root included.
+        assert(!ignored(patterns, name))
+        assert(!ignored(patterns, s"$name/more.avin"))
+        assert(!ignored(patterns, "tests/more_tests.avin"))
+
+@test("avin build refuses a default or -o path that is a directory or a source file, and replaces any other file")
+build_output_collisions()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    assert_eq(avin(dir, ["avin", "new", dir + "/brisk"]).status, 0)
+    // A directory where the executable goes is refused, and left as it was.
+    make_dir_all(dir + "/brisk/.avin/bin/brisk").unwrap()
+    val blocked = avin(dir, ["avin", "build", dir + "/brisk", "-O0"])
+    assert_eq(blocked.status, 1)
+    assert(blocked.noted.contains(s"`$dir/brisk/.avin/bin/brisk` is a directory; name the executable with -o"))
+    assert(is_dir(dir + "/brisk/.avin/bin/brisk"))
+    remove_dir_all(dir + "/brisk/.avin").unwrap()
+    // A file where `.avin/bin` goes cannot hold the executable, and the build says so.
+    make_dir_all(dir + "/brisk/.avin").unwrap()
+    write_text(dir + "/brisk/.avin/bin", "not a directory").unwrap()
+    val filed = avin(dir, ["avin", "build", dir + "/brisk", "-O0"])
+    assert_eq(filed.status, 1)
+    assert(filed.noted.contains(s"avin: $dir/brisk/.avin/bin:"))
+    assert_eq(read_text(dir + "/brisk/.avin/bin").unwrap(), "not a directory")
+    remove_dir_all(dir + "/brisk/.avin").unwrap()
+    // An old file where the executable goes is replaced, as a build replaces its own.
+    make_dir_all(dir + "/brisk/.avin/bin").unwrap()
+    write_text(dir + "/brisk/.avin/bin/brisk", "stale").unwrap()
+    assert_eq(avin(dir, ["avin", "build", dir + "/brisk", "-O0"]).status, 0)
+    assert_eq(capture(dir + "/brisk/.avin/bin/brisk", stderr = true, timeout = 10000).unwrap().text, "Hello, world!\n")
+    // A file at the root named like the package, which the executable used to be, is no concern of
+    // the build's.
+    write_text(dir + "/brisk/brisk.txt", "notes").unwrap()
+    write_text(dir + "/brisk/README", "readme").unwrap()
+    assert_eq(avin(dir, ["avin", "build", dir + "/brisk", "-O0"]).status, 0)
+    assert_eq(read_text(dir + "/brisk/README").unwrap(), "readme")
+    // `-o` naming a source file of the package other than the one named is refused with the file
+    // named, through a link too, and the source is kept.
+    val module_file = dir + "/brisk/brisk/brisk.avin"
+    val text = read_text(module_file).unwrap()
+    val over = avin(dir, ["avin", "build", dir + "/brisk", "-o", module_file, "-O0"])
+    assert_eq(over.status, 1)
+    assert(over.noted.contains(s"would overwrite the program's source file $module_file; name the executable with -o"))
+    assert_eq(read_text(module_file).unwrap(), text)
+    symlink(module_file, dir + "/linked").unwrap()
+    assert_eq(avin(dir, ["avin", "build", dir + "/brisk/main.avin", "-o", dir + "/linked", "-O0"]).status, 1)
+    assert_eq(read_text(module_file).unwrap(), text)
+    // A dependency's source is the program's too.
+    assert_eq(avin(dir, ["avin", "new", dir + "/geom", "--lib"]).status, 0)
+    put(dir + "/app/avin.hocon", manifest("app", "dependencies {\n  geom { path = \"../geom\" }\n}\n"))
+    put(dir + "/app/main.avin", "import geom.greeting\n\nmain()\n  println(greeting(\"app\"))\n")
+    val dependency = dir + "/geom/geom/geom.avin"
+    val kept = read_text(dependency).unwrap()
+    assert_eq(avin(dir, ["avin", "build", dir + "/app", "-o", dependency, "-O0"]).status, 1)
+    assert_eq(read_text(dependency).unwrap(), kept)
+    assert_eq(avin(dir, ["avin", "build", dir + "/app", "-O0"]).said, s"built $dir/app/.avin/bin/app\n")
+    // A directory of modules without a manifest keeps its executable under itself, named after it.
+    put(dir + "/loose/main.avin", "main()\n  println(\"loose\")\n")
+    assert_eq(avin(dir, ["avin", "build", dir + "/loose", "-O0"]).said, s"built $dir/loose/.avin/bin/loose\n")
+    assert_eq(capture(dir + "/loose/.avin/bin/loose", stderr = true, timeout = 10000).unwrap().text, "loose\n")
+
+@test("the default executable: .avin/bin under a package's or a directory's root, the working directory for a file")
+default_executable_paths()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    put(dir + "/pkg/main.avin", "main() = ()\n")
+    put(dir + "/tool", "#!/usr/bin/env avin\nmain() = ()\n")
+    assert_eq(default_executable(dir + "/pkg", Some("named")), s"$dir/pkg/.avin/bin/named")
+    assert_eq(default_executable(dir + "/pkg/", Some("named")), s"$dir/pkg/.avin/bin/named")
+    assert_eq(default_executable(dir + "/pkg", None), s"$dir/pkg/.avin/bin/pkg")
+    assert_eq(default_executable(dir + "/pkg/main.avin", None), "main")
+    assert_eq(default_executable(dir + "/tool", None), "tool")
+    assert_eq(default_executable("examples/hello.lavin", None), "hello")
+    // A file without an extension would be its own default when built from its directory: the
+    // collision check finds it, through a link too, and finds nothing for a path that is not there.
+    val files = single_file(source_of(dir + "/tool", "main() = ()\n"))
+    assert_eq(overwritten_source(dir + "/tool", files), Some(dir + "/tool"))
+    assert_eq(overwritten_source(dir + "/pkg/../tool", files), Some(dir + "/tool"))
+    symlink(dir + "/tool", dir + "/alias").unwrap()
+    assert_eq(overwritten_source(dir + "/alias", files), Some(dir + "/tool"))
+    assert_eq(overwritten_source(dir + "/absent", files), None)
+    assert_eq(overwritten_source(dir + "/pkg/main.avin", files), None)
+
+// The files under `root`, relative to it, `prefix` before each.
+private files_under(root: string, prefix: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    for name in entries(root).unwrap()
+        val full = root + "/" + name
+        if is_dir(full)
+            for f in files_under(full, prefix + name + "/")
+                out.push(f)
+        else out.push(prefix + name)
+    out
+
+// Whether one of the `.gitignore` lines `patterns` covers the relative path `file`.
+private ignored(patterns: []string, file: string) -> bool
+    for p in patterns
+        if p != "" && ignored_by(p, file) then return true
+    false
+
+// Whether the `.gitignore` line `pattern`, a plain name with an optional leading `/` (anchored at the
+// root) and trailing `/` (directories only), covers the relative path `file` or a directory above it.
+private ignored_by(pattern: string, file: string) -> bool
+    val anchored = pattern.starts_with("/")
+    val directory = pattern.ends_with("/")
+    val start = if anchored then 1usize else 0usize
+    val stop = if directory then pattern.len - 1 else pattern.len
+    val name = pattern[start..<stop]
+    val segments = file.split("/")
+    for i in 0..<segments.len
+        if anchored && i > 0 then break
+        // A directory-only pattern covers a segment with more below it.
+        if directory && i == segments.len - 1 then break
+        if segments[i] == name then return true
+    false
 
 // The arguments that run git in `dir` as a fixed author that signs nothing, so a test's repositories
 // are made alike on every machine, and that never start git's background maintenance: a commit would

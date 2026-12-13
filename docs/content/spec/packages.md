@@ -32,7 +32,8 @@ shapes/main.avin           the root module, with main
 shapes/shapes/area.avin    module shapes
 shapes/shapes/solid/*.avin module shapes.solid
 shapes/tests/*.avin        module tests, the package's own tests
-shapes/.avin/              builds, only on a machine with no cache directory; not source
+shapes/.avin/bin/shapes    the executable `avin build` writes without -o; not source
+shapes/.avin/build/        builds, only on a machine with no cache directory; not source
 ```
 
 The manifest is optional: a directory or a single file with none above it is a program as it always
@@ -922,14 +923,18 @@ without one, as before: a file being a [program of one file](#programs-of-one-fi
 names its dependencies.
 
 - `avin build`, `run`, `test`, `check`, `emit-llvm` and `parse` compile the whole package with its
-  dependencies. `avin build` names the executable after the package. A package without `main` is a
+  dependencies. `avin build` names the executable after the package and, without `-o`, writes it to
+  `.avin/bin/<package>` under the package's root, never beside the sources, where the package's own
+  module directory has the package's name; it says where it wrote. It refuses an executable path that
+  is a directory, or that is one of the program's source files (followed through links), whether
+  `-o` names it or the default does. A package without `main` is a
   library: `avin check` checks it, its tests included, and `avin run` and `avin build`, having no
   `main` to start from, refuse it.
 - `avin new <dir>` writes a program package named by the directory's last segment: its manifest,
   whose `avin` is the version of the Avin that wrote it, a module of that name (with `-` written `_`) holding one function, `main.avin` using it, a test of it in
-  `tests/`, and a `.gitignore` naming the executable `avin build` writes at the root (`/shapes`) and
-  `.avin/`. `avin new <dir> --lib` writes a library, the same without `main.avin`, its `.gitignore`
-  naming `.avin/` alone. It refuses a directory that exists and a name that is not a package's.
+  `tests/`, and a `.gitignore` naming `.avin/` alone, which holds the executable and every build and
+  no source, so no path a source of the package may take is ignored. `avin new <dir> --lib` writes a
+  library, the same without `main.avin`. It refuses a directory that exists and a name that is not a package's.
 - `avin clean [<path>]` removes the builds `avin run` and `avin test` keep for the package, which are
   in the user's cache directory, a directory per package and keyed by where the package is, so two
   checkouts of it never share one ([running and testing](/compiler/#running-and-testing)).
