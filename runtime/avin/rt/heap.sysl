@@ -289,6 +289,45 @@ budget_for(live: usize, percent: usize) -> usize
     val share = live / 100 * percent + live % 100 * percent / 100
     if share > Floor then share else Floor
 
+/** The share of the program's time collections may take when `AVIN_GC_SHARE` does not say, in
+ * percent. A collection stops every thread while one marks, so its time is lost to all of them at
+ * once: a server whose collections took most of its time would leave connections unaccepted for as
+ * long. */
+const DefaultShare: usize = 5
+
+/** How many times `percent`'s budget the time share may raise the budget to. */
+const MostRaise: usize = 8
+
+/** The share for an `AVIN_GC_SHARE` of `text`: 0 turns the time share off, and so does anything of
+ * 100 or more, a share no pacing can keep to. */
+gc_share_of(text: Option[string]) -> usize
+    val n = text match
+        Some(t) -> setting_number(t, DefaultShare)
+        None -> DefaultShare
+    if n >= 100 then 0 else n
+
+/** What the heap may allocate before the next collection for collections to take no more than
+ * `share` percent of the program's time: the last one held the world for `cost` microseconds after
+ * `allocated` bytes were allocated in the `span` microseconds before it, so allocation at that rate
+ * goes on for `cost * (100 - share) / share` microseconds. 0 where there is nothing to go by: no share,
+ * no span (the first collection) or no cost. */
+paced_budget(allocated: usize, span: long, cost: long, share: usize) -> usize
+    if share == 0 || share >= 100 || span <= 0 || cost <= 0 then return 0
+    val gap = f64(cost) * f64(100 - share) / f64(share)
+    val bytes = f64(allocated) / f64(span) * gap
+    if bytes >= f64(block.len) then block.len else usize(bytes)
+
+/** The budget after a collection that left `live` bytes of a heap of `limit` bytes: `percent`'s
+ * (`budget_for`), raised to `paced` where that is more, to at most `MostRaise` times as much and
+ * half of what the heap has left beyond what is live. */
+budget_after(live: usize, percent: usize, paced: usize, limit: usize) -> usize
+    val base = budget_for(live, percent)
+    if paced <= base then return base
+    var raised = if paced / MostRaise > base then base * MostRaise else paced
+    val room = if limit > live then (limit - live) / 2 else 0
+    if raised > room then raised = room
+    if raised > base then raised else base
+
 var main_context: Context = new_context()
 /** Every attached context, whose frames are the roots of a collection. */
 var contexts: *Context = null
@@ -303,7 +342,13 @@ var poll_stress: bool = env.get("AVIN_GC_STRESS") == Some("2")
 /** `AVIN_GC_PERCENT`: how much the heap may allocate between collections, as a percentage of what
  * the last one left live. */
 var percent: usize = gc_percent_of(env.get("AVIN_GC_PERCENT"))
+/** `AVIN_GC_SHARE`: the most of the program's time, as a percentage, that collections may hold
+ * every thread stopped before the budget is raised past `percent`'s. */
+var share: usize = gc_share_of(env.get("AVIN_GC_SHARE"))
 var budget: usize = Floor
+/** When the last collection ended, in microseconds of the monotonic clock; negative before the
+ * first. */
+var collected_at: long = -1
 /** What the heap held when the last collection finished. A carrier's chunk is charged whole when it
  * is claimed, so what has been allocated since is at most what the heap holds now beyond this. */
 var settled: usize = 0
@@ -694,9 +739,16 @@ private allocated_since() -> usize
 
 // A collection by `c`'s thread, which holds the heap lock: the others are stopped around it.
 private collect_stopped(c: *Context)
+    val began = monotonic().us
+    val allocated = allocated_since()
+    val span = if collected_at < 0 then long(0) else began - collected_at
     val stopped = stop_others(c)
     collect_now()
     if stopped then resume_others()
+    val ended = monotonic().us
+    collected_at = ended
+    // The time the world was held, stop included, paces the next collection as well as what is live.
+    budget = budget_after(settled, percent, paced_budget(allocated, span, ended - began, share), block.len)
 
 /** Collects now, stopping every other attached thread for the collection. `c` is the calling
  * thread's context, with its frames consistent. */
