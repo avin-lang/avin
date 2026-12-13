@@ -14855,6 +14855,43 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   above 100, since the collector stops every thread and marks on one, so the trade favours memory
   less than it would for a concurrent collector.
 
+- Settled on the user's delegation 2026-12-13 (branch `accept-burst`): **collections are paced by
+  the share of time they take as well as by what is live, an idle HTTP connection waits with no
+  thread of its own, and a listener's backlog defaults to the system's maximum.** Measured cause of
+  the HTTP server failing requests at 4096 connections under `oha` (4.4 % at 28k req/s, and 20–24 %
+  in this branch's own runs on a loaded machine): every collection stops every thread while one
+  marks, and with the 100 % pacing the hello-world server spent 65–70 % of its wall time stopped (a
+  ~20 ms collection every ~30 ms; 35 KB charged to the heap per request, 25 MB live), so the
+  acceptor stalled up to 200 ms and the 128-connection listen queue overflowed; starting an actor
+  costs ~2 µs on its own (a burst of 4096 in 10 ms). Three changes, each measured:
+  (1) `AVIN_GC_SHARE`, default 5: after a collection the budget is raised past `AVIN_GC_PERCENT`'s
+  to as much as the last cycle's allocation rate makes in the time that keeps collections to that
+  share of the program's time (the world-stopped time of the last collection × (100 − share) /
+  share), at most eight times the percentage's budget and half the heap's room; 0, or 100 and
+  above, turns it off. A program whose collections are cheap next to its allocation is paced as
+  before; at 4096 connections the budget rose from 24 MB to 198 MB and collections fell to ~20 % of
+  the time (the cap binds; sweep time grows with the heap). (2) `Incoming.awaits`, the wait for a
+  connection's next request, is a `select` on the connection's own thread (`stopped()`,
+  `readable()`, `after limit`) instead of `server.idle`, which started a thread, a scope, a promise
+  and a map entry per request and copied what was read through a `Vector`: half the threads parked
+  per idle connection and ~3 KB less per request. (3) a stream socket's `readable()` peeks one byte
+  (`recv(MSG_PEEK | MSG_DONTWAIT)`) instead of `poll`, which on macOS builds a kernel event queue at
+  every call and took a third of each worker's time once every request asked it. Backlog: `ListenOptions`,
+  `UnixListener.bind`/`bindReplacing`, `TcpServer.startUnix` and `http.serveUnix` default to 65535,
+  which the kernel lowers to its own limit (`net.core.somaxconn`, 4096 on current Linux;
+  `kern.ipc.somaxconn`, 128 on this macOS machine), so a burst waits rather than being dropped
+  wherever the system allows it. Result, same machine and method: 4096 connections 0.6 % failed at
+  52k req/s (from 20 %+ at ~28k); 1024 0.008 % at 78k; 64 0 at 90k. Alternatives weighed: a larger
+  `AVIN_GC_PERCENT` default (600–1000 % reached similar results but grows every program's heap
+  whatever its collections cost); reading `somaxconn` with a `sysctl` at bind time (the kernel
+  clamps a larger value already, with no platform code); keeping `server.idle` and fixing only the
+  collector's pacing (the thread per request also doubled the contexts every collection walks).
+  Not zero yet: ~31 KB is still charged per hello-world request (the request parse ~11 KB, the
+  response ~5 KB, and chunks charged whole when claimed), and each collection holds the world for
+  ~20 ms with one thread marking and sweeping, which is the gc library's to make parallel or
+  concurrent. Review with the user: the 5 % share and the eight-times cap trade memory for
+  throughput (a 4096-connection server's heap grows from ~50 MB to ~220 MB).
+
 - Settled on the user's delegation 2026-11-16 (branch `read-alloc`): **a stream's `read(max)`
   allocates what it answers, not `max`.** A TCP, Unix or split socket read receives into a buffer
   the runtime keeps per operating system thread (on its carrier), grown to the largest read asked

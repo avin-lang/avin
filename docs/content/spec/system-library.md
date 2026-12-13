@@ -3687,7 +3687,7 @@ the system, so what a read answers is what the socket has.
 | --- | --- |
 | `data TcpOptions(noDelay = false, keepAlive: Option[KeepAlive] = None, sendBuffer = 0, receiveBuffer = 0)` | A connection's options. A buffer size of zero leaves the system's own. |
 | `data KeepAlive(idle = seconds(60), interval = seconds(10), count = 6)` | Probing an idle connection (`SO_KEEPALIVE`): the first probe after `idle` with nothing received, the next every `interval`, and `count` unanswered ones end the connection, its next read or write failing. |
-| `data ListenOptions(backlog = 128, reuseAddress = true, reusePort = false, connections = TcpOptions())` | A listener's options. |
+| `data ListenOptions(backlog = 65535, reuseAddress = true, reusePort = false, connections = TcpOptions())` | A listener's options. |
 | `s.setNoDelay(on: bool)`, `s.noDelay() -> Result[bool, IoError]` | Sending each write at once (`TCP_NODELAY`) rather than holding a small one back to join the next. |
 | `s.setKeepAlive(k: Option[KeepAlive])`, `s.keepAlive() -> Result[Option[KeepAlive], IoError]` | Probing while idle, or not for `None`; read back in whole seconds. |
 | `s.setSendBuffer(bytes: int)`, `s.sendBuffer() -> Result[int, IoError]` | The send buffer asked for, and the size the system gave. |
@@ -3710,7 +3710,9 @@ the system, so what a read answers is what the socket has.
   (`SO_REUSEPORT`) lets several listeners, in one program or several, bind the same address and
   port, each of them setting it, the system sharing the connections among them; one that does not
   set it is refused the port. **`backlog`** is how many connections the system queues before they
-  are accepted, lowered to the platform's own limit where it is larger; less than one traps.
+  are accepted, lowered to the platform's own limit where it is larger, so the default of 65535 is
+  as many as the system allows (`net.core.somaxconn` on Linux, `kern.ipc.somaxconn` on macOS) and a
+  burst of connections waits for the acceptor rather than being dropped; less than one traps.
 - Options no socket can be given trap before anything is looked up. A closed or split connection,
   and a closed listener, answers each option's read and change with an error.
 
@@ -3739,8 +3741,8 @@ safe for the collector, as TCP's are.
 | Function | Meaning |
 | --- | --- |
 | `UnixStream.connect(path: string) -> Result[UnixStream, IoError]` | A connection to the program listening at `path`; a path with nothing at it is `NotFound`, and a socket file nobody listens on any more is `ConnectionRefused`. |
-| `UnixListener.bind(path: string, backlog = 128) -> Result[UnixListener, IoError]` | Listens at `path`, which must name nothing yet: a path already holding anything is `AlreadyExists`. The system queues up to `backlog` connections, lowered to its own limit; less than one traps. |
-| `UnixListener.bindReplacing(path: string, backlog = 128) -> Result[UnixListener, IoError]` | As `bind`, but a socket file left behind by a program that is gone (a connection to it is refused) is removed first. A live listener's path and anything that is not a socket file is `AlreadyExists` and untouched. |
+| `UnixListener.bind(path: string, backlog = 65535) -> Result[UnixListener, IoError]` | Listens at `path`, which must name nothing yet: a path already holding anything is `AlreadyExists`. The system queues up to `backlog` connections, lowered to its own limit; less than one traps. |
+| `UnixListener.bindReplacing(path: string, backlog = 65535) -> Result[UnixListener, IoError]` | As `bind`, but a socket file left behind by a program that is gone (a connection to it is refused) is removed first. A live listener's path and anything that is not a socket file is `AlreadyExists` and untouched. |
 | `s.peerCredentials() -> Result[PeerCredentials, IoError]` | Who is at the other end, as the system vouches for it: `data PeerCredentials(user: long, group: long, process: Option[long])`, the ids `process.userId()` and `process.groupId()` answer and the peer's process id, `None` where the system does not say. How a server learns which user of the machine talks to it, with no password; a closed or split connection answers an error. |
 | `l.path() -> string` | The path it listens at. |
 | `l.accept() -> Result[UnixStream, IoError]` | Waits for the next connection. |
@@ -4080,7 +4082,7 @@ main()
 | Member | Meaning |
 | --- | --- |
 | `TcpServer.start(host, port, serve: @sendable (TcpStream, TcpServer) -> unit, maxConnections = 1024, timeout = Duration.Zero, failed: @sendable (TcpStream) -> unit = _ -> (), listen = ListenOptions()) -> Result[TcpServer, IoError]` | Listens as `TcpListener.bind` does with the [options](#socket-options) `listen`, and serves each connection by `serve`, given the connection and the server. |
-| `TcpServer.startUnix(path, serve: @sendable (UnixStream, TcpServer) -> unit, maxConnections = 1024, timeout = Duration.Zero, failed: @sendable (UnixStream) -> unit = _ -> (), backlog = 128, replacing = false) -> Result[TcpServer, IoError]` | Listens at a Unix socket as `UnixListener.bind` does with `backlog`, or `bindReplacing` where `replacing`, and serves each connection as `start` does. The socket file stays once it stops. |
+| `TcpServer.startUnix(path, serve: @sendable (UnixStream, TcpServer) -> unit, maxConnections = 1024, timeout = Duration.Zero, failed: @sendable (UnixStream) -> unit = _ -> (), backlog = 65535, replacing = false) -> Result[TcpServer, IoError]` | Listens at a Unix socket as `UnixListener.bind` does with `backlog`, or `bindReplacing` where `replacing`, and serves each connection as `start` does. The socket file stays once it stops. |
 | `trait Listener[S: ByteStream]: Sendable, io.Close` | What a server accepts from, with `accept() -> Result[S, IoError]`, which waits for the next connection, and `acceptReady() -> Result[Option[S], IoError]`, which answers the next one where it is already queued and `None` where there is none, never waiting: `TcpListener` is a `Listener[TcpStream]`, `UnixListener` a `Listener[UnixStream]`. |
 | `s.port() -> int` | The port it listens on, the one the platform chose for port 0; zero for a Unix socket's. |
 | `s.connections() -> int` | How many connections it holds now. |
@@ -4162,7 +4164,7 @@ each connection's `noDelay` on, since a response is written in pieces a client w
 WebSocket above all, which no idle timeout ends, is found out within two minutes. A server behind a
 proxy on the same machine serves at a Unix socket with **`http.serveUnix(path, handler, …)`**, which
 takes every parameter of `serve` but `host`, `port`, `tls`, `handshakeTimeout` and `listen`, and
-`backlog = 128` and `replacing = false` as `TcpServer.startUnix` does; its requests' `remote` is
+`backlog = 65535` and `replacing = false` as `TcpServer.startUnix` does; its requests' `remote` is
 `None`. **Each
 response carries a `Date` header** (RFC 9110 section 6.6.1), the time it is sent as an IMF-fixdate
 (`Sun, 06 Nov 1994 08:49:37 GMT`, as `Instant.toHttpDate()` writes it), on every status: a
@@ -4187,8 +4189,9 @@ one, a `maxBodyBytes` less than zero or a negative `requestTimeout`, `headerTime
 `handshakeTimeout` traps.
 A server taking bodies larger than the default `maxBodyBytes` from slow clients raises
 `requestTimeout` with it. The
-wait for a connection's next request, its first among them, is made through `idle`, so a shutdown
-closes a connection waiting there at once, unanswered; a request already being read or answered
+wait for a connection's next request, its first among them, is a `select` on the connection's own
+thread with an arm on `stopped()`, so it costs no thread of its own and a shutdown closes a
+connection waiting there at once, unanswered; a request already being read or answered
 finishes, its response saying `Connection: close`, and a request read once the server is stopping
 is answered `503`.
 

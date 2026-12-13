@@ -1,0 +1,81 @@
+// expect: exit 0
+// A connection kept alive between requests waits for its next one on its own actor's thread, with no
+// thread of its own for the wait, so a server holding thousands of idle connections parks one thread
+// for each and starts none per request. Twenty clients each send a request and keep the connection
+// open: the threads parked grow by about twenty, where a thread for each wait would make it forty.
+// The wait still ends at once when the server stops, an idle limit of a minute notwithstanding, and
+// still ends at its limit on a server that is not stopping.
+import avin.io.IoError
+import avin.net.TcpStream
+import avin.net.http
+import avin.net.http.{Response, ServerRequest}
+import avin.threads.sleep
+import avin.time.{Duration, millis, monotonic, seconds}
+
+@sysl("avin.rt.lightweight_parked")
+parked() -> long
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+hello(r: ServerRequest) -> Response = Response.text(200, "hello")
+
+// Sends one request on `c` and reads until its answer's body has come.
+asked(c: TcpStream) -> bool
+  ok(c.writeText("GET / HTTP/1.1\r\nHost: here\r\n\r\n"))
+  var got = ""
+  while !got.contains("hello")
+    val bytes = ok(c.read(4096))
+    if bytes.length == 0 then return false
+    got = got + string.fromUtf8Lossy(bytes)
+  got.startsWith("HTTP/1.1 200")
+
+// The threads parked once they have stopped changing for a while.
+settled() -> long
+  var last = parked()
+  var still = 0
+  while still < 5
+    sleep(millis(long(40)))
+    val now = parked()
+    if now == last then still += 1 else still = 0
+    last = now
+  last
+
+main()
+  val n = 20
+  val server = ok(http.serve("127.0.0.1", 0, hello, idleTimeout = seconds(60), date = false))
+  val before = settled()
+  var clients = Vector.empty[TcpStream]()
+  var answered = 0
+  for _ in 0 ..< n
+    val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+    if asked(c) then answered += 1
+    clients = clients :+ c
+  println(s"answered on connections kept open: $answered")
+  val extra = settled() - before
+  println(s"threads parked for $n idle connections at most one and a half each: ${extra <= long(n + n / 2)}")
+  println(s"and at least one each: ${extra >= long(n)}")
+  // A second request on each still works after the wait.
+  var again = 0
+  for c in clients
+    if asked(c) then again += 1
+  println(s"answered again: $again")
+  val start = monotonic()
+  server.shutdown()
+  println(s"stopping ends the idle waits at once: ${monotonic() - start < seconds(10)}")
+  var closed = 0
+  for c in clients
+    if ok(c.read(4096)).length == 0 then closed += 1
+    _ = c.close()
+  println(s"every idle connection closed: ${closed == n}")
+
+  // On a server that is not stopping, an idle connection is closed at its limit.
+  val brief = ok(http.serve("127.0.0.1", 0, hello, idleTimeout = millis(100), date = false))
+  val c = ok(TcpStream.connect("127.0.0.1", brief.port()))
+  println(s"answered before the limit: ${asked(c)}")
+  val waited = monotonic()
+  println(s"closed once idle: ${ok(c.read(4096)).length == 0}")
+  println(s"after its limit, not long after: ${millis(50) <= monotonic() - waited && monotonic() - waited < seconds(10)}")
+  _ = c.close()
+  brief.shutdown()
