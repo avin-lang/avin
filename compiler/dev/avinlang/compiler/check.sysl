@@ -130,6 +130,11 @@ struct ClassSymbol
     /** For a trait, whether it is a constructor trait: each instance of its methods knows the
      * constructor implementing it, which `Self` stands for. */
     constructor_trait: bool
+    /** For a trait other than a constructor trait, the member that names `Self` where a value of it
+     * is read out, as `` `Add`'s `zero` ``: a result, a field, an argument that is not only passed in.
+     * A class meets such a trait as a bound only where no superclass of it conforms to it, since the
+     * superclass's implementation answers the superclass (`meets_bound`). */
+    self_read_out: Option[string]
 
 /** A field a trait declares with a value. The trait reads it through `getter`, the `val` the field
  * is to every type conforming to it, and assigns a `var` one through `setter`; `init` computes its
@@ -1381,6 +1386,8 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     for id in 0..<c.classes.len()
         link_methods(&c, id, &linked)
     place_traits(&c)
+    mark_self_read_out(&c)
+    refuse_restated_self_conformances(&c)
     for id in 0..<c.classes.len()
         check_apply_overloads(&c, id)
         check_parameterless_overloads(&c, id)
@@ -1994,7 +2001,7 @@ private declare_types(c: *Checker, unit: usize)
             check_handle_declaration(c, unit, d)
             check_c_handle_declaration(c, unit, d)
             c.class_types.put(key, c.classes.len())
-            c.classes.push(ClassSymbol(unit, file.module_name, d.name, d, buf(), buf(), 0, 0, None, 0, 0, buf(), buf(), 0, None, None, buf(), buf(), 0, None, buf(), None, buf(), buf(), false))
+            c.classes.push(ClassSymbol(unit, file.module_name, d.name, d, buf(), buf(), 0, 0, None, 0, 0, buf(), buf(), 0, None, None, buf(), buf(), 0, None, buf(), None, buf(), buf(), false, None))
 
 // An object is a class with one instance. Named after a class or a data type of its module, in any of
 // the module's files, it is that type's companion and its type has no name of its own; otherwise its
@@ -2028,7 +2035,7 @@ private declare_objects(c: *Checker, unit: usize)
             else
                 c.class_types.put(key, id)
                 if file.private_items[i] then c.private_names.put(key, true)
-            c.classes.push(ClassSymbol(unit, file.module_name, d.name, d, buf(), buf(), 0, 0, None, 0, 0, buf(), buf(), 0, companion, None, buf(), buf(), 0, companion_data, buf(), None, buf(), buf(), false))
+            c.classes.push(ClassSymbol(unit, file.module_name, d.name, d, buf(), buf(), 0, 0, None, 0, 0, buf(), buf(), 0, companion, None, buf(), buf(), 0, companion_data, buf(), None, buf(), buf(), false, None))
 
 // Each type alias of a file, named once every data type, class and object is, so a clash with any of
 // them is reported at the alias. An alias is another name for a type, so its parameters take no
@@ -9184,11 +9191,20 @@ meets_bound(f: Conformances, x: &Type, bound: &Type) -> bool
         Var(_) -> true
         TypeVar(_, _, _) ->
             for b in type_var_bounds(f, x)
+                // A class bound says the type parameter is that class or a subclass of it, which is
+                // `Self` for a trait reading `Self` out only where the class conforms itself and has
+                // no subclasses.
+                if f.classes[k].self_read_out is Some(_) && *b is Class(bj, _, _)
+                    val modifier = f.classes[bj].decl.modifier
+                    if modifier == "open" || modifier == "abstract" || inherited_self_conformance(f, b, k) is Some(_) then continue
                 if bound_ancestor(f, b, k) is Some(up)
                     if conforms(up, bound) then return true
             false
         _ ->
             if names_core_trait(f.core, k, "Eq") || names_core_trait(f.core, k, "Hash") then return true
+            // A subclass inherits its superclass's implementation of a trait reading `Self` out,
+            // which answers the superclass, so the subclass is not `Self` for it.
+            if inherited_self_conformance(f, x, k) is Some(_) then return false
             if is_builtin_or_opaque(x) || *x is Tuple(_)
                 // Every integer is a member of `Integer`, and has what it requires.
                 if *x is Int(_)
@@ -11258,7 +11274,7 @@ private hold_to_bounds_except(c: *Checker, unit: usize, at: Span, what: string, 
                 continue
             if !conforms_to_bound(c, args[i], bound)
                 val arg = zonk(c, args[i])
-                c.note(unit, at, s"`${type_name(arg)}` does not conform to `${type_name(bound)}`, the bound of `${params[i].name}` in $what${underived_reason(c, arg, type_name(bound))}${boundary_reason(c, arg, bound)}${union_reason(c, arg, bound)}")
+                c.note(unit, at, s"`${type_name(arg)}` does not conform to `${type_name(bound)}`, the bound of `${params[i].name}` in $what${underived_reason(c, arg, type_name(bound))}${boundary_reason(c, arg, bound)}${union_reason(c, arg, bound)}${inherited_self_reason(c, arg, zonk(c, bound))}")
         hold_to_upper(c, unit, at, what, owner, params, args, i)
         if lower_at(c, owner, params, i) is Some(l)
             val lower = zonk(c, substitute(l, owner, args))
@@ -11771,15 +11787,30 @@ open_at(t: &Type, positions: Buf[usize]) -> &Type
         _ -> t
 
 /** What `Self` stands for in trait `k`'s methods as a value of type `t` sees them: `t` itself, or
- * for a constructor trait the constructor `t` is an application of. */
+ * for a constructor trait the constructor `t` is an application of. A class inheriting its
+ * conformance sees the class that conforms, whose implementation it inherits: `Plain(1).lt(x)`, for
+ * a `Plain` below a `Rank` implementing `lt(other: Self)`, takes any `Rank`, as `Rank`'s `lt` does. */
 private self_for(c: *Checker, t: &Type, k: usize) -> Buf[&Type]
     var out: Buf[&Type] = buf()
     if is_constructor_trait(c, k)
         if self_constructor(c, t, k) is Some(f)
             out.push(f)
             return out
-    out.push(t)
+    out.push(inherited_conformance_class(c, t, k))
     out
+
+/** The class among class `t`'s superclasses that conforms to trait `k` first, from the top, where a
+ * superclass of `t` conforms to it; `t` itself otherwise. */
+private inherited_conformance_class(c: *Checker, t: &Type, k: usize) -> &Type
+    val (j, args) = *t match
+        Class(j, _, args) -> (j, args)
+        _ -> return t
+    if is_trait(c, j) then return t
+    val sup = c.classes[j].superclass match
+        Some(s) -> substitute(s, class_owner(j), args)
+        None -> return t
+    if ancestor_type(c.classes, c.data, sup, k) is None then return t
+    conforming_class(c.classes, c.data, sup, k)
 
 /** Whether `k` is a trait whose methods, and those of every trait it requires, take `Self` only as
  * their receiver, with no static member: the traits a union conforms to where its members do. */
@@ -11837,6 +11868,170 @@ private names_self(t: &TypeExpr) -> bool
         Hole -> ()
         ResolvedType(_) -> ()
     false
+
+// Records, for each trait other than a constructor trait, the member naming `Self` where a value of
+// it is read out (`ClassSymbol.self_read_out`). An implementation a class's subclass inherits answers
+// the class there, so a subclass is not `Self` for such a trait (`meets_bound`).
+private mark_self_read_out(c: *Checker)
+    for k in 0..<c.classes.len()
+        if !is_trait(c, k) || c.classes[k].constructor_trait then continue
+        c.classes[k].self_read_out = self_read_out_member(c, k, 0)
+
+/** The member of trait `k`, or of a trait it requires, that names `Self` where a value of it is read
+ * out, said as `` `Add`'s `zero` ``: in a result, a field, a function a parameter takes, or an
+ * argument of a generic type that is not only passed in. A parameter of type `Self` is only passed
+ * in, so a trait whose members take `Self` that way alone has none. */
+private self_read_out_member(c: *Checker, k: usize, depth: usize) -> Option[string]
+    if depth > c.classes.len() then return None
+    val trait_name = c.classes[k].name
+    for m in c.classes[k].methods
+        val s = c.symbols[m]
+        // The first parameter is the receiver, or stands for it in a static member.
+        for i in 1..<s.params.len()
+            if reads_self(c, k, s.params[i], -1) then return Some(s"`$trait_name`'s `${s.decl.name}`")
+        if s.result is Some(r)
+            if reads_self(c, k, r, 1) then return Some(s"`$trait_name`'s `${s.decl.name}`")
+    // A `var` is read as well as assigned.
+    for member in c.classes[k].decl.members
+        if member is AbstractFieldMember(f)
+            if names_self(f.declared) then return Some(s"`$trait_name`'s `${f.name}`")
+    for t in c.classes[k].traits
+        if *t is Class(p, _, _)
+            if p != k && is_trait(c, p) && !c.classes[p].constructor_trait
+                if self_read_out_member(c, p, depth + 1) is Some(found) then return Some(found)
+    None
+
+// Whether `t` names trait `k`'s `Self` where a value of it is read out. `polarity` is 1 where a value
+// is read out, -1 where one is passed in, 0 where both happen; it flips through a function type's
+// parameters and follows each generic type's declared variance, as `variance_in` does.
+private reads_self(c: *Checker, k: usize, t: &Type, polarity: i32) -> bool = *t match
+    TypeVar(o, _, _) -> o == self_owner(k) && polarity != -1
+    Tuple(items) ->
+        for item in items
+            if reads_self(c, k, item, polarity) then return true
+        false
+    Function(ps, r, _) ->
+        for p in ps
+            if reads_self(c, k, p, -polarity) then return true
+        reads_self(c, k, r, polarity)
+    ByName(inner) -> reads_self(c, k, inner, polarity)
+    Contextual(inner) -> reads_self(c, k, inner, polarity)
+    Union(members) ->
+        for m in members
+            if reads_self(c, k, m, polarity) then return true
+        false
+    Data(d, _, args) -> reads_self_args(c, k, c.data[d].decl.type_params, args, polarity)
+    Class(id, _, args) -> reads_self_args(c, k, c.classes[id].decl.type_params, args, polarity)
+    Opaque(d, _, args, _) -> reads_self_args(c, k, c.aliases[d].decl.type_params, args, polarity)
+    Applied(head, args) ->
+        if reads_self(c, k, head, 0) then return true
+        for a in args
+            if reads_self(c, k, a, 0) then return true
+        false
+    Constructor(body, _) -> reads_self(c, k, body, 0)
+    _ -> false
+
+private reads_self_args(c: *Checker, k: usize, declared: Buf[TypeParam], args: Buf[&Type], polarity: i32) -> bool
+    for i in 0..<args.len()
+        val v = if i < declared.len() then declared[i].variance else Invariant
+        val p = if v is Covariant then polarity elif v is Contravariant then -polarity else 0
+        if reads_self(c, k, args[i], p) then return true
+    false
+
+// A class conforms to a trait whose members take `Self` (other than as the receiver) once in its
+// hierarchy: the trait's methods have one place in the method table of every class below the one
+// that conforms first, filled by that class's methods or their overrides, which take and answer that
+// class. A subclass stating the conformance again, in its header or by an impl, would have methods
+// taking and answering the subclass that no call through the trait reaches, while calls through it
+// at the subclass ran the superclass's and answered a superclass instance as the subclass.
+private refuse_restated_self_conformances(c: *Checker)
+    for j in 0..<c.classes.len()
+        if is_trait(c, j) then continue
+        val sup = c.classes[j].superclass match
+            Some(s) -> s
+            None -> continue
+        if !(*sup is Class(_, _, _)) then continue
+        for t in c.classes[j].traits
+            var stated: Buf[usize] = buf()
+            if *t is Class(own, _, _) then stated.push(own)
+            for p in trait_ids(c, t)
+                if !contains_id(stated, p) then stated.push(p)
+            for p in stated
+                if !is_trait(c, p) || c.classes[p].constructor_trait || self_only_as_receiver(c.classes, p, 0) then continue
+                if ancestor_type(c.classes, c.data, sup, p) is Some(_)
+                    val holder = conforming_class(c.classes, c.data, sup, p)
+                    c.note(c.classes[j].unit, c.classes[j].decl.name_span, s"`${c.classes[j].name}` conforms to `${c.classes[p].name}` again, which its superclass `${type_name(holder)}` conforms to already: `${c.classes[p].name}`'s methods take `Self`, and they are `${type_name(holder)}`'s in every subclass; override `${type_name(holder)}`'s methods instead")
+                    break
+
+/** The class among `t` and its superclasses that conforms to trait `k` first, from the top: the one
+ * whose implementation of `k` every class below it inherits. `t` itself where none above it does. */
+conforming_class(classes: Buf[ClassSymbol], data: Buf[DataSymbol], t: &Type, k: usize) -> &Type
+    var found = t
+    var at = t
+    var depth = 0usize
+    while depth <= classes.len()
+        depth = depth + 1
+        val (j, args) = *at match
+            Class(j, _, args) -> (j, args)
+            _ -> return found
+        val sup = classes[j].superclass match
+            Some(s) -> substitute(s, class_owner(j), args)
+            None -> return found
+        if ancestor_type(classes, data, sup, k) is Some(_) then found = sup
+        at = sup
+    found
+
+/** For a class `x` meeting trait `k` only through a superclass's conformance, where `k` names `Self`
+ * where a value is read out, the superclass that conforms: `x` is not `Self` for `k`, since the
+ * implementation `x` inherits answers that superclass. `None` where `x` conforms itself, or `k`
+ * reads no `Self` out. */
+inherited_self_conformance(f: Conformances, x: &Type, k: usize) -> Option[&Type]
+    if f.classes[k].self_read_out is None then return None
+    val (j, args) = *x match
+        Class(j, _, args) -> (j, args)
+        _ -> return None
+    if f.classes[j].decl.modifier == "trait" then return None
+    val sup = substitute(f.classes[j].superclass?, class_owner(j), args)
+    if holding_ancestors(f, sup, k).len() == 0 then return None
+    Some(conforming_class(f.classes, f.data, sup, k))
+
+/** Why `arg` does not meet trait `bound` where it conforms only through a superclass, or is a type
+ * parameter bounded by a class a subclass of which it may be, said after the message that it does
+ * not; empty otherwise. */
+private inherited_self_reason(c: *Checker, arg: &Type, bound: &Type) -> string
+    val k = *bound match
+        Class(k, _, _) -> k
+        _ -> return ""
+    val member = c.classes[k].self_read_out match
+        Some(m) -> m
+        None -> return ""
+    val f = conformances(c)
+    if inherited_self_conformance(f, arg, k) is Some(up)
+        return s": it conforms only as its superclass `${type_name(up)}`, and $member reads a `Self` out, which `${type_name(up)}`'s implementation gives as a `${type_name(up)}`; give the type argument as `${type_name(up)}`"
+    if *arg is TypeVar(_, _, _)
+        for b in type_var_bounds(f, arg)
+            if *b is Class(bj, _, _)
+                if c.classes[bj].decl.modifier == "trait" then continue
+                if holding_ancestors(f, b, k).len() == 0 then continue
+                val up = conforming_class(c.classes, c.data, b, k)
+                return s": it may be any subclass of `${type_name(b)}`, which conforms only as `${type_name(up)}`, and $member reads a `Self` out, which `${type_name(up)}`'s implementation gives as a `${type_name(up)}`; give the type argument as `${type_name(up)}`"
+    ""
+
+/** The class an open type argument `t` of a call is widened to so that it meets trait `k`: where `t`
+ * is a class meeting `k` only through a superclass, or a type parameter bounded by such a class or
+ * by an open one, the class that conforms. */
+private conforming_widening(c: *Checker, t: &Type, k: usize) -> Option[&Type]
+    if c.classes[k].self_read_out is None then return None
+    val f = conformances(c)
+    if *t is Class(_, _, _) then return inherited_self_conformance(f, t, k)
+    if *t is TypeVar(_, _, _)
+        for b in type_var_bounds(f, t)
+            if *b is Class(bj, _, _)
+                if c.classes[bj].decl.modifier == "trait" then continue
+                if holding_ancestors(f, b, k).len() == 0 then continue
+                val up = conforming_class(c.classes, c.data, b, k)
+                if meets_bound(f, up, Class(k, c.classes[k].name, buf())) then return Some(up)
+    None
 
 /** The Sysl function a binding names: the string of its `@sysl` annotation, when it has one. */
 binding_target(f: &Function) -> Option[string]
@@ -24911,7 +25106,7 @@ private refuse_unmet_conformance(c: *Checker, at: Span, receiver_type: &Type, m:
             if symbol.type_params[i].holes.len() > 0 then continue
             for b in bounds_at(c, symbol.type_owner, symbol.type_params, i)
                 if !meets_bound(f, zonk(c, known[i]), zonk(c, substitute(b, symbol.type_owner, known)))
-                    c.note(unit_of(c), at, s"`${symbol.decl.name}` needs `${symbol.type_params[i].name}: ${type_name(b)}`, which ${type_name(t)} does not meet${union_reason(c, known[i], substitute(b, symbol.type_owner, known))}")
+                    c.note(unit_of(c), at, s"`${symbol.decl.name}` needs `${symbol.type_params[i].name}: ${type_name(b)}`, which ${type_name(t)} does not meet${union_reason(c, known[i], substitute(b, symbol.type_owner, known))}${inherited_self_reason(c, zonk(c, known[i]), zonk(c, substitute(b, symbol.type_owner, known)))}")
                     return true
         return false
     var declaring = t
@@ -25794,6 +25989,7 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
         if upper_at(c, owner, type_params, k) is Some(u)
             val upper = zonk(c, substitute(u, owner, type_args))
             if *upper is Var(_) then unify(c, upper, arg)
+    widen_to_conforming(c, owner, type_params, known.len(), type_args, &open)
     // An argument of type `Nothing` never produces a value, so the call is never made and constrains
     // nothing: a type argument it alone would have decided is `Nothing`, the least type, as in
     // `identity(break 42)` or `println(fail("unreachable"))`.
@@ -26161,6 +26357,31 @@ private constrain_lowers(c: *Checker, owner: usize, type_params: Buf[TypeParam],
             if open_index(open, v) is Some(_)
                 c.widening.push(v)
                 constrain(c, type_args[i], substitute(l, owner, type_args), open, true)
+
+// A type argument the arguments decided only where a value is read out, which a subclass meets only
+// as the superclass that conforms to a trait reading `Self` out (`meets_bound`), is that superclass:
+// `total(Marked(1, "a"), Marked(2, "b"))` for `total[T: Add](a: T, b: T) -> T` takes `T` as `Tally`,
+// the class whose `zero` and `add` run, and so answers a `Tally`. Each argument is an instance of it.
+// One decided anywhere else, by a written type argument, the expected type or an invariant position,
+// is held to its bounds as it is, and the error says which class to give.
+private widen_to_conforming(c: *Checker, owner: usize, type_params: Buf[TypeParam], from: usize, type_args: Buf[&Type], open: *Buf[usize])
+    for i in from..<type_params.len()
+        if i >= type_args.len() then break
+        val v = *type_args[i] match
+            Var(v) -> v
+            _ -> continue
+        if open_index(open, v) is None then continue
+        val t = zonk(c, type_args[i])
+        if *t is Var(_) || has_unknowns(t) then continue
+        for b in bounds_at(c, owner, type_params, i)
+            val bound = zonk(c, substitute(b, owner, type_args))
+            val k = *bound match
+                Class(k, _, _) -> k
+                _ -> continue
+            if conforms_to_bound(c, t, bound) then continue
+            if conforming_widening(c, t, k) is Some(up)
+                settle(c, v, up)
+                break
 
 /** The inference variables among `type_args`, from `from` on, that nothing has decided yet: those
  * the arguments of a call decide by their join. */

@@ -15907,6 +15907,51 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `dup_value_values` (the root), `dup_nested_modules`, `tests_directory_tests.sysl` (both places
   exactly, `check` and `test`, one file, no clash across modules).
 
+- Settled on the user's delegation 2026-12-13 (branch `inherited-impl`): **a subclass inherits its
+  superclass's conformance as the superclass.** Three rules, one cause: an inherited implementation
+  of a trait's method takes and gives the class that conforms, never the subclass.
+  (1) **A bound of a trait naming `Self` where a value is read out** (a result, as `add` and
+  `zero` of `Add`, `one` of `Mul`, `negate` of `Neg`; an `Option[Self]` or `Vector[Self]` result; a
+  `val`; a function the method is handed, `(Self) -> int`; an invariant argument, `Array[Self]`) **is
+  not met by a class through a superclass's conformance.** Inference takes the type argument as the
+  class that conforms where only the arguments decided it, at positions a value is read out of:
+  `total(Marked(1, "a"), Marked(2, "b"))` for `total[T: Add](a: T, b: T) -> T` takes `T` as
+  `Tally`, runs `Tally`'s `zero` and `add`, and answers a `Tally`. Anywhere else (a written type
+  argument, the expected type, an invariant position, a receiver's type arguments as in
+  `Vector[Marked]().sum`, a type written in a declaration) it is an error saying the class conforms
+  only as its superclass, naming the member and the superclass to give. A type parameter bounded by
+  an open or abstract class, or by a class conforming only through its superclass, meets no such
+  trait through that bound, since it may be a subclass; it is widened to the conforming class in the
+  same places. (2) **A class conforms to a trait whose methods take `Self` (other than as the
+  receiver) once in its hierarchy**: a subclass stating it again, in its header, by an impl, through
+  a trait requiring it, or further down, is an error. Its methods could never run through the
+  trait: the trait's table positions are the superclass's in every subclass, and calls through the
+  bound at the subclass ran the superclass's `add` and answered a `Tally` as a `Marked`. (3) **A
+  trait method called on a subclass sees `Self` as the class that conforms**, so `Plain(1).lt(x)`
+  takes any `Rank`, as `Rank`'s `lt` does; with `Self` taken as `Plain`, a call passing a
+  `Vector[Plain]` or a `Plain` reached no implementation and compiled to a trap.
+  Why: the probe `total(Marked(1, "a"), Marked(2, "b")).extra` read a `Marked` field from a `Tally`
+  and crashed (exit 139). A trait taking `Self` only as a parameter (`Ord`, `Less`) or only as the
+  receiver (`Display`) is sound at the subclass, since the superclass's method takes any instance of
+  the superclass, so its bounds still hold of the subclass and a call keeps the subclass's type
+  (`max(tagged...)` is a `Tagged`). This is the rule constructor traits already have (no inherited
+  conformance; a subclass instance is matched as its nearest superclass with one), extended to the
+  traits for types where the same hole exists. Alternatives weighed: (a) a subclass meets the bound
+  only through an impl written for it, the error naming the impl: no such impl can be sound while
+  the trait's methods share one table position down the hierarchy (a `Tally` view of a `Marked`
+  would call the `Marked` method with a `Tally`), so it needs per-class tables per trait and gives
+  the common case an error instead of a result; (b) alone, inferring the superclass but leaving
+  written and invariant uses unchecked: unsound; (c) refusing `Self`-reading methods in an impl for
+  an open class: forbids `Add` on every open class, the hierarchy's own uses included, though
+  `Tally` itself is a sound `Self`; inheritance checked by overrides (sound where every reading
+  member is overridden with the subclass's result): statics are not virtual, so `T.zero()` would
+  still answer the superclass. **Review with the user**: whether a subclass should be able to take
+  over a conformance (its own `zero`, `add` at the subclass), which needs a table per conforming
+  class, and whether `Vector[Marked]().sum` should widen the receiver to `Iterable[Tally]` rather
+  than be refused. Tests: `tests/run/bound_inherited_self_widened.avin`,
+  `tests/reject/bound_inherited_self.avin` (with `_hierarchy`, `_traits` and `_positions`),
+  `tests/reject/conformance_restated_self.avin` (with `_indirect`).
+
 ## Proposed
 
 - Proposed 2026-12-13 (branch `new-exe-name`): **a package's default executable goes to
