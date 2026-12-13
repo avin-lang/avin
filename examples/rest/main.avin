@@ -19,7 +19,7 @@
 // expect: exit 0
 import avin.collections.mutable.TreeMap
 import avin.net.http
-import avin.net.http.{Response, Route, Router, ServerRequest, ToResponse}
+import avin.net.http.{Response, ServerRequest, ToResponse, fromResult, plainError}
 import avin.threads.{Atomic, Mutex, scope}
 import dev.avinlang.json
 import dev.avinlang.json.{JsonDecoder, JsonEncoder, JsonOmitNone}
@@ -57,28 +57,34 @@ class Store(): Sendable
 
 notFound(id: int) -> Response = jsonResponse(404, Problem(s"no item $id"))
 
-routes(store: Store) -> Router = Router([
-    Route.get("/todos", r ->
-      val done = r.queryOption[bool]("done")?
-      Ok(jsonResponse(200, store.all().filter(t -> done.forall(_ == t.done))))),
-    Route.post("/todos", r ->
-      val draft = r.jsonBody[Draft]()?
-      Ok(jsonResponse(201, store.add(draft)))),
-    Route.get("/todos/:id", r ->
-      val id = r.paramAs[int]("id")?
-      Ok(store.find(id).map(jsonResponse(200, _)).getOrElse(notFound(id)))),
-    Route.put("/todos/:id", r ->
-      val id = r.paramAs[int]("id")?
-      val draft = r.jsonBody[Draft]()?
+// The answer to `r`, chosen by its method and the path's segments; a request for an item is bound as
+// the route `/todos/:id`, so `paramAs` reads its id. A larger service routes with a router package,
+// such as turbine's.
+answer(store: Store, r: ServerRequest) -> Result[Response, ToResponse]
+  val s = r.segments
+  if s.length == 0 || s(0) != "todos" then return Ok(plainError(404))
+  if s.length == 1
+    return r.method match
+      "GET" ->
+        val done = r.queryOption[bool]("done")?
+        Ok(jsonResponse(200, store.all().filter(t -> done.forall(_ == t.done))))
+      "POST" ->
+        val draft = r.jsonBody[Draft]()?
+        Ok(jsonResponse(201, store.add(draft)))
+      _ -> Ok(plainError(405).withHeader("Allow", "GET, POST"))
+  val item = r.routed("/todos/:id", [("id", s(1))])
+  val id = item.paramAs[int]("id")?
+  if s.length == 3 && s(2) == "done" && r.method == "POST"
+    return Ok(store.change(id, t -> t with {done = true}).map(jsonResponse(200, _)).getOrElse(notFound(id)))
+  if s.length > 2 then return Ok(plainError(404))
+  r.method match
+    "GET" -> Ok(store.find(id).map(jsonResponse(200, _)).getOrElse(notFound(id)))
+    "PUT" ->
+      val draft = item.jsonBody[Draft]()?
       val replaced = store.change(id, t -> Todo(t.id, draft.title, draft.notes, draft.done))
-      Ok(replaced.map(jsonResponse(200, _)).getOrElse(notFound(id)))),
-    Route.post("/todos/:id/done", r ->
-      val id = r.paramAs[int]("id")?
-      Ok(store.change(id, t -> t with {done = true}).map(jsonResponse(200, _)).getOrElse(notFound(id)))),
-    Route.delete("/todos/:id", r ->
-      val id = r.paramAs[int]("id")?
-      Ok(if store.remove(id) then Response.empty(204) else notFound(id)))
-])
+      Ok(replaced.map(jsonResponse(200, _)).getOrElse(notFound(id)))
+    "DELETE" -> Ok(if store.remove(id) then Response.empty(204) else notFound(id))
+    _ -> Ok(plainError(405).withHeader("Allow", "GET, PUT, DELETE"))
 
 // The client's side of the tour: each request and what came back.
 show(what: string, answer: Result[http.Response, http.HttpError])
@@ -121,7 +127,8 @@ tour(base: string)
 main(args: Vector[string]) -> int
   val trying = args.contains("--try")
   val port = if trying then 0 else args.headOption.flatMap(_.toIntOption()).getOrElse(8080)
-  val server = http.serve("127.0.0.1", port, routes(Store()).handle) match
+  val store = Store()
+  val server = http.serve("127.0.0.1", port, fromResult(r -> answer(store, r))) match
     Ok(s) -> s
     Err(e) ->
       eprintln(s"cannot listen: ${e.message}")

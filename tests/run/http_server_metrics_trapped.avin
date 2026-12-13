@@ -1,0 +1,63 @@
+// expect: exit 0
+// stderr: actor numbers vary
+// A server's own metrics around handlers that trap: each request counted once, as the status the
+// server sends for it, and out of the in-flight gauge, many times over and on one connection kept
+// alive; the status a failure observer decided is the one counted; a trap while the body streams,
+// its head already sent, counted once as `500`; and an untrapped request counted as before. The
+// gauge is back to zero after every one.
+import avin.io.IoError
+import avin.net.{TcpServer, TcpStream}
+import avin.net.http
+import avin.net.http.{Handler, Response, ServerMetrics}
+import avin.time
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// The status lines of all the server sends for `text` until it closes the connection.
+exchange(server: TcpServer, text: string) -> string
+  val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(c.setTimeout(time.seconds(10)))
+  ok(c.writeText(text))
+  val got = string.fromUtf8Lossy(ok(c.readAll()))
+  _ = c.close()
+  // A kept connection's second response follows the first's body with no line break between.
+  got.replace("HTTP/1.1 ", "\r\nHTTP/1.1 ").split("\r\n").filter(l -> l.startsWith("HTTP/")).mkString(" | ")
+
+get(server: TcpServer, target: string) -> string =
+  exchange(server, s"GET $target HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+
+counts(sm: ServerMetrics)
+  for line in sm.render.split("\n")
+    if line.startsWith("http_server_requests_total") || line.startsWith("http_server_requests_in_flight ")
+      println(line)
+
+main()
+  val sm = ServerMetrics()
+  val handler: Handler = r -> r.path match
+    "/boom" -> fail("boom")
+    "/decided" ->
+      r.onFailed((_, response) -> Response.text(422, "no"))
+      fail("boom")
+    "/stream" -> Response.stream(200, "text/plain", w ->
+      _ = w.write("begun")
+      fail("the body gave up"))
+    _ -> Response.text(200, "fine")
+  val server = ok(http.serve("127.0.0.1", 0, handler, date = false, metrics = Some(sm)))
+  println(get(server, "/boom"))
+  println(s"in flight ${sm.inFlight}")
+  for _ in 0 ..< 10
+    _ = get(server, "/boom")
+  println(s"in flight ${sm.inFlight}")
+  // A request answered on a kept connection, and then one that traps on it.
+  println(exchange(server, "GET /fine HTTP/1.1\r\nHost: t\r\n\r\nGET /boom HTTP/1.1\r\nHost: t\r\n\r\n"))
+  println(s"in flight ${sm.inFlight}")
+  println(get(server, "/decided"))
+  println(s"in flight ${sm.inFlight}")
+  println(get(server, "/stream"))
+  println(s"in flight ${sm.inFlight}")
+  println(get(server, "/fine"))
+  server.shutdown()
+  println(s"in flight ${sm.inFlight}")
+  counts(sm)

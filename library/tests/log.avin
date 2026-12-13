@@ -2,13 +2,10 @@
 // functions with a given; a record below the threshold evaluating neither its message nor its fields;
 // fields of a record, of a logger and of children, in order; the text format and its quoting, its
 // colour only where asked and taken; JSON lines with their escaping and the kinds of their values;
-// lines written at once from many threads, each whole; the file sink; and the access log writing
-// through a logger.
+// lines written at once from many threads, each whole; and the file sink.
 import avin.fs
 import avin.log
 import avin.log.{Format, Json, Level, Logger, Sink, Text, fileSink, parseLevel, writerSink}
-import avin.net.http
-import avin.net.http.{Response, ServerRequest}
 import avin.process
 import avin.signal
 import avin.threads.{Atomic, Mutex, scope, sleep}
@@ -507,56 +504,3 @@ fileSinkError()
   assert(fileSink(dir + "/missing/app.log").isErr)
   assert(fileSink(dir).isErr)
   _ = fs.removeDirAll(dir)
-
-// A clock moving 1.5 ms each time it is read.
-private ticking() -> @sendable () -> Duration
-  val now = Atomic(long(0))
-  () -> Duration(now.add(1500))
-
-private hello(r: ServerRequest) -> Response = Response.text(200, "hello")
-
-@test("the access log writes a request record through a logger, in its format, with its fields")
-accessLogThroughLogger()
-  val text = Captured()
-  val h = http.accessLog(text.logger.child([("svc", "web")]), clock = ticking(), ids = () -> "id1")(hello)
-  val r = h(ServerRequest("GET", "/a=b", remote = Some("10.0.0.1")))
-  assertEq(r.header("X-Request-Id"), Some("id1"))
-  _ = h(ServerRequest("POST", "/x", Vector(("X-Request-Id", "sent-1"))))
-  val json = Captured(format = Json)
-  val hj = http.accessLog(json.logger, clock = ticking(), ids = () -> "id2")(hello)
-  _ = hj(ServerRequest("GET", "/q%22%0A", remote = Some("::1")))
-  _ = hj(ServerRequest("GET", "/n"))
-  assertEq(
-    text.lines,
-    [
-      s"$Stamp INFO  request svc=web id=id1 method=GET path=\"/a=b\" status=200 bytes=5 micros=1500 remote=10.0.0.1",
-      s"$Stamp INFO  request svc=web id=sent-1 method=POST path=/x status=200 bytes=5 micros=1500"
-    ]
-  )
-  val head = s"{\"time\":\"$Stamp\",\"level\":\"info\",\"message\":\"request\","
-  assertEq(
-    json.lines,
-    [
-      head + "\"id\":\"id2\",\"method\":\"GET\",\"path\":\"/q\\\"\\n\",\"status\":200,\"bytes\":5,\"micros\":1500,\"remote\":\"::1\"}",
-      head + "\"id\":\"id2\",\"method\":\"GET\",\"path\":\"/n\",\"status\":200,\"bytes\":5,\"micros\":1500}"
-    ]
-  )
-
-@test("the access log through a logger that leaves out info writes nothing, and still answers with the id")
-accessLogQuiet()
-  val c = Captured(Level.Warn)
-  val calls = Atomic(0)
-  val h = http.accessLog(c.logger, clock = ticking(), ids = () ->
-    _ = calls.add(1)
-    "q1")(hello)
-  val r = h(ServerRequest("GET", "/"))
-  assertEq(r.header("X-Request-Id"), Some("q1"))
-  assertEq(r.text, "hello")
-  assertEq(c.text, "")
-
-@test("the access log's sink form is unchanged beside the logger form")
-accessLogSinkForm()
-  val kept = Mutex(Vector.empty[string]())
-  val h = http.accessLog(line -> _ = kept.update(v -> v :+ line), clock = ticking(), ids = () -> "s1")(hello)
-  _ = h(ServerRequest("GET", "/p"))
-  assertEq(kept.get(), ["GET /p 200 5 1.5ms id=s1 remote=-"])

@@ -2,8 +2,9 @@ module avin.net.http
 
 // An HTTP/1.1 server on a `TcpServer`: each connection is served in an actor of its own, its requests
 // read one after another, so a connection is kept alive for several and pipelined ones are answered
-// in order. A handler takes a `ServerRequest` and answers a `Response`; a `Router` is a handler that
-// chooses another by the request's method and path. A request the server cannot take is answered
+// in order. A handler takes a `ServerRequest` and answers a `Response`; choosing a handler by the
+// request's method and path is a router's work, which lives outside the system library (turbine's
+// `Router` is one), built on `ServerRequest.routed`. A request the server cannot take is answered
 // with its status and the connection closed: a malformed one `400`, a body over the limit `413`, a
 // request line or headers over theirs `414` and `431`, a client too slow `408`, and a request that
 // arrives once the server is stopping `503`. A handler that traps fails its connection alone, which
@@ -213,7 +214,8 @@ class ServerRequest(
   // body that is corrupt, ends early or decompresses past the limit fails the read; of a streamed
   // request, the server answers it `400`, `400` and `413`, as it answers a body it could not read.
   // The readers `bodyReader` answers share one decompression, the first read's limit applying to it.
-  // `body`, of a buffered request, is left as it was; `Compression` decodes it whole instead.
+  // `body`, of a buffered request, is left as it was: a middleware decoding a body whole hands it
+  // on with `withBody`.
   withBodyDecoded(format: Format) -> ServerRequest = copy(decoding = Some(BodyDecoding(format)))
 
   // The request with `address` as its client's address, `remote`.
@@ -222,9 +224,9 @@ class ServerRequest(
   // The request without any header of `name`, compared without regard to case.
   withHeaderRemoved(name: string) -> ServerRequest = withoutHeader(name)
 
-  // What the `TrustedProxies` middleware learned from a trusted proxy: the connection's peer, and
-  // the client's address, scheme and host. `None` where the request did not come through that
-  // middleware from a trusted proxy.
+  // What a trusted-proxy middleware learned from a trusted proxy and handed on with `withValue`: the
+  // connection's peer, and the client's address, scheme and host. `None` where the request did not
+  // come through such a middleware from a trusted proxy.
   forwarding -> Option[Forwarding] = value[Forwarding]()
 
   // The scheme the client used, `http` or `https`, as a trusted proxy reported it; `None` where none did.
@@ -345,162 +347,6 @@ impl ToResponse for Response
 fromResult(@sendable answer: (ServerRequest) -> Result[Response, ToResponse]) -> Handler = r -> answer(r) match
   Ok(response) -> response
   Err(failure) -> failure.toResponse()
-
-// A route: `handler` for requests of `method` whose path matches `pattern`, its body read by the
-// server before the handler is called unless `streamsBody`. The method is a token and the pattern
-// begins with `/`; either traps where it does not.
-class Route(val method: string, val pattern: string, val handler: Handler, val streamsBody: bool = false): Sendable
-  if method.isEmpty || method.indexWhere(c -> !isTokenChar(c)) >= 0 then fail(s"`$method` is not an HTTP method")
-  if !pattern.startsWith("/") then fail(s"the route pattern `$pattern` does not begin with `/`")
-
-  // The pattern's segments.
-  private val parts: Vector[string] = pattern.split("/").drop(1)
-
-  if parts.dropRight(1).exists(isTail) then fail(s"the route pattern `$pattern` has a `*name` segment before its last")
-
-  // The parameters the pattern binds where it matches `segments`, `None` where it does not.
-  matches(segments: Vector[string]) -> Option[Vector[(string, string)]] = bound(parts, segments)
-
-  // The route with its handler passed through `middleware`, which runs around it: wrapping again
-  // puts the newer middleware outside, so it runs first.
-  wrap(@sendable middleware: (Handler) -> Handler) -> Route =
-    Route(method, pattern, middleware(handler), streamsBody)
-
-  // The route under `prefix`: its pattern `prefix` followed by its own, a pattern of `/` becoming
-  // `prefix` itself.
-  under(prefix: string) -> Route = Route(method, joined(prefix, pattern), handler, streamsBody)
-
-  // The route taking its body as a stream: its handler is called once the request's head is read,
-  // and reads the body through `ServerRequest.bodyReader`. A server asks a router which of its
-  // routes do so through `Router.streamsBody`, given to `serve` as its `streamsBody`.
-  streaming() -> Route = Route(method, pattern, handler, true)
-
-object Route
-  // A route for `GET`, which answers `HEAD` too.
-  get(pattern: string, handler: Handler) -> Route = Route("GET", pattern, handler)
-
-  // A route for `GET` whose handler answers a `Result`, as `fromResult` takes one.
-  get(pattern: string, handler: @sendable (ServerRequest) -> Result[Response, ToResponse]) -> Route =
-    Route("GET", pattern, fromResult(handler))
-
-  // A route for `POST`.
-  post(pattern: string, handler: Handler) -> Route = Route("POST", pattern, handler)
-
-  // A route for `POST` whose handler answers a `Result`.
-  post(pattern: string, handler: @sendable (ServerRequest) -> Result[Response, ToResponse]) -> Route =
-    Route("POST", pattern, fromResult(handler))
-
-  // A route for `PUT`.
-  put(pattern: string, handler: Handler) -> Route = Route("PUT", pattern, handler)
-
-  // A route for `PUT` whose handler answers a `Result`.
-  put(pattern: string, handler: @sendable (ServerRequest) -> Result[Response, ToResponse]) -> Route =
-    Route("PUT", pattern, fromResult(handler))
-
-  // A route for `DELETE`.
-  delete(pattern: string, handler: Handler) -> Route = Route("DELETE", pattern, handler)
-
-  // A route for `DELETE` whose handler answers a `Result`.
-  delete(pattern: string, handler: @sendable (ServerRequest) -> Result[Response, ToResponse]) -> Route =
-    Route("DELETE", pattern, fromResult(handler))
-
-  // A route for `PATCH`.
-  patch(pattern: string, handler: Handler) -> Route = Route("PATCH", pattern, handler)
-
-  // A route for `PATCH` whose handler answers a `Result`.
-  patch(pattern: string, handler: @sendable (ServerRequest) -> Result[Response, ToResponse]) -> Route =
-    Route("PATCH", pattern, fromResult(handler))
-
-  // The routes of a group: each of `routes` under `prefix`, its handler passed through
-  // `middleware`. A prefix begins with `/` and does not end with one, and may bind parameters as a
-  // pattern does; one that does not hold traps. Groups nest, an inner group's middleware running
-  // inside the outer's.
-  group(
-      prefix: string,
-      routes: Vector[Route],
-      @sendable middleware: (Handler) -> Handler = h -> h
-  ) -> Vector[Route] = routes.map(r -> r.under(prefix).wrap(middleware))
-
-// `prefix` followed by `pattern`, a pattern of `/` giving the prefix itself.
-private joined(prefix: string, pattern: string) -> string
-  if !prefix.startsWith("/") then fail(s"the route prefix `$prefix` does not begin with `/`")
-  if prefix.endsWith("/") then fail(s"the route prefix `$prefix` ends with `/`")
-  if pattern == "/" then prefix else prefix + pattern
-
-// A handler that chooses another by a request's method and path, trying its routes in order. A
-// pattern is a path whose segments are matched one for one with the request's decoded segments, a
-// segment written `:name` matching any one that is not empty and binding it to `name`, and a last
-// segment written `*name` matching the rest of the path, binding it to `name`. A `GET` route
-// answers `HEAD` too, where no `HEAD` route matches. A path no route matches is answered `404`, and
-// one that routes match for other methods only `405`, with an `Allow` header naming them; `errors`
-// renders the two.
-class Router(private val routes: Vector[Route], private val errors: ErrorPage = plainError): Sendable
-  // The response of the first route matching the request's method and path, its parameters bound.
-  handle(request: ServerRequest) -> Response
-    answer(request, request.method) match
-      Some(r) -> return r
-      None -> ()
-    if request.method == "HEAD"
-      answer(request, "GET") match
-        Some(r) -> return r
-        None -> ()
-    val allowed = Buffer[string]()
-    for r in routes
-      if r.matches(request.segments).isDefined && !allowed.contains(r.method) then allowed.addOne(r.method)
-    if allowed.isEmpty then return rendered(errors, 404)
-    if allowed.contains("GET") && !allowed.contains("HEAD") then allowed.addOne("HEAD")
-    rendered(errors, 405).withHeader("Allow", allowed.mkString(", "))
-
-  // Whether the route `handle` would choose for the request takes its body as a stream: given to
-  // `serve` as its `streamsBody`, it is asked of each request once its head is read. A request no
-  // route takes has its body read as any other's.
-  streamsBody(request: ServerRequest) -> bool
-    chosen(request, request.method) match
-      Some(r) -> return r.streamsBody
-      None -> ()
-    if request.method == "HEAD" then return chosen(request, "GET").exists(r -> r.streamsBody)
-    false
-
-  // The first route for `method` whose pattern matches the request's path.
-  private chosen(request: ServerRequest, method: string) -> Option[Route]
-    for r in routes
-      if r.method == method && r.matches(request.segments).isDefined then return Some(r)
-    None
-
-  // The response of the first route for `method` whose pattern matches the request's path.
-  private answer(request: ServerRequest, method: string) -> Option[Response]
-    for r in routes
-      if r.method == method
-        r.matches(request.segments) match
-          Some(params) -> return Some(r.handler(request.routed(r.pattern, params)))
-          None -> ()
-    None
-
-// Whether `part`, one segment of a route's pattern, is `*name`, which matches the rest of a path
-// where it is the pattern's last: a `*` and at least one byte of name. A bare `*` is a literal segment.
-//
-//     isTail("*path")    // true
-//     isTail("*")        // false
-isTail(part: string) -> bool = part.startsWith("*") && part.byteLength > 1
-
-// The parameters `pattern` binds where it matches `segments`, `None` where it does not. A last
-// segment `*name` matches the rest of the path, none of it or several segments, binding them to
-// `name` joined by `/`.
-private bound(pattern: Vector[string], segments: Vector[string]) -> Option[Vector[(string, string)]]
-  val tail = !pattern.isEmpty && isTail(pattern(pattern.length - 1))
-  val fixed = if tail then pattern.length - 1 else pattern.length
-  if tail && segments.length < fixed then return None
-  if !tail && pattern.length != segments.length then return None
-  val params = Buffer[(string, string)]()
-  for (p, s) in pattern.take(fixed).zip(segments)
-    if p.startsWith(":") && p.byteLength > 1
-      if s.isEmpty then return None
-      params.addOne((p.slice(1, p.byteLength), s))
-    else if p != s then return None
-  if tail
-    val last = pattern(fixed)
-    params.addOne((last.slice(1, last.byteLength), segments.drop(fixed).mkString("/")))
-  Some(params.toVector)
 
 // Serves HTTP/1.1 on `host` and `port`, as `TcpServer.start` listens, answering each request by
 // `handler`. At most `maxConnections` are held at once, the next waiting unaccepted. Each wait while

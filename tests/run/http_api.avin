@@ -1,15 +1,14 @@
 // expect: exit 0
-// The router's composition, tried without a connection: route groups under a prefix, nested, with
-// parameters in the prefix and a route of `/` becoming the prefix itself; middleware as plain
-// functions, per route and per group, run outside in; an error page rendering the router's `404`
-// and `405` as JSON, keeping the status it is given; handlers answering a `Result`, `?` ending them
-// early with a converted error; and typed query and route parameters, valid, invalid and missing,
-// at every type, with defaults and options.
+// Handlers composed without a connection: middleware as plain functions of `Handler`, run outside
+// in, one answering without calling the handler; error pages rendering a status as JSON, keeping the
+// status they are given; handlers answering a `Result` through `fromResult`, `?` ending them early
+// with a converted error, at every method; and typed query and route parameters, valid, invalid and
+// missing, at every type, with defaults and options.
 import avin.net.http
 
 import avin.net.http.{
-  FromParam, Handler, Invalid, Missing, ParamError, Response, Route, Router, ServerRequest, ToResponse, fromResult,
-  isTail, plainError, rendered
+  FromParam, Handler, Invalid, Missing, ParamError, Response, ServerRequest, ToResponse, fromResult, plainError,
+  rendered
 }
 
 // A middleware that adds its name to the `X-Trail` header the response carries, before the inner
@@ -46,8 +45,14 @@ show(label: string, response: Response)
   val rendered = response.header("X-Rendered").map(_ -> " rendered").getOrElse("")
   println(s"$label -> ${response.status} ${response.reason}$trail$allow$rendered ${response.text}")
 
-ask(router: Router, method: string, target: string, headers: Vector[(string, string)] = []) -> Response =
-  router.handle(ServerRequest(method, target, headers))
+// `handler`'s answer to a request of `method` for `target`, its route having bound `params`.
+ask(
+    handler: Handler,
+    method: string,
+    target: string,
+    params: Vector[(string, string)] = [],
+    headers: Vector[(string, string)] = []
+) -> Response = handler(ServerRequest(method, target, headers, params = params))
 
 // Every typed reading of `target`'s query and its route's `:v`.
 typed(target: string)
@@ -59,58 +64,38 @@ typed(target: string)
   println(s"  route ${r.paramAs[int]("v")} ${r.paramAs[bool]("v")}")
 
 main()
-  val router = Router(
-    Route.group(
-      "/api",
-      Route.group(
-        "/users/:user",
-        [
-          Route.get("/", r -> Response.text(200, s"user ${r.param("user")}")),
-          Route.get("/posts/:post", r -> Response.text(200, s"${r.param("user")}/${r.param("post")}")).wrap(n ->
-            traced("route", n))
-        ],
-        n -> traced("inner", n)
-      ) ++ [Route.post("/admin", _ -> Response.text(200, "admin")).wrap(guarded)],
-      n -> traced("outer", n)
-    ) ++ [
-      Route.get("/half/:n", half),
-      Route.get("/inline/:n", r ->
-        val n = r.paramAs[int]("n")?
-        if n < 0 then return Err(Response.text(400, "negative"))
-        Ok(Response.text(200, s"${n * 2}"))),
-      Route.put("/wrapped", fromResult(r -> Ok(Response.text(200, r.method)))),
-      Route.delete("/gone", r -> Err(Response.text(410, "gone"))),
-      Route.patch("/fine", r -> Ok(Response.text(200, "patched"))),
-      Route.get("/plain", _ -> Response.text(200, "plain"))
-    ],
-    jsonError
-  )
-  show("group root", ask(router, "GET", "/api/users/ann"))
-  show("group nested", ask(router, "GET", "/api/users/ann/posts/7"))
-  show("group unicode", ask(router, "GET", "/api/users/%C3%A9/posts/%E2%9C%93"))
-  show("group trailing slash", ask(router, "GET", "/api/users/ann/"))
-  show("guarded without token", ask(router, "POST", "/api/admin"))
-  show("guarded with token", ask(router, "POST", "/api/admin", [("Token", "t")]))
-  show("not found", ask(router, "GET", "/api"))
-  show("method not allowed", ask(router, "POST", "/api/users/ann"))
-  show("head of a grouped get", ask(router, "HEAD", "/api/users/ann"))
-  show("result ok", ask(router, "GET", "/half/8"))
-  show("result converted error", ask(router, "GET", "/half/7"))
-  show("result param error", ask(router, "GET", "/half/x"))
-  show("inline ok", ask(router, "GET", "/inline/21"))
-  show("inline return", ask(router, "GET", "/inline/-1"))
-  show("inline param error", ask(router, "GET", "/inline/2.5"))
-  show("fromResult", ask(router, "PUT", "/wrapped"))
-  show("result err", ask(router, "DELETE", "/gone"))
-  show("result patch", ask(router, "PATCH", "/fine"))
-  show("plain", ask(router, "GET", "/plain"))
+  // Middleware as functions, outside in: each name before the inner ones', the parameters the
+  // route bound read inside.
+  val user: Handler = r -> Response.text(200, s"user ${r.param("user")}")
+  val post: Handler = r -> Response.text(200, s"${r.param("user")}/${r.param("post")}")
+  val inner: Handler = traced("outer", traced("inner", user))
+  val nested: Handler = traced("outer", traced("inner", traced("route", post)))
+  show("middleware", ask(inner, "GET", "/api/users/ann", [("user", "ann")]))
+  show("middleware nested", ask(nested, "GET", "/api/users/ann/posts/7", [("user", "ann"), ("post", "7")]))
+  show("middleware unicode", ask(nested, "GET", "/api/users/%C3%A9/posts/%E2%9C%93", [("user", "é"), ("post", "✓")]))
+  val admin: Handler = traced("outer", guarded(_ -> Response.text(200, "admin")))
+  show("guarded without token", ask(admin, "POST", "/api/admin"))
+  show("guarded with token", ask(admin, "POST", "/api/admin", headers = [("Token", "t")]))
+  show("no middleware", ask(_ -> Response.text(200, "plain"), "GET", "/plain"))
 
-  // The default page, and a page whose own status is replaced by the one given.
-  show("plain page", Router([]).handle(ServerRequest("GET", "/")))
-  show(
-    "page status kept",
-    Router([Route.get("/x", _ -> Response.empty(204))], wrongStatus).handle(ServerRequest("POST", "/x"))
-  )
+  // Handlers answering a `Result`.
+  val halved = fromResult(half)
+  show("result ok", ask(halved, "GET", "/half/8", [("n", "8")]))
+  show("result converted error", ask(halved, "GET", "/half/7", [("n", "7")]))
+  show("result param error", ask(halved, "GET", "/half/x", [("n", "x")]))
+  val inline = fromResult(r ->
+    val n = r.paramAs[int]("n")?
+    if n < 0 then return Err(Response.text(400, "negative"))
+    Ok(Response.text(200, s"${n * 2}")))
+  show("inline ok", ask(inline, "GET", "/inline/21", [("n", "21")]))
+  show("inline return", ask(inline, "GET", "/inline/-1", [("n", "-1")]))
+  show("inline param error", ask(inline, "GET", "/inline/2.5", [("n", "2.5")]))
+  show("fromResult", ask(fromResult(r -> Ok(Response.text(200, r.method))), "PUT", "/wrapped"))
+  show("result err", ask(fromResult(_ -> Err(Response.text(410, "gone"))), "DELETE", "/gone"))
+  show("result patch", ask(fromResult(_ -> Ok(Response.text(200, "patched"))), "PATCH", "/fine"))
+  // A handler whose middleware wraps a `fromResult` one: the middleware sees the converted answer.
+  show("result wrapped", ask(traced("outer", halved), "GET", "/half/7", [("n", "7")]))
+
   show("plainError", plainError(503))
 
   // A page's rendering of a status: the status given and its reason, whatever the page answered,
@@ -118,26 +103,6 @@ main()
   show("rendered", rendered(jsonError, 404))
   show("rendered status kept", rendered(wrongStatus, 500))
   show("rendered default", rendered(plainError, 410))
-
-  // A pattern's `*name` segment: a `*` and a name; a bare `*`, a `*` elsewhere and a `:name` are not.
-  println(
-    s"tails: ${["*path", "*p", "*é", "**", "*", "", "path", "a*b", "path*", ":name"].map(p -> s"`$p` ${isTail(p)}").mkString(", ")}"
-  )
-
-  // A group with no middleware, and an empty group.
-  show(
-    "bare group",
-    Router(
-      Route.group("/v1", [Route.get("/ping", _ -> Response.text(200, "pong"))])
-    ).handle(ServerRequest("GET", "/v1/ping"))
-  )
-  println(s"empty group: ${Route.group("/v1", []).length}")
-  // Wrapping twice puts the second outside.
-  val twice = Route.get("/t", _ -> Response.text(200, "t")).wrap(n -> traced("first", n)).wrap(n -> traced("second", n))
-  show("wrapped twice", twice.handler(ServerRequest("GET", "/t")))
-  println(
-    s"under: ${Route.get("/", _ -> Response.empty(204)).under("/p").pattern} ${Route.get("/q", _ -> Response.empty(204)).under("/p/:x").pattern}"
-  )
 
   // Typed parameters.
   typed("/t?n=42&b=true&s=caf%C3%A9")

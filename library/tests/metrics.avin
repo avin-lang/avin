@@ -4,16 +4,14 @@
 // overflow series, rendered last; numbers written as the format asks, infinities and `NaN` by name;
 // histogram buckets at, between, below and past their bounds, none at all, durations, negatives and
 // `NaN`; the bucket helpers; gauges read when rendered; families in the order made; many threads
-// counting at once, their totals exact; and the HTTP handler and route serving a registry.
+// counting at once, their totals exact; and a server's `ServerMetrics` sharing a registry.
 import avin.metrics
 
 import avin.metrics.{
   Counter, Registry, TextContentType, defaultBuckets, defaultMaxSeries, exponentialBuckets, linearBuckets, number
 }
 
-import avin.net.http.{
-  Metrics, MetricsContentType, Response, Route, Router, ServerRequest, methodLabel, metricsHandler, metricsRoute
-}
+import avin.net.http.{ServerMetrics, methodLabel}
 
 import avin.threads.{Atomic, spawn}
 import avin.time.{micros, millis, seconds}
@@ -306,29 +304,47 @@ threadsRacingSeries()
     if line.startsWith("race_total{") then sum += line.slice(line.indexOf("} ") + 2, line.byteLength).toReal()
   assertEq(sum, 800.0)
 
-@test("the HTTP handler and route answer a registry in the format's type; a Metrics shares a registry")
-httpServing()
+@test("a ServerMetrics shares a registry with a program's own families, its four made after them")
+serverMetricsShared()
   val r = Registry()
   val jobs = r.counter("jobs_total", "Jobs.")
   jobs.inc()
-  val m = Metrics(registry = r)
-  val router = Router([metricsRoute(r), metricsRoute(r, "/other"), Route.get("/a", _ -> Response.text(200, "a"))])
-  val answered = m.middleware(router.handle)(ServerRequest("GET", "/a"))
-  assertEq(answered.status, 200)
-  val shown = router.handle(ServerRequest("GET", "/metrics"))
-  assertEq(shown.status, 200)
-  assertEq(shown.header("Content-Type"), Some(MetricsContentType))
-  assertEq(MetricsContentType, TextContentType)
+  val sm = ServerMetrics(registry = r)
+  val f = sm.started("GET")
+  assertEq(sm.inFlight, long(1))
+  assertEq(f.finish(204), true)
+  assertEq(sm.inFlight, long(0))
+  assertEq(sm.render, r.render)
   assert(
-    shown.text.startsWith(
-      "# HELP jobs_total Jobs.\n# TYPE jobs_total counter\njobs_total 1\n# HELP http_requests_total"
+    r.render.startsWith(
+      "# HELP jobs_total Jobs.\n# TYPE jobs_total counter\njobs_total 1\n# HELP http_server_requests_total"
     )
   )
-  assert(shown.text.contains("http_requests_total{method=\"GET\",route=\"\",status=\"2xx\"} 1\n"))
-  assertEq(router.handle(ServerRequest("HEAD", "/other")).status, 200)
-  assertEq(metricsHandler(r)(ServerRequest("POST", "/x")).text, r.render)
-  assertEq(m.render, r.render)
-  assertEq(r.names, ["jobs_total", "http_requests_total", "http_request_duration_seconds", "http_requests_in_flight"])
+  assert(r.render.contains("http_server_requests_total{method=\"GET\",status=\"2xx\"} 1\n"))
+  assertEq(
+    r.names,
+    [
+      "jobs_total",
+      "http_server_requests_total",
+      "http_server_request_duration_seconds",
+      "http_server_requests_in_flight",
+      "http_server_rejected_total"
+    ]
+  )
+
+@test("a ServerMetrics takes buckets of its own, each counted into, a duration of a microsecond the least")
+serverMetricsBuckets()
+  val sm = ServerMetrics([micros(1), millis(5), seconds(1)])
+  assertEq(sm.buckets, [micros(1), millis(5), seconds(1)])
+  val f = sm.started("POST")
+  _ = f.finish(201)
+  val text = sm.render
+  val buckets = text.split("\n").filter(l -> l.startsWith("http_server_request_duration_seconds_bucket{"))
+  assertEq(buckets.length, 4)
+  assert(text.contains("http_server_request_duration_seconds_bucket{method=\"POST\",le=\"0.005\"}"))
+  assert(text.contains("http_server_request_duration_seconds_bucket{method=\"POST\",le=\"1\"}"))
+  assert(text.contains("http_server_request_duration_seconds_bucket{method=\"POST\",le=\"+Inf\"} 1\n"))
+  assert(text.contains("http_server_request_duration_seconds_count{method=\"POST\"} 1\n"))
 
 @test("a method is counted by its name where HTTP defines it, and as _other where it does not")
 methodLabels()
