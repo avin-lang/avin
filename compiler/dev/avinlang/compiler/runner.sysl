@@ -231,8 +231,35 @@ const TestTimeout: int = 60000
 filter_selects(filter: string, test: TestEntry, root: string) -> bool =
     filter == "" || test.name.contains(filter) || test.function.contains(filter) || shown_file(test.file, root).contains(filter)
 
-/** What `avin test` says, on standard error, of a filter that selects none of the program's tests. */
-no_test_matches(filter: string) -> string = s"avin: no test matches `$filter`"
+/** What `avin test` says, on standard error, of a filter that selects none of the program's tests.
+ * A filter spelled as a source file's name was most likely meant as a path to one that is not there,
+ * so the message says that no such file exists either. */
+no_test_matches(filter: string) -> string
+    val missing = (filter.ends_with(".avin") || filter.ends_with(".lavin")) && !exists(filter)
+    if missing then s"avin: no test matches `$filter`, and there is no file `$filter`" else s"avin: no test matches `$filter`"
+
+/** Whether `test` is in `within`, the absolute path of a file or directory of the program that
+ * `avin test` was named: in that file, or in a file at any depth under that directory. An empty
+ * `within` is the whole program. */
+within_selects(within: string, test: TestEntry) -> bool
+    if within == "" then return true
+    val file = absolute_path(test.file)
+    file == within || file.starts_with(within + "/")
+
+/** `within` as `avin test` names it in its report: its path from the program's directory `root`,
+ * ending in `/` for a directory. */
+shown_within(within: string, root: string) -> string
+    val base = absolute_path(root)
+    val shown = if within.starts_with(base + "/") then within[base.len + 1..] else within
+    if is_dir(within) then shown + "/" else shown
+
+/** What `avin test` says, on standard error, when the file or directory `shown` it was named holds
+ * none of the program's tests. */
+no_tests_within(shown: string) -> string = s"avin: $shown holds none of the program's tests"
+
+/** What `avin test` says, on standard error, of a filter that selects none of the tests in the file
+ * or directory `shown` it was named. */
+no_test_within_matches(shown: string, filter: string) -> string = s"avin: no test in $shown matches `$filter`"
 
 /** Runs the tests of `built` that `filter` selects (`filter_selects`), each once and in a process of
  * its own, so a test that traps stops only itself. The report goes through `say`: the
@@ -244,18 +271,31 @@ no_test_matches(filter: string) -> string = s"avin: no test matches `$filter`"
  *
  * A filter that selects no test is a mistake in the filter rather than a run that passed: nothing is
  * reported through `say`, `note` is told `NoTestMatches` with the filter, and the answer is 1. With
- * no filter, a program that has no tests runs none and answers 0. */
-run_tests(built: Built, root: string, filter: string, prefix: bool, say: string -> unit, note: string -> unit) -> int
+ * no filter, a program that has no tests runs none and answers 0.
+ *
+ * `within`, when not empty, is the absolute path of the file or directory of the program `avin test`
+ * was named, and only the tests in it run (`within_selects`), the filter choosing among those; the
+ * first line names it, `running 2 of 9 tests in tests/words.avin`. A `within` that holds no test, or
+ * whose tests the filter selects none of, is a mistake as a filter that selects nothing is. */
+run_tests(built: Built, root: string, filter: string, prefix: bool, say: string -> unit, note: string -> unit, within: string = "") -> int
     var selected: Buf[usize] = buf()
+    var inside = 0usize
     for i in 0..<built.tests.len()
+        if !within_selects(within, built.tests[i]) then continue
+        inside += 1
         if filter_selects(filter, built.tests[i], root) then selected.push(i)
     val total = built.tests.len()
     val count = selected.len()
+    val place = if within == "" then "" else shown_within(within, root)
+    if within != "" && inside == 0
+        note(no_tests_within(place))
+        return 1
     if filter != "" && count == 0
-        note(no_test_matches(filter))
+        note(if within == "" then no_test_matches(filter) else no_test_within_matches(place, filter))
         return 1
     val noun = if total == 1 then "test" else "tests"
-    say(if count == total then s"running $count $noun" else s"running $count of $total $noun")
+    if within != "" then say(s"running $count of $total $noun in $place")
+    else say(if count == total then s"running $count $noun" else s"running $count of $total $noun")
     var width = 0usize
     for i in selected
         if built.tests[i].name.len > width then width = built.tests[i].name.len

@@ -171,6 +171,22 @@ runs every test of that file ([tests](/spec/declarations/#tests)). A filter foun
 mistyped filter rather than a run that passed: `avin test` writes ``avin: no test matches `low bund` ``
 to standard error and exits with 1.
 
+Inside a package, naming one of its source files or directories runs only the tests in it. The whole
+package is built, its `tests` directory being one program with it, and the first line says what ran:
+
+```sh
+cd my-package
+avin test tests/clamp_tests.avin
+avin test tests/clamp_tests.avin "low bound"
+```
+
+```text
+running 2 of 14 tests in tests/clamp_tests.avin
+```
+
+A path inside the package that holds none of its source, such as `README.md`, is refused, and one
+whose files hold no test fails the run as a filter that matches nothing does.
+
 The report is written as the tests finish, at most twice a second, so a log read while the run is
 alive is current. SIGTERM or SIGINT writes out the rest at once, lists every test and build still in
 progress with the time it has taken, and exits with 143 or 130. `--prefix` puts each file's path and
