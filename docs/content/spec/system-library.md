@@ -4367,7 +4367,9 @@ main()
 **Error pages.** `type ErrorPage = @sendable (int) -> Response` renders the responses a server makes
 itself for an error status: `http.serve(…, errors)` every status of the table below, and a router a
 package provides its `404` and `405`. The status sent is the one given, whatever the page answered.
-`http.plainError`, the default, answers the status's reason phrase as plain text.
+`http.plainError`, the default, answers the status's reason phrase as plain text. A request may carry
+a page of its own, which renders in place of `errors` what the server answers for it once its handler
+runs (*A request's own error page*, below).
 `http.rendered(page, status)` is that rendering, the page's headers and body under `status` and its
 reason phrase, for code that answers an error status of its own as the server does.
 
@@ -4390,8 +4392,8 @@ down, a line to log, headers every answer carries, an error page of its own) reg
 observer before it calls the handler: `request.onFailed(observer: FailureObserver)`, where
 `FailureObserver` is `@sendable (RequestFailure, Response) -> Response`. Where the handling of that
 request traps, `serve` runs its observers, the last registered first, as the calls would have
-returned; each is given the failure and the response decided so far, the server's own `500` (its
-error page's) to begin with, and answers the response to send: the same, one made from it, or
+returned; each is given the failure and the response decided so far, the server's own `500` (the
+request's error page's, below, or else the server's) to begin with, and answers the response to send: the same, one made from it, or
 another. The server sends the last answer and closes the connection, and its metrics count the
 status sent. An outer observer sees what the inner ones answered, so a header it adds is on the
 response whatever an inner one replaced, and a response it replaces loses what the inner ones added.
@@ -4427,6 +4429,34 @@ handler's trap is, `avin: trap in Observing#9: …`, and the observers after it 
 as it stood. A request that registers nothing, under a server keeping no metrics, takes no lock and
 makes no allocation for them; a registration takes the server's lock once, and the request's
 answer once more.
+
+**A request's own error page.** `request.withErrorPage[T](page: ErrorPage, answer: () -> T) -> T`
+answers `answer()`, with `page` rendering the responses the server makes itself for that request
+while `answer` runs: the `500` of a trap in the handler chain, and the `413`, `408` or `400` that
+answers a streamed body whose read failed while it ran. A framework gives each part of its tree an
+error format of its own so: a part mounted with a JSON page answers through it whatever traps inside
+it, the middleware inside it included, which traps before any handler of its own runs.
+
+```text
+api(next: Handler) -> Handler = request ->
+  request.withErrorPage(status -> Response.json(status, s"{\"status\": $status}"), () -> next(request))
+```
+
+The page is in effect for the extent of the call. Calls nest, the innermost running winning, and the
+page in effect before is back once `answer` returns, so a trap after it, in a middleware outside, is
+rendered by the page in effect there, and one outside every call by the server's `errors`. A trap
+ends `answer` without returning, so the page it ran under is the one the server renders the `500`
+with. A body's failure is rendered by the page in effect when its read failed, though the server
+answers it once the handler is done; a body read outside every call, and every request the server
+refuses before its handler runs (a malformed request, a buffered body over `maxBodyBytes`, a slow
+head, a `503` while stopping), is rendered by `errors`. The failure observers run after the page:
+the first is given the page's `500`, and what the last answers is sent. A trap while a response
+streams comes once the chain has returned and its head is sent, so nothing is rendered: the
+connection is closed after what was written. Like a registration, the page is the request's,
+whichever copy the call is made on (`withValue`, `routed`), and a kept-alive connection's next
+request begins with none; for a request made without a server, `answer` runs as it is. A page is
+held where the request's observers are, so a call takes the server's lock as entering and as
+leaving it, and the request's answer once more.
 
 **The server's own metrics.** The server's counts are families of an
 [`avin.metrics`](#avinmetrics) `Registry`, so a program's own counters are served beside them.
