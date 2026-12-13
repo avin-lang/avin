@@ -15839,6 +15839,29 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-13 (branch `stdin-fairness`): **threads reading standard input at once share it
+  as the lock decides, and no share is promised to a reader of an input that ends within a few
+  milliseconds** ([system library](/spec/system-library/#standard-input),
+  [threads](/spec/threads/#synchronization)). The lock over standard input is the library's lock: a waiter is
+  overtaken for about a millisecond before it is handed the lock, and a lock is handed over at most
+  once a millisecond, so with three waiters the last may wait about three. Found by the stdio test
+  "four threads reading at once", which asserted every one of four threads read some of a
+  200,000-byte input and failed about once in twenty runs at both levels: timed, all four threads
+  were waiting within 0.2 ms, one read alone until the first hand-over at about 1.2 ms, and the
+  whole input was gone at about 2 ms, before the second or third hand-over was due; no collection
+  ran. The lock kept every promise its chapter makes, so the test changed: that test keeps every byte
+  once and no piece split, and two tests pin the promise itself, every thread reading an input that
+  pauses five times for 50 ms (each pause ends in a hand-over, and a thread served queues behind
+  those not yet served) and one of 4,000,000 bytes read at full speed. *Alternatives weighed*: a
+  shorter `LockFairAfter`, or no once-a-millisecond limit on hand-overs, for standard input's lock
+  (every hand-over is a parked thread to schedule, which is what the limit exists to bound, and a
+  shorter bound only moves the size of input a thread can miss); strict first-come order for
+  standard input (each read would wait for a parked thread to be scheduled, the cost the library's
+  lock was designed to avoid, for a share no program reading input from several threads can rely on
+  anyway, since how much input there is and how fast it comes are outside it). Review with the user:
+  only if a program wants readers of standard input served in turn, which a `Pool` or a channel fed
+  by one reader gives it.
+
 - Proposed 2026-12-13 (branch `new-exe-name`): **a package's default executable goes to
   `.avin/bin/<package>` under the package's root.** `avin build` without `-o` wrote a package's
   executable as `./<package>` in the working directory, which from inside a package `avin new` made
