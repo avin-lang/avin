@@ -1,0 +1,272 @@
+module avin.rt
+@tests
+
+import sh.sysl.gc
+import sysl.raw.ptr_cast
+import sysl.sync.*
+import sysl.threads.{Thread, spawn}
+import sysl.threads.yield_now as os_yield
+
+// Parallel marking: threads a collection's stop has parked mark beside the collector, and a
+// collection keeps exactly what it keeps marking alone.
+
+// A cell with two references, `next` at 0 and `other` at 8, then its number at 16.
+private struct PairLayout
+    header: Descriptor
+    offsets: [2]usize
+
+private var pair: PairLayout = PairLayout(descriptor(3, 24, 2), [0, 8])
+
+private struct Slot
+    frame: Frame
+    slot: *u8
+
+private push_slot(ctx: *Context, r: *Slot)
+    r.slot = null
+    r.frame.prev = ctx.top
+    ctx.top = &r.frame
+
+private pop_slot(ctx: *Context, r: *Slot)
+    ctx.top = r.frame.prev
+    r.slot = null
+
+// Builds a chain of `count` cells on `r`, numbered `count - 1` at its head down to 0, each one's
+// `other` the cell as far from the head of the chain at `shared` as it is from the tail of its own
+// (or null where there is none).
+private build_chain(ctx: *Context, r: *Slot, count: usize, shared: *u8, poll: bool)
+    var o = shared
+    for i in 0..<count
+        val p = allocate(ctx, &pair.header)
+        val refs: **u8 = ptr_cast(p)
+        refs[0] = r.slot
+        refs[1] = o
+        val words: *usize = ptr_cast(p)
+        words[2] = i
+        r.slot = p
+        if o != null
+            val next: **u8 = ptr_cast(o)
+            o = next[0]
+        if poll && requested.load(Relaxed) != 0 then safepoint(ctx)
+
+// Whether the chain at `head` holds `count` cells numbered `count - 1` down to 0, and each one's
+// `other` is null or the cell of a chain as long numbered `count - 1` less its own number.
+private chain_intact(head: *u8, count: usize) -> bool
+    var p = head
+    var n = count
+    while p != null
+        if n == 0 then return false
+        n -= 1
+        val words: *usize = ptr_cast(p)
+        if words[2] != n then return false
+        val refs: **u8 = ptr_cast(p)
+        val o = refs[1]
+        if o != null
+            val other: *usize = ptr_cast(o)
+            if other[2] + n != count - 1 then return false
+        p = refs[0]
+    n == 0
+
+private const Holders: usize = 4
+private const Length: usize = 40000
+
+// A thread that builds a chain pointing into the shared one, and then waits for collections as
+// `wait` says: at polls, or in tries for the heap lock.
+private struct Holder
+    root: Slot
+    shared: *u8
+    by_lock: bool
+    ready: Atomic[u32]
+    halt: Atomic[u32]
+    ok: bool
+
+private var holders: [4]Holder = [Holder(Slot(Frame(null, 1), null), null, false, Atomic(0), Atomic(0), false); 4]
+
+private hold(h: *Holder) -> unit
+    val ctx = thread_attach()
+    push_slot(ctx, &h.root)
+    build_chain(ctx, &h.root, Length, h.shared, true)
+    h.ready.store(1)
+    while h.halt.load() == 0
+        if h.by_lock
+            lock_heap(ctx)
+            heap_lock.unlock()
+        elif requested.load(Relaxed) != 0
+            safepoint(ctx)
+    h.ok = chain_intact(h.root.slot, Length)
+    pop_slot(ctx, &h.root)
+    thread_detach(ctx)
+
+private var shared_root: Slot = Slot(Frame(null, 1), null)
+
+// Starts the holders around a shared chain rooted on `me`, runs `rounds` collections from `me` with
+// `n` markers, and answers how many of them a helper joined, checking after each that exactly the
+// chains are live. Ends with the holders joined and the heap empty.
+private collections_helped(me: *Context, n: usize, rounds: usize, by_lock: bool) -> usize
+    push_slot(me, &shared_root)
+    build_chain(me, &shared_root, Length, null, false)
+    var threads: [4]Option[Thread] = [None; 4]
+    for i in 0..<Holders
+        holders[i] = Holder(Slot(Frame(null, 1), null), shared_root.slot, by_lock, Atomic(0), Atomic(0), false)
+        threads[i] = spawn(&hold, &holders[i])
+    // The holders' allocations collect, which waits for this thread at a poll.
+    for i in 0..<Holders
+        while holders[i].ready.load() == 0
+            if requested.load(Relaxed) != 0 then safepoint(me)
+            _ = os_yield()
+    val saved = markers
+    markers = n
+    val before = helped_marks
+    for _ in 0..<rounds
+        collect(me)
+        assert_eq(gc.live(&space), (Holders + 1) * Length)
+        if n == 1
+            assert_eq(gc.markers_joined(&space), 0usize)
+        else
+            assert(gc.markers_joined(&space) <= n)
+    val helped = helped_marks - before
+    markers = saved
+    for i in 0..<Holders
+        holders[i].halt.store(1)
+    enter_safe(me)
+    for i in 0..<Holders
+        threads[i] match
+            Some(t) -> assert(t.join())
+            None -> assert(false, "a holder did not start")
+    leave_safe(me)
+    for i in 0..<Holders
+        assert(holders[i].ok, "a holder's chain lost cells")
+    assert(chain_intact(shared_root.slot, Length))
+    pop_slot(me, &shared_root)
+    collect(me)
+    assert_eq(gc.live(&space), 0usize)
+    helped
+
+@test("threads parked at polls help mark a collection, which keeps exactly every chain")
+parked_threads_help_mark()
+    val me = thread_attach()
+    assert(collections_helped(me, 5, 20, false) > 0)
+    thread_detach(me)
+
+@test("with one marker nobody helps, and the collection keeps exactly what it does with several")
+one_marker_marks_alone()
+    val me = thread_attach()
+    assert_eq(collections_helped(me, 1, 10, false), 0usize)
+    thread_detach(me)
+
+@test("with two markers one parked thread helps at most, and every chain is kept")
+two_markers()
+    val me = thread_attach()
+    assert(collections_helped(me, 2, 20, false) > 0)
+    thread_detach(me)
+
+@test("threads that find the heap lock held by a collection help mark it while they wait for the lock")
+heap_lock_waiters_help_mark()
+    val me = thread_attach()
+    assert(collections_helped(me, 5, 40, true) > 0)
+    thread_detach(me)
+
+@test("a collection with nobody stopped marks alone whatever the markers")
+nobody_stopped_marks_alone()
+    val me = thread_attach()
+    push_slot(me, &shared_root)
+    build_chain(me, &shared_root, 1000, null, false)
+    val saved = markers
+    markers = 8
+    val before = helped_marks
+    collect(me)
+    assert_eq(gc.markers_joined(&space), 0usize)
+    assert_eq(helped_marks, before)
+    assert_eq(gc.live(&space), 1000usize)
+    markers = saved
+    pop_slot(me, &shared_root)
+    collect(me)
+    assert_eq(gc.live(&space), 0usize)
+    thread_detach(me)
+
+// A thread that allocates a chain under stress, every allocation collecting, polling between them.
+private struct Builder
+    root: Slot
+    ok: bool
+
+private var builders: [4]Builder = [Builder(Slot(Frame(null, 1), null), false); 4]
+private var builders_attached: Atomic[u32] = Atomic(0)
+
+private build_under_stress(b: *Builder) -> unit
+    val ctx = thread_attach()
+    push_slot(ctx, &b.root)
+    _ = builders_attached.add(1)
+    while builders_attached.load() < u32(Holders)
+        if requested.load(Relaxed) != 0 then safepoint(ctx)
+    build_chain(ctx, &b.root, 1500, null, true)
+    collect(ctx)
+    b.ok = chain_intact(b.root.slot, 1500)
+    pop_slot(ctx, &b.root)
+    thread_detach(ctx)
+
+private stress_with_markers(n: usize)
+    val saved = markers
+    markers = n
+    stress = true
+    builders_attached.store(0)
+    var threads: [4]Option[Thread] = [None; 4]
+    for i in 0..<Holders
+        builders[i] = Builder(Slot(Frame(null, 1), null), false)
+        threads[i] = spawn(&build_under_stress, &builders[i])
+    for i in 0..<Holders
+        threads[i] match
+            Some(t) -> assert(t.join())
+            None -> assert(false, "a builder did not start")
+        assert(builders[i].ok, "a builder's chain lost cells")
+    stress = false
+    markers = saved
+    collect_now()
+    assert_eq(gc.live(&space), 0usize)
+
+@test("threads allocating under stress keep every cell with parallel marking on")
+stress_parallel()
+    stress_with_markers(5)
+
+@test("threads allocating under stress keep every cell with parallel marking off")
+stress_alone()
+    stress_with_markers(1)
+
+@test("a thread with little stack left below it does not take up a call to mark")
+little_stack_does_not_help()
+    val saved = stack_guard_low()
+    use_stack_guard(ptr_cast(usize(stack_here()) - 1024))
+    assert(!room_to_assist())
+    use_stack_guard(ptr_cast(usize(stack_here()) - 1048576))
+    assert(room_to_assist())
+    use_stack_guard(null)
+    assert(room_to_assist())
+    use_stack_guard(saved)
+
+@test("AVIN_GC_MARKERS unset, 0 or not a number is eight or the processors, and never more than the processors or the most")
+markers_settings()
+    assert_eq(markers_setting_of(None, 18), DefaultMarkers)
+    assert_eq(DefaultMarkers, 8usize)
+    assert_eq(markers_setting_of(None, 4), 4usize)
+    assert_eq(markers_setting_of(None, 1), 1usize)
+    assert_eq(markers_setting_of(None, 0), 1usize)
+    assert_eq(markers_setting_of(Some(""), 18), 8usize)
+    assert_eq(markers_setting_of(Some("0"), 18), 8usize)
+    assert_eq(markers_setting_of(Some("many"), 18), 8usize)
+    assert_eq(markers_setting_of(Some("-2"), 18), 8usize)
+    assert_eq(markers_setting_of(Some("0"), 2), 2usize)
+    assert_eq(markers_setting_of(Some("1"), 18), 1usize)
+    assert_eq(markers_setting_of(Some("2"), 18), 2usize)
+    assert_eq(markers_setting_of(Some("12"), 18), 12usize)
+    assert_eq(markers_setting_of(Some("18"), 18), 18usize)
+    assert_eq(markers_setting_of(Some("19"), 18), 18usize)
+    assert_eq(markers_setting_of(Some("1"), 1), 1usize)
+    assert_eq(markers_setting_of(Some("5"), 1), 1usize)
+    assert_eq(markers_setting_of(Some("200"), 256), MostMarkers)
+    assert_eq(markers_setting_of(None, 256), 8usize)
+    assert_eq(MostMarkers, 64usize)
+
+@test("the markers of this run are within the processors and the most")
+markers_of_this_run()
+    assert(markers >= 1)
+    assert(markers <= usize(processors()))
+    assert(markers <= MostMarkers)
+    assert_eq(gc_markers(), long(markers))

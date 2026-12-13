@@ -506,6 +506,94 @@ private var resumed: Condvar = Condvar.new()
  * never does. */
 var stops: usize = 0
 
+// Parallel marking. A collection's mark is shared by the threads its stop has parked: the collector
+// greys the roots, the collector's wake hook asks up to `markers - 1` parked threads to help, and each
+// one that answers calls `gc.assist` from its wait at the safepoint, marking until the mark is done.
+// A thread that is safe in a blocking call, or a worker with nothing to run, sleeps elsewhere and is
+// not asked; a collection with no thread parked marks on the collector alone, as it always has. The
+// sweep, the weak passes and finalizers stay on the collector.
+
+/** The most threads that may mark one collection: the collector and its helpers. */
+const MostMarkers: usize = 64
+/** How many threads mark a collection when `AVIN_GC_MARKERS` does not say, where the machine has as
+ * many processors. Past eight a mark gains little and every helper is a thread taken from the program
+ * for the length of the stop. */
+const DefaultMarkers: usize = 8
+
+/** The markers for an `AVIN_GC_MARKERS` of `text` on a machine of `processors` processors: never more
+ * than the processors, since a marker spins while it waits for work, nor than `MostMarkers`. Unset, 0
+ * or not a number is `DefaultMarkers`, held to the same bounds; 1 marks on the collector alone. */
+markers_setting_of(text: Option[string], processors: usize) -> usize
+    val most = if processors < 1 then 1 elif processors < MostMarkers then processors else MostMarkers
+    val fallback = if most < DefaultMarkers then most else DefaultMarkers
+    val n = text match
+        Some(t) -> setting_number(t, fallback)
+        None -> fallback
+    if n == 0 then fallback elif n > most then most else n
+
+/** `AVIN_GC_MARKERS`: how many threads may mark one collection. */
+var markers: usize = markers_setting_of(env.get("AVIN_GC_MARKERS"), usize(processors()))
+
+/** The collector's state for each marking thread, which `gc.mark_in_parallel` is handed. */
+private var marker_slots: [MostMarkers]gc.Marker = [gc.marker(); MostMarkers]
+
+/** Under `world`: how many more parked threads the open mark asks to help, and how many are inside
+ * `gc.assist` now. The collector lets the world go only once the second is zero. */
+private var assists_wanted: usize = 0
+private var assisting: usize = 0
+
+/** How many collections a helper has joined the mark of. */
+var helped_marks: usize = 0
+
+/** How many threads may mark one collection, for a program's own tests. */
+gc_markers() -> long = long(markers)
+
+/** How many collections so far had a parked thread help mark, for a program's own tests. A running
+ * thread reads it between collections, since none runs while a collection is in progress. */
+gc_helped_marks() -> long = long(helped_marks)
+
+/** How much stack a parked thread must have left to mark: a marker's frames and a tracer's are a few
+ * hundred bytes, and a thread parked deep in a recursion keeps the rest for its own code. */
+private const AssistStack: usize = 16384
+
+/** The collector's wake hook: asks up to `n` parked threads to call `gc.assist`. It returns at once;
+ * the collector marks too, and `gc.collect` waits for every helper that joined. The heap the helpers
+ * mark is `space` itself, never the borrowed `h`. */
+private wake_markers(h: *gc.Heap, n: usize)
+    world.lock_raw()
+    assists_wanted = n
+    resumed.notify_all()
+    world.unlock_raw()
+
+/** After `gc.collect`: asks for no more helpers, and waits until every thread that took up the call
+ * has come back out of `gc.assist`, which the world may not resume before. */
+private close_assists()
+    world.lock_raw()
+    assists_wanted = 0
+    while assisting != 0
+        parked.wait(&world)
+    world.unlock_raw()
+
+/** Whether the calling thread's stack has room for a marker's frames below where it is now. */
+room_to_assist() -> bool
+    val low = stack_guard_low()
+    low == null || usize(stack_here()) > usize(low) + AssistStack
+
+/** Holding `world`, with the calling thread's context safe: waits until the `Stop` bit is lowered,
+ * marking for the collection meanwhile whenever its mark asks for a helper. */
+private wait_out_stop()
+    while stop_requested()
+        if assists_wanted > 0 && room_to_assist()
+            assists_wanted -= 1
+            assisting += 1
+            world.unlock_raw()
+            gc.assist(&space)
+            world.lock_raw()
+            assisting -= 1
+            if assisting == 0 then parked.notify_all()
+        else
+            resumed.wait(&world)
+
 /** Marks `c` safe for a call that may wait: its frames hold every reference its thread still needs,
  * and the thread touches no reference until it calls `leave_safe`. A blocking call is made between
  * the two, so a thread that waits does not hold up a collection; on a worker of the scheduler the
@@ -549,8 +637,7 @@ mark_running(c: *Context)
         c.state.store(Safe)
         world.lock_raw()
         parked.notify_all()
-        while stop_requested()
-            resumed.wait(&world)
+        wait_out_stop()
         world.unlock_raw()
 
 /** Answers a raised `requested` from a poll, with the calling thread's frames consistent: parks the
@@ -571,10 +658,16 @@ safepoint_cancellable(c: *Context)
     cancel_at_poll(c)
 
 /** Takes the heap lock for `c`'s thread, safe while it waits, since the holder may be collecting.
- * Once it holds the lock no collection is in progress, so `mark_running` returns at once. */
+ * Once it holds the lock no collection is in progress, so `mark_running` returns at once. A thread
+ * that finds a collection's stop already raised waits it out where it can help mark, and only then
+ * sleeps for the lock. */
 lock_heap(c: *Context)
     if try_heap_briefly() then return
     mark_safe(c)
+    if stop_requested()
+        world.lock_raw()
+        wait_out_stop()
+        world.unlock_raw()
     heap_lock.lock()
     mark_running(c)
 
@@ -743,7 +836,12 @@ collect_now()
         gc.retire(&space, &k.chunk)
         k = k.next
     choose_release()
+    // Only a stop parks threads that could help: with nobody stopped the mark stays on this thread,
+    // with plain stores for its mark bits.
+    gc.mark_in_parallel(&space, &marker_slots[0], if stop_requested() then markers else 1, &wake_markers)
     gc.collect(&space, &roots)
+    close_assists()
+    if gc.markers_joined(&space) > 1 then helped_marks += 1
     collections += 1
     val live = gc.live_size(&space)
     settled = live
