@@ -201,11 +201,14 @@ struct Carrier
      * a thread holding the scheduler's lock while the worker is listed asleep. */
     records: *Lwt
     record_count: usize
+    /** How many bytes of objects the contexts running on the carrier have allocated, headers not
+     * counted; only the running context adds to it. */
+    allocated: usize
 
 /** A carrier holding no chunk, for an attached thread or, with `worker`, for a worker of the
  * scheduler. It keeps itself alive until `me` is cleared. */
 new_carrier(worker: bool) -> *Carrier
-    val k: &Carrier = Carrier(gc.chunk(), null, None, worker, fiber.Context.new(), AfterNothing, null, null, 0, null, Atomic(0), Atomic(0), Atomic(0), 0, false, Atomic(0), Atomic(0), null, null, [], false, [0usize; 256], Atomic(0), Atomic(0), Atomic(0), false, 0, false, null, false, Condvar.new(), 0, buf(), null, 0)
+    val k: &Carrier = Carrier(gc.chunk(), null, None, worker, fiber.Context.new(), AfterNothing, null, null, 0, null, Atomic(0), Atomic(0), Atomic(0), 0, false, Atomic(0), Atomic(0), null, null, [], false, [0usize; 256], Atomic(0), Atomic(0), Atomic(0), false, 0, false, null, false, Condvar.new(), 0, buf(), null, 0, 0)
     k.me = Some(k)
     ptr_cast(&*k)
 
@@ -784,6 +787,7 @@ detach(c: *Context)
     if carrier != null
         gc.retire(&space, &carrier.chunk)
         unlink_carrier(carrier)
+        retired_allocated += carrier.allocated
     heap_lock.unlock()
     if carrier != null then carrier.me = None
 
@@ -949,6 +953,7 @@ allocate(ctx: *Context, d: *Descriptor) -> *u8 = allocate_sized(ctx, d, d.size)
  * safe. `ctx` is the allocating thread's. */
 allocate_sized(ctx: *Context, d: *Descriptor, size: usize) -> *u8
     ctx.allocated += size
+    ctx.carrier.allocated += size
     if !stress
         val p = gc.chunk_alloc(&ctx.carrier.chunk, size, &d.kind)
         if p != null then return p
@@ -975,6 +980,30 @@ keep_delayed(ctx: *Context, p: *u8) -> *u8
  * the difference across a stretch of code is what that code allocated, which tests of the library's
  * allocation read. */
 allocated_bytes() -> long = if current_context == null then 0 else long(current_context.allocated)
+
+/** What the carriers of detached threads had allocated, under the heap lock. */
+private var retired_allocated: usize = 0
+
+/** How many bytes of objects every thread of the program has allocated since it began, headers not
+ * counted: the difference across a stretch of time is what the whole program allocated in it, every
+ * lightweight thread included, which tests of a server's allocation per request read. A thread
+ * running meanwhile may have added an allocation more or less. */
+total_allocated_bytes() -> long
+    val c = current_context
+    if c == null then return 0
+    lock_heap(c)
+    val total = allocated_everywhere()
+    heap_lock.unlock()
+    long(total)
+
+/** Under the heap lock: what every carrier, attached or detached, has had allocated from it. */
+allocated_everywhere() -> usize
+    var total = retired_allocated
+    var k = carriers
+    while k != null
+        total += k.allocated
+        k = k.next
+    total
 
 /** Collects now, stopping every other thread for it, and answers how many bytes of objects are still
  * live: what a test of the library's lifetimes reads before and after letting objects go, to see that

@@ -14956,6 +14956,47 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   budget alone (gives back pages a raised steady heap takes straight back). Review with the user:
   the quarter, which decides how fast a growing heap may be raised.
 
+- Settled on the user's delegation 2026-12-13 (branch `http-alloc`): **the HTTP server allocates
+  about a seventh of what it did per request, with every public API and every byte on the wire as
+  before.** Measured with a new runtime count, `avin.rt.total_allocated_bytes` (every carrier's
+  allocation, a detached thread's kept, object sizes without headers; read under the heap lock, for
+  tests), on a kept-alive hello-world connection: 15.6 KB per request before, 2.3 KB after (a query
+  and escaped path 17.1 → 3.7 KB, twenty headers and a body 26.6 → 5.9 KB, a routed request with a
+  parameter 20.3 → 2.8 KB). Where it went, largest first: the request target was read three times,
+  each a full `Url.parse` of `"http://h" + target` (the `readRequest` check, then the head and the
+  final request each reading it again in `ServerRequest`'s constructor) at ~2.2 KB a time, and every
+  copy middleware or a router made read it again. A request now carries its read target in a
+  private constructor field that `copy` passes on, a request with no body is its head (no second
+  request is made), and a target that is a path of only the characters RFC 3986 lets a path hold as
+  they are, with an optional query, is split into its parts without a `Url` being parsed (any `%`,
+  `#` or character beyond ASCII goes the full way, which gives the same parts). `Url`'s component
+  decoding returns the text itself where it holds no escape (and, for forms, no `+`) instead of
+  building it again byte by byte with a second buffer of offsets. `string.equalsIgnoreCase` made
+  two lower-case copies on every call (and the server calls it for every header against every name
+  it looks for): ASCII text is now compared byte by byte, anything beyond ASCII still through
+  `toLower`. `string.indexOf(c)` made a string of `c`; an ASCII `c` is now found by its byte, which
+  also made `isTokenChar` allocate nothing. A request line is cut at its two spaces instead of
+  `split`, with `GET`, `/` and `HTTP/1.1` answered as constants; a line read within one piece is
+  made from that piece instead of a byte-at-a-time buffer; a header value is trimmed by one slice;
+  `Host` and `Transfer-Encoding` are counted as the headers are read, `Content-Length`s compared
+  without a filtered and mapped vector, `Connection` options found in place without lowering and
+  splitting the value, and header lookups go by index, making no iterator. The response's head and
+  a body of up to 16 KB are laid out in one array measured first and then filled (a larger body is
+  written after the head, uncopied), instead of a `StringWriter`, a string, its bytes through a
+  closure per byte, a buffer and a final copy. In the core library, `Buffer.toVector` of fewer than
+  32 elements is the one leaf the assembler would have made, and a vector builder's first leaf
+  starts at 4 slots and doubles to 32 rather than taking 32 at once. What is left per hello-world
+  request: ~940 bytes in the `select` of the idle wait (its wait object with a waiter per arm, the
+  arm objects, the varargs and the draw order), the request's own strings, headers vector and
+  object, the handler's response, and the head array. Alternatives weighed: reusing one select
+  object per connection (a change to `avin.threads`' select, not the server's, left for that
+  library); reading the head into one string and slicing every part from it (fewer objects still,
+  but a second path for heads that are not UTF-8); interning common header names. The chunk
+  accounting the `accept-burst` entry names is not an overcharge per request: a carrier's chunk is
+  charged whole when claimed and its unused tail refunded when it is retired, so the budget's view
+  runs ahead by at most the unused tails of the chunks held at the moment (under 256 KB a carrier),
+  once a cycle; left as it is.
+
 - Settled on the user's delegation 2026-11-16 (branch `read-alloc`): **a stream's `read(max)`
   allocates what it answers, not `max`.** A TCP, Unix or split socket read receives into a buffer
   the runtime keeps per operating system thread (on its carrier), grown to the largest read asked
