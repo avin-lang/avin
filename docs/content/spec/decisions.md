@@ -16053,6 +16053,42 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-13 (branch `request-error-page`): **a request carries its own error page for the
+  extent of a call: `request.withErrorPage[T](page: ErrorPage, answer: () -> T) -> T`.** Asked for by
+  turbine, which gives each router subtree its own error format: a middleware inside a subtree that
+  traps before its handler got the server's `500`, rendered by the server-wide `errors` (the root's
+  format), since nothing turbine registers ran first. While `answer` runs, `page` renders what the
+  server answers itself for the request: a trap's `500`, and the `413`/`408`/`400` of a streamed body
+  whose read failed while it ran (captured when the read fails, though answered after the handler).
+  Decided with it:
+  - **Scoped, not set.** The page is in effect while the call runs; calls nest, the innermost running
+    wins, and the page before is back when `answer` returns. A trap never returns, so the page in
+    effect at the trap is exactly the innermost call the trap is inside, and a trap in a middleware
+    outside, after the inner call has returned, is rendered by its own part's page, not the inner
+    one's. Alternatives weighed: a copy method `withErrorPage(page) -> ServerRequest`, as turbine
+    suggested. The server only sees the request it read, not the copy in hand at the trap. So a copy
+    method would have to record the page on the request's shared watch as a side effect, and "the
+    latest set wins" by time renders an outer middleware's trap after an inner subtree returned with
+    the inner subtree's format. A copy whose `with` name hides a side effect also reads wrongly beside
+    the class's pure `with…` copies. A unit-returning `setErrorPage` has the same latest-by-time
+    flaw. The scoped call is the shape of `Mutex.with`.
+  - **What it covers**: only what the server renders after the handler chain began, for that
+    request. Requests refused before the handler runs (malformed, a buffered body over
+    `maxBodyBytes`, slow headers, `503` while stopping) are rendered by `errors`: no handler code has
+    run to give a page. A trap while a response streams renders nothing (the head is sent).
+  - **Precedence**: the request's page over the server's `errors`; the failure observers run after
+    it, starting from the page's `500`, so an observer's answer still wins.
+  - **The channel**: the per-connection watch that `onFailed` already uses, carried among the
+    request's values, so every copy reaches it; the page is held with the observers in the server's
+    `Answering` table, which the failed hook reads. A call takes the server's lock entering and
+    leaving it, and a request that never calls it costs nothing.
+  - The page runs in the failed hook as the server's `errors` always has, with no actor around it.
+    So a page that traps there is no more contained than a trapping `errors`. Review with the user:
+    whether page rendering should run in an actor as observers do.
+  Found while building it, in train-0054's merge of `http-alloc` with `request-failed`, and fixed
+  here: a request with no body was its head without the connection's values, so `onFailed` on any
+  bodiless request (every GET) registered nothing, and `tests/run/http_request_failed.avin` failed.
+  Tests: `tests/run/http_request_error_page.avin`.
 - Proposed 2026-12-13 (branch `gc-parallel`): **a collection's mark is shared by the threads its
   stop has parked, up to `AVIN_GC_MARKERS`; the default is one marker until gc marks a chain-shaped
   heap no slower in parallel, and eight or the processors where there are fewer after that.**
