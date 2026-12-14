@@ -985,7 +985,9 @@ so a program reading a terminal sees each line as it is entered.
 iterator and `readAll` each take what they read in one step: a line goes whole to exactly one reader,
 never split between two or given to both, and a reader that finds the input ended gets `None`. A
 lightweight thread waiting for its turn, or for the input itself, parks and leaves its worker to the
-others. An iterator over standard input takes the line (or character) `hasNext` answers for and keeps
+others. Turns are taken as at a [mutex](/spec/threads/#synchronization): no reader is overtaken for
+more than about a millisecond once it is first in line, and none is promised a share of input that
+is all read within a few milliseconds. An iterator over standard input takes the line (or character) `hasNext` answers for and keeps
 it for `next`, so a `true` from `hasNext` is never undone by another thread; a `readLine` after
 `hasNext` reads the line after the one the iterator holds.
 
@@ -3683,7 +3685,7 @@ the system, so what a read answers is what the socket has.
 | --- | --- |
 | `data TcpOptions(noDelay = false, keepAlive: Option[KeepAlive] = None, sendBuffer = 0, receiveBuffer = 0)` | A connection's options. A buffer size of zero leaves the system's own. |
 | `data KeepAlive(idle = seconds(60), interval = seconds(10), count = 6)` | Probing an idle connection (`SO_KEEPALIVE`): the first probe after `idle` with nothing received, the next every `interval`, and `count` unanswered ones end the connection, its next read or write failing. |
-| `data ListenOptions(backlog = 128, reuseAddress = true, reusePort = false, connections = TcpOptions())` | A listener's options. |
+| `data ListenOptions(backlog = 65535, reuseAddress = true, reusePort = false, connections = TcpOptions())` | A listener's options. |
 | `s.setNoDelay(on: bool)`, `s.noDelay() -> Result[bool, IoError]` | Sending each write at once (`TCP_NODELAY`) rather than holding a small one back to join the next. |
 | `s.setKeepAlive(k: Option[KeepAlive])`, `s.keepAlive() -> Result[Option[KeepAlive], IoError]` | Probing while idle, or not for `None`; read back in whole seconds. |
 | `s.setSendBuffer(bytes: int)`, `s.sendBuffer() -> Result[int, IoError]` | The send buffer asked for, and the size the system gave. |
@@ -3706,7 +3708,9 @@ the system, so what a read answers is what the socket has.
   (`SO_REUSEPORT`) lets several listeners, in one program or several, bind the same address and
   port, each of them setting it, the system sharing the connections among them; one that does not
   set it is refused the port. **`backlog`** is how many connections the system queues before they
-  are accepted, lowered to the platform's own limit where it is larger; less than one traps.
+  are accepted, lowered to the platform's own limit where it is larger, so the default of 65535 is
+  as many as the system allows (`net.core.somaxconn` on Linux, `kern.ipc.somaxconn` on macOS) and a
+  burst of connections waits for the acceptor rather than being dropped; less than one traps.
 - Options no socket can be given trap before anything is looked up. A closed or split connection,
   and a closed listener, answers each option's read and change with an error.
 
@@ -3735,8 +3739,8 @@ safe for the collector, as TCP's are.
 | Function | Meaning |
 | --- | --- |
 | `UnixStream.connect(path: string) -> Result[UnixStream, IoError]` | A connection to the program listening at `path`; a path with nothing at it is `NotFound`, and a socket file nobody listens on any more is `ConnectionRefused`. |
-| `UnixListener.bind(path: string, backlog = 128) -> Result[UnixListener, IoError]` | Listens at `path`, which must name nothing yet: a path already holding anything is `AlreadyExists`. The system queues up to `backlog` connections, lowered to its own limit; less than one traps. |
-| `UnixListener.bindReplacing(path: string, backlog = 128) -> Result[UnixListener, IoError]` | As `bind`, but a socket file left behind by a program that is gone (a connection to it is refused) is removed first. A live listener's path and anything that is not a socket file is `AlreadyExists` and untouched. |
+| `UnixListener.bind(path: string, backlog = 65535) -> Result[UnixListener, IoError]` | Listens at `path`, which must name nothing yet: a path already holding anything is `AlreadyExists`. The system queues up to `backlog` connections, lowered to its own limit; less than one traps. |
+| `UnixListener.bindReplacing(path: string, backlog = 65535) -> Result[UnixListener, IoError]` | As `bind`, but a socket file left behind by a program that is gone (a connection to it is refused) is removed first. A live listener's path and anything that is not a socket file is `AlreadyExists` and untouched. |
 | `s.peerCredentials() -> Result[PeerCredentials, IoError]` | Who is at the other end, as the system vouches for it: `data PeerCredentials(user: long, group: long, process: Option[long])`, the ids `process.userId()` and `process.groupId()` answer and the peer's process id, `None` where the system does not say. How a server learns which user of the machine talks to it, with no password; a closed or split connection answers an error. |
 | `l.path() -> string` | The path it listens at. |
 | `l.accept() -> Result[UnixStream, IoError]` | Waits for the next connection. |
@@ -4076,7 +4080,7 @@ main()
 | Member | Meaning |
 | --- | --- |
 | `TcpServer.start(host, port, serve: @sendable (TcpStream, TcpServer) -> unit, maxConnections = 1024, timeout = Duration.Zero, failed: @sendable (TcpStream) -> unit = _ -> (), listen = ListenOptions()) -> Result[TcpServer, IoError]` | Listens as `TcpListener.bind` does with the [options](#socket-options) `listen`, and serves each connection by `serve`, given the connection and the server. |
-| `TcpServer.startUnix(path, serve: @sendable (UnixStream, TcpServer) -> unit, maxConnections = 1024, timeout = Duration.Zero, failed: @sendable (UnixStream) -> unit = _ -> (), backlog = 128, replacing = false) -> Result[TcpServer, IoError]` | Listens at a Unix socket as `UnixListener.bind` does with `backlog`, or `bindReplacing` where `replacing`, and serves each connection as `start` does. The socket file stays once it stops. |
+| `TcpServer.startUnix(path, serve: @sendable (UnixStream, TcpServer) -> unit, maxConnections = 1024, timeout = Duration.Zero, failed: @sendable (UnixStream) -> unit = _ -> (), backlog = 65535, replacing = false) -> Result[TcpServer, IoError]` | Listens at a Unix socket as `UnixListener.bind` does with `backlog`, or `bindReplacing` where `replacing`, and serves each connection as `start` does. The socket file stays once it stops. |
 | `trait Listener[S: ByteStream]: Sendable, io.Close` | What a server accepts from, with `accept() -> Result[S, IoError]`, which waits for the next connection, and `acceptReady() -> Result[Option[S], IoError]`, which answers the next one where it is already queued and `None` where there is none, never waiting: `TcpListener` is a `Listener[TcpStream]`, `UnixListener` a `Listener[UnixStream]`. |
 | `s.port() -> int` | The port it listens on, the one the platform chose for port 0; zero for a Unix socket's. |
 | `s.connections() -> int` | How many connections it holds now. |
@@ -4165,7 +4169,7 @@ each connection's `noDelay` on, since a response is written in pieces a client w
 WebSocket above all, which no idle timeout ends, is found out within two minutes. A server behind a
 proxy on the same machine serves at a Unix socket with **`http.serveUnix(path, handler, …)`**, which
 takes every parameter of `serve` but `host`, `port`, `tls`, `handshakeTimeout` and `listen`, and
-`backlog = 128` and `replacing = false` as `TcpServer.startUnix` does; its requests' `remote` is
+`backlog = 65535` and `replacing = false` as `TcpServer.startUnix` does; its requests' `remote` is
 `None`. **Each
 response carries a `Date` header** (RFC 9110 section 6.6.1), the time it is sent as an IMF-fixdate
 (`Sun, 06 Nov 1994 08:49:37 GMT`, as `Instant.toHttpDate()` writes it), on every status: a
@@ -4190,8 +4194,9 @@ one, a `maxBodyBytes` less than zero or a negative `requestTimeout`, `headerTime
 `handshakeTimeout` traps.
 A server taking bodies larger than the default `maxBodyBytes` from slow clients raises
 `requestTimeout` with it. The
-wait for a connection's next request, its first among them, is made through `idle`, so a shutdown
-closes a connection waiting there at once, unanswered; a request already being read or answered
+wait for a connection's next request, its first among them, is a `select` on the connection's own
+thread with an arm on `stopped()`, so it costs no thread of its own and a shutdown closes a
+connection waiting there at once, unanswered; a request already being read or answered
 finishes, its response saying `Connection: close`, and a request read once the server is stopping
 is answered `503`.
 
@@ -4362,7 +4367,9 @@ main()
 **Error pages.** `type ErrorPage = @sendable (int) -> Response` renders the responses a server makes
 itself for an error status: `http.serve(…, errors)` every status of the table below, and a router a
 package provides its `404` and `405`. The status sent is the one given, whatever the page answered.
-`http.plainError`, the default, answers the status's reason phrase as plain text.
+`http.plainError`, the default, answers the status's reason phrase as plain text. A request may carry
+a page of its own, which renders in place of `errors` what the server answers for it once its handler
+runs (*A request's own error page*, below).
 `http.rendered(page, status)` is that rendering, the page's headers and body under `status` and its
 reason phrase, for code that answers an error status of its own as the server does.
 
@@ -4385,8 +4392,8 @@ down, a line to log, headers every answer carries, an error page of its own) reg
 observer before it calls the handler: `request.onFailed(observer: FailureObserver)`, where
 `FailureObserver` is `@sendable (RequestFailure, Response) -> Response`. Where the handling of that
 request traps, `serve` runs its observers, the last registered first, as the calls would have
-returned; each is given the failure and the response decided so far, the server's own `500` (its
-error page's) to begin with, and answers the response to send: the same, one made from it, or
+returned; each is given the failure and the response decided so far, the server's own `500` (the
+request's error page's, below, or else the server's) to begin with, and answers the response to send: the same, one made from it, or
 another. The server sends the last answer and closes the connection, and its metrics count the
 status sent. An outer observer sees what the inner ones answered, so a header it adds is on the
 response whatever an inner one replaced, and a response it replaces loses what the inner ones added.
@@ -4422,6 +4429,34 @@ handler's trap is, `avin: trap in Observing#9: …`, and the observers after it 
 as it stood. A request that registers nothing, under a server keeping no metrics, takes no lock and
 makes no allocation for them; a registration takes the server's lock once, and the request's
 answer once more.
+
+**A request's own error page.** `request.withErrorPage[T](page: ErrorPage, answer: () -> T) -> T`
+answers `answer()`, with `page` rendering the responses the server makes itself for that request
+while `answer` runs: the `500` of a trap in the handler chain, and the `413`, `408` or `400` that
+answers a streamed body whose read failed while it ran. A framework gives each part of its tree an
+error format of its own so: a part mounted with a JSON page answers through it whatever traps inside
+it, the middleware inside it included, which traps before any handler of its own runs.
+
+```text
+api(next: Handler) -> Handler = request ->
+  request.withErrorPage(status -> Response.json(status, s"{\"status\": $status}"), () -> next(request))
+```
+
+The page is in effect for the extent of the call. Calls nest, the innermost running winning, and the
+page in effect before is back once `answer` returns, so a trap after it, in a middleware outside, is
+rendered by the page in effect there, and one outside every call by the server's `errors`. A trap
+ends `answer` without returning, so the page it ran under is the one the server renders the `500`
+with. A body's failure is rendered by the page in effect when its read failed, though the server
+answers it once the handler is done; a body read outside every call, and every request the server
+refuses before its handler runs (a malformed request, a buffered body over `maxBodyBytes`, a slow
+head, a `503` while stopping), is rendered by `errors`. The failure observers run after the page:
+the first is given the page's `500`, and what the last answers is sent. A trap while a response
+streams comes once the chain has returned and its head is sent, so nothing is rendered: the
+connection is closed after what was written. Like a registration, the page is the request's,
+whichever copy the call is made on (`withValue`, `routed`), and a kept-alive connection's next
+request begins with none; for a request made without a server, `answer` runs as it is. A page is
+held where the request's observers are, so a call takes the server's lock as entering and as
+leaving it, and the request's answer once more.
 
 **The server's own metrics.** The server's counts are families of an
 [`avin.metrics`](#avinmetrics) `Registry`, so a program's own counters are served beside them.

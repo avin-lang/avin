@@ -14899,6 +14899,105 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   above 100, since the collector stops every thread and marks on one, so the trade favours memory
   less than it would for a concurrent collector.
 
+- Settled on the user's delegation 2026-12-13 (branch `accept-burst`): **collections are paced by
+  the share of time they take as well as by what is live, an idle HTTP connection waits with no
+  thread of its own, and a listener's backlog defaults to the system's maximum.** Measured cause of
+  the HTTP server failing requests at 4096 connections under `oha` (4.4 % at 28k req/s, and 20–24 %
+  in this branch's own runs on a loaded machine): every collection stops every thread while one
+  marks, and with the 100 % pacing the hello-world server spent 65–70 % of its wall time stopped (a
+  ~20 ms collection every ~30 ms; 35 KB charged to the heap per request, 25 MB live), so the
+  acceptor stalled up to 200 ms and the 128-connection listen queue overflowed; starting an actor
+  costs ~2 µs on its own (a burst of 4096 in 10 ms). Three changes, each measured:
+  (1) `AVIN_GC_SHARE`, default 5: after a collection the budget is raised past `AVIN_GC_PERCENT`'s
+  to as much as the last cycle's allocation rate makes in the time that keeps collections to that
+  share of the program's time (the world-stopped time of the last collection × (100 − share) /
+  share), at most eight times the percentage's budget and half the heap's room; 0, or 100 and
+  above, turns it off. A program whose collections are cheap next to its allocation is paced as
+  before; at 4096 connections the budget rose from 24 MB to 198 MB and collections fell to ~20 % of
+  the time (the cap binds; sweep time grows with the heap). (2) `Incoming.awaits`, the wait for a
+  connection's next request, is a `select` on the connection's own thread (`stopped()`,
+  `readable()`, `after limit`) instead of `server.idle`, which started a thread, a scope, a promise
+  and a map entry per request and copied what was read through a `Vector`: half the threads parked
+  per idle connection and ~3 KB less per request. (3) a stream socket's `readable()` peeks one byte
+  (`recv(MSG_PEEK | MSG_DONTWAIT)`) instead of `poll`, which on macOS builds a kernel event queue at
+  every call and took a third of each worker's time once every request asked it. Backlog: `ListenOptions`,
+  `UnixListener.bind`/`bindReplacing`, `TcpServer.startUnix` and `http.serveUnix` default to 65535,
+  which the kernel lowers to its own limit (`net.core.somaxconn`, 4096 on current Linux;
+  `kern.ipc.somaxconn`, 128 on this macOS machine), so a burst waits rather than being dropped
+  wherever the system allows it. Result, same machine and method: 4096 connections 0.6 % failed at
+  52k req/s (from 20 %+ at ~28k); 1024 0.008 % at 78k; 64 0 at 90k. Alternatives weighed: a larger
+  `AVIN_GC_PERCENT` default (600–1000 % reached similar results but grows every program's heap
+  whatever its collections cost); reading `somaxconn` with a `sysctl` at bind time (the kernel
+  clamps a larger value already, with no platform code); keeping `server.idle` and fixing only the
+  collector's pacing (the thread per request also doubled the contexts every collection walks).
+  Not zero yet: ~31 KB is still charged per hello-world request (the request parse ~11 KB, the
+  response ~5 KB, and chunks charged whole when claimed), and each collection holds the world for
+  ~20 ms with one thread marking and sweeping, which is the gc library's to make parallel or
+  concurrent. Review with the user: the 5 % share and the eight-times cap trade memory for
+  throughput (a 4096-connection server's heap grows from ~50 MB to ~220 MB).
+  Proposed (same branch, 2026-12-13, after the merge train's gate failed two memory tests): **the
+  raise is bounded by what is live, and waits for the live data to settle.** As first built, the
+  cap was eight times the percentage's budget, which never falls below the 8 MiB floor, so a
+  streaming program holding ~15 KB live collected at 64 MiB instead of 8 MiB (resident +67 MB in
+  `json_stream_large`, which expects under 32 MiB; `timing_after_leak`, 12 KB live and paced to
+  ~37 MB, and `http_files_large`, failed the same way); and a burst of a million strings, growing from
+  2.6 MiB to 59 MiB live across four collections, raised the budget to 474 MiB, so the collection
+  that would have found the burst dropped never came within the program's remaining ~200 MB of
+  allocation and its pages were never given back (`gc_release_resident`). Now the ceiling is eight
+  times `AVIN_GC_PERCENT` of what is live (a heap under 1 MiB live at 100 % is never raised, and a
+  heap whose live data falls loses its raise at the collection that finds it), and there is no
+  raise at a collection whose live data is more than a quarter above what the one before left, so
+  a heap still building up keeps the percentage's budget and the collection after a drop comes
+  when it would have without pacing; the collection after that releases the pages. The
+  4096-connection server, 25 MB live once its connections are open, is raised from the second
+  second on as before (budget ~200 MB). Alternatives weighed: a time-based trigger (collect at the
+  percentage's budget once the paced gap has passed; the gap after a 100 ms collection is 1.9 s, so
+  it would not have found the drop either); halving the raise each collection (still delays the
+  collection after a drop by the raise in force); basing the release test on the percentage's
+  budget alone (gives back pages a raised steady heap takes straight back). Review with the user:
+  the quarter, which decides how fast a growing heap may be raised.
+
+- Settled on the user's delegation 2026-12-13 (branch `http-alloc`): **the HTTP server allocates
+  about a seventh of what it did per request, with every public API and every byte on the wire as
+  before.** Measured with a new runtime count, `avin.rt.total_allocated_bytes` (every carrier's
+  allocation, a detached thread's kept, object sizes without headers; read under the heap lock, for
+  tests), on a kept-alive hello-world connection: 15.6 KB per request before, 2.3 KB after (a query
+  and escaped path 17.1 → 3.7 KB, twenty headers and a body 26.6 → 5.9 KB, a routed request with a
+  parameter 20.3 → 2.8 KB). Where it went, largest first: the request target was read three times,
+  each a full `Url.parse` of `"http://h" + target` (the `readRequest` check, then the head and the
+  final request each reading it again in `ServerRequest`'s constructor) at ~2.2 KB a time, and every
+  copy middleware or a router made read it again. A request now carries its read target in a
+  private constructor field that `copy` passes on, a request with no body is its head (no second
+  request is made), and a target that is a path of only the characters RFC 3986 lets a path hold as
+  they are, with an optional query, is split into its parts without a `Url` being parsed (any `%`,
+  `#` or character beyond ASCII goes the full way, which gives the same parts). `Url`'s component
+  decoding returns the text itself where it holds no escape (and, for forms, no `+`) instead of
+  building it again byte by byte with a second buffer of offsets. `string.equalsIgnoreCase` made
+  two lower-case copies on every call (and the server calls it for every header against every name
+  it looks for): ASCII text is now compared byte by byte, anything beyond ASCII still through
+  `toLower`. `string.indexOf(c)` made a string of `c`; an ASCII `c` is now found by its byte, which
+  also made `isTokenChar` allocate nothing. A request line is cut at its two spaces instead of
+  `split`, with `GET`, `/` and `HTTP/1.1` answered as constants; a line read within one piece is
+  made from that piece instead of a byte-at-a-time buffer; a header value is trimmed by one slice;
+  `Host` and `Transfer-Encoding` are counted as the headers are read, `Content-Length`s compared
+  without a filtered and mapped vector, `Connection` options found in place without lowering and
+  splitting the value, and header lookups go by index, making no iterator. The response's head and
+  a body of up to 16 KB are laid out in one array measured first and then filled (a larger body is
+  written after the head, uncopied), instead of a `StringWriter`, a string, its bytes through a
+  closure per byte, a buffer and a final copy. In the core library, `Buffer.toVector` of fewer than
+  32 elements is the one leaf the assembler would have made, and a vector builder's first leaf
+  starts at 4 slots and doubles to 32 rather than taking 32 at once. What is left per hello-world
+  request: ~940 bytes in the `select` of the idle wait (its wait object with a waiter per arm, the
+  arm objects, the varargs and the draw order), the request's own strings, headers vector and
+  object, the handler's response, and the head array. Alternatives weighed: reusing one select
+  object per connection (a change to `avin.threads`' select, not the server's, left for that
+  library); reading the head into one string and slicing every part from it (fewer objects still,
+  but a second path for heads that are not UTF-8); interning common header names. The chunk
+  accounting the `accept-burst` entry names is not an overcharge per request: a carrier's chunk is
+  charged whole when claimed and its unused tail refunded when it is retired, so the budget's view
+  runs ahead by at most the unused tails of the chunks held at the moment (under 256 KB a carrier),
+  once a cycle; left as it is.
+
 - Settled on the user's delegation 2026-11-16 (branch `read-alloc`): **a stream's `read(max)`
   allocates what it answers, not `max`.** A TCP, Unix or split socket read receives into a buffer
   the runtime keeps per operating system thread (on its carrier), grown to the largest read asked
@@ -15976,6 +16075,95 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   operator also costs nothing in the lexer, the formatter and the editor grammars, which already read
   `>>>` and `>>>=` as one operator run. Review with the user: a program that used `>>>` as an
   operator method with `@precedence` must rename it.
+
+- Proposed 2026-12-13 (branch `request-error-page`): **a request carries its own error page for the
+  extent of a call: `request.withErrorPage[T](page: ErrorPage, answer: () -> T) -> T`.** Asked for by
+  turbine, which gives each router subtree its own error format: a middleware inside a subtree that
+  traps before its handler got the server's `500`, rendered by the server-wide `errors` (the root's
+  format), since nothing turbine registers ran first. While `answer` runs, `page` renders what the
+  server answers itself for the request: a trap's `500`, and the `413`/`408`/`400` of a streamed body
+  whose read failed while it ran (captured when the read fails, though answered after the handler).
+  Decided with it:
+  - **Scoped, not set.** The page is in effect while the call runs; calls nest, the innermost running
+    wins, and the page before is back when `answer` returns. A trap never returns, so the page in
+    effect at the trap is exactly the innermost call the trap is inside, and a trap in a middleware
+    outside, after the inner call has returned, is rendered by its own part's page, not the inner
+    one's. Alternatives weighed: a copy method `withErrorPage(page) -> ServerRequest`, as turbine
+    suggested. The server only sees the request it read, not the copy in hand at the trap. So a copy
+    method would have to record the page on the request's shared watch as a side effect, and "the
+    latest set wins" by time renders an outer middleware's trap after an inner subtree returned with
+    the inner subtree's format. A copy whose `with` name hides a side effect also reads wrongly beside
+    the class's pure `with…` copies. A unit-returning `setErrorPage` has the same latest-by-time
+    flaw. The scoped call is the shape of `Mutex.with`.
+  - **What it covers**: only what the server renders after the handler chain began, for that
+    request. Requests refused before the handler runs (malformed, a buffered body over
+    `maxBodyBytes`, slow headers, `503` while stopping) are rendered by `errors`: no handler code has
+    run to give a page. A trap while a response streams renders nothing (the head is sent).
+  - **Precedence**: the request's page over the server's `errors`; the failure observers run after
+    it, starting from the page's `500`, so an observer's answer still wins.
+  - **The channel**: the per-connection watch that `onFailed` already uses, carried among the
+    request's values, so every copy reaches it; the page is held with the observers in the server's
+    `Answering` table, which the failed hook reads. A call takes the server's lock entering and
+    leaving it, and a request that never calls it costs nothing.
+  - The page runs in the failed hook as the server's `errors` always has, with no actor around it.
+    So a page that traps there is no more contained than a trapping `errors`. Review with the user:
+    whether page rendering should run in an actor as observers do.
+  Found while building it, in train-0054's merge of `http-alloc` with `request-failed`, and fixed
+  here: a request with no body was its head without the connection's values, so `onFailed` on any
+  bodiless request (every GET) registered nothing, and `tests/run/http_request_failed.avin` failed.
+  Tests: `tests/run/http_request_error_page.avin`.
+- Proposed 2026-12-13 (branch `gc-parallel`): **a collection's mark is shared by the threads its
+  stop has parked, up to `AVIN_GC_MARKERS`; the default is one marker until gc marks a chain-shaped
+  heap no slower in parallel, and eight or the processors where there are fewer after that.**
+  The runtime moves to gc 0.6.0, which marks in parallel on threads its client brings. A collection
+  that stops other threads hands gc `AVIN_GC_MARKERS` marker slots; gc's wake hook asks that many
+  less one parked threads to help, and a thread waiting out a stop (at a safepoint poll, or on finding
+  the heap lock held by a collection) marks until the mark is done, then waits for the resume as
+  before. The collector waits for every helper to leave before the world resumes. A collection with
+  nobody stopped marks alone with plain stores, whatever the setting, and so does one whose heap held
+  under 8 MiB at the last collection (`ParallelFloor`): such a mark takes well under a millisecond,
+  which waking helpers only lengthens. Without the floor a program under `AVIN_GC_STRESS=1`, which
+  collects at every allocation, ran about a fifth slower (`net_read_carriers`: 47 s to 55–65 s, past
+  the corpus's limit on a loaded machine); with it, as fast as before. A thread with under 16 KiB of
+  stack left below it does not help. The setting: unset, 0 or not a number is the default; it is
+  held to the processors, since gc's markers spin while they wait for work, and to 64; 1 marks on the
+  collector alone. Eight because past it a mark gains little (gc's own bench: 100 MB, 15.9 ms at one
+  marker, 4.5 ms at eight) and every helper is a thread taken from the program for the stop.
+  Alternatives weighed: a pool of dedicated marker threads, which would help a program with one
+  thread too and wake as fast, but keeps eight more threads in every program and is not what the
+  stopped threads, already idle, can give for free; waking idle scheduler workers as well, left out
+  because a worker with nothing to run sleeps on its own condition variable and would need its own
+  hook into the stop. Weak passes, finalizers and the sweep stay on the collector. Review with the
+  user: gc 0.6.0 marks a list-shaped heap (a `List[List[int]]` of 2.2 million cells) several times
+  slower with more markers than with one (gc's own bench, built over a list of lists: 9.6 ms at one
+  marker, 45 ms at eight), against its README's promise that a chain is no slower than marking alone;
+  reported to gc with that bench as the reproducer. In avin the same heap's pauses rose from about
+  37 ms to 60–150 ms (medians) at eight markers on a loaded machine, while a wide heap of the same
+  size fell from about 18 ms to 8 ms (best). Until gc fixes the chain case the default is 1
+  (`DefaultMarkers` in `runtime/avin/rt/heap.sysl`); a program whose heap is wide opts in with
+  `AVIN_GC_MARKERS`.
+- Proposed 2026-12-13 (branch `stdin-fairness`): **threads reading standard input at once share it
+  as the lock decides, and no share is promised to a reader of an input that ends within a few
+  milliseconds** ([system library](/spec/system-library/#standard-input),
+  [threads](/spec/threads/#synchronization)). The lock over standard input is the library's lock: a waiter is
+  overtaken for about a millisecond before it is handed the lock, and a lock is handed over at most
+  once a millisecond, so with three waiters the last may wait about three. Found by the stdio test
+  "four threads reading at once", which asserted every one of four threads read some of a
+  200,000-byte input and failed about once in twenty runs at both levels: timed, all four threads
+  were waiting within 0.2 ms, one read alone until the first hand-over at about 1.2 ms, and the
+  whole input was gone at about 2 ms, before the second or third hand-over was due; no collection
+  ran. The lock kept every promise its chapter makes, so the test changed: that test keeps every byte
+  once and no piece split, and two tests pin the promise itself, every thread reading an input that
+  pauses five times for 50 ms (each pause ends in a hand-over, and a thread served queues behind
+  those not yet served) and one of 4,000,000 bytes read at full speed. *Alternatives weighed*: a
+  shorter `LockFairAfter`, or no once-a-millisecond limit on hand-overs, for standard input's lock
+  (every hand-over is a parked thread to schedule, which is what the limit exists to bound, and a
+  shorter bound only moves the size of input a thread can miss); strict first-come order for
+  standard input (each read would wait for a parked thread to be scheduled, the cost the library's
+  lock was designed to avoid, for a share no program reading input from several threads can rely on
+  anyway, since how much input there is and how fast it comes are outside it). Review with the user:
+  only if a program wants readers of standard input served in turn, which a `Pool` or a channel fed
+  by one reader gives it.
 
 - Proposed 2026-12-13 (branch `new-exe-name`): **a package's default executable goes to
   `.avin/bin/<package>` under the package's root.** `avin build` without `-o` wrote a package's
