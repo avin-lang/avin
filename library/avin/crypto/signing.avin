@@ -1,7 +1,7 @@
 module avin.crypto
 
-// Digital signatures and the keys that make and check them: Ed25519 (RFC 8032), ECDSA over P-256 and
-// P-384 (FIPS 186-5), and RSA with PKCS#1 v1.5 or PSS padding (RFC 8017), through OpenSSL's libcrypto.
+// Digital signatures and the keys that make and check them: Ed25519 (RFC 8032), ECDSA over P-256,
+// P-384 and P-521 (FIPS 186-5), and RSA with PKCS#1 v1.5 or PSS padding (RFC 8017), through OpenSSL's libcrypto.
 //
 //     val key = generatePrivateKey(Ed25519Key)
 //     val signature = key.sign(Ed25519, "hello").getOrElse(Vector())
@@ -23,6 +23,8 @@ data KeyKind
   EcP256Key
   // An elliptic-curve key on NIST P-384 (secp384r1).
   EcP384Key
+  // An elliptic-curve key on NIST P-521 (secp521r1).
+  EcP521Key
   // An RSA key whose modulus has `bits` bits, from 2048 to 16384.
   RsaKey(bits: int)
 
@@ -31,6 +33,7 @@ impl Display for KeyKind
     Ed25519Key -> "Ed25519"
     EcP256Key -> "ECDSA P-256"
     EcP384Key -> "ECDSA P-384"
+    EcP521Key -> "ECDSA P-521"
     RsaKey(bits) -> s"RSA $bits", spec)
 
 // A signature scheme: the kind of key, the digest, and for RSA the padding. TLS 1.3 and JOSE name the
@@ -43,6 +46,8 @@ data SignatureScheme
   EcdsaP256Sha256
   // ECDSA over P-384 with SHA-384.
   EcdsaP384Sha384
+  // ECDSA over P-521 with SHA-512.
+  EcdsaP521Sha512
   // RSASSA-PKCS1-v1_5 with SHA-256.
   RsaPkcs1Sha256
   // RSASSA-PKCS1-v1_5 with SHA-384.
@@ -62,9 +67,11 @@ impl SignatureScheme
     (Ed25519, Ed25519Key) -> true
     (EcdsaP256Sha256, EcP256Key) -> true
     (EcdsaP384Sha384, EcP384Key) -> true
+    (EcdsaP521Sha512, EcP521Key) -> true
     (Ed25519, _) -> false
     (EcdsaP256Sha256, _) -> false
     (EcdsaP384Sha384, _) -> false
+    (EcdsaP521Sha512, _) -> false
     (_, RsaKey(_)) -> true
     _ -> false
 
@@ -73,6 +80,7 @@ impl Display for SignatureScheme
     Ed25519 -> "Ed25519"
     EcdsaP256Sha256 -> "ECDSA P-256 SHA-256"
     EcdsaP384Sha384 -> "ECDSA P-384 SHA-384"
+    EcdsaP521Sha512 -> "ECDSA P-521 SHA-512"
     RsaPkcs1Sha256 -> "RSA PKCS#1 v1.5 SHA-256"
     RsaPkcs1Sha384 -> "RSA PKCS#1 v1.5 SHA-384"
     RsaPkcs1Sha512 -> "RSA PKCS#1 v1.5 SHA-512"
@@ -83,7 +91,7 @@ impl Display for SignatureScheme
 // What went wrong in `avin.crypto`'s signatures, keys and sealed messages.
 data CryptoError
   // Bytes or text that are not a key of a kind this module reads, or a key it refuses: an encrypted
-  // key, a curve other than P-256 and P-384, an RSA key under 2048 or over 16384 bits.
+  // key, a curve other than P-256, P-384 and P-521, an RSA key under 2048 or over 16384 bits.
   InvalidKey(reason: string)
   // A key used with a scheme for another kind of key: an RSA key asked for an Ed25519 signature.
   KeyMismatch(kind: KeyKind, scheme: SignatureScheme)
@@ -142,6 +150,7 @@ private nativeOf(scheme: SignatureScheme) -> NativeAlgorithm = scheme match
   Ed25519 -> NativeAlgorithm.EdDsa
   EcdsaP256Sha256 -> Es256
   EcdsaP384Sha384 -> Es384
+  EcdsaP521Sha512 -> Es512
   RsaPkcs1Sha256 -> Rs256
   RsaPkcs1Sha384 -> Rs384
   RsaPkcs1Sha512 -> Rs512
@@ -192,7 +201,11 @@ private nativeEd25519Private(seed: Vector[byte]) -> Result[NativePrivate, Failur
 private nativeEd25519Public(raw: Vector[byte]) -> Result[NativePublic, Failure]
 
 @sysl("sh.sysl.openssl.sign_der")
-private nativeSign(key: NativePrivate, algorithm: NativeAlgorithm, message: Vector[byte]) -> Result[Vector[byte], Failure]
+private nativeSign(
+    key: NativePrivate,
+    algorithm: NativeAlgorithm,
+    message: Vector[byte]
+) -> Result[Vector[byte], Failure]
 
 @sysl("sh.sysl.openssl.verify_der")
 private nativeVerify(
@@ -213,14 +226,16 @@ private kindOf(kind: NativeKind) -> Result[KeyKind, CryptoError] = kind match
   NativeKind.Ed25519 -> Ok(Ed25519Key)
   EcP256 -> Ok(EcP256Key)
   EcP384 -> Ok(EcP384Key)
-  EcP521 -> Err(InvalidKey("the key is on secp521r1, and the elliptic curves read are P-256 and P-384"))
-  EcOther(curve) -> Err(InvalidKey(s"the key is on $curve, and the elliptic curves read are P-256 and P-384"))
+  EcP521 -> Ok(EcP521Key)
+  EcOther(curve) -> Err(InvalidKey(s"the key is on $curve, and the elliptic curves read are P-256, P-384 and P-521"))
   RsaPss(_) -> Err(InvalidKey("the RSA key is restricted to PSS (RSASSA-PSS); RSA keys are read as rsaEncryption keys"))
   Rsa(bits) ->
     if bits < MinRsaBits then Err(InvalidKey(s"the RSA key has $bits bits, under the 2048 read"))
     else if bits > MaxRsaBits then Err(InvalidKey(s"the RSA key has $bits bits, over the 16384 read"))
     else Ok(RsaKey(bits))
-  Other -> Err(InvalidKey("the key is of a kind not read: the kinds read are Ed25519, ECDSA over P-256 and P-384, and RSA"))
+  Other -> Err(
+    InvalidKey("the key is of a kind not read: the kinds read are Ed25519, ECDSA over P-256, P-384 and P-521, and RSA")
+  )
 
 // The parts of the private key a handle holds, and the handle closed.
 private privateParts(key: NativePrivate) -> Result[KeyParts, CryptoError]
@@ -232,13 +247,14 @@ private privateParts(key: NativePrivate) -> Result[KeyParts, CryptoError]
   key.close()
   result
 
-// The parts of the public key a handle holds, and the handle closed.
+// The parts of the public key a handle holds, and the handle closed. An elliptic-curve key is held in
+// one form however it was written, so two readings of the same key are equal.
 private publicParts(key: NativePublic) -> Result[KeyParts, CryptoError]
   val result = kindOf(key.kind()) match
     Err(e) -> Err(e)
     Ok(kind) -> key.der() match
       Err(f) -> Err(failed(f))
-      Ok(der) -> Ok(KeyParts(kind, der))
+      Ok(der) -> Ok(KeyParts(kind, plainPublic(kind, der)))
   key.close()
   result
 
@@ -267,6 +283,7 @@ private nativeKindOf(kind: KeyKind) -> NativeKind = kind match
   Ed25519Key -> NativeKind.Ed25519
   EcP256Key -> EcP256
   EcP384Key -> EcP384
+  EcP521Key -> EcP521
   RsaKey(bits) -> Rsa(bits)
 
 private generate(kind: KeyKind) -> Result[KeyParts, CryptoError]
@@ -296,7 +313,11 @@ private ed25519Raw(der: Vector[byte]) -> Result[Vector[byte], CryptoError] = nat
       Err(f) -> Err(failed(f))
       Ok(bytes) -> Ok(bytes)
 
-private rawSign(der: Vector[byte], scheme: SignatureScheme, message: Vector[byte]) -> Result[Vector[byte], CryptoError] =
+private rawSign(
+    der: Vector[byte],
+    scheme: SignatureScheme,
+    message: Vector[byte]
+) -> Result[Vector[byte], CryptoError] =
   nativePrivateKey(der) match
     Err(f) -> Err(unreadable(f))
     Ok(key) ->
@@ -480,7 +501,7 @@ impl Display for PublicKey
 // -- the two forms of an ECDSA signature --------------------------------------------------------------
 
 // An ECDSA signature in DER (an `ECDSA-Sig-Value`, what `sign` makes) as its two integers, each
-// big-endian in the curve's width: 64 bytes for P-256, 96 for P-384, the form JOSE, COSE and
+// big-endian in the curve's width: 64 bytes for P-256, 96 for P-384, 132 for P-521, the form JOSE, COSE and
 // WebCrypto carry. `None` unless `der` is one signature in canonical DER whose integers fit, or for a
 // scheme that is not ECDSA.
 ecdsaFixedSignature(der: Vector[byte], scheme: SignatureScheme) -> Option[Vector[byte]] = rawEcdsaFixed(der, scheme)

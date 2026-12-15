@@ -1,0 +1,211 @@
+module avin.crypto.x509
+
+// Certificate signing requests (PKCS#10, RFC 2986) and self-signed certificates, the one for an ACME
+// `tls-alpn-01` challenge (RFC 8737) among them.
+
+import avin.crypto.{
+  Ed25519, Ed25519Key, EcP256Key, EcP384Key, EcP521Key, EcdsaP256Sha256, EcdsaP384Sha384, EcdsaP521Sha512, PrivateKey,
+  RsaKey, RsaPkcs1Sha256, SignatureScheme, sha256
+}
+
+import avin.net.{IpAddress, idna}
+import avin.random.SecureRandom
+import avin.time.{Duration, Instant, now, utc}
+
+// A request to a certificate authority for a certificate.
+private data RequestParts(der: Vector[byte], names: Vector[SubjectName])
+
+// A certificate signing request: names and a public key, signed with the private one to show that
+// whoever asks holds it.
+opaque type CertificateRequest = RequestParts
+
+impl CertificateRequest
+  // The names asked for, as the request writes them: in ASCII, in lower case, each once. An ACME order
+  // is for exactly these.
+  names -> Vector[SubjectName] = repr.names
+
+  // The request as DER, which ACME carries in base64url: `toBase64Url(request.toDer())`.
+  toDer() -> Vector[byte] = repr.der
+
+  // The request as a PEM block, `-----BEGIN CERTIFICATE REQUEST-----`.
+  toPem() -> string = pemBlock("CERTIFICATE REQUEST", repr.der)
+
+impl Display for CertificateRequest
+  display(out: Writer, spec: FormatSpec) = out.writeField(s"CertificateRequest(${repr.names.mkString(", ")})", spec)
+
+// A request, signed by `key`, for a certificate for `names`. Its subject is empty: a name belongs in the
+// subject alternative names, where this puts every one.
+//
+// A name is a DNS name or an IP address. A DNS name is of letters, digits and hyphens, with a dot between
+// labels and none at the end; its first label may be `*`, which stands for any one label. It is put in
+// lower case, and an internationalized one in its ASCII form, so `Bücher.example` becomes
+// `xn--bcher-kva.example`. A name given twice is written once. A name that cannot be in a certificate is
+// `InvalidName`, and no names at all is `NoNames`.
+//
+// The signature's digest goes with the key: SHA-256 for RSA and P-256, SHA-384 for P-384, SHA-512 for
+// P-521. Ed25519 has its own, and public authorities do not take it yet.
+certificateRequest(key: PrivateKey, names: Vector[string]) -> Result[CertificateRequest, X509Error]
+  val asked = subjectNamesOf(names)?
+  val extensions = sequence([extensionElement(subjectAltName(asked, critical = false))])
+  // The requested extensions are the one attribute, in an implicitly tagged set.
+  val attributes = element(0xa0, sequence([oidElement(ExtensionRequestOid), element(SetTag, extensions)]))
+  val body = sequence([element(IntegerTag, Vector(byte(0))), sequence(Vector()), key.publicKey.toDer(), attributes])
+  Ok(CertificateRequest(RequestParts(signed(body, key)?, asked)))
+
+private val ExtensionRequestOid = "1.2.840.113549.1.9.14"
+
+// A certificate for `names` that `key` signs itself, valid for `validFor` from `notBefore`, an hour ago
+// unless given so that a client whose clock is behind takes it. The names are `certificateRequest`'s.
+//
+// For development, `selfSigned(key, ["localhost", "127.0.0.1", "::1"])`, trusted by a client that is told
+// to: `TlsClient().trust(certificate.toPem())`. For an ACME `tls-alpn-01` challenge, the one name being
+// validated and `extensions = [acmeIdentifier(keyAuthorization)]`.
+//
+// It is a server's certificate and no authority: it has the names, says that it is for a TLS server
+// (`extendedKeyUsage`) and issues no others (`basicConstraints`), and has a random serial number. Its
+// subject and issuer are the first name, or `self-signed` where that is over the 64 characters a common
+// name may have. `extensions` are added to those; one given twice, or one of those three kinds, traps, as
+// does a `validFor` that is not positive and a date outside the years 0 to 9999.
+selfSigned(
+    key: PrivateKey,
+    names: Vector[string],
+    validFor: Duration = 90.days,
+    notBefore: Instant = now() - 1.hours,
+    extensions: Vector[Extension] = Vector()
+) -> Result[Certificate, X509Error]
+  if validFor <= Duration.Zero then fail(s"selfSigned: the certificate would be valid for $validFor")
+  val subjects = subjectNamesOf(names)?
+  val first = subjects(0).toString()
+  val name = sequence(
+    [
+      element(
+        SetTag,
+        sequence(
+          [oidElement(CommonNameOid), element(Utf8Tag, (if first.byteLength <= 64 then first else "self-signed").bytes)]
+        )
+      )
+    ]
+  )
+  // It has no `keyUsage`: one that did not let the key sign certificates would stop some verifiers from
+  // taking the certificate as its own issuer.
+  val all = [
+    // An empty sequence: `cA` is false unless written.
+    Extension(BasicConstraintsOid, true, sequence(Vector())),
+    Extension(ExtendedKeyUsageOid, false, sequence([oidElement(ServerAuthOid)])),
+    subjectAltName(subjects, critical = false)
+  ] ++ extensions
+  if all.distinctBy(e -> e.oid).length != all.length then fail("selfSigned: an extension is given twice")
+  val body = sequence(
+    [
+      // Version 3, which is written 2.
+      element(0xa0, element(IntegerTag, Vector(byte(2)))),
+      element(IntegerTag, newSerial()),
+      algorithmOf(key),
+      name,
+      sequence([timeElement(notBefore), timeElement(notBefore + validFor)]),
+      name,
+      key.publicKey.toDer(),
+      element(0xa3, sequence(all.map(e -> extensionElement(e))))
+    ]
+  )
+  certificateFromDer(signed(body, key)?)
+
+// The extension by which a server answers an ACME `tls-alpn-01` challenge (RFC 8737): critical, and
+// holding the SHA-256 digest of the key authorization, which is the challenge's token, a dot, and the
+// account key's `thumbprint`.
+acmeIdentifier(keyAuthorization: string) -> Extension =
+  Extension("1.3.6.1.5.5.7.1.31", true, element(OctetStringTag, sha256(keyAuthorization)))
+
+private val ServerAuthOid = "1.3.6.1.5.5.7.3.1"
+
+// -- names ----------------------------------------------------------------------------------------------
+
+// `names` as certificates write them, each once.
+private subjectNamesOf(names: Vector[string]) -> Result[Vector[SubjectName], X509Error]
+  if names.isEmpty then return Err(NoNames)
+  val found = Buffer[SubjectName]()
+  for name in names do found.addOne(subjectName(name)?)
+  Ok(found.toVector.distinct)
+
+private subjectName(text: string) -> Result[SubjectName, X509Error] = IpAddress.parse(text) match
+  Some(address) ->
+    if address.scopeId != 0 then Err(
+      InvalidName(text, "an IP address with a scope means something on one machine only")
+    )
+    else Ok(IpName(address))
+  None -> dnsName(text) match
+    Ok(name) -> Ok(DnsName(name))
+    Err(reason) -> Err(InvalidName(text, reason))
+
+// The DNS name `text` in ASCII and lower case, or why it is not one.
+private dnsName(text: string) -> Result[string, string]
+  if text.isEmpty then return Err("it is empty")
+  val wild = text.startsWith("*.")
+  val host = if wild then text.slice(2, text.byteLength) else text
+  val ascii = idna.toAscii(host) match
+    Ok(name) -> name
+    Err(e) -> return Err(e.message)
+  if ascii.endsWith(".") then return Err("it ends in a dot")
+  val labels = ascii.split('.')
+  for label in labels
+    if label.isEmpty then return Err("it has an empty label")
+    if label.byteLength > 63 then return Err("it has a label over 63 characters")
+    if label == "*" then return Err("`*` may only be the whole of the first label, with a name after it")
+    if !label.forall(c -> 'a' <= c <= 'z' || '0' <= c <= '9' || c == '-') then
+      return Err("a host name is of letters, digits, hyphens and dots")
+    if label.startsWith("-") || label.endsWith("-") then return Err("it has a label that begins or ends with a hyphen")
+  if labels.last.forall(c -> '0' <= c <= '9') then return Err("its last label is a number, and it is not an IP address")
+  val name = if wild then "*." + ascii else ascii
+  if name.byteLength > 253 then Err("it is over 253 characters") else Ok(name)
+
+private subjectAltName(names: Vector[SubjectName], critical: bool) -> Extension =
+  Extension(SubjectAltNameOid, critical, sequence(names.map(n -> n match
+    DnsName(name) -> element(0x82, name.bytes)
+    IpName(address) -> element(0x87, address.bytes())
+    EmailName(address) -> element(0x81, address.bytes)
+    UriName(uri) -> element(0x86, uri.bytes)
+    OtherName(kind, contents) -> element(0x80 | kind, contents))))
+
+// -- the parts both are made of ---------------------------------------------------------------------------
+
+private extensionElement(e: Extension) -> Vector[byte]
+  val critical = if e.critical then element(BooleanTag, Vector(byte(0xff))) else Vector()
+  sequence([oidElement(e.oid), critical, element(OctetStringTag, e.value)])
+
+// `body`, the algorithm that signs it, and its signature by `key`.
+private signed(body: Vector[byte], key: PrivateKey) -> Result[Vector[byte], X509Error] = key.sign(
+  schemeOf(key),
+  body
+) match
+  Ok(signature) -> Ok(sequence([body, algorithmOf(key), element(BitStringTag, Vector(byte(0)) ++ signature)]))
+  Err(e) -> Err(SigningFailure(e))
+
+private schemeOf(key: PrivateKey) -> SignatureScheme = key.kind match
+  Ed25519Key -> Ed25519
+  EcP256Key -> EcdsaP256Sha256
+  EcP384Key -> EcdsaP384Sha384
+  EcP521Key -> EcdsaP521Sha512
+  RsaKey(_) -> RsaPkcs1Sha256
+
+// The AlgorithmIdentifier of `schemeOf(key)`: RSA's has a NULL for its parameters, and the others none.
+private algorithmOf(key: PrivateKey) -> Vector[byte] = key.kind match
+  Ed25519Key -> sequence([oidElement("1.3.101.112")])
+  EcP256Key -> sequence([oidElement("1.2.840.10045.4.3.2")])
+  EcP384Key -> sequence([oidElement("1.2.840.10045.4.3.3")])
+  EcP521Key -> sequence([oidElement("1.2.840.10045.4.3.4")])
+  RsaKey(_) -> sequence([oidElement("1.2.840.113549.1.1.11"), element(0x05, Vector[byte]())])
+
+// A serial number of 16 bytes: positive, in its shortest form, and 126 bits of it from the operating
+// system's randomness, where authorities must have 64.
+private newSerial() -> Vector[byte]
+  val random = SecureRandom.nextBytes(16)
+  random(0) = byte(int(random(0)) & 0x3f | 0x40)
+  random.toVector
+
+// `t` to the second, as RFC 5280 says to write it: with two digits for the year from 1950 to 2049 and
+// four outside them.
+private timeElement(t: Instant) -> Vector[byte]
+  val z = t.atZone(utc)
+  if !(0 <= z.year <= 9999) then fail(s"a certificate cannot hold the date $t")
+  if 1950 <= z.year <= 2049 then element(UtcTimeTag, z.format("YYMMDDhhmmssZ").bytes)
+  else element(GeneralizedTimeTag, z.format("YYYYMMDDhhmmssZ").bytes)

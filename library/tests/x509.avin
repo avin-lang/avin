@@ -1,0 +1,667 @@
+// `avin.crypto.x509`: certificates read, requests and self-signed certificates made. The files in
+// `tests/fixtures/x509` are other people's answers: the requests OpenSSL made for the same keys and names
+// (`openssl req -new -subj / -addext subjectAltName=…`), certificates it made with every kind of name, with
+// dates about 1950 and 2050 and with an issuer, its account of one of them (`openssl x509 -text`), and two
+// authorities' roots, one of them with a negative serial number. Then certificates built here a part at a
+// time, each part wrong in turn, and every certificate cut short and changed at every byte.
+import avin.crypto.{Ed25519Key, EcP256Key, EcP384Key, EcP521Key, KeyKind, PrivateKey, PublicKey, RsaKey}
+import avin.crypto.{Ed25519, EcdsaP256Sha256, EcdsaP384Sha384, EcdsaP521Sha512, RsaPkcs1Sha256, SignatureScheme}
+import avin.crypto.{generatePrivateKey, sha256}
+
+import avin.crypto.x509.{
+  Certificate, CertificateRequest, DnsName, EmailName, Extension, InvalidCertificate, InvalidName, IpName,
+  NameAttribute, NoNames, OtherName, UriName, X509Error, acmeIdentifier, certificateFromDer, certificateFromPem,
+  certificateRequest, certificatesFromPem, selfSigned
+}
+
+import avin.encoding.{fromBase64, toHex}
+import avin.fs
+import avin.net.IpAddress
+import avin.time.{Instant, days, epochSeconds, hours, now, seconds}
+
+x509Fixture(name: string) -> string = fs.readText(s"tests/fixtures/x509/$name").unwrap()
+
+certificateIn(name: string) -> Certificate = readOrFail(certificateFromPem(x509Fixture(name)))
+
+readOrFail[T](r: Result[T, X509Error]) -> T = r match
+  Ok(value) -> value
+  Err(e) -> fail(e.message)
+
+// Why `der` is not a certificate.
+refusal(der: Vector[byte]) -> string = certificateFromDer(der) match
+  Ok(c) -> fail(s"read $c")
+  Err(InvalidCertificate(reason)) -> reason
+  Err(e) -> fail(e.message)
+
+// A DER element: `tag`, the length in its shortest form, and `parts`.
+tlv(tag: int, parts: Vector[Vector[byte]]) -> Vector[byte]
+  val contents = parts.flatMap(p -> p)
+  val n = contents.length
+  val length =
+    if n < 128 then Vector(byte(n))
+    elif n < 256 then Vector(byte(0x81), byte(n))
+    else Vector(byte(0x82), byte(n / 256), byte(n % 256))
+  Vector(byte(tag)) ++ length ++ contents
+
+tlv(tag: int, contents: Vector[byte]) -> Vector[byte] = tlv(tag, [contents])
+
+// The elements inside the element `der`, whole.
+inside(der: Vector[byte]) -> Vector[Vector[byte]]
+  val found = Buffer[Vector[byte]]()
+  var at = contentsStart(der, 0)
+  while at < der.length
+    val first = int(der(at + 1))
+    val start = contentsStart(der, at)
+    var length = if first < 128 then first else 0
+    for i in at + 2 ..< start do length = length * 256 + int(der(i))
+    found.addOne(der.slice(at, start + length))
+    at = start + length
+  found.toVector
+
+contentsStart(der: Vector[byte], at: int) -> int
+  val first = int(der(at + 1))
+  at + 2 + (if first < 128 then 0 else first - 128)
+
+schemeFor(kind: KeyKind) -> SignatureScheme = kind match
+  Ed25519Key -> Ed25519
+  EcP256Key -> EcdsaP256Sha256
+  EcP384Key -> EcdsaP384Sha384
+  EcP521Key -> EcdsaP521Sha512
+  RsaKey(_) -> RsaPkcs1Sha256
+
+// Whether the signed object `der`, a certificate or a request, is signed by `key`.
+signedBy(der: Vector[byte], key: PublicKey) -> bool
+  val parts = inside(der)
+  checks(key, schemeFor(key.kind), parts(0), parts(2).slice(contentsStart(parts(2), 0) + 1, parts(2).length))
+
+val AllKinds = [Ed25519Key, EcP256Key, EcP384Key, EcP521Key, RsaKey(2048)]
+
+// -- requests ---------------------------------------------------------------------------------------------
+
+@test("a request is, byte for byte, the one OpenSSL makes for the same key and names")
+requestsMatchOpenSsl()
+  val names = ["example.com", "*.EXAMPLE.com", "bücher.example", "192.0.2.1", "2001:DB8::1"]
+  for file in ["ed", "p256", "p384", "p521", "rsa"]
+    val key = privateOf(x509Fixture(s"$file.key"))
+    val request = readOrFail(certificateRequest(key, names))
+    val theirs = x509Fixture(s"$file.csr")
+    key.kind match
+      // ECDSA draws a number at random for each signature, so only what is signed is the same.
+      EcP256Key | EcP384Key | EcP521Key ->
+        assertEq(toHex(inside(request.toDer())(0)), toHex(theirBody(theirs)))
+      _ -> assertEq(request.toPem(), theirs)
+    assert(signedBy(request.toDer(), key.publicKey))
+    assertEq(
+      s"$request",
+      "CertificateRequest(example.com, *.example.com, xn--bcher-kva.example, 192.0.2.1, 2001:db8::1)"
+    )
+
+// What is signed in the request `pem`.
+theirBody(pem: string) -> Vector[byte] =
+  inside(fromBase64(pem.lines.filter(l -> !l.startsWith("-")).mkString("")).getOrElse(Vector()))(0)
+
+@test("a request names each name once, in the order first given, in ASCII and lower case")
+requestNames()
+  val key = generatePrivateKey(EcP256Key)
+  val request = readOrFail(
+    certificateRequest(
+      key,
+      ["B.example", "a.example", "b.EXAMPLE", "bücher.example", "xn--bcher-kva.example", "::1", "0:0::1"]
+    )
+  )
+  assert(
+    request.names == [
+      DnsName("b.example"),
+      DnsName("a.example"),
+      DnsName("xn--bcher-kva.example"),
+      IpName(IpAddress.LocalhostV6)
+    ]
+  )
+  assert(request.toPem().startsWith("-----BEGIN CERTIFICATE REQUEST-----\n"))
+  assert(request.toPem().endsWith("\n-----END CERTIFICATE REQUEST-----\n"))
+  for line in request.toPem().lines do assert(line.byteLength <= 64)
+
+@test("a thousand names make a request and a certificate that reads back")
+manyNames()
+  val key = generatePrivateKey(EcP256Key)
+  val names = Vector.tabulate(1000, i -> s"host-$i.example.com")
+  assertEq(readOrFail(certificateRequest(key, names)).names.length, 1000)
+  assert(readOrFail(selfSigned(key, names)).dnsNames == names)
+
+// Why `name` cannot be named.
+nameRefusal(name: string) -> string
+  val key = privateOf(x509Fixture("ed.key"))
+  certificateRequest(key, ["fine.example", name]) match
+    Ok(r) -> fail(s"named $r")
+    Err(InvalidName(given, reason)) ->
+      assertEq(given, name)
+      assert(selfSigned(key, [name]) == Err(InvalidName(name, reason)))
+      reason
+    Err(e) -> fail(e.message)
+
+@test("names a certificate cannot be for are refused, with the name and the reason")
+refusedNames()
+  assertEq(nameRefusal(""), "it is empty")
+  assertEq(nameRefusal("example.com."), "it ends in a dot")
+  assertEq(nameRefusal("a..example"), "it has an empty label")
+  assertEq(nameRefusal(".example"), "it has an empty label")
+  assertEq(nameRefusal("*."), "it has an empty label")
+  for name in ["*", "a.*.example", "*.*.example", "example.*"] do assert(
+    nameRefusal(name).contains("first label"),
+    name
+  )
+  for name in [
+    "a*.example",
+    "a_b.example",
+    "a b.example",
+    "a/b",
+    "http://a.example",
+    "a.example:443",
+    "[::1]",
+    "a,b.example"
+  ]
+    assert(nameRefusal(name).contains("letters, digits, hyphens"), name)
+  assert(nameRefusal("a.example\u{0}.b.example").byteLength > 0)
+  assert(nameRefusal("-a.example").contains("hyphen"))
+  assert(nameRefusal("a-.example").contains("hyphen"))
+  assert(nameRefusal("256.0.0.1").contains("number"))
+  assert(nameRefusal("10.0.0").contains("number"))
+  assert(nameRefusal("xn--a.example").contains("label 0"))
+  assert(nameRefusal("fe80::1%4").contains("scope"))
+  assert(nameRefusal("a".repeat(64) + ".example").contains("63"))
+  val lengthy = ("a".repeat(49) + ".").repeat(5)
+  assert(nameRefusal(lengthy + "abcd").contains("253"))
+  assert(nameRefusal("*." + lengthy + "ab").contains("253"))
+  val key = generatePrivateKey(Ed25519Key)
+  assertEq(readOrFail(certificateRequest(key, [lengthy + "abc", "a".repeat(63), "*." + lengthy + "a"])).names.length, 3)
+  assert(certificateRequest(key, []) == Err(NoNames))
+  assert(selfSigned(key, []) == Err(NoNames))
+  // Names that are accepted though they are unusual.
+  for name in ["localhost", "r3---sn.example", "1.example", "0x7f.example", "*.localhost", "a.b.c.d.e.f.g.example"]
+    assertEq(readOrFail(certificateRequest(key, [name])).names.mkString(","), name)
+
+@test("an X509Error says what is wrong in a sentence")
+x509Messages()
+  assertEq(InvalidName("a b", "why").message, "`a b` cannot be named in a certificate: why")
+  assertEq(NoNames.message, "a certificate needs at least one name")
+  assertEq(
+    certificateFromPem("").err.map(e -> e.message),
+    Some("not a usable certificate: no PEM block labelled CERTIFICATE")
+  )
+
+// -- self-signed certificates -----------------------------------------------------------------------------
+
+@test("a self-signed certificate of every kind of key reads back as it was asked for, and its signature checks")
+selfSignedRoundTrips()
+  for kind in AllKinds
+    val key = generatePrivateKey(kind)
+    val start = epochSeconds(1800000000)
+    val c = readOrFail(selfSigned(key, ["Dev.example", "127.0.0.1", "::1"], 30.days, start))
+    assert(c.names == [DnsName("dev.example"), IpName(IpAddress.Localhost), IpName(IpAddress.LocalhostV6)])
+    assert(c.dnsNames == ["dev.example"])
+    assertEq(c.notBefore, start)
+    assertEq(c.notAfter, start + 30.days)
+    assert(c.publicKey == Ok(key.publicKey))
+    assertEq(s"${c.subject}", "CN=dev.example")
+    assert(c.issuer == c.subject)
+    assert(!c.isAuthority)
+    assertEq(c.serialBytes.length, 16)
+    assert(c.serialNumber > BigInt(0))
+    assert(c.extensions.map(e -> e.oid) == ["2.5.29.19", "2.5.29.37", "2.5.29.17"])
+    assert(signedBy(c.toDer(), key.publicKey))
+    assert(certificateFromPem(c.toPem()) == Ok(c))
+    assert(certificateFromDer(c.toDer()) == Ok(c))
+
+@test(
+  "a self-signed certificate is valid from an hour ago for 90 days unless told, and each has a serial number of its own"
+)
+selfSignedDefaults()
+  val key = generatePrivateKey(EcP256Key)
+  val before = now()
+  val c = readOrFail(selfSigned(key, ["localhost"]))
+  val after = now()
+  assert(before - 1.hours - 1.seconds <= c.notBefore <= after - 1.hours)
+  assertEq(c.notAfter - c.notBefore, 90.days)
+  assert(readOrFail(selfSigned(key, ["localhost"])).serialNumber != c.serialNumber)
+  // A name too long to be a common name is still an alternative name.
+  val lengthy = "a".repeat(60) + ".example"
+  val named = readOrFail(selfSigned(key, [lengthy]))
+  assert(named.subject.commonName == Some("self-signed"))
+  assert(named.dnsNames == [lengthy])
+  val most = "a".repeat(56) + ".example"
+  assert(readOrFail(selfSigned(key, [most])).subject.commonName == Some(most))
+
+@test("an acmeIdentifier extension is critical and holds the digest of the key authorization, as RFC 8737 asks")
+acmeExtension()
+  val authorization = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA.NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
+  val e = acmeIdentifier(authorization)
+  assertEq(e.oid, "1.3.6.1.5.5.7.1.31")
+  assert(e.critical)
+  assertEq(toHex(e.value), "0420" + toHex(sha256(authorization)))
+  val c = readOrFail(selfSigned(generatePrivateKey(EcP256Key), ["shop.example"], extensions = [e]))
+  assert(c.extension("1.3.6.1.5.5.7.1.31") == Some(e))
+  assert(c.dnsNames == ["shop.example"])
+  // In DER: the identifier, TRUE for critical, and the digest in an OCTET STRING inside the value's own.
+  assert(toHex(c.toDer()).contains("06082b0601050507011f0101ff04220420" + toHex(sha256(authorization))))
+
+@test("dates are written with two digits for the year from 1950 to 2049 and four outside, and read back")
+datesWritten()
+  val key = generatePrivateKey(Ed25519Key)
+  for (at, text) in [
+    (-631152001, "180f31393439313233313233353935395a"),
+    (-631152000, "170d3530303130313030303030305a"),
+    (0, "170d3730303130313030303030305a"),
+    (951782400, "170d3030303232393030303030305a")
+  ]
+    val start = epochSeconds(long(at))
+    val c = readOrFail(selfSigned(key, ["a.example"], 1.days, start))
+    assertEq(c.notBefore, start)
+    assert(toHex(c.toDer()).contains(text), text)
+  val last = epochSeconds(2524607999)
+  val c = readOrFail(selfSigned(key, ["a.example"], 1.seconds, last))
+  assertEq(c.notBefore, last)
+  assertEq(c.notAfter, last + 1.seconds)
+  assert(toHex(c.toDer()).contains("3020170d3439313233313233353935395a180f32303530303130313030303030305a"))
+  // A fraction of a second is dropped.
+  val part = readOrFail(selfSigned(key, ["a.example"], 1.seconds, Instant(1500000)))
+  assertEq(part.notBefore, epochSeconds(1))
+  assertEq(part.notAfter, epochSeconds(2))
+  // The last second there is to write.
+  assertEq(
+    readOrFail(selfSigned(key, ["a.example"], 1.seconds, epochSeconds(253402300798))).notAfter,
+    epochSeconds(253402300799)
+  )
+
+// -- certificates others made -----------------------------------------------------------------------------
+
+@test("a certificate with every kind of name and string reads as OpenSSL reads it")
+everyKindOfName()
+  val c = certificateIn("everything.pem")
+  val text = x509Fixture("everything.txt")
+  assert(text.contains(s"Subject: ${c.subject}\n"))
+  assert(text.contains(s"Issuer: ${c.issuer}\n"))
+  assert(text.contains("c0:ff:ee:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:01"))
+  assertEq(c.serialNumber, BigInt("c0ffee00112233445566778899aabbccddeeff01", 16))
+  assertEq(toHex(c.serialBytes), "00c0ffee00112233445566778899aabbccddeeff01")
+  assertEq(c.notBefore, epochSeconds(2524607999))
+  assertEq(c.notAfter, epochSeconds(2524608000))
+  assert(c.isAuthority)
+  assertEq(toHex(c.subjectKeyId.getOrElse(Vector())).toUpper, "275B18B31C0934C4D4BD1D3721AFF243ADE62FA0")
+  assert(c.authorityKeyId is None)
+  assert(c.subject.commonName == Some("everything.example"))
+  assert(c.subject.attribute("2.5.4.10") == Some("Voorbeeld, Één B.V."))
+  assert(c.subject.attribute("2.5.4.7") == Some("日本"))
+  assert(c.subject.attribute("2.5.4.4") is None)
+  assert(c.subject.steps(0) == [NameAttribute("2.5.4.6", "NL")])
+  assert(
+    c.names == [
+      DnsName("everything.example"),
+      DnsName("*.everything.example"),
+      EmailName("ops@everything.example"),
+      UriName("https://everything.example/a?b=c"),
+      IpName(IpAddress.v4(192, 0, 2, 7)),
+      IpName(IpAddress.parse("2001:db8::7").getOrElse(IpAddress.Localhost)),
+      OtherName(8, hex("2a0304")),
+      OtherName(4, hex("30123110300e06035504031307616e6f74686572")),
+      OtherName(0, hex("06022a03a0060c04656c7365"))
+    ]
+  )
+  assert(c.dnsNames == ["everything.example", "*.everything.example"])
+  assert(
+    c.extension("2.25.329800735698586629295641978511506172918") == Some(
+      Extension("2.25.329800735698586629295641978511506172918", true, hex("0500"))
+    )
+  )
+  assert(c.extension("1.2.3.4.5") == Some(Extension("1.2.3.4.5", false, hex("deadbeef"))))
+  assert(c.extension("1.2.3.4") is None)
+  assert(c.publicKey == Ok(privateOf(x509Fixture("p256.key")).publicKey))
+  assert(signedBy(c.toDer(), privateOf(x509Fixture("p256.key")).publicKey))
+  assertEq(c.toPem(), x509Fixture("everything.pem"))
+
+@test("dates on both sides of 1950, 2000 and 2050 read as the instants they are")
+datesRead()
+  val old = certificateIn("old.pem")
+  assertEq(s"${old.notBefore} ${old.notAfter}", "1950-01-01T00:00:00Z 1999-12-31T23:59:59Z")
+  val far = certificateIn("far.pem")
+  assertEq(s"${far.notBefore} ${far.notAfter}", "2050-01-01T00:00:00Z 9999-12-31T23:59:59Z")
+
+@test("a chain reads leaf first, whatever lies between its certificates")
+chains()
+  val chain = x509Fixture("leaf.pem") + x509Fixture("root.pem")
+  val all = readOrFail(certificatesFromPem(chain))
+  assertEq(all.length, 2)
+  val leaf = all(0)
+  val root = all(1)
+  assert(leaf.subject.isEmpty)
+  assertEq(s"${leaf.subject}", "")
+  assertEq(s"${leaf.issuer}", "CN=Test Root,O=Test")
+  assert(leaf.issuer == root.subject)
+  assert(leaf.authorityKeyId == root.subjectKeyId)
+  assert(leaf.dnsNames == ["shop.example", "www.shop.example"])
+  assertEq(leaf.serialNumber, BigInt(0x8001))
+  assertEq(toHex(leaf.serialBytes), "008001")
+  assertEq(s"$leaf", "Certificate(shop.example, www.shop.example; 2026-12-01T12:00:00Z to 2027-03-01T12:00:00Z)")
+  assert(!leaf.isAuthority)
+  assert(root.isAuthority)
+  assert(signedBy(leaf.toDer(), root.publicKey.getOrElse(fail("the root's key"))))
+  assert(certificateFromPem(chain) == Ok(leaf))
+  val second = "\n# the root\n" + x509Fixture("root.pem") + "\ntrailing words"
+  val noisy = "subject=\r\n" + x509Fixture("p256.key") + x509Fixture("leaf.pem").replace("\n", "\r\n") + second
+  assert(certificatesFromPem(noisy) == Ok(all))
+
+@test("PEM text that holds no certificate, a broken one, or one that does not end is refused, saying which")
+brokenPem()
+  val leaf = x509Fixture("leaf.pem")
+  val reason = (text: string) -> certificatesFromPem(text).err.map(e -> e.message).getOrElse("read")
+  assert(reason(x509Fixture("p256.key")).contains("no PEM block"))
+  assert(reason(leaf + "-----BEGIN CERTIFICATE-----\nMIIB").contains("certificate 2 in the PEM text has no END line"))
+  assert(
+    reason(
+      leaf + "-----BEGIN CERTIFICATE-----\nM*IB\n-----END CERTIFICATE-----"
+    ).contains("certificate 2 in the PEM text is not base64")
+  )
+  assert(
+    reason(
+      "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----"
+    ).contains("certificate 1 in the PEM text: there are no bytes")
+  )
+  assert(reason(leaf + leaf.slice(0, 200) + "\n-----END CERTIFICATE-----").contains("certificate 2 in the PEM text"))
+  assert(reason("-----BEGIN CERTIFICATE-----").contains("no END line"))
+  assert(reason(" ".repeat(16777217)).contains("over 16777216 bytes"))
+
+@test("two authorities' roots read, one with an RSA key and one with a negative serial number")
+publishedRoots()
+  val isrg = certificateIn("isrg-root-x1.pem")
+  assertEq(s"${isrg.subject}", "CN=ISRG Root X1,O=Internet Security Research Group,C=US")
+  assertEq(toHex(isrg.serialBytes).toUpper, "008210CFB0D240E3594463E0BB63828B00")
+  assertEq(s"${isrg.notBefore} ${isrg.notAfter}", "2015-06-04T11:04:38Z 2035-06-04T11:04:38Z")
+  assertEq(toHex(sha256(isrg.toDer())), "96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6")
+  assert(isrg.isAuthority)
+  assert(isrg.names.isEmpty)
+  assert(signedBy(isrg.toDer(), isrg.publicKey.getOrElse(fail("the key"))))
+  val negative = certificateIn("negative-serial.pem")
+  assertEq(negative.serialNumber, -BigInt("11d4c2142bde21eb579d53fb0c223bff", 16))
+  assert(negative.subject.commonName == Some("EC-ACC"))
+
+// -- certificates that are not ---------------------------------------------------------------------------
+
+val TestAlgorithm = hex("300506032b6570")
+val TestKey = hex("302a300506032b6570032100d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+val TestName = hex("300c310a300806035504030c0161")
+val TestDates = hex("301e170d3236303130313030303030305a170d3237303130313030303030305a")
+
+// The extension `oid`, given in DER, around `value`.
+extensionOf(oid: string, value: Vector[byte]) -> Vector[byte] = tlv(0x30, [hex(oid), tlv(0x04, value)])
+
+// A certificate of these parts, each whole.
+certificateOf(
+    version: Vector[byte] = hex("a003020102"),
+    serial: Vector[byte] = hex("020101"),
+    algorithm: Vector[byte] = TestAlgorithm,
+    issuer: Vector[byte] = TestName,
+    dates: Vector[byte] = TestDates,
+    subject: Vector[byte] = TestName,
+    key: Vector[byte] = TestKey,
+    rest: Vector[byte] = Vector(),
+    outerAlgorithm: Vector[byte] = TestAlgorithm,
+    signature: Vector[byte] = hex("03020000"),
+    tail: Vector[byte] = Vector()
+) -> Vector[byte]
+  val body = tlv(0x30, [version, serial, algorithm, issuer, dates, subject, key, rest])
+  tlv(0x30, [body, outerAlgorithm, signature, tail])
+
+withExtensions(list: Vector[Vector[byte]]) -> Vector[byte] = certificateOf(rest = tlv(0xa3, tlv(0x30, list)))
+
+@test("a certificate of plain parts reads, so what follows is refused for the part that is wrong")
+plainParts()
+  val c = readOrFail(certificateFromDer(certificateOf()))
+  assertEq(s"$c", "Certificate(; 2026-01-01T00:00:00Z to 2027-01-01T00:00:00Z)")
+  assert(c.extensions.isEmpty)
+  assert(c.names.isEmpty)
+  assert(!c.isAuthority)
+  // Versions 1 and 2, the first written or not, and unique identifiers, which version 2 allows.
+  for version in ["", "a003020100", "a003020101"]
+    assertEq(readOrFail(certificateFromDer(certificateOf(version = hex(version)))).serialNumber, BigInt(1))
+  readOrFail(certificateFromDer(certificateOf(version = hex("a003020101"), rest = hex("8102000182020001"))))
+  // A key this library does not read is no reason not to read the certificate.
+  val odd = readOrFail(certificateFromDer(certificateOf(key = hex("3007300506032b656e"))))
+  assert(odd.publicKey is Err(_))
+
+@test("a certificate with one part wrong is refused with a reason that names it")
+wrongParts()
+  assert(refusal(Vector()).contains("no bytes"))
+  assert(refusal(hex("30")).contains("cut short"))
+  assert(refusal(hex("3000")).contains("missing"))
+  assert(refusal(hex("0500")).contains("the tag 0x05, not 0x30"))
+  assert(refusal(certificateOf() ++ hex("00")).contains("after its end"))
+  assert(refusal(certificateOf(tail = hex("0500"))).contains("after its end"))
+  assert(refusal(certificateOf(version = hex("a003020103"))).contains("not 1, 2 or 3"))
+  assert(refusal(certificateOf(version = hex("a0030201ff"))).contains("not 1, 2 or 3"))
+  assert(refusal(certificateOf(version = hex("a00402020002"))).contains("shortest form"))
+  assert(refusal(certificateOf(version = hex("a006020102020102"))).contains("after its end"))
+  assert(refusal(certificateOf(serial = hex("0200"))).contains("the serial number is empty"))
+  assert(refusal(certificateOf(serial = hex("02020001"))).contains("shortest form"))
+  assert(refusal(certificateOf(serial = hex("0202ff80"))).contains("shortest form"))
+  assert(refusal(certificateOf(serial = tlv(0x02, Vector.fill(65, byte(1))))).contains("over 64 bytes"))
+  assert(refusal(certificateOf(algorithm = hex("300506032b6571"))).contains("differ"))
+  assert(refusal(certificateOf(issuer = hex("30023100"))).contains("empty"))
+  assert(refusal(certificateOf(subject = hex("300c310a300806035504030c01ff"))).contains("UTF-8"))
+  assert(refusal(certificateOf(subject = hex("300c310a300806035504031301e9"))).contains("ASCII"))
+  assert(refusal(certificateOf(subject = hex("300c310a300806035504031e0141"))).contains("inside a character"))
+  assert(refusal(certificateOf(subject = hex("300d310b300906035504031e02d800"))).contains("not a character"))
+  assert(refusal(certificateOf(subject = hex("300f310d300b06035504031c0400110000"))).contains("not a character"))
+  assert(refusal(certificateOf(signature = hex("0300"))).contains("whole bytes"))
+  assert(refusal(certificateOf(signature = hex("03020180"))).contains("whole bytes"))
+  assert(refusal(certificateOf(rest = hex("0500"))).contains("after its end"))
+  assert(refusal(certificateOf(version = Vector(), rest = hex("81020001"))).contains("version 1"))
+  val extension = extensionOf("06032a0304", hex("00"))
+  assert(refusal(certificateOf(version = Vector(), rest = tlv(0xa3, tlv(0x30, extension)))).contains("version 1"))
+  assert(
+    refusal(certificateOf(version = hex("a003020101"), rest = tlv(0xa3, tlv(0x30, extension)))).contains("version 2")
+  )
+  assert(refusal(Vector.fill(1048577, byte(0x30))).contains("over 1048576 bytes"))
+
+@test("a name's text reads from every kind of string, and what is not text is its DER in hexadecimal")
+nameStrings()
+  val shown = (value: string) ->
+    val attribute = tlv(0x30, [hex("0603550403"), hex(value)])
+    s"${readOrFail(certificateFromDer(certificateOf(subject = tlv(0x30, tlv(0x31, attribute))))).subject}"
+  assertEq(shown("0c03e282ac"), "CN=€")
+  assertEq(shown("13026162"), "CN=ab")
+  assertEq(shown("16016a"), "CN=j")
+  assertEq(shown("120137"), "CN=7")
+  assertEq(shown("1a0141"), "CN=A")
+  assertEq(shown("1401e9"), "CN=é")
+  assertEq(shown("1e0220ac"), "CN=€")
+  assertEq(shown("1c040001f600"), "CN=😀")
+  assertEq(shown("0c00"), "CN=")
+  assertEq(shown("030200ff"), "CN=#030200ff")
+  // A value cannot end its attribute, begin another, or break the line it is shown on.
+  assertEq(shown("0c07" + toHex("a,CN=b\n".bytes)), "CN=a\\,CN=b\\0a")
+  assertEq(shown("0c03" + toHex(" a ".bytes)), "CN=\\ a\\ ")
+
+@test("dates that are not DER, or are no date at all, are refused; leap days and either form of a year are read")
+dateForms()
+  val from = (text: string) ->
+    val tag = if text.byteLength == 13 || text.byteLength == 11 then 0x17 else 0x18
+    certificateFromDer(certificateOf(dates = tlv(0x30, [tlv(tag, text.bytes), hex("170d3237303130313030303030305a")])))
+  val day = (text: string) -> s"${readOrFail(from(text)).notBefore}"
+  assertEq(day("240229235959Z"), "2024-02-29T23:59:59Z")
+  assertEq(day("000229000000Z"), "2000-02-29T00:00:00Z")
+  assertEq(day("500101000000Z"), "1950-01-01T00:00:00Z")
+  assertEq(day("491231000000Z"), "2049-12-31T00:00:00Z")
+  assertEq(day("20260101000000Z"), "2026-01-01T00:00:00Z")
+  assertEq(day("00000101000000Z"), "0000-01-01T00:00:00Z")
+  for text in [
+    "250229000000Z",
+    "21000229000000Z",
+    "261301000000Z",
+    "260001000000Z",
+    "260100000000Z",
+    "260132000000Z",
+    "260431000000Z",
+    "260101240000Z",
+    "260101006000Z",
+    "260101000060Z",
+    "2601010000Z",
+    "260101000000+",
+    "26010100000Z0",
+    "2601010000-1Z",
+    "20260101000000.5Z",
+    "20260101000000",
+    "2026010100000ZZ",
+    "202601010000Z0Z",
+    "",
+    "Z"
+  ] do assert(from(text) is Err(InvalidCertificate(_)), text)
+  // Another tag, and a third date.
+  assert(refusal(certificateOf(dates = hex("300416001600"))).contains("not a time"))
+  assert(
+    refusal(
+      certificateOf(dates = tlv(0x30, [hex("170d3236303130313030303030305a".repeat(3))]))
+    ).contains("after its end")
+  )
+  assert(refusal(certificateOf(dates = hex("300f170d3236303130313030303030305a"))).contains("the last date is missing"))
+
+@test("extensions that are malformed, doubled or not what they say are refused")
+wrongExtensions()
+  val san = "0603551d11"
+  val basic = "0603551d13"
+  assert(refusal(withExtensions([])).contains("empty"))
+  assert(
+    refusal(
+      withExtensions([extensionOf("06032a0304", hex("00")), extensionOf("06032a0304", hex("01"))])
+    ).contains("twice")
+  )
+  assert(refusal(withExtensions([hex("300906022a030101010400")])).contains("255"))
+  assert(refusal(withExtensions([hex("300a06022a03010200ff0400")])).contains("the criticality of extension 1.2.3"))
+  assert(refusal(withExtensions([extensionOf("0600", hex("00"))])).contains("identifier is empty"))
+  assert(refusal(withExtensions([extensionOf("06022a80", hex("00"))])).contains("cut short"))
+  assert(refusal(withExtensions([extensionOf("06032a8003", hex("00"))])).contains("shortest form"))
+  assert(
+    refusal(
+      withExtensions([extensionOf(toHex(tlv(0x06, Vector.fill(129, byte(1)))), hex("00"))])
+    ).contains("over 128 bytes")
+  )
+  assert(refusal(withExtensions([extensionOf(san, hex(""))])).contains("missing"))
+  assert(refusal(withExtensions([extensionOf(san, hex("30000500"))])).contains("after its end"))
+  assert(refusal(withExtensions([extensionOf(san, hex("3003870101"))])).contains("4 or 16 bytes"))
+  assert(refusal(withExtensions([extensionOf(san, hex("3003820100"))])).contains("ASCII"))
+  assert(refusal(withExtensions([extensionOf(san, hex("30038201e9"))])).contains("ASCII"))
+  assert(refusal(withExtensions([extensionOf(san, hex("3003890101"))])).contains("the tag 0x89"))
+  assert(refusal(withExtensions([extensionOf(san, hex("3003020101"))])).contains("the tag 0x02"))
+  assert(refusal(withExtensions([extensionOf(san, hex("30049f1f0100"))])).contains("more than one byte"))
+  assert(refusal(withExtensions([extensionOf(basic, hex("3003010101"))])).contains("neither 0 nor 255"))
+  assert(refusal(withExtensions([extensionOf(basic, hex("30050101ff0500"))])).contains("after its end"))
+  assert(refusal(withExtensions([extensionOf("0603551d0e", hex("0500"))])).contains("not 0x04"))
+  assert(refusal(withExtensions([extensionOf("0603551d23", hex("30020500"))])).contains("after its end"))
+  // A default written out is read.
+  assert(!readOrFail(certificateFromDer(withExtensions([extensionOf(basic, hex("3003010100"))]))).isAuthority)
+  val written = readOrFail(certificateFromDer(withExtensions([hex("300906022a030101000400")])))
+  assert(written.extensions == [Extension("1.2.3", false, Vector())])
+  // An authority key identifier by name and number alone, and whole.
+  assert(
+    readOrFail(
+      certificateFromDer(withExtensions([extensionOf("0603551d23", hex("3005a100820101"))]))
+    ).authorityKeyId is None
+  )
+  assert(
+    readOrFail(
+      certificateFromDer(withExtensions([extensionOf("0603551d23", hex("30088001aba100820101"))]))
+    ).authorityKeyId == Some(hex("ab"))
+  )
+
+@test("object identifiers read in dotted decimal, whatever the size of an arc")
+objectIdentifiers()
+  for (der, text) in [
+    ("060100", "0.0"),
+    ("060127", "0.39"),
+    ("060128", "1.0"),
+    ("06014f", "1.39"),
+    ("060150", "2.0"),
+    ("06028100", "2.48"),
+    ("06028837", "2.999"),
+    ("06092a864886f70d010101", "1.2.840.113549.1.1.1"),
+    ("06092affffffffffffff7f", "1.2.72057594037927935"),
+    ("060a2a818080808080808000", "1.2.72057594037927936"),
+    ("060b2a81ffffffffffffffff7f", "1.2.18446744073709551615")
+  ]
+    val c = readOrFail(certificateFromDer(withExtensions([extensionOf(der, Vector())])))
+    assertEq(c.extensions(0).oid, text)
+    // The same identifier is written the same way.
+    val made = selfSigned(
+      generatePrivateKey(Ed25519Key),
+      ["a.example"],
+      extensions = [Extension(text, false, Vector())]
+    )
+    assert(toHex(readOrFail(made).toDer()).contains(der + "0400"), text)
+
+@test("a length that is indefinite, not in its shortest form, too long or past the end is refused wherever it is")
+wrongLengths()
+  val der = certificateOf()
+  val contents = der.slice(contentsStart(der, 0), der.length)
+  val n = contents.length
+  assert(n >= 128)
+  assert(refusal(hex("3080") ++ contents ++ hex("0000")).contains("indefinite"))
+  assert(refusal(hex("3082") ++ Vector(byte(0), byte(n)) ++ contents).contains("shortest form"))
+  assert(refusal(hex("3084000000") ++ Vector(byte(n)) ++ contents).contains("shortest form"))
+  assert(refusal(hex("3085000000") ++ Vector(byte(0), byte(n)) ++ contents).contains("longer than"))
+  assert(refusal(hex("30ff") ++ contents).contains("longer than"))
+  assert(refusal(hex("3084ffffffff") ++ contents).contains("cut short"))
+  assert(refusal(hex("30847fffffff") ++ contents).contains("cut short"))
+  assert(refusal(hex("3082ff")).contains("cut short"))
+  // The same inside: a short length in the long form, and one past the element around it.
+  assert(refusal(certificateOf(serial = hex("02810101"))).contains("shortest form"))
+  assert(refusal(certificateOf(serial = hex("02847fffffff01"))).contains("cut short"))
+  assert(refusal(certificateOf(dates = hex("3003170d32"))).contains("cut short"))
+
+@test("a certificate cut short at any byte, or with a byte after it, is refused")
+certificatesCutShort()
+  for name in ["everything.pem", "far.pem", "isrg-root-x1.pem"]
+    val der = certificateIn(name).toDer()
+    for n in 0 ..< der.length do assert(
+      certificateFromDer(der.slice(0, n)) is Err(InvalidCertificate(_)),
+      s"$name cut to $n"
+    )
+    for b in [0, 5, 0x30, 0xff] do assert(certificateFromDer(der :+ byte(b)) is Err(InvalidCertificate(_)))
+
+@test("a certificate changed at any byte is refused, or is another certificate that shows and writes whole")
+certificatesChanged()
+  for name in ["everything.pem", "leaf.pem"]
+    val original = certificateIn(name)
+    val der = original.toDer().toArray()
+    var refused = 0
+    for i in 0 ..< der.length
+      val was = der(i)
+      for change in [0x01, 0x80, 0xff, 0x20, 0x7f]
+        der(i) = was ^ byte(change)
+        val bytes = der.toVector
+        certificateFromDer(bytes) match
+          Err(InvalidCertificate(reason)) ->
+            assert(!reason.isEmpty)
+            refused += 1
+          Err(e) -> fail(e.message)
+          Ok(c) ->
+            assert(c != original)
+            assert(c.toDer() == bytes)
+            // Everything a reader asks for has an answer.
+            assert(s"$c ${c.subject} ${c.issuer} ${c.serialNumber} ${c.publicKey is Ok(_)}".byteLength > 0)
+      der(i) = was
+    assert(refused > der.length)
+
+@test(
+  "a certificate nested as deep as it can be, and one of twenty thousand names, are read or refused without delay"
+)
+hostileShapes()
+  var deep = hex("0500")
+  for _ in 0 ..< 2000 do deep = tlv(0x30, deep)
+  // Inside an extension nobody opens, depth is only bytes.
+  assertEq(
+    readOrFail(certificateFromDer(withExtensions([extensionOf("06032a0304", deep)]))).extensions(0).value.length,
+    deep.length
+  )
+  assert(refusal(deep).byteLength > 0)
+  val many = Buffer[byte]()
+  for _ in 0 ..< 20000 do many.addAll(hex("8200"))
+  val c = readOrFail(certificateFromDer(withExtensions([extensionOf("0603551d11", tlv(0x30, many.toVector))])))
+  assertEq(c.names.length, 20000)

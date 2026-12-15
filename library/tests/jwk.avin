@@ -1,0 +1,99 @@
+// `avin.crypto`'s JSON Web Keys and their thumbprints, against the RFCs that publish them: RFC 7638's
+// RSA key, RFC 8037's Ed25519 key, and the elliptic-curve keys of RFC 7517 and RFC 7515. Then the
+// forms an elliptic-curve key may be written in, as OpenSSL wrote them in `tests/fixtures/x509`
+// (`openssl ec -pubout -conv_form compressed`, `-conv_form hybrid`, `-param_enc explicit`): each reads
+// as the one key.
+import avin.crypto.{EcJwk, Jwk, OkpJwk, PublicKey, RsaJwk, sha256}
+import avin.crypto.{Ed25519Key, EcP256Key, EcP384Key, EcP521Key, RsaKey}
+import avin.crypto.{ed25519PublicKey, generatePrivateKey, publicKeyFromDer, publicKeyFromPem}
+import avin.encoding.{fromBase64Url, toBase64Url}
+import avin.fs
+
+b64(text: string) -> Vector[byte] = fromBase64Url(text).getOrElse(fail(s"not base64url: $text"))
+
+// The SubjectPublicKeyInfo of an RSA key, as a JWK's `n` and `e` give it.
+rsaOf(n: string, e: string) -> PublicKey
+  val key = tlv(0x30, [tlv(0x02, hex("00") ++ b64(n)), tlv(0x02, b64(e))])
+  val algorithm = tlv(0x30, [hex("06092a864886f70d010101"), hex("0500")])
+  publicKeyFromDer(tlv(0x30, [algorithm, tlv(0x03, hex("00") ++ key)])).getOrElse(fail("an RSA key"))
+
+val Rfc7638N = "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw"
+
+@test("RFC 7638's RSA key has the JWK and the thumbprint it publishes")
+rfc7638()
+  val jwk = rsaOf(Rfc7638N, "AQAB").toJwk()
+  assert(jwk == RsaJwk(Rfc7638N, "AQAB"))
+  assertEq(jwk.toJson(), "{\"e\":\"AQAB\",\"kty\":\"RSA\",\"n\":\"" + Rfc7638N + "\"}")
+  assertEq(jwk.thumbprint(), "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs")
+
+@test("RFC 8037's Ed25519 key has the JWK and the thumbprint it publishes")
+rfc8037()
+  val x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+  val jwk = ed25519PublicKey(b64(x)).getOrElse(fail("the key")).toJwk()
+  assert(jwk == OkpJwk("Ed25519", x))
+  assertEq(jwk.toJson(), "{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"" + x + "\"}")
+  assertEq(jwk.thumbprint(), "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k")
+
+@test("the JWKs of RFC 7517's P-256 key and RFC 7515's P-521 key, whose y begins with a zero byte that is kept")
+rfcCurves()
+  val x = "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4"
+  val y = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"
+  val p256 = publicKeyFromDer(hex("3059301306072a8648ce3d020106082a8648ce3d03010703420004") ++ b64(x) ++ b64(y))
+  val jwk = p256.getOrElse(fail("the P-256 key")).toJwk()
+  assert(jwk == EcJwk("P-256", x, y))
+  assertEq(jwk.toJson(), s"{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"$x\",\"y\":\"$y\"}")
+  assertEq(jwk.thumbprint(), toBase64Url(sha256(jwk.toJson())))
+  val bigX = "AekpBQ8ST8a8VcfVOTNl353vSrDCLLJXmPk06wTjxrrjcBpXp5EOnYG_NjFZ6OvLFV1jSfS9tsz4qUxcWceqwQGk"
+  val bigY = "ADSmRA43Z1DSNx_RvcLI87cdL07l6jQyyBXMoxVg_l2Th-x3S1WDhjDly79ajL4Kkd0AZMaZmh9ubmf63e3kyMj2"
+  val p521 = publicKeyFromDer(hex("30819b301006072a8648ce3d020106052b810400230381860004") ++ b64(bigX) ++ b64(bigY))
+  assert(p521.getOrElse(fail("the P-521 key")).toJwk() == EcJwk("P-521", bigX, bigY))
+
+@test("a JWK's numbers have their whole width on a curve and no leading zeros for RSA, and its members are in order")
+jwkWidths()
+  for (kind, curve, width) in [(EcP256Key, "P-256", 32), (EcP384Key, "P-384", 48), (EcP521Key, "P-521", 66)]
+    // Enough keys that a coordinate beginning with a zero byte is met: always on P-521, at times elsewhere.
+    for _ in 0 ..< 20
+      generatePrivateKey(kind).publicKey.toJwk() match
+        EcJwk(c, x, y) ->
+          assertEq(c, curve)
+          assertEq(b64(x).length, width)
+          assertEq(b64(y).length, width)
+        other -> fail(s"not an EcJwk: $other")
+  generatePrivateKey(RsaKey(2048)).publicKey.toJwk() match
+    RsaJwk(n, e) ->
+      assertEq(b64(n).length, 256)
+      assertEq(e, "AQAB")
+    other -> fail(s"not an RsaJwk: $other")
+  for kind in [Ed25519Key, EcP256Key, RsaKey(2048)]
+    val jwk = generatePrivateKey(kind).publicKey.toJwk()
+    val names = jwk.members.map(m -> m.0)
+    assert(names == names.sorted)
+    assertEq(s"$jwk", jwk.toJson())
+    assert(!jwk.toJson().contains("="))
+    assertEq(jwk.thumbprint().byteLength, 43)
+
+@test("a curve key reads as one key, compressed, hybrid or with its parameters spelled out, and writes as OpenSSL does")
+curveKeyForms()
+  for curve in ["P256", "P384", "P521"]
+    val text = x509Fixture(s"$curve-uncompressed.pub")
+    val key = publicOf(text)
+    assertEq(key.toPem(), text)
+    for form in ["compressed", "hybrid", "explicit"]
+      val other = publicOf(x509Fixture(s"$curve-$form.pub"))
+      assert(other == key, s"$curve $form")
+      assert(other.toJwk() == key.toJwk())
+
+@test("a compressed point gives back both the odd and the even y")
+compressedPoints()
+  for (kind, head, width) in [
+    (EcP256Key, "3039301306072a8648ce3d020106082a8648ce3d030107032200", 32),
+    (EcP384Key, "3046301006072a8648ce3d020106052b81040022033200", 48),
+    (EcP521Key, "3058301006072a8648ce3d020106052b81040023034400", 66)
+  ]
+    for _ in 0 ..< 8
+      val key = generatePrivateKey(kind).publicKey
+      val der = key.toDer()
+      val x = der.slice(der.length - 2 * width, der.length - width)
+      val odd = int(der(der.length - 1)) % 2 == 1
+      assert(publicKeyFromDer(hex(head) ++ hex(if odd then "03" else "02") ++ x) == Ok(key))
+      assert(publicKeyFromDer(hex(head) ++ hex(if odd then "02" else "03") ++ x) != Ok(key))

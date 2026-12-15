@@ -2075,8 +2075,9 @@ since nothing could stand in for them.
 
 Content digests and keyed digests: SHA-224, SHA-256, SHA-384, SHA-512, SHA-1 and MD5, HMAC over
 SHA-1 and the SHA-2 family, PBKDF2 and HKDF, comparison of secrets in constant time, SASLprep for
-passwords, and hexadecimal text for any digest; then [signatures and their keys](#signatures-and-keys)
-and [authenticated encryption](#authenticated-encryption).
+passwords, and hexadecimal text for any digest; then [signatures and their keys](#signatures-and-keys),
+[a key as JSON](#a-key-as-json) and [authenticated encryption](#authenticated-encryption).
+[`avin.crypto.x509`](#avincryptox509) has certificates.
 
 ```text
 import avin.crypto.{sha256, hmacSha256, toHex, Sha256}
@@ -2189,11 +2190,11 @@ same code Sysl programs use.
 
 ### Signatures and keys
 
-A `PrivateKey` signs and a `PublicKey` checks, in one of nine `SignatureScheme`s: `Ed25519` (RFC
-8032), `EcdsaP256Sha256` and `EcdsaP384Sha384` (FIPS 186-5), and RSA (RFC 8017) with PKCS#1 v1.5
+A `PrivateKey` signs and a `PublicKey` checks, in one of ten `SignatureScheme`s: `Ed25519` (RFC
+8032), `EcdsaP256Sha256`, `EcdsaP384Sha384` and `EcdsaP521Sha512` (FIPS 186-5), and RSA (RFC 8017) with PKCS#1 v1.5
 padding, `RsaPkcs1Sha256`, `RsaPkcs1Sha384` and `RsaPkcs1Sha512`, or PSS, `RsaPssSha256`,
 `RsaPssSha384` and `RsaPssSha512`. They are the schemes TLS 1.3 and JOSE name (EdDSA, ES256, ES384,
-RS256, PS256 and the rest). The signing is OpenSSL's libcrypto, which the program links only where
+ES512, RS256, PS256 and the rest). The signing is OpenSSL's libcrypto, which the program links only where
 it signs, checks, reads a key or seals.
 
 ```text run
@@ -2224,7 +2225,7 @@ PrivateKey(Ed25519)
 | `ed25519PrivateKey(seed)`, `ed25519PublicKey(raw)` | An Ed25519 key from its 32 bytes (RFC 8032's encoding, a JWK's `d` and `x`). |
 | `key.sign(scheme, message) -> Result[Vector[byte], CryptoError]` | The signature over `message`, a `Vector[byte]` or a `string` (UTF-8). |
 | `public.verify(scheme, message, signature) -> Result[bool, CryptoError]` | Whether `signature` is the key's over `message`. |
-| `key.publicKey`, `key.kind`, `public.kind` | The public half, and what each key is: `Ed25519Key`, `EcP256Key`, `EcP384Key` or `RsaKey(bits)`. |
+| `key.publicKey`, `key.kind`, `public.kind` | The public half, and what each key is: `Ed25519Key`, `EcP256Key`, `EcP384Key`, `EcP521Key` or `RsaKey(bits)`. |
 | `toPem()`, `toDer()` | The key written out: PKCS#8 for a private key, SubjectPublicKeyInfo for a public one, PEM in lines of 64 (RFC 7468). |
 | `public.ed25519Bytes() -> Option[Vector[byte]]` | The 32 bytes of an Ed25519 key, `None` for another kind. |
 | `scheme.fits(kind) -> bool` | Whether a key of `kind` signs with `scheme`. |
@@ -2243,7 +2244,7 @@ Ed25519 refuses a non-canonical `S`, so a signature cannot be altered into a sec
 
 **An ECDSA signature is DER**, the form X.509, TLS and WebAuthn carry. JOSE (ES256), COSE and
 WebCrypto carry the two integers side by side, each in the curve's width (64 bytes for P-256, 96 for
-P-384): `ecdsaFixedSignature` turns `sign`'s answer into that, and `ecdsaDerSignature` turns one back
+P-384, 132 for P-521): `ecdsaFixedSignature` turns `sign`'s answer into that, and `ecdsaDerSignature` turns one back
 for `verify`. Either is `None` unless its input is exactly one signature of the scheme's width, in
 canonical DER for the first. ECDSA and RSA-PSS signatures are randomised, so two signatures over one
 message differ and both check; Ed25519 and PKCS#1 v1.5 give the same signature every time.
@@ -2252,8 +2253,8 @@ message differ and both check; Ed25519 and PKCS#1 v1.5 give the same signature e
 checking (RFC 8017's recommendation, and what TLS 1.3 and JOSE fix); a PSS signature with another
 salt length does not check.
 
-**What is read is limited**: Ed25519 keys, elliptic-curve keys on P-256 and P-384, and RSA keys of
-2048 to 16384 bits. Anything else is `Err(InvalidKey(reason))`: another curve (P-521, secp256k1),
+**What is read is limited**: Ed25519 keys, elliptic-curve keys on P-256, P-384 and P-521, and RSA keys
+of 2048 to 16384 bits. Anything else is `Err(InvalidKey(reason))`: another curve (secp256k1),
 Ed448, X25519, an RSA key under 2048 bits or restricted to PSS, bytes left after the key, and an
 encrypted key, which is refused rather than asked a passphrase (`openssl pkey` decrypts one). A
 traditional `RSA PRIVATE KEY` or `EC PRIVATE KEY` reads as the key it holds and writes as PKCS#8.
@@ -2262,10 +2263,44 @@ make, seconds from 4096 bits, and the collector carries on for the program's oth
 
 **A key is a value.** It holds its DER encoding and parses it again for each `sign` and `verify`, so a
 key read once at startup is used from any thread at once, belongs to none, and costs nothing to
-keep; the parse is small beside the signature. Two public keys are `==` when they are the same key.
+keep; the parse is small beside the signature. Two public keys are `==` when they are the same key,
+however each was written: an elliptic-curve key read with its point compressed, or with its curve's
+parameters spelled out, is held with the curve by name and the point in full, and writes so.
 A key's text is its kind, `PrivateKey(RSA 2048)`, and nothing of the key: `toPem` and `toDer` are
 the only ways the key itself comes out. The DER the key holds is ordinary memory, which the runtime
 does not wipe when the key is collected.
+
+### A key as JSON
+
+`public.toJwk()` is the key as a JSON Web Key (RFC 7517), the form in which ACME and JOSE send one: a
+`Jwk`, which is an `EcJwk(curve, x, y)`, an `RsaJwk(n, e)` or an `OkpJwk(curve, x)` for Ed25519 (RFC 8037).
+It holds the members its kind requires and no others, each number in base64url without padding.
+
+```text run
+import avin.crypto.{ed25519PublicKey}
+import avin.encoding.fromBase64Url
+
+main()
+  // The key of RFC 8037's appendix A.
+  val raw = fromBase64Url("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo").getOrElse(Vector())
+  val key = ed25519PublicKey(raw).getOrElse(fail("not a key"))
+  println(key.toJwk().toJson())
+  println(key.toJwk().thumbprint())
+```
+
+```text output
+{"crv":"Ed25519","kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}
+kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k
+```
+
+| Method | Meaning |
+| --- | --- |
+| `jwk.toJson() -> string` | The key as a JSON object: no white space, and the members in order, as RFC 7638 writes it to digest. |
+| `jwk.thumbprint() -> string` | RFC 7638's name for the key: the SHA-256 digest of `toJson()`, in base64url without padding. |
+| `jwk.members -> Vector[(string, string)]` | The members, `kty` among them, in the same order, for a program that writes the key inside JSON of its own. |
+
+A coordinate has its curve's whole width, so one that begins with a zero byte keeps it, and RSA's numbers
+have no leading zeros; a thumbprint is worth nothing unless everyone writes the key the same way.
 
 ### Authenticated encryption
 
@@ -2434,6 +2469,166 @@ no other request.
 The C is the Argon2 reference implementation (phc-winner-argon2, CC0) and Openwall's crypt_blowfish
 1.3 (public domain), carried in the library's `sysl/password` package and compiled, with nothing to
 install, into a program that imports this module and no other.
+
+## `avin.crypto.x509`
+
+X.509 certificates (RFC 5280): asking a certificate authority for one, reading what it sends, and making
+one that signs itself. It is what a server needs to keep itself in certificates, so this is most of what
+an ACME client (RFC 8555) does besides its HTTP:
+
+```text run
+import avin.crypto.{EcP256Key, generatePrivateKey}
+import avin.crypto.x509.{acmeIdentifier, certificateRequest, selfSigned, X509Error}
+import avin.encoding.toBase64Url
+import avin.net.tls.{TlsError, TlsServer}
+
+main() -> Result[unit, X509Error | TlsError]
+  // The account's key names the account, and the certificate has a key of its own.
+  val account = generatePrivateKey(EcP256Key)
+  val key = generatePrivateKey(EcP256Key)
+
+  // What the order is finalized with.
+  val request = certificateRequest(key, ["shop.example", "*.shop.example"])?
+  val csr = toBase64Url(request.toDer())
+  println(s"$request, ${csr.byteLength > 300}")
+
+  // What answers the tls-alpn-01 challenge whose token the authority sent.
+  val keyAuthorization = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA." + account.publicKey.toJwk().thumbprint()
+  val challengeKey = generatePrivateKey(EcP256Key)
+  val challenge = selfSigned(challengeKey, ["shop.example"], extensions = [acmeIdentifier(keyAuthorization)])?
+  val server = TlsServer.of(challenge.toPem(), challengeKey.toPem())?.offer(["acme-tls/1"])
+  println(s"${challenge.dnsNames} over ${server.protocols}")
+  Ok(())
+```
+
+```text output
+CertificateRequest(shop.example, *.shop.example), true
+[shop.example] over [acme-tls/1]
+```
+
+That `server` is what a [`ChoosingTlsServer`](#choosing-a-certificate) presents to a client that offers
+`acme-tls/1` alone.
+
+| Function | Meaning |
+| --- | --- |
+| `certificateRequest(key, names) -> Result[CertificateRequest, X509Error]` | A signing request (PKCS#10, RFC 2986) for `names`, signed by `key`: `toDer()`, `toPem()`, and the `names` as it writes them. |
+| `selfSigned(key, names, validFor = 90.days, notBefore = now() - 1.hours, extensions = []) -> Result[Certificate, X509Error]` | A certificate for `names` that `key` signs itself. |
+| `acmeIdentifier(keyAuthorization) -> Extension` | The critical extension of RFC 8737, holding the authorization's SHA-256 digest. |
+| `certificateFromPem(text)`, `certificateFromDer(bytes)` | One certificate, `Result[Certificate, X509Error]`: the first in the text, or the whole of the bytes. |
+| `certificatesFromPem(text) -> Result[Vector[Certificate], X509Error]` | Every certificate in the text, in its order, and at least one. A server's chain has its own first. |
+
+### Reading a certificate
+
+```text run
+import avin.crypto.{Ed25519Key, generatePrivateKey}
+import avin.crypto.x509.{certificatesFromPem, selfSigned}
+import avin.time.{days, epochSeconds}
+
+main()
+  val key = generatePrivateKey(Ed25519Key)
+  val made = selfSigned(key, ["shop.example", "192.0.2.1"], 90.days, epochSeconds(1800000000)).getOrElse(fail("a name"))
+  val chain = certificatesFromPem(made.toPem()).getOrElse(Vector())
+  val mine = chain(0)
+  println(mine.names)
+  println(s"${mine.notBefore} to ${mine.notAfter}")
+  // Renewed when a third of its time is left.
+  println(mine.notAfter - 30.days)
+  println(mine.subject)
+  println(mine.publicKey == Ok(key.publicKey))
+```
+
+```text output
+[shop.example, 192.0.2.1]
+2027-01-15T08:00:00Z to 2027-04-15T08:00:00Z
+2027-03-16T08:00:00Z
+CN=shop.example
+true
+```
+
+| Member | Meaning |
+| --- | --- |
+| `notBefore`, `notAfter` | The first and the last `Instant` it is valid, both included. |
+| `names -> Vector[SubjectName]` | Its subject alternative names: `DnsName(name)`, `IpName(address)`, `EmailName(address)`, `UriName(uri)`, or `OtherName(kind, contents)` for the rest. |
+| `dnsNames -> Vector[string]` | The DNS names among them. |
+| `subject`, `issuer` | Who it is about and who issued it, a `DistinguishedName`: `commonName`, `attribute(oid)`, every attribute in `steps`, and a text such as `CN=R11,O=Let's Encrypt,C=US`. |
+| `publicKey -> Result[PublicKey, CryptoError]` | Its key, or why `avin.crypto` does not read it. |
+| `serialNumber -> BigInt`, `serialBytes` | The number its issuer gave it, and the bytes that hold it. |
+| `subjectKeyId`, `authorityKeyId` | The identifiers of its own key and its issuer's, each an `Option[Vector[byte]]`. The second with `serialBytes` is how ACME's renewal information (RFC 9773) names a certificate. |
+| `isAuthority` | Whether it says that its key may sign other certificates. |
+| `extensions`, `extension(oid)` | Every extension as an `Extension(oid, critical, value)`, the identifier in dotted decimal and the value in DER. |
+| `toDer()`, `toPem()` | The certificate, the very bytes it was read from. |
+
+**Reading a certificate is not verifying it.** It says who it is for and who issued it, and anyone can
+write one that says anything. Nothing here checks its signature, follows it to an authority, compares its
+dates with the clock or its names with a host; [TLS](#tls) does all of that for the connections it makes.
+What is read here is fit for a server's own certificate, which it was sent by an authority it trusts and
+wants to know the dates of.
+
+- **A critical extension nobody here knows does not stop the reading.** Critical means that whoever
+  relies on the certificate must refuse it where they do not understand the extension; a program that
+  reads one is not yet relying on it, and finds the extension in `extensions`.
+- **The bytes are taken as hostile.** The reader is strict DER, with every length definite, in its shortest
+  form and inside what holds it, and nothing after the end; what is wrong is `InvalidCertificate(reason)`,
+  never a trap. A certificate is at most 1 MiB, a PEM text at most 16 MiB, a serial number at most 64 bytes.
+  Only the levels a certificate has are opened, so nesting inside an extension is bytes and costs nothing.
+  An alternative name that is not printable ASCII is refused, so that no name ends early at a zero byte.
+- **What old certificates do is read where it has one meaning**: a default value written out, a date before
+  2050 with four digits for its year, a serial number that is zero or negative.
+- **A year is as RFC 5280 says**: two digits from `50` to `99` are 1950 to 1999 and from `00` to `49` are
+  2000 to 2049, and other years have four. Certificates are written so too, to the second.
+- **Other blocks in PEM text are passed over**, a private key's among them, so one file may hold both. One
+  certificate that cannot be read makes the whole text an error, which says which it was.
+
+### Making one
+
+**A name is a DNS name or an IP address**, and the same text names it in a request and in a self-signed
+certificate:
+
+| Name | Becomes |
+| --- | --- |
+| `"Example.COM"` | `example.com`: names are in lower case. |
+| `"*.example.com"` | Itself. `*` is the whole of the first label, with a name after it, and stands for one label. |
+| `"bücher.example"` | `xn--bcher-kva.example`, its ASCII form. |
+| `"192.0.2.1"`, `"::1"` | An IP address, which a client compares as one. |
+| `"a_b.example"`, `"example.com."`, `"a*.example"`, `"10.0.0"`, `"https://example.com"` | `Err(InvalidName(name, reason))`. |
+
+A label is of letters, digits and hyphens, at most 63 and with no hyphen at either end, and a name is at
+most 253 characters. A name given twice is written once, and `request.names` is the list as written, which
+an ACME order's identifiers must match. No names at all is `NoNames`. These are values, not traps, since
+names come from a configuration or a customer.
+
+**A request has an empty subject**, and every name in its alternative names, where clients look; authorities
+no longer want more. The signature goes with the key: SHA-256 with RSA (PKCS#1 v1.5) and P-256, SHA-384 with
+P-384, SHA-512 with P-521, and Ed25519, which public authorities do not take yet.
+
+**A self-signed certificate is a server's own**, and no authority. For development, give it every name the
+server is reached by, and tell the client to trust it:
+
+```text run
+import avin.crypto.{EcP256Key, generatePrivateKey}
+import avin.crypto.x509.{X509Error, selfSigned}
+import avin.net.tls.{TlsClient, TlsError, TlsServer}
+
+main() -> Result[unit, X509Error | TlsError]
+  val key = generatePrivateKey(EcP256Key)
+  val certificate = selfSigned(key, ["localhost", "127.0.0.1", "::1"])?
+  val server = TlsServer.of(certificate.toPem(), key.toPem())?
+  val client = TlsClient().trust(certificate.toPem())
+  println(certificate.names)
+  Ok(())
+```
+
+```text output
+[localhost, 127.0.0.1, ::1]
+```
+
+It is valid from an hour ago, so that a client whose clock is a little behind takes it, and its serial
+number is 126 bits from the operating system's randomness. Beside its names it says that it is for a TLS
+server and issues no other certificates; `extensions` are added to those. A certificate carrying
+`acmeIdentifier` is for an authority's eyes alone: every client that verifies certificates refuses it for a
+critical extension it does not know. A `validFor` that is not positive, a date outside the years 0 to 9999,
+an identifier that is not dotted decimal and an extension given twice are the program's own mistakes, and
+trap.
 
 ## `avin.uuid`
 

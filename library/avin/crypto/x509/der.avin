@@ -1,0 +1,185 @@
+module avin.crypto.x509
+
+// The part of DER (X.690) that certificates are written in: a strict reader, and a writer.
+
+import avin.encoding.toHex
+
+// The tags certificates use.
+private val BooleanTag = 0x01
+private val IntegerTag = 0x02
+private val BitStringTag = 0x03
+private val OctetStringTag = 0x04
+private val OidTag = 0x06
+private val Utf8Tag = 0x0c
+private val SequenceTag = 0x30
+private val SetTag = 0x31
+private val UtcTimeTag = 0x17
+private val GeneralizedTimeTag = 0x18
+
+// The longest object identifier read, in encoded bytes, and the longest serial number.
+private val MaxOidBytes = 128
+private val MaxSerialBytes = 64
+
+private bad[T](reason: string) -> Result[T, X509Error] = Err(InvalidCertificate(reason))
+
+// A reader of the elements `bytes` holds from `at` up to `end`. The readers of nested elements share the
+// array, so reading copies only what is kept. It goes no deeper than its caller asks: no element is
+// opened because it is there, so nesting costs nothing. Every length is definite, in as few bytes as
+// hold it, and inside the element around it.
+private class Der(bytes: Array[byte], var at: int, val end: int)
+  isEmpty -> bool = at == end
+
+  // The next element's tag, or -1 at the end.
+  tag -> int = if at == end then -1 else int(bytes(at))
+
+  // The next element, whatever its tag, its contents as a reader; `what` names it in an error.
+  next(what: string) -> Result[Der, X509Error]
+    if at == end then return bad(s"$what is missing")
+    if (int(bytes(at)) & 0x1f) == 0x1f then return bad(s"$what has a tag of more than one byte")
+    if at + 1 == end then return bad(s"$what is cut short")
+    val first = int(bytes(at + 1))
+    var start = at + 2
+    var length = long(first)
+    if first >= 0x80
+      val count = first & 0x7f
+      if count == 0 then return bad(s"$what has an indefinite length, which DER does not allow")
+      if count > 4 then return bad(s"$what is longer than its certificate")
+      if count > end - start then return bad(s"$what is cut short")
+      length = 0
+      for i in 0 ..< count do length = (length << 8) | long(int(bytes(start + i)))
+      if length < 128 || int(bytes(start)) == 0 then return bad(s"$what has a length not in its shortest form")
+      start += count
+    if length > long(end - start) then return bad(s"$what is cut short")
+    at = start + int(length)
+    Ok(Der(bytes, start, at))
+
+  // The next element, which must have the tag `wanted`.
+  next(wanted: int, what: string) -> Result[Der, X509Error]
+    if at != end && int(bytes(at)) != wanted then bad(s"$what has the tag ${hexByte(tag)}, not ${hexByte(wanted)}")
+    else next(what)
+
+  // The next element if it has the tag `wanted`, and otherwise `None` and nothing read.
+  optional(wanted: int, what: string) -> Result[Option[Der], X509Error] =
+    if tag != wanted then Ok(None) else next(what).map(d -> Some(d))
+
+  // An error unless every element has been read.
+  finish(what: string) -> Result[unit, X509Error] =
+    if isEmpty then Ok(()) else bad(s"$what has bytes after its end")
+
+  // Everything not yet read, as it is.
+  rest -> Vector[byte] = bytes.slice(at, end).toVector
+
+  // The text of everything not yet read: ASCII with no control characters.
+  ascii(what: string) -> Result[string, X509Error]
+    for i in at ..< end
+      if !(0x20 <= int(bytes(i)) <= 0x7e) then return bad(s"$what holds a byte that is not printable ASCII")
+    Ok(string.fromUtf8Lossy(bytes.slice(at, end)))
+
+  // The contents of a BIT STRING of whole bytes.
+  wholeBytes(what: string) -> Result[Vector[byte], X509Error]
+    if isEmpty || int(bytes(at)) != 0 then return bad(s"$what is not a string of whole bytes")
+    Ok(bytes.slice(at + 1, end).toVector)
+
+  // The contents of an INTEGER, of two's complement in as few bytes as hold it.
+  integer(what: string) -> Result[Vector[byte], X509Error]
+    if isEmpty then return bad(s"$what is empty")
+    if end - at > 1
+      val first = int(bytes(at))
+      val second = int(bytes(at + 1))
+      if first == 0 && second < 0x80 || first == 0xff && second >= 0x80 then
+        return bad(s"$what is not in its shortest form")
+    Ok(rest)
+
+  // The contents of a BOOLEAN.
+  boolean(what: string) -> Result[bool, X509Error]
+    if end - at != 1 then return bad(s"$what is not one byte")
+    int(bytes(at)) match
+      0 -> Ok(false)
+      0xff -> Ok(true)
+      _ -> bad(s"$what is neither 0 nor 255")
+
+  // The contents of an OBJECT IDENTIFIER, in dotted decimal. An arc may be beyond a `long`: one made from
+  // a UUID has 128 bits.
+  oid(what: string) -> Result[string, X509Error]
+    if isEmpty then return bad(s"$what is empty")
+    if end - at > MaxOidBytes then return bad(s"$what is over $MaxOidBytes bytes")
+    if int(bytes(end - 1)) >= 0x80 then return bad(s"$what is cut short")
+    val arcs = Buffer[string]()
+    var i = at
+    while i < end
+      var last = i
+      while int(bytes(last)) >= 0x80 do last += 1
+      if int(bytes(i)) == 0x80 then return bad(s"$what has an arc not in its shortest form")
+      val arc = base128Value(i, last + 1)
+      if arcs.isEmpty
+        // The first two arcs share a number: 40 times the first, which is 0, 1 or 2, and the second.
+        val top = if arc < BigInt(40) then 0 elif arc < BigInt(80) then 1 else 2
+        arcs.addOne(top.toString())
+        arcs.addOne((arc - BigInt(long(top * 40))).toString())
+      else
+        arcs.addOne(arc.toString())
+      i = last + 1
+    Ok(arcs.mkString("."))
+
+  // The number whose base-128 digits are the low seven bits of the bytes from `from` up to `until`.
+  private base128Value(from: int, until: int) -> BigInt
+    var high = BigInt(0)
+    var low: long = 0
+    var digits = 0
+    for i in from ..< until
+      low = (low << 7) | long(int(bytes(i)) & 0x7f)
+      digits += 1
+      if digits == 8
+        high = high * BigInt(long(1) << long(56)) + BigInt(low)
+        low = 0
+        digits = 0
+    if high.isZero then BigInt(low) else high * BigInt(long(1) << long(7 * digits)) + BigInt(low)
+
+private hexByte(b: int) -> string = "0x" + toHex(Vector(byte(b)))
+
+// -- writing ----------------------------------------------------------------------------------------------
+
+// An element with `tag` around `contents`.
+private element(tag: int, contents: Vector[byte]) -> Vector[byte]
+  val length = contents.length
+  val head = Buffer[byte]()
+  head.addOne(byte(tag))
+  if length < 0x80
+    head.addOne(byte(length))
+  else
+    val count = if length < 0x100 then 1 elif length < 0x10000 then 2 elif length < 0x1000000 then 3 else 4
+    head.addOne(byte(0x80 | count))
+    for i in 0 ..< count do head.addOne(byte((length >> (8 * (count - 1 - i))) & 0xff))
+  head.toVector ++ contents
+
+// An element with `tag` around the elements `parts`.
+private element(tag: int, parts: Vector[Vector[byte]]) -> Vector[byte] = element(tag, parts.flatMap(p -> p))
+
+private sequence(parts: Vector[Vector[byte]]) -> Vector[byte] = element(SequenceTag, parts)
+
+// The object identifier `text`, which is in dotted decimal. Text that is not one is a mistake in the
+// program, and traps.
+private oidElement(text: string) -> Vector[byte]
+  val arcs = text.split('.').map(a ->
+    if a.isEmpty || !a.forall(c -> '0' <= c <= '9') || (a.byteLength > 1 && a.startsWith("0")) then notAnOid(text)
+    BigInt(a))
+  if arcs.length < 2 || arcs(0) > BigInt(2) || (arcs(0) < BigInt(2) && arcs(1) >= BigInt(40)) then notAnOid(text)
+  val contents = Buffer[byte]()
+  contents.addAll(base128(arcs(0) * BigInt(40) + arcs(1)))
+  for arc in arcs.slice(2, arcs.length) do contents.addAll(base128(arc))
+  if contents.length > MaxOidBytes then fail(s"the object identifier is over $MaxOidBytes bytes: $text")
+  element(OidTag, contents.toVector)
+
+private notAnOid(text: string) -> Nothing = fail(s"not an object identifier in dotted decimal: `$text`")
+
+// `n` in base 128, the most significant digit first, every byte but the last with its top bit set.
+private base128(n: BigInt) -> Vector[byte]
+  val digits = Buffer[byte]()
+  var left = n
+  var more = 0
+  while digits.isEmpty || !left.isZero
+    val (above, digit) = left.divRem(BigInt(128))
+    digits.addOne(byte(digit.toInt | more))
+    left = above
+    more = 0x80
+  digits.reverse.toVector

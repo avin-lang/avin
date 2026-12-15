@@ -1,0 +1,151 @@
+// expect: exit 0
+// A server answers an ACME `tls-alpn-01` challenge (RFC 8737) with a certificate it makes itself: the
+// account key's thumbprint goes into the key authorization, its digest into a critical extension, and a
+// `ChoosingTlsServer` presents the certificate to a client offering `acme-tls/1` alone and the site's own
+// to every other. An authority's validator takes no notice of who signed the certificate and looks inside
+// it, which is done here by speaking TLS 1.2 by hand, where the server sends it in the clear. A client that
+// verifies certificates refuses this one for its critical extension, even trusting it, and takes a
+// self-signed certificate without one, for a name, an IPv4 and an IPv6 address.
+import avin.crypto.{EcP256Key, Ed25519Key, RsaKey, generatePrivateKey, sha256}
+import avin.crypto.x509.{Certificate, acmeIdentifier, certificateFromDer, selfSigned}
+import avin.encoding.{fromHex, toHex}
+import avin.io.IoError
+import avin.net.{TcpListener, TcpStream}
+
+import avin.net.tls.{
+  ChoosingTlsServer, Default, Present, Tls12, TlsChoice, TlsClient, TlsError, TlsServer, TlsSource, TlsStream
+}
+
+import avin.threads.spawn
+import avin.time
+
+ok[T, E: Error](r: Result[T, E]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(s"unexpected error: ${e.message}")
+
+// The server's side of one connection on a new port: its answer, and the port.
+serving(source: TlsSource, client: (int) -> unit) -> string
+  val listener = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = listener.port()
+  val server = spawn(() ->
+    val tcp = ok(listener.accept())
+    val text = TlsStream.server(tcp, source, time.seconds(20)) match
+      Ok(s) ->
+        _ = s.readLine()
+        _ = s.close()
+        s.protocol.getOrElse("no protocol")
+      Err(_) ->
+        _ = tcp.close()
+        "no connection"
+    _ = listener.close()
+    text)
+  client(port)
+  server.join()
+
+// What a client that verifies certificates, trusting `trusted` alone, makes of a server for `host`.
+verifying(label: string, source: TlsSource, host: string, trusted: Certificate, offered: Vector[string])
+  val settings = TlsClient().trust(trusted.toPem()).offer(offered)
+  var mine = ""
+  val theirs = serving(
+    source,
+    port ->
+      val tcp = ok(TcpStream.connect("127.0.0.1", port))
+      TlsStream.client(tcp, host, settings, time.seconds(20)) match
+        Ok(s) ->
+          mine = "verified"
+          _ = s.close()
+        Err(e) ->
+          mine = e.refusal().map(r -> r.message).getOrElse("no connection")
+          _ = tcp.close()
+  )
+  println(s"$label: client $mine; server $theirs")
+
+hex(text: string) -> Vector[byte] = fromHex(text).getOrElse(Vector())
+
+// `bytes` after its length, in `width` bytes.
+counted(width: int, bytes: Vector[byte]) -> Vector[byte] =
+  Vector.tabulate(width, i -> byte((bytes.length >> (8 * (width - 1 - i))) & 0xff)) ++ bytes
+
+// A TLS 1.2 ClientHello for `host` offering `protocol`, in one record.
+hello(host: string, protocol: string) -> Vector[byte]
+  val name = hex("0000") ++ counted(2, counted(2, hex("00") ++ counted(2, host.bytes)))
+  val alpn = hex("0010") ++ counted(2, counted(2, counted(1, protocol.bytes)))
+  // The curves P-256 and P-384, and signatures over SHA-256 and SHA-384 by ECDSA.
+  val others = hex("000a00060004001700180" + "00d0006000404030503")
+  val body = hex("0303") ++ Vector.fill(32, byte(7)) ++ hex(
+    "00" + "0004c02bc02c" + "0100"
+  ) ++ counted(2, name ++ alpn ++ others)
+  hex("160301") ++ counted(2, hex("01") ++ counted(3, body))
+
+// The server's certificate and the bytes of its ServerHello, read from the start of its answer to `hello`.
+presented(tcp: TcpStream) -> (Certificate, Vector[byte])
+  val handshake = Buffer[byte]()
+  // Records until the first two messages are whole: each is a type, three bytes of length and a body.
+  while true
+    val bytes = handshake.toVector
+    if bytes.length >= 4
+      val first = 4 + number(bytes, 1, 3)
+      if bytes.length >= first + 4
+        val second = first + 4 + number(bytes, first + 1, 3)
+        if bytes.length >= second
+          assertEq(int(bytes(first)), 11)
+          val length = number(bytes, first + 7, 3)
+          return (ok(certificateFromDer(bytes.slice(first + 10, first + 10 + length))), bytes.slice(0, first))
+    val head = exactly(tcp, 5)
+    assertEq(int(head(0)), 22)
+    handshake.addAll(exactly(tcp, number(head, 3, 2)))
+  fail("unreachable")
+
+number(bytes: Vector[byte], at: int, width: int) -> int =
+  (0 ..< width).foldLeft(0, (n, i) -> n * 256 + int(bytes(at + i)))
+
+exactly(tcp: TcpStream, count: int) -> Vector[byte]
+  val found = Buffer[byte]()
+  while found.length < count
+    val piece = ok(tcp.read(count - found.length))
+    if piece.isEmpty then fail("the server closed in the middle of its answer")
+    found.addAll(piece)
+  found.toVector
+
+main()
+  val account = generatePrivateKey(EcP256Key)
+  val keyAuthorization = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA." + account.publicKey.toJwk().thumbprint()
+  val siteKey = generatePrivateKey(EcP256Key)
+  val site = ok(selfSigned(siteKey, ["shop.example"]))
+  val challengeKey = generatePrivateKey(EcP256Key)
+  val challenge = ok(selfSigned(challengeKey, ["shop.example"], extensions = [acmeIdentifier(keyAuthorization)]))
+  val usual = ok(TlsServer.of(site.toPem(), siteKey.toPem())).offer(["h2", "http/1.1"])
+  val answer = ok(TlsServer.of(challenge.toPem(), challengeKey.toPem())).offer(["acme-tls/1"])
+  val server = ChoosingTlsServer(usual, h -> if h.offersOnly("acme-tls/1") then Present(answer) else Default)
+
+  println("-- the validator")
+  for (protocol, expected) in [("acme-tls/1", challenge), ("http/1.1", site)]
+    _ = serving(
+      server,
+      port ->
+        val tcp = ok(TcpStream.connect("127.0.0.1", port))
+        ok(tcp.write(hello("shop.example", protocol).toArray()))
+        val (certificate, serverHello) = presented(tcp)
+        println(s"$protocol: the certificate expected: ${certificate == expected}, for ${certificate.dnsNames}")
+        println(
+          s"  agreed on it: ${toHex(serverHello).contains(toHex(hex("0010") ++ counted(2, counted(2, counted(1, protocol.bytes)))))}"
+        )
+        val digest = certificate.extension("1.3.6.1.5.5.7.1.31").map(
+          e -> (e.critical, e.value.slice(2, e.value.length))
+        )
+        println(s"  the challenge answered: ${digest == Some((true, sha256(keyAuthorization)))}")
+        _ = tcp.close()
+    )
+
+  println("-- clients that verify")
+  verifying("acme-tls/1", server, "shop.example", challenge, ["acme-tls/1"])
+  verifying("h2, trusting the site", server, "shop.example", site, ["h2", "acme-tls/1"])
+  verifying("h2, trusting the challenge", server, "shop.example", challenge, ["h2"])
+  verifying("another name", server, "blog.example", site, ["h2"])
+
+  println("-- for development")
+  for kind in [EcP256Key, Ed25519Key, RsaKey(2048)]
+    val key = generatePrivateKey(kind)
+    val certificate = ok(selfSigned(key, ["localhost", "127.0.0.1", "::1"]))
+    val local = ok(TlsServer.of(certificate.toPem(), key.toPem()))
+    for host in ["localhost", "127.0.0.1", "::1"] do verifying(s"$kind, $host", local, host, certificate, [])

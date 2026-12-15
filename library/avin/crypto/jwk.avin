@@ -1,0 +1,148 @@
+module avin.crypto
+
+// A public key as a JSON Web Key (RFC 7517, RFC 7518, RFC 8037), and its thumbprint (RFC 7638): the
+// forms in which ACME and JOSE give a key and name it.
+//
+//     val jwk = key.publicKey.toJwk()
+//     println(jwk.toJson())
+//     println(jwk.thumbprint())
+
+import avin.encoding.{fromHex, toBase64Url, toHex}
+
+// A public key as a JWK holds it: the members its kind requires and no others, each number and string
+// of bytes in base64url without padding.
+data Jwk
+  // An elliptic-curve key: `curve` is `P-256`, `P-384` or `P-521`, and `x` and `y` are the point's
+  // coordinates, each in the curve's whole width (32, 48 or 66 bytes).
+  EcJwk(curve: string, x: string, y: string)
+  // An RSA key: the modulus and the exponent, each in as few bytes as hold it.
+  RsaJwk(n: string, e: string)
+  // An Ed25519 key (RFC 8037): `curve` is `Ed25519`, and `x` its 32 bytes.
+  OkpJwk(curve: string, x: string)
+
+impl Jwk
+  // The key's members, `kty` among them, by name in the order RFC 7638 puts them, for a program that
+  // writes the key inside JSON of its own.
+  members -> Vector[(string, string)] = self match
+    EcJwk(curve, x, y) -> [("crv", curve), ("kty", "EC"), ("x", x), ("y", y)]
+    RsaJwk(n, e) -> [("e", e), ("kty", "RSA"), ("n", n)]
+    OkpJwk(curve, x) -> [("crv", curve), ("kty", "OKP"), ("x", x)]
+
+  // The key as a JSON object with no white space and its members in order, which is the text RFC 7638
+  // digests.
+  toJson() -> string = members.map(m -> s"\"${m.0}\":\"${m.1}\"").mkString("{", ",", "}")
+
+  // The key's thumbprint: the SHA-256 digest of `toJson()`, in base64url without padding. It names the
+  // key whoever works it out, as an ACME key authorization does.
+  thumbprint() -> string = toBase64Url(sha256(toJson()))
+
+impl Display for Jwk
+  display(out: Writer, spec: FormatSpec) = out.writeField(toJson(), spec)
+
+impl PublicKey
+  // The key as a JWK: `EcJwk` for a key on P-256, P-384 or P-521, `RsaJwk` for an RSA key, `OkpJwk`
+  // for an Ed25519 one.
+  toJwk() -> Jwk = repr.kind match
+    Ed25519Key -> OkpJwk("Ed25519", toBase64Url(subjectKey(repr.der)))
+    EcP256Key -> ecJwk("P-256", repr.der)
+    EcP384Key -> ecJwk("P-384", repr.der)
+    EcP521Key -> ecJwk("P-521", repr.der)
+    RsaKey(_) ->
+      val key = subjectKey(repr.der)
+      val modulus = derElement(key, derElement(key, 0).start)
+      RsaJwk(unsigned(key, modulus), unsigned(key, derElement(key, modulus.end)))
+
+// The JWK of a key on `curve`, whose point is held uncompressed: 4, then each coordinate.
+private ecJwk(curve: string, der: Vector[byte]) -> Jwk
+  val point = subjectKey(der)
+  val width = (point.length - 1) / 2
+  EcJwk(curve, toBase64Url(point.slice(1, 1 + width)), toBase64Url(point.slice(1 + width, point.length)))
+
+// The positive INTEGER at `element` of `der` without its sign byte, in base64url.
+private unsigned(der: Vector[byte], element: DerElement) -> string =
+  toBase64Url(der.slice(element.start, element.end).dropWhile(b -> b == byte(0)))
+
+// -- inside a SubjectPublicKeyInfo ----------------------------------------------------------------------
+
+// Where a DER element's contents start and end.
+private data DerElement(start: int, end: int)
+
+// The element whose tag is at `at`. The DER is always OpenSSL's own writing of a key it has read, so
+// its form is not checked here.
+private derElement(der: Vector[byte], at: int) -> DerElement
+  val first = int(der(at + 1))
+  if first < 128 then return DerElement(at + 2, at + 2 + first)
+  var length = 0
+  for i in 0 ..< first - 128 do length = length * 256 + int(der(at + 2 + i))
+  val start = at + 2 + first - 128
+  DerElement(start, start + length)
+
+// The key inside the SubjectPublicKeyInfo `der`: its BIT STRING without the count of unused bits, which
+// is 0.
+private subjectKey(der: Vector[byte]) -> Vector[byte]
+  val algorithm = derElement(der, derElement(der, 0).start)
+  val bits = derElement(der, algorithm.end)
+  der.slice(bits.start + 1, bits.end)
+
+// The SubjectPublicKeyInfo `der` of a key of `kind`, with an elliptic-curve key's curve by name and its
+// point uncompressed. The same key may also be written with the curve's parameters spelled out, or its
+// point compressed to `x` and one bit of `y`.
+private plainPublic(kind: KeyKind, der: Vector[byte]) -> Vector[byte] = kind match
+  EcP256Key -> plainEc("3059301306072a8648ce3d020106082a8648ce3d030107034200", kind, der)
+  EcP384Key -> plainEc("3076301006072a8648ce3d020106052b81040022036200", kind, der)
+  EcP521Key -> plainEc("30819b301006072a8648ce3d020106052b8104002303818600", kind, der)
+  _ -> der
+
+// `head`, what comes before the point where the curve is named, and the point.
+private plainEc(head: string, kind: KeyKind, der: Vector[byte]) -> Vector[byte] =
+  hexBytes(head) ++ plainPoint(subjectKey(der), kind)
+
+private hexBytes(text: string) -> Vector[byte] = fromHex(text).getOrElse(fail(s"not hexadecimal: $text"))
+
+// `point`, on the curve of `kind`, as 4, `x` and `y`. OpenSSL has read the key, so the point is on the
+// curve. One that begins with 2 or 3 is compressed; with 6 or 7, it says `y`'s last bit and holds `y` too.
+private plainPoint(point: Vector[byte], kind: KeyKind) -> Vector[byte]
+  val form = int(point(0))
+  val x = point.slice(1, point.length)
+  if form == 2 || form == 3 then Vector(byte(4)) ++ x ++ otherCoordinate(x, form == 3, curveOf(kind))
+  else Vector(byte(4)) ++ x
+
+// A curve y^2 = x^3 - 3x + b over the integers modulo the prime p.
+private data Curve(p: BigInt, b: BigInt)
+
+// The curve of `kind`, its numbers from SEC 2 and FIPS 186-4.
+private curveOf(kind: KeyKind) -> Curve = kind match
+  EcP256Key -> Curve(
+    BigInt("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", 16),
+    BigInt("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", 16)
+  )
+  EcP384Key -> Curve(
+    BigInt("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff", 16),
+    BigInt("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef", 16)
+  )
+  EcP521Key -> Curve(
+    BigInt(2).pow(521) - BigInt(1),
+    BigInt(
+      "51953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+      16
+    )
+  )
+  _ -> fail(s"a $kind key has no curve")
+
+// The `y` of the point of `curve` whose `x` is given, in as many bytes, the one of the two that is odd
+// or even as asked.
+private otherCoordinate(xBytes: Vector[byte], odd: bool, curve: Curve) -> Vector[byte]
+  val x = BigInt(toHex(xBytes), 16)
+  val square = (x * x * x - BigInt(3) * x + curve.b).floorMod(curve.p)
+  // Each of the three primes is 3 modulo 4, so this power of a square is one of its two roots.
+  val root = powerModulo(square, (curve.p + BigInt(1)) / BigInt(4), curve.p)
+  val y = if (root % BigInt(2)).isZero == odd then curve.p - root else root
+  hexBytes(y.toRadix(16).padStart(xBytes.length * 2, '0'))
+
+// `base` to the power `exponent`, modulo `modulus`.
+private powerModulo(base: BigInt, exponent: BigInt, modulus: BigInt) -> BigInt
+  var result = BigInt(1)
+  for bit in exponent.toRadix(2).chars
+    result = result * result % modulus
+    if bit == '1' then result = result * base % modulus
+  result

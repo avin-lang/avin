@@ -12002,8 +12002,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     shared parsed form once handles may be shared between threads.
   - **Nine named schemes rather than a key kind plus a digest plus a padding**: `Ed25519`,
     `EcdsaP256Sha256`, `EcdsaP384Sha384`, `RsaPkcs1Sha256/384/512`, `RsaPssSha256/384/512`, the TLS
-    1.3 and JOSE set. The caller always names the scheme; nothing reads it from the data. P-521,
-    secp256k1, Ed448 and RSA-PSS-restricted keys are refused (`InvalidKey`). Alternatives: separate
+    1.3 and JOSE set. The caller always names the scheme; nothing reads it from the data. secp256k1,
+    Ed448 and RSA-PSS-restricted keys are refused (`InvalidKey`), as P-521 was until certificates and
+    JWKs needed it (branch `certificates`, [Proposed](#proposed)). Alternatives: separate
     parameters (lets a program pair P-256 with SHA-512, which no protocol asks for); P-521 (no
     server protocol in common use needs it; a variant can be added).
   - **`verify` is `Result[bool, CryptoError]`**: `Ok(false)` for every signature that does not check,
@@ -16054,6 +16055,51 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `tests/reject/conformance_restated_self.avin` (with `_indirect`).
 
 ## Proposed
+
+- Proposed 2026-12-15 (built on branch `certificates`;
+  [certificates](/spec/system-library/#avincryptox509), [a key as JSON](/spec/system-library/#a-key-as-json)):
+  **the library makes certificate requests and self-signed certificates, reads certificates, and gives a
+  public key as a JWK with its thumbprint.** An ACME client needs all four, and a server that uses one must
+  not write DER itself.
+  *The API*: `avin.crypto.x509` has `certificateRequest(key, names)`, `selfSigned(key, names, validFor,
+  notBefore, extensions)`, `acmeIdentifier(keyAuthorization)`, `certificateFromPem`, `certificatesFromPem`
+  and `certificateFromDer`, over the opaque types `Certificate` and `CertificateRequest`. `avin.crypto` has
+  `PublicKey.toJwk()`, a `Jwk` with `toJson()`, `thumbprint()` and `members`.
+  *In Avin, over a DER reader and writer private to the module.* A certificate is structure around a
+  signature `avin.crypto` already makes, so no binding grows. Rejected: OpenSSL's `X509_REQ` and `X509v3`
+  interfaces (a dozen handles for what is a screen of code, and an `acmeIdentifier` needs its DER given
+  anyway); a public `avin.encoding.asn1` (a second thing to design and keep, which no program has asked
+  for; the private one can become it).
+  *Names are text*, a DNS name or an IP address by its form, put in one form (lower case, ASCII) and each
+  written once. A name that cannot be used is a value, `InvalidName`, since it comes from a configuration
+  or a customer; only what the program itself got wrong traps. Rejected: `Vector[SubjectName]` as the
+  parameter (`DnsName("…")` around every name, and still a check inside); refusing an internationalized
+  name outside its ASCII form (every caller would convert it, as `Url` does for them already); allowing
+  `_` (no authority issues for one) or a dot at the end (the identifier ordered and the name in the request
+  would differ).
+  *One function makes both self-signed certificates*, with the challenge's extension as an argument, so the
+  two cannot drift apart and any other extension may be added. Rejected: `challengeCertificate(name,
+  digest)` beside it; a certificate builder with every field (a certificate authority is another program).
+  It has no `keyUsage`: one without the right to sign certificates makes LibreSSL, and so macOS's `curl`,
+  refuse the certificate as its own issuer, and one with it would claim an authority.
+  *Reading is not verifying, and says so.* Nothing is offered that checks a signature or a date: a program
+  that found `isSignedBy` would take it for verification, whose rules (chains, name constraints, purposes,
+  revocation) are OpenSSL's to keep. An unknown critical extension is therefore listed rather than refused.
+  *Strict where bytes are ambiguous, lenient where they are only old*: lengths, integers and identifiers
+  are in their one DER form, and trailing bytes are refused; a default written out, a four-digit year before
+  2050 and a serial number that is not positive are read, since certificates still in trust stores have
+  them. The reader and OpenSSL gave the same subject, dates and identifiers for the 324 certificates of two
+  systems' trust stores and five sites' chains.
+  *Limits*: 1 MiB a certificate, 16 MiB a PEM text, 64 bytes a serial number, 128 bytes an object identifier.
+  The reader goes only as deep as a certificate does, so nesting needs no limit.
+  *The JWK is a `data` type of three variants* with text members, and writes its own JSON, whose members are
+  in the one order RFC 7638 digests. Rejected: a `Map` (no order, and nothing says which members are there);
+  the thumbprint as raw bytes (every user puts it in base64url); reading a JWK, which is `jwt`'s to ask for.
+  *P-521 is added to `avin.crypto`*, `EcP521Key` and `EcdsaP521Sha512`, where it was refused: JOSE has ES512,
+  a certificate may hold such a key, and `openssl` already had it. A `match` over every `KeyKind` or
+  `SignatureScheme` gains a case. With it, **a curve key is held in one form**: a key read with its point
+  compressed, or its curve spelled out, was unequal to the same key read otherwise.
+  Review with the user: whether `SubjectName`'s `OtherName` should read a directory name.
 
 - Proposed 2026-12-15 (branch `contained-timeout`;
   [supervision](/spec/actors/#supervision), [timers and deadlines](/spec/threads/#timers-and-deadlines)):
