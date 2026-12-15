@@ -16076,6 +16076,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `>>>` and `>>>=` as one operator run. Review with the user: a program that used `>>>` as an
   operator method with `@precedence` must rename it.
 
+- Proposed 2026-12-15 (branch `checked-conversions`): **a conversion of outside data says why it
+  failed, and arithmetic on it can answer instead of trapping.** Met by a reader of a data format
+  in which an unquoted word is a string: `toRealOption()` answers `None` for `hello` and for `1e9999`
+  alike, so the overflowing number was read as text; and a duration such as `9223372036854775807h`
+  trapped in `hours(n)` unless the reader repeated the range check itself. Decided:
+  - `toIntResult()`, `toLongResult()` (each with a radix form too) and `toRealResult()` answer a
+    `Result` of `NumberError`: `NotANumber(text)` or `NumberOutOfRange(text)`. The names follow
+    `toInt()` and `toIntOption()`. Alternatives weighed: an infinity for a number too large (silently
+    accepts data the `Option` form refuses); changing the `Option` forms (they answer the common
+    question, whether there is a number, and stay).
+  - Every integer type has `addOption`, `subtractOption` and `multiplyOption`, `None` exactly where
+    the operator traps, and durations and instants have checked makers and arithmetic built on them
+    under the same suffix. Alternative weighed: checked duration makers alone (a compound such as
+    `1h30m` then traps in its sum, and every other scaled count needs its own range check).
+
 - Proposed 2026-12-13 (branch `request-error-page`): **a request carries its own error page for the
   extent of a call: `request.withErrorPage[T](page: RequestErrorPage, answer: () -> T) -> T`.** Asked for by
   turbine, which gives each router subtree its own error format: a middleware inside a subtree that

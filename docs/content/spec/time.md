@@ -87,6 +87,13 @@ scale by a `long`, a remainder dropped toward zero, dividing by zero trapping; `
 durations answers how many whole `e` fit in `d` as a `long`. A count on the left, `3 * d`, does not
 compile: the built-in types' operators cannot gain methods, so the duration is written first.
 
+**A count from outside the program** may be too large for a duration, where the makers and the
+arithmetic trap. `millisOption(n)`, `secondsOption(n)`, `minutesOption(n)`, `hoursOption(n)`,
+`daysOption(n)` and `weeksOption(n)` answer `Some` of the duration, or `None` there, as do
+`d.addOption(e)`, `d.subtractOption(e)` and `d.multiplyOption(n)`. `micros(n)` holds every `long`, so
+it has no such form. Instants have `epochSecondsOption(n)`, `epochMillisOption(n)`, `t.addOption(d)`
+and `t.subtractOption(d)`.
+
 ## Instants
 
 `epochSeconds(n)`, `epochMillis(n)` and `epochMicros(n)` make the instant `n` units after
