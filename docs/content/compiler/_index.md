@@ -1498,8 +1498,9 @@ named. Its conformance is a `BuiltinConformance` whose type is the family, and `
 lets such a conformance, and a method whose receiver is the family, stand for every integer type:
 in `builtin_traits`, `meets_bound`, method lookup on an integer receiver and the built-in tables. A
 trait so implemented has no other impl for any width, which `refuse_family_overlap` holds every impl
-for a built-in type to, whichever of the two comes first, and no width has a method of its own that is
-the same as one of the family's (`check_family_methods`). A type parameter bounded by `Integer` has
+for a built-in type to, whichever of the two comes first. Where a width has the same method from an
+impl of its own and from the family's, `build_builtin_table` gives each trait the one its impl
+declares (`builtin_method_traits`). A type parameter bounded by `Integer` has
 the family's traits among its bounds (`add_family_bounds`). The family's conformances get a table of
 their own; a width with impls of its own (a program's trait for `i5`) has a table holding both, the
 family's methods matched against the trait as the family sees them. A call of a family method takes

@@ -16083,15 +16083,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     impl now, for data types, classes and tuples, and for a class naming the trait in its header; the
     automatic `Display` and `Debug` of a data type count as impls with their bounds. This refuses
     source that was accepted, so a consumer may have to add a bound.
-  - A width's own method that is the same as one the width has from an impl for every width
-    (`toString` in an impl of another trait for `i5`) was accepted, and calls through one trait ran
-    the other's. It is an error, as two impls for `int` with such methods already were.
+  - Where a width had the same method from an impl of one trait for it and an impl of another for
+    every width (`toString` of a program's `Text` for `i5` and of `Display`), a call through either
+    trait ran whichever was declared first. Each trait now runs its own impl's. Alternative weighed:
+    refusing the second method, as two impls for `int` itself with the same method are. It would
+    refuse a program's trait for `int` for sharing a name with any method of the core library's
+    numeric traits, as `zero` does, and break such a program when the library gains one.
   - The type arguments of a bound were not inferred from an argument that has the trait through an
     impl for a built-in type or a tuple, or through its own bound: `after[T, S: Next[T]](s: S)` took
     no `int` beside `impl Next[int] for int`.
 
   Tests: `tests/run/own_integer_family_impls.avin`, `tests/run/own_tuple_family_impls.avin`,
-  `tests/run/bound_arguments_from_impls.avin`, `tests/programs/run/family_impls_modules`,
+  `tests/run/bound_arguments_from_impls.avin`, `tests/run/width_same_method_two_traits.avin`,
+  `tests/programs/run/family_impls_modules`,
   `tests/programs/reject/family_impls_module` and, in `tests/reject`, `integer_family.avin`,
   `integer_family_bounds.avin`, `tuple_impls.avin`, `family_impl_overlaps.avin` (with `_generic`),
   `family_impl_members.avin` and `impl_required_bounds.avin`.

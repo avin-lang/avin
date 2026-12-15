@@ -232,8 +232,10 @@ digits[T: Integer](x: T) -> int
   never both hold of a type: a trait implemented for every width has no other impl for any width, one
   implemented for an arity has no other impl for it, whatever their bounds, and the error names both.
   A trait whose members are all static is implemented at several type arguments here too, where no
-  width or tuple would have it twice at the same ones. The methods of one trait's impl for every width
-  and those of another's for one width differ in name or parameter types, as a type's methods do.
+  width or tuple would have it twice at the same ones. A width may have the same method from an impl of
+  one trait for it and an impl of another for every width, as `zero` from a program's `Zero` for `int`
+  and from `Numeric`: a call through a bound or a trait value runs that trait's, and a call on the
+  value or the type itself, which names neither trait, is ambiguous.
 
 ```avin run
 trait Enc
