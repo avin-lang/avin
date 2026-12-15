@@ -1448,7 +1448,8 @@ which belongs to no value, reaches it as it reaches any type.
   sequence or a map among them, and the type's own method of the same name and parameter types is
   found first; a `@sendable` function type adds only to `@sendable` functions. Neither form has
   static members, and a tuple's operators stay the language's. An impl of a trait is never for a
-  function type, and one for tuples is the core library's alone. The impl has at least one type
+  function type; one for tuples is for every tuple of an arity and stands in the trait's module
+  ([generics](generics.md#bounds)). The impl has at least one type
   parameter, since `impl (`… with none begins a function named `impl`; a part may still be written
   out, as `impl[A] (A, int)` adds to the pairs whose second part is an `int`.
 - **An impl without `for` whose type is a trait adds methods to the trait** (`impl[T] Seq[T]`,

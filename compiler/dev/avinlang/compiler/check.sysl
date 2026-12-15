@@ -1420,6 +1420,8 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     for dv in c.derivations
         if !dv.automatic then check_derivation(&c, dv)
     settle_automatic_derivations(&c)
+    check_required_conformances(&c)
+    check_family_methods(&c)
     for u in 0..<c.units.len()
         declare_globals(&c, u)
     for u in 0..<c.units.len()
@@ -2414,6 +2416,7 @@ private resolve_impl(c: *Checker, unit: usize, module_name: string, written_decl
                 c.data[id].traits = traits
             Class(_, _, _) -> ()
             _ ->
+                if refuse_family_overlap(c, unit, d, target, t) then return invalid
                 if conforms_already(c, builtin_traits(c, target), t)
                     c.note(unit, written_trait_span(d), restated(c, path, t))
                     return invalid
@@ -2455,6 +2458,97 @@ private check_instance_overlaps(c: *Checker)
             c.note(x.unit, x.span, s"`$mine` overlaps `${impl_header(other)}`: both hold for `${type_name(unified(x.ty, instance_owner(n), y.ty, instance_owner(e)))}`, and a type conforms to a trait through one impl; the other is at ${declared_at(c, y.unit, other.span)}")
             reported = true
         if !reported then check_generic_overlap(c, n, k, mine)
+
+// A type conforms to a trait only where it conforms to each trait that one requires. An impl with
+// bounds of its own states the required trait's conformance at the type arguments meeting them, so an
+// impl of the requiring trait promises at least those bounds: `impl[A] Sub for Box[A]` beside
+// `impl[A: Enc] Enc for Box[A]` would make a `Box` of a part that is no `Enc` a `Sub`.
+private check_required_conformances(c: *Checker)
+    for block in c.impls
+        val stated = block.trait_type match
+            Some(t) -> t
+            None -> continue
+        val (args, is_tuple) = *block.target match
+            Data(_, _, xs) -> (xs, false)
+            Class(_, _, xs) -> (xs, false)
+            Tuple(xs) -> (xs, true)
+            _ -> continue
+        val outer_generic = c.generic
+        c.generic = Some(GenericScope(block.owner, block.decl.type_params))
+        val f = conformances(c)
+        if is_tuple
+            for b in c.builtins
+                if b.owner != block.owner || !requires_stated(c, stated, b.trait_type) then continue
+                val missed = unmet_condition(f, b.owner, tuple_conditions(f, b), args)
+                if missed is Some(m)
+                    note_unmet_requirement(c, block.unit, block.decl.target.span, "this impl", block.target, stated, b.trait_type, type_name(args[m.0]), m.1)
+                    break
+        else
+            for x in c.conditional
+                if x.owner != block.owner then continue
+                val required = own_class_type(c.classes[x.trait_id], x.trait_id)
+                if !requires_stated(c, stated, required) then continue
+                val missed = unmet_condition(f, x.owner, x.conditions, args)
+                if missed is Some(m)
+                    note_unmet_requirement(c, block.unit, block.decl.target.span, "this impl", block.target, stated, required, type_name(args[m.0]), m.1)
+                    break
+        c.generic = outer_generic
+    // A trait a class's header names holds at every type argument the class takes.
+    for x in c.conditional
+        if x.owner < class_owner(0) || x.owner >= class_owner(c.classes.len()) then continue
+        val k = x.owner - class_owner(0)
+        val cls = c.classes[k]
+        val own = own_class_type(cls, k)
+        val args = *own match
+            Class(_, _, xs) -> xs
+            _ -> continue
+        val required = own_class_type(c.classes[x.trait_id], x.trait_id)
+        val outer_generic = c.generic
+        c.generic = Some(GenericScope(x.owner, cls.decl.type_params))
+        for stated in cls.traits
+            if !requires_stated(c, stated, required) || stated_by_impl(c, x.owner, stated) then continue
+            if unmet_condition(conformances(c), x.owner, x.conditions, args) is Some(m)
+                note_unmet_requirement(c, cls.unit, cls.decl.name_span, s"`${cls.name}`", own, stated, required, type_name(args[m.0]), m.1)
+                break
+        c.generic = outer_generic
+
+/** Whether an impl for the type whose parameters `owner` owns states its conformance to trait `t`. */
+private stated_by_impl(c: *Checker, owner: usize, t: &Type) -> bool
+    for block in c.impls
+        if block.owner != owner then continue
+        if block.trait_type is Some(s)
+            if same_trait(s, t) then return true
+    false
+
+private note_unmet_requirement(c: *Checker, unit: usize, at: Span, place: string, who: &Type, stated: &Type, required: &Type, part: string, bound: &Type)
+    val name = *required match
+        Class(k, _, _) -> c.classes[k].name
+        _ -> type_name(required)
+    c.note(unit, at, s"`${type_name(stated)}` requires `$name`, which `${type_name(who)}` conforms to only where `$part` conforms to `${type_name(bound)}`; bound `$part` by `${type_name(bound)}` in $place too")
+
+/** Whether the trait `stated` names requires the one `required` names, another. */
+private requires_stated(c: *Checker, stated: &Type, required: &Type) -> bool = *required match
+    Class(r, _, _) -> !same_trait(stated, required) && ancestor_type(c.classes, c.data, stated, r) is Some(_)
+    _ -> false
+
+/** The bounds of the parameters of a tuple family's impl, one list for each. */
+private tuple_conditions(f: Conformances, b: BuiltinConformance) -> Buf[Buf[&Type]]
+    var out: Buf[Buf[&Type]] = buf()
+    for i in 0..<b.params.len()
+        out.push(f.bounds.get(bound_key(b.owner, i, b.params[i])).unwrap_or(buf()))
+    out
+
+// The methods of a type's impls differ in their parameter types, whichever traits they implement, and
+// a width has those of the impls for every integer width beside those of its own: one of its own that
+// is the same method as one of the family's would leave which a call runs undecided.
+private check_family_methods(c: *Checker)
+    for m in c.builtin_methods
+        val own = c.symbols[m].receiver.unwrap()
+        if !(*own is Int(_)) then continue
+        for other in c.builtin_methods
+            if !is_integer_family(c.symbols[other].receiver.unwrap()) || !same_method(c, own, m, other) then continue
+            c.note(c.symbols[m].unit, c.symbols[m].decl.name_span, s"`${c.symbols[m].decl.name}` is already a method of `${type_name(own)}` with the same parameter types, from an impl for every integer width; a method's overloads differ in their parameter types")
+            break
 
 /** Whether some instance matches both `a` and `b`, each naming its impl's parameters as `owner_a`'s
  * and `owner_b`'s, any of which may be any type. */
@@ -3257,15 +3351,13 @@ private names_type_param(params: Buf[TypeParam], name: string) -> bool
         if tp.name == name then return true
     false
 
-// An impl for every integer width, `impl[T: Integer] Display for T`, adds to the integer family: its
-// one type parameter, bounded by `Integer` alone, stands for the width of each instance. Only the
-// core library declares one, and a trait it implements has no other impl for any width, since a
-// conformance is stated once.
+// An impl of a trait for every integer width, `impl[N: Integer] Enc for N`, adds to the integer
+// family: its one type parameter, bounded by `Integer` alone, stands for the width of each instance.
+// It belongs in the trait's module, as any impl for a built-in type does, and a trait it implements
+// has no other impl for any width, since two impls of one trait never both hold of a type. Methods
+// of no trait are added to the family by the core library alone.
 private resolve_family_impl(c: *Checker, unit: usize, module_name: string, d: &ImplDecl) -> ImplSymbol
     val invalid = ImplSymbol(unit, module_name, d, ErrorType, 0, None, buf())
-    if module_name != CoreModule
-        c.note(unit, d.target.span, "an impl for every type meeting a bound, as in `impl[T: Integer] Display for T`, is declared only in the core library")
-        return invalid
     val outer_generic = c.generic
     c.generic = Some(GenericScope(integer_owner(), d.type_params))
     var bounded = d.type_params.len() == 1 && d.type_params[0].bounds.len() == 1
@@ -3273,43 +3365,35 @@ private resolve_family_impl(c: *Checker, unit: usize, module_name: string, d: &I
         bounded = *resolve_bound(c, unit, d.type_params[0].bounds[0]) match
             Class(k, _, _) -> is_class_named(c, k, qualified(CoreModule, "Integer"))
             _ -> false
-    var trait_type: Option[&Type] = None
-    if bounded && d.trait_name is Some(written_trait)
-        val t = resolve_bound(c, unit, written_trait)
-        *t match
-            Class(k, _, _) ->
-                if is_trait(c, k) then trait_type = Some(t)
-                else c.note(unit, written_trait.span, s"`${c.classes[k].name}` is not a trait; an impl names a trait before `for`")
-            ErrorType -> ()
-            _ -> c.note(unit, written_trait.span, s"${type_name(t)} is not a trait; an impl names a trait before `for`")
+    val trait_type = if bounded then family_trait(c, unit, d) else None
     c.generic = outer_generic
     if !bounded
-        c.note(unit, d.target.span, "an impl adds to a type parameter only where it is the impl's one parameter, bounded by `Integer` alone: the integer family")
+        c.note(unit, d.target.span, "an impl for a type parameter is for every integer width, so its one parameter is bounded by `Integer` alone, as in `impl[N: Integer] Show for N`; no impl is for every type meeting another bound")
         return invalid
-    if d.trait_name is Some(_) && trait_type is None then return invalid
-    val target = integer_family()
-    if trait_type is Some(t)
-        if refuse_closed_trait(c, unit, written_trait_span(d), t) then return invalid
-        for b in c.builtins
-            if (is_integer_family(b.ty) || *b.ty is Int(_)) && same_trait(b.trait_type, t)
-                val which = if is_integer_family(b.ty) then "every integer width" else s"`${type_name(b.ty)}`"
-                c.note(unit, written_trait_span(d), s"$which already conforms to `${type_name(t)}`; a conformance is stated once")
+    // Named as the impl names it, which its diagnostics show.
+    val target: &Type = TypeVar(integer_owner(), 0, d.type_params[0].name)
+    trait_type match
+        Some(t) ->
+            if refuse_closed_trait(c, unit, written_trait_span(d), t) then return invalid
+            if refuse_family_impl(c, unit, module_name, d, target, t, "every integer width") then return invalid
+            c.builtins.push(BuiltinConformance(target, t, unit, d.target.span, buf(), integer_owner(), d.type_params))
+        None ->
+            if d.trait_name is Some(_) then return invalid
+            if module_name != CoreModule
+                c.note(unit, d.target.span, "only the core library adds methods of no trait to every integer width; declare them in a trait, and implement it with `impl[N: Integer] Show for N`")
                 return invalid
-        c.builtins.push(BuiltinConformance(target, t, unit, d.target.span, buf(), 0, buf()))
     ImplSymbol(unit, module_name, d, target, integer_owner(), trait_type, buf())
 
-// An impl for every tuple of some arity, `impl[A0: Display, A1: Display] Display for (A0, A1)`, adds
-// to that arity's tuple family: its parameters, in order, are the tuple's parts, and a tuple of that
-// many parts meets it where each part meets the parameter's bounds. Only the core library declares
-// one, and it does so for every arity a program writes (`tuples.sysl`).
+// An impl of a trait for every tuple of some arity, `impl[A: Enc, B: Enc] Enc for (A, B)`, adds to
+// that arity's tuple family: its parameters, in order, are the tuple's parts, and a tuple of that
+// many parts meets it where each part meets the parameter's bounds. It belongs in the trait's module,
+// one impl for each arity; the core library's own are written for every arity a program writes
+// (`tuples.sysl`).
 private resolve_tuple_impl(c: *Checker, unit: usize, module_name: string, d: &ImplDecl) -> ImplSymbol
     val invalid = ImplSymbol(unit, module_name, d, ErrorType, 0, None, buf())
     val parts = d.target.kind match
         Tuple(items) -> items
         _ -> return invalid
-    if module_name != CoreModule
-        c.note(unit, d.target.span, "an impl for every tuple of an arity, as in `impl[A: Display, B: Display] Display for (A, B)`, is declared only in the core library")
-        return invalid
     var in_order = parts.len() == d.type_params.len()
     if in_order
         for i in 0..<parts.len()
@@ -3317,34 +3401,126 @@ private resolve_tuple_impl(c: *Checker, unit: usize, module_name: string, d: &Im
                 Named(n, inner) -> if n != d.type_params[i].name || inner.len() > 0 then in_order = false
                 _ -> in_order = false
     if !in_order
-        c.note(unit, d.target.span, "the tuple an impl is for has the impl's type parameters as its parts, in order, as in `impl[A, B] Display for (A, B)`")
+        c.note(unit, d.target.span, "an impl of a trait for a tuple is for every tuple of its arity, so the parts are the impl's type parameters, each once and in order, as in `impl[A, B] Show for (A, B)`")
         return invalid
     val owner = tuple_owner(parts.len())
     val outer_generic = c.generic
     c.generic = Some(GenericScope(owner, d.type_params))
     declare_bounds(c, unit, owner, d.type_params, 0, 0)
-    var trait_type: Option[&Type] = None
-    if d.trait_name is Some(written_trait)
-        val t = resolve_bound(c, unit, written_trait)
-        *t match
-            Class(k, _, _) ->
-                if is_trait(c, k) then trait_type = Some(t)
-                else c.note(unit, written_trait.span, s"`${c.classes[k].name}` is not a trait; an impl names a trait before `for`")
-            ErrorType -> ()
-            _ -> c.note(unit, written_trait.span, s"${type_name(t)} is not a trait; an impl names a trait before `for`")
+    val trait_type = family_trait(c, unit, d)
+    // Its parts named as the impl names them, which its diagnostics show.
+    val target = resolve_type(c, unit, d.target)
     c.generic = outer_generic
     val t = trait_type match
         Some(t) -> t
-        None ->
-            if d.trait_name is None then c.note(unit, d.target.span, "an impl for every tuple of an arity implements a trait")
-            return invalid
-    val target = tuple_family(parts.len())
-    for b in c.builtins
-        if same_type(b.ty, target) && same_trait(b.trait_type, t)
-            c.note(unit, written_trait_span(d), s"`${type_name(target)}` already conforms to `${type_name(t)}`; a conformance is stated once")
-            return invalid
+        None -> return invalid
+    if refuse_closed_trait(c, unit, written_trait_span(d), t) then return invalid
+    if refuse_family_impl(c, unit, module_name, d, target, t, s"every tuple of ${parts.len()} parts") then return invalid
     c.builtins.push(BuiltinConformance(target, t, unit, d.target.span, buf(), owner, d.type_params))
     ImplSymbol(unit, module_name, d, target, owner, trait_type, buf())
+
+/** The trait an impl for a family of types implements, with its type arguments; `None` where it names
+ * none, or something else, which is reported. */
+private family_trait(c: *Checker, unit: usize, d: &ImplDecl) -> Option[&Type]
+    val written = d.trait_name?
+    val t = resolve_bound(c, unit, written)
+    *t match
+        Class(k, _, _) ->
+            if is_trait(c, k) then return Some(t)
+            c.note(unit, written.span, s"`${c.classes[k].name}` is not a trait; an impl names a trait before `for`")
+        ErrorType -> ()
+        _ -> c.note(unit, written.span, s"${type_name(t)} is not a trait; an impl names a trait before `for`")
+    None
+
+/** Whether the impl `d` of trait `t` for the family `target`, `every` type of it in words, is refused:
+ * it stands in another module than the trait's, or another impl of the trait holds for one of the
+ * family's types. The family's types are the core library's, which may implement its traits for them. */
+private refuse_family_impl(c: *Checker, unit: usize, module_name: string, d: &ImplDecl, target: &Type, t: &Type, every: string) -> bool
+    val home = *t match
+        Class(k, _, _) -> c.classes[k].module_name
+        _ -> return true
+    if module_name != home && module_name != CoreModule
+        val place = if home == "" then "the program's main module" else s"module `$home`"
+        c.note(unit, d.target.span, s"an impl for $every belongs in the module of its trait, and `${type_name(t)}` is declared in $place")
+        return true
+    refuse_family_overlap(c, unit, d, target, t)
+
+/** Whether an impl `d` of trait `t` for the built-in type or family `target` is refused because another
+ * impl of the trait, one of the two for a family, holds for a type it holds for. */
+private refuse_family_overlap(c: *Checker, unit: usize, d: &ImplDecl, target: &Type, t: &Type) -> bool
+    for b in c.builtins
+        if !(is_family(b.ty) || is_family(target)) then continue
+        if !(builtin_covers(b.ty, target) || builtin_covers(target, b.ty)) || !same_trait(b.trait_type, t) then continue
+        var shared = if is_family(target) then b.ty else target
+        if *t is Class(k, _, _)
+            if implemented_several_times(c, k)
+                family_traits_meet(stated_trait(b, shared), family_view(target, t, shared), shared) match
+                    Some(x) -> shared = x
+                    None -> continue
+        val both = if is_integer_family(shared) then "every integer width" elif is_family(shared) then s"tuples of ${shared_arity(shared)} parts" else s"`${type_name(shared)}`"
+        var other = "another impl of the trait"
+        for block in c.impls
+            if block.unit == b.unit && block.decl.target.span.start == b.span.start then other = s"`${impl_header(block.decl)}`"
+        c.note(unit, d.target.span, s"`${impl_header(d)}` overlaps $other: both hold for $both, and a type conforms to a trait through one impl; the other is at ${declared_at(c, b.unit, b.span)}")
+        return true
+    false
+
+private shared_arity(t: &Type) -> usize = *t match
+    Tuple(parts) -> parts.len()
+    _ -> 0
+
+/** Whether `t` is a family of types one impl is for: the integer family or a tuple family. */
+private is_family(t: &Type) -> bool = is_integer_family(t) || (*t is Tuple(_) && is_tuple_family(t))
+
+/** Where instances `a` and `b` of one trait, as two impls holding for `t` state them, are one
+ * instance: `t`, or where `t` is the integer family and the two agree at one width alone, that width,
+ * which one of them names; a tuple family where they agree at some parts. `None` where they never do. */
+private family_traits_meet(a: &Type, b: &Type, t: &Type) -> Option[&Type]
+    if same_type(a, b) then return Some(t)
+    if *t is Tuple(parts) then return if instances_unify(a, tuple_owner(parts.len()), b, tuple_owner(parts.len())) then Some(t) else None
+    if !is_integer_family(t) then return None
+    var widths: Buf[&Type] = buf()
+    named_widths(a, &widths)
+    named_widths(b, &widths)
+    for w in widths
+        var width: Buf[&Type] = buf()
+        width.push(w)
+        if same_type(substitute(a, integer_owner(), width), substitute(b, integer_owner(), width)) then return Some(w)
+    None
+
+/** Adds each integer type `t` names to `out`. */
+private named_widths(t: &Type, out: *Buf[&Type])
+    *t match
+        Int(_) -> if !contains_type(*out, t) then out.push(t)
+        Data(_, _, xs) -> each_named_width(xs, out)
+        Class(_, _, xs) -> each_named_width(xs, out)
+        Opaque(_, _, xs, _) -> each_named_width(xs, out)
+        Tuple(xs) -> each_named_width(xs, out)
+        Union(xs) -> each_named_width(xs, out)
+        Applied(_, xs) -> each_named_width(xs, out)
+        Function(xs, r, _) ->
+            each_named_width(xs, out)
+            named_widths(r, out)
+        ByName(x) -> named_widths(x, out)
+        _ -> ()
+
+private each_named_width(xs: Buf[&Type], out: *Buf[&Type])
+    for x in xs
+        named_widths(x, out)
+
+/** The trait `b` states for type `t`, which it covers, at the arguments its parameters take in `t`: an
+ * impl of `Pair[A, B]` for `(A, B)` makes an `(int, string)` a `Pair[int, string]`. */
+stated_trait(b: BuiltinConformance, t: &Type) -> &Type = family_view(b.ty, b.trait_type, t)
+
+private family_view(stated: &Type, trait_type: &Type, t: &Type) -> &Type
+    if is_integer_family(stated)
+        var width: Buf[&Type] = buf()
+        width.push(t)
+        return substitute(trait_type, integer_owner(), width)
+    if *stated is Tuple(own)
+        if is_tuple_family(stated)
+            if *t is Tuple(parts) then return substitute(trait_type, tuple_owner(own.len()), parts)
+    trait_type
 
 /** Whether the parts of tuple `t` meet the bounds of the parameters `params` of the tuple family
  * `owner` belongs to: where an impl for that family holds for `t`. Any other type holds at once. */
@@ -3418,7 +3594,7 @@ private conditional_impl_refused(c: *Checker, unit: usize, d: &ImplDecl, target:
 private builtin_traits(c: *Checker, t: &Type) -> Buf[&Type]
     var out: Buf[&Type] = buf()
     for b in c.builtins
-        if builtin_covers(b.ty, t) && (is_tuple_family(t) || tuple_parts_hold(conformances(c), b.owner, b.params, t)) then out.push(b.trait_type)
+        if builtin_covers(b.ty, t) && (is_tuple_family(t) || tuple_parts_hold(conformances(c), b.owner, b.params, t)) then out.push(stated_trait(b, t))
     out
 
 /** Whether `traits` already holds the trait `t` names, with any type arguments. */
@@ -5383,7 +5559,17 @@ private receiver_method(c: *Checker, t: &Type, name: string) -> Option[usize]
 /** Whether built-in method `m` is one a value of type `t` has: for a method of an impl for a tuple
  * family, where `t`'s parts meet the impl's bounds. */
 private method_holds(c: *Checker, m: usize, t: &Type) -> bool =
-    is_tuple_family(t) || tuple_parts_hold(conformances(c), c.symbols[m].type_owner, c.symbols[m].type_params, t)
+    (is_tuple_family(t) && !in_family_scope(c, t)) || tuple_parts_hold(conformances(c), c.symbols[m].type_owner, c.symbols[m].type_params, t)
+
+/** Whether the code being checked is in an impl for the tuple family `t`, whose parameters then have
+ * the bounds that impl gives them and no other impl's. */
+private in_family_scope(c: *Checker, t: &Type) -> bool
+    val parts = *t match
+        Tuple(parts) -> parts.len()
+        _ -> return false
+    c.generic match
+        Some(scope) -> scope.owner == tuple_owner(parts)
+        None -> false
 
 /** Every method named `name` that a value of data or built-in type `t` has, one for each list of
  * parameter types: those its impls add, then for a data type what its method table holds under the
@@ -5441,23 +5627,9 @@ private trait_view(c: *Checker, t: &Type, k: usize) -> Option[&Type]
                 if ancestor_type(c.classes, c.data, own_class_type(c.classes[integer], integer), k) is Some(up) then return Some(up)
         for b in c.builtins
             if builtin_covers(b.ty, known) && tuple_parts_hold(f, b.owner, b.params, known)
-                if ancestor_type(c.classes, c.data, builtin_trait_at(c, b.ty, b.trait_type, b.owner, b.params.len(), known), k) is Some(up) then return Some(up)
+                if ancestor_type(c.classes, c.data, stated_trait(b, known), k) is Some(up) then return Some(up)
         return None
     holding_ancestor(f, known, k)
-
-/** The trait `trait_type` a built-in impl for `stated`, with `count` parameters `owner` owns, makes
- * type `t` an instance of, at the arguments its parameters take in `t`: an impl of `Pair[A, B]` for
- * `(A, B)` makes an `(int, string)` a `Pair[int, string]`. */
-private builtin_trait_at(c: *Checker, stated: &Type, trait_type: &Type, owner: usize, count: usize, t: &Type) -> &Type
-    if count == 0 then return trait_type
-    var binds: Buf[Option[&Type]] = buf()
-    for _ in 0..<count
-        binds.push(None)
-    if !match_target(c, stated, t, owner, &binds, false) then return trait_type
-    var args: Buf[&Type] = buf()
-    for x in binds
-        args.push(x.unwrap_or(ErrorType))
-    substitute(trait_type, owner, args)
 
 // The methods of `name` a value of type `t` has: `own`, those of its type, then each that an impl
 // adds to a trait `t` conforms to. The type's own method takes precedence over an added one with the
@@ -8874,7 +9046,24 @@ private scope_bounds(f: Conformances, owner: usize, params: Buf[TypeParam], inde
     var out = declared_scope_bounds(f, owner, params, index)
     for g in f.gained
         if g.owner == owner && g.index == index then out.push(g.bound)
+    add_family_bounds(f, owner, params, index, &out)
     out
+
+// A type parameter bounded by `Integer` stands for an integer type, so it has every trait an impl for
+// the integer family implements, beside those `Integer` requires.
+private add_family_bounds(f: Conformances, owner: usize, params: Buf[TypeParam], index: usize, out: *Buf[&Type])
+    if out.len() == 0 then return
+    val integer = f.core.trait_named("Integer") match
+        Some(k) -> own_class_type(f.classes[k], k)
+        None -> return
+    if !contains_type(*out, integer) then return
+    val t: &Type = TypeVar(owner, index, if index < params.len() then params[index].name else "T")
+    for b in f.builtins
+        if !is_integer_family(b.ty) then continue
+        if *b.trait_type is Class(k, _, _)
+            if ancestor_type(f.classes, f.data, integer, k) is Some(_) then continue
+            val stated = stated_trait(b, t)
+            if !contains_type(*out, stated) then out.push(stated)
 
 // The bounds of a type parameter as declared, without what an equality in scope gives it.
 private declared_scope_bounds(f: Conformances, owner: usize, params: Buf[TypeParam], index: usize) -> Buf[&Type]
@@ -9213,7 +9402,7 @@ meets_bound(f: Conformances, x: &Type, bound: &Type) -> bool
                             if conforms(up, bound) then return true
                 for b in f.builtins
                     if builtin_covers(b.ty, x) && tuple_parts_hold(f, b.owner, b.params, x)
-                        if ancestor_type(f.classes, f.data, b.trait_type, k) is Some(up)
+                        if ancestor_type(f.classes, f.data, stated_trait(b, x), k) is Some(up)
                             if conforms(up, bound) then return true
                 return false
             for up in holding_ancestors(f, x, k)
@@ -10758,6 +10947,14 @@ private check_sendable_declarations(c: *Checker)
         c.generic = Some(GenericScope(instance_owner(n), x.params))
         if sendability(conformances(c), x.ty, k) is CannotSend(why)
             c.note(x.unit, x.span, s"`${type_name(x.trait_type)}` promises to be `Sendable`, so an impl of it for `${type_name(x.ty)}` requires `${type_name(x.ty)}` to be `Sendable` already, but $why")
+        c.generic = outer_generic
+    // Nor does an impl for every tuple of an arity, whose parts must be sendable under its bounds.
+    for b in c.builtins
+        if !is_tuple_owner(b.owner) || ancestor_type(c.classes, c.data, b.trait_type, k) is None then continue
+        val outer_generic = c.generic
+        c.generic = Some(GenericScope(b.owner, b.params))
+        if sendability(conformances(c), b.ty, k) is CannotSend(why)
+            c.note(b.unit, b.span, s"`${type_name(b.trait_type)}` promises to be `Sendable`, so an impl of it for a tuple requires the tuple to be `Sendable` already, but $why")
         c.generic = outer_generic
     for id in 0..<c.classes.len()
         val cls = c.classes[id]
@@ -23177,7 +23374,7 @@ private from_sources(c: *Checker, t: &Type, k: usize) -> Buf[&Type]
     if is_builtin_or_opaque(t) || *t is Tuple(_)
         for b in c.builtins
             if builtin_covers(b.ty, t) && tuple_parts_hold(f, b.owner, b.params, t)
-                if ancestor_type(c.classes, c.data, b.trait_type, k) is Some(up) then out.push(up)
+                if ancestor_type(c.classes, c.data, stated_trait(b, t), k) is Some(up) then out.push(up)
         return out
     holding_ancestors(f, t, k)
 
@@ -25979,6 +26176,12 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
             val bound = substitute(b, owner, type_args)
             if *bound is Class(bk, _, _)
                 if ancestor_type(c.classes, c.data, arg, bk) is Some(up) then unify(c, up, bound)
+                elif has_unknowns(zonk(c, bound))
+                    // A built-in type or a tuple is one through its impls, and a type parameter
+                    // through its own bounds; one that is several instances of the trait settles
+                    // nothing.
+                    val ups = from_sources(c, arg, bk)
+                    if ups.len() == 1 then unify(c, ups[0], bound)
     // So does it the type parameter bounding it, which nothing else decided: `[A: Named, B: A](b: B)`
     // takes `A` as the type `B` is. A chain is settled from its last parameter back.
     var k = type_params.len()
