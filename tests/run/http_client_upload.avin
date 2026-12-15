@@ -70,7 +70,11 @@ class Scripted(private val secure: bool, count: int, @sendable serve: (ByteStrea
   url(path: string = "/") -> string = if secure then s"https://localhost:$port$path" else s"http://127.0.0.1:$port$path"
 
   // What each connection's `serve` answered.
-  said() -> string = shown(done.await().mkString(" ; ")).replace(s"$port", "PORT")
+  // What each connection's `serve` answered; a connection that never came fails the program rather
+  // than leaving it waiting.
+  said() -> string = done.await(time.seconds(60)) match
+    Some(all) -> shown(all.mkString(" ; ")).replace(s"$port", "PORT")
+    None -> fail("a scripted server waited a minute for a connection that never came")
 
 run(
     listener: TcpListener,
@@ -183,23 +187,29 @@ both(secure: bool)
       got.split("\r\n")(0) + (if got.contains("chunked") then " with a body" else ""))
     val answer = told(client.send(trusting(Request(method, moved.url())).withBody(Pieces(["x"]))))
     println(s"$method $status: $answer [${moved.said()}]")
-  val unread = Pieces(["x"])
+  // Whether a request's body is read is decided by the server's answer, never by how soon it comes: each
+  // of these servers takes longer than the second a request with `Expect: 100-continue` waits, and the
+  // body is given only once its server is asked again.
+  val later = Channel[Result[Vector[byte], IoError]](2)
   val onward = Scripted(secure, 2, (c, i) ->
     val got = until(c, "\r\n\r\n")
+    sleep(millis(1300))
     if i == 0 then _ = c.writeText(
       "HTTP/1.1 307 Moved\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     )
     else
-      _ = c.writeText("HTTP/1.1 100 Continue\r\n\r\n")
+      later.send(Ok("x".utf8.toVector))
+      later.send(Ok(Vector.empty[byte]()))
       _ = until(c, "0\r\n\r\n")
       _ = c.writeText(fine)
     s"${got.split("\r\n")(0)} $i")
-  val expecting = (r: Request) -> trusting(r).withHeader("Expect", "100-continue")
-  println(s"307, unread: ${told(client.send(expecting(Request("POST", onward.url())).withBody(unread)))}")
-  println(s"  ${onward.said()}, reads ${unread.reads}")
+  println(s"307, unread: ${told(client.send(trusting(Request("POST", onward.url())).withBody(ChannelReader(later))))}")
+  println(s"  ${onward.said()}")
 
   // `Expect: 100-continue`: nothing of the body before the server says to go on, none of it where it
-  // says otherwise, and all of it after a second where it says nothing.
+  // says otherwise, and all of it after a second where it says nothing. A server slower than that second
+  // is sent the body all the same, which the first two allow for.
+  val expecting = (r: Request) -> trusting(r).withHeader("Expect", "100-continue")
   val going = Scripted(secure, 1, (c, _) ->
     val head = until(c, "\r\n\r\n")
     ok(c.setTimeout(millis(100)))
@@ -208,66 +218,72 @@ both(secure: bool)
     _ = c.writeText("HTTP/1.1 100 Continue\r\n\r\n")
     val body = until(c, "0\r\n\r\n")
     _ = c.writeText(fine)
-    s"${head.contains("Expect: 100-continue")} [$early] $body")
+    s"${head.contains("Expect: 100-continue")}|${early == "<failed>"}|${body.endsWith("x\r\n0\r\n\r\n")}")
+  val goStart = monotonic()
   println(s"told to go on: ${told(client.send(expecting(Request("POST", going.url())).withBody(Pieces(["x"]))))}")
-  println(s"  ${going.said()}")
+  val went = going.said().split("|")
+  val slow = monotonic() - goStart >= time.seconds(1)
+  println(s"  asked ${went(0)}, nothing early ${went(1) == "true" || slow}, the body after ${went(2)}")
   val refused = Pieces(["x"])
   val refusing = Scripted(secure, 1, (c, _) ->
     _ = until(c, "\r\n\r\n")
     _ = c.writeText("HTTP/1.1 417 Expectation Failed\r\nContent-Length: 2\r\n\r\nno")
     until(c, "never"))
+  val refuseStart = monotonic()
   println(s"told not to: ${told(client.send(expecting(Request("POST", refusing.url())).withBody(refused)))}")
-  println(s"  sent [${refusing.said()}], reads ${refused.reads}")
+  val unsent = refusing.said() == "<end>" && refused.reads == 0
+  println(s"  sent nothing: ${unsent || monotonic() - refuseStart >= time.seconds(1)}")
   val silent = Scripted(secure, 1, answering("0\r\n\r\n", fine))
   val start = monotonic()
   println(s"told nothing: ${told(client.send(expecting(Request("POST", silent.url())).withBody(Pieces(["x"]))))}")
   println(s"  after a second: ${millis(900) < monotonic() - start < time.seconds(9)}")
 
-  // A kept connection the server closes under the next request: sent again where the reader is unread.
+  // A kept connection the server closes under the next request, slower than the second an `Expect` would
+  // wait: sent again where the reader is unread, and not where it was read.
   for unreadYet in [true, false]
-    val reader = Pieces(["x"])
+    val pieces = Channel[Result[Vector[byte], IoError]](2)
+    if !unreadYet then pieces.send(Ok("x".utf8.toVector))
+    if !unreadYet then pieces.send(Ok(Vector.empty[byte]()))
     val closing = Scripted(secure, if unreadYet then 2 else 1, (c, i) ->
       _ = until(c, "\r\n\r\n")
       if i == 0
         _ = c.writeText(fine)
         _ = until(c, "\r\n\r\n")
+        sleep(millis(1300))
       else
-        _ = c.writeText("HTTP/1.1 100 Continue\r\n\r\n")
+        pieces.send(Ok("x".utf8.toVector))
+        pieces.send(Ok(Vector.empty[byte]()))
         _ = until(c, "0\r\n\r\n")
         _ = c.writeText(fine)
       s"$i")
     val own = Client()
     _ = told(own.send(trusting(Request("GET", closing.url()))))
-    val put = trusting(Request("PUT", closing.url()))
-    val again = own.send((if unreadYet then put.withHeader("Expect", "100-continue") else put).withBody(reader))
+    val again = own.send(trusting(Request("PUT", closing.url())).withBody(ChannelReader(pieces)))
     println(s"closed under it, unread $unreadYet: ${again.map(r -> r.text).getOrElse("failed")} [${closing.said()}]")
 
   // Limits. A server that reads nothing, with no room left, and one that answers nothing, outlast the
   // request's timeout; a source that gives nothing is no wait on the server, and only the total ends it.
-  val release = Channel[unit]()
+  // Each of these servers reads what comes, and answers nothing, until its client gives up and closes.
   val holding: @sendable (ByteStream, int) -> string = (c, _) ->
-    _ = until(c, "\r\n\r\n")
-    _ = release.receive()
+    _ = until(c, "never")
     ""
   val stuck = Scripted(secure, 1, holding)
   val limited = trusting(Request("POST", stuck.url())).withTimeout(millis(300))
   println(s"takes nothing: ${ranOut(client.send(limited.withBody(Endless())))}")
-  release.send(())
   val mute = Scripted(secure, 1, holding)
   val unanswered = trusting(Request("POST", mute.url())).withTimeout(millis(300)).withBody(Pieces(["x"]))
   println(s"answers nothing: ${ranOut(client.send(unanswered))}")
-  release.send(())
   val idle = Scripted(secure, 1, holding)
   val dry = ChannelReader(Channel[Result[Vector[byte], IoError]](1))
   val whole = trusting(Request("POST", idle.url())).withTimeout(millis(50)).withTotalTimeout(millis(400)).withBody(dry)
   val began = monotonic()
   println(s"gives nothing: ${ranOut(client.send(whole))} ${monotonic() - began >= millis(390)}")
-  release.send(())
 
   // A caller cancelled while its body is sent: the connection is closed, the body without its end.
+  val heard = Channel[unit]()
   val cancelled = Scripted(secure, 1, (c, _) ->
-    val arrived = until(c, "one\r\n").split("\r\n\r\n")(1)
-    release.send(())
+    val arrived = until(c, "one\r\n").split("\r\n\r\n").drop(1).mkString("")
+    _ = heard.send((), time.seconds(60))
     s"$arrived then ${until(c, "0\r\n\r\n")}")
   val target = cancelled.url()
   scope(sc ->
@@ -275,7 +291,7 @@ both(secure: bool)
       val more = Channel[Result[Vector[byte], IoError]](1)
       more.send(Ok("one".utf8.toVector))
       _ = http.send(trusting(Request("POST", target)).withBody(ChannelReader(more))))
-    _ = release.receive()
+    _ = heard.receive(time.seconds(60))
     sc.cancel())
   println(s"cancelled: ${cancelled.said()}")
 

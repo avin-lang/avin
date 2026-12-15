@@ -114,6 +114,11 @@ shown(bytes: Array[byte]) -> string = string.fromUtf8Lossy(bytes).replace("\r\n"
 
 taken(notes: Atomic[Vector[string]]) -> string = notes.swap(Vector.empty[string]()).mkString("; ")
 
+// What was noted, waited for: a client may have the whole of a body before its request's observers run.
+settled(notes: Atomic[Vector[string]]) -> string
+  waitFor(() -> notes.load().nonEmpty)
+  taken(notes)
+
 // The request for `path`, with another after it that a connection kept alive would answer.
 asking(path: string, version: string) -> string =
   s"GET $path HTTP/$version\r\nHost: t\r\n\r\n" + (
@@ -177,7 +182,7 @@ main()
     println(raw(server.port(), path))
     println(s"  ${taken(notes)}")
     println(s"  client: ${read(client, Request("GET", s"http://127.0.0.1:${server.port()}$path"))}")
-    _ = taken(notes)
+    _ = settled(notes)
     println(s"  kept: ${client.stats().idle}")
   println(s"the wrapper's rest: ${flushed.load()}")
   println(raw(server.port(), "/wrapped-whole").split("||HTTP")(0))
@@ -191,7 +196,9 @@ main()
   println(read(client, Request("HEAD", s"http://127.0.0.1:${server.port()}/head")))
   println(s"kept: ${client.stats().idle} ${taken(notes)}")
 
-  // Every one that failed, the trap among them, is a `5xx`, and the others what they said.
+  // Every one that failed, the trap among them, is a `5xx`, and the others what they said, once the
+  // last is counted: its client may have its answer first.
+  waitFor(() -> metrics.inFlight == 0)
   for line in metrics.render.split("\n")
     if line.startsWith("http_server_requests_total") || line.startsWith(
       "http_server_requests_in_flight"
@@ -203,7 +210,7 @@ main()
     _ = taken(notes)
     val url = s"https://localhost:${secure.port()}$path"
     println(s"  client: ${read(client, Request("GET", url).withTls(trusting()))}")
-    _ = taken(notes)
+    _ = settled(notes)
   println(rawTls(secure.port(), "/chunked", "1.0"))
   println(rawTls(secure.port(), "/whole", "1.0"))
   println(read(client, Request("GET", s"https://localhost:${secure.port()}/whole").withTls(trusting())))
