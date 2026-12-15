@@ -1164,8 +1164,9 @@ Settled by the user on 2026-11-04:
   own level, that of multiplication (`a ++ b >> f` is `a ++ (b >> f)`, `a >> f | b` is
   `(a >> f) | b`); `x <<= y` calls `<<=` where the type has one and is otherwise `x = x << y`. The
   integers' and bytes' shifts stay the machine's and cannot be redefined, by an extension either,
-  and the yielding forms `<<:=` and `>>:=` stay reserved. Avin has no `>>>` operator, so `>>>` was
-  already a free name. This amends the rule above. See [methods named by
+  and the yielding forms `<<:=` and `>>:=` stay reserved. Avin had no `>>>` operator, so `>>>` was
+  already a free name (amended 2026-12-13: `>>>` is the logical shift, a free name on the same terms
+  as `<<` and `>>`; see Proposed). This amends the rule above. See [methods named by
   symbols](/spec/operators-and-control-flow/#methods-named-by-symbols).
 
 - **The arithmetic operators `+ - * / %` and the orderings `< <= > >=` are free method names on
@@ -16052,6 +16053,28 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `tests/reject/conformance_restated_self.avin` (with `_indirect`).
 
 ## Proposed
+
+- Proposed 2026-12-13 (built on branch `logical-shift`): **`>>>` is the logical shift right of the
+  integers and bytes** ([operators](/spec/operators-and-control-flow/#operators)). With no unsigned
+  integers, a program mixing bits (a hash, a random generator, a wire format) had no way to shift
+  zeros in at the top of an `int` or `long`: `>>` keeps the sign, `>>>` was refused, and the core
+  library's own pool carried a private `unsignedShift` that its users copied. `a >>> b` now shifts
+  `a` right with zeros coming in, on every integer width, a type parameter bounded by `Integer`, and
+  `byte` (where it is `>>`, a byte's bits having no sign). It binds as `<<` and `>>` do, at the
+  multiplicative level, grouping left; its operands are of one type; a count at least the width, or
+  negative, shifts every bit out and leaves 0, as `<<` does (`>>` leaves the sign), never masked and
+  never trapping. `x >>>= k` is its compound assignment and `>>>:=` its yielding form, reserved as a
+  method name like `>>:=`. `>>>` joins `&`, `^`, `|`, `<<` and `>>` as a name free for a method of any
+  other type and the machine's on the integers and bytes, so a method `>>>` on `int` or `byte`, an
+  extension's too, is an error, and a method so named no longer declares a `@precedence` (its name
+  already bound it with the shifts, where the operator stays). This amends the shifts' decision of
+  2026-11-04, which recorded `>>>` as no operator of the language. Alternatives weighed: a method
+  `x.shiftRightUnsigned(n)` or `x.ushr(n)` would make one of three shifts read unlike the other two,
+  bury the operator in bit-mixing expressions (`(z ^ z.ushr(30)) *% k`), and need a member on
+  `Integer` for generic code, where `>>>` is the machine's at every width like the others; the
+  operator also costs nothing in the lexer, the formatter and the editor grammars, which already read
+  `>>>` and `>>>=` as one operator run. Review with the user: a program that used `>>>` as an
+  operator method with `@precedence` must rename it.
 
 - Proposed 2026-12-13 (branch `request-error-page`): **a request carries its own error page for the
   extent of a call: `request.withErrorPage[T](page: ErrorPage, answer: () -> T) -> T`.** Asked for by
