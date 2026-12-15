@@ -387,7 +387,7 @@ and a build without it carries no debug information at all.
   lowered with a `Locate` instruction before each run of instructions that comes from one place:
   the line and column, counted from 1, where the innermost expression being lowered begins. The
   places are the document's, so a literate program's are the lines of its `.lavin` file, the code
-  margin included ([positions are the document's](/spec/declarations/#positions-are-the-documents)).
+  margin included ([positions are the document's](/spec/declarations/#positions-are-the-document-s)).
   A `Locate` never comes between a call and the words of its result. The code before the body's first
   expression, which takes the parameters in, is placed nowhere, so a debugger that stops at a
   function's first line finds its parameters already there. A `Variable` instruction names each
