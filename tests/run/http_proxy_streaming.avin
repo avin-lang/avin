@@ -1,0 +1,244 @@
+// expect: exit 0
+// A small reverse proxy streaming bodies both ways at once, over TCP and TLS: the request's body passed
+// to the upstream as it arrives, through a channel and an `io.ChannelReader`, while the response's
+// comes back. An exchange in which each side waits for the other's last piece; bodies of a length and
+// chunked; an upstream that answers `413` while the client is still sending; an upstream that breaks off,
+// which breaks the client's response off too; and a client that breaks off its upload, which the
+// upstream sees cut rather than whole. Nothing is left lent at the end.
+import avin.fs
+import avin.io
+import avin.io.{ChannelReader, IoError, Reader}
+import avin.net.TcpStream
+import avin.net.http
+
+import avin.net.http.{
+  BodyReader, BodyWriter, Client, Handler, HttpError, Request, Response, ServerRequest, StreamedBody, StreamedResponse
+}
+
+import avin.net.tls.{TlsClient, TlsServer}
+import avin.threads.{Atomic, Channel, sleep, spawn}
+import avin.time
+import avin.time.millis
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+type Piece = Result[Vector[byte], IoError]
+
+private val End = Vector.empty[byte]()
+
+// An upstream's head, as the thread that asked it hands it on.
+data Head(status: int, reason: string, contentType: string, length: Option[long])
+
+// The client's side of one exchange, on the thread of its handler: the body it sends goes to `up` as it
+// arrives, whatever else is waited for meanwhile.
+class Exchange(private val body: BodyReader, private val up: Channel[Piece])
+  private var piece: Option[Piece] = None
+  private var over = false
+
+  // The next value of `from`, the request's body passed on while it is waited for.
+  next[T](from: Channel[T]) -> Option[T]
+    while !over
+      piece match
+        Some(p) ->
+          select
+            from.receive() as got -> return got
+            up.send(p) ->
+              piece = None
+              over = p.forall(b -> b.isEmpty)
+        None ->
+          select
+            from.receive() as got -> return got
+            body.readable() -> piece = Some(body.read(65536).map(b -> b.toVector))
+            after time.seconds(10) -> return None
+    from.receive()
+
+// Hands on the upstream's head, then its body, its end or why it broke off, until the client takes no more.
+relay(r: StreamedResponse, heads: Channel[Result[Head, HttpError]], down: Channel[Piece])
+  val length = if r.header("Transfer-Encoding").isDefined then None else r.header("Content-Length").flatMap(
+    v -> v.toLongOption()
+  )
+  heads.send(Ok(Head(r.status, r.reason, r.header("Content-Type").getOrElse("text/plain"), length)))
+  loop
+    val piece = r.body.read(65536).map(b -> b.toVector)
+    if !down.send(piece, time.seconds(10)) || piece.forall(b -> b.isEmpty) then return
+
+forward(client: Client, base: string, request: ServerRequest) -> Response
+  val body = request.bodyReader(long.MaxValue)
+  val up = Channel[Piece](4)
+  val down = Channel[Piece](4)
+  val heads = Channel[Result[Head, HttpError]](1)
+  val (method, url, length) = (request.method, base + request.target, body.length)
+  val trusted = fixture("ca.pem")
+  _ = spawn(() ->
+    val asked = Request(method, url).withTls(TlsClient().trust(trusted)).withoutDecoding()
+    val sent = if length == Some(long(0)) then asked else asked.withBody(ChannelReader(up), length)
+    if client.stream(sent, r -> relay(r, heads, down)) is Err(e) then _ = heads.trySend(Err(e)))
+  val exchange = Exchange(body, up)
+  exchange.next(heads) match
+    Some(Ok(h)) -> Response(
+      h.status,
+      h.reason,
+      [("Content-Type", h.contentType)],
+      Array.empty[byte](),
+      Some(StreamedBody(h.length, w -> passed(exchange, down, w)))
+    )
+    Some(Err(e)) -> Response.text(502, e.message)
+    None -> Response.text(504, "nothing came")
+
+// Writes what `down` brings to the client, to its end, or ends the body as broken where it breaks off.
+passed(exchange: Exchange, down: Channel[Piece], w: BodyWriter)
+  loop
+    exchange.next(down) match
+      Some(Ok(p)) -> if p.isEmpty || w.write(p.toArray()).isErr then return
+      Some(Err(e)) ->
+        w.abort(e.message)
+        return
+      None ->
+        w.abort("the upstream was given up on")
+        return
+
+// The upstream: its notes say what it made of each body it read.
+upstream(notes: Atomic[Vector[string]], r: ServerRequest) -> Response = r.path match
+  // Answers each piece as it comes, in upper case.
+  "/echo" -> Response.stream(200, "text/plain", w ->
+    val body = r.bodyReader()
+    loop
+      body.read(65536) match
+        Ok(p) ->
+          if p.length == 0 then break
+          _ = w.write(string.fromUtf8Lossy(p).toUpper)
+        Err(e) ->
+          w.abort(e.message)
+          break)
+  "/count" ->
+    val body = r.bodyReader(long.MaxValue)
+    var total: long = 0
+    loop
+      body.read(65536) match
+        Ok(p) ->
+          if p.length == 0 then break
+          total += long(p.length)
+        Err(e) ->
+          notes.update(v -> v :+ s"cut after $total: ${e.message}")
+          return Response.text(400, "")
+    notes.update(v -> v :+ s"whole, $total, length ${body.length}")
+    val all = total
+    Response.stream(200, "text/plain", all, w ->
+      var left = all
+      while left > 0 && w.write("y".repeat(if left < 60000 then int(left) else 60000)).isOk do left -= 60000)
+  "/full" -> Response.text(413, "too big")
+  "/broken" -> Response.stream(200, "text/plain", w ->
+    _ = w.write("part")
+    w.abort("the disk failed"))
+  "/broken-sized" -> Response.stream(200, "text/plain", 100, w ->
+    _ = w.write("part")
+    w.abort("the disk failed"))
+  _ -> Response.text(200, s"hello ${r.method}")
+
+// Gives `total` bytes, then its end, or fails there.
+class Giving(private val total: long, private val breaks: bool = false): Reader
+  private var at: long = 0
+
+  override read(max: int) -> Result[Array[byte], IoError]
+    if at == total then return if breaks then Err(IoError(io.Other("the client gave up"))) else Ok(Array.empty[byte]())
+    val n = if total - at < long(max) then int(total - at) else max
+    at += long(n)
+    Ok(Array.fill(n, byte(97)))
+
+told(r: Result[Response, HttpError]) -> string = r match
+  Ok(a) -> s"${a.status} ${if a.body.length > 100 then s"${a.body.length} bytes" else a.text}"
+  Err(e) -> s"error: ${e.message}"
+
+settled(notes: Atomic[Vector[string]]) -> string
+  var turns = 0
+  while notes.load().isEmpty && turns < 1000
+    sleep(millis(10))
+    turns += 1
+  notes.swap(Vector.empty[string]()).mkString("; ")
+
+// Waits until `client` has every connection back.
+returned(client: Client)
+  var turns = 0
+  while client.stats().active > 0 && turns < 1000
+    sleep(millis(10))
+    turns += 1
+
+through(secure: bool)
+  println(if secure then "TLS" else "TCP")
+  val identity = TlsServer.of(fixture("localhost.pem"), fixture("localhost.key")) match
+    Ok(k) -> k
+    Err(e) -> fail(e.message)
+  val tls = if secure then Some(identity) else None
+  val scheme = if secure then "https" else "http"
+  val notes = Atomic(Vector.empty[string]())
+  val behind = ok(http.serve("127.0.0.1", 0, r -> upstream(notes, r), streamsBody = _ -> true, tls = tls))
+  val between = Client()
+  val base = s"$scheme://localhost:${behind.port()}"
+  val front = ok(
+    http.serve("127.0.0.1", 0, r -> forward(between, base, r), streamsBody = _ -> true, tls = tls, date = false)
+  )
+  val client = Client()
+  val to = (method: string, path: string) ->
+    Request(method, s"$scheme://localhost:${front.port()}$path").withTls(TlsClient().trust(fixture("ca.pem")))
+
+  println(told(client.send(to("GET", "/"))))
+  println(told(client.send(to("POST", "/").withBody("read by nobody"))))
+
+  // Each piece is sent only once the answer to the one before has come.
+  val pieces = Channel[Piece](1)
+  pieces.send(Ok("one".utf8.toVector))
+  println(client.stream(to("POST", "/echo").withBody(ChannelReader(pieces)), r ->
+    val got = Buffer[string]()
+    for more in ["two", "three", ""]
+      got.addOne(r.body.read(100).map(b -> string.fromUtf8Lossy(b)).getOrElse("failed"))
+      pieces.send(Ok(more.utf8.toVector))
+    got.addOne(s"${r.body.read(100).map(b -> b.length)} ${r.body.isComplete}")
+    got.mkString(" ")))
+
+  println(told(client.send(to("POST", "/count").withBody(Giving(long(400000))))))
+  println(settled(notes))
+  println(told(client.send(to("PUT", "/count").withBody(Giving(long(400000)), Some(long(400000))))))
+  println(settled(notes))
+
+  // The upstream wants none of it.
+  println(told(client.send(to("POST", "/full").withBody(Giving(long.MaxValue)))))
+
+  // The upstream breaks off.
+  println(told(client.send(to("GET", "/broken"))))
+  println(told(client.send(to("GET", "/broken-sized"))))
+  if !secure
+    val c = ok(TcpStream.connect("127.0.0.1", front.port()))
+    ok(c.writeText("GET /broken HTTP/1.1\r\nHost: t\r\n\r\n"))
+    println(string.fromUtf8Lossy(ok(c.readAll())).replace("\r\n", "|"))
+    _ = c.close()
+
+  // The client breaks off.
+  println(told(client.send(to("POST", "/count").withBody(Giving(long(200000), breaks = true)))))
+  println(settled(notes))
+  println(told(client.send(to("POST", "/count").withBody(Giving(long(200000)), Some(long(300000))))))
+  println(settled(notes))
+
+  // Both connections of a good exchange are kept for the next.
+  returned(between)
+  val (before, middle) = (client.stats().opened, between.stats().opened)
+  for _ in 0 ..< 3
+    println(told(client.send(to("POST", "/count").withBody(Giving(long(1000))))))
+    _ = settled(notes)
+    returned(between)
+  println(s"opened for three more: ${client.stats().opened - before <= 1} ${between.stats().opened - middle <= 1}")
+  println(s"lent: ${client.stats().active} ${between.stats().active}")
+  client.close()
+  between.close()
+  front.shutdown()
+  behind.shutdown()
+
+main()
+  through(false)
+  through(true)

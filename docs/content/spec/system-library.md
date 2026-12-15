@@ -1176,6 +1176,37 @@ it answers, not `max`, so a small message read with a large `max` costs what the
 naming `io.Reader` (or `Reader`, imported) after `:` and overriding `read`. The
 JSON package's `JsonReader` ([`dev.avinlang.json`](/spec/json/)) reads JSON from any reader.
 
+**`ChannelReader(pieces)` reads what another thread makes.** `pieces` is a
+`Channel[Result[Vector[byte], IoError]]`, read one piece after another: an empty piece is the end, an
+`Err` fails the read that meets it and every one after, and a channel closed before either fails the read
+too, since the thread sending stopped without saying the bytes were all there. A bounded channel holds
+that thread back to the reader's pace.
+
+```text run
+import avin.io.{ChannelReader, IoError}
+import avin.threads.{Channel, spawn}
+
+main()
+  val pieces = Channel[Result[Vector[byte], IoError]](1)
+  _ = spawn(() ->
+    for word in ["made ", "elsewhere"] do pieces.send(Ok(word.utf8.toVector))
+    pieces.send(Ok(Vector.empty[byte]())))
+  val reader = ChannelReader(pieces)
+  loop
+    val piece = reader.read(64).ok.get
+    if piece.length == 0 then break
+    println(string.fromUtf8Lossy(piece))
+```
+
+```text output
+made 
+elsewhere
+```
+
+Code that waits on the channel beside other things in a `select` receives from `reader.pieces` itself where
+`reader.isReady` is `false`, and hands what came to `reader.accept(received)`, which a read then answers;
+giving one to a reader that is ready traps.
+
 ### `ByteWriter`
 
 A `ByteWriter` is somewhere bytes are written, so one function can write to a file, a connection,
@@ -4273,6 +4304,7 @@ negative `timeout` traps.
 | `protocols`, `minVersion`, `maxVersion` | The settings' fields, also parameters of `TlsClient(…)` and `TlsServer(…)` after their own, defaulted; one made directly with a name ALPN cannot carry, or `minVersion` newer than `maxVersion`, traps at its first connection. |
 | `s.protocol -> Option[string]`, `s.version -> TlsVersion` | The application protocol the two ends agreed on, `None` where one offered none or the server chose none, and the protocol version spoken; still known after `close` and `split`. |
 | `s.exportKeyingMaterial(label: string, context: Option[Array[byte]], length: int) -> Result[Array[byte], IoError]` | `length` bytes exported from the session's secrets for `label` and `context` (RFC 5705), the same at both ends of the connection; see [keying material](#keying-material-and-channel-binding). An empty label, a length below one or a context over 65535 bytes traps. |
+| `s.peerFinished -> bool` | Whether a read has met the notice TLS closes with, the peer saying it sends nothing more. Reads that have ended while it is `false` were cut off, so a protocol that takes the connection's end for the end of its data checks it. |
 | `s.channelBinding() -> Result[Array[byte], IoError]` | The connection's RFC 9266 `tls-exporter` channel binding, 32 bytes, on a TLS 1.3 connection; an `Err` on a TLS 1.2 one. |
 | `TlsVersion`: `Tls12`, `Tls13`; `v.name` | A protocol version, its `name` and display `TLS 1.2` or `TLS 1.3`. Nothing older can be named. |
 | `trait TlsSource`, `source.current -> TlsServer`, `source.choose(hello: ClientHello) -> TlsChoice` | Where a server's settings come from: `current` is asked as each connection's handshake begins, and `choose`, which answers `Default` unless a source defines it, once the client has said what it wants. A `TlsServer` is its own, the same every time. |
@@ -4811,17 +4843,19 @@ counted(inside: Atomic[int], next: Handler) -> Handler = request ->
   next(request)
 ```
 
-`RequestFailure` holds `reason`, the trap's message; `request`, the request as the server read it,
+`RequestFailure` holds `reason`, the trap's message, or why a streamed body was ended as broken (below);
+`request`, the request as the server read it,
 before any middleware changed it (its method, target, headers, version and `remote`, without its
 body, its server or the values handed on); `answerable`, whether the response can still be sent; and
-`streaming`, whether the trap came while the response's body was streamed. A trap while streaming
+`streaming`, whether it came while the response's body was streamed. A failure while streaming
 comes after the handler chain returned, its deferred statements run, so an observer doing what a
 `defer` does skips it there; the head is sent by then, so the connection is not answerable, and over
 TLS it never is (below). The observers run all the same where it is not, so what they count and log
 is right, and what they answer is not sent. Registrations are the request's however it was copied
 (`withValue`, `withRemote`, `routed`), and are dropped once its response is written, so the
 next request on a kept-alive connection begins with none; a request made without a server
-registers nothing. Only a trap is a failure: a client gone, a timeout, a body over its limit and
+registers nothing. Only a trap, and a streamed body its own code ended as broken or left short of its
+length, is a failure: a client gone, a stream cut by the server's stopping, a timeout, a body over its limit and
 every answer the server makes itself (`400`, `408`, `413`, `503`, …) tell no observer. Observers run
 on the server's side once the code that trapped is gone, each in an actor, so they reach only what
 they captured (an `Atomic`, a logger) and what they are given; one that traps is reported as a
@@ -4945,18 +4979,69 @@ once; its `body` is empty. Its head says `Transfer-Encoding: chunked` and each w
 body ended by the empty one once `write` returns; to an HTTP/1.0 client it says neither, and the
 body ends with the connection. `Response.stream(status, contentType, length, write)` says
 `Content-Length: length` beforehand instead: a write past it traps, a negative length traps, and a
-body ending short closes the connection. `BodyWriter.write(bytes)` and `write(text)` answer
+body ending short is broken, as below. `BodyWriter.write(bytes)` and `write(text)` answer
 `Result[unit, IoError]`: `Err` once the client has gone or the server is stopping, and for every
 write after one that failed, so the code writing a stream ends there; a failed write closes the
 connection. A `BodyWriter` is an [`io.ByteWriter`](#bytewriter) by `write(bytes)`, so
 `io.copy(reader, w)` streams a file or any other `Reader` into a body. No body is written for
 `HEAD`, `204` or `304`, and `write` is not run.
 
+**A body that cannot be finished is ended as broken**, so the client does not take the part it has for
+the whole. The code writing it calls `w.abort(reason)` (an `EventWriter` has `abort` too) and returns:
+nothing more is sent, a write after it answers `Err`, and the server closes the connection without the
+body's end and reads no further request from it. A second `abort` does nothing.
+
+```text run
+import avin.io
+import avin.io.{ByteWriter, IoError, Reader}
+import avin.net.http
+import avin.net.http.{Client, Response}
+
+// A source that breaks off after its first piece.
+class Breaking(): Reader
+  private var pieces = 0
+
+  override read(max: int) -> Result[Array[byte], IoError]
+    pieces += 1
+    if pieces == 1 then Ok("the first part".utf8) else Err(IoError(io.Other("the source broke off"), "read", "it"))
+
+main()
+  val server = http.serve("127.0.0.1", 0, _ -> Response.stream(200, "text/plain", w ->
+    if io.copy(Breaking(), w) is Err(e) then w.abort(e.message))).ok.get
+  Client().get(s"http://127.0.0.1:${server.port()}/") match
+    Ok(r) -> println(s"${r.status} ${r.text}")
+    Err(e) -> println(e.message)
+  server.shutdown()
+```
+
+```text output
+malformed reply: the connection closed in a chunked body
+```
+
+What the client sees depends on how the body is framed:
+
+| Body | A broken one |
+| --- | --- |
+| Chunked | has no last chunk |
+| Of a length given beforehand | is short of it |
+| Ended by the connection, to an HTTP/1.0 client | over TLS, ends without TLS's closing notice; over plain TCP the protocol has nothing to say it with, and the part looks whole |
+
+Over TLS the closing notice is withheld after every broken body, whatever its framing. A body is
+broken without `abort` too: one left short of its length, one a writer between the code and the
+connection failed to pass on (`through`, below), one whose code trapped, and one a write of was
+refused because the server is stopping, since what that write held is missing. A stream that ends of
+itself when `isStopping()` or `untilStopped` tells it to is whole, and has its last chunk. Where the
+program is at fault, `abort`, a failing writer, a short body or a trap, the request counts as failed:
+its [failure observers](#http-server) run, `reason` among what they are told, and its metrics count a
+`500`, though the head said otherwise. Where the client had gone first, or the server stopped it,
+the request counts as the status its head said, and no observer runs.
+
 **A middleware that transforms a streamed body** answers a new `StreamedBody` whose `write` hands the
 handler's `write` a writer from `BodyWriter.through(writer)`: a `BodyWriter` of the same body, saying
-the server is stopping as the real one does, whose writes go to `writer` as they are rather than to
+the server is stopping as the real one does and ending the body by `abort` as it does, whose writes go to `writer` as they are rather than to
 the connection. `writer` transforms each write and writes the result to the real `BodyWriter`; once
-the handler's `write` returns, the middleware writes what its transform still holds. A compressing
+the handler's `write` returns, the middleware writes what its transform still holds, which a body
+already broken refuses, so a middleware need not ask whether it is. A compressing
 middleware, given a `ByteWriter` of its own (`Flushing`, writing each write through
 `Encoder.writeFlushed`), compresses a stream so:
 
@@ -5033,7 +5118,10 @@ where at most 64 KiB of it is left, so the connection carries the next request; 
 whose client was never told to continue, or one under a streamed response is not, and the
 connection is closed after the response, so no byte of a body is ever read as a request. A request
 made without a server, or one `streamsBody` did not take, has a `bodyReader` over its buffered body, so a
-handler written for a stream serves both.
+handler written for a stream serves both. A `BodyReader` is a `Readiness` too, so `body.readable()` is an
+arm of a `select`, and a handler waits for more of the body beside other things. Such a wait is bounded by
+the `select`'s own `after`, not by `readTimeout`. A decompressed body is always ready, and its reads may
+wait.
 
 `request.multipartReader(limits)` reads a streamed (or buffered) `multipart/form-data` body a part at
 a time through `bodyReader(limits.maxBytes)`, and `MultipartReader.over(source, contentType, limits)`
@@ -5534,7 +5622,8 @@ timeout, a body left partly read or not read at all, a trap or a cancellation in
 having closed it or sent what nothing asked for, is closed and another found. Where a request on a
 kept connection fails anyway, other than by a timeout, before any byte of its response comes (the
 server's close having crossed it), a request whose method may be repeated (`GET`, `HEAD`,
-`OPTIONS`, `TRACE`, `PUT`, `DELETE`) is sent once more on a new connection; any other fails.
+`OPTIONS`, `TRACE`, `PUT`, `DELETE`) is sent once more on a new connection; any other fails, and so does
+one whose [streamed body](#streamed-request-bodies-from-a-client) had begun to be read.
 
 **The response is read strictly.** A header line beginning with a space (an obsolete folded
 line), a header name that is not a token (`Bad Name:`), a `Content-Length` that is not digits or
@@ -5554,6 +5643,142 @@ method, send the same method and body again. A redirect to another origin drops 
 `Unsupported`, and a redirect with no `Location` is the answer. A redirect's body, up to 64 KiB, is
 read and dropped so its connection is kept.
 
+##### Streamed request bodies from a client
+
+`request.withBody(reader, length = None)` sends what an [`io.Reader`](#reader) gives, read as it is sent
+and held at most 64 KiB at a time, so an upload of any size costs no memory for its size. Given
+`Some(length)` the request says `Content-Length`, and for `None` the body is chunked. The client writes
+that header itself, in place of any `Content-Length` or `Transfer-Encoding` the request gives, so
+headers copied from another request cannot contradict the body. `request.streamed` is the body as a
+`RequestBody(reader, length)`, and `request.body` is then empty; a negative length traps, and so does a
+`Request` made with both bodies.
+
+```text run
+import avin.io.{ChannelReader, IoError}
+import avin.net.http
+import avin.net.http.{Client, Request, Response}
+import avin.threads.{Channel, spawn}
+
+main()
+  val server = http.serve("127.0.0.1", 0, r -> Response.text(200, s"${r.header("Transfer-Encoding")} ${r.text}")).ok.get
+  val client = Client()
+  val pieces = Channel[Result[Vector[byte], IoError]](1)
+  _ = spawn(() ->
+    for word in ["made ", "as ", "it ", "is ", "sent"] do pieces.send(Ok(word.utf8.toVector))
+    pieces.send(Ok(Vector.empty[byte]())))
+  val request = Request("POST", s"http://127.0.0.1:${server.port()}/").withBody(ChannelReader(pieces))
+  println(client.send(request).map(r -> r.text))
+  client.close()
+  server.shutdown()
+```
+
+```text output
+Ok(Some(chunked) made as it is sent)
+```
+
+| Question | Answer |
+| --- | --- |
+| The reader fails | The request fails with the reader's own error, as `Io`. The body gets no end: no last chunk, or fewer bytes than its length. The connection is closed, so the server does not take the part for the whole. |
+| It ends before `length` bytes | The same, the error saying how many came. No more than `length` are ever asked for. |
+| The server answers early | The answer is the response, a `413` or any other, rather than a failed write. After a status that is not `2xx` no more of the body is sent. After a `2xx` it goes on being sent while the response is read. |
+| The response is read, or `f` returns, first | The rest of the body is not sent, and the connection is closed. |
+| A redirect | One that becomes a `GET` (`303`, and `301` or `302` of a `POST`) is followed. One that asks for the body again is the answer, since a reader is read once, unless the server answered before any of it was read. |
+| A kept connection closed under the request | Sent again, for a method that may be, only where none of the reader was read. |
+| The same request sent again | Traps, once its reader has been read. |
+| `withTimeout` | Bounds each wait for the server: for room to write, and for the response once the body has gone or the response has begun. A wait for the reader alone is not one. |
+| `withTotalTimeout` | Bounds the whole, a wait in the reader included, and stops it there. |
+| Closing the reader | Is the caller's. It is never read once the request is answered. |
+| `Expect: 100-continue` | A request with that header waits for the server before it reads any of the body: `100 Continue` sends it, any other answer is the response with the body unread, and after a second of nothing it is sent anyway. |
+
+The reader is read on the thread that sends the request. **To send and receive at once**, and to see an
+early answer while the reader has nothing to give, the client waits for both together, which it can do
+for a `ChannelReader`, a server's `BodyReader` and any other `Readiness`. While any other reader waits,
+so does the request.
+
+**A handler that passes both bodies through**, a reverse proxy's, asks the upstream on a thread of its
+own, since it must answer its own client with the upstream's head before the upstream's body has come.
+The handler's thread keeps both directions moving: it hands the request's body on whenever some arrives,
+whatever else it waits for. An upstream that breaks off is an `Err` from `r.body.read`, passed on by
+`abort`; a client that breaks off is an `Err` from its `BodyReader`, passed on through the channel.
+
+```avin
+import avin.io.{ChannelReader, IoError}
+import avin.net.http
+import avin.net.http.{BodyReader, BodyWriter, Client, HttpError, Request, Response, ServerRequest, StreamedBody}
+import avin.threads.{Channel, spawn}
+import avin.time.seconds
+
+type Piece = Result[Vector[byte], IoError]
+
+// The request's body on its way to the upstream, moved on while the handler waits for something else.
+class Uplink(body: BodyReader, up: Channel[Piece])
+  private var piece: Option[Piece] = None
+  private var over = false
+
+  // The next value of `from`, or `None` once it is closed or the client has sent nothing for too long.
+  next[T](from: Channel[T]) -> Option[T]
+    while !over
+      piece match
+        Some(p) ->
+          select
+            from.receive() as got -> return got
+            up.send(p) ->
+              piece = None
+              over = p.forall(b -> b.isEmpty)
+        None ->
+          select
+            from.receive() as got -> return got
+            body.readable() -> piece = Some(body.read(65536).map(b -> b.toVector))
+            after seconds(30) -> return None
+    from.receive()
+
+forward(client: Client, base: string, request: ServerRequest) -> Response
+  val body = request.bodyReader()
+  val up = Channel[Piece](4)
+  val down = Channel[Piece](4)
+  val heads = Channel[Result[(int, string), HttpError]](1)
+  val (method, url, length) = (request.method, base + request.target, body.length)
+  _ = spawn(() ->
+    val asked = Request(method, url).withoutDecoding().withBody(ChannelReader(up), length)
+    val done = client.stream(asked, r ->
+      heads.send(Ok((r.status, r.reason)))
+      loop
+        val piece = r.body.read(65536).map(b -> b.toVector)
+        if !down.send(piece, seconds(30)) || piece.forall(b -> b.isEmpty) then break)
+    if done is Err(e) then _ = heads.trySend(Err(e)))
+  val uplink = Uplink(body, up)
+  uplink.next(heads) match
+    Some(Ok((status, reason))) -> Response(
+      status,
+      reason,
+      Vector.empty[(string, string)](),
+      Array.empty[byte](),
+      Some(StreamedBody(None, w -> passOn(uplink, down, w)))
+    )
+    Some(Err(e)) -> Response.text(502, s"${e.message}\n")
+    None -> Response.text(504, "the upstream was given up on\n")
+
+passOn(uplink: Uplink, down: Channel[Piece], w: BodyWriter)
+  loop
+    uplink.next(down) match
+      Some(Ok(p)) -> if p.isEmpty || w.write(p.toArray()).isErr then return
+      Some(Err(e)) ->
+        w.abort(e.message)
+        return
+      None ->
+        w.abort("the upstream was given up on")
+        return
+
+main()
+  val client = Client()
+  val upstream = http.serve("127.0.0.1", 0, r -> Response.text(200, r.text.toUpper)).ok.get
+  val base = s"http://127.0.0.1:${upstream.port()}"
+  val front = http.serve("127.0.0.1", 0, r -> forward(client, base, r), streamsBody = _ -> true).ok.get
+  println(http.post(s"http://127.0.0.1:${front.port()}/", "passed through", "text/plain").map(r -> r.text))
+  front.shutdown()
+  upstream.shutdown()
+```
+
 **Streamed responses.** `StreamedResponse` has the `status`, `reason`, `headers` and `header(name)`
 a `Response` has, and its `body`, a `ResponseBodyReader` (named apart from the server's
 `BodyReader`, which reads a request's body), is a [`Reader`](#avin-io): `read(max)` answers what has
@@ -5561,7 +5786,9 @@ come of the body, up to `max` bytes, and an empty array at its end, so `io.copy(
 saves it; `readAll()` reads the rest, `readAll(limit)` the rest or `TooLarge`, and `discard(limit)`
 reads and drops it, stopping past `limit` bytes, answering whether its end was reached;
 `isComplete` says whether it was read to its end. A body that breaks off, or whose chunks are not
-HTTP's, answers an `Err`, as every read after it does. The response belongs to `f`: once `f`
+HTTP's, answers an `Err`, as every read after it does. Over TLS, a body ended by the connection's close
+is whole only where TLS closed first (RFC 9112 section 9.8): a connection cut off without its closing
+notice is `Malformed`, since anyone between the two ends could have cut it. The response belongs to `f`: once `f`
 returns, the body is not read again, and its connection is kept or closed as above.
 
 **Cookies.** A client keeps cookies only when it is given a `CookieJar`: `Client(cookies =

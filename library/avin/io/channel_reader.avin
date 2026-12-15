@@ -1,0 +1,51 @@
+module avin.io
+
+// Bytes one thread sends and another reads: the reading end of a channel of pieces, as a `Reader`.
+
+import avin.threads.Channel
+
+// The bytes sent on `pieces`, one piece after another, as a `Reader`, so code that takes a `Reader`, a
+// request's body among it, reads what another thread makes as it makes it, and a bounded channel holds
+// that thread back. An empty piece is the end, as an empty array is a `Reader`'s; an `Err` sent fails
+// the read that meets it and every one after. A channel closed before either fails the read too: the
+// thread sending stopped without saying the bytes were all there, so they are not taken for the whole.
+//
+//     val pieces = Channel[Result[Vector[byte], IoError]](4)
+//     spawn(() ->
+//       pieces.send(Ok("made elsewhere".utf8.toVector))
+//       pieces.send(Ok(Vector.empty[byte]())))
+//     io.copy(ChannelReader(pieces), file)
+class ChannelReader(val pieces: Channel[Result[Vector[byte], IoError]]): Reader
+  private var held = Array.empty[byte]()
+  private var at = 0
+  private var ended = false
+  private var failure: Option[IoError] = None
+
+  // Up to `max` bytes, `max` being at least one, waiting for a piece where none is held; an empty array
+  // once the empty piece has come.
+  override read(max: int) -> Result[Array[byte], IoError]
+    if max < 1 then fail(s"a read of $max bytes: it is at least one")
+    while !isReady do accept(pieces.receive())
+    if at < held.length
+      val end = if held.length - at > max then at + max else held.length
+      val out = if at == 0 && end == held.length then held else held.slice(at, end)
+      at = end
+      return Ok(out)
+    if failure is Some(e) then Err(e) else Ok(Array.empty[byte]())
+
+  // Whether a read would answer without waiting on the channel: bytes of a piece are held, or the end
+  // or a failure has come.
+  isReady -> bool = at < held.length || ended || failure.isDefined
+
+  // Takes what a receive from `pieces` answered, for code that waits on the channel among other things
+  // in a `select`, where the reader is not ready; a read then answers it. What comes once the reader is
+  // ready traps, since it would be lost.
+  accept(received: Option[Result[Vector[byte], IoError]])
+    if isReady then fail("a `ChannelReader` was given a piece while it held one")
+    received match
+      Some(Ok(piece)) ->
+        held = piece.toArray()
+        at = 0
+        ended = piece.isEmpty
+      Some(Err(e)) -> failure = Some(e)
+      None -> failure = Some(IoError(Other("the channel was closed before the end was sent"), "read", "a channel"))

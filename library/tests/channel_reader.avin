@@ -1,0 +1,79 @@
+// `io.ChannelReader`: what another thread sends, read as a `Reader`, its end, its failures and a channel
+// closed too soon, and its two members for code that waits on the channel itself.
+import avin.io
+import avin.io.{ByteWriter, ChannelReader, IoError}
+import avin.threads.{Channel, spawn}
+
+private val End = Vector.empty[byte]()
+
+private sent(pieces: Vector[Result[Vector[byte], IoError]], close: bool = false) -> ChannelReader
+  val c = Channel[Result[Vector[byte], IoError]](8)
+  for p in pieces do c.send(p)
+  if close then c.close()
+  ChannelReader(c)
+
+private piece(text: string) -> Result[Vector[byte], IoError] = Ok(text.utf8.toVector)
+
+private shown(r: Result[Array[byte], IoError]) -> string = r match
+  Ok(b) -> string.fromUtf8Lossy(b)
+  Err(e) -> e.message
+
+private class Discarding(): ByteWriter
+  val all = Buffer[byte]()
+
+  override write(bytes: Array[byte]) -> Result[unit, IoError]
+    all.addAll(bytes)
+    Ok(())
+
+@test("pieces are read in order, cut to what is asked for, to the empty one and past it")
+inOrder()
+  val r = sent([piece("hello"), piece("x"), piece("日本"), Ok(End)])
+  assertEq(
+    [r.read(2), r.read(2), r.read(9), r.read(9), r.read(6), r.read(1), r.read(1)].map(shown).mkString("|"),
+    "he|ll|o|x|日本||"
+  )
+
+@test("the end alone is an empty reader")
+empty() = assertEq(shown(sent([Ok(End)]).read(1)), "")
+
+@test("an `Err` sent fails the read that meets it and every one after, what came first still read")
+failing()
+  val r = sent([piece("part"), Err(IoError(io.Other("cut"), "read", "it")), piece("lost")])
+  assertEq([r.read(9), r.read(9), r.read(9)].map(shown).mkString("|"), "part|cannot read it: cut|cannot read it: cut")
+
+@test("a channel closed before its end was sent is a body cut off, and one closed after it is not")
+closed()
+  val cut = "cannot read a channel: the channel was closed before the end was sent"
+  assertEq(
+    [sent([piece("part")], close = true)].map(r -> [r.read(9), r.read(9)].map(shown).mkString("|")),
+    [s"part|$cut"]
+  )
+  assertEq(shown(sent(Vector.empty[Result[Vector[byte], IoError]](), close = true).read(1)), cut)
+  assertEq(shown(sent([Ok(End)], close = true).read(1)), "")
+
+@test("another thread's pieces are copied through a channel that holds one")
+copied()
+  val c = Channel[Result[Vector[byte], IoError]](1)
+  val sender = spawn(() ->
+    for i in 0 ..< 200 do c.send(Ok(Vector.fill(1000, byte(i))))
+    c.send(Ok(End)))
+  val sink = Discarding()
+  assertEq(io.copy(ChannelReader(c), sink), Ok(long(200000)))
+  sender.join()
+  assertEq(sink.all.length, 200000)
+  assertEq(sink.all(199999), byte(199))
+
+@test("`isReady` says whether a read waits on the channel, and `accept` hands over what a select received")
+accepted()
+  val r = sent([piece("ab"), Ok(End)])
+  assertEq(r.isReady, false)
+  select
+    r.pieces.receive() as got -> r.accept(got)
+  assertEq(r.isReady, true)
+  assertEq(shown(r.read(1)), "a")
+  assertEq(r.isReady, true)
+  assertEq(shown(r.read(1)), "b")
+  assertEq(r.isReady, false)
+  r.accept(r.pieces.receive())
+  assertEq(r.isReady, true)
+  assertEq(shown(r.read(1)), "")

@@ -1,0 +1,182 @@
+module avin.net.http
+
+// A request's body sent from a `Reader` while the response is waited for and read. The client's
+// connection asks the `Upload` before each wait for the server, and it sends what it can meanwhile, on
+// the thread of the request, so a server may answer before the body has ended, or while it goes on.
+
+import avin.io.{ChannelReader, IoError, Other, Reader, TimedOut}
+import avin.net.ByteStream
+import avin.threads.{ReceiveEntry, Readiness, Selector}
+import avin.time.{Duration, monotonic, seconds}
+
+// A request's body read from `reader` as it is sent: `length` bytes, said in `Content-Length`, or,
+// for `None`, chunked. A negative length traps. The body is read once, so it goes with one request.
+class RequestBody(val reader: Reader, val length: Option[long] = None)
+  if length is Some(n) && n < 0 then fail(s"a request body of $n bytes: its length is at least zero")
+  // Whether any of it has been asked of `reader`, after which it cannot be sent again.
+  private var begun = false
+
+// How much of a body is read at once, and so the most of it an upload holds.
+private val UploadPiece = 65536
+
+// How long a request with `Expect: 100-continue` waits for the server before it sends its body anyway.
+private val ContinueWait: Duration = seconds(1)
+
+// What an `Upload` waits for.
+private data Awaited
+  ServerSent
+  RoomToSend
+  MoreBody
+
+// The body of one request on its way to `peer` over `stream`, each wait on the connection lasting at
+// most `limit`, zero for no limit. Where it `expects`, nothing is sent until the server says
+// `100 Continue` or `ContinueWait` has gone by.
+private class Upload(
+    private val stream: ByteStream,
+    private val body: RequestBody,
+    private val limit: Duration,
+    private val peer: string,
+    expects: bool
+)
+  // Framed bytes read from the body and not all written: those from `at` on are still to go.
+  private var out = Array.empty[byte]()
+  private var at = 0
+  private var sent: long = 0
+  // Whether the body's last byte, or its last chunk, is in `out`.
+  private var ended = body.length.exists(n -> n == 0)
+  // Whether no more is sent: the connection takes nothing more, or the server has no use for it.
+  private var stopped = false
+  // Whether the final response has begun, so that a wait is a wait for the rest of it.
+  private var answered = false
+  // When the body is sent whether or not the server said to go on.
+  private var held: Option[Duration] = if expects then Some(monotonic() + ContinueWait) else None
+  // Why the body could not be read.
+  private var fault: Option[HttpError] = None
+  // Why the connection took no more of it.
+  var refused: Option[IoError] = None
+
+  // Whether the server was sent the whole body, so the connection can carry another request.
+  isComplete -> bool = ended && at == out.length && !stopped
+
+  // The server said to go on.
+  proceeds()
+    held = None
+
+  // The final response's head has come, of `status`. A server that answers other than `2xx`, or before
+  // it asked for the body it was told to expect, does not want the rest.
+  answers(status: int)
+    answered = true
+    if !isComplete && (held.isDefined || !(200 <= status < 300)) then stopped = true
+
+  // Sends the body until the server has sent something, or the body is done; a failure to read it
+  // answers that failure, then and ever after.
+  untilAnswered() -> Result[unit, HttpError]
+    if fault is Some(e) then return Err(e)
+    while !stopped && !isComplete
+      if held is Some(until)
+        if told(until) then return Ok(())
+        held = None
+      val moved = step()?
+      if stream.readable() then return Ok(())
+      if !moved then waited()?
+    Ok(())
+
+  // Waits for the server to say something until `until`, and answers whether it did.
+  private told(until: Duration) -> bool
+    val s = stream
+    val left = until - monotonic()
+    select
+      s.readable() -> true
+      after left -> false
+
+  // Writes some of what was read, or reads the next piece, where either is to be had without waiting
+  // for the connection or for a source that can say it has nothing yet; answers whether it did.
+  private step() -> Result[bool, HttpError]
+    if at < out.length
+      if !stream.writable() then return Ok(false)
+      stream.writeSome(if at == 0 then out else out.slice(at, out.length)) match
+        Ok(n) -> at += n
+        Err(e) ->
+          if e.kind == TimedOut then return Err(Io(e))
+          // The server may have answered before it stopped reading, which the next read tells.
+          refused = Some(e)
+          stopped = true
+      return Ok(true)
+    val ready = body.reader match
+      c: ChannelReader -> c.isReady
+      r: Readiness -> r.readable()
+      _ -> true
+    if ready then next()?
+    Ok(ready)
+
+  // Reads the next piece of the body and frames it.
+  private next() -> Result[unit, HttpError]
+    body.begun = true
+    body.length match
+      Some(length) ->
+        val left = length - sent
+        val piece = body.reader.read(if left < long(UploadPiece) then int(left) else UploadPiece) match
+          Ok(p) -> p
+          Err(e) -> return failed(e)
+        if piece.length == 0
+          return failed(IoError(Other(s"it ended after $sent of $length bytes"), "read", "the request body"))
+        if long(piece.length) > left then fail("a request body's reader answered more than it was asked for")
+        out = piece
+        sent += long(piece.length)
+        ended = sent == length
+      None ->
+        val piece = body.reader.read(UploadPiece) match
+          Ok(p) -> p
+          Err(e) -> return failed(e)
+        out = if piece.length == 0 then utf8("0\r\n\r\n") else chunkOf(piece)
+        sent += long(piece.length)
+        ended = piece.length == 0
+    at = 0
+    Ok(())
+
+  private failed(e: IoError) -> Result[unit, HttpError]
+    fault = Some(Io(e))
+    Err(Io(e))
+
+  // Waits for the server to send something, and for room for what is still to be written or, with
+  // nothing to write, for more of the body.
+  private waited() -> Result[unit, HttpError]
+    val among = Selector[Awaited]()
+    among.readable(stream, ServerSent)
+    val writing = at < out.length
+    var piece: Option[ReceiveEntry[Result[Vector[byte], IoError]]] = None
+    // A server request's body is waited for no longer than its server lets it be.
+    var patience = Duration.Zero
+    if writing then among.writable(stream, RoomToSend)
+    else
+      body.reader match
+        c: ChannelReader -> piece = Some(among.receive(c.pieces, MoreBody))
+        r: Readiness ->
+          among.readable(r, MoreBody)
+          if r is b: BodyReader then patience = b.patience()
+        _ -> ()
+    // A wait for the body alone is not a wait for the server, so `limit` bounds it only once the server
+    // is answering.
+    val bound = if writing || answered then soonest(limit, patience) else patience
+    val came = if bound > Duration.Zero then among.within(bound) else Some(among.wait())
+    came match
+      Some(MoreBody) -> (body.reader, piece) match
+        (c: ChannelReader, Some(entry)) -> c.accept(entry.received())
+        _ -> ()
+      Some(_) -> ()
+      None ->
+        body.reader match
+          b: BodyReader -> if !writing && patience > Duration.Zero && bound == patience
+            b.expire()
+            return Ok(())
+          _ -> ()
+        return Err(Io(IoError(TimedOut, if writing then "write to" else "read from", peer)))
+    Ok(())
+
+// `bytes` as one chunk of a chunked body.
+private chunkOf(bytes: Array[byte]) -> Array[byte]
+  val all = Buffer[byte]()
+  all.addAll(utf8(s"${hexOf(long(bytes.length))}\r\n"))
+  all.addAll(bytes)
+  all.addAll(utf8("\r\n"))
+  all.toArray()

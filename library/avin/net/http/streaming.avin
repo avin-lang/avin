@@ -5,7 +5,9 @@ module avin.net.http
 // to an HTTP/1.0 client with no length given, as the body the connection's end closes. An
 // `EventWriter` writes server-sent events through one. A write answers `Err` once the client has
 // gone or the server is stopping, and every write after it does too, so the code writing a stream
-// ends there.
+// ends there. A body missing what it was to hold is ended as broken, so its reader does not take what
+// came for the whole: by `abort`, where the code writing it cannot go on, and by the server where a
+// write was refused or the body is short of its length.
 
 import avin.io.{ByteWriter, IoError, Other}
 import avin.net.{ByteStream, TcpServer}
@@ -28,37 +30,48 @@ private data BodyOut
   // Another writer, which frames and sends what it is given.
   Into(writer: ByteWriter)
 
+// Why a streamed body cannot be whole.
+private data Break
+  // The connection failed, its client having gone or taken nothing in time.
+  Gone
+  // A write was refused, the server stopping.
+  Stopping
+  // The code writing the body ended it, or left it short, for `reason`.
+  Failed(reason: string)
+
+// What is known of one body, by every writer of it: why it cannot be whole, where it cannot, the
+// first reason standing.
+private class BodyState()
+  var broken: Option[Break] = None
+
+  // The body cannot be whole, for `why` unless it could not be already.
+  breaks(why: Break)
+    if broken.isEmpty then broken = Some(why)
+
 // The writer of one streamed response's body, onto its connection, and a `ByteWriter` by its
 // `write(bytes)`. Its server, where it has one, says when it is stopping.
 class BodyWriter private (
     private val out: BodyOut,
     private val server: Option[TcpServer],
     private val framing: Framing,
-    private val limit: Duration
+    private val limit: Duration,
+    private val state: BodyState = BodyState()
 ): ByteWriter
-  // Whether a write failed, so the connection's framing can no longer be trusted.
-  private var broken = false
-  // Whether a write was refused because the server is stopping.
-  private var stopped = false
   // The bytes of the body sent so far.
   private var sent: long = 0
 
   // Sends `bytes` to the client at once, nothing for none. Answers `Err` where the connection fails,
-  // the client having gone among the causes, or where the server is stopping, and for every write
-  // after one that did. Writing past a length given beforehand traps.
+  // the client having gone among the causes, where the server is stopping, or where the body was
+  // ended by `abort`, and for every write after one that did; the body is then ended as broken.
+  // Writing past a length given beforehand traps.
   override write(bytes: Array[byte]) -> Result[unit, IoError]
-    if broken then return Err(IoError(Other("the connection failed"), "write to", "a client"))
-    if stopped || server.exists(s -> s.isStopping())
-      stopped = true
-      return Err(IoError(Other("the server is stopping"), "write to", "a client"))
+    if state.broken is Some(why) then return Err(refused(why))
+    if server.exists(s -> s.isStopping())
+      if bytes.length > 0 then state.breaks(Stopping)
+      return Err(refused(Stopping))
     if bytes.length == 0 then return Ok(())
     val framed = framing match
-      Chunked ->
-        val all = Buffer[byte]()
-        all.addAll(utf8(s"${hexOf(long(bytes.length))}\r\n"))
-        all.addAll(bytes)
-        all.addAll(utf8("\r\n"))
-        all.toArray()
+      Chunked -> chunkOf(bytes)
       Sized(length) ->
         if sent + long(bytes.length) > length then fail(
           s"a write of ${bytes.length} bytes after $sent: the body is $length bytes long"
@@ -67,22 +80,44 @@ class BodyWriter private (
       Closing -> bytes
     sent += long(bytes.length)
     val done = send(framed)
-    if done.isErr then broken = true
+    if done is Err(e)
+      out match
+        Wire(_) -> state.breaks(Gone)
+        // The writer between this one and the connection failed, where the connection did not.
+        Into(_) -> state.breaks(Failed(e.message))
     done
 
   // Sends `text` as UTF-8, as `write(bytes)` does.
   write(text: string) -> Result[unit, IoError] = write(utf8(text))
 
+  // Ends the body as broken, for `reason`: what a program that copies a body and cannot read the rest
+  // of it calls, so the client does not take what came for the whole. Nothing more is sent, a write
+  // after it answers `Err`, and once the code writing the body returns the server closes the
+  // connection without the body's end: a chunked body has no last chunk, one of a length given
+  // beforehand is short of it, and over TLS the connection ends without TLS's closing notice, which
+  // is what tells the client of an HTTP/1.0 body ended by the connection's end; over plain TCP
+  // nothing can tell that client. The request counts as failed, its failure observers given
+  // `reason` and its metrics a `500`, unless the client had gone or the server had stopped the body
+  // already. Ending a body a second time does nothing.
+  abort(reason: string = "the code writing the body ended it as broken") = state.breaks(Failed(reason))
+
   // A writer of the same body whose writes go to `writer`, as they are, rather than to the
-  // connection, and which says the server is stopping as this one does: what a middleware that
-  // transforms a streamed body hands the body's own `write`, `writer` transforming each write and
-  // writing the result to this writer. Once the body's `write` has returned, the middleware writes
-  // what its transform still holds to this writer.
+  // connection, and which says the server is stopping and ends the body by `abort` as this one does:
+  // what a middleware that transforms a streamed body hands the body's own `write`, `writer`
+  // transforming each write and writing the result to this writer. Once the body's `write` has returned, the middleware writes
+  // what its transform still holds to this writer, which a body ended as broken refuses. A write
+  // `writer` fails ends the body as broken.
   //
   //     StreamedBody(None, out ->
   //       val upper = UpperCase(out)
   //       body.write(out.through(upper)))
-  through(writer: ByteWriter) -> BodyWriter = BodyWriter(Into(writer), server, Closing, limit)
+  through(writer: ByteWriter) -> BodyWriter = BodyWriter(Into(writer), server, Closing, limit, state)
+
+  // What a write answers once the body cannot be whole, for `why`.
+  private refused(why: Break) -> IoError = why match
+    Gone -> IoError(Other("the connection failed"), "write to", "a client")
+    Stopping -> IoError(Other("the server is stopping"), "write to", "a client")
+    Failed(reason) -> IoError(Other(s"the body was ended as broken: $reason"), "write to", "a client")
 
   // Sends bytes already framed, nothing for none.
   private send(framed: Array[byte]) -> Result[unit, IoError] = out match
@@ -90,7 +125,7 @@ class BodyWriter private (
     Into(writer) -> writer.write(framed)
 
   // Whether the server is stopping, so the code writing the stream should end it.
-  isStopping() -> bool = stopped || server.exists(s -> s.isStopping())
+  isStopping() -> bool = state.broken is Some(Stopping) || server.exists(s -> s.isStopping())
 
   // Waits by `wait`, run on a thread of its own, and answers its result, or `None` where the server
   // stops first: stopping cancels `wait` wherever it waits, as `TcpServer.idle` does, so a stream
@@ -100,17 +135,22 @@ class BodyWriter private (
     None -> Some(wait())
 
   // Ends the body once the code writing it has returned, and answers whether the connection may
-  // carry another request: a chunked body is ended by its empty chunk unless a write failed, and
-  // the connection is kept only where every write went through, the server is not stopping and a
-  // sized body was sent in full.
-  finish() -> bool
-    if broken then return false
-    framing match
-      Chunked ->
-        if send(utf8("0\r\n\r\n")).isErr then return false
-        !isStopping()
-      Sized(length) -> sent == length && !isStopping()
-      Closing -> false
+  // carry another request: a chunked body is ended by its empty chunk unless it is broken, and the
+  // connection is kept only where the body is whole, its end is not the connection's and the server is
+  // not stopping.
+  finish() -> bool = ended() match
+    Some(_) -> false
+    None -> framing != Closing && !isStopping()
+
+  // Ends the body once the code writing it has returned, where it is whole, and answers why it is
+  // not where it is broken: for what a write or `abort` met, or for being short of its length.
+  private ended() -> Option[Break]
+    if state.broken.isEmpty
+      framing match
+        Chunked -> if send(utf8("0\r\n\r\n")).isErr then state.breaks(Gone)
+        Sized(length) -> if sent < length then state.breaks(Failed(s"the body ended after $sent of $length bytes"))
+        Closing -> ()
+    state.broken
 
 // A writer of server-sent events onto a streamed response: each event or comment is sent at once, in
 // one piece. While `untilStopped` waits, a comment is sent every `keepAlive`, none for zero.
@@ -140,6 +180,9 @@ class EventWriter(private val body: BodyWriter, private val keepAlive: Duration)
     out.write("\n")
     body.write(out.text)
 
+  // Ends the stream as broken, for `reason`, as `BodyWriter.abort` ends a body.
+  abort(reason: string = "the code writing the events ended them as broken") = body.abort(reason)
+
   // Whether the server is stopping, so the code writing the stream should end it.
   isStopping() -> bool = body.isStopping()
 
@@ -160,7 +203,7 @@ class EventWriter(private val body: BodyWriter, private val keepAlive: Duration)
           Some(Some(v)) ->
             result = Some(v)
             waiting = false
-          Some(None) -> waiting = comment("keep-alive").isOk
+          Some(None) -> waiting = !isStopping() && comment("keep-alive").isOk
           None -> waiting = false
       if result.isEmpty then s.cancel()
       result)
