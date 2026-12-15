@@ -49,7 +49,7 @@ actor Counter(start: int) receives CounterMsg
   [objects under construction](/spec/declarations/#objects-under-construction) holds: until the
   last field is set, it may not make a lambda that captures `self`. Such a lambda reads a field or a
   parameter, or calls the actor's own methods or its context's (`stop()`, `watch`, `after`). A body
-  that registers one where it runs later (an effect on a [reactive graph](/spec/system-library/#avinreactive),
+  that registers one where it runs later (an effect on a [reactive graph](/spec/system-library/#avin-reactive),
   a timer's handler, a callback) does so in a statement after the last field. Where it keeps the
   handle it is given, that goes in a `var` assigned there:
 
@@ -469,7 +469,7 @@ doubt, and the runtime can contain it:
   - `None` in code that is not running a `stopping` block, an actor's body and arms among it.
 
   A library that a `stopping` block hands its state to reads it to know that a trap left that state
-  half changed. [`avin.reactive`](/spec/system-library/#avinreactive)'s `Graph.dispose` does this,
+  half changed. [`avin.reactive`](/spec/system-library/#avin-reactive)'s `Graph.dispose` does this,
   to clean up an effect the trap stopped part-way. A trap runs no deferred statement, so nothing else
   could tell it.
 - **Watching.** `watch(ref, message: M)` asks for `message` in this actor's own mailbox when the

@@ -46,7 +46,7 @@ or a class's, hold for the type arguments that implement the trait: `data Pair[A
 derives Display` displays a `Pair[int, string]`, and a `Pair[Plain, int]` is still made but does not
 display.
 
-All five derivations are [derive templates](../derivation/#the-built-in-derivations) in the core
+All five derivations are [derive templates](/spec/derivation/#the-built-in-derivations) in the core
 library, written against the type's shape as any library's are; what is the language's own is only
 when they apply.
 

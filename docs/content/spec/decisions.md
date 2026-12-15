@@ -2731,7 +2731,7 @@ their words are reserved.
   than a module of the standard library** ([User interfaces](/spec/ui/)). Why: no package may
   declare a module under `avin`, the standard library carries no Sysl dependencies, and a program
   that does not draw should neither build syslui nor link SDL3; a domain library is a package of
-  its own ([packages](/spec/packages/#the-standard-librarys-modules)). Alternatives weighed: `avin.ui`
+  its own ([packages](/spec/packages/#the-standard-library-s-modules)). Alternatives weighed: `avin.ui`
   in the standard library (needs the library to name Sysl packages and every program to link SDL3);
   a repository of its own (premature while the binding and the language move together). Built on
   `ui-binding`. Review with the user: the name `avin.ui` was the plan's, and only the standard
@@ -3894,7 +3894,7 @@ spelling is better, as each entry says.
     argument the event type, so machine code needs nothing written.
 
 - Settled on the user's delegation 2026-11-05 (built on branch `actor-state`): **`state` blocks in actors** (stage 12 step 8), the
-  choices building it made where the [chapter](/spec/actors/#an-actors-states) is silent.
+  choices building it made where the [chapter](/spec/actors/#an-actor-s-states) is silent.
   - **Only a transition runs `leave`**: an actor that stops, fails or restarts runs its `stopping`
     block, which reads `state()`, and not the current state's `leave`. *Why*: the chapter defines
     `leave` as running when the actor moves out of a state into another, and `stopping` is already
@@ -4743,7 +4743,7 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   they were called in. Alternatives: one `bothToFile(file)` (a second name for a pair of calls);
   `Stdio`-like values passed to one `withStreams`; `2>&1` read as the output at the point of the call.
 - Settled on the user's delegation 2026-11-06 (branch `process-control`): **Signals are watched in `avin.signal`, and a wait
-  looks every 20 ms** ([`avin.signal`](/spec/system-library/#avinsignal)). The platform's facility
+  looks every 20 ms** ([`avin.signal`](/spec/system-library/#avin-signal)). The platform's facility
   is a counted flag, so `wait()` parks its lightweight thread and looks again every 20 milliseconds,
   the latency bound; `take()` asks once. Constants are `val`s named for what they mean (`Terminate`,
   `Interrupt`, `Hangup`, `User1`...), the user ones numbered by the runtime for the platform; sending
@@ -4829,7 +4829,7 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   `Terminate`, `Interrupt` or `Hangup` watches it and calls `exit`, as tui already watches them.
   Why: running hooks on an unwatched signal needs a watcher thread in every program with a hook, and
   a library watch of its own would change what the signal does for the program, which
-  [`avin.signal`](/spec/system-library/#avinsignal) promises it does not. Alternatives: the runtime
+  [`avin.signal`](/spec/system-library/#avin-signal) promises it does not. Alternatives: the runtime
   watches `Terminate`, `Interrupt` and `Hangup` whenever a hook is registered and nothing else
   watches them, ending with `exit(128 + sig)` after the hooks; running hooks from the overflow
   handler on a fresh stack (the thread may have overflowed inside a lock). **Review with the
@@ -11529,7 +11529,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `io.Reader` (its failures would have to be `IoError`s, losing `FormError`'s statuses).
 
 - Settled on the user's delegation 2026-11-23 (branch `avin-log`): **`avin.log`, structured logging
-  in the standard library** ([system library](/spec/system-library/#avinlog)).
+  in the standard library** ([system library](/spec/system-library/#avin-log)).
   - **The central API: a `Sendable` class `Logger`, reached as a given.** The record functions
     `trace` … `error(message, fields)` are a logger's methods and also module functions taking
     `using logger: Logger = DefaultLogger`; a program declares a given at its module's top level, and
@@ -11759,7 +11759,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     wait, not a `Ticker`), so a slow reading never queues the next one behind it.
 
 - Settled on the user's delegation 2026-11-24 (branch `resilience`): **`avin.resilience`: retry,
-  circuit breaker, general rate limiter** ([system library](/spec/system-library/#avinresilience)).
+  circuit breaker, general rate limiter** ([system library](/spec/system-library/#avin-resilience)).
   - **A module of its own**, not `avin.threads`: none of it is a thread primitive, and a program
     reaching for retries should find them by name. Alternative: `avin.threads` beside `Semaphore`
     (the audit's heading), which would crowd the threads chapter with policy.
@@ -11805,7 +11805,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 - Settled on the user's delegation 2026-11-24 (branch `config-toml`): **`avin.toml`, TOML 1.0 in the
   standard library, and layered configuration on `avin.cli`** ([system
-  library](/spec/system-library/#avintoml), [configuration
+  library](/spec/system-library/#avin-toml), [configuration
   files](/spec/system-library/#configuration-files-and-the-environment)).
   - **Pure Avin, in the standard library.** The reader, the writer and the derivations are Avin,
     about 1,400 lines. Alternatives weighed: binding `sysl:toml` (another Sysl package every program
@@ -12214,7 +12214,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   wait.
 
 - **`avin.sqlite`, SQLite in the standard library** (branch `sqlite`, 2026-11-24;
-  [`avin.sqlite`](/spec/system-library/#avinsqlite)). Each entry below is settled on the user's
+  [`avin.sqlite`](/spec/system-library/#avin-sqlite)). Each entry below is settled on the user's
   delegation 2026-11-24.
   - **A module of the standard library, not a package.** The user's goal of 2026-11-23, that the
     standard library have everything a server needs, is the later word on what belongs there, and an
@@ -12399,7 +12399,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `Buildable`), a bound reading "may be missing"; `Missing` was weighed and refused, since
   `avin.net.http`'s `ParamError` has a variant `Missing` and `T: Missing` reads as a fact about `T`.
 - Settled on the user's delegation 2026-11-24 (branch `compression`): **compression, and HTTP's
-  content codings** ([system library](/spec/system-library/#avincompress), and *Compression* under
+  content codings** ([system library](/spec/system-library/#avin-compress), and *Compression* under
   [HTTP server](/spec/system-library/#http-server)).
   - **The codec is the system's zlib, reached through a Sysl package the library carries**,
     `library/sysl/zcodec` (module `avin.zcodec`), named in `library/library.hocon` by its path, so
@@ -12481,7 +12481,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     codings in the same negotiation.
 
 - Settled by the user 2026-11-26 (built on branch `frp-research`): **reactive values are a standard
-  library module, [`avin.reactive`](/spec/system-library/#avinreactive)**: a `Graph` of atoms,
+  library module, [`avin.reactive`](/spec/system-library/#avin-reactive)**: a `Graph` of atoms,
   derived values whose sources are tracked as they are read, and effects.
   - **The name is `avin.reactive`.** `avin.signal` is the module of the operating system's signals.
     *Alternatives*: `avin.atoms`, `avin.cells`, `avin.state`.
@@ -13058,7 +13058,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   chain returns to the reader, cheap on the slow path. **Review with the user:** it is liveness, not
   soundness, but it is the one way a lazy read can still hang.
 
-**The security primitives an API server needs** (branch `security`; [`avin.encoding`](/spec/system-library/#avinencoding), [`avin.crypto`](/spec/system-library/#avincrypto), [`avin.random`](/spec/system-library/#avinrandom))
+**The security primitives an API server needs** (branch `security`; [`avin.encoding`](/spec/system-library/#avin-encoding), [`avin.crypto`](/spec/system-library/#avin-crypto), [`avin.random`](/spec/system-library/#avin-random))
 
 - Settled on the user's delegation 2026-11-15: **a new module `avin.encoding` holds hexadecimal, base64 and base64url** (`toHex`,
   `fromHex`, `toBase64`, `fromBase64`, `toBase64Url`, `fromBase64Url`, `DecodeError`), and

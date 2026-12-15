@@ -84,7 +84,7 @@ them as a program does. The program then ends as it was ending: with `main`'s st
 
 **What does not run them.** Running out of stack stops the program from a handler on a stack of its
 own, where no Avin code can run, so no hook runs. A signal the program does not
-[watch](#avinsignal) ends it as the signal always has, with none run; a program that wants its hooks
+[watch](#avin-signal) ends it as the signal always has, with none run; a program that wants its hooks
 to run on `Terminate` or `Interrupt` watches the signal and calls `exit`. A program killed (`Kill`)
 runs nothing.
 
@@ -208,7 +208,7 @@ anything is given up.
 
 **What goes and what stays.** What the program has written to standard output is flushed first.
 Then nothing of it is left: its other threads vanish wherever they were, its
-[exit hooks](#exit-hooks) do not run, and its [signal watches](#avinsignal) end, each signal doing
+[exit hooks](#exit-hooks) do not run, and its [signal watches](#avin-signal) end, each signal doing
 again what it does by default. Its standard streams stay; every other descriptor the library opens
 closes across the `exec`, as across a [command's](#commands) start. Its children stay its children.
 
@@ -2105,7 +2105,7 @@ or a cache, and is written as text only on request. Text is hashed as its UTF-8 
 | `hkdfExtractSha256(salt, secret)`, `hkdfExpandSha256(prk, info, length)` and the SHA-384 and SHA-512 pairs | HKDF's two halves (§ 2.2 and § 2.3), for a protocol that keeps the pseudorandom key, as TLS 1.3's key schedule does. Extract is the HMAC of `secret` under `salt`; Expand traps on a `prk` shorter than a digest, and on the lengths `hkdfSha256` traps on. |
 | `pbkdf2HmacSha256(password, salt, iterations, length)`, `pbkdf2HmacSha512(...)` | `length` bytes of key (RFC 8018 PBKDF2 over HMAC-SHA-256 or -SHA-512) as a `Vector[byte]`; `password` and `salt` both `Vector[byte]` or both `string` (UTF-8), either empty. `iterations` below 1, `length` below 1, or `length` over 8160 (SHA-256) or 16320 (SHA-512) trap. |
 | `constantTimeEquals(a, b) -> bool` | Whether `a` and `b`, both `Vector[byte]` or both `string` (compared as UTF-8 bytes), are the same, taking as long wherever they first differ. Different lengths answer `false` at once. |
-| `toHex(bytes) -> string` | Lower-case hexadecimal, two digits for each byte: [`avin.encoding`](#avinencoding)'s, which this module offers too. |
+| `toHex(bytes) -> string` | Lower-case hexadecimal, two digits for each byte: [`avin.encoding`](#avin-encoding)'s, which this module offers too. |
 
 **A hasher takes its input in pieces**, for data too large to hold whole, such as a file read in
 chunks. `Sha224()`, `Sha256()`, `Sha384()`, `Sha512()`, `Sha1()` and `Md5()` each have `update(bytes)` and `update(text)`,
@@ -2664,7 +2664,7 @@ main()
 | `bytes()`, `toString()` | The sixteen bytes, and the lower-case canonical text. |
 | `version()`, `variant()` | The version (0 to 15), and the variant: 2 for RFC 9562's layout, 0, 6 and 7 for the reserved ones. |
 
-A `Uuid` implements `FromParam` in [`avin.net.http`](#avinnethttp), so `paramAs[Uuid]` and
+A `Uuid` implements `FromParam` in [`avin.net.http`](#http), so `paramAs[Uuid]` and
 `queryAs[Uuid]` read one from a route or query parameter, an invalid one answering `400`.
 
 ## `avin.cbor`
@@ -4800,7 +4800,7 @@ held where the request's observers are, so a call takes the server's lock as ent
 leaving it, and the request's answer once more.
 
 **The server's own metrics.** The server's counts are families of an
-[`avin.metrics`](#avinmetrics) `Registry`, so a program's own counters are served beside them.
+[`avin.metrics`](#avin-metrics) `Registry`, so a program's own counters are served beside them.
 `ServerMetrics(buckets = …, clock = monotonic, registry = Registry())`, given to `serve` as
 `metrics = Some(…)`, counts every request the server reads, by method and status class (`2xx`), in
 `http_server_requests_total`; the time from the request read to its response written, a streamed
@@ -4830,7 +4830,7 @@ val server = http.serve("0.0.0.0", 8080, handler, metrics = Some(metrics))
 ```
 
 **Decoded request bodies.** `request.withBodyDecoded(format)` is the request whose `bodyReader`
-decompresses its body from `format` ([`avin.compress`](#avincompress)'s `Gzip`, `Zlib` or
+decompresses its body from `format` ([`avin.compress`](#avin-compress)'s `Gzip`, `Zlib` or
 `RawDeflate`) as it reads it: `bodyReader(maxBytes)` reads it decompressed, its limit counting the
 decompressed bytes, and the compressed ones are read within that limit, a sixty-fourth of it and 64
 KiB more. A body that is corrupt, ends early or decompresses past the limit fails the read; of a
@@ -5475,7 +5475,7 @@ read and dropped so its connection is kept.
 
 **Streamed responses.** `StreamedResponse` has the `status`, `reason`, `headers` and `header(name)`
 a `Response` has, and its `body`, a `ResponseBodyReader` (named apart from the server's
-`BodyReader`, which reads a request's body), is a [`Reader`](#avinio): `read(max)` answers what has
+`BodyReader`, which reads a request's body), is a [`Reader`](#avin-io): `read(max)` answers what has
 come of the body, up to `max` bytes, and an empty array at its end, so `io.copy(r.body, file)`
 saves it; `readAll()` reads the rest, `readAll(limit)` the rest or `TooLarge`, and `discard(limit)`
 reads and drops it, stopping past `limit` bytes, answering whether its end was reached;
@@ -5784,7 +5784,7 @@ why)` or `BadHeader(header, why)` (a name that is not a field name or is one of 
 value with a word too long for 998 columns, a bad content type, ID or boundary); `message` says it in
 words.
 
-Quoted-printable itself is in [`avin.encoding`](#avinencoding): `toQuotedPrintable(bytes)` and
+Quoted-printable itself is in [`avin.encoding`](#avin-encoding): `toQuotedPrintable(bytes)` and
 `fromQuotedPrintable(text)`.
 
 ### SMTP

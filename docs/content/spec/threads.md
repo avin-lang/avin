@@ -1424,5 +1424,5 @@ socket`, or, for a pool's worker with no work, `idle, waiting for work`; a wait 
 and every wait says how long it has lasted, in milliseconds. Idle workers are listed here. A dump
 names no functions: a thread's frames do not record which function they belong to.
 
-A program that [watches](/spec/system-library/#avinsignal) the quit signal hears of it instead, and no
+A program that [watches](/spec/system-library/#avin-signal) the quit signal hears of it instead, and no
 dump is written while the watch lasts. A program started with the signal ignored keeps it ignored.
