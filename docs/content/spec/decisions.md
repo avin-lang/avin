@@ -291,7 +291,8 @@ a decision changes, this page and the chapter change together.
   2026-11-04), and, with the reference's names and behaviour (user, 2026-11-04), `stripPrefix`,
   `stripSuffix`, `capitalize` (only a lower-case first character changes), `stripMargin` with the
   bar or a given margin character (the characters up to U+0020 and the margin removed from each
-  line's start, the terminators kept), and `head`, `last`, `headOption` and `lastOption` of the
+  line's start, the terminators kept; spaces and tabs only since the Proposed 2026-12-13 entry
+  on the everyday string methods), and `head`, `last`, `headOption` and `lastOption` of the
   characters, `head` and `last` trapping on the empty string. A slice traps at its call when its offsets are out of order or outside the string, or
   either falls inside a character; `repeat` traps on a negative count. Casing is the simple mapping,
   one character for one; stripping removes Unicode `White_Space`, and `trim`, as the reference's,
@@ -16333,6 +16334,34 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the ways to make it impossible, at the cost each names. Tests: `tests/run/string_offsets_compose.avin`,
   `tests/run/trap_slice_{from,until}_{not_found,inside_char,past_end}.avin`,
   `tests/run/time_local_zone_path_beyond_ascii.avin`.
+- Proposed 2026-12-13 (branch `string-methods`): **`string` gains the everyday methods it lacked.**
+  Added: `decapitalize`; `indent(n)` (n spaces
+  before each line that is not blank, a trap for a negative `n` as `repeat` has) and `dedent` (the
+  least leading run of spaces and tabs of the lines that are not blank, each one character, as a
+  text block counts); `center(w, c = ' ')` (the odd padding character after); `truncate(w, e = "…")`
+  (characters, the same rules as `truncateWidth` for columns); `replaceFirst(old, new)`;
+  `count(needle: string)` beside `count(p)`, not overlapping, 0 for the empty needle as `replace`
+  finds it nowhere; `before`, `after`, `beforeLast`, `afterLast` answering `Option[string]`, and
+  `splitOnce`, `splitOnceLast` answering `Option[(string, string)]`, the text-answering searches
+  the string-offsets entry above weighed as its alternative (3), so the common "the part after
+  `=`" or "the base name" needs no offset; and `words` (the runs that are not `White_Space`).
+  Widths count characters and the searches return text, so no new method takes or answers a byte
+  offset. WHY: each is a call an application reaches for daily whose long form
+  (`s.sliceFrom(s.indexOf("=") + 1)` after a check for -1, a split counted by hand, a loop over
+  lines) is longer and easy to get wrong. ALTERNATIVES for naming: `trimStart`/`trimEnd` beside
+  `stripLeading`/`stripTrailing` (not added: two names for one thing); `removePrefix`/`removeSuffix`
+  (`stripPrefix`/`stripSuffix` exist); `substringBefore`/`substringAfter` (longer, and "substring"
+  names nothing else in the library); `partition(sep)` for `splitOnce` (taken by `partition(p)`,
+  which splits by a predicate); `occurrences(needle)` for `count(needle)` (a second name, where the
+  overload by argument type reads as one idea); `splitWhitespace` for `words` (longer, and it is
+  not `split`'s rule: no empty pieces); `ellipsize` for `truncate`; `stripIndent` for `dedent`;
+  `before`/`after` answering the whole string or "" when the needle is missing (hides the miss,
+  which an `Option` makes the caller decide). Not added: `linesWithEnds` (rare; a line-faithful
+  rewrite is `stripMargin`'s and `indent`'s shape, done inside them), `*` for `repeat` (refused on
+  purpose, with a diagnostic naming `repeat`), a `char` overload of `splitOnce` (a one-character
+  string is as short), a zero-filling pad (`padStart(w, '0')`, and `f"%05d"` for a signed number),
+  code-point iteration (a `char` is a code point: `chars` and `charIterator()`). Tests:
+  `library/tests/strings.avin`, `tests/run/string_everyday.avin`.
 - Proposed 2026-12-12 (branch `stdlib-part-a`): **the HTTP policy modules leave the system library
   for turbine.** A module stays in the system library only where it passes the user's four-part
   test (2026-12-11): it is **shared vocabulary** every program speaking the protocol needs, it is

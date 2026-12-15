@@ -432,12 +432,22 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `head`, `last` | The first and the last character; each traps on the empty string |
 | `headOption`, `lastOption` | `Some` of the first or the last character; `None` for the empty string |
 | `stripPrefix(p)`, `stripSuffix(s)` | Without `p` at the start, without `s` at the end; the string unchanged where it is not there |
-| `capitalize` | With a lower-case first character mapped to upper case, and unchanged otherwise |
-| `stripMargin()`, `stripMargin(c)` | Each line with its leading characters up to U+0020 and the margin character after them (a vertical bar, or `c`) removed; a line whose first other character is not the margin is unchanged, and the line terminators stay |
+| `capitalize`, `decapitalize` | With a lower-case first character mapped to upper case, or an upper-case one to lower case, and unchanged otherwise |
+| `stripMargin()`, `stripMargin(c)` | Each line with its leading blanks (every character up to and including U+0020: control characters and spaces) and the margin character after them (a vertical bar, or `c`) removed; a line whose first character past its blanks is not the margin is unchanged, and the line terminators, `\n` and `\r\n`, stay. It suits a [text block](/spec/strings-and-formatting/#text-blocks) whose lines must keep indentation of their own |
+| `indent(n)` | Each line that is not blank with `n` spaces in front of it; a line of nothing but spaces and tabs and the line terminators are kept; traps when `n` is negative |
+| `dedent` | Each line without the indentation the lines that are not blank share: the least number of spaces and tabs, each one character, at their start; a blank line loses up to as many, and the terminators are kept |
+| `center(w, c)` | At least `w` characters, `c` (default `' '`) repeated on both sides, the odd one after; `w` counts characters, and a string already that long is unchanged |
+| `truncate(w, e)` | At most `w` characters: the string itself when it is no longer, or else as many characters from the start as fit with the ellipsis `e` (default `"…"`) after them; an ellipsis longer than `w` is left off, and a `w` of 0 or less keeps nothing. `truncateWidth` counts columns instead |
+| `replaceFirst(old, new)` | The first occurrence of `old` replaced by `new`; unchanged when there is none or `old` is empty |
+| `count(p)` with a string | The number of occurrences of `p`, left to right and not overlapping (`"aaaa".count("aa")` is 2); 0 for an empty `p` |
+| `before(p)`, `after(p)` | `Some` of the text before, or after, the first `p`, or `None` when there is none; an empty `p` is found at the start. `"key=value".after("=")` is `Some("value")`, with no offset to get wrong |
+| `beforeLast(p)`, `afterLast(p)` | `Some` of the text before, or after, the last `p`, or `None`; an empty `p` is found at the end. `path.afterLast("/")` is a base name |
+| `splitOnce(sep)`, `splitOnceLast(sep)` | `Some` of the pair of texts either side of the first, or the last, `sep`, or `None` when there is none: `"a=b=c".splitOnce("=")` is `Some(("a", "b=c"))` |
+| `words` | The runs of characters that are not `White_Space`, as a `Vector[string]`; none is empty, so a blank string has none |
 | `chars` | The characters, in order, as a `Vector[char]` |
 | `bytes` | The bytes of the encoding, in order, as a `Vector[byte]` |
 | `utf8` | The bytes of the encoding in a new `Array[byte]`, `byteLength` of them, which the caller owns: each call makes another, so writing to one changes neither the string nor any other. It is what a file, a socket or a request body is written from, and `string.fromUtf8(s.utf8)` is `Ok(s)` |
-| `count(p)` | The number of characters satisfying `p` |
+| `count(p)` with a function | The number of characters satisfying `p` |
 | `split(sep)` | The pieces between the occurrences of `sep`, as a `Vector[string]`; empty pieces are kept (`",a,,b,".split(",")` has five pieces), and a string without `sep` is one piece (`"".split(",")` is `[""]`). An empty `sep` gives the characters, each a one-character string (`"abc".split("")` is `["a", "b", "c"]`), and `"".split("")` is `[]` |
 | `lines` | The lines as a `Vector[string]`, each ended by `\n` or `\r\n` and shown without it; a terminator at the very end starts no further line, so `"a\nb\n".lines` is two lines and `""` has none. A `\r` not before `\n` stays in its line |
 | `isBlank` | Whether it has only `White_Space` characters, so the empty string is blank |
