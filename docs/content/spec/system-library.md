@@ -3978,7 +3978,7 @@ main() -> Result[unit, TlsError | IoError]
 | --- | --- |
 | `TlsStream.connect(host, port, settings: TlsClient = TlsClient(), timeout = seconds(30)) -> Result[TlsStream, TlsError]` | A TCP connection as `TcpStream.connect` makes one, then TLS as the client, the certificate checked for `host`. The lookup, the connecting and the handshake together must be done within `timeout`, else the connection is closed and the error is `Transport` of kind `TimedOut`. The connection made has no limit on its waits until `setTimeout` gives it one. |
 | `TlsStream.client(tcp: TcpStream, host, settings = TlsClient(), timeout = Duration.Zero) -> Result[TlsStream, TlsError]` | TLS as the client over a connection the caller made, each of its handshake's waits with `tcp`'s limit and the whole handshake within `timeout`, else `Transport` of kind `TimedOut`; `tcp`'s limit is put back afterwards. Where it fails, `tcp` is the caller's to close. |
-| `TlsStream.server(tcp: TcpStream, settings: TlsServer, timeout = Duration.Zero) -> Result[TlsStream, TlsError]` | TLS as the server over an accepted connection, presenting the settings' certificate, its handshake bounded as `client`'s is. |
+| `TlsStream.server(tcp: TcpStream, settings: TlsSource, timeout = Duration.Zero) -> Result[TlsStream, TlsError]` | TLS as the server over an accepted connection, presenting the certificate of the `TlsServer` given, or of the one a source [chooses](#choosing-a-certificate), its handshake, the choice included, bounded as `client`'s is. |
 
 A handshake's waits are each bounded by the connection's own limit, but a peer sending a byte just
 inside that limit, again and again, would hold a handshake open for ever; the `timeout` bounds the
@@ -3990,15 +3990,19 @@ negative `timeout` traps.
 | `s.shutdownOutput()` | Closes TLS (a `close_notify`) and the TCP connection's sending side; reading goes on. |
 | `s.close() -> Result[unit, IoError]` | Closes TLS as far as the peer can be told without waiting, then the connection; the `Err` is a failure to send that notice, the connection being closed either way. Where the peer has already reset the connection the notice cannot go and the answer is `Ok`, as `TcpStream.close` answers. Again does nothing and answers `Ok`. |
 | `TlsClient(trusted = [])`, `c.trust(pem: string) -> TlsClient` | The machine's trusted authorities and those added: `trust` answers a client that also trusts the certificates in `pem`. |
-| `TlsServer(certificate, key)`, `TlsServer.of(certificate, key) -> Result[TlsServer, TlsError]` | A server's certificate (a chain, leaf first) and private key as PEM text; `of` checks they can be used and go together, and one made directly is checked at its first connection. |
+| `TlsServer(certificate, key)`, `TlsServer.of(certificate, key) -> Result[TlsServer, TlsError]` | A server's certificate (a chain, leaf first) and private key as PEM text; `of` checks they can be used and go together, and one made directly is checked at its first connection. They are read once and kept, so a server is made once and used for every connection. |
 | `c.offer(names: Vector[string])`, `server.offer(names)` | The settings offering the application protocols `names` by ALPN, most preferred first, in place of those offered before; `[]` offers none, the default. A name empty or over 255 bytes long, or names over 65535 bytes in all, each with its length byte, trap. |
+| `server.orOffer(names)` | The server itself where it accepts protocols of its own, and otherwise one accepting `names`, the same one for the same names asked again: for code that serves a protocol and is given settings that may name none. |
 | `c.versions(min: TlsVersion, max: TlsVersion)`, `server.versions(min, max)` | The settings speaking the protocol versions from `min` to `max`, both included; `Tls12` to `Tls13` by default. A `min` newer than `max` traps. |
 | `protocols`, `minVersion`, `maxVersion` | The settings' fields, also parameters of `TlsClient(…)` and `TlsServer(…)` after their own, defaulted; one made directly with a name ALPN cannot carry, or `minVersion` newer than `maxVersion`, traps at its first connection. |
 | `s.protocol -> Option[string]`, `s.version -> TlsVersion` | The application protocol the two ends agreed on, `None` where one offered none or the server chose none, and the protocol version spoken; still known after `close` and `split`. |
 | `s.exportKeyingMaterial(label: string, context: Option[Array[byte]], length: int) -> Result[Array[byte], IoError]` | `length` bytes exported from the session's secrets for `label` and `context` (RFC 5705), the same at both ends of the connection; see [keying material](#keying-material-and-channel-binding). An empty label, a length below one or a context over 65535 bytes traps. |
 | `s.channelBinding() -> Result[Array[byte], IoError]` | The connection's RFC 9266 `tls-exporter` channel binding, 32 bytes, on a TLS 1.3 connection; an `Err` on a TLS 1.2 one. |
 | `TlsVersion`: `Tls12`, `Tls13`; `v.name` | A protocol version, its `name` and display `TLS 1.2` or `TLS 1.3`. Nothing older can be named. |
-| `trait TlsSource`, `source.current -> TlsServer` | Where a server's settings come from, asked as each connection's handshake begins. A `TlsServer` is its own, the same every time. |
+| `trait TlsSource`, `source.current -> TlsServer`, `source.choose(hello: ClientHello) -> TlsChoice` | Where a server's settings come from: `current` is asked as each connection's handshake begins, and `choose`, which answers `Default` unless a source defines it, once the client has said what it wants. A `TlsServer` is its own, the same every time. |
+| `ChoosingTlsServer(default: TlsSource, pick: @sendable (ClientHello) -> TlsChoice)` | A source that asks `pick` [which certificate](#choosing-a-certificate) each handshake presents. |
+| `ClientHello(serverName: Option[string], protocols: Vector[string])`, `hello.offersOnly(protocol) -> bool` | The name and the application protocols a client asked for, and whether it offered that one protocol and nothing else. |
+| `TlsChoice`: `Present(server: TlsServer)`, `Default`, `Refuse` | What a handshake goes on with: other settings, the source's own, or a refusal. |
 | `ReloadableTlsServer(initial: TlsServer)`, `r.reload(next: TlsServer)`, `r.reload(certificate, key) -> Result[unit, TlsError]` | Settings that may be replaced while a server runs, from any thread. Each connection keeps the settings it began with, so a reload changes the connections that follow and none already open. `reload(certificate, key)` keeps the protocols and versions; `Credentials`, the settings unchanged, where the two cannot be used together. |
 
 **What a client checks, and what cannot be turned off.** The server's certificate must chain to an
@@ -4081,6 +4085,83 @@ main() -> Result[unit, TlsError | IoError]
   Ok(())
 ```
 
+#### Choosing a certificate
+
+**A server of several names chooses its certificate for each handshake.** A client says which name it
+wants to reach (SNI) and which application protocols it speaks (ALPN) before the server shows anything,
+and a `TlsSource` may choose by them. A `ChoosingTlsServer` does it with one function; `http.serve` takes
+one as its `tls`, and `TlsStream.server` as its settings. This server has two sites, and answers the
+`acme-tls/1` challenge (RFC 8737) by which a certificate authority checks who holds a name:
+
+```text
+import avin.fs
+import avin.io.IoError
+import avin.net.http
+import avin.net.http.Response
+import avin.net.tls.{ChoosingTlsServer, Default, Present, Refuse, TlsChoice, TlsError, TlsServer}
+import avin.threads.Atomic
+
+// The site's certificate and key, from its files.
+site(name: string) -> Result[TlsServer, TlsError | IoError] =
+  Ok(TlsServer.of(fs.readText(s"$name.pem")?, fs.readText(s"$name.key")?)?)
+
+main() -> Result[unit, TlsError | IoError]
+  val sites = {"shop.example": site("shop.example")?, "blog.example": site("blog.example")?}
+  // The certificates that answer the challenges under way, each `offer(["acme-tls/1"])`, by name.
+  val challenges: Atomic[Map[string, TlsServer]] = Atomic({})
+  val tls = ChoosingTlsServer(
+    sites("shop.example"),
+    hello ->
+      val name = hello.serverName.getOrElse("")
+      if hello.offersOnly("acme-tls/1") then challenges.load().get(name).map(c -> Present(c)).getOrElse(Refuse)
+      else sites.get(name).map(s -> Present(s)).getOrElse(Default)
+  )
+  _ = http.serve(
+    "0.0.0.0",
+    8443,
+    r -> Response.text(200, s"hello from ${r.header("host").getOrElse("")}"),
+    tls = Some(tls)
+  )?
+  Ok(())
+```
+
+- **`Present(server)` gives the handshake that server whole**: its certificate, its protocols and its
+  versions, whatever the default's are. `Default` is the source's `current` as it was when the
+  handshake began. `Refuse` ends the handshake with the fatal alert `unrecognized_name`, and it fails
+  as `Handshake`. A client that asked for a name no certificate here covers is best answered by one of
+  the last two: `Default` lets it say that the certificate is for another host, and `Refuse` shows it
+  no certificate at all.
+- **`serverName` is in one form**, its ASCII letters in lower case and one trailing dot removed, so a
+  comparison is enough. It is `None` where the client sent no name, an IP address, or what is not a
+  host name: one with an empty label, a label over 63 bytes or over 253 bytes in all, or holding
+  anything but letters, digits, `-`, `_` and the dots. An internationalized name is in its ASCII form,
+  `xn--…`. It is what the client claims, and no proof of anything.
+- **`protocols` are the client's, in its order**, `[]` where it offered none. One that is not UTF-8 has
+  U+FFFD in place of what is not, so it counts as an offer and matches no real name. A client
+  offering more than 1000 is refused without asking.
+- **`pick` may wait**: for a file, a store, another thread. Only its own connection waits for it, and
+  nothing more is read from that connection meanwhile, however much the client sends. Its time counts
+  against the handshake's `timeout`, `handshakeTimeout` under `http.serve`, which stops it where it
+  waits; the handshake then fails as `TimedOut`.
+- **A `pick` that traps fails its own handshake alone**, as an actor that traps fails alone: the trap is
+  reported, as `avin: trap in a certificate chooser: …`, the client is sent the alert `internal_error`,
+  and the handshake fails as `Handshake`. One that traps holding a lock stops the program, as an actor
+  that does. A chosen certificate and key that cannot be used together send the same alert, and the
+  handshake fails as `Credentials`. A default that cannot be used fails every handshake so, since
+  each begins with it.
+- **A certificate is replaced by answering another server**, from the next handshake on. `pick` answers
+  servers the program keeps: one it makes for a handshake, `offer` and `versions` included, has its PEM
+  read for that handshake.
+- **Where `pick` answers `Default`, the default chooses next**, since it is a source too: one
+  `ChoosingTlsServer` around another adds its own answers, and a `ReloadableTlsServer` as the default
+  reloads as it does alone.
+
+**A client may resume a session** it made with a server that is kept from one connection to the next,
+which spares both ends the certificate's part of the handshake. The session is the client's to keep, in
+a ticket; the server holds nothing for it. It resumes only where the certificate it was made under
+is presented again: never under another one chosen, nor once a reload or a renewal has replaced that
+certificate.
+
 **After the handshake a connection is a `ByteStream`**: a failure of TLS itself while reading or
 writing is an `IoError` of kind `Other` whose text begins `TLS:`, and the connection's end, by the peer's
 `close_notify` or by the TCP connection closing, reads as the end of a TCP connection's does.
@@ -4095,7 +4176,7 @@ host", "the certificate has expired", "the certificate is not yet valid", "the c
 trusted", "the certificate was refused (code N)"); `Handshake(text)`, the two ends did not agree,
 as with a peer that does not speak TLS or ends the connection in the handshake; and
 `Credentials(text)`, a certificate or key given to this end cannot be used. `message` says it in
-words. Each `TlsStream`, `TlsClient`, `TlsServer` and `ReloadableTlsServer` is sendable, a stream belonging to one thread
+words. Each `TlsStream`, `TlsClient`, `TlsServer`, `ReloadableTlsServer` and `ChoosingTlsServer` is sendable, a stream belonging to one thread
 at a time as a `TcpStream` does.
 
 ### Servers
@@ -4245,9 +4326,14 @@ goes on. A handler that traps on a TLS connection has it closed without the `500
 would have to be written through TLS the handler's turn held; its request's failure observers run,
 told the connection is not answerable. `tls` is a `TlsSource`, a `TlsServer`
 or a `ReloadableTlsServer`, whose settings each handshake takes as it begins, so a reload while the
-server runs changes the connections that follow and leaves those open as they were. Settings that
-offer no application protocol of their own offer `http/1.1` by ALPN, so a client offering `h2` and
-`http/1.1` is answered `http/1.1`, and one offering `h2` alone is refused in the handshake.
+server runs changes the connections that follow and leaves those open as they were; a
+[`ChoosingTlsServer`](#choosing-a-certificate) serves several names, each with its own certificate,
+its choice counted in `handshakeTimeout`. Settings that
+offer no application protocol of their own, chosen ones too, offer `http/1.1` by ALPN, so a client
+offering `h2` and
+`http/1.1` is answered `http/1.1`, and one offering `h2` alone is refused in the handshake. A
+connection that settled on `acme-tls/1` was made to see the certificate that answers a challenge, so
+it is closed once its handshake is done, as RFC 8737 asks, and nothing is read from it.
 
 A `ServerRequest` has its `method`, its `target` as the request line gave it, its `version`
 (`HTTP/1.1` or `HTTP/1.0`), its `headers` in order with `header(name)` looking one up without regard

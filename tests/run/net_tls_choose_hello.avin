@@ -1,0 +1,224 @@
+// expect: exit 0
+// What a chooser is told, for ClientHellos written byte by byte: no name, each form of a name that is
+// put in one form or is no host name, protocols that are not UTF-8, and the limits on both; a malformed
+// hello never reaches the chooser; the alert a refused client reads; the certificate sent to a client
+// that names no server; a hello arriving a byte at a time, asked about once; and a client that goes on
+// sending while the chooser waits, from which nothing is read.
+import avin.encoding.fromBase64
+import avin.fs
+import avin.io.{IoError, TimedOut}
+import avin.net.{TcpListener, TcpStream}
+
+import avin.net.tls.{
+  ChoosingTlsServer, ClientHello, Default, Present, Refuse, TlsChoice, TlsServer, TlsSource, TlsStream
+}
+
+import avin.threads.{Atomic, Semaphore, spawn}
+import avin.time
+
+ok[T, E: Error](r: Result[T, E]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(s"unexpected error: ${e.message}")
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+// `n` as `size` bytes, most significant first.
+number(n: int, size: int) -> Vector[int] = (0 ..< size).map(i -> (n >> (8 * (size - 1 - i))) & 255).toVector
+
+// `body` behind its length in `size` bytes.
+sized(body: Vector[int], size: int) -> Vector[int] = number(body.length, size) ++ body
+
+bytesOf(text: string) -> Vector[int] = text.utf8.map(b -> int(b)).toVector
+
+extension(kind: int, body: Vector[int]) -> Vector[int] = number(kind, 2) ++ sized(body, 2)
+
+// The server_name extension holding the bytes `name`.
+naming(name: Vector[int]) -> Vector[int] = extension(0, sized([0] ++ sized(name, 2), 2))
+
+// The ALPN extension offering each of `protocols`, as bytes.
+offering(protocols: Vector[Vector[int]]) -> Vector[int] =
+  extension(16, sized(protocols.flatMap(p -> sized(p, 1)), 2))
+
+// A TLS 1.2 ClientHello with `more` after the extensions every one of these needs.
+hello(more: Vector[int]) -> Array[byte]
+  val extensions = extension(10, sized([0, 29, 0, 23], 2)) ++ extension(11, [1, 0]) ++
+    extension(13, sized([4, 3], 2)) ++ extension(23, []) ++ extension(65281, [0]) ++ more
+  val body = [3, 3] ++ Vector.fill(32, 7) ++ [0] ++ sized([192, 43], 2) ++ [1, 0] ++ sized(extensions, 2)
+  val message = [1] ++ sized(body, 3)
+  message.grouped(16384).toVector.flatMap(part -> [22, 3, 1] ++ sized(part, 2)).map(n -> byte(n)).toArray()
+
+contains(all: Array[byte], part: Array[byte]) -> bool =
+  (0 .. all.length - part.length).exists(at -> (0 ..< part.length).forall(i -> all(at + i) == part(i)))
+
+// The certificate of the fixture `name` as it goes in a handshake.
+der(name: string) -> Array[byte]
+  val text = fixture(name).split("\n").filter(l -> !l.startsWith("-----")).mkString("")
+  ok(fromBase64(text)).toArray()
+
+// What the server sent `client` first: an alert, or whose certificate.
+answer(client: TcpStream) -> string
+  var got = Array.empty[byte]()
+  while true
+    val more = client.read(65536).getOrElse(Array.empty[byte]())
+    if more.length == 0 then return s"${got.length} bytes"
+    got = (got ++ more).toArray()
+    if int(got(0)) == 21 && got.length >= 7 then return s"alert ${int(got(5))}, ${int(got(6))}"
+    for name in ["shop.pem", "localhost.pem"]
+      if contains(got, der(name)) then return s"the certificate of $name"
+  ""
+
+// Sends `sent` to a server under `source` and says what it was answered and how the server's end went.
+exchange(source: TlsSource, sent: Array[byte], step: int = 1048576) -> string
+  val listener = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = listener.port()
+  val serving = spawn(() ->
+    val tcp = ok(listener.accept())
+    val failure = TlsStream.server(tcp, source, time.seconds(20)).err.map(e -> e.message).getOrElse("connected")
+    _ = tcp.close()
+    _ = listener.close()
+    failure)
+  val client = ok(TcpStream.connect("127.0.0.1", port))
+  ok(client.setTimeout(time.seconds(20)))
+  ok(client.setNoDelay(true))
+  for part in sent.grouped(step) do ok(client.write(part.toArray()))
+  val text = answer(client)
+  _ = client.close()
+  s"$text; ${serving.join().takeWhile(c -> c != ':')}"
+
+main()
+  val shop = ok(TlsServer.of(fixture("shop.pem"), fixture("shop.key")))
+  val usual = ok(TlsServer.of(fixture("localhost.pem"), fixture("localhost.key")))
+  val seen: Atomic[Vector[ClientHello]] = Atomic([])
+  val site = ChoosingTlsServer(
+    usual,
+    hello ->
+      _ = seen.update(all -> all :+ hello)
+      if hello.serverName == Some("shop.example") then Present(shop) else Default
+  )
+
+  // What the chooser was told last, and how often it was asked since.
+  said() -> string
+    val all = seen.load()
+    seen.store([])
+    s"asked ${all.length}" + all.map(h ->
+      val name = h.serverName.map(
+        n -> if n.byteLength > 40 then s"${n.byteLength} bytes" else s"\"$n\""
+      ).getOrElse("no name")
+      val offered = if h.protocols.length > 5 then s"${h.protocols.length} protocols" else s"${h.protocols}"
+      s": $name, $offered").mkString("")
+
+  println("-- names")
+  println(s"none: ${exchange(site, hello([]))}; ${said()}")
+  val label = "a".repeat(63)
+  val names = [
+    "shop.example",
+    "SHOP.eXample",
+    "shop.example.",
+    "Shop.Example.",
+    "shop.example..",
+    ".",
+    ".shop.example",
+    "shop..example",
+    "127.0.0.1",
+    "127.0.0.1.",
+    "::1",
+    "[::1]",
+    "1.2.3",
+    "1.2.3.4.5",
+    "1.2.3.x",
+    "localhost",
+    "a_b.example",
+    "-a-.example",
+    "xn--bcher-kva.example",
+    "shop.example:443",
+    "*.example",
+    "sh op.example",
+    "shop.example/",
+    s"$label.example",
+    s"a$label.example",
+    s"$label.$label.$label.${"b".repeat(61)}",
+    s"$label.$label.$label.${"b".repeat(61)}.",
+    s"$label.$label.$label.${"b".repeat(62)}"
+  ]
+  for name in names
+    val answered = exchange(site, hello(naming(bytesOf(name))))
+    val wrote = if name.byteLength > 40 then s"${name.byteLength} bytes" else s"\"$name\""
+    println(s"$wrote: $answered; ${said()}")
+
+  println("-- malformed, never asked about")
+  println(s"an empty name: ${exchange(site, hello(naming([])))}; ${said()}")
+  println(s"a name not ASCII: ${exchange(site, hello(naming(bytesOf("café.example"))))}; ${said()}")
+  println(s"a name with a NUL: ${exchange(site, hello(naming([115, 0, 112])))}; ${said()}")
+  println(s"a name of 256 bytes: ${exchange(site, hello(naming(Vector.fill(256, 97))))}; ${said()}")
+  println(s"an empty protocol: ${exchange(site, hello(offering([[]])))}; ${said()}")
+  println(s"no protocol listed: ${exchange(site, hello(offering([])))}; ${said()}")
+
+  println("-- protocols")
+  val acme = bytesOf("acme-tls/1")
+  val shown = [
+    ("one not UTF-8", [[255]]),
+    ("acme-tls/1 and one not UTF-8", [acme, [255, 254]]),
+    ("acme-tls/1 with a byte more", [acme ++ [128]]),
+    ("UTF-8 beyond ASCII", [bytesOf("é")]),
+    ("a NUL", [[0]]),
+    ("255 bytes", [Vector.fill(255, 120)])
+  ]
+  for (what, protocols) in shown
+    _ = exchange(site, hello(offering(protocols)))
+    val h = seen.load()(0)
+    seen.store([])
+    val first = h.protocols(0)
+    println(s"$what: ${h.protocols.length}, the first of ${first.charCount} characters, ${
+      if first.charCount < 20 then first.utf8.map(b -> int(b)).mkString(" ") else "long"}, acme-tls/1 alone: ${h.offersOnly("acme-tls/1")}")
+  println(s"1000 protocols: ${exchange(site, hello(offering(Vector.fill(1000, [97]))))}; ${said()}")
+  println(s"1001 protocols: ${exchange(site, hello(offering(Vector.fill(1001, [97]))))}; ${said()}")
+  println(s"32000 protocols: ${exchange(site, hello(offering(Vector.fill(32000, [97]))))}; ${said()}")
+
+  println("-- refused")
+  val closed = ChoosingTlsServer(usual, _ -> Refuse)
+  println(exchange(closed, hello(naming(bytesOf("shop.example")))))
+  println(exchange(closed, hello([])))
+  println(exchange(ChoosingTlsServer(usual, _ -> Present(TlsServer("", ""))), hello([])))
+
+  println("-- a byte at a time")
+  println(s"${exchange(site, hello(naming(bytesOf("shop.example"))), step = 1)}; ${said()}")
+
+  println("-- sending while the chooser waits")
+  val asked = Semaphore(0, capacity = 1)
+  val decided = Semaphore(0, capacity = 1)
+  val waiting = ChoosingTlsServer(
+    usual,
+    _ ->
+      asked.release()
+      decided.acquire()
+      Present(shop)
+  )
+  val listener = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = listener.port()
+  val serving = spawn(() ->
+    val tcp = ok(listener.accept())
+    val failed = TlsStream.server(tcp, waiting, time.seconds(60)).isErr
+    _ = tcp.close()
+    _ = listener.close()
+    failed)
+  val client = ok(TcpStream.connect("127.0.0.1", port))
+  ok(client.write(hello(naming(bytesOf("shop.example")))))
+  asked.acquire()
+  ok(client.setTimeout(time.millis(500)))
+  // A server that read on would take all of it.
+  val chunk = Array.fill(65536, byte(0))
+  var sent = 0
+  var stopped = false
+  while !stopped && sent < 256 * 1048576
+    client.writeSome(chunk) match
+      Ok(n) -> sent += n
+      Err(e) -> stopped = e.kind == TimedOut
+  println(s"the client could send no more: $stopped")
+  decided.release()
+  ok(client.setTimeout(time.seconds(20)))
+  println(s"then: ${answer(client)}")
+  _ = client.close()
+  println(s"what it sent was no handshake: ${serving.join()}")

@@ -1,0 +1,220 @@
+// expect: exit 0
+// A TLS server that chooses its certificate for each handshake from the name and the protocols the
+// client sent: two names with two certificates, each verified by a client trusting only its authority,
+// under TLS 1.2 and TLS 1.3; a name nobody knows, one in upper case, an IP
+// address; what the chooser is told and how often it is asked; `acme-tls/1` offered alone and beside
+// others; a certificate replaced between two handshakes; a chosen server's protocols and versions in
+// place of the default's; a refusal; settings that cannot be used, chosen and default; sources made of
+// one another; and a source written with no `choose`.
+import avin.fs
+import avin.io.IoError
+import avin.net.{TcpListener, TcpStream}
+
+import avin.net.tls.{
+  Certificate, ChoosingTlsServer, ClientHello, Credentials, Default, Handshake, Present, Refuse, ReloadableTlsServer,
+  Tls12, Tls13, TlsChoice, TlsClient, TlsError, TlsServer, TlsSource, TlsStream, Transport
+}
+
+import avin.threads.{Atomic, spawn}
+import avin.time
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(s"unexpected error: ${e.message}")
+
+tls[T](r: Result[T, TlsError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(s"unexpected error: ${e.message}")
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+identity(certificate: string, key: string) -> TlsServer = tls(TlsServer.of(fixture(certificate), fixture(key)))
+
+trusting(authority: string) -> TlsClient = TlsClient().trust(fixture(authority))
+
+kind(e: TlsError) -> string = e match
+  Transport(_) -> "transport"
+  Certificate(_, r) -> s"refused the certificate, ${r.message}"
+  Handshake(_) -> "handshake failed"
+  Credentials(_) -> "credentials"
+
+shown(r: Result[TlsStream, TlsError]) -> string = r match
+  Ok(s) -> s"${s.protocol.getOrElse("no protocol")} over ${s.version}"
+  Err(e) -> kind(e)
+
+// Makes one connection to a server under `source`, as a client wanting `host`, and says what each end
+// made of it.
+meet(label: string, source: TlsSource, host: string, client: TlsClient)
+  val listener = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = listener.port()
+  val serving = spawn(() ->
+    val tcp = ok(listener.accept())
+    val made = TlsStream.server(tcp, source, time.seconds(20))
+    val text = shown(made)
+    made match
+      Ok(s) ->
+        _ = s.readLine()
+        _ = s.close()
+      Err(_) -> _ = tcp.close()
+    _ = listener.close()
+    text)
+  val tcp = ok(TcpStream.connect("127.0.0.1", port))
+  val made = TlsStream.client(tcp, host, client, time.seconds(20))
+  val text = shown(made)
+  made match
+    Ok(s) -> _ = s.close()
+    Err(_) -> _ = tcp.close()
+  println(s"$label: client $text; server ${serving.join()}")
+
+// A source written before there was a `choose`, whose settings alternate.
+class Alternating(first: TlsServer, second: TlsServer): TlsSource
+  private val asked = Atomic(0)
+
+  override current -> TlsServer = if asked.add(1) % 2 == 1 then first else second
+
+// A source that chooses with a method of its own.
+class ByFirstLabel(usual: TlsServer, shop: TlsServer): TlsSource
+  override current -> TlsServer = usual
+
+  override choose(hello: ClientHello) -> TlsChoice =
+    if hello.serverName.exists(n -> n.startsWith("shop.")) then Present(shop) else Default
+
+main()
+  val shop = identity("shop.pem", "shop.key")
+  val blog = identity("blog.pem", "blog.key")
+  val usual = identity("localhost.pem", "localhost.key")
+  val seen: Atomic[Vector[ClientHello]] = Atomic([])
+  val site = ChoosingTlsServer(
+    usual,
+    hello ->
+      _ = seen.update(all -> all :+ hello)
+      hello.serverName match
+        Some("shop.example") -> Present(shop)
+        Some("blog.example") -> Present(blog)
+        Some("secret.example") -> Refuse
+        _ -> Default
+  )
+  val everyone = trusting("ca.pem").trust(fixture("shop-ca.pem")).trust(fixture("blog-ca.pem"))
+
+  for version in [Tls12, Tls13]
+    println(s"-- $version")
+    meet("shop", site, "shop.example", trusting("shop-ca.pem").versions(version, version))
+    meet("blog", site, "blog.example", trusting("blog-ca.pem").versions(version, version))
+    meet(
+      "shop, trusting the blog's authority",
+      site,
+      "shop.example",
+      trusting("blog-ca.pem").versions(version, version)
+    )
+    meet(
+      "blog, trusting the shop's authority",
+      site,
+      "blog.example",
+      trusting("shop-ca.pem").versions(version, version)
+    )
+    meet("the default", site, "localhost", trusting("ca.pem").versions(version, version))
+    meet("an unknown name", site, "nobody.example", everyone.versions(version, version))
+    meet("a refused name", site, "secret.example", everyone.versions(version, version))
+
+  println("-- names")
+  seen.store([])
+  meet("upper case", site, "SHOP.Example", trusting("shop-ca.pem"))
+  meet("an IP address", site, "127.0.0.1", trusting("ca.pem"))
+  meet("protocols", site, "blog.example", trusting("blog-ca.pem").offer(["h2", "http/1.1", "h2"]))
+  for hello in seen.load() do println(s"the chooser saw $hello")
+
+  println("-- acme-tls/1")
+  val challenge = identity("shop-challenge.pem", "shop-challenge.key").offer(["acme-tls/1"])
+  val answering = ChoosingTlsServer(
+    ChoosingTlsServer(
+      usual,
+      h -> if h.serverName == Some("shop.example") then Present(shop.offer(["h2", "http/1.1"])) else Default
+    ),
+    hello -> if hello.offersOnly("acme-tls/1") then Present(challenge) else Default
+  )
+  meet("alone", answering, "shop.example", trusting("shop-challenge.pem").offer(["acme-tls/1"]))
+  meet("beside others", answering, "shop.example", trusting("shop-ca.pem").offer(["acme-tls/1", "h2", "http/1.1"]))
+  meet("a browser's", answering, "shop.example", trusting("shop-ca.pem").offer(["h2", "http/1.1"]))
+  meet("none offered", answering, "shop.example", trusting("shop-ca.pem"))
+  meet("twice", answering, "shop.example", trusting("shop-ca.pem").offer(["acme-tls/1", "acme-tls/1"]))
+  println(s"offersOnly: ${ClientHello(None, ["a"]).offersOnly("a")}, ${ClientHello(None, []).offersOnly("a")}, ${
+    ClientHello(None, ["a", "b"]).offersOnly("a")}, ${ClientHello(None, ["A"]).offersOnly("a")}")
+
+  println("-- a certificate replaced")
+  val held = Atomic(shop)
+  val renewing = ChoosingTlsServer(usual, _ -> Present(held.load()))
+  meet("before", renewing, "shop.example", trusting("shop-ca.pem"))
+  held.store(blog)
+  meet("after, the old authority", renewing, "shop.example", trusting("shop-ca.pem"))
+  meet("after, the new authority", renewing, "blog.example", trusting("blog-ca.pem"))
+  val reloading = ReloadableTlsServer(shop)
+  val over = ChoosingTlsServer(reloading, _ -> Default)
+  meet("a reloadable default", over, "shop.example", trusting("shop-ca.pem"))
+  reloading.reload(blog)
+  meet("reloaded", over, "blog.example", trusting("blog-ca.pem"))
+  println(s"current is the default's: ${over.current.certificate == blog.certificate}")
+
+  println("-- the chosen settings whole")
+  val old = ChoosingTlsServer(
+    usual.versions(Tls13, Tls13).offer(["usual"]),
+    _ -> Present(shop.versions(Tls12, Tls12).offer(["chosen"]))
+  )
+  meet("versions and protocols", old, "shop.example", trusting("shop-ca.pem").offer(["usual", "chosen"]))
+  meet("a version only the default speaks", old, "shop.example", trusting("shop-ca.pem").versions(Tls13, Tls13))
+  meet("a protocol only the default speaks", old, "shop.example", trusting("shop-ca.pem").offer(["usual"]))
+  val newer = ChoosingTlsServer(usual.versions(Tls12, Tls12), _ -> Present(shop.versions(Tls13, Tls13)))
+  meet("newer than the default", newer, "shop.example", trusting("shop-ca.pem"))
+
+  println("-- settings that cannot be used")
+  val mismatched = TlsServer(fixture("shop.pem"), fixture("blog.key"))
+  val broken = ChoosingTlsServer(
+    usual,
+    h -> if h.serverName == Some("shop.example") then Present(mismatched) else Default
+  )
+  meet("a chosen mismatched key", broken, "shop.example", everyone)
+  meet("again", broken, "shop.example", everyone)
+  meet("another name beside it", broken, "localhost", everyone)
+  meet(
+    "a chosen server that is not PEM",
+    ChoosingTlsServer(usual, _ -> Present(TlsServer("", ""))),
+    "localhost",
+    everyone
+  )
+  meet("a default that cannot be used", ChoosingTlsServer(mismatched, _ -> Present(shop)), "shop.example", everyone)
+
+  println("-- other sources")
+  val alternating = Alternating(shop, blog)
+  meet("with no choose, first", alternating, "shop.example", trusting("shop-ca.pem"))
+  meet("with no choose, second", alternating, "blog.example", trusting("blog-ca.pem"))
+  meet("with no choose, third", alternating, "shop.example", trusting("shop-ca.pem"))
+  println(s"a server chooses nothing: ${shop.choose(ClientHello(Some("blog.example"), [])) is Default}")
+  meet("with a choose of its own", ByFirstLabel(usual, shop), "shop.example", trusting("shop-ca.pem"))
+  meet("its default", ByFirstLabel(usual, shop), "localhost", trusting("ca.pem"))
+  meet(
+    "inside another",
+    ChoosingTlsServer(ByFirstLabel(usual, shop), _ -> Default),
+    "shop.example",
+    trusting("shop-ca.pem")
+  )
+  meet(
+    "refused inside another",
+    ChoosingTlsServer(ChoosingTlsServer(usual, _ -> Refuse), _ -> Default),
+    "shop.example",
+    everyone
+  )
+  meet(
+    "the outer first",
+    ChoosingTlsServer(ChoosingTlsServer(usual, _ -> Refuse), _ -> Present(shop)),
+    "shop.example",
+    everyone
+  )
+
+  println("-- orOffer")
+  val http = shop.orOffer(["http/1.1"])
+  println(s"${http.protocols}, the same again: ${http == shop.orOffer(["http/1.1"])}")
+  println(s"other names: ${shop.orOffer(["h2"]).protocols}, then: ${shop.orOffer(["http/1.1"]).protocols}")
+  println(s"its own kept: ${challenge.orOffer(["h2"]).protocols}, itself: ${challenge.orOffer(["h2"]) == challenge}")
+  println(s"no names: ${shop.orOffer([]) == shop}")

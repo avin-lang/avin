@@ -1,0 +1,52 @@
+// expect: exit 0
+// A chooser that traps fails its own handshake alone, as an actor that traps fails alone: the trap is
+// reported, the client reads an alert, and the code making the connection goes on, whether or not the
+// handshake has a timeout, on a thread as in `main`, and where the trap is in an outer source, an
+// inner one, or after a wait.
+import avin.fs
+import avin.net.{TcpListener, TcpStream}
+import avin.net.tls.{ChoosingTlsServer, Default, Present, TlsClient, TlsServer, TlsSource, TlsStream}
+import avin.threads.{sleep, spawn}
+import avin.time.{Duration, millis, seconds}
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  fs.readText(if fs.exists(here) then here else "../" + here).ok.get
+
+// What each end made of a handshake under `source` within `timeout`.
+meet(label: string, source: TlsSource, timeout: Duration)
+  val listener = TcpListener.bind("127.0.0.1", 0).ok.get
+  val tcp = TcpStream.connect("127.0.0.1", listener.port()).ok.get
+  val accepted = listener.accept().ok.get
+  val client = spawn(() -> TlsStream.client(tcp, "localhost", TlsClient().trust(fixture("ca.pem")), seconds(20)) match
+    Ok(s) ->
+      _ = s.close()
+      "connected"
+    Err(e) -> if e.message.contains("internal error") then "told of an internal error" else e.message)
+  val server = TlsStream.server(accepted, source, timeout) match
+    Ok(s) ->
+      _ = s.close()
+      "connected"
+    Err(e) -> e.message
+  _ = accepted.close()
+  _ = listener.close()
+  println(s"$label: server $server; client ${client.join()}")
+
+main()
+  val usual = TlsServer.of(fixture("localhost.pem"), fixture("localhost.key")).ok.get
+  val trapping = ChoosingTlsServer(usual, hello -> fail(s"nothing for ${hello.serverName.getOrElse("nobody")}"))
+  meet("within a timeout", trapping, seconds(20))
+  meet("with no timeout", trapping, Duration.Zero)
+  meet("inside another", ChoosingTlsServer(trapping, _ -> Default), seconds(20))
+  meet("outside another", ChoosingTlsServer(ChoosingTlsServer(usual, _ -> Default), _ -> fail("outside")), seconds(20))
+  val late = ChoosingTlsServer(
+    usual,
+    _ ->
+      sleep(millis(20))
+      val none = Array.empty[int]()
+      if none(0) == 1 then Default else Present(usual)
+  )
+  meet("after a wait", late, seconds(20))
+  spawn(() -> meet("on a thread", trapping, seconds(20))).join()
+  meet("the next", ChoosingTlsServer(usual, _ -> Default), seconds(20))

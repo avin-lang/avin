@@ -1,0 +1,178 @@
+// expect: exit 0
+// A chooser that waits holds up its own handshake alone, and the handshake's timeout covers it: one that
+// waits for ever is stopped where it waits, and one that comes back late is refused all the same; with
+// no timeout it may take as long as it likes, and its thread's own cancellation stops it. What it
+// reaches is the thread's, its context among it. Many handshakes at once, each with a name of its own,
+// are each given theirs.
+import avin.fs
+import avin.net.{TcpListener, TcpStream}
+
+import avin.net.tls.{
+  ChoosingTlsServer, Default, Present, TlsClient, TlsError, TlsServer, TlsSource, TlsStream
+}
+
+import avin.threads.{Atomic, Context, Key, Semaphore, sleep, spawn, withTimeout, withValue}
+import avin.time.{Duration, millis, monotonic, seconds}
+
+ok[T, E: Error](r: Result[T, E]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(s"unexpected error: ${e.message}")
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+identity(certificate: string, key: string) -> TlsServer = ok(TlsServer.of(fixture(certificate), fixture(key)))
+
+trusting(authority: string) -> TlsClient = TlsClient().trust(fixture(authority))
+
+// Both ends of one TCP connection, the accepted one second.
+pair() -> (TcpStream, TcpStream)
+  val listener = ok(TcpListener.bind("127.0.0.1", 0))
+  val client = ok(TcpStream.connect("127.0.0.1", listener.port()))
+  val accepted = ok(listener.accept())
+  _ = listener.close()
+  (client, accepted)
+
+said(r: Result[TlsStream, TlsError]) -> string = r match
+  Ok(s) ->
+    _ = s.close()
+    "connected"
+  Err(e) -> e.message
+
+// A handshake under `source` within `timeout`, the client wanting the shop, and what the server made
+// of it.
+served(source: TlsSource, timeout: Duration) -> string
+  val (client, accepted) = pair()
+  val serving = spawn(() ->
+    val made = said(TlsStream.server(accepted, source, timeout))
+    _ = accepted.close()
+    made)
+  _ = TlsStream.client(client, "shop.example", trusting("shop-ca.pem"), seconds(20)).map(s -> s.close())
+  _ = client.close()
+  serving.join()
+
+val Asking = Key[string]("asking")
+
+main()
+  val shop = identity("shop.pem", "shop.key")
+  val blog = identity("blog.pem", "blog.key")
+  val usual = identity("localhost.pem", "localhost.key")
+
+  println("-- waiting")
+  val never = Semaphore(0, capacity = 1)
+  val stopped = Atomic(0)
+  val forEver = ChoosingTlsServer(
+    usual,
+    _ ->
+      defer stopped.add(1)
+      never.acquire()
+      Present(shop)
+  )
+  val began = monotonic()
+  println(s"for ever: ${served(forEver, millis(300))}")
+  val took = monotonic() - began
+  println(s"ended by the timeout: ${millis(300) <= took < seconds(15)}, the chooser stopped: ${stopped.load() == 1}")
+  val slow = ChoosingTlsServer(
+    usual,
+    _ ->
+      sleep(millis(200))
+      Present(shop)
+  )
+  println(s"a little, within the timeout: ${served(slow, seconds(20))}")
+  println(s"a little, with no timeout: ${served(slow, Duration.Zero)}")
+  // One that never waits cannot be stopped, and its answer comes too late.
+  val busy = ChoosingTlsServer(
+    usual,
+    _ ->
+      val from = monotonic()
+      while monotonic() - from < millis(300) do ()
+      Present(shop)
+  )
+  println(s"busy past the timeout: ${served(busy, millis(100))}")
+
+  println("-- cancelled around it")
+  val (client, accepted) = pair()
+  val connecting = spawn(() ->
+    _ = TlsStream.client(client, "shop.example", trusting("shop-ca.pem"), seconds(20))
+    _ = client.close())
+  println(withTimeout(millis(300), _ -> said(TlsStream.server(accepted, forEver))).getOrElse("stopped"))
+  println(s"the chooser stopped: ${stopped.load() == 2}")
+  _ = accepted.close()
+  connecting.join()
+
+  println("-- its context")
+  val (asker, answerer) = pair()
+  val asking = spawn(() ->
+    _ = TlsStream.client(asker, "shop.example", trusting("shop-ca.pem"), seconds(20)).map(s -> s.close()))
+  val telling = ChoosingTlsServer(
+    usual,
+    _ ->
+      println(s"asked for ${Context.current().value(Asking).getOrElse("nobody")}")
+      Present(shop)
+  )
+  println(withValue(Asking, "the shop", () -> said(TlsStream.server(answerer, telling, seconds(20)))))
+  asking.join()
+
+  println("-- while another waits")
+  val entered = Semaphore(0, capacity = 1)
+  val leave = Semaphore(0, capacity = 1)
+  val mixed = ChoosingTlsServer(
+    usual,
+    hello -> hello.serverName match
+      Some("shop.example") ->
+        entered.release()
+        leave.acquire()
+        Present(shop)
+      Some("blog.example") -> Present(blog)
+      _ -> Default
+  )
+  val held = spawn(() -> served(mixed, seconds(20)))
+  entered.acquire()
+  var others = 0
+  for _ in 0 ..< 20
+    if connects(mixed, "blog.example", "blog-ca.pem") then others += 1
+  println(s"others served meanwhile: $others of 20")
+  leave.release()
+  println(s"the one that waited: ${held.join()}")
+
+  println("-- many at once")
+  val names = [("shop.example", "shop-ca.pem"), ("blog.example", "blog-ca.pem"), ("localhost", "ca.pem")]
+  val wanted: Atomic[int] = Atomic(0)
+  val quick = ChoosingTlsServer(
+    usual,
+    hello ->
+      _ = wanted.add(1)
+      sleep(millis(5))
+      hello.serverName match
+        Some("shop.example") -> Present(shop)
+        Some("blog.example") -> Present(blog)
+        _ -> Default
+  )
+  val all = (0 ..< 150).map(i -> spawn(() ->
+    val (name, authority) = names(i % 3)
+    connects(quick, name, authority))).toVector
+  println(s"given their own: ${all.count(t -> t.join())} of 150, asked ${wanted.load()} times")
+
+// Whether a client wanting `name` and trusting only `authority` is served, its line echoed.
+connects(source: TlsSource, name: string, authority: string) -> bool
+  val (client, accepted) = pair()
+  val serving = spawn(() ->
+    TlsStream.server(accepted, source, seconds(60)) match
+      Ok(s) ->
+        val line = ok(s.readLine()).getOrElse("")
+        _ = s.writeText(s"$line\n")
+        _ = s.close()
+      Err(_) -> _ = accepted.close())
+  val answer = TlsStream.client(client, name, trusting(authority), seconds(60)) match
+    Ok(s) ->
+      _ = s.writeText(s"for $name\n")
+      val line = s.readLine().ok.flatMap(l -> l)
+      _ = s.close()
+      line == Some(s"for $name")
+    Err(_) ->
+      _ = client.close()
+      false
+  serving.join()
+  answer

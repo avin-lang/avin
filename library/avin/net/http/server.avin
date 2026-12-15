@@ -14,7 +14,7 @@ import avin.actors
 import avin.compress.Format
 import avin.io.{IoError, TimedOut}
 import avin.net.{ByteStream, KeepAlive, ListenOptions, TcpOptions, TcpServer, TcpStream, Url}
-import avin.net.tls.{TlsServer, TlsSource, TlsStream}
+import avin.net.tls.{ClientHello, Present, ReloadableTlsServer, TlsChoice, TlsServer, TlsSource, TlsStream}
 import avin.threads.{Atomic, Mutex, spawn}
 import avin.time.{Duration, Instant, millis, monotonic, now, seconds}
 
@@ -519,8 +519,11 @@ fromResult(@sendable answer: (ServerRequest) -> Result[Response, ToResponse]) ->
 //
 // Each TLS handshake takes the settings `tls` holds as it begins, so a `ReloadableTlsServer`
 // reloaded while the server runs changes the certificate the connections accepted after it present
-// and leaves those already open as they were. A `TlsServer` that accepts no application protocol of
-// its own accepts `http/1.1` by ALPN.
+// and leaves those already open as they were, and a source that chooses, a `ChoosingTlsServer`, is
+// asked what to present once the client has said which name and protocols it wants, its time counted
+// in `handshakeTimeout`. A `TlsServer` that accepts no application protocol of its own, chosen or not,
+// accepts `http/1.1` by ALPN. A connection that settled on `acme-tls/1` was made to be shown a
+// certificate (RFC 8737): it is closed once its handshake is done, and nothing is read from it.
 //
 // With `metrics`, the server counts every request it reads, answers or refuses there, a handler's
 // trap among them.
@@ -681,16 +684,33 @@ private secured(
     handshake: Duration
 )
   if tcp.setTimeout(s.readTimeout).isErr then return
-  TlsStream.server(tcp, forHttp(identity.current), handshake) match
+  TlsStream.server(tcp, forHttp(identity), handshake) match
     Ok(stream) ->
-      converse(stream, server, handler, s, tcp, false)
+      if stream.protocol != Some(AcmeChallenge) then converse(stream, server, handler, s, tcp, false)
       // The conversation is over; a close notice the client never reads changes nothing.
       _ = stream.close()
     Err(_) -> ()
 
-// `server`, accepting `http/1.1` by ALPN where it accepts no application protocol of its own.
-private forHttp(server: TlsServer) -> TlsServer =
-  if server.protocols.isEmpty then server.offer(["http/1.1"]) else server
+// The protocol of a connection made only to see the certificate that answers an ACME challenge.
+private val AcmeChallenge = "acme-tls/1"
+
+// What a server speaks by ALPN where its settings name no protocol of their own.
+private val HttpProtocols = ["http/1.1"]
+
+// `source` for the next connection, its settings accepting `http/1.1` by ALPN where they accept no
+// application protocol of their own.
+private forHttp(source: TlsSource) -> TlsSource = source match
+  server: TlsServer -> server.orOffer(HttpProtocols)
+  server: ReloadableTlsServer -> server.current.orOffer(HttpProtocols)
+  _ -> HttpSource(source)
+
+// `forHttp` of a source that may choose.
+private class HttpSource(source: TlsSource): TlsSource
+  override current -> TlsServer = source.current.orOffer(HttpProtocols)
+
+  override choose(hello: ClientHello) -> TlsChoice = source.choose(hello) match
+    Present(server) -> Present(server.orOffer(HttpProtocols))
+    other -> other
 
 // The limits a server was started with, the error page it renders its own answers by, the
 // connections streaming a response, the source of its `Date` header where it sends one, and the

@@ -1,0 +1,152 @@
+// expect: exit 0
+// An HTTPS server under a source that chooses: each name served with its own certificate, the requests
+// on one connection answered as ever, `http/1.1` offered for settings that name no protocol whether
+// chosen or not, and a chosen server's own protocols kept. A connection that settled on `acme-tls/1`
+// is shown its certificate and closed, its requests never read, while one offering it beside `http/1.1` is
+// served. A chooser that refuses, traps or waits past `handshakeTimeout` loses its own connection alone.
+// A certificate replaced is served from the next connection on, and a source with no `choose` still
+// serves.
+import avin.fs
+import avin.net.TcpStream
+import avin.net.http
+import avin.net.http.Response
+
+import avin.net.tls.{
+  Certificate, ChoosingTlsServer, Default, Handshake, Present, Refuse, TlsClient, TlsError, TlsServer, TlsSource,
+  TlsStream
+}
+
+import avin.threads.{Atomic, Semaphore, spawn}
+import avin.time.{millis, monotonic, seconds}
+
+ok[T, E: Error](r: Result[T, E]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(s"unexpected error: ${e.message}")
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+identity(certificate: string, key: string) -> TlsServer = ok(TlsServer.of(fixture(certificate), fixture(key)))
+
+trusting(authority: string) -> TlsClient = TlsClient().trust(fixture(authority))
+
+// What a client wanting `host` is answered for each of `targets` on one connection to `port`.
+ask(port: int, host: string, client: TlsClient, targets: Vector[string]) -> string
+  val tcp = ok(TcpStream.connect("127.0.0.1", port))
+  TlsStream.client(tcp, host, client, seconds(20)) match
+    Err(e) ->
+      _ = tcp.close()
+      e match
+        Certificate(_, r) -> r.message
+        Handshake(t) if t.contains("unrecognized name") -> "refused as unrecognized"
+        Handshake(_) -> "handshake failed"
+        other -> other.message
+    Ok(s) ->
+      defer s.close()
+      _ = s.setTimeout(seconds(20))
+      var answers = Vector.empty[string]()
+      for target in targets
+        _ = s.writeText(s"GET $target HTTP/1.1\r\nHost: $host\r\n\r\n")
+        answers = answers :+ answer(s)
+      s"${s.protocol.getOrElse("no protocol")}: ${answers.mkString(", ")}"
+
+// One response with a Content-Length, or that the connection ended.
+answer(s: TlsStream) -> string
+  val first = s.readLine().ok.flatMap(l -> l)
+  if first.isEmpty then return "closed"
+  var length = 0
+  while true
+    val line = ok(s.readLine()).getOrElse("")
+    if line.isEmpty then return s"${first.get.slice(9, 12)} ${string.fromUtf8Lossy(ok(s.read(length)))}"
+    if line.toLower.startsWith("content-length: ") then length = int.parse(line.slice(16, line.byteLength)).get
+  ""
+
+// A source written before there was a `choose`.
+class Plain(server: TlsServer): TlsSource
+  override current -> TlsServer = server
+
+main()
+  val shop = identity("shop.pem", "shop.key")
+  val blog = identity("blog.pem", "blog.key")
+  val usual = identity("localhost.pem", "localhost.key")
+  val challenge = identity("shop-challenge.pem", "shop-challenge.key").offer(["acme-tls/1"])
+  val current = Atomic(shop)
+  val never = Semaphore(0, capacity = 1)
+  val site = ChoosingTlsServer(
+    usual,
+    hello ->
+      if hello.offersOnly("acme-tls/1") then Present(challenge) else hello.serverName match
+        Some("shop.example") -> Present(current.load())
+        Some("blog.example") -> Present(blog.offer(["blog", "http/1.1"]))
+        Some("secret.example") -> Refuse
+        Some("trap.example") -> fail("no certificate for trap.example")
+        Some("wait.example") ->
+          never.acquire()
+          Default
+        _ -> Default
+  )
+  val handled = Atomic(0)
+  val server = ok(
+    http.serve(
+      "127.0.0.1",
+      0,
+      r ->
+        _ = handled.add(1)
+        Response.text(200, s"${r.header("host").getOrElse("?")}${r.target}")
+      ,
+      tls = Some(site),
+      handshakeTimeout = seconds(2)
+      )
+      )
+  val port = server.port()
+  println(s"shop: ${ask(port, "shop.example", trusting("shop-ca.pem"), ["/a", "/b"])}")
+  println(s"blog: ${ask(port, "blog.example", trusting("blog-ca.pem"), ["/a"])}")
+  println(s"the default: ${ask(port, "localhost", trusting("ca.pem"), ["/a"])}")
+  println(s"an unknown name: ${ask(port, "nobody.example", trusting("ca.pem"), ["/a"])}")
+
+  println("-- protocols")
+  println(
+    s"chosen, offering h2 and http/1.1: ${ask(port, "shop.example", trusting("shop-ca.pem").offer(["h2", "http/1.1"]), ["/a"])}"
+  )
+  println(
+    s"the default, offering them: ${ask(port, "localhost", trusting("ca.pem").offer(["h2", "http/1.1"]), ["/a"])}"
+  )
+  println(s"chosen, offering h2 alone: ${ask(port, "shop.example", trusting("shop-ca.pem").offer(["h2"]), ["/a"])}")
+  println(
+    s"the chosen server's own: ${ask(port, "blog.example", trusting("blog-ca.pem").offer(["http/1.1", "blog"]), ["/a"])}"
+  )
+
+  println("-- acme-tls/1")
+  val before = handled.load()
+  val acme = trusting("shop-challenge.pem").offer(["acme-tls/1"])
+  println(s"alone: ${ask(port, "shop.example", acme, ["/a"])}, requests handled: ${handled.load() - before}")
+  println(
+    s"the site's client beside it: ${ask(port, "shop.example", trusting("shop-ca.pem").offer(["acme-tls/1", "http/1.1"]), ["/a"])}"
+  )
+  val plain = ok(http.serve("127.0.0.1", 0, r -> Response.text(200, "read"), tls = Some(challenge)))
+  println(s"from a server that does not choose: ${ask(plain.port(), "shop.example", acme, ["/a"])}")
+  plain.stop()
+
+  println("-- a chooser that fails")
+  println(s"refused: ${ask(port, "secret.example", trusting("ca.pem"), ["/a"])}")
+  println(s"trapped: ${ask(port, "trap.example", trusting("ca.pem"), ["/a"])}")
+  val began = monotonic()
+  val waiting = spawn(() -> ask(port, "wait.example", trusting("ca.pem"), ["/a"]))
+  println(
+    s"others meanwhile: ${(0 ..< 20).count(_ -> ask(port, "shop.example", trusting("shop-ca.pem"), ["/"]).endsWith("200 shop.example/"))} of 20"
+  )
+  println(s"waited for: ${waiting.join()}, after the timeout: ${monotonic() - began >= seconds(2)}")
+  println(s"then: ${ask(port, "shop.example", trusting("shop-ca.pem"), ["/a"])}")
+
+  println("-- replaced")
+  current.store(identity("shop-challenge.pem", "shop-challenge.key"))
+  println(s"the old authority: ${ask(port, "shop.example", trusting("shop-ca.pem"), ["/a"])}")
+  println(s"the new one: ${ask(port, "shop.example", trusting("shop-challenge.pem"), ["/a"])}")
+  server.stop()
+
+  println("-- a source with no choose")
+  val old = ok(http.serve("127.0.0.1", 0, r -> Response.text(200, "old"), tls = Some(Plain(shop))))
+  println(ask(old.port(), "shop.example", trusting("shop-ca.pem").offer(["h2", "http/1.1"]), ["/a"]))
+  old.stop()

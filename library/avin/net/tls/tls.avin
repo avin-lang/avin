@@ -9,12 +9,14 @@ module avin.net.tls
 // nothing lowers the bar. It always checks the host name against the certificate, sends the name
 // for the server to choose a certificate by, and speaks TLS 1.2 or newer: either end may narrow the
 // versions it speaks to TLS 1.3 alone, and none can widen them below TLS 1.2. Either end may offer
-// application protocols (ALPN), and a connection says which one the two ends agreed on.
+// application protocols (ALPN), and a connection says which one the two ends agreed on. A server takes
+// its settings from a `TlsSource`, which may choose them for each handshake from the name and the
+// protocols the client sent.
 
 import avin.io
 import avin.io.IoError
 import avin.net.{ByteStream, ReadAhead, StreamReader, StreamWriter, TcpStream}
-import avin.threads.{Atomic, Semaphore}
+import avin.threads.{Atomic, Semaphore, withTimeout}
 import avin.time.{Duration, monotonic, seconds}
 
 // Why a TLS connection could not be made.
@@ -126,6 +128,12 @@ private class ClientContext
 private class ServerContext
   offer(protocols: Vector[string]) -> Result[unit, TlsFailure]
   versions(min: SslVersion, max: SslVersion) -> Result[unit, TlsFailure]
+  noSessionCache() -> Result[unit, TlsFailure]
+
+// What a client asked for in the first message of its handshake, as it was sent: a name of 1 to 255
+// ASCII bytes that may be no host's, and protocol names that may not be UTF-8.
+@sysl("sh.sysl.openssl.ClientHello")
+private data SentHello(serverName: Option[string], protocols: Vector[Array[byte]])
 
 // Who a `TlsStream` belongs to: a Sysl handle holding nothing else, which moves between threads with
 // the stream, so the code that handed the stream over traps at its next use. Its traps name the
@@ -165,6 +173,12 @@ private handOver(value: Any, from: long, to: long)
 // The owner a handle in transit has: the next code to use it takes it.
 private val InTransit: long = 0
 
+// Runs `run` so that a trap in it ends `run` alone, and answers whether one did: the runtime reports the
+// trap as one in `name` and stores its reason as the element of `outcome`, an array of one string. A
+// trap that leaves state other threads share in doubt, a lock held above all, stops the program.
+@intrinsic("actor_guarded")
+private guarded(run: () -> unit, name: string, outcome: Any) -> bool
+
 // Whether a write to descriptor `fd` would send something without waiting, never waiting itself.
 @sysl("avin.rt.descriptor_writable")
 private descriptorWritable(fd: int) -> bool
@@ -175,6 +189,12 @@ private class Engine
   incoming(bytes: Array[byte]) -> Result[unit, TlsFailure]
   outgoing(out: Array[byte]) -> long
   handshake() -> Result[TlsStep, TlsFailure]
+  // What the client asked for, while the handshake is paused for a server to be chosen.
+  clientHello() -> Option[SentHello]
+  // Goes on with a paused handshake as `server`.
+  proceed(server: ServerContext) -> Result[unit, TlsFailure]
+  // Ends a paused handshake with the fatal alert of this TLS number.
+  refuse(alert: int) -> Result[unit, TlsFailure]
   send(plaintext: Array[byte]) -> Result[TlsSent, TlsFailure]
   receive(out: Array[byte]) -> Result[TlsReceived, TlsFailure]
   @sysl("close")
@@ -197,6 +217,10 @@ private clientEngine(of: ClientContext, host: string) -> Result[Engine, TlsFailu
 
 @sysl("sh.sysl.openssl.accept")
 private serverEngine(of: ServerContext) -> Result[Engine, TlsFailure]
+
+// An engine whose handshake pauses once it has what the client asked for.
+@sysl("sh.sysl.openssl.accept_paused")
+private pausingEngine(of: ServerContext) -> Result[Engine, TlsFailure]
 
 // The `TlsError` an OpenSSL failure in a handshake is. A refused certificate is told apart by its
 // reason, OpenSSL's "certificate verify failed" (134), or by the check made after a handshake that
@@ -338,11 +362,48 @@ private tuned(c: ClientContext, protocols: Vector[string], min: TlsVersion, max:
   c.versions(sslOf(min), sslOf(max))?
   if protocols.isEmpty then Ok(()) else c.offer(protocols)
 
+// What a client asked for in the first message of its handshake, which a `TlsSource` chooses a
+// server's settings by. Nothing in it has been checked but its form: it is what the client claims.
+//
+// `serverName` is the name the client wants to reach (SNI, RFC 6066), in one form: its ASCII letters in
+// lower case, and one trailing dot removed. It is `None` where the client sent no name, an IP
+// address, or what is not a host name: one with an empty label, a label over 63 bytes, over 253 bytes
+// in all, or holding anything but letters, digits, `-`, `_` and the dots. An internationalized name is
+// in its ASCII form, `xn--…`, as it was sent.
+//
+// `protocols` are the application protocols the client offered (ALPN, RFC 7301), in its order, empty
+// where it offered none. One that is not UTF-8 has U+FFFD in place of each bad sequence, so it still
+// counts as an offer.
+data ClientHello(serverName: Option[string], protocols: Vector[string])
+
+impl ClientHello
+  // Whether the client offered `protocol` and nothing else, as RFC 8737 has a client making the
+  // `acme-tls/1` challenge do.
+  offersOnly(protocol: string) -> bool = protocols.length == 1 && protocols(0) == protocol
+
+// What a handshake goes on with, as `TlsSource.choose` answers it.
+data TlsChoice
+  // These settings whole: their certificate, protocols and versions. A server kept from one handshake
+  // to the next is read once; one made for each is read for each.
+  Present(server: TlsServer)
+  // The source's own settings, its `current`.
+  Default
+  // None: the handshake ends with the fatal alert `unrecognized_name`, and fails as `Handshake`.
+  Refuse
+
 // Where a server's TLS settings come from: asked for them afresh as each connection's handshake
-// begins, which keeps them for as long as it lasts.
+// begins, which keeps them for as long as it lasts, and asked again, once the client has said which
+// name and protocols it wants, whether to present others.
 trait TlsSource: Sendable
-  // The settings the next connection takes.
+  // The settings the next connection takes, unless `choose` answers others.
   current -> TlsServer
+
+  // What the handshake of a client that sent `hello` goes on with, `current` unless a source says
+  // otherwise. It runs with no lock held, so it may wait, and it holds up its own connection alone; its
+  // time counts against the handshake's, which stops it where it waits. A trap in it, sharing no
+  // mutable state as an actor shares none, is contained as an actor's is: it is reported, the client is
+  // sent the alert `internal_error`, and that handshake alone fails, as `Handshake`.
+  choose(hello: ClientHello) -> TlsChoice = Default
 
 // A server's certificate, a chain leaf first, and its private key, as PEM text; the application
 // protocols it accepts, in its order of preference, none by default; and the oldest and newest
@@ -353,6 +414,10 @@ trait TlsSource: Sendable
 // either offers none the connection's `protocol` is `None`. A protocol name ALPN cannot carry, or a
 // `minVersion` newer than `maxVersion`, traps, in `offer` and `versions`, and at the first
 // connection of a server made directly. It is its own `TlsSource`, the same for every connection.
+//
+// Its certificate and key are read once, by `TlsServer.of` or at its first connection, and kept, so one
+// server is best made once and used for every connection. A client may resume a session it made with
+// this server, and never under another certificate.
 class TlsServer(
     val certificate: string,
     val key: string,
@@ -360,6 +425,12 @@ class TlsServer(
     val minVersion: TlsVersion = Tls12,
     val maxVersion: TlsVersion = Tls13
 ): Sendable, TlsSource
+  // What OpenSSL keeps of these settings, made where it is first needed: nothing after that reads the
+  // certificate and key again. The names and versions are checked before this is read.
+  private lazy val context: Result[ServerContext, TlsError] = serverContext(self)
+  // The server `orOffer` last answered in place of this one.
+  private val offering: Atomic[Option[TlsServer]] = Atomic(None)
+
   // The server itself.
   override current -> TlsServer = self
 
@@ -369,6 +440,17 @@ class TlsServer(
   offer(names: Vector[string]) -> TlsServer
     checkProtocols(names)
     TlsServer(certificate, key, names, minVersion, maxVersion)
+
+  // This server where it accepts application protocols of its own, and otherwise one accepting
+  // `names`, as `offer` makes it: for code that serves one protocol and is given settings that may
+  // say nothing of any. The same server is answered for the same names, so its certificate is read
+  // once.
+  orOffer(names: Vector[string]) -> TlsServer
+    if !protocols.isEmpty || names.isEmpty then return self
+    val before = offering.load()
+    if before is Some(made) && made.protocols == names then return made
+    val made = offer(names)
+    if offering.compareAndSet(before, Some(made)) then made else offering.load().getOrElse(made)
 
   // A server speaking the protocol versions from `min` to `max`, both included. A `min` newer than
   // `max` traps.
@@ -382,15 +464,18 @@ object TlsServer
   of(certificate: string, key: string) -> Result[TlsServer, TlsError] = checked(TlsServer(certificate, key))
 
 // `server` where its certificate and key go together, else `Credentials`.
-private checked(server: TlsServer) -> Result[TlsServer, TlsError]
-  val c = serverContext(server)?
-  c.close()
-  Ok(server)
+private checked(server: TlsServer) -> Result[TlsServer, TlsError] = contextOf(server).map(_ -> server)
 
-// A context for one of `server`'s connections.
-private serverContext(server: TlsServer) -> Result[ServerContext, TlsError]
+// The context `server`'s connections share. What its settings cannot say traps here, at every
+// connection alike.
+private contextOf(server: TlsServer) -> Result[ServerContext, TlsError]
   checkProtocols(server.protocols)
   checkVersions(server.minVersion, server.maxVersion)
+  server.context
+
+// A context with `server`'s settings. It keeps no sessions: a client resumes by the ticket it was given,
+// which is the session itself, so clients that come and go leave nothing here.
+private serverContext(server: TlsServer) -> Result[ServerContext, TlsError]
   val c = newServerContext(utf8Of(server.certificate), utf8Of(server.key)).mapErr(f -> Credentials(f.message))?
   tuned(c, server.protocols, server.minVersion, server.maxVersion) match
     Ok(_) -> Ok(c)
@@ -400,6 +485,7 @@ private serverContext(server: TlsServer) -> Result[ServerContext, TlsError]
 
 // `c` with its versions and application protocols set.
 private tuned(c: ServerContext, protocols: Vector[string], min: TlsVersion, max: TlsVersion) -> Result[unit, TlsFailure]
+  c.noSessionCache()?
   c.versions(sslOf(min), sslOf(max))?
   if protocols.isEmpty then Ok(()) else c.offer(protocols)
 
@@ -426,6 +512,68 @@ class ReloadableTlsServer(initial: TlsServer): TlsSource
       val next = checked(TlsServer(certificate, key, now.protocols, now.minVersion, now.maxVersion))?
       if held.compareAndSet(now, next) then return Ok(())
     Ok(())
+
+// A source that asks `pick` what each handshake goes on with. Where `pick` answers `Default` the choice
+// is `default`'s own, its `choose` and then its `current`, so sources made of one another are asked in
+// turn, and a `ReloadableTlsServer` as the default reloads as it does alone. `pick` answers servers the
+// program keeps: one it makes for a handshake has its certificate read for that handshake.
+//
+//     val site = ChoosingTlsServer(usual, hello -> hello.serverName match
+//       Some("shop.example") -> Present(shop)
+//       _ -> Default)
+class ChoosingTlsServer(default: TlsSource, pick: @sendable (ClientHello) -> TlsChoice): TlsSource
+  // The default's current settings, asked for afresh.
+  override current -> TlsServer = default.current
+
+  override choose(hello: ClientHello) -> TlsChoice = pick(hello) match
+    Default -> default.choose(hello)
+    chosen -> chosen
+
+// The fatal alerts a paused handshake is ended with, by their TLS numbers.
+private val HandshakeFailureAlert = 40
+private val InternalErrorAlert = 80
+private val UnrecognizedNameAlert = 112
+
+// The most application protocols a client may offer where a source chooses by them. A ClientHello has
+// room for some 32,000 one-byte names, which would be held, many times the size they were sent in, for
+// as long as the chooser waits; no client offers more than a few.
+private val MaxOffered = 1000
+
+// `hello` as a source sees it.
+private asAsked(hello: SentHello) -> ClientHello =
+  ClientHello(hello.serverName.flatMap(hostName), hello.protocols.map(p -> string.fromUtf8Lossy(p)))
+
+// The host name a client sent as `sent`, ASCII text, in lower case and without its trailing dot, or `None`
+// where it is an IP address or no host name.
+private hostName(sent: string) -> Option[string]
+  val name = sent.stripSuffix(".").toLower
+  if name.byteLength > 253 then return None
+  val labels = name.split(".")
+  if !labels.forall(isLabel) then return None
+  if labels.length == 4 && labels.forall(isNumber) then None else Some(name)
+
+// Whether `label` may be one of a host name's, its letters in lower case.
+private isLabel(label: string) -> bool = 1 <= label.byteLength <= 63 && label.forall(isLabelChar)
+
+private isLabelChar(c: char) -> bool = 'a' <= c <= 'z' || '0' <= c <= '9' || c == '-' || c == '_'
+
+private isNumber(label: string) -> bool = label.forall(c -> '0' <= c <= '9')
+
+// Whether `source` never chooses, its `choose` being the trait's own, so that its handshakes need not
+// pause.
+private neverChooses(source: TlsSource) -> bool = source match
+  _: TlsServer -> true
+  _: ReloadableTlsServer -> true
+  _ -> false
+
+// What `source` answers for `hello`, or why it trapped, which was reported as it did.
+private chosenBy(source: TlsSource, hello: ClientHello) -> Result[TlsChoice, string]
+  val outcome = Array.fill(1, "")
+  var choice: TlsChoice = Default
+  if guarded(() -> choice = source.choose(hello), "a certificate chooser", outcome) then Err(outcome(0)) else Ok(choice)
+
+// What a paused handshake asks: `source`, and the settings it had as the handshake began.
+private data Pending(source: TlsSource, current: ServerContext)
 
 // A TLS connection over a `TcpStream`, made by `TlsStream.connect`, `TlsStream.client` or
 // `TlsStream.server`. Its reads and writes are a TCP connection's, of plaintext: bytes `readLine`
@@ -707,19 +855,26 @@ class TlsStream private (
   // An alert saying why a handshake failed is sent before the failure is answered. Where `limit` is
   // positive the whole handshake must be done within it of `start` on the monotonic clock: each wait
   // is cut to what is left, and one left nothing fails as `TimedOut`. The connection's own limit is
-  // put back afterwards, the handshake done or not.
-  private handshake(start: Duration, limit: Duration) -> Result[unit, TlsError]
-    if limit <= Duration.Zero then return shaken(start, limit, Duration.Zero)
+  // put back afterwards, the handshake done or not. With `choice` the handshake pauses once it has what
+  // the client asked for, and goes on as the source chooses.
+  private handshake(start: Duration, limit: Duration, choice: Option[Pending]) -> Result[unit, TlsError]
+    if limit <= Duration.Zero then return shaken(start, limit, Duration.Zero, choice)
     val own = tcp.timeout
-    val answer = shaken(start, limit, own)
+    val answer = shaken(start, limit, own, choice)
     _ = tcp.setTimeout(own)
     answer
 
   // `handshake`'s steps, each wait cut to what is left of `limit`, the connection's own limit being
   // `own`.
-  private shaken(start: Duration, limit: Duration, own: Duration) -> Result[unit, TlsError]
+  private shaken(start: Duration, limit: Duration, own: Duration, choice: Option[Pending]) -> Result[unit, TlsError]
+    var unchosen = choice
     while true
-      val step = engine.handshake()
+      var step = engine.handshake()
+      // A paused handshake and one short of bytes both want more; only a paused one has a hello.
+      if unchosen is Some(asking) && step is Ok(Wants) && engine.clientHello() is Some(hello)
+        unchosen = None
+        answered(asking, hello, start, limit)?
+        step = engine.handshake()
       cut(start, limit, own)?
       val sent = flush()
       val done = step match
@@ -732,6 +887,46 @@ class TlsStream private (
       if !pull().mapErr(e -> Transport(e))?
         return Err(Handshake("the connection ended during the handshake"))
     Ok(())
+
+  // Asks the source what the paused handshake of a client that sent `hello` goes on with, and has TLS
+  // go on with it. Nothing is read from the connection meanwhile, so however much the client sends and
+  // however long the source takes, the connection holds no more than it did when it paused. The source
+  // has what is left of `limit`, where that is positive, and is stopped where it waits once that runs
+  // out, which is `TimedOut`.
+  private answered(asking: Pending, hello: SentHello, start: Duration, limit: Duration) -> Result[unit, TlsError]
+    if hello.protocols.length > MaxOffered
+      refused(HandshakeFailureAlert)
+      return Err(
+        Handshake(s"the client offered ${hello.protocols.length} application protocols: at most $MaxOffered are taken")
+      )
+    val asked = asAsked(hello)
+    val choice = if limit <= Duration.Zero then chosenBy(asking.source, asked)
+    else
+      withTimeout(limit - (monotonic() - start), _ -> chosenBy(asking.source, asked)) match
+        Some(c) -> c
+        None -> return Err(Transport(IoError(io.TimedOut, "handshake with", peer)))
+    val answer = choice match
+      Ok(c) -> c
+      Err(reason) ->
+        refused(InternalErrorAlert)
+        return Err(Handshake(s"choosing the server's certificate trapped: $reason"))
+    val context = answer match
+      Present(server) ->
+        contextOf(server) match
+          Ok(c) -> c
+          Err(e) ->
+            refused(InternalErrorAlert)
+            return Err(e)
+      Default -> asking.current
+      Refuse ->
+        refused(UnrecognizedNameAlert)
+        return Err(Handshake("the server has no certificate for the name the client asked for"))
+    engine.proceed(context).mapErr(f -> Handshake(f.message))
+
+  // Ends the paused handshake with `alert`, telling the client as far as it can be told.
+  private refused(alert: int)
+    _ = engine.refuse(alert)
+    _ = flush()
 
   // Sets the connection's next waits to what is left of `limit` from `start`, or to its own limit
   // `own` where that is sooner; a `limit` of zero is none, and one already spent is `TimedOut`.
@@ -1275,18 +1470,21 @@ object TlsStream
     val engine = made.mapErr(f -> Handshake(f.message))?
     opened(tcp, engine, peer, start, limit)
 
-  // TLS as the server over `tcp`, an accepted connection, presenting `server`'s certificate. Each of
-  // the handshake's waits keeps `tcp`'s limit, and the whole handshake must be done within
-  // `timeout`, else it fails as a `Transport` error of kind `TimedOut`; zero, the default, takes that
-  // limit away, and a negative timeout traps. Where it fails, `tcp` is left for the caller to close.
-  server(tcp: TcpStream, settings: TlsServer, timeout: Duration = Duration.Zero) -> Result[TlsStream, TlsError]
+  // TLS as the server over `tcp`, an accepted connection, under `settings`: those a source holds as the
+  // handshake begins, or those it chooses once the client has said which name and protocols it wants.
+  // Each of the handshake's waits keeps `tcp`'s limit, and the whole handshake, a source's choice
+  // included, must be done within `timeout`, else it fails as a `Transport` error of kind `TimedOut`;
+  // zero, the default, takes that limit away, and a negative timeout traps. Settings that cannot be
+  // used are `Credentials`: a source's `current` whichever it would have chosen, and what it chose, the
+  // client being sent the alert `internal_error`. Where it fails, `tcp` is left for the caller to close.
+  server(tcp: TcpStream, settings: TlsSource, timeout: Duration = Duration.Zero) -> Result[TlsStream, TlsError]
     if timeout.isNegative then fail(s"a TLS handshake timeout of $timeout: it is at least zero")
     val start = monotonic()
-    val context = serverContext(settings)?
-    val made = serverEngine(context)
-    context.close()
+    val context = contextOf(settings.current)?
+    val choice = if neverChooses(settings) then None else Some(Pending(settings, context))
+    val made = if choice.isEmpty then serverEngine(context) else pausingEngine(context)
     val engine = made.mapErr(f -> Handshake(f.message))?
-    opened(tcp, engine, "a TLS client", start, timeout)
+    opened(tcp, engine, "a TLS client", start, timeout, choice)
 
   // A TLS connection over `tcp` once `engine`'s handshake is done, within `limit` of `start` where
   // `limit` is positive; where it fails, `engine` is released and `tcp` left open. Its errors name
@@ -1296,10 +1494,11 @@ object TlsStream
       engine: Engine,
       peer: string,
       start: Duration,
-      limit: Duration
+      limit: Duration,
+      choice: Option[Pending] = None
   ) -> Result[TlsStream, TlsError]
     val stream = TlsStream(tcp, engine, ReadAhead(Array.empty[byte](), 0), Array.fill(RecordSize, byte(0)), false, peer)
-    stream.handshake(start, limit) match
+    stream.handshake(start, limit, choice) match
       Ok(_) -> Ok(stream)
       Err(e) ->
         engine.close()

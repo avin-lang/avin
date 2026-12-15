@@ -1,0 +1,180 @@
+// expect: exit 0
+// Sessions resumed by a client that keeps them, under TLS 1.2 and TLS 1.3. A server made once resumes
+// the sessions made with it, so its certificate is not read again; one made from the same text, or
+// reloaded, does not. Where a source chooses, a session resumes only where the certificate it was made
+// under is chosen again: never under another name's, the default's, or a renewed one. The client here is
+// the Sysl package's own, since a `TlsStream` offers no session.
+import avin.fs
+import avin.net.{TcpListener, TcpStream}
+import avin.net.tls.{ChoosingTlsServer, Default, Present, Refuse, ReloadableTlsServer, TlsServer, TlsSource, TlsStream}
+import avin.threads.{Atomic, spawn}
+import avin.time
+
+@sysl("sh.sysl.openssl.Error")
+data Failure(reason: int, code: long, message: string, verify: long)
+
+@sysl("sh.sysl.openssl.Version")
+data Version
+  Tls10
+  Tls11
+  Tls12
+  Tls13
+
+@sysl("sh.sysl.openssl.Step")
+data Step
+  Done
+  Wants
+
+@sysl("sh.sysl.openssl.Received")
+data Received
+  Data(n: long)
+  Wants
+  Closed
+
+@sysl("sh.sysl.openssl.Client", shared)
+class Settings
+  trust(pem: Array[byte]) -> Result[unit, Failure]
+  versions(min: Version, max: Version) -> Result[unit, Failure]
+
+@sysl("sh.sysl.openssl.Session", shared)
+class Session
+  resumable() -> bool
+
+@sysl("sh.sysl.openssl.Stream")
+class Client
+  incoming(bytes: Array[byte]) -> Result[unit, Failure]
+  outgoing(out: Array[byte]) -> long
+  handshake() -> Result[Step, Failure]
+  receive(out: Array[byte]) -> Result[Received, Failure]
+  session() -> Option[Session]
+  resume(session: Session) -> Result[unit, Failure]
+  reused() -> bool
+
+@sysl("sh.sysl.openssl.client")
+newSettings() -> Result[Settings, Failure]
+
+@sysl("sh.sysl.openssl.connect")
+newClient(of: Settings, host: string) -> Result[Client, Failure]
+
+ok[T, E](r: Result[T, E]) -> T = r match
+  Ok(v) -> v
+  Err(_) -> fail("unexpected error")
+
+tls[T](r: Result[T, Failure]) -> T = r match
+  Ok(v) -> v
+  Err(f) -> fail(s"unexpected error: ${f.message}")
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+identity(certificate: string, key: string) -> TlsServer = ok(TlsServer.of(fixture(certificate), fixture(key)))
+
+// Sends what `client` has to send.
+send(client: Client, tcp: TcpStream)
+  val out = Array.fill(20000, byte(0))
+  while true
+    val n = client.outgoing(out)
+    if n == 0 then return
+    ok(tcp.write(out.slice(0, int(n))))
+
+// One connection to a server under `source` for `host`, offering `kept` where there is one: whether it
+// was resumed, or that it failed, and the session it left.
+visit(source: TlsSource, version: Version, host: string, kept: Option[Session]) -> (string, Option[Session])
+  val listener = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = listener.port()
+  val serving = spawn(() ->
+    val accepted = ok(listener.accept())
+    TlsStream.server(accepted, source, time.seconds(20)) match
+      Ok(s) ->
+        _ = s.writeText("hello")
+        _ = s.close()
+      Err(_) -> _ = accepted.close()
+    _ = listener.close())
+  val settings = tls(newSettings())
+  for authority in ["ca.pem", "shop-ca.pem", "blog-ca.pem"] do tls(settings.trust(fixture(authority).utf8))
+  tls(settings.versions(version, version))
+  val client = tls(newClient(settings, host))
+  if kept is Some(session) then tls(client.resume(session))
+  val tcp = ok(TcpStream.connect("127.0.0.1", port))
+  ok(tcp.setTimeout(time.seconds(20)))
+  val answer = talked(client, tcp)
+  val left = if answer == "failed" then None else client.session()
+  _ = tcp.close()
+  serving.join()
+  (answer, left)
+
+// Makes `client`'s handshake over `tcp` and reads until the server closes, which is when a TLS 1.3
+// session has come.
+talked(client: Client, tcp: TcpStream) -> string
+  while true
+    val step = client.handshake()
+    send(client, tcp)
+    step match
+      Err(_) -> return "failed"
+      Ok(Done) ->
+        val answer = if client.reused() then "resumed" else "in full"
+        val into = Array.fill(1000, byte(0))
+        while true
+          client.receive(into) match
+            Ok(Received.Wants) -> if !fed(client, tcp) then return answer
+            Ok(Data(_)) -> ()
+            _ -> return answer
+      Ok(Step.Wants) -> if !fed(client, tcp) then return "failed"
+  ""
+
+fed(client: Client, tcp: TcpStream) -> bool
+  val got = tcp.read(20000).getOrElse(Array.empty[byte]())
+  if got.length == 0 then return false
+  tls(client.incoming(got))
+  true
+
+main()
+  val shop = identity("shop.pem", "shop.key")
+  val renewed = identity("shop-renewed.pem", "shop.key")
+  val blog = identity("blog.pem", "blog.key")
+  val usual = identity("localhost.pem", "localhost.key")
+  for version in [Version.Tls12, Version.Tls13]
+    println(if version is Version.Tls12 then "-- TLS 1.2" else "-- TLS 1.3")
+    // A session made under `first` for the shop, offered to `second`.
+    again(first: TlsSource, second: TlsSource) -> string
+      val (before, session) = visit(first, version, "shop.example", None)
+      if session.isEmpty then return s"$before, and no session"
+      s"$before, then ${visit(second, version, "shop.example", session).0}"
+
+    println(s"one server: ${again(shop, shop)}")
+    println(s"another of the same text: ${again(shop, identity("shop.pem", "shop.key"))}")
+    val reloadable = ReloadableTlsServer(shop)
+    println(s"a reloadable one: ${again(reloadable, reloadable)}")
+    val (_, beforeReload) = visit(reloadable, version, "shop.example", None)
+    reloadable.reload(renewed)
+    println(s"reloaded since: ${visit(reloadable, version, "shop.example", beforeReload).0}")
+
+    // What the source answers, changed between the connections.
+    val chosen: Atomic[Option[TlsServer]] = Atomic(None)
+    val site = ChoosingTlsServer(usual, _ -> chosen.load() match
+      Some(server) -> Present(server)
+      None -> Default)
+    // A session made where `first` is chosen, offered where `second` is.
+    changed(first: Option[TlsServer], second: Option[TlsServer], host: string, next: string) -> string
+      chosen.store(first)
+      val (before, session) = visit(site, version, host, None)
+      chosen.store(second)
+      s"$before, then ${visit(site, version, next, session).0}"
+
+    println(s"chosen twice: ${changed(Some(shop), Some(shop), "shop.example", "shop.example")}")
+    println(s"the default twice: ${changed(None, None, "localhost", "localhost")}")
+    println(s"another chosen: ${changed(Some(shop), Some(blog), "shop.example", "blog.example")}")
+    // The client asks for the name its session was made for, and is shown the other certificate for it,
+    // which it can only refuse if the handshake is made in full.
+    println(s"another chosen for the same name: ${changed(Some(shop), Some(blog), "shop.example", "shop.example")}")
+    println(s"the default after one chosen: ${changed(Some(shop), None, "shop.example", "localhost")}")
+    println(s"one chosen after the default: ${changed(None, Some(shop), "localhost", "shop.example")}")
+    println(s"renewed: ${changed(Some(shop), Some(renewed), "shop.example", "shop.example")}")
+    println(s"the same certificate, made again: ${
+      changed(Some(shop), Some(identity("shop.pem", "shop.key")), "shop.example", "shop.example")}")
+    println(s"chosen, then alone: ${again(ChoosingTlsServer(shop, _ -> Present(blog)), shop)}")
+    println(s"alone, then the default: ${again(shop, ChoosingTlsServer(shop, _ -> Default))}")
+    println(s"alone, then another chosen: ${again(shop, ChoosingTlsServer(shop, _ -> Present(blog)))}")
+    println(s"refused with a session: ${again(shop, ChoosingTlsServer(shop, _ -> Refuse))}")
