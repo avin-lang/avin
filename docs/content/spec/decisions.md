@@ -16056,7 +16056,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
-- Proposed 2026-12-15 (built on branch `client-upgrade`;
+- Settled on the user's delegation 2026-12-15 (built on branch `client-upgrade`;
   [upgrades from a client](/spec/system-library/#http-server),
   [relaying](/spec/system-library/#relaying-between-two-connections)): **the HTTP client asks for an
   upgrade by `client.upgrade(request)` and is given the connection.** A reverse proxy could not pass a
