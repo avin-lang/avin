@@ -16055,6 +16055,65 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-15 (branch `tls-choose-certificate`; design only, **waiting on the `openssl`
+  package**, see the end of this entry): **a TLS server chooses its certificate for each handshake,
+  from the server name and the application protocols the client sent.** Several names on one
+  listener need it, and so does the `acme-tls/1` challenge of RFC 8737, answered with a certificate
+  of its own while every other handshake goes on as before.
+  *The API*, in `avin.net.tls`:
+  - `data ClientHello(serverName: Option[string], protocols: Vector[string])`, with
+    `offersOnly(protocol: string) -> bool`, true where the client offered that one protocol alone,
+    as RFC 8737 requires of a challenge.
+  - `data TlsChoice`: `Present(server: TlsServer)`, `Default`, `Refuse`.
+  - `TlsSource` gains `choose(hello: ClientHello) -> TlsChoice = Default`. Its body is given, so
+    every source written before it still compiles and behaves as it did; `current` is what `Default`
+    presents.
+  - `class ChoosingTlsServer(default: TlsSource, pick: @sendable (ClientHello) -> TlsChoice): TlsSource`,
+    for a chooser that is one function. Its `current` is the default's, asked afresh, so a
+    `ReloadableTlsServer` as the default reloads as it does alone.
+  - `TlsStream.server` takes a `TlsSource` where it took a `TlsServer`, which is one. `http.serve`'s
+    `tls` already takes a source.
+  *The answers*: `Present` gives the handshake that server whole, its certificate, protocols and
+  versions, so the challenge is `Present(challenge.offer(["acme-tls/1"]))` and its protocol is known
+  to no other handshake. `Default` is the source's `current`, for a name the chooser does not know or
+  a client that sent none. `Refuse` ends the handshake with the fatal alert `unrecognized_name` (RFC
+  6066) and answers `Handshake`. Declining is a choice of two because both are right somewhere: most
+  servers want a default, and one that must not reveal it wants the refusal.
+  *The server name* is the client's own text, so it is put in one form before the chooser sees it:
+  ASCII letters in lower case and one trailing dot removed. `serverName` is `None` where the client
+  sent no name, an IP address literal (which RFC 6066 forbids there), or what is not a host name: an
+  empty label, a label over 63 bytes or a name over 253, or a byte other than a letter, a digit, `-`,
+  `_` or the dots. An internationalized name is in its ASCII form, as it was sent. Protocols keep
+  their order and count; one that is not UTF-8 has its bad bytes replaced by U+FFFD and matches no
+  real name, rather than vanishing and leaving `acme-tls/1` to look as if offered alone.
+  *Where the chooser runs*: on the thread making the connection, with the handshake paused and no
+  TLS callback or lock held, so it may wait (on a channel, a file, a store) and holds up its own
+  connection alone. Its time counts against the handshake's `timeout`, under `http.serve`
+  `handshakeTimeout`, which stops it where it waits and answers `TimedOut`. A chooser that traps
+  traps as any code of that thread does: under `http.serve` it ends that connection's actor, the
+  connection is closed unanswered, and the server goes on.
+  *Cost*: a `TlsServer` makes its TLS context once, at `of` or its first handshake, and keeps it, so
+  no handshake after that reads the PEM; today every connection parses it. The chooser answers
+  `TlsServer`s the program keeps. A kept context would also begin to resume sessions, and a session
+  made under one certificate, offered with another name, resumes with no regard to the certificate
+  chosen, so each context takes a session id context of its own.
+  *HTTP*: settings with no protocol of their own offer `http/1.1` whether default or chosen, and a
+  connection that settled on `acme-tls/1` is closed once its handshake is done, as RFC 8737 asks,
+  never read for requests.
+  *Alternatives weighed*: a map from names to servers (says nothing of protocols, and a certificate
+  made on demand has no place in it); `choose` answering `Option[TlsServer]` (`None` would have to
+  mean one of the default and the refusal, hiding the other); a new trait beside `TlsSource` (every
+  taker of a source would need a second parameter, and the two could disagree); calling the chooser
+  from inside OpenSSL's callback (a wait would park a thread with a C frame beneath it, and a trap
+  would unwind through it); a ClientHello parser in Avin ahead of OpenSSL (a second reader of
+  attacker-controlled bytes, which may disagree with the first).
+  *What it waits on*: `openssl` 0.4.1 has no way to see the ClientHello or to change a session's
+  server; `accept` fixes the certificate before the first byte arrives. It needs to pause a server's
+  handshake once the ClientHello is in, answer its server name and protocols, and go on with a chosen
+  server or a refusing alert. OpenSSL supports exactly that (a ClientHello callback answering
+  `SSL_CLIENT_HELLO_RETRY`, then `SSL_set_SSL_CTX`). Going on must also apply the chosen server's
+  protocol versions to the session, which `SSL_set_SSL_CTX` leaves as they were.
+
 - Proposed 2026-12-13 (built on branch `logical-shift`): **`>>>` is the logical shift right of the
   integers and bytes** ([operators](/spec/operators-and-control-flow/#operators)). With no unsigned
   integers, a program mixing bits (a hash, a random generator, a wire format) had no way to shift
