@@ -60,7 +60,9 @@ types is an error.
 mathematical result does not fit the width, and so does `/` for the one quotient that cannot fit
 (`MIN / -1`). `%` never overflows: `MIN % -1` is `0`. Division and remainder by zero trap. Code that
 wants other behaviour says so with an operator: `+%`, `-%` and `*%` wrap, and `+|`, `-|` and `*|`
-saturate at the bounds. Shifts never trap; a count at least as large as the width, or a negative
+saturate at the bounds. `a.addOption(b)`, `a.subtractOption(b)` and `a.multiplyOption(b)`, on every
+integer type, answer `Some` of the result, or `None` where the operator would trap: for numbers from
+outside the program. Shifts never trap; a count at least as large as the width, or a negative
 count, shifts every bit out (`>>` keeps the sign, so `-1 >> 40` is `-1`).
 
 Integers are signed; there are no unsigned integer types. Binary data uses `byte`.
@@ -450,6 +452,7 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `toIntOption()`, `toLongOption()`, `toRealOption()` | `Some` of the number `toInt`, `toLong` or `toReal` reads, and `None` where it would trap |
 | `toInt(radix)`, `toLong(radix)` | As `toInt()` and `toLong()` with digits of base `radix`, 2 to 36: `0`–`9`, then `a`–`z` in either case; the same trap for text that is not such a number or does not fit, and a trap for a `radix` outside 2 to 36 |
 | `toIntOption(radix)`, `toLongOption(radix)` | `Some` of the number the radix form reads, and `None` where its text would trap; a `radix` outside 2 to 36 still traps, being the caller's mistake and not the text's |
+| `toIntResult()`, `toLongResult()`, `toRealResult()`, `toIntResult(radix)`, `toLongResult(radix)` | `Ok` of the number the `Option` form reads, or `Err` of a `NumberError` saying why there is none: `NotANumber(text)` for a text that does not write such a number, `NumberOutOfRange(text)` for one that does and is too large for the type. `"hello".toRealResult()` is the first and `"1e9999".toRealResult()` the second; a number too small to tell from zero reads as zero |
 | `toBool()`, `toBoolOption()` | `true` for the text `true`, `false` for `false`, exactly (no other case, no white space); `toBool` traps, as `toInt` does, on any other text and `toBoolOption` answers `None` |
 | `map(f)`, `flatMap(f)` | A string of `f` applied to each character: `f` answers a `char` for `map` and a `string` for `flatMap`, and the results are joined in order |
 | `filter(p)`, `filterNot(p)` | The characters that do, or do not, satisfy `p`, in order |
