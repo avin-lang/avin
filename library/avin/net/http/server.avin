@@ -392,7 +392,10 @@ private isPlain(b: int) -> bool =
 type Handler = @sendable (ServerRequest) -> Response
 
 // What renders the response a router or a server makes itself for an error status: given the
-// status, it answers the headers and body to send, the status itself staying the one given.
+// status, it answers the headers and body to send, the status itself staying the one given. A page
+// that traps where the server renders it, or answers a header the server cannot write, is reported
+// as a handler's trap is and passed over: a request's own page for the server's `errors`, and that
+// for `plainError`.
 type ErrorPage = @sendable (int) -> Response
 
 // What renders the responses the server makes itself for one request, given by `withErrorPage`:
@@ -415,10 +418,33 @@ rendered(page: ErrorPage, status: int) -> Response
   val r = page(status)
   Response(status, reasonPhrase(status), r.headers, r.body, r.streamed)
 
-// `page`'s rendering of `status` for the request read as `head`, as `rendered` makes it.
-private pageRendered(page: RequestErrorPage, head: ReadHead, status: int) -> Response
-  val r = page(status, asRead(head))
-  Response(status, reasonPhrase(status), r.headers, r.body, r.streamed)
+// The pages to render an error status by, in the order they are tried: `page` for the request read
+// as `head`, where there is one, then the server's `errors`.
+private pagesFor(page: Option[RequestErrorPage], head: Option[ReadHead], errors: ErrorPage) -> Vector[ErrorPage] =
+  (page, head) match
+    (Some(p), Some(h)) -> [status -> p(status, asRead(h)), errors]
+    _ -> [errors]
+
+// `status` rendered by the first of `pages` that neither traps nor answers what the server cannot
+// write, by `plainError` where each does. A page is a program's code and runs where the connection
+// still owes its client an answer, so each runs in an actor of its own, whose trap is reported and
+// ends nothing else. The actors are started by a thread of their own, so they are no children of the
+// connection's actor, which may be ending.
+private renderedApart(pages: Vector[ErrorPage], status: int) -> Decided
+  val answer: Atomic[Option[Decided]] = Atomic(None)
+  spawn(() ->
+    var i = 0
+    while i < pages.length && answer.load().isEmpty
+      actors.spawn(Rendering(pages(i), status, answer), onFailure = actors.Stop).ended().await()
+      i += 1).join()
+  answer.load().getOrElse(decidedOf(rendered(plainError, status)))
+
+// Renders `status` by `page` into `answer`.
+private actor Rendering(page: ErrorPage, status: int, answer: Atomic[Option[Decided]]) receives unit
+  answer.store(Some(decidedOf(rendered(page, status))))
+  stop()
+  receive
+    _ -> ()
 
 // What a request's failure observers are told: `reason`, the trap's message; `request`, the request
 // as the server read it, before any middleware changed it, with its method, target, headers, version
@@ -839,10 +865,10 @@ private class Watch(private val answering: Answering, private val key: ByteStrea
   // The error page in effect for the request, where one is.
   errorPage -> Option[RequestErrorPage] = page
 
-  // `status` rendered for the request by `page`, by the server's `errors` where it is `None`.
-  answer(page: Option[RequestErrorPage], status: int, errors: ErrorPage) -> Response = page match
-    Some(p) -> pageRendered(p, head(), status)
-    None -> rendered(errors, status)
+  // `status` rendered for the request by `page`, by the server's `errors` where it is `None` or
+  // traps.
+  answer(page: Option[RequestErrorPage], status: int, errors: ErrorPage) -> Response =
+    responseOf(renderedApart(pagesFor(page, Some(head()), errors), status))
 
   // Puts `next` in effect as the request's error page, none where it is `None`, and answers the one
   // that was.
@@ -884,26 +910,25 @@ private trapped(stream: ByteStream, answerable: bool, s: Settings)
     if answerable
       val answer = left.findLast(r -> r.page.isDefined) match
         Some(r) -> heldRendered(r, 500, s)
-        None -> rendered(s.errors, 500)
-      answered(stream, answer, s)
+        None -> renderedApart([s.errors], 500)
+      answered(stream, responseOf(answer), s)
     return
   val reason = actors.failure().getOrElse("the code serving the connection ended")
-  var last = decidedOf(rendered(s.errors, 500))
+  // What is sent, rendered by the server's `errors` only where no request's page or observers decide.
+  var last: Option[Decided] = None
   for r in left
-    val first = decidedOf(heldRendered(r, 500, s))
+    val first = heldRendered(r, 500, s)
     val decided = r.head match
       Some(head) if !r.observers.isEmpty -> observed(r.observers, head, reason, answerable, r.streaming, first)
       _ -> first
     if r.flight is Some(f) then _ = f.finish(if answerable then decided.status else 500)
-    if !r.observers.isEmpty || r.page.isDefined then last = decided
-  if answerable && written(stream, false, responseOf(last), false, "HTTP/1.1", s.writeTimeout, dated(s))
-    lingered(stream)
+    if !r.observers.isEmpty || r.page.isDefined then last = Some(decided)
+  if answerable then answered(stream, responseOf(last.getOrElse(renderedApart([s.errors], 500))), s)
 
 // `status` rendered for the held request `r` by the error page in effect for it, by the server's
-// `errors` where none is.
-private heldRendered(r: HeldRequest, status: int, s: Settings) -> Response = (r.page, r.head) match
-  (Some(page), Some(head)) -> pageRendered(page, head, status)
-  _ -> rendered(s.errors, status)
+// `errors` where none is or it traps.
+private heldRendered(r: HeldRequest, status: int, s: Settings) -> Decided =
+  renderedApart(pagesFor(r.page, r.head, s.errors), status)
 
 // The request read as `head`: its method, target, headers, version and `remote`, with no body, no
 // server and no values handed on with it.
@@ -1196,8 +1221,9 @@ private isWord(text: string, start: int, stop: int, word: string) -> bool
 // Answers `status` and closes the connection gently: the server's side is shut, then what the client
 // still sends is read and dropped for a moment, half a second in all, so the answer is not lost to a
 // reset and a client still trickling bytes does not hold the connection. The answer is rendered by
-// the server's `errors`.
-private refuse(stream: ByteStream, status: int, s: Settings) = answered(stream, rendered(s.errors, status), s)
+// the server's `errors`, by `plainError` where that traps.
+private refuse(stream: ByteStream, status: int, s: Settings) =
+  answered(stream, responseOf(renderedApart([s.errors], status)), s)
 
 // Answers `response`, an error status, and closes the connection gently, as `refuse` does.
 private answered(stream: ByteStream, response: Response, s: Settings)
