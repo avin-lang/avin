@@ -4368,8 +4368,8 @@ main()
 itself for an error status: `http.serve(…, errors)` every status of the table below, and a router a
 package provides its `404` and `405`. The status sent is the one given, whatever the page answered.
 `http.plainError`, the default, answers the status's reason phrase as plain text. A request may carry
-a page of its own, which renders in place of `errors` what the server answers for it once its handler
-runs (*A request's own error page*, below).
+a page of its own, a `RequestErrorPage` given the request too, which renders in place of `errors` what
+the server answers for it once its handler runs (*A request's own error page*, below).
 `http.rendered(page, status)` is that rendering, the page's headers and body under `status` and its
 reason phrase, for code that answers an error status of its own as the server does.
 
@@ -4430,7 +4430,7 @@ as it stood. A request that registers nothing, under a server keeping no metrics
 makes no allocation for them; a registration takes the server's lock once, and the request's
 answer once more.
 
-**A request's own error page.** `request.withErrorPage[T](page: ErrorPage, answer: () -> T) -> T`
+**A request's own error page.** `request.withErrorPage[T](page: RequestErrorPage, answer: () -> T) -> T`
 answers `answer()`, with `page` rendering the responses the server makes itself for that request
 while `answer` runs: the `500` of a trap in the handler chain, and the `413`, `408` or `400` that
 answers a streamed body whose read failed while it ran. A framework gives each part of its tree an
@@ -4439,8 +4439,21 @@ it, the middleware inside it included, which traps before any handler of its own
 
 ```text
 api(next: Handler) -> Handler = request ->
-  request.withErrorPage(status -> Response.json(status, s"{\"status\": $status}"), () -> next(request))
+  request.withErrorPage(
+    (status, r) -> Response.json(status, s"{\"status\": $status, \"path\": \"${r.path}\"}"),
+    () -> next(request)
+  )
 ```
+
+`type RequestErrorPage = @sendable (int, ServerRequest) -> Response` is given the status and the
+request: the request as the server read it, as a failure observer is shown it, with its method,
+target, headers, version and `remote`, and without its body, its server or the values handed on with
+it, so a page made from a copy (`routed`, `withValue`) sees no route, params or values. The page is
+given the request rather than capturing it, and is `@sendable` as `errors` is, because the `500` of a
+trap is rendered after the code serving the connection has ended, from what the server holds for the
+request where the code of every connection can reach it. So a page may capture what is sendable
+around it (a `val` the handler read of the request, an `Atomic`), and the compiler refuses one that
+captures the request, a `var` or anything else not made to be shared between threads.
 
 The page is in effect for the extent of the call. Calls nest, the innermost running winning, and the
 page in effect before is back once `answer` returns, so a trap after it, in a middleware outside, is

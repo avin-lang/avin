@@ -16077,7 +16077,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   operator method with `@precedence` must rename it.
 
 - Proposed 2026-12-13 (branch `request-error-page`): **a request carries its own error page for the
-  extent of a call: `request.withErrorPage[T](page: ErrorPage, answer: () -> T) -> T`.** Asked for by
+  extent of a call: `request.withErrorPage[T](page: RequestErrorPage, answer: () -> T) -> T`.** Asked for by
   turbine, which gives each router subtree its own error format: a middleware inside a subtree that
   traps before its handler got the server's `500`, rendered by the server-wide `errors` (the root's
   format), since nothing turbine registers ran first. While `answer` runs, `page` renders what the
@@ -16108,6 +16108,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - The page runs in the failed hook as the server's `errors` always has, with no actor around it.
     So a page that traps there is no more contained than a trapping `errors`. Review with the user:
     whether page rendering should run in an actor as observers do.
+  - **The page is given the request; it does not capture it** (branch `error-page-capture`, asked
+    for by turbine, whose page could not read `request.path`: a `@sendable (int) -> Response` that
+    captures the `ServerRequest` is refused, the request not being sendable). The per-request type
+    is `RequestErrorPage = @sendable (int, ServerRequest) -> Response`, and the method takes it;
+    `errors` keeps `ErrorPage`. The request given is the one the server read (method, target,
+    headers, version, `remote`; no body, server or values), as a failure observer's
+    `RequestFailure.request` is, on every path: the trap's `500`, a body's `413`/`408`/`400`.
+    Reason: a non-sendable page capturing the request was weighed first and refused, because not
+    every render stays on the request's thread within its handling. The body's failure (`refuse`
+    after the handler returns, rendered from the `BodySource`) does, on the connection's actor. The
+    trap's `500` does not: the trap ends the handling, and the page is rendered in the connection
+    actor's `stopping` block from the server-wide `Answering` table, a `Mutex` every connection's
+    code reaches, keyed by the connection's hash, so two connections sharing a hash render each
+    other's pages on the failing one's thread. Holding a non-sendable page there is unsound.
+    Alternatives weighed: keeping `ErrorPage` and rendering a trap's `500` by `errors` alone
+    (drops what the decision is for); the request as the handler last held it (not reachable from
+    the failed hook, and not sendable). The cost: a page sees no route, params or values a copy
+    added, and a call holds the request's head in the table beside the page. Review with the user:
+    whether the given request should carry the values handed on with it, which would need them
+    sendable (they are, by `withValue`'s bound) and held with the page.
   Found while building it, in train-0054's merge of `http-alloc` with `request-failed`, and fixed
   here: a request with no body was its head without the connection's values, so `onFailed` on any
   bodiless request (every GET) registered nothing, and `tests/run/http_request_failed.avin` failed.
