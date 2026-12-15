@@ -40,7 +40,7 @@ class Avin < Formula
   # members of a process group and the children of a process from Sysl 0.9.10. The runtime's
   # package is built with Sysl 0.20.1 and names that release (Sysl 0.20 changed what code written
   # for 0.19 may say: `to_string` needs `Display`, `print` has no newline, `Cli` is `Options`); the
-  # collector it links is gc 0.5.0.
+  # collector it links is gc 0.6.0.
   # A dependency cannot name a least version, so it is checked here.
   MINIMUM_SYSL = "0.20.1".freeze
 

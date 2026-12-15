@@ -285,6 +285,28 @@ detach_retires_the_carrier()
     assert_eq(gc.chunks_out(&space), 0usize)
     assert(carriers == null)
 
+@test("the program's allocation counts every carrier's, a detached one's kept, each object's size once")
+allocation_counted_everywhere()
+    val before = allocated_everywhere()
+    attach(&first)
+    attach(&second)
+    _ = allocate(&first, &small)
+    _ = allocate(&second, &small)
+    _ = allocate(&second, &small)
+    assert_eq(allocated_everywhere() - before, 3 * small.size)
+    assert_eq(first.carrier.allocated, small.size)
+    assert_eq(second.carrier.allocated, 2 * small.size)
+    // A detached thread's allocation stays counted, and its carrier is no longer listed.
+    detach(&second)
+    assert_eq(allocated_everywhere() - before, 3 * small.size)
+    _ = allocate_sized(&first, &small, 100)
+    assert_eq(allocated_everywhere() - before, 3 * small.size + 100)
+    // An object too large for a chunk counts as well.
+    _ = allocate_sized(&first, &small, gc.CHUNK_OBJECT_MAX + 8)
+    assert_eq(allocated_everywhere() - before, 3 * small.size + 108 + gc.CHUNK_OBJECT_MAX)
+    reset()
+    assert_eq(allocated_everywhere() - before, 3 * small.size + 108 + gc.CHUNK_OBJECT_MAX)
+
 @test("a context attached again gets a fresh carrier, which claims a fresh chunk")
 reattaching_makes_a_fresh_carrier()
     attach(&first)
@@ -333,15 +355,20 @@ private const MiB: usize = 1048576
 private var garbage: Descriptor = descriptor(2, 1008, 0)
 
 // How many collections allocating `made` bytes of short-lived objects runs, with `kept` bytes held
-// live in one object and the heap paced at `share` percent. Each object is 1 KiB with its header.
-private collections_making(kept: usize, share: usize, made: usize) -> usize
+// live in one object and the heap paced at `pace` percent of what is live, collections held to
+// `time_share` percent of the time (0: by the percentage alone). Each object is 1 KiB with its
+// header.
+private collections_making(kept: usize, pace: usize, made: usize, time_share: usize = 0) -> usize
     attach(&first)
-    percent = share
+    percent = pace
+    val was = share
+    share = time_share
     if kept > 0
         a.slot = allocate_sized(&first, &small, kept)
         a.frame.prev = first.top
         first.top = &a.frame
     collect_now()
+    collected_at = now_micros()
     val before = collections
     var bytes = 0usize
     while bytes < made
@@ -349,6 +376,7 @@ private collections_making(kept: usize, share: usize, made: usize) -> usize
         bytes += 1024
     val ran = collections - before
     percent = DefaultPercent
+    share = was
     reset()
     collect_now()
     ran
@@ -376,6 +404,137 @@ budget_does_not_overflow()
     val most = 1usize << 40
     assert_eq(budget_for(most, MostPercent), most * 1000)
     assert_eq(budget_for(most + 99, MostPercent), most * 1000 + 99000)
+
+@test("the time share is a percentage below 100, 5 by default, and 0 or 100 and more turn it off")
+share_setting_parses()
+    assert_eq(gc_share_of(None), DefaultShare)
+    assert_eq(DefaultShare, 5usize)
+    assert_eq(gc_share_of(Some("10")), 10usize)
+    assert_eq(gc_share_of(Some("1")), 1usize)
+    assert_eq(gc_share_of(Some("99")), 99usize)
+    assert_eq(gc_share_of(Some("0")), 0usize)
+    assert_eq(gc_share_of(Some("100")), 0usize)
+    assert_eq(gc_share_of(Some("250")), 0usize)
+    assert_eq(gc_share_of(Some("")), DefaultShare)
+    assert_eq(gc_share_of(Some("five")), DefaultShare)
+
+@test("the paced budget is the last allocation rate kept up for the time that holds collections to the share")
+paced_budget_follows_rate_and_cost()
+    // 100 MB in a second, a 10 ms collection, 5 percent: 190 ms more of allocation, 19 MB.
+    assert_eq(paced_budget(100000000, 1000000, 10000, 5), 19000000usize)
+    // At 2 percent: 10 ms × 98 / 2 = 490 ms, 49 MB.
+    assert_eq(paced_budget(100000000, 1000000, 10000, 2), 49000000usize)
+    // A collection twice as long, or a rate twice as fast, doubles it.
+    assert_eq(paced_budget(100000000, 1000000, 20000, 5), 38000000usize)
+    assert_eq(paced_budget(200000000, 1000000, 10000, 5), 38000000usize)
+    // At 50 percent the wait is as long as the collection.
+    assert_eq(paced_budget(100000000, 1000000, 10000, 50), 1000000usize)
+
+@test("there is no paced budget with no share, no span before the collection or no cost")
+paced_budget_needs_something_to_go_by()
+    assert_eq(paced_budget(100000000, 1000000, 10000, 0), 0usize)
+    assert_eq(paced_budget(100000000, 1000000, 10000, 100), 0usize)
+    assert_eq(paced_budget(100000000, 0, 10000, 5), 0usize)
+    assert_eq(paced_budget(100000000, -5, 10000, 5), 0usize)
+    assert_eq(paced_budget(100000000, 1000000, 0, 5), 0usize)
+    assert_eq(paced_budget(0, 1000000, 10000, 5), 0usize)
+
+@test("a paced budget past what the heap could hold is the heap's size, never an overflow")
+paced_budget_does_not_overflow()
+    assert_eq(paced_budget(1usize << 62, 1, 1000000000, 1), block.len)
+
+@test("the budget after a collection is the percentage's, raised by the pacing to at most eight times the percentage of what is live and half the room left")
+budget_after_raises_within_bounds()
+    val limit = 1usize << 33
+    val m = 100000000usize
+    // A paced budget below the percentage's leaves the percentage's.
+    assert_eq(budget_after(m, m, 100, 50000000, limit), m)
+    assert_eq(budget_after(0, 0, 100, 0, limit), Floor)
+    // Above it, the paced budget.
+    assert_eq(budget_after(m, m, 100, 300000000, limit), 300000000usize)
+    // At most MostRaise times the percentage of what is live.
+    assert_eq(budget_after(m, m, 100, 5000000000, limit), 800000000usize)
+    assert_eq(budget_after(m, m, 200, 5000000000, limit), 1600000000usize)
+    assert_eq(budget_after(m, m, 50, 5000000000, limit), 400000000usize)
+    // At most half the room the heap has left past what is live, never below the percentage's.
+    assert_eq(budget_after(m, m, 100, 500000000, 700000000), 300000000usize)
+    assert_eq(budget_after(m, m, 100, 500000000, 250000000), m)
+    assert_eq(budget_after(m, m, 100, 500000000, 50000000), m)
+    // A ceiling past the heap's size is the heap's size, then half the room left.
+    assert_eq(budget_after(1024 * MiB, 1024 * MiB, 100, 1usize << 40, 4096 * MiB), 1536 * MiB)
+
+@test("a heap holding little is not raised: below the floor's eighth live, the floor stays the budget")
+budget_after_leaves_small_heaps_at_the_floor()
+    val limit = 1usize << 33
+    assert_eq(budget_after(0, 0, 100, 20000000, limit), Floor)
+    assert_eq(budget_after(0, 0, 100, 1usize << 32, limit), Floor)
+    assert_eq(budget_after(16384, 16384, 100, 20000000, limit), Floor)
+    assert_eq(budget_after(Floor / MostRaise, Floor / MostRaise, 100, 1usize << 32, limit), Floor)
+    // Just past it, raised to eight times what is live.
+    assert_eq(budget_after(2 * MiB, 2 * MiB, 100, 1usize << 32, limit), 16 * MiB)
+    // A smaller percentage needs more live data before any raise.
+    assert_eq(budget_after(2 * MiB, 2 * MiB, 50, 1usize << 32, limit), Floor)
+
+@test("live data has settled when it is at most a quarter above what the collection before left")
+live_settled_within_a_quarter()
+    assert(live_settled(0, 0))
+    assert(!live_settled(1, 0))
+    assert(live_settled(5, 4))
+    assert(!live_settled(6, 4))
+    assert(live_settled(100 * MiB, 80 * MiB))
+    assert(!live_settled(100 * MiB + 1, 80 * MiB))
+    // Falling is settled, however far.
+    assert(live_settled(MiB, 100 * MiB))
+    assert(live_settled(0, 100 * MiB))
+    assert(live_settled(1usize << 62, 1usize << 62))
+
+@test("a heap still growing is not raised, and once it settles it is")
+budget_after_waits_for_growth_to_stop()
+    val limit = 1usize << 33
+    val m = 100000000usize
+    assert_eq(budget_after(m, 50000000, 100, 300000000, limit), m)
+    assert_eq(budget_after(m, 0, 100, 300000000, limit), m)
+    assert_eq(budget_after(m, 79999999, 100, 300000000, limit), m)
+    assert_eq(budget_after(m, 80000000, 100, 300000000, limit), 300000000usize)
+    assert_eq(budget_after(m, m, 100, 300000000, limit), 300000000usize)
+
+@test("a heap whose live data falls loses its raise with it: the ceiling is eight times what is left")
+budget_after_falls_with_live_data()
+    val limit = 1usize << 33
+    // A heap raised to 800 MB over 100 MB live keeps 80 MB of budget over 10 MB, and the floor over 1 MB.
+    assert_eq(budget_after(100000000, 100000000, 100, 1usize << 32, limit), 800000000usize)
+    assert_eq(budget_after(10000000, 100000000, 100, 1usize << 32, limit), 80000000usize)
+    assert_eq(budget_after(MiB, 100000000, 100, 1usize << 32, limit), Floor)
+
+@test("a raised budget keeps a dropped burst's pages, and the percentage's budget after the drop gives them back")
+dropped_burst_released_after_the_raise_falls()
+    last_release = -1
+    attach(&first)
+    val was = releasing
+    releasing = false
+    collect_now()
+    releasing = was
+    budget = 1usize << 40
+    for _ in 0..<1024
+        val p = allocate_sized(&first, &garbage, Block)
+        p[0] = 0xffu8
+    // Raised over 32 MiB live as it was before the drop, the budget is past the reach: nothing goes.
+    budget = budget_after(32 * MiB, 32 * MiB, 100, 1usize << 40, block.len)
+    assert_eq(budget, 256 * MiB)
+    val before = released_heap_bytes()
+    collect_now()
+    assert_eq(released_heap_bytes(), before)
+    assert(last_release < 0)
+    // The collection found almost nothing live, so the budget after it is the floor's, and the next
+    // collection gives the burst's pages back.
+    budget = budget_after(settled, 32 * MiB, 100, 1usize << 40, block.len)
+    assert_eq(budget, Floor)
+    collect_now()
+    assert(released_heap_bytes() - before >= 1000 * Block)
+    assert(gc.used(&space) < 8 * MiB)
+    reset()
+    collect_now()
+    last_release = -1
 
 @test("a setting is its decimal digits; empty, anything else or more than 15 digits is the default")
 settings_parse()
@@ -435,6 +594,21 @@ percent_scales_collections()
     assert_eq(collections_making(16 * MiB, 50, 60 * MiB), 7usize)
     assert_eq(collections_making(16 * MiB, 0, 60 * MiB), 7usize)
     assert_eq(collections_making(0, 1000, 60 * MiB), 7usize)
+
+@test("collections held to a share of the time come less often than the percentage alone would have them, and as often for a heap holding next to nothing")
+time_share_raises_the_budget()
+    // Allocating 8 MiB of small objects takes far less than 99 times as long as collecting a heap
+    // of them, so at 1 percent every budget after the first collection over 4 MiB kept is raised as
+    // far as it goes, 32 MiB.
+    val alone = collections_making(4 * MiB, 100, 60 * MiB)
+    val paced = collections_making(4 * MiB, 100, 60 * MiB, 1)
+    assert_eq(alone, 7usize)
+    assert(paced < alone)
+    assert(paced >= 1)
+    // A heap holding next to nothing is not raised: it collects as often as by the percentage.
+    assert_eq(collections_making(0, 100, 60 * MiB, 1), 7usize)
+    // A share of 0 is the percentage alone.
+    assert_eq(collections_making(MiB, 100, 60 * MiB, 0), 7usize)
 
 @test("objects kept across collections paced by any percentage survive them, and the rest do not")
 pacing_keeps_what_is_live()
@@ -557,6 +731,9 @@ release_waits_out_the_interval()
 steady_allocation_releases_nothing()
     last_release = -1
     attach(&first)
+    // Paced by the percentage alone, so the budget is the floor's and the collections are counted.
+    val was = share
+    share = 0
     collect_now()
     collect_now()
     last_release = -1
@@ -566,6 +743,7 @@ steady_allocation_releases_nothing()
         _ = allocate(&first, &garbage)
     assert(collections - ran >= 4)
     assert_eq(released_heap_bytes(), before)
+    share = was
     reset()
     collect_now()
     last_release = -1
