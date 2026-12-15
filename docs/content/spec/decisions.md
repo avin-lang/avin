@@ -16056,6 +16056,28 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-15 (built on branch `streamed-bodies`;
+  [streamed responses](/spec/system-library/#http-server)): **the code writing a streamed response ends
+  it as broken with `BodyWriter.abort(reason)`.** A copy whose source failed could only return, and the
+  server then wrote the last chunk, so the client took the part for the whole.
+  *The server then* writes nothing more, closes the connection, and over TLS withholds the closing
+  notice, as it does after a trap. A body left short of its length, one a wrapping writer failed, and one
+  a stopping server refused a write of are broken in the same way; the last used to get its last chunk.
+  *One state a body*, shared by the writers `through` makes, the first reason standing: an `abort` on the
+  inner writer reaches the connection, and the compressing middleware's final flush is refused with no
+  change to the middleware.
+  *It counts as a trap in the streaming code does*: failure observers run with the reason, and metrics
+  count a `500`. A client that went first, or a server that stopped it, is neither. Rejected: counting
+  the status the head said (a proxy whose every upstream breaks off would show only `200`s); a metric of
+  its own (a second place to look for failed requests).
+  *The client reads such a body strictly*: over TLS a body ended by the connection's close needs the
+  closing notice (RFC 9112 section 9.8), by the new `TlsStream.peerFinished`, or it is `Malformed`.
+  *Rejected for the API*: `write` functions answering a `Result` (every streaming handler changes, and
+  `io.copy`'s answer would have to be mapped anyway); trapping (reported as a bug, and an upstream that
+  breaks off is not one); `finish(whole: bool)` (forgetting it must mean whole, so it says nothing
+  `abort` does not); resetting the TCP connection, which would show an HTTP/1.0 client over plain TCP the
+  cut too (it needs `SO_LINGER`, which Sysl's sockets do not offer, and it can destroy bytes already
+  sent and not yet read). Review with the user: an HTTP/1.0 client over plain TCP still cannot tell.
 - Proposed 2026-12-15 (built on branch `certificates`;
   [certificates](/spec/system-library/#avin-crypto-x509), [a key as JSON](/spec/system-library/#a-key-as-json)):
   **the library makes certificate requests and self-signed certificates, reads certificates, and gives a

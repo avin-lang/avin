@@ -446,14 +446,16 @@ private actor Rendering(page: ErrorPage, status: int, answer: Atomic[Option[Deci
   receive
     _ -> ()
 
-// What a request's failure observers are told: `reason`, the trap's message; `request`, the request
+// What a request's failure observers are told: `reason`, the trap's message, or why a streamed body was
+// ended as broken (the reason `BodyWriter.abort` was given, a writer it was wrapped in failing, or its
+// being short of its length); `request`, the request
 // as the server read it, before any middleware changed it, with its method, target, headers, version
 // and `remote` and without its body, its server or the values handed on with it; whether the
-// connection is `answerable`; and whether the trap came while the response was `streaming`. A
+// connection is `answerable`; and whether the failure came while the response was `streaming`. A
 // connection is not answerable where the response's head was already sent, the trap coming while
 // its body was streamed, and on a TLS connection, whose TLS ended with the code that trapped: the
 // observers run all the same, so what they count and log is right, and the response they answer is
-// not sent. A trap while streaming comes after the handler chain returned its response, so the
+// not sent. A failure while streaming comes after the handler chain returned its response, so the
 // chain's deferred statements have run by then: an observer that does what a `defer` does skips it
 // there.
 class RequestFailure(val reason: string, val request: ServerRequest, val answerable: bool, val streaming: bool)
@@ -567,7 +569,8 @@ serve(
     None -> TcpServer.start(
       host,
       port,
-      (stream, server) -> converse(stream, server, handler, s, stream),
+      (stream, server) ->
+        _ = converse(stream, server, handler, s, stream),
       maxConnections,
       listen = listen,
       failed = stream -> trapped(stream, !s.streaming.release(stream), s)
@@ -622,7 +625,8 @@ serveUnix(
   )
   TcpServer.startUnix(
     path,
-    (stream, server) -> converse(stream, server, handler, s, stream),
+    (stream, server) ->
+      _ = converse(stream, server, handler, s, stream),
     maxConnections,
     backlog = backlog,
     replacing = replacing,
@@ -686,9 +690,10 @@ private secured(
   if tcp.setTimeout(s.readTimeout).isErr then return
   TlsStream.server(tcp, forHttp(identity), handshake) match
     Ok(stream) ->
-      if stream.protocol != Some(AcmeChallenge) then converse(stream, server, handler, s, tcp, false)
-      // The conversation is over; a close notice the client never reads changes nothing.
-      _ = stream.close()
+      // The conversation is over; a close notice the client never reads changes nothing. After a body
+      // ended as broken there is none, the TCP connection's end telling the client TLS was cut off.
+      if stream.protocol == Some(AcmeChallenge) || converse(stream, server, handler, s, tcp, false)
+        _ = stream.close()
     Err(_) -> ()
 
 // The protocol of a connection made only to see the certificate that answers an ACME challenge.
@@ -924,6 +929,17 @@ private class Watch(private val answering: Answering, private val key: ByteStrea
 // there were none, and counted as the request's answer, a `500` otherwise.
 private trapped(stream: ByteStream, answerable: bool, s: Settings)
   val left = s.answering.abandon(stream)
+  requestsFailed(left, actors.failure().getOrElse("the code serving the connection ended"), stream, answerable, s)
+
+// The requests `left` that the connection `stream` was answering failed for `reason`, the code serving
+// them having trapped or ended a response's body as broken: what `trapped` does for them.
+private requestsFailed(
+    left: Vector[HeldRequest],
+    reason: string,
+    stream: ByteStream,
+    answerable: bool,
+    s: Settings
+)
   if left.forall(r -> r.observers.isEmpty)
     for r in left
       if r.flight is Some(f) then _ = f.finish(500)
@@ -933,7 +949,6 @@ private trapped(stream: ByteStream, answerable: bool, s: Settings)
         None -> renderedApart([s.errors], 500)
       answered(stream, responseOf(answer), s)
     return
-  val reason = actors.failure().getOrElse("the code serving the connection ended")
   // What is sent, rendered by the server's `errors` only where no request's page or observers decide.
   var last: Option[Decided] = None
   for r in left
@@ -1074,6 +1089,8 @@ private data Refusal
 // or it waits for a request longer than its limit. Where `marks`, a connection streaming a response
 // is held in `s.streaming` while it does. Where the server keeps metrics, each request read is in
 // flight until its response is written, and so long its failure observers are held, both under `key`.
+// Answers false where the last response's streamed body was ended as broken, so the connection is to
+// end without a word that could pass for the body's end.
 private converse(
     stream: ByteStream,
     server: TcpServer,
@@ -1081,7 +1098,7 @@ private converse(
     s: Settings,
     key: ByteStream,
     marks: bool = true
-)
+) -> bool
   val input = Incoming(stream)
   val watch = Watch(s.answering, key)
   val carried: Vector[Any] = [watch]
@@ -1097,18 +1114,18 @@ private converse(
     first = false
     val (request, source) = readRequest(input, stream, server, s, watch, carried) match
       Ok(r) -> r
-      Err(Quietly) -> return
+      Err(Quietly) -> return true
       Err(Answer(status)) ->
         if s.metrics is Some(m) then m.rejected(status)
         refuse(stream, status, s)
-        return
+        return true
     watch.begin(request)
     val flight = s.metrics.map(m -> m.started(request.method))
     if flight is Some(f) then watch.fly(f)
     if server.isStopping()
       landed(flight, watch, 503)
       refuse(stream, 503, s)
-      return
+      return true
     val response = handler(request)
     // A streamed body that failed is answered as a buffered one is, in place of the handler's answer,
     // rendered by the error page in effect where its read failed.
@@ -1117,20 +1134,20 @@ private converse(
         Some(Answer(status)) ->
           landed(flight, watch, status)
           answered(stream, watch.answer(b.page, status, s.errors), s)
-          return
+          return true
         Some(Quietly) ->
           // The body broke off, so no answer can be read: counted as the client's fault.
           landed(flight, watch, 400)
-          return
+          return true
         None -> ()
     if response.upgraded is Some(upgrade)
       // The bytes after the request are its body's, not the other protocol's.
       if source.exists(b -> !b.ended)
         landed(flight, watch, 400)
-        return
+        return true
       landed(flight, watch, 101)
       upgradedOut(stream, server, response, upgrade, input.rest(), s, marks)
-      return
+      return true
     // Whether the body has been read to its end, so what follows on the connection is a request.
     val whole = source match
       None -> true
@@ -1142,7 +1159,7 @@ private converse(
       Some(body) ->
         if marks then s.streaming.hold(stream)
         watch.streams()
-        val going = streamedOut(
+        val sent = streamedOut(
           stream,
           server,
           headOnly,
@@ -1154,13 +1171,19 @@ private converse(
           dated(s)
         )
         if marks then _ = s.streaming.release(stream)
-        going
+        sent match
+          Ok(going) -> going
+          Err(why) ->
+            if why is Failed(reason) then requestsFailed(s.answering.abandon(key), reason, stream, false, s)
+            landed(flight, watch, response.status)
+            return false
     landed(flight, watch, response.status)
     if !kept
       // A body left unread is still arriving; the connection is shut gently, so the answer is not
       // lost to a reset.
       if !whole && source.forall(b -> b.refusal.isEmpty) then lingered(stream)
-      return
+      return true
+  true
 
 // The request is answered `status`: what `watch` held for it is let go, its failure observers among
 // it, and where the server keeps metrics the request `flight` is is counted.
@@ -1295,7 +1318,8 @@ private written(
 // The largest body `written` sends in the same array as the head.
 private val InlineBody = 16384
 
-// Writes a streamed response and answers whether the connection may carry another request. Its head
+// Writes a streamed response and answers whether the connection may carry another request, or why its
+// body was ended as broken, the connection then good for nothing. Its head
 // is sent first, saying `Content-Length` where the length is known, else `Transfer-Encoding:
 // chunked`, or, to an HTTP/1.0 client, neither, the connection's end ending the body. Then `body`
 // writes the body through a `BodyWriter`, unless the request is `HEAD` or the status `204` or
@@ -1310,7 +1334,7 @@ private streamedOut(
     version: string,
     limit: Duration,
     date: Option[string]
-) -> bool
+) -> Result[bool, Break]
   val bodiless = response.status == 204 || response.status == 304
   val framing = body.length match
     Some(n) -> Sized(n)
@@ -1322,11 +1346,13 @@ private streamedOut(
   val chunked = !bodiless && framing == Chunked
   if !(
     stream.setTimeout(limit).isOk && stream.write(laidOut(response, length, chunked, going, version, date, 0)).isOk
-  ) then return false
-  if headOnly || bodiless then return going
+  ) then return Err(Gone)
+  if headOnly || bodiless then return Ok(going)
   val writer = BodyWriter(Wire(stream), Some(server), framing, limit)
   body.write(writer)
-  writer.finish() && going
+  writer.ended() match
+    Some(why) -> Err(why)
+    None -> Ok(going && !server.isStopping())
 
 // The status line and headers of `response`, then the first `sent` bytes of its body, in one array
 // made at its exact length. The head says `Content-Length: length` where `length` is not negative,

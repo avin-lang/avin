@@ -377,7 +377,8 @@ class StreamedResponse(
 // The body of a response as it arrives, a `Reader`: each `read` answers what has come of it, up to
 // what is asked for, and an empty array once it has ended, its end found by its `Content-Length`,
 // its last chunk, or the connection's close. A body that breaks off, or whose chunks are not
-// HTTP's, answers an `Err`, and so does every read after it. A body the client asked to have
+// HTTP's, answers an `Err`, and so does every read after it; over TLS a body ended by the
+// connection's close has broken off where TLS was not closed first. A body the client asked to have
 // compressed and the server sent as `gzip`, `x-gzip` or `deflate` is read decompressed, within the
 // request's `decoding` limit; one that is corrupt, ends early or passes the limit answers an `Err`,
 // `Decoding` from `readAll`.
@@ -525,7 +526,9 @@ private class BodyWire(private val conn: Conn, private val framing: Framing, pri
 
   private closing(max: int) -> Result[Array[byte], HttpError]
     val part = conn.read(max)?
-    if part.length == 0 then done = true
+    if part.length == 0
+      if conn.wasCutOff then return Err(Malformed("the connection was cut off before TLS closed, in a body it ends"))
+      done = true
     Ok(part)
 
 // Whether the client asks for a compressed response to `request` and decompresses it: its `decoding`
@@ -991,6 +994,12 @@ private class Conn(val stream: ByteStream, val key: string, val born: Duration):
 
   // Whether bytes have come that no exchange has taken.
   pending -> bool = at < ahead.length
+
+  // Whether the connection, read to its end, ended without TLS's closing notice, so that the peer may
+  // have had more to send (RFC 9112 section 9.8). A connection without TLS cannot say.
+  wasCutOff -> bool = stream match
+    s: TlsStream -> !s.peerFinished
+    _ -> false
 
   // Whether the connection, kept without a request, has something to read: the server has closed it,
   // or sent what no request asked for, either way leaving it no good.

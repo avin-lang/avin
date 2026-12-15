@@ -1,0 +1,251 @@
+// expect: exit 0
+// stderr: actor numbers vary
+// A streamed response ended as broken, seen as bytes on the wire and by the client: `abort` after
+// part of a chunked body, a sized one and one ended by the connection's end; a sized body left short;
+// `abort` before anything is written, twice, after a write and through an `EventWriter`; a write after
+// it refused; through a middleware's wrapped writer, whose transform still holds bytes, and a
+// transform that fails; a trap. Each ends its connection with no last chunk and no second request
+// answered on it, the client answering an error, over TCP and TLS, where the connection ends without
+// TLS's closing notice. What its failure observers and metrics are told, and what they are not where
+// the client had gone or the body was whole. A body a stopping server refused a write of is broken too.
+import avin.fs
+import avin.io
+import avin.io.{ByteWriter, IoError, Reader}
+import avin.net.{TcpListener, TcpServer, TcpStream}
+import avin.net.http
+import avin.net.http.{BodyWriter, Client, Handler, Request, Response, ServerMetrics, ServerRequest, StreamedBody}
+import avin.net.tls.{TlsClient, TlsServer, TlsStream}
+import avin.threads.{Atomic, Channel, Promise, sleep, spawn}
+import avin.time
+import avin.time.millis
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+identity() -> TlsServer = TlsServer.of(fixture("localhost.pem"), fixture("localhost.key")) match
+  Ok(s) -> s
+  Err(e) -> fail(e.message)
+
+trusting() -> TlsClient = TlsClient().trust(fixture("ca.pem"))
+
+// Gives `part` and then fails, as an upstream that breaks off does.
+class Breaking(): Reader
+  private var given = false
+
+  override read(max: int) -> Result[Array[byte], IoError]
+    if given then return Err(IoError(io.Other("the upstream broke off"), "read", "the source"))
+    given = true
+    Ok("part".utf8)
+
+// Holds back each write until the next, as a compressing writer holds its window.
+class Holding(out: ByteWriter): ByteWriter
+  private var held = Array.empty[byte]()
+
+  override write(bytes: Array[byte]) -> Result[unit, IoError]
+    val before = held
+    held = bytes
+    if before.length == 0 then Ok(()) else out.write(before)
+
+  finish() -> Result[unit, IoError] = out.write(held)
+
+// A writer that takes nothing.
+class Refusing(): ByteWriter
+  override write(bytes: Array[byte]) -> Result[unit, IoError] = Err(IoError(io.Other("no room in the transform")))
+
+// What a program copying a body writes: the copy, and the body ended as broken where it fails.
+relayed(w: BodyWriter)
+  if io.copy(Breaking(), w) is Err(e) then w.abort(e.message)
+
+wrapped(response: Response, flushed: Atomic[string]) -> Response = response.streamed match
+  Some(body) -> Response(
+    response.status,
+    response.reason,
+    response.headers,
+    response.body,
+    Some(StreamedBody(None, out ->
+      val holding = Holding(out)
+      body.write(out.through(holding))
+      flushed.store(holding.finish() match
+        Ok(_) -> "flushed"
+        Err(e) -> e.message)))
+  )
+  None -> response
+
+app(notes: Atomic[Vector[string]], flushed: Atomic[string], request: ServerRequest) -> Response = request.path match
+  "/chunked" -> Response.stream(200, "text/plain", relayed)
+  "/sized" -> Response.stream(200, "text/plain", 10, relayed)
+  "/short" -> Response.stream(200, "text/plain", 10, w -> _ = w.write("part"))
+  "/full" -> Response.stream(200, "text/plain", 4, relayed)
+  "/first" -> Response.stream(200, "text/plain", w -> w.abort())
+  "/after" -> Response.stream(200, "text/plain", w ->
+    _ = w.write("one")
+    w.abort("first reason")
+    w.abort("second reason")
+    notes.update(v -> v :+ s"${w.write("two")} ${w.write("")} ${w.isStopping()}"))
+  "/events" -> Response.events(es ->
+    _ = es.send("one")
+    es.abort("no more events"))
+  "/wrapped" -> wrapped(Response.stream(200, "text/plain", relayed), flushed)
+  "/wrapped-whole" -> wrapped(Response.stream(200, "text/plain", w -> _ = w.write("whole")), flushed)
+  "/refusing" -> Response.stream(200, "text/plain", out ->
+    val w = out.through(Refusing())
+    _ = w.write("x")
+    notes.update(v -> v :+ s"${out.write("y")}"))
+  "/trap" -> Response.stream(200, "text/plain", w ->
+    _ = w.write("part")
+    fail("the copy gave up"))
+  "/head" -> Response.stream(200, "text/plain", relayed)
+  _ -> Response.stream(200, "text/plain", w -> _ = w.write("whole"))
+
+observed(notes: Atomic[Vector[string]], next: Handler) -> Handler = request ->
+  request.onFailed((failure, response) ->
+    notes.update(v ->
+      v :+ s"${failure.request.path} failed: ${failure.reason.split(" at ")(0)}, answerable ${failure.answerable}, streaming ${failure.streaming}")
+    response)
+  next(request)
+
+shown(bytes: Array[byte]) -> string = string.fromUtf8Lossy(bytes).replace("\r\n", "|").replace("\n", "/")
+
+taken(notes: Atomic[Vector[string]]) -> string = notes.swap(Vector.empty[string]()).mkString("; ")
+
+// The request for `path`, with another after it that a connection kept alive would answer.
+asking(path: string, version: string) -> string =
+  s"GET $path HTTP/$version\r\nHost: t\r\n\r\n" + (
+    if version == "1.1" then "GET /whole HTTP/1.1\r\nHost: t\r\n\r\n" else ""
+  )
+
+raw(port: int, path: string, version: string = "1.1") -> string
+  val c = ok(TcpStream.connect("127.0.0.1", port))
+  defer c.close()
+  ok(c.setTimeout(time.seconds(10)))
+  ok(c.writeText(asking(path, version)))
+  shown(ok(c.readAll()))
+
+rawTls(port: int, path: string, version: string = "1.1") -> string
+  val c = TlsStream.connect("localhost", port, trusting()) match
+    Ok(c) -> c
+    Err(e) -> fail(e.message)
+  defer c.close()
+  ok(c.setTimeout(time.seconds(10)))
+  ok(c.writeText(asking(path, version)))
+  val all = ok(c.readAll())
+  s"${shown(all)} finished ${c.peerFinished}"
+
+read(client: Client, request: Request) -> string = client.send(request) match
+  Ok(r) -> s"${r.status} ${r.text}"
+  Err(e) -> e.message
+
+// A server of one answer, with no length, closed as `close` closes it.
+endless(close: bool) -> int
+  val listener = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = listener.port()
+  _ = spawn(() ->
+    val tcp = ok(listener.accept())
+    TlsStream.server(tcp, identity()) match
+      Ok(c) ->
+        while !ok(c.readLine()).getOrElse("").isEmpty do ()
+        ok(c.writeText("HTTP/1.1 200 OK\r\n\r\npart"))
+        if close then _ = c.close() else _ = tcp.close()
+      Err(e) -> println(e.message)
+    _ = listener.close())
+  port
+
+waitFor(what: () -> bool)
+  var turns = 0
+  while !what() && turns < 500
+    sleep(millis(10))
+    turns += 1
+
+main()
+  val notes = Atomic(Vector.empty[string]())
+  val flushed = Atomic("")
+  val handler = observed(notes, r -> app(notes, flushed, r))
+  val metrics = ServerMetrics()
+  val server = ok(http.serve("127.0.0.1", 0, handler, date = false, metrics = Some(metrics)))
+  val secure = ok(http.serve("127.0.0.1", 0, handler, date = false, tls = Some(identity())))
+  val paths = [
+    "/chunked", "/sized", "/short", "/full", "/first", "/after", "/events", "/wrapped", "/refusing", "/trap"
+  ]
+  val client = Client()
+  for path in paths
+    println(raw(server.port(), path))
+    println(s"  ${taken(notes)}")
+    println(s"  client: ${read(client, Request("GET", s"http://127.0.0.1:${server.port()}$path"))}")
+    _ = taken(notes)
+    println(s"  kept: ${client.stats().idle}")
+  println(s"the wrapper's rest: ${flushed.load()}")
+  println(raw(server.port(), "/wrapped-whole").split("||HTTP")(0))
+  println(s"the wrapper's rest: ${flushed.load()}")
+
+  // An HTTP/1.0 client's body ends with the connection, whole or not.
+  println(raw(server.port(), "/chunked", "1.0"))
+  println(s"  ${taken(notes)}")
+
+  // A `HEAD` writes no body, so there is none to break.
+  println(read(client, Request("HEAD", s"http://127.0.0.1:${server.port()}/head")))
+  println(s"kept: ${client.stats().idle} ${taken(notes)}")
+
+  // Every one that failed, the trap among them, is a `5xx`, and the others what they said.
+  for line in metrics.render.split("\n")
+    if line.startsWith("http_server_requests_total") || line.startsWith(
+      "http_server_requests_in_flight"
+    ) then println(line)
+
+  // Over TLS.
+  for path in paths
+    println(rawTls(secure.port(), path))
+    _ = taken(notes)
+    val url = s"https://localhost:${secure.port()}$path"
+    println(s"  client: ${read(client, Request("GET", url).withTls(trusting()))}")
+    _ = taken(notes)
+  println(rawTls(secure.port(), "/chunked", "1.0"))
+  println(rawTls(secure.port(), "/whole", "1.0"))
+  println(read(client, Request("GET", s"https://localhost:${secure.port()}/whole").withTls(trusting())))
+
+  // A body with no length over TLS, the client's side: whole only where TLS was closed.
+  for close in [true, false]
+    println(read(client, Request("GET", s"https://localhost:${endless(close)}/").withTls(trusting())))
+  client.close()
+  server.shutdown()
+  secure.shutdown()
+  _ = taken(notes)
+
+  // The client goes first: the write that finds it gone fails, and an `abort` after it is no failure
+  // of the request's.
+  val ended = Promise[string]()
+  val counted = ServerMetrics()
+  val gone = ok(http.serve("127.0.0.1", 0, observed(notes, _ -> Response.stream(200, "text/plain", w ->
+    var n = 0
+    while w.write("x".repeat(1000)).isOk do n += 1
+    w.abort("the client had gone")
+    _ = ended.tryComplete("ended"))), metrics = Some(counted)))
+  val c = ok(TcpStream.connect("127.0.0.1", gone.port()))
+  ok(c.writeText(asking("/", "1.0")))
+  _ = ok(c.read(100))
+  _ = c.close()
+  println(ended.future.await(time.seconds(10)))
+  waitFor(() -> counted.inFlight == 0)
+  println(s"client gone: ${counted.render.contains("status=\"2xx\"} 1")} [${taken(notes)}]")
+  gone.shutdown()
+
+  // A server stopping in the middle of a body: the write it refuses is missing from the body, so the
+  // body is broken, where one that ends of itself when it is told is whole.
+  for waits in [false, true]
+    val begun = Channel[unit](1)
+    val stopping = ok(http.serve("127.0.0.1", 0, observed(notes, _ -> Response.stream(200, "text/plain", w ->
+      _ = w.write("begun")
+      begun.send(())
+      _ = w.untilStopped(() -> Channel[unit]().receive())
+      if !waits then _ = w.write("the rest"))), date = false))
+    val s = ok(TcpStream.connect("127.0.0.1", stopping.port()))
+    ok(s.writeText(asking("/", "1.1").split("GET /whole")(0)))
+    _ = begun.receive()
+    stopping.shutdown()
+    println(s"stopped: ${shown(ok(s.readAll()))} [${taken(notes)}]")
+    _ = s.close()

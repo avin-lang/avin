@@ -4192,6 +4192,7 @@ negative `timeout` traps.
 | `protocols`, `minVersion`, `maxVersion` | The settings' fields, also parameters of `TlsClient(…)` and `TlsServer(…)` after their own, defaulted; one made directly with a name ALPN cannot carry, or `minVersion` newer than `maxVersion`, traps at its first connection. |
 | `s.protocol -> Option[string]`, `s.version -> TlsVersion` | The application protocol the two ends agreed on, `None` where one offered none or the server chose none, and the protocol version spoken; still known after `close` and `split`. |
 | `s.exportKeyingMaterial(label: string, context: Option[Array[byte]], length: int) -> Result[Array[byte], IoError]` | `length` bytes exported from the session's secrets for `label` and `context` (RFC 5705), the same at both ends of the connection; see [keying material](#keying-material-and-channel-binding). An empty label, a length below one or a context over 65535 bytes traps. |
+| `s.peerFinished -> bool` | Whether a read has met the notice TLS closes with, the peer saying it sends nothing more. Reads that have ended while it is `false` were cut off, so a protocol that takes the connection's end for the end of its data checks it. |
 | `s.channelBinding() -> Result[Array[byte], IoError]` | The connection's RFC 9266 `tls-exporter` channel binding, 32 bytes, on a TLS 1.3 connection; an `Err` on a TLS 1.2 one. |
 | `TlsVersion`: `Tls12`, `Tls13`; `v.name` | A protocol version, its `name` and display `TLS 1.2` or `TLS 1.3`. Nothing older can be named. |
 | `trait TlsSource`, `source.current -> TlsServer`, `source.choose(hello: ClientHello) -> TlsChoice` | Where a server's settings come from: `current` is asked as each connection's handshake begins, and `choose`, which answers `Default` unless a source defines it, once the client has said what it wants. A `TlsServer` is its own, the same every time. |
@@ -4730,17 +4731,19 @@ counted(inside: Atomic[int], next: Handler) -> Handler = request ->
   next(request)
 ```
 
-`RequestFailure` holds `reason`, the trap's message; `request`, the request as the server read it,
+`RequestFailure` holds `reason`, the trap's message, or why a streamed body was ended as broken (below);
+`request`, the request as the server read it,
 before any middleware changed it (its method, target, headers, version and `remote`, without its
 body, its server or the values handed on); `answerable`, whether the response can still be sent; and
-`streaming`, whether the trap came while the response's body was streamed. A trap while streaming
+`streaming`, whether it came while the response's body was streamed. A failure while streaming
 comes after the handler chain returned, its deferred statements run, so an observer doing what a
 `defer` does skips it there; the head is sent by then, so the connection is not answerable, and over
 TLS it never is (below). The observers run all the same where it is not, so what they count and log
 is right, and what they answer is not sent. Registrations are the request's however it was copied
 (`withValue`, `withRemote`, `routed`), and are dropped once its response is written, so the
 next request on a kept-alive connection begins with none; a request made without a server
-registers nothing. Only a trap is a failure: a client gone, a timeout, a body over its limit and
+registers nothing. Only a trap, and a streamed body its own code ended as broken or left short of its
+length, is a failure: a client gone, a stream cut by the server's stopping, a timeout, a body over its limit and
 every answer the server makes itself (`400`, `408`, `413`, `503`, …) tell no observer. Observers run
 on the server's side once the code that trapped is gone, each in an actor, so they reach only what
 they captured (an `Atomic`, a logger) and what they are given; one that traps is reported as a
@@ -4864,18 +4867,69 @@ once; its `body` is empty. Its head says `Transfer-Encoding: chunked` and each w
 body ended by the empty one once `write` returns; to an HTTP/1.0 client it says neither, and the
 body ends with the connection. `Response.stream(status, contentType, length, write)` says
 `Content-Length: length` beforehand instead: a write past it traps, a negative length traps, and a
-body ending short closes the connection. `BodyWriter.write(bytes)` and `write(text)` answer
+body ending short is broken, as below. `BodyWriter.write(bytes)` and `write(text)` answer
 `Result[unit, IoError]`: `Err` once the client has gone or the server is stopping, and for every
 write after one that failed, so the code writing a stream ends there; a failed write closes the
 connection. A `BodyWriter` is an [`io.ByteWriter`](#bytewriter) by `write(bytes)`, so
 `io.copy(reader, w)` streams a file or any other `Reader` into a body. No body is written for
 `HEAD`, `204` or `304`, and `write` is not run.
 
+**A body that cannot be finished is ended as broken**, so the client does not take the part it has for
+the whole. The code writing it calls `w.abort(reason)` (an `EventWriter` has `abort` too) and returns:
+nothing more is sent, a write after it answers `Err`, and the server closes the connection without the
+body's end and reads no further request from it. A second `abort` does nothing.
+
+```text run
+import avin.io
+import avin.io.{ByteWriter, IoError, Reader}
+import avin.net.http
+import avin.net.http.{Client, Response}
+
+// A source that breaks off after its first piece.
+class Breaking(): Reader
+  private var pieces = 0
+
+  override read(max: int) -> Result[Array[byte], IoError]
+    pieces += 1
+    if pieces == 1 then Ok("the first part".utf8) else Err(IoError(io.Other("the source broke off"), "read", "it"))
+
+main()
+  val server = http.serve("127.0.0.1", 0, _ -> Response.stream(200, "text/plain", w ->
+    if io.copy(Breaking(), w) is Err(e) then w.abort(e.message))).ok.get
+  Client().get(s"http://127.0.0.1:${server.port()}/") match
+    Ok(r) -> println(s"${r.status} ${r.text}")
+    Err(e) -> println(e.message)
+  server.shutdown()
+```
+
+```text output
+malformed reply: the connection closed in a chunked body
+```
+
+What the client sees depends on how the body is framed:
+
+| Body | A broken one |
+| --- | --- |
+| Chunked | has no last chunk |
+| Of a length given beforehand | is short of it |
+| Ended by the connection, to an HTTP/1.0 client | over TLS, ends without TLS's closing notice; over plain TCP the protocol has nothing to say it with, and the part looks whole |
+
+Over TLS the closing notice is withheld after every broken body, whatever its framing. A body is
+broken without `abort` too: one left short of its length, one a writer between the code and the
+connection failed to pass on (`through`, below), one whose code trapped, and one a write of was
+refused because the server is stopping, since what that write held is missing. A stream that ends of
+itself when `isStopping()` or `untilStopped` tells it to is whole, and has its last chunk. Where the
+program is at fault, `abort`, a failing writer, a short body or a trap, the request counts as failed:
+its [failure observers](#http-server) run, `reason` among what they are told, and its metrics count a
+`500`, though the head said otherwise. Where the client had gone first, or the server stopped it,
+the request counts as the status its head said, and no observer runs.
+
 **A middleware that transforms a streamed body** answers a new `StreamedBody` whose `write` hands the
 handler's `write` a writer from `BodyWriter.through(writer)`: a `BodyWriter` of the same body, saying
-the server is stopping as the real one does, whose writes go to `writer` as they are rather than to
+the server is stopping as the real one does and ending the body by `abort` as it does, whose writes go to `writer` as they are rather than to
 the connection. `writer` transforms each write and writes the result to the real `BodyWriter`; once
-the handler's `write` returns, the middleware writes what its transform still holds. A compressing
+the handler's `write` returns, the middleware writes what its transform still holds, which a body
+already broken refuses, so a middleware need not ask whether it is. A compressing
 middleware, given a `ByteWriter` of its own (`Flushing`, writing each write through
 `Encoder.writeFlushed`), compresses a stream so:
 
@@ -5480,7 +5534,9 @@ come of the body, up to `max` bytes, and an empty array at its end, so `io.copy(
 saves it; `readAll()` reads the rest, `readAll(limit)` the rest or `TooLarge`, and `discard(limit)`
 reads and drops it, stopping past `limit` bytes, answering whether its end was reached;
 `isComplete` says whether it was read to its end. A body that breaks off, or whose chunks are not
-HTTP's, answers an `Err`, as every read after it does. The response belongs to `f`: once `f`
+HTTP's, answers an `Err`, as every read after it does. Over TLS, a body ended by the connection's close
+is whole only where TLS closed first (RFC 9112 section 9.8): a connection cut off without its closing
+notice is `Malformed`, since anyone between the two ends could have cut it. The response belongs to `f`: once `f`
 returns, the body is not read again, and its connection is kept or closed as above.
 
 **Cookies.** A client keeps cookies only when it is given a `CookieJar`: `Client(cookies =
