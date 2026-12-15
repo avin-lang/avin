@@ -2077,7 +2077,7 @@ Content digests and keyed digests: SHA-224, SHA-256, SHA-384, SHA-512, SHA-1 and
 SHA-1 and the SHA-2 family, PBKDF2 and HKDF, comparison of secrets in constant time, SASLprep for
 passwords, and hexadecimal text for any digest; then [signatures and their keys](#signatures-and-keys),
 [a key as JSON](#a-key-as-json) and [authenticated encryption](#authenticated-encryption).
-[`avin.crypto.x509`](#avincryptox509) has certificates.
+[`avin.crypto.x509`](#avin-crypto-x509) has certificates.
 
 ```text
 import avin.crypto.{sha256, hmacSha256, toHex, Sha256}
@@ -4286,7 +4286,8 @@ main() -> Result[unit, TlsError | IoError]
 wants to reach (SNI) and which application protocols it speaks (ALPN) before the server shows anything,
 and a `TlsSource` may choose by them. A `ChoosingTlsServer` does it with one function; `http.serve` takes
 one as its `tls`, and `TlsStream.server` as its settings. This server has two sites, and answers the
-`acme-tls/1` challenge (RFC 8737) by which a certificate authority checks who holds a name:
+`acme-tls/1` challenge (RFC 8737) by which a certificate authority checks who holds a name, with a
+certificate [made for it](#avin-crypto-x509):
 
 ```text
 import avin.fs

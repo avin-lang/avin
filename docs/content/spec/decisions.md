@@ -16057,7 +16057,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 ## Proposed
 
 - Proposed 2026-12-15 (built on branch `certificates`;
-  [certificates](/spec/system-library/#avincryptox509), [a key as JSON](/spec/system-library/#a-key-as-json)):
+  [certificates](/spec/system-library/#avin-crypto-x509), [a key as JSON](/spec/system-library/#a-key-as-json)):
   **the library makes certificate requests and self-signed certificates, reads certificates, and gives a
   public key as a JWK with its thumbprint.** An ACME client needs all four, and a server that uses one must
   not write DER itself.
