@@ -16334,8 +16334,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the ways to make it impossible, at the cost each names. Tests: `tests/run/string_offsets_compose.avin`,
   `tests/run/trap_slice_{from,until}_{not_found,inside_char,past_end}.avin`,
   `tests/run/time_local_zone_path_beyond_ascii.avin`.
-- Proposed 2026-12-13 (branch `string-methods`): **`string` gains the everyday methods it lacked,
-  and `stripMargin` strips spaces and tabs only.** Added: `decapitalize`; `indent(n)` (n spaces
+- Proposed 2026-12-13 (branch `string-methods`): **`string` gains the everyday methods it lacked.**
+  Added: `decapitalize`; `indent(n)` (n spaces
   before each line that is not blank, a trap for a negative `n` as `repeat` has) and `dedent` (the
   least leading run of spaces and tabs of the lines that are not blank, each one character, as a
   text block counts); `center(w, c = ' ')` (the odd padding character after); `truncate(w, e = "…")`
@@ -16346,9 +16346,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the string-offsets entry above weighed as its alternative (3), so the common "the part after
   `=`" or "the base name" needs no offset; and `words` (the runs that are not `White_Space`).
   Widths count characters and the searches return text, so no new method takes or answers a byte
-  offset. `stripMargin` read every character up to U+0020 as a blank before the margin; it now
-  reads spaces and tabs only, the blanks a text block strips, so a form feed or a lone `\r` at a
-  line's start stays text. WHY: each is a call an application reaches for daily whose long form
+  offset. WHY: each is a call an application reaches for daily whose long form
   (`s.sliceFrom(s.indexOf("=") + 1)` after a check for -1, a split counted by hand, a loop over
   lines) is longer and easy to get wrong. ALTERNATIVES for naming: `trimStart`/`trimEnd` beside
   `stripLeading`/`stripTrailing` (not added: two names for one thing); `removePrefix`/`removeSuffix`
@@ -16363,9 +16361,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   purpose, with a diagnostic naming `repeat`), a `char` overload of `splitOnce` (a one-character
   string is as short), a zero-filling pad (`padStart(w, '0')`, and `f"%05d"` for a signed number),
   code-point iteration (a `char` is a code point: `chars` and `charIterator()`). Tests:
-  `library/tests/strings.avin`, `tests/run/string_everyday.avin`. Review with the user: the
-  narrower `stripMargin` changes a 2026-11-04 behaviour the user settled (every character up to
-  U+0020); it follows the item's own wording, "leading blanks (spaces and tabs)".
+  `library/tests/strings.avin`, `tests/run/string_everyday.avin`.
 - Proposed 2026-12-12 (branch `stdlib-part-a`): **the HTTP policy modules leave the system library
   for turbine.** A module stays in the system library only where it passes the user's four-part
   test (2026-12-11): it is **shared vocabulary** every program speaking the protocol needs, it is
