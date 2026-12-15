@@ -413,6 +413,16 @@ doubt, and the runtime can contain it:
   called back, or a value a binding cannot take. The report still names the actor. A stack that
   runs out stops the program too, with the same `avin: trap: stack overflow` a thread's does, since
   it may run out anywhere, inside the runtime or the C library among the places.
+- **A trap in the body of a `withTimeout` or a `withDeadline` is the caller's**, though the body
+  [runs on a thread of its own](/spec/threads/#timers-and-deadlines): it fails the actor as the same
+  trap outside it would. It is reported once, naming the actor and the place in the body; the threads
+  the body's scope started are cancelled and have ended before the actor fails; and the reason is the
+  trap's. So an HTTP handler that traps under a time limit answers 500 and the server goes on. The
+  doubt is counted across the two threads: a lock held by the body, or by the actor's code around the
+  `withTimeout`, stops the program. A body that traps as it is being stopped, in a deferred
+  statement, fails the actor too, rather than answering that the time ran out. A thread the actor
+  starts itself, with `spawn` or a scope's `s.spawn`, is not the actor's code, and a trap in it stops
+  the program.
 - **The supervision given to `spawn` decides what follows**, a value of the `data` type
   `Supervision`:
   - **`Escalate`**, the default: the parent fails as if it had trapped, and its own supervision

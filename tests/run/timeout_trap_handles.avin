@@ -1,0 +1,34 @@
+// expect: exit 0
+// A connection the body of a `withTimeout` used, and one a thread of its scope used, are the actor's
+// again once a trap in the body has failed it: its `stopping` block writes to both and closes them.
+import avin.actors.{Stop, spawn}
+import avin.net.{TcpListener, TcpStream}
+import avin.threads.{Atomic, sleep, withTimeout}
+import avin.time.{millis, seconds}
+
+actor Holder(first: TcpStream, second: TcpStream) receives int
+  receive
+    n ->
+      val lent = second
+      val reading = Atomic(false)
+      withTimeout(seconds(60), s ->
+        s.spawn(() ->
+          _ = lent.writeText("thread ")
+          reading.store(true)
+          lent.read(10).isOk)
+        while !reading.load() do sleep(millis(1))
+        _ = first.writeText("body ")
+        fail("holding both"))
+  stopping
+    for c in [first, second]
+      println(s"wrote: ${c.writeText("stopping").isOk}, closed: ${c.close().isOk}")
+
+main()
+  val listener = TcpListener.bind("127.0.0.1", 0).ok.get
+  val ends = (1 .. 2).map(_ ->
+    val client = TcpStream.connect("127.0.0.1", listener.port()).ok.get
+    (client, listener.accept().ok.get)).toVector
+  val h = spawn(Holder(ends(0).1, ends(1).1), onFailure = Stop)
+  h.tell(1)
+  println(h.ended().await())
+  for e in ends do println(string.fromUtf8Lossy(e.0.readAll().ok.get))

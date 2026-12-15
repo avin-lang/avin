@@ -1,0 +1,48 @@
+// expect: exit 0
+// env: AVIN_GC_STRESS=0
+// A trap that comes as the time runs out either fails the actor, reported once, or is never reached,
+// the body having been stopped first: every round ends one way or the other, with the threads the body
+// started ended, and the program goes on. The rounds run in
+// a copy of this program whose reports are read, so that they can be counted against the failures.
+import avin.actors.{Failed, Stop, Stopped, spawn}
+import avin.process
+import avin.process.Command
+import avin.threads.{Atomic, sleep, withTimeout}
+import avin.time.{hours, micros}
+
+actor Racer(left: Atomic[int], timedOut: Atomic[int]) receives int
+  receive
+    n ->
+      val mine = left
+      val r = withTimeout(micros(300), s ->
+        s.spawn(() ->
+          mine.add(1)
+          defer mine.add(-1)
+          sleep(hours(1)))
+        sleep(micros(long(200 + n % 8 * 25)))
+        fail("raced"))
+      if r.isEmpty then timedOut.add(1)
+      stop()
+
+race()
+  val left = Atomic(0)
+  val timedOut = Atomic(0)
+  var failed = 0
+  for n in 0 ..< 400
+    val r = spawn(Racer(left, timedOut), onFailure = Stop)
+    r.tell(n)
+    r.ended().await() match
+      Failed("raced") -> failed += 1
+      Failed(other) -> println(s"failed for $other")
+      Stopped -> ()
+  println(s"$failed ${timedOut.load()} ${left.load()}")
+
+main(args: Vector[string])
+  if !args.isEmpty then return race()
+  val lines = Command(process.executable().get, "race").errorsToOutput().output().ok.get.split("\n").toVector
+  val reports = lines.filter(l -> l.startsWith("avin: trap in Racer#") && l.contains(": raced at "))
+  val said = lines.filter(
+    l -> !l.isEmpty && !l.startsWith("avin: ")
+  ).flatMap(l -> l.split(" ").toVector).map(w -> w.toInt())
+  println(s"every round ended: ${said(0) + said(1) == 400}, left running: ${said(2)}")
+  println(s"one report a failure: ${reports.length == said(0)}")

@@ -1,0 +1,79 @@
+// expect: exit 0
+// A trap in the body of a `withTimeout` in an actor is the actor's, as the same trap outside it would
+// be: it is reported once, naming the actor and the place in the body, the failure's reason is the
+// trap's alone, and the supervision decides what follows. It may be a failed check, a library's, or a
+// `fail` after a wait; in a message, the start or a `stopping` block; and however `withTimeout`,
+// `withDeadline`, `scope` and `withValue` nest around it.
+import avin.actors.{ActorRef, Escalate, Restart, Stop, Supervision, failure, spawn}
+import avin.threads.{Context, Key, scope, sleep, withDeadline, withTimeout, withValue}
+import avin.time.{millis, minutes, now, seconds}
+
+data Ask
+  Run(what: string)
+  Count(reply: ActorRef[int])
+
+val tag = Key[string]("tag")
+
+// Traps as `what` says, or answers its length.
+work(what: string) -> int = what match
+  "check" -> withTimeout(seconds(60), _ -> 1 / (what.byteLength - 5)).get
+  "library" -> withTimeout(seconds(60), _ -> Vector(1, 2)(what.byteLength)).get
+  "later" ->
+    withTimeout(seconds(60), _ ->
+      sleep(millis(5))
+      fail(s"failed $what")).get
+  "deadline" -> withDeadline(now() + seconds(60), _ -> fail("by a deadline")).ok.get
+  "twice" -> withTimeout(seconds(60), _ -> withTimeout(seconds(30), _ -> fail("two deep")).get).get
+  "mixed" ->
+    withDeadline(now() + seconds(60), _ ->
+      scope(_ ->
+        withValue(tag, "t", () ->
+          withTimeout(seconds(30), _ ->
+            scope(_ -> fail(s"four deep, ${Context.current().value(tag)}"))).get))).ok.get
+  "after" ->
+    val n = withTimeout(seconds(60), _ -> 3).get
+    fail(s"after $n")
+  _ -> withTimeout(seconds(60), _ -> what.byteLength).get
+
+actor Worker() receives Ask
+  var handled = 0
+  receive
+    Run(what) ->
+      handled += work(what)
+    Count(reply) -> reply.tell(handled)
+
+actor Starter() receives int
+  withTimeout(seconds(60), _ -> fail("at the start"))
+  receive
+    _ -> ()
+
+actor Ender() receives int
+  receive
+    _ -> stop()
+  stopping
+    println(s"stopping: ${failure()}")
+    withTimeout(seconds(60), _ -> fail("in stopping"))
+
+// A parent whose child's failure, escalated, is its own.
+actor Parent() receives string
+  val child = spawn(Worker(), onFailure = Escalate)
+  receive
+    what -> child.tell(Run(what))
+
+main()
+  for what in ["check", "library", "later", "deadline", "twice", "mixed", "after"]
+    val w = spawn(Worker(), onFailure = Stop)
+    w.tell(Run("fine"))
+    w.tell(Run(what))
+    println(s"$what: ${w.ended().await()}")
+  // Restarted, with fresh state, and able to time work again.
+  val again = spawn(Worker(), onFailure = Restart(5, minutes(10)))
+  for what in ["four", "twice", "seven77", "later", "12"] do again.tell(Run(what))
+  println(s"restarted: ${again.ask(r -> Count(r), timeout = seconds(60)).await()}")
+  println(s"start: ${spawn(Starter(), onFailure = Stop).ended().await()}")
+  val e = spawn(Ender(), onFailure = Stop)
+  e.tell(1)
+  println(s"ender: ${e.ended().await()}")
+  val p = spawn(Parent(), onFailure = Stop)
+  p.tell("check")
+  println(s"parent: ${p.ended().await()}")

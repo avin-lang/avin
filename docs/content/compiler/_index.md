@@ -1259,6 +1259,18 @@ trap does. The stack-overflow handler is unchanged, so an actor's overflow stops
 `avin_rt_stop_reported` stops the program from an actor whose failure escalated past the top, the
 trap already reported.
 
+**A `withTimeout` body's thread acts for the one that called it.** `avin_rt_thread_start_acting`
+starts it as `avin_rt_thread_start` does and, on the calling thread, copies into the new context what
+a trap there would meet: the actor's name, whether the code is an exit hook's, and how many regions
+in doubt were entered since the turn or the hook began, which the new thread counts itself inside
+from its start. The body runs through `avin_rt_acting_guarded`, which for an actor records a return
+point of its own, so the same test decides whether the trap is contained. A contained trap is reported
+there and returns to the library, not to be cancelled, which cancels the body's scope, waits for its
+threads and ends; the calling thread, once it has waited for that, returns to its own turn with the
+reason through `avin_rt_fail_reported`, which reports nothing. The calling thread may be a body's too,
+so the failure passes out one level at a time. A thread in an exit hook counts as the hook's, so a trap
+or an `exit` there goes on with the hooks left rather than waiting for the end.
+
 Programs are multi-threaded, so the runtime keeps no per-thread state in globals. Each thread has a
 **context**, and every compiled function, closure entry and runtime entry point takes the running
 thread's context as a hidden first argument. A function that holds references links its frame of

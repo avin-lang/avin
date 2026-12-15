@@ -1,0 +1,71 @@
+// expect: exit 0
+// The threads a `withTimeout` body started through its scope are cancelled and have ended, whether they
+// wait or compute, with what they started themselves, before a trap in the body fails the actor. So
+// have those of every `withTimeout` around it. A trap runs no deferred statement, the body's or the
+// caller's; a cancelled thread runs its own. Time that runs out while those threads are still ending
+// neither hides the trap nor leaves them behind.
+import avin.actors.{Stop, spawn}
+import avin.threads.{Atomic, scope, sleep, withTimeout}
+import avin.time.{hours, millis, seconds}
+
+class Marks()
+  val running = Atomic(0)
+  val ran = Atomic(0)
+  val deferred = Atomic(0)
+
+impl Sendable for Marks
+
+wait(m: Marks)
+  m.running.add(1)
+  defer m.running.add(-1)
+  sleep(hours(1))
+  m.ran.add(1)
+
+spin(m: Marks)
+  m.running.add(1)
+  defer m.running.add(-1)
+  var n: long = 0
+  while n >= 0 do n = (n + 1) % 1000
+  m.ran.add(1)
+
+actor Starter(m: Marks) receives int
+  receive
+    n ->
+      val marks = m
+      defer m.deferred.add(1)
+      withTimeout(seconds(120), outer ->
+        outer.spawn(() -> wait(marks))
+        withTimeout(seconds(60), s ->
+          defer m.deferred.add(1)
+          s.spawn(() -> wait(marks))
+          s.spawn(() -> spin(marks))
+          s.spawn(() -> scope(t -> t.spawn(() -> wait(marks)).result()))
+          while m.running.load() < 4 do sleep(millis(1))
+          fail(s"with ${m.running.load()} running")))
+
+// Its thread takes far longer to end than the body has time left.
+actor Slow(m: Marks) receives int
+  receive
+    n ->
+      val marks = m
+      val r = withTimeout(millis(100), s ->
+        s.spawn(() ->
+          defer marks.ran.add(1)
+          defer sleep(millis(400))
+          marks.running.add(1)
+          sleep(hours(1)))
+        while m.running.load() < 1 do sleep(millis(1))
+        fail("slow to end"))
+      println(s"not reached: $r")
+
+main()
+  val m = Marks()
+  val s = spawn(Starter(m), onFailure = Stop)
+  s.tell(1)
+  println(s.ended().await())
+  println(s"running ${m.running.load()}, ran on ${m.ran.load()}, deferred ${m.deferred.load()}")
+  val late = Marks()
+  val l = spawn(Slow(late), onFailure = Stop)
+  l.tell(1)
+  println(l.ended().await())
+  println(s"ended ${late.ran.load()}")

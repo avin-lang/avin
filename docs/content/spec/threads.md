@@ -1110,6 +1110,12 @@ What a program can rely on:
   caller ran itself would. What tells the threads apart still does: `isMainThread()` answers `false` in
   the body, and a lock the caller holds is not the body's, so a body that takes it waits for ever, and
   one that waits on a condition of it traps.
+- **A trap in the body is the caller's.** In an actor it fails
+  [that actor alone](/spec/actors/#supervision), once the threads the body's scope started have been
+  cancelled and have ended; in `main` or a plain thread it stops the program; in an
+  [exit hook](/spec/system-library/#exit-hooks) it ends that hook, and the ones after it run, as an
+  `exit` in the body does. A trap in a thread the scope started stops the program, as one in any
+  thread does.
 
 ## Request context
 
@@ -1155,7 +1161,8 @@ log(line: string) = println(s"[${Context.current().value(requestId).getOrElse("-
   cancelled where it is, with every thread its scope started and everything below them, and
   `withDeadline` answers once they have all ended. A deadline already past runs nothing. The wall clock
   is read once, as the scope opens; from then on the deadline runs on the monotonic clock, so setting
-  the wall clock moves nothing. **`DeadlineExceeded(deadline: Instant)`** is an
+  the wall clock moves nothing. A trap in the body is the caller's, as `withTimeout`'s is.
+  **`DeadlineExceeded(deadline: Instant)`** is an
   [`Error`](/spec/errors/#the-error-trait) whose message is `deadline exceeded`.
 - **`withTimeout` sets the deadline too**, `timeout` from the call, so code below either reads the
   time it has left the same way.

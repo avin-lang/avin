@@ -1,0 +1,31 @@
+// expect: exit 0
+// stderr: actor numbers vary
+// A trap in the body of a `withTimeout` or a `withDeadline` in an HTTP handler is the handler's: that
+// request answers 500, the trap is reported once, naming the place in the body, and the server goes on
+// serving. So is one in what the client gives a response to within a request's `totalTimeout`.
+import avin.net.http
+import avin.net.http.{Handler, Client, Request, Response}
+import avin.threads.{withDeadline, withTimeout}
+import avin.time.{now, seconds}
+
+main()
+  val inner = http.serve("127.0.0.1", 0, _ -> Response.text(200, "inside")).ok.get
+  val handler: Handler = r -> r.path match
+    "/timed" -> withTimeout(seconds(60), _ -> fail("timed")).getOrElse(Response.text(200, "none"))
+    "/dated" ->
+      withDeadline(now() + seconds(60), _ -> Response.text(200, s"${Vector(1, 2)(r.path.byteLength)}")) match
+        Ok(a) -> a
+        Err(e) -> Response.text(200, e.message)
+    "/client" ->
+      val asked = Request("GET", s"http://127.0.0.1:${inner.port()}/", totalTimeout = seconds(60))
+      Client().stream(asked, reply -> fail(s"given ${reply.status}")) match
+        Ok(_) -> Response.text(200, "read")
+        Err(e) -> Response.text(200, e.message)
+    _ -> withTimeout(seconds(60), _ -> Response.text(200, "fine")).get
+  val server = http.serve("127.0.0.1", 0, handler).ok.get
+  for path in ["/ok", "/timed", "/ok", "/dated", "/client", "/timed", "/ok"]
+    http.get(s"http://127.0.0.1:${server.port()}$path") match
+      Ok(a) -> println(s"$path ${a.status}")
+      Err(e) -> println(s"$path $e")
+  server.stop()
+  inner.stop()

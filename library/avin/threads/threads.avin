@@ -68,6 +68,23 @@ private start(run: () -> unit, stack: long) -> Any
 @intrinsic("thread_join")
 private await(joint: Any)
 
+// `start`, for a thread that runs the calling thread's own code while that thread waits for it to end:
+// a trap there is the calling code's.
+@intrinsic("thread_start_acting")
+private startActing(run: () -> unit, stack: long) -> Any
+
+// Runs `run` on a thread `startActing` started, and answers whether a trap in it fails the actor whose
+// code it is: the trap is then reported, its reason is the element of `outcome`, an array of one
+// string, and nothing cancels the thread until it calls `leaveUncancellable`. A trap that cannot be
+// contained in an actor stops the program.
+@intrinsic("acting_guarded")
+private actingGuarded(run: () -> unit, outcome: Any) -> bool
+
+// Fails the actor whose code the calling thread runs for `reason`, which a thread acting for this one
+// trapped for and reported.
+@intrinsic("fail_reported")
+private failReported(reason: string) -> Nothing
+
 // The calling thread's identity, which no other running thread shares.
 @intrinsic("thread_current")
 private current() -> long
@@ -318,8 +335,10 @@ class Scope private (private val started: Started)
 // Runs `body` with a new scope, and returns what it returns once every thread started through the
 // scope has ended. Where the thread running it is itself cancelled, by a scope it was started in,
 // the scope cancels its own threads, waits for them to end, and the thread's cancellation goes on.
-scope[T](body: (Scope) -> T) -> T
-  val started = Started()
+scope[T](body: (Scope) -> T) -> T = scopeOver(Started(), body)
+
+// `scope`, its threads recorded in `started`.
+private scopeOver[T](started: Started, body: (Scope) -> T) -> T
   val out = Outcome[T]()
   val run = () ->
     out.finish(body(Scope(started)))
@@ -345,6 +364,12 @@ scope[T](body: (Scope) -> T) -> T
 // calling code reaches, its Sysl handles among them, and returns to it. Its waits, and the waits of
 // the threads it starts, park on the runtime's timers as every wait does, holding no worker.
 //
+// A trap in the body is a trap in the code that called `withTimeout`. In an actor, an HTTP handler for
+// one, it fails that actor alone, once the threads the body's scope started have been cancelled and
+// have ended; in `main` or a plain thread it stops the program, and so it does in an actor where the
+// body or the code around `withTimeout` holds a lock. A trap in a thread the scope started stops the
+// program, as one in any thread does.
+//
 // The body's request context has the deadline `timeout` from now, where it is sooner than the one
 // around it, so the code below reads how long it has left (`Context.current().remaining()`).
 //
@@ -361,22 +386,35 @@ private timed[T](timeout: Duration, wall: Instant, body: (Scope) -> T) -> Option
   val ended = Channel[unit](1)
   val owner = currentOwner()
   val context = currentState().bounded(timeout, wall)
+  // Why the body trapped, where the trap fails the actor whose code it is.
+  val reason = Array.fill(1, "")
+  var failed = false
   val runBody = () ->
     contextSet(context)
     runAs(owner)
-    out.finish(scope(body))
-    ended.send(())
+    val inside = Started()
+    if actingGuarded(() -> out.finish(scopeOver(inside, body)), reason)
+      inside.cancelAll()
+      inside.close()
+      failed = true
+      ended.send(())
+      leaveUncancellable()
+    else ended.send(())
   val run = () ->
     // A cancellation of the calling thread does not come between starting the body and recording
     // it, so its scope always waits for the body.
     enterUncancellable()
-    val joint = start(runBody, 8388608)
+    val joint = startActing(runBody, 8388608)
     started.joints = joint :: started.joints
     leaveUncancellable()
     if selectWithin(timeout, SelectReceive(ended, ReceiveEither)) != 0 then started.cancelAll()
     started.close()
-  if cancelGuarded(run)
+  val cancelled = cancelGuarded(run)
+  if cancelled
     started.cancelAll()
     started.close()
-    resumeCancel()
+  // A body that trapped fails the calling code even where time ran out, or the calling thread was
+  // cancelled, as it did.
+  if failed then failReported(reason(0))
+  if cancelled then resumeCancel()
   out.value

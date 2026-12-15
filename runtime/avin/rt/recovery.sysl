@@ -8,6 +8,14 @@ import sysl.raw.ptr_cast
 // Where the trap leaves state other threads share in doubt (a lock held, a `lazy val` being
 // initialized, an Avin function Sysl called and is waiting for), the program stops instead, as a
 // trap in a thread stops it, and the report still names the actor.
+//
+// The actor's code may run on a second thread while its own waits: `withTimeout` runs its body on one,
+// to be able to stop it anywhere. Such a thread acts for the one that started it (`act_for`): it
+// begins inside the regions in doubt that thread is inside, and its code runs through
+// `acting_guarded`, so a trap in it is contained exactly where the same trap on the waiting thread
+// would be. It is reported there, the acting thread ends what it started and ends, and the thread that
+// waited then fails with the same reason (`fail_reported`). An exit hook's code runs so too, and a
+// trap or an `exit` in it, on the acting thread, is the hook's (`exit_hooks.sysl`).
 
 @needs(os)
 extern "_setjmp" save_point(env: *u64) -> int
@@ -44,8 +52,11 @@ struct Recovery
  * frames of `run` are dropped, and its reason is stored as element 0 of `outcome`, an array of one
  * string. `runner` is the program's closure runner, as `thread_start` is given it. */
 @export("avin_rt_actor_guarded")
-guarded(ctx: *Context, run: *u8, name: *u8, outcome: *u8, runner: *u8) -> bool
-    var r = Recovery([0u64; 64], ctx.top, ctx.caller, ctx.owner, ctx.doubt, name, outcome, ctx.recovery, null, ctx.uncancellable, ctx.cancel_point, ctx.defer_count)
+guarded(ctx: *Context, run: *u8, name: *u8, outcome: *u8, runner: *u8) -> bool = guarded_from(ctx, ctx.doubt, run, name, outcome, runner)
+
+// `guarded`, containing a trap only where the thread is inside no more than `doubt` regions in doubt.
+private guarded_from(ctx: *Context, doubt: u32, run: *u8, name: *u8, outcome: *u8, runner: *u8) -> bool
+    var r = Recovery([0u64; 64], ctx.top, ctx.caller, ctx.owner, doubt, name, outcome, ctx.recovery, null, ctx.uncancellable, ctx.cancel_point, ctx.defer_count)
     ctx.recovery = &r
     if save_point(&r.env[0]) == 0
         val entry: *extern(@lets_out *Context, *u8) -> unit = ptr_cast(runner)
@@ -61,6 +72,45 @@ guarded(ctx: *Context, run: *u8, name: *u8, outcome: *u8, runner: *u8) -> bool
     elements[0] = back.reason
     ctx.trap_reason = null
     true
+
+/** Makes the thread of `c`, not yet started, act for the thread of `from`, which starts it and waits for
+ * it to end: the actor whose code it runs, whether that is an exit hook's, and the regions in doubt
+ * entered since that code began, which `c` is inside from its start. */
+act_for(c: *Context, from: *Context)
+    val hook = in_exit_hook(from)
+    val r = from.recovery
+    val before = if r != null then r.doubt elif hook then doubt_before_hook(from) else from.doubt
+    c.acts_for = if r != null then r.name else null
+    c.acts_in_hook = hook
+    c.doubt = if from.doubt > before then from.doubt - before else 0
+
+/** Runs `run`, a closure that takes nothing and returns nothing, on a thread that acts for another, as
+ * the code of the actor it acts for, and answers whether a trap in it was contained, as `guarded`
+ * does: the trap has been reported, its reason is element 0 of `outcome`, and the thread that waits is
+ * to fail with it. Nothing cancels the calling thread from then until it calls
+ * `uncancellable_leave`, so what it does about the trap runs to its end. Where the thread acts for no
+ * actor a trap stops the program. */
+@export("avin_rt_acting_guarded")
+acting_guarded(ctx: *Context, run: *u8, outcome: *u8, runner: *u8) -> bool
+    if ctx.acts_for == null
+        val entry: *extern(@lets_out *Context, *u8) -> unit = ptr_cast(runner)
+        entry(ctx, run)
+        return false
+    // Where the thread began in doubt, every trap is in doubt: the code counts from no region.
+    val trapped = guarded_from(ctx, 0, run, ctx.acts_for, outcome, runner)
+    if trapped then uncancellable_enter(ctx)
+    trapped
+
+/** Fails the code the calling thread runs for `reason`, an Avin string, as a trap in it that is
+ * contained does, but reports nothing: a thread that acted for this one trapped, was contained
+ * (`acting_guarded`) and has ended. The thread may be returning from a cancellation, which the failure
+ * takes the place of. */
+@export("avin_rt_fail_reported")
+fail_reported(ctx: *Context, reason: *u8) -> never
+    ctx.trap_reason = reason
+    ctx.top = ctx.recovery.top
+    if stopping_now() && !in_exit_hook(ctx) then wait_for_end(ctx)
+    return_to_turn(ctx, reason)
 
 /** Stops the program from an actor whose failure was escalated past every parent: the trap was
  * reported where it happened, so nothing more is written. */
@@ -103,11 +153,16 @@ leave_trapped_code(ctx: *Context, reason: *u8)
  * actor and the thread returns to the actor's turn. Elsewhere, outside any actor or where the trap
  * leaves shared state in doubt, this returns, and the caller stops the program. */
 contain(ctx: *Context, reason: *u8, place: *TrapSite)
-    val r = ctx.recovery
     if !containable(ctx) then return
     if stopping_now() && !in_exit_hook(ctx) then wait_for_end(ctx)
     flush_safely(ctx)
     report_contained(ctx, reason, place)
+    return_to_turn(ctx, reason)
+
+// Returns the thread of `ctx` to the turn whose code it runs, failed for `reason`, with the context as
+// it was when the turn began.
+private return_to_turn(ctx: *Context, reason: *u8) -> never
+    val r = ctx.recovery
     r.reason = reason
     ctx.top = r.top
     ctx.caller = r.caller

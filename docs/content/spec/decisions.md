@@ -16055,6 +16055,29 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-15 (branch `contained-timeout`;
+  [supervision](/spec/actors/#supervision), [timers and deadlines](/spec/threads/#timers-and-deadlines)):
+  **a trap in the body of a `withTimeout` or a `withDeadline` is the calling code's.** The body runs on
+  a lightweight thread of its own so that it can be stopped anywhere, and a trap in a plain thread
+  stops the program, so a trap under a time limit in an actor, an HTTP handler above all, stopped a
+  program that the same trap outside it would not have. The thread is how `withTimeout` is built, not
+  something the program started, so it no longer shows: the trap fails the actor, is reported once
+  with its place in the body, and reaches the caller after the threads of the body's scope have been
+  cancelled and have ended. What leaves shared state in doubt still stops the program, the regions the
+  caller is inside counted with the body's own. A trap wins over a time limit or a cancellation that
+  comes with it, since a bug is never reported as an ordinary `None`. In an exit hook the trap, or an
+  `exit`, is the hook's; before, the program waited for ever there. A thread started with `spawn` or a
+  scope's `s.spawn` keeps its rule.
+  *How*: the runtime marks the body's thread as acting for the one that waits, and contains a trap on
+  each in turn.
+  *Rejected*: **running the body on the calling thread** and cancelling that at the time limit, which
+  would need no second thread: `main`'s own thread cannot be cancelled, and a cancellation of only part
+  of a thread's work would need every wait to know which part it belongs to. **Answering the trap as a
+  value** (`Err`, or a `None`), which would hide a bug and let an actor go on with the state the trap
+  left half changed. **Guarding the body in the library as an actor's turn is guarded**, with no word
+  from the caller: a lock held around the `withTimeout` would not be counted, so a trap would be
+  contained with that lock's state in doubt, and in `main` it would not stop the program.
+
 - Proposed 2026-12-15 (built on branch `tls-choose-certificate`, over `openssl` 0.5.0;
   [TLS](/spec/system-library/#choosing-a-certificate)): **a TLS server chooses its certificate for each handshake,
   from the server name and the application protocols the client sent.** Several names on one
