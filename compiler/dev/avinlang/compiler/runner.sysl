@@ -3,7 +3,7 @@ module dev.avinlang.compiler
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.env.current_exe
-import sysl.fs.{canonicalize, exists, is_dir, make_dir_all, metadata, read_text, write_text_atomic}
+import sysl.fs.{canonicalize, exists, is_dir, make_dir_all, metadata, pending_name, publish_file, read_text, remove_file, write_text_atomic}
 import sysl.path.{file_name, parent, stem}
 import sysl.process.{Exited, Signalled, Status, Stdio, TimedOut, Var}
 import sysl.text.{StrBuilder, from_utf8_unchecked, parse_int, str_builder}
@@ -11,8 +11,12 @@ import sysl.time.monotonic
 
 // `avin run` and `avin test` build into a cache of the program's own in the user's cache directory, so
 // running a program that has not changed starts it at once. A cached executable is kept with a record of what it was built from: a
-// key over every input to the build, and for a test executable the tests it holds, which the runner
-// reports without compiling the program again.
+// key over every input to the build, the executable's own size and time, and for a test executable the
+// tests it holds, which the runner reports without compiling the program again.
+//
+// Two builds of one program may run at once, each from its own reading of the sources, and finish in any
+// order. The executable and its record are two files, so the record says which executable it is of: one
+// another build replaced in between matches no record, and is built again.
 
 /** An executable built for `avin run` or `avin test`. */
 struct Built
@@ -74,19 +78,31 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     val key = if resources.len() == 0 then built_from else content_key(built_from + "\n" + resource_stamps(resources, testing))
     if exists(binary)
         if read_text(record) is Ok(text)
-            if read_record(text, key) is Some(tests)
+            if read_record(text, key + executable_stamp(binary)) is Some(tests)
                 _ = phase_done("cached", phase_start(), "built=0")
                 return Ok(Built(binary, tests, false))
     // A compiler the build was handed to has the compilation already (`link_handoff.sysl`).
-    val compiled = handed_compilation() match
+    // It read the sources before this one did, so what it compiled is taken only for the same key.
+    val compiled = handed_compilation(key) match
         Some(handed) -> handed
         None -> compile_program(tc, files, testing, sysl, c, resources = resources)
     if compiled.diagnostics != "" then return Err(compiled.diagnostics)
     make_dir_all(cache).map_err(e -> s"avin: $cache: ${e.to_string()}")?
-    hand_off_link(compiled)
-    link_compiled(tc, compiled, () -> compile_program(tc, files, testing, sysl, c, resources = resources), binary, optimization).map_err(message -> "avin: " + message)?
-    write_text_atomic(record, write_record(key, compiled.tests)).map_err(e -> s"avin: $record: ${e.to_string()}")?
+    hand_off_link(compiled, key)
+    // Linked under a name of this build's own, so its stamp is this executable's and no other's.
+    val linked = pending_name(binary)
+    defer _ = remove_file(linked)
+    link_compiled(tc, compiled, () -> compile_program(tc, files, testing, sysl, c, resources = resources), linked, optimization).map_err(message -> "avin: " + message)?
+    val stamp = executable_stamp(linked)
+    publish_file(linked, binary).map_err(e -> s"avin: $binary: ${e.to_string()}")?
+    write_text_atomic(record, write_record(key + stamp, compiled.tests)).map_err(e -> s"avin: $record: ${e.to_string()}")?
     Ok(Built(binary, compiled.tests, true))
+
+// What tells the executable at `file` from another build's: its size and the time it was written, which
+// renaming it keeps. Empty for no file.
+private executable_stamp(file: string) -> string = metadata(file) match
+    Ok(m) -> s" ${m.size} ${m.modified.us}"
+    Err(_) -> ""
 
 // Everything an executable is built from: the compiler, which a version names and the compiler's own
 // executable stamps, the kind of executable and its optimization, the runtime's sources, the
@@ -140,8 +156,8 @@ private push_files(text: *StrBuilder, files: Buf[ProgramFile])
         for fence in f.fences
             text.push(fence.prefix + "\n")
 
-// The record kept beside a cached executable: its key on the first line, then a line for each test,
-// its fields separated by tabs, each with its backslashes, tabs and line breaks escaped: the line
+// The record kept beside a cached executable: its key and the executable's stamp on the first line, then
+// a line for each test, its fields separated by tabs, each with its backslashes, tabs and line breaks escaped: the line
 // number, file, module, `should_trap`, `ignore` and `timeout` (empty for none, and otherwise the
 // value after `=`), the module's four hooks, the function's name, and the name.
 private write_record(key: string, tests: Buf[TestEntry]) -> string
