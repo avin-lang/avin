@@ -76,6 +76,10 @@ private struct FmtLine
     /** Whether the lexer measures its indentation: a line outside brackets, or in a block opened
      * inside them. */
     head: bool
+    /** For a head line: whether it starts inside brackets that an earlier line of its own block
+     * opened (the `)` after a call's last argument, a lambda, ends), so it continues that line's
+     * statement rather than starting one. */
+    continues: bool
     /** How many blocks are open on it. */
     level: usize
     /** Its new indentation, after the margin. */
@@ -223,7 +227,7 @@ private fmt_scan(doc: Source, program: Source, margin: usize) -> Result[Fmt, str
     val n = fmt_line_count(program)
     var lines: Buf[FmtLine] = buf()
     for i in 0..n
-        lines.push(FmtLine(0, 0, "", false, 0, false, 0, 0, 0, 0, 0, 0, i, false, false))
+        lines.push(FmtLine(0, 0, "", false, 0, false, false, 0, 0, 0, 0, 0, 0, i, false, false))
     var toks: Buf[FmtToken] = buf()
     var physical = 1usize
     // The line a token is written on: a token on the line a text block closes on is written after
@@ -299,6 +303,9 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argumen
     // are measured from where its earlier ones were.
     var owners: Buf[usize] = buf()
     owners.push(0)
+    // For each open block, how many brackets were open where it began.
+    var opened: Buf[usize] = buf()
+    opened.push(0)
     var waiting: Buf[usize] = buf()
     var heads: Buf[usize] = buf()
     for l in 1..n
@@ -328,16 +335,20 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argumen
                         if items > base then base = items
                     stack.push(base + FormatIndent)
                     owners.push(owner)
+                    opened.push(lay.brackets)
                 Shallower(k) ->
                     for i in 0..<k
                         stack.pop()
                         owners.pop()
+                        opened.pop()
                 Ragged(k) ->
                     if lay.significant() then return Err(s"line $l: indentation does not match an enclosing block")
                     for i in 0..<k
                         stack.pop()
                         owner = owners.pop().unwrap()
+                        opened.pop()
                     among = Some(owner)
+            lines[l].continues = lay.brackets > opened[opened.len() - 1]
             lines[l].indent = among match
                 Some(o) ->
                     val h = lines[o]
@@ -945,6 +956,8 @@ private fmt_layout(doc: Source, program: Source, reflow: bool) -> Result[string,
             continue
         // A clause belongs to the signature or clause before it at its level: the function's name
         // is kept for each level open, and forgotten for the deeper ones once a line leaves them.
+        // A head line that continues its block's statement (the `)` after a lambda) starts no
+        // declaration and no clause.
         var clause = false
         if ln.head
             while names.len() <= ln.level do names.push("")
@@ -952,10 +965,13 @@ private fmt_layout(doc: Source, program: Source, reflow: bool) -> Result[string,
             while deeper < names.len()
                 names[deeper] = ""
                 deeper += 1
-            clause = fmt_clause_of(f, l, names[ln.level])
-            if clause then out.join() else names[ln.level] = fmt_signature_name(f, l)
+            if !ln.continues
+                clause = fmt_clause_of(f, l, names[ln.level])
+                if clause then out.join() else names[ln.level] = fmt_signature_name(f, l)
         var item = 0u8
-        if ln.head && ln.level == 0
+        if ln.head && ln.level == 0 && ln.continues
+            item = 2u8
+        elif ln.head && ln.level == 0
             val word = f.toks[ln.first].text
             item = if after_annotation || clause || word == "else" || word == "elif" || word == "end" || word == "yield" then 2u8 else 1u8
             after_annotation = fmt_annotations_only(f, ln.first, ln.end)

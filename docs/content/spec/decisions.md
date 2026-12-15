@@ -1165,8 +1165,9 @@ Settled by the user on 2026-11-04:
   own level, that of multiplication (`a ++ b >> f` is `a ++ (b >> f)`, `a >> f | b` is
   `(a >> f) | b`); `x <<= y` calls `<<=` where the type has one and is otherwise `x = x << y`. The
   integers' and bytes' shifts stay the machine's and cannot be redefined, by an extension either,
-  and the yielding forms `<<:=` and `>>:=` stay reserved. Avin has no `>>>` operator, so `>>>` was
-  already a free name. This amends the rule above. See [methods named by
+  and the yielding forms `<<:=` and `>>:=` stay reserved. Avin had no `>>>` operator, so `>>>` was
+  already a free name (amended 2026-12-13: `>>>` is the logical shift, a free name on the same terms
+  as `<<` and `>>`; see Proposed). This amends the rule above. See [methods named by
   symbols](/spec/operators-and-control-flow/#methods-named-by-symbols).
 
 - **The arithmetic operators `+ - * / %` and the orderings `< <= > >=` are free method names on
@@ -14899,6 +14900,105 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   above 100, since the collector stops every thread and marks on one, so the trade favours memory
   less than it would for a concurrent collector.
 
+- Settled on the user's delegation 2026-12-13 (branch `accept-burst`): **collections are paced by
+  the share of time they take as well as by what is live, an idle HTTP connection waits with no
+  thread of its own, and a listener's backlog defaults to the system's maximum.** Measured cause of
+  the HTTP server failing requests at 4096 connections under `oha` (4.4 % at 28k req/s, and 20–24 %
+  in this branch's own runs on a loaded machine): every collection stops every thread while one
+  marks, and with the 100 % pacing the hello-world server spent 65–70 % of its wall time stopped (a
+  ~20 ms collection every ~30 ms; 35 KB charged to the heap per request, 25 MB live), so the
+  acceptor stalled up to 200 ms and the 128-connection listen queue overflowed; starting an actor
+  costs ~2 µs on its own (a burst of 4096 in 10 ms). Three changes, each measured:
+  (1) `AVIN_GC_SHARE`, default 5: after a collection the budget is raised past `AVIN_GC_PERCENT`'s
+  to as much as the last cycle's allocation rate makes in the time that keeps collections to that
+  share of the program's time (the world-stopped time of the last collection × (100 − share) /
+  share), at most eight times the percentage's budget and half the heap's room; 0, or 100 and
+  above, turns it off. A program whose collections are cheap next to its allocation is paced as
+  before; at 4096 connections the budget rose from 24 MB to 198 MB and collections fell to ~20 % of
+  the time (the cap binds; sweep time grows with the heap). (2) `Incoming.awaits`, the wait for a
+  connection's next request, is a `select` on the connection's own thread (`stopped()`,
+  `readable()`, `after limit`) instead of `server.idle`, which started a thread, a scope, a promise
+  and a map entry per request and copied what was read through a `Vector`: half the threads parked
+  per idle connection and ~3 KB less per request. (3) a stream socket's `readable()` peeks one byte
+  (`recv(MSG_PEEK | MSG_DONTWAIT)`) instead of `poll`, which on macOS builds a kernel event queue at
+  every call and took a third of each worker's time once every request asked it. Backlog: `ListenOptions`,
+  `UnixListener.bind`/`bindReplacing`, `TcpServer.startUnix` and `http.serveUnix` default to 65535,
+  which the kernel lowers to its own limit (`net.core.somaxconn`, 4096 on current Linux;
+  `kern.ipc.somaxconn`, 128 on this macOS machine), so a burst waits rather than being dropped
+  wherever the system allows it. Result, same machine and method: 4096 connections 0.6 % failed at
+  52k req/s (from 20 %+ at ~28k); 1024 0.008 % at 78k; 64 0 at 90k. Alternatives weighed: a larger
+  `AVIN_GC_PERCENT` default (600–1000 % reached similar results but grows every program's heap
+  whatever its collections cost); reading `somaxconn` with a `sysctl` at bind time (the kernel
+  clamps a larger value already, with no platform code); keeping `server.idle` and fixing only the
+  collector's pacing (the thread per request also doubled the contexts every collection walks).
+  Not zero yet: ~31 KB is still charged per hello-world request (the request parse ~11 KB, the
+  response ~5 KB, and chunks charged whole when claimed), and each collection holds the world for
+  ~20 ms with one thread marking and sweeping, which is the gc library's to make parallel or
+  concurrent. Review with the user: the 5 % share and the eight-times cap trade memory for
+  throughput (a 4096-connection server's heap grows from ~50 MB to ~220 MB).
+  Proposed (same branch, 2026-12-13, after the merge train's gate failed two memory tests): **the
+  raise is bounded by what is live, and waits for the live data to settle.** As first built, the
+  cap was eight times the percentage's budget, which never falls below the 8 MiB floor, so a
+  streaming program holding ~15 KB live collected at 64 MiB instead of 8 MiB (resident +67 MB in
+  `json_stream_large`, which expects under 32 MiB; `timing_after_leak`, 12 KB live and paced to
+  ~37 MB, and `http_files_large`, failed the same way); and a burst of a million strings, growing from
+  2.6 MiB to 59 MiB live across four collections, raised the budget to 474 MiB, so the collection
+  that would have found the burst dropped never came within the program's remaining ~200 MB of
+  allocation and its pages were never given back (`gc_release_resident`). Now the ceiling is eight
+  times `AVIN_GC_PERCENT` of what is live (a heap under 1 MiB live at 100 % is never raised, and a
+  heap whose live data falls loses its raise at the collection that finds it), and there is no
+  raise at a collection whose live data is more than a quarter above what the one before left, so
+  a heap still building up keeps the percentage's budget and the collection after a drop comes
+  when it would have without pacing; the collection after that releases the pages. The
+  4096-connection server, 25 MB live once its connections are open, is raised from the second
+  second on as before (budget ~200 MB). Alternatives weighed: a time-based trigger (collect at the
+  percentage's budget once the paced gap has passed; the gap after a 100 ms collection is 1.9 s, so
+  it would not have found the drop either); halving the raise each collection (still delays the
+  collection after a drop by the raise in force); basing the release test on the percentage's
+  budget alone (gives back pages a raised steady heap takes straight back). Review with the user:
+  the quarter, which decides how fast a growing heap may be raised.
+
+- Settled on the user's delegation 2026-12-13 (branch `http-alloc`): **the HTTP server allocates
+  about a seventh of what it did per request, with every public API and every byte on the wire as
+  before.** Measured with a new runtime count, `avin.rt.total_allocated_bytes` (every carrier's
+  allocation, a detached thread's kept, object sizes without headers; read under the heap lock, for
+  tests), on a kept-alive hello-world connection: 15.6 KB per request before, 2.3 KB after (a query
+  and escaped path 17.1 → 3.7 KB, twenty headers and a body 26.6 → 5.9 KB, a routed request with a
+  parameter 20.3 → 2.8 KB). Where it went, largest first: the request target was read three times,
+  each a full `Url.parse` of `"http://h" + target` (the `readRequest` check, then the head and the
+  final request each reading it again in `ServerRequest`'s constructor) at ~2.2 KB a time, and every
+  copy middleware or a router made read it again. A request now carries its read target in a
+  private constructor field that `copy` passes on, a request with no body is its head (no second
+  request is made), and a target that is a path of only the characters RFC 3986 lets a path hold as
+  they are, with an optional query, is split into its parts without a `Url` being parsed (any `%`,
+  `#` or character beyond ASCII goes the full way, which gives the same parts). `Url`'s component
+  decoding returns the text itself where it holds no escape (and, for forms, no `+`) instead of
+  building it again byte by byte with a second buffer of offsets. `string.equalsIgnoreCase` made
+  two lower-case copies on every call (and the server calls it for every header against every name
+  it looks for): ASCII text is now compared byte by byte, anything beyond ASCII still through
+  `toLower`. `string.indexOf(c)` made a string of `c`; an ASCII `c` is now found by its byte, which
+  also made `isTokenChar` allocate nothing. A request line is cut at its two spaces instead of
+  `split`, with `GET`, `/` and `HTTP/1.1` answered as constants; a line read within one piece is
+  made from that piece instead of a byte-at-a-time buffer; a header value is trimmed by one slice;
+  `Host` and `Transfer-Encoding` are counted as the headers are read, `Content-Length`s compared
+  without a filtered and mapped vector, `Connection` options found in place without lowering and
+  splitting the value, and header lookups go by index, making no iterator. The response's head and
+  a body of up to 16 KB are laid out in one array measured first and then filled (a larger body is
+  written after the head, uncopied), instead of a `StringWriter`, a string, its bytes through a
+  closure per byte, a buffer and a final copy. In the core library, `Buffer.toVector` of fewer than
+  32 elements is the one leaf the assembler would have made, and a vector builder's first leaf
+  starts at 4 slots and doubles to 32 rather than taking 32 at once. What is left per hello-world
+  request: ~940 bytes in the `select` of the idle wait (its wait object with a waiter per arm, the
+  arm objects, the varargs and the draw order), the request's own strings, headers vector and
+  object, the handler's response, and the head array. Alternatives weighed: reusing one select
+  object per connection (a change to `avin.threads`' select, not the server's, left for that
+  library); reading the head into one string and slicing every part from it (fewer objects still,
+  but a second path for heads that are not UTF-8); interning common header names. The chunk
+  accounting the `accept-burst` entry names is not an overcharge per request: a carrier's chunk is
+  charged whole when claimed and its unused tail refunded when it is retired, so the budget's view
+  runs ahead by at most the unused tails of the chunks held at the moment (under 256 KB a carrier),
+  once a cycle; left as it is.
+
 - Settled on the user's delegation 2026-11-16 (branch `read-alloc`): **a stream's `read(max)`
   allocates what it answers, not `max`.** A TCP, Unix or split socket read receives into a buffer
   the runtime keeps per operating system thread (on its carrier), grown to the largest read asked
@@ -15954,6 +16054,199 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `tests/reject/conformance_restated_self.avin` (with `_indirect`).
 
 ## Proposed
+
+- Proposed 2026-12-13 (built on branch `logical-shift`): **`>>>` is the logical shift right of the
+  integers and bytes** ([operators](/spec/operators-and-control-flow/#operators)). With no unsigned
+  integers, a program mixing bits (a hash, a random generator, a wire format) had no way to shift
+  zeros in at the top of an `int` or `long`: `>>` keeps the sign, `>>>` was refused, and the core
+  library's own pool carried a private `unsignedShift` that its users copied. `a >>> b` now shifts
+  `a` right with zeros coming in, on every integer width, a type parameter bounded by `Integer`, and
+  `byte` (where it is `>>`, a byte's bits having no sign). It binds as `<<` and `>>` do, at the
+  multiplicative level, grouping left; its operands are of one type; a count at least the width, or
+  negative, shifts every bit out and leaves 0, as `<<` does (`>>` leaves the sign), never masked and
+  never trapping. `x >>>= k` is its compound assignment and `>>>:=` its yielding form, reserved as a
+  method name like `>>:=`. `>>>` joins `&`, `^`, `|`, `<<` and `>>` as a name free for a method of any
+  other type and the machine's on the integers and bytes, so a method `>>>` on `int` or `byte`, an
+  extension's too, is an error, and a method so named no longer declares a `@precedence` (its name
+  already bound it with the shifts, where the operator stays). This amends the shifts' decision of
+  2026-11-04, which recorded `>>>` as no operator of the language. Alternatives weighed: a method
+  `x.shiftRightUnsigned(n)` or `x.ushr(n)` would make one of three shifts read unlike the other two,
+  bury the operator in bit-mixing expressions (`(z ^ z.ushr(30)) *% k`), and need a member on
+  `Integer` for generic code, where `>>>` is the machine's at every width like the others; the
+  operator also costs nothing in the lexer, the formatter and the editor grammars, which already read
+  `>>>` and `>>>=` as one operator run. Review with the user: a program that used `>>>` as an
+  operator method with `@precedence` must rename it.
+
+- Proposed 2026-12-15 (branch `checked-conversions`): **a conversion of outside data says why it
+  failed, and arithmetic on it can answer instead of trapping.** Met by a reader of a data format
+  in which an unquoted word is a string: `toRealOption()` answers `None` for `hello` and for `1e9999`
+  alike, so the overflowing number was read as text; and a duration such as `9223372036854775807h`
+  trapped in `hours(n)` unless the reader repeated the range check itself. Decided:
+  - `toIntResult()`, `toLongResult()` (each with a radix form too) and `toRealResult()` answer a
+    `Result` of `NumberError`: `NotANumber(text)` or `NumberOutOfRange(text)`. The names follow
+    `toInt()` and `toIntOption()`. Alternatives weighed: an infinity for a number too large (silently
+    accepts data the `Option` form refuses); changing the `Option` forms (they answer the common
+    question, whether there is a number, and stay).
+  - Every integer type has `addOption`, `subtractOption` and `multiplyOption`, `None` exactly where
+    the operator traps, and durations and instants have checked makers and arithmetic built on them
+    under the same suffix. Alternative weighed: checked duration makers alone (a compound such as
+    `1h30m` then traps in its sum, and every other scaled count needs its own range check).
+
+- Proposed 2026-12-15 (branch `family-impls`): **a module implements a trait of its own for every
+  integer width, `impl[N: Integer] Enc for N`, and for every tuple of an arity, `impl[A: Enc, B: Enc]
+  Enc for (A, B)`.** Both were the core library's alone. Asked for by a data format's library: its
+  codec traits could be given to neither kind of type, so no record with an `i13` or a pair among its
+  fields could derive them. The rules are in [Bounds](generics.md#bounds):
+  - **The ordinary ownership rule**: the impl stands in the trait's module, the types being the core
+    library's. Alternative weighed: letting any module write one. Two modules could then implement one
+    trait for the same types, and a program importing both would have no one answer.
+  - **`Integer` alone bounds a type parameter that is an impl's whole type.** An impl for every type
+    meeting any bound (`impl[T: Show] Enc for T`) was weighed and refused: whether it overlaps
+    another impl would depend on every impl in the program, and adding an impl of `Show` in one
+    module could break another. The integer types are closed, so their family overlaps exactly the
+    impls for a width.
+  - **Coherence stays strict.** An impl for one width beside the family's is an error naming both,
+    and so are two for one arity, whatever their bounds. "The more specific wins" was weighed: a
+    generic function bounded by `Integer` would then run another impl than its instance at that width
+    does, and the meaning of a call would move when an impl is added.
+  - **One impl an arity.** Code is not generic over arity, so a program writes the arities it wants.
+    Impls for `(A, A)` and `(int, string)` stay refused: no impl of a trait is for an instance of a
+    tuple type, and the error shows the form to write.
+  - **A parameter bounded by `Integer` conforms to each trait implemented for every width**, so
+    generic code over integers encodes them without a second bound.
+
+  Found while building it, and fixed here:
+  - **An impl of a trait did not have to promise what the trait requires.** `impl[A] Framed for
+    Box[A]` beside `impl[A: Sized] Sized for Box[A]`, where `Framed` requires `Sized`, made a
+    `Box[bool]` a `Framed` with no `size`, and a call of it was miscompiled. It is an error at the
+    impl now, for data types, classes and tuples, and for a class naming the trait in its header; the
+    automatic `Display` and `Debug` of a data type count as impls with their bounds. This refuses
+    source that was accepted, so a consumer may have to add a bound.
+  - Where a width had the same method from an impl of one trait for it and an impl of another for
+    every width (`toString` of a program's `Text` for `i5` and of `Display`), a call through either
+    trait ran whichever was declared first. Each trait now runs its own impl's. Alternative weighed:
+    refusing the second method, as two impls for `int` itself with the same method are. It would
+    refuse a program's trait for `int` for sharing a name with any method of the core library's
+    numeric traits, as `zero` does, and break such a program when the library gains one.
+  - The type arguments of a bound were not inferred from an argument that has the trait through an
+    impl for a built-in type or a tuple, or through its own bound: `after[T, S: Next[T]](s: S)` took
+    no `int` beside `impl Next[int] for int`.
+
+  Tests: `tests/run/own_integer_family_impls.avin`, `tests/run/own_tuple_family_impls.avin`,
+  `tests/run/bound_arguments_from_impls.avin`, `tests/run/width_same_method_two_traits.avin`,
+  `tests/programs/run/family_impls_modules`,
+  `tests/programs/reject/family_impls_module` and, in `tests/reject`, `integer_family.avin`,
+  `integer_family_bounds.avin`, `tuple_impls.avin`, `family_impl_overlaps.avin` (with `_generic`),
+  `family_impl_members.avin` and `impl_required_bounds.avin`.
+- Proposed 2026-12-13 (branch `request-error-page`): **a request carries its own error page for the
+  extent of a call: `request.withErrorPage[T](page: RequestErrorPage, answer: () -> T) -> T`.** Asked for by
+  turbine, which gives each router subtree its own error format: a middleware inside a subtree that
+  traps before its handler got the server's `500`, rendered by the server-wide `errors` (the root's
+  format), since nothing turbine registers ran first. While `answer` runs, `page` renders what the
+  server answers itself for the request: a trap's `500`, and the `413`/`408`/`400` of a streamed body
+  whose read failed while it ran (captured when the read fails, though answered after the handler).
+  Decided with it:
+  - **Scoped, not set.** The page is in effect while the call runs; calls nest, the innermost running
+    wins, and the page before is back when `answer` returns. A trap never returns, so the page in
+    effect at the trap is exactly the innermost call the trap is inside, and a trap in a middleware
+    outside, after the inner call has returned, is rendered by its own part's page, not the inner
+    one's. Alternatives weighed: a copy method `withErrorPage(page) -> ServerRequest`, as turbine
+    suggested. The server only sees the request it read, not the copy in hand at the trap. So a copy
+    method would have to record the page on the request's shared watch as a side effect, and "the
+    latest set wins" by time renders an outer middleware's trap after an inner subtree returned with
+    the inner subtree's format. A copy whose `with` name hides a side effect also reads wrongly beside
+    the class's pure `with…` copies. A unit-returning `setErrorPage` has the same latest-by-time
+    flaw. The scoped call is the shape of `Mutex.with`.
+  - **What it covers**: only what the server renders after the handler chain began, for that
+    request. Requests refused before the handler runs (malformed, a buffered body over
+    `maxBodyBytes`, slow headers, `503` while stopping) are rendered by `errors`: no handler code has
+    run to give a page. A trap while a response streams renders nothing (the head is sent).
+  - **Precedence**: the request's page over the server's `errors`; the failure observers run after
+    it, starting from the page's `500`, so an observer's answer still wins.
+  - **The channel**: the per-connection watch that `onFailed` already uses, carried among the
+    request's values, so every copy reaches it; the page is held with the observers in the server's
+    `Answering` table, which the failed hook reads. A call takes the server's lock entering and
+    leaving it, and a request that never calls it costs nothing.
+  - The page runs in the failed hook as the server's `errors` always has, with no actor around it.
+    So a page that traps there is no more contained than a trapping `errors`. Review with the user:
+    whether page rendering should run in an actor as observers do.
+  - **The page is given the request; it does not capture it** (branch `error-page-capture`, asked
+    for by turbine, whose page could not read `request.path`: a `@sendable (int) -> Response` that
+    captures the `ServerRequest` is refused, the request not being sendable). The per-request type
+    is `RequestErrorPage = @sendable (int, ServerRequest) -> Response`, and the method takes it;
+    `errors` keeps `ErrorPage`. The request given is the one the server read (method, target,
+    headers, version, `remote`; no body, server or values), as a failure observer's
+    `RequestFailure.request` is, on every path: the trap's `500`, a body's `413`/`408`/`400`.
+    Reason: a non-sendable page capturing the request was weighed first and refused, because not
+    every render stays on the request's thread within its handling. The body's failure (`refuse`
+    after the handler returns, rendered from the `BodySource`) does, on the connection's actor. The
+    trap's `500` does not: the trap ends the handling, and the page is rendered in the connection
+    actor's `stopping` block from the server-wide `Answering` table, a `Mutex` every connection's
+    code reaches, so what it holds is shared between threads. Holding a non-sendable page there is
+    unsound. The table is keyed by the connection itself, so a failing connection finds only its own
+    requests; it was keyed by the connection's hash, which two connections could share.
+    Alternatives weighed: keeping `ErrorPage` and rendering a trap's `500` by `errors` alone
+    (drops what the decision is for); the request as the handler last held it (not reachable from
+    the failed hook, and not sendable). The cost: a page sees no route, params or values a copy
+    added, and a call holds the request's head in the table beside the page. Review with the user:
+    whether the given request should carry the values handed on with it, which would need them
+    sendable (they are, by `withValue`'s bound) and held with the page.
+  Found while building it, in train-0054's merge of `http-alloc` with `request-failed`, and fixed
+  here: a request with no body was its head without the connection's values, so `onFailed` on any
+  bodiless request (every GET) registered nothing, and `tests/run/http_request_failed.avin` failed.
+  Tests: `tests/run/http_request_error_page.avin`.
+- Proposed 2026-12-13 (branch `gc-parallel`): **a collection's mark is shared by the threads its
+  stop has parked, up to `AVIN_GC_MARKERS`; the default is one marker until gc marks a chain-shaped
+  heap no slower in parallel, and eight or the processors where there are fewer after that.**
+  The runtime moves to gc 0.6.0, which marks in parallel on threads its client brings. A collection
+  that stops other threads hands gc `AVIN_GC_MARKERS` marker slots; gc's wake hook asks that many
+  less one parked threads to help, and a thread waiting out a stop (at a safepoint poll, or on finding
+  the heap lock held by a collection) marks until the mark is done, then waits for the resume as
+  before. The collector waits for every helper to leave before the world resumes. A collection with
+  nobody stopped marks alone with plain stores, whatever the setting, and so does one whose heap held
+  under 8 MiB at the last collection (`ParallelFloor`): such a mark takes well under a millisecond,
+  which waking helpers only lengthens. Without the floor a program under `AVIN_GC_STRESS=1`, which
+  collects at every allocation, ran about a fifth slower (`net_read_carriers`: 47 s to 55–65 s, past
+  the corpus's limit on a loaded machine); with it, as fast as before. A thread with under 16 KiB of
+  stack left below it does not help. The setting: unset, 0 or not a number is the default; it is
+  held to the processors, since gc's markers spin while they wait for work, and to 64; 1 marks on the
+  collector alone. Eight because past it a mark gains little (gc's own bench: 100 MB, 15.9 ms at one
+  marker, 4.5 ms at eight) and every helper is a thread taken from the program for the stop.
+  Alternatives weighed: a pool of dedicated marker threads, which would help a program with one
+  thread too and wake as fast, but keeps eight more threads in every program and is not what the
+  stopped threads, already idle, can give for free; waking idle scheduler workers as well, left out
+  because a worker with nothing to run sleeps on its own condition variable and would need its own
+  hook into the stop. Weak passes, finalizers and the sweep stay on the collector. Review with the
+  user: gc 0.6.0 marks a list-shaped heap (a `List[List[int]]` of 2.2 million cells) several times
+  slower with more markers than with one (gc's own bench, built over a list of lists: 9.6 ms at one
+  marker, 45 ms at eight), against its README's promise that a chain is no slower than marking alone;
+  reported to gc with that bench as the reproducer. In avin the same heap's pauses rose from about
+  37 ms to 60–150 ms (medians) at eight markers on a loaded machine, while a wide heap of the same
+  size fell from about 18 ms to 8 ms (best). Until gc fixes the chain case the default is 1
+  (`DefaultMarkers` in `runtime/avin/rt/heap.sysl`); a program whose heap is wide opts in with
+  `AVIN_GC_MARKERS`.
+- Proposed 2026-12-13 (branch `stdin-fairness`): **threads reading standard input at once share it
+  as the lock decides, and no share is promised to a reader of an input that ends within a few
+  milliseconds** ([system library](/spec/system-library/#standard-input),
+  [threads](/spec/threads/#synchronization)). The lock over standard input is the library's lock: a waiter is
+  overtaken for about a millisecond before it is handed the lock, and a lock is handed over at most
+  once a millisecond, so with three waiters the last may wait about three. Found by the stdio test
+  "four threads reading at once", which asserted every one of four threads read some of a
+  200,000-byte input and failed about once in twenty runs at both levels: timed, all four threads
+  were waiting within 0.2 ms, one read alone until the first hand-over at about 1.2 ms, and the
+  whole input was gone at about 2 ms, before the second or third hand-over was due; no collection
+  ran. The lock kept every promise its chapter makes, so the test changed: that test keeps every byte
+  once and no piece split, and two tests pin the promise itself, every thread reading an input that
+  pauses five times for 50 ms (each pause ends in a hand-over, and a thread served queues behind
+  those not yet served) and one of 4,000,000 bytes read at full speed. *Alternatives weighed*: a
+  shorter `LockFairAfter`, or no once-a-millisecond limit on hand-overs, for standard input's lock
+  (every hand-over is a parked thread to schedule, which is what the limit exists to bound, and a
+  shorter bound only moves the size of input a thread can miss); strict first-come order for
+  standard input (each read would wait for a parked thread to be scheduled, the cost the library's
+  lock was designed to avoid, for a share no program reading input from several threads can rely on
+  anyway, since how much input there is and how fast it comes are outside it). Review with the user:
+  only if a program wants readers of standard input served in turn, which a `Pool` or a channel fed
+  by one reader gives it.
 
 - Proposed 2026-12-13 (branch `new-exe-name`): **a package's default executable goes to
   `.avin/bin/<package>` under the package's root.** `avin build` without `-o` wrote a package's

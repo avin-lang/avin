@@ -1,0 +1,307 @@
+// expect: exit 0
+// stderr: actor numbers vary
+// A request's own error page, `withErrorPage`: a middleware that gives its part of the tree a JSON
+// page and then traps before calling its handler answering through that page, not the server's
+// `errors`; a page given outside and a trap deep inside, through the copies routing and `withValue`
+// make; two pages nested, the innermost winning, and the outer one back once the inner call has
+// returned; the server's `errors` for a trap outside every call and for a server where no request
+// gives a page; a streamed body over its limit or too slow, answered `413` and `408` through the page
+// in effect where its read failed, and through `errors` where it was read outside the call; a body
+// over the server's limit refused through `errors`, its handler never run; a trap while a response
+// streams answered with nothing; failure observers given the page's `500`, inside and outside the
+// call, an observer's own answer winning; a kept-alive connection's next request beginning with no
+// page; the metrics counting the page's `500`; pages given the request as the server read it, its
+// path, target and a header, through copies and nested calls, after a body's `413` and `400` and
+// before observers; a page capturing what is sendable around it; and a request made without a
+// server, for which the call only runs its body, whatever it answers.
+import avin.io.IoError
+import avin.net.{TcpServer, TcpStream}
+import avin.net.http
+import avin.net.http.{ErrorPage, Handler, RequestErrorPage, Response, ServerMetrics, ServerRequest}
+import avin.threads.Atomic
+import avin.time.{millis, seconds}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// Everything the server sends for `text` until it closes the connection.
+exchange(server: TcpServer, text: string) -> string
+  val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(c.setTimeout(seconds(10)))
+  ok(c.writeText(text))
+  val got = string.fromUtf8Lossy(ok(c.readAll())).replace("\r\n", "|")
+  _ = c.close()
+  got
+
+get(server: TcpServer, target: string) -> string = exchange(
+  server,
+  s"GET $target HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+)
+
+post(server: TcpServer, target: string, body: string) -> string = exchange(
+  server,
+  s"POST $target HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: ${body.byteLength}\r\n\r\n$body"
+)
+
+// The pages of the test: JSON, HTML and one naming itself in a header.
+val json: RequestErrorPage = (status, _) -> Response.json(status, s"{\"status\": $status}")
+val html: ErrorPage = status -> Response.html(status, s"<h1>$status</h1>")
+
+named(name: string) -> RequestErrorPage = (status, _) -> Response.text(
+  status,
+  s"$name $status"
+).withHeader("X-Page", name)
+
+// A page reading the request it is given: its path, its query, its `X-Tenant` header, its route and
+// its params, which are those of the request as the server read it.
+val told: RequestErrorPage = (status, r) ->
+  val tenant = r.header("X-Tenant").getOrElse("none")
+  Response.json(
+    status,
+    s"{\"status\": $status, \"path\": \"${r.path}\", \"target\": \"${r.target}\", \"tenant\": \"$tenant\", \"route\": \"${r.route.getOrElse("none")}\", \"params\": ${r.params.length}}"
+  )
+
+// What the server sends for `text` with the header `X-Tenant: acme`.
+tenanted(server: TcpServer, method: string, target: string, rest: string) -> string = exchange(
+  server,
+  s"$method $target HTTP/1.1\r\nHost: t\r\nX-Tenant: acme\r\nConnection: close\r\n$rest"
+)
+
+// The middleware of the report: it traps before it calls its handler.
+refusing(next: Handler) -> Handler = request ->
+  if request.path.endsWith("/x") then fail("x")
+  next(request)
+
+app(request: ServerRequest) -> Response = request.path match
+  "/api/boom" -> fail("boom")
+  "/boom" -> fail("boom")
+  _ -> Response.text(200, "fine")
+
+// A router of the shape a framework builds: `/api` mounted with a JSON page, its middleware inside it.
+mounted(request: ServerRequest) -> Response =
+  if request.path.startsWith("/api") then request.withErrorPage(json, () -> refusing(app)(request))
+  else refusing(app)(request)
+
+served(handler: Handler, errors: ErrorPage = http.plainError) -> TcpServer =
+  ok(http.serve("127.0.0.1", 0, handler, date = false, errors = errors))
+
+// Reads the body within `limit`, answering how much it read.
+reading(request: ServerRequest, limit: long) -> Response
+  val reader = request.bodyReader(limit)
+  var total = 0
+  loop
+    reader.read(64) match
+      Ok(got) ->
+        if got.length == 0 then break
+        total += got.length
+      Err(_) -> return Response.text(200, "the read failed")
+  Response.text(200, s"read $total")
+
+main()
+  // The report: `/api` with a JSON page, a middleware inside it trapping before its handler.
+  val tree = served(mounted, errors = html)
+  println(get(tree, "/api/x"))
+  println(get(tree, "/api/boom"))
+  println(get(tree, "/api/fine"))
+  // Outside the mount the server's `errors`, the root's HTML.
+  println(get(tree, "/x"))
+  println(get(tree, "/boom"))
+  tree.shutdown()
+
+  // Given outside, trapping inside, through a routed copy and a copy carrying a value.
+  val deep = served(request ->
+    request.withErrorPage(json, () ->
+      val routed = request.routed("/items/:id", [("id", "4")]).withValue(7)
+      fail(s"no item ${routed.params}")))
+  println(get(deep, "/items/4"))
+  deep.shutdown()
+
+  // Nested: the innermost wins; once the inner call returns, the outer page is back, and once both
+  // have, the server's `errors`.
+  val nested = served(request ->
+    request.withErrorPage(named("outer"), () ->
+      request.path match
+        "/inner" -> request.withErrorPage(named("inner"), () -> fail("inside both"))
+        "/after-inner" ->
+          val r = request.withErrorPage(named("inner"), () -> Response.text(200, "inner answered"))
+          fail(s"after the inner call: ${r.status}")
+        _ -> Response.text(200, "fine"))
+    if request.path == "/after-both" then fail("after both calls")
+    Response.text(200, "fine"))
+  println(get(nested, "/inner"))
+  println(get(nested, "/after-inner"))
+  println(get(nested, "/after-both"))
+  nested.shutdown()
+
+  // Late refusals of a streamed body: over the limit the handler reads within, and too slow,
+  // rendered by the page in effect where the read failed; read outside the call, by `errors`.
+  val streamed = ok(
+    http.serve(
+      "127.0.0.1",
+      0,
+      request ->
+        if request.path.startsWith("/outside") then reading(request, 4)
+        else request.withErrorPage(json, () -> reading(request, 4)),
+      date = false,
+      readTimeout = millis(300),
+      errors = html,
+      streamsBody = _ -> true
+    )
+  )
+  println(post(streamed, "/inside", "0123456789"))
+  println(post(streamed, "/outside", "0123456789"))
+  println(post(streamed, "/inside", "012"))
+  val slow = ok(TcpStream.connect("127.0.0.1", streamed.port()))
+  ok(slow.setTimeout(seconds(10)))
+  ok(slow.writeText("POST /inside HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\n\r\n01"))
+  println(string.fromUtf8Lossy(ok(slow.readAll())).replace("\r\n", "|"))
+  _ = slow.close()
+  val slower = ok(TcpStream.connect("127.0.0.1", streamed.port()))
+  ok(slower.setTimeout(seconds(10)))
+  ok(slower.writeText("POST /outside HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\n\r\n01"))
+  println(string.fromUtf8Lossy(ok(slower.readAll())).replace("\r\n", "|"))
+  _ = slower.close()
+  streamed.shutdown()
+
+  // A buffered body over the server's limit is refused before any handler runs: `errors`.
+  val limited = ok(
+    http.serve(
+      "127.0.0.1",
+      0,
+      request -> request.withErrorPage(json, () -> Response.text(200, "never")),
+      date = false,
+      errors = html,
+      maxBodyBytes = 4
+    )
+  )
+  println(post(limited, "/", "0123456789"))
+  limited.shutdown()
+
+  // A trap while a response streams: the head is sent, so nothing is rendered; the connection is
+  // closed after what was written.
+  val streaming = served(request ->
+    request.withErrorPage(json, () ->
+      Response.stream(200, "text/plain", w ->
+        _ = w.write("begun")
+        fail("the body gave up"))))
+  println(get(streaming, "/"))
+  streaming.shutdown()
+
+  // Failure observers run after the page: one registered inside the call and one outside are given
+  // the page's `500`; an observer answering its own response is what is sent.
+  val notes = Atomic(Vector.empty[string]())
+  val observedTree = served(request ->
+    request.onFailed((_, response) ->
+      notes.update(v -> v :+ s"outside: ${response.status} ${response.header("Content-Type")} ${response.text}")
+      response)
+    val replace = request.path == "/replace"
+    request.withErrorPage(json, () ->
+      request.onFailed((_, response) ->
+        notes.update(v -> v :+ s"inside: ${response.status} ${response.header("Content-Type")} ${response.text}")
+        if replace then Response.text(503, "replaced") else response)
+      fail("observed")))
+  println(get(observedTree, "/keep"))
+  println(get(observedTree, "/replace"))
+  println(notes.swap(Vector.empty[string]()).mkString("; "))
+  observedTree.shutdown()
+
+  // Two requests on one connection: the first gives a page and is answered, the second traps having
+  // given none, and is answered by `errors`.
+  val kept = served(
+    request ->
+      if request.path == "/fine" then request.withErrorPage(json, () -> Response.text(200, "fine"))
+      else fail("the second"),
+    errors = html
+  )
+  println(exchange(kept, "GET /fine HTTP/1.1\r\nHost: t\r\n\r\nGET /boom HTTP/1.1\r\nHost: t\r\n\r\n"))
+  kept.shutdown()
+
+  // The metrics count the page's `500`, and the request is no longer in flight.
+  val metrics = ServerMetrics()
+  val measured = ok(
+    http.serve("127.0.0.1", 0, mounted, date = false, metrics = Some(metrics))
+  )
+  println(get(measured, "/api/x"))
+  measured.shutdown()
+  println(s"in flight ${metrics.inFlight}")
+  for line in metrics.render.split("\n")
+    if line.startsWith("http_server_requests_total") then println(line)
+
+  // A page is given the request as the server read it, whichever copy the call was made on: a trap
+  // through a routed copy carrying a value shows no route and no params; nested, the innermost page
+  // reads the request, and the outer one, back after an inner call returned, reads it too.
+  val telling = served(
+    request ->
+      request.path match
+        "/tell/routed" -> request.withErrorPage(told, () ->
+          val routed = request.routed("/tell/:what", [("what", "routed")]).withValue(7)
+          fail(s"routed ${routed.params}"))
+        "/tell/nested" -> request.withErrorPage(named("outer"), () ->
+          request.withErrorPage(told, () -> fail("inside both")))
+        "/tell/outer" -> request.withErrorPage(told, () ->
+          val r = request.withErrorPage(named("inner"), () -> Response.text(200, "inner answered"))
+          fail(s"after the inner call: ${r.status}"))
+        "/tell/inner" -> request.withErrorPage(told, () ->
+          request.withErrorPage((status, r) -> Response.text(status, s"inner ${r.path} $status"), () -> fail("inner")))
+        _ -> request.withErrorPage(told, () -> fail("told")),
+    errors = html
+  )
+  println(tenanted(telling, "GET", "/tell/plain?q=1", "\r\n"))
+  println(get(telling, "/tell/routed"))
+  println(tenanted(telling, "GET", "/tell/nested", "\r\n"))
+  println(get(telling, "/tell/outer"))
+  println(get(telling, "/tell/inner"))
+  telling.shutdown()
+
+  // A page made in the handler captures what is sendable around it: a value the handler read of the
+  // request before the call, and a counter it counts its renders on.
+  val renders = Atomic(0)
+  val capturing = served(request ->
+    val tenant = request.header("X-Tenant").getOrElse("none")
+    val path = request.path
+    request.withErrorPage(
+      (status, _) ->
+        renders.update(n -> n + 1)
+        Response.text(status, s"$tenant at $path, render ${renders.load()}"),
+      () -> fail("captured")
+    ))
+  println(tenanted(capturing, "GET", "/first", "\r\n"))
+  println(get(capturing, "/second"))
+  println(s"renders ${renders.load()}")
+  capturing.shutdown()
+
+  // A streamed body failing where a page reading the request is in effect: over the limit the
+  // handler reads within, `413`, and chunked framing that is malformed, `400`, both rendered by the
+  // page with the request; a request line that is malformed is refused before any handler, by `errors`.
+  val bodies = ok(
+    http.serve(
+      "127.0.0.1",
+      0,
+      request -> request.withErrorPage(told, () -> reading(request, 4)),
+      date = false,
+      errors = html,
+      streamsBody = _ -> true
+    )
+  )
+  println(tenanted(bodies, "POST", "/long?n=10", "Content-Length: 10\r\n\r\n0123456789"))
+  println(tenanted(bodies, "POST", "/chunks", "Transfer-Encoding: chunked\r\n\r\nzz\r\n"))
+  println(exchange(bodies, "BOGUS\r\n\r\n"))
+  bodies.shutdown()
+
+  // Failure observers run after a page reading the request, given its `500`.
+  val toldNotes = Atomic(Vector.empty[string]())
+  val toldObserved = served(request ->
+    request.withErrorPage(told, () ->
+      request.onFailed((_, response) ->
+        toldNotes.update(v -> v :+ s"observed: ${response.status} ${response.text}")
+        response)
+      fail("observed")))
+  println(tenanted(toldObserved, "GET", "/seen", "\r\n"))
+  println(toldNotes.load().mkString("; "))
+  toldObserved.shutdown()
+
+  // Without a server, the call runs its body and answers what it answers, of any type.
+  val alone = ServerRequest("GET", "/")
+  println(alone.withErrorPage(json, () -> 42))
+  println(alone.withErrorPage(json, () -> Response.text(201, "made")).status)

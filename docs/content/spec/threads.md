@@ -607,7 +607,9 @@ parks, and letting it go wakes the thread that has waited longest, which compete
 thread asking meanwhile, so that threads taking a mutex in turn never wait for a parked thread to be
 scheduled. **No thread is overtaken for ever**: a thread that has waited longer than about a
 millisecond is handed the mutex directly once it is first in line, so a stream of other threads
-taking it cannot keep that thread out. Waiters are not served strictly in the order they came; a
+taking it cannot keep that thread out. A mutex is handed over at most once a millisecond, so with
+several threads waiting the third in line may wait about three milliseconds, and turns at a mutex
+that end sooner than that may never reach some of the threads waiting. Waiters are not served strictly in the order they came; a
 [pool](#pools) serves its own waiters in that order. A thread
 taking a lock it already holds traps at once. A program whose threads, `main` among them, all wait for
 each other stops with a [deadlock report](#deadlock); threads that wait for each other while another

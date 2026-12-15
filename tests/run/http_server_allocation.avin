@@ -1,0 +1,93 @@
+// expect: exit 0
+// env: AVIN_GC_STRESS=0
+// What the HTTP server allocates for each request on a kept-alive connection stays small, so a busy
+// server collects seldom: reading the request, calling the handler and writing the response, counted
+// over every thread of the program, the client's own allocation taken out. A plain request, one with
+// a query and an escaped path, one with a body and many headers, and one through a route that binds
+// a parameter by `routed` each stay under a bound a few times what they take, far below what reading a target
+// three times over, a string per line built byte by byte and a head built as text cost. The answers
+// are checked too, so a cheaper reading still reads the same request.
+import avin.io.IoError
+import avin.net.TcpStream
+import avin.net.http
+import avin.net.http.{Response, ServerRequest}
+
+@sysl("avin.rt.allocated_bytes")
+allocatedBytes() -> long
+
+@sysl("avin.rt.total_allocated_bytes")
+totalAllocatedBytes() -> long
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// Sends `request` and reads its whole response, whose body ends with a line break.
+exchange(c: TcpStream, request: Array[byte]) -> string
+  ok(c.write(request))
+  val got = Buffer[string]()
+  loop
+    val part = ok(c.read(65536))
+    if part.length == 0 then fail("the server closed the connection")
+    val text = string.fromUtf8Lossy(part)
+    got.addOne(text)
+    if text.endsWith("\n") then break
+  got.mkString("")
+
+// The bytes the server allocates for each of `n` exchanges of `request`, and the last response's body.
+measured(port: int, request: string, n: int) -> (long, string)
+  val c = ok(TcpStream.connect("127.0.0.1", port))
+  val bytes = request.utf8
+  // The first exchanges warm the connection and the server's threads.
+  var last = ""
+  for _ in 0 ..< 20
+    last = exchange(c, bytes)
+  val total = totalAllocatedBytes()
+  val mine = allocatedBytes()
+  for _ in 0 ..< n
+    last = exchange(c, bytes)
+  val client = allocatedBytes() - mine
+  val all = totalAllocatedBytes() - total
+  _ = c.close()
+  ((all - client) / long(n), last.split("\r\n\r\n")(1))
+
+echo(r: ServerRequest) -> Response =
+  Response.text(200, s"${r.method} ${r.path} ${r.segments} ${r.query} ${r.header("x-k")} ${r.body.length}\n")
+
+// A route of `/items/:id` as a router outside the library binds one, through `routed`.
+item(request: ServerRequest) -> Response
+  val s = request.segments
+  if s.length != 2 || s(0) != "items" then return Response.text(404, "Not Found\n")
+  val r = request.routed("/items/:id", [("id", s(1))])
+  Response.text(200, s"item ${r.param("id")} ${r.path}\n")
+
+main()
+  val n = 400
+  val plain = ok(http.serve("127.0.0.1", 0, _ -> Response.text(200, "Hello, world!\n")))
+  val (each, body) = measured(
+    plain.port(),
+    "GET / HTTP/1.1\r\nHost: t\r\nUser-Agent: test/1.0\r\nAccept: */*\r\n\r\n",
+    n
+  )
+  println("plain", body.trim, each < 6000)
+  plain.stop()
+  plain.join()
+
+  val echoing = ok(http.serve("127.0.0.1", 0, echo))
+  val (q, qBody) = measured(echoing.port(), "GET /caf%C3%A9/b?x=1&y=two HTTP/1.1\r\nHost: t\r\n\r\n", n)
+  println("query", qBody.trim, q < 8000)
+  val many = (0 ..< 20).map(i -> s"X-H$i: value $i\r\n").mkString("")
+  val (b, bBody) = measured(
+    echoing.port(),
+    s"POST /in HTTP/1.1\r\nHost: t\r\nX-K: v\r\n${many}Content-Length: 11\r\n\r\nhello world",
+    n
+  )
+  println("body and headers", bBody.trim, b < 12000)
+  echoing.stop()
+  echoing.join()
+
+  val routed = ok(http.serve("127.0.0.1", 0, item))
+  val (r, rBody) = measured(routed.port(), "GET /items/42 HTTP/1.1\r\nHost: t\r\n\r\n", n)
+  println("routed", rBody.trim, r < 8000)
+  routed.stop()
+  routed.join()

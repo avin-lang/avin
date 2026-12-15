@@ -3,7 +3,7 @@ module dev.avinlang.compiler
 
 import sh.sysl.parsing.source_of
 import sysl.buf.{Buf, buf}
-import sysl.fs.{canonicalize, current_dir, exists, is_dir, make_dir_all, make_temp_dir, read_text, remove_dir_all, remove_file, set_current_dir, write_text}
+import sysl.fs.{canonicalize, current_dir, exists, is_dir, make_dir_all, make_temp_dir, read_text, remove_dir_all, remove_file, rename, set_current_dir, write_text}
 import sysl.process.Stdio
 
 // `avin run` and `avin test`, through the command line as a person types it, with the program's
@@ -354,6 +354,49 @@ cache_is_reused()
     // Through the command line, a second run of an unchanged program runs the same executable.
     assert_eq(session(dir, ["avin", "run", source]).status, 8)
     assert_eq(session(dir, ["avin", "run", source]).status, 8)
+
+@test("a source edited between the compilation and the link is compiled again, never kept as the old executable")
+edited_during_the_build()
+    val dir = make_temp_dir("avin-run").unwrap()
+    defer _ = remove_dir_all(dir)
+    defer stop_link_handoff()
+    val tc = repository_toolchain()
+    val source = dir + "/edited.avin"
+    val old = "main() -> int = 7\n\n@test\nold()\n    assert(true)\n"
+    val edited = "main() -> int = 8\n\n@test\nedited()\n    assert(true)\n"
+    write_text(source, edited).unwrap()
+    for testing in [false, true]
+        // What the first compiler compiled before the edit, handed to one that reads the source after it.
+        val handed = make_temp_dir("avin-handoff-test").unwrap()
+        assert(write_handoff(handed, compile_program(tc, single_file(source_of(source, old)), testing, buf(), buf()), "the old key"))
+        start_link_handoff(["avin", "run", source], Some(handed))
+        val built = cached_build(tc, source, single_file(source_of(source, edited)), testing, "-O0", buf(), buf()).unwrap()
+        assert(built.built)
+        assert(!exists(handed))
+        if testing then assert_eq(built.tests[0].name, "edited")
+        else assert_eq(run_binary(built.path, [], Stdio.ToPath("/dev/null"), Stdio.ToPath("/dev/null")).unwrap(), 8)
+        stop_link_handoff()
+        // The same source again finds that executable.
+        assert(!cached_build(tc, source, single_file(source_of(source, edited)), testing, "-O0", buf(), buf()).unwrap().built)
+
+@test("an executable another build put in place of a record's own is built again")
+replaced_by_another_build()
+    val dir = make_temp_dir("avin-run").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = repository_toolchain()
+    val source = dir + "/raced.avin"
+    val old = "main() -> int = 7\n"
+    val edited = "main() -> int = 8\n"
+    write_text(source, edited).unwrap()
+    val slow = cached_build(tc, source, single_file(source_of(source, old)), false, "-O0", buf(), buf()).unwrap()
+    // The slower build's executable, set aside, lands between the other's executable and its record.
+    rename(slow.path, dir + "/aside").unwrap()
+    val quick = cached_build(tc, source, single_file(source_of(source, edited)), false, "-O0", buf(), buf()).unwrap()
+    assert_eq(quick.path, slow.path)
+    rename(dir + "/aside", quick.path).unwrap()
+    val after = cached_build(tc, source, single_file(source_of(source, edited)), false, "-O0", buf(), buf()).unwrap()
+    assert(after.built)
+    assert_eq(run_binary(after.path, [], Stdio.ToPath("/dev/null"), Stdio.ToPath("/dev/null")).unwrap(), 8)
 
 @test("the cached executable is built again when a Sysl package the program names changes release")
 cache_follows_sysl_packages()

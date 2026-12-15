@@ -1,0 +1,94 @@
+module wire
+
+// A data format's codecs: the traits, their impls for every integer width and for pairs and triples,
+// and the templates deriving them for a program's records.
+trait Encoder
+  encode() -> string
+
+trait Decoder
+  static decode(text: string) -> Result[Self, string]
+
+impl[N: Integer] Encoder for N
+  encode() -> string = s"$self"
+
+impl[N: Integer] Decoder for N
+  static decode(text: string) -> Result[N, string] = text.toLongOption() match
+    Some(n) ->
+      val kept = N.wrap(n)
+      if kept.encode() == text then Ok(kept) else Err(s"$n is out of range")
+    None -> Err(s"bad integer $text")
+
+impl Encoder for string
+  encode() -> string = self
+
+impl Decoder for string
+  static decode(text: string) -> Result[string, string] = Ok(text)
+
+impl[A: Encoder, B: Encoder] Encoder for (A, B)
+  encode() -> string = s"<${self.0.encode()}|${self.1.encode()}>"
+
+impl[A: Decoder, B: Decoder] Decoder for (A, B)
+  static decode(text: string) -> Result[(A, B), string]
+    val parts = split(text)?
+    if parts.length != 2 then return Err(s"a pair has 2 parts, not ${parts.length}")
+    Ok((A.decode(parts(0))?, B.decode(parts(1))?))
+
+impl[A: Encoder, B: Encoder, C: Encoder] Encoder for (A, B, C)
+  encode() -> string = s"<${self.0.encode()}|${self.1.encode()}|${self.2.encode()}>"
+
+impl[A: Decoder, B: Decoder, C: Decoder] Decoder for (A, B, C)
+  static decode(text: string) -> Result[(A, B, C), string]
+    val parts = split(text)?
+    if parts.length != 3 then return Err(s"a triple has 3 parts, not ${parts.length}")
+    Ok((A.decode(parts(0))?, B.decode(parts(1))?, C.decode(parts(2))?))
+
+// The parts of `<a|b|c>`, those inside a nested tuple left whole.
+private split(text: string) -> Result[Vector[string], string]
+  if !(text.startsWith("<") && text.endsWith(">")) then return Err(s"bad tuple $text")
+  var out: Vector[string] = []
+  var depth = 0
+  var start = 1
+  for i in 1 ..< text.byteLength - 1
+    val c = text.slice(i, i + 1)
+    if c == "<" then depth += 1
+    if c == ">" then depth -= 1
+    if c == "|" && depth == 0
+      out = out :+ text.slice(start, i)
+      start = i + 1
+  Ok(out :+ text.slice(start, text.byteLength - 1))
+
+derive Encoder for T
+  encode() -> string = T.walk(self, Writer("")).text
+
+derive Decoder for T
+  static decode(text: string) -> Result[T, string] = T.build(Reader(text.split(';'), 0))
+
+data Writer(text: string)
+
+impl ShapeVisitor for Writer
+  variant(v: VariantShape) -> Writer = self
+  finish(v: VariantShape) -> Writer = self
+
+impl Writer
+  field[F: Encoder](f: FieldShape, value: F) -> Writer =
+    Writer((if text == "" then "" else text + ";") + value.encode())
+
+class Reader(parts: Vector[string], var at: int)
+
+impl ShapeBuilder[string] for Reader
+  variant(t: TypeShape) -> Result[int, string] = Ok(0)
+  next(v: VariantShape) -> Result[Option[int], string] = Ok(if at < v.fieldCount then Some(at) else None)
+  duplicate(f: FieldShape) -> string = s"duplicate ${f.name}"
+
+impl Reader
+  field[F: Decoder](f: FieldShape) -> Result[F, string]
+    val text = parts(at)
+    at += 1
+    F.decode(text).mapErr(e -> s"${f.name}: $e")
+  missing[F: Decoder](f: FieldShape) -> Result[F, string] = Err(s"missing ${f.name}")
+
+encoded[T: Encoder](x: T) -> string = x.encode()
+
+decoded[T: Decoder](text: string) -> Result[T, string] = T.decode(text)
+
+all(xs: Encoder*) -> string = xs.map(x -> x.encode()).mkString(" ")

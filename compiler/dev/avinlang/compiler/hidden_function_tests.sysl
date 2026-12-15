@@ -1,0 +1,124 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// The note on a refused call that a hidden function would take. A module's own functions of a name
+// hide the prelude's, and a block's local functions of a name every outer function of it, whatever
+// their parameter types; the error at a call they refuse names the hidden function that would take
+// it, and the way to reach it, and says nothing more where no hidden function would.
+
+/** The diagnostics `avin check` renders for `text`, or "" when it compiles. */
+private hidden_checked(text: string) -> string = lower_source(repository_toolchain(), source_of("test.avin", text)) match
+    Ok(_) -> ""
+    Err(d) -> d
+
+/** How many errors `rendered` holds. */
+private hidden_errors(rendered: string) -> usize
+    var n = 0usize
+    for line in rendered.split("\n")
+        if line.starts_with("error: ") then n += 1
+    n
+
+/** How many notes `rendered` holds. */
+private hidden_notes(rendered: string) -> usize
+    var n = 0usize
+    for line in rendered.split("\n")
+        if line.contains("= note: ") then n += 1
+    n
+
+private assert_hidden(rendered: string, errors: usize, notes: usize, wanted: []string)
+    var held = hidden_errors(rendered) == errors && hidden_notes(rendered) == notes
+    var listed = ""
+    for w in wanted
+        if !rendered.contains(w) then held = false
+        listed = listed + w + "\n"
+    if !held then panic(s"expected $errors errors and $notes notes with\n${listed}got\n$rendered")
+
+private hidden_by_module(shown: string, name: string) -> string =
+    s"= note: the prelude's $shown would take these arguments, but this module's own `$name` hides it: a module's functions of a name hide the prelude's of that name, whatever their parameter types; rename yours, or `import avin` and call it as `avin.$name`"
+
+@test("a call only the hidden prelude function's arity takes names it, and how to reach it")
+hidden_prelude_by_arity()
+    val src = "assertEq(a: int, b: int, c: int) = println(a + b + c)\n\nmain() = assertEq(1, 1)\n"
+    assert_hidden(hidden_checked(src), 1, 1, ["error: `assertEq` takes 3 arguments, not 2", hidden_by_module("`assertEq[T](actual: T, expected: T)`", "assertEq")])
+
+@test("a call no overload of the module's takes, and the prelude's would, names the prelude's")
+hidden_prelude_by_overloads()
+    val src = "identity(a: string, b: string) -> string = a + b\nidentity(a: bool, b: bool, c: bool) -> bool = a && b && c\n\nmain() = println(identity(5))\n"
+    assert_hidden(hidden_checked(src), 1, 1, ["error: no overload of `identity` accepts these arguments", hidden_by_module("`identity[T](value: T)`", "identity")])
+
+@test("a call the module's function refuses by type names the one prelude overload that takes it")
+hidden_prelude_by_type()
+    val one = "assert(flag: int) = println(flag)\n\nmain() = assert(true)\n"
+    assert_hidden(hidden_checked(one), 1, 1, ["error: expected int, found bool", hidden_by_module("`assert(condition: bool)`", "assert")])
+    val two = "assert(flag: int) = println(flag)\n\nmain() = assert(1 > 2, \"never\")\n"
+    // The arity error and the first argument's type both report; the note is on the first.
+    assert_hidden(hidden_checked(two), 2, 1, ["error: `assert` takes 1 argument, not 2", hidden_by_module("`assert(condition: bool, message: string)`", "assert")])
+
+@test("a call neither the module's function nor the hidden prelude one takes has no note")
+hidden_prelude_neither()
+    val arity = "assertEq(a: int, b: int, c: int) = println(a + b + c)\n\nmain() = assertEq(1)\n"
+    assert_hidden(hidden_checked(arity), 1, 0, ["error: `assertEq` takes 3 arguments, not 1"])
+    // The prelude's takes two arguments of one type, and these are two.
+    val types = "assertEq(a: int, b: int, c: int) = println(a + b + c)\n\nmain() = assertEq(1, \"one\")\n"
+    assert_eq(hidden_notes(hidden_checked(types)), 0)
+    // An argument that is itself wrong is wrong for every function: no note.
+    val broken = "assertEq(a: int, b: int, c: int) = println(a + b + c)\n\nmain() = assertEq(nowhere, 1)\n"
+    val rendered = hidden_checked(broken)
+    assert(rendered.contains("`nowhere` is not defined"))
+    assert_eq(hidden_notes(rendered), 0)
+
+@test("a call the module's own function takes compiles, though the prelude has one of the name")
+hidden_prelude_own_fits()
+    assert_eq(hidden_checked("assertEq(a: int, b: int, c: int) = println(a + b + c)\n\nmain() = assertEq(1, 2, 3)\n"), "")
+    assert_eq(hidden_checked("identity(a: string, b: string) -> string = a + b\n\nmain() = println(identity(\"a\", \"b\"))\n"), "")
+
+@test("the prelude's function the note names is reached as `avin.name` after `import avin`")
+hidden_prelude_qualified_call()
+    assert_eq(hidden_checked("import avin\n\nassertEq(a: int, b: int, c: int) = println(a + b + c)\n\nmain()\n  avin.assertEq(1, 1)\n  assertEq(1, 2, 3)\n"), "")
+    assert_eq(hidden_checked("import avin\n\nidentity(a: string, b: string) -> string = a + b\n\nmain() = println(avin.identity(5) + 1)\n"), "")
+
+@test("a local function hiding a top-level one names the top-level one where only it takes the call")
+hidden_top_level_by_local()
+    val src = "scale(n: int, by: int) -> int = n * by\n\nmain()\n  scale(n: string) -> string = n\n  println(scale(2, 3))\n"
+    assert_hidden(hidden_checked(src), 2, 1, ["error: `scale` takes 1 argument, not 2", "= note: the top-level `scale(n: int, by: int)` would take these arguments, but the local `scale` of this block hides it: a block's local functions of a name hide every outer function of that name, whatever their parameter types; rename the local one"])
+
+@test("a local function hiding an enclosing block's names the enclosing one")
+hidden_enclosing_by_local()
+    val src = "main()\n  twice(n: int) -> int = n * 2\n  if true\n    twice(s: string) -> string = s + s\n    println(twice(4))\n"
+    assert_hidden(hidden_checked(src), 1, 1, ["= note: the enclosing block's `twice(n: int)` would take these arguments, but the local `twice` of this block hides it"])
+
+@test("a local function hiding the prelude's names it, and how to reach it")
+hidden_prelude_by_local()
+    val src = "main()\n  assertEq(a: int, b: int, c: int) = println(a + b + c)\n  assertEq(1, 1)\n"
+    assert_hidden(hidden_checked(src), 1, 1, ["= note: the prelude's `assertEq[T](actual: T, expected: T)` would take these arguments, but the local `assertEq` of this block hides it: a block's local functions of a name hide every outer function of that name, whatever their parameter types; rename the local one, or `import avin` and call it as `avin.assertEq`"])
+
+@test("a local function hiding a module's that hides the prelude's names the nearest function that takes the call")
+hidden_nearest_taker()
+    // The module's `assertEq` hides the prelude's, and the local one hides both: the module's takes
+    // three arguments, so three name it; two name the prelude's. Each call also reports its first
+    // argument, an `int` given to the local one's `string`.
+    val three = "assertEq(a: int, b: int, c: int) = println(a + b + c)\n\nmain()\n  assertEq(a: string) = println(a)\n  assertEq(1, 2, 3)\n"
+    assert_hidden(hidden_checked(three), 2, 1, ["error: `assertEq` takes 1 argument, not 3", "= note: the top-level `assertEq(a: int, b: int, c: int)` would take these arguments"])
+    val two = "assertEq(a: int, b: int, c: int) = println(a + b + c)\n\nmain()\n  assertEq(a: string) = println(a)\n  assertEq(1, 2)\n"
+    assert_hidden(hidden_checked(two), 2, 1, ["= note: the prelude's `assertEq[T](actual: T, expected: T)` would take these arguments, but the local `assertEq` of this block hides it"])
+    val neither = "assertEq(a: int, b: int, c: int) = println(a + b + c)\n\nmain()\n  assertEq(a: string) = println(a)\n  assertEq(1, 2, 3, 4)\n"
+    assert_hidden(hidden_checked(neither), 2, 0, ["error: `assertEq` takes 1 argument, not 4"])
+
+@test("a method of the name of a prelude function hides nothing: a refused method call has no note")
+hidden_prelude_method_has_no_note()
+    val src = "class Sum(val base: int)\n  assertEq(a: int, b: int, c: int) = println(base + a + b + c)\n\nmain()\n  val s = Sum(1)\n  s.assertEq(1, 1)\n"
+    val rendered = hidden_checked(src)
+    assert(rendered.contains("error: "))
+    assert_eq(hidden_notes(rendered), 0)
+    // A method of the name beside a module function the prelude's overload would fit: the call
+    // through the receiver is still the method's.
+    val beside = "assertEq(a: int, b: int, c: int) = println(a + b + c)\n\nclass Sum(val base: int)\n  assertEq(a: int, b: int, c: int) = println(base + a + b + c)\n\nmain()\n  val s = Sum(1)\n  s.assertEq(1, 1)\n"
+    assert_eq(hidden_notes(hidden_checked(beside)), 0)
+
+@test("a hidden function that takes the call in a generic function's body is named there too")
+hidden_prelude_in_generic()
+    val src = "assertEq(a: int, b: int, c: int) = println(a + b + c)\n\ncheck[T: Eq & Debug](x: T) = assertEq(x, x)\n\nmain() = check(1)\n"
+    // The arity error carries the note; each argument, a `T` given to an `int`, reports as well.
+    assert_hidden(hidden_checked(src), 3, 1, ["error: `assertEq` takes 3 arguments, not 2", hidden_by_module("`assertEq[T](actual: T, expected: T)`", "assertEq")])

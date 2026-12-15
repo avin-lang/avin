@@ -57,7 +57,7 @@ impl Add for Point
 | Explicit wrapping | `+%` `-%` `*%` |
 | Explicit saturation | `+\|` `-\|` `*\|` |
 | Bitwise | `~` `&` `^` `\|` |
-| Shifts | `<<` `>>` (shifts bind like multiplication) |
+| Shifts | `<<` `>>` `>>>` (shifts bind like multiplication) |
 | Logical | `!`, short-circuit `&&` `\|\|` |
 | Comparison | `==` `!=` `<` `<=` `>` `>=`, chained |
 | Identity | `===` `!==` (one side a reference type; see [identity](/spec/equality-and-memory/#identity)) |
@@ -77,8 +77,23 @@ are not operator characters.
 
 Bitwise operators bind more tightly than comparisons: `x & mask == 0` tests the masked value.
 Within the bitwise family, `&` binds tightest, then `^`, then `|`. Shifts bind at the multiplicative
-level, so `1 + 2 << 3` is `17`. A shift count at least as large as the width shifts everything out.
-It is not masked.
+level and group to the left, so `1 + 2 << 3` is `17` and `x >>> 4 >> 1` is `(x >>> 4) >> 1`.
+
+`<<` shifts zeros in at the bottom. `>>` is the arithmetic shift, copying the sign bit in at the top,
+so `-16 >> 2` is `-4`; `>>>` is the logical shift, shifting zeros in at the top, so `-16 >>> 28` is
+`15` on an `int` and `x >>> 63` is a `long`'s sign bit. Both operands are of one type: an integer
+type of any width, a type parameter bounded by `Integer`, or `byte`, whose bits have no sign, so its
+`>>` and `>>>` both shift zeros in. A shift count at least as large as the width, or negative, shifts
+every bit out: `<<` and `>>>` leave 0, and `>>` leaves the sign in every bit (`-1 >> 40` is `-1`).
+The count is not masked, and a shift never traps. Bit-mixing code reads as it is written:
+
+```text
+mix(seed: long) -> long
+  var z = seed +% -7046029254386353131
+  z = (z ^ z >>> 30) *% -4658895280553007687
+  z = (z ^ z >>> 27) *% -7723592293110705685
+  z ^ z >>> 31
+```
 
 `::` binds more loosely than every arithmetic and bitwise operator and more tightly than ranges and
 comparisons (the full table, with the methods named by symbols, is under
@@ -142,9 +157,9 @@ named by a symbol. Some of the language's own operators are not method names: de
 named `==` is an error that says to implement `Eq`. The reserved spellings are the wrapping and
 saturating `+%` `-%` `*%` `+|` `-|` `*|`, `&&` `||`, `==` `!=` `===` `!==`, `::`, `=` `:=`
 `:` `?` `->` `=>`, and each yielding compound form such as `+:=` and `<<:=`. Every other run is
-free, `++`, `--`, `>>>` and the plain compound spellings `+=` and `-=` among them.
+free, `++`, `--` and the plain compound spellings `+=` and `-=` among them.
 
-`&`, `^`, `|`, `~` between two operands, and the shifts `<<` and `>>`, are free too, on every type
+`&`, `^`, `|`, `~` between two operands, and the shifts `<<`, `>>` and `>>>`, are free too, on every type
 but the integers and bytes, whose bitwise and shift operators are the machine's: a method of one of
 these names on `int` or `byte`, in an extension too, is an error. On any other type, `a | b` calls
 `a`'s method `|` and `a >> b` its method `>>`, each at its operator's own level, so a parser
@@ -274,7 +289,7 @@ single `#` is no operator. The levels, tightest first:
 | --- | --- | --- |
 | Prefix | unary `-` `+` `!` `~` | |
 | Other symbols | | `~` `?`, and any character no lower level takes: `~>`, `??`; and every name with a `~` in it: `<~`, `^~` |
-| Multiplicative | `*` `/` `%` `<<` `>>` `*%` `*\|` | `*` `/` `%`, `<<` and `>>`: `*:`, `<<<` |
+| Multiplicative | `*` `/` `%` `<<` `>>` `>>>` `*%` `*\|` | `*` `/` `%`, `<<` and `>>`: `*:`, `<<<`, `>>-` |
 | Additive | `+` `-` `+%` `-%` `+\|` `-\|` | `+` `-`: `++`, `+:`, `--` |
 | Bitwise and | `&` | `&`: `&&&` |
 | Bitwise exclusive or | `^` | `^`: `^^` |
@@ -394,7 +409,7 @@ so `a ++ -b`, with a prefix operator after `++`, is `(a++) - b`, written `a ++ (
 `x op= y` calls `x`'s method named `op=` when the type of `x` has one: `buffer += 3` appends, and
 the buffer need not be a `var`. Otherwise `op=` assigns. Where `op` is one of the language's
 arithmetic, wrapping, saturating, shift or bitwise operators, it is the compound assignment it has
-always been; where `op` is a symbol method, or `&`, `^`, `|`, `<<`, `>>` or an
+always been; where `op` is a symbol method, or `&`, `^`, `|`, `<<`, `>>`, `>>>` or an
 [operator method](#operator-methods) on a type that has a method of that name, `x op= y` is
 `x = x op y`, so `flags |= Flags(4)` combines flags into a `var`, and `xs ++= ys` joins onto a
 `var` vector and `xs :+= 4` appends to it. The target is a `var` local, a `var` field, a module
