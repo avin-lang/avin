@@ -16181,8 +16181,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     after the handler returns, rendered from the `BodySource`) does, on the connection's actor. The
     trap's `500` does not: the trap ends the handling, and the page is rendered in the connection
     actor's `stopping` block from the server-wide `Answering` table, a `Mutex` every connection's
-    code reaches, keyed by the connection's hash, so two connections sharing a hash render each
-    other's pages on the failing one's thread. Holding a non-sendable page there is unsound.
+    code reaches, so what it holds is shared between threads. Holding a non-sendable page there is
+    unsound. The table is keyed by the connection itself, so a failing connection finds only its own
+    requests; it was keyed by the connection's hash, which two connections could share.
     Alternatives weighed: keeping `ErrorPage` and rendering a trap's `500` by `errors` alone
     (drops what the decision is for); the request as the handler last held it (not reachable from
     the failed hook, and not sendable). The cost: a page sees no route, params or values a copy

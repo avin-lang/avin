@@ -538,10 +538,10 @@ serve(
     None -> TcpServer.start(
       host,
       port,
-      (stream, server) -> converse(stream, server, handler, s, stream.hash()),
+      (stream, server) -> converse(stream, server, handler, s, stream),
       maxConnections,
       listen = listen,
-      failed = stream -> trapped(stream, stream.hash(), !s.streaming.release(stream), s)
+      failed = stream -> trapped(stream, !s.streaming.release(stream), s)
     )
     Some(identity) -> TcpServer.start(
       host,
@@ -550,7 +550,7 @@ serve(
       maxConnections,
       listen = listen,
       failed = stream ->
-        trapped(stream, stream.hash(), false, s)
+        trapped(stream, false, s)
         _ = stream.close()
     )
 
@@ -593,11 +593,11 @@ serveUnix(
   )
   TcpServer.startUnix(
     path,
-    (stream, server) -> converse(stream, server, handler, s, stream.hash()),
+    (stream, server) -> converse(stream, server, handler, s, stream),
     maxConnections,
     backlog = backlog,
     replacing = replacing,
-    failed = stream -> trapped(stream, stream.hash(), !s.streaming.release(stream), s)
+    failed = stream -> trapped(stream, !s.streaming.release(stream), s)
   )
 
 // The settings of a server, each limit first checked: a `maxHeaderBytes` or `maxHeaders` less than
@@ -657,7 +657,7 @@ private secured(
   if tcp.setTimeout(s.readTimeout).isErr then return
   TlsStream.server(tcp, forHttp(identity.current), handshake) match
     Ok(stream) ->
-      converse(stream, server, handler, s, tcp.hash(), false)
+      converse(stream, server, handler, s, tcp, false)
       // The conversation is over; a close notice the client never reads changes nothing.
       _ = stream.close()
     Err(_) -> ()
@@ -691,10 +691,9 @@ bufferedBodies(request: ServerRequest) -> bool = false
 
 // What a server holds of the requests being answered, for the day one's handling traps: the flight
 // its metrics count it as, the failure observers it registered and the error page in effect for it.
-// A request that has none of them, and never had a page, is not here at all. Each is held under the hash of its connection, which is all a failed connection
-// is known by, and under the number of its connection's `Watch`, by which it is let go once
-// answered. Two connections sharing a hash only share a list: the one that fails takes the other's
-// request too, counted and its observers told early.
+// A request that has none of them, and never had a page, is not here at all. Each is held under its
+// connection, which is all a failed connection is known by, and under the number of its connection's
+// `Watch`, by which it is let go once answered.
 private class Answering(): Sendable
   private val held = Mutex(HeldRequests())
   private val numbers: Atomic[long] = Atomic(0)
@@ -703,7 +702,7 @@ private class Answering(): Sendable
   number() -> long = numbers.add(1)
 
   // Holds `flight` for the request the connection `key`, whose watch is `number`, is answering.
-  fly(key: long, number: long, flight: InFlight) = held.with(h ->
+  fly(key: ByteStream, number: long, flight: InFlight) = held.with(h ->
     val all = h.requests.getOrElse(key, Vector.empty[HeldRequest]())
     val mine = all.find(r -> r.number == number).getOrElse(
       HeldRequest(number, None, None, Vector.empty[FailureObserver](), false, None)
@@ -721,7 +720,7 @@ private class Answering(): Sendable
     ))
 
   // Holds `observer` for that request, whose head as the server read it is `head`.
-  observe(key: long, number: long, head: ReadHead, observer: FailureObserver) = held.with(h ->
+  observe(key: ByteStream, number: long, head: ReadHead, observer: FailureObserver) = held.with(h ->
     val all = h.requests.getOrElse(key, Vector.empty[HeldRequest]())
     val mine = all.find(r -> r.number == number).getOrElse(
       HeldRequest(number, None, None, Vector.empty[FailureObserver](), false, None)
@@ -740,7 +739,7 @@ private class Answering(): Sendable
 
   // Holds `page` as the error page in effect for that request, none where it is `None`, with the
   // request's head as the server read it, `head`, which the page is given.
-  render(key: long, number: long, head: ReadHead, page: Option[RequestErrorPage]) = held.with(h ->
+  render(key: ByteStream, number: long, head: ReadHead, page: Option[RequestErrorPage]) = held.with(h ->
     val all = h.requests.getOrElse(key, Vector.empty[HeldRequest]())
     val mine = all.find(r -> r.number == number).getOrElse(
       HeldRequest(number, None, None, Vector.empty[FailureObserver](), false, None)
@@ -758,7 +757,7 @@ private class Answering(): Sendable
     ))
 
   // That request's handler has answered, and the body of its response is streamed from now on.
-  streams(key: long, number: long) = held.with(h ->
+  streams(key: ByteStream, number: long) = held.with(h ->
     val all = h.requests.getOrElse(key, Vector.empty[HeldRequest]())
     h.requests = h.requests.updated(
       key,
@@ -766,7 +765,7 @@ private class Answering(): Sendable
     ))
 
   // Lets that request go, answered.
-  release(key: long, number: long) = held.with(h ->
+  release(key: ByteStream, number: long) = held.with(h ->
     h.requests.get(key) match
       Some(all) ->
         val rest = all.filter(r -> r.number != number)
@@ -774,13 +773,13 @@ private class Answering(): Sendable
       None -> ())
 
   // The connection `key` failed: what was held of the requests it was answering, held no longer.
-  abandon(key: long) -> Vector[HeldRequest] = held.with(h ->
+  abandon(key: ByteStream) -> Vector[HeldRequest] = held.with(h ->
     val all = h.requests.getOrElse(key, Vector.empty[HeldRequest]())
     h.requests = h.requests.removed(key)
     all)
 
 private class HeldRequests()
-  var requests = HashMap.empty[long, Vector[HeldRequest]]()
+  var requests = HashMap.empty[ByteStream, Vector[HeldRequest]]()
 
 // What is held of one request: the number of its connection's watch, its flight where the server
 // keeps metrics, its failure observers in the order they were registered, with the request's head
@@ -808,7 +807,7 @@ private data ReadHead(
 // the request's values, so every copy of a request reaches it: the request being answered, as it
 // was read, and whether anything is held for it. Nothing is, for a request with no flight and no
 // observer, which costs the server the note of its head and a flag to read.
-private class Watch(private val answering: Answering, private val key: long)
+private class Watch(private val answering: Answering, private val key: ByteStream)
   private var number: long = 0
   private var holds = false
   private var method = ""
@@ -872,13 +871,13 @@ private class Watch(private val answering: Answering, private val key: long)
     if number == 0 then number = answering.number()
     number
 
-// The connection `stream`, held under `key`, failed, the code serving it having trapped. The request
+// The connection `stream` failed, the code serving it having trapped. The request
 // it was answering is counted, where the server keeps metrics, and its observers run, innermost
 // first, from the `500` of the error page in effect for it, the server's `errors` where none is;
 // where the connection is `answerable` the response they decided is sent, the `500` itself where
 // there were none, and counted as the request's answer, a `500` otherwise.
-private trapped(stream: ByteStream, key: long, answerable: bool, s: Settings)
-  val left = s.answering.abandon(key)
+private trapped(stream: ByteStream, answerable: bool, s: Settings)
+  val left = s.answering.abandon(stream)
   if left.forall(r -> r.observers.isEmpty)
     for r in left
       if r.flight is Some(f) then _ = f.finish(500)
@@ -1001,29 +1000,25 @@ private data DateStamp(second: long, text: string)
 private stamped(t: Instant) -> DateStamp = DateStamp(t.epochSeconds, t.toHttpDate())
 
 // The connections whose response's head has been sent while its body is streamed, so a handler that
-// traps there has its connection closed without a `500` written into the middle of the body. Each
-// is held by its identity's hash: two connections sharing one would only mean a trap on the second
-// is closed unanswered too.
+// traps there has its connection closed without a `500` written into the middle of the body.
 private class Streaming(): Sendable
   private val held = Mutex(Held())
 
   // Holds `stream` while its body is streamed.
   hold(stream: ByteStream)
-    val key = stream.hash()
-    held.with(h -> h.counts = h.counts.updated(key, h.counts.getOrElse(key, 0) + 1))
+    held.with(h -> h.counts = h.counts.updated(stream, h.counts.getOrElse(stream, 0) + 1))
 
   // Lets `stream` go, and answers whether it was held.
   release(stream: ByteStream) -> bool
-    val key = stream.hash()
     held.with(h ->
-      h.counts.get(key) match
+      h.counts.get(stream) match
         Some(n) ->
-          h.counts = if n > 1 then h.counts.updated(key, n - 1) else h.counts.removed(key)
+          h.counts = if n > 1 then h.counts.updated(stream, n - 1) else h.counts.removed(stream)
           true
         None -> false)
 
 private class Held()
-  var counts = HashMap.empty[long, int]()
+  var counts = HashMap.empty[ByteStream, int]()
 
 // Why a request is not served: the connection is closed quietly, or answered with a status first.
 private data Refusal
@@ -1034,7 +1029,7 @@ private data Refusal
 // or it waits for a request longer than its limit. Where `marks`, a connection streaming a response
 // is held in `s.streaming` while it does. Where the server keeps metrics, each request read is in
 // flight until its response is written, and so long its failure observers are held, both under `key`.
-private converse(stream: ByteStream, server: TcpServer, handler: Handler, s: Settings, key: long, marks: bool = true)
+private converse(stream: ByteStream, server: TcpServer, handler: Handler, s: Settings, key: ByteStream, marks: bool = true)
   val input = Incoming(stream)
   val watch = Watch(s.answering, key)
   val carried: Vector[Any] = [watch]
