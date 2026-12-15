@@ -1,0 +1,45 @@
+// expect: exit 0
+// A program started while a lock is held does not hold it too: once this one lets go, the lock is
+// free though the child runs on. So it is while programs are being started by other threads at every
+// moment, a child in the middle of starting sharing this program's open files until it has become
+// what it is to be.
+import avin.fs
+import avin.io.IoError
+import avin.process.Command
+import avin.threads.{Atomic, scope}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+main()
+  val dir = ok(fs.createTempDir("fs-lock-children"))
+  defer _ = fs.removeDirAll(dir)
+  val file = dir + "/a.lock"
+  val held = ok(fs.lock(file))
+  // `cat` runs until its input ends.
+  val child = ok(Command("/bin/cat").pipeInput().pipeOutput().start())
+  ok(child.stdin().writeText("running\n"))
+  println(ok(child.stdout().readLine()))
+  ok(held.close())
+  val again = ok(fs.tryLock(file))
+  println(s"${again.isDefined} ${child.isAlive()}")
+  ok(again.get.close())
+  _ = child.stdin().close()
+  println(ok(child.waitFor()))
+  // Let go and taken at once, over and over, while two threads start programs.
+  val done = Atomic(false)
+  val refused = Atomic(0)
+  val started = Atomic(0)
+  scope(s ->
+    for _ in 0 ..< 2
+      s.spawn(() ->
+        while !done.load()
+          ok(Command("/usr/bin/true").run())
+          started.add(1))
+    while started.load() < 60
+      ok(fs.tryLock(file)) match
+        Some(l) -> ok(l.close())
+        None -> refused.add(1)
+    done.store(true))
+  println(refused.load())

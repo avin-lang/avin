@@ -1,0 +1,70 @@
+// expect: exit 0
+// A lock on a file, taken and let go: the file is made where it is missing, with the bits asked for,
+// and one already there keeps its contents and its bits; a held lock refuses a second one of the same
+// program, under any name the file has, and `tryLock` says so as `Ok(None)`; `close` lets it go, as
+// often as it is called, and leaves the file; shared locks are held together and keep an exclusive
+// one out, as it does them; and a lock taken and let go over and over leaves no descriptor behind.
+import avin.fs
+import avin.fs.FileLock
+import avin.io.IoError
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+openDescriptors() -> int = ok(fs.listDir("/dev/fd")).length
+
+// Whether the lock on `file` can be had now; one that can is let go again.
+free(file: string, shared: bool = false) -> bool = ok(fs.tryLock(file, shared)) match
+  Some(l) -> l.close().isOk
+  None -> false
+
+main()
+  val dir = ok(fs.createTempDir("fs-lock"))
+  defer _ = fs.removeDirAll(dir)
+  val file = dir + "/a.lock"
+  // The file is made, empty, and stays.
+  val first = ok(fs.lock(file, mode = 0o600))
+  println(first.path == file)
+  println(s"${first.isShared} ${first.isClosed()}")
+  println(s"${ok(fs.size(file))} ${ok(fs.metadata(file)).permissions == 0o600}")
+  // Held: nobody else has it, under this name or another one.
+  ok(fs.symlink(file, dir + "/link"))
+  ok(fs.hardLink(file, dir + "/hard"))
+  println(s"${free(file)} ${free(dir + "/link")} ${free(dir + "/hard")} ${free(dir + "/./a.lock")}")
+  println(free(file, shared = true))
+  println(free(dir + "/other.lock"))
+  // Let go, once or many times.
+  println(first.close())
+  println(first.isClosed())
+  println(s"${fs.exists(file)} ${free(file)} ${free(file, shared = true)}")
+  val second = ok(fs.tryLock(file)).get
+  println(first.close())
+  println(s"still held: ${!free(file)}")
+  println(second.close())
+  println(second.close())
+  // A file that holds something keeps it, and its bits.
+  val data = dir + "/data"
+  ok(fs.writeText(data, "kept\n"))
+  ok(fs.setPermissions(data, 0o640))
+  val onData = ok(fs.lock(data, mode = 0o600))
+  println(s"${ok(fs.readText(data)).trim} ${ok(fs.metadata(data)).permissions == 0o640}")
+  ok(fs.appendText(data, "and more\n"))
+  ok(onData.close())
+  print(ok(fs.readText(data)))
+  // Shared locks are held together; the exclusive one waits for the last of them.
+  val one = ok(fs.lock(file, shared = true))
+  val two = ok(fs.tryLock(file, shared = true)).get
+  println(s"${one.isShared} ${two.isShared} ${free(file, shared = true)} ${free(file)}")
+  ok(one.close())
+  println(s"${free(file, shared = true)} ${free(file)}")
+  ok(two.close())
+  println(s"${free(file, shared = true)} ${free(file)}")
+  // Let go and taken again, many times over.
+  val before = openDescriptors()
+  var taken = 0
+  for i in 0 ..< 300
+    val l = if i % 2 == 0 then ok(fs.lock(file)) else ok(fs.tryLock(file)).get
+    if !free(file) then taken += 1
+    ok(l.close())
+  println(s"$taken ${openDescriptors() == before}")

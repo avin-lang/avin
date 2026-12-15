@@ -1,0 +1,71 @@
+// expect: exit 0
+// env: AVIN_WORKERS=2
+// Threads of one program take turns at a lock as programs do. Forty of them, twenty for each worker,
+// wait at once for a lock `main` holds, and meanwhile two other threads pass a ball back and forth a
+// thousand times, so no waiter keeps a worker, and the runtime starts no others in their place. Once `main` lets go, each has the lock in its turn,
+// alone: a number read from a file and written back one higher, with a pause between, loses nothing.
+// Readers share it.
+import avin.fs
+import avin.io.IoError
+import avin.threads.{Atomic, Barrier, Channel, WaitGroup, scope, sleep, spawn, withTimeout}
+import avin.time.{millis, seconds}
+
+@sysl("avin.rt.scheduler_workers")
+workers() -> long
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// `body`, which has two minutes and stops the program where they are not enough.
+bounded[T](what: string, body: () -> T) -> T = withTimeout(seconds(120), _ -> body()) match
+  Some(v) -> v
+  None -> fail(s"$what did not happen within two minutes")
+
+main()
+  val dir = ok(fs.createTempDir("fs-lock-threads"))
+  defer _ = fs.removeDirAll(dir)
+  val file = dir + "/turns.lock"
+  val count = dir + "/count"
+  ok(fs.writeText(count, "0"))
+  val held = ok(fs.lock(file))
+  val asking = Atomic(0)
+  val inside = Atomic(0)
+  val together = Atomic(0)
+  val waiters = (0 ..< 40).map(_ -> spawn(() ->
+    asking.add(1)
+    val l = ok(fs.lock(file))
+    defer _ = l.close()
+    if inside.add(1) != 1 then together.add(1)
+    val n = ok(fs.readText(count)).toInt()
+    sleep(millis(1))
+    ok(fs.writeText(count, s"${n + 1}"))
+    inside.add(-1)
+    ())).toVector
+  bounded("every waiter asking", () -> while asking.load() < 40 do sleep(millis(1)))
+  // Two threads that need a worker each time the ball changes sides.
+  val there = Channel[int]()
+  val back = Channel[int]()
+  val other = spawn(() -> for _ in 0 ..< 1000 do back.send(there.receive().get + 1))
+  println(bounded("the ball's thousand rounds", () ->
+    var ball = 0
+    for _ in 0 ..< 1000
+      there.send(ball)
+      ball = back.receive().get
+    ball))
+  other.join()
+  // Forty waiters each keeping one would have had as many workers started for the rest.
+  println(workers() < 20)
+  println(s"${inside.load()} ${ok(fs.readText(count))}")
+  ok(held.close())
+  bounded("every waiter's turn", () -> for t in waiters do t.join())
+  println(s"${ok(fs.readText(count))} ${together.load()}")
+  // Four readers hold the lock at once: each waits, holding it, for the other three.
+  val all = Barrier(4)
+  val readers = (0 ..< 4).map(_ -> spawn(() ->
+    val l = ok(fs.lock(file, shared = true))
+    defer _ = l.close()
+    all.wait()
+    ok(fs.tryLock(file)).isEmpty)).toVector
+  println(bounded("four readers together", () -> readers.map(t -> t.join()).mkString(" ")))
+  println(ok(fs.tryLock(file)).isDefined)

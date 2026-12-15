@@ -1,0 +1,56 @@
+// expect: exit 0
+// What cannot be locked is an `Err` from both forms, never a wait and never `Ok(None)`: a directory,
+// a file in a missing directory or below a file, one the program may not read or may not write, and a
+// mode that is none, and on macOS a FIFO, which has no locks there (Linux locks one as it does a file). Each names the path and what was being done, and none leaves a descriptor open.
+import avin.fs
+import avin.io.IoError
+import avin.process
+import avin.process.Command
+import avin.threads.withTimeout
+import avin.time.seconds
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+openDescriptors() -> int = ok(fs.listDir("/dev/fd")).length
+
+// What both forms answer for `file`, where they agree.
+refusal(file: string, dir: string, mode: int = 0o666) -> string
+  val tried = fs.tryLock(file, mode = mode) match
+    Ok(l) -> s"no error, held by another: ${l.isEmpty}"
+    Err(e) -> e.message
+  val waited = withTimeout(seconds(60), _ -> fs.lock(file, mode = mode)) match
+    Some(Ok(_)) -> "taken"
+    Some(Err(e)) -> e.message
+    None -> "still waiting after a minute"
+  (if tried == waited then tried else s"$tried / $waited").replace(dir, "DIR")
+
+main()
+  val dir = ok(fs.createTempDir("fs-lock-errors"))
+  defer _ = fs.removeDirAll(dir)
+  val before = openDescriptors()
+  println(refusal(dir, dir))
+  println(fs.tryLock(dir).mapErr(e -> e.kind).isErr)
+  println(refusal(dir + "/missing/a.lock", dir))
+  ok(fs.writeText(dir + "/file", "x"))
+  println(refusal(dir + "/file/a.lock", dir))
+  println(refusal("", dir))
+  println(refusal(dir + "/a.lock", dir, mode = 0o10000))
+  println(refusal(dir + "/a.lock", dir, mode = -1))
+  println(fs.exists(dir + "/a.lock"))
+  // The superuser may open any file, so only another user is refused.
+  for mode in [0o000, 0o200, 0o400]
+    ok(fs.setPermissions(dir + "/file", mode))
+    if process.userId() == 0 then println("cannot lock DIR/file: permission denied")
+    else println(refusal(dir + "/file", dir))
+  ok(fs.setPermissions(dir + "/file", 0o600))
+  println(ok(fs.tryLock(dir + "/file")).map(l -> l.close()))
+  println(Command("mkfifo", dir + "/fifo").run())
+  println(
+    if process.os() == process.MacOS then refusal(
+      dir + "/fifo",
+      dir
+    ) else "cannot lock DIR/fifo: not supported on this target"
+  )
+  println(openDescriptors() == before)

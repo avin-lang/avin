@@ -1,0 +1,74 @@
+// expect: exit 0
+// Programs keep each other out. This program runs itself as the other one: the other takes the lock,
+// says so on its standard output and holds it until it is told to end, or is killed. While it holds
+// it, this one is refused and a thread of this one waits; the lock is this one's once the other
+// closes it, ends without closing it, becomes another program, or is killed with SIGKILL, which
+// gives it no chance to tidy up.
+import avin.fs
+import avin.io
+import avin.io.IoError
+import avin.process
+import avin.process.{Child, Command}
+import avin.threads.{spawn, withTimeout}
+import avin.time.{millis, seconds}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// `body`, which has two minutes and stops the program where they are not enough.
+bounded[T](what: string, body: () -> T) -> T = withTimeout(seconds(120), _ -> body()) match
+  Some(v) -> v
+  None -> fail(s"$what did not happen within two minutes")
+
+// Prints `word` where the reader sees it at once, and waits for a line or the end of the input.
+say(word: string)
+  ok(io.stdout().write(s"$word\n".utf8))
+  _ = io.readLine()
+
+// The other program: holds the lock on `file` until a line or the end of its input, and then ends as
+// `how` says.
+other(file: string, how: string)
+  val l = ok(fs.lock(file))
+  say("held")
+  how match
+    "close" ->
+      ok(l.close())
+      say("closed")
+    "exec" -> println(process.exec("/bin/cat", []))
+    _ -> process.exit(3)
+
+// Starts the other program and waits until it holds the lock.
+holder(file: string, how: string) -> Child
+  val child = ok(Command(process.executable().get, file, how).pipeInput().pipeOutput().start())
+  println(bounded("the other program's lock", () -> ok(child.stdout().readLine())))
+  child
+
+main(args: Vector[string])
+  if args.length == 2
+    other(args(0), args(1))
+    return
+  val dir = ok(fs.createTempDir("fs-lock-processes"))
+  defer _ = fs.removeDirAll(dir)
+  val file = dir + "/a.lock"
+  for how in ["close", "end", "exec", "kill"]
+    val child = holder(file, how)
+    println(s"$how: refused ${ok(fs.tryLock(file)).isEmpty} ${ok(fs.tryLock(file, shared = true)).isEmpty}")
+    val waiting = spawn(() ->
+      val l = ok(fs.lock(file))
+      ok(l.close())
+      "taken")
+    if how == "kill" then ok(child.signal(9)) else ok(child.stdin().writeText("go\n"))
+    println(bounded("the lock let go", () -> waiting.join()))
+    // The other is alive still where it closed the lock or became `cat`, and ends with its input.
+    if how == "close" || how == "exec" then println(s"alive ${child.isAlive()}")
+    _ = child.stdin().close()
+    println(bounded("the other program's end", () -> ok(child.waitFor())))
+  // The other way round: the other program waits for this one.
+  val mine = ok(fs.lock(file))
+  val late = ok(Command(process.executable().get, file, "end").pipeInput().pipeOutput().start())
+  println(withTimeout(millis(200), _ -> late.stdout().readLine()).isEmpty)
+  ok(mine.close())
+  println(bounded("the other program's turn", () -> ok(late.stdout().readLine())))
+  _ = late.stdin().close()
+  println(bounded("its end", () -> ok(late.waitFor())))

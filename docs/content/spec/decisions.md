@@ -16607,6 +16607,38 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   module too**: a wildcard export does not present a private member even to code that could read
   it on the wrapped value directly, and completion offers none.
 
+- Proposed 2026-12-15 (built on branch `file-lock`; [file locks](/spec/system-library/#file-locks)):
+  **`avin.fs` has an advisory lock on a file, for programs that share a directory.** Several servers
+  keep their certificates in one directory, and only one of them may renew.
+  *The API*: `lock(file, shared = false, mode = 0o666) -> Result[FileLock, IoError]` waits, and
+  `tryLock`, with the same parameters, answers a `Result[Option[FileLock], IoError]`, so "held by
+  another" is `Ok(None)` and never mistaken for a failure. `FileLock` is an `io.Close`, sendable as a
+  `File` is. Rejected: `lock` and `unlock` on `File` (a wait there would keep the file's thread and
+  descriptor, and closing the file would end a lock the code no longer sees); a `timeout` parameter
+  (`withTimeout` and `withDeadline` stop any wait); a `withLock(file, body)` (`defer` does it).
+  *`flock`, through Sysl's `File.try_lock`.* It belongs to the open file, so threads exclude each other as
+  programs do, and the system ends it with the program. Rejected: `fcntl` record locks, which a program
+  holds as a whole and loses when it closes any descriptor of the file; a file whose existence is the
+  lock, which a crash leaves behind.
+  *The wait is `tryLock` again and again*, after 1 ms and then twice as long each time up to 50 ms, with
+  the file opened afresh each time. So a waiter holds no worker and no descriptor, a cancellation has
+  nothing to undo, and a file replaced meanwhile is noticed. The cost is a delay of up to 50 ms after
+  the lock is let go, and no order among waiters. Rejected: the system's own waiting `flock`, which
+  holds a system thread for each waiter and which nothing can cancel; a queue for the waiters of one
+  program, which needs a table of files by identity shared by every thread, to save 50 ms between
+  threads that a `Mutex` serves better.
+  *The file is made where it is missing and never removed.* Removing it on release lets one program hold
+  the removed file's lock and another the new one's. Someone else may remove it all the same, so an
+  attempt compares the file it locked with the one the path names and begins again where they differ. What
+  it cannot mend is a file removed while the lock is held, and the chapter says so.
+  *It is opened for reading and writing*, since NFS on Linux gives an exclusive lock on nothing less; so a
+  user who may only read the file cannot hold others up.
+  *`close` unlocks before it closes*: a child being started shares the open file until it has become its
+  program, and closing alone would leave the lock with it for that moment. A failed unlock is reported,
+  and the descriptor is closed all the same.
+  Shared locks are included because they are one argument. The inode and device of an open file come from a
+  small `fstat` in the runtime, over the descriptor Sysl's `File` lends.
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is

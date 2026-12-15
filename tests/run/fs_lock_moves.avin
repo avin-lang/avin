@@ -1,0 +1,50 @@
+// expect: exit 0
+// A lock moves between threads as a file does and may be let go by a thread that did not take it: one
+// whose body reaches it, one that receives it on a channel, the one that joins the thread that took
+// it, and whoever holds the mutex that keeps it. It is an `io.Close`. One the program forgets is let
+// go when the collector frees it.
+import avin.fs
+import avin.fs.FileLock
+import avin.io
+import avin.io.IoError
+import avin.threads.{Channel, Mutex, sleep, spawn}
+import avin.time.{millis, monotonic, seconds}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+free(file: string) -> bool = ok(fs.tryLock(file)) match
+  Some(l) -> l.close().isOk
+  None -> false
+
+forget(file: string) -> bool = ok(fs.lock(file)).path == file
+
+main()
+  val dir = ok(fs.createTempDir("fs-lock-moves"))
+  defer _ = fs.removeDirAll(dir)
+  val file = dir + "/a.lock"
+  val captured = ok(fs.lock(file))
+  println(spawn(() -> captured.close()).join())
+  println(free(file))
+  val sent = Channel[FileLock](1)
+  val receiver = spawn(() -> sent.receive().get.close())
+  sent.send(ok(fs.lock(file)))
+  println(receiver.join())
+  println(free(file))
+  val returned = spawn(() -> ok(fs.lock(file))).join()
+  println(free(file))
+  println(returned.close())
+  val kept = Mutex(ok(fs.lock(file)))
+  println(spawn(() -> kept.with(l -> l.close())).join())
+  println(kept.with(l -> l.isClosed()))
+  val closing: io.Close = ok(fs.lock(file))
+  println(closing.close())
+  println(free(file))
+  // Forgotten: collections happen at every allocation here.
+  println(forget(file))
+  val deadline = monotonic() + seconds(120)
+  while !free(file)
+    if monotonic() > deadline then fail("a forgotten lock was still held after two minutes")
+    sleep(millis(1))
+  println("collected")

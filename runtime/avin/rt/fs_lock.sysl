@@ -1,0 +1,67 @@
+module avin.rt
+
+import sysl.fs.{Exclusive, File, Interrupted, IoError, NotFound, Other, Shared, from_errno, metadata, open_options, open_with}
+
+// Advisory locks on files, for `avin.fs`'s `lock` and `tryLock`. A lock is `flock`'s, which belongs to
+// the open file: every attempt opens the path afresh, so two attempts in one program exclude each
+// other as two programs do. One attempt is one call here, which never waits for a lock and leaves no
+// descriptor behind unless it took one; the waiting is the library's, between attempts.
+
+private extern "avin_rt_file_identity" c_file_identity(fd: i32, inode: *i64, device: *i64) -> i32
+
+/** How many times in a row one attempt finds the file replaced between opening and locking it before
+ * it gives up: far more than programs racing to remove it could cause, and an end on a file system
+ * whose two readings of one file never agree. */
+private const LockReplacedLimit: int = 100
+
+/** Whether `path` still names the file `f` is open on. */
+lock_names(f: *File, path: string) -> Result[bool, IoError]
+    var inode: i64 = 0
+    var device: i64 = 0
+    val e = c_file_identity(i32(f.fd()?), &inode, &device)
+    if e != 0 then return Err(from_errno(int(-e)))
+    metadata(path) match
+        Ok(m) -> Ok(i64.wrap(m.inode) == inode && i64.wrap(m.device) == device)
+        Err(NotFound) -> Ok(false)
+        Err(other) -> Err(other)
+end lock_names
+
+/** Takes the lock on the open file `f` if no other open file holds one that conflicts: whether it
+ * did. */
+private lock_taken(f: *File, shared: bool) -> Result[bool, IoError]
+    loop
+        f.try_lock(if shared then Shared else Exclusive) match
+            Ok(_) -> return Ok(true)
+            Err(Interrupted) -> ()
+            Err(e) -> return if e.would_block() then Ok(false) else Err(e)
+end lock_taken
+
+/** One attempt at the lock on `path`, without waiting for it: the open file that holds it, or `None`
+ * where another open file holds one that conflicts. The file is made, empty and with the permission
+ * bits `mode` less the umask, where it is missing, and what it holds is left alone. It is opened for
+ * reading and writing, which a network file system needs for a lock and which answers for a directory
+ * and does not wait at a FIFO. The lock answered is on the file `path` names: one replaced between
+ * the open and the lock is let go and the path opened again. The caller has checked that `mode` is
+ * within `0o0`..`0o7777`. */
+fs_try_lock(path: string, mode: int, shared: bool) -> Result[Option[File], IoError]
+    var replaced = 0
+    while replaced < LockReplacedLimit
+        var f = open_with(path, open_options().read().write().create().mode(u32(mode)))?
+        if !lock_taken(&f, shared)? then return Ok(None)
+        if lock_names(&f, path)? then return Ok(Some(f))
+        replaced += 1
+    Err(from_errno(LockBusyCode))
+end fs_try_lock
+
+/** `EBUSY`, the same on macOS and Linux: what an attempt answers where the file was replaced every
+ * time. */
+private const LockBusyCode: int = 16
+
+/** Lets the lock `f` holds go and closes it. The lock is given up by name and not only by closing
+ * the descriptor: a child program being started shares the open file until it has become that
+ * program, and would keep the lock until then. The descriptor is closed whether or not the unlock
+ * succeeded. */
+fs_unlock(f: *File) -> Result[unit, IoError]
+    val unlocked = f.unlock()
+    val closed = f.close()
+    if unlocked is Err(_) then unlocked else closed

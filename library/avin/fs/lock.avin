@@ -1,0 +1,105 @@
+module avin.fs
+
+// Advisory locks on files: programs that share a directory, and threads of one program, taking turns
+// at what it holds.
+
+import avin.io
+import avin.io.IoError
+import avin.threads.sleep
+import avin.time.{Duration, millis}
+
+// One attempt at the lock, which never waits for it: `None` where someone else holds one that
+// conflicts.
+@sysl("avin.rt.fs_try_lock", blocking)
+private syslTryLock(file: string, mode: int, shared: bool) -> Result[Option[SyslFile], SyslError]
+
+@sysl("avin.rt.fs_unlock", blocking)
+private syslUnlock(f: SyslFile) -> Result[unit, SyslError]
+
+// Who a lock belongs to, as `FileOwner` is who a file does. Its traps name the `FileLock`.
+@sysl("avin.rt.Token", named: "FileLock")
+private class LockOwner
+  held() -> unit
+
+@sysl("avin.rt.token")
+private newLockOwner() -> LockOwner
+
+// How long a waiter sleeps after its first attempt, and the most it sleeps between two.
+private val FirstLockPause = millis(1)
+private val LongestLockPause = millis(50)
+
+// Takes the lock on `file`, waiting for as long as someone else holds it: another program, or another
+// `lock` of this one, in the same thread even, so a thread that asks again for a lock it holds waits
+// for ever. An exclusive lock is held by one at a time. With `shared`, any number may hold the lock
+// together, and they and an exclusive one keep each other out.
+//
+// The file is made where it is missing, empty and with the permission bits `mode`, less the umask;
+// the directory above it must be there. What it holds is neither read nor changed, so it may be a
+// file kept for the purpose or the very file the lock is about. The program must be able to read and
+// write it. It is never removed, and should not be while programs use it: whoever held the lock on
+// the removed file holds nothing the next one to ask would see. One that was removed or replaced
+// while nobody held it, or while this call waited, is no trouble, since the lock answered is always on
+// the file the path named when it was taken.
+//
+// The lock is advisory: it keeps out those who ask for it, and stops nobody from reading or writing
+// the file. It ends with `close()`, and when the program ends, however it ends, a crash included. A
+// program this one starts does not inherit it.
+//
+// The waiting thread parks, holding no worker and no descriptor, and asks again after a millisecond,
+// then after twice as long each time up to 50 milliseconds; so a lock let go is taken within 50
+// milliseconds by someone waiting for it, as far as the machine keeps time. There is no queue: whoever
+// asks first after it is let go has it. The wait is a cancellation point, and `withTimeout` or
+// `withDeadline` around it stops it, with nothing held.
+//
+//     val lock = fs.lock(dir + "/renew.lock")?
+//     defer _ = lock.close()
+lock(file: string, shared: bool = false, mode: int = 0o666) -> Result[FileLock, IoError]
+  var pause = FirstLockPause
+  while true
+    tryLock(file, shared, mode)? match
+      Some(taken) -> return Ok(taken)
+      None -> ()
+    sleep(pause)
+    pause = if pause + pause < LongestLockPause then pause + pause else LongestLockPause
+  fail("a wait for a lock ended without it")
+
+// As `lock`, without the wait: `Ok(None)` at once where someone else holds a lock that conflicts. An
+// `Err` is always a failure of another kind: the file cannot be opened or made, or its file system
+// has no locks.
+tryLock(file: string, shared: bool = false, mode: int = 0o666) -> Result[Option[FileLock], IoError]
+  checkMode(mode, "lock", file)?
+  syslTryLock(file, mode, shared).mapErr(failed("lock", file)).map(taken ->
+    taken.map(handle -> FileLock(file, handle, shared, false)))
+
+// A lock on a file, taken by `lock` or `tryLock` and held until `close`. One the program forgot is let
+// go when the collector frees it, at no time a program can count on. It belongs to one thread at a
+// time and moves as a `File` does, so a lock taken in one thread may be closed in another that it was
+// handed to; the code that handed it over traps where it uses it again.
+@trusted_sendable(
+  "it belongs to one thread at a time: handing it over moves its handles, and `close` first checks its owner, so the code that handed it over traps"
+)
+class FileLock private (
+    private val name: string,
+    private val handle: SyslFile,
+    private val many: bool,
+    private var closed: bool
+): Sendable, io.Close
+  private val owner = newLockOwner()
+
+  // The path the lock was asked for.
+  path -> string = name
+
+  // Whether the lock is a shared one.
+  isShared -> bool = many
+
+  // Whether `close` has let the lock go.
+  isClosed() -> bool
+    owner.held()
+    closed
+
+  // Lets the lock go, leaving the file where it is. Closing again does nothing and answers `Ok`.
+  override close() -> Result[unit, IoError]
+    owner.held()
+    if closed then return Ok(())
+    closed = true
+    syslUnlock(handle).mapErr(failed("unlock", name))

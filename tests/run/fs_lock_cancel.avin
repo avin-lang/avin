@@ -1,0 +1,68 @@
+// expect: exit 0
+// A wait for a lock is stopped by a time limit, a deadline and a scope's cancellation, and leaves
+// nothing: no descriptor is open that was not before, and once the holder lets go the lock is
+// anybody's. A lock taken inside a time limit outlives it, for the calling code to let go. Deferred
+// statements around the wait run, and a thread stopped while it holds the lock lets it go by one.
+import avin.fs
+import avin.fs.FileLock
+import avin.io.IoError
+import avin.threads.{Atomic, Channel, scope, sleep, spawn, withDeadline, withTimeout}
+import avin.time.{millis, now, seconds}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+openDescriptors() -> int = ok(fs.listDir("/dev/fd")).length
+
+main()
+  val dir = ok(fs.createTempDir("fs-lock-cancel"))
+  defer _ = fs.removeDirAll(dir)
+  val file = dir + "/a.lock"
+  val held = ok(fs.lock(file))
+  val before = openDescriptors()
+  println(withTimeout(millis(120), _ -> fs.lock(file)).isEmpty)
+  println(withTimeout(millis(0), _ -> fs.lock(file)).isEmpty)
+  println(withDeadline(now() + millis(120), _ -> fs.lock(file, shared = true)).isErr)
+  println(openDescriptors() == before)
+  // Twenty waiters cancelled at once.
+  val asking = Atomic(0)
+  val tidied = Atomic(0)
+  val got = Atomic(0)
+  scope(s ->
+    for _ in 0 ..< 20
+      s.spawn(() ->
+        defer tidied.add(1)
+        asking.add(1)
+        val l = fs.lock(file)
+        got.add(1)
+        ())
+    while asking.load() < 20 do sleep(millis(1))
+    sleep(millis(20))
+    s.cancel())
+  println(s"${tidied.load()} ${got.load()} ${openDescriptors() == before}")
+  // The holder still has it, and then nobody does.
+  println(ok(fs.tryLock(file)).isEmpty)
+  ok(held.close())
+  println(openDescriptors() == before - 1)
+  // A lock taken within the limit is the calling code's, held until it closes it.
+  val mine = withTimeout(seconds(120), _ -> ok(fs.lock(file))).get
+  println(ok(fs.tryLock(file)).isEmpty)
+  println(mine.close())
+  // A thread cancelled while it holds the lock lets it go as it stops.
+  val has = Channel[unit](1)
+  val never = Channel[unit]()
+  scope(s ->
+    s.spawn(() ->
+      val l = ok(fs.lock(file))
+      defer _ = l.close()
+      has.send(())
+      _ = never.receive()
+      ())
+    _ = has.receive()
+    println(ok(fs.tryLock(file)).isEmpty)
+    s.cancel())
+  val again = ok(fs.tryLock(file))
+  println(again.isDefined)
+  ok(again.get.close())
+  println(openDescriptors() == before - 1)

@@ -1,0 +1,52 @@
+// expect: exit 0
+// The lock answered is on the file its path names. Where the file is removed or replaced while
+// someone waits for it, the waiter has the lock on the file that is there now, made again if need be,
+// rather than on one nobody else will open. So threads that each remove the file as the last thing
+// they do with the lock still take turns, one at a time.
+import avin.fs
+import avin.io.IoError
+import avin.threads.{Atomic, spawn, withTimeout}
+import avin.time.seconds
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// `body`, which has two minutes and stops the program where they are not enough.
+bounded[T](what: string, body: () -> T) -> T = withTimeout(seconds(120), _ -> body()) match
+  Some(v) -> v
+  None -> fail(s"$what did not happen within two minutes")
+
+main()
+  val dir = ok(fs.createTempDir("fs-lock-removed"))
+  defer _ = fs.removeDirAll(dir)
+  val file = dir + "/a.lock"
+  val old = ok(fs.lock(file))
+  val waiting = spawn(() -> ok(fs.lock(file)))
+  ok(fs.remove(file))
+  val fresh = bounded("the waiter's lock", () -> waiting.join())
+  println(s"${fs.exists(file)} ${ok(fs.tryLock(file)).isEmpty}")
+  // Letting the old one go says nothing about the new one.
+  println(old.close())
+  println(ok(fs.tryLock(file)).isEmpty)
+  ok(fs.writeText(dir + "/next", "replacement"))
+  ok(fs.rename(dir + "/next", file))
+  val replaced = ok(fs.tryLock(file)).get
+  println(ok(fs.readText(file)))
+  ok(fresh.close())
+  println(ok(fs.tryLock(file)).isEmpty)
+  ok(replaced.close())
+  // Each removes the file before letting go.
+  val inside = Atomic(0)
+  val together = Atomic(0)
+  val turns = Atomic(0)
+  val all = (0 ..< 6).map(_ -> spawn(() ->
+    for _ in 0 ..< 50
+      val l = ok(fs.lock(file))
+      if inside.add(1) != 1 then together.add(1)
+      turns.add(1)
+      inside.add(-1)
+      ok(fs.remove(file))
+      ok(l.close()))).toVector
+  bounded("every turn", () -> for t in all do t.join())
+  println(s"${turns.load()} ${together.load()}")

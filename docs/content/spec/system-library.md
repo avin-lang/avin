@@ -1811,6 +1811,87 @@ skips the rest of that sequence, so the text never starts with a stray byte; byt
 elsewhere become U+FFFD, since a log's last lines are read to be looked at and not to be refused.
 Lines are decoded the same way, a `\r` before the `\n` going with it.
 
+### File locks
+
+A lock on a file lets programs that share a directory take turns at what it holds, and threads of one
+program as well. The lock is **advisory**: it keeps out those who ask for it, and stops nobody from
+reading or writing the file.
+
+| Call | Meaning |
+| --- | --- |
+| `lock(file, shared = false, mode = 0o666) -> Result[FileLock, IoError]` | Takes the lock on `file`, waiting while someone else holds it. |
+| `tryLock(file, shared = false, mode = 0o666) -> Result[Option[FileLock], IoError]` | The same without the wait: `Ok(None)` at once where someone else holds the lock. An `Err` is always another failure. |
+| `l.close()` | Lets the lock go and leaves the file. Closing again answers `Ok`. A `FileLock` is an [`io.Close`](#close). |
+| `l.path`, `l.isShared`, `l.isClosed()` | The path asked for, whether the lock is shared, and whether `close` has been called. |
+
+```text run
+import avin.fs
+import avin.io.IoError
+import avin.threads.withTimeout
+import avin.time.seconds
+
+// One program at a time renews, and one that finds another at it goes on without.
+renew(dir: string) -> Result[string, IoError]
+  fs.tryLock(dir + "/renew.lock")? match
+    None -> Ok("someone else is renewing")
+    Some(lock) ->
+      defer _ = lock.close()
+      fs.writeText(dir + "/certificate", "renewed\n")?
+      Ok("renewed")
+
+main()
+  val dir = fs.createTempDir("shared").ok.get
+  println(renew(dir))
+  val held = fs.lock(dir + "/renew.lock").ok.get
+  println(renew(dir))
+  println(withTimeout(seconds(1), _ -> fs.lock(dir + "/renew.lock")).isEmpty)
+  println(held.close())
+  println(renew(dir))
+  _ = fs.removeDirAll(dir)
+```
+
+```text output
+Ok(renewed)
+Ok(someone else is renewing)
+true
+Ok(())
+Ok(renewed)
+```
+
+**A lock has one holder, or any number of shared ones.** With `shared = true` the holders are readers:
+they hold the lock together, and they and an exclusive holder keep each other out. Every `lock` and
+`tryLock` is a holder of its own, two in one program as much as two in different programs, and
+whatever name they reach the file by. A thread that asks again for an exclusive lock it holds
+therefore waits for ever.
+
+**It ends with `close()`, or with the program**, however that ends: by `exit`, a trap, `process.exec` or a
+signal that kills it. A program started while the lock is held does not hold it too. A forgotten lock
+is let go when the collector frees it, at no time a program can count on.
+
+**Waiting holds nothing.** The thread parks, with no worker and no descriptor of its own, and asks
+again after one millisecond, then after twice as long each time up to 50 milliseconds. So a waiter
+takes a lock let go within 50 milliseconds, as far as the machine keeps time, unless another was
+quicker: there is no queue, and whoever asks first has it. The wait is a
+[cancellation point](/spec/threads/#cancellation), and `withTimeout` or `withDeadline` around it ends
+it with nothing held. One case needs care: a thread that is
+itself cancelled at the moment a `withTimeout` inside it has just answered the lock drops that answer,
+and the lock stays held until the collector finds it. Code that may be cancelled so does its work
+inside the time limit, with the `defer` that closes the lock there.
+
+**The file** is made where it is missing, empty, with the permission bits `mode` less the umask; its
+directory must be there. One that is there keeps its contents and its bits. The program must be
+allowed to read and write it, so programs of different users need a `mode`, and a umask, that let
+them. `close` never removes it, and no program should while others use it: a lock on the removed file
+keeps nobody from the new one. Where the file was removed or replaced before the lock was taken, the
+lock answered is on the file the path names now.
+
+**What cannot be locked is an `Err`** naming the path: `IsADirectory` for a directory, `NotFound` where the
+directory above the file is missing, `PermissionDenied` for a file the program may not read and write,
+and `Other`, in the platform's words, where the file system has no locks.
+
+**A lock belongs to one thread at a time and moves as a [file](#open-files) does**, so one thread may
+take it and another close it; the code that handed it over traps where it uses it again.
+
 ### Content types
 
 | Call | Meaning |
