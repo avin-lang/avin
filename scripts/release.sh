@@ -231,6 +231,7 @@ stage_prefix() {
     rm -rf $stage $cache
     mkdir -p $stage/bin $stage/share/avin/editors $stage/share/avin/lib || return 1
     cp $out/avin $stage/bin/avin || return 1
+    cp $repo/LICENSE $stage/share/avin/LICENSE || return 1
     # Only what git tracks: no build directories, caches or editor droppings.
     local tree
     for tree in library runtime; do
@@ -289,7 +290,8 @@ installed() { env -u AVIN_ROOT AVIN_CACHE=$vcache $prefix/bin/avin "$@" }
 unpack() {
     mkdir -p $prefix $work || return 1
     tar -xzf $tarball -C $prefix || return 1
-    [[ -x $prefix/bin/avin && -f $prefix/share/avin/library/avin/prelude.avin && -d $prefix/share/avin/runtime ]] ||
+    [[ -x $prefix/bin/avin && -f $prefix/share/avin/library/avin/prelude.avin && -d $prefix/share/avin/runtime &&
+        -f $prefix/share/avin/LICENSE ]] ||
         { print "the tarball is not a prefix"; return 1 }
     # Read-only, as a Homebrew keg is to its user: a compiler that writes into its prefix fails here.
     chmod -R a-w $prefix || return 1

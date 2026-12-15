@@ -42,3 +42,7 @@ The [examples](examples/) are programs the compiler builds today, and the test s
 [Getting started](https://avin-lang.github.io/avin/getting-started/) shows how to build and test
 it, and [editor support](https://avin-lang.github.io/avin/getting-started/editors/) covers VS Code
 and the language server. The documentation's sources are in [docs/](docs/).
+
+## License
+
+Avin is under the [ISC license](LICENSE).
