@@ -73,7 +73,8 @@ The integer types are one family, `iN` for every width from `i1` to `i8388608`, 
 trait `Integer` has exactly them as members (`byte` is not one). The core library implements its
 traits once for the whole family, so every width compares, orders, prints in decimal and debugs
 alike, and meets a bound such as `Ord` or `Display` as `int` does; a parameter bounded by `Integer`
-has every integer operation and conversion ([Bounds](generics.md#bounds)). The integers and `real`
+has every integer operation and conversion, and a module implements a trait of its own for the whole
+family with one impl, `impl[N: Integer] Enc for N` ([Bounds](generics.md#bounds)). The integers and `real`
 together are the numbers, the members of the core trait `Numeric`, which `Integer` requires: a
 parameter bounded by it has the arithmetic, the ordering and `toReal`. A value that fits in a
 `long` renders through it, at no cost for widths up to 64 bits; a wider one renders in chunks of
@@ -603,7 +604,8 @@ numbered from 0, so write `.1` ``). Tuples are values with no identity and deriv
 `Eq`, `Hash`, `Ord`, `Display` and `Debug` when their elements do. A pair has `swap`, the pair
 with its parts the other way round: `(1, "one").swap` is `("one", 1)`. A program adds methods to
 tuples with an [impl](/spec/declarations/#impl) naming a tuple type built from its parameters,
-`impl[A, B] (A, B)` or `impl[A] (A, A)`; only the core library implements a trait for tuples.
+`impl[A, B] (A, B)` or `impl[A] (A, A)`, and a module implements a trait of its own for every tuple
+of an arity, `impl[A: Enc, B: Enc] Enc for (A, B)` ([Bounds](generics.md#bounds)).
 
 Where a value fills the rest of a line, a tuple needs no parentheses: after `=` in a function, clause
 or binding, after `return`, after `->` in a `match` arm, and as a line of a block, including its

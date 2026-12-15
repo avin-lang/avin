@@ -1490,14 +1490,18 @@ argument is a built-in type finds its method in that table and calls it directly
 
 **The integer family.** `Integer` is a core trait the compiler gives its members: every `Int(bits)`
 meets it in `meets_bound`, and `refuse_closed_trait` rejects any impl of it and any `:` naming it. An
-impl in module `avin` whose target is its own one parameter, bounded by `Integer` alone
+impl in the trait's module whose target is its own one parameter, bounded by `Integer` alone
 (`impl[T: Integer] Display for T`), is resolved by `resolve_family_impl` onto the **integer family**:
-the type parameter `TypeVar(integer_owner(), 0, "T")`, which the impl and all its methods share as a
+the type parameter `TypeVar(integer_owner(), 0, …)`, which the impl and all its methods share as a
 data type's methods share its owner, and which `scope_bounds` bounds by `Integer` wherever it is
 named. Its conformance is a `BuiltinConformance` whose type is the family, and `builtin_covers`
 lets such a conformance, and a method whose receiver is the family, stand for every integer type:
 in `builtin_traits`, `meets_bound`, method lookup on an integer receiver and the built-in tables. A
-trait so implemented has no other impl for any width. The family's conformances get a table of
+trait so implemented has no other impl for any width, which `refuse_family_overlap` holds every impl
+for a built-in type to, whichever of the two comes first. Where a width has the same method from an
+impl of its own and from the family's, `build_builtin_table` gives each trait the one its impl
+declares (`builtin_method_traits`). A type parameter bounded by `Integer` has
+the family's traits among its bounds (`add_family_bounds`). The family's conformances get a table of
 their own; a width with impls of its own (a program's trait for `i5`) has a table holding both, the
 family's methods matched against the trait as the family sees them. A call of a family method takes
 the receiver's width as its first type argument (`receiver_type_args`), and lowering does the same
@@ -1512,13 +1516,16 @@ widest tuple each file writes, as a type, a value or a pattern (`SourceFile.wide
 `tuple_impls_unit` (`tuples.sysl`) adds a file of module `avin` holding the three impls for every
 arity from two up to the widest: `impl[A0: Ord, A1: Ord] Ord for (A0, A1)`, comparing part by part.
 No wider tuple can arise, since a tuple type is written before a value of it exists.
-`resolve_tuple_impl` resolves such an impl, allowed only in the core library, onto the **tuple
-family** of its arity: the tuple of the parameters `TypeVar(tuple_owner(n), i, "Ai")`, one owner
-per arity, so the three impls share one type and one table as the integer family's do, while each
+`resolve_tuple_impl` resolves such an impl, which any module writes for a trait of its own, onto the
+**tuple family** of its arity: the tuple of the parameters `TypeVar(tuple_owner(n), i, …)`, one owner
+per arity, so every impl for it shares one type and one table as the integer family's do, while each
 parameter's bounds are the impl's own (`bound_key` tells them apart by declaration site). Its
 `BuiltinConformance` carries the owner and the parameters, and `builtin_covers` lets it stand for
 every tuple of that many parts; `tuple_parts_hold` adds the condition that each part meets the
-parameter's bounds, in `meets_bound`, `builtin_traits` and method lookup (`method_holds`). A call of
+parameter's bounds, in `meets_bound`, `builtin_traits` and method lookup (`method_holds`), and
+`stated_trait` gives the trait at the arguments the type's parts make of the impl's parameters. A
+tuple's table holds every trait its arity's impls state, so lowering leaves empty the positions of one
+the tuple does not conform to (`unheld_positions`). A call of
 a family method takes the tuple's parts as its type arguments, in `receiver_type_args` and in
 lowering's `implementation_args`, so each tuple type is an instance calling its parts' methods
 directly.

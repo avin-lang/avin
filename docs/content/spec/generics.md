@@ -213,12 +213,67 @@ digits[T: Integer](x: T) -> int
   n
 ```
 
-- **The core library implements a trait for every integer width at once** with an impl over a
-  type parameter bounded by `Integer` alone: `impl[T: Integer] Display for T`. Only the core library
-  writes such an impl, and only with `Integer`; a trait it implements this way has no other impl for
-  any width, and a program implements none of the core library's traits for an integer type, since
-  neither is declared in its module. A program's own trait may be implemented for one width
-  (`impl Sized for i5`), and that width then has both.
+- **A trait is implemented for every integer width at once** with an impl over a type parameter
+  bounded by `Integer` alone: `impl[N: Integer] Enc for N`. It is the only impl for a type parameter:
+  none is for every type, for every type meeting another bound (`impl[T: Show] Enc for T`), or for
+  the widths meeting a second one. `byte` is not an integer type, so it has an impl of its own.
+  Inside the impl `N` has the integers' operations, limits and conversions, and every width has the
+  impl's members, static ones included. A type parameter bounded by `Integer` conforms to each trait
+  implemented this way, since every type it may stand for does.
+- **A trait is implemented for every tuple of an arity** with an impl whose type parameters are the
+  tuple's parts, each once and in order: `impl[A: Enc, B: Enc] Enc for (A, B)`. A tuple of that many
+  parts conforms where each part meets its parameter's bounds, so `(int, (int, int))` is an `Enc`
+  where `int` is one. Each arity is an impl of its own, and a program writes those it wants; the core
+  library's `Display`, `Debug` and `Ord` are implemented for every arity. No impl of a trait is for
+  the tuples whose parts agree (`(A, A)`) or for certain parts (`(int, string)`).
+- **Both belong in the trait's module**, as the integer and tuple types are the core library's and an
+  impl stands in the module of its type or of its trait. So a program implements its own traits this
+  way, and none of the core library's or of another module's. As everywhere, two impls of one trait
+  never both hold of a type: a trait implemented for every width has no other impl for any width, one
+  implemented for an arity has no other impl for it, whatever their bounds, and the error names both.
+  A trait whose members are all static is implemented at several type arguments here too, where no
+  width or tuple would have it twice at the same ones. A width may have the same method from an impl of
+  one trait for it and an impl of another for every width, as `zero` from a program's `Zero` for `int`
+  and from `Numeric`: a call through a bound or a trait value runs that trait's, and a call on the
+  value or the type itself, which names neither trait, is ambiguous.
+
+```avin run
+trait Enc
+  enc() -> string
+
+trait Dec
+  static dec(text: string) -> Option[Self]
+
+impl[N: Integer] Enc for N
+  enc() -> string = s"i$self"
+
+impl Enc for string
+  enc() -> string = s"s$self"
+
+impl[A: Enc, B: Enc] Enc for (A, B)
+  enc() -> string = s"<${self.0.enc()} ${self.1.enc()}>"
+
+impl[N: Integer] Dec for N
+  static dec(text: string) -> Option[N] = text.toLongOption().map(n -> N.wrap(n))
+
+put[A: Enc](a: A) -> string = a.enc()
+
+twice[N: Integer](n: N) -> string = put((n, n))
+
+main()
+  println(5.enc(), put(i257(7)), put((1, ("a", i13(2)))))
+  println(twice(long(3)), i5.dec("9"))
+```
+
+```text output
+i5, i7, <i1 <sa i2>>
+<i3 i3>, Some(9)
+```
+
+- **An impl promises the traits its trait requires.** A type conforms to a trait only where it
+  conforms to each trait that one requires, so beside `impl[A: Enc] Enc for Box[A]` an impl of a
+  trait requiring `Enc` bounds `A` by `Enc` too, or by a trait that requires it. `impl[A] Framed for
+  Box[A]` is an error naming the bound it lacks, and so is a class that names `Framed` in its header.
 
 ## Lower bounds
 

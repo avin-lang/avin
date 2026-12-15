@@ -16091,6 +16091,52 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     under the same suffix. Alternative weighed: checked duration makers alone (a compound such as
     `1h30m` then traps in its sum, and every other scaled count needs its own range check).
 
+- Proposed 2026-12-15 (branch `family-impls`): **a module implements a trait of its own for every
+  integer width, `impl[N: Integer] Enc for N`, and for every tuple of an arity, `impl[A: Enc, B: Enc]
+  Enc for (A, B)`.** Both were the core library's alone. Asked for by a data format's library: its
+  codec traits could be given to neither kind of type, so no record with an `i13` or a pair among its
+  fields could derive them. The rules are in [Bounds](generics.md#bounds):
+  - **The ordinary ownership rule**: the impl stands in the trait's module, the types being the core
+    library's. Alternative weighed: letting any module write one. Two modules could then implement one
+    trait for the same types, and a program importing both would have no one answer.
+  - **`Integer` alone bounds a type parameter that is an impl's whole type.** An impl for every type
+    meeting any bound (`impl[T: Show] Enc for T`) was weighed and refused: whether it overlaps
+    another impl would depend on every impl in the program, and adding an impl of `Show` in one
+    module could break another. The integer types are closed, so their family overlaps exactly the
+    impls for a width.
+  - **Coherence stays strict.** An impl for one width beside the family's is an error naming both,
+    and so are two for one arity, whatever their bounds. "The more specific wins" was weighed: a
+    generic function bounded by `Integer` would then run another impl than its instance at that width
+    does, and the meaning of a call would move when an impl is added.
+  - **One impl an arity.** Code is not generic over arity, so a program writes the arities it wants.
+    Impls for `(A, A)` and `(int, string)` stay refused: no impl of a trait is for an instance of a
+    tuple type, and the error shows the form to write.
+  - **A parameter bounded by `Integer` conforms to each trait implemented for every width**, so
+    generic code over integers encodes them without a second bound.
+
+  Found while building it, and fixed here:
+  - **An impl of a trait did not have to promise what the trait requires.** `impl[A] Framed for
+    Box[A]` beside `impl[A: Sized] Sized for Box[A]`, where `Framed` requires `Sized`, made a
+    `Box[bool]` a `Framed` with no `size`, and a call of it was miscompiled. It is an error at the
+    impl now, for data types, classes and tuples, and for a class naming the trait in its header; the
+    automatic `Display` and `Debug` of a data type count as impls with their bounds. This refuses
+    source that was accepted, so a consumer may have to add a bound.
+  - Where a width had the same method from an impl of one trait for it and an impl of another for
+    every width (`toString` of a program's `Text` for `i5` and of `Display`), a call through either
+    trait ran whichever was declared first. Each trait now runs its own impl's. Alternative weighed:
+    refusing the second method, as two impls for `int` itself with the same method are. It would
+    refuse a program's trait for `int` for sharing a name with any method of the core library's
+    numeric traits, as `zero` does, and break such a program when the library gains one.
+  - The type arguments of a bound were not inferred from an argument that has the trait through an
+    impl for a built-in type or a tuple, or through its own bound: `after[T, S: Next[T]](s: S)` took
+    no `int` beside `impl Next[int] for int`.
+
+  Tests: `tests/run/own_integer_family_impls.avin`, `tests/run/own_tuple_family_impls.avin`,
+  `tests/run/bound_arguments_from_impls.avin`, `tests/run/width_same_method_two_traits.avin`,
+  `tests/programs/run/family_impls_modules`,
+  `tests/programs/reject/family_impls_module` and, in `tests/reject`, `integer_family.avin`,
+  `integer_family_bounds.avin`, `tuple_impls.avin`, `family_impl_overlaps.avin` (with `_generic`),
+  `family_impl_members.avin` and `impl_required_bounds.avin`.
 - Proposed 2026-12-13 (branch `request-error-page`): **a request carries its own error page for the
   extent of a call: `request.withErrorPage[T](page: RequestErrorPage, answer: () -> T) -> T`.** Asked for by
   turbine, which gives each router subtree its own error format: a middleware inside a subtree that
