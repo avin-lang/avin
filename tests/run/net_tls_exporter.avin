@@ -1,0 +1,187 @@
+// expect: exit 0
+// Keying material exported from a TLS connection (RFC 5705) and its RFC 9266 `tls-exporter` channel
+// binding. The client and the server of one connection export the same bytes for the same label,
+// context and length; another label, context or connection gives others. Under TLS 1.3 no context
+// and an empty one are alike and the length is part of the derivation; under TLS 1.2 they differ
+// and a shorter export is the start of a longer one. Lengths of one byte and of thousands are
+// exported; TLS refuses a TLS 1.3 export longer than the cipher suite's hash derives and a TLS 1.2
+// label the protocol keeps for itself. The channel binding is the 32-byte export for
+// `EXPORTER-Channel-Binding` with no context, and only TLS 1.3 has one. A closed or split connection
+// exports nothing.
+import avin.encoding.toHex
+import avin.io
+import avin.io.IoError
+import avin.fs
+
+import avin.net.tls.{Tls12, Tls13, TlsClient, TlsError, TlsServer, TlsStream}
+
+import avin.net.TcpListener
+import avin.threads.spawn
+import avin.time
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(s"unexpected error: ${e.message}")
+
+tls[T](r: Result[T, TlsError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(s"unexpected error: ${e.message}")
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+identity() -> TlsServer = tls(TlsServer.of(fixture("localhost.pem"), fixture("localhost.key")))
+
+trusting() -> TlsClient = TlsClient().trust(fixture("ca.pem"))
+
+// The client's and the server's ends of one connection made under `server` and `client`.
+connected(server: TlsServer, client: TlsClient) -> (TlsStream, TlsStream)
+  val listener = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = listener.port()
+  val serving = spawn(() ->
+    defer listener.close()
+    val tcp = ok(listener.accept())
+    ok(tcp.setTimeout(time.seconds(20)))
+    tls(TlsStream.server(tcp, server)))
+  val mine = tls(TlsStream.connect("localhost", port, client))
+  (mine, serving.join())
+
+hex(r: Result[Array[byte], IoError]) -> string = toHex(ok(r).toVector)
+
+// What an export that failed answers, without the peer's address and port.
+refused(r: Result[Array[byte], IoError]) -> string = r match
+  Ok(b) -> s"exported ${b.length} bytes"
+  Err(e) -> e.kind match
+    io.Other(t) -> s"refused, ${e.operation}: " + (if t.startsWith("TLS:") then "a TLS refusal" else t)
+    _ -> s"refused, ${e.operation}: ${e.message}"
+
+// The number of distinct bytes in `bytes`: an export of zeros would also agree with itself.
+distinct(bytes: Array[byte]) -> int = bytes.toVector.toSet.size
+
+cb() -> string = "EXPORTER-Channel-Binding"
+
+// The checks that hold under either version, on a connection `c` (the client) to `s` (the server).
+both(name: string, c: TlsStream, s: TlsStream)
+  val a = ok(c.exportKeyingMaterial(cb(), None, 32))
+  val b = ok(s.exportKeyingMaterial(cb(), None, 32))
+  println(
+    s"$name: 32 bytes ${a.length == 32}, the same at both ends ${toHex(a.toVector) == toHex(b.toVector)}, varied ${distinct(a) > 8}"
+  )
+  println(s"$name: the same again ${hex(c.exportKeyingMaterial(cb(), None, 32)) == toHex(a.toVector)}")
+  val one = hex(c.exportKeyingMaterial("EXPORTER-one", None, 32))
+  val two = hex(c.exportKeyingMaterial("EXPORTER-two", None, 32))
+  println(
+    s"$name: labels differ ${one != two}, the peer agrees ${hex(s.exportKeyingMaterial("EXPORTER-two", None, 32)) == two}"
+  )
+  val ctxA = hex(c.exportKeyingMaterial("EXPORTER-x", Some("one".utf8), 32))
+  val ctxB = hex(c.exportKeyingMaterial("EXPORTER-x", Some("two".utf8), 32))
+  println(
+    s"$name: contexts differ ${ctxA != ctxB}, the peer agrees ${hex(s.exportKeyingMaterial("EXPORTER-x", Some("one".utf8), 32)) == ctxA}"
+  )
+  val case1 = hex(c.exportKeyingMaterial("EXPORTER-x", Some("A".utf8), 32))
+  val case2 = hex(c.exportKeyingMaterial("EXPORTER-x", Some("a".utf8), 32))
+  println(s"$name: a context's case counts ${case1 != case2}")
+  val raw = Array.tabulate(256, i -> byte(i))
+  println(
+    s"$name: a context of every byte value agrees ${hex(c.exportKeyingMaterial("EXPORTER-x", Some(raw), 32)) == hex(s.exportKeyingMaterial("EXPORTER-x", Some(raw), 32))}"
+  )
+  val most = Array.fill(65535, byte(7))
+  println(
+    s"$name: a context of 65535 bytes agrees ${hex(c.exportKeyingMaterial("EXPORTER-x", Some(most), 32)) == hex(s.exportKeyingMaterial("EXPORTER-x", Some(most), 32))}"
+  )
+  val uni = "EXPORTER-ключ-✓"
+  println(
+    s"$name: a Unicode label agrees ${hex(c.exportKeyingMaterial(uni, None, 32)) == hex(s.exportKeyingMaterial(uni, None, 32))}, differs from its ASCII start ${hex(c.exportKeyingMaterial(uni, None, 32)) != hex(c.exportKeyingMaterial("EXPORTER-", None, 32))}"
+  )
+  val single = ok(c.exportKeyingMaterial("EXPORTER-x", None, 1))
+  println(
+    s"$name: one byte ${single.length == 1}, the peer agrees ${toHex(single.toVector) == hex(s.exportKeyingMaterial("EXPORTER-x", None, 1))}"
+  )
+  val big = ok(c.exportKeyingMaterial("EXPORTER-x", None, 8160))
+  println(
+    s"$name: 8160 bytes ${big.length == 8160}, the peer agrees ${toHex(big.toVector) == hex(s.exportKeyingMaterial("EXPORTER-x", None, 8160))}, varied ${distinct(big) > 200}"
+  )
+
+main()
+  // TLS 1.3, the default.
+  val (c, s) = connected(identity(), trusting())
+  println(s"spoken: ${c.version} and ${s.version}")
+  both("1.3", c, s)
+  val none = hex(c.exportKeyingMaterial("EXPORTER-x", None, 32))
+  val empty = hex(c.exportKeyingMaterial("EXPORTER-x", Some(Array.empty[byte]()), 32))
+  println(s"1.3: no context and an empty one alike ${none == empty}")
+  val short = hex(c.exportKeyingMaterial("EXPORTER-x", None, 16))
+  println(
+    s"1.3: 16 bytes are not the start of 32 ${!none.startsWith(short)}, the peer agrees ${hex(s.exportKeyingMaterial("EXPORTER-x", None, 16)) == short}"
+  )
+  println(s"1.3: 65536 bytes ${refused(c.exportKeyingMaterial("EXPORTER-x", None, 65536))}")
+  println(s"1.3: a TLS 1.2 label kept by the protocol ${refused(c.exportKeyingMaterial("master secret", None, 32))}")
+  val binding = ok(c.channelBinding())
+  println(
+    s"1.3: the channel binding is 32 bytes ${binding.length == 32}, the export for its label ${toHex(binding.toVector) == hex(c.exportKeyingMaterial(cb(), None, 32))}, the server's ${toHex(binding.toVector) == hex(s.channelBinding())}"
+  )
+  val emptyContext = hex(c.exportKeyingMaterial(cb(), Some(Array.empty[byte]()), 32))
+  println(
+    s"1.3: the binding's label with an empty context gives the binding too ${toHex(binding.toVector) == emptyContext}"
+  )
+
+  // Another connection derives other bytes.
+  val (c2, s2) = connected(identity(), trusting())
+  println(
+    s"another connection: other bytes ${hex(c2.exportKeyingMaterial(cb(), None, 32)) != toHex(binding.toVector)}, other binding ${hex(c2.channelBinding()) != toHex(binding.toVector)}"
+  )
+  _ = c2.close()
+  _ = s2.close()
+
+  // TLS 1.3 asked for at both ends.
+  val (c3, s3) = connected(identity().versions(Tls13, Tls13), trusting().versions(Tls13, Tls13))
+  println(s"TLS 1.3 alone: bindings agree ${hex(c3.channelBinding()) == hex(s3.channelBinding())}")
+  _ = c3.close()
+  _ = s3.close()
+
+  // TLS 1.2.
+  val (d, t) = connected(identity(), trusting().versions(Tls12, Tls12))
+  println(s"spoken: ${d.version} and ${t.version}")
+  both("1.2", d, t)
+  val none2 = hex(d.exportKeyingMaterial("EXPORTER-x", None, 32))
+  val empty2 = hex(d.exportKeyingMaterial("EXPORTER-x", Some(Array.empty[byte]()), 32))
+  println(
+    s"1.2: no context and an empty one differ ${none2 != empty2}, the peer agrees ${hex(t.exportKeyingMaterial("EXPORTER-x", Some(Array.empty[byte]()), 32)) == empty2}"
+  )
+  val short2 = hex(d.exportKeyingMaterial("EXPORTER-x", None, 16))
+  println(s"1.2: 16 bytes are the start of 32 ${none2.startsWith(short2)}")
+  val huge = ok(d.exportKeyingMaterial("EXPORTER-x", None, 65536))
+  println(
+    s"1.2: 65536 bytes ${huge.length == 65536}, the peer agrees ${toHex(huge.toVector) == hex(t.exportKeyingMaterial("EXPORTER-x", None, 65536))}"
+  )
+  for kept in ["client finished", "server finished", "master secret", "key expansion", "extended master secret"]
+    println(s"1.2: \"$kept\" ${refused(d.exportKeyingMaterial(kept, None, 32))}")
+  println(s"1.2: the client's channel binding ${refused(d.channelBinding())}")
+  println(s"1.2: the server's channel binding ${refused(t.channelBinding())}")
+  println(
+    s"1.2: an export still works after the refusals ${hex(d.exportKeyingMaterial("EXPORTER-x", None, 32)) == none2}"
+  )
+  _ = t.close()
+  _ = d.close()
+  println(s"1.2 closed: ${refused(d.exportKeyingMaterial("EXPORTER-x", None, 32))}")
+
+  // A closed connection, at either end, exports nothing.
+  _ = c.close()
+  println(s"closed client: ${refused(c.exportKeyingMaterial(cb(), None, 32))}")
+  println(s"closed client binding: ${refused(c.channelBinding())}")
+  _ = s.close()
+  println(s"closed server: ${refused(s.exportKeyingMaterial(cb(), None, 32))}")
+  println(s"closed server binding: ${refused(s.channelBinding())}")
+
+  // Nor does a split one; its halves are what reads and writes.
+  val (e, u) = connected(identity(), trusting())
+  val before = hex(e.channelBinding())
+  val (reader, writer) = e.split()
+  println(s"split: ${refused(e.exportKeyingMaterial(cb(), None, 32))}")
+  println(s"split binding: ${refused(e.channelBinding())}")
+  println(s"the server still agrees with what was taken before the split ${hex(u.channelBinding()) == before}")
+  _ = reader.close()
+  _ = writer.close()
+  _ = u.close()
