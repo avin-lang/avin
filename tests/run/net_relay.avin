@@ -1,0 +1,181 @@
+// expect: exit 0
+// `relay` carries what each of two connections sends to the other, over TCP, a Unix socket and TLS in
+// turn: what was already read of the first before the rest; one end finishing while the other goes on;
+// a megabyte each way at once from ends that write it all before they finish reading; a peer that reads
+// nothing holding its sender up rather than filling memory. It ends, both connections closed, when an
+// end goes, having passed on that end's last words, when nothing has moved for the idle timeout, when
+// its stop channel closes, before it starts or while it waits, and when its thread is cancelled.
+import avin.fs
+import avin.io.{ConnectionReset, IoError, TimedOut}
+import avin.net.{ByteStream, Relayed, TcpListener, TcpStream, UnixListener, UnixStream, relay}
+import avin.net.tls.{TlsClient, TlsServer, TlsStream}
+import avin.threads.{Channel, sleep, spawn, withTimeout}
+import avin.time.{millis, seconds}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+data Kind
+  Tcp
+  Unix
+  Tls
+
+// The two ends of a new connection, the first the test's own and the second the relay's.
+ends(kind: Kind) -> (ByteStream, ByteStream) = kind match
+  Tcp -> tcpEnds()
+  Unix -> unixEnds()
+  Tls -> tlsEnds()
+
+tcpEnds() -> (TcpStream, TcpStream)
+  val l = ok(TcpListener.bind("127.0.0.1", 0))
+  defer l.close()
+  val near = ok(TcpStream.connect("127.0.0.1", l.port()))
+  ok(near.setTimeout(seconds(120)))
+  (near, ok(l.accept()))
+
+unixEnds() -> (UnixStream, UnixStream)
+  val dir = ok(fs.tempDir("avin-relay-"))
+  defer dir.close()
+  val l = ok(UnixListener.bind(dir.path + "/s"))
+  defer l.close()
+  val near = ok(UnixStream.connect(dir.path + "/s"))
+  ok(near.setTimeout(seconds(120)))
+  (near, ok(l.accept()))
+
+tlsEnds() -> (TlsStream, TlsStream)
+  val (near, far) = tcpEnds()
+  val settings = TlsServer.of(fixture("localhost.pem"), fixture("localhost.key")).ok.get
+  val serving = spawn(() -> TlsStream.server(far, settings).ok.get)
+  val client = TlsStream.client(near, "localhost", TlsClient().trust(fixture("ca.pem"))).ok.get
+  (client, serving.join())
+
+text(bytes: Array[byte]) -> string = string.fromUtf8Lossy(bytes)
+
+said(d: Relayed) -> string =
+  s"sent ${d.sent}, received ${d.received}, stopped ${d.stopped}, ${d.failure.map(e -> e.kind)}"
+
+// Writes `n` bytes counting from `from` on `c`'s writing half while it reads to the end of what comes,
+// and answers how many came and whether each was the one counted from `to`.
+exchanged(c: ByteStream, n: int, from: int, to: int) -> (int, bool)
+  val (r, w) = c.split()
+  val writing = spawn(() ->
+    ok(w.write(Array.tabulate(n, i -> byte((from + i) % 251))))
+    _ = w.close())
+  val got = ok(r.readAll())
+  writing.join()
+  _ = r.close()
+  var right = true
+  for i in 0 ..< got.length
+    if got(i) != byte((to + i) % 251) then right = false
+  (got.length, right)
+
+carries(first: Kind, second: Kind)
+  println(s"-- $first and $second")
+  val (a, ra) = ends(first)
+  val (b, rb) = ends(second)
+  val done = spawn(() -> relay(ra, rb, "already ".utf8))
+  ok(a.writeText("read\n"))
+  println(b.readLine())
+  ok(b.writeText("answer\n"))
+  println(a.readLine())
+  // The first has finished; the second is told so, and still answers.
+  ok(a.shutdownOutput())
+  println(text(ok(b.readAll())).isEmpty)
+  ok(b.writeText("after the end"))
+  ok(b.close())
+  println(text(ok(a.readAll())))
+  _ = a.close()
+  println(said(done.join()))
+
+  val (c, rc) = ends(first)
+  val (d, rd) = ends(second)
+  val both = spawn(() -> relay(rc, rd))
+  val there = spawn(() -> exchanged(d, 1000003, 7, 0))
+  println(exchanged(c, 1000001, 0, 7))
+  println(there.join())
+  println(said(both.join()))
+
+main()
+  _ = spawn(() ->
+    sleep(seconds(900))
+    fail("the program took fifteen minutes"))
+  carries(Tcp, Tcp)
+  carries(Tls, Tcp)
+  carries(Tcp, Tls)
+  carries(Tls, Tls)
+  carries(Unix, Tcp)
+
+  for kind in [Tcp, Tls]
+    println(s"-- an end that goes, $kind")
+    val (a, ra) = ends(kind)
+    val (b, rb) = ends(kind)
+    val done = spawn(() -> relay(ra, rb))
+    ok(b.writeText("last words"))
+    _ = b.close()
+    println(text(ok(a.readAll())))
+    // Told only that `b` has finished, `a` goes on, until a write to `b` finds it gone.
+    val piece = Array.fill(65536, byte(1))
+    while a.write(piece).isOk do ()
+    val end = done.join()
+    println(s"${end.received} ${end.stopped} ${end.failure.map(e -> e.kind)}")
+    _ = a.close()
+
+  println("-- a peer that reads nothing")
+  val (fast, rf) = ends(Tcp)
+  val (slow, rs) = ends(Tcp)
+  val held = spawn(() -> relay(rf, rs))
+  ok(fast.setTimeout(seconds(2)))
+  val piece = Array.fill(65536, byte(1))
+  var stuck: Option[IoError] = None
+  for _ in 0 ..< 4096
+    if stuck.isEmpty then stuck = fast.write(piece).err
+  println(stuck.map(e -> e.kind))
+  // It is the relay that closes `slow`'s connection, so what it was sent is all there.
+  _ = fast.close()
+  println(ok(slow.readAll()).length > 65536)
+  _ = slow.close()
+  println(held.join().stopped)
+
+  println("-- idle")
+  val (i, ri) = ends(Tcp)
+  val (j, rj) = ends(Tls)
+  val idle = spawn(() -> relay(ri, rj, idleTimeout = millis(200)))
+  println(said(idle.join()))
+  println(ok(i.readAll()).length)
+  println(ok(j.readAll()).length)
+
+  println("-- stopped")
+  for early in [true, false]
+    val (s, rs1) = ends(Tcp)
+    val (t, rt) = ends(Tcp)
+    val stop = Channel[unit]()
+    if early then stop.close()
+    val stopping = spawn(() -> relay(rs1, rt, stop = Some(stop)))
+    if !early
+      ok(s.writeText("hello\n"))
+      println(t.readLine())
+      stop.close()
+    println(said(stopping.join()))
+    println(ok(s.readAll()).length)
+    println(ok(t.readAll()).length)
+
+  println("-- cancelled")
+  val (x, rx) = ends(Tcp)
+  val (y, ry) = ends(Tls)
+  println(withTimeout(millis(200), _ -> relay(rx, ry)))
+  println(ok(x.readAll()).length)
+  println(ok(y.readAll()).length)
+
+  println("-- with a connection already closed")
+  val (p, rp) = ends(Tcp)
+  val (_, rq) = ends(Tcp)
+  ok(rq.close())
+  val closed = relay(rp, rq)
+  println(s"${closed.sent} ${closed.received} ${closed.failure.isDefined}")
+  println(ok(p.readAll()).length)

@@ -3959,6 +3959,7 @@ uses it again.
 | `s.writable() -> bool` | Whether a write would send something now, without waiting: the socket has room, or the connection has failed or is closed. Never waits. A [`select`](/spec/threads/#select)'s `s.writable()` arm waits for it. |
 | `s.writabilityDescriptor() -> int` | The descriptor that arm watches; `-1` once closed. |
 | `s.split() -> (StreamReader, StreamWriter)` | The connection divided into a reading half and a writing half, for two threads to use at once; see [split connections](#split-connections). |
+| `s.unread(bytes: Array[byte]) -> Result[unit, IoError]` | Puts `bytes`, which were read from the connection, back to be read again before anything else, by the reading half after a `split` too: for code that read past what was its own and hands the connection on. A `UnixStream` and a `TlsStream` have it as well. |
 | `s.localAddress() -> Result[string, IoError]`, `s.localPort() -> Result[int, IoError]` | This end's address, numerically without its port, and its port. |
 | `TcpListener.bind(host: string, port: int, options: ListenOptions = ListenOptions()) -> Result[TcpListener, IoError]` | Listens on the host's first address (`127.0.0.1` for this machine alone, `0.0.0.0` for all of its addresses); port `0` lets the platform choose. It is given `options` before it binds. |
 | `l.port() -> int` | The port it listens on. |
@@ -4196,7 +4197,49 @@ sending it as room comes. Ciphertext a wait that failed did not send is kept, in
 never dropped. `ReadAhead`, the bytes a connection has read
 beyond what its caller asked for and the line reading over them, is public for a connection of
 one's own: `pending` says whether any are still to be read, and `keep(bytes)` adds bytes that
-arrived before anything asked for them.
+arrived before anything asked for them, and `putBack(bytes)` puts bytes back before all the others.
+
+#### Relaying between two connections
+
+**`relay(a, b)` sends each of two connections what comes from the other, until both have finished
+sending, then closes both**: what a proxy does once the bytes are no longer its to understand.
+`relay(a: ByteStream, b: ByteStream, ahead: Array[byte] = [], idleTimeout: Duration = Duration.Zero,
+stop: Option[Channel[unit]] = None) -> Relayed` runs on the thread that calls it, which carries both
+directions, over any two connections, a TLS one and a plain one among them.
+
+```avin
+import avin.io.IoError
+import avin.net.{TcpListener, TcpStream, relay}
+import avin.threads.spawn
+import avin.time.minutes
+
+// Every connection made to `listener` carried on to `host` and `port`.
+forward(listener: TcpListener, host: string, port: int) -> Result[unit, IoError]
+  loop
+    val client = listener.accept()?
+    _ = spawn(() ->
+      TcpStream.connect(host, port) match
+        Ok(server) -> _ = relay(client, server, idleTimeout = minutes(10))
+        Err(_) -> _ = client.close())
+  Ok(())
+```
+
+- **Each direction holds at most 64 KiB**, and reads no more from one end than the other takes, so an
+  end that reads slowly slows its peer rather than filling memory. `ahead` is what was already read
+  from `a`, sent to `b` first.
+- **An end that finishes sending** has that passed on, as `shutdownOutput` says it, and is still sent
+  what the other has for it. The relay ends once both have finished.
+- **An end that is gone** ends the relay: what it had sent before is passed on, and no more is waited
+  for.
+- **`idleTimeout`** ends it once nothing has moved either way for that long; zero is no limit, and a
+  negative one traps. Without one, an end that vanishes without closing is waited for as long as the
+  system keeps the connection. The connections' own timeouts do not apply.
+- **`stop`** ends it once that channel is closed, as a server's `stopped()` is. A cancellation of the
+  thread ends it too, both connections closed.
+- **`Relayed(sent, received, stopped, failure)`** says how many bytes of `a`'s went to `b` and of `b`'s
+  to `a`, whether `stop` ended it, and the `IoError` that did, where one did: `TimedOut` for the idle
+  timeout, `ConnectionReset` for an end that went while it was being written to. A relay with neither
+  carried everything each end sent.
 
 ### IP addresses and lookups
 
@@ -5213,11 +5256,107 @@ main()
 ```
 
 **Upgrades.** `Response.upgrade(protocol, take)` answers `101 Switching Protocols` with `Upgrade:
-protocol` and `Connection: Upgrade` (the protocol a token, else it traps), and once that head is
+protocol` and `Connection: Upgrade` (the protocol a token, `websocket`, a version after a `/` where it
+has one, `echo/2`, or several of these separated by commas, else it traps) and whatever other headers
+the response is given by `withHeader`, and once that head is
 sent the connection is no longer HTTP's: `take` is given an `Upgraded`, with its `stream`, the bytes
 the client sent after its request that the server had already read (`ahead`), the `writeTimeout`, and
 `isStopping()` and `untilStopped(wait)` as a request has them. No request is read after it, the
 connection is closed when `take` returns, and a `take` that traps closes it with nothing written.
+`u.relay(other, idleTimeout = Duration.Zero) -> Relayed` carries it to another connection and back,
+`ahead` first, as [`relay`](#relaying-between-two-connections) does, until both ends are done or the
+server stops.
+
+**Upgrades from a client.** `client.upgrade(request)` asks for the request's connection to be switched
+to a protocol its `Upgrade` header names, and answers which of two things the server did:
+
+```text
+data UpgradeAnswer[R]
+  Switched(protocol: string, response: Response, stream: ByteStream)
+  Declined(answer: R)
+```
+
+`Switched` is a `101`: the protocol it names, the `101` itself for its headers, and the connection, the
+caller's from then on. `Declined` is any other answer, a `200` from a server that passes the header over
+as much as a `401`, a `426` or a `503`: the `Response` read whole, or, by `client.upgrade(request, f)`,
+what `f` makes of the `StreamedResponse`, as with `stream`. `http.upgrade` does the same on a connection
+of its own. A reverse proxy passes the one on as a `101` and the other as it is:
+
+```text run
+import avin.net.{ByteStream, TcpServer}
+import avin.net.http
+import avin.net.http.{Client, Declined, Request, Response, ServerRequest, Switched}
+
+// `r` sent on to `upstream`, and its answer passed back: an upgrade carried both ways until it ends.
+forward(client: Client, upstream: string, r: ServerRequest) -> Response
+  val asked = Request(r.method, upstream + r.target, r.headers)
+  client.upgrade(asked) match
+    Ok(Switched(protocol, answer, stream)) ->
+      var out = Response.upgrade(protocol, u -> _ = u.relay(stream))
+      for (name, value) in answer.headers
+        out = out.withHeader(name, value)
+      out
+    Ok(Declined(answer)) -> answer
+    Err(e) -> Response.text(502, e.message)
+
+// Answers every line it is sent in capitals.
+shout(stream: ByteStream)
+  while stream.readLine() is Ok(Some(line))
+    _ = stream.writeText(line.toUpper + "\n")
+
+main()
+  val origin = http.serve("127.0.0.1", 0, r ->
+    if r.header("Upgrade") == Some("shout/1") then
+      Response.upgrade("shout/1", u -> shout(u.stream)).withHeader("X-Volume", "11")
+    else Response.text(426, "only shout/1 is spoken here")
+  ).ok.get
+  val client = Client()
+  val proxy = http.serve("127.0.0.1", 0, r -> forward(client, s"http://127.0.0.1:${origin.port()}", r)).ok.get
+  for protocol in ["whisper", "shout/1"]
+    val asked = Request("GET", s"http://127.0.0.1:${proxy.port()}/").withHeader("Upgrade", protocol)
+    http.upgrade(asked) match
+      Ok(Switched(p, answer, stream)) ->
+        println(s"$p at ${answer.header("X-Volume").getOrElse("?")}")
+        _ = stream.writeText("hello\n")
+        println(stream.readLine())
+        _ = stream.close()
+      Ok(Declined(answer)) -> println(s"${answer.status}: ${answer.text}")
+      Err(e) -> println(e.message)
+  proxy.shutdown()
+  origin.shutdown()
+```
+
+```text output
+426: only shout/1 is spoken here
+shout/1 at 11
+Ok(Some(HELLO))
+```
+
+- **What is sent** is the request as any other, with `Upgrade` added to its `Connection` where that does
+  not say it. Every other header goes as given, so a WebSocket handshake passed on keeps its
+  `Sec-WebSocket-Key`, its protocols and its extensions, and the answer to them is the server's. A
+  request with no `Upgrade`, or one that names no protocol (`web socket`), is `Unsupported`, and nothing
+  is sent.
+- **A `101` is checked**: it is `Malformed`, and the connection closed, where it is in HTTP/1.0, names no
+  protocol, or one the request did not (names compared without regard to case, and versions where both
+  give one), is without `Connection: Upgrade`, or comes before the request's body has gone. Interim
+  answers, `100` and `103`, may come before it. A `101` to any other method of the client's, for a request
+  with no `Upgrade`, is `Malformed` too.
+- **The stream** first reads what the server sent right behind its `101`. No timeout is left on it: the
+  request's `timeout`, `connectTimeout` and `totalTimeout` bound the handshake alone. It may be split and
+  handed to another thread. The client does not count it among its connections, so its place among
+  `maxPerHost` is free again, and `client.close()` leaves it open: closing it is the caller's.
+- **The client's rules are `send`'s** up to there: a kept connection is used where there is one, and one
+  found closed under a `GET` is replaced once; redirects are followed up to `maxRedirects`, the `Upgrade`
+  sent again; cookies are sent and kept; after an answer that does not switch, the connection is kept for
+  the next request.
+- **By a proxy** (`Client(proxy = …)`) an upgrade goes through a tunnel opened by `CONNECT` for an `http`
+  URL as for an `https` one, since an `Upgrade` is for the next server alone; a proxy that refuses is
+  `ProxyRefused`. **Over TLS** the only application protocol offered is `http/1.1`, where the request's
+  `tls` offers any: HTTP/2 has no upgrades.
+- **A `stream` no one takes** stays open until it is closed or collected. A `Response.upgrade` whose `101`
+  could not be sent, the client having gone, never runs its `take`, and the stream it would have carried is
+  closed once it is unreachable.
 
 ### WebSockets
 
@@ -5599,6 +5738,7 @@ None, proxy = Proxy())` has `get`, `head`,
 | Method | Meaning |
 | --- | --- |
 | `client.stream[R](request, f: (StreamedResponse) -> R) -> Result[R, HttpError]` | Hands `f` the response once its head has come, its `body` a `ResponseBodyReader` read as it arrives, and answers what `f` returns. |
+| `client.upgrade(request) -> Result[UpgradeAnswer[Response], HttpError]`, `client.upgrade[R](request, f: (StreamedResponse) -> R) -> Result[UpgradeAnswer[R], HttpError]` | Asks for the connection to be switched to another protocol, answering the connection or the server's other answer; see [upgrades from a client](#http-server). |
 | `client.stats() -> ClientStats` | `ClientStats(opened, reused, idle, active)`: connections made in all, requests sent on a connection an earlier one used, connections kept now and lent now. |
 | `client.evictIdle() -> int` | Closes the kept connections past `idleTimeout` or `maxLifetime` now, answering how many. |
 | `client.close()` | Closes the kept connections; one lent now closes when it comes back, and a request afterwards fails with `Io`, making no connection. |
@@ -5631,7 +5771,8 @@ one whose [streamed body](#streamed-request-bodies-from-a-client) had begun to b
 
 **The response is read strictly.** A header line beginning with a space (an obsolete folded
 line), a header name that is not a token (`Bad Name:`), a `Content-Length` that is not digits or
-says two lengths (`5, 6`; `3, 3` is one), and a chunk size past `int.MaxValue` are `Malformed`. A
+says two lengths (`5, 6`; `3, 3` is one), a carriage return inside a header's value, and a chunk size
+past `int.MaxValue` are `Malformed`. A
 `Transfer-Encoding` whose last coding is `chunked` reads chunks, whatever `Content-Length` says, and
 one with any other coding reads to the close.
 
@@ -5876,7 +6017,8 @@ password in it (`http://user:secret@proxy:3128`, each percent-encoded) are sent 
 target, and the proxy's credentials on every request (a `Proxy-Authorization` the request gives
 itself is sent instead); a `407` is then the answer, as any status is. An `https` URL goes through a
 tunnel: the client sends `CONNECT host:port` with the credentials, and once the proxy answers `2xx`
-makes the TLS handshake with the server through it, so the proxy sees neither request nor response.
+makes the TLS handshake with the server through it, so the proxy sees neither request nor response. So
+does an [upgrade](#http-server) of an `http` URL, without the TLS.
 The `CONNECT` and its answer count against the request's `connectTimeout`, its answer's head against
 `maxHeaderBytes`; any other status fails the request with `ProxyRefused(status, reason)`, and bytes
 the proxy sends after a `2xx` with `Malformed`. A proxy URL of another scheme (`https://`,

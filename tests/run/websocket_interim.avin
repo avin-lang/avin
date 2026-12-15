@@ -1,0 +1,60 @@
+// expect: exit 0
+// `WebSocket.connect` passes over the interim answers that may come before a server's own, `100` and
+// `103`, with headers or none and one after another: the `101` after them opens the WebSocket, the frame
+// that came right behind it its first message, and a `403` after them is what refused it. A connection
+// that ends after an interim answer never answered.
+import avin.io.IoError
+import avin.net.{TcpListener, TcpStream}
+import avin.net.http.{Text, WebSocket, acceptKey}
+import avin.threads.{sleep, spawn}
+import avin.time.seconds
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// The `Sec-WebSocket-Key` of the handshake `s` is sent.
+keyOf(s: TcpStream) -> string
+  var key = ""
+  loop
+    val line = ok(s.readLine()).getOrElse("")
+    if line.isEmpty then return key
+    if line.startsWith("Sec-WebSocket-Key: ") then key = line.slice(19, line.byteLength)
+  key
+
+main()
+  _ = spawn(() ->
+    sleep(seconds(300))
+    fail("the program took five minutes"))
+  val l = ok(TcpListener.bind("127.0.0.1", 0))
+  val url = s"ws://127.0.0.1:${l.port()}/"
+  val early = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\nX: y\r\n\r\n"
+  val answers = [
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: KEY\r\n\r\n",
+    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+    ""
+  ]
+  _ = spawn(() ->
+    for answer in answers
+      val s = ok(l.accept())
+      val text = early + answer.replace("KEY", acceptKey(keyOf(s)))
+      // A text message of `hi` right behind the `101`, in the same write.
+      val frame = if answer.contains(" 101 ") then [
+        byte(0x81),
+        byte(2),
+        byte(0x68),
+        byte(0x69)
+      ] else Vector.empty[byte]()
+      ok(s.write((text.utf8.toVector ++ frame).toArray()))
+      ok(s.shutdownOutput())
+      _ = s.readAll()
+      _ = s.close())
+  WebSocket.connect(url) match
+    Ok(ws) ->
+      println(ws.receive())
+      _ = ws.close()
+    Err(e) -> println(e.message)
+  for _ in 0 ..< 2
+    WebSocket.connect(url) match
+      Ok(_) -> println("opened")
+      Err(e) -> println(e.message)

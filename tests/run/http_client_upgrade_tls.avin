@@ -1,0 +1,157 @@
+// expect: exit 0
+// `Client.upgrade` over TLS, and by a proxy: a `wss`-like upgrade over `https`, the stream a TLS one
+// whose first bytes are those that came in the record of the `101`'s head; `http/1.1` the only protocol
+// offered by ALPN whatever the request's settings offer, and none where they offer none; a certificate
+// refused. By a proxy, a tunnel for an `http` URL as for an `https` one, the credentials sent to the
+// proxy and not through it, a kept tunnel used again for the next upgrade and not for a plain request,
+// and a refused tunnel an error.
+import avin.encoding.toBase64
+import avin.fs
+import avin.io
+import avin.io.IoError
+import avin.net.{ByteStream, TcpListener, TcpStream, relay}
+import avin.net.http.{Client, Declined, HttpError, Proxy, Request, Response, Switched, Tls, UpgradeAnswer}
+import avin.net.tls.{TlsClient, TlsServer, TlsStream}
+import avin.threads.{Channel, sleep, spawn}
+import avin.time.seconds
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+trusting() -> TlsClient = TlsClient().trust(fixture("ca.pem"))
+
+// Reads a request's head, its lines joined by `|`, or `None` at the connection's end.
+readHead(s: ByteStream) -> Option[string]
+  val lines = Buffer[string]()
+  loop
+    s.readLine() match
+      Ok(Some(l)) -> if l.isEmpty then return Some(lines.mkString("|")) else lines.addOne(l)
+      _ -> return None
+  None
+
+// Answers a request whose path is `/no` with a `403`, and any other with a `101` and `first ` in one
+// write, then sends back what it is sent and `bye`. Says each request's line to `log`.
+answers(s: ByteStream, log: Channel[string])
+  ok(s.setTimeout(seconds(120)))
+  loop
+    val head = readHead(s) match
+      Some(h) -> h
+      None ->
+        _ = s.close()
+        return
+    val secret = if head.contains("Proxy-Authorization") then " with the proxy's credentials" else ""
+    log.send(s"server: ${head.split("|")(0)}$secret")
+    if head.startsWith("GET /no ") then _ = s.writeText("HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno")
+    else
+      _ = s.writeText("HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\nfirst ")
+      _ = io.copy(s, s)
+      _ = s.writeText("bye")
+      _ = s.close()
+      return
+
+// A server of `answers`, over TLS where `settings` are given, saying to `log` the protocol ALPN chose.
+origin(settings: Option[TlsServer], log: Channel[string]) -> int
+  val l = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = l.port()
+  _ = spawn(() ->
+    loop
+      val s = ok(l.accept())
+      _ = spawn(() -> settings match
+        None -> answers(s, log)
+        Some(t) -> TlsStream.server(s, t) match
+          Ok(tls) ->
+            log.send(s"ALPN: ${tls.protocol}")
+            answers(tls, log)
+          Err(_) -> log.send("no handshake"))
+  )
+  port
+
+// A proxy that opens a tunnel for the credentials `user:pass` and refuses every other request.
+tunnels(log: Channel[string]) -> int
+  val l = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = l.port()
+  _ = spawn(() ->
+    loop
+      val s = ok(l.accept())
+      _ = spawn(() -> tunnel(s, log)))
+  port
+
+tunnel(s: TcpStream, log: Channel[string])
+  ok(s.setTimeout(seconds(120)))
+  val head = readHead(s).getOrElse("")
+  val words = head.split(" ")
+  log.send(s"proxy: ${words(0)}")
+  if words(0) != "CONNECT" || !head.contains(s"Proxy-Authorization: Basic ${toBase64("user:pass")}")
+    _ = s.writeText("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+    _ = s.close()
+  else
+    val at = words(1).lastIndexOf(':')
+    val far = ok(TcpStream.connect("127.0.0.1", words(1).slice(at + 1, words(1).byteLength).toInt()))
+    ok(s.writeText("HTTP/1.1 200 Connection Established\r\n\r\n"))
+    _ = relay(s, far)
+
+asking(url: string) -> Request = Request("GET", url).withHeader("Upgrade", "echo").withTls(trusting())
+
+described(r: Result[UpgradeAnswer[Response], HttpError]) -> string = r match
+  Ok(Switched(p, _, s)) ->
+    ok(s.writeText("ping "))
+    ok(s.shutdownOutput())
+    val all = string.fromUtf8Lossy(ok(s.readAll()))
+    ok(s.close())
+    val over = s match
+      _: TlsStream -> "TLS"
+      _ -> "TCP"
+    s"switched to $p over $over: $all"
+  Ok(Declined(res)) -> s"declined: ${res.status} [${res.text}]"
+  Err(Tls(_)) -> "error: TLS"
+  Err(e) -> s"error: ${e.message}"
+
+main()
+  _ = spawn(() ->
+    sleep(seconds(600))
+    fail("the program took ten minutes"))
+  val log = Channel[string](100)
+  val server = TlsServer.of(fixture("localhost.pem"), fixture("localhost.key")).ok.get
+  val secure = s"https://localhost:${origin(Some(server.offer(["h2", "http/1.1"])), log)}"
+  val plain = s"http://localhost:${origin(None, log)}"
+
+  println("-- over TLS")
+  val client = Client()
+  println(described(client.upgrade(asking(s"$secure/a"))))
+  println(s"${log.receive()}, ${log.receive()}")
+  println(described(client.upgrade(asking(s"$secure/b").withTls(trusting().offer(["h2", "http/1.1"])))))
+  println(s"${log.receive()}, ${log.receive()}")
+  println(described(client.upgrade(asking(s"$secure/c").withTls(trusting().offer(["h2"])))))
+  println(s"${log.receive()}, ${log.receive()}")
+  println(described(client.upgrade(asking(s"$secure/no"))))
+  println(described(client.upgrade(asking(s"$secure/d"))))
+  println(s"${log.receive()}, ${log.receive()}, ${log.receive()}")
+  println(client.stats())
+  println(described(client.upgrade(asking(s"$secure/e").withTls(TlsClient()))))
+  println(log.receive())
+
+  println("-- by a proxy")
+  val port = tunnels(log)
+  val proxied = Client(
+    proxy = Proxy(http = Some(s"http://user:pass@127.0.0.1:$port"), https = Some(s"http://user:pass@127.0.0.1:$port"))
+  )
+  println(described(proxied.upgrade(asking(s"$plain/a"))))
+  println(s"${log.receive()}, ${log.receive()}")
+  println(described(proxied.upgrade(asking(s"$secure/b"))))
+  println(s"${log.receive()}, ${log.receive()}, ${log.receive()}")
+  println(described(proxied.upgrade(asking(s"$plain/no"))))
+  println(s"${log.receive()}, ${log.receive()}")
+  println(proxied.get(s"$plain/c").map(r -> r.status))
+  println(log.receive())
+  println(described(proxied.upgrade(asking(s"$plain/d"))))
+  println(log.receive())
+  println(proxied.stats())
+  val stranger = Client(proxy = Proxy(http = Some(s"http://127.0.0.1:$port")))
+  println(described(stranger.upgrade(asking(s"$plain/e"))))
+  println(log.receive())

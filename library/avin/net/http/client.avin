@@ -70,6 +70,14 @@ send(request: Request) -> Result[Response, HttpError] = oneShot().send(request)
 // response, given to it as it arrives, as `Client.stream` does.
 stream[R](request: Request, f: (StreamedResponse) -> R) -> Result[R, HttpError] = oneShot().stream(request, f)
 
+// Asks by `request` for its connection to be switched to another protocol, as `Client.upgrade` does, on
+// a connection of its own.
+upgrade(request: Request) -> Result[UpgradeAnswer[Response], HttpError] = oneShot().upgrade(request)
+
+// As `upgrade(request)`, an answer that does not switch given to `f` as it arrives.
+upgrade[R](request: Request, f: (StreamedResponse) -> R) -> Result[UpgradeAnswer[R], HttpError] =
+  oneShot().upgrade(request, f)
+
 // The client the module's own functions use: no connection kept, five redirects followed, and no
 // limit on the body.
 private oneShot() -> Client = Client(maxRedirects = 5, maxResponseBytes = long.MaxValue, keepAlive = false)
@@ -83,6 +91,14 @@ private withContent(
     headers: Vector[(string, string)]
 ) -> Request =
   Request(method, url, Vector(("Content-Type", contentType)) ++ headers, utf8(body))
+
+// What a request to switch protocols came to.
+data UpgradeAnswer[R]
+  // The server answered `101`, and `stream` is the connection, HTTP's no longer but `protocol`'s, as the
+  // `101` names it. `response` is the `101` itself, its headers as they came and its body empty.
+  Switched(protocol: string, response: Response, stream: ByteStream)
+  // The server answered something else, and this is the answer, or what the function given made of it.
+  Declined(answer: R)
 
 // What a client has done and holds: `opened` connections made in all, `reused` requests sent on a
 // connection an earlier request had used, `idle` connections kept for the next request now, and
@@ -221,6 +237,42 @@ class Client(
   //     val saved = client.stream(Request("GET", url), r -> io.copy(r.body, file))?
   stream[R](request: Request, f: (StreamedResponse) -> R) -> Result[R, HttpError] = run(request, f)
 
+  // Asks for the connection `request` is sent on to be switched to a protocol its `Upgrade` header
+  // names, `websocket` or any other, and answers `Switched` with the connection where the server agrees
+  // by a `101`, or `Declined` with its response, the body read whole, where it answers anything else: a
+  // `200` from a server that passes the header over as much as a `426`.
+  //
+  //     val asked = Request("GET", url).withHeader("Upgrade", "echo/1")
+  //     client.upgrade(asked)? match
+  //       Switched(_, _, stream) -> talk(stream)
+  //       Declined(r) -> println(s"refused: ${r.status}")
+  //
+  // The request is sent as any other, on a kept connection or a new one, with `Connection: Upgrade`
+  // added where it does not say so, and every other header as it gives it: a WebSocket's key and the
+  // answer to it are the caller's, or those of the two ends it passes them between. One whose `Upgrade`
+  // is missing or names no protocol is `Unsupported`, and nothing is sent. Its redirects, cookies,
+  // timeouts and proxy are the client's as for `send`, but that a proxy is asked for a tunnel by
+  // `CONNECT` for an `http` URL too, since an upgrade is for the next server alone, so a proxy that
+  // refuses one is `ProxyRefused`; and that `http/1.1` is the only application protocol offered over
+  // TLS, where the request's `tls` offers any.
+  //
+  // A `101` in HTTP/1.0, naming no protocol or one the request did not, without `Connection: Upgrade`,
+  // or sent before the request's body had gone, is `Malformed`, and the connection is closed.
+  //
+  // The stream is the caller's: to read, write, split, hand to another thread and close. What the server
+  // sent right after its `101` is the first thing it reads, it has no timeout, whatever the request's
+  // were, and the client neither counts it among its connections nor closes it.
+  upgrade(request: Request) -> Result[UpgradeAnswer[Response], HttpError]
+    val limit = maxResponseBytes
+    upgrade(request, r -> wholeOf(r, limit))? match
+      Switched(protocol, response, stream) -> Ok(Switched(protocol, response, stream))
+      Declined(whole) -> whole.map(r -> Declined(r))
+
+  // As `upgrade(request)`, a response that does not switch given to `f` as `stream` gives one, and
+  // `Declined` what `f` makes of it. `f` is not called for a `101`.
+  upgrade[R](request: Request, f: (StreamedResponse) -> R) -> Result[UpgradeAnswer[R], HttpError] =
+    run(askingUpgrade(request)?, r -> upgradeAnswer(r, f), true)
+
   // What the client has done and holds now.
   stats() -> ClientStats = hosts.with(h -> h.stats())
 
@@ -241,15 +293,15 @@ class Client(
     closeAll(doomed)
 
   // `request` sent, its redirects followed, and its final response given to `f`, all within its
-  // `totalTimeout`.
-  private run[R](request: Request, f: (StreamedResponse) -> R) -> Result[R, HttpError]
+  // `totalTimeout`. Where it is `upgrading`, a `101` is an answer whose connection `f` is given.
+  private run[R](request: Request, f: (StreamedResponse) -> R, upgrading: bool = false) -> Result[R, HttpError]
     if request.streamed.exists(b -> b.begun) then fail("a request's streamed body is sent once, and this one was")
-    if request.totalTimeout.isZero then return follow(request, f)
-    withTimeout(request.totalTimeout, _ -> follow(request, f)) match
+    if request.totalTimeout.isZero then return follow(request, f, upgrading)
+    withTimeout(request.totalTimeout, _ -> follow(request, f, upgrading)) match
       Some(r) -> r
       None -> Err(Io(IoError(TimedOut, "complete the request to", request.url)))
 
-  private follow[R](request: Request, f: (StreamedResponse) -> R) -> Result[R, HttpError]
+  private follow[R](request: Request, f: (StreamedResponse) -> R, upgrading: bool) -> Result[R, HttpError]
     var current = request
     var at = Url.parse(request.url).mapErr(e -> BadUrl(e))?
     var followed = 0
@@ -261,7 +313,7 @@ class Client(
       val asked = jar match
         Some(j) -> withCookies(sent, from, j)
         None -> sent
-      exchange(asked, from, r -> stepOf(r, sent, from, more, f, jar))? match
+      exchange(asked, from, r -> stepOf(r, sent, from, more, f, jar), upgrading)? match
         Answered(v) -> return Ok(v)
         Redirected(next, to) ->
           current = next
@@ -272,15 +324,27 @@ class Client(
 
   // One request on a connection to its URL's origin, and what `f` makes of its response; sent a
   // second time, on a new connection, where a kept connection turns out to have been closed.
-  private exchange[R](request: Request, url: Url, f: (StreamedResponse) -> R) -> Result[R, HttpError]
-    val origin = originOf(url, request.tls, proxy)?
-    attempt(origin, request, url, f, true) match
+  private exchange[R](
+      request: Request,
+      url: Url,
+      f: (StreamedResponse) -> R,
+      upgrading: bool
+  ) -> Result[R, HttpError]
+    val origin = originOf(url, request.tls, proxy, upgrading)?
+    attempt(origin, request, url, f, true, upgrading) match
       Finished(r) -> r
-      Again -> attempt(origin, request, url, f, false) match
+      Again -> attempt(origin, request, url, f, false, upgrading) match
         Finished(r) -> r
         Again -> fail("unreachable")
 
-  private attempt[R](origin: Origin, request: Request, url: Url, f: (StreamedResponse) -> R, kept: bool) -> Attempt[R]
+  private attempt[R](
+      origin: Origin,
+      request: Request,
+      url: Url,
+      f: (StreamedResponse) -> R,
+      kept: bool,
+      upgrading: bool
+  ) -> Attempt[R]
     val c = lease(origin, request, kept) match
       Ok(c) -> c
       Err(e) -> return Finished(Err(e))
@@ -292,6 +356,16 @@ class Client(
         val repeat = c.uses > 1 && c.received == 0 && !isTimeout(e) && isRepeatable(request.method)
           && !request.streamed.exists(b -> b.begun)
         return if repeat then Again else Finished(Err(e))
+    if head.status == 101
+      if switchFault(head, request, c, upgrading) is Some(text) then return Finished(Err(Malformed(text)))
+      if upgrading
+        val stream = c.switched() match
+          Ok(s) -> s
+          Err(e) -> return Finished(Err(Io(e)))
+        val none = ResponseBodyReader(BodyWire(c, Sized(0), maxHeaderBytes))
+        val answer = f(StreamedResponse(head.status, head.reason, head.headers, none, Some(stream)))
+        letGo(c)
+        return Finished(Ok(answer))
     val framing = framingOf(head, request.method) match
       Ok(fr) -> fr
       Err(e) -> return Finished(Err(e))
@@ -350,6 +424,7 @@ class Client(
 
   // `c` back from a request: kept for the next where `keep` says it may be, else closed.
   private giveBack(c: Conn, keep: bool)
+    if c.gone then return
     val lifetime = maxLifetime
     c.upload = None
     if keep
@@ -360,6 +435,13 @@ class Client(
     doomed match
       Some(d) -> _ = d.stream.close()
       None -> ()
+
+  // `c`, switched to another protocol, let go: its place given up and the connection left open, the
+  // caller's from now on.
+  private letGo(c: Conn)
+    c.upload = None
+    hosts.with(h -> h.letGo(c))
+    freed.notifyAll()
 
   // `c`, lent and found no good, closed and its place given up.
   private drop(c: Conn)
@@ -372,10 +454,12 @@ class Client(
 // A response as it arrives: its status and reason and its headers, read, and its body, read through
 // `body` by the function `Client.stream` gives it to.
 class StreamedResponse(
-    val status: int,
-    val reason: string,
-    val headers: Vector[(string, string)],
-    val body: ResponseBodyReader
+  val status: int,
+  val reason: string,
+  val headers: Vector[(string, string)],
+  val body: ResponseBodyReader,
+  // The connection a `101` switched, for the request that asked it to.
+  private val switched: Option[ByteStream] = None
 )
   // The value of the first header of `name`, compared without regard to case.
   header(name: string) -> Option[string] = headerIn(headers, name)
@@ -555,6 +639,51 @@ private wholeOf(r: StreamedResponse, limit: long) -> Result[Response, HttpError]
   val body = r.body.readAll(limit)?
   Ok(Response(r.status, r.reason, r.headers, body))
 
+// `request` as one that asks to switch protocols: with `Connection: Upgrade`, and offering no protocol
+// but HTTP/1.1 over TLS, the only version an upgrade exists in. The `Err` says why its `Upgrade` asks for
+// nothing.
+private askingUpgrade(request: Request) -> Result[Request, HttpError]
+  val asked = listed(request.headers, "Upgrade")
+  if asked.isEmpty then return Err(Unsupported("an upgrade by a request whose `Upgrade` names no protocol"))
+  if asked.find(p -> !isProtocol(p)) is Some(p) then return Err(
+    Unsupported(s"an upgrade to `$p`, which names no protocol")
+  )
+  val options = listed(request.headers, "Connection")
+  val headers =
+    if options.exists(o -> o.equalsIgnoreCase("upgrade")) then request.headers
+    else withoutHeader(request.headers, "Connection") :+ ("Connection", (options :+ "Upgrade").mkString(", "))
+  val tls = if request.tls.protocols.isEmpty then request.tls else request.tls.offer(["http/1.1"])
+  Ok(request.copy(headers = headers, tls = tls))
+
+// The answer `r` to a request to switch protocols: the connection where it switched, else what `f` makes
+// of it.
+private upgradeAnswer[R](r: StreamedResponse, f: (StreamedResponse) -> R) -> UpgradeAnswer[R] = r.switched match
+  Some(stream) ->
+    val protocol = listed(r.headers, "Upgrade").mkString(", ")
+    Switched(protocol, Response(r.status, r.reason, r.headers, Array.empty[byte]()), stream)
+  None -> Declined(f(r))
+
+// Why the `101` of `head`, which came on `c`, is no answer to `request`; `None` where it is one. A
+// request that asks for an upgrade by its headers alone, not `upgrading`, is given the `101` as it came.
+private switchFault(head: ResponseHead, request: Request, c: Conn, upgrading: bool) -> Option[string]
+  val asked = listed(request.headers, "Upgrade")
+  if asked.isEmpty then return Some("a `101` to a request that asked for no upgrade")
+  if !upgrading then return None
+  if head.version != "HTTP/1.1" then return Some(s"a `101` in ${head.version}, which has no upgrades")
+  val named = listed(head.headers, "Upgrade")
+  if named.isEmpty then return Some("a `101` whose `Upgrade` names no protocol")
+  if !tokensOf(head.headers, "Connection").contains("upgrade") then return Some("a `101` without `Connection: Upgrade`")
+  if named.find(p -> !asked.exists(a -> answersProtocol(a, p))) is Some(p)
+    return Some(s"a `101` to `$p`, which the request did not ask for")
+  if c.upload.exists(u -> !u.isComplete) then return Some("a `101` before the request's body was sent")
+  None
+
+// Whether `named`, a protocol a `101` names, is `asked`, one the request did: one name, in any case, and
+// one version where both give one.
+private answersProtocol(asked: string, named: string) -> bool
+  val (a, b) = (asked.split("/"), named.split("/"))
+  a(0).equalsIgnoreCase(b(0)) && (a.length < 2 || b.length < 2 || a(1) == b(1))
+
 // How long a chunk's size line may be, its extensions included.
 private val ChunkLineLimit = 4096
 
@@ -684,7 +813,8 @@ private isRepeatable(method: string) -> bool =
 // Where a request goes: whether over TLS, the host as the URL names it and as a connection does, the
 // port, the origin as text, and the key its connections are kept under, which for `https` holds the
 // TLS settings too, so a connection is used again only with the settings it was made with; and the
-// proxy the request goes by, where it goes by one, whose URL and credentials the key holds as well.
+// proxy the request goes by, where it goes by one, whose URL and credentials the key holds as well, and
+// whether it goes through a tunnel the proxy opens, as `https` always does.
 private data Origin(
     secure: bool,
     host: string,
@@ -693,10 +823,12 @@ private data Origin(
     text: string,
     key: string,
     tls: TlsClient,
-    via: Option[ProxyRoute]
+    via: Option[ProxyRoute],
+    tunnelled: bool
 )
 
-private originOf(url: Url, tls: TlsClient, proxy: Proxy) -> Result[Origin, HttpError]
+// Where a request to `url` goes; where it is `upgrading`, past any proxy through a tunnel.
+private originOf(url: Url, tls: TlsClient, proxy: Proxy, upgrading: bool = false) -> Result[Origin, HttpError]
   val scheme = url.scheme.toLower
   val secure = scheme == "https"
   if !secure && scheme != "http" then return Err(Unsupported(s"the scheme `${url.scheme}`"))
@@ -708,10 +840,11 @@ private originOf(url: Url, tls: TlsClient, proxy: Proxy) -> Result[Origin, HttpE
   val via = proxy.forUrl(url) match
     Some(p) -> Some(routeOf(p)?)
     None -> None
+  val tunnelled = via.isDefined && (secure || upgrading)
   val key = via match
-    Some(p) -> s"${p.text} ${p.authorization.getOrElse("")}\n$direct"
+    Some(p) -> s"${p.text} ${p.authorization.getOrElse("")}\n${if tunnelled && !secure then "tunnel " else ""}$direct"
     None -> direct
-  Ok(Origin(secure, host, addressOf(host), port, text, key, tls, via))
+  Ok(Origin(secure, host, addressOf(host), port, text, key, tls, via, tunnelled))
 
 // Every setting of `tls` a connection is made with, as text two settings share only where they are
 // equal: the versions it allows, the protocols it offers in their order, each written after its
@@ -725,7 +858,7 @@ private versionName(v: TlsVersion) -> string = v match
   TlsVersion.Tls13 -> "1.3"
 
 // A new connection to `origin` for `request`, begun at `start`: the lookup, the connecting, for a
-// proxied `https` URL the tunnel, its answer's head at most `headLimit` bytes, and for `https` the TLS
+// request through a proxy's tunnel the tunnel, its answer's head at most `headLimit` bytes, and for `https` the TLS
 // handshake, together within what is left of the request's `connectTimeout`.
 private connect(origin: Origin, request: Request, start: Duration, headLimit: int) -> Result[Conn, HttpError]
   val limit = request.connectTimeout
@@ -743,15 +876,15 @@ private connect(origin: Origin, request: Request, start: Duration, headLimit: in
           _ = tcp.close()
           return Err(Io(e))
     None -> ()
-  if !origin.secure then return Ok(Conn(tcp, tcp, origin.key, monotonic()))
   origin.via match
-    Some(p) ->
+    Some(p) if origin.tunnelled ->
       tunnel(tcp, origin, p, request, start, headLimit) match
         Ok(_) -> ()
         Err(e) ->
           _ = tcp.close()
           return Err(e)
-    None -> ()
+    _ -> ()
+  if !origin.secure then return Ok(Conn(tcp, tcp, origin.key, monotonic()))
   handshaken(tcp, origin.address, request.tls, start, limit) match
     Ok(s) -> Ok(Conn(s, tcp, origin.key, monotonic()))
     Err(e) ->
@@ -822,7 +955,7 @@ private begin(
     closing: bool,
     limit: int
 ) -> Result[ResponseHead, HttpError]
-  val toProxy = if origin.secure then None else origin.via
+  val toProxy = if origin.tunnelled then None else origin.via
   val head = utf8(requestHead(request, url, origin.host, closing, toProxy))
   if request.streamed is Some(body) then return beginStreamed(c, request, body, head, origin.text, limit)
   if request.body.length > 0 && request.body.length <= 16384
@@ -936,7 +1069,11 @@ private headOf(c: Conn, limit: int) -> Result[ResponseHead, HttpError]
     if colon <= 0 then return Err(Malformed(s"not a header: `$line`"))
     val name = line.slice(0, colon)
     if name.indexWhere(ch -> !isTokenChar(ch)) >= 0 then return Err(Malformed(s"not a header name: `$name`"))
-    headers.addOne((name, line.slice(colon + 1, line.byteLength).trim))
+    val value = line.slice(colon + 1, line.byteLength).trim
+    // A carriage return alone is no part of a value (RFC 9112 section 2.2), and one passed on to another
+    // reader might end the line there.
+    if value.indexOf('\r') >= 0 then return Err(Malformed(s"a carriage return in the value of `$name`"))
+    headers.addOne((name, value))
   Ok(ResponseHead(version, status, reason, headers.toVector))
 
 // `HTTP/1.1 200 OK` as its status and reason.
@@ -1047,6 +1184,19 @@ private class Conn(val stream: ByteStream, val tcp: TcpStream, val key: string, 
   var received: long = 0
   // The streamed body of the request on it, sent while the response is waited for.
   var upload: Option[Upload] = None
+  // Whether it was switched to another protocol and is the client's no longer.
+  var gone = false
+
+  // The connection as another protocol goes on with it: what came after the `101` put back to be read,
+  // and no limit on its waits.
+  switched() -> Result[ByteStream, IoError]
+    val rest = ahead.slice(at, ahead.length)
+    at = ahead.length
+    stream match
+      t: TlsStream -> t.unread(rest)?
+      _ -> tcp.unread(rest)?
+    stream.setTimeout(Duration.Zero)?
+    Ok(stream)
 
   // Whether bytes have come that no exchange has taken.
   pending -> bool = at < ahead.length
@@ -1187,6 +1337,13 @@ private class Hosts()
       return None
     less(c.key)
     Some(c)
+
+  // `c`, switched to another protocol, no longer counted, its place given up.
+  letGo(c: Conn)
+    lent -= 1
+    if c.uses > 1 then reused += 1
+    less(c.key)
+    c.gone = true
 
   // Every kept connection too old, taken out to be closed.
   expire(now: Duration, idleFor: Duration, lifetime: Duration) -> Vector[Conn]

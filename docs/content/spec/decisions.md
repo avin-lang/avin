@@ -16056,6 +16056,55 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-15 (built on branch `client-upgrade`;
+  [upgrades from a client](/spec/system-library/#http-server),
+  [relaying](/spec/system-library/#relaying-between-two-connections)): **the HTTP client asks for an
+  upgrade by `client.upgrade(request)` and is given the connection.** A reverse proxy could not pass a
+  WebSocket on: `send` closes a connection that answers `101`, and `WebSocket.connect` makes its own
+  handshake and reads the frames, where a proxy has the browser's handshake to send and no business with
+  frames.
+  *The answer is one of two types*, `UpgradeAnswer[R]`: `Switched(protocol, response, stream)`, or
+  `Declined(answer)` with the ordinary response. A `match` cannot miss the refusal, which is an answer and
+  no error: a proxy passes a `401` or a `426` on as it came. Rejected: a `Response` with an optional
+  connection in it (forgotten, the connection is neither used nor closed, and `send` would have to carry it
+  for everyone); an `Err` for other statuses (an error holding a whole response, or losing it); a
+  function given the connection, as the server's `take` is (the proxy has to answer its own client between
+  the `101` and the first byte carried, so the connection must outlive the call).
+  *The connection is a plain `ByteStream`*, not the server's `Upgraded` nor a trait above both. `Upgraded` is
+  its server, for the most part (`isStopping`, `untilStopped`, `stopped`), and its `ahead` is a second place to
+  look for bytes. A client's stream has those put back in it, by the new `unread` of `TcpStream`,
+  `UnixStream` and `TlsStream`, so nothing can be lost by not knowing of them, and `split`, a `select` and a
+  hand-over to another thread work as on any connection. Rejected: changing `Upgraded.stream` to hold its
+  `ahead` too (a program that reads `ahead` now would read it twice); a wrapping `ByteStream` (the stream
+  would be a `TlsStream` or not by how the bytes happened to arrive).
+  *The protocol asked for is the request's own `Upgrade` header*, checked before anything is sent, since a
+  proxy has it there already. `Connection: Upgrade` is added where it is missing. Rejected: the protocol as
+  a parameter (said twice, by whoever passes a request on); trapping on a bad one (it comes from a browser).
+  *A `101` is held to what was asked*: HTTP/1.1, `Connection: Upgrade`, every protocol it names asked for, the
+  request's body gone. Anything else is `Malformed` and closes the connection. The same goes for a `101`
+  to a request with no `Upgrade`, which `send` used to answer as a response; one whose request does have the
+  header is still given its `101` by `send`, as it was.
+  *Nothing of the client holds it afterwards*: no timeout, no place among `maxPerHost` (sixteen open
+  WebSockets would stop every other request to that host), no closing by `client.close()`. The request's
+  timeouts are for the handshake.
+  *A proxy is asked for a tunnel for an `http` URL too*, as RFC 6455 has a client do: `Upgrade` is for the next
+  server only, so a forwarding proxy must drop it. *ALPN offers `http/1.1` alone*, since HTTP/2 has no `101`.
+  *Both directions are carried by `avin.net.relay(a, b)`*, and for a server's connection by
+  `u.relay(stream)`. A pump each way over `split` halves is ten lines, and wrong in ways only a bad day
+  shows: an end that goes leaves the other pump waiting for ever, the bytes read ahead are left behind, a
+  server cannot stop. It runs both on the calling thread, in one wait, as a streamed request body does.
+  Rejected: two threads over split halves (each end's failure must cancel the other's thread, and a
+  proxy has thousands of these); leaving it to programs (the proxy in the library's own tests had the
+  first mistake). Its `idleTimeout` is none by default: how long silence may last is the protocol's matter.
+  *`Response.upgrade` takes a version and a list*, `echo/2` and `TLS/1.0, b`, as RFC 9110 writes protocols, so
+  any a server can name can be passed on.
+  *`WebSocket.connect` keeps its own handshake*. Over `upgrade` it would follow redirects, use proxies, ask for
+  compression and answer other errors, each a change in what it does, to save the reading of a head. It does now
+  pass over interim answers, which it took for refusals.
+  *A carriage return inside a response header's value is `Malformed`* (RFC 9112 section 2.2): passed on, it
+  trapped in `withHeader`, so an upstream could fail a proxy's request by it.
+  Review with the user: a `Response.upgrade` whose client has gone before the `101` is written never runs its
+  `take`, so the upstream connection it holds is closed only once it is collected.
 - Proposed 2026-12-15 (built on branch `streamed-bodies`;
   [streamed request bodies](/spec/system-library/#streamed-request-bodies-from-a-client)): **a client's
   request takes its body from an `io.Reader`**, `request.withBody(reader, length = None)`, held as

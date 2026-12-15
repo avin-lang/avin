@@ -1,0 +1,138 @@
+module avin.net
+
+// Bytes carried both ways between two connections until both have said all they have to: what a proxy
+// does once a connection is no longer its to understand, a WebSocket it passed the handshake of or a
+// tunnel it opened. One thread carries both directions, waiting at once for whichever connection has
+// something to read or room to write, so neither direction holds the other up.
+
+import avin.io
+import avin.io.IoError
+import avin.threads.{Channel, Selector}
+import avin.time.{Duration, monotonic}
+
+// What a `relay` came to: how many bytes of the first connection's the second was sent, and of the
+// second's the first; whether it ended because it was asked to stop; and the failure that ended it, where
+// one did. One that is neither `stopped` nor failed carried everything each end sent.
+data Relayed(sent: long, received: long, stopped: bool = false, failure: Option[IoError] = None)
+
+// How much of one direction is read at once, and so the most of it a relay holds.
+private val RelayPiece = 65536
+
+// Sends `b` everything that comes from `a`, and `a` everything that comes from `b`, until each has
+// finished sending, then closes both. It holds at most 64 KiB of each direction, reading no more from
+// one end than the other takes, so a slow end slows its peer. `ahead` is what was already read from `a`,
+// sent to `b` before the rest.
+//
+// An end that finishes sending has that passed on, as `shutdownOutput` says it, and is still sent what
+// the other has for it, so a half-closed connection works through a relay as it does without one. Where
+// an end is gone, broken or no longer taking anything, the other is sent what had already come for it and
+// the relay ends with the failure.
+//
+// `idleTimeout` ends it with `TimedOut` once nothing has moved either way for that long; zero, the
+// default, is no limit, and a negative one traps. `stop` ends it once that channel is closed, a server's
+// `stopped()` for one. The connections' own timeouts do not apply: nothing here waits on one of them
+// alone. Both connections are closed whichever way it ends, a cancellation of its thread included.
+//
+//     val done = relay(client, upstream, idleTimeout = minutes(10))
+relay(
+    a: ByteStream,
+    b: ByteStream,
+    ahead: Array[byte] = Array.empty[byte](),
+    idleTimeout: Duration = Duration.Zero,
+    stop: Option[Channel[unit]] = None
+) -> Relayed
+  if idleTimeout.isNegative then fail(s"a relay's idle timeout of $idleTimeout: it is at least zero")
+  defer a.close()
+  defer b.close()
+  val up = RelayWay(a, b, ahead)
+  val down = RelayWay(b, a, Array.empty[byte]())
+  var since = monotonic()
+  var failure: Option[IoError] = None
+  while !(up.done && down.done)
+    if stop.exists(c -> c.isClosed()) then return Relayed(up.carried, down.carried, true, failure)
+    val rose = up.step()
+    val fell = down.step()
+    // An end that takes no more is gone: what it had already sent is passed on, and no more waited for.
+    if up.refused is Some(e) && !down.last
+      if failure.isEmpty then failure = Some(e)
+      down.last = true
+    if down.refused is Some(e) && !up.last
+      if failure.isEmpty then failure = Some(e)
+      up.last = true
+    if up.broken is Some(e) then return Relayed(up.carried, down.carried, false, Some(failure.getOrElse(e)))
+    if down.broken is Some(e) then return Relayed(up.carried, down.carried, false, Some(failure.getOrElse(e)))
+    if rose || fell then since = monotonic()
+    elif !(up.done && down.done)
+      val among = Selector[int]()
+      up.waitAmong(among)
+      down.waitAmong(among)
+      if stop is Some(c) then _ = among.receive(c, 0)
+      if idleTimeout.isZero then _ = among.wait()
+      elif among.within(idleTimeout - (monotonic() - since)).isEmpty
+        return Relayed(
+          up.carried,
+          down.carried,
+          false,
+          Some(failure.getOrElse(IoError(io.TimedOut, "relay", "a connection nothing moved on")))
+        )
+  Relayed(up.carried, down.carried, false, failure)
+
+// One direction of a relay: what comes from `from`, sent to `to`.
+private class RelayWay(private val from: ByteStream, private val to: ByteStream, private var out: Array[byte])
+  // How much of `out` has been sent.
+  private var at = 0
+  // Whether `from` has finished sending.
+  private var ended = false
+  // Whether `to` has sent on all it was given: over TLS a write may leave part of a record to go, which
+  // `to.writable()` sends, so the direction is not finished with it until that answers `true`.
+  private var settled = true
+  // How many bytes `to` was sent.
+  var carried: long = 0
+  // Whether there is no more to do: `to` was told `from` has finished, or takes no more.
+  var done = false
+  // Whether only what has already come from `from` is wanted, since it can be sent nothing.
+  var last = false
+  // Why `to` takes no more, and why `from` can no longer be read.
+  var refused: Option[IoError] = None
+  var broken: Option[IoError] = None
+
+  // Does one thing that can be done without waiting, and answers whether there was one.
+  step() -> bool
+    if done then return false
+    if at < out.length
+      if !to.writable() then return false
+      to.writeSome(if at == 0 then out else out.slice(at, out.length)) match
+        Ok(n) ->
+          at += n
+          carried += long(n)
+          settled = false
+        Err(e) ->
+          refused = Some(e)
+          done = true
+      return true
+    if !settled
+      if !to.writable() then return false
+      settled = true
+    if ended
+      // One that has gone already cannot be told, which reading from it tells.
+      _ = to.shutdownOutput()
+      done = true
+      return true
+    if !from.readable()
+      if !last then return false
+      ended = true
+      return true
+    from.read(RelayPiece) match
+      Ok(piece) ->
+        out = piece
+        at = 0
+        ended = piece.length == 0
+      // Where it already takes nothing, that is the failure, and this only the end of what it sent.
+      Err(_) if last -> ended = true
+      Err(e) -> broken = Some(e)
+    true
+
+  // Adds to `among` what the direction waits for, where it waits for anything.
+  waitAmong(among: Selector[int])
+    if done then return
+    if at < out.length || !settled then among.writable(to, 0) else among.readable(from, 0)

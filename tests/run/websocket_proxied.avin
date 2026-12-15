@@ -1,0 +1,175 @@
+// expect: exit 0
+// The library's WebSocket client talking to its WebSocket server through a reverse proxy written with
+// `Client.upgrade` and `Upgraded.relay`, which parses none of it: the browser's own key answered by the
+// upstream, so the handshake holds end to end, and the subprotocol chosen upstream; text, binary and
+// large messages, many at once; each end's close code seen at the other; either end dropped without a
+// close; the proxy stopping, and the upstream. The upstream is reached over TCP and TLS, and the proxy
+// itself over both. An upstream that refuses has its own answer passed on, `401`, `426` and `503`.
+import avin.fs
+import avin.io.IoError
+import avin.net.{ByteStream, Relayed, TcpServer}
+import avin.net.http
+
+import avin.net.http.{
+  Binary, Client, Closed, Declined, Handler, Request, Response, ServerRequest, Switched, Text, WebSocket,
+  WebSocketError, acceptKey, webSocket
+}
+
+import avin.net.tls.{TlsClient, TlsServer}
+import avin.threads.{Channel, sleep, spawn}
+import avin.time.seconds
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+failure(e: WebSocketError) -> string = e match
+  Closed(code, reason) -> s"closed $code `$reason`"
+  other -> other.message
+
+// Echoes every message until the WebSocket closes, then says why it did on `heard`.
+echo(ws: WebSocket, heard: Channel[string])
+  val why = ws.serve(m -> m match
+    Text(t) -> _ = ws.send(t)
+    Binary(b) -> _ = ws.send(b))
+  heard.send(s"upstream: ${failure(why)}")
+
+upstream(heard: Channel[string]) -> Handler = r -> r.path match
+  "/echo" -> webSocket(r, ws -> echo(ws, heard), protocols = ["b", "a"])
+  "/closes" -> webSocket(r, ws -> _ = ws.close(4001, "enough"))
+  "/drops" -> Response.upgrade("websocket", _ -> ()).withHeader(
+    "Sec-WebSocket-Accept",
+    acceptKey(r.header("Sec-WebSocket-Key").getOrElse(""))
+  )
+  "/private" -> Response.text(401, "who?").withHeader("WWW-Authenticate", "Basic")
+  "/busy" -> Response.text(503, "later")
+  _ -> webSocket(r, _ -> ()).withHeader("X-Never", "sent")
+
+// The request `r` sent on to `base` as it came, and the answer passed back: an upgrade carried both ways
+// until either end is done, or the upstream's own refusal.
+forward(r: ServerRequest, client: Client, base: string, tls: TlsClient, ends: Channel[Relayed]) -> Response
+  val asked = Request(r.method, base + r.target, r.headers.filter(h -> !h.0.equalsIgnoreCase("Host")))
+  client.upgrade(asked.withTls(tls)) match
+    Ok(Switched(protocol, answer, stream)) ->
+      var out = Response.upgrade(protocol, u -> ends.send(u.relay(stream)))
+      for (name, value) in answer.headers
+        out = out.withHeader(name, value)
+      out
+    Ok(Declined(answer)) -> answer
+    Err(e) -> Response.text(502, e.message)
+
+opened(url: string, tls: TlsClient, protocols: Vector[string] = Vector.empty[string]()) -> WebSocket =
+  WebSocket.connect(url, protocols = protocols, tls = tls, timeout = seconds(120), maxMessageBytes = 4000000) match
+    Ok(ws) -> ws
+    Err(e) -> fail(s"$url: ${failure(e)}")
+
+heardAs(ws: WebSocket) -> string = ws.receive() match
+  Ok(Text(t)) -> if t.byteLength > 40 then s"text of ${t.byteLength}" else s"text `$t`"
+  Ok(Binary(b)) -> s"binary of ${b.length}, ${(0 ..< b.length).forall(i -> b(i) == byte(i % 251))}"
+  Err(e) -> failure(e)
+
+talks(name: string, secureFront: bool, secureBack: bool)
+  println(s"-- $name")
+  val heard = Channel[string](10)
+  val ends = Channel[Relayed](10)
+  val settings = Some(TlsServer.of(fixture("localhost.pem"), fixture("localhost.key")).ok.get)
+  val trusting = TlsClient().trust(fixture("ca.pem"))
+  val back = ok(http.serve("127.0.0.1", 0, upstream(heard), tls = if secureBack then settings else None))
+  val base = s"${if secureBack then "https" else "http"}://localhost:${back.port()}"
+  val client = Client(maxRedirects = 0)
+  val front = ok(
+    http.serve(
+      "127.0.0.1",
+      0,
+      r -> forward(r, client, base, trusting, ends),
+      tls = if secureFront then settings else None
+    )
+  )
+  val at = s"${if secureFront then "wss" else "ws"}://localhost:${front.port()}"
+
+  val ws = opened(s"$at/echo", trusting, ["a", "b"])
+  println(ws.protocol)
+  for text in ["hello", "", "日本語 ✓", "x".repeat(70000)]
+    _ = ws.send(text)
+    println(heardAs(ws))
+  for n in [0, 126, 65536, 300001]
+    _ = ws.send(Array.tabulate(n, i -> byte(i % 251)))
+    println(heardAs(ws))
+  // Many on their way at once, in both directions.
+  for i in 0 ..< 50
+    _ = ws.send(s"message $i")
+  println((0 ..< 50).forall(i -> heardAs(ws) == s"text `message $i`"))
+  _ = ws.close(4000, "done")
+  println(heard.receive())
+  val carried = ends.receive().get
+  println(s"${carried.sent > 440000} ${carried.received > 370000} ${carried.stopped}")
+
+  println(heardAs(opened(s"$at/closes", trusting)))
+  _ = ends.receive()
+  println(heardAs(opened(s"$at/drops", trusting)))
+  _ = ends.receive()
+
+  for path in ["/private", "/busy"]
+    WebSocket.connect(at + path, tls = trusting) match
+      Ok(_) -> println("opened")
+      Err(e) -> println(e.message)
+  println(client.stats().active)
+
+  // The client gone without a close, its connection dropped.
+  dropped(s"$at/echo".replace("ws", "http"), trusting)
+  println(heard.receive())
+  _ = ends.receive()
+
+  // The proxy stopping ends what it carries, and the upstream stopping closes through it.
+  val late = opened(s"$at/echo", trusting)
+  _ = late.send("there?")
+  println(heardAs(late))
+  val stopping = spawn(() -> back.shutdown())
+  println(heardAs(late))
+  stopping.join()
+  println(heard.receive())
+  _ = ends.receive()
+  front.shutdown()
+
+stops()
+  println("-- the proxy stopping")
+  val heard = Channel[string](10)
+  val ends = Channel[Relayed](10)
+  val back = ok(http.serve("127.0.0.1", 0, upstream(heard)))
+  val base = s"http://127.0.0.1:${back.port()}"
+  val client = Client()
+  val front = ok(http.serve("127.0.0.1", 0, r -> forward(r, client, base, TlsClient(), ends)))
+  val ws = opened(s"ws://127.0.0.1:${front.port()}/echo", TlsClient())
+  _ = ws.send("there?")
+  println(heardAs(ws))
+  front.shutdown()
+  println(ends.receive().get.stopped)
+  println(heardAs(ws))
+  println(heard.receive())
+  back.shutdown()
+
+// Makes a WebSocket handshake with `url` and closes the connection at once.
+dropped(url: string, tls: TlsClient)
+  val asked = Request("GET", url).withTls(tls).withHeaders(
+    [("Upgrade", "websocket"), ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="), ("Sec-WebSocket-Version", "13")]
+  )
+  http.upgrade(asked) match
+    Ok(Switched(_, answer, stream)) ->
+      println(answer.header("Sec-WebSocket-Accept"))
+      _ = stream.close()
+    _ -> println("not upgraded")
+
+main()
+  _ = spawn(() ->
+    sleep(seconds(900))
+    fail("the program took fifteen minutes"))
+  talks("TCP to TCP", false, false)
+  talks("TCP to TLS", false, true)
+  talks("TLS to TCP", true, false)
+  talks("TLS to TLS", true, true)
+  stops()

@@ -17,7 +17,7 @@ module avin.net.http
 import avin.crypto.sha1
 import avin.encoding.{fromBase64, toBase64}
 import avin.io.{IoError, TimedOut}
-import avin.net.{ByteStream, TcpServer, TcpStream, Url}
+import avin.net.{ByteStream, Relayed, TcpServer, TcpStream, Url, relay as relayBetween}
 import avin.net.tls.{TlsClient, TlsStream, Transport}
 import avin.random.SecureRandom
 import avin.threads.{Atomic, Channel}
@@ -74,6 +74,13 @@ class Upgraded(
 
   // A channel closed once the server is asked to stop, as `TcpServer.stopped` is.
   stopped() -> Channel[unit] = server.stopped()
+
+  // Carries the connection's bytes to `other` and `other`'s back, `ahead` first, until both ends have
+  // finished sending, `other` has gone, nothing has moved for `idleTimeout` where that is not zero, or
+  // the server stops; then closes both. It is `avin.net.relay`, for a handler that passes an upgrade on
+  // to the server `Client.upgrade` made it with.
+  relay(other: ByteStream, idleTimeout: Duration = Duration.Zero) -> Relayed =
+    relayBetween(stream, other, ahead, idleTimeout, Some(stopped()))
 
 // The text `Sec-WebSocket-Accept` answers a handshake's `key` with: the base64 of the SHA-1 of the key
 // and the protocol's fixed GUID.
@@ -530,20 +537,13 @@ object WebSocket
       out.write(s"$name: $value\r\n")
     out.write("\r\n")
     stream.write(utf8(out.text)).mapErr(e -> Broken(e))?
-    val statusLine = stream.readLine().mapErr(e -> Broken(e))? match
-      Some(line) -> line
-      None -> return Err(BadHandshake("the connection closed before an answer"))
-    val (status, reason) = parseStatus(statusLine).mapErr(_ -> BadHandshake(s"not a status line: `$statusLine`"))?
-    val answered = Buffer[(string, string)]()
-    loop
-      val line = stream.readLine().mapErr(e -> Broken(e))? match
-        Some(l) -> l
-        None -> return Err(BadHandshake("the connection closed in the headers"))
-      if line.isEmpty then break
-      val colon = line.indexOf(':')
-      if colon <= 0 then return Err(BadHandshake(s"not a header: `$line`"))
-      answered.addOne((line.slice(0, colon).trim, line.slice(colon + 1, line.byteLength).trim))
-    val all = answered.toVector
+    var (status, reason, all) = answerHead(stream)?
+    // Any number of interim answers, such as `103 Early Hints`, may come before the one that counts.
+    while 100 <= status < 200 && status != 101
+      val (s, r, h) = answerHead(stream)?
+      status = s
+      reason = r
+      all = h
     if status != 101 then return Err(Refused(status, reason))
     if !listed(all, "Upgrade").exists(w -> w.toLower == "websocket") then return Err(
       BadHandshake("no `Upgrade: websocket`")
@@ -558,6 +558,23 @@ object WebSocket
     if chosen is Some(p)
       if !protocols.contains(p) then return Err(BadHandshake(s"the subprotocol `$p` was not offered"))
     Ok(chosen)
+
+// One head of a server's answer to a handshake: its status, its reason and its headers.
+private answerHead(stream: ByteStream) -> Result[(int, string, Vector[(string, string)]), WebSocketError]
+  val statusLine = stream.readLine().mapErr(e -> Broken(e))? match
+    Some(line) -> line
+    None -> return Err(BadHandshake("the connection closed before an answer"))
+  val (status, reason) = parseStatus(statusLine).mapErr(_ -> BadHandshake(s"not a status line: `$statusLine`"))?
+  val answered = Buffer[(string, string)]()
+  loop
+    val line = stream.readLine().mapErr(e -> Broken(e))? match
+      Some(l) -> l
+      None -> return Err(BadHandshake("the connection closed in the headers"))
+    if line.isEmpty then break
+    val colon = line.indexOf(':')
+    if colon <= 0 then return Err(BadHandshake(s"not a header: `$line`"))
+    answered.addOne((line.slice(0, colon).trim, line.slice(colon + 1, line.byteLength).trim))
+  Ok((status, reason, answered.toVector))
 
 // A frame as read: its FIN bit, its opcode and its payload, unmasked.
 private data Frame(fin: bool, opcode: int, payload: Array[byte])

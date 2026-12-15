@@ -1,0 +1,82 @@
+// expect: exit 0
+// `unread` puts bytes back on a TCP, a Unix and a TLS connection, to be read before anything else:
+// before what was read ahead of a line, a piece at a time, by `readLine` and `readAll`, by the reading
+// half after a `split`, and though the other end has sent nothing more or has finished. Nothing put back
+// changes nothing, the last put back is read first, and a closed or a split connection answers an error.
+import avin.fs
+import avin.io.IoError
+import avin.net.{ByteStream, TcpListener, TcpStream, UnixListener, UnixStream}
+import avin.net.tls.{TlsClient, TlsServer, TlsStream}
+import avin.threads.{sleep, spawn}
+import avin.time.seconds
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+back(c: ByteStream, text: string) -> Result[unit, IoError] = c match
+  t: TcpStream -> t.unread(text.utf8)
+  u: UnixStream -> u.unread(text.utf8)
+  s: TlsStream -> s.unread(text.utf8)
+  _ -> fail("no such connection")
+
+took(c: ByteStream, max: int) -> string = string.fromUtf8Lossy(ok(c.read(max)))
+
+// What `back` answers once a connection takes nothing back.
+refusal(c: ByteStream) -> string = back(c, "x") match
+  Ok(_) -> "taken"
+  Err(e) -> e.kind.description
+
+checks(name: string, c: ByteStream, far: ByteStream)
+  println(s"-- $name")
+  ok(c.setTimeout(seconds(120)))
+  println(c.readable())
+  ok(back(c, ""))
+  println(c.readable())
+  ok(back(c, "nothing sent\nyet"))
+  println(c.readable())
+  println(ok(c.readLine()))
+  ok(back(c, "not "))
+  println(s"${took(c, 2)}|${took(c, 100)}|${took(c, 100)}")
+  ok(far.writeText("one\ntwo\nthree\n"))
+  println(ok(c.readLine()))
+  ok(back(c, "one and a "))
+  println(ok(c.readLine()))
+  ok(far.writeText("the end"))
+  ok(far.shutdownOutput())
+  println(ok(c.readLine()))
+  ok(back(c, "z"))
+  ok(back(c, "y"))
+  ok(back(c, "x"))
+  val (r, w) = c.split()
+  println(r.readable())
+  println(string.fromUtf8Lossy(ok(r.readAll())))
+  println(refusal(c))
+  _ = r.close()
+  _ = w.close()
+  _ = far.close()
+  println(refusal(far))
+
+main()
+  _ = spawn(() ->
+    sleep(seconds(600))
+    fail("the program took ten minutes"))
+  val l = ok(TcpListener.bind("127.0.0.1", 0))
+  val tcp = ok(TcpStream.connect("127.0.0.1", l.port()))
+  checks("TCP", tcp, ok(l.accept()))
+  val dir = ok(fs.tempDir("avin-relay-"))
+  defer dir.close()
+  val u = ok(UnixListener.bind(dir.path + "/s"))
+  val unix = ok(UnixStream.connect(dir.path + "/s"))
+  checks("Unix", unix, ok(u.accept()))
+  val under = ok(TcpStream.connect("127.0.0.1", l.port()))
+  val accepted = ok(l.accept())
+  val settings = TlsServer.of(fixture("localhost.pem"), fixture("localhost.key")).ok.get
+  val serving = spawn(() -> TlsStream.server(accepted, settings).ok.get)
+  val tls = TlsStream.client(under, "localhost", TlsClient().trust(fixture("ca.pem"))).ok.get
+  checks("TLS", tls, serving.join())

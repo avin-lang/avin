@@ -1,0 +1,344 @@
+// expect: exit 0
+// `Client.upgrade` against a server written here, which answers each connection from a script, so the
+// replies no real server should send are met too. What is sent: `Connection: Upgrade` added, or joined
+// to the options the request gives, and a WebSocket's own headers as they came. A `101` taken for an
+// answer: the protocol in another case, with a version, the second of two asked for, two layers; the
+// bytes that came with its head the first the stream reads; interim `100` and `103` before it. A `101`
+// refused, at once: in HTTP/1.0, with no `Upgrade`, no `Connection: Upgrade`, another protocol, another
+// version, one more than was asked for, or before the request's body had gone. Every other status an
+// ordinary response, whole or given to a function, its connection kept. A switched connection out of the
+// pool for good: its place free for the next request, not closed with the client, with no timeout left
+// on it. A kept connection closed under the request, sent again for a `GET` and not for a `POST`;
+// redirects followed with the `Upgrade`, or answered; timeouts and a cancellation of the handshake; a
+// streamed body, with and without `Expect`; the stream split and moved between threads; cookies. And a
+// `101` to `send`, which asked for no upgrade, an error rather than an answer.
+import avin.io
+import avin.io.{IoError, Reader}
+import avin.net.{ByteStream, TcpListener, TcpStream, Url}
+import avin.net.http
+import avin.net.http.{Client, CookieJar, Declined, HttpError, Request, Response, Switched, UpgradeAnswer}
+import avin.threads.{Channel, sleep, spawn, withTimeout}
+import avin.time.{Duration, millis, seconds}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// Reads one request, its body by its `Content-Length` or chunks, and answers its head's lines joined by
+// `|`; `None` where the connection ended first.
+readRequest(s: TcpStream) -> Option[string]
+  val head = readHead(s)?
+  var length = 0
+  for line in head.split("|")
+    if line.toLower.startsWith("content-length:") then length = line.slice(15, line.byteLength).trim.toInt()
+  if head.toLower.contains("expect:") then return Some(head)
+  readBody(s, length, head.toLower.contains("transfer-encoding: chunked"))
+  Some(head)
+
+readHead(s: TcpStream) -> Option[string]
+  val lines = Buffer[string]()
+  loop
+    s.readLine() match
+      Ok(Some(l)) -> if l.isEmpty then return Some(lines.mkString("|")) else lines.addOne(l)
+      _ -> return None
+  None
+
+readBody(s: TcpStream, length: int, chunked: bool)
+  var left = length
+  while left > 0
+    val part = ok(s.read(left))
+    if part.length == 0 then return
+    left -= part.length
+  if chunked
+    while ok(s.readLine()).getOrElse("0") != "0" do ()
+    _ = s.readLine()
+
+// Answers connection after connection, each from its script on a thread of its own: a reply for each
+// request, an empty one closing the connection unanswered. After a `101` the connection sends back all it
+// is sent until the client stops, then `bye`. Every request's head goes to `heads`.
+serve(l: TcpListener, scripts: Vector[Vector[string]], heads: Channel[string])
+  for script in scripts
+    val s = ok(l.accept())
+    ok(s.setTimeout(seconds(120)))
+    _ = spawn(() -> answer(s, script, heads))
+
+answer(s: TcpStream, script: Vector[string], heads: Channel[string])
+  for reply in script
+    val head = readRequest(s)
+    if head is Some(h) then heads.send(h)
+    if head.isEmpty || reply.isEmpty
+      _ = s.close()
+      return
+    _ = s.writeText(reply)
+    if reply.contains(" 101 ")
+      _ = io.copy(s, s)
+      _ = s.writeText("bye")
+      _ = s.close()
+      return
+  _ = s.readAll()
+  _ = s.close()
+
+// A server answering from `scripts` on a thread of its own, its URL, and the heads it reads.
+started(scripts: Vector[Vector[string]]) -> (string, Channel[string])
+  val l = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = l.port()
+  val heads = Channel[string](100)
+  _ = spawn(() -> serve(l, scripts, heads))
+  (s"http://127.0.0.1:$port/", heads)
+
+switch(protocol: string = "echo", more: string = "", after: string = "") -> string =
+  s"HTTP/1.1 101 Switching Protocols\r\nUpgrade: $protocol\r\nConnection: Upgrade\r\n$more\r\n$after"
+
+fixed(status: string, body: string) -> string = s"HTTP/1.1 $status\r\nContent-Length: ${body.byteLength}\r\n\r\n$body"
+
+asking(url: string, protocol: string = "echo") -> Request = Request("GET", url).withHeader("Upgrade", protocol)
+
+// Says `text` on a switched connection, finishes, and answers everything that came.
+spoken(s: ByteStream, text: string) -> string
+  ok(s.writeText(text))
+  ok(s.shutdownOutput())
+  val all = string.fromUtf8Lossy(ok(s.readAll()))
+  ok(s.close())
+  all
+
+described(r: Result[UpgradeAnswer[Response], HttpError]) -> string = r match
+  Ok(Switched(p, res, s)) -> s"switched to $p, ${res.status} ${res.reason} [${res.text}]: ${spoken(s, "ping ")}"
+  Ok(Declined(res)) -> s"declined: ${res.status} [${res.text}]"
+  Err(e) -> s"error: ${e.message}"
+
+// What one request to a server with one reply comes to.
+once(reply: string, protocol: string = "echo") -> string
+  val (url, _) = started([[reply]])
+  described(Client().upgrade(asking(url, protocol)))
+
+// The stream of an upgrade that is expected to switch.
+switched(r: Result[UpgradeAnswer[Response], HttpError]) -> ByteStream = r match
+  Ok(Switched(_, _, s)) -> s
+  other -> fail(described(other))
+
+// A body's reader that gives `text` and then waits for ever for more.
+class Endless(text: string): Reader
+  private val never = Channel[unit]()
+  private var given = false
+
+  override read(max: int) -> Result[Array[byte], IoError]
+    if given then _ = never.receive()
+    given = true
+    Ok(text.utf8)
+
+// A body's reader that gives each of `pieces`.
+class Pieces(pieces: Vector[string]): Reader
+  private var at = 0
+
+  override read(max: int) -> Result[Array[byte], IoError]
+    if at >= pieces.length then return Ok(Array.empty[byte]())
+    at += 1
+    Ok(pieces(at - 1).utf8)
+
+// What is left of the head `h` once the `Host`, whose port changes, is out.
+shown(h: Option[string]) -> string =
+  h.getOrElse("no request").split("|").filter(l -> !l.startsWith("Host:")).mkString(" | ")
+
+main()
+  _ = spawn(() ->
+    sleep(seconds(600))
+    fail("the program took ten minutes"))
+
+  println("-- what is sent")
+  val (heads, seen) = started([[switch()], [switch()], [switch()], [switch()], [switch("websocket")]])
+  val plain = Client()
+  println(described(plain.upgrade(asking(heads))))
+  println(shown(seen.receive()))
+  _ = plain.upgrade(asking(heads).withHeader("Connection", "keep-alive, upgrade")).map(_ -> ())
+  println(shown(seen.receive()))
+  _ = plain.upgrade(asking(heads).withHeader("Connection", "keep-alive").withHeader("connection", "X-Hop"))
+  println(shown(seen.receive()))
+  _ = Client(keepAlive = false).upgrade(asking(heads))
+  println(shown(seen.receive()))
+  val handshake = asking(heads, "websocket").withHeaders(
+    [
+      ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+      ("Sec-WebSocket-Protocol", "chat, superchat"),
+      ("Sec-WebSocket-Extensions", "permessage-deflate; client_max_window_bits")
+    ]
+  ).withoutDecoding()
+  _ = http.upgrade(handshake)
+  println(shown(seen.receive()))
+
+  println("-- a 101 that answers")
+  println(once(switch("ECHO")))
+  println(once(switch("echo/2"), "echo"))
+  println(once(switch("echo"), "echo/2"))
+  println(once(switch("b/1"), "a, b/1"))
+  println(once(switch("TLS/1.0, b"), "b, tls/1.0"))
+  println(once(switch(after = "first ")))
+  println(once(switch(more = "Content-Length: 4\r\nTransfer-Encoding: chunked\r\n", after = "4\r\n")))
+  println(once("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n" + switch(after = "then ")))
+  println(once(switch().replace("Connection: Upgrade", "Connection: keep-alive\r\nConnection: x, uPGRADE")))
+
+  println("-- a 101 that does not")
+  println(once(switch().replace("HTTP/1.1", "HTTP/1.0")))
+  println(once("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n"))
+  println(once(switch("")))
+  println(once("HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\n\r\n"))
+  println(once(switch().replace("Connection: Upgrade", "Connection: close")))
+  println(once(switch("other")))
+  println(once(switch("echo/3"), "echo/2"))
+  println(once(switch("echo, more")))
+  println(once("HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nX: a\rb\r\n\r\n"))
+  println(once(""))
+
+  println("-- any other answer, and the connection kept")
+  val (other, _) = started(
+    [
+      [
+        fixed("401 Unauthorized", "who?"),
+        "HTTP/1.1 103 Early Hints\r\n\r\n" + fixed("426 Upgrade Required", "not that"),
+        "HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbusy\r\n0\r\n\r\n",
+        fixed("200 OK", "ignored"),
+        fixed("200 OK", "in pieces"),
+        "HTTP/1.1 204 No Content\r\n\r\n",
+        fixed("200 OK", "left unread")
+      ],
+      [fixed("200 OK", "far too long for it")]
+    ]
+  )
+  val kept = Client(maxResponseBytes = 10)
+  for _ in 0 ..< 4
+    println(described(kept.upgrade(asking(other))))
+  kept.upgrade(asking(other), r -> s"${r.status} ${string.fromUtf8Lossy(ok(r.body.readAll()))}") match
+    Ok(Declined(text)) -> println(s"declined by a function: $text")
+    _ -> println("not declined")
+  println(described(kept.upgrade(asking(other))))
+  println(kept.stats())
+  println(kept.upgrade(asking(other), r -> r.status).isOk)
+  println(kept.stats())
+  println(described(kept.upgrade(asking(other))))
+
+  println("-- a switched connection leaves the client")
+  val (pool, _) = started([[fixed("200 OK", "before"), switch()], [fixed("200 OK", "beside")]])
+  val one = Client(maxPerHost = 1)
+  println(one.get(pool).ok.get.text)
+  val held = switched(one.upgrade(asking(pool)))
+  println(one.stats())
+  // The one place is free for this, though the switched connection is still open.
+  println(one.get(pool).ok.get.text)
+  println(one.stats())
+  one.close()
+  println(spoken(held, "still open "))
+  println(one.upgrade(asking(pool)).isErr)
+
+  println("-- a kept connection closed under the request")
+  val (stale, _) = started([[fixed("200 OK", "one"), ""], [switch()], [fixed("200 OK", "two"), ""]])
+  val again = Client()
+  println(again.get(stale).ok.get.text)
+  println(described(again.upgrade(asking(stale))))
+  println(again.get(stale).ok.get.text)
+  println(again.upgrade(Request("POST", stale).withHeader("Upgrade", "echo")).isErr)
+  println(again.stats())
+
+  println("-- redirects")
+  val (far, farHeads) = started([[switch()]])
+  val (near, nearHeads) = started(
+    [
+      [
+        "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n",
+        s"HTTP/1.1 307 Temporary Redirect\r\nLocation: $far\r\nContent-Length: 0\r\n\r\n",
+        fixed("302 Found", "no further").replace("\r\n\r\n", "\r\nLocation: /more\r\n\r\n")
+      ]
+    ]
+  )
+  val mover = Client()
+  println(described(mover.upgrade(asking(near).withBearer("secret"))))
+  for h in [nearHeads, nearHeads, farHeads]
+    println(shown(h.receive()))
+  println(described(Client(maxRedirects = 0).upgrade(asking(once302()))))
+
+  println("-- timeouts, and none once it has switched")
+  val (silent, _) = started([["HTTP/1.1 103 Early Hints\r\n\r\n"], ["HTTP/1.1 103 Early Hints\r\n\r\n"]])
+  println(described(Client().upgrade(asking(silent).withTimeout(millis(50)))).endsWith("timed out"))
+  println(described(Client().upgrade(asking(silent).withTotalTimeout(millis(50)))).endsWith("timed out"))
+  val (slow, _) = started([[switch()]])
+  val limited = asking(slow).withTimeout(seconds(60)).withTotalTimeout(seconds(60)).withConnectTimeout(seconds(60))
+  val calm = switched(Client().upgrade(limited)) match
+    t: TcpStream -> t
+    _ -> fail("not a TCP connection")
+  println(calm.timeout)
+  println(spoken(calm, "calm "))
+
+  println("-- cancelled")
+  val l = ok(TcpListener.bind("127.0.0.1", 0))
+  val quiet = s"http://127.0.0.1:${l.port()}/"
+  val ended = spawn(() ->
+    val s = ok(l.accept())
+    ok(s.setTimeout(seconds(120)))
+    val n = ok(s.readAll()).length
+    n > 0)
+  val giving = Client()
+  println(withTimeout(millis(200), _ -> giving.upgrade(asking(quiet)).isOk))
+  println(ended.join())
+  println(giving.stats().active)
+
+  println("-- a streamed body")
+  val put = (url: string) -> Request("PUT", url).withHeader("Upgrade", "echo")
+  val (sends, _) = started([[switch(after = "whole ")], [switch()]])
+  println(described(Client().upgrade(put(sends).withBody(Pieces(["some ", "more"])))))
+  println(described(Client().upgrade(put(sends).withBody(Pieces(["some ", "more"]), Some(long(9))))))
+  println(described(Client().upgrade(put(early(false)).withBody("bytes"))))
+  val expecting = put(early(true)).withHeader("Expect", "100-continue")
+  println(described(Client().upgrade(expecting.withBody(Pieces(["abc"]), Some(long(3))))))
+  println(described(Client().upgrade(put(early(false)).withHeader("Expect", "100-continue").withBody(Endless("a")))))
+
+  println("-- split, and moved to other threads")
+  val (moved, _) = started([[switch(after = "ahead ")]])
+  val (r, w) = switched(Client().upgrade(asking(moved))).split()
+  val writing = spawn(() ->
+    for i in 0 ..< 200
+      ok(w.write(Array.fill(1000, byte(i))))
+    ok(w.close()))
+  val reading = spawn(() -> ok(r.readAll()).length)
+  writing.join()
+  println(reading.join())
+
+  println("-- cookies")
+  val jar = CookieJar()
+  val (baker, _) = started([[switch(more = "Set-Cookie: a=1\r\n")]])
+  _ = Client(cookies = Some(jar)).upgrade(asking(baker))
+  println(jar.header(Url.parse(baker).ok.get))
+
+  println("-- asked for wrongly, and not asked for")
+  println(described(http.upgrade(Request("GET", "http://127.0.0.1:1/"))))
+  println(described(http.upgrade(asking("http://127.0.0.1:1/", " , "))))
+  for bad in ["web socket", "/1", "a/", "a/b/c", "echo, b@d"]
+    println(described(http.upgrade(asking("http://127.0.0.1:1/", bad))))
+  println(http.upgrade(asking("http://127.0.0.1:1/")).isErr)
+  println(described(http.upgrade(asking("ftp://127.0.0.1/"))))
+  val (stray, _) = started(
+    [[switch()], [switch()], [switch()], ["HTTP/1.1 200 OK\r\nX: a\rb\r\nContent-Length: 0\r\n\r\n"]]
+  )
+  println(http.get(stray).map(r -> r.status))
+  println(http.stream(Request("GET", stray), r -> r.status))
+  println(http.send(asking(stray)).map(r -> r.status))
+  println(http.get(stray).map(r -> r.status))
+
+// The URL of a server answering one redirect.
+once302() -> string
+  val (url, _) = started([[fixed("302 Found", "no further").replace("\r\n\r\n", "\r\nLocation: /more\r\n\r\n")]])
+  url
+
+// The URL of a server that answers a request's head with a `101`: after a `100` and the three bytes of
+// its body where it `continues`, else having read none of the body.
+early(continues: bool) -> string
+  val l = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = l.port()
+  _ = spawn(() ->
+    val s = ok(l.accept())
+    ok(s.setTimeout(seconds(120)))
+    _ = readHead(s)
+    if continues
+      ok(s.writeText("HTTP/1.1 100 Continue\r\n\r\n"))
+      readBody(s, 3, false)
+    _ = s.writeText(switch())
+    _ = io.copy(s, s)
+    _ = s.close())
+  s"http://127.0.0.1:$port/"
