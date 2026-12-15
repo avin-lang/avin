@@ -4695,8 +4695,12 @@ ParamError]`: `Missing(place, name)` where the query has none of that name, `Inv
 text, kind)` where its text does not read as a `T` (`paramAs` traps on a name the route lacks, as
 `param` does). `queryAs(name, default)` answers `default` for a missing one and `queryOption[T](name)`
 `None`. A `T` is any `FromParam`, a trait of two static methods, `parse(text) -> Option[Self]` and
-`kind()`, the words naming it in an error ("an int"); `string`, `int`, `long`, `real` and `bool`
-implement it, and a program's own type may. A `ParamError`'s `message` is the sentence for the
+`kind()`, the words naming it in an error ("an int"); `string`, `int`, `long`, `real`, `bool` and
+`Uuid` implement it, and a program's own type may. An `Option[T]` is one where `T` is, for a parameter
+that may be left out: `queryAs[Option[int]]("n")` is `Ok(None)` where `n` is not given, and still
+`Invalid` where its text is no int, as the empty text of `?n=` is not. Underneath is `Missable`, the
+core's answer for an absent value, which `FromParam` extends as the decoders do: a type that writes
+its own `whenMissing` has that for a parameter not given. A `ParamError`'s `message` is the sentence for the
 client, as in ``the query parameter `n` is `x`, which is not an int``.
 
 **Handlers that fail.** `ToResponse` is a failure a handler can answer with, its `toResponse()` the

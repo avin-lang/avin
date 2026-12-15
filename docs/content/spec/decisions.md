@@ -16661,7 +16661,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   module too**: a wildcard export does not present a private member even to code that could read
   it on the wrapped value directly, and completion offers none.
 
-- Proposed 2026-12-15 (built on branch `file-lock`; [file locks](/spec/system-library/#file-locks)):
+- Settled on the user's delegation 2026-12-15 (built on branch `file-lock`; [file locks](/spec/system-library/#file-locks)):
   **`avin.fs` has an advisory lock on a file, for programs that share a directory.** Several servers
   keep their certificates in one directory, and only one of them may renew.
   *The API*: `lock(file, shared = false, mode = 0o666) -> Result[FileLock, IoError]` waits, and
@@ -16692,6 +16692,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   and the descriptor is closed all the same.
   Shared locks are included because they are one argument. The inode and device of an open file come from a
   small `fstat` in the runtime, over the descriptor Sysl's `File` lends.
+
+- Settled on the user's delegation 2026-12-15 (built on branch `file-lock`): **`Option[T]` is a
+  `FromParam` where `T` is, and `FromParam` extends `Missable`.** A derived reader of a query's
+  parameters (turbine's `Query`) takes a field only of a `FromParam` type, so a parameter that may be left
+  out could not be a field. `parse` and `kind` are `T`'s; an absent one is `None`, with no default
+  written, as an absent `Option` field is in every decoder, and `queryAs` takes the same answer. Why
+  `Missable`: a type has one answer for an absent value, whatever it is read from, and no `impl
+  FromParam` already written changes, since the answer has a default. Rejected: a static of
+  `FromParam`'s own, a second answer that could differ from the first; reading the empty text of `?n=` as
+  `None`, which would hide a client's mistake and, for a `string`, a value.
 
 ## Open
 
