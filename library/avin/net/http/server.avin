@@ -16,7 +16,7 @@ import avin.io.{IoError, TimedOut}
 import avin.net.{ByteStream, KeepAlive, ListenOptions, TcpOptions, TcpServer, TcpStream, Url}
 import avin.net.tls.{ClientHello, Present, ReloadableTlsServer, TlsChoice, TlsServer, TlsSource, TlsStream}
 import avin.threads.{Atomic, Mutex, spawn}
-import avin.time.{Duration, Instant, millis, monotonic, now, seconds}
+import avin.time.{Duration, Instant, micros, millis, monotonic, now, seconds}
 
 // A request as a server read it: its method, its target as the request line gave it, its headers in
 // order, its body, its version (`HTTP/1.1` or `HTTP/1.0`) and the parameters its route bound. A
@@ -1594,6 +1594,36 @@ private class Incoming(private val stream: ByteStream)
     val out = ahead.slice(at, end)
     at = end
     Ok(out)
+
+  // Whether bytes read ahead are waiting.
+  holds -> bool = at < ahead.length
+
+  // Whether `n` lines are waiting whole, or more bytes than any size line may have, or the connection
+  // has ended or failed, taking in what has arrived and never waiting.
+  holdsLines(n: int) -> bool
+    loop
+      var found = 0
+      for i in at ..< ahead.length
+        if int(ahead(i)) == int('\n') then found += 1
+      if found >= n || ahead.length - at > 2048 then return true
+      if !stream.readable() then return false
+      stream.read(8192) match
+        Ok(got) ->
+          if got.length == 0 then return true
+          val all = Buffer[byte]()
+          all.addAll(rest())
+          all.addAll(got)
+          ahead = all.toArray()
+          at = 0
+        Err(_) -> return true
+    false
+
+  // How long a wait for the next piece may last, at most `limit` and no later than the request's budget
+  // allows, and at least a moment; zero is no limit.
+  patience(limit: Duration) -> Duration
+    if budget <= Duration.Zero then return limit
+    val left = budget - (monotonic() - started)
+    if left <= Duration.Zero then micros(1) else soonest(limit, left)
 
   // Reads the next piece, waiting at most `limit` and no later than the request's budget allows: a
   // wait that runs out, or a budget already spent, is answered `408`, and a peer that has finished

@@ -109,7 +109,7 @@ data ClientStats(opened: long, reused: long, idle: int, active: int)
 // connection fails, other than by a timeout, before any byte of its response arrives, a server's
 // close having crossed it, a
 // request of a method that may be repeated (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT` and `DELETE`)
-// is sent once more on a new connection.
+// is sent once more on a new connection, unless its streamed body has begun to be read.
 //
 // A redirect, `301`, `302`, `303`, `307` or `308` with a `Location`, is followed up to
 // `maxRedirects` times, and the one after is the answer; zero follows none. A `303` asks again with
@@ -214,7 +214,9 @@ class Client(
   // Sends `request` and answers what `f` makes of its response, given to `f` once its head has
   // arrived, its body read through the response's `body` as it comes. The response belongs to `f`:
   // its body is read in `f` or not at all, and once `f` returns, the connection goes back to be used
-  // again where the body was read to its end, and is closed where it was not.
+  // again where the body was read to its end, and is closed where it was not. A request's own streamed
+  // body still being sent goes on being sent while `f` reads the response's, and no further once `f`
+  // returns.
   //
   //     val saved = client.stream(Request("GET", url), r -> io.copy(r.body, file))?
   stream[R](request: Request, f: (StreamedResponse) -> R) -> Result[R, HttpError] = run(request, f)
@@ -241,6 +243,7 @@ class Client(
   // `request` sent, its redirects followed, and its final response given to `f`, all within its
   // `totalTimeout`.
   private run[R](request: Request, f: (StreamedResponse) -> R) -> Result[R, HttpError]
+    if request.streamed.exists(b -> b.begun) then fail("a request's streamed body is sent once, and this one was")
     if request.totalTimeout.isZero then return follow(request, f)
     withTimeout(request.totalTimeout, _ -> follow(request, f)) match
       Some(r) -> r
@@ -287,6 +290,7 @@ class Client(
       Ok(h) -> h
       Err(e) ->
         val repeat = c.uses > 1 && c.received == 0 && !isTimeout(e) && isRepeatable(request.method)
+          && !request.streamed.exists(b -> b.begun)
         return if repeat then Again else Finished(Err(e))
     val framing = framingOf(head, request.method) match
       Ok(fr) -> fr
@@ -301,6 +305,7 @@ class Client(
       None -> (head.headers, ResponseBodyReader(wire))
     val answer = f(StreamedResponse(head.status, head.reason, headers, body))
     keep = keepAlive && body.isComplete && !c.pending && reusable(head, request, framing)
+      && c.upload.forall(u -> u.isComplete)
     Finished(Ok(answer))
 
   // A connection to `origin` for `request`: a kept one, where `kept` allows it and one is good, or a
@@ -346,6 +351,7 @@ class Client(
   // `c` back from a request: kept for the next where `keep` says it may be, else closed.
   private giveBack(c: Conn, keep: bool)
     val lifetime = maxLifetime
+    c.upload = None
     if keep
       c.since = monotonic()
       handOver(c, ownerNow(), InTransit)
@@ -585,7 +591,10 @@ private stepOf[R](
   jar match
     Some(j) -> j.receive(url, r.headers)
     None -> ()
-  if more && isRedirect(r.status)
+  // A body read from its reader cannot be sent to another place, so a redirect that asks for it is the
+  // answer.
+  val spent = request.streamed.exists(b -> b.begun) && !becomesGet(request, r.status)
+  if more && isRedirect(r.status) && !spent
     r.header("Location") match
       Some(location) -> return url.resolve(location.trim) match
         Ok(to) ->
@@ -598,11 +607,14 @@ private stepOf[R](
 private isRedirect(status: int) -> bool =
   status == 301 || status == 302 || status == 303 || status == 307 || status == 308
 
+// Whether the redirect `status` asks for `request` again as a `GET`, without its body.
+private becomesGet(request: Request, status: int) -> bool = (status == 303 && request.method != "HEAD") || (
+  (status == 301 || status == 302) && request.method == "POST"
+)
+
 // `request` as it is sent again to `to`, after `from` answered it with the redirect `status`.
 private redirectOf(request: Request, status: int, from: Url, to: Url) -> Request
-  val toGet = (status == 303 && request.method != "HEAD") || (
-    (status == 301 || status == 302) && request.method == "POST"
-  )
+  val toGet = becomesGet(request, status)
   var headers = request.headers
   if toGet
     for name in [
@@ -626,7 +638,8 @@ private redirectOf(request: Request, status: int, from: Url, to: Url) -> Request
     request.tls,
     request.connectTimeout,
     request.totalTimeout,
-    request.decoding
+    request.decoding,
+    if toGet then None else request.streamed
   )
 
 // `request` to `url` with the cookies `jar` holds for `url` in its `Cookie` header, after the cookies
@@ -648,7 +661,8 @@ private withCookies(request: Request, url: Url, jar: CookieJar) -> Request
     request.tls,
     request.connectTimeout,
     request.totalTimeout,
-    request.decoding
+    request.decoding,
+    request.streamed
   )
 
 // Whether `a` and `b` have one origin: their scheme, host and port.
@@ -729,7 +743,7 @@ private connect(origin: Origin, request: Request, start: Duration, headLimit: in
           _ = tcp.close()
           return Err(Io(e))
     None -> ()
-  if !origin.secure then return Ok(Conn(tcp, origin.key, monotonic()))
+  if !origin.secure then return Ok(Conn(tcp, tcp, origin.key, monotonic()))
   origin.via match
     Some(p) ->
       tunnel(tcp, origin, p, request, start, headLimit) match
@@ -739,7 +753,7 @@ private connect(origin: Origin, request: Request, start: Duration, headLimit: in
           return Err(e)
     None -> ()
   handshaken(tcp, origin.address, request.tls, start, limit) match
-    Ok(s) -> Ok(Conn(s, origin.key, monotonic()))
+    Ok(s) -> Ok(Conn(s, tcp, origin.key, monotonic()))
     Err(e) ->
       _ = tcp.close()
       Err(e match
@@ -772,7 +786,7 @@ private tunnel(
   val target = s"${origin.host}:${origin.port}"
   val credentials = p.authorization.map(a -> s"Proxy-Authorization: $a\r\n").getOrElse("")
   tcp.write(utf8(s"CONNECT $target HTTP/1.1\r\nHost: $target\r\n$credentials\r\n")).mapErr(e -> Io(e))?
-  val c = Conn(tcp, origin.key, monotonic())
+  val c = Conn(tcp, tcp, origin.key, monotonic())
   var head = readHead(c, headLimit)?
   while 100 <= head.status < 200
     head = readHead(c, headLimit)?
@@ -810,6 +824,7 @@ private begin(
 ) -> Result[ResponseHead, HttpError]
   val toProxy = if origin.secure then None else origin.via
   val head = utf8(requestHead(request, url, origin.host, closing, toProxy))
+  if request.streamed is Some(body) then return beginStreamed(c, request, body, head, origin.text, limit)
   if request.body.length > 0 && request.body.length <= 16384
     val all = Array.fill(head.length + request.body.length, byte(0))
     head.copyTo(all, 0)
@@ -821,6 +836,33 @@ private begin(
   while true
     val response = readHead(c, limit)?
     if response.status < 100 || response.status >= 200 || response.status == 101 then return Ok(response)
+  fail("unreachable")
+
+// As `begin`, for a request whose body is streamed: `head` written, and the body sent while the
+// response is waited for. An answer that comes before the body has gone is the answer, the server
+// having taken no more of the body told as a failed write only where it answered nothing.
+private beginStreamed(
+    c: Conn,
+    request: Request,
+    body: RequestBody,
+    head: Array[byte],
+    peer: string,
+    limit: int
+) -> Result[ResponseHead, HttpError]
+  // The head, each chunk and the last one go as they are made, none held back to join the next.
+  c.tcp.setNoDelay(true).mapErr(e -> Io(e))?
+  c.stream.write(head).mapErr(e -> Io(e))?
+  val expects = request.header("Expect").exists(v -> v.trim.equalsIgnoreCase("100-continue"))
+  val upload = Upload(c.stream, body, request.timeout.getOrElse(Duration.Zero), peer, expects)
+  c.upload = Some(upload)
+  while true
+    val response = readHead(c, limit) match
+      Ok(r) -> r
+      Err(e) -> return Err(upload.refused.map(w -> Io(w)).getOrElse(e))
+    if response.status == 100 then upload.proceeds()
+    if response.status < 100 || response.status >= 200 || response.status == 101
+      upload.answers(response.status)
+      return Ok(response)
   fail("unreachable")
 
 // The request line and headers, ending in the empty line; for a request asked of the proxy `toProxy`,
@@ -842,18 +884,29 @@ private requestHead(request: Request, url: Url, host: string, closing: bool, toP
         ).isEmpty then out.write(s"Proxy-Authorization: $a\r\n")
         None -> ()
     None -> ()
-  val sendsLength = request.body.length > 0
+  val length = request.streamed match
+    Some(body) -> body.length
+    None -> Some(long(request.body.length))
+  val sendsLength = length.exists(n -> n > 0)
     || request.method == "POST"
     || request.method == "PUT"
     || request.method == "PATCH"
-  if sendsLength && headerIn(request.headers, "Content-Length").isEmpty
-    out.write(s"Content-Length: ${request.body.length}\r\n")
+  length match
+    Some(n) ->
+      if sendsLength && (request.streamed.isDefined || headerIn(request.headers, "Content-Length").isEmpty)
+        out.write(s"Content-Length: $n\r\n")
+    None -> out.write("Transfer-Encoding: chunked\r\n")
   if closing && headerIn(request.headers, "Connection").isEmpty then out.write("Connection: close\r\n")
   if decodes(request) then out.write("Accept-Encoding: gzip\r\n")
   for (name, value) in request.headers
-    out.write(s"$name: $value\r\n")
+    // A streamed body is framed by the client alone, so no header can say otherwise.
+    if request.streamed.isEmpty || !framesBody(name) then out.write(s"$name: $value\r\n")
   out.write("\r\n")
   out.text
+
+// Whether a header of `name` says how a body is framed.
+private framesBody(name: string) -> bool =
+  name.equalsIgnoreCase("Content-Length") || name.equalsIgnoreCase("Transfer-Encoding")
 
 // A response's status line and headers: its version, `HTTP/1.1` or another, its status and reason,
 // and its headers in order.
@@ -980,17 +1033,19 @@ private handOver(value: Any, from: long, to: long)
 private val InTransit: long = 0
 
 // One connection a client made, with what it has read ahead of what the exchange on it has taken:
-// the stream, the key of the origin it goes to, when it was made and when it last came back, how many
+// the stream, the TCP connection it is or runs over, the key of the origin it goes to, when it was made and when it last came back, how many
 // requests have been sent on it, and how many bytes have come since the latest was written.
 @trusted_sendable(
   "it belongs to one request at a time: a client lends it to one, and hands its handles over before it keeps it for the next"
 )
-private class Conn(val stream: ByteStream, val key: string, val born: Duration): Sendable
+private class Conn(val stream: ByteStream, val tcp: TcpStream, val key: string, val born: Duration): Sendable
   private var ahead = Array.empty[byte]()
   private var at = 0
   var since: Duration = born
   var uses = 1
   var received: long = 0
+  // The streamed body of the request on it, sent while the response is waited for.
+  var upload: Option[Upload] = None
 
   // Whether bytes have come that no exchange has taken.
   pending -> bool = at < ahead.length
@@ -1012,6 +1067,7 @@ private class Conn(val stream: ByteStream, val key: string, val born: Duration):
       val part = ahead.slice(at, at + n)
       at += n
       return Ok(part)
+    if upload is Some(u) then u.untilAnswered()?
     val part = stream.read(max).mapErr(e -> Io(e))?
     received += long(part.length)
     Ok(part)
@@ -1022,6 +1078,7 @@ private class Conn(val stream: ByteStream, val key: string, val born: Duration):
     val out = Buffer[byte]()
     while true
       if at >= ahead.length
+        if upload is Some(u) then u.untilAnswered()?
         val more = stream.read(8192).mapErr(e -> Io(e))?
         received += long(more.length)
         if more.length == 0

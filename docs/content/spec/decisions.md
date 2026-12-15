@@ -16057,6 +16057,38 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 ## Proposed
 
 - Proposed 2026-12-15 (built on branch `streamed-bodies`;
+  [streamed request bodies](/spec/system-library/#streamed-request-bodies-from-a-client)): **a client's
+  request takes its body from an `io.Reader`**, `request.withBody(reader, length = None)`, held as
+  `request.streamed: Option[RequestBody]`, the last parameter of `Request`, beside the `body` that stays an
+  `Array[byte]`. It carries out the streamed upload the `Client` decision left for later.
+  *One thread does both directions.* The client's connection, before each wait for the server, writes what
+  it can of the body, and waits for the server, room and the reader together. So an early `413` is the
+  answer, and a body goes on being sent while `f` reads the response. Rejected: a thread that sends the
+  body (a `Reader` is not sendable, and a server's `BodyReader` belongs to its handler's thread, so the
+  body most worth passing on could not be sent); writing it whole before reading anything (a server that
+  answers early is a failed write, and a server that answers as it reads stops both ends for ever).
+  *A reader that waits* is waited for beside the server where it is a `Readiness`, which `BodyReader` now
+  is, or the new `io.ChannelReader`. Any other holds the request up while it waits. Rejected: refusing
+  other readers (a file and an array need none of it); a readiness trait a channel could satisfy (a select
+  waits for a descriptor or a channel, and a channel has no descriptor).
+  *`ChannelReader` needs its end said*, by an empty piece: a closed channel without one is a failed read.
+  Rejected: closing as the end (a producer's `defer c.close()` would turn every failure into a complete
+  body).
+  *The caller gets the reader's own error*, as `Io`. Rejected: a new `HttpError` case (every `match` on it
+  would break, for what the error's own words say).
+  *After a status other than `2xx` sending stops*, as the server has said what it thinks of the request;
+  after a `2xx` it goes on. Rejected: stopping at any answer (it would cut an exchange that runs both ways);
+  going on after any (an endless body against a `413`).
+  *A redirect that wants the body again is the answer*, since the reader is spent. Rejected: an error (the
+  caller could not see where it was sent); a function that makes the reader again (no program has asked for
+  it; a caller who can make one can send a second request). *Sending a spent request traps*: an empty body
+  would be taken for the whole.
+  *`Expect: 100-continue` is supported* where the request gives the header, since waiting for the server is
+  what the client does anyway. It is not sent by default (a server that ignores it costs a second), and a
+  body of bytes beside it is sent at once, as it was.
+  *The framing headers are the client's*, whatever the request's say: a proxy copies headers, and two
+  framings in one request are how requests are smuggled. Review with the user: the one-second wait is fixed.
+- Proposed 2026-12-15 (built on branch `streamed-bodies`;
   [streamed responses](/spec/system-library/#http-server)): **the code writing a streamed response ends
   it as broken with `BodyWriter.abort(reason)`.** A copy whose source failed could only return, and the
   server then wrote the last chunk, so the client took the part for the whole.

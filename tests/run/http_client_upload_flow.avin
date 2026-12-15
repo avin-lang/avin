@@ -1,0 +1,132 @@
+// expect: exit 0
+// env: AVIN_GC_STRESS=0
+// A streamed request body held no more than a piece at a time: 200 MB sent to a server that reads it as it
+// comes, over TCP and TLS, and 200 MB brought back while as much is sent, leave the program's memory
+// where it was. A server that reads slowly holds the reader back, and a reader slower than the
+// request's `timeout` is waited for. A server's own `BodyReader` passed on to another server by its
+// handler, whole, cut, and from a client that stops sending, which is answered `408` as the server's
+// `readTimeout` says. So much under a collection at each allocation would take minutes, so this
+// program runs with the collector as it ordinarily is; `http_client_upload.avin` streams under the
+// stressed one.
+import avin.fs
+import avin.io
+import avin.io.{IoError, Reader}
+import avin.net.TcpStream
+import avin.net.http
+import avin.net.http.{Client, HttpError, Request, Response, ServerRequest}
+import avin.net.tls.{TlsClient, TlsServer}
+import avin.process.{pid, residentBytes}
+import avin.threads.{Atomic, sleep}
+import avin.time
+import avin.time.{Duration, millis}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+private val Much: long = 200000000
+
+residentMegabytes() -> long = residentBytes(pid()).getOrElse(0) / 1000000
+
+// Gives `total` bytes, waiting `pause` before each piece, then its end or, where it `breaks`, a failure.
+class Giving(
+    private val total: long,
+    private val pause: Duration = Duration.Zero,
+    private val breaks: bool = false
+): Reader
+  var at: long = 0
+
+  override read(max: int) -> Result[Array[byte], IoError]
+    if at == total then return if breaks then Err(IoError(io.Other("it broke off"))) else Ok(Array.empty[byte]())
+    if pause > Duration.Zero then sleep(pause)
+    val n = if total - at < long(max) then int(total - at) else max
+    at += long(n)
+    Ok(Array.fill(n, byte(97)))
+
+// The bytes of `r`, counted and dropped, waiting `pause` after each piece.
+counted(r: Reader, pause: Duration = Duration.Zero) -> Result[long, IoError]
+  var total: long = 0
+  loop
+    val piece = r.read(65536)?
+    if piece.length == 0 then return Ok(total)
+    total += long(piece.length)
+    if pause > Duration.Zero then sleep(pause)
+  Ok(total)
+
+app(request: ServerRequest) -> Response = request.path match
+  "/count" -> Response.text(200, counted(request.bodyReader(long.MaxValue)).map(n -> s"$n").getOrElse("cut"))
+  "/slow" -> Response.text(200, counted(request.bodyReader(), millis(20)).map(n -> s"$n").getOrElse("cut"))
+  // Gives back what comes, as it comes.
+  _ -> Response.stream(200, "text/plain", w ->
+    if io.copy(request.bodyReader(long.MaxValue), w) is Err(e) then w.abort(e.message))
+
+told(r: Result[Response, HttpError]) -> string = r match
+  Ok(a) -> s"${a.status} ${a.text}"
+  Err(e) -> s"error: ${e.message}"
+
+main()
+  val identity = TlsServer.of(fixture("localhost.pem"), fixture("localhost.key")) match
+    Ok(k) -> k
+    Err(e) -> fail(e.message)
+  val client = Client()
+  for secure in [false, true]
+    println(if secure then "TLS" else "TCP")
+    val server = ok(
+      http.serve("127.0.0.1", 0, app, streamsBody = _ -> true, tls = if secure then Some(identity) else None)
+    )
+    val base = s"${if secure then "https" else "http"}://localhost:${server.port()}"
+    val to = (path: string) -> Request("POST", base + path).withTls(TlsClient().trust(fixture("ca.pem")))
+    _ = client.send(to("/count").withBody(Giving(long(20000000))))
+    val before = residentMegabytes()
+    println(told(client.send(to("/count").withBody(Giving(Much)))))
+    println(told(client.send(to("/count").withBody(Giving(Much), Some(Much)))))
+    println(client.stream(to("/back").withBody(Giving(Much)), r -> counted(r.body)))
+    val grown = residentMegabytes() - before
+    println(s"grown within 64 MB: ${grown < 64}")
+    if grown >= 64 then println(s"grown by $grown MB")
+    println(told(client.send(to("/slow").withBody(Giving(long(2000000))))))
+    println(told(client.send(to("/count").withTimeout(millis(150)).withBody(Giving(long(200000), millis(250))))))
+    println(s"lent: ${client.stats().active}")
+    server.shutdown()
+
+  // A handler passing its request's body on as it comes.
+  val behind = ok(http.serve("127.0.0.1", 0, app, streamsBody = _ -> true))
+  val next = behind.port()
+  val said = Atomic("")
+  val front = ok(http.serve(
+      "127.0.0.1",
+      0,
+      r ->
+        val body = r.bodyReader()
+        val answer = told(http.send(Request("PUT", s"http://127.0.0.1:$next/count").withBody(body, body.length)))
+        said.store(answer)
+        Response.text(200, s"passed on: $answer"),
+      streamsBody = _ -> true,
+      readTimeout = millis(300),
+      date = false
+  ))
+  val to = Request("POST", s"http://127.0.0.1:${front.port()}/")
+  println(told(client.send(to.withBody(Giving(long(1000000))))))
+  println(told(client.send(to.withBody(Giving(long(1000000)), Some(long(1000000))))))
+  println(told(client.send(to.withBody("in memory"))))
+  println(told(client.send(to)))
+  println(told(client.send(to.withBody(Giving(long(1000), breaks = true)))))
+  for said in [
+    "Content-Length: 10\r\n\r\nabc",
+    "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n",
+    "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n5"
+  ]
+    val c = ok(TcpStream.connect("127.0.0.1", front.port()))
+    ok(c.setTimeout(time.seconds(10)))
+    ok(c.writeText(s"POST / HTTP/1.1\r\nHost: t\r\n$said"))
+    println(string.fromUtf8Lossy(ok(c.readAll())).replace("\r\n", "|").replace("\n", "/"))
+    _ = c.close()
+  println(said.load())
+  client.close()
+  front.shutdown()
+  behind.shutdown()

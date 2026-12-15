@@ -10,6 +10,8 @@ module avin.net.http
 import avin.compress.{CompressError, Decoder, Format}
 import avin.io.{IoError, Other, Reader, TimedOut}
 import avin.net.ByteStream
+import avin.threads.Readiness
+import avin.time.{Duration, micros}
 
 // How a request's headers frame its body.
 private data BodyFraming
@@ -32,13 +34,15 @@ val streamedBodyLimit: long = 104857600
 // server's `readTimeout` or the request's past its `requestTimeout`, and where the client ends the
 // connection before the body ends. Of a streamed request, the readers `bodyReader` answers share the
 // body, each reading on where the last left off; of a buffered one, each reads the body held from its
-// start. A reader is read on the handler's own thread.
+// start. A reader is read on the handler's own thread. It is a `Readiness`, so a `select` waits for more
+// of the body beside other things, the response of a server it is passed on to among them; such a wait
+// is bounded by the `select`'s own `after` rather than by the server's timeouts.
 class BodyReader private (
     private val source: Option[BodySource],
     private val held: Array[byte],
     private val maxBytes: long,
     private val decoding: Option[BodyDecoding] = None
-): Reader
+): Reader, Readiness
   if maxBytes < 0 then fail(s"a body limit of $maxBytes bytes: it is at least zero")
   private var at = 0
 
@@ -59,6 +63,30 @@ class BodyReader private (
         val out = held.slice(at, end)
         at = end
         Ok(out)
+
+  // Whether a read would answer now, without waiting: some of the body has arrived, it has ended or it
+  // has failed. A body whose client waits to be told `100 Continue` is ready, since a read is what tells
+  // it, and so is one read decompressed, whose reads may then wait. A read may still wait for the
+  // trailers after the last chunk, where the client holds them back.
+  override readable() -> bool = source match
+    Some(s) -> decoding.isDefined || s.readable(maxBytes)
+    None -> true
+
+  // The descriptor of the connection the body arrives on, which a select's `readable()` arm watches; -1
+  // for a body already held.
+  override readinessDescriptor() -> int = source match
+    Some(s) -> s.descriptor()
+    None -> -1
+
+  // How long a wait for more of the body may last, and the failure of one that lasted so long, as a
+  // read's own wait has them; zero for no limit.
+  private patience() -> Duration = source match
+    Some(s) -> s.patience()
+    None -> Duration.Zero
+
+  private expire() = source match
+    Some(s) -> s.expire(maxBytes)
+    None -> ()
 
   // The body's length where its headers give it: its `Content-Length`, zero where it has no body, and
   // `None` for a chunked one, whose length is known only at its end, and for a decoded one.
@@ -188,6 +216,29 @@ private class BodySource(
         if left == 0 then chunkEnd = true
         Ok(got)
       NoBody -> Ok(Array.empty[byte]())
+
+  // Whether a read within `limit` bytes would answer, or tell the client to go on, without waiting.
+  readable(limit: long) -> bool =
+    fault.isDefined || ended || (expects && !started) || tooLongFor(limit) || arrived()
+
+  // Whether some of the body has arrived, or its connection has ended or failed. Between chunks, where
+  // what has arrived may be no more than the end of one, it is the whole of the next one's size line.
+  private arrived() -> bool =
+    if framing == ChunkCoded && left == 0 then input.holdsLines(if chunkEnd then 2 else 1)
+    else input.holds || stream.readable()
+
+  private tooLongFor(limit: long) -> bool = framing match
+    Announced(n) -> n > limit
+    _ -> false
+
+  descriptor() -> int = stream.readinessDescriptor()
+
+  // How long a read of the connection for more of the body may wait, zero for no limit.
+  patience() -> Duration = input.patience(s.readTimeout)
+
+  // A wait for more of the body lasted as long as it may.
+  expire(limit: long)
+    if fault.isEmpty then _ = failed(Answer(408), limit)
 
   // Up to `max` bytes of what is left of the length or the chunk.
   private piece(max: int, limit: long) -> Result[Array[byte], IoError]

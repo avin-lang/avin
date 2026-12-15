@@ -8,7 +8,7 @@ module avin.net.http
 import avin.compress.{CompressError, defaultMaxBytes}
 import avin.encoding.toBase64
 import avin.html.Html
-import avin.io.IoError
+import avin.io.{IoError, Reader}
 import avin.net.{Url, UrlError}
 import avin.net.tls.{TlsClient, TlsError}
 import avin.time.{Duration, seconds}
@@ -66,6 +66,9 @@ impl Error for HttpError
 // that is corrupt, ends early or passes the limit fails the request with `Decoding`. A request that
 // sends its own `Accept-Encoding` gets the body as the server sent it, as one with `decoding` of
 // `None` does. A body of another coding is left as it came.
+//
+// The body is `body`, or, where `streamed` gives one, read from a reader as it is sent, `body` then
+// empty (see `withBody(reader, length)`); a request with both traps.
 class Request(
     val method: string,
     val url: string,
@@ -75,28 +78,36 @@ class Request(
     val tls: TlsClient = TlsClient(),
     val connectTimeout: Duration = seconds(30),
     val totalTimeout: Duration = Duration.Zero,
-    val decoding: Option[long] = Some(defaultMaxBytes)
+    val decoding: Option[long] = Some(defaultMaxBytes),
+    val streamed: Option[RequestBody] = None
 )
   if method.isEmpty || method.indexWhere(c -> !isTokenChar(c)) >= 0 then fail(s"`$method` is not an HTTP method")
   if connectTimeout.isNegative then fail(s"a connect timeout of $connectTimeout: it is at least zero")
   if totalTimeout.isNegative then fail(s"a total timeout of $totalTimeout: it is at least zero")
   if decoding is Some(n) && n < 0 then fail(s"a decompression limit of $n bytes: it is at least zero")
+  if streamed.isDefined && body.length > 0 then fail("a request with a body of bytes and a streamed one")
   for (name, value) in headers
     checkHeader(name, value)
 
+  // A copy of the request with what is named changed and all else as it is.
+  private copy(
+      method: string = self.method,
+      url: string = self.url,
+      headers: Vector[(string, string)] = self.headers,
+      body: Array[byte] = self.body,
+      timeout: Option[Duration] = self.timeout,
+      tls: TlsClient = self.tls,
+      connectTimeout: Duration = self.connectTimeout,
+      totalTimeout: Duration = self.totalTimeout,
+      decoding: Option[long] = self.decoding,
+      streamed: Option[RequestBody] = self.streamed
+  ) -> Request =
+    Request(method, url, headers, body, timeout, tls, connectTimeout, totalTimeout, decoding, streamed)
+
   // The request with a header added after the ones it has. `Host`, `Content-Length` and
   // `Connection`, given here, replace the ones the client would write.
-  withHeader(name: string, value: string) -> Request = Request(
-    method,
-    url,
-    headers :+ (name, value),
-    body,
-    timeout,
-    tls,
-    connectTimeout,
-    totalTimeout,
-    decoding
-  )
+  withHeader(name: string, value: string) -> Request =
+    copy(headers = headers :+ (name, value))
 
   // The value of the first header of `name`, compared without regard to case.
   header(name: string) -> Option[string] = headerIn(headers, name)
@@ -117,33 +128,54 @@ class Request(
     if !isToken68(token) then fail("a bearer token is not a token68")
     authorized("Bearer " + token)
 
-  private authorized(value: string) -> Request = Request(
-    method,
-    url,
-    withoutHeader(headers, "Authorization") :+ ("Authorization", value),
-    body,
-    timeout,
-    tls,
-    connectTimeout,
-    totalTimeout,
-    decoding
-  )
+  private authorized(value: string) -> Request =
+    copy(headers = withoutHeader(headers, "Authorization") :+ ("Authorization", value))
 
   // The request with the headers of `more` added after the ones it has, in order.
   withHeaders(more: Vector[(string, string)]) -> Request =
-    Request(method, url, headers ++ more, body, timeout, tls, connectTimeout, totalTimeout, decoding)
+    copy(headers = headers ++ more)
 
   // The request with the query parameter `name=value` added after any its URL has, each encoded by
   // `Url.encode`, and before the URL's fragment.
   withQueryParam(name: string, value: string) -> Request =
-    Request(method, withParam(url, name, value), headers, body, timeout, tls, connectTimeout, totalTimeout, decoding)
+    copy(url = withParam(url, name, value))
 
   // The request with `text`, as UTF-8, for its body.
   withBody(text: string) -> Request = withBody(utf8(text))
 
   // The request with `bytes` for its body.
   withBody(bytes: Array[byte]) -> Request =
-    Request(method, url, headers, bytes, timeout, tls, connectTimeout, totalTimeout, decoding)
+    copy(body = bytes, streamed = None)
+
+  // The request with what `reader` gives for its body, read as it is sent, at most 64 KiB held at once:
+  // exactly `length` bytes, said in `Content-Length`, or, for `None`, chunked, to the reader's end. The
+  // client writes the header that says so in place of any `Content-Length` or `Transfer-Encoding` the
+  // request gives. A `reader` that fails fails the request with its own error, as one that ends short of
+  // `length` does with one saying so, and the server is sent no end of the body, so it does not take the
+  // part for the whole; no more than `length` bytes are asked of it. It is read on the thread of the
+  // request and never after the request is answered, and closing it is the caller's.
+  //
+  // A server may answer before the body has ended. The response is then the answer, a `413` as any
+  // other: after a status that is not `2xx` no more of the body is sent, and after a `2xx` it goes on
+  // being sent while the response is read, so a program can send and receive at once through
+  // `Client.stream`. For that, and to see an early answer at once, a `reader` that waits for its bytes
+  // is one the client can wait on beside the server: an `io.ChannelReader`, a server's `BodyReader`, or
+  // any `Readiness`. Another holds the request up while it waits. Once the response has been read,
+  // or `f` returns, the rest of the body is not sent, and the connection is closed.
+  //
+  // The reader is read once. A redirect that asks for the body again (`307`, `308`, and `301` and `302`
+  // of a method other than `POST`) is the answer rather than followed, and the request is not sent again
+  // on a new connection where a kept one had closed, once any of the reader was read; sending it
+  // another time traps.
+  //
+  // With the header `Expect: 100-continue`, the body is not read until the server answers `100 Continue`
+  // or a second has gone by; a server that answers otherwise is not sent it, the reader still unread.
+  //
+  //     val file = fs.open(name)?
+  //     defer file.close()
+  //     client.send(Request("PUT", url).withBody(file, Some(file.size()?)))
+  withBody(reader: Reader, length: Option[long] = None) -> Request =
+    copy(body = Array.empty[byte](), streamed = Some(RequestBody(reader, length)))
 
   // The request with `pairs` for its body, written as `application/x-www-form-urlencoded` by
   // `Url.formEncode`, and that for its `Content-Type`, replacing any it has.
@@ -163,49 +195,43 @@ class Request(
   )
 
   // The request with `bytes` for its body and `contentType` for its only `Content-Type`.
-  private typed(contentType: string, bytes: Array[byte]) -> Request = Request(
-    method,
-    url,
-    withoutHeader(headers, "Content-Type") :+ ("Content-Type", contentType),
-    bytes,
-    timeout,
-    tls,
-    connectTimeout,
-    totalTimeout,
-    decoding
+  private typed(contentType: string, bytes: Array[byte]) -> Request = copy(
+    headers = withoutHeader(headers, "Content-Type") :+ ("Content-Type", contentType),
+    body = bytes,
+    streamed = None
   )
 
   // The request with a read or write on its connection, the TLS handshake's included, failing with
   // `TimedOut` after waiting `d`.
   withTimeout(d: Duration) -> Request =
-    Request(method, url, headers, body, Some(d), tls, connectTimeout, totalTimeout, decoding)
+    copy(timeout = Some(d))
 
   // The request fetching an `https` URL with `client`'s settings: the machine's trusted
   // authorities and those `client` adds.
   withTls(client: TlsClient) -> Request =
-    Request(method, url, headers, body, timeout, client, connectTimeout, totalTimeout, decoding)
+    copy(tls = client)
 
   // The request with looking the host up, connecting and an `https` URL's TLS handshake together
   // failing with `TimedOut` once they have taken `d`, on each connection it makes; zero takes the
   // limit away, and a negative `d` traps. A `Client` waiting for a place among its connections to
   // the host waits within the same limit.
   withConnectTimeout(d: Duration) -> Request =
-    Request(method, url, headers, body, timeout, tls, d, totalTimeout, decoding)
+    copy(connectTimeout = d)
 
   // The request with the whole of it, from the call that sends it until its response is answered,
   // failing with `TimedOut` once it has taken `d`: getting a connection, writing the request, every
   // redirect followed, and reading the response, its body included, or, for `Client.stream`, the
   // function given the response. Zero, the default, takes the limit away; a negative `d` traps.
   withTotalTimeout(d: Duration) -> Request =
-    Request(method, url, headers, body, timeout, tls, connectTimeout, d, decoding)
+    copy(totalTimeout = d)
 
   // The request asking for a compressed response and decompressing it within `maxBytes`; a limit
   // below zero traps.
   withDecoding(maxBytes: long) -> Request =
-    Request(method, url, headers, body, timeout, tls, connectTimeout, totalTimeout, Some(maxBytes))
+    copy(decoding = Some(maxBytes))
 
   // The request asking for no compressed response, and taking any body as the server sent it.
-  withoutDecoding() -> Request = Request(method, url, headers, body, timeout, tls, connectTimeout, totalTimeout, None)
+  withoutDecoding() -> Request = copy(decoding = None)
 
 // A response: its status and reason, its headers as they came, name and value, and its body. A
 // response a server writes may instead be `streamed`, its body written as the handler makes it,
