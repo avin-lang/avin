@@ -16256,9 +16256,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     request's values, so every copy reaches it; the page is held with the observers in the server's
     `Answering` table, which the failed hook reads. A call takes the server's lock entering and
     leaving it, and a request that never calls it costs nothing.
-  - The page runs in the failed hook as the server's `errors` always has, with no actor around it.
-    So a page that traps there is no more contained than a trapping `errors`. Review with the user:
-    whether page rendering should run in an actor as observers do.
+  - **Every page the server renders runs in an actor of its own, as observers do** (Settled on the
+    user's delegation 2026-12-15, branch `trapping-error-page`, asked for by turbine). Pages ran on the
+    connection's actor, so a page that trapped while rendering a trap's `500` ended the failed hook
+    before it wrote or closed, and the client waited for ever. A page that traps or answers what the
+    server cannot write is now reported and passed over, at the same status: the request's page for
+    `errors`, and that for `plainError`. It covers the refusals made while the connection still lives
+    (`400`, `408`, `413`, `503`) as well as the `500`, so a trapping `errors` no longer turns a `413`
+    into a failed connection, over TLS too. Alternatives weighed: closing the connection when a page
+    traps (the client learns nothing, and a fallback page is at hand); an actor only for the `500`
+    (a refusal's trap would then be answered `500`, not the status due). The cost is one thread and
+    one actor for each error answer the server makes itself, each of which ends its connection anyway.
+    Tests: `tests/run/http_trapping_error_page.avin`.
   - **The page is given the request; it does not capture it** (branch `error-page-capture`, asked
     for by turbine, whose page could not read `request.path`: a `@sendable (int) -> Response` that
     captures the `ServerRequest` is refused, the request not being sendable). The per-request type

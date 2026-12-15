@@ -4492,6 +4492,15 @@ request where the code of every connection can reach it. So a page may capture w
 around it (a `val` the handler read of the request, an `Atomic`), and the compiler refuses one that
 captures the request, a `var` or anything else not made to be shared between threads.
 
+**A page that traps is passed over.** The server renders each page in an actor of its own, so one that
+traps, or answers a header the server cannot write, is reported as a handler's trap is,
+`avin: trap in Rendering#9: …`, and the next page renders the same status: a request's own page gives
+way to the server's `errors`, and that to `plainError`. So a broken page never leaves a client
+unanswered, the failure observers begin from the response of the page that answered, and the metrics
+count the request as they would have. Like an observer, a page reaches only what it captured and what
+it is given. `rendered(page, status)` called in a program's own code runs the page where it is called,
+and a trap there is that code's.
+
 The page is in effect for the extent of the call. Calls nest, the innermost running winning, and the
 page in effect before is back once `answer` returns, so a trap after it, in a middleware outside, is
 rendered by the page in effect there, and one outside every call by the server's `errors`. A trap

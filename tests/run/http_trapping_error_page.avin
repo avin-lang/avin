@@ -1,0 +1,155 @@
+// expect: exit 0
+// stderr: actor numbers vary
+// An error page that traps, or answers what the server cannot write, is reported and passed over:
+// a request's own page for the server's `errors`, and that for the plain page, so the client is
+// always answered with the status it was due. For a handler's trap, with each page trapping and with
+// both; a page whose header cannot be written; the `400`, `413` and `408` of a request refused before
+// its handler runs; the `413` of a streamed body, through the page in effect where its read failed;
+// failure observers, which run once each from the `500` of the page that answered; the metrics, which
+// count each request once and have none left in flight; HTTPS, where a refusal is answered and a
+// trap closes the connection; and the server, which serves on after them all.
+import avin.fs
+import avin.io.IoError
+import avin.net.{TcpServer, TcpStream}
+import avin.net.http
+import avin.net.http.{ErrorPage, Handler, HttpError, Request, RequestErrorPage, Response, ServerMetrics}
+import avin.net.tls.{TlsClient, TlsServer}
+import avin.threads.Atomic
+import avin.time.{millis, seconds}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// Everything the server sends for `text` until it closes the connection; a server that answered
+// nothing and left the connection open would end this with a timeout.
+exchange(server: TcpServer, text: string) -> string
+  val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(c.setTimeout(seconds(10)))
+  ok(c.writeText(text))
+  val got = string.fromUtf8Lossy(ok(c.readAll())).replace("\r\n", "|").replace("\n", "~")
+  _ = c.close()
+  got
+
+get(server: TcpServer, target: string) -> string = exchange(
+  server,
+  s"GET $target HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+)
+
+post(server: TcpServer, target: string, body: string) -> string = exchange(
+  server,
+  s"POST $target HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: ${body.byteLength}\r\n\r\n$body"
+)
+
+val html: ErrorPage = status -> Response.html(status, s"<h1>$status</h1>")
+val failing: ErrorPage = status -> fail(s"errors $status")
+val failingPage: RequestErrorPage = (status, _) -> fail(s"page $status")
+
+// Pages whose answer the server cannot write.
+val broken: ErrorPage = status -> Response(status, "x", [("not a name", "v")], "x".utf8)
+val brokenPage: RequestErrorPage = (status, _) -> Response(status, "x", [("X-A", "one\r\ntwo")], "x".utf8)
+
+// Reads the body within four bytes.
+reading(request: http.ServerRequest) -> Response = request.bodyReader(4).read(64) match
+  Ok(got) -> Response.text(200, s"read ${got.length}")
+  Err(_) -> Response.text(200, "the read failed")
+
+val handler: Handler = r -> r.path match
+  "/page" -> r.withErrorPage(failingPage, () -> fail("no"))
+  "/broken" -> r.withErrorPage(brokenPage, () -> fail("no"))
+  "/good" -> r.withErrorPage((status, q) -> Response.text(status, s"good ${q.path}"), () -> fail("no"))
+  "/boom" -> fail("no")
+  "/body" -> r.withErrorPage(failingPage, () -> reading(r))
+  _ -> Response.text(200, "fine")
+
+served(errors: ErrorPage) -> TcpServer = ok(
+  http.serve(
+    "127.0.0.1",
+    0,
+    handler,
+    date = false,
+    errors = errors,
+    maxBodyBytes = 8,
+    headerTimeout = millis(300),
+    streamsBody = r -> r.path == "/body"
+  )
+)
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+// What a request over TLS came to.
+outcome(r: Result[Response, HttpError]) -> string = r match
+  Ok(response) -> s"${response.status} ${response.text.trim}"
+  Err(_) -> "closed unanswered"
+
+tried(name: string, errors: ErrorPage)
+  println(s"-- $name")
+  val server = served(errors)
+  for target in ["/page", "/broken", "/good", "/boom"]
+    println(s"$target ${get(server, target)}")
+  println(s"malformed ${exchange(server, "nonsense\r\n\r\n")}")
+  println(s"too long ${post(server, "/fine", "0123456789")}")
+  println(s"too slow ${exchange(server, "GET / HTTP/1.1\r\nHos")}")
+  println(s"streamed too long ${post(server, "/body", "0123456789")}")
+  println(s"after ${get(server, "/fine")}")
+  server.shutdown()
+
+main()
+  tried("errors answers", html)
+  tried("errors traps", failing)
+  tried("errors cannot be written", broken)
+
+  println("-- observers and metrics")
+  val sm = ServerMetrics()
+  val runs = Atomic(0)
+  val observed = ok(
+    http.serve(
+      "127.0.0.1",
+      0,
+      r ->
+        r.onFailed((failure, response) ->
+          runs.add(1)
+          response.withHeader("X-Reason", failure.reason))
+        r.path match
+          "/page" -> r.withErrorPage(failingPage, () -> fail("no"))
+          "/boom" -> fail("no")
+          _ -> Response.text(200, "fine"),
+      date = false,
+      errors = failing,
+      metrics = Some(sm)
+    )
+  )
+  println(get(observed, "/page"))
+  println(get(observed, "/boom"))
+  println(exchange(observed, "GET /fine HTTP/1.1\r\nHost: t\r\n\r\nGET /page HTTP/1.1\r\nHost: t\r\n\r\n"))
+  observed.shutdown()
+  println(s"observers ran ${runs.load()} times, in flight ${sm.inFlight}")
+  for line in sm.render.split("\n")
+    if line.startsWith("http_server_requests_total") then println(line)
+
+  // With no observer, and with many at once.
+  val plain = ServerMetrics()
+  val counted = ok(http.serve("127.0.0.1", 0, handler, date = false, errors = failing, metrics = Some(plain)))
+  for _ in 0 ..< 5
+    _ = get(counted, "/page")
+  counted.shutdown()
+  println(s"in flight ${plain.inFlight}")
+  for line in plain.render.split("\n")
+    if line.startsWith("http_server_requests_total") then println(line)
+
+  println("-- over TLS")
+  val identity = TlsServer.of(fixture("localhost.pem"), fixture("localhost.key")) match
+    Ok(s) -> s
+    Err(e) -> fail(e.message)
+  val secure = ok(
+    http.serve("127.0.0.1", 0, handler, date = false, errors = failing, maxBodyBytes = 8, tls = Some(identity))
+  )
+  val base = s"https://localhost:${secure.port()}"
+  val client = TlsClient().trust(fixture("ca.pem"))
+  println(outcome(http.send(Request("POST", s"$base/fine").withBody("0123456789").withTls(client))))
+  println(outcome(http.send(Request("GET", s"$base/page").withTls(client))))
+  println(outcome(http.send(Request("GET", s"$base/fine").withTls(client))))
+  secure.shutdown()
