@@ -1,0 +1,167 @@
+// expect: exit 0
+// The certificates each end reads of the other in a session a client resumed, under TLS 1.2 and TLS 1.3,
+// where the server asks for the client's: the server has the client's leaf alone, since a session keeps
+// the peer's certificate and not its chain, and the client the server's whole chain, sent again. A
+// required certificate is not asked for again in a resumed session. The client here is the Sysl
+// package's own, since a `TlsStream` offers no session.
+import avin.crypto.x509
+import avin.fs
+import avin.net.{TcpListener, TcpStream}
+import avin.net.tls.{TlsServer, TlsStream}
+import avin.threads.spawn
+import avin.time
+
+@sysl("sh.sysl.openssl.Error")
+data Failure(reason: int, code: long, message: string, verify: long)
+
+@sysl("sh.sysl.openssl.Version")
+data Version
+  Tls10
+  Tls11
+  Tls12
+  Tls13
+
+@sysl("sh.sysl.openssl.Step")
+data Step
+  Done
+  Wants
+
+@sysl("sh.sysl.openssl.Received")
+data Received
+  Data(n: long)
+  Wants
+  Closed
+
+@sysl("sh.sysl.openssl.Client", shared)
+class Settings
+  trust(pem: Array[byte]) -> Result[unit, Failure]
+  versions(min: Version, max: Version) -> Result[unit, Failure]
+  present(certificate: Array[byte], key: Array[byte]) -> Result[unit, Failure]
+
+@sysl("sh.sysl.openssl.Session", shared)
+class Session
+  resumable() -> bool
+
+@sysl("sh.sysl.openssl.Stream")
+class Client
+  incoming(bytes: Array[byte]) -> Result[unit, Failure]
+  outgoing(out: Array[byte]) -> long
+  handshake() -> Result[Step, Failure]
+  receive(out: Array[byte]) -> Result[Received, Failure]
+  session() -> Option[Session]
+  resume(session: Session) -> Result[unit, Failure]
+  reused() -> bool
+  peerCertificates() -> Result[Vector[Vector[byte]], Failure]
+  // Tells the server this end is done. OpenSSL resumes no session of a connection let go without it.
+  @sysl("close")
+  notifyClose() -> Step
+
+@sysl("sh.sysl.openssl.client")
+newSettings() -> Result[Settings, Failure]
+
+@sysl("sh.sysl.openssl.connect")
+newClient(of: Settings, host: string) -> Result[Client, Failure]
+
+ok[T, E](r: Result[T, E]) -> T = r match
+  Ok(v) -> v
+  Err(_) -> fail("unexpected error")
+
+tls[T](r: Result[T, Failure]) -> T = r match
+  Ok(v) -> v
+  Err(f) -> fail(s"unexpected error: ${f.message}")
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+der(name: string) -> Vector[byte] = ok(x509.certificateFromPem(fixture(name))).toDer()
+
+// The fixtures `chain` holds, by name, in its order.
+named(chain: Vector[Vector[byte]]) -> string
+  val known: Vector[string] = ["root", "intermediate", "server", "client"]
+  val names = chain.map(c -> known.find(n -> der(s"peer-$n.pem") == c).getOrElse("unknown"))
+  s"[${names.mkString(", ")}]"
+
+// Sends what `client` has to send.
+send(client: Client, tcp: TcpStream)
+  val out = Array.fill(20000, byte(0))
+  while true
+    val n = client.outgoing(out)
+    if n == 0 then return
+    ok(tcp.write(out.slice(0, int(n))))
+
+// One connection to a server under `server`, offering `kept` where there is one: whether it was
+// resumed, what each end read of the other, and the session it left.
+visit(server: TlsServer, version: Version, kept: Option[Session]) -> (string, Option[Session])
+  val listener = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = listener.port()
+  val serving = spawn(() ->
+    defer listener.close()
+    val accepted = ok(listener.accept())
+    TlsStream.server(accepted, server, time.seconds(20)) match
+      Ok(s) ->
+        val seen = s.peerCertificates() match
+          Ok(chain) -> named(chain)
+          Err(e) -> s"error: ${e.message}"
+        _ = s.writeText("hello")
+        _ = s.close()
+        seen
+      Err(e) ->
+        _ = accepted.close()
+        s"failed: ${e.message}")
+  val settings = tls(newSettings())
+  tls(settings.trust(fixture("peer-root.pem").utf8))
+  tls(settings.versions(version, version))
+  val chain = fixture("peer-client.pem") + fixture("peer-intermediate.pem")
+  tls(settings.present(chain.utf8, fixture("peer-client.key").utf8))
+  val client = tls(newClient(settings, "localhost"))
+  if kept is Some(session) then tls(client.resume(session))
+  val tcp = ok(TcpStream.connect("127.0.0.1", port))
+  ok(tcp.setTimeout(time.seconds(20)))
+  val answer = talked(client, tcp)
+  val left = if answer.startsWith("failed") then None else client.session()
+  _ = client.notifyClose()
+  client.close()
+  _ = tcp.close()
+  (s"$answer; server ${serving.join()}", left)
+
+// Makes `client`'s handshake over `tcp` and reads until the server closes, which is when a TLS 1.3
+// session has come.
+talked(client: Client, tcp: TcpStream) -> string
+  while true
+    val step = client.handshake()
+    send(client, tcp)
+    step match
+      Err(f) -> return s"failed: ${f.message}"
+      Ok(Done) ->
+        val how = if client.reused() then "resumed" else "in full"
+        val seen = client.peerCertificates() match
+          Ok(chain) -> named(chain)
+          Err(f) -> s"error: ${f.message}"
+        val answer = s"$how, client $seen"
+        val into = Array.fill(1000, byte(0))
+        while true
+          client.receive(into) match
+            Ok(Received.Wants) -> if !fed(client, tcp) then return answer
+            Ok(Data(_)) -> ()
+            _ -> return answer
+      Ok(Step.Wants) -> if !fed(client, tcp) then return "failed"
+  ""
+
+fed(client: Client, tcp: TcpStream) -> bool
+  val got = tcp.read(20000).getOrElse(Array.empty[byte]())
+  if got.length == 0 then return false
+  tls(client.incoming(got))
+  true
+
+main()
+  val serverChain = fixture("peer-server.pem") + fixture("peer-intermediate.pem")
+  val base = ok(TlsServer.of(serverChain, fixture("peer-server.key")))
+  for version in [Version.Tls12, Version.Tls13]
+    println(if version is Version.Tls12 then "-- TLS 1.2" else "-- TLS 1.3")
+    for required in [false, true]
+      val server = base.requestClientCertificates(fixture("peer-root.pem"), required)
+      val (first, session) = visit(server, version, None)
+      println(s"${if required then "required" else "asked"}, first: $first")
+      println(s"${if required then "required" else "asked"}, again: ${visit(server, version, session).0}")

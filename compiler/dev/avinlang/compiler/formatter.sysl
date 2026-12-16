@@ -193,11 +193,36 @@ private fmt_checked(doc: Source, keep_breaks: bool) -> Result[string, string]
 private fmt_shape(file: SourceFile, program: Source) -> string
     var out = str_builder()
     out.push(show_file(file))
+    var texts: Buf[string] = buf()
+    // Whether a line break follows each token.
+    var broken: Buf[bool] = buf()
     for t in lex(program).items.items
-        if t.value == Newline || t.value == Indent || t.value == Dedent then continue
+        if t.value == Newline || t.value == Indent || t.value == Dedent
+            if broken.len() > 0 then broken[broken.len() - 1] = true
+            continue
+        texts.push(from_utf8_unchecked(program.text(t.span)))
+        broken.push(false)
+    // Parentheses around a whole `if`, `elif` or `while` test add nothing the tree does not show, and
+    // the formatter puts them around a test too long for its line: they are left out on both sides.
+    var dropped: Buf[bool] = buf()
+    for i in 0..<texts.len()
+        dropped.push(false)
+    var open: Buf[usize] = buf()
+    for i in 0..<texts.len()
+        if is_opener(texts[i])
+            open.push(i)
+        elif is_closer(texts[i]) && open.pop() is Some(o)
+            val ends = broken[i] || i + 1 == texts.len() || texts[i + 1] == "then" || texts[i + 1] == "do"
+            if o > 0 && texts[o] == "(" && texts[i] == ")" && ends && fmt_test_word(texts[o - 1])
+                dropped[o] = true
+                dropped[i] = true
+    for i in 0..<texts.len()
+        if dropped[i] then continue
         out.push("\n")
-        out.push(from_utf8_unchecked(program.text(t.span)))
+        out.push(texts[i])
     out.finish()
+
+private fmt_test_word(text: string) -> bool = text == "if" || text == "elif" || text == "while"
 
 private fmt_same_program(name: string, text: string, before: string) -> bool
     val parsed = parse(source_of(name, text))
@@ -389,6 +414,10 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argumen
             if (t.kind == MatchKeyword || t.text == "->" || opens_select(toks, k)) && k == last then lay.opens_block()
         // The next line opens a block inside brackets, indented under this line's operand.
         if last + 1 < toks.len() && offset_listed(argument_blocks, toks[last + 1].start) then lay.opens_block()
+        // A continuation line that closes every bracket opened since its head line began, as the
+        // last line of a parenthesised `if` test spanning lines does, hands a block that follows back
+        // to that head: the block stands a step under the head, not under the continuation line.
+        if !lines[l].head && lay.brackets <= lines[owner].brackets then prev_indent = lines[owner].indent
         head_next = lay.significant()
     for c in waiting
         lines[c].indent = fmt_comment_indent(lay, stack, lines[c].column, 0)
@@ -677,6 +706,9 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
     if forced is None && indent + fmt_width(text) <= FormatWidth
         out.push(fmt_spaces(indent) + text)
         return
+    // Where the tokens may go on in continuation lines, they break before their loosest operators
+    // first, so an argument list is split only where one operand alone is still too long.
+    if forced is None && fmt_break_operators(f, a, b, indent, nested, value_from, out) then return
     val group = if forced is Some(g) then Some(g) else longest
     if group is Some(o)
         val c = f.partner[o]
@@ -699,11 +731,16 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
             e = to
         fmt_render(f, c, b, indent, nested, 0, out)
         return
-    // No list to break: break before the loosest operators instead, where a line may be.
+    // Nothing may be broken: the line stays long.
+    out.push(fmt_spaces(indent) + text)
+end fmt_render
+
+/** Tokens `a` to `b` broken before their loosest operators, each operand on a continuation line two
+ * columns in, where the tokens may go on in continuation lines (see `fmt_render`); false, writing
+ * nothing, where no operator may take a break. */
+private fmt_break_operators(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, value_from: usize, out: *Buf[string]) -> bool
     val from = if nested then a + 1 else value_from
-    if from == 0 || from >= b
-        out.push(fmt_spaces(indent) + text)
-        return
+    if from == 0 || from >= b then return false
     // A one-line `if`'s tests and every branch but its last stay on one line: the indented line
     // after a test is the `if`'s block, and a continuation line goes on only to the line's end, so
     // a break is wanted only after the last `then`, `elif` or `else` of the line's own depth.
@@ -723,9 +760,7 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
         elif depth == 0 && i > settled && fmt_binary(f, i)
             val level = fmt_level(t)
             if level > 0 && (loosest == 0 || level < loosest) then loosest = level
-    if loosest == 0
-        out.push(fmt_spaces(indent) + text)
-        return
+    if loosest == 0 then return false
     var start = a
     depth = 0
     for i in from..<b
@@ -736,7 +771,69 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
             fmt_render(f, start, i, if start == a then indent else indent + FormatCallIndent, nested, 0, out)
             start = i
     fmt_render(f, start, b, indent + FormatCallIndent, nested, 0, out)
-end fmt_render
+    true
+
+// The index of the test of the head line `l` when it is an `if`, `elif` or `while` header whose block
+// follows on the lines below, and 0 otherwise. Such a test takes no continuation lines of its own.
+private fmt_test_start(f: Fmt, l: usize) -> usize
+    val ln = f.lines[l]
+    if ln.next_level <= ln.level || ln.first + 1 >= ln.end then return 0
+    if !fmt_test_word(f.toks[ln.first].text) then return 0
+    var depth = 0usize
+    for k in ln.first + 1..<ln.end
+        val t = f.toks[k].text
+        if is_opener(t) then depth += 1
+        elif is_closer(t) && depth > 0 then depth -= 1
+        elif depth == 0 && (t == "then" || t == "do") then return 0
+    ln.first + 1
+
+/** The header `a` to `b` of an `if`, `elif` or `while` whose test starts at `t`. A test too long for
+ * the line goes in parentheses, where it has none around it whole, and breaks inside them before its
+ * loosest operators, each operand on a continuation line four columns in, clear of the block's two;
+ * the closing parenthesis ends the last. */
+private fmt_render_test(f: Fmt, a: usize, t: usize, b: usize, indent: usize, out: *Buf[string])
+    if indent + fmt_width(fmt_flat(f, a, b)) <= FormatWidth
+        fmt_render(f, a, b, indent, false, 0, out)
+        return
+    val wrapped = f.toks[t].text == "(" && f.partner[t] == b - 1
+    val lo = if wrapped then t + 1 else t
+    val hi = if wrapped then b - 1 else b
+    var loosest = 0usize
+    var depth = 0usize
+    for i in lo..<hi
+        val tok = f.toks[i]
+        // A list the source broke one item per line keeps its lines, as `fmt_render` keeps them.
+        if is_opener(tok.text) && f.toks[i + 1].line > tok.line && f.toks[f.partner[i]].line > f.toks[f.partner[i] - 1].line
+            fmt_render(f, a, b, indent, false, 0, out)
+            return
+        if is_opener(tok.text) then depth += 1
+        elif is_closer(tok.text) && depth > 0 then depth -= 1
+        elif depth == 0 && i > lo && fmt_binary(f, i)
+            val level = fmt_level(tok)
+            if level > 0 && (loosest == 0 || level < loosest) then loosest = level
+    if loosest == 0
+        fmt_render(f, a, b, indent, false, 0, out)
+        return
+    val head = fmt_flat(f, a, t) + " ("
+    val first_indent = indent + fmt_width(head)
+    var start = lo
+    depth = 0
+    for i in lo..<hi + 1
+        var cut = i == hi
+        if !cut
+            val tok = f.toks[i]
+            if is_opener(tok.text) then depth += 1
+            elif is_closer(tok.text) && depth > 0 then depth -= 1
+            elif depth == 0 && i > lo && fmt_binary(f, i) && fmt_level(tok) == loosest then cut = true
+        if !cut then continue
+        if start == lo
+            val from = out.len()
+            fmt_render(f, start, i, first_indent, true, 0, out)
+            out[from] = fmt_spaces(indent) + head + out[from][first_indent..]
+        else
+            fmt_render(f, start, i, indent + FormatDefinitionIndent, true, 0, out)
+        start = i
+    out[out.len() - 1] = out[out.len() - 1] + ")"
 
 // Where the value of a `val`, `var` or `return` line starts, when the line may go on in
 // continuation lines: no block follows it.
@@ -977,7 +1074,11 @@ private fmt_layout(doc: Source, program: Source, reflow: bool) -> Result[string,
             after_annotation = fmt_annotations_only(f, ln.first, ln.end)
         if ln.head && reflow && fmt_reflowable(f, l) is Some(last)
             var rendered: Buf[string] = buf()
-            fmt_render(f, ln.first, ln.end, ln.indent, false, fmt_value_start(f, l), &rendered)
+            val test = fmt_test_start(f, l)
+            if test > 0
+                fmt_render_test(f, ln.first, test, ln.end, ln.indent, &rendered)
+            else
+                fmt_render(f, ln.first, ln.end, ln.indent, false, fmt_value_start(f, l), &rendered)
             for i in 0..<rendered.len()
                 val text = if i + 1 == rendered.len() then fmt_with_comment(pad + rendered[i], f.lines[last].comment) else pad + rendered[i]
                 out.code(text, if i == 0 then item else 0u8)

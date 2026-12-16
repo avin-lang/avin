@@ -16056,6 +16056,40 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Settled on the user's delegation 2026-12-15 (built on branch `peer-certificates`;
+  [client certificates](/spec/system-library/#client-certificates)): **a TLS connection answers its
+  peer's certificates by `peerCertificates()`, and a server asks for client certificates by
+  `requestClientCertificates(trusted, required)`.**
+  *The certificates are `Vector[byte]` DER*, leaf first, the form `avin.crypto.x509`'s `toDer` and
+  `certificateFromDer` use, so a program compares them or reads them there. Rejected: parsed
+  `Certificate`s (a certificate x509 cannot read would fail a connection that verified it).
+  *Closed or split, the answer is the closed connection's `IoError`*, as `exportKeyingMaterial` answers:
+  the certificates live in the TLS state the close releases. Rejected: keeping them, as `version` and
+  `protocol` are kept (a copy of every chain held by every connection for the few that read it).
+  *A request replaces the one before*, as `offer` and `versions` replace, and a client's `present`
+  replaces what it presented. *No `peerCertificate() -> Certificate` convenience*: it would mix x509's
+  errors with I/O's in one answer, and `certificateFromDer(chain(0))` is one call. *The trusted
+  authorities for clients are only those named*, never the machine's store.
+
+- Settled on the user's delegation 2026-12-16 (built on branch `upgrade-abandoned`; [upgrades](/spec/system-library/#http-server)):
+  **an upgrade whose `101` is not sent runs its `abandoned`.** `Response.upgrade(protocol, take, abandoned
+  = () -> ())`: of an upgrade the server is returned, exactly one of `take` and `abandoned` runs, once, on
+  the thread that ran the handler, before the server moves on. `abandoned` runs where the `101` cannot be
+  written (the client gone), where the request's body was not read to its end (the connection closed),
+  where the body's read was refused or broke off (its error answered instead), and where a header of the
+  `101` cannot be written (before the trap). *What happened before*, measured with a program and not read:
+  none of these ran anything, so a proxy's upstream connection stayed open until the collector reached it
+  (closed at once under `AVIN_GC_STRESS=1`, open past ten seconds without it). The turbine proxy's upstream
+  closing within milliseconds was `take` running: a TCP client that goes just before the `101` still has it
+  written, its end not yet known, and `take`'s relay then ends at once. That stays so, as does a `101`
+  written while the server stops, whose `take` sees `isStopping()`; both are pinned by
+  `tests/run/http_upgrade_abandoned`. A response a middleware drops or a trap loses runs neither: the server
+  never had it. Rejected: closing on collection alone (late, and how late depends on the heap); a
+  `Close` the server closes (an upgrade may hold several things, or none that is a `Close`); answering
+  `503` in place of a `101` once the server is stopping (a response the handler decided is written, as a
+  buffered or streamed one is, and `take` can see the stop). Review with the user: whether `abandoned`
+  should also be told why (an error value) rather than nothing.
+
 - Settled on the user's delegation 2026-12-15 (built on branch `answer-before-drain`;
   [streamed bodies](/spec/system-library/#http-server)): **the HTTP server answers before it drains an
   unread request body.** The server read and dropped what was left of a body the handler had not read
@@ -16136,8 +16170,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   pass over interim answers, which it took for refusals.
   *A carriage return inside a response header's value is `Malformed`* (RFC 9112 section 2.2): passed on, it
   trapped in `withHeader`, so an upstream could fail a proxy's request by it.
-  Review with the user: a `Response.upgrade` whose client has gone before the `101` is written never runs its
-  `take`, so the upstream connection it holds is closed only once it is collected.
+  Review with the user: a `Response.upgrade` whose `101` is not sent never runs its `take`; since branch
+  `upgrade-abandoned` it runs its `abandoned` instead, exactly once, on the handler's thread, so the upstream
+  connection it holds is closed at once rather than when it is collected (see that Proposed entry).
 - Proposed 2026-12-15 (built on branch `streamed-bodies`;
   [streamed request bodies](/spec/system-library/#streamed-request-bodies-from-a-client)): **a client's
   request takes its body from an `io.Reader`**, `request.withBody(reader, length = None)`, held as
@@ -16804,6 +16839,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the wrapping in every scanner. Review with the user: whether an overload set of `byte` and
   `string` alone (no `char`) should take the literal as a byte; today `f('a')` there finds no
   overload, as the literal is checked on its own where the overloads disagree.
+
+- Settled on the user's delegation 2026-12-16 (built on branch `fmt-and-chain`): **`avin fmt` breaks a long line before its
+  loosest operators before it splits any argument list, and puts a long `if`, `elif` or `while` test
+  in parentheses to break it.** A value that may go on in continuation lines (a `val`, `var`, `given`
+  or `return` value, an item inside brackets) breaks before its loosest operators (`||`, then `&&`,
+  and so on), each operand on its own line; a list is split only inside an operand that alone is still
+  too long. A header's test takes no continuation lines, so a test too long for its line goes in
+  parentheses (unless one pair already holds it whole) and breaks inside them the same way. Choices
+  made beyond that: *the test's continuation lines stand four columns in*, clear of the block's two,
+  as a parameter list's do; the closing parenthesis ends the last operand's line. *The check that a
+  formatted file means what it did leaves out a pair of parentheses holding a whole `if`, `elif` or
+  `while` test* on both sides: the tree has no node for them, and the token comparison would otherwise
+  refuse every file fmt wraps a test in. Rejected: breaking a test with no parentheses (a parse
+  error), and wrapping only `&&`/`||` tests (a long comparison or sum breaks the same way, by the same
+  rule as a binding's value).
 
 ## Open
 

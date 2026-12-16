@@ -332,6 +332,39 @@ serverMetricsShared()
     ]
   )
 
+// The requests of `sm` counted answered with a 2xx status, as its exposition says.
+answered2xx(sm: ServerMetrics) -> long
+  val prefix = "http_server_requests_total{method=\"GET\",status=\"2xx\"} "
+  for line in sm.render.split("\n")
+    if line.startsWith(prefix) then return line.slice(prefix.byteLength, line.byteLength).toLong()
+  long(0)
+
+@test("a request no longer in flight is already counted, while another thread finishes requests")
+serverMetricsCountedBeforeLanded()
+  val sm = ServerMetrics()
+  val begun = Atomic(long(0))
+  val done = Atomic(false)
+  val worker = spawn(() ->
+    for _ in 0 ..< 100000
+      val f = sm.started("GET")
+      _ = begun.add(long(1))
+      _ = f.finish(200)
+    done.store(true))
+  var seen = 0
+  var wrong = 0
+  while !done.load()
+    // Of the requests begun before this look, those out of flight now must be among those counted.
+    val s = begun.load()
+    val g = sm.inFlight
+    val c = answered2xx(sm)
+    if c < s - g then wrong += 1
+    seen += 1
+  worker.join()
+  assertEq(wrong, 0)
+  assert(seen > 0)
+  assertEq(answered2xx(sm), long(100000))
+  assertEq(sm.inFlight, long(0))
+
 @test("a ServerMetrics takes buckets of its own, each counted into, a duration of a microsecond the least")
 serverMetricsBuckets()
   val sm = ServerMetrics([micros(1), millis(5), seconds(1)])

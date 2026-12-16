@@ -122,6 +122,8 @@ private class ClientContext
   trust(pem: Array[byte]) -> Result[unit, TlsFailure]
   offer(protocols: Vector[string]) -> Result[unit, TlsFailure]
   versions(min: SslVersion, max: SslVersion) -> Result[unit, TlsFailure]
+  // The certificate chain and key a server that asks is sent, both PEM.
+  present(certificate: Array[byte], key: Array[byte]) -> Result[unit, TlsFailure]
 
 // A server's certificate and key, the protocol versions and the application protocols it accepts.
 @sysl("sh.sysl.openssl.Server", named: "TlsServer", shared)
@@ -129,6 +131,8 @@ private class ServerContext
   offer(protocols: Vector[string]) -> Result[unit, TlsFailure]
   versions(min: SslVersion, max: SslVersion) -> Result[unit, TlsFailure]
   noSessionCache() -> Result[unit, TlsFailure]
+  // Asks every client for a certificate from the authorities in `trust`, PEM, and only those.
+  requestClientCertificates(trust: Array[byte], required: bool) -> Result[unit, TlsFailure]
 
 // What a client asked for in the first message of its handshake, as it was sent: a name of 1 to 255
 // ASCII bytes that may be no host's, and protocol names that may not be UTF-8.
@@ -205,6 +209,8 @@ private class Engine
   version() -> Option[SslVersion]
   // `length` bytes derived from the session's secrets for `label` and `context` (RFC 5705).
   exportKeyingMaterial(label: string, context: Option[Array[byte]], length: long) -> Result[Array[byte], TlsFailure]
+  // The peer's certificates in DER, its leaf first; empty where it presented none.
+  peerCertificates() -> Result[Vector[Vector[byte]], TlsFailure]
 
 @sysl("sh.sysl.openssl.client")
 private newClientContext() -> Result[ClientContext, TlsFailure]
@@ -316,29 +322,46 @@ private checkVersions(min: TlsVersion, max: TlsVersion)
 // chooses none of the protocols offered leaves the connection's `protocol` `None`; one that refuses
 // them all, or speaks no version between `minVersion` and `maxVersion`, fails the handshake as
 // `Handshake`. A protocol name ALPN cannot carry, or a `minVersion` newer than `maxVersion`, traps,
-// in `offer` and `versions`, and at the first connection of a client made directly.
+// in `offer` and `versions`, and at the first connection of a client made directly. `identity` is the
+// certificate the client presents to a server that asks for one, none by default.
 class TlsClient(
     val trusted: Vector[string] = Vector.empty[string](),
     val protocols: Vector[string] = Vector.empty[string](),
     val minVersion: TlsVersion = Tls12,
-    val maxVersion: TlsVersion = Tls13
+    val maxVersion: TlsVersion = Tls13,
+    val identity: Option[TlsIdentity] = None
 ): Sendable
   // A client that also trusts the authorities in `pem`, which may hold several certificates.
   // Trust only grows: nothing here accepts a certificate the machine's store and these refuse.
-  trust(pem: string) -> TlsClient = TlsClient(trusted :+ pem, protocols, minVersion, maxVersion)
+  trust(pem: string) -> TlsClient = TlsClient(trusted :+ pem, protocols, minVersion, maxVersion, identity)
 
   // A client offering the application protocols `names`, most preferred first, in place of those it
   // offered; an empty vector offers none. A name empty or over 255 bytes long, or names over 65535
   // bytes in all, trap.
   offer(names: Vector[string]) -> TlsClient
     checkProtocols(names)
-    TlsClient(trusted, names, minVersion, maxVersion)
+    TlsClient(trusted, names, minVersion, maxVersion, identity)
 
   // A client speaking the protocol versions from `min` to `max`, both included. A `min` newer than
   // `max` traps.
   versions(min: TlsVersion, max: TlsVersion) -> TlsClient
     checkVersions(min, max)
-    TlsClient(trusted, protocols, min, max)
+    TlsClient(trusted, protocols, min, max, identity)
+
+  // A client presenting `certificate`, a chain leaf first, and its private `key`, both PEM text, to a
+  // server that asks for a certificate, in place of any it presented. Nothing is sent to a server that
+  // does not ask. A certificate or key that is not PEM, or a key that does not go with the certificate,
+  // fails each connection as `Credentials`.
+  present(certificate: string, key: string) -> TlsClient =
+    TlsClient(trusted, protocols, minVersion, maxVersion, Some(TlsIdentity(certificate, key)))
+
+// A certificate, a chain leaf first, and its private key, as PEM text: what a client presents to a
+// server that asks for one.
+data TlsIdentity(certificate: string, key: string)
+
+// What a server asks its clients for: a certificate issued by one of the authorities in `trusted`, PEM
+// text that may hold several, and whether a client with none is refused.
+data ClientCertificates(trusted: string, required: bool)
 
 // A context for one of `client`'s connections; a PEM that cannot be read is `Credentials`.
 private clientContext(client: TlsClient) -> Result[ClientContext, TlsError]
@@ -347,6 +370,12 @@ private clientContext(client: TlsClient) -> Result[ClientContext, TlsError]
   val c = newClientContext().mapErr(f -> Credentials(f.message))?
   for pem in client.trusted
     c.trust(utf8Of(pem)) match
+      Ok(_) -> ()
+      Err(f) ->
+        c.close()
+        return Err(Credentials(f.message))
+  if client.identity is Some(TlsIdentity(certificate, key))
+    c.present(utf8Of(certificate), utf8Of(key)) match
       Ok(_) -> ()
       Err(f) ->
         c.close()
@@ -418,12 +447,20 @@ trait TlsSource: Sendable
 // Its certificate and key are read once, by `TlsServer.of` or at its first connection, and kept, so one
 // server is best made once and used for every connection. A client may resume a session it made with
 // this server, and never under another certificate.
+//
+// `clientCertificates` is what it asks its clients for, none by default: a certificate issued by one of
+// the authorities it names, which alone are trusted for it, never the machine's store. A client whose
+// certificate does not verify fails the handshake as `Certificate`; one that sends none is let in where
+// the certificate is not `required`, and otherwise fails it as `Handshake`. Under TLS 1.3 the client's
+// own handshake is over before the server reads its certificate, so a refused client learns of it at its
+// first read. The certificates a connection's client presented are its `peerCertificates`.
 class TlsServer(
     val certificate: string,
     val key: string,
     val protocols: Vector[string] = Vector.empty[string](),
     val minVersion: TlsVersion = Tls12,
-    val maxVersion: TlsVersion = Tls13
+    val maxVersion: TlsVersion = Tls13,
+    val clientCertificates: Option[ClientCertificates] = None
 ): Sendable, TlsSource
   // What OpenSSL keeps of these settings, made where it is first needed: nothing after that reads the
   // certificate and key again. The names and versions are checked before this is read.
@@ -439,7 +476,7 @@ class TlsServer(
   // 65535 bytes in all, trap.
   offer(names: Vector[string]) -> TlsServer
     checkProtocols(names)
-    TlsServer(certificate, key, names, minVersion, maxVersion)
+    TlsServer(certificate, key, names, minVersion, maxVersion, clientCertificates)
 
   // This server where it accepts application protocols of its own, and otherwise one accepting
   // `names`, as `offer` makes it: for code that serves one protocol and is given settings that may
@@ -456,7 +493,14 @@ class TlsServer(
   // `max` traps.
   versions(min: TlsVersion, max: TlsVersion) -> TlsServer
     checkVersions(min, max)
-    TlsServer(certificate, key, protocols, min, max)
+    TlsServer(certificate, key, protocols, min, max, clientCertificates)
+
+  // A server asking every client for a certificate issued by one of the authorities in `trusted`, PEM
+  // text that may hold several, in place of what it asked for; where `required`, a client with none
+  // fails the handshake. PEM holding no certificate fails each connection, and the check of
+  // `ReloadableTlsServer.reload`, as `Credentials`.
+  requestClientCertificates(trusted: string, required: bool) -> TlsServer =
+    TlsServer(certificate, key, protocols, minVersion, maxVersion, Some(ClientCertificates(trusted, required)))
 
 object TlsServer
   // A server with `certificate` and `key`, or `Credentials` where either is not PEM or the key does
@@ -478,10 +522,17 @@ private contextOf(server: TlsServer) -> Result[ServerContext, TlsError]
 private serverContext(server: TlsServer) -> Result[ServerContext, TlsError]
   val c = newServerContext(utf8Of(server.certificate), utf8Of(server.key)).mapErr(f -> Credentials(f.message))?
   tuned(c, server.protocols, server.minVersion, server.maxVersion) match
-    Ok(_) -> Ok(c)
+    Ok(_) -> ()
     Err(f) ->
       c.close()
-      Err(Handshake(f.message))
+      return Err(Handshake(f.message))
+  if server.clientCertificates is Some(ClientCertificates(trusted, required))
+    c.requestClientCertificates(utf8Of(trusted), required) match
+      Ok(_) -> ()
+      Err(f) ->
+        c.close()
+        return Err(Credentials(f.message))
+  Ok(c)
 
 // `c` with its versions and application protocols set.
 private tuned(c: ServerContext, protocols: Vector[string], min: TlsVersion, max: TlsVersion) -> Result[unit, TlsFailure]
@@ -503,13 +554,15 @@ class ReloadableTlsServer(initial: TlsServer): TlsSource
   reload(next: TlsServer) = held.store(next)
 
   // Replaces the certificate and key with `certificate` and `key`, keeping the protocols and
-  // versions; where either is not PEM or the key does not go with the certificate, the answer is
-  // `Credentials` and the settings stay as they were. A replacement made meanwhile is kept, its
-  // protocols and versions with this certificate and key.
+  // versions and what it asks clients for; where either is not PEM or the key does not go with the
+  // certificate, the answer is `Credentials` and the settings stay as they were. A replacement made
+  // meanwhile is kept, its other settings with this certificate and key.
   reload(certificate: string, key: string) -> Result[unit, TlsError]
     while true
       val now = held.load()
-      val next = checked(TlsServer(certificate, key, now.protocols, now.minVersion, now.maxVersion))?
+      val next = checked(
+        TlsServer(certificate, key, now.protocols, now.minVersion, now.maxVersion, now.clientCertificates)
+      )?
       if held.compareAndSet(now, next) then return Ok(())
     Ok(())
 
@@ -684,13 +737,13 @@ class TlsStream private (
   // after it is closed or split.
   protocol -> Option[string]
     owner.held()
-    if closed || halved then agreed else engine.protocol()
+    agreed
 
   // The protocol version the handshake settled on. Known once the connection is made, and still
   // after it is closed or split.
   version -> TlsVersion
     owner.held()
-    if closed || halved then spoken.get else settledOn(engine.version())
+    spoken.get
 
   // `length` bytes of keying material exported from the connection's TLS session for `label` and
   // `context` (RFC 5705; RFC 8446 section 7.5). Both ends of one connection, client and server,
@@ -720,7 +773,7 @@ class TlsStream private (
   channelBinding() -> Result[Array[byte], IoError]
     owner.held()
     if closed || halved then return Err(unusable("take the channel binding of", peer))
-    val speaks = settledOn(engine.version())
+    val speaks = spoken.get
     if speaks != TlsVersion.Tls13
       return Err(
         IoError(
@@ -731,7 +784,20 @@ class TlsStream private (
       )
     exportKeyingMaterial(ChannelBindingLabel, None, 32)
 
-  // Keeps what the handshake settled, before the TLS state is released or handed to the halves.
+  // The certificates the peer presented, each as DER (`avin.crypto.x509.certificateFromDer` reads
+  // one): its leaf first, then the rest of its chain in the order it was sent, at either end. A client
+  // reads the server's; a server reads the client's where its `TlsServer.clientCertificates` asked for
+  // one, and nothing where it did not, or where a client that was not required to send one sent none.
+  // A session the client resumed has at a server the client's leaf alone, since a ticket keeps the
+  // peer's certificate and not its chain; a client resuming reads the whole chain again. The `Err` is
+  // the closed connection's error once it is closed or split.
+  peerCertificates() -> Result[Vector[Vector[byte]], IoError]
+    owner.held()
+    if closed || halved then return Err(unusable("read the certificates of", peer))
+    engine.peerCertificates().mapErr(f -> streamError(f, "read the certificates of", peer))
+
+  // Keeps what the handshake settled, as soon as it is over: a fatal alert the peer sends afterwards,
+  // as a TLS 1.3 server refusing the client's certificate does, leaves the TLS state knowing no version.
   private keepSettled()
     agreed = engine.protocol()
     spoken = Some(settledOn(engine.version()))
@@ -832,7 +898,6 @@ class TlsStream private (
   override close() -> Result[unit, IoError]
     owner.held()
     if closed || halved then return Ok(())
-    keepSettled()
     closed = true
     engine.notifyClose()
     val told = flush()
@@ -851,7 +916,6 @@ class TlsStream private (
     owner.held()
     if halved then fail("a connection is split once, and this one has been split already")
     if closed then fail("a closed connection cannot be split")
-    keepSettled()
     halved = true
     val fd = tcp.writabilityDescriptor()
     val (r, w) = tcp.split()
@@ -1520,7 +1584,9 @@ object TlsStream
   ) -> Result[TlsStream, TlsError]
     val stream = TlsStream(tcp, engine, ReadAhead(Array.empty[byte](), 0), Array.fill(RecordSize, byte(0)), false, peer)
     stream.handshake(start, limit, choice) match
-      Ok(_) -> Ok(stream)
+      Ok(_) ->
+        stream.keepSettled()
+        Ok(stream)
       Err(e) ->
         engine.close()
         Err(e)

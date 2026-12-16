@@ -1,0 +1,203 @@
+// expect: exit 0
+// stderr: actor numbers vary
+// stderr: places hidden in http.avin
+// A `Response.upgrade` the server returns runs exactly one of `take` and `abandoned`, once, before the
+// server moves on, so what the handler made for `take` (here an upstream connection, as a proxy holds)
+// is released at once rather than when it is collected. `abandoned` runs where the `101` cannot be
+// written, the client having gone (a Unix connection, whose end is known at once); where the request's
+// body was not read to its end, and the connection is closed; where the body's read was refused, and
+// its `413` sent instead; where it broke off; and where a header of the `101` cannot be written, before
+// the trap. `take` runs, `abandoned` not, for a `101` written: an ordinary upgrade, a TCP client that
+// went before it with its end not yet known, and a server stopping, whose `take` sees `isStopping()`.
+// An upgrade with no `abandoned` given is skipped quietly.
+import avin.io.IoError
+import avin.net.{ByteStream, TcpListener, TcpServer, TcpStream, UnixStream}
+import avin.net.http
+import avin.net.http.{Response, ServerRequest, Upgrade, Upgraded}
+import avin.fs
+import avin.threads.{Atomic, Channel, sleep, spawn}
+import avin.time.{millis, monotonic, seconds}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// What happened, in order: the handler's steps and each upstream connection's end.
+val log: Channel[string] = Channel[string](100)
+val taken: Atomic[int] = Atomic(0)
+val dropped: Atomic[int] = Atomic(0)
+val gone: Channel[unit] = Channel[unit](10)
+val entered: Channel[unit] = Channel[unit](10)
+val hold: Channel[unit] = Channel[unit](10)
+
+// Each upstream connection: the bytes it was sent before it was closed, or that it is still open
+// after ten seconds.
+watchUpstream(l: TcpListener)
+  loop
+    val s = ok(l.accept())
+    _ = spawn(() -> watched(s))
+
+watched(s: TcpStream)
+  ok(s.setTimeout(seconds(10)))
+  s.readAll() match
+    Ok(b) -> log.send(s"upstream closed, sent `${string.fromUtf8Lossy(b)}`")
+    Err(e) -> log.send(s"upstream still open: ${e.message}")
+  _ = s.close()
+
+// An upgrade carried to an upstream connection made for it, as a proxy's is.
+proxied(port: int) -> Response
+  val up = ok(TcpStream.connect("127.0.0.1", port))
+  Response.upgrade("echo", u -> taking(up, u), () -> dropping(up))
+
+taking(up: TcpStream, u: Upgraded)
+  _ = taken.add(1)
+  log.send(s"take runs, stopping: ${u.isStopping()}")
+  _ = u.relay(up)
+
+dropping(up: TcpStream)
+  _ = dropped.add(1)
+  log.send("abandoned runs")
+  _ = up.close()
+
+answer(port: int, r: ServerRequest) -> Response = r.path match
+  "/gone" ->
+    _ = gone.receive()
+    sleep(millis(100))
+    proxied(port)
+  "/read" ->
+    val reader = r.bodyReader(4)
+    _ = reader.read(100)
+    proxied(port)
+  "/stop" ->
+    entered.send(())
+    _ = hold.receive()
+    proxied(port)
+  "/header" ->
+    val up = ok(TcpStream.connect("127.0.0.1", port))
+    Response(
+      101,
+      "Switching Protocols",
+      [("Bad Name", "x")],
+      Array.empty[byte](),
+      None,
+      Some(Upgrade("echo", u -> taking(up, u), () -> dropping(up)))
+    )
+  "/plain" -> Response.upgrade("echo", _ -> _ = taken.add(1))
+  _ -> proxied(port)
+
+// Prints the next `n` events, then how many times `take` and `abandoned` ran since the last case.
+events(name: string, n: int)
+  println(s"== $name")
+  for _ in 0..<n
+    println(log.receive(seconds(20)).getOrElse("<nothing>"))
+  sleep(millis(50))
+  println(s"take ${taken.swap(0)}, abandoned ${dropped.swap(0)}")
+
+// The status line `c` reads next, or `<closed>`.
+statusOf(c: ByteStream) -> string = c.readLine() match
+  Ok(Some(line)) -> line
+  _ -> "<closed>"
+
+upgrading(path: string, extra: string = "") -> string =
+  s"GET $path HTTP/1.1\r\nHost: t\r\nUpgrade: echo\r\nConnection: Upgrade\r\n$extra\r\n"
+
+posting(path: string, length: int, sent: string) -> string =
+  s"POST $path HTTP/1.1\r\nHost: t\r\nUpgrade: echo\r\nConnection: Upgrade\r\nContent-Length: $length\r\n\r\n$sent"
+
+main()
+  val l = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = l.port()
+  _ = spawn(() -> watchUpstream(l))
+  val server = ok(
+    http.serve(
+      "127.0.0.1",
+      0,
+      r -> answer(port, r),
+      streamsBody = r -> r.method == "POST",
+      maxBodyBytes = 4,
+      date = false
+    )
+  )
+
+  // Taken: the bytes after the `101` reach the upstream, and both close when the client ends.
+  val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(c.setTimeout(seconds(20)))
+  ok(c.writeText(upgrading("/") + "ping"))
+  println(statusOf(c))
+  ok(c.shutdownOutput())
+  events("taken", 2)
+  _ = c.close()
+
+  // A TCP client gone before the `101`: written all the same, its end not yet known, so `take` runs
+  // and its relay ends at once.
+  val t = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(t.writeText(upgrading("/gone")))
+  sleep(millis(100))
+  _ = t.close()
+  gone.send(())
+  events("TCP client gone before the 101", 2)
+
+  // A Unix client gone before the `101`: the write fails, so `abandoned` runs.
+  val dir = ok(fs.createTempDir("avu"))
+  val path = dir + "/http"
+  val us = ok(http.serveUnix(path, r -> answer(port, r)))
+  val u = ok(UnixStream.connect(path))
+  ok(u.writeText(upgrading("/gone")))
+  sleep(millis(100))
+  _ = u.close()
+  gone.send(())
+  events("Unix client gone before the 101", 2)
+  us.shutdown()
+  _ = fs.removeAll(dir)
+
+  // A body left unread: the connection is closed with no `101`.
+  val b = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(b.setTimeout(seconds(20)))
+  ok(b.writeText(posting("/", 5, "ab")))
+  events("body not read", 2)
+  println(statusOf(b))
+  _ = b.close()
+
+  // A body the handler's read refused, over `maxBodyBytes`: its `413` is sent instead.
+  val r = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(r.setTimeout(seconds(20)))
+  ok(r.writeText(posting("/read", 50, "0123456789")))
+  events("body refused", 2)
+  println(statusOf(r))
+  _ = r.close()
+
+  // A body that broke off while the handler read it.
+  val k = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(k.writeText(posting("/read", 4, "ab")))
+  sleep(millis(100))
+  _ = k.close()
+  events("body broke off", 2)
+
+  // A header the `101` cannot carry: `abandoned` runs before the trap, which is answered `500`.
+  val h = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(h.setTimeout(seconds(20)))
+  ok(h.writeText(upgrading("/header")))
+  events("a header the 101 cannot carry", 2)
+  println(statusOf(h))
+  _ = h.close()
+
+  // No `abandoned` given: the body left unread closes the connection, and nothing else happens.
+  val p = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(p.setTimeout(seconds(20)))
+  ok(p.writeText(posting("/plain", 5, "ab")))
+  println(statusOf(p))
+  events("no abandoned given", 0)
+  _ = p.close()
+
+  // The server stopping while the handler holds the request: the `101` is still written, and `take`
+  // sees the server stopping, so its relay ends at once.
+  val s = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(s.setTimeout(seconds(20)))
+  ok(s.writeText(upgrading("/stop")))
+  _ = entered.receive()
+  server.stop()
+  hold.send(())
+  events("server stopping", 2)
+  println(statusOf(s))
+  _ = s.close()
+  server.join()

@@ -1136,17 +1136,20 @@ private converse(
     if source is Some(b)
       b.refusal match
         Some(Answer(status)) ->
+          abandonUpgrade(response)
           landed(flight, watch, status)
           answered(stream, watch.answer(b.page, status, s.errors), s)
           return true
         Some(Quietly) ->
           // The body broke off, so no answer can be read: counted as the client's fault.
+          abandonUpgrade(response)
           landed(flight, watch, 400)
           return true
         None -> ()
     if response.upgraded is Some(upgrade)
       // The bytes after the request are its body's, not the other protocol's.
       if source.exists(b -> !b.ended)
+        upgrade.abandoned()
         landed(flight, watch, 400)
         return true
       landed(flight, watch, 101)
@@ -1191,6 +1194,10 @@ private converse(
       return true
   true
 
+// The upgrade `response` holds, where it holds one, is told it will not be taken.
+private abandonUpgrade(response: Response)
+  if response.upgraded is Some(upgrade) then upgrade.abandoned()
+
 // The request is answered `status`: what `watch` held for it is let go, its failure observers among
 // it, and where the server keeps metrics the request `flight` is is counted.
 private landed(flight: Option[InFlight], watch: Watch, status: int)
@@ -1200,7 +1207,8 @@ private landed(flight: Option[InFlight], watch: Watch, status: int)
 // Sends the `101` of `response` and hands the connection to `upgrade`, with the bytes the client sent
 // after its request, which were read ahead; the connection is no longer HTTP's, so the server reads
 // no request after it. Where `marks`, it is held in `s.streaming` while `upgrade` has it, so a trap
-// there closes it without an HTTP `500` written into the other protocol.
+// there closes it without an HTTP `500` written into the other protocol. Where the `101` is not sent,
+// a header it cannot carry trapping or its write failing, `upgrade` is abandoned instead, first.
 private upgradedOut(
     stream: ByteStream,
     server: TcpServer,
@@ -1210,17 +1218,21 @@ private upgradedOut(
     s: Settings,
     marks: bool
 )
+  if response.headers.find((name, value) -> !isHeader(name, value)) is Some((name, value))
+    upgrade.abandoned()
+    checkHeader(name, value)
   val out = StringWriter()
   out.write("HTTP/1.1 101 Switching Protocols\r\n")
   out.write(s"Upgrade: ${upgrade.protocol}\r\nConnection: Upgrade\r\n")
   for (name, value) in response.headers
-    checkHeader(name, value)
     val own = name.equalsIgnoreCase("Content-Length") || name.equalsIgnoreCase(
       "Transfer-Encoding"
     ) || name.equalsIgnoreCase("Connection") || name.equalsIgnoreCase("Upgrade")
     if !own then out.write(s"$name: $value\r\n")
   out.write("\r\n")
-  if !(stream.setTimeout(s.writeTimeout).isOk && stream.write(utf8(out.text)).isOk) then return
+  if !(stream.setTimeout(s.writeTimeout).isOk && stream.write(utf8(out.text)).isOk)
+    upgrade.abandoned()
+    return
   if marks then s.streaming.hold(stream)
   upgrade.take(Upgraded(stream, ahead, server, s.writeTimeout))
   if marks then _ = s.streaming.release(stream)

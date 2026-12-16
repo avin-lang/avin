@@ -261,8 +261,9 @@ class Response(
 // `length` bytes where that is known beforehand.
 class StreamedBody(val length: Option[long], val write: (BodyWriter) -> unit)
 
-// How an upgraded connection is carried on: by `take`, given the connection once the `101` is sent.
-class Upgrade(val protocol: string, val take: (Upgraded) -> unit)
+// How an upgraded connection is carried on: by `take`, given the connection once the `101` is sent;
+// or, where the server will not send it, by `abandoned`, which releases what `take` would have used.
+class Upgrade(val protocol: string, val take: (Upgraded) -> unit, val abandoned: () -> unit = () -> ())
 
 object Response
   // A response of `status` whose body `write` writes as it goes, of the type `contentType`, through
@@ -296,7 +297,23 @@ object Response
   // with `Upgrade: protocol` and `Connection: Upgrade`, the connection is no longer HTTP's and `take`
   // carries it on, given the `Upgraded` connection; the server closes it when `take` returns. Any other
   // header is sent as `withHeader` gives it. A protocol that is not a token traps.
-  upgrade(protocol: string, take: (Upgraded) -> unit) -> Response
+  //
+  // Where the server returns this response, exactly one of `take` and `abandoned` runs, once, on the
+  // thread that ran the handler, before the server moves on from the connection. `abandoned` runs
+  // where the `101` is not sent: it cannot be written, the client having gone; the request's body
+  // was not read to its end, so the bytes after it are not the other protocol's, and the connection
+  // is closed; or the body's read failed, and its error is answered in place of the `101`. It is
+  // where a handler releases what it made for `take`, such as the upstream connection of a proxy,
+  // which would otherwise stay open until it is collected. A proxy holding `upstream`, the stream
+  // `client.upgrade` switched to the next server, answers:
+  //
+  //     Response.upgrade("websocket", u -> _ = u.relay(upstream), () -> _ = upstream.close())
+  //
+  // A client that goes just before the `101` may still have it written, the connection's end not
+  // yet known; `take` then runs and finds the connection ended. So does a `101` written while the
+  // server stops: `take` runs, and `isStopping()` of its `Upgraded` says so. A response that never
+  // reaches the server, dropped by a middleware or lost to a trap, runs neither.
+  upgrade(protocol: string, take: (Upgraded) -> unit, abandoned: () -> unit = () -> ()) -> Response
     if !protocol.split(",").forall(p -> isProtocol(p.trim)) then fail(s"`$protocol` is not a protocol to upgrade to")
     Response(
       101,
@@ -304,7 +321,7 @@ object Response
       Vector.empty[(string, string)](),
       Array.empty[byte](),
       None,
-      Some(Upgrade(protocol, take))
+      Some(Upgrade(protocol, take, abandoned))
     )
 
   private streamedOf(status: int, contentType: string, length: Option[long], write: (BodyWriter) -> unit) -> Response =
@@ -421,6 +438,10 @@ private isToken(text: string) -> bool = !text.isEmpty && text.forall(isTokenChar
 private isProtocol(text: string) -> bool
   val slash = text.indexOf('/')
   if slash < 0 then isToken(text) else isToken(text.slice(0, slash)) && isToken(text.slice(slash + 1, text.byteLength))
+
+// Whether `name` is a header name, a token, and `value` holds no line break: what `checkHeader` holds.
+private isHeader(name: string, value: string) -> bool =
+  !name.isEmpty && name.indexWhere(c -> !isTokenChar(c)) < 0 && value.indexWhere(c -> c == '\r' || c == '\n') < 0
 
 // Traps where `name` is not a header name, a token, or `value` holds a line break.
 private checkHeader(name: string, value: string)

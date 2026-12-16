@@ -4345,8 +4345,11 @@ negative `timeout` traps.
 | `server.orOffer(names)` | The server itself where it accepts protocols of its own, and otherwise one accepting `names`, the same one for the same names asked again: for code that serves a protocol and is given settings that may name none. |
 | `c.versions(min: TlsVersion, max: TlsVersion)`, `server.versions(min, max)` | The settings speaking the protocol versions from `min` to `max`, both included; `Tls12` to `Tls13` by default. A `min` newer than `max` traps. |
 | `protocols`, `minVersion`, `maxVersion` | The settings' fields, also parameters of `TlsClient(…)` and `TlsServer(…)` after their own, defaulted; one made directly with a name ALPN cannot carry, or `minVersion` newer than `maxVersion`, traps at its first connection. |
+| `c.present(certificate: string, key: string) -> TlsClient`, `identity: Option[TlsIdentity]`, `TlsIdentity(certificate, key)` | A client presenting `certificate` (a chain, leaf first) and its private `key`, PEM text, to a server that [asks for one](#client-certificates), in place of any it presented; nothing is sent to a server that does not ask. `identity`, `None` by default, is the last parameter of `TlsClient(…)`. A certificate or key that is not PEM, or a key that does not go with the certificate, fails each connection as `Credentials`. |
+| `server.requestClientCertificates(trusted: string, required: bool) -> TlsServer`, `clientCertificates: Option[ClientCertificates]`, `ClientCertificates(trusted, required)` | A server asking every client for a certificate issued by one of the authorities in `trusted`, PEM text that may hold several, in place of what it asked for; where `required`, a client with none is refused. `clientCertificates`, `None` by default, is the last parameter of `TlsServer(…)`. PEM holding no certificate fails each connection, and `reload(certificate, key)`'s check, as `Credentials`. |
 | `s.protocol -> Option[string]`, `s.version -> TlsVersion` | The application protocol the two ends agreed on, `None` where one offered none or the server chose none, and the protocol version spoken; still known after `close` and `split`. |
 | `s.exportKeyingMaterial(label: string, context: Option[Array[byte]], length: int) -> Result[Array[byte], IoError]` | `length` bytes exported from the session's secrets for `label` and `context` (RFC 5705), the same at both ends of the connection; see [keying material](#keying-material-and-channel-binding). An empty label, a length below one or a context over 65535 bytes traps. |
+| `s.peerCertificates() -> Result[Vector[Vector[byte]], IoError]` | The certificates the peer presented, each as DER (`avin.crypto.x509.certificateFromDer` reads one), its leaf first and then the rest of its chain as it was sent: at a client the server's, at a server the client's where it [asked](#client-certificates) and empty where it did not or the client sent none. The closed connection's error once it is closed or split. |
 | `s.peerFinished -> bool` | Whether a read has met the notice TLS closes with, the peer saying it sends nothing more. Reads that have ended while it is `false` were cut off, so a protocol that takes the connection's end for the end of its data checks it. |
 | `s.channelBinding() -> Result[Array[byte], IoError]` | The connection's RFC 9266 `tls-exporter` channel binding, 32 bytes, on a TLS 1.3 connection; an `Err` on a TLS 1.2 one. |
 | `TlsVersion`: `Tls12`, `Tls13`; `v.name` | A protocol version, its `name` and display `TLS 1.2` or `TLS 1.3`. Nothing older can be named. |
@@ -4354,7 +4357,7 @@ negative `timeout` traps.
 | `ChoosingTlsServer(default: TlsSource, pick: @sendable (ClientHello) -> TlsChoice)` | A source that asks `pick` [which certificate](#choosing-a-certificate) each handshake presents. |
 | `ClientHello(serverName: Option[string], protocols: Vector[string])`, `hello.offersOnly(protocol) -> bool` | The name and the application protocols a client asked for, and whether it offered that one protocol and nothing else. |
 | `TlsChoice`: `Present(server: TlsServer)`, `Default`, `Refuse` | What a handshake goes on with: other settings, the source's own, or a refusal. |
-| `ReloadableTlsServer(initial: TlsServer)`, `r.reload(next: TlsServer)`, `r.reload(certificate, key) -> Result[unit, TlsError]` | Settings that may be replaced while a server runs, from any thread. Each connection keeps the settings it began with, so a reload changes the connections that follow and none already open. `reload(certificate, key)` keeps the protocols and versions; `Credentials`, the settings unchanged, where the two cannot be used together. |
+| `ReloadableTlsServer(initial: TlsServer)`, `r.reload(next: TlsServer)`, `r.reload(certificate, key) -> Result[unit, TlsError]` | Settings that may be replaced while a server runs, from any thread. Each connection keeps the settings it began with, so a reload changes the connections that follow and none already open. `reload(certificate, key)` keeps the protocols, versions and what the server asks clients for; `Credentials`, the settings unchanged, where the two cannot be used together. |
 
 **What a client checks, and what cannot be turned off.** The server's certificate must chain to an
 authority the client trusts: the machine's store, read through OpenSSL's default paths (on macOS
@@ -4371,6 +4374,29 @@ ALPN. Where both do, the server chooses the first of its own the client offered,
 and where none is offered by both the handshake fails as `Handshake`, as RFC 7301 asks; where either
 offers none, or the server chooses none, the connection's `protocol` is `None` and it goes on.
 Names are compared byte for byte: `h2` is not `H2`, nor `h2c`.
+
+#### Client certificates
+
+**A server may ask each client for a certificate** (mutual TLS): `requestClientCertificates(trusted,
+required)` names the authorities that issue them, and those alone are trusted for clients, never the
+machine's store. A client presents one with `present(certificate, key)`, its chain leaf first; it
+sends nothing to a server that does not ask, and a client with nothing to present sends none. A
+certificate that does not verify against the named authorities fails the server's handshake as
+`Certificate`; a client that sends none is let in unless the certificate is `required`, and
+otherwise fails it as `Handshake`. A server that presents its leaf alone may still be verified where
+the authorities named include the intermediate that issued it, and the same goes for a client.
+
+Under TLS 1.2 the client's handshake fails with the server's. Under TLS 1.3 the client's handshake
+is over before the server has read its certificate, so `connect` answers a connection and the
+refusal arrives as an error at its first read; what the handshake settled, its `version` and
+`protocol`, is still known.
+
+**`peerCertificates()` answers what the peer presented**, each certificate as DER, leaf first, the
+form `avin.crypto.x509` reads: a client reads the server's chain, a server the client's where it
+asked and one was sent. A session the client resumed has, at the server, the client's leaf alone,
+since a session keeps the peer's certificate and not its chain; a resuming client reads the server's
+whole chain again. A `ChoosingTlsServer` asks for what the chosen settings ask, and a
+`ReloadableTlsServer` for what its current settings ask.
 
 #### Keying material and channel binding
 
@@ -5274,6 +5300,18 @@ connection is closed when `take` returns, and a `take` that traps closes it with
 `ahead` first, as [`relay`](#relaying-between-two-connections) does, until both ends are done or the
 server stops.
 
+`Response.upgrade(protocol, take, abandoned)` also gives what is run where the `101` is not sent: of the
+upgrade the server is returned, exactly one of `take` and `abandoned` runs, once, on the thread that ran
+the handler, before the server moves on from the connection. `abandoned` (by default nothing) runs where
+the `101` cannot be written, the client having gone; where the request's body was not read to its end, so
+the bytes after it are not the other protocol's, and the connection is closed; where the body's read
+failed, its error answered instead; and where a header of the `101` cannot be written, before that traps.
+It is where a handler releases what it made for `take`, as a proxy closes the upstream connection it
+opened, which would otherwise stay open until it is collected. A client that goes just before the `101`
+may still have it written, its end not yet known: `take` then runs and finds the connection ended. A
+`101` written while the server stops runs `take` too, whose `isStopping()` says so. A response a
+middleware drops, or a trap loses, before it reaches the server runs neither.
+
 **Upgrades from a client.** `client.upgrade(request)` asks for the request's connection to be switched
 to a protocol its `Upgrade` header names, and answers which of two things the server did:
 
@@ -5299,7 +5337,7 @@ forward(client: Client, upstream: string, r: ServerRequest) -> Response
   val asked = Request(r.method, upstream + r.target, r.headers)
   client.upgrade(asked) match
     Ok(Switched(protocol, answer, stream)) ->
-      var out = Response.upgrade(protocol, u -> _ = u.relay(stream))
+      var out = Response.upgrade(protocol, u -> _ = u.relay(stream), () -> _ = stream.close())
       for (name, value) in answer.headers
         out = out.withHeader(name, value)
       out
@@ -5361,9 +5399,9 @@ Ok(Some(HELLO))
   URL as for an `https` one, since an `Upgrade` is for the next server alone; a proxy that refuses is
   `ProxyRefused`. **Over TLS** the only application protocol offered is `http/1.1`, where the request's
   `tls` offers any: HTTP/2 has no upgrades.
-- **A `stream` no one takes** stays open until it is closed or collected. A `Response.upgrade` whose `101`
-  could not be sent, the client having gone, never runs its `take`, and the stream it would have carried is
-  closed once it is unreachable.
+- **A `stream` no one takes** stays open until it is closed or collected. A proxy that passes it to a
+  `Response.upgrade` closes it in that upgrade's `abandoned`, which runs where the `101` is not sent and
+  `take` will not run.
 
 ### WebSockets
 
