@@ -1964,13 +1964,13 @@ main() -> Result[unit, IoError]
   fs.writeText(table, "id=0042 state=new")?
   val m = fs.mapFileMutable(table)?
   println(s"${m.length} bytes, state ${string.fromUtf8Lossy(m.slice(14, 17))}")
-  m.writeAt(14, Array(byte(int('o')), byte(int('l')), byte(int('d'))))
-  m(6) = byte(int('3'))
+  m.writeAt(14, ['o', 'l', 'd'])
+  m(6) = '3'
   m.flush()?
   m.close()?
   println(fs.readText(table)?)
   val ro = fs.mapFile(table)?
-  println(ro(3) == byte(int('0')))
+  println(ro(3) == '0')
   ro.close()?
   fs.removeDirAll(dir)
 ```

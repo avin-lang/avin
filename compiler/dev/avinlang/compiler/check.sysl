@@ -16411,7 +16411,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
     IntLit(spelling) -> integer_literal(c, e.span, spelling, false, expected)
     Unary(op, operand) -> unary_expr(c, e, op, operand, expected)
     BoolLit(value) -> TExpr(e.span, Bool, BoolConst(value))
-    CharLit(value) -> TExpr(e.span, Char, CharConst(u32(value)))
+    CharLit(value) -> char_literal(c, e.span, value, expected)
     RealLit(value, spelling) -> real_literal(c, e.span, value, spelling, false, expected)
     StringLit(value) -> TExpr(e.span, Str, StrConst(value))
     Interpolate(prefix, chunks, parts, holes) -> interpolate_expr(c, e, prefix, chunks, parts, holes, expected)
@@ -21397,7 +21397,7 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
     var anchor: Option[&Type] = None
     // `a < b` alone, on a type with a method `<` taking one argument, calls it, whatever it yields.
     var first: Option[&TExpr] = None
-    if ops.len() == 1 && ordering_op(ops[0]) && !is_literal(operands[0]) && !is_collection_literal(operands[0])
+    if ops.len() == 1 && ordering_op(ops[0]) && !is_literal(operands[0]) && !(operands[0].kind is CharLit(_)) && !is_collection_literal(operands[0])
         val l = refined_operand(c, check_expr(c, operands[0], None))
         if ordering_method(c, ops[0], l.ty) then return operator_method_call(c, e.span, e.span, operands[0], l, compare_spelling(ops[0]), operands[1], None)
         first = Some(l)
@@ -21405,11 +21405,14 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
     // collection `xs` is. So does a variant's name several types share: `w == Normal`.
     // A real literal waits for another operand's type where one is not a literal, as in `x < 0.5`
     // with `x` a `BigDecimal`; among literals alone it is a real, and `1 < 2.5` compares reals.
+    // A character literal waits too, so it is a byte beside a byte: `'0' <= b <= '9'`.
     var plain = false
+    var not_char = false
     for o in operands
         if !is_number_literal(o) then plain = true
+        if !(o.kind is CharLit(_)) then not_char = true
     for o in operands
-        if is_literal(o) || (plain && is_real_literal(o)) || is_collection_literal(o) || shared_variant_use(c, o) then early.push(None)
+        if is_literal(o) || (plain && is_real_literal(o)) || (not_char && o.kind is CharLit(_)) || is_collection_literal(o) || shared_variant_use(c, o) then early.push(None)
         else
             val t = if early.len() == 0 && first is Some(_) then first.unwrap() else refined_operand(c, check_expr(c, o, None))
             if anchor is None && settled(t.ty) then anchor = Some(t.ty)
@@ -28210,6 +28213,9 @@ private conversion(c: *Checker, at: Span, target: &Type, args: Buf[Argument], wr
             Real -> Some(Real)
             TypeVar(_, _, _) -> Some(Int(64))
             _ -> Some(int_type())
+    // A character literal converted to a byte is the byte of its code, as it is where one is
+    // expected: `byte('0')`; only an ASCII character has one.
+    if arg.kind is CharLit(_) && *target is Byte then want = Some(Byte)
     val x = check_expr(c, arg, want)
     if !settled(x.ty)
         return TExpr(at, if *x.ty is Nothing then Nothing else ErrorType, Convert(x, wrap))
@@ -28268,6 +28274,31 @@ private result_of(c: *Checker, id: usize, at: Span) -> &Type
         return ErrorType
     check_function(c, id)
     c.symbols[id].result.unwrap_or(ErrorType)
+
+// A character literal is a `char`, or, where a `byte` is expected, the byte of its code, which an
+// ASCII character, U+0000 to U+007F, has and no other: `b == '"'` and `'0'..'9'` matching a byte.
+private char_literal(c: *Checker, at: Span, value: char, expected: Option[&Type]) -> &TExpr
+    if expected is Some(t)
+        if *zonk(c, t) is Byte
+            val code = u32(value)
+            if code > 0x7f
+                // A C1 control character is named by its code alone, as it shows as nothing.
+                val shown = if code < 0xa0 then s"U+${code_hex(code)}" else s"'$value' (U+${code_hex(code)})"
+                c.note(unit_of(c), at, s"$shown is not an ASCII character, and a byte holds only ASCII characters, U+0000 to U+007F")
+                return TExpr(at, ErrorType, UnitConst)
+            return TExpr(at, Byte, IntConst(code.to_string()))
+    TExpr(at, Char, CharConst(u32(value)))
+
+/** A character code in upper-case hexadecimal, at least four digits, as `U+` writes it. */
+private code_hex(code: u32) -> string
+    val digits = "0123456789ABCDEF"
+    var out = ""
+    var n = code
+    while n > 0 || out.bytes.len < 4
+        val d = usize(n % 16)
+        out = digits[d..<d + 1] + out
+        n = n / 16
+    out
 
 // An integer literal takes its width from the expected type, or is an `int`. `-` applied directly
 // to a literal is part of it, so the most negative value of each width can be written.

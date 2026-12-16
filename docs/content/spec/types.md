@@ -317,6 +317,53 @@ bitwise operators `&`, `|`, `^` and `~`, and shifts, but no arithmetic. `int(b)`
 (0–255), and `byte(n)` makes one from an integer, trapping when `n` is outside 0–255. An integer
 literal in a `byte` context must be in 0–255: `val mask: byte = 0xf0`.
 
+A character literal of an ASCII character, U+0000 to U+007F, escapes included (`'\n'`, `'\\'`,
+`'\''`, `'\u{7f}'`), is the byte of its code where a `byte` is expected, as an integer literal takes
+its expected type: beside a byte in a comparison or a chain, as a binding, parameter, argument,
+result, field or collection element of type `byte`, as `byte('0')`, and as a literal or range
+pattern matching a byte, in `match` arms and clauses alike. A byte scanner compares its input with
+the characters it looks for:
+
+```text run
+digitValue(b: byte) -> int
+digitValue('0' <= b <= '9') = int(b) - int('0')
+digitValue(_) = -1
+
+kind(b: byte) -> string = b match
+  '"' -> "quote"
+  'a' .. 'z' | 'A' .. 'Z' -> "letter"
+  ' ' | '\t' | '\n' -> "space"
+  _ -> "other"
+
+main()
+  val bytes = "7\"x".bytes
+  println(digitValue(bytes(0))) // 7
+  println(bytes(1) == '"') // true
+  println(kind(bytes(1))) // quote
+  println(kind(bytes(2))) // letter
+  val newline: byte = '\n'
+  println(int(newline)) // 10
+```
+
+```text output
+7
+true
+quote
+letter
+10
+```
+
+- **Only a literal becomes a byte.** A `char` variable or any other `char` expression is never
+  converted: `b == c` with `c: char` is an error, and `byte(c)` does not convert either; a character's
+  code is `int(c)`.
+- **Only an ASCII character has a byte.** A literal of any other character where a byte is expected
+  is an error naming the character and its code: `val b: byte = 'é'` is refused, since a byte holds
+  only ASCII characters.
+- **Elsewhere a character literal is a `char`.** A literal with nothing expecting a byte, `val c =
+  'a'`, a type parameter nothing else decides, or an argument where one overload takes a `char` and
+  another a `byte`, is a `char`: `describe('a')` calls `describe(c: char)` beside `describe(b:
+  byte)`. Overloads that all take a byte at the argument expect one, and the literal is a byte.
+
 ## real and char
 
 `real` arithmetic follows IEEE 754, including NaN and signed zero; comparisons with NaN are false

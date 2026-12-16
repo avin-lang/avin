@@ -16785,6 +16785,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `FromParam`'s own, a second answer that could differ from the first; reading the empty text of `?n=` as
   `None`, which would hide a client's mistake and, for a `string`, a value.
 
+- Settled on the user's delegation 2026-12-16 (built on branch `char-as-byte`; [byte](/spec/types/#byte)):
+  **an ASCII character literal is a `byte` where a byte is expected.** A literal of U+0000 to U+007F,
+  escapes included, takes type `byte` from its expected type as an integer literal does: beside a
+  byte in a comparison or chain (a character literal in a comparison waits for the other operands'
+  type, as a number literal does), as a binding, parameter, argument, result, field or collection
+  element of type `byte`, as `byte('0')`, and as a literal or range pattern matching a byte, in
+  clauses too. Any other character there is an error naming it and its code. A `char` variable or
+  other expression is never converted, and `byte(c)` stays refused. Where overloads differ at the
+  argument (one `char`, one `byte`, or a type parameter), nothing expects a byte and the literal is a
+  `char`, so adding a `byte` overload beside a `char` one changes no call; overloads that all take a
+  byte there expect one. Why: every byte scanner (HTTP, forms, multipart, SMTP, TOML, mail) wrote
+  `b == byte(int('"'))` or `char(b) == '"'`, and a match on a byte could only spell codes, `34`,
+  against the style rule that codes are written as characters. Rejected: a `b'x'` byte literal, a
+  second spelling of the same thing a context already decides, as `[1, 2]` and `0xf0` need no
+  suffix; an implicit `char` to `byte` conversion of every expression, which loses data on any
+  non-ASCII character and blurs the text/binary line the two types draw; doing nothing, which keeps
+  the wrapping in every scanner. Review with the user: whether an overload set of `byte` and
+  `string` alone (no `char`) should take the literal as a byte; today `f('a')` there finds no
+  overload, as the literal is checked on its own where the overloads disagree.
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is
