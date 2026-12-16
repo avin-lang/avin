@@ -86,6 +86,64 @@ error: the Sysl binding `digitCount` does not match `avintest.digits.digit_count
 A new release of a Sysl package, a different commit, or a change to the sources of one named by
 directory builds the shims again; nothing else about it does.
 
+## Associated functions
+
+A binding may name a Sysl type's **associated function**, one declared in the type's body without a
+receiver, by its module, the type and its name, as Sysl code importing the type would call it:
+
+```text
+@sysl("sh.sysl.ui.DockArrangement")
+data DockArrangement(text: string)
+
+@sysl("sh.sysl.ui.DockTextError")
+data DockTextError(line: long, message: string)
+
+@sysl("sh.sysl.ui.DockArrangement.parse")
+private parseArrangement(text: string) -> Result[DockArrangement, DockTextError]
+```
+
+- **It is a binding like any other**: a top-level function without a body, whose parameters and
+  result are boundary types. The type may be one a [mirror](#mirrors) or a [handle](#handles) is
+  on, or neither, and the function may answer either, an `Option` or `Result` of one, or anything
+  else a binding answers.
+- **A target names a type where its last part but one begins with a capital letter**, as a type's
+  name does and a Sysl module's never does: `sh.sysl.ui.DockArrangement.parse` is the function
+  `parse` of the type `DockArrangement` in `sh.sysl.ui`.
+- **A generic type's associated function is named without type arguments** and bound by a
+  [generic binding](#generics), whose type parameters Sysl infers at each instance the program
+  calls:
+
+  ```text
+  @sysl("avintest.statics.Cell.of")
+  cellOf[T: Boundary](v: T) -> Cell[T]
+  ```
+
+  A target naming an instance, `avintest.statics.Cell[int].of`, is refused.
+- **A mirror or a handle does not bind one as a `static` member**: a static member belongs to a
+  trait, and a type keeps what is its own in its companion object. The companion reads the binding
+  on the type's name:
+
+  ```text
+  object DockArrangement
+    parse(text: string) -> Result[DockArrangement, DockTextError] = parseArrangement(text)
+
+  DockArrangement.parse("left | right")
+  ```
+
+  A `static` member without a body in a handle's class or a mirror's `impl` is refused, naming the
+  top-level spelling:
+
+  ```text
+  error: `parse` is static, which only a trait's member and its implementations are, so a Sysl mirror binds none: bind the Sysl type's associated function at the top level by its module, type and name, as in `@sysl("sh.sysl.ui.DockArrangement.<function>")`, and give the type's companion object a member calling it to read it on the type's name
+  ```
+
+Sysl checks the binding as it checks any other, and reports a type the module does not declare, a
+function the type does not have and a method of the type's values at the binding, in its words:
+
+```text
+error: the Sysl binding `steps` does not match `avintest.statics.Spot.steps`: 'steps' is an instance method of 'Spot' — call it on a value, not the type: a method of a Sysl value is bound in an `impl` of its mirror or in its handle's class
+```
+
 ## Arguments passed by name
 
 A binding passes its arguments by position: its first parameter is the Sysl function's first, and
