@@ -948,7 +948,7 @@ Settled by the user on 2026-11-04:
   characters has a list broken one item per line, a call's or a literal's items two columns in and
   a parameter list's four, the closing bracket on its own line; a list the source wrote one item
   per line stays so, except that a broken sequence or set literal of short, simple items is filled
-  as many to a line as fit, and so is a call's or tuple's list of short literals too long for its line (Proposed, under [Proposed](#proposed)); a binding's value with no list to break is broken before its loosest operators
+  as many to a line as fit, and so is a call's or tuple's list of short literals too long for its line (settled 2026-12-16, branch `fmt-pack-literals`); a binding's value with no list to break is broken before its loosest operators
   as continuation lines, though only after the last `then`, `elif` or `else` of a one-line `if`
   (a line after an `if`'s test is its block, so a test and an earlier branch stay whole). No trailing commas are added. The formatter keeps every token and
   refuses a file that does not parse; its result parses to the same syntax tree.
@@ -8774,7 +8774,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   for one changed entry, and no gain for numbers of one width). Review with the user: the 32-
   character limit, and whether a short list deliberately written one per line should stay so.
 
-- Proposed (built on branch `fmt-pack-literals`): **`avin fmt` also fills a call's arguments, or a
+- Settled on the user's delegation 2026-12-16 (built on branch `fmt-pack-literals`): **`avin fmt` also fills a call's arguments, or a
   tuple's items, when they are all short literals and too long for the line.** Parentheses whose
   every item is a number, a character, a plain string, `true` or `false` (a sign against a number
   included, no item wider than 32 characters) and whose line is past 120 characters are broken
@@ -16882,7 +16882,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   error), and wrapping only `&&`/`||` tests (a long comparison or sum breaks the same way, by the same
   rule as a binding's value).
 
-- Proposed 2026-12-16 (branch `x509-issued`, asked for by turbine's ACME tests): **`avin.crypto.x509`
+- Settled on the user's delegation 2026-12-16 (branch `x509-issued`, asked for by turbine's ACME tests): **`avin.crypto.x509`
   issues certificates from a private authority:** `selfSigned(..., isCa = false, extensions)` makes a
   root with `isCa`, and `issued(subjectKey: PublicKey, names, issuer: Certificate, issuerKey: PrivateKey,
   validFor = 90.days, notBefore = now() - 1.hours, isCa = false, extensions = [])` and its overload
