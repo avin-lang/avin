@@ -2767,7 +2767,7 @@ their words are reserved.
   application writes; this layer only has to reach syslui. Alternatives weighed: a generic signal
   class (Avin binds a handle at one instance); wrapping every binding in a private one (no name to
   change yet). Built on `ui-binding`.
-- Settled on the user's delegation 2026-11-05 (built on branch `ui-binding`): **`run` is `blocking`, and no ui callback is `@threaded`** ([User interfaces](/spec/ui/#the-application)).
+- Settled on the user's delegation 2026-11-05 (built on branch `ui-binding`): **`run` is `blocking`, and no ui callback is `@threaded`** ([User interfaces](/spec/ui/#threads)).
   The frame loop waits for events for most of its life, so the thread is safe for the collector
   meanwhile, and syslui-sdl calls the tree, the ground and every control's callback on the thread
   that called `run`. Alternatives weighed: an unmarked `run`, which would hold up every other
