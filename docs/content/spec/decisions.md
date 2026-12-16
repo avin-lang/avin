@@ -16056,7 +16056,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
-- Proposed 2026-12-15 (built on branch `answer-before-drain`;
+- Settled on the user's delegation 2026-12-15 (built on branch `answer-before-drain`;
   [streamed bodies](/spec/system-library/#http-server)): **the HTTP server answers before it drains an
   unread request body.** The server read and dropped what was left of a body the handler had not read
   (up to 64 KiB, each wait under `readTimeout`) before it wrote the handler's response, so a client that
