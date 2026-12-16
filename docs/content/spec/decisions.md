@@ -16985,6 +16985,31 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   argument's). Review with the user: whether a later need for the value outside the impl (a trait
   declaring one) should make it a member.
 
+- Settled on the user's delegation 2026-12-16 (built on branch `type-identity`; [which
+  instance](/spec/derivation/#which-instance-typeof)): **a derive template tells which type instance
+  it derives for with `Shaped`'s `static typeOf() -> FieldType`, and a shape names its module,
+  `TypeShape.moduleName`.** `typeOf` is the instance's full type as data: name, module and type
+  arguments, each resolved to the instance's own, recursively. `FieldType.qualifiedText()` spells it
+  with modules (`app.Box[avin.Option[int]]`). It closes the gap `dev.avinlang.json`'s derived JSON
+  schema met: the shape is one per generic type and carried no module, so `Box[int]`/`Box[string]`
+  and `a.Item`/`b.Item` all read `Box`/`Item`, and a schema ending recursion by name merged them (the
+  chapter's own schema example did; it now keeps `typeOf`s).
+  *Identity*: a `FieldType` is data, so `==` and the hash are structural and it keys a `Set` or a
+  `Map` of types met; a union is one description whatever its members' order. *Cost*: the compiler
+  makes each instance's description at compile time as read-only data, equal ones one object (its
+  vectors too, which no other compile-time vector is: a description answers the same value every
+  time), so `typeOf()` is an address. Built by the core library's private intrinsic `type_of[A]`,
+  which lowering expands for each instance after substituting its type arguments; a type of more than
+  1056 arguments (a vector two levels deep) traps where it is asked for, a limit no test reaches:
+  checking a tuple type that wide takes hours already (400 items: about 4 minutes).
+  Rejected: *a dedicated `TypeId` with interned identity* (a second description of a type beside
+  `FieldType`, which the field shapes already use, and a key a template could not read the arguments
+  of; structural equality on read-only data is cheap enough for a visited set); *a public
+  `typeOf[A]()` for any type* (more than templates need, and it would make every type's spelling
+  part of the API); *the name per instance on `TypeShape`* (the shape is one constant per type,
+  which every instance's code reads). Review with the user: whether `typeOf` should also be on
+  a hand-written generic impl, which today has no `Shaped` bound to reach it.
+
 - Settled on the user's delegation 2026-12-16 (designed on branch `foreign-view`; built in the items
   under *Size* below; [Sysl bindings](/spec/sysl-bindings/)): **an Avin class may implement a Sysl trait, through a `@sysl` trait the shim backs with a generated
   Sysl adapter; and a handle Sysl only lends for one call is a *lent* handle.** The question came from a
