@@ -16940,6 +16940,145 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   argument's). Review with the user: whether a later need for the value outside the impl (a trait
   declaring one) should make it a member.
 
+- **Proposed 2026-12-16 (branch `foreign-view`, design only; [Sysl bindings](/spec/sysl-bindings/)):
+  an Avin class may implement a Sysl trait, through a `@sysl` trait the shim backs with a generated
+  Sysl adapter; and a handle Sysl only lends for one call is a *lent* handle.** The question came from a
+  program wanting syslui's `View` drawn by Avin code: a custom view with a typed canvas and typed
+  input. Today that is not possible, and a prototype worked around it by sending each frame as a
+  vector of `(int, int, int, int, int, string)` drawing commands (colour `-1`/`-2` for clip and
+  unclip) to a hand-written Sysl `impl View`, and each event back as `send("key"|"down"|…, int, int,
+  string)`.
+
+  *What bindings do today*, probed with avin 0.0.66 against a Sysl package declaring `trait Pen`
+  (`dot(*self, x: int)`), `trait Shape` (`area(&self) -> int`, `draw(&self, p: *Pen)`) and functions
+  taking closures over them:
+  - Calling Sysl, holding a Sysl trait object as a [trait handle](/spec/sysl-bindings/#handles-on-traits)
+    and passing it back, and passing Avin closures that Sysl keeps and calls later all work (`square(3)`,
+    `render(s)`, a stored callback).
+  - **An Avin class cannot implement a Sysl trait.** `class Box(n: int) : Shape` over the handle
+    `Shape` is refused: ``error: `Shape` is final; declare it `open` or `abstract` to extend it``,
+    then ``error: expected Shape, found Box`` where it is passed. Declaring the handle as a trait is
+    refused: ``error: a Sysl handle is final, so it cannot be `trait` ``.
+  - **A callback cannot be handed a handle Sysl only lends.** For `with_pen(f: &Fn(*Pen) -> unit)`,
+    the shape of syslui's `paint(&self, c: *Canvas, r: Rect)`: ``error: the Sysl handle `Pen` does not
+    match `avintest.pen.Pen`: cannot assign *Pen to field 'r' of type &mirror_1 (aka &Pen)`` and
+    ``error: the Sysl binding `withPen` does not match `avintest.pen.with_pen`: a closure borrows what
+    it is handed for the call, and this one keeps its parameter 'q0' (it is passed to 'call_1_0',
+    which keeps it) … 'Fn(@keeps *Pen) -> unit'``. A counted `&Pen` fails the same way unless the
+    Sysl closure type says `@keeps &Pen`; with it the call works. The chapter says a callback's
+    parameter may be "any boundary type, a handle included", with no word of `@keeps`: a handle
+    parameter reaches only a closure that lets Avin keep it.
+  - So no closure-record adapter (a Sysl `struct Custom` whose `paint` calls a stored `&Fn(*Canvas,
+    Rect)`) can be bound either: its closure takes the lent canvas.
+
+  *The decision, in two parts that build in order.*
+
+  **1. Lent handles.** A handle a callback (or, below, an Avin method Sysl calls) is given by a
+  pointer, `*T`, or by a counted reference its closure type does not `@keeps`, is **lent**: the shim
+  makes the handle's object with the pointer (or the borrowed reference) in its word and a mark that
+  it is lent, runs the function, and empties the word when the call returns, before Sysl's frame
+  goes. Inside the call it is every other handle: its bound methods, passed back into Sysl as a
+  parameter (as `*T`, `&T`, or a copy where the type allows one; a `&T` parameter Sysl keeps
+  is refused at the binding, since there is no counted reference to share), owner-checked. Kept
+  past the call, any use stops the program: ``avin: trap: `Canvas` was lent for a call that has
+  returned at main.avin:…``. Its finalizer gives nothing back. A `@keeps &T` parameter stays a
+  counted handle, as today. Why: Sysl's own borrow rule is the truth about the pointer's life, and the
+  shim already brackets every callback; one store after the call is the whole cost of the check, plus
+  one small object per lent parameter per call. Alternatives: copying the value (a trait object has
+  none to copy, and a canvas is state); refusing as today (no Sysl draw/visit API is reachable);
+  counting `*T` into a fresh reference (Sysl cannot make a counted reference of a borrowed pointer,
+  and it would outlive the frame).
+
+  **2. `@sysl` traits.** A Sysl trait an Avin class should implement is declared as an Avin `trait`
+  with `@sysl`, not as a `class` handle:
+
+  ```text
+  @sysl("sh.sysl.ui.View")
+  trait View
+    measure(c: Canvas, avail: Size) -> Size
+    paint(c: Canvas, r: Rect)
+    stillUp() -> bool
+    padding(n: int) -> View
+    onTap(f: () -> unit) -> View
+
+  class Clock(val face: Signal[long]) : View
+    override measure(c: Canvas, avail: Size) -> Size = Size(avail.w, 120)
+    override paint(c: Canvas, r: Rect)
+      c.fill(r, 0x10151E, radius = 8)
+      c.text(r, s"${face.get()}")
+      if c.tapped(r) then c.takeFocus(clockId)
+
+  row([text("time"), Clock(face).padding(8)])
+  ```
+
+  - **Each method without a body is bound to the Sysl trait's member** of the same words in
+    snake_case (or its own `@sysl("name")`), as a handle's are. One Sysl declares without a default
+    (`measure`, `paint`) is abstract in Avin: every class implementing the trait implements it. One
+    with a Sysl default (`still_up`, `padding`) is callable on every `View`, and a class may
+    `override` it. A method with a body is an ordinary Avin trait method, Avin's only. Sysl checks,
+    in the shim, that every abstract member is declared and that each declared one fits.
+  - **Sysl-made values are a hidden class implementing the trait**, the handle the `class` form makes
+    today: `text("hi")` answers one, and its members, all of them, run in Sysl. `close()` is a member
+    of every `@sysl` trait; on a Sysl-made value it gives the reference back, on an Avin object it does
+    nothing. The `class` form stays, for a Sysl trait Avin only holds and never implements.
+  - **An Avin object crossing into Sysl is wrapped in an adapter the shim generates**, one Sysl struct
+    per bound trait that some class implements: `struct Avin_View { root: … }` with `impl View for
+    Avin_View`, whose every abstract member, and every member some implementing class overrides, calls
+    the program's C-convention entry for that member (as a callback's is), which dispatches through the
+    Avin object's own method table. A member no Avin class overrides is left out of the impl, so Sysl's
+    default runs. The adapter is boxed as Sysl's `&View`; where Sysl asks for `*View`, the box made for
+    the call is lent. Sysl's check of `impl View for Avin_View` is what makes a binding that does not
+    fit fail, in Sysl's words, mapped to the trait or the implementing method.
+  - **An adapter coming back out of Sysl is the Avin object it wraps**, not a new handle: `Clock(face)
+    .padding(8)` crosses as an adapter, and a `children_of` answering it answers the `Clock`. The shim
+    tells an adapter from any other `&View` by its method table, which it compares with its own impl's.
+    Whether Sysl exposes a trait object's table word to a shim is the one open Sysl question; without
+    it, a returning adapter is a handle that calls Avin through Sysl, correct but with identity lost.
+    Probe it before building, and report to the sysl session if it is missing.
+  - **Ownership.** The adapter holds a collector root on the Avin object, made when it is wrapped and
+    given back by the adapter's destructor when Sysl drops its last reference, as a callback's closure
+    holds its function. Sysl owns the adapter's life; the collector owns the object's. A cycle through
+    Sysl (an Avin view holding the `View` handle of a tree that holds its own adapter) is not
+    collected, as the same cycle through a callback is not; `close()` on the handle breaks it.
+    Each crossing makes its own adapter; the same object passed twice is held twice.
+  - **Threads.** An implemented member is a callback: it belongs to the code that made the adapter,
+    the owner recorded in the adapter, and a call from any other code stops the program before the
+    method runs, as an unmarked callback does. syslui calls `measure` and `paint` from `run`, a
+    blocking binding on the thread that built the tree, so the existing rule for a callback inside a
+    blocking call (the thread made running for the call) covers them. No `@threaded` form is proposed:
+    a trait Sysl calls from its own threads is not met yet.
+  - **Traps and calls nest** as a callback's do: a trap in `paint` is reported at its place in the
+    Avin method; a member may call bindings, `Canvas`'s included.
+
+  *What `packages/ui` exposes on top*: `View` becomes `@sysl("sh.sysl.ui.View") trait View` (source
+  compatible: no program could construct a `View`); `Canvas` a lent trait handle with the drawing and
+  input members a custom view needs — `fill`, `stroke`, `text`, `clip`/`unclip`, `ink`/`unink`,
+  `textSize`, `textAt`/`textX`, `fontSize`, `theme`, `hovered`, `pressed`, `tapped`, `tapPoint`,
+  `wheel`, `drag`, `pointer`, `held`, `modifiers`, `keys`, `focus`/`takeFocus`, `cursor`,
+  `drawImage`, `hit`; mirrors `Rect`, `Size`, `Press`, `Modifiers`, `PointerButton`, `Cursor`,
+  `Theme`. Input stays syslui's own model: a view reads the frame's input from the canvas while it
+  paints, so there is no separate event stream to type, and focus is taken when a tap or key asks
+  for it rather than on every frame. The window's ground, size and font are `app`'s parameters
+  already.
+
+  *Rejected:* a per-trait hand-written Sysl adapter of closures in each package (one Sysl file per
+  trait, written by hand for what the shim can generate, and it still needs lent handles); the
+  prototype's command batch (untyped, no measurement during layout, a copy of every frame, no access
+  to theme or input); making `@sysl class` handles on traits open to extension (a class is final, and
+  its objects are handles, not Avin objects with their own fields; extension would make every handle
+  check whether it is an adapter); a ui-only "custom view" binding (the same mechanism serves every
+  Sysl trait a package wants implemented: a codec's sink, a parser's visitor, a log target).
+
+  *Size*, in agent-sized items, in order: (a) lent handles for callback parameters, struct and trait,
+  with the `@keeps` refusal replaced by lending — one Opus agent; (b) `@sysl trait` in the checker: bound
+  and abstract members, the hidden Sysl-made class, `close()`, subtyping, the `class` form kept — one Opus
+  agent; (c) the shim's adapter: struct, impl, entries per member, root and destructor, owner, wrap in,
+  lent box for `*Trait`, unwrap out (after the Sysl probe) — one Opus agent; (d) `packages/ui`: `View`
+  as a `@sysl trait`, `Canvas` and its mirrors, a custom-view example and a headless test through
+  syslui's recording canvas — one agent. Generic `@sysl` traits (`Thing[T]` instances) are a later
+  item. Review with the user: the `@sysl trait` spelling beside the `class` form, and cross-boundary
+  cycles being left to `close()`.
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is
