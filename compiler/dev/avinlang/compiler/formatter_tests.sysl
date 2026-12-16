@@ -577,9 +577,10 @@ fmt_keeps_if_tests_whole()
     assert_eq(reflowed(branch), branch)
     val chain = s"main()\n  val whole = if a == b then 1 elif ${name}1 + ${name}2 + ${name}3 > ${name}4 + 2 then 2 else 3\n  println(whole)\n"
     assert_eq(reflowed(chain), chain)
-    // A `while` test and a statement `if` are headers with blocks and are left as they are.
+    // A `while` header's test takes no continuation lines: it is broken only inside parentheses
+    // (`fmt_breaks_a_long_test_in_parentheses`).
     val header = s"main()\n  while ${name}1 > 0 && ${name}2 > 0 && ${name}3 > 0 && ${name}4 > 0\n    step()\n"
-    assert_eq(reflowed(header), header)
+    assert_eq(reflowed(header), s"main()\n  while (${name}1 > 0\n      && ${name}2 > 0\n      && ${name}3 > 0\n      && ${name}4 > 0)\n    step()\n")
 
 @test("fmt: a long one-line `if` breaks only in its last branch, so operators before the `if` keep their line")
 fmt_breaks_an_if_in_its_last_branch()
@@ -590,6 +591,97 @@ fmt_breaks_an_if_in_its_last_branch()
     assert_eq(reflowed(nested), s"main()\n  val x = if a then b else if c && d then e else ${name}1\n    + ${name}2\n    + ${name}3\n    + ${name}4\n  println(x)\n")
     val after = s"main()\n  val y = ${name}1 * 2 + ${name}2 * 3 + ${name}3 * 4 + if a && b then 1 else 2\n  println(y)\n"
     assert_eq(reflowed(after), after)
+
+// A chain of `&&` tests, each a short call, 123 columns at two in.
+private val Chain = chain_of("&&")
+
+private chain_of(op: string) -> string =
+    s"n == 4 $op byteIs(s, start, 'n') $op byteIs(s, start + 1, 'u') $op byteIs(s, start + 2, 'l') $op byteIs(s, start + 3, 'l')"
+
+// `chain_of(op)` broken before each `op`, its continuation lines at `col` columns.
+private chain_broken_by(op: string, col: usize) -> string
+    val pad = " ".repeat(col)
+    s"n == 4\n$pad$op byteIs(s, start, 'n')\n$pad$op byteIs(s, start + 1, 'u')\n$pad$op byteIs(s, start + 2, 'l')\n$pad$op byteIs(s, start + 3, 'l')"
+
+private chain_broken(col: usize) -> string = chain_broken_by("&&", col)
+
+// The text laid out afresh, the same when laid out again, and parsed to the same tree as before.
+private reflowed_stable(text: string) -> string
+    val once = reflowed(text)
+    assert_eq(reflowed(once), once)
+    assert_eq(formatted(once), once)
+    once
+
+@test("fmt: a binding's long `&&` chain breaks before each `&&`, and no short call's arguments are split")
+fmt_breaks_a_long_chain_before_its_operators()
+    val src = s"main()\n  val ok = $Chain\n  println(ok)\n"
+    assert_eq(reflowed_stable(src), s"main()\n  val ok = ${chain_broken(4)}\n  println(ok)\n")
+    // `var`, `return` and a `given` go on as a `val` does.
+    assert_eq(reflowed_stable(s"main()\n  var ok = $Chain\n  ok\n"), s"main()\n  var ok = ${chain_broken(4)}\n  ok\n")
+    assert_eq(reflowed_stable(s"f() -> bool\n  return $Chain\n"), s"f() -> bool\n  return ${chain_broken(4)}\n")
+    // An `||` chain breaks the same way.
+    val ors = chain_of("||")
+    assert_eq(reflowed_stable(s"main()\n  val ok = $ors\n  println(ok)\n"), s"main()\n  val ok = ${chain_broken_by("||", 4)}\n  println(ok)\n")
+
+@test("fmt: a chain mixing `&&` and `||` breaks before its `||`s only, each `&&` run kept on its line")
+fmt_breaks_a_mixed_chain_at_its_loosest()
+    val a = "firstCondition(x) && secondCondition(y)"
+    val b = "thirdCondition(x) && fourthCondition(y)"
+    val c = "fifthCondition(x) && sixthCondition(y)"
+    val src = s"main()\n  val ok = $a || $b || $c\n  println(ok)\n"
+    assert_eq(reflowed_stable(src), s"main()\n  val ok = $a\n    || $b\n    || $c\n  println(ok)\n")
+    // `&&` binds tighter than `||` written first too: the `||` is still the one broken before.
+    val first = s"main()\n  val ok = $a && $b || $c\n  println(ok)\n"
+    assert_eq(reflowed_stable(first), s"main()\n  val ok = $a && $b\n    || $c\n  println(ok)\n")
+
+@test("fmt: an operand too long for its line alone is the only one whose arguments are split")
+fmt_breaks_a_long_operand_inside()
+    val arg = "aVeryLongArgumentNameNumber"
+    val call = s"compute(${arg}1, ${arg}2, ${arg}3, ${arg}4)"
+    val src = s"main()\n  val ok = ready(x) && $call && done(y)\n  println(ok)\n"
+    assert_eq(reflowed_stable(src), s"main()\n  val ok = ready(x)\n    && compute(\n      ${arg}1,\n      ${arg}2,\n      ${arg}3,\n      ${arg}4\n    )\n    && done(y)\n  println(ok)\n")
+
+@test("fmt: a chain that fits its line is left on it, and a short test gets no parentheses")
+fmt_leaves_a_chain_that_fits()
+    val ok = "main()\n  val ok = n == 4 && byteIs(s, start, 'n') && byteIs(s, start + 1, 'u')\n  println(ok)\n"
+    assert_eq(reflowed_stable(ok), ok)
+    val test = "main()\n  if n == 4 && byteIs(s, start, 'n') && byteIs(s, start + 1, 'u')\n    found()\n"
+    assert_eq(reflowed_stable(test), test)
+    // Exactly 120 columns stays; 121 breaks.
+    val name = "x".repeat(120 - "  val ok = a && ".bytes.len)
+    val full = s"main()\n  val ok = a && $name\n  f()\n"
+    assert_eq(reflowed_stable(full), full)
+    assert_eq(reflowed_stable(s"main()\n  val ok = a && ${name}y\n  f()\n"), s"main()\n  val ok = a\n    && ${name}y\n  f()\n")
+
+@test("fmt: a long `if`, `elif` or `while` test goes in parentheses and breaks before its `&&`s inside them, four columns in")
+fmt_breaks_a_long_test_in_parentheses()
+    val broken = s"(${chain_broken(6)})"
+    assert_eq(reflowed_stable(s"main()\n  if $Chain\n    found()\n"), s"main()\n  if $broken\n    found()\n")
+    // An already parenthesised test keeps its one pair.
+    assert_eq(reflowed_stable(s"main()\n  if ($Chain)\n    found()\n"), s"main()\n  if $broken\n    found()\n")
+    val branch = s"main()\n  if a\n    first()\n  elif $Chain\n    found()\n  else\n    other()\n"
+    assert_eq(reflowed_stable(branch), s"main()\n  if a\n    first()\n  elif (${chain_broken(6)})\n    found()\n  else\n    other()\n")
+    assert_eq(reflowed_stable(s"main()\n  while $Chain\n    step()\n"), s"main()\n  while (${chain_broken(6)})\n    step()\n")
+    // Parentheses around only part of the test are not the test's: the whole test is wrapped.
+    val part = "(n == 4 || n == 5) && byteIs(s, start, 'n') && byteIs(s, start + 1, 'u') && byteIs(s, start + 2, 'l') && byteIs(s, k, 'l')"
+    assert_eq(reflowed_stable(s"main()\n  if $part\n    found()\n"), "main()\n  if ((n == 4 || n == 5)\n      && byteIs(s, start, 'n')\n      && byteIs(s, start + 1, 'u')\n      && byteIs(s, start + 2, 'l')\n      && byteIs(s, k, 'l'))\n    found()\n")
+    // An `||` test, and a mixed one breaking before its `||`s.
+    assert_eq(reflowed_stable(s"main()\n  if ${chain_of("||")}\n    found()\n"), s"main()\n  if (${chain_broken_by("||", 6)})\n    found()\n")
+    val mixed = "firstCondition(x) && secondCondition(y) || thirdCondition(x) && fourthCondition(y) || fifthCondition(x) && sixth(y)"
+    assert_eq(reflowed_stable(s"main()\n  while $mixed\n    step()\n"), "main()\n  while (firstCondition(x) && secondCondition(y)\n      || thirdCondition(x) && fourthCondition(y)\n      || fifthCondition(x) && sixth(y))\n    step()\n")
+    // A comment after the test stays after the closing parenthesis.
+    assert_eq(reflowed_stable(s"main()\n  if $Chain // null\n    found()\n"), s"main()\n  if $broken // null\n    found()\n")
+    // A one-line `if … then` is not a header: its test gets no parentheses.
+    assert(!reflowed(s"main()\n  if $Chain then found()\n").contains("if ("))
+
+@test("fmt: chains and tests inside a lambda's block break as they do anywhere")
+fmt_breaks_chains_in_a_lambda_body()
+    val src = s"main()\n  xs.each(x ->\n    val ok = $Chain\n    if $Chain\n      found()\n    println(ok))\n"
+    assert_eq(reflowed_stable(src), s"main()\n  xs.each(x ->\n    val ok = ${chain_broken(6)}\n    if (${chain_broken(8)})\n      found()\n    println(ok))\n")
+    // A test written over lines that fits one is joined, its block still a step under the `if`.
+    val joined = "main()\n  xs.each(x ->\n    if (a\n            && b)\n      found()\n    println(x))\n"
+    assert_eq(formatted(joined), "main()\n  xs.each(x ->\n    if (a && b)\n      found()\n    println(x))\n")
+    assert_eq(formatted("main()\n  if (a\n      && b)\n    found()\n"), "main()\n  if (a && b)\n    found()\n")
 
 @test("fmt: a comment inside brackets keeps the lines it is on")
 fmt_comment_in_brackets()
