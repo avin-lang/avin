@@ -515,10 +515,13 @@ fromResult(@sendable answer: (ServerRequest) -> Result[Response, ToResponse]) ->
 // limit it gives there rather than `maxBodyBytes`; an `Expect: 100-continue` is answered `100
 // Continue` at its first read, so a handler that answers without reading tells the client not to
 // send it. A body whose read failed, over its limit, malformed or too slow, is answered by the
-// server as a buffered one would be, the handler's response not sent. Once the handler is done, a
-// body left unread is read and dropped where at most 64 KiB of it is left and the response is not
-// streamed; otherwise, or where the client was never told to continue, the connection is closed after
-// the response, so no byte of the body is read as a request.
+// server as a buffered one would be, the handler's response not sent. A response to a body left
+// unread is sent before any more of the body is read, so a client that waits for it is answered at
+// once. It keeps the connection where the body is chunked or at most 64 KiB of its length is left, and
+// the client was not waiting for a `100 Continue`; the rest is then read and dropped, up to 64 KiB
+// and under `readTimeout`, and the next request is read after it. Otherwise, or where the drain falls
+// short, the connection is closed after the response, gently so the response is not lost to a reset,
+// and no byte of the body is read as a request.
 //
 // Each TLS handshake takes the settings `tls` holds as it begins, so a `ReloadableTlsServer`
 // reloaded while the server runs changes the certificate the connections accepted after it present
@@ -1149,11 +1152,11 @@ private converse(
       landed(flight, watch, 101)
       upgradedOut(stream, server, response, upgrade, input.rest(), s, marks)
       return true
-    // Whether the body has been read to its end, so what follows on the connection is a request.
-    val whole = source match
-      None -> true
-      Some(b) -> if response.streamed.isDefined then b.ended else b.drained(drainBytes)
-    val keep = whole && keepsAlive(request) && !server.isStopping() && !asksToClose(response.headers)
+    // The answer is written before an unread body is drained, so a client that waits for it before
+    // sending the rest is not kept waiting. It keeps the connection only where what is left of the
+    // body may be drained after it; where the drain then falls short, the connection is closed.
+    val drainable = source.forall(b -> b.drainable(drainBytes))
+    val keep = drainable && keepsAlive(request) && !server.isStopping() && !asksToClose(response.headers)
     val headOnly = request.method == "HEAD"
     val kept = response.streamed match
       None -> written(stream, headOnly, response, keep, request.version, s.writeTimeout, dated(s)) && keep
@@ -1179,10 +1182,12 @@ private converse(
             landed(flight, watch, response.status)
             return false
     landed(flight, watch, response.status)
-    if !kept
+    // What follows on a kept connection is the next request once the body, where the handler left
+    // some unread, is read and dropped to its end.
+    if !kept || !source.forall(b -> b.drained(drainBytes))
       // A body left unread is still arriving; the connection is shut gently, so the answer is not
       // lost to a reset.
-      if !whole && source.forall(b -> b.refusal.isEmpty) then lingered(stream)
+      if source.exists(b -> !b.ended) then lingered(stream)
       return true
   true
 

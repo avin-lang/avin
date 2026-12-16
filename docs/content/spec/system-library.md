@@ -5186,10 +5186,17 @@ body fits: a handler that answers without reading never tells the client to send
 fails (over the limit, a malformed chunk, a wait too long, the client gone) fails every read after
 it, and once the handler returns **the server answers the failure itself, `413`, `400`, `431` or
 `408` as for a buffered body, in place of the handler's response**, or closes the connection
-unanswered where the client went. A body left unread when the handler returns is read and dropped
-where at most 64 KiB of it is left, so the connection carries the next request; one longer, one
-whose client was never told to continue, or one under a streamed response is not, and the
-connection is closed after the response, so no byte of a body is ever read as a request. A request
+unanswered where the client went. **A body left unread when the handler returns does not hold up
+the response**: the response, buffered or streamed, is sent first, so a client that sends one piece
+and waits for an answer (a `401` or `413` on an upload route) has it at once. Where the body is
+chunked, or at most 64 KiB of its announced length is left, the response keeps the connection and
+the rest is read and dropped after it, at most 64 KiB more and each wait under `readTimeout`, so the
+connection carries the next request; where that falls short (the body runs past 64 KiB, breaks off
+or stalls), the connection is closed. A body with more than 64 KiB of its length left, or whose
+client was never told to continue, is not read: the response says `Connection: close`. Either way a
+connection closed over an unread body is shut gently, what the client still sends read and dropped
+for half a second, so the response is not lost to a reset, and no byte of a body is ever read as a
+request. A request
 made without a server, or one `streamsBody` did not take, has a `bodyReader` over its buffered body, so a
 handler written for a stream serves both. A `BodyReader` is a `Readiness` too, so `body.readable()` is an
 arm of a `select`, and a handler waits for more of the body beside other things. Such a wait is bounded by

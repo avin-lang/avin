@@ -16056,7 +16056,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
-- Proposed 2026-12-15 (branch `peer-certificates`;
+- Settled on the user's delegation 2026-12-15 (built on branch `peer-certificates`;
   [client certificates](/spec/system-library/#client-certificates)): **a TLS connection answers its
   peer's certificates by `peerCertificates()`, and a server asks for client certificates by
   `requestClientCertificates(trusted, required)`.**
@@ -16070,6 +16070,39 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   replaces what it presented. *No `peerCertificate() -> Certificate` convenience*: it would mix x509's
   errors with I/O's in one answer, and `certificateFromDer(chain(0))` is one call. *The trusted
   authorities for clients are only those named*, never the machine's store.
+
+- Settled on the user's delegation 2026-12-15 (built on branch `answer-before-drain`;
+  [streamed bodies](/spec/system-library/#http-server)): **the HTTP server answers before it drains an
+  unread request body.** The server read and dropped what was left of a body the handler had not read
+  (up to 64 KiB, each wait under `readTimeout`) before it wrote the handler's response, so a client that
+  sends one piece of an upload and waits for an answer (a `401`, `413` or `422` on an upload route, a
+  client on a slow link, a test that sends a chunk and reads) heard nothing until it had sent 64 KiB more
+  or `readTimeout` passed.
+  *The response is written first; whether it keeps the connection is decided before it, from what is known
+  then*: the body has ended, or it has not failed, its client is not waiting for a `100 Continue` it will
+  not get, and it is chunked or has at most 64 KiB of its announced length left (`BodySource.drainable`).
+  Such a response keeps the connection, and the body is then drained under the same limits as before; a
+  drain that falls short (a chunked body past 64 KiB, one that breaks off or stalls) closes the connection
+  with the existing linger, so the response already sent is not lost to a reset. A length with more than
+  64 KiB left is not read, and the response says `Connection: close`, as before.
+  *A streamed response is treated the same way.* It was never drained, since its body may read the request
+  body as it goes; the drain now runs after the response is done, where nothing else reads the body, so
+  a streamed response to a drainable body keeps its connection too. A response that keeps the connection
+  and is then followed by a close is allowed to any client, which must be ready for a kept connection to
+  close at any time.
+  *The request is counted (`landed`, metrics) when its response is written*, before the drain, so a
+  request is no longer in flight while its leftovers are read; statuses and counts are the same. The
+  server stopping during a drain waits for it as long as it waited before (each read under `readTimeout`),
+  and the connection is not kept after it.
+  *The linger after a failed drain no longer depends on the body's refusal*: a drain that passes 64 KiB
+  records a `413` refusal, which used to skip the linger, so a client still sending its upload could have
+  lost the answer to a reset.
+  Rejected: closing every connection whose body is left unread (simplest and safe, but a client that sends
+  a short body the handler ignores loses its keep-alive, which the 64 KiB drain was there to keep);
+  answering `Connection: close` for a chunked body, whose length is unknown (the same loss for every
+  chunked upload); draining on a thread of its own while the next request waits (no gain: the next
+  request cannot be read before the body ends); bounding the whole drain by a new duration (the per-read
+  `readTimeout` and the request's `requestTimeout` already bound it).
 
 - Settled on the user's delegation 2026-12-15 (built on branch `client-upgrade`;
   [upgrades from a client](/spec/system-library/#http-server),
