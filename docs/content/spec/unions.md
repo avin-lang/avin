@@ -392,7 +392,7 @@ main()
   println(show(4))
 ```
 
-```output
+```text output
 iany
 iint
 ```
