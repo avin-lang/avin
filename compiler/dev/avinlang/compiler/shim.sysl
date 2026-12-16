@@ -199,7 +199,11 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
             imports.push(0)
             continue
         imports.push(w.line)
-        put(&w, s"import ${bindings[i].target} as bound_$i\n")
+        // A type's associated function is reached through the type's import.
+        val target = associated_parts(bindings[i].target) match
+            Some((ty, _)) -> ty
+            None -> bindings[i].target
+        put(&w, s"import $target as bound_$i\n")
     for m in 0..<w.mirrors.len()
         w.mirror_lines.push(MirrorLines(m, w.line, w.line))
         // An instance of a generic Sysl type imports the type, and is spelled with its arguments.
@@ -341,7 +345,9 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
         var callee = b.reach match
             Method(name) -> s"s.r.$name"
             ValueMethod(name) -> s"s.$name"
-            _ -> s"bound_$i"
+            _ -> associated_parts(b.target) match
+                Some((_, name)) -> s"bound_$i.$name"
+                None -> s"bound_$i"
         // A result that holds a collection may be spelled with a slice or a `Buf`, and one that holds
         // an integer with any Sysl integer, so it takes the Sysl function's own type, and the
         // overloads of its conversion choose by it.
@@ -1733,9 +1739,12 @@ shim_diagnostics(output: string, shim: ShimSource, bindings: Buf[MirBinding], un
                     // A binding whose import failed is also undefined where its shim calls it, and a
                     // mirror whose import failed unknown where a binding names it, which say nothing
                     // more.
-                    if message.starts_with("undefined function 'bound_") || message.starts_with("unknown type 'mirror_")
+                    if message.starts_with("undefined function 'bound_") || message.starts_with("undefined name 'avin.shims.bound_") || message.starts_with("unknown type 'mirror_")
                         message = ""
                         continue
+                    // A method of the type's values is bound on its mirror or handle, not at the top level.
+                    if message.contains("is an instance method of '") && associated_parts(b.target) is Some(_)
+                        message = message + ": a method of a Sysl value is bound in an `impl` of its mirror or in its handle's class"
                     if message.starts_with("no module is called ")
                         message = message + ": a binding reaches Sysl's standard library and the Sysl packages the manifest names in `sysl-dependencies`"
                     // A closure Sysl takes as a `&sync Fn` may be called from any thread, which the
@@ -1750,6 +1759,22 @@ shim_diagnostics(output: string, shim: ShimSource, bindings: Buf[MirBinding], un
         message = ""
     if unplaced || rendered == "" then return "avin: Sysl could not build the bindings' shims:\n" + output
     rendered
+
+/** The Sysl type and the name of the associated function a binding's `target` names, where it names
+ * one: `module.Type.function`, whose last part but one is a type's name, beginning with a capital
+ * letter, as a Sysl module's never does; `None` for a module's function. */
+associated_parts(target: string) -> Option[(string, string)]
+    var last = target.bytes.len
+    while last > 0 && target.bytes[last - 1] != u8('.')
+        last -= 1
+    if last < 2 then return None
+    var before = last - 1
+    while before > 0 && target.bytes[before - 1] != u8('.')
+        before -= 1
+    if before == 0 then return None
+    val first = target.bytes[before]
+    if first < u8('A') || first > u8('Z') then return None
+    Some((target[..<last - 1], target[last..]))
 
 // Sysl's diagnostic `message`, or where it says a `&sync` reference and an ordinary one are distinct
 // types, which a handle meets where it is declared `shared` and Sysl holds the value by an ordinary

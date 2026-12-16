@@ -17079,6 +17079,28 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   item. Review with the user: the `@sysl trait` spelling beside the `class` form, and cross-boundary
   cycles being left to `close()`.
 
+- Settled on the user's delegation 2026-12-16 (built on branch `sysl-static`, asked for by the forgeide
+  session binding syslui's `DockArrangement.parse`; [associated functions](/spec/sysl-bindings/#associated-functions)):
+  **a binding names a Sysl type's associated function by its module, type and name**,
+  `@sysl("sh.sysl.ui.DockArrangement.parse")`, and is otherwise any binding: a top-level function
+  without a body, called, overloaded and made generic as any other. A target whose last part but one
+  begins with a capital letter names a type, since a Sysl module's name never does; the shim imports
+  the type and calls the function on it, so Sysl checks it and reports a missing type, a missing
+  function or a method of the type's values in its own words, at the binding. A generic Sysl type's
+  associated function is named without type arguments (`avintest.statics.Cell.of`) and bound by a
+  generic binding, whose type parameters Sysl infers at each instance; `Type[int].of` is refused.
+  **A mirror or handle does not declare one as its own `static` member**: a static member is a
+  trait's member, an implementation of one or a built-in type's own, and a class or data type keeps
+  what belongs to the type in its companion object, so `static parse(…)` without a body in a handle's
+  class or a mirror's impl is refused with a message naming the top-level spelling. The reading
+  `DockArrangement.parse(…)` is the companion object's: `object DockArrangement` with
+  `parse(text: string) -> … = parseArrangement(text)`.
+
+  *Rejected:* a bodyless `static` member bound to Sysl (a second, binding-only exception to the rule
+  that static members belong to traits, and one a companion's one-line member already gives); a
+  separate `@sysl` form or annotation argument for associated functions (the path says it, as Sysl
+  code importing the type would write it).
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is
