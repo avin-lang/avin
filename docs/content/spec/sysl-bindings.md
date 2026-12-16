@@ -292,9 +292,10 @@ A copy costs time in the length of the collection, which is the right trade for 
 two memory models: a vector a binding answers is an ordinary Avin vector, collected like any other,
 and the Sysl buffer it came from is released when the shim returns.
 
-A Sysl function, or a mirrored struct's field, that takes a `Buf[T]` rather than a slice is not
-reached through a collection: Sysl's own functions take slices. A collection whose elements do not
-fit the Sysl function is reported at the binding, in each direction:
+A Sysl function that takes a `Buf[T]` parameter rather than a slice is not reached through a
+collection: Sysl's own functions take slices. A [mirror's](#mirrors) `Vector` field is, since a
+struct that owns its elements holds them in a `Buf`. A collection whose elements do not fit the
+Sysl function is reported at the binding, in each direction:
 
 ```text
 error: the Sysl binding `splitInts` does not match `sysl.text.split`: `Vector[int]` is made from a Sysl `[]I` or `Buf[I]` of any integer type `I`, and the value is none of these
@@ -401,6 +402,27 @@ readText(file: string) -> Result[string, IoError]
   program where the binding was called. A real field takes any Sysl floating-point type, rounded
   going in and widened coming out as a [real](#real-numbers) is. A collection field is copied as a
   binding's collection is.
+- **A `Vector` field takes a Sysl `Buf[T]` or a slice**, whichever the Sysl field is, copied in
+  each direction with each element converted by its own rule: a mirror as its Sysl type, a string,
+  an integer as the type it is declared, an `Option`, and a vector inside the vector as a slice, so
+  a `Vector[Vector[long]]` field is a `Buf[[]i64]`. What Sysl adds to its `Buf` comes back in the
+  vector it answers, and the vector Avin gave stays as it was. An `Array` field goes in as a
+  `[]const T` only, as an array does that is not a binding's own parameter. syslui's dock keeps its
+  places in a `Buf[DockPlace]`, itself a mirrored struct:
+
+  ```text
+  @sysl("sh.sysl.ui.DockArrangement")
+  data DockArrangement(left: int, right: int, bottom: int, places: Vector[DockPlace])
+  ```
+
+  A field whose elements are not the vector's, or that is no collection, is reported at the mirror,
+  naming the field: here a `Vector[int]` mirrors a Sysl `Buf[i64]`, where an integer a collection
+  holds goes in as the type it is declared:
+
+  ```text
+  error: the Sysl mirror `Wide` does not match `avintest.shelves.Wide`: 'counts' is Buf[long], but a vector field goes in as a Buf[int] or a []int
+  ```
+
 - **A field may be a [handle](#handles)**, by itself — not in an `Option`, a collection or a tuple.
   Into Sysl it is passed as a handle parameter is, with the same checks: a closed handle, or one
   another thread owns, stops the program where the binding was called. Out of Sysl each such field

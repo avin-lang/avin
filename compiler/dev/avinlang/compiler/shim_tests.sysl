@@ -209,7 +209,9 @@ shim_collections()
     assert(text.contains("[S0: Integer](ctx: *Context, v: Option[[]S0], ds: **u8) -> *u8\n"))
     assert(text.contains("[S0: Integer](ctx: *Context, v: Option[Buf[S0]], ds: **u8) -> *u8\n"))
     assert(text.contains("integer_to(ctx, v[i], \"int\")"))
-    assert(text.contains("(ctx: *Context, p: *u8, ds: **u8) -> []string\n"))
+    // Into Sysl, a collection is made a `Buf`, which a parameter is given the slice of.
+    assert(text.contains("(ctx: *Context, p: *u8, ds: **u8) -> []string = in_buf_"))
+    assert(text.contains("(ctx: *Context, p: *u8, ds: **u8) -> Buf[string]\n"))
     assert(text.contains("(ctx: *Context, p: *u8, ds: **u8) -> Option[[]int]\n"))
     // A result that may be either is not given a type of its own; one that is one type is.
     assert(text.contains("    val r = bound_0("))
@@ -272,7 +274,40 @@ shim_handle_crossings()
     assert(shim.text.contains("[E](ctx: *Context, v: Buf[E], ds: **u8) -> *u8 = out_"))
     assert(!shim.text.contains("elements_"))
 
-private const MirrorHandleProgram: string = "@sysl(\"sysl.checksum.Crc32\")\nclass Crc32\n    finish() -> long\n\n@sysl(\"sysl.math.bigint.BigInt\")\nclass BigInt\n    sign() -> int\n\n@sysl(\"some.module.Pair\")\ndata Pair\n    Both(crc: Crc32, big: BigInt)\n    Neither\n\n@sysl(\"sysl.hint.black_box\")\nkeep(p: Pair) -> Pair\n\nmain() = ()\n"
+private const MirrorVectorProgram: string = "@sysl(\"some.module.Place\")\ndata Place(name: string)\n\n@sysl(\"some.module.Dock\")\ndata Dock\n    Placed(placeList: Vector[Place], rows: Vector[Vector[int]], fixed: Array[int])\n    Empty\n\n@sysl(\"sysl.hint.black_box\")\nkeep(d: Dock) -> Dock\n\nmain() = ()\n"
+
+@test("a mirror's vector field goes into Sysl as a Buf or a slice, whichever the Sysl field is, and its array field as a slice it may only read")
+shim_mirror_vector_fields()
+    val program = lower_source(repository_toolchain(), source_of("/probe/mirror_vectors.avin", MirrorVectorProgram)).unwrap()
+    val shim = shim_source(program.bindings, program.handles)
+    // Each vector field is made a `Buf` and given to a helper of its own, named for the field, which
+    // answers the `Buf` or the slice of it as the Sysl field's type settles `C`.
+    assert(shim.text.contains("(field_0_0_place_list(in_buf_"))
+    assert(shim.text.contains(", field_0_0_rows(in_buf_"))
+    assert(shim.text.contains("\nprivate field_0_0_place_list[C, E](b: Buf[E]) -> C\n    if const C::Kind == Kind.Slice\n        b.into_view()\n    else\n        b\n"))
+    // A vector inside the vector is an element, which goes in as a slice.
+    assert(shim.text.contains("-> Buf[[]int]\n"))
+    // An array field is not given a helper: it is a slice Sysl may only read.
+    assert(!shim.text.contains("field_0_0_fixed"))
+    assert(shim.text.contains(", read_only(in_"))
+    // The helpers are among the mirror's lines, where Sysl's refusal of them is reported.
+    val text = lines(shim.text)
+    var helpers = 0
+    for part in shim.mirror_lines
+        for i in part.first..part.last
+            if text[i - 1].starts_with("private field_0_0_") then helpers += 1
+    assert_eq(helpers, 2)
+
+@test("Sysl's refusal of a mirror's vector field's helper names the field and what the vector goes in as")
+mirror_vector_field_messages()
+    assert_eq(site_message("function 'avin.shims.field_3_0_places' should return Buf[long], but its body yields Buf[int]"), "'places' is Buf[long], but a vector field goes in as a Buf[int] or a []int")
+    assert_eq(site_message("function 'avin.shims.field_12_1_place_list' should return []const Shelf, but its body yields []Place"), "'place_list' is []const Shelf, but a vector field goes in as a Buf[Place] or a []Place")
+    assert_eq(site_message("function 'avin.shims.field_0_0_rows' should return string, but its body yields Buf[[]int]"), "'rows' is string, but a vector field goes in as a Buf[[]int] or a [][]int")
+    // Any other message is as Sysl said it.
+    assert_eq(site_message("'counts' of 'Wide' is Buf[i64], but []const long was given"), "'counts' of 'Wide' is Buf[i64], but []const long was given")
+    assert_eq(site_message("function 'avin.shims.field_0' should return int"), "function 'avin.shims.field_0' should return int")
+
+private const MirrorHandleProgram: string ="@sysl(\"sysl.checksum.Crc32\")\nclass Crc32\n    finish() -> long\n\n@sysl(\"sysl.math.bigint.BigInt\")\nclass BigInt\n    sign() -> int\n\n@sysl(\"some.module.Pair\")\ndata Pair\n    Both(crc: Crc32, big: BigInt)\n    Neither\n\n@sysl(\"sysl.hint.black_box\")\nkeep(p: Pair) -> Pair\n\nmain() = ()\n"
 
 @test("a handle a mirror's field holds is checked, then passed into Sysl as a parameter is, and comes out of Sysl a handle of its own")
 shim_mirror_handle_fields()
@@ -572,7 +607,8 @@ shim_handle_collections()
     assert(text.contains("b.push(cell_0(held_0(ctx, e[i])).r)"))
     assert(text.contains("stop_in_binding(ctx, \"`Crc32` belongs to another thread\")"))
     assert(text.contains("stop_in_binding(ctx, \"`Crc32` is closed\")"))
-    assert(text.contains("ds: **u8) -> []&mirror_0\n"))
+    assert(text.contains("ds: **u8) -> []&mirror_0 = in_buf_"))
+    assert(text.contains("ds: **u8) -> Buf[&mirror_0]\n"))
     // The shares are made a slice of what the parameter takes, as is where it takes the references.
     assert(text.contains("private given_all_0[E](s: []&mirror_0) -> []E\n    if const E::Kind == Kind.Ref\n        s\n"))
     assert(text.contains("private given_reading_0[E](s: []&mirror_0) -> []const E = given_all_0[E](s)\n"))

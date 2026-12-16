@@ -685,8 +685,28 @@ private site_helpers(w: *ShimWriter, h: &PassedHandle)
     if h.taken then put(w, s"\nprivate share_${h.site}[P](r: $r) -> P\n    if const P::Kind == Kind.Ref\n        r\n    else\n        *r\n")
 
 // Sysl's words for a handle a place in Sysl does not take, `function 'avin.shims.pass_3_1' should
-// return &A, but its body yields &B`, said of the handle; any other message as it is.
-private site_message(message: string) -> string
+// return &A, but its body yields &B`, said of the handle; and for a mirror's vector field the Sysl
+// field does not take, `function 'avin.shims.field_3_0_places' should return Buf[A], but its body
+// yields Buf[B]`, said of the field; any other message as it is.
+site_message(message: string) -> string
+    val field = "function 'avin.shims.field_"
+    if message.starts_with(field)
+        val named = message[field.bytes.len..].split("' should return ")
+        if named.len != 2 then return message
+        val types = named[1].split(", but its body yields ")
+        if types.len != 2 then return message
+        // The helper is `field_<k>_<t>_<name>`, and the name may hold underscores of its own.
+        val parts = named[0].split("_")
+        if parts.len < 3 then return message
+        var name = parts[2]
+        for i in 3..<parts.len
+            name = name + "_" + parts[i]
+        val yields = types[1]
+        var element = ""
+        if yields.starts_with("Buf[") && yields.ends_with("]") then element = yields[4..<yields.bytes.len - 1]
+        elif yields.starts_with("[]") then element = yields[2..]
+        else return message
+        return s"'$name' is ${types[0]}, but a vector field goes in as a Buf[$element] or a []$element"
     if !message.starts_with("function 'avin.shims.pass_") && !message.starts_with("function 'avin.shims.give_") && !message.starts_with("function 'avin.shims.share_") then return message
     val halves = message.split("' should return ")
     if halves.len != 2 then return message
@@ -1321,6 +1341,7 @@ private in_function(w: *ShimWriter, k: usize)
         return
     if c.variants.len() > 1 then put(w, "    val tag = descriptor_of(p).tag\n")
     var sites: Buf[PassedHandle] = buf()
+    var sequences: Buf[string] = buf()
     for t in 0..<c.variants.len()
         val v = c.variants[t]
         val lastly = t + 1 == c.variants.len()
@@ -1345,12 +1366,24 @@ private in_function(w: *ShimWriter, k: usize)
                         args.push("")
                     elif mirrored && *f.crossing.ty is Int(_) then args.push(s"integer_to(ctx, q$i[0], \"the Sysl field `${f.name}`\")")
                     elif mirrored && *f.crossing.ty is Real then args.push(s"real_in(q$i[0])")
+                    elif mirrored && f.crossing.form is Elements(_, true)
+                        // A vector field is a `Buf` of its elements or the slice of them, whichever
+                        // the Sysl field is.
+                        val at = if f.base == 0 then "ds" else s"ptr_cast(usize(ds) + ${f.base * 8}usize)"
+                        val helper = s"field_${k}_${t}_${sysl_field_of(f.name)}"
+                        args.push(s"$helper(in_buf_${function_of(w, f.crossing, false).unwrap()}(ctx, q$i[0], $at))")
+                        sequences.push(helper)
                     else args.push(into_expr(w, f.crossing, s"q$i[0]", "ds", f.base))
                 None -> args.push("()")
         construction_arms(w, c, v, args, handles, types, 0, buf(), if lastly then "" else "return ", indent)
     // Each handle field's helpers are the mirror's lines, where a field Sysl does not take is reported.
     for h in sites
         site_helpers(w, h)
+    // Each vector field's helper is the mirror's too: Sysl settles `C` from the field and checks the
+    // helper's body against it, so a field that is neither a `Buf` nor a slice of the elements is
+    // reported at the mirror.
+    for s in sequences
+        put(w, s"\nprivate $s[C, E](b: Buf[E]) -> C\n    if const C::Kind == Kind.Slice\n        b.into_view()\n    else\n        b\n")
     mirror_lines(w, c, start)
 
 // Whether `items` holds `m`.
@@ -1465,13 +1498,15 @@ private out_overload(w: *ShimWriter, k: usize, c: &Crossing, spelling: string, p
 // The conversion into Sysl of the `k`th collection that crosses that way: each element of its array,
 // read at its place and converted, pushed onto a `Buf` whose elements are the slice the Sysl function
 // is passed. A vector's elements are read a leaf at a time, each leaf an array given by the core
-// library's function among the layouts, which neither allocates nor collects.
+// library's function among the layouts, which neither allocates nor collects. `in_buf_<k>` answers
+// the `Buf` itself, which a mirror's vector field is given where the Sysl field is one.
 private in_elements(w: *ShimWriter, k: usize, c: &Crossing, element: &Crossing, vector: bool)
     val own = if vector then 4usize else 1usize
     // A collection of handles becomes the shares of their Sysl values, each handle checked as one
     // passed by itself is.
     val shared = if element.form is Handle(_) then reference_type(w, handle_index(w, element)) else sysl_type(w, element)
-    put(w, s"\n// ${type_name(c.ty)} into Sysl.\nprivate in_$k(ctx: *Context, p: *u8, ds: **u8) -> []$shared\n")
+    put(w, s"\n// ${type_name(c.ty)} into Sysl.\nprivate in_$k(ctx: *Context, p: *u8, ds: **u8) -> []$shared = in_buf_$k(ctx, p, ds).into_view()\n")
+    put(w, s"private in_buf_$k(ctx: *Context, p: *u8, ds: **u8) -> Buf[$shared]\n")
     put(w, s"    var b: Buf[$shared] = buf()\n")
     var indent = "    "
     if vector
@@ -1494,7 +1529,7 @@ private in_elements(w: *ShimWriter, k: usize, c: &Crossing, element: &Crossing, 
             if is_shared(w, m) then s"take_$m(ctx, e[i])" else s"cell_$m(held_$m(ctx, e[i])).r"
         else into_expr(w, element, "e[i]", "ds", own)
         put(w, indent + "for i in 0..<array_length(a) do b.push(" + made + ")\n")
-    put(w, "    b.into_view()\n")
+    put(w, "    b\n")
 
 // The conversion out of Sysl of the `k`th collection that crosses that way: a new array laid out by
 // the first of the layouts `ds` points at, kept as a frame while each element is converted and stored
