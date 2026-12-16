@@ -1,0 +1,258 @@
+// expect: exit 0
+// A handler that answers without reading a streamed request body is answered at once, before the
+// server reads and drops what is left of the body, so a client that waits for the answer before it
+// sends the rest is not kept waiting until `readTimeout`. The connection is kept where the rest may be
+// drained: a chunked body, or one whose announced length has at most 64 KiB left; once drained, the
+// next request on it is served. A body whose drain falls short (past 64 KiB, broken off, or too slow)
+// closes the connection after the answer, and no byte of it is read as a request. Over TCP and TLS;
+// with a streamed response, `HEAD`, HTTP/1.0, trailers, pipelining, `Expect: 100-continue`, a body
+// the handler's read refused, the server stopping while it drains, and the server's metrics.
+import avin.fs
+import avin.io.IoError
+import avin.net.{ByteStream, TcpServer, TcpStream}
+import avin.net.http
+import avin.net.http.{Response, ServerMetrics, ServerRequest, plainError}
+import avin.net.tls.{TlsClient, TlsServer, TlsStream}
+import avin.threads.Atomic
+import avin.time
+import avin.time.{Duration, millis, monotonic}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// How many requests reached `/evil`, which only a body read as a request would send.
+val evil: Atomic[int] = Atomic(0)
+
+// Reads the body within `limit` bytes, answering how much it read or why it could not.
+readWhole(r: ServerRequest) -> Response
+  val reader = r.bodyReader(r.queryAs[long]("limit", long(1000)).getOrElse(long(0)))
+  var total = 0
+  loop
+    val got = reader.read(4096) match
+      Ok(g) -> g
+      Err(e) -> return Response.text(200, s"failed: ${e.message}")
+    if got.length == 0 then break
+    total += got.length
+  Response.text(200, s"read $total")
+
+answer(r: ServerRequest) -> Response = r.path match
+  "/early" -> Response.text(401, "denied")
+  "/streamed" -> Response.stream(200, "text/plain", 5, w -> _ = w.write("early"))
+  "/read" -> readWhole(r)
+  "/hello" -> Response.text(200, "hello")
+  "/evil" ->
+    _ = evil.add(1)
+    Response.text(200, "evil")
+  _ -> plainError(404)
+
+// A test certificate or key, from the repository root or from `compiler/`.
+fixture(name: string) -> string
+  val here = "tests/fixtures/tls/" + name
+  ok(fs.readText(if fs.exists(here) then here else "../" + here))
+
+val readTimeout: Duration = time.seconds(3)
+// An answer that comes within this came before the server waited for the body.
+val prompt: Duration = millis(1500)
+
+started(tls: Option[TlsServer], metrics: ServerMetrics, wait: Duration = readTimeout) -> TcpServer = ok(
+  http.serve(
+    "127.0.0.1",
+    0,
+    answer,
+    readTimeout = wait,
+    date = false,
+    tls = tls,
+    streamsBody = r -> r.path != "/hello",
+    metrics = Some(metrics)
+  )
+)
+
+// A connection to `server`, over TLS where `secure`.
+connected(server: TcpServer, secure: bool) -> ByteStream
+  val c: ByteStream = if secure
+    TlsStream.connect("localhost", server.port(), TlsClient().trust(fixture("ca.pem"))) match
+      Ok(t) -> t
+      Err(e) -> fail(e.message)
+  else ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(c.setTimeout(time.seconds(10)))
+  c
+
+// The next response on `c`: its status line, its `Connection` header (`-` where it has none) and its
+// body of `Content-Length` bytes, none where `head`.
+next(c: ByteStream, head: bool = false) -> string
+  val status = ok(c.readLine()) match
+    Some(s) -> s
+    None -> return "<closed>"
+  var connection = "-"
+  var length = 0
+  loop
+    val line = ok(c.readLine()).getOrElse("")
+    if line.isEmpty then break
+    val colon = line.indexOf(':')
+    val name = line.slice(0, colon).toLower
+    val value = line.slice(colon + 1, line.byteLength).trim
+    if name == "connection" then connection = value
+    if name == "content-length" then length = value.toIntOption().getOrElse(-1)
+  val body = Buffer[byte]()
+  while !head && body.length < length
+    val got = ok(c.read(length - body.length))
+    if got.length == 0 then break
+    body.addAll(got)
+  s"$status [$connection] ${string.fromUtf8Lossy(body.toArray()).trim}"
+
+// Sends `text`, then answers the response it gets and whether it came within `prompt`.
+asked(c: ByteStream, text: string, head: bool = false) -> string
+  ok(c.writeText(text))
+  val start = monotonic()
+  val got = next(c, head)
+  s"$got, prompt: ${monotonic() - start < prompt}"
+
+// Whether the server ends the connection, sending nothing more, after at least `lo` and within `hi`.
+closes(c: ByteStream, lo: Duration, hi: Duration) -> string
+  val start = monotonic()
+  val more = Buffer[byte]()
+  loop
+    c.read(65536) match
+      Ok(got) ->
+        if got.length == 0 then break
+        more.addAll(got)
+      Err(_) -> break
+  val took = monotonic() - start
+  s"closed, ${more.length} bytes more, within the bound: ${lo <= took < hi}"
+
+chunkedHead(target: string, version: string = "HTTP/1.1", method: string = "POST") -> string =
+  s"$method $target $version\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+sizedHead(target: string, length: int, extra: string = "") -> string =
+  s"POST $target HTTP/1.1\r\nHost: t\r\nContent-Length: $length\r\n$extra\r\n"
+
+val hello: string = "GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+val smuggled: string = "GET /evil HTTP/1.1\r\nHost: t\r\n\r\n"
+
+// The cases that run over TCP and TLS alike.
+both(server: TcpServer, secure: bool)
+  val over = if secure then "TLS" else "TCP"
+  // One chunk and no last one: answered at once, the connection kept; the rest, then the next request.
+  val a = connected(server, secure)
+  println(s"$over chunked: ${asked(a, chunkedHead("/early") + "5\r\nhello\r\n")}")
+  ok(a.writeText("0\r\n\r\n" + hello))
+  println(s"$over then: ${next(a)}; ${closes(a, Duration.Zero, time.seconds(5))}")
+  // A length of exactly 64 KiB, none of it read by the server though some has arrived, is kept and
+  // drained; with a byte more it is closed.
+  val b = connected(server, secure)
+  println(s"$over 64 KiB left: ${asked(b, sizedHead("/early", 65536) + "0123456789")}")
+  ok(b.writeText("x".repeat(65526) + hello))
+  println(s"$over then: ${next(b)}; ${closes(b, Duration.Zero, time.seconds(5))}")
+  val c = connected(server, secure)
+  println(s"$over 64 KiB and a byte left: ${asked(c, sizedHead("/early", 65537) + "0123456789")}")
+  println(s"$over then: ${closes(c, Duration.Zero, time.seconds(5))}")
+  // A chunked body whose last chunk never comes: answered at once, closed once `readTimeout` passes.
+  val d = connected(server, secure)
+  println(s"$over never ending: ${asked(d, chunkedHead("/early") + "5\r\nhello\r\n")}")
+  println(s"$over then: ${closes(d, millis(2000), time.seconds(9))}")
+
+main()
+  val metrics = ServerMetrics()
+  val server = started(None, metrics)
+  both(server, false)
+
+  // A length far past 64 KiB, sent whole with a request after it: answered `Connection: close`, and
+  // neither the request inside the body nor the one after it is served.
+  val big = connected(server, false)
+  val body = smuggled + "x".repeat(100000)
+  println(s"far past: ${asked(big, sizedHead("/early", body.byteLength) + body + smuggled)}")
+  println(s"then: ${closes(big, Duration.Zero, time.seconds(5))}")
+  // A chunked body past 64 KiB, unread: answered and kept, then closed when the drain passes 64 KiB;
+  // the requests in it and after it are never served.
+  val past = connected(server, false)
+  val chunk = smuggled + "x".repeat(70000)
+  println(
+    s"chunked past: ${asked(past, chunkedHead("/early") + s"${chunk.byteLength.toRadix(16)}\r\n$chunk\r\n0\r\n\r\n" + smuggled)}"
+  )
+  // Within `readTimeout`, so it is the drain's limit that ends the connection.
+  println(s"then: ${closes(past, Duration.Zero, millis(2500))}")
+  // A chunked body over 64 KiB in many chunks, each short.
+  val many = connected(server, false)
+  println(s"many chunks: ${asked(many, chunkedHead("/early") + "1000\r\n" + "y".repeat(4096) + "\r\n")}")
+  for _ in 0 ..< 20
+    ok(many.writeText("1000\r\n" + "y".repeat(4096) + "\r\n"))
+  println(s"then: ${closes(many, Duration.Zero, millis(2500))}")
+
+  // A streamed response to an unread body: sent at once, kept, and the next request served.
+  val streamed = connected(server, false)
+  println(s"streamed: ${asked(streamed, chunkedHead("/streamed") + "5\r\nhello\r\n")}")
+  ok(streamed.writeText("0\r\n\r\n" + hello))
+  println(s"then: ${next(streamed)}; ${closes(streamed, Duration.Zero, time.seconds(5))}")
+  val streamedBig = connected(server, false)
+  println(s"streamed, far past: ${asked(streamedBig, sizedHead("/streamed", 100000) + "0123456789")}")
+  println(s"then: ${closes(streamedBig, Duration.Zero, time.seconds(5))}")
+
+  // `HEAD` with an unread body: its head at once, then the next request.
+  val head = connected(server, false)
+  println(s"HEAD: ${asked(head, chunkedHead("/early", method = "HEAD") + "5\r\nhello\r\n", true)}")
+  ok(head.writeText("0\r\n\r\n" + hello))
+  println(s"then: ${next(head)}; ${closes(head, Duration.Zero, time.seconds(5))}")
+
+  // HTTP/1.0: closed after the answer unless it asks to be kept; kept, it is drained and goes on.
+  val old = connected(server, false)
+  println(s"HTTP/1.0: ${asked(old, "POST /early HTTP/1.0\r\nContent-Length: 20\r\n\r\n0123456789")}")
+  println(s"then: ${closes(old, Duration.Zero, time.seconds(5))}")
+  val oldKept = connected(server, false)
+  println(
+    s"HTTP/1.0 kept: ${asked(oldKept, "POST /early HTTP/1.0\r\nConnection: keep-alive\r\nContent-Length: 20\r\n\r\n0123456789")}"
+  )
+  ok(oldKept.writeText("0123456789" + hello))
+  println(s"then: ${next(oldKept)}; ${closes(oldKept, Duration.Zero, time.seconds(5))}")
+
+  // Trailers after the answer, then the next request; and a body holding a request, with trailers and
+  // the next request pipelined in one write: the request inside the body is never served.
+  val trailed = connected(server, false)
+  println(s"trailers: ${asked(trailed, chunkedHead("/early") + "5\r\nhello\r\n")}")
+  ok(trailed.writeText("0\r\nX-Trailer: t\r\nX-Other: u\r\n\r\n" + hello))
+  println(s"then: ${next(trailed)}; ${closes(trailed, Duration.Zero, time.seconds(5))}")
+  val piped = connected(server, false)
+  val inside = s"${smuggled.byteLength.toRadix(16)}\r\n$smuggled\r\n0\r\nX-Trailer: t\r\n\r\n"
+  println(s"pipelined: ${asked(piped, chunkedHead("/early") + inside + hello)}")
+  println(s"then: ${next(piped)}; ${closes(piped, Duration.Zero, time.seconds(5))}")
+
+  // A client waiting for `100 Continue`, never told it: answered at once and closed, the body unread.
+  val expects = connected(server, false)
+  println(s"expecting: ${asked(expects, sizedHead("/early", 5, "Expect: 100-continue\r\n"))}")
+  println(s"then: ${closes(expects, Duration.Zero, time.seconds(5))}")
+  // A body the handler's read refused, over its limit as a chunk's size says: the server's `413`, at
+  // once, and closed.
+  val refused = connected(server, false)
+  println(s"refused: ${asked(refused, chunkedHead("/read?limit=5") + "a\r\nabc")}")
+  println(s"then: ${closes(refused, Duration.Zero, time.seconds(5))}")
+  // A handler that reads its body whole keeps the connection as before.
+  val reads = connected(server, false)
+  println(s"read whole: ${asked(reads, sizedHead("/read", 10) + "0123456789")}")
+  println(s"then: ${asked(reads, hello)}; ${closes(reads, Duration.Zero, time.seconds(5))}")
+  println(s"evil served: ${evil.load()}")
+
+  // Over TLS.
+  val identity = TlsServer.of(fixture("localhost.pem"), fixture("localhost.key")) match
+    Ok(s) -> s
+    Err(e) -> fail(e.message)
+  val secureMetrics = ServerMetrics()
+  val secure = started(Some(identity), secureMetrics)
+  both(secure, true)
+  secure.shutdown()
+
+  // The server stopping while a connection drains waits no longer than the drain's own bound.
+  val stopping = started(None, ServerMetrics(), time.seconds(2))
+  val draining = connected(stopping, false)
+  println(s"stopping: ${asked(draining, chunkedHead("/early") + "5\r\nhello\r\n")}")
+  val start = monotonic()
+  stopping.shutdown()
+  println(s"stopped within the drain's bound: ${monotonic() - start < time.seconds(4)}")
+  println(s"then: ${closes(draining, Duration.Zero, time.seconds(5))}")
+
+  // Each request counted once, by the status of its answer, and none left in flight.
+  server.shutdown()
+  println(s"in flight: ${metrics.inFlight}, ${secureMetrics.inFlight}")
+  for line in metrics.render.split("\n")
+    if line.startsWith("http_server_requests_total") then println(line)
+  for line in secureMetrics.render.split("\n")
+    if line.startsWith("http_server_requests_total") then println(line)
