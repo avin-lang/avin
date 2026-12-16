@@ -995,9 +995,32 @@ private reject_all(tc: Toolchain, all: Buf[string]) -> Tally
                 failures = failures + s"$path: no `$message` in:\n${compiled.diagnostics}\n"
         if want.exact
             val reported = errors_in(compiled.diagnostics)
-            if reported != want.errors.len() then failures = failures + s"$path: names ${want.errors.len()} errors, and ${reported} were reported:\n${compiled.diagnostics}\n"
+            val named = messages_named(want.errors)
+            if reported != named then failures = failures + s"$path: names ${named} errors, and ${reported} were reported:\n${compiled.diagnostics}\n"
         t = record(t, failures)
     t
+
+/** How many of a program's `// error:` lines name an error's message, rather than the place one is
+ * reported (`file.avin:3:14`), which pins where an error named beside it is and is no error of its
+ * own. */
+private messages_named(errors: Buf[string]) -> usize
+    var n = 0usize
+    for text in errors
+        if !names_place(text) then n += 1
+    n
+
+/** Whether `text` is a place in a program, `file.avin:LINE:COLUMN`. */
+private names_place(text: string) -> bool
+    val parts = text.split(":")
+    if parts.len < 3 then return false
+    val file = parts[parts.len - 3]
+    if !file.ends_with(".avin") && !file.ends_with(".lavin") then return false
+    for i in parts.len - 2..<parts.len
+        if parts[i].bytes.len == 0 then return false
+        val digits = parts[i].bytes
+        for k in 0..<digits.len
+            if digits[k] < u8('0') || digits[k] > u8('9') then return false
+    true
 
 /** How many errors `diagnostics` reports: the lines that begin one. */
 private errors_in(diagnostics: string) -> usize
@@ -1112,6 +1135,21 @@ corpus_exact_rejects()
     val named = reject_all(tc, cases_in(dir))
     assert(named.failures == "", named.failures)
     assert(named.passed == 1)
+    // A line naming the place an error is reported pins where it is, and is no error of its own.
+    write_text(dir + "/two.avin", "// errors: exactly\n// error: expected int\n// error: two.avin:6:16\n// error: expected string\n" + program).unwrap()
+    val placed = reject_all(tc, cases_in(dir))
+    assert(placed.failures == "", placed.failures)
+    write_text(dir + "/two.avin", "// errors: exactly\n// error: expected int\n// error: two.avin:5:16\n" + program).unwrap()
+    val short_placed = reject_all(tc, cases_in(dir))
+    assert(short_placed.failures.contains("names 1 errors, and 2 were reported"), short_placed.failures)
+    write_text(dir + "/two.avin", "// error: expected int\n// error: two.avin:9:1\n" + program).unwrap()
+    assert(reject_all(tc, cases_in(dir)).failed == 1)
+    assert(names_place("two.avin:2:16"))
+    assert(names_place("tests/reject/two.lavin:1:1"))
+    assert(!names_place("two.avin:2"))
+    assert(!names_place("two.avin:2:x"))
+    assert(!names_place("two.avin:2:"))
+    assert(!names_place("`a` is not `b`: see c:1:2"))
 
 @test("a thread's body reaches a program's method that reads module state only where its code may call it, through generic code at its type arguments and through the classes a receiver may have")
 corpus_thread_reach()

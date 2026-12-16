@@ -1452,6 +1452,8 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     for id in 0..<c.data.len()
         check_data_implementations(&c, id)
         check_data_variance(&c, id)
+    for b in 0..<c.builtins.len()
+        check_builtin_implementations(&c, b)
     check_template_implementations(&c)
     check_function_types(&c)
     check_equality_pairs(&c)
@@ -6684,9 +6686,21 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
             // `zero` of a program's `Zero` for `int` and of `Numeric`. The one an impl of this trait,
             // or of a trait requiring it, declares is this trait's.
             var stated = false
+            // A method of the name an impl of this trait, or of one requiring it, declares with other
+            // parameters: the impl's attempt at the trait's method, reported where it is written.
+            var named: Option[usize] = None
             for i in 0..<c.builtin_methods.len()
                 val m = c.builtin_methods[i]
                 val receiver = c.symbols[m].receiver.unwrap()
+                if named is None && !several && builtin_covers(receiver, ty) && c.symbols[m].decl.name == name && c.symbols[m].static_member == c.symbols[methods[j]].static_member
+                    if c.builtin_method_traits[i] is Some(of)
+                        // One implementing another overload of the name is that overload's.
+                        var other = false
+                        for o in methods
+                            if same_method(c, receiver, m, o) then other = true
+                        for o in c.classes[of].methods
+                            if same_method(c, receiver, m, o) then other = true
+                        if !other && (of == t || requires_trait(c, t, of, 0)) then named = Some(m)
                 if stated || !builtin_covers(receiver, ty) || !(if several then c.symbols[m].decl.name == name && c.symbols[m].static_member else same_method(c, receiver, m, methods[j])) then continue
                 stated = c.builtin_method_traits[i] match
                     Some(of) -> of == t || requires_trait(c, t, of, 0)
@@ -6710,11 +6724,24 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
                     inherit_defaults(c, m, methods[j])
                     table[c.classes[t].base + j] = Some(m)
                 None ->
-                    var at = b
+                    if named is Some(m)
+                        val text = param_mismatch(c, c.symbols[m].receiver.unwrap(), m, methods[j]).unwrap_or("")
+                        c.note(c.symbols[m].unit, c.symbols[m].decl.name_span, s"`${c.symbols[m].name}` implements `${c.symbols[methods[j]].name}`, $text")
+                        continue
+                    // The impl that owes the method is the type's impl of this trait, or else one of
+                    // a trait requiring it, which implements the methods of every trait it requires;
+                    // never another conformance of the type that merely holds the table.
+                    var exact: Option[usize] = None
+                    var requiring: Option[usize] = None
                     for e in 0..<c.builtins.len()
                         if same_type(c.builtins[e].ty, ty) && *c.builtins[e].trait_type is Class(k, _, _)
-                            if k == t then at = e
-                    val what = if is_trait_field(c, methods[j]) then s"`val $name`, which a built-in type has no field to supply" else s"`$name`; a built-in type takes no default bodies, so its impl implements every method of the trait"
+                            if k == t && exact is None then exact = Some(e)
+                            elif requiring is None && requires_trait(c, t, k, 0) then requiring = Some(e)
+                    val at = exact.unwrap_or(requiring.unwrap_or(b))
+                    var through = ""
+                    if exact is None && requiring is Some(_)
+                        if *c.builtins[at].trait_type is Class(k, _, _) then through = s", which `${c.classes[k].name}` requires"
+                    val what = if is_trait_field(c, methods[j]) then s"`val $name`$through, which a built-in type has no field to supply" else s"`$name`$through; a built-in type takes no default bodies, so its impl implements every method of the trait"
                     c.note(c.builtins[at].unit, c.builtins[at].span, s"`$name_of` does not implement ${c.classes[t].name}'s $what")
     c.builtins[b].table = table
 
@@ -8050,6 +8077,34 @@ private check_data_implementations(c: *Checker, id: usize)
             elif signature_mismatch(c, self_type, m, base) is Some(text) then report_conformance(c, id, t, s"$described for `${c.data[id].name}`, $text")
             elif result_mismatch(c, self_type, m, base) is Some(text) then report_conformance(c, id, t, s"$described, $text")
             c.derived_context = None
+
+// The methods in a built-in type's table yield their traits' results, or types conforming to them, as
+// the type sees both; compared once every body is checked, since a result may be inferred. The table
+// is kept by the type's first conformance, so the others have none to check.
+private check_builtin_implementations(c: *Checker, b: usize)
+    val table = c.builtins[b].table
+    if table.len() == 0 then return
+    for t in trait_ids(c, c.builtins[b].ty)
+        // At several type arguments each conformance's members are matched to it on their own.
+        if implemented_several_times(c, t) then continue
+        val methods = c.classes[t].methods
+        for j in 0..<methods.len()
+            if is_trait_override(c, methods[j]) then continue
+            val position = c.classes[t].base + j
+            if position >= table.len() then continue
+            val m = table[position] match
+                Some(m) -> m
+                None -> continue
+            val base = methods[j]
+            if m == base then continue
+            // The trait is seen at the type arguments the type's impls give it: `Next[int]` for `int`.
+            val receiver = c.symbols[m].receiver.unwrap()
+            val outer_seen = c.seen_instance
+            c.seen_instance = trait_view(c, receiver, t)
+            val wrong = result_mismatch(c, receiver, m, base)
+            c.seen_instance = outer_seen
+            if wrong is Some(text)
+                c.note(c.symbols[m].unit, c.symbols[m].decl.name_span, s"`${c.symbols[m].name}` implements `${c.symbols[base].name}`, $text")
 
 // A type that implements one of `equals` and `hash` implements the other, so that equal values have
 // equal hashes.
