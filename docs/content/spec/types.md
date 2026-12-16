@@ -360,9 +360,13 @@ letter
   is an error naming the character and its code: `val b: byte = 'é'` is refused, since a byte holds
   only ASCII characters.
 - **Elsewhere a character literal is a `char`.** A literal with nothing expecting a byte, `val c =
-  'a'`, a type parameter nothing else decides, or an argument where one overload takes a `char` and
-  another a `byte`, is a `char`: `describe('a')` calls `describe(c: char)` beside `describe(b:
-  byte)`. Overloads that all take a byte at the argument expect one, and the literal is a byte.
+  'a'`, or a type parameter nothing else decides is a `char`.
+- **Among overloads a character literal prefers `char`.** Where an overload takes a `char` at the
+  argument, or a type parameter, the literal is a `char`: `describe('a')` calls `describe(c: char)`
+  beside `describe(b: byte)`. Where none does but one takes a `byte`, the literal is a byte:
+  `code('a')` calls `code(b: byte)` beside `code(s: string)`, and `width('a')` calls `width(b: byte)`
+  beside `width(n: int)`. Only an ASCII literal becomes a byte there too, so `code('é')` is refused
+  as a byte, naming the character, rather than finding no overload.
 
 ## real and char
 

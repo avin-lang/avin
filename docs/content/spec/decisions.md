@@ -16827,18 +16827,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type, as a number literal does), as a binding, parameter, argument, result, field or collection
   element of type `byte`, as `byte('0')`, and as a literal or range pattern matching a byte, in
   clauses too. Any other character there is an error naming it and its code. A `char` variable or
-  other expression is never converted, and `byte(c)` stays refused. Where overloads differ at the
-  argument (one `char`, one `byte`, or a type parameter), nothing expects a byte and the literal is a
-  `char`, so adding a `byte` overload beside a `char` one changes no call; overloads that all take a
-  byte there expect one. Why: every byte scanner (HTTP, forms, multipart, SMTP, TOML, mail) wrote
+  other expression is never converted, and `byte(c)` stays refused. Among overloads the literal
+  prefers `char`: where an overload takes a `char` or a type parameter at the argument, the literal
+  is a `char`, so adding a `byte` overload beside a `char` one changes no call; where none does but
+  one takes a `byte`, the literal is a byte, so `f('a')` among `f(b: byte)` and `f(s: string)` calls
+  the first, and a non-ASCII literal there is refused naming the ASCII limit rather than finding no
+  overload. The resolver decides this per argument, from the candidates' parameters at it, before
+  trying the candidates, so it is no second pass. Settled on the user's delegation 2026-12-16 (the
+  overload fallback, built on branch `char-byte-fallback`); rejected for it: keeping the literal a
+  `char` wherever overloads differ, which left `f('a')` among `f(b: byte)` and `f(s: string)` with no
+  overload. Why: every byte scanner (HTTP, forms, multipart, SMTP, TOML, mail) wrote
   `b == byte(int('"'))` or `char(b) == '"'`, and a match on a byte could only spell codes, `34`,
   against the style rule that codes are written as characters. Rejected: a `b'x'` byte literal, a
   second spelling of the same thing a context already decides, as `[1, 2]` and `0xf0` need no
   suffix; an implicit `char` to `byte` conversion of every expression, which loses data on any
   non-ASCII character and blurs the text/binary line the two types draw; doing nothing, which keeps
-  the wrapping in every scanner. Review with the user: whether an overload set of `byte` and
-  `string` alone (no `char`) should take the literal as a byte; today `f('a')` there finds no
-  overload, as the literal is checked on its own where the overloads disagree.
+  the wrapping in every scanner.
 
 - Settled on the user's delegation 2026-12-16 (built on branch `fmt-and-chain`): **`avin fmt` breaks a long line before its
   loosest operators before it splits any argument list, and puts a long `if`, `elif` or `while` test
