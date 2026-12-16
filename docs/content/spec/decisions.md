@@ -16077,6 +16077,28 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `tests/reject/bound_inherited_self.avin` (with `_hierarchy`, `_traits` and `_positions`),
   `tests/reject/conformance_restated_self.avin` (with `_indirect`).
 
+- Settled on the user's delegation 2026-12-16 (built on branch `mirror-buf`, asked for by forgeide's
+  binding of syslui's dock; [mirrors](/spec/sysl-bindings/#mirrors)): **a mirror's `Vector` field
+  binds to a Sysl `Buf[T]` field as well as to a slice.** It is copied across in both directions, as
+  a binding's collection is, each element by its own rule: a mirror as its Sysl type, a string, an
+  integer as the type it is declared, an `Option`, and a vector inside the vector as a slice. Out of
+  Sysl nothing changes, since a collection already comes out of a `Buf` or a slice alike; into Sysl
+  the shim builds the `Buf` of the converted elements and gives it to a helper of the field's own,
+  generic in the Sysl field's type, which answers the `Buf` itself or its slice, so Sysl settles which
+  from the field and no second copy is made. A field of other elements, or no collection at all, is
+  reported at the mirror naming the field and what the vector goes in as. Why: a Sysl struct that
+  owns and grows its elements holds a `Buf`, as syslui's `DockArrangement` does; a vector is
+  immutable, so Sysl owning a copy it may grow loses nothing, and a parameter's vector is already
+  copied this way. Scope kept: an `Array` field stays a `[]const T`, as every array that is not a
+  binding's own parameter is, so it is not copied into a `Buf` Sysl could write; and an element is
+  converted by its own rule only, so a `Vector[Vector[T]]` field reaches `Buf[[]T]` but not
+  `Buf[Buf[T]]`, and an `Option[Vector[T]]` field an `Option` of a slice, as for a parameter.
+  Rejected: a separate `Buf` type on the Avin side, which would make the binding's author spell
+  Sysl's representation for what is a copy either way; converting into a `Buf` at every depth, which
+  makes each nested conversion generic in its target for a shape no binding has asked for yet.
+  Tests: `tests/programs/run/sysl_mirror_buffers`, `tests/programs/reject/sysl_mirror_buffer_mismatch`
+  (fixture `tests/sysl/shelves`), and `shim_mirror_vector_fields`, `mirror_vector_field_messages`.
+
 ## Proposed
 
 - Settled on the user's delegation 2026-12-15 (built on branch `peer-certificates`;
