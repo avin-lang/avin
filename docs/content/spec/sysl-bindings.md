@@ -768,6 +768,10 @@ column([text("title"), e.padding(2)])
 - **Each method without a body is bound to the Sysl trait's member** of the same words in snake_case,
   or the one its own `@sysl("name")` names, as a handle's are; it is abstract in Avin, whether Sysl
   declares a default for it or not. A method with a body is Avin's own, and may call the bound ones.
+  A bound member's parameters take defaults as a binding's do: an Avin default of its own, or,
+  marked `named`, Sysl's default for each parameter it leaves out. Every value of the trait, a
+  Sysl-made one or a conforming handle, has the member with those defaults; a handle's own
+  declaration of the member overrides it, so it takes them and declares none.
   Every member the trait binds is bound in the shim, called or not, so Sysl checks each against the
   Sysl trait: one whose types do not fit, or one the Sysl trait does not declare, is refused at the
   member, in Sysl's words.
