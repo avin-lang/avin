@@ -2632,9 +2632,7 @@ private check_generic_overlap(c: *Checker, n: usize, k: usize, mine: string)
                 Some((m, a, b)) -> c.note(x.unit, x.span, s"`$mine` overlaps $theirs: `${type_name(a)}` does not meet `${type_name(b)}`, but module `$m` could still make it, and then both would hold for `$shown`; a type conforms to a trait through one impl")
                 None -> c.note(x.unit, x.span, s"`$mine` overlaps $theirs: `$shown` meets its bounds, so both hold for it, and a type conforms to a trait through one impl")
         None ->
-            var settled = f
-            settled.instances = buf()
-            if holding_ancestor(settled, loose, k) is None then return
+            if holding_ancestor(f.without_instances(), loose, k) is None then return
             c.note(x.unit, x.span, s"`$mine` overlaps $theirs: `$shown` is a `${c.classes[k].name}` through it already, and a type conforms to a trait through one impl")
 
 /** Whether `t` names a type parameter of `owner`. */
@@ -7021,7 +7019,7 @@ private declared_site(c: *Checker, owner: usize, index: usize) -> string
     ""
 
 /** The conformances as a meeting asks of them: of types alone, with no generic scope. */
-private meeting_conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, None, c.lowers, None, buf())
+private meeting_conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, None, c.lowers, None, buf(), conformance_answers())
 
 /** Whether a value of type `x` is one of type `to` with no conversion: the same type, or a reference
  * seen as a supertype of it, as a covariant part is. */
@@ -9241,6 +9239,23 @@ struct Conformances
     /** In an arm of a refined variant, the bounds a type parameter of the enclosing code gains by
      * being equated with a bounded parameter of the variant. */
     gained: Buf[GainedBound]
+    /** The answers already worked out from these facts. They hold for these facts alone, so a
+     * `Conformances` with any fact changed starts fresh ones (`without_instances`). */
+    answers: ConformanceAnswers
+
+    /** These conformances without the instance impls, which answer from scratch. */
+    without_instances(self) -> Conformances = Conformances(self.classes, self.data, self.builtins, self.conditional, buf(), self.core, self.bounds, self.generic, self.lowers, self.own, self.gained, conformance_answers())
+
+/** What `holding_ancestors` answered of a closed type and a target, by `answer_key`, worked out from
+ * one `Conformances`'s facts. Whether a type meets an impl's bounds asks the same of each of its type
+ * arguments, at each bound of each impl that may hold of it, so a question about a type nested `n`
+ * deep asks about its innermost part a number of times exponential in `n`; answered once, each
+ * question costs the work of its own level. */
+struct ConformanceAnswers
+    ancestors: Map[string, Buf[&Type]]
+
+/** No answers yet. */
+conformance_answers() -> ConformanceAnswers = ConformanceAnswers(map())
 
 /** A bound type parameter `index` of `owner` has where an equality in scope equates it with a
  * variant parameter declaring it. */
@@ -9345,7 +9360,7 @@ private rebuilt(t: &Type, parts: Buf[&Type]) -> &Type = *t match
     _ -> t
 
 /** The conformances as the code being checked sees them. */
-private conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, c.generic, c.lowers, own_bounds_in_scope(c), gained_bounds(c))
+private conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, c.generic, c.lowers, own_bounds_in_scope(c), gained_bounds(c), conformance_answers())
 
 // In an arm of a refined variant, a type parameter of the enclosing code that an equality in scope
 // equates with a bounded parameter of the variant has that parameter's bounds there: the value was
@@ -11083,8 +11098,24 @@ private holding_ancestor_from(f: Conformances, t: &Type, target: usize, own: boo
 /** Every instance of the class or trait `target` that `t` is through the conformances holding at its
  * type arguments: one at most, except for a trait a type implements at several type arguments. */
 holding_ancestors(f: Conformances, t: &Type, target: usize) -> Buf[&Type]
+    // Only a class or data type has ancestors to look for, and only a closed one's answer is kept:
+    // a type parameter's key does not say which declaration's it is.
+    val key = if *t is Data(_, _, _) || *t is Class(_, _, _) then closed_type_key(t) else None
+    if key is Some(k)
+        if f.answers.ancestors.get(answer_key(k, target)) is Some(known) then return copied_types(known)
     var out: Buf[&Type] = buf()
     collect_ancestors(f, t, target, &out, 0, true)
+    if key is Some(k) then f.answers.ancestors.put(answer_key(k, target), copied_types(out))
+    out
+
+// The key of the answer about the type keyed `of` and the target `target`.
+private answer_key(of: string, target: usize) -> string = s"$target $of"
+
+// A buffer of its own holding `types`, so the caller's and the kept answer never share one.
+private copied_types(types: Buf[&Type]) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for t in types
+        out.push(t)
     out
 
 // `own` says whether a trait type's own conformances count, as in `holding_ancestor_from`.
