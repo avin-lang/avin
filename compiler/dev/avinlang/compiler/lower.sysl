@@ -1709,6 +1709,133 @@ private constant_vector(l: *Lowering, e: &TExpr, elements: Buf[&TExpr]) -> Optio
     fields.push(ConstantField(slot.offset, slot.ty, leaf))
     Some(Constant(Some(constant_object(l, one.descriptor, l.descriptors[one.descriptor].size, fields, false))))
 
+// The `FieldType` describing the type `t` of the instance being lowered, made at compile time as
+// read-only data, the `type_of` intrinsic's value: a named type by its name and the module declaring
+// it, a built-in one with the empty module, and a tuple, a function type or a union named for its
+// form with its parts as arguments, as the checker writes a field's declared type (`field_type_code`).
+// The type's parameters are substituted first, so `parameter` is set nowhere an instance is complete.
+// Equal types are one object, since a constant is named by its content. `None` where a type has more
+// than 1056 arguments, more than `shared_vector` lays out.
+private type_description(l: *Lowering, t: &Type) -> Option[Operand]
+    var name = type_name(t)
+    var home = ""
+    var parts: Buf[&Type] = buf()
+    var parameter = false
+    *t match
+        Tuple(items) ->
+            name = "tuple"
+            parts = items
+        Function(params, result, _) ->
+            name = "function"
+            for p in params
+                parts.push(p)
+            parts.push(result)
+        Union(members) ->
+            name = "union"
+            parts = members
+        Data(id, n, xs) ->
+            name = n
+            home = l.program.data[id].module_name
+            parts = xs
+        Class(k, n, xs) ->
+            name = n
+            home = l.program.classes[k].module_name
+            parts = xs
+        Opaque(a, n, xs, _) ->
+            name = n
+            val q = l.program.opaques[a]
+            home = q.last_index_of(".") match
+                Some(dot) -> q.slice(0, dot)
+                None -> ""
+            parts = xs
+        TypeVar(_, _, _) -> parameter = true
+        Applied(head, xs) ->
+            name = type_name(head)
+            parameter = *head is TypeVar(_, _, _)
+            parts = xs
+        _ -> ()
+    var described: Buf[Operand] = buf()
+    for p in parts
+        described.push(type_description(l, p)?)
+    val id = core_data(l, "FieldType")?
+    val described_type: &Type = Data(id, "FieldType", buf())
+    val vector = shared_vector(l, described_type, described)?
+    val shape = layout(l, described_type).variants[0]
+    var values: Buf[Operand] = buf()
+    values.push(string_constant(l, name))
+    values.push(string_constant(l, home))
+    values.push(vector)
+    values.push(ConstBool(parameter))
+    var fields: Buf[ConstantField] = buf()
+    for i in 0..<values.len()
+        if shape.fields[i] is Some(slot) then fields.push(ConstantField(slot.offset, slot.ty, values[i]))
+    Some(constant_object(l, shape.descriptor, l.descriptors[shape.descriptor].size, fields, true))
+
+// A `Vector[element]` of constants laid out as the library lays out the vectors it builds, named by
+// its content and shared with every equal one: only a value that answers the same vector every time
+// it runs, as a type's description does, makes one. No elements is a `Vector0`, 1 to 32 a `Vector1`
+// holding them in its one leaf, and up to 1056 a `Vector2`: a full prefix leaf, at most 31 full leaves,
+// and a suffix leaf of the rest. `None` past that.
+private shared_vector(l: *Lowering, element_type: &Type, values: Buf[Operand]) -> Option[Operand]
+    var args: Buf[&Type] = buf()
+    args.push(element_type)
+    if values.len() == 0
+        val empty = layout(l, Class(core_class(l, "Vector0")?, "Vector0", args)).variants[0]
+        return Some(constant_object(l, empty.descriptor, l.descriptors[empty.descriptor].size, buf(), true))
+    val element = mir_type(element_type)?
+    if values.len() <= 32
+        val leaf = shared_leaf(l, element_type, element, values, 0, values.len())?
+        val one = layout(l, Class(core_class(l, "Vector1")?, "Vector1", args)).variants[0]
+        if one.fields.len() != 1 then return None
+        val slot = one.fields[0]?
+        var fields: Buf[ConstantField] = buf()
+        fields.push(ConstantField(slot.offset, slot.ty, leaf))
+        return Some(constant_object(l, one.descriptor, l.descriptors[one.descriptor].size, fields, true))
+    if values.len() > 32 + 31 * 32 + 32 then return None
+    val prefix = shared_leaf(l, element_type, element, values, 0, 32)?
+    val suffix_from = 32 + (values.len() - 33) / 32 * 32
+    val suffix = shared_leaf(l, element_type, element, values, suffix_from, values.len())?
+    var middle: Buf[Operand] = buf()
+    var at = 32usize
+    while at < suffix_from
+        middle.push(shared_leaf(l, element_type, element, values, at, at + 32)?)
+        at += 32
+    var leaf_args: Buf[&Type] = buf()
+    leaf_args.push(Class(core_class(l, "Array")?, "Array", args))
+    val leaves = shared_leaf(l, leaf_args[0], MRef, middle, 0, middle.len())?
+    val two = layout(l, Class(core_class(l, "Vector2")?, "Vector2", args)).variants[0]
+    if two.fields.len() != 5 then return None
+    var parts: Buf[Operand] = buf()
+    parts.push(prefix)
+    parts.push(ConstInt(32, long(32)))
+    parts.push(leaves)
+    parts.push(suffix)
+    parts.push(ConstInt(32, long(values.len())))
+    var fields: Buf[ConstantField] = buf()
+    for i in 0..<parts.len()
+        val slot = two.fields[i]?
+        fields.push(ConstantField(slot.offset, slot.ty, parts[i]))
+    Some(constant_object(l, two.descriptor, l.descriptors[two.descriptor].size, fields, true))
+
+// The frozen `Array[element_type]` of `values` from `from` up to `until`, made at compile time and
+// shared with every equal one.
+private shared_leaf(l: *Lowering, element_type: &Type, element: MirType, values: Buf[Operand], from: usize, until: usize) -> Option[Operand]
+    var args: Buf[&Type] = buf()
+    args.push(element_type)
+    val size = element_size(Some(element))
+    var cells: Buf[ConstantField] = buf()
+    cells.push(ConstantField(0, MInt(64), ConstInt(64, long(until - from))))
+    for i in from..<until
+        cells.push(ConstantField(ArrayHeader + (i - from) * size, element, values[i]))
+    val array = layout(l, Class(core_class(l, "Array")?, "Array", args)).variants[0].descriptor
+    Some(constant_object(l, array, ArrayHeader + (until - from) * size, cells, true))
+
+/** The core library's data type `name`. */
+private core_data(l: *Lowering, name: string) -> Option[usize]
+    for d in 0..<l.program.data.len()
+        if l.program.data[d].module_name == "avin" && l.program.data[d].name == name then return Some(d)
+    None
+
 /** The core library's class `name`. */
 private core_class(l: *Lowering, name: string) -> Option[usize]
     for k in 0..<l.program.classes.len()
@@ -3283,6 +3410,12 @@ private call_resolved(l: *Lowering, e: &TExpr, function: usize, callee: Function
         if name == "holds_handles" || name == "shows_handles"
             var seen: Buf[string] = buf()
             return Some(ConstBool(holds_handles(l, concrete(l, args[0].ty), &seen, name == "holds_handles")))
+        if name == "type_of"
+            type_description(l, written_concrete(l, type_args[0])) match
+                Some(described) -> return Some(described)
+                None ->
+                    leave(l, trap_at(l, "a type with more than 1056 arguments has no description", e.span))
+                    return None
         // A field's initializer is the only place `field_unset` means anything (the checker leaves
         // the field unstored); anywhere else there is no value to give.
         if name == "field_unset"
@@ -6560,6 +6693,11 @@ private intrinsic_body(l: *Lowering, symbol: FunctionSymbol)
     if name == "holds_handles" || name == "shows_handles"
         var seen: Buf[string] = buf()
         finish(l, Return(Some(ConstBool(holds_handles(l, concrete(l, symbol.params[0]), &seen, name == "holds_handles")))))
+        return
+    if name == "type_of"
+        type_description(l, written_concrete(l, TypeVar(symbol.type_owner, 0, ""))) match
+            Some(described) -> finish(l, Return(Some(described)))
+            None -> finish(l, trap_at(l, "a type with more than 1056 arguments has no description", symbol.decl.name_span))
         return
     // An operation of a view or a block calls the runtime's entry point of its name with its receiver
     // and arguments, the descriptor of an array or block it makes, and a site for its traps, which

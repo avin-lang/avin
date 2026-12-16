@@ -39,7 +39,13 @@ meet the bound it declares, a failure reported at the `derives` entry, naming th
 The core library declares the descriptions, as plain data:
 
 ```text
-data TypeShape(name: string, variantCount: int, variants: Vector[VariantShape], annotations: Vector[Annotation])
+data TypeShape(
+    name: string,
+    moduleName: string,
+    variantCount: int,
+    variants: Vector[VariantShape],
+    annotations: Vector[Annotation]
+)
 
 data VariantShape(
     name: string,
@@ -62,6 +68,7 @@ data FieldType(name: string, moduleName: string, arguments: Vector[FieldType], p
 impl FieldType
   isOption() -> bool // whether it is the core library's Option
   text() -> string // as source writes it: Map[string, Vector[int]]
+  qualifiedText() -> string // each named type after its module: avin.Map[string, app.Item]
 
 trait Annotation
 
@@ -71,7 +78,9 @@ impl FieldShape // and the same on TypeShape and VariantShape
 ```
 
 - **A data type's shape** has one variant per variant, in declaration order, each with its fields.
-  The single-line form has one variant, of the type's name.
+  The single-line form has one variant, of the type's name. `moduleName` is the module declaring the
+  type, empty for a file with no module header, so two types of one name in two modules have two
+  shapes that differ.
 - **A class's shape** has one variant, of the class's name, whose fields are its constructor
   parameters, plain, `val` and `var` alike, in order: what the built-in derivations read. Fields
   its body declares take no part. A repeated parameter is a field of type `Vector[T]`.
@@ -139,6 +148,7 @@ derive FromPairs for T
 ```text
 trait Shaped
   static shape() -> TypeShape
+  static typeOf() -> FieldType
   static variantOf(value: Self) -> VariantShape
   static walk[V: ShapeVisitor](value: Self, visitor: V) -> V
   static walkPair[V: ShapePairVisitor](a: Self, b: Self, visitor: V) -> V
@@ -209,20 +219,20 @@ so a static member of the bound describes the field's type, a call compiled for 
 
 ```text
 trait Schema
-  static schema(seen: Vector[string]) -> string
+  static schema(seen: Vector[FieldType]) -> string
 
 impl[A: Schema] Schema for Option[A]
-  static schema(seen: Vector[string]) -> string = A.schema(seen) + "?"
+  static schema(seen: Vector[FieldType]) -> string = A.schema(seen) + "?"
 
 derive Schema for T
-  static schema(seen: Vector[string]) -> string =
-    val name = T.shape().name
-    if seen.exists(n -> n == name) then return name
-    T.walkShape(SchemaWriter(seen :+ name, name + " =", 0)).text
+  static schema(seen: Vector[FieldType]) -> string =
+    val me = T.typeOf()
+    if seen.contains(me) then return me.text()
+    T.walkShape(SchemaWriter(seen :+ me, me.text() + " =")).text
 
 impl SchemaWriter
   field[F: Schema](f: FieldShape) -> SchemaWriter =
-    SchemaWriter(seen, text + " " + f.name + ": " + F.schema(seen), count + 1)
+    SchemaWriter(seen, text + " " + f.name + ": " + F.schema(seen))
 ```
 
 - The hook is found, and each field held to its bound, as a value walk's is: a visitor type without
@@ -231,12 +241,40 @@ impl SchemaWriter
   `int`, while `f.fieldType` names the parameter `A`.
 - **A recursive type is the template's to end.** The hook's call of `F`'s static member is an
   ordinary call, so nothing is expanded while compiling, and a description that follows `Tree` into
-  `Tree` for ever is a loop like any other. A template ends it by the names its shapes give, as
-  above, writing a type met again by name.
+  `Tree` for ever is a loop like any other. A template ends it by the instances it has met, as
+  above, writing a type met again by name. It keeps `T.typeOf()`, not the shape's name: `Box[int]`
+  and `Box[string]` share a shape, and so do two `Item`s of two modules, but never a `typeOf`.
 - A class is described as a data type of one variant is, an open or abstract one included.
 
 Code that wants only data reads it from the shape, with no hook: `f.fieldType.name`,
 `f.fieldType.arguments`, `f.fieldType.isOption()`.
+
+### Which instance: `typeOf`
+
+`T.typeOf()` is the instance the impl is compiled for, as a `FieldType`: its name, its module, and
+its type arguments, each in turn the instance's own type with its own arguments. Where `T.shape()`
+is one for every `Box`, `typeOf` in `Box[Option[int]]` is `Box` of `app` with the argument
+`Option` of `avin`, whose argument is `int`.
+
+```text
+derive Named for T
+  static id() -> FieldType = T.typeOf()
+
+Box[int].id().qualifiedText()      // app.Box[int]
+Box[string].id().text()            // Box[string]
+Box[int].id() == Box[string].id()  // false
+```
+
+- **Every argument is resolved**: `parameter` is set nowhere in it. A type argument of any form is
+  described as a field's declared type is, a tuple, a function type and a union by their forms, an
+  alias seen through; a union is the same whatever order its members are written in.
+- **It is the instance's identity.** Two descriptions are `==` exactly where they describe one
+  type, and equal ones hash alike, so a `FieldType` keys a `Set` or a `Map` of the types a template
+  has met. `qualifiedText()` spells it with each named type after its module, `app.Box[app.Item]`, a
+  readable name two types of one name in two modules do not share; `text()` leaves the modules out.
+- **It costs a read.** The description is made at compile time for each instance, as read-only
+  data, and equal descriptions are one object; nothing runs to make it. A template keeping
+  something per instance in a `static lazy val` keeps one for each instance, as above.
 
 ### Building a value
 

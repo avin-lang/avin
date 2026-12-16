@@ -8449,6 +8449,15 @@ private signature(c: *Checker, unit: usize, module_name: string, f: &Function, o
         elif name == "field_unset"
             if module_name != CoreModule then c.note(unit, f.name_span, s"`$name` is an intrinsic of the core library")
             elif params.len() != 0 || type_params.len() != 1 || !(*result.unwrap_or(Unit) is TypeVar(_, _, _)) then c.note(unit, f.name_span, s"intrinsic `$name` takes no value and answers its type parameter")
+        // Its type parameter's instance as a `FieldType`, made where the program is compiled for each
+        // type, `[A]() -> FieldType`: what `Shaped`'s `typeOf` answers.
+        elif name == "type_of"
+            val answered = result.unwrap_or(Unit)
+            val answers_field_type = *answered match
+                Data(_, n, _) -> n == "FieldType"
+                _ -> false
+            if module_name != CoreModule then c.note(unit, f.name_span, s"`$name` is an intrinsic of the core library")
+            elif params.len() != 0 || type_params.len() != 1 || !answers_field_type then c.note(unit, f.name_span, s"intrinsic `$name` takes no value and answers a `FieldType`")
         // The operations of memory crossing a C binding in place, on objects laid out as the runtime's
         // `CMemory`, which only `avin.c` declares.
         elif is_c_memory_intrinsic(name)
@@ -31094,7 +31103,7 @@ private derived_alias(c: *Checker, name: string) -> bool
 
 /** The static members `Shaped` gives a template's `T`. */
 private is_shaped_member(name: string) -> bool =
-    name == "shape" || name == "variantOf" || name == "walk" || name == "walkPair" || name == "build" || name == "walkShape"
+    name == "shape" || name == "typeOf" || name == "variantOf" || name == "walk" || name == "walkPair" || name == "build" || name == "walkShape"
 
 /** Records `message` for the `derives` entry of the impl at `x` in `derived`, once. */
 private derived_note(c: *Checker, x: usize, message: string)
@@ -31170,7 +31179,7 @@ private shaped_call(c: *Checker, at: Span, name_span: Span, name: string, args: 
     var typed: Buf[&TExpr] = buf()
     for a in args
         typed.push(check_expr(c, a.value, None))
-    val wanted: usize = if name == "shape" then 0 elif name == "variantOf" || name == "build" || name == "walkShape" then 1 elif name == "walk" then 2 else 3
+    val wanted: usize = if name == "shape" || name == "typeOf" then 0 elif name == "variantOf" || name == "build" || name == "walkShape" then 1 elif name == "walk" then 2 else 3
     if typed.len() != wanted || *target is ErrorType
         c.note(unit_of(c), name_span, s"`$name` takes ${count(wanted, "argument")}")
         return TExpr(at, ErrorType, UnitConst)
@@ -31178,6 +31187,7 @@ private shaped_call(c: *Checker, at: Span, name_span: Span, name: string, args: 
     for t in typed
         slots.push(Expr(at, Checked(c.checked_slots.len())))
         c.checked_slots.push(t)
+    if name == "typeOf" then return type_of_call(c, at, target)
     val variants = shape_variants(c, target)
     val type_name_written = c.derived[x].site.type_name
     var written: Option[&Expr] = None
@@ -31195,6 +31205,21 @@ private shaped_call(c: *Checker, at: Span, name_span: Span, name: string, args: 
     val result = check_expr(c, code, expected)
     c.unit_override = outer
     result
+
+// `T.typeOf()`: the core library's `type_of` intrinsic at the deriving type, whose parameters are the
+// impl's, so each instance the program is compiled for answers its own type with its arguments.
+private type_of_call(c: *Checker, at: Span, target: &Type) -> &TExpr
+    var function: Option[usize] = None
+    if c.scope.get(qualified(CoreModule, "typeOfType")) is Some(ids)
+        for id in ids
+            if c.symbols[id].intrinsic.unwrap_or("") == "type_of" then function = Some(id)
+    val described = c.types.get(qualified(CoreModule, "FieldType"))
+    if function is None || described is None
+        c.note(unit_of(c), at, "the core library declares no `type_of` intrinsic for `typeOf`")
+        return TExpr(at, ErrorType, UnitConst)
+    var type_args: Buf[&Type] = buf()
+    type_args.push(target)
+    TExpr(at, Data(described.unwrap(), "FieldType", buf()), Call(function.unwrap(), buf(), type_args))
 
 private shape_name_expr(at: Span, type_name: string, variant: Option[usize], field: Option[usize]) -> &Expr = variant match
     None -> Expr(at, Name(shape_value_name(type_name)))
