@@ -948,7 +948,7 @@ Settled by the user on 2026-11-04:
   characters has a list broken one item per line, a call's or a literal's items two columns in and
   a parameter list's four, the closing bracket on its own line; a list the source wrote one item
   per line stays so, except that a broken sequence or set literal of short, simple items is filled
-  as many to a line as fit (Proposed, under [Proposed](#proposed)); a binding's value with no list to break is broken before its loosest operators
+  as many to a line as fit, and so is a call's or tuple's list of short literals too long for its line (Proposed, under [Proposed](#proposed)); a binding's value with no list to break is broken before its loosest operators
   as continuation lines, though only after the last `then`, `elif` or `else` of a one-line `if`
   (a line after an `if`'s test is its block, so a test and an earlier branch stay whole). No trailing commas are added. The formatter keeps every token and
   refuses a file that does not parse; its result parses to the same syntax tree.
@@ -8763,7 +8763,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   kept after the last. Any other item (a call, a lambda, a tuple, a nested literal, an
   interpolated string, a `key: value` entry) keeps the one-item-per-line layout, and a comment
   among the items keeps the lines as written, as everywhere inside brackets. Arguments of a call
-  are never filled. The result is idempotent: a filled literal is broken after its opening bracket,
+  are not filled, except a call's of literals only (the next decision). The result is idempotent: a filled literal is broken after its opening bracket,
   so formatting it again fills it the same way. WHY: a generated table (tui's `width_table.avin`,
   about 640 pairs of code points) became ~1,280 lines of one number each; filled, it is 111 lines
   and reads as a table. ALTERNATIVES: keep a source that is one per line one per line (leaves the
@@ -8773,6 +8773,29 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   to learn; a table of pairs is written flat, as tui's is); align items into columns (wider diffs
   for one changed entry, and no gain for numbers of one width). Review with the user: the 32-
   character limit, and whether a short list deliberately written one per line should stay so.
+
+- Proposed (built on branch `fmt-pack-literals`): **`avin fmt` also fills a call's arguments, or a
+  tuple's items, when they are all short literals and too long for the line.** Parentheses whose
+  every item is a number, a character, a plain string, `true` or `false` (a sign against a number
+  included, no item wider than 32 characters) and whose line is past 120 characters are broken
+  after `(`, the items filled as many to a line as fit two columns in, the `)` on its own line;
+  the source's own row breaks are refilled, as a literal's are. A name among the arguments, or any
+  other expression, keeps the one-argument-per-line layout, and a call of literals the source wrote
+  one per line that would fit on one line keeps its lines, as any call does. The result is
+  idempotent: a filled call stays too long for one line, so it is filled the same way again. WHY:
+  `Vector(0, 1, …, 99)` in `tests/run/collection_apply.avin` became a hundred lines of one number
+  each, and `library/tests/redis_resp.avin`'s tables of protocol frames a line a frame; `Vector(…)`
+  is the collection literal written as an apply, and a list of literals is a table of data whatever
+  its brackets. Names stay one to a line in a call (unlike in `[…]`): a name passed to a function
+  is a value chosen for one parameter, which the 2026-11-13 decision above keeps visible; in a
+  literal every item is an element of the same kind. ALTERNATIVES: fill names too, the same test
+  as `[…]` (tried: it filled `checkedSettings(readTimeout, writeTimeout, …)` and four-argument
+  calls like `find(body, blank, from, until)` across the library, positional arguments whose
+  meaning one per line shows); keep the user's own rows (gofmt's choice; a table that has been
+  through a one-per-line formatter could never recover, and the width then depends on the author);
+  fill only calls whose callee is a type (a token formatter does not know types, and a
+  capitalised name is a guess). Review with the user: whether names in a collection's apply
+  (`Vector(Red, Green, …)`) should be filled as they are in `[…]`.
 
 - Settled on the user's delegation 2026-11-13 (built on branch `discarded-result`): **A dropped `Result` or `Future` is an error, and
   `_ = e` drops one on purpose** ([errors](/spec/errors/#a-result-is-not-dropped)). A value of
