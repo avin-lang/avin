@@ -16820,7 +16820,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `FromParam`'s own, a second answer that could differ from the first; reading the empty text of `?n=` as
   `None`, which would hide a client's mistake and, for a `string`, a value.
 
-- Proposed 2026-12-16 (built on branch `fmt-and-chain`): **`avin fmt` breaks a long line before its
+- Settled on the user's delegation 2026-12-16 (built on branch `fmt-and-chain`): **`avin fmt` breaks a long line before its
   loosest operators before it splits any argument list, and puts a long `if`, `elif` or `while` test
   in parentheses to break it.** A value that may go on in continuation lines (a `val`, `var`, `given`
   or `return` value, an item inside brackets) breaks before its loosest operators (`||`, then `&&`,
