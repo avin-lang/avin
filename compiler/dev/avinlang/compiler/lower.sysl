@@ -340,6 +340,10 @@ private struct Lowering
     new_packs: bool
     /** The one shared copy of each signature a call names. */
     signatures: MirSignatures
+    /** The storage of each `static lazy val`, by the index of the instance keeping it, and the
+     * reference word of each such value that is a union holding references, by its value's index. */
+    type_slots: Map[usize, TypeSlot]
+    type_references: Map[usize, usize]
 
 /** One pack of a variant with hidden type parameters at one instance of its type: the hidden types,
  * the layout of its fields at them, and its descriptor's index in `layout_made`'s order. */
@@ -494,7 +498,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
     val ordinals = local_ordinals(program)
     var constant_globals: Buf[bool] = buf()
     val keyer = key_maker(program, ordinals, constant_globals, world)
-    var l = Lowering(program, buf(), map(), buf(), map(), buf(), buf(), map(), buf(), buf(), map(), map(), map(), map(), buf(), map(), buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), 0, buf(), buf(), 0, map(), false, global_types, generic_base, buf(), map(), buf(), buf(), buf(), false, false, Span(0, 0), buf(), false, buf(), false, 0, buf(), plan, map(), buf(), map(), buf(), buf(), false, buf(), false, None, buf(), false, buf(), buf(), map(), conformance_memo(), map(), buf(), local, ordinals, map(), "", map(), false, buf(), keyer, buf(), cached, caching, buf(), buf(), false, 0, entry_writer(), 0, false, type_names(program), map(), map(), map(), map(), 0, map(), 0, map(), 0, map(), 0, global_names(program), buf(), buf(), debug, false, buf(), 0, buf(), false, false, map(), buf(), buf(), false, mir_signatures())
+    var l = Lowering(program, buf(), map(), buf(), map(), buf(), buf(), map(), buf(), buf(), map(), map(), map(), map(), buf(), map(), buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), 0, buf(), buf(), 0, map(), false, global_types, generic_base, buf(), map(), buf(), buf(), buf(), false, false, Span(0, 0), buf(), false, buf(), false, 0, buf(), plan, map(), buf(), map(), buf(), buf(), false, buf(), false, None, buf(), false, buf(), buf(), map(), conformance_memo(), map(), buf(), local, ordinals, map(), "", map(), false, buf(), keyer, buf(), cached, caching, buf(), buf(), false, 0, entry_writer(), 0, false, type_names(program), map(), map(), map(), map(), 0, map(), 0, map(), 0, map(), 0, global_names(program), buf(), buf(), debug, false, buf(), 0, buf(), false, false, map(), buf(), buf(), false, mir_signatures(), map(), map())
     // Record 0 is for the objects no value of the program's types is: the boxes of captured
     // variables. A closure's record is its function type's.
     l.records.push(TypeRecord("a captured variable", buf(), None, None, None, None, false, buf(), 0))
@@ -630,7 +634,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         l.stored.push("")
         l.reused.push(false)
     val inputs = KeyInputs(keyed, l.local_ordinals, l.instance_facts, devirt_facts, scalar_facts, constant_globals, world, l.own_keys, bodies_fingerprinted(l.keyer))
-    var mir = MirProgram(functions,l.strings, l.descriptors, l.records, l.closures, l.constants, l.traps, l.global_types, entry, init, l.bound, l.handles, tests, program.testing, entry_arguments, entry_answer, strings, l.c_handles, l.trampolines, global_names(program), string_names(l.strings), inputs, buf(), l.stored, l.reused, if debug then functions_debug(&l) else buf())
+    var mir = MirProgram(functions,l.strings, l.descriptors, l.records, l.closures, l.constants, l.traps, l.global_types, entry, init, l.bound, l.handles, tests, program.testing, entry_arguments, entry_answer, strings, l.c_handles, l.trampolines, l.global_list, string_names(l.strings), inputs, buf(), l.stored, l.reused, if debug then functions_debug(&l) else buf())
     mir
 
 // Lowers again each instance whose code was compiled for fewer packs of a variant than the program
@@ -1511,7 +1515,7 @@ private word_addresses(l: *Lowering, address: Operand, refs: bool) -> Buf[Operan
     l.insts.push(Offset(bits, address, CellBitsOffset))
     out.push(Value(bits))
     if refs
-        if address is GlobalAddress(g) then out.push(GlobalAddress(global_reference(l.program, g)))
+        if address is GlobalAddress(g) then out.push(GlobalAddress(reference_word(l, g)))
         else
             val reference = fresh(l, MPtr)
             l.insts.push(Offset(reference, address, CellReferenceOffset))
@@ -6931,23 +6935,71 @@ private lazy_read(l: *Lowering, at: Span, name: string, p: LazyPlace, initialize
         finish_into(l, Jump(done), done)
     load(l, lazy_value_place(l, p))
 
-/** Where a lazy value is kept: module-level value `global`'s storage, or the fields `state` and
- * `value` of `object`, `value` being `None` for a value with no runtime representation. */
+/** Where a lazy value is kept: module-level value `global`'s storage, the fields `state` and
+ * `value` of `object`, `value` being `None` for a value with no runtime representation, or `kept`,
+ * the storage of a `static lazy val` that the instance being lowered keeps. */
 private struct LazyPlace
     object: Option[Operand]
     global: usize
     state: Option[FieldSlot]
     value: Option[FieldSlot]
+    kept: Option[TypeSlot]
 
-private lazy_state_address(l: *Lowering, p: LazyPlace) -> Operand = p.object match
-    Some(o) -> field_address(l, o, p.state.unwrap())
-    None -> GlobalAddress(lazy_state(l, p.global))
+private lazy_state_address(l: *Lowering, p: LazyPlace) -> Operand
+    if p.kept is Some(k) then return GlobalAddress(k.state)
+    p.object match
+        Some(o) -> field_address(l, o, p.state.unwrap())
+        None -> GlobalAddress(lazy_state(l, p.global))
 
-private lazy_value_place(l: *Lowering, p: LazyPlace) -> Option[Place] = p.object match
-    Some(o) -> p.value match
-        Some(f) -> Some(Place(field_address(l, o, f), f.ty))
+private lazy_value_place(l: *Lowering, p: LazyPlace) -> Option[Place]
+    if p.kept is Some(k) then return k.value match
+        Some(g) -> Some(Place(GlobalAddress(g), k.ty))
         None -> None
-    None -> global_place(l, p.global)
+    p.object match
+        Some(o) -> p.value match
+            Some(f) -> Some(Place(field_address(l, o, f), f.ty))
+            None -> None
+        None -> global_place(l, p.global)
+
+/** The storage of the `static lazy val` that an instance of the function reading it keeps, as a
+ * module-level value's is kept: its state word, and its value where it has a runtime
+ * representation, stored as `ty`. Each is a module-level value of the program's that no source
+ * declares, past the declared ones, so a value holding references is a root of every collection. */
+private struct TypeSlot
+    state: usize
+    value: Option[usize]
+    ty: MirType
+
+/** The storage the instance being lowered keeps for its `static lazy val` of type `t`, made the
+ * first time the instance is lowered: one for each list of type arguments, so each type the impl is
+ * for has its own value. */
+private type_slot(l: *Lowering, t: &Type) -> TypeSlot
+    // The storage is made as the instance is lowered and named by its place, which an entry of the
+    // instance cache cannot hold, so the instance is lowered every build.
+    l.unrecordable = true
+    val k = l.function_index
+    if l.type_slots.get(k) is Some(s) then return s
+    // Named by the value and its place among the values made, one word with no type arguments in it.
+    val name = s"${l.program.symbols[l.instances[k].function].name}#${l.type_slots.len()}"
+    val state = l.global_types.len()
+    l.global_types.push(Some(MInt(64)))
+    l.global_list.push(name + "#state")
+    var value: Option[usize] = None
+    var ty = MInt(64)
+    if stored(l, t) is Some(m)
+        ty = m
+        value = Some(l.global_types.len())
+        // A union with a scalar member keeps its tag and bits in one value and its reference word in
+        // another, as a module-level one does.
+        l.global_types.push(if m is MCell(_) then Some(MInt(128)) else Some(m))
+        l.global_list.push(name)
+        if m is MCell(true)
+            l.type_references.put(value.unwrap(), l.global_types.len())
+            l.global_types.push(Some(MRef))
+            l.global_list.push(name + "#reference")
+    val slot = TypeSlot(state, value, ty)
+    l.type_slots.put(k, slot)
+    slot
 
 /** Where a module-level value is kept, or `None` for one with no runtime value. */
 private global_place(l: *Lowering, g: usize) -> Option[Place] = l.global_types[g] match
@@ -6964,6 +7016,12 @@ private global_storage(program: TProgram, g: usize) -> Option[MirType] =
 // `lazy val`'s state word, in the order of the values they belong to.
 
 /** The index of the reference word of module-level union `g`. */
+/** The reference word of the union kept in module-level value `g`, a declared one or one a
+ * `static lazy val` keeps. */
+private reference_word(l: *Lowering, g: usize) -> usize = l.type_references.get(g) match
+    Some(kept) -> kept
+    None -> global_reference(l.program, g)
+
 private global_reference(program: TProgram, g: usize) -> usize
     var index = program.globals.len()
     for x in program.globals
@@ -7250,15 +7308,16 @@ private lower_kind(l: *Lowering, e: &TExpr, tail: bool) -> Option[Operand] = e.k
     Global(index) -> l.constant_values[index] match
         Some(object) -> Some(object)
         None -> load(l, global_place(l, index))
-    LazyGlobal(index, initialize, name) -> lazy_read(l, e.span, name, LazyPlace(None, index, None, None), initialize)
+    LazyGlobal(index, initialize, name) -> lazy_read(l, e.span, name, LazyPlace(None, index, None, None, None), initialize)
     LazyField(value, index, initialize, name) ->
         val object = lower_expr(l, value)?
         val fields = layout(l, concrete(l, value.ty)).variants[0].fields
-        lazy_read(l, e.span, name, LazyPlace(Some(object), 0, fields[index + 1], fields[index]), initialize)
+        lazy_read(l, e.span, name, LazyPlace(Some(object), 0, fields[index + 1], fields[index], None), initialize)
     LazyLocal(cell, initialize, _, name) ->
         val object = lower_expr(l, cell)?
         val fields = layout(l, concrete(l, cell.ty)).variants[0].fields
-        lazy_read(l, e.span, name, LazyPlace(Some(object), 0, fields[1], fields[0]), initialize)
+        lazy_read(l, e.span, name, LazyPlace(Some(object), 0, fields[1], fields[0], None), initialize)
+    TypeLazy(initialize, name) -> lazy_read(l, e.span, name, LazyPlace(None, 0, None, None, Some(type_slot(l, initialize.ty))), initialize)
     StoreGlobal(index, value, yields) ->
         // A value made at compile time is never initialized: its initializer has no effects.
         if l.constant_values[index] is Some(object) then return if yields then Some(object) else None

@@ -124,6 +124,17 @@ derive JsonEncoder for T
 - **Each deriving type gets the template's body as its impl**, with `T` the type. Its names resolve
   as the template's do, in the trait's module, and each call of a member of `Shaped` on `T` is
   replaced by code written for the type's own variants and fields, which follows.
+- **A template keeps what it computes once for a type** with a
+  [`static lazy val`](/spec/declarations/#values-of-the-type-static-lazy-val), as any impl does: each
+  deriving type keeps its own, and a generic one one for each of its type arguments, computed on its
+  first read. A decoder keeps its table from a key to a field there, built from `T.shape()` the first
+  time the type is decoded, and every later decode finds a key with one lookup:
+
+```text
+derive FromPairs for T
+  static lazy val tables: Vector[Map[string, int]] = T.shape().variants.map(fieldTable)
+  static fromPairs(pairs: Vector[(string, string)]) -> Result[T, string] = T.build(PairReader(pairs, tables))
+```
 
 ```text
 trait Shaped

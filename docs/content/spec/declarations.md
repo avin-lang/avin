@@ -1483,6 +1483,59 @@ impl[T] Seq[T]
 present[T](xs: Seq[T], x: T) -> bool = xs.contains(x)
 ```
 
+### Values of the type: `static lazy val`
+
+An impl keeps a value computed once for the type it is for with **`static lazy val name = expr`**
+(its type optional, as for `val`): a table built from the type's shape, a schema, a name made from
+its type arguments. A generic impl keeps one for each of its type arguments, so `Box[int]` and
+`Box[string]` each compute their own, and `Box[Box[int]]` is a type of its own too.
+
+```text
+impl[A: Describe] Describe for Box[A]
+  static lazy val text: string = s"box of ${A.describe()}" // once for each A
+  static describe() -> string = text
+  label() -> string = s"$text holding ${value.label()}"
+```
+
+- **It is read by bare name in its impl's body**: in the impl's static members and methods, the
+  lambdas and local functions they make, and the initializers of the impl's other values. It is the
+  impl's own: no code outside the impl names it, on the type's name or otherwise, and another impl of
+  the same type does not see it. A local or a parameter of its name hides it, as it hides a member.
+- **It is computed on its first read, once for each type, and kept**, as a [`lazy val`](#lazy-val)
+  is: one never read is never computed, and every later read gives the value kept. First reads are
+  safe between threads in the same way: when several threads read it first at once, for the same
+  type, exactly one runs the initializer and the others wait for it, then all see the same, whole
+  value. A read after the value is stored is one atomic load and a branch. The value is kept for the
+  rest of the program and is a root of every collection.
+- **It belongs to the type, not to a value**: its initializer has no `self` and reads no field or
+  method of a value, as a static member's body does not. It may read the impl's type parameters and
+  their bounds' static members (`A.describe()`), every module-level value, and the impl's other
+  values.
+- **It is never assigned**: `static val`, `static var` and `static lazy var` are errors, since the
+  value is computed where it is first read, and so is an assignment to it.
+- **It is declared in an impl of a data type, a class or a built-in type written at its own type
+  parameters**, in the type's module or the trait's, or in a [derive
+  template](/spec/derivation/#derive-templates), where each deriving type keeps its own. A class
+  body, an object body and a trait declare none: an object's own `lazy val` is computed once, and a
+  trait is no one type. Nor does an impl adding to a trait or to the types a pattern matches
+  (`impl[T] Seq[T]`, `impl[A, B] (A, B)`), an impl for a type's instances at some type arguments
+  (`impl Named for Box[int]`) or an extension, none of which has one type of its own to keep it for.
+  Its name may not be another of the impl's values, one of the impl's methods, or a field of the type.
+- **A value whose initializer needs its own value is a compile error** when the initializer's own
+  code reads it by name, directly or through the initializers of the impl's other values it reads by
+  name; the chain is reported from its earliest-declared member: ``the `static lazy val` `first`
+  needs its own value to initialize: `first` → `second` → `first` ``. A read reached through a
+  function the initializer calls is found at run time instead, since whether a call through a type
+  parameter reads the same type's value depends on the type argument: the read traps, ``avin: trap:
+  `text` is read while it is being initialized``, on the slow path of the first read, as a `lazy
+  val`'s read through a function it handed on does.
+
+*Why it is sound:* each compiled copy of the impl's code, one for each list of type arguments, reads
+its own copy of the value through the same gate a `lazy val` has, which either finds the value stored
+or runs the initializer, so a value is never read unset, and the copies of two types never share one.
+A read by name in the initializer's own code is at the same type arguments, so a chain of such reads
+is a real cycle, and an error; any other way back to the value is caught by the gate.
+
 ### Extensions
 
 An impl without `for` written outside the module of the type or trait it adds to is an

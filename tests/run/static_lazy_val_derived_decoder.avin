@@ -1,0 +1,115 @@
+// expect: exit 0
+// A derived decoder keeps a table from each field's name to its index, built from the type's shape
+// the first time that type decodes and read by every decode after it: a `static lazy val` of the
+// derive template, so each deriving type keeps its own, and a generic one, `Labelled[A]`, one for
+// each type argument. A key is found in the table whatever order the keys come in, with no scan of
+// the fields.
+import avin.threads.Atomic
+
+val tableRuns = Atomic(0)
+
+trait FromText: Missable
+  static fromText(text: string) -> Option[Self]
+
+impl FromText for int
+  static fromText(text: string) -> Option[int] = text.toIntOption()
+
+impl FromText for string
+  static fromText(text: string) -> Option[string] = Some(text)
+
+impl[A: FromText] FromText for Option[A]
+  static fromText(text: string) -> Option[Option[A]] = A.fromText(text).map(a -> Some(a))
+
+trait FromPairs
+  static fromPairs(pairs: Vector[(string, string)]) -> Result[Self, string]
+
+// Each variant's fields by name, so a key costs one lookup.
+fieldTable(v: VariantShape) -> Map[string, int]
+  var table: Map[string, int] = {}
+  for f in v.fields
+    table = table.updated(f.name, f.index)
+  table
+
+derive FromPairs for T
+  static lazy val tables: Vector[Map[string, int]] =
+    tableRuns.add(1)
+    T.shape().variants.map(fieldTable)
+  static fromPairs(pairs: Vector[(string, string)]) -> Result[T, string] = T.build(PairReader(pairs, tables))
+
+class PairReader(pairs: Vector[(string, string)], tables: Vector[Map[string, int]])
+  var at = 0
+  var current = ""
+
+impl ShapeBuilder[string] for PairReader
+  variant(t: TypeShape) -> Result[int, string] =
+    if t.variantCount == 1 then return Ok(0)
+    if pairs.length == 0 then return Err("no variant")
+    val (key, name) = pairs(0)
+    if key != "kind" then return Err("expected kind first")
+    at = 1
+    t.variants.find(v -> v.name == name) match
+      Some(v) -> Ok(v.index)
+      None -> Err(s"unknown variant $name")
+  next(v: VariantShape) -> Result[Option[int], string] =
+    while at < pairs.length
+      val (key, text) = pairs(at)
+      at += 1
+      tables(v.index).get(key) match
+        Some(i) ->
+          current = text
+          return Ok(Some(i))
+        None -> ()
+    Ok(None)
+  duplicate(f: FieldShape) -> string = s"duplicate field ${f.name}"
+
+impl PairReader
+  field[F: FromText](f: FieldShape) -> Result[F, string] = F.fromText(current) match
+    Some(v) -> Ok(v)
+    None -> Err(s"bad ${f.name}: $current")
+  missing[F: FromText](f: FieldShape) -> Result[F, string] = F.whenMissing() match
+    Some(v) -> Ok(v)
+    None -> Err(s"missing field ${f.name}")
+
+data Person(name: string, age: int, nick: Option[string]) derives FromPairs
+
+data Shape derives FromPairs
+  Circle(radius: int)
+  Rect(width: int, height: int)
+
+data Labelled[A: FromText](label: string, value: A) derives FromPairs
+
+class Account(val owner: string, val balance: int) derives FromPairs
+
+impl[A: FromText] FromPairs for Option[A]
+  static fromPairs(pairs: Vector[(string, string)]) -> Result[Option[A], string] = Err("not a record")
+
+impl FromPairs for int
+  static fromPairs(pairs: Vector[(string, string)]) -> Result[int, string] = Err("not a record")
+
+impl FromPairs for string
+  static fromPairs(pairs: Vector[(string, string)]) -> Result[string, string] = Err("not a record")
+
+main() -> int
+  println(tableRuns.load())
+  // Keys in order, out of order, unknown and missing.
+  println(Person.fromPairs([("name", "Ada"), ("age", "36"), ("nick", "ada")]))
+  println(Person.fromPairs([("nick", "b"), ("age", "7"), ("name", "Bo")]))
+  println(Person.fromPairs([("age", "1"), ("extra", "x"), ("name", "Cy")]))
+  println(Person.fromPairs([("name", "Di")]))
+  println(s"after Person: ${tableRuns.load()}")
+  println(Shape.fromPairs([("kind", "Rect"), ("height", "2"), ("width", "3")]))
+  println(Shape.fromPairs([("kind", "Circle"), ("radius", "5")]))
+  println(s"after Shape: ${tableRuns.load()}")
+  println(Labelled[int].fromPairs([("value", "9"), ("label", "nine")]))
+  println(Labelled[int].fromPairs([("label", "ten"), ("value", "10")]))
+  println(Labelled[string].fromPairs([("value", "v"), ("label", "s")]))
+  println(Labelled[Option[int]].fromPairs([("label", "none")]))
+  println(s"after Labelled: ${tableRuns.load()}")
+  Account.fromPairs([("balance", "12"), ("owner", "Eve")]) match
+    Ok(a) -> println(s"${a.owner} ${a.balance}")
+    Err(e) -> println(e)
+  Account.fromPairs([("owner", "Fay"), ("balance", "3")]) match
+    Ok(a) -> println(s"${a.owner} ${a.balance}")
+    Err(e) -> println(e)
+  println(s"after Account: ${tableRuns.load()}")
+  0

@@ -16904,6 +16904,42 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `pathLen` parameter (no caller yet); a separate `issueCa` function (`isCa` is one flag on both).
   Review with the user: two new `X509Error` cases break an exhaustive `match` on it.
 
+- Proposed 2026-12-16 (built on branch `derive-type-data`; [values of the
+  type](/spec/declarations/#values-of-the-type-static-lazy-val)): **an impl or a derive template keeps a
+  value computed once for each type it is for with `static lazy val name = expr`.** A generic impl keeps
+  one for each list of its type arguments (`Box[int]`, `Box[string]` and `Box[Box[int]]` each their
+  own), and each type deriving a template its own. It closes the gap the `dev.avinlang.json` decoders
+  met: a derived decoder had nowhere to keep its table from key to field, and scanned the fields for a
+  key out of order.
+  *It is a `lazy val` of the type*: computed on its first read, kept for good, a root of every
+  collection; first reads from several threads at once run the initializer exactly once and the
+  others wait, as for every `lazy val`. *Cost:* each compiled copy of the impl's code reads its own
+  storage, a module-level value no source declares, so a read after the first is one atomic load and a
+  predicted branch, the same as a module-level `lazy val`'s, with no lookup by type; the first read
+  takes the runtime's gate. The function that reads it is small and inlined at `-O2`.
+  *Read by bare name in its impl's body only*, never on the type's name: it is the impl's way of
+  computing its members, not a member of the type, so it adds nothing to the type's API and needs no
+  trait to declare it. *No `self`*, as a static member's body has none. *Never assigned*: `static val`
+  and `static var` are refused, since a value of the type needs a type argument to be computed for,
+  which only a first read at run time supplies (an eager one would have to run before `main` for every
+  instance the program might reach). *Cycles*: a chain of reads by name among the impl's values'
+  initializers is a compile error, being at the same type arguments; one through a function called is
+  the gate's trap at run time, since through a type parameter the compiler cannot tell whether a read
+  is of the same type (`Box[Box[int]]`'s value may read `Box[int]`'s, which is no cycle).
+  *Where*: an impl of a data type, a class or a built-in type at its own type parameters, and a derive
+  template. Refused in class, object and trait bodies (an object's own `lazy val` is computed once; a
+  trait is no one type), and in an impl adding to a trait or to the types a pattern matches, an impl
+  for a type's instances at some type arguments, and an extension: none has one type of its own.
+  Rejected: *a local `static lazy val` in a function body, one per compiled copy of the function*
+  (one per method type argument too, so `walk[V]` would keep one for each visitor; and two members of
+  one impl could not share it); *a slot only a derive template may declare* (a hand-written generic
+  impl has the same need, and two forms for one thing); *a cache keyed by the type at run time* (a
+  hash and a lock on every read, and types would need identities that shapes, being plain data, do not
+  have); *a public `Type.name`* (a type's API grown by its implementation details); *compile-time
+  cycle detection through calls* (false errors on every generic impl whose value reads its type
+  argument's). Review with the user: whether a later need for the value outside the impl (a trait
+  declaring one) should make it a member.
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is

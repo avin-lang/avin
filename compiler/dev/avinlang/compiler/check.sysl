@@ -877,6 +877,9 @@ struct Checker
     sendable_val_keys: Map[string, usize]
     /** For each of `builtin_methods`, the trait whose impl declares it; `None` for one of no trait. */
     builtin_method_traits: Buf[Option[usize]]
+    /** Every `static lazy val` of an impl, and each one's place there by its function's symbol. */
+    type_values: Buf[TypeValue]
+    type_value_of: Map[usize, usize]
 
     note(*self, unit: usize, at: Span, message: string)
         if self.muted > 0
@@ -914,6 +917,18 @@ struct LazyInitializer
     index: usize
     function: usize
     receiver: usize
+
+/** A `static lazy val` of the impl at `impl_index`: `function` is the static member that reads it,
+ * whose body is the initializer kept in a `TypeLazy`, one value for each of the function's compiled
+ * copies. `reads` are the values of the same impl its initializer reads by name in its own code, by
+ * their places in `Checker.type_values`. */
+struct TypeValue
+    impl_index: usize
+    name: string
+    unit: usize
+    span: Span
+    function: usize
+    reads: Buf[usize]
 
 /** A `val` declared with no type whose value is a lambda, a function reference or a method value:
  * it takes the `@sendable` function type where that value passes the checks one made as such does
@@ -1333,7 +1348,7 @@ private export_problem(c: *Checker, own: string, e: Import) -> (string, Span)
  * `completing`, a name written in the program as a stand-in for the one being typed, the check also
  * records what could be written there, in `Checked.completions`. */
 check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "") -> Checked
-    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf(), buf(), buf(), map(), buf())
+    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map())
     // The core library's impls for tuples are a file made for the program, after the program's own:
     // see `tuples.sysl`.
     val given = c.units.len()
@@ -1375,6 +1390,9 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         declare_impl_methods(&c, i)
     for i in 0..<c.trait_impls.len()
         declare_trait_methods(&c, i)
+    for i in 0..<c.impls.len()
+        declare_type_values(&c, i)
+    refuse_unkept_type_values(&c)
     register_derived_symbols(&c)
     find_core_traits(&c)
     var linked: Buf[bool] = buf()
@@ -2266,6 +2284,8 @@ private resolve_impl(c: *Checker, unit: usize, module_name: string, written_decl
             AbstractFieldMember(f) -> c.note(unit, f.span, s"an impl adds methods, not state, so it cannot declare the field `${f.name}`")
             StatementMember(s) -> c.note(unit, s.span, "an impl's body declares only methods")
             MethodMember(_, _, _, _) -> ()
+            // A value of the type is declared once the impl's type is known (`declare_type_values`).
+            StaticValueMember(_) -> ()
             // Where an export may stand in an impl is decided once the impl's type is known.
             ExportMember(_) -> ()
     // An impl without `for` adds methods to the tuples or the functions its type matches, as one adds
@@ -4166,6 +4186,12 @@ private declare_fields(c: *Checker, unit: usize)
             for m in d.members
                 if m is AbstractFieldMember(f)
                     c.note(unit, f.span, s"`${f.name}` has no value; only a trait declares a `val` without one, and a class gives each of its fields a value where it declares it")
+        // A value kept for each type is an impl's: a class keeps what belongs to it in its companion
+        // object, and a trait, which no one type is, keeps nothing.
+        for m in d.members
+            if m is StaticValueMember(f)
+                val what = if d.object then "an object; an object's own `lazy val` is computed once" elif declares_trait then "a trait" else "a class; a `lazy val` in its companion object is computed once"
+                c.note(unit, f.span, s"`${f.name}` is a `static lazy val`, kept for each type an impl is for, so it is declared in an impl or a derive template, not in the body of $what")
         val outer_generic = c.generic
         c.generic = Some(GenericScope(class_owner(id), d.type_params))
         declare_bounds(c, unit, class_owner(id), d.type_params, 0, d.type_params.len())
@@ -5333,6 +5359,92 @@ private declare_impl_methods(c: *Checker, i: usize)
     for m in c.impls[i].decl.members
         if m is MethodMember(f, public, overrides, static_member) then declare_impl_method(c, i, f, public, overrides, static_member)
     c.derived_context = outer
+
+// Each `static lazy val` of the impl at `i`: a static member of no parameters over the impl's type
+// parameters, whose body keeps its initializer's value. Each compiled copy of it keeps its own, so
+// the value is computed once for each type the impl is for: once for `Box[int]` and once for
+// `Box[string]`, and once for each type deriving a template. Its name is read only in the impl's
+// body, so it joins no method list of the type, and no other code reaches it.
+private declare_type_values(c: *Checker, i: usize)
+    val block = c.impls[i]
+    if *block.target is ErrorType then return
+    val outer = c.derived_context
+    c.derived_context = derived_of_impl(c, i)
+    for m in block.decl.members
+        if m is StaticValueMember(v) then declare_type_value(c, i, v)
+    c.derived_context = outer
+
+private declare_type_value(c: *Checker, i: usize, v: FieldDecl)
+    val block = c.impls[i]
+    val unit = block.unit
+    val target = block.target
+    val type_name_of = *target match
+        Data(id, _, _) -> c.data[id].name
+        Class(k, _, _) -> c.classes[k].name
+        _ -> if is_integer_family(target) then "Integer" else type_name(target)
+    for x in c.type_values
+        if x.impl_index == i && x.name == v.name
+            c.note(unit, v.span, s"`${v.name}` is already a `static lazy val` of this impl")
+            return
+    for m in block.decl.members
+        if m is MethodMember(f, _, _, _)
+            if f.name == v.name
+                c.note(unit, v.span, s"`${v.name}` is already a method of this impl, so it cannot also name a `static lazy val`")
+                return
+    val field = *target match
+        Data(id, _, _) ->
+            var found = false
+            for variant in c.data[id].variants
+                if contains_name(variant.field_names, v.name) then found = true
+            found
+        Class(k, _, _) ->
+            var found = false
+            for f in c.classes[k].fields
+                if f.name == v.name then found = true
+            found
+        _ -> false
+    if field
+        c.note(unit, v.span, s"`${v.name}` is already a field of `$type_name_of`, so it cannot also name a `static lazy val`")
+        return
+    val id = c.symbols.len()
+    // It shares the impl's type parameters, as a method an impl adds to a data type or a class does;
+    // a built-in type's impl has none of its own, so they are the function's.
+    val shared = *target is Data(_, _, _) || *target is Class(_, _, _) || *target is Opaque(_, _, _, _) || is_integer_family(target) || is_tuple_family(target) || is_template_type(target)
+    val owner = if shared then block.owner else id
+    val f = Function(buf(), v.span, v.span, v.name, buf(), buf(), v.declared, Some(v.value), buf(), false)
+    var symbol = signature(c, unit, methods_module(c, block), f, owner, block.decl.type_params, false, Some(target))
+    symbol.decl = f
+    // The receiver comes first, as a static member's does, and is given no value.
+    var receiver_types: Buf[&Type] = buf()
+    receiver_types.push(target)
+    var receiver_names: Buf[string] = buf()
+    receiver_names.push("self")
+    var defaults: Buf[Option[usize]] = buf()
+    defaults.push(None)
+    symbol.params = receiver_types
+    symbol.param_names = receiver_names
+    symbol.defaults = defaults
+    symbol.name = type_name_of + "." + v.name
+    symbol.public = false
+    symbol.receiver = Some(target)
+    symbol.static_member = true
+    c.symbols.push(symbol)
+    c.states.push(0)
+    c.bodies.push(None)
+    c.locals.push(buf())
+    if c.derived_context is Some(x) then c.derived_symbols.put(s"$id", x)
+    c.type_value_of.put(id, c.type_values.len())
+    c.type_values.push(TypeValue(i, v.name, unit, v.span, id, buf()))
+
+// A `static lazy val` is kept for the type an impl is for, at each of its type arguments. An impl
+// adding to every type conforming to a trait, to the types a pattern of its parameters matches, to
+// a type's instances at some type arguments, or to another module's type has no such one type of
+// its own: there the declaration is an error.
+private refuse_unkept_type_values(c: *Checker)
+    for t in c.trait_impls
+        for m in t.decl.members
+            if m is StaticValueMember(v)
+                c.note(t.unit, v.span, s"`${v.name}` is a `static lazy val`, kept for the type an impl is for, so it is declared in a derive template or in the type's own module, in an impl of a data type, a class or a built-in type written at its own type parameters, as in `impl[A] Box[A]`")
 
 /** The place in `derived` of the impl at `i` among the impls, when a template made it. */
 private derived_of_impl(c: *Checker, i: usize) -> Option[usize]
@@ -10497,6 +10609,8 @@ private texpr_children(e: &TExpr) -> Buf[&TExpr]
         Field(value, _) -> out.push(value)
         LazyField(object, _, _, _) -> out.push(object)
         LazyLocal(cell, _, _, _) -> out.push(cell)
+        // A `static lazy val`'s initializer is its reader's own code, run on the first read.
+        TypeLazy(initialize, _) -> out.push(initialize)
         StoreField(object, _, value, _) ->
             out.push(object)
             out.push(value)
@@ -13646,6 +13760,7 @@ private check_handle_declaration(c: *Checker, unit: usize, d: &ClassDecl)
     for m in d.members
         m match
             FieldMember(f) -> c.note(unit, f.span, "a Sysl handle holds its Sysl value and nothing else, so its body declares only methods")
+            StaticValueMember(f) -> c.note(unit, f.span, "a Sysl handle holds its Sysl value and nothing else, so its body declares only methods")
             AbstractFieldMember(f) -> c.note(unit, f.span, "a Sysl handle holds its Sysl value and nothing else, so its body declares only methods")
             StatementMember(s) -> c.note(unit, s.span, "a Sysl handle holds its Sysl value and nothing else, so its body declares only methods")
             ExportMember(x) -> c.note(unit, x.span, "a Sysl handle holds its Sysl value and nothing else, so its body declares only methods")
@@ -13967,6 +14082,7 @@ private check_c_handle_declaration(c: *Checker, unit: usize, d: &ClassDecl)
     for m in d.members
         m match
             FieldMember(f) -> c.note(unit, f.span, "a C handle holds its C pointer and nothing else, so its body declares only methods")
+            StaticValueMember(f) -> c.note(unit, f.span, "a C handle holds its C pointer and nothing else, so its body declares only methods")
             AbstractFieldMember(f) -> c.note(unit, f.span, "a C handle holds its C pointer and nothing else, so its body declares only methods")
             StatementMember(s) -> c.note(unit, s.span, "a C handle holds its C pointer and nothing else, so its body declares only methods")
             ExportMember(x) -> c.note(unit, x.span, "a C handle holds its C pointer and nothing else, so its body declares only methods")
@@ -14029,6 +14145,7 @@ private check_c_value_declaration(c: *Checker, unit: usize, d: &ClassDecl)
     for m in d.members
         m match
             FieldMember(f) -> c.note(unit, f.span, "an opaque value holds its C value and nothing else, so its body declares only methods")
+            StaticValueMember(f) -> c.note(unit, f.span, "an opaque value holds its C value and nothing else, so its body declares only methods")
             AbstractFieldMember(f) -> c.note(unit, f.span, "an opaque value holds its C value and nothing else, so its body declares only methods")
             StatementMember(s) -> c.note(unit, s.span, "an opaque value holds its C value and nothing else, so its body declares only methods")
             ExportMember(x) -> c.note(unit, x.span, "an opaque value holds its C value and nothing else, so its body declares only methods")
@@ -15315,6 +15432,10 @@ private check_body(c: *Checker, id: usize, body: &Expr, hint: Option[&Type])
             // passed where a `(T) -> unit` is wanted, most of all.
             if *declared is Unit then report_discarded(c, yielding(body), typed)
         None -> c.symbols[id].result = Some(typed.ty)
+    // A `static lazy val`'s reader keeps the value its initializer computes, once for each copy.
+    if c.type_value_of.get(id) is Some(x)
+        c.bodies[id] = Some(TExpr(typed.span, typed.ty, TypeLazy(typed, c.type_values[x].name)))
+        return
     c.bodies[id] = Some(typed)
 
 // A constructor makes the object, runs the superclass's initializer on it, stores its parameters
@@ -15434,6 +15555,7 @@ private construct(c: *Checker, k: usize, upto: Option[usize])
                 if *t.ty is Nothing then made.finishes = false
                 made.items.push(t)
             AbstractFieldMember(_) -> ()
+            StaticValueMember(_) -> ()
             MethodMember(_, _, _, _) -> ()
             ExportMember(_) -> ()
     if upto is Some(_)
@@ -16683,6 +16805,7 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
     if name == "self" && in_actor(c) then return name_expr(c, at, ActorSelf, expected)
     if name == "self" && refuse_static_self(c, at, "") then return TExpr(at, ErrorType, UnitConst)
     if binding_ref(c, at, name) is Some(t) then return evaluated(t)
+    if type_value_named(c, name) is Some(x) then return type_value_read(c, at, x)
     // In a method an impl adds to an opaque type in its module, `repr` is `self.repr`.
     if name == "repr" && !in_static(c)
         if c.symbols[c.body.root].receiver is Some(r)
@@ -16733,6 +16856,82 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
     elif outside_repr(c, name) is Some(id) then c.note(symbol.unit, at, opaque_hidden(c, id))
     else c.note(symbol.unit, at, s"`$name` is not defined")
     TExpr(at, ErrorType, UnitConst)
+
+/** The `static lazy val` named `name` of the impl whose body holds the code being checked, by its
+ * place in `type_values`. An impl made from a template shares the template's declarations, so the
+ * deriving type being checked tells the impls apart. */
+private type_value_named(c: *Checker, name: string) -> Option[usize]
+    if c.type_values.len() == 0 then return None
+    val root = c.symbols[c.body.root]
+    for x in 0..<c.type_values.len()
+        val value = c.type_values[x]
+        if value.name != name then continue
+        val made = derived_of_impl(c, value.impl_index).unwrap_or(c.derived.len())
+        val checking = c.derived_context.unwrap_or(c.derived.len())
+        if made != checking then continue
+        if made < c.derived.len() then return Some(x)
+        val block = c.impls[value.impl_index]
+        if block.unit == root.unit && block.decl.span.start <= root.decl.span.start && root.decl.span.end <= block.decl.span.end then return Some(x)
+    None
+
+// A read of a `static lazy val` calls the static member reading it, on the type the impl is for as
+// the code being checked names it, so each copy of that code reads its own type's value. A read in
+// an initializer's own code, not in a function it makes, is a need of that initializer: a chain of
+// such needs back to the value is an error naming it.
+private type_value_read(c: *Checker, at: Span, x: usize) -> &TExpr
+    val value = c.type_values[x]
+    if c.current == c.body.root
+        if c.type_value_of.get(c.body.root) is Some(from) then need_type_value(c, from, x)
+    val root = c.symbols[c.body.root]
+    val reader = c.symbols[value.function]
+    // The code being checked is the impl's, so its first type parameters are the impl's own.
+    var type_args: Buf[&Type] = buf()
+    for i in 0..<reader.type_params.len()
+        type_args.push(TypeVar(root.type_owner, i, root.type_params[i].name))
+    check_function(c, value.function)
+    val result = c.symbols[value.function].result match
+        Some(t) -> substitute(t, reader.type_owner, type_args)
+        None ->
+            c.note(unit_of(c), at, s"the type of `${value.name}` is not known where its own initializer reads it; declare it, as in `static lazy val ${value.name}: int = …`")
+            return TExpr(at, ErrorType, UnitConst)
+    var args: Buf[&TExpr] = buf()
+    args.push(TExpr(at, substitute(reader.receiver.unwrap(), reader.type_owner, type_args), TypeReceiver))
+    TExpr(at, result, Call(value.function, args, type_args))
+
+// Records that the initializer of value `from` reads value `to`, and reports the chain where that
+// closes one back to `from`, from its earliest-declared member, as a chain of `lazy val`s is.
+private need_type_value(c: *Checker, from: usize, to: usize)
+    var reads = c.type_values[from].reads
+    for r in reads
+        if r == to then return
+    reads.push(to)
+    c.type_values[from].reads = reads
+    var path: Buf[usize] = buf()
+    path.push(from)
+    if !type_value_path(c, to, from, &path, 0) then return
+    var earliest = 0
+    for i in 1..<path.len()
+        val a = c.type_values[path[i]]
+        val b = c.type_values[path[earliest]]
+        if a.span.start < b.span.start then earliest = i
+    val first = c.type_values[path[earliest]]
+    var chain = ""
+    for i in 0..<path.len()
+        chain = chain + s"`${c.type_values[path[(earliest + i) % path.len()]].name}` → "
+    val outer = c.derived_context
+    c.derived_context = derived_of_impl(c, first.impl_index)
+    c.note(first.unit, first.span, s"the `static lazy val` `${first.name}` needs its own value to initialize: $chain`${first.name}`")
+    c.derived_context = outer
+
+// Whether the reads recorded lead from value `at` to `goal`, adding the values on the way to `path`.
+private type_value_path(c: *Checker, at: usize, goal: usize, path: *Buf[usize], depth: usize) -> bool
+    if at == goal then return true
+    if depth > c.type_values.len() then return false
+    path.push(at)
+    for next in c.type_values[at].reads
+        if type_value_path(c, next, goal, path, depth + 1) then return true
+    path.truncate(path.len() - 1)
+    false
 
 /** The opaque type whose impl, outside its module, the method being checked is in, where `name` is
  * `repr`: the representation such a method does not see. */
@@ -19109,6 +19308,7 @@ private assignable(c: *Checker, target: &Expr) -> Option[usize]
             else c.note(unit, target.span, s"`$name` is a `val`; only a `var` can be assigned")
         None ->
             if param_index(c, name) is Some(_) then c.note(unit, target.span, s"`$name` is a parameter, which cannot be assigned")
+            elif type_value_named(c, name) is Some(_) then c.note(unit, target.span, s"`$name` is a `static lazy val`, computed once for each type on its first read, which cannot be assigned")
             elif global_named(c, name) is Some(g)
                 // Reached only where a member of the enclosing class hides the module's value.
                 if writable_global(c, target.span, g) then c.note(unit, target.span, s"`$name` names a member of this class, which hides the module-level value; only a `var` can be assigned")
@@ -23536,6 +23736,8 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
     // A local or a parameter hides a function of the same name, as it does where it is not called.
     if explicit is None && (lookup_local(c, name) is Some(_) || param_index(c, name) is Some(_))
         return value_call(c, at, callee, args)
+    // A `static lazy val` of the impl is a value, which the call applies.
+    if explicit is None && type_value_named(c, name) is Some(_) then return value_call(c, at, callee, args)
     class_member(c, name) match
         Some(MethodOf(m)) ->
             if c.super_args
@@ -30626,6 +30828,7 @@ private check_class_initialization(c: *Checker, k: usize, unsafe: *Buf[bool], re
                 count += 1
                 deferred.push(false)
             AbstractFieldMember(_) -> ()
+            StaticValueMember(_) -> ()
             MethodMember(_, _, _, _) -> ()
             ExportMember(_) -> ()
     if items.len() < count + 1 then return
@@ -30744,6 +30947,7 @@ private scan_init(c: *Checker, s: InitScan, e: &TExpr, unsafe: *Buf[bool]) -> bo
             scan_init(c, s, object, unsafe)
         LazyGlobal(_, initialize, _) -> scan_init(c, s, initialize, unsafe)
         LazyLocal(cell, _, _, _) -> scan_init(c, s, cell, unsafe)
+        TypeLazy(initialize, _) -> scan_init(c, s, initialize, unsafe)
         StoreField(object, _, value, _) ->
             val target = is_init_self(s, object) || scan_init(c, s, object, unsafe)
             scan_init(c, s, value, unsafe) && target

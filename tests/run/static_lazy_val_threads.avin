@@ -1,0 +1,87 @@
+// expect: exit 0
+// Many threads read a `static lazy val` for the first time together, for several types at once:
+// each type's initializer runs exactly once whichever thread wins, the others wait for it, and every
+// reader sees the same, whole value. The values are vectors and maps built on the heap while the
+// other threads allocate, so collections run while they are built, and they survive the collections
+// after them: a kept value is a root of every collection.
+import avin.threads.{sleep, Atomic, scope}
+import avin.time.millis
+
+val arrived = Atomic(0)
+val runs = Atomic(0)
+
+trait Table
+  static names() -> Vector[string]
+  static lookup(name: string) -> int
+
+data Plain(n: int)
+
+impl Table for Plain
+  static lazy val built: Vector[string] =
+    runs.add(1)
+    // Wait until every reader has arrived, so the others find the initializer running.
+    while arrived.load() < 12 do ()
+    sleep(millis(5))
+    var out: Vector[string] = []
+    for i in 0 ..< 400
+      out = out :+ s"plain$i"
+    out
+  static lazy val index: Map[string, int] =
+    runs.add(1)
+    var table: Map[string, int] = {}
+    for i in 0 ..< built.length
+      table = table.updated(built(i), i)
+    table
+  static names() -> Vector[string] = built
+  static lookup(name: string) -> int = index.get(name).getOrElse(-1)
+
+data Holder[A](value: A)
+
+impl[A] Table for Holder[A]
+  static lazy val built: Vector[string] =
+    runs.add(1)
+    sleep(millis(3))
+    var out: Vector[string] = []
+    for i in 0 ..< 300
+      out = out :+ s"holder$i"
+    out
+  static lazy val index: Map[string, int] =
+    runs.add(1)
+    var table: Map[string, int] = {}
+    for i in 0 ..< built.length
+      table = table.updated(built(i), i)
+    table
+  static names() -> Vector[string] = built
+  static lookup(name: string) -> int = index.get(name).getOrElse(-1)
+
+// Garbage made between reads, so collections run while values are built and after.
+churn(n: int) -> int
+  var junk: Vector[string] = []
+  for i in 0 ..< n
+    junk = junk :+ s"junk$i"
+  junk.length
+
+read[T: Table](name: string) -> int = T.lookup(name) + T.names().length
+
+main() -> int
+  val total = Atomic(0)
+  scope(s ->
+    for t in 0 ..< 12
+      s.spawn(() ->
+        churn(50)
+        arrived.add(1)
+        val mine = read[Plain]("plain399")
+          + read[Holder[int]]("holder7")
+          + read[Holder[string]]("holder299")
+          + read[Holder[Holder[int]]]("holder0")
+        churn(200)
+        total.add(mine)))
+  // Four types, two values each: eight initializers, each run once.
+  println(s"runs ${runs.load()}, total ${total.load()}")
+  for _ in 0 ..< 20
+    churn(500)
+  println(
+    s"${Plain.names()(399)} ${Plain.lookup("plain123")} ${Holder[int].names()(299)} ${Holder[string].lookup("holder42")} ${Holder[Holder[int]].lookup("nothing")}"
+  )
+  println(s"runs again ${runs.load()}")
+  0
