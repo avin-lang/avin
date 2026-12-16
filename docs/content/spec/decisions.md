@@ -16056,6 +16056,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-15 (branch `peer-certificates`;
+  [client certificates](/spec/system-library/#client-certificates)): **a TLS connection answers its
+  peer's certificates by `peerCertificates()`, and a server asks for client certificates by
+  `requestClientCertificates(trusted, required)`.**
+  *The certificates are `Vector[byte]` DER*, leaf first, the form `avin.crypto.x509`'s `toDer` and
+  `certificateFromDer` use, so a program compares them or reads them there. Rejected: parsed
+  `Certificate`s (a certificate x509 cannot read would fail a connection that verified it).
+  *Closed or split, the answer is the closed connection's `IoError`*, as `exportKeyingMaterial` answers:
+  the certificates live in the TLS state the close releases. Rejected: keeping them, as `version` and
+  `protocol` are kept (a copy of every chain held by every connection for the few that read it).
+  *A request replaces the one before*, as `offer` and `versions` replace, and a client's `present`
+  replaces what it presented. *No `peerCertificate() -> Certificate` convenience*: it would mix x509's
+  errors with I/O's in one answer, and `certificateFromDer(chain(0))` is one call. *The trusted
+  authorities for clients are only those named*, never the machine's store.
+
 - Settled on the user's delegation 2026-12-15 (built on branch `client-upgrade`;
   [upgrades from a client](/spec/system-library/#http-server),
   [relaying](/spec/system-library/#relaying-between-two-connections)): **the HTTP client asks for an

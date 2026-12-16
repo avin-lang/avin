@@ -451,8 +451,9 @@ trait TlsSource: Sendable
 // `clientCertificates` is what it asks its clients for, none by default: a certificate issued by one of
 // the authorities it names, which alone are trusted for it, never the machine's store. A client whose
 // certificate does not verify fails the handshake as `Certificate`; one that sends none is let in where
-// the certificate is not `required`, and otherwise fails it as `Handshake`. The certificates a
-// connection's client presented are its `peerCertificates`.
+// the certificate is not `required`, and otherwise fails it as `Handshake`. Under TLS 1.3 the client's
+// own handshake is over before the server reads its certificate, so a refused client learns of it at its
+// first read. The certificates a connection's client presented are its `peerCertificates`.
 class TlsServer(
     val certificate: string,
     val key: string,
@@ -496,8 +497,8 @@ class TlsServer(
 
   // A server asking every client for a certificate issued by one of the authorities in `trusted`, PEM
   // text that may hold several, in place of what it asked for; where `required`, a client with none
-  // fails the handshake. PEM holding no certificate fails each connection, and `TlsServer.of`'s check,
-  // as `Credentials`.
+  // fails the handshake. PEM holding no certificate fails each connection, and the check of
+  // `ReloadableTlsServer.reload`, as `Credentials`.
   requestClientCertificates(trusted: string, required: bool) -> TlsServer =
     TlsServer(certificate, key, protocols, minVersion, maxVersion, Some(ClientCertificates(trusted, required)))
 
@@ -559,7 +560,9 @@ class ReloadableTlsServer(initial: TlsServer): TlsSource
   reload(certificate: string, key: string) -> Result[unit, TlsError]
     while true
       val now = held.load()
-      val next = checked(TlsServer(certificate, key, now.protocols, now.minVersion, now.maxVersion, now.clientCertificates))?
+      val next = checked(
+        TlsServer(certificate, key, now.protocols, now.minVersion, now.maxVersion, now.clientCertificates)
+      )?
       if held.compareAndSet(now, next) then return Ok(())
     Ok(())
 
@@ -734,13 +737,13 @@ class TlsStream private (
   // after it is closed or split.
   protocol -> Option[string]
     owner.held()
-    if closed || halved then agreed else engine.protocol()
+    agreed
 
   // The protocol version the handshake settled on. Known once the connection is made, and still
   // after it is closed or split.
   version -> TlsVersion
     owner.held()
-    if closed || halved then spoken.get else settledOn(engine.version())
+    spoken.get
 
   // `length` bytes of keying material exported from the connection's TLS session for `label` and
   // `context` (RFC 5705; RFC 8446 section 7.5). Both ends of one connection, client and server,
@@ -770,7 +773,7 @@ class TlsStream private (
   channelBinding() -> Result[Array[byte], IoError]
     owner.held()
     if closed || halved then return Err(unusable("take the channel binding of", peer))
-    val speaks = settledOn(engine.version())
+    val speaks = spoken.get
     if speaks != TlsVersion.Tls13
       return Err(
         IoError(
@@ -793,7 +796,8 @@ class TlsStream private (
     if closed || halved then return Err(unusable("read the certificates of", peer))
     engine.peerCertificates().mapErr(f -> streamError(f, "read the certificates of", peer))
 
-  // Keeps what the handshake settled, before the TLS state is released or handed to the halves.
+  // Keeps what the handshake settled, as soon as it is over: a fatal alert the peer sends afterwards,
+  // as a TLS 1.3 server refusing the client's certificate does, leaves the TLS state knowing no version.
   private keepSettled()
     agreed = engine.protocol()
     spoken = Some(settledOn(engine.version()))
@@ -894,7 +898,6 @@ class TlsStream private (
   override close() -> Result[unit, IoError]
     owner.held()
     if closed || halved then return Ok(())
-    keepSettled()
     closed = true
     engine.notifyClose()
     val told = flush()
@@ -913,7 +916,6 @@ class TlsStream private (
     owner.held()
     if halved then fail("a connection is split once, and this one has been split already")
     if closed then fail("a closed connection cannot be split")
-    keepSettled()
     halved = true
     val fd = tcp.writabilityDescriptor()
     val (r, w) = tcp.split()
@@ -1582,7 +1584,9 @@ object TlsStream
   ) -> Result[TlsStream, TlsError]
     val stream = TlsStream(tcp, engine, ReadAhead(Array.empty[byte](), 0), Array.fill(RecordSize, byte(0)), false, peer)
     stream.handshake(start, limit, choice) match
-      Ok(_) -> Ok(stream)
+      Ok(_) ->
+        stream.keepSettled()
+        Ok(stream)
       Err(e) ->
         engine.close()
         Err(e)
