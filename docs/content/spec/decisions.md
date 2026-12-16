@@ -17021,6 +17021,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     today: `text("hi")` answers one, and its members, all of them, run in Sysl. `close()` is a member
     of every `@sysl` trait; on a Sysl-made value it gives the reference back, on an Avin object it does
     nothing. The `class` form stays, for a Sysl trait Avin only holds and never implements.
+  - **A Sysl handle whose Sysl type implements a `@sysl` trait names it after `:`**, `@sysl("…Editor")
+    class Editor: View` (asked for by forgeide, whose syslui `Editor` has `impl View for Editor` and
+    could not be passed where a `View` is taken: ``error: expected View, found Editor``). The handle
+    has each bound member of the trait it does not declare, bound to its own value, and goes into
+    Sysl as the trait object its counted reference makes; the shim tells it from a Sysl-made value by
+    the finalizer its descriptor names, and Sysl checks the conformance with a coercion in the shim,
+    refused at the class in Sysl's words where the Sysl type does not implement the trait. Why the
+    stated spelling over inferring the conformance from Sysl's impls: the trait is part of the
+    handle's Avin type, which the checker must know before the shim exists, and a stated conformance
+    is the one a reader sees. A `shared` handle conforms to none (a trait's values have one owner).
+  - As built, every bound member is abstract in the Avin trait, a Sysl default included: today only
+    handles implement it, and each binds every member. The adapter (c) fills a member with a Sysl
+    default that an Avin class does not override by leaving it out of the impl, as above.
   - **An Avin object crossing into Sysl is wrapped in an adapter the shim generates**, one Sysl struct
     per bound trait that some class implements: `struct Avin_View { root: … }` with `impl View for
     Avin_View`, whose every abstract member, and every member some implementing class overrides, calls
@@ -17071,8 +17084,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
   *Size*, in agent-sized items, in order: (a) lent handles for callback parameters, struct and trait,
   with the `@keeps` refusal replaced by lending — one Opus agent; (b) `@sysl trait` in the checker: bound
-  and abstract members, the hidden Sysl-made class, `close()`, subtyping, the `class` form kept — one Opus
-  agent; (c) the shim's adapter: struct, impl, entries per member, root and destructor, owner, wrap in,
+  and abstract members, the hidden Sysl-made class, `close()`, subtyping, the `class` form kept, and
+  Sysl handles conforming by `:` — **built on branch `sysl-trait`**, with an Avin class, object, impl or
+  trait naming a `@sysl` trait refused until (c); (c) the shim's adapter: struct, impl, entries per member, root and destructor, owner, wrap in,
   lent box for `*Trait`, unwrap out (after the Sysl probe) — one Opus agent; (d) `packages/ui`: `View`
   as a `@sysl trait`, `Canvas` and its mirrors, a custom-view example and a headless test through
   syslui's recording canvas — one agent. Generic `@sysl` traits (`Thing[T]` instances) are a later
