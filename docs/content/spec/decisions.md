@@ -2735,7 +2735,28 @@ their words are reserved.
   in the standard library (needs the library to name Sysl packages and every program to link SDL3);
   a repository of its own (premature while the binding and the language move together). Built on
   `ui-binding`. Review with the user: the name `avin.ui` was the plan's, and only the standard
-  library may hold it.
+  library may hold it. The package's place was revisited 2026-12-16: see the next entry.
+- Settled on the user's delegation 2026-12-16 (built on branch `ui-move`): **`packages/ui` moves to
+  its own repository, `avin-lang/ui`, and its module is `dev.avinlang.ui`** ([User
+  interfaces](/spec/ui/)). This revisits the entry above, which kept the package here as
+  premature to move while the binding and the language moved together. Why now: it was the only
+  package left under `packages/`; it is about to grow (syslui-sdl's dock and editor bindings, a
+  custom view and canvas, a clipboard); forgeide will depend on it as a released package; and its
+  module was the one package module outside the `dev.avinlang.` prefix every other package uses.
+  The package moves with its history (`git subtree split`), at version 0.0.1, with its README as
+  its reference, its three window examples, and its own tests: what were programs of the execution
+  corpus that tested only the package are `@test` functions there, comparing what they print with
+  expected files, and its refusals are `should_trap` tests. **The corpus programs that tested
+  language rules through the package stay here, on a fixture binding of the same shape,
+  `tests/packages/ui_fixture` (module `uifixture`) over the Sysl test package `tests/sysl/views`**:
+  a view handle, a copy of the package's work for the main thread, and its state and components,
+  so the rules a thread's body meets (module-level state reached through calls, `Sendable` bounds,
+  `@sendable` captures, mutable state classes), the main-thread and pinned-thread traps, a closed
+  handle in a collection and a negative value for an unsigned parameter stay covered with no
+  dependency on the package. Alternatives weighed: keeping the package here (every growth of a
+  domain library would ride avin's gate and release); depending on the released package from the
+  corpus (a network fetch, and a language test held by a package's release). The decision log keeps
+  its earlier mentions of `packages/ui` as the history they are.
 - Settled on the user's delegation 2026-11-05 (built on branch `ui-binding`): **The binding is thin and keeps syslui's shapes** ([User interfaces](/spec/ui/)). Each syslui
   function is bound under its Avin name with syslui's defaults restated; a view is one handle class
   on the trait; one signal class for each instance a control takes (`IntSignal`, `RealSignal`,
@@ -2746,7 +2767,7 @@ their words are reserved.
   application writes; this layer only has to reach syslui. Alternatives weighed: a generic signal
   class (Avin binds a handle at one instance); wrapping every binding in a private one (no name to
   change yet). Built on `ui-binding`.
-- Settled on the user's delegation 2026-11-05 (built on branch `ui-binding`): **`run` is `blocking`, and no ui callback is `@threaded`** ([User interfaces](/spec/ui/#the-application)).
+- Settled on the user's delegation 2026-11-05 (built on branch `ui-binding`): **`run` is `blocking`, and no ui callback is `@threaded`** ([User interfaces](/spec/ui/#threads)).
   The frame loop waits for events for most of its life, so the thread is safe for the collector
   meanwhile, and syslui-sdl calls the tree, the ground and every control's callback on the thread
   that called `run`. Alternatives weighed: an unmarked `run`, which would hold up every other
@@ -16077,6 +16098,28 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `tests/reject/bound_inherited_self.avin` (with `_hierarchy`, `_traits` and `_positions`),
   `tests/reject/conformance_restated_self.avin` (with `_indirect`).
 
+- Settled on the user's delegation 2026-12-16 (built on branch `mirror-buf`, asked for by forgeide's
+  binding of syslui's dock; [mirrors](/spec/sysl-bindings/#mirrors)): **a mirror's `Vector` field
+  binds to a Sysl `Buf[T]` field as well as to a slice.** It is copied across in both directions, as
+  a binding's collection is, each element by its own rule: a mirror as its Sysl type, a string, an
+  integer as the type it is declared, an `Option`, and a vector inside the vector as a slice. Out of
+  Sysl nothing changes, since a collection already comes out of a `Buf` or a slice alike; into Sysl
+  the shim builds the `Buf` of the converted elements and gives it to a helper of the field's own,
+  generic in the Sysl field's type, which answers the `Buf` itself or its slice, so Sysl settles which
+  from the field and no second copy is made. A field of other elements, or no collection at all, is
+  reported at the mirror naming the field and what the vector goes in as. Why: a Sysl struct that
+  owns and grows its elements holds a `Buf`, as syslui's `DockArrangement` does; a vector is
+  immutable, so Sysl owning a copy it may grow loses nothing, and a parameter's vector is already
+  copied this way. Scope kept: an `Array` field stays a `[]const T`, as every array that is not a
+  binding's own parameter is, so it is not copied into a `Buf` Sysl could write; and an element is
+  converted by its own rule only, so a `Vector[Vector[T]]` field reaches `Buf[[]T]` but not
+  `Buf[Buf[T]]`, and an `Option[Vector[T]]` field an `Option` of a slice, as for a parameter.
+  Rejected: a separate `Buf` type on the Avin side, which would make the binding's author spell
+  Sysl's representation for what is a copy either way; converting into a `Buf` at every depth, which
+  makes each nested conversion generic in its target for a shape no binding has asked for yet.
+  Tests: `tests/programs/run/sysl_mirror_buffers`, `tests/programs/reject/sysl_mirror_buffer_mismatch`
+  (fixture `tests/sysl/shelves`), and `shim_mirror_vector_fields`, `mirror_vector_field_messages`.
+
 ## Proposed
 
 - Settled on the user's delegation 2026-12-15 (built on branch `peer-certificates`;
@@ -17083,15 +17126,47 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   Sysl trait a package wants implemented: a codec's sink, a parser's visitor, a log target).
 
   *Size*, in agent-sized items, in order: (a) lent handles for callback parameters, struct and trait,
-  with the `@keeps` refusal replaced by lending — one Opus agent; (b) `@sysl trait` in the checker: bound
+  with the `@keeps` refusal replaced by lending — **built on branch `lent-handles`**, with three
+  findings of building it: a struct's counted `&T` is one Sysl lets a closure keep (only a trait
+  object's may be the address of the caller's storage), so it stays a counted handle, and the shim
+  lends a `&T` exactly where Sysl refuses to let the closure keep it; a trait handle goes into Sysl
+  only by its counted reference (Sysl reads no value through a `&Trait`, and a lent `*Trait` passed
+  back to a `*Trait` parameter is left to item (c)'s lent box), so one lent a pointer stops the
+  program there; and a struct lent a pointer runs only the methods Sysl calls on a pointer (`*self`,
+  `self`), a `&self` one stopping the program at the call; (b) `@sysl trait` in the checker: bound
   and abstract members, the hidden Sysl-made class, `close()`, subtyping, the `class` form kept, and
   Sysl handles conforming by `:` — **built on branch `sysl-trait`**, with an Avin class, object, impl or
-  trait naming a `@sysl` trait refused until (c); (c) the shim's adapter: struct, impl, entries per member, root and destructor, owner, wrap in,
+  trait naming a `@sysl` trait refused until (c); the two meet where a trait goes into Sysl: a
+  conforming handle or a Sysl-made trait value a callback was lent goes in by the counted reference it
+  was lent, made the trait object, and one lent a pointer, or lent for a call that has returned, stops
+  the program there, as the handle's own type would; (c) the shim's adapter: struct, impl, entries per member, root and destructor, owner, wrap in,
   lent box for `*Trait`, unwrap out (after the Sysl probe) — one Opus agent; (d) `packages/ui`: `View`
   as a `@sysl trait`, `Canvas` and its mirrors, a custom-view example and a headless test through
   syslui's recording canvas — one agent. Generic `@sysl` traits (`Thing[T]` instances) are a later
   item. Review with the user: the `@sysl trait` spelling beside the `class` form, and cross-boundary
   cycles being left to `close()`.
+
+- Settled on the user's delegation 2026-12-16 (built on branch `sysl-static`, asked for by the forgeide
+  session binding syslui's `DockArrangement.parse`; [associated functions](/spec/sysl-bindings/#associated-functions)):
+  **a binding names a Sysl type's associated function by its module, type and name**,
+  `@sysl("sh.sysl.ui.DockArrangement.parse")`, and is otherwise any binding: a top-level function
+  without a body, called, overloaded and made generic as any other. A target whose last part but one
+  begins with a capital letter names a type, since a Sysl module's name never does; the shim imports
+  the type and calls the function on it, so Sysl checks it and reports a missing type, a missing
+  function or a method of the type's values in its own words, at the binding. A generic Sysl type's
+  associated function is named without type arguments (`avintest.statics.Cell.of`) and bound by a
+  generic binding, whose type parameters Sysl infers at each instance; `Type[int].of` is refused.
+  **A mirror or handle does not declare one as its own `static` member**: a static member is a
+  trait's member, an implementation of one or a built-in type's own, and a class or data type keeps
+  what belongs to the type in its companion object, so `static parse(…)` without a body in a handle's
+  class or a mirror's impl is refused with a message naming the top-level spelling. The reading
+  `DockArrangement.parse(…)` is the companion object's: `object DockArrangement` with
+  `parse(text: string) -> … = parseArrangement(text)`.
+
+  *Rejected:* a bodyless `static` member bound to Sysl (a second, binding-only exception to the rule
+  that static members belong to traits, and one a companion's one-line member already gives); a
+  separate `@sysl` form or annotation argument for associated functions (the path says it, as Sysl
+  code importing the type would write it).
 
 ## Open
 

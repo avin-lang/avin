@@ -86,6 +86,64 @@ error: the Sysl binding `digitCount` does not match `avintest.digits.digit_count
 A new release of a Sysl package, a different commit, or a change to the sources of one named by
 directory builds the shims again; nothing else about it does.
 
+## Associated functions
+
+A binding may name a Sysl type's **associated function**, one declared in the type's body without a
+receiver, by its module, the type and its name, as Sysl code importing the type would call it:
+
+```text
+@sysl("sh.sysl.ui.DockArrangement")
+data DockArrangement(text: string)
+
+@sysl("sh.sysl.ui.DockTextError")
+data DockTextError(line: long, message: string)
+
+@sysl("sh.sysl.ui.DockArrangement.parse")
+private parseArrangement(text: string) -> Result[DockArrangement, DockTextError]
+```
+
+- **It is a binding like any other**: a top-level function without a body, whose parameters and
+  result are boundary types. The type may be one a [mirror](#mirrors) or a [handle](#handles) is
+  on, or neither, and the function may answer either, an `Option` or `Result` of one, or anything
+  else a binding answers.
+- **A target names a type where its last part but one begins with a capital letter**, as a type's
+  name does and a Sysl module's never does: `sh.sysl.ui.DockArrangement.parse` is the function
+  `parse` of the type `DockArrangement` in `sh.sysl.ui`.
+- **A generic type's associated function is named without type arguments** and bound by a
+  [generic binding](#generics), whose type parameters Sysl infers at each instance the program
+  calls:
+
+  ```text
+  @sysl("avintest.statics.Cell.of")
+  cellOf[T: Boundary](v: T) -> Cell[T]
+  ```
+
+  A target naming an instance, `avintest.statics.Cell[int].of`, is refused.
+- **A mirror or a handle does not bind one as a `static` member**: a static member belongs to a
+  trait, and a type keeps what is its own in its companion object. The companion reads the binding
+  on the type's name:
+
+  ```text
+  object DockArrangement
+    parse(text: string) -> Result[DockArrangement, DockTextError] = parseArrangement(text)
+
+  DockArrangement.parse("left | right")
+  ```
+
+  A `static` member without a body in a handle's class or a mirror's `impl` is refused, naming the
+  top-level spelling:
+
+  ```text
+  error: `parse` is static, which only a trait's member and its implementations are, so a Sysl mirror binds none: bind the Sysl type's associated function at the top level by its module, type and name, as in `@sysl("sh.sysl.ui.DockArrangement.<function>")`, and give the type's companion object a member calling it to read it on the type's name
+  ```
+
+Sysl checks the binding as it checks any other, and reports a type the module does not declare, a
+function the type does not have and a method of the type's values at the binding, in its words:
+
+```text
+error: the Sysl binding `steps` does not match `avintest.statics.Spot.steps`: 'steps' is an instance method of 'Spot' — call it on a value, not the type: a method of a Sysl value is bound in an `impl` of its mirror or in its handle's class
+```
+
 ## Arguments passed by name
 
 A binding passes its arguments by position: its first parameter is the Sysl function's first, and
@@ -292,9 +350,10 @@ A copy costs time in the length of the collection, which is the right trade for 
 two memory models: a vector a binding answers is an ordinary Avin vector, collected like any other,
 and the Sysl buffer it came from is released when the shim returns.
 
-A Sysl function, or a mirrored struct's field, that takes a `Buf[T]` rather than a slice is not
-reached through a collection: Sysl's own functions take slices. A collection whose elements do not
-fit the Sysl function is reported at the binding, in each direction:
+A Sysl function that takes a `Buf[T]` parameter rather than a slice is not reached through a
+collection: Sysl's own functions take slices. A [mirror's](#mirrors) `Vector` field is, since a
+struct that owns its elements holds them in a `Buf`. A collection whose elements do not fit the
+Sysl function is reported at the binding, in each direction:
 
 ```text
 error: the Sysl binding `splitInts` does not match `sysl.text.split`: `Vector[int]` is made from a Sysl `[]I` or `Buf[I]` of any integer type `I`, and the value is none of these
@@ -401,6 +460,27 @@ readText(file: string) -> Result[string, IoError]
   program where the binding was called. A real field takes any Sysl floating-point type, rounded
   going in and widened coming out as a [real](#real-numbers) is. A collection field is copied as a
   binding's collection is.
+- **A `Vector` field takes a Sysl `Buf[T]` or a slice**, whichever the Sysl field is, copied in
+  each direction with each element converted by its own rule: a mirror as its Sysl type, a string,
+  an integer as the type it is declared, an `Option`, and a vector inside the vector as a slice, so
+  a `Vector[Vector[long]]` field is a `Buf[[]i64]`. What Sysl adds to its `Buf` comes back in the
+  vector it answers, and the vector Avin gave stays as it was. An `Array` field goes in as a
+  `[]const T` only, as an array does that is not a binding's own parameter. syslui's dock keeps its
+  places in a `Buf[DockPlace]`, itself a mirrored struct:
+
+  ```text
+  @sysl("sh.sysl.ui.DockArrangement")
+  data DockArrangement(left: int, right: int, bottom: int, places: Vector[DockPlace])
+  ```
+
+  A field whose elements are not the vector's, or that is no collection, is reported at the mirror,
+  naming the field: here a `Vector[int]` mirrors a Sysl `Buf[i64]`, where an integer a collection
+  holds goes in as the type it is declared:
+
+  ```text
+  error: the Sysl mirror `Wide` does not match `avintest.shelves.Wide`: 'counts' is Buf[long], but a vector field goes in as a Buf[int] or a []int
+  ```
+
 - **A field may be a [handle](#handles)**, by itself — not in an `Option`, a collection or a tuple.
   Into Sysl it is passed as a handle parameter is, with the same checks: a closed handle, or one
   another thread owns, stops the program where the binding was called. Out of Sysl each such field
@@ -941,6 +1021,33 @@ runEvery(ms: long, @threaded tick: () -> bool)
   ```text
   error: the Sysl binding `wrongParameter` does not match `avintest.callbacks.apply`: the function's parameter 1 is string, but Sysl calls it with int
   ```
+
+- **A handle Sysl only lends the callback is lent for the call.** A parameter Sysl gives by a
+  pointer, `*Sheet` or `*Pen`, or by a counted reference it does not let the closure keep, as a
+  trait's `&Shape` without `@keeps`, is a handle whose object holds what Sysl gave, for that call.
+  Inside the call it is every other handle, owner-checked: its methods run, and it goes back into
+  Sysl as a pointer or a copy where a struct's parameter takes one, and as its counted reference
+  where it was lent one. Lent a pointer, it has no counted reference, so a method taking `&self`, or
+  a parameter taking a counted reference, stops the program at the call; so does any trait handle
+  lent a pointer, which goes into Sysl only by a counted reference:
+
+  ```text
+  avin: trap: `Sheet` was lent by a pointer, and its method `seen` takes a counted reference at main.avin:17:13
+  avin: trap: `Sheet` was lent by a pointer, and Sysl takes a counted reference here at main.avin:20:13
+  ```
+
+  When the call returns the loan ends, before Sysl's frame goes, and the handle holds nothing: kept
+  past the call, its next use stops the program at the place of that use:
+
+  ```text
+  avin: trap: `Sheet` was lent for a call that has returned at main.avin:18:3
+  ```
+
+  Several parameters are lent at once, each call lends afresh, and calls nest: what an outer call
+  lent stays lent through the inner ones. Closing a lent handle, or collecting it, gives nothing
+  back. A parameter the closure's type marks `@keeps`, and a struct's counted reference, which Sysl
+  lets a closure keep, is a counted handle like a binding's result, valid after the call; a `shared`
+  handle is always one.
 
 - **A callback's integer answer goes into whatever integer the closure answers**, converted with
   the same check. Avin has no unsigned integers, so a Sysl closure answering a `u32`, a `u64` or a
