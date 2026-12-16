@@ -2735,7 +2735,28 @@ their words are reserved.
   in the standard library (needs the library to name Sysl packages and every program to link SDL3);
   a repository of its own (premature while the binding and the language move together). Built on
   `ui-binding`. Review with the user: the name `avin.ui` was the plan's, and only the standard
-  library may hold it.
+  library may hold it. The package's place was revisited 2026-12-16: see the next entry.
+- Settled on the user's delegation 2026-12-16 (built on branch `ui-move`): **`packages/ui` moves to
+  its own repository, `avin-lang/ui`, and its module is `dev.avinlang.ui`** ([User
+  interfaces](/spec/ui/)). This revisits the entry above, which kept the package here as
+  premature to move while the binding and the language moved together. Why now: it was the only
+  package left under `packages/`; it is about to grow (syslui-sdl's dock and editor bindings, a
+  custom view and canvas, a clipboard); forgeide will depend on it as a released package; and its
+  module was the one package module outside the `dev.avinlang.` prefix every other package uses.
+  The package moves with its history (`git subtree split`), at version 0.0.1, with its README as
+  its reference, its three window examples, and its own tests: what were programs of the execution
+  corpus that tested only the package are `@test` functions there, comparing what they print with
+  expected files, and its refusals are `should_trap` tests. **The corpus programs that tested
+  language rules through the package stay here, on a fixture binding of the same shape,
+  `tests/packages/ui_fixture` (module `uifixture`) over the Sysl test package `tests/sysl/views`**:
+  a view handle, a copy of the package's work for the main thread, and its state and components,
+  so the rules a thread's body meets (module-level state reached through calls, `Sendable` bounds,
+  `@sendable` captures, mutable state classes), the main-thread and pinned-thread traps, a closed
+  handle in a collection and a negative value for an unsigned parameter stay covered with no
+  dependency on the package. Alternatives weighed: keeping the package here (every growth of a
+  domain library would ride avin's gate and release); depending on the released package from the
+  corpus (a network fetch, and a language test held by a package's release). The decision log keeps
+  its earlier mentions of `packages/ui` as the history they are.
 - Settled on the user's delegation 2026-11-05 (built on branch `ui-binding`): **The binding is thin and keeps syslui's shapes** ([User interfaces](/spec/ui/)). Each syslui
   function is bound under its Avin name with syslui's defaults restated; a view is one handle class
   on the trait; one signal class for each instance a control takes (`IntSignal`, `RealSignal`,

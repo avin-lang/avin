@@ -213,7 +213,7 @@ otherwise, started as threads become ready. What a program can rely on:
   place. A worker freed again rejoins the others, or rests until it is needed.
 - **The main thread is not a worker.** `main` runs on the program's first operating system thread,
   and its own waits block that thread while the workers run the rest. It stays free for work that
-  has to run there, a window above all, which the `ui` package runs on it while other threads
+  has to run there, a window above all, which the [`ui` package](/spec/ui/) runs on it while other threads
   [hand it work](/spec/ui/#threads). `isMainThread()` answers whether the calling code runs on it:
   `true` in `main` and what it calls, and on a thread [pinned to it](#pinned-to-the-main-thread),
   `false` on every other lightweight thread, a pool's workers among them.
@@ -227,7 +227,7 @@ lightweight thread does. So a handler that has to wait for something hands the w
 
 ```text
 import avin.threads.{Future, spawnOnMain}
-import ui.state
+import dev.avinlang.ui.state
 
 val shown = state("loading")
 spawnOnMain(() ->

@@ -58,7 +58,7 @@ values. The [design choices chapter](/spec/design/) lists each choice and what i
 | [JSON](/spec/json/) | The package `dev.avinlang.json`, outside the standard library: depending on it, and what `import avin.json` says |
 | [Packages](/spec/packages/) | `avin.hocon`, dependencies, version selection, `avin.sum`, workspaces, `avin new` and `avin tidy`, features, members of a repository, vendoring and the standard library's modules |
 | [Derivation](/spec/derivation/) | Library-defined `derives`: shapes of data types and classes, `derive` templates, annotations, a JSON library written with them |
-| [User interfaces](/spec/ui/) | The `ui` package: syslui's views, controls and signals and syslui-sdl's window and frame loop, bound for Avin; drawing and tapping a tree with no window |
+| [User interfaces](/spec/ui/) | The package `dev.avinlang.ui`, in its own repository: depending on it, and the language rules a window's program meets |
 | [Embedded resources](/spec/resources/) | Files and directory trees built into a program: the manifest's `resources` and `test-resources`, `avin.resources` reading them in place as a `ByteBlock` or as text, names kept under their package's, and the cached object the build keeps them in |
 | [Settled decisions](/spec/decisions/) | Every decision made so far, in one list |
 
