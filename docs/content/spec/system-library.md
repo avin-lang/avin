@@ -2584,8 +2584,8 @@ install, into a program that imports this module and no other.
 
 ## `avin.crypto.x509`
 
-X.509 certificates (RFC 5280): asking a certificate authority for one, reading what it sends, and making
-one that signs itself. It is what a server needs to keep itself in certificates, so this is most of what
+X.509 certificates (RFC 5280): asking a certificate authority for one, reading what it sends, making
+one that signs itself, and [issuing them](#a-private-authority) from an authority of one's own. It is what a server needs to keep itself in certificates, so this is most of what
 an ACME client (RFC 8555) does besides its HTTP:
 
 ```text run
@@ -2623,8 +2623,10 @@ That `server` is what a [`ChoosingTlsServer`](#choosing-a-certificate) presents 
 
 | Function | Meaning |
 | --- | --- |
-| `certificateRequest(key, names) -> Result[CertificateRequest, X509Error]` | A signing request (PKCS#10, RFC 2986) for `names`, signed by `key`: `toDer()`, `toPem()`, and the `names` as it writes them. |
-| `selfSigned(key, names, validFor = 90.days, notBefore = now() - 1.hours, extensions = []) -> Result[Certificate, X509Error]` | A certificate for `names` that `key` signs itself. |
+| `certificateRequest(key, names) -> Result[CertificateRequest, X509Error]` | A signing request (PKCS#10, RFC 2986) for `names`, signed by `key`: `toDer()`, `toPem()`, the `names` as it writes them, and the `publicKey` it is for. |
+| `selfSigned(key, names, validFor = 90.days, notBefore = now() - 1.hours, isCa = false, extensions = []) -> Result[Certificate, X509Error]` | A certificate for `names` that `key` signs itself; with `isCa`, the root of a private authority. |
+| `issued(subjectKey, names, issuer, issuerKey, validFor = 90.days, notBefore = now() - 1.hours, isCa = false, extensions = []) -> Result[Certificate, X509Error]` | A certificate for the `PublicKey` `subjectKey` and `names`, issued by the authority whose `Certificate` is `issuer` and signed with its `PrivateKey`, `issuerKey`. With `isCa`, an intermediate authority. |
+| `issued(request, issuer, issuerKey, validFor = 90.days, notBefore = now() - 1.hours, isCa = false, extensions = []) -> Result[Certificate, X509Error]` | The certificate a `CertificateRequest` asks for: its key and names. |
 | `acmeIdentifier(keyAuthorization) -> Extension` | The critical extension of RFC 8737, holding the authorization's SHA-256 digest. |
 | `certificateFromPem(text)`, `certificateFromDer(bytes)` | One certificate, `Result[Certificate, X509Error]`: the first in the text, or the whole of the bytes. |
 | `certificatesFromPem(text) -> Result[Vector[Certificate], X509Error]` | Every certificate in the text, in its order, and at least one. A server's chain has its own first. |
@@ -2741,6 +2743,85 @@ server and issues no other certificates; `extensions` are added to those. A cert
 critical extension it does not know. A `validFor` that is not positive, a date outside the years 0 to 9999,
 an identifier that is not dotted decimal and an extension given twice are the program's own mistakes, and
 trap.
+
+### A private authority
+
+**`isCa` makes a root, and `issued` signs certificates with it**, so tests and development can run an
+authority of their own: a client that trusts the root and nothing else takes every certificate it issued.
+
+```text run
+import avin.crypto.{EcP256Key, Ed25519Key, generatePrivateKey}
+import avin.crypto.x509.{X509Error, issued, selfSigned}
+import avin.net.tls.{TlsClient, TlsError, TlsServer}
+import avin.time.days
+
+main() -> Result[unit, X509Error | TlsError]
+  val rootKey = generatePrivateKey(EcP256Key)
+  val root = selfSigned(rootKey, ["root.test"], 3650.days, isCa = true)?
+
+  // A server's certificate, for a key whose private half never leaves the server.
+  val key = generatePrivateKey(Ed25519Key)
+  val leaf = issued(key.publicKey, ["localhost", "127.0.0.1"], root, rootKey)?
+  val server = TlsServer.of(leaf.toPem(), key.toPem())?
+  val client = TlsClient().trust(root.toPem())
+  println(s"${leaf.names}, issued by ${leaf.issuer}")
+  println(s"an authority: ${root.isAuthority} and ${leaf.isAuthority}")
+  println(leaf.authorityKeyId == root.subjectKeyId)
+  Ok(())
+```
+
+```text output
+[localhost, 127.0.0.1], issued by CN=root.test
+an authority: true and false
+true
+```
+
+**An intermediate authority** is `issued` with `isCa`, and issues in turn; a server presents its chain
+leaf first, `leaf.toPem() + intermediate.toPem()`, and the client still trusts the root alone:
+
+```text run
+import avin.crypto.{EcP384Key, RsaKey, generatePrivateKey}
+import avin.crypto.x509.{IssuerKeyMismatch, IssuerNotAuthority, X509Error, certificateRequest, issued, selfSigned}
+
+main() -> Result[unit, X509Error]
+  val rootKey = generatePrivateKey(EcP384Key)
+  val root = selfSigned(rootKey, ["root.test"], isCa = true)?
+  val middleKey = generatePrivateKey(RsaKey(2048))
+  val middle = issued(middleKey.publicKey, ["intermediate.test"], root, rootKey, isCa = true)?
+
+  // A request names its key and the names it wants.
+  val key = generatePrivateKey(EcP384Key)
+  val leaf = issued(certificateRequest(key, ["shop.example"])?, middle, middleKey)?
+  println(s"${leaf.subject} <- ${leaf.issuer} <- ${middle.issuer}")
+
+  // The issuer's key must be the one its certificate is for, and the issuer an authority.
+  println(issued(key.publicKey, ["shop.example"], root, middleKey) == Err(IssuerKeyMismatch))
+  println(issued(key.publicKey, ["shop.example"], leaf, key) == Err(IssuerNotAuthority(leaf.subject)))
+  Ok(())
+```
+
+```text output
+CN=shop.example <- CN=intermediate.test <- CN=root.test
+true
+true
+```
+
+- **An authority** has `basicConstraints` saying it is one, a critical `keyUsage` letting its key sign
+  certificates and revocation lists, and a `subjectKeyIdentifier`. It says nothing of TLS servers.
+- **A server's certificate** says it is for a TLS server and issues no others, and a critical `keyUsage`
+  lets its key sign, and an RSA key also encrypt a TLS 1.2 session's key. It is no authority, so issuing
+  with it is `Err(IssuerNotAuthority(subject))`.
+- **The issuer is named byte for byte** as the issuer certificate names its subject, and the
+  `authorityKeyIdentifier` is that certificate's `subjectKeyId`, or the SHA-1 digest of its key's bits
+  (RFC 5280's first method, which OpenSSL uses) where it has none. Every issued certificate has a
+  `subjectKeyIdentifier` worked out so too, and a random serial number.
+- **`issuerKey` must be the key `issuer` is for**: another is `Err(IssuerKeyMismatch)`, a value rather
+  than a trap, since keys and certificates are read from files that may not match.
+- **The subject is the first name**; one over the 64 characters a common name may have leaves the subject
+  empty and makes the alternative names critical, as RFC 5280 asks, and for an authority, which must have
+  a subject, is `InvalidName`.
+- **The dates are not checked against the issuer's**, so a test can issue a certificate that has expired, is
+  not yet valid, or outlives its issuer, and see a client refuse the first two.
 
 ## `avin.uuid`
 

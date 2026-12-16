@@ -6,18 +6,18 @@
 // time, each part wrong in turn, and every certificate cut short and changed at every byte.
 import avin.crypto.{Ed25519Key, EcP256Key, EcP384Key, EcP521Key, KeyKind, PrivateKey, PublicKey, RsaKey}
 import avin.crypto.{Ed25519, EcdsaP256Sha256, EcdsaP384Sha384, EcdsaP521Sha512, RsaPkcs1Sha256, SignatureScheme}
-import avin.crypto.{generatePrivateKey, sha256}
+import avin.crypto.{generatePrivateKey, sha1, sha256}
 
 import avin.crypto.x509.{
   Certificate, CertificateRequest, DnsName, EmailName, Extension, InvalidCertificate, InvalidName, IpName,
   NameAttribute, NoNames, OtherName, UriName, X509Error, acmeIdentifier, certificateFromDer, certificateFromPem,
-  certificateRequest, certificatesFromPem, selfSigned
+  certificateRequest, certificatesFromPem, IssuerKeyMismatch, IssuerNotAuthority, issued, selfSigned
 }
 
 import avin.encoding.{fromBase64, toHex}
 import avin.fs
 import avin.net.IpAddress
-import avin.time.{Instant, days, epochSeconds, hours, now, seconds}
+import avin.time.{Instant, days, epochSeconds, hours, now, seconds, utc}
 
 x509Fixture(name: string) -> string = fs.readText(s"tests/fixtures/x509/$name").unwrap()
 
@@ -184,6 +184,12 @@ refusedNames()
 x509Messages()
   assertEq(InvalidName("a b", "why").message, "`a b` cannot be named in a certificate: why")
   assertEq(NoNames.message, "a certificate needs at least one name")
+  assertEq(IssuerKeyMismatch.message, "the issuer's key is not the key its certificate is for")
+  val leaf = certificateIn("leaf.pem")
+  assertEq(
+    IssuerNotAuthority(leaf.subject).message,
+    s"the certificate of `${leaf.subject}` is not an authority's, so it cannot issue others"
+  )
   assertEq(
     certificateFromPem("").err.map(e -> e.message),
     Some("not a usable certificate: no PEM block labelled CERTIFICATE")
@@ -243,6 +249,234 @@ acmeExtension()
   assert(c.dnsNames == ["shop.example"])
   // In DER: the identifier, TRUE for critical, and the digest in an OCTET STRING inside the value's own.
   assert(toHex(c.toDer()).contains("06082b0601050507011f0101ff04220420" + toHex(sha256(authorization))))
+
+// -- issued certificates ----------------------------------------------------------------------------------
+
+// A root authority for `name` with a new key of `kind`, and the key.
+authorityOf(kind: KeyKind, name: string) -> (Certificate, PrivateKey)
+  val key = generatePrivateKey(kind)
+  (readOrFail(selfSigned(key, [name], 3650.days, isCa = true)), key)
+
+// The extension `oid` of `c`: whether it is critical, and its value in hexadecimal.
+extensionHex(c: Certificate, oid: string) -> string = c.extension(oid) match
+  Some(e) -> s"${e.critical} ${toHex(e.value)}"
+  None -> "none"
+
+// The issuer's and the subject's names in `c`, as its DER has them.
+issuerDer(c: Certificate) -> Vector[byte] = inside(inside(c.toDer())(0))(3)
+subjectDer(c: Certificate) -> Vector[byte] = inside(inside(c.toDer())(0))(5)
+
+// The key identifier RFC 5280 gives first, worked out here: the SHA-1 digest of the key's bits.
+keyIdHere(key: PublicKey) -> Vector[byte]
+  val bits = inside(key.toDer())(1)
+  sha1(bits.slice(contentsStart(bits, 0) + 1, bits.length))
+
+val AuthorityExtensions = ["2.5.29.19", "2.5.29.15", "2.5.29.17", "2.5.29.14"]
+val IssuedExtensions = ["2.5.29.19", "2.5.29.15", "2.5.29.37", "2.5.29.17", "2.5.29.14", "2.5.29.35"]
+val IssuedAuthorityExtensions = ["2.5.29.19", "2.5.29.15", "2.5.29.17", "2.5.29.14", "2.5.29.35"]
+
+@test(
+  "a self-signed authority of every kind of key says it is one, may sign certificates and revocation lists, and names its key"
+)
+selfSignedAuthority()
+  for kind in AllKinds
+    val key = generatePrivateKey(kind)
+    val start = epochSeconds(1800000000)
+    val root = readOrFail(selfSigned(key, ["Root.test"], 3650.days, start, isCa = true))
+    assert(root.isAuthority)
+    assertEq(s"${root.subject}", "CN=root.test")
+    assert(root.issuer == root.subject)
+    assert(root.extensions.map(e -> e.oid) == AuthorityExtensions)
+    // `cA` TRUE, critical; `keyCertSign` and `cRLSign`, critical.
+    assertEq(extensionHex(root, "2.5.29.19"), "true 30030101ff")
+    assertEq(extensionHex(root, "2.5.29.15"), "true 03020106")
+    assertEq(extensionHex(root, "2.5.29.17"), "false 300b8209" + toHex("root.test".bytes))
+    assert(root.subjectKeyId == Some(keyIdHere(key.publicKey)))
+    assert(root.authorityKeyId == None)
+    assertEq(root.notAfter, start + 3650.days)
+    assert(signedBy(root.toDer(), key.publicKey))
+    assert(certificateFromPem(root.toPem()) == Ok(root))
+    // `isCa = false` is what leaving it out makes: a server's certificate.
+    val server = readOrFail(selfSigned(key, ["Root.test"], isCa = false))
+    assert(!server.isAuthority)
+    assert(server.extensions.map(e -> e.oid) == ["2.5.29.19", "2.5.29.37", "2.5.29.17"])
+
+@test("an authority of every kind of key issues a certificate for a key of every kind that names it and that it signed")
+issuedEveryKind()
+  val authorities = AllKinds.map(kind -> authorityOf(kind, "root.test"))
+  val keys = AllKinds.map(kind -> generatePrivateKey(kind))
+  val start = epochSeconds(1800000000)
+  for (root, rootKey) in authorities
+    for key in keys
+      val leaf = readOrFail(issued(key.publicKey, ["LocalHost", "127.0.0.1"], root, rootKey, 30.days, start))
+      assert(leaf.names == [DnsName("localhost"), IpName(IpAddress.Localhost)])
+      assertEq(leaf.notBefore, start)
+      assertEq(leaf.notAfter, start + 30.days)
+      assert(leaf.publicKey == Ok(key.publicKey))
+      assertEq(s"${leaf.subject}", "CN=localhost")
+      assert(leaf.issuer == root.subject)
+      assertEq(toHex(issuerDer(leaf)), toHex(subjectDer(root)))
+      assert(!leaf.isAuthority)
+      assert(leaf.extensions.map(e -> e.oid) == IssuedExtensions)
+      assertEq(extensionHex(leaf, "2.5.29.19"), "true 3000")
+      // `digitalSignature`, and for RSA `keyEncipherment` too.
+      val usage = key.kind match
+        RsaKey(_) -> "true 030205a0"
+        _ -> "true 03020780"
+      assertEq(extensionHex(leaf, "2.5.29.15"), usage)
+      assertEq(extensionHex(leaf, "2.5.29.37"), "false 300a06082b06010505070301")
+      assert(!leaf.extension("2.5.29.17").map(e -> e.critical).getOrElse(true))
+      assert(leaf.authorityKeyId == root.subjectKeyId)
+      assert(leaf.subjectKeyId == Some(keyIdHere(key.publicKey)))
+      assertEq(leaf.serialBytes.length, 16)
+      assert(leaf.serialNumber > BigInt(0))
+      assert(signedBy(leaf.toDer(), rootKey.publicKey))
+      assert(certificateFromPem(leaf.toPem()) == Ok(leaf))
+      assert(certificateFromDer(leaf.toDer()) == Ok(leaf))
+
+@test("an authority issued by a root issues in turn, a chain of three each signed by the one above it")
+chainOfThree()
+  val (root, rootKey) = authorityOf(EcP384Key, "root.test")
+  val middleKey = generatePrivateKey(RsaKey(2048))
+  val middle = readOrFail(issued(middleKey.publicKey, ["intermediate.test"], root, rootKey, isCa = true))
+  assert(middle.isAuthority)
+  assert(middle.extensions.map(e -> e.oid) == IssuedAuthorityExtensions)
+  assertEq(extensionHex(middle, "2.5.29.19"), "true 30030101ff")
+  assertEq(extensionHex(middle, "2.5.29.15"), "true 03020106")
+  assert(middle.issuer == root.subject)
+  assert(middle.authorityKeyId == root.subjectKeyId)
+  assert(signedBy(middle.toDer(), rootKey.publicKey))
+  val key = generatePrivateKey(Ed25519Key)
+  val leaf = readOrFail(issued(key.publicKey, ["localhost"], middle, middleKey))
+  assert(!leaf.isAuthority)
+  assertEq(s"${leaf.issuer}", "CN=intermediate.test")
+  assertEq(toHex(issuerDer(leaf)), toHex(subjectDer(middle)))
+  assert(leaf.authorityKeyId == middle.subjectKeyId)
+  assert(leaf.authorityKeyId != root.subjectKeyId)
+  assert(signedBy(leaf.toDer(), middleKey.publicKey))
+  // The leaf is no authority, so it issues nothing.
+  assert(
+    issued(generatePrivateKey(EcP256Key).publicKey, ["deeper.test"], leaf, key) == Err(IssuerNotAuthority(leaf.subject))
+  )
+
+@test("a key that is not the issuer's, or an issuer that is no authority, is refused, whichever is asked for")
+issuerRefusals()
+  val (root, rootKey) = authorityOf(EcP256Key, "root.test")
+  val subject = generatePrivateKey(EcP256Key)
+  val request = readOrFail(certificateRequest(subject, ["localhost"]))
+  // Another key of the same kind, a key of another kind, and the subject's own.
+  for wrong in [generatePrivateKey(EcP256Key), generatePrivateKey(Ed25519Key), subject]
+    assert(issued(subject.publicKey, ["localhost"], root, wrong) == Err(IssuerKeyMismatch))
+    assert(issued(request, root, wrong) == Err(IssuerKeyMismatch))
+    assert(issued(subject.publicKey, ["localhost"], root, wrong, isCa = true) == Err(IssuerKeyMismatch))
+  // A server's self-signed certificate, with its own key, is no authority.
+  val serverKey = generatePrivateKey(EcP256Key)
+  val server = readOrFail(selfSigned(serverKey, ["server.test"]))
+  assert(issued(subject.publicKey, ["localhost"], server, serverKey) == Err(IssuerNotAuthority(server.subject)))
+  assert(issued(request, server, serverKey) == Err(IssuerNotAuthority(server.subject)))
+  // The key is checked first: a wrong key for a server's certificate is a wrong key.
+  assert(issued(request, server, rootKey) == Err(IssuerKeyMismatch))
+  // The names are checked before the issuer.
+  assert(issued(subject.publicKey, Vector(), server, rootKey) == Err(NoNames))
+  assert(issued(subject.publicKey, ["a b"], root, rootKey).isErr)
+
+@test("an authority OpenSSL made issues here, and the identifiers are the ones OpenSSL works out")
+issuedByOpenSsl()
+  val root = certificateIn("root.pem")
+  val rootKey = privateOf(x509Fixture("p384.key"))
+  // The leaf OpenSSL issued from that root is for the P-256 key.
+  val theirs = certificateIn("leaf.pem")
+  val key = privateOf(x509Fixture("p256.key"))
+  val leaf = readOrFail(issued(key.publicKey, ["localhost"], root, rootKey))
+  assertEq(toHex(root.subjectKeyId.getOrElse(Vector())), "89cd9b14acb0ec661df480e23b287ba15e62f470")
+  assert(leaf.authorityKeyId == root.subjectKeyId)
+  assert(leaf.subjectKeyId == theirs.subjectKeyId)
+  assert(leaf.issuer == theirs.issuer)
+  assertEq(toHex(issuerDer(leaf)), toHex(issuerDer(theirs)))
+  assert(signedBy(leaf.toDer(), rootKey.publicKey))
+  assert(issued(key.publicKey, ["localhost"], root, key) == Err(IssuerKeyMismatch))
+  assert(issued(rootKey.publicKey, ["localhost"], theirs, key) == Err(IssuerNotAuthority(theirs.subject)))
+
+@test("a request is issued for its own key and names")
+issuedFromRequest()
+  val (root, rootKey) = authorityOf(Ed25519Key, "root.test")
+  for kind in AllKinds
+    val key = generatePrivateKey(kind)
+    val request = readOrFail(certificateRequest(key, ["Shop.example", "*.shop.example", "192.0.2.1"]))
+    assert(request.publicKey == key.publicKey)
+    val start = epochSeconds(1800000000)
+    val c = readOrFail(issued(request, root, rootKey, 7.days, start))
+    assert(c.names == request.names)
+    assert(c.publicKey == Ok(key.publicKey))
+    assertEq(c.notAfter, start + 7.days)
+    assert(c.extensions.map(e -> e.oid) == IssuedExtensions)
+    assert(signedBy(c.toDer(), rootKey.publicKey))
+    val authority = readOrFail(issued(request, root, rootKey, isCa = true))
+    assert(authority.isAuthority)
+
+@test("an issued certificate is valid from an hour ago for 90 days unless told, or for whatever dates are given")
+issuedValidity()
+  val (root, rootKey) = authorityOf(EcP256Key, "root.test")
+  val key = generatePrivateKey(EcP256Key).publicKey
+  val before = now()
+  val c = readOrFail(issued(key, ["localhost"], root, rootKey))
+  val after = now()
+  assert(before - 1.hours - 1.seconds <= c.notBefore <= after - 1.hours)
+  assertEq(c.notAfter - c.notBefore, 90.days)
+  assert(readOrFail(issued(key, ["localhost"], root, rootKey)).serialNumber != c.serialNumber)
+  // Expired, not yet valid, outliving its issuer, and on both sides of 2050: none is the issuer's business.
+  val expired = readOrFail(issued(key, ["localhost"], root, rootKey, 1.days, now() - 10.days))
+  assert(expired.notAfter < now())
+  val early = readOrFail(issued(key, ["localhost"], root, rootKey, 1.days, now() + 10.days))
+  assert(early.notBefore > now())
+  val lasting = readOrFail(issued(key, ["localhost"], root, rootKey, 36500.days))
+  assert(lasting.notAfter > root.notAfter)
+  val far = epochSeconds(2524607999)
+  val across = readOrFail(issued(key, ["localhost"], root, rootKey, 2.seconds, far))
+  assertEq(across.notBefore, far)
+  assertEq(across.notAfter, far + 2.seconds)
+  assertEq(across.notBefore.atZone(utc).year, 2049)
+  assertEq(across.notAfter.atZone(utc).year, 2050)
+
+@test(
+  "a first name too long for a common name leaves the subject empty and the names critical, and an authority must have one"
+)
+issuedLongName()
+  val (root, rootKey) = authorityOf(EcP256Key, "root.test")
+  val key = generatePrivateKey(EcP256Key).publicKey
+  val lengthy = "a".repeat(60) + ".example"
+  val c = readOrFail(issued(key, [lengthy, "localhost"], root, rootKey))
+  assert(c.subject.isEmpty)
+  assertEq(toHex(subjectDer(c)), "3000")
+  assert(c.extension("2.5.29.17").map(e -> e.critical) == Some(true))
+  assert(c.names == [DnsName(lengthy), DnsName("localhost")])
+  assert(signedBy(c.toDer(), rootKey.publicKey))
+  assert(certificateFromDer(c.toDer()) == Ok(c))
+  val most = "a".repeat(56) + ".example"
+  assert(readOrFail(issued(key, [most], root, rootKey)).subject.commonName == Some(most))
+  assert(
+    issued(key, [lengthy], root, rootKey, isCa = true)
+      == Err(InvalidName(lengthy, "an authority's first name is its common name, at most 64 characters"))
+  )
+  // A self-signed authority keeps `self-signed` for its name, as any self-signed certificate does.
+  assert(
+    readOrFail(selfSigned(generatePrivateKey(EcP256Key), [lengthy], isCa = true)).subject.commonName
+      == Some("self-signed")
+  )
+
+@test("extensions given are added after an issued certificate's own")
+issuedExtensions()
+  val (root, rootKey) = authorityOf(EcP256Key, "root.test")
+  val e = acmeIdentifier("token.thumbprint")
+  val other = Extension("1.2.3.4", false, Vector(byte(5), byte(0)))
+  val c = readOrFail(
+    issued(generatePrivateKey(EcP256Key).publicKey, ["shop.example"], root, rootKey, extensions = [e, other])
+  )
+  assert(c.extensions.map(x -> x.oid) == IssuedExtensions ++ ["1.3.6.1.5.5.7.1.31", "1.2.3.4"])
+  assert(c.extension("1.3.6.1.5.5.7.1.31") == Some(e))
+  assert(c.extension("1.2.3.4") == Some(other))
+  val ca = readOrFail(selfSigned(generatePrivateKey(EcP256Key), ["root2.test"], isCa = true, extensions = [other]))
+  assert(ca.extensions.map(x -> x.oid) == AuthorityExtensions ++ ["1.2.3.4"])
 
 @test("dates are written with two digits for the year from 1950 to 2049 and four outside, and read back")
 datesWritten()

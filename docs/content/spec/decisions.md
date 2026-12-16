@@ -16835,6 +16835,28 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   error), and wrapping only `&&`/`||` tests (a long comparison or sum breaks the same way, by the same
   rule as a binding's value).
 
+- Proposed 2026-12-16 (branch `x509-issued`, asked for by turbine's ACME tests): **`avin.crypto.x509`
+  issues certificates from a private authority:** `selfSigned(..., isCa = false, extensions)` makes a
+  root with `isCa`, and `issued(subjectKey: PublicKey, names, issuer: Certificate, issuerKey: PrivateKey,
+  validFor = 90.days, notBefore = now() - 1.hours, isCa = false, extensions = [])` and its overload
+  `issued(request: CertificateRequest, issuer, issuerKey, ...)` sign with it. Choices made: *the subject
+  is a `PublicKey`*, not a `PrivateKey`, since an authority never holds its subjects' private keys, and
+  a request is an overload rather than a sum type, as the two carry different arguments (a request
+  brings its names); *the validity is `validFor` plus `notBefore`*, as `selfSigned` has it, and is not
+  checked against the issuer's, so tests can make expired and not-yet-valid certificates; *a wrong
+  `issuerKey` is `Err(IssuerKeyMismatch)` and a non-authority issuer `Err(IssuerNotAuthority(subject))`*,
+  values rather than traps, since keys and certificates come from files that may not match; *the
+  issuer name is the issuer certificate's subject DER byte for byte* (kept as `subjectDer` when a
+  certificate is read), so chains match whatever string types the issuer used; *key identifiers are
+  RFC 5280's SHA-1 of the key's bits*, as OpenSSL computes them, and the authority key identifier is
+  the issuer's own `subjectKeyId` where it has one; *an issued leaf has a critical `keyUsage`*
+  (`digitalSignature`, plus `keyEncipherment` for RSA) while a self-signed leaf keeps none; *an
+  authority carries no `extendedKeyUsage`*; *an issued leaf whose first name is over 64 characters gets
+  an empty subject and critical alternative names*, and an authority with one is `InvalidName`.
+  Rejected: a `Validity` type (one more type for two arguments `selfSigned` already takes); a
+  `pathLen` parameter (no caller yet); a separate `issueCa` function (`isCa` is one flag on both).
+  Review with the user: two new `X509Error` cases break an exhaustive `match` on it.
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is
