@@ -16119,6 +16119,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   makes each nested conversion generic in its target for a shape no binding has asked for yet.
   Tests: `tests/programs/run/sysl_mirror_buffers`, `tests/programs/reject/sysl_mirror_buffer_mismatch`
   (fixture `tests/sysl/shelves`), and `shim_mirror_vector_fields`, `mirror_vector_field_messages`.
+- Settled on the user's delegation 2026-12-16 (built on branch `mirror-from-ref`, asked for by
+  syslui's `DockArrangement.parse`, a `Result[&DockArrangement, DockTextError]`;
+  [a reference is a value copied](/spec/sysl-bindings/#a-reference-is-a-value-copied)): **a Sysl
+  `&T` of a mirrored type reads into the mirror exactly as a `T` does**, as a binding's result and
+  inside an `Option`, a `Result`, a tuple, a collection or a mirror's field. Why: a mirror is a value
+  copied across the boundary, so whether Sysl holds the value behind a counted reference says
+  nothing Avin keeps; the copy shares nothing with Sysl's. How: the mirror's own conversion out of
+  Sysl is generic in its argument, an `if const` arm reading a reference and one reading a value, and
+  each conversion holding a mirror has an overload for each spelling. Going in, a mirror is the value,
+  which Sysl copies into a reference where a parameter or a field takes one, the copy lent for the
+  call; a collection of mirrors whose Sysl slice holds references (`[]&T`, `[]const &T`) goes in as
+  references to copies of its elements, chosen only where Sysl refused the values, as integer
+  parameters are. Scope kept: an `Option`, `Result` or tuple of references going in is refused in
+  Sysl's words, since those conversions are not generic in their target, the same bound as for a
+  nested integer parameter. Rejected: asking Sysl libraries to return values, which pushes Avin's
+  need onto every Sysl API. Tests: `tests/programs/run/sysl_mirror_from_references`,
+  `tests/programs/reject/sysl_mirror_reference_nested` (fixture `tests/sysl/widgets`, `sizes.sysl`),
+  and `shim_conversions`, `shim_referenced_mirrors`, `shim_refuses_mirrors`.
 
 ## Proposed
 

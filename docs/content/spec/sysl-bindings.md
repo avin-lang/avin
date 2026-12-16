@@ -193,7 +193,7 @@ Data crosses the boundary in a fixed set of shapes:
 | `Array[byte]` | Copied into a Sysl `[]u8` and, as a binding's own parameter, [copied back](#filled-arrays) after the call; out of a Sysl `[]u8`, `[]const u8` or `Buf[u8]`, by itself or held in an `Option`, a `Result` or a collection |
 | `Array[T]`, `Vector[T]` of any other boundary type | **Copied**, element by element: into a Sysl slice, and out of a Sysl `[]T` or `Buf[T]` into a new array or vector. An array of numbers, booleans or characters as a binding's own parameter is [copied back](#filled-arrays); any other array goes in as a `[]const T` |
 | `Option[T]`, `Result[T, E]` of boundary types | Converted variant by variant by the generated shim |
-| `data` declared with `@sysl("…")` mirroring a Sysl struct or enum of boundary types | Converted field by field |
+| `data` declared with `@sysl("…")` mirroring a Sysl struct or enum of boundary types | Converted field by field, out of a value of the Sysl type or a [counted reference to one](#a-reference-is-a-value-copied) alike |
 | `(T1, T2, …)`, a tuple of boundary types | A Sysl tuple of the same arity, converted part by part in each direction |
 | `class` declared with `@sysl("…")` | An **opaque handle** on a Sysl struct, trait or instance of a generic type, or a [generic handle](#generic-handles) on each of its instances: an Avin object owning one counted Sysl reference, released by `close()` or, as a safety net, a finalizer. Its methods are bindings too. |
 
@@ -511,6 +511,32 @@ Sysl's words:
 ```text
 error: the Sysl mirror `IoError` does not match `sysl.fs.IoError`: match on 'IoError' is not exhaustive; missing PermissionDenied, …
 ```
+
+### A reference is a value copied
+
+A mirror is a value copied across the boundary, so **a Sysl `&T` of the type it mirrors reads into
+the mirror exactly as a `T` does**: a binding's result, and the mirror inside an `Option`, a
+`Result`, a tuple, a collection or another mirror's field, may be either, and each converts to a
+new Avin value that shares nothing with the Sysl one. syslui's dock parses its arrangement into a
+counted reference, and the binding names the mirror itself:
+
+```text
+@sysl("sh.sysl.ui.DockArrangement.parse")
+parseArrangement(text: string) -> Result[DockArrangement, DockTextError]
+```
+
+Sysl's `parse` answers a `Result[&DockArrangement, DockTextError]`. Going in, a mirror is passed as
+the value of its Sysl type, which Sysl copies into a counted reference where a parameter or a
+mirror's field takes one, the copy lent for the call; a collection of mirrors goes in as counted
+references to copies of its elements where the Sysl slice holds references, `[]&T` for a `Vector`
+and `[]const &T` for an `Array`. Inside an `Option`, a `Result` or a tuple going in, Sysl takes the
+type itself, so a Sysl `Option[&T]` parameter is no `Option` of a mirror:
+
+```text
+error: the Sysl binding `areaOrZero` does not match `avintest.widgets.area_or_zero`: 's' of 'avintest.widgets.area_or_zero' is Option[&Size], but Option[mirror_0] (aka Option[Size]) was given
+```
+
+What Sysl does to the copy it was lent never reaches the mirror, as with a mirror passed by value.
 
 ### Methods of a mirror
 
