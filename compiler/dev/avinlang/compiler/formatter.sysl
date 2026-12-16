@@ -25,7 +25,9 @@ import sysl.text.{chars_of, from_utf8_unchecked, str_builder}
 // a line of its own. A list the source already wrote one item per line, with a line break after
 // its opening bracket and before its closing one, is kept that way. A sequence or set literal whose
 // items are all short and simple (`fmt_atom`: literals and names) is broken where any list would be,
-// but its lines are filled, as many items to a line as fit, however the source spread them. A binding's value too long
+// but its lines are filled, as many items to a line as fit, however the source spread them; a call's
+// arguments or a tuple's items that are all short literals (names excluded) are filled the same way
+// where they are too long for the line, and otherwise keep the lines the source gave them. A binding's value too long
 // for a line and holding no list is broken before its loosest operators, as continuation lines. A
 // line holding a comment inside its brackets, or a block opened inside them, keeps its line breaks
 // and is only re-indented.
@@ -623,9 +625,9 @@ private fmt_level(t: FmtToken) -> usize = t.kind match
     _ -> 0
 
 // Whether tokens `a` to `b` are one short, simple item of a packed literal: a number, a character,
-// a plain string, `true` or `false`, or a name, a number with a sign written against it, and no
-// wider than `FormatPackedItem` columns.
-private fmt_atom(f: Fmt, a: usize, b: usize) -> bool
+// a plain string, `true` or `false`, a number with a sign written against it, or, where `names`, a
+// name, and no wider than `FormatPackedItem` columns.
+private fmt_atom(f: Fmt, a: usize, b: usize, names: bool) -> bool
     var k = a
     if b == a + 2 && (f.toks[a].text == "-" || f.toks[a].text == "+")
         val n = f.toks[a + 1].kind
@@ -635,24 +637,27 @@ private fmt_atom(f: Fmt, a: usize, b: usize) -> bool
     val t = f.toks[k]
     val simple = t.kind match
         Number | RealNumber | Quoted | CharQuoted -> true
-        Word -> !is_keyword(t.text) || t.text == "true" || t.text == "false"
+        Word -> t.text == "true" || t.text == "false" || names && !is_keyword(t.text)
         _ -> false
     simple && fmt_width(fmt_flat(f, a, b)) <= FormatPackedItem
 
-// Whether the brackets `o` to `c` are a sequence or set literal whose items are all `fmt_atom`s, so
-// that a broken one fills its lines rather than taking one item to a line.
+// Whether the brackets `o` to `c` are filled when broken, rather than taking one item to a line: a
+// sequence or set literal whose items are all `fmt_atom`s, literals or names, or a call's arguments
+// or a tuple's items that are all literals. A name passed to a call is a value chosen for one
+// parameter, and one to a line shows each; arguments that are all literals are a table of data.
 private fmt_packable(f: Fmt, o: usize, c: usize) -> bool
     val opener = f.toks[o].text
-    if opener != "[" && opener != "{" then return false
+    if opener != "[" && opener != "{" && opener != "(" then return false
     // After an operand, `[` indexes or takes type arguments, and is no literal.
-    if o > 0 && fmt_operand_end(f.toks[o - 1]) then return false
+    if opener == "[" && o > 0 && fmt_operand_end(f.toks[o - 1]) then return false
+    val names = opener != "("
     var e = o + 1
     var items = 0usize
     while e < c
         var to = e
         while to < c && f.toks[to].text != "," do to += 1
         if to > e
-            if !fmt_atom(f, e, to) then return false
+            if !fmt_atom(f, e, to, names) then return false
             items += 1
         elif to < c
             return false
@@ -714,7 +719,11 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
         val c = f.partner[o]
         out.push(fmt_spaces(indent) + fmt_flat(f, a, o + 1))
         val step = if fmt_definition_list(f, o, c) then FormatDefinitionIndent else FormatCallIndent
-        if fmt_packable(f, o, c)
+        // Brackets of short, simple items are filled. Parentheses only where their items cannot
+        // share the line: a call the source wrote one argument per line that would fit on one
+        // keeps its lines, as any call's do.
+        val overflows = indent + fmt_width(text) > FormatWidth
+        if fmt_packable(f, o, c) && (f.toks[o].text != "(" || overflows)
             fmt_pack(f, o, c, indent + step, out)
             fmt_render(f, c, b, indent, nested, 0, out)
             return
