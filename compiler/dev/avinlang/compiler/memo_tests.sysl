@@ -18,7 +18,7 @@ private checked(text: string) -> TProgram
     if result.has_errors() then panic(result.render())
     result.program.unwrap()
 
-private finished(p: TProgram) -> Conformances = Conformances(p.classes, p.data, p.builtins, p.conditional, p.instances, p.core, p.bounds, None, map(), None, buf())
+private finished(p: TProgram) -> Conformances = Conformances(p.classes, p.data, p.builtins, p.conditional, p.instances, p.core, p.bounds, None, map(), None, buf(), conformance_answers())
 
 private own_module(name: string) -> bool = name != CoreModule && !name.starts_with(CoreModule + ".")
 
@@ -154,3 +154,144 @@ type_parameters_are_not_remembered()
     val c = memo.known(Tuple(two(Str, int_type())))
     assert(a.id.unwrap() == b.id.unwrap())
     assert(a.id.unwrap() != c.id.unwrap())
+
+// A conformance of a type nested deep is answered at once. Whether `Wrap[A]` meets a bound asks it of
+// `A` at each bound of each impl that may hold of `Wrap[A]`, so the question about the innermost type
+// recurs a number of times exponential in the nesting unless each is answered once: four traits
+// nested twenty-four deep would ask it 4^24 times.
+
+private const Deep: string = "trait T1\n  static t1() -> int\n\ntrait T2\n  static t2() -> int\n\ntrait T3\n  static t3() -> int\n\ntrait T4\n  static t4() -> int\n\ntrait Base\n  tag() -> int = 0\n\ntrait Mid: Base\n  mid() -> int = 1\n\ntrait Shown\n  shown() -> int = 1\n\ndata Wrap[A](item: A)\n\ndata Two[A, B](a: A, b: B)\n\nimpl T1 for int\n  static t1() -> int = 1\n\nimpl T2 for int\n  static t2() -> int = 2\n\nimpl T3 for int\n  static t3() -> int = 3\n\nimpl T4 for int\n  static t4() -> int = 4\n\nimpl[A: T1] T1 for Wrap[A]\n  static t1() -> int = A.t1()\n\nimpl[A: T2] T2 for Wrap[A]\n  static t2() -> int = A.t2()\n\nimpl[A: T3] T3 for Wrap[A]\n  static t3() -> int = A.t3()\n\nimpl[A: T4] T4 for Wrap[A]\n  static t4() -> int = A.t4()\n\nimpl[A: T1, B: T1] T1 for Two[A, B]\n  static t1() -> int = A.t1()\n\nimpl[A: T2, B: T2] T2 for Two[A, B]\n  static t2() -> int = A.t2()\n\nimpl[A: T3, B: T3] T3 for Two[A, B]\n  static t3() -> int = A.t3()\n\nimpl[A: T4, B: T4] T4 for Two[A, B]\n  static t4() -> int = A.t4()\n\nimpl Mid for int\n  tag() -> int = 0\n  mid() -> int = 1\n\nimpl[A: Mid] Mid for Wrap[A]\n\nimpl Shown for Wrap[int]\n\nmain()\n  println(1)\n"
+
+private class_named(p: TProgram, name: string) -> usize
+    for k in 0..<p.classes.len()
+        if own_module(p.classes[k].module_name) && p.classes[k].name == name then return k
+    panic(s"no class $name")
+
+private data_named(p: TProgram, name: string) -> usize
+    for d in 0..<p.data.len()
+        if own_module(p.data[d].module_name) && p.data[d].name == name then return d
+    panic(s"no data type $name")
+
+private trait_type(p: TProgram, name: string) -> &Type = Class(class_named(p, name), name, buf())
+
+private one(t: &Type) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    out.push(t)
+    out
+
+/** `t` in `n` `Wrap`s. */
+private wrapped(p: TProgram, t: &Type, n: usize) -> &Type
+    var out = t
+    for _ in 0..<n
+        out = Data(data_named(p, "Wrap"), "Wrap", one(out))
+    out
+
+/** `t` in `n` levels of `Wrap[Two[_, int]]`, two impls with bounds at each level. */
+private mixed(p: TProgram, t: &Type, n: usize) -> &Type
+    var out = t
+    for _ in 0..<n
+        out = Data(data_named(p, "Wrap"), "Wrap", one(Data(data_named(p, "Two"), "Two", two(out, int_type()))))
+    out
+
+private traits() -> Buf[string]
+    var out: Buf[string] = buf()
+    out.push("T1")
+    out.push("T2")
+    out.push("T3")
+    out.push("T4")
+    out
+
+private depths(a: usize, b: usize, c: usize, d: usize, e: usize) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    out.push(a)
+    out.push(b)
+    out.push(c)
+    out.push(d)
+    out.push(e)
+    out
+
+@test("a type nested twenty-four deep in an impl with a bound meets each of four traits, answered at once")
+deep_nesting_conforms_at_once()
+    val p = checked(Deep)
+    for name in traits()
+        val k = class_named(p, name)
+        assert(meets_bound(finished(p), wrapped(p, int_type(), 24), trait_type(p, name)))
+        assert(holding_ancestors(finished(p), wrapped(p, int_type(), 24), k).len() == 1)
+        assert(holding_ancestor(finished(p), wrapped(p, int_type(), 24), k) is Some(_))
+        assert(meets_bound(finished(p), mixed(p, int_type(), 16), trait_type(p, name)))
+
+@test("a type nested deep whose innermost part misses the bound does not conform, answered at once")
+deep_nesting_misses_at_once()
+    val p = checked(Deep)
+    for name in traits()
+        val k = class_named(p, name)
+        assert(!meets_bound(finished(p), wrapped(p, Str, 24), trait_type(p, name)))
+        assert(holding_ancestors(finished(p), wrapped(p, Str, 24), k).len() == 0)
+        assert(!meets_bound(finished(p), mixed(p, Str, 16), trait_type(p, name)))
+        // One part deep inside a two-part type misses it: the other part meeting it does not help.
+        assert(!meets_bound(finished(p), wrapped(p, Data(data_named(p, "Two"), "Two", two(int_type(), Str)), 24), trait_type(p, name)))
+
+@test("an impl chosen through a bound on a bound: Wrap[A] is a Base through Mid where A is a Mid, at any depth")
+deep_bound_on_a_bound()
+    val p = checked(Deep)
+    val base = class_named(p, "Base")
+    assert(meets_bound(finished(p), int_type(), trait_type(p, "Base")))
+    for n in depths(1, 2, 3, 7, 24)
+        assert(meets_bound(finished(p), wrapped(p, int_type(), n), trait_type(p, "Mid")))
+        assert(meets_bound(finished(p), wrapped(p, int_type(), n), trait_type(p, "Base")))
+        assert(holding_ancestors(finished(p), wrapped(p, int_type(), n), base).len() == 1)
+        assert(!meets_bound(finished(p), wrapped(p, Str, n), trait_type(p, "Base")))
+        assert(holding_ancestors(finished(p), wrapped(p, Str, n), base).len() == 0)
+
+@test("answers kept by one set of conformances equal fresh ones, one impl asked of at several depths in either order")
+kept_answers_are_fresh_ones()
+    val p = checked(Deep)
+    val f = finished(p)
+    var types: Buf[&Type] = buf()
+    for n in depths(9, 3, 0, 6, 1)
+        types.push(wrapped(p, int_type(), n))
+        types.push(wrapped(p, Str, n))
+        types.push(mixed(p, int_type(), n))
+        types.push(mixed(p, Str, n))
+    var yes = 0usize
+    var no = 0usize
+    for _ in 0..<2
+        for t in types
+            for k in 0..<p.classes.len()
+                val fresh = holding_ancestors(finished(p), t, k)
+                val kept = holding_ancestors(f, t, k)
+                assert(fresh.len() == kept.len(), s"holding_ancestors of ${type_name(t)} as ${p.classes[k].name} differs")
+                for i in 0..<fresh.len()
+                    assert(same_type(fresh[i], kept[i]))
+                val bound = Class(k, p.classes[k].name, buf())
+                val met = meets_bound(finished(p), t, bound)
+                assert(met == meets_bound(f, t, bound), s"meets_bound of ${type_name(t)} and ${p.classes[k].name} differs")
+                if met then yes += 1 else no += 1
+    assert(yes > 0)
+    assert(no > 0)
+
+@test("an answer kept by conformances is not one of conformances with other facts, and a type naming a parameter is not kept")
+kept_answers_belong_to_their_facts()
+    val p = checked(Deep)
+    val f = finished(p)
+    val shown = class_named(p, "Shown")
+    val at_int = wrapped(p, int_type(), 1)
+    // `impl Shown for Wrap[int]` is an instance impl: the conformances without them do not have it,
+    // though the same question was answered yes just before.
+    assert(holding_ancestors(f, at_int, shown).len() == 1)
+    assert(holding_ancestors(f.without_instances(), at_int, shown).len() == 0)
+    assert(holding_ancestors(f, at_int, shown).len() == 1)
+    assert(holding_ancestors(f, wrapped(p, Str, 1), shown).len() == 0)
+    // A parameter's key is its name, so `Wrap[T]` of one declaration and of another would share one.
+    val kept = f.answers.ancestors.len()
+    _ = holding_ancestors(f, wrapped(p, TypeVar(0, 0, "T"), 2), shown)
+    _ = holding_ancestors(f, wrapped(p, Var(7), 2), shown)
+    assert(f.answers.ancestors.len() == kept)
+    assert(closed_type_key(wrapped(p, TypeVar(0, 0, "T"), 1)) is None)
+    assert(closed_type_key(Union(two(int_type(), TypeVar(0, 0, "T")))) is None)
+    assert(closed_type_key(Function(one(Str), Var(2), false)) is None)
+    assert(closed_type_key(Union(two(int_type(), Str))) is Some(_))
+    // A caller changing the buffer it is answered does not change the kept answer.
+    var answer = holding_ancestors(f, at_int, shown)
+    answer.push(Str)
+    assert(holding_ancestors(f, at_int, shown).len() == 1)
