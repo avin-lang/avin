@@ -16940,8 +16940,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   argument's). Review with the user: whether a later need for the value outside the impl (a trait
   declaring one) should make it a member.
 
-- **Proposed 2026-12-16 (branch `foreign-view`, design only; [Sysl bindings](/spec/sysl-bindings/)):
-  an Avin class may implement a Sysl trait, through a `@sysl` trait the shim backs with a generated
+- Settled on the user's delegation 2026-12-16 (designed on branch `foreign-view`; built in the items
+  under *Size* below; [Sysl bindings](/spec/sysl-bindings/)): **an Avin class may implement a Sysl trait, through a `@sysl` trait the shim backs with a generated
   Sysl adapter; and a handle Sysl only lends for one call is a *lent* handle.** The question came from a
   program wanting syslui's `View` drawn by Avin code: a custom view with a typed canvas and typed
   input. Today that is not possible, and a prototype worked around it by sending each frame as a
