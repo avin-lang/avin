@@ -5274,6 +5274,18 @@ connection is closed when `take` returns, and a `take` that traps closes it with
 `ahead` first, as [`relay`](#relaying-between-two-connections) does, until both ends are done or the
 server stops.
 
+`Response.upgrade(protocol, take, abandoned)` also gives what is run where the `101` is not sent: of the
+upgrade the server is returned, exactly one of `take` and `abandoned` runs, once, on the thread that ran
+the handler, before the server moves on from the connection. `abandoned` (by default nothing) runs where
+the `101` cannot be written, the client having gone; where the request's body was not read to its end, so
+the bytes after it are not the other protocol's, and the connection is closed; where the body's read
+failed, its error answered instead; and where a header of the `101` cannot be written, before that traps.
+It is where a handler releases what it made for `take`, as a proxy closes the upstream connection it
+opened, which would otherwise stay open until it is collected. A client that goes just before the `101`
+may still have it written, its end not yet known: `take` then runs and finds the connection ended. A
+`101` written while the server stops runs `take` too, whose `isStopping()` says so. A response a
+middleware drops, or a trap loses, before it reaches the server runs neither.
+
 **Upgrades from a client.** `client.upgrade(request)` asks for the request's connection to be switched
 to a protocol its `Upgrade` header names, and answers which of two things the server did:
 
@@ -5299,7 +5311,7 @@ forward(client: Client, upstream: string, r: ServerRequest) -> Response
   val asked = Request(r.method, upstream + r.target, r.headers)
   client.upgrade(asked) match
     Ok(Switched(protocol, answer, stream)) ->
-      var out = Response.upgrade(protocol, u -> _ = u.relay(stream))
+      var out = Response.upgrade(protocol, u -> _ = u.relay(stream), () -> _ = stream.close())
       for (name, value) in answer.headers
         out = out.withHeader(name, value)
       out
@@ -5361,9 +5373,9 @@ Ok(Some(HELLO))
   URL as for an `https` one, since an `Upgrade` is for the next server alone; a proxy that refuses is
   `ProxyRefused`. **Over TLS** the only application protocol offered is `http/1.1`, where the request's
   `tls` offers any: HTTP/2 has no upgrades.
-- **A `stream` no one takes** stays open until it is closed or collected. A `Response.upgrade` whose `101`
-  could not be sent, the client having gone, never runs its `take`, and the stream it would have carried is
-  closed once it is unreachable.
+- **A `stream` no one takes** stays open until it is closed or collected. A proxy that passes it to a
+  `Response.upgrade` closes it in that upgrade's `abandoned`, which runs where the `101` is not sent and
+  `take` will not run.
 
 ### WebSockets
 

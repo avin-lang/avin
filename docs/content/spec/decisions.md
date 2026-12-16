@@ -16056,6 +16056,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-15 (built on branch `upgrade-abandoned`; [upgrades](/spec/system-library/#http-server)):
+  **an upgrade whose `101` is not sent runs its `abandoned`.** `Response.upgrade(protocol, take, abandoned
+  = () -> ())`: of an upgrade the server is returned, exactly one of `take` and `abandoned` runs, once, on
+  the thread that ran the handler, before the server moves on. `abandoned` runs where the `101` cannot be
+  written (the client gone), where the request's body was not read to its end (the connection closed),
+  where the body's read was refused or broke off (its error answered instead), and where a header of the
+  `101` cannot be written (before the trap). *What happened before*, measured with a program and not read:
+  none of these ran anything, so a proxy's upstream connection stayed open until the collector reached it
+  (closed at once under `AVIN_GC_STRESS=1`, open past ten seconds without it). The turbine proxy's upstream
+  closing within milliseconds was `take` running: a TCP client that goes just before the `101` still has it
+  written, its end not yet known, and `take`'s relay then ends at once. That stays so, as does a `101`
+  written while the server stops, whose `take` sees `isStopping()`; both are pinned by
+  `tests/run/http_upgrade_abandoned`. A response a middleware drops or a trap loses runs neither: the server
+  never had it. Rejected: closing on collection alone (late, and how late depends on the heap); a
+  `Close` the server closes (an upgrade may hold several things, or none that is a `Close`); answering
+  `503` in place of a `101` once the server is stopping (a response the handler decided is written, as a
+  buffered or streamed one is, and `take` can see the stop). Review with the user: whether `abandoned`
+  should also be told why (an error value) rather than nothing.
 - Settled on the user's delegation 2026-12-15 (built on branch `answer-before-drain`;
   [streamed bodies](/spec/system-library/#http-server)): **the HTTP server answers before it drains an
   unread request body.** The server read and dropped what was left of a body the handler had not read
@@ -16136,8 +16154,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   pass over interim answers, which it took for refusals.
   *A carriage return inside a response header's value is `Malformed`* (RFC 9112 section 2.2): passed on, it
   trapped in `withHeader`, so an upstream could fail a proxy's request by it.
-  Review with the user: a `Response.upgrade` whose client has gone before the `101` is written never runs its
-  `take`, so the upstream connection it holds is closed only once it is collected.
+  Review with the user: a `Response.upgrade` whose `101` is not sent never runs its `take`; since branch
+  `upgrade-abandoned` it runs its `abandoned` instead, exactly once, on the handler's thread, so the upstream
+  connection it holds is closed at once rather than when it is collected (see that Proposed entry).
 - Proposed 2026-12-15 (built on branch `streamed-bodies`;
   [streamed request bodies](/spec/system-library/#streamed-request-bodies-from-a-client)): **a client's
   request takes its body from an `io.Reader`**, `request.withBody(reader, length = None)`, held as
