@@ -1,11 +1,11 @@
 module avin.crypto.x509
 
-// Certificate signing requests (PKCS#10, RFC 2986) and self-signed certificates, the one for an ACME
-// `tls-alpn-01` challenge (RFC 8737) among them.
+// Certificate signing requests (PKCS#10, RFC 2986), self-signed certificates, the one for an ACME
+// `tls-alpn-01` challenge (RFC 8737) among them, and certificates a private authority issues.
 
 import avin.crypto.{
   Ed25519, Ed25519Key, EcP256Key, EcP384Key, EcP521Key, EcdsaP256Sha256, EcdsaP384Sha384, EcdsaP521Sha512, PrivateKey,
-  RsaKey, RsaPkcs1Sha256, SignatureScheme, sha256
+  PublicKey, RsaKey, RsaPkcs1Sha256, SignatureScheme, sha1, sha256
 }
 
 import avin.net.{IpAddress, idna}
@@ -13,7 +13,7 @@ import avin.random.SecureRandom
 import avin.time.{Duration, Instant, now, utc}
 
 // A request to a certificate authority for a certificate.
-private data RequestParts(der: Vector[byte], names: Vector[SubjectName])
+private data RequestParts(der: Vector[byte], names: Vector[SubjectName], publicKey: PublicKey)
 
 // A certificate signing request: names and a public key, signed with the private one to show that
 // whoever asks holds it.
@@ -23,6 +23,9 @@ impl CertificateRequest
   // The names asked for, as the request writes them: in ASCII, in lower case, each once. An ACME order
   // is for exactly these.
   names -> Vector[SubjectName] = repr.names
+
+  // The key the request is for, whose private half signed it.
+  publicKey -> PublicKey = repr.publicKey
 
   // The request as DER, which ACME carries in base64url: `toBase64Url(request.toDer())`.
   toDer() -> Vector[byte] = repr.der
@@ -50,7 +53,7 @@ certificateRequest(key: PrivateKey, names: Vector[string]) -> Result[Certificate
   // The requested extensions are the one attribute, in an implicitly tagged set.
   val attributes = element(0xa0, sequence([oidElement(ExtensionRequestOid), element(SetTag, extensions)]))
   val body = sequence([element(IntegerTag, Vector(byte(0))), sequence(Vector()), key.publicKey.toDer(), attributes])
-  Ok(CertificateRequest(RequestParts(signed(body, key)?, asked)))
+  Ok(CertificateRequest(RequestParts(signed(body, key)?, asked, key.publicKey)))
 
 private val ExtensionRequestOid = "1.2.840.113549.1.9.14"
 
@@ -61,54 +64,204 @@ private val ExtensionRequestOid = "1.2.840.113549.1.9.14"
 // to: `TlsClient().trust(certificate.toPem())`. For an ACME `tls-alpn-01` challenge, the one name being
 // validated and `extensions = [acmeIdentifier(keyAuthorization)]`.
 //
-// It is a server's certificate and no authority: it has the names, says that it is for a TLS server
-// (`extendedKeyUsage`) and issues no others (`basicConstraints`), and has a random serial number. Its
-// subject and issuer are the first name, or `self-signed` where that is over the 64 characters a common
-// name may have. `extensions` are added to those; one given twice, or one of those three kinds, traps, as
-// does a `validFor` that is not positive and a date outside the years 0 to 9999.
+// It is a server's certificate and no authority unless `isCa`: it has the names, says that it is for a
+// TLS server (`extendedKeyUsage`) and issues no others (`basicConstraints`), and has a random serial
+// number. Its subject and issuer are the first name, or `self-signed` where that is over the 64 characters
+// a common name may have.
+//
+// With `isCa` it is the root of a private authority, which `issued` signs others with: `basicConstraints`
+// says it is one, a critical `keyUsage` lets its key sign certificates and revocation lists, and it has a
+// `subjectKeyIdentifier` for those it issues to point back to. It says nothing of TLS servers, being no
+// server itself. Without `isCa` it has no `keyUsage`: one that did not let the key sign certificates would
+// stop some verifiers from taking the certificate as its own issuer.
+//
+// `extensions` are added to those; one given twice, or one of the kinds already there, traps, as does a
+// `validFor` that is not positive and a date outside the years 0 to 9999.
 selfSigned(
     key: PrivateKey,
     names: Vector[string],
     validFor: Duration = 90.days,
     notBefore: Instant = now() - 1.hours,
+    isCa: bool = false,
     extensions: Vector[Extension] = Vector()
 ) -> Result[Certificate, X509Error]
   if validFor <= Duration.Zero then fail(s"selfSigned: the certificate would be valid for $validFor")
   val subjects = subjectNamesOf(names)?
   val first = subjects(0).toString()
-  val name = sequence(
-    [
-      element(
-        SetTag,
-        sequence(
-          [oidElement(CommonNameOid), element(Utf8Tag, (if first.byteLength <= 64 then first else "self-signed").bytes)]
-        )
+  val name = commonName(if first.byteLength <= 64 then first else "self-signed")
+  val parts = Made(key.publicKey, subjects, name, name, None, isCa, extensions)
+  if parts.isDoubled then fail("selfSigned: an extension is given twice")
+  certificateFromDer(signed(parts.body(key, validFor, notBefore), key)?)
+
+// A certificate for `subjectKey` and `names`, issued by the authority whose certificate is `issuer` and
+// signed with its key, `issuerKey`: valid for `validFor` from `notBefore`, an hour ago unless given. The
+// names are `certificateRequest`'s.
+//
+// For a private authority in tests and development, as an ACME server's test double has:
+//
+//     val rootKey = generatePrivateKey(EcP256Key)
+//     val root = selfSigned(rootKey, ["root.test"], 3650.days, isCa = true)?
+//     val key = generatePrivateKey(EcP256Key)
+//     val leaf = issued(key.publicKey, ["localhost", "127.0.0.1"], root, rootKey)?
+//
+// and a client that trusts the root alone, `TlsClient().trust(root.toPem())`, takes a server presenting
+// `leaf.toPem()` with `key.toPem()`.
+//
+// Its issuer is the issuer certificate's subject, byte for byte, and its `authorityKeyIdentifier` is that
+// certificate's `subjectKeyId`, or, where it has none, the SHA-1 digest of its key as RFC 5280 computes a
+// key identifier. It has a `subjectKeyIdentifier` of its own, the same digest of `subjectKey`, and a
+// random serial number. Its subject is the first name, and empty where that is over the 64 characters a
+// common name may have, when the alternative names say who it is for and are critical, as RFC 5280 asks.
+//
+// Without `isCa` it is a TLS server's: `extendedKeyUsage` says so, `basicConstraints` that it issues no
+// others, and a critical `keyUsage` lets its key sign, and for an RSA key also encrypt keys, which TLS 1.2
+// with RSA key exchange does. With `isCa` it is an intermediate authority, made as `selfSigned` makes a
+// root, and can issue others in turn.
+//
+// `issuerKey` that is not the key `issuer` is for is `IssuerKeyMismatch`, and an `issuer` that is no
+// authority is `IssuerNotAuthority`, since nothing would take what it signed. An authority's first name
+// over 64 characters is `InvalidName`: an authority has a subject. What traps for `selfSigned` traps
+// here. The validity is not checked against the issuer's, so a test can make a certificate that outlives
+// its issuer, or one that has expired or is not yet valid.
+issued(
+    subjectKey: PublicKey,
+    names: Vector[string],
+    issuer: Certificate,
+    issuerKey: PrivateKey,
+    validFor: Duration = 90.days,
+    notBefore: Instant = now() - 1.hours,
+    isCa: bool = false,
+    extensions: Vector[Extension] = Vector()
+) -> Result[Certificate, X509Error]
+  if validFor <= Duration.Zero then fail(s"issued: the certificate would be valid for $validFor")
+  val subjects = subjectNamesOf(names)?
+  val parts = issuedParts(subjectKey, subjects, issuer, issuerKey, isCa, extensions)?
+  if parts.isDoubled then fail("issued: an extension is given twice")
+  certificateFromDer(signed(parts.body(issuerKey, validFor, notBefore), issuerKey)?)
+
+// The certificate `request` asks for, issued by `issuer` as the other `issued` issues one: for the
+// request's key and names. The request's own signature is not checked again: a `CertificateRequest` is
+// made here, by the holder of its key, and never read from bytes.
+issued(
+    request: CertificateRequest,
+    issuer: Certificate,
+    issuerKey: PrivateKey,
+    validFor: Duration = 90.days,
+    notBefore: Instant = now() - 1.hours,
+    isCa: bool = false,
+    extensions: Vector[Extension] = Vector()
+) -> Result[Certificate, X509Error]
+  if validFor <= Duration.Zero then fail(s"issued: the certificate would be valid for $validFor")
+  val parts = issuedParts(request.publicKey, request.names, issuer, issuerKey, isCa, extensions)?
+  if parts.isDoubled then fail("issued: an extension is given twice")
+  certificateFromDer(signed(parts.body(issuerKey, validFor, notBefore), issuerKey)?)
+
+// What `issued` makes, once the issuer has been checked.
+private issuedParts(
+    subjectKey: PublicKey,
+    subjects: Vector[SubjectName],
+    issuer: Certificate,
+    issuerKey: PrivateKey,
+    isCa: bool,
+    extensions: Vector[Extension]
+) -> Result[Made, X509Error]
+  if issuerKey.publicKey.toDer() != issuer.repr.publicKey then return Err(IssuerKeyMismatch)
+  if !issuer.isAuthority then return Err(IssuerNotAuthority(issuer.subject))
+  val first = subjects(0).toString()
+  val name =
+    if first.byteLength <= 64 then commonName(first)
+    elif isCa then return Err(InvalidName(first, "an authority's first name is its common name, at most 64 characters"))
+    else sequence(Vector())
+  val authority = issuer.subjectKeyId.getOrElse(keyIdOf(issuerKey.publicKey))
+  Ok(Made(subjectKey, subjects, name, issuer.repr.subjectDer, Some(authority), isCa, extensions))
+
+// The parts of a certificate before it is signed: whose key and names it has, its subject's name and its
+// issuer's as DER, the issuer's key identifier where another certificate issues it, and its extensions.
+private data Made(
+    subjectKey: PublicKey,
+    subjects: Vector[SubjectName],
+    subject: Vector[byte],
+    issuer: Vector[byte],
+    authorityKeyId: Option[Vector[byte]],
+    isCa: bool,
+    extensions: Vector[Extension]
+)
+
+impl Made
+  // Every extension, those this module writes first and then the ones given.
+  all -> Vector[Extension]
+    val found = Buffer[Extension]()
+    found.addOne(
+      Extension(
+        BasicConstraintsOid,
+        true,
+        sequence(if isCa then [element(BooleanTag, Vector(byte(0xff)))] else Vector())
       )
-    ]
-  )
-  // It has no `keyUsage`: one that did not let the key sign certificates would stop some verifiers from
-  // taking the certificate as its own issuer.
-  val all = [
-    // An empty sequence: `cA` is false unless written.
-    Extension(BasicConstraintsOid, true, sequence(Vector())),
-    Extension(ExtendedKeyUsageOid, false, sequence([oidElement(ServerAuthOid)])),
-    subjectAltName(subjects, critical = false)
-  ] ++ extensions
-  if all.distinctBy(e -> e.oid).length != all.length then fail("selfSigned: an extension is given twice")
-  val body = sequence(
+    )
+    if isCa then found.addOne(Extension(KeyUsageOid, true, keyUsage(CertificateSign | RevocationListSign)))
+    elif authorityKeyId.isDefined then found.addOne(Extension(KeyUsageOid, true, keyUsage(leafUsage(subjectKey))))
+    if !isCa then found.addOne(Extension(ExtendedKeyUsageOid, false, sequence([oidElement(ServerAuthOid)])))
+    found.addOne(subjectAltName(subjects, critical = subject == sequence(Vector())))
+    if isCa || authorityKeyId.isDefined then
+      found.addOne(Extension(SubjectKeyIdOid, false, element(OctetStringTag, keyIdOf(subjectKey))))
+    if authorityKeyId is Some(id) then found.addOne(Extension(AuthorityKeyIdOid, false, sequence([element(0x80, id)])))
+    found.addAll(extensions)
+    found.toVector
+
+  // Whether an extension is given twice, or is one of those this module writes.
+  isDoubled -> bool
+    val every = all
+    every.distinctBy(e -> e.oid).length != every.length
+
+  // The certificate's body, to be signed by `signer`.
+  body(signer: PrivateKey, validFor: Duration, notBefore: Instant) -> Vector[byte] = sequence(
     [
       // Version 3, which is written 2.
       element(0xa0, element(IntegerTag, Vector(byte(2)))),
       element(IntegerTag, newSerial()),
-      algorithmOf(key),
-      name,
+      algorithmOf(signer),
+      issuer,
       sequence([timeElement(notBefore), timeElement(notBefore + validFor)]),
-      name,
-      key.publicKey.toDer(),
+      subject,
+      subjectKey.toDer(),
       element(0xa3, sequence(all.map(e -> extensionElement(e))))
     ]
   )
-  certificateFromDer(signed(body, key)?)
+
+// A distinguished name of one common name.
+private commonName(text: string) -> Vector[byte] =
+  sequence([element(SetTag, sequence([oidElement(CommonNameOid), element(Utf8Tag, text.bytes)]))])
+
+// The bits of `keyUsage` (RFC 5280, 4.2.1.3), numbered from the first bit written.
+private val DigitalSignature = 1 << 0
+private val KeyEncipherment = 1 << 2
+private val CertificateSign = 1 << 5
+private val RevocationListSign = 1 << 6
+
+// What a server's key is used for: signing, and for RSA also encrypting the key of a TLS 1.2 session.
+private leafUsage(key: PublicKey) -> int = key.kind match
+  RsaKey(_) -> DigitalSignature | KeyEncipherment
+  _ -> DigitalSignature
+
+// `bits` as DER writes a named bit string: bit 0 the top bit of the first byte, and no zero bits at the
+// end, their count in the first byte of the contents. All of these fit in one byte.
+private keyUsage(bits: int) -> Vector[byte]
+  var top = 0
+  for i in 0 ..< 8 do if (bits & (1 << i)) != 0 then top = i
+  var octet = 0
+  for i in 0 ..< 8 do if (bits & (1 << i)) != 0 then octet = octet | (0x80 >> i)
+  element(BitStringTag, Vector(byte(7 - top), byte(octet)))
+
+// The identifier of `key` that RFC 5280 (4.2.1.2) gives first: the SHA-1 digest of the key's bits, the
+// BIT STRING in its SubjectPublicKeyInfo without the count of unused bits. OpenSSL makes the same.
+private keyIdOf(key: PublicKey) -> Vector[byte] = keyBits(key.toDer()) match
+  Ok(bits) -> sha1(bits)
+  Err(e) -> fail(s"keyIdOf: ${e.message}")
+
+private keyBits(der: Vector[byte]) -> Result[Vector[byte], X509Error]
+  val info = Der(der.toArray(), 0, der.length).next(SequenceTag, "the public key")?
+  info.next(SequenceTag, "the key's algorithm")?
+  info.next(BitStringTag, "the key")?.wholeBytes("the key")
 
 // The extension by which a server answers an ACME `tls-alpn-01` challenge (RFC 8737): critical, and
 // holding the SHA-256 digest of the key authorization, which is the challenge's token, a dot, and the

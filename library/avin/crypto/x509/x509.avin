@@ -1,7 +1,7 @@
 module avin.crypto.x509
 
 // X.509 certificates (RFC 5280): reading one, asking a certificate authority for one, and making one
-// that signs itself.
+// that signs itself or that another certificate's key signs.
 //
 //     val key = generatePrivateKey(EcP256Key)
 //     val request = certificateRequest(key, ["example.com", "www.example.com"])?
@@ -27,6 +27,11 @@ data X509Error
   NoNames
   // The key could not sign.
   SigningFailure(error: CryptoError)
+  // The key given to sign a certificate with is not the one the issuer's certificate is for.
+  IssuerKeyMismatch
+  // The certificate given as the issuer does not say that its key may sign certificates: it is no
+  // authority, and what it signed would be taken by no verifier.
+  IssuerNotAuthority(issuer: DistinguishedName)
 
 impl Error for X509Error
   // A sentence saying what went wrong.
@@ -35,6 +40,8 @@ impl Error for X509Error
     InvalidName(name, reason) -> s"`$name` cannot be named in a certificate: $reason"
     NoNames -> "a certificate needs at least one name"
     SigningFailure(error) -> s"the key did not sign: ${error.message}"
+    IssuerKeyMismatch -> "the issuer's key is not the key its certificate is for"
+    IssuerNotAuthority(issuer) -> s"the certificate of `$issuer` is not an authority's, so it cannot issue others"
 
 // The longest certificate read, in bytes of DER, and the longest PEM text.
 private val MaxCertificateBytes = 1 << 20
@@ -123,12 +130,14 @@ private escaped(a: NameAttribute) -> string
     elif "\"+,;<>\\".indexOf(c) >= 0 || c == ' ' && (i == 0 || i == last) then "\\" + c.toString()
     else c.toString()).mkString("")
 
-// What this module keeps of a certificate.
+// What this module keeps of a certificate. `subjectDer` is the subject as DER, which a certificate this
+// one issues names as its issuer, byte for byte.
 private data CertificateParts(
     der: Vector[byte],
     serial: Vector[byte],
     issuer: DistinguishedName,
     subject: DistinguishedName,
+    subjectDer: Vector[byte],
     notBefore: Instant,
     notAfter: Instant,
     publicKey: Vector[byte],
@@ -227,7 +236,9 @@ certificateFromDer(der: Vector[byte]) -> Result[Certificate, X509Error]
   val notBefore = instantOf(validity, "the first date")?
   val notAfter = instantOf(validity, "the last date")?
   validity.finish("the validity")?
+  val subjectStart = body.at
   val subject = distinguishedName(body.next(SequenceTag, "the subject")?, "the subject")?
+  val subjectDer = der.slice(subjectStart, body.at)
   val keyStart = body.at
   body.next(SequenceTag, "the public key")?
   val publicKey = der.slice(keyStart, body.at)
@@ -251,6 +262,7 @@ certificateFromDer(der: Vector[byte]) -> Result[Certificate, X509Error]
         serial,
         issuer,
         subject,
+        subjectDer,
         notBefore,
         notAfter,
         publicKey,
@@ -387,6 +399,7 @@ private instantOf(d: Der, what: string) -> Result[Instant, X509Error]
 // -- extensions -------------------------------------------------------------------------------------------
 
 private val SubjectKeyIdOid = "2.5.29.14"
+private val KeyUsageOid = "2.5.29.15"
 private val SubjectAltNameOid = "2.5.29.17"
 private val BasicConstraintsOid = "2.5.29.19"
 private val AuthorityKeyIdOid = "2.5.29.35"

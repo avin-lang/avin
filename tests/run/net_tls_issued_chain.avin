@@ -1,0 +1,83 @@
+// expect: exit 0
+// A private authority made with `avin.crypto.x509` alone: a root, certificates it issues for `localhost`
+// and `127.0.0.1`, and an intermediate between them. A client that trusts the root and nothing else takes a
+// server presenting what the root issued, for every kind of key on either side, and a chain of three when
+// the server sends the intermediate with its leaf. It refuses the leaf without the intermediate, a root it
+// was not told to trust, a certificate that has expired or is not yet valid, and a name it is not for.
+import avin.crypto.{EcP256Key, EcP384Key, EcP521Key, Ed25519Key, KeyKind, PrivateKey, RsaKey, generatePrivateKey}
+import avin.crypto.x509.{Certificate, issued, selfSigned}
+import avin.net.{TcpListener, TcpStream}
+import avin.net.tls.{TlsClient, TlsServer, TlsSource, TlsStream}
+import avin.threads.spawn
+import avin.time
+import avin.time.{days, now}
+
+ok[T, E: Error](r: Result[T, E]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(s"unexpected error: ${e.message}")
+
+// The server's side of one connection on a new port, and what the client made of it.
+serving(source: TlsSource, client: (int) -> unit)
+  val listener = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = listener.port()
+  val server = spawn(() ->
+    val tcp = ok(listener.accept())
+    TlsStream.server(tcp, source, time.seconds(20)) match
+      Ok(s) -> _ = s.close()
+      Err(_) -> _ = tcp.close()
+    _ = listener.close())
+  client(port)
+  server.join()
+
+// What a client trusting `trusted` alone makes of a server presenting `chain` with `key`, for `host`.
+verifying(label: string, chain: Vector[Certificate], key: PrivateKey, host: string, trusted: Certificate)
+  val source = ok(TlsServer.of(chain.map(c -> c.toPem()).mkString(""), key.toPem()))
+  val settings = TlsClient().trust(trusted.toPem())
+  var verdict = ""
+  serving(
+    source,
+    port ->
+      val tcp = ok(TcpStream.connect("127.0.0.1", port))
+      TlsStream.client(tcp, host, settings, time.seconds(20)) match
+        Ok(s) ->
+          verdict = "verified"
+          _ = s.close()
+        Err(e) ->
+          verdict = e.refusal().map(r -> r.message).getOrElse("no connection")
+          _ = tcp.close()
+  )
+  println(s"$label: $verdict")
+
+val Kinds: Vector[KeyKind] = [Ed25519Key, EcP256Key, EcP384Key, EcP521Key, RsaKey(2048)]
+
+main()
+  println("-- a root and the leaves it issues, every kind of key on each side")
+  val keys = Kinds.map(kind -> generatePrivateKey(kind))
+  for rootKey in keys
+    val root = ok(selfSigned(rootKey, ["root.test"], 3650.days, isCa = true))
+    for key in keys
+      val leaf = ok(issued(key.publicKey, ["localhost", "127.0.0.1"], root, rootKey))
+      for host in ["localhost", "127.0.0.1"]
+        verifying(s"${rootKey.kind} root, ${key.kind} leaf, $host", [leaf], key, host, root)
+
+  println("-- refused")
+  val rootKey = generatePrivateKey(EcP256Key)
+  val root = ok(selfSigned(rootKey, ["root.test"], 3650.days, isCa = true))
+  val key = generatePrivateKey(EcP256Key)
+  val leaf = ok(issued(key.publicKey, ["localhost", "127.0.0.1"], root, rootKey))
+  val strangerKey = generatePrivateKey(EcP256Key)
+  val stranger = ok(selfSigned(strangerKey, ["root.test"], 3650.days, isCa = true))
+  verifying("trusting another root of the same name", [leaf], key, "localhost", stranger)
+  verifying("trusting the leaf's own key's root, for another host", [leaf], key, "example.test", root)
+  val expired = ok(issued(key.publicKey, ["localhost"], root, rootKey, 1.days, now() - 10.days))
+  verifying("expired", [expired], key, "localhost", root)
+  val early = ok(issued(key.publicKey, ["localhost"], root, rootKey, 1.days, now() + 10.days))
+  verifying("not yet valid", [early], key, "localhost", root)
+
+  println("-- a chain of three")
+  val middleKey = generatePrivateKey(RsaKey(2048))
+  val middle = ok(issued(middleKey.publicKey, ["intermediate.test"], root, rootKey, isCa = true))
+  val deep = ok(issued(key.publicKey, ["localhost"], middle, middleKey))
+  verifying("the leaf and the intermediate, trusting the root", [deep, middle], key, "localhost", root)
+  verifying("the leaf alone, trusting the root", [deep], key, "localhost", root)
+  verifying("the leaf alone, trusting the intermediate", [deep], key, "localhost", middle)
