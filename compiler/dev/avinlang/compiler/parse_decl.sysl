@@ -60,6 +60,8 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
             continue
         if hidden && impl_ahead(&p)
             p.report.add(error(start.to(p.ended()), "an impl has no name, so it cannot be private: mark its methods `private`"))
+        // A `@sysl` trait's values that Sysl made are handles of a private class of its own, after it.
+        var made: Option[&ClassDecl] = None
         // `def` comes after `private` and begins a function, with or without a parameter list.
         if accept_def(&p)
             if is_operator_spelling(p.ahead(0))
@@ -73,7 +75,9 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
         elif declares_ahead(&p, "object", 0)
             file.items.push(ClassItem(parse_object(&p, start, annotations)))
         elif declares_ahead(&p, "trait", 0)
-            file.items.push(ClassItem(parse_trait(&p, start, annotations)))
+            val t = parse_trait(&p, start, annotations)
+            file.items.push(ClassItem(t))
+            made = sysl_made_class(t)
         elif machine_ahead(&p)
             // A machine is its `State` data type and the class that runs it.
             val machine = parse_machine(&p, start, annotations)
@@ -120,6 +124,9 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
             if f.parameterless then p.report.add(error(f.name_span, s"a function at the top level declared without a parameter list is written with `def`, as in `def ${f.name} -> body`, and runs again at every read; for a value computed once, declare `val ${f.name} = value`; or give it a parameter list, `${f.name}() -> body`"))
             file.items.push(FunctionItem(f))
         file.private_items.push(hidden)
+        if made is Some(k)
+            file.items.push(ClassItem(k))
+            file.private_items.push(true)
         val closed_block = p.toks.position > 0 && p.toks.items[p.toks.position - 1].value == Dedent
         if !p.toks.at_end() && !p.at_kind(Newline) && !closed_block
             if p.report.len() == reported then p.report.add(error(p.toks.here(), "expected a new line after a declaration"))
@@ -1308,6 +1315,34 @@ private parse_trait(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &C
     val parents = parse_parents(p)
     val members = parse_class_body(p, name)
     ClassDecl(annotations, start.to(p.ended()), name_span, name, "trait", modifier_span, type_params, buf(), parents, buf(), members, false, false)
+
+/** The private class of the values Sysl makes of the `@sysl` trait `t`, where it is one: a handle on
+ * the Sysl trait, conforming to `t`, whose traps name `t`. The checker gives it a method bound to the
+ * Sysl trait's member for each of `t`'s methods without a body. */
+sysl_made_class(t: &ClassDecl) -> Option[&ClassDecl]
+    // A generic one is refused at the trait.
+    if t.type_params.len() > 0 then return None
+    for a in t.annotations
+        if a.name != "sysl" || a.args.len() == 0 then continue
+        var args: Buf[AnnotationArg] = buf()
+        var named = false
+        for arg in a.args
+            args.push(arg)
+            if arg.name == Some("named") then named = true
+        if !named then args.push(AnnotationArg(Some("named"), Expr(t.name_span, StringLit(t.name))))
+        var marks: Buf[Annotation] = buf()
+        marks.push(Annotation(a.span, "sysl", args))
+        var parents: Buf[&Expr] = buf()
+        parents.push(Expr(t.name_span, Name(t.name)))
+        return Some(ClassDecl(marks, t.span, t.name_span, sysl_made_class_name(t.name), "", t.name_span, buf(), buf(), parents, buf(), buf(), false, false))
+    None
+
+/** The name of the class of the values Sysl makes of the `@sysl` trait `name`, which no program can
+ * write, since a name holds no space. */
+sysl_made_class_name(name: string) -> string = SyslMadePrefix + name
+
+/** What the name of a `@sysl` trait's class of Sysl-made values begins with. */
+const SyslMadePrefix: string = "Sysl-made "
 
 // At `impl (`: whether `for` follows on the line, outside any brackets, as in
 // `impl (string) -> int for Lengths`; otherwise `impl` names a function, as in `impl(x: int) = x`.

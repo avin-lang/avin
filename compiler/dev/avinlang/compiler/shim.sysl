@@ -50,6 +50,8 @@ struct Mirrored
     finalizer: string
     arguments: Buf[&Crossing]
     shared: bool
+    /** The Sysl traits of the `@sysl` traits a handle's class conforms to. */
+    traits: Buf[string]
 
 /** Lines of a shim that a mirror answers for, by its position: its import, or one conversion. */
 struct MirrorLines
@@ -134,7 +136,7 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
     var last: Buf[usize] = buf()
     // A handle is imported as a mirror is, and its part of the shim is its own.
     for h in handles
-        w.mirrors.push(Mirrored(h.name, h.target, h.unit, h.span, h.finalizer, h.arguments, h.shared))
+        w.mirrors.push(Mirrored(h.name, h.target, h.unit, h.span, h.finalizer, h.arguments, h.shared, h.traits))
     for b in bindings
         for p in b.params
             gather(&w, p, false)
@@ -189,6 +191,11 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
     if holds then put(&w, "import avin.rt.handle_claim\n")
     if converts then put(&w, "import avin.rt.{Frame, allocate, array_elements, array_held, array_length, descriptor_of, new_array}\nimport sysl.raw.ptr_cast\nimport sysl.slices.copy\n")
     elif handles.len() > 0 then put(&w, "import sysl.raw.ptr_cast\n")
+    // A handle going into Sysl as a `@sysl` trait it conforms to is told by its descriptor.
+    var tells = false
+    for m in 0..<w.mirrors.len()
+        if conformers(&w, m).len() > 0 then tells = true
+    if tells then put(&w, "import avin.rt.descriptor_of as kind_descriptor_of\n")
     // A shared handle counts the uses of its reference in flight atomically.
     var shares = false
     for h in handles
@@ -637,7 +644,7 @@ private callback_functions(w: *ShimWriter, b: &MirBinding, i: usize, k: usize)
     put(w, s"    val r = $call\n$unlend    ctx.top = held.frame.prev\n")
     if result.form is Handle(_)
         val m = handle_index(w, result)
-        put(w, if is_shared(w, m) then s"    take_$m(ctx, r)\n" else s"    cell_$m(held_$m(ctx, r)).r\n")
+        put(w, if is_shared(w, m) then s"    take_$m(ctx, r)\n" else "    " + reference_of(w, m, s"held_$m(ctx, r)") + "\n")
     elif integral && *result.ty is Real then put(w, "    real_in(r)\n")
     elif integral then put(w, "    integer_to(ctx, r, integer_name[R]())\n")
     else put(w, "    " + into_expr(w, result, "r", "ep", base) + "\n")
@@ -740,18 +747,15 @@ private call_arms(w: *ShimWriter, b: &MirBinding, callee: string, args: Buf[stri
                 if h.taken
                     arg = h.name
                     if !has_mirror(traits, h.mirror) then wrapper = s"give_${h.site}"
-                // A handle a callback may be lent goes in as its loan allows; to a call that waits,
-                // only by its counted reference, taken before the call.
-                elif w.lendable[h.mirror] && b.blocking
-                    arg = s"counted_${h.mirror}(ctx, ${h.name}).r"
-                    if !has_mirror(traits, h.mirror) then wrapper = s"give_${h.site}"
-                // A trait goes in by its counted reference, which a handle lent a pointer has not.
-                elif w.lendable[h.mirror] && has_mirror(traits, h.mirror) then arg = s"counted_${h.mirror}(ctx, ${h.name}).r"
-                elif w.lendable[h.mirror] then arg = s"pass_${h.site}(ctx, ${h.name})"
-                elif has_mirror(traits, h.mirror) then arg = s"cell_${h.mirror}(${h.name}).r"
+                // A trait goes in by its counted reference, a conforming handle's made the trait
+                // object, and so does any handle to a call that waits, taken before the call; a handle
+                // lent a pointer has no counted reference, and stops the program there.
+                elif has_mirror(traits, h.mirror) then arg = reference_of(w, h.mirror, h.name)
                 elif b.blocking
-                    arg = s"cell_${h.mirror}(${h.name}).r"
+                    arg = reference_of(w, h.mirror, h.name)
                     wrapper = s"give_${h.site}"
+                // A handle a callback may be lent otherwise goes in as its loan allows.
+                elif w.lendable[h.mirror] then arg = s"pass_${h.site}(ctx, ${h.name})"
                 else arg = s"pass_${h.site}(${h.name})"
             // A callback answering a handle on a trait answers its counted reference.
             for m in traits
@@ -1032,7 +1036,7 @@ private gather(w: *ShimWriter, c: &Crossing, out: bool)
     if function_of(w, c, out) is Some(_) then return
     if out then w.outs.push(c) else w.ins.push(c)
     if c.form is Mirror(name, target, unit, span, _)
-        if mirror_of(w, c) is None then w.mirrors.push(Mirrored(name, target, unit, span, "", buf(), false))
+        if mirror_of(w, c) is None then w.mirrors.push(Mirrored(name, target, unit, span, "", buf(), false, buf()))
     if c.form is Elements(element, _) then gather(w, element, out)
     for v in c.variants
         for f in v.fields
@@ -1041,7 +1045,7 @@ private gather(w: *ShimWriter, c: &Crossing, out: bool)
 // Every mirror `c`'s type is spelled with, imported where it is not yet.
 private import_mirrors(w: *ShimWriter, c: &Crossing)
     if c.form is Mirror(name, target, unit, span, _)
-        if mirror_of(w, c) is None then w.mirrors.push(Mirrored(name, target, unit, span, "", buf(), false))
+        if mirror_of(w, c) is None then w.mirrors.push(Mirrored(name, target, unit, span, "", buf(), false, buf()))
         return
     for v in c.variants
         for f in v.fields
@@ -1075,6 +1079,32 @@ private handle_index(w: *ShimWriter, c: &Crossing) -> usize = mirror_of(w, c).un
 // The Sysl type of the counted reference the handle at position `m` holds: a `&sync` one, whose
 // count is atomic, where the handle is `shared`, and an ordinary `&` one otherwise.
 private reference_type(w: *ShimWriter, m: usize) -> string = (if w.mirrors[m].shared then "&sync " else "&") + s"mirror_$m"
+
+// The handles that go into Sysl as the `@sysl` trait whose Sysl-made values the handles at position `m`
+// are: every other handle of the shim conforming to the trait. None where `m` is any other handle.
+private conformers(w: *ShimWriter, m: usize) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    val target = w.mirrors[m].target
+    if w.mirrors[m].finalizer == "" || w.mirrors[m].shared || !names_trait(w.mirrors[m].traits, target) then return out
+    for e in 0..<w.mirrors.len()
+        if e != m && w.mirrors[e].finalizer != "" && !w.mirrors[e].shared && names_trait(w.mirrors[e].traits, target) then out.push(e)
+    out
+
+// Whether `traits` holds `target`.
+private names_trait(traits: Buf[string], target: string) -> bool
+    for t in traits
+        if t == target then return true
+    false
+
+// The counted reference the object `p` of a handle at position `m`'s type holds, written as an
+// expression: a handle conforming to the `@sysl` trait `m` is the Sysl-made values of is read as the
+// trait object. Where the handle may be lent to a callback, the reference is the one it was lent, and
+// one lent a pointer stops the program, as it does where the conforming handle is the lent one.
+private reference_of(w: *ShimWriter, m: usize, p: string) -> string = if conformers(w, m).len() > 0 then s"ref_$m(ctx, $p)" else counted_of(w, m, p)
+
+// The counted reference the object `p` of the handle at position `m` holds itself, written as an
+// expression, through the check of its loan where it may be lent.
+private counted_of(w: *ShimWriter, m: usize, p: string) -> string = if w.lendable[m] then s"counted_$m(ctx, $p).r" else s"cell_$m($p).r"
 
 // Whether the handle at position `m` is `shared`.
 private is_shared(w: *ShimWriter, m: usize) -> bool = w.mirrors[m].shared
@@ -1112,13 +1142,34 @@ private handle_lines(w: *ShimWriter, m: usize, passed: bool, held: bool, listed:
         put(w, s"\n// The pointer a handle lent one holds.\nprivate lent_at_$m[P](p: *u8) -> P\n    val s: *Slot_$m = ptr_cast(p)\n    val at: *P = ptr_cast(usize(s.word) - 1usize)\n    *at\n")
         put(w, s"\n// A new handle's object lent `v` for one call, which `c`, on the frame of the code calling back, keeps.\nprivate lend_$m[V](ctx: *Context, v: V, ds: **u8, c: *Lent_$m) -> *u8\n    val o = allocate(ctx, ptr_cast(ds[0]))\n    val from: *u8 = ptr_cast(&v)\n    val to: *u8 = ptr_cast(&c.bits)\n    for i in 0..<sizeof(V)\n        to[i] = from[i]\n    if const V::Kind == Kind.Pointer\n        c.pointer = true\n    val s: *Slot_$m = ptr_cast(o)\n    s.word = ptr_cast(usize(c) + 1usize)\n    s.owner = ctx.owner\n    o\n")
         put(w, s"\n// Ends the loan of a handle lent for a call that is returning: what it held is Sysl's again.\nprivate unlend_$m(p: *u8)\n    val s: *Slot_$m = ptr_cast(p)\n    if usize(s.word) % 2usize == 1usize then s.word = ptr_cast(1usize)\n")
-        put(w, s"\n// The handle's cell, where it holds a counted reference, as Sysl takes it here.\nprivate counted_$m(ctx: *Context, p: *u8) -> *Cell_$m\n    if lent_pointer_$m(p) then stop_in_binding(ctx, \"`$name` was lent by a pointer, and Sysl takes a counted reference here\")\n    cell_$m(p)\n")
+        // A conforming handle reaches this unchecked, as a callback's answer of the trait's type,
+        // so a loan that has ended is stopped here too.
+        put(w, s"\n// The handle's cell, where it holds a counted reference, as Sysl takes it here.\nprivate counted_$m(ctx: *Context, p: *u8) -> *Cell_$m\n    val s: *Slot_$m = ptr_cast(p)\n    if usize(s.word) == 1usize then stop_in_binding(ctx, \"`$name` was lent for a call that has returned\")\n    if lent_pointer_$m(p) then stop_in_binding(ctx, \"`$name` was lent by a pointer, and Sysl takes a counted reference here\")\n    cell_$m(p)\n")
     else put(w, s"\nprivate cell_$m(p: *u8) -> *Cell_$m\n    if const wide_$m()\n        val s: *Slot_$m = ptr_cast(p)\n        ptr_cast(s.word)\n    else\n        ptr_cast(p)\n")
+    // A handle conforming to the `@sysl` trait whose Sysl-made values this mirror's handles are is
+    // told from them by the finalizer its descriptor names, and goes in as the trait object its own
+    // counted reference makes. Either may be one a callback was lent: its loan is checked as the
+    // handle's own type checks it, so one lent a pointer stops the program here.
+    val others = conformers(w, m)
+    if others.len() > 0
+        put(w, s"\nprivate ref_$m(ctx: *Context, p: *u8) -> &mirror_$m\n")
+        for e in others
+            put(w, s"    if conforming_$e(p) then return as_${m}_$e(${counted_of(w, e, "p")})\n")
+        put(w, s"    ${counted_of(w, m, "p")}\n")
     put(w, s"\nprivate hold_$m[V](ctx: *Context, o: *u8, v: V)\n    val s: *Slot_$m = ptr_cast(o)\n    if const wide_$m()\n        s.word = shim_calloc(1usize, sizeof(Cell_$m))\n        if s.word == null then stop_in_binding(ctx, \"out of memory\")\n    cell_$m(o).r = v\n    s.owner = ctx.owner\n")
     // A lent handle gives nothing back: closing it empties it.
     val unlent = if lends then s"    val l: *Slot_$m = ptr_cast(p)\n    if usize(l.word) % 2usize == 1usize\n        if usize(l.word) != 1usize then l.word = null\n        return\n" else ""
     put(w, s"\nprivate give_back_$m(p: *u8)\n$unlent    if const wide_$m()\n        val s: *Slot_$m = ptr_cast(p)\n        if s.word == null then return\n        release(cell_$m(p).r)\n        shim_free(s.word)\n        s.word = null\n    else\n        release(cell_$m(p).r)\n")
     put(w, s"\n@export(\"${w.mirrors[m].finalizer}\")\nfinalize_$m(p: *u8, heap: *u8) = give_back_$m(p)\n")
+    // Where this handle conforms to a `@sysl` trait some handle of the shim's goes in as, its counted
+    // reference is made the trait object, which holds only where its Sysl type implements the trait.
+    var conforming = false
+    for t in 0..<w.mirrors.len()
+        for e in conformers(w, t)
+            if e != m then continue
+            if !conforming then put(w, s"\nprivate conforming_$m(p: *u8) -> bool = ptr_cast[*u8](kind_descriptor_of(p).kind.finalize) == ptr_cast[*u8](&finalize_$m)\n")
+            conforming = true
+            put(w, s"\nprivate as_${t}_$m(r: &mirror_$m) -> &mirror_$t = r\n")
     w.mirror_lines.push(MirrorLines(m, start, w.line - 1))
     if !passed then return
     val helpers = w.line + 1
@@ -1411,7 +1462,7 @@ private construction_arms(w: *ShimWriter, c: &Crossing, v: CrossVariant, args: B
                 if h.arg != k then continue
                 arg = if h.taken
                     if has_mirror(traits, h.mirror) then h.name else s"share_${h.site}(${h.name})"
-                elif has_mirror(traits, h.mirror) then s"cell_${h.mirror}(${h.name}).r"
+                elif has_mirror(traits, h.mirror) then reference_of(w, h.mirror, h.name)
                 elif w.lendable[h.mirror] then s"pass_${h.site}(ctx, ${h.name})"
                 else s"pass_${h.site}(${h.name})"
             given.push(arg)
@@ -1532,7 +1583,7 @@ private in_elements(w: *ShimWriter, k: usize, c: &Crossing, element: &Crossing, 
         put(w, indent + s"val e: *${crossing_c_side(element)} = ptr_cast(array_elements(a))\n")
         val made = if element.form is Handle(_)
             val m = handle_index(w, element)
-            if is_shared(w, m) then s"take_$m(ctx, e[i])" else s"cell_$m(held_$m(ctx, e[i])).r"
+            if is_shared(w, m) then s"take_$m(ctx, e[i])" else reference_of(w, m, s"held_$m(ctx, e[i])")
         else into_expr(w, element, "e[i]", "ds", own)
         put(w, indent + "for i in 0..<array_length(a) do b.push(" + made + ")\n")
     put(w, "    b\n")

@@ -2423,7 +2423,7 @@ private resolve_impl(c: *Checker, unit: usize, module_name: string, written_decl
         return ImplSymbol(unit, module_name, d, target, owner, None, conditions)
     if d.trait_name is Some(_) && trait_type is None then return invalid
     if trait_type is Some(t)
-        if refuse_closed_trait(c, unit, written_trait_span(d), t) then return invalid
+        if refuse_impl_trait(c, unit, written_trait_span(d), t) then return invalid
     // A conformance is one answer everywhere, so it is stated where the type or the trait is.
     if trait_type is Some(t) && module_name != home && module_name != trait_home
         c.note(unit, d.target.span, s"neither `$path` nor `${type_name(t)}` is declared in this module; an impl belongs in the module of its type or of its trait")
@@ -2804,7 +2804,7 @@ private resolve_instance_impl(c: *Checker, unit: usize, module_name: string, d: 
             val tp = d.type_params[j]
             c.note(unit, tp.span, s"`${tp.name}` is not part of `${show_type(d.target)}`; each of an impl's type parameters is, so an instance of the type gives it")
             return
-    if refuse_closed_trait(c, unit, written_trait_span(d), t) then return
+    if refuse_impl_trait(c, unit, written_trait_span(d), t) then return
     // A conformance is one answer everywhere, so it is stated where the type or the trait is.
     if module_name != home && module_name != trait_home
         c.note(unit, d.target.span, s"neither `$path` nor `${type_name(t)}` is declared in this module; an impl belongs in the module of its type or of its trait")
@@ -3383,7 +3383,7 @@ private resolve_family_impl(c: *Checker, unit: usize, module_name: string, d: &I
     val target: &Type = TypeVar(integer_owner(), 0, d.type_params[0].name)
     trait_type match
         Some(t) ->
-            if refuse_closed_trait(c, unit, written_trait_span(d), t) then return invalid
+            if refuse_impl_trait(c, unit, written_trait_span(d), t) then return invalid
             if refuse_family_impl(c, unit, module_name, d, target, t, "every integer width") then return invalid
             c.builtins.push(BuiltinConformance(target, t, unit, d.target.span, buf(), integer_owner(), d.type_params))
         None ->
@@ -3423,7 +3423,7 @@ private resolve_tuple_impl(c: *Checker, unit: usize, module_name: string, d: &Im
     val t = trait_type match
         Some(t) -> t
         None -> return invalid
-    if refuse_closed_trait(c, unit, written_trait_span(d), t) then return invalid
+    if refuse_impl_trait(c, unit, written_trait_span(d), t) then return invalid
     if refuse_family_impl(c, unit, module_name, d, target, t, s"every tuple of ${parts.len()} parts") then return invalid
     c.builtins.push(BuiltinConformance(target, t, unit, d.target.span, buf(), owner, d.type_params))
     ImplSymbol(unit, module_name, d, target, owner, trait_type, buf())
@@ -3560,6 +3560,42 @@ private refuse_closed_trait(c: *Checker, unit: usize, at: Span, t: &Type) -> boo
         _ -> return false
     if !is_class_named(c, k, qualified(CoreModule, "Integer")) then return false
     c.note(unit, at, "`Integer` is closed: its members are the integer types, and nothing else implements it")
+    true
+
+// Whether the trait an impl names may not be implemented by one: `Integer`, which is closed, or a
+// `@sysl` trait, which only a Sysl handle conforms to, naming it after `:`, until Avin types implementing
+// one have the adapter the shim generates.
+private refuse_impl_trait(c: *Checker, unit: usize, at: Span, t: &Type) -> bool
+    if refuse_closed_trait(c, unit, at, t) then return true
+    val k = *t match
+        Class(k, _, _) -> k
+        _ -> return false
+    if !is_sysl_trait(c.classes[k].decl) then return false
+    c.note(unit, at, s"`${c.classes[k].name}` is a Sysl trait, which an impl does not implement: a Sysl handle whose Sysl type implements it names it after `:`, as in `class Editor: ${c.classes[k].name}`, and an Avin type implementing it needs the adapter the shim generates for it, which is not built yet")
+    true
+
+// Whether parent `t` after `:` of class `id` is refused: a `@sysl` trait is implemented only by a Sysl
+// handle, whose Sysl type implements it, until Avin classes implementing one have the adapter the shim
+// generates; and a Sysl handle names only `@sysl` traits there. A `@sysl` trait's own parents are
+// refused at the trait.
+private refuse_sysl_parent(c: *Checker, unit: usize, id: usize, t: usize, at: Span) -> bool
+    val d = c.classes[id].decl
+    val trait_name = c.classes[t].name
+    val handle = handle_target(d) is Some(_)
+    if handle && d.modifier == "trait" then return true
+    if is_sysl_trait(c.classes[t].decl)
+        // Each refusal keeps the conformance, so the members implementing the trait are not reported
+        // again.
+        // A shared trait's own class of Sysl-made values was reported at the trait.
+        if handle && sysl_handle_shared(d) && !is_sysl_made(d)
+            c.note(unit, at, s"a `shared` handle conforms to no `@sysl` trait: a value of `$trait_name` belongs to the code that made it")
+            return false
+        if handle then return false
+        val what = if d.modifier == "trait" then s"the trait `${d.name}` cannot require" elif d.object then s"the object `${d.name}` cannot implement" else s"the class `${d.name}` cannot implement"
+        c.note(unit, at, s"$what the Sysl trait `$trait_name` yet: an Avin class implementing a Sysl trait crosses into Sysl through the adapter the shim generates for it, which is not built; a Sysl handle whose Sysl type implements `$trait_name` may name it after `:`")
+        return false
+    if !handle then return false
+    c.note(unit, at, s"a Sysl handle names after `:` only the `@sysl` traits its Sysl type implements, and `$trait_name` is an Avin trait; an `impl` makes the handle conform to it")
     true
 
 /** Whether class `k` is the one with qualified name `key`. */
@@ -4210,9 +4246,11 @@ private declare_fields(c: *Checker, unit: usize)
             elif union_parent(parent) is Some(written) then c.note(unit, parent.span, union_parent_message(written))
             elif joined_parents(parent) is Some(listed) then c.note(unit, parent.span, s"the parents after `:` are separated by commas, not joined with `&`: write `: $listed`")
             elif parent_trait(c, unit, parent) is Some(t)
+                if refuse_sysl_parent(c, unit, id, t, parent.span) then continue
                 if trait_type(c, unit, t, parent) is Some(ty)
                     if conforms_already(c, traits, ty) then c.note(unit, parent.span, s"`${c.classes[t].name}` is named more than once after `:`")
                     else traits.push(ty)
+            elif handle_target(d) is Some(_) && !declares_trait then c.note(unit, parent.span, "a Sysl handle has no superclass: it names after `:` only the `@sysl` traits its Sysl type implements")
             elif i == 0 && !declares_trait then c.classes[id].superclass = superclass_of(c, unit, id, parent)
             else
                 var is_class = false
@@ -5176,17 +5214,44 @@ private declare_methods(c: *Checker, unit: usize)
         val c_handle = c_handle_type(d) is Some(_)
         // An opaque value's methods without a body are C bindings too; it has no `close()`.
         val c_value = c_value_type(d) is Some(_)
+        // The members a handle has from the `@sysl` traits it conforms to, as positions in `declared`.
+        var copies_from = 0usize
+        var copies_to = 0usize
         if handle || c_handle
             var named = false
             for m in d.members
                 if m is MethodMember(f, _, _, _)
                     if f.name == "close" then named = true
-            if !named
+            // A `@sysl` trait's `close()` does nothing on an object that is not a handle; each handle
+            // conforming to it gives its own Sysl value back.
+            if !named && is_sysl_trait(d)
+                val nothing = Function(buf(), d.name_span, d.name_span, "close", buf(), buf(), None, Some(Expr(d.name_span, UnitLit)), buf(), false)
+                declared.push(MethodDecl(nothing, true, false, unit, module_name, d.type_params, false, false, false, 0, 0))
+                made_from.push(None)
+            elif !named
                 var marks: Buf[Annotation] = buf()
                 marks.push(Annotation(d.name_span, HandleRelease, buf()))
                 val release = Function(marks, d.name_span, d.name_span, "close", buf(), buf(), None, None, buf(), false)
-                declared.push(MethodDecl(release, true, false, unit, module_name, d.type_params, false, false, false, 0, 0))
+                declared.push(MethodDecl(release, true, sysl_traits_of(c, id).len() > 0, unit, module_name, d.type_params, false, false, false, 0, 0))
                 made_from.push(None)
+            // A handle conforming to a `@sysl` trait has each of the trait's members without a body
+            // that it does not declare itself, bound to its own Sysl value, whose type implements the
+            // Sysl trait. Each is the trait's own declaration, its types read in the trait's module.
+            copies_from = declared.len()
+            for t in sysl_traits_of(c, id)
+                val trait_decl = c.classes[t].decl
+                for tm in trait_decl.members
+                    if tm is MethodMember(f, _, _, static_member)
+                        // A `close` the trait declares was reported there: the handle's own is `close()`.
+                        if static_member || f.name == "close" || f.body is Some(_) || f.clauses.len() > 0 then continue
+                        var own = false
+                        for m in d.members
+                            if m is MethodMember(g, _, _, _)
+                                if g.name == f.name then own = true
+                        if own then continue
+                        declared.push(MethodDecl(f, true, true, c.classes[t].unit, c.classes[t].module_name, d.type_params, false, false, false, 0, 0))
+                        made_from.push(None)
+            copies_to = declared.len()
         // A trait's field with a value is a `val` of the trait, which each conforming class supplies
         // with the field it stores; a `var` one is also assigned through a method, and its value is
         // computed by a function of the trait's receiver.
@@ -5272,11 +5337,15 @@ private declare_methods(c: *Checker, unit: usize)
             // A bound method's `@sysl` names a Sysl method, which the handle's declaration has
             // checked, rather than a function, so its signature is read without it.
             val written: &Function = if bound_method || (c_method && is_handle_release(f)) then Function(buf(), f.span, f.name_span, f.name, f.type_params, f.params, f.result, f.body, f.clauses, f.parameterless) else f
+            // A `@sysl` trait's member a handle has from the trait is checked once, at the trait.
+            val copied = copies_from <= entry_index && entry_index < copies_to
+            if copied then c.muted += 1
             var symbol = signature(c, file_unit, entry.module_name, written, class_owner(id), type_params, true, None)
             symbol.decl = f
             c.self_trait = outer_trait
             if bound_method
                 check_crossings_once_bounded(c, file_unit, f, symbol.params, 0, symbol.result, if type_params.len() > 0 then Some(GenericScope(class_owner(id), type_params)) else None)
+            if copied then c.muted -= 1
             // The receiver comes first, named `self`. In a trait that mentions `Self`, it is a `Self`,
             // so the trait's methods can pass it where their parameters take one.
             var receiver_types: Buf[&Type] = buf()
@@ -6043,6 +6112,12 @@ private defaults_conflict(c: *Checker, m: usize, base: usize, remedy: string) ->
 
 /** Whether a function is a method, whose first parameter is its receiver, `self`. */
 private is_method(symbol: FunctionSymbol) -> bool = (symbol.owner_class is Some(_) && !symbol.constructor) || symbol.receiver is Some(_)
+
+// Whether method `m` without a body is bound to its Sysl handle's value, or is its `close()`: a
+// handle conforming to a `@sysl` trait implements the trait's members so.
+private is_handle_bound(c: *Checker, m: usize) -> bool = c.symbols[m].owner_class match
+    Some(k) -> handle_target(c.classes[k].decl) is Some(_) && !is_trait(c, k) && !c.symbols[m].static_member
+    None -> false
 
 /** Whether a method is abstract: declared in a class without a body. */
 is_abstract_method(symbol: FunctionSymbol) -> bool =
@@ -7540,7 +7615,9 @@ private build_table(c: *Checker, id: usize, conformed: Buf[Buf[usize]])
     c.classes[id].table = table
     // A static member belongs to the type, so an abstract class implements its traits' too.
     val abstract_class = is_abstract_class(c, id)
-    if !is_trait(c, id)
+    // The class of a `@sysl` trait's Sysl-made values has every member the trait may hold, which the
+    // trait's own declaration answers for.
+    if !is_trait(c, id) && !is_sysl_made(c.classes[id].decl)
         var missing: Buf[string] = buf()
         for entry in table
             if entry is Some(m)
@@ -7549,7 +7626,7 @@ private build_table(c: *Checker, id: usize, conformed: Buf[Buf[usize]])
                 if contains_id(c.trait_setters, m) then continue
                 val name = c.symbols[m].decl.name
                 val key = method_key(c, self_type, m)
-                if is_abstract_method(c.symbols[m]) && !is_universal(c, m) && !contains_name(missing, key)
+                if is_abstract_method(c.symbols[m]) && !is_universal(c, m) && !is_handle_bound(c, m) && !contains_name(missing, key)
                     missing.push(key)
                     val owner = c.symbols[m].owner_class.unwrap()
                     if abstract_class
@@ -12538,7 +12615,7 @@ private check_handle_type_params(c: *Checker)
         None -> return
     for id in 0..<c.classes.len()
         val d = c.classes[id].decl
-        if handle_target(d) is None then continue
+        if handle_target(d) is None || is_sysl_trait(d) then continue
         val outer_generic = c.generic
         c.generic = Some(GenericScope(class_owner(id), d.type_params))
         for i in 0..<d.type_params.len()
@@ -13761,6 +13838,9 @@ private check_handle_declaration(c: *Checker, unit: usize, d: &ClassDecl)
                         c.note(unit, a.span, s"`${t.trim()}` cannot be a type argument of the Sysl type a handle is on: each is one Sysl type, an integer of 8, 16, 32 or 64 bits, `byte`, `real`, `char`, `bool`, `unit`, `string`, or an `Option`, a `Result` or a tuple of these")
             None -> c.note(unit, a.span, "`@sysl` on a class takes one string, the module and name of the Sysl type it is a handle on, as in `@sysl(\"sysl.checksum.Crc32\")`, and after it at most `named: \"Name\"` and the word `shared`, each once")
     if !annotated then return
+    if d.modifier == "trait"
+        check_sysl_trait_declaration(c, unit, d, instanced)
+        return
     // A generic handle's type parameters are the Sysl type's, in order, so each of its instances is a
     // handle on that instance of the Sysl type.
     if d.type_params.len() > 0
@@ -13769,7 +13849,7 @@ private check_handle_declaration(c: *Checker, unit: usize, d: &ClassDecl)
             if !(tp.variance is Invariant) then c.note(unit, tp.span, "a Sysl handle's type parameters are invariant, as the Sysl type's are")
     if d.params.len() > 0 then c.note(unit, d.params[0].param.pattern.span, "a Sysl handle has no parameters: the bindings that return one make it")
     if d.modifier != "" then c.note(unit, d.modifier_span, s"a Sysl handle is final, so it cannot be `${d.modifier}`")
-    if d.parents.len() > 0 then c.note(unit, d.parents[0].span, "a Sysl handle has no parents; an `impl` makes it conform to a trait")
+    // Its parents, `@sysl` traits its Sysl type implements, are checked where the class's traits are.
     if d.derives.len() > 0 then c.note(unit, d.derives[0].span, "a Sysl handle derives nothing: it compares by identity, and an `impl` gives it `Display`")
     for m in d.members
         m match
@@ -13783,6 +13863,55 @@ private check_handle_declaration(c: *Checker, unit: usize, d: &ClassDecl)
                 val bodyless = f.body is None && f.clauses.len() == 0
                 if bodyless && static_member then c.note(unit, f.name_span, associated_function_message(f.name, "handle", handle_target(d).unwrap_or("module.Type")))
                 check_bound_method_annotations(c, unit, f, bodyless, "handle")
+
+// A trait declared with `@sysl("module.Name")` is bound to that Sysl trait: each of its methods without
+// a body is bound to the Sysl trait's member, abstract in Avin, and the values Sysl makes are handles of
+// a private class conforming to it, which the parser writes after it. It holds methods and nothing
+// else, has no type parameters, no parents and no `shared`, and every one has `close()`.
+private check_sysl_trait_declaration(c: *Checker, unit: usize, d: &ClassDecl, instanced: bool)
+    if d.type_params.len() > 0 || instanced
+        val at = if d.type_params.len() > 0 then d.type_params[0].span else d.name_span
+        c.note(unit, at, "a `@sysl` trait has no type parameters and names no instance: a trait Sysl declares generic is bound by a `class` handle")
+    if d.parents.len() > 0 then c.note(unit, d.parents[0].span, "a `@sysl` trait has no parents: it is bound to one Sysl trait, whose members it declares")
+    for a in d.annotations
+        if a.name != "sysl" then continue
+        for i in 1..<a.args.len()
+            if shares_handle(a.args[i]) then c.note(unit, a.args[i].value.span, "a `@sysl` trait is not `shared`: its values belong to the code that made them")
+    for m in d.members
+        m match
+            FieldMember(f) -> c.note(unit, f.span, "a `@sysl` trait declares only methods, bound to the Sysl trait's members or with a body of their own")
+            StaticValueMember(f) -> c.note(unit, f.span, "a `@sysl` trait declares only methods, bound to the Sysl trait's members or with a body of their own")
+            AbstractFieldMember(f) -> c.note(unit, f.span, "a `@sysl` trait declares only methods, bound to the Sysl trait's members or with a body of their own")
+            StatementMember(s) -> c.note(unit, s.span, "a `@sysl` trait declares only methods, bound to the Sysl trait's members or with a body of their own")
+            ExportMember(x) -> c.note(unit, x.span, "a `@sysl` trait declares only methods, bound to the Sysl trait's members or with a body of their own")
+            MethodMember(f, _, _, static_member) ->
+                if f.name == "close" then c.note(unit, f.name_span, "every `@sysl` trait has `close()`, which gives back a Sysl-made value; bind the Sysl trait's own `close` under another name, with `@sysl(\"close\")`")
+                val bodyless = f.body is None && f.clauses.len() == 0
+                if bodyless && static_member then c.note(unit, f.name_span, s"`${f.name}` is static, so it needs a body: a `@sysl` trait's methods without one are bound to the Sysl trait's members")
+                check_bound_method_annotations(c, unit, f, bodyless, "trait")
+
+/** Whether a class declared with `@sysl` is a trait bound to a Sysl trait. */
+is_sysl_trait(d: &ClassDecl) -> bool = d.modifier == "trait" && handle_target(d) is Some(_)
+
+/** Whether class `d` is the private class of the values Sysl makes of a `@sysl` trait. */
+is_sysl_made(d: &ClassDecl) -> bool = d.modifier == "" && d.name.starts_with(SyslMadePrefix) && handle_target(d) is Some(_)
+
+/** The `@sysl` traits Sysl handle class `k` names after `:`, which its Sysl type implements. */
+private sysl_traits_of(c: *Checker, k: usize) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    val d = c.classes[k].decl
+    if d.modifier != "" || handle_target(d) is None then return out
+    for parent in d.parents
+        if parent_trait(c, c.classes[k].unit, parent) is Some(t)
+            if is_sysl_trait(c.classes[t].decl) then out.push(t)
+    out
+
+/** The private class of the values Sysl makes of the `@sysl` trait `k`, declared beside it. */
+sysl_made_of(classes: Buf[ClassSymbol], k: usize) -> Option[usize]
+    val name = sysl_made_class_name(classes[k].name)
+    for i in 0..<classes.len()
+        if classes[i].unit == classes[k].unit && classes[i].name == name then return Some(i)
+    None
 
 /** The annotations of a method of a Sysl handle or mirror (`kind` names which): only `@sysl`, on a
  * method without a body, naming the Sysl method it is bound to, or `blocking` or `named` alone where

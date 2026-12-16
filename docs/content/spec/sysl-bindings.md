@@ -735,6 +735,69 @@ reference in one: so a trait handle's reference is kept in a cell of its own, wh
 at. Every handle's object is the same two words, the reference or the cell and the owner, and a
 struct handle is reached as directly as it was; a trait handle's method reads one word more.
 
+### Sysl traits
+
+A Sysl trait that Sysl structs implement, and that Avin should see as a trait, is declared as an Avin
+`trait` with `@sysl` naming it ([decided](/spec/decisions/#settled)). A Sysl handle whose Sysl type
+implements it names it after `:`, and is then a value of the trait wherever one is expected:
+
+```text
+@sysl("sh.sysl.ui.View")
+trait View
+  measure(avail: Size) -> Size
+  padding(n: int) -> View
+  framed() -> View = padding(1)
+
+@sysl("sh.sysl.ui.Editor")
+class Editor: View
+  text() -> string
+
+@sysl("sh.sysl.ui.text")
+text(s: string) -> View
+
+@sysl("sh.sysl.ui.code_editor")
+codeEditor(source: string) -> Editor
+
+@sysl("sh.sysl.ui.column")
+column(children: Vector[View]) -> View
+
+val e = codeEditor("x")
+column([text("title"), e.padding(2)])
+```
+
+- **Each method without a body is bound to the Sysl trait's member** of the same words in snake_case,
+  or the one its own `@sysl("name")` names, as a handle's are; it is abstract in Avin, whether Sysl
+  declares a default for it or not. A method with a body is Avin's own, and may call the bound ones.
+  Every member the trait binds is bound in the shim, called or not, so Sysl checks each against the
+  Sysl trait: one whose types do not fit, or one the Sysl trait does not declare, is refused at the
+  member, in Sysl's words.
+- **A value Sysl makes is a handle of a class of the trait's own**, which no program names: a
+  binding answering the trait, alone or in an `Option`, a `Result`, a tuple or a collection, makes
+  one, and every bound member runs in Sysl. It is a [trait handle](#handles-on-traits) in every other
+  way: closed, given back by its finalizer, owned by the code that made it.
+- **A Sysl handle conforms to the trait by naming it after `:`**, and has each of the trait's bound
+  members it does not declare itself, bound to its own Sysl value. It is a value of the trait as a
+  parameter, an element of a collection, a mirror's field, a callback's answer and a function's
+  result, and goes into Sysl as the trait object its own counted reference makes, so what Sysl does
+  through the trait the handle sees. The shim tells it from a Sysl-made value by its class. Sysl
+  checks that the handle's Sysl type implements the trait, and refuses the class where it does not:
+
+  ```text
+  error: the Sysl handle `Gauge` does not match `sh.sysl.ui.Gauge`: a &View needs a type that implements 'View', and Gauge does not
+  ```
+
+  A `shared` handle conforms to no `@sysl` trait, and a Sysl handle names nothing else after `:`: no
+  superclass, and no Avin trait, which an `impl` makes it conform to.
+- **`close()` is a member of every `@sysl` trait.** On a handle it is the handle's own `close()`,
+  giving back whichever Sysl value the handle holds; on any other object it does nothing. A handle
+  used as the trait is checked as a handle passed by itself is: closed, or owned by other code, it
+  stops the program at the call, the trap naming the trait it is passed as.
+- **An Avin class does not implement a `@sysl` trait yet.** An Avin object crossing into Sysl as the
+  trait needs the adapter the shim generates for it, which is not built; until it is, a class, an
+  object, an impl or a trait naming a `@sysl` trait is refused, naming that missing piece.
+- A `@sysl` trait holds only methods, and has no type parameters, no parents and no `shared`. A Sysl
+  trait Avin only holds, and a generic one, is bound by the `class` form above.
+
 ### Collections of handles
 
 An `Array` or a `Vector` of handles that is a binding's parameter, or a handle's method's, goes into
