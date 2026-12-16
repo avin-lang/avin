@@ -17091,7 +17091,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   Sysl trait a package wants implemented: a codec's sink, a parser's visitor, a log target).
 
   *Size*, in agent-sized items, in order: (a) lent handles for callback parameters, struct and trait,
-  with the `@keeps` refusal replaced by lending — one Opus agent; (b) `@sysl trait` in the checker: bound
+  with the `@keeps` refusal replaced by lending — **built on branch `lent-handles`**, with three
+  findings of building it: a struct's counted `&T` is one Sysl lets a closure keep (only a trait
+  object's may be the address of the caller's storage), so it stays a counted handle, and the shim
+  lends a `&T` exactly where Sysl refuses to let the closure keep it; a trait handle goes into Sysl
+  only by its counted reference (Sysl reads no value through a `&Trait`, and a lent `*Trait` passed
+  back to a `*Trait` parameter is left to item (c)'s lent box), so one lent a pointer stops the
+  program there; and a struct lent a pointer runs only the methods Sysl calls on a pointer (`*self`,
+  `self`), a `&self` one stopping the program at the call; (b) `@sysl trait` in the checker: bound
   and abstract members, the hidden Sysl-made class, `close()`, subtyping, the `class` form kept — one Opus
   agent; (c) the shim's adapter: struct, impl, entries per member, root and destructor, owner, wrap in,
   lent box for `*Trait`, unwrap out (after the Sysl probe) — one Opus agent; (d) `packages/ui`: `View`

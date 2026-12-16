@@ -34,6 +34,9 @@ struct ShimSource
     unconverted: Buf[string]
     /** Lines of the helpers that pass a handle to Sysl as a parameter, by the handle's position. */
     passing: Buf[MirrorLines]
+    /** Lines of the calls of a handle's method on a value lent by a pointer, by the binding's
+     * position: where Sysl refuses one, the method takes no such receiver. */
+    lent_calls: Buf[MirrorLines]
 
 /** A data type's `@sysl` mirror of the Sysl enum or struct `target`, declared at `span`; or, where
  * `finalizer` names the shim's finalizer for it, a class's `@sysl` handle on the Sysl type
@@ -98,8 +101,13 @@ private struct ShimWriter
     // parameters, `param_<i>_<k>`, passed as the Avin type itself: a closure answering, or a
     // parameter of, a type parameter of a generic Sysl function, which says no integer to convert
     // into; and the bindings, `waits_<i>`, whose Sysl function may park the thread, which hold the
-    // strings they pass by an atomic count.
+    // strings they pass by an atomic count. A callback's handle parameter `lend_<i>_<k>_<j>` is lent,
+    // since Sysl does not let the closure keep it; a method binding `unlent_<i>` cannot be called on a
+    // value lent by a pointer.
     fixed: Buf[string]
+    // The handles a callback may be lent, by their position.
+    lendable: Buf[bool]
+    lent_calls: Buf[MirrorLines]
 
 // Whether `name` is one of the callbacks or parameters `w` leaves unconverted.
 private is_fixed(w: *ShimWriter, name: string) -> bool
@@ -120,7 +128,7 @@ shim_source(bindings: Buf[MirBinding], handles: Buf[MirHandle]) -> ShimSource = 
  * integer parameters it names, `param_<i>_<k>`, passed as the Avin type itself rather than converted
  * into the Sysl parameter's type. */
 shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Buf[string]) -> ShimSource
-    var w = ShimWriter(str_builder(), 1, buf(), buf(), buf(), buf(), buf(), fixed)
+    var w = ShimWriter(str_builder(), 1, buf(), buf(), buf(), buf(), buf(), fixed, buf(), buf())
     var imports: Buf[usize] = buf()
     var first: Buf[usize] = buf()
     var last: Buf[usize] = buf()
@@ -139,6 +147,16 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
     for b in bindings
         for p in b.params
             if p.form is Callback(_, _, _, _, _) then calls_back = true
+    // A handle a callback is given by itself may be lent to it for the call, unless it is shared.
+    for _ in 0..<w.mirrors.len()
+        w.lendable.push(false)
+    for b in bindings
+        for p in b.params
+            if p.form is Callback(params, _, _, _, _)
+                for q in params
+                    if q.form is Handle(_)
+                        val m = handle_index(&w, q)
+                        if !is_shared(&w, m) then w.lendable[m] = true
     val converts = w.ins.len() + w.outs.len() > 0 || uses_bytes(bindings) || calls_back
     // A handle a mirror's field holds into Sysl is checked by a helper of its own.
     var held: Buf[bool] = buf()
@@ -366,7 +384,28 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
                         if t == m then seen = true
                     if !seen then types.push(m)
         put(&w, "\n")
-        call_arms(&w, b, callee, args, lists, handles, types, 0, buf(), receiver is Some(_) || by_value, fills, "    ")
+        // A method of a handle a callback may be lent is called on the pointer it was lent, where it
+        // was lent one; where Sysl refuses that call, as it does a `&self` method's, such a handle
+        // stops the program instead.
+        val lent_receiver = receiver match
+            Some(m) -> w.lendable[m] && b.reach is Method(_)
+            None -> false
+        if lent_receiver
+            val m = receiver.unwrap()
+            val name = w.mirrors[m].name
+            val method = b.reach match
+                Method(n) -> n
+                _ -> ""
+            put(&w, s"    if lent_pointer_$m(a0)\n")
+            val from = w.line
+            if is_fixed(&w, s"unlent_$i") then put(&w, s"        stop_in_binding(ctx, \"`$name` was lent by a pointer, and its method `$method` takes a counted reference\")\n")
+            else
+                put(&w, s"        val lp: *mirror_$m = lent_at_$m(a0)\n")
+                call_arms(&w, b, s"lp.$method", args, lists, handles, types, 0, buf(), true, fills, "        ")
+            w.lent_calls.push(MirrorLines(i, from, w.line - 1))
+            put(&w, "    else\n")
+            call_arms(&w, b, callee, args, lists, handles, types, 0, buf(), true, fills, "        ")
+        else call_arms(&w, b, callee, args, lists, handles, types, 0, buf(), receiver is Some(_) || by_value, fills, "    ")
         for k in 0..<b.params.len()
             if b.params[k].form is Callback(_, _, _, _, _) then callback_functions(&w, b, i, k)
             if (receiver is None || k > 0) && converted_parameter(&w, b.params[k], i, k)
@@ -428,7 +467,7 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
             spelled.push(sysl_type(&w, a))
         if spelled.len() == 0 then continue
         text = replace_word(text, s"mirror_$m", s"instance_$m[${comma_list(spelled)}]")
-    ShimSource(text, imports, first, last, w.mirrors, w.mirror_lines, unconverted, w.passing)
+    ShimSource(text, imports, first, last, w.mirrors, w.mirror_lines, unconverted, w.passing, w.lent_calls)
 
 // `text` with each `word` that is a whole word, not the start of a longer one, replaced by `by`.
 private replace_word(text: string, word: string, by: string) -> string
@@ -554,12 +593,26 @@ private callback_functions(w: *ShimWriter, b: &MirBinding, i: usize, k: usize)
     var call = s"invoke_${i}_$k(ctx, held.slots[0]"
     var slot = 1usize
     var base = 0usize
+    // The handles lent for the call, by their mirror and their slot.
+    var lent: Buf[(usize, usize)] = buf()
     for j in 0..<params.len()
         val p = params[j]
         if !(*p.ty is Unit)
             val made = out_expr(w, p, s"q$j", "ep", base)
             val side = crossing_c_side(p)
-            if side == "*u8"
+            // A handle given by a pointer is lent for the call, and so is one given by a counted
+            // reference Sysl does not let the closure keep; one it may keep is a handle like any.
+            val lends = p.form is Handle(_) && w.lendable[handle_index(w, p)]
+            if lends
+                val m = handle_index(w, p)
+                val at = if base == 0 then "ep" else s"ptr_cast(usize(ep) + ${base * 8}usize)"
+                put(w, s"    var lent$j = Lent_$m([0usize; 2], false)\n")
+                if is_fixed(w, s"lend_${i}_${k}_$j") then put(w, s"    held.slots[$slot] = lend_$m(ctx, q$j, $at, &lent$j)\n")
+                else put(w, s"    if const S$j::Kind == Kind.Pointer\n        held.slots[$slot] = lend_$m(ctx, q$j, $at, &lent$j)\n    else\n        held.slots[$slot] = $made\n")
+                call = call + s", held.slots[$slot]"
+                lent.push((m, slot))
+                slot += 1
+            elif side == "*u8"
                 put(w, s"    held.slots[$slot] = $made\n")
                 call = call + s", held.slots[$slot]"
                 slot += 1
@@ -568,10 +621,14 @@ private callback_functions(w: *ShimWriter, b: &MirBinding, i: usize, k: usize)
                 call = call + s", v$j"
         base += p.layouts
     call = call + ")"
+    // Each loan ends as the call returns, before Sysl's frame goes.
+    var unlend = ""
+    for (m, n) in lent
+        unlend = unlend + s"    unlend_$m(held.slots[$n])\n"
     if unit
-        put(w, s"    $call\n    ctx.top = held.frame.prev\n")
+        put(w, s"    $call\n$unlend    ctx.top = held.frame.prev\n")
         return
-    put(w, s"    val r = $call\n    ctx.top = held.frame.prev\n")
+    put(w, s"    val r = $call\n$unlend    ctx.top = held.frame.prev\n")
     if result.form is Handle(_)
         val m = handle_index(w, result)
         put(w, if is_shared(w, m) then s"    take_$m(ctx, r)\n" else s"    cell_$m(held_$m(ctx, r)).r\n")
@@ -619,7 +676,11 @@ private struct PassedHandle
 private site_helpers(w: *ShimWriter, h: &PassedHandle)
     val m = h.mirror
     val r = reference_type(w, m)
-    if !h.taken then put(w, s"\nprivate pass_${h.site}[P](p: *u8) -> P\n    val s = cell_$m(p)\n    if const P::Kind == Kind.Ref\n        s.r\n    elif const P::Kind == Kind.Pointer\n        &*s.r\n    else\n        *s.r\n")
+    // A handle a callback may be lent is passed the pointer it was lent where Sysl takes a pointer, a
+    // copy of its value where Sysl takes a value, and nothing where Sysl takes a counted reference.
+    if !h.taken && w.lendable[m]
+        put(w, s"\nprivate pass_${h.site}[P](ctx: *Context, p: *u8) -> P\n    if lent_pointer_$m(p)\n        if const P::Kind == Kind.Ref\n            stop_in_binding(ctx, \"`${w.mirrors[m].name}` was lent by a pointer, and Sysl takes a counted reference here\")\n        elif const P::Kind == Kind.Pointer\n            lent_at_$m(p)\n        else\n            val at: *P = lent_at_$m(p)\n            *at\n    else\n        val s = cell_$m(p)\n        if const P::Kind == Kind.Ref\n            s.r\n        elif const P::Kind == Kind.Pointer\n            &*s.r\n        else\n            *s.r\n")
+    elif !h.taken then put(w, s"\nprivate pass_${h.site}[P](p: *u8) -> P\n    val s = cell_$m(p)\n    if const P::Kind == Kind.Ref\n        s.r\n    elif const P::Kind == Kind.Pointer\n        &*s.r\n    else\n        *s.r\n")
     put(w, s"\nprivate give_${h.site}[P](r: $r) -> P\n    if const P::Kind == Kind.Ref\n        r\n    elif const P::Kind == Kind.Pointer\n        &*r\n    else\n        *r\n")
     if h.taken then put(w, s"\nprivate share_${h.site}[P](r: $r) -> P\n    if const P::Kind == Kind.Ref\n        r\n    else\n        *r\n")
 
@@ -653,6 +714,14 @@ private call_arms(w: *ShimWriter, b: &MirBinding, callee: string, args: Buf[stri
                 if h.taken
                     arg = h.name
                     if !has_mirror(traits, h.mirror) then wrapper = s"give_${h.site}"
+                // A handle a callback may be lent goes in as its loan allows; to a call that waits,
+                // only by its counted reference, taken before the call.
+                elif w.lendable[h.mirror] && b.blocking
+                    arg = s"counted_${h.mirror}(ctx, ${h.name}).r"
+                    if !has_mirror(traits, h.mirror) then wrapper = s"give_${h.site}"
+                // A trait goes in by its counted reference, which a handle lent a pointer has not.
+                elif w.lendable[h.mirror] && has_mirror(traits, h.mirror) then arg = s"counted_${h.mirror}(ctx, ${h.name}).r"
+                elif w.lendable[h.mirror] then arg = s"pass_${h.site}(ctx, ${h.name})"
                 elif has_mirror(traits, h.mirror) then arg = s"cell_${h.mirror}(${h.name}).r"
                 elif b.blocking
                     arg = s"cell_${h.mirror}(${h.name}).r"
@@ -711,7 +780,8 @@ private call_lines(w: *ShimWriter, b: &MirBinding, callee: string, args: Buf[str
                 // hold past the end of the safe region: they are copied, while the thread is still
                 // safe, into a buffer bound before the value's share.
                 if b.result.form is Bytes then put(w, indent + "var owned: Buf[u8] = buf()\n")
-                put(w, indent + "val h = s.r\n")
+                // The receiver is the handle's counted reference, or the pointer it was lent.
+                put(w, indent + (if callee.starts_with("lp.") then "val h = lp\n" else "val h = s.r\n"))
                 target = s"h.$name"
             // A mirror's value is the shim's own local, converted before the call.
             ValueMethod(_) ->
@@ -1008,16 +1078,30 @@ private handle_lines(w: *ShimWriter, m: usize, passed: bool, held: bool, listed:
     put(w, s"\n// The handle `$name`'s object.\nprivate struct Slot_$m\n    word: *u8\n    owner: u64\n")
     put(w, s"\n// Where the handle `$name`'s counted reference is kept.\nprivate struct Cell_$m\n    r: &mirror_$m\n")
     put(w, s"\n// Whether a reference to the handle's Sysl type takes two words, a trait object's.\nprivate const wide_$m() -> bool = sizeof(&mirror_$m) > sizeof(*u8)\n")
-    put(w, s"\nprivate cell_$m(p: *u8) -> *Cell_$m\n    if const wide_$m()\n        val s: *Slot_$m = ptr_cast(p)\n        ptr_cast(s.word)\n    else\n        ptr_cast(p)\n")
+    val lends = w.lendable[m]
+    if lends
+        put(w, s"\n// The handle `$name`'s Sysl value while a callback is lent it for one call: the reference or the\n// pointer Sysl gave, as it was given, and whether it is a pointer. A lent handle's word is one past\n// where this is kept, and is one once the call has returned.\nprivate struct Lent_$m\n    bits: [2]usize\n    pointer: bool\n")
+        put(w, s"\nprivate cell_$m(p: *u8) -> *Cell_$m\n    val s: *Slot_$m = ptr_cast(p)\n    if usize(s.word) % 2usize == 1usize\n        ptr_cast(usize(s.word) - 1usize)\n    else\n        if const wide_$m()\n            ptr_cast(s.word)\n        else\n            ptr_cast(p)\n")
+        put(w, s"\n// Whether the handle is lent a pointer.\nprivate lent_pointer_$m(p: *u8) -> bool\n    val s: *Slot_$m = ptr_cast(p)\n    if usize(s.word) % 2usize == 0usize then return false\n    val c: *Lent_$m = ptr_cast(usize(s.word) - 1usize)\n    c.pointer\n")
+        put(w, s"\n// The pointer a handle lent one holds.\nprivate lent_at_$m[P](p: *u8) -> P\n    val s: *Slot_$m = ptr_cast(p)\n    val at: *P = ptr_cast(usize(s.word) - 1usize)\n    *at\n")
+        put(w, s"\n// A new handle's object lent `v` for one call, which `c`, on the frame of the code calling back, keeps.\nprivate lend_$m[V](ctx: *Context, v: V, ds: **u8, c: *Lent_$m) -> *u8\n    val o = allocate(ctx, ptr_cast(ds[0]))\n    val from: *u8 = ptr_cast(&v)\n    val to: *u8 = ptr_cast(&c.bits)\n    for i in 0..<sizeof(V)\n        to[i] = from[i]\n    if const V::Kind == Kind.Pointer\n        c.pointer = true\n    val s: *Slot_$m = ptr_cast(o)\n    s.word = ptr_cast(usize(c) + 1usize)\n    s.owner = ctx.owner\n    o\n")
+        put(w, s"\n// Ends the loan of a handle lent for a call that is returning: what it held is Sysl's again.\nprivate unlend_$m(p: *u8)\n    val s: *Slot_$m = ptr_cast(p)\n    if usize(s.word) % 2usize == 1usize then s.word = ptr_cast(1usize)\n")
+        put(w, s"\n// The handle's cell, where it holds a counted reference, as Sysl takes it here.\nprivate counted_$m(ctx: *Context, p: *u8) -> *Cell_$m\n    if lent_pointer_$m(p) then stop_in_binding(ctx, \"`$name` was lent by a pointer, and Sysl takes a counted reference here\")\n    cell_$m(p)\n")
+    else put(w, s"\nprivate cell_$m(p: *u8) -> *Cell_$m\n    if const wide_$m()\n        val s: *Slot_$m = ptr_cast(p)\n        ptr_cast(s.word)\n    else\n        ptr_cast(p)\n")
     put(w, s"\nprivate hold_$m[V](ctx: *Context, o: *u8, v: V)\n    val s: *Slot_$m = ptr_cast(o)\n    if const wide_$m()\n        s.word = shim_calloc(1usize, sizeof(Cell_$m))\n        if s.word == null then stop_in_binding(ctx, \"out of memory\")\n    cell_$m(o).r = v\n    s.owner = ctx.owner\n")
-    put(w, s"\nprivate give_back_$m(p: *u8)\n    if const wide_$m()\n        val s: *Slot_$m = ptr_cast(p)\n        if s.word == null then return\n        release(cell_$m(p).r)\n        shim_free(s.word)\n        s.word = null\n    else\n        release(cell_$m(p).r)\n")
+    // A lent handle gives nothing back: closing it empties it.
+    val unlent = if lends then s"    val l: *Slot_$m = ptr_cast(p)\n    if usize(l.word) % 2usize == 1usize\n        if usize(l.word) != 1usize then l.word = null\n        return\n" else ""
+    put(w, s"\nprivate give_back_$m(p: *u8)\n$unlent    if const wide_$m()\n        val s: *Slot_$m = ptr_cast(p)\n        if s.word == null then return\n        release(cell_$m(p).r)\n        shim_free(s.word)\n        s.word = null\n    else\n        release(cell_$m(p).r)\n")
     put(w, s"\n@export(\"${w.mirrors[m].finalizer}\")\nfinalize_$m(p: *u8, heap: *u8) = give_back_$m(p)\n")
     w.mirror_lines.push(MirrorLines(m, start, w.line - 1))
     if !passed then return
     val helpers = w.line + 1
     put(w, s"\nprivate given_$m[P](r: &mirror_$m) -> P\n    if const P::Kind == Kind.Ref\n        r\n    elif const P::Kind == Kind.Pointer\n        &*r\n    else\n        *r\n")
+    // Where Sysl holds the handle, a counted reference: one lent by a pointer has none, and one whose
+    // loan has ended holds nothing.
+    val lent_checks = if lends then s"    if usize(s.word) == 1usize then stop_in_binding(ctx, \"`$name` was lent for a call that has returned\")\n    if lent_pointer_$m(p) then stop_in_binding(ctx, \"`$name` was lent by a pointer, and Sysl takes a counted reference here\")\n" else ""
     if held
-        put(w, s"\nprivate held_$m(ctx: *Context, p: *u8) -> *u8\n    val s: *Slot_$m = ptr_cast(p)\n    if s.owner != ctx.owner && !handle_claim(ctx, p) then stop_in_binding(ctx, \"`$name` belongs to another thread\")\n    if s.word == null then stop_in_binding(ctx, \"`$name` is closed\")\n    p\n")
+        put(w, s"\nprivate held_$m(ctx: *Context, p: *u8) -> *u8\n    val s: *Slot_$m = ptr_cast(p)\n    if s.owner != ctx.owner && !handle_claim(ctx, p) then stop_in_binding(ctx, \"`$name` belongs to another thread\")\n    if s.word == null then stop_in_binding(ctx, \"`$name` is closed\")\n$lent_checks    p\n")
     if listed
         put(w, s"\nprivate given_all_$m[E](s: []&mirror_$m) -> []E\n    if const E::Kind == Kind.Ref\n        s\n    else\n        var b: Buf[E] = buf()\n        for r in s do b.push(given_$m(r))\n        b.into_view()\n")
         put(w, s"\nprivate given_reading_$m[E](s: []&mirror_$m) -> []const E = given_all_$m[E](s)\n")
@@ -1289,6 +1373,7 @@ private construction_arms(w: *ShimWriter, c: &Crossing, v: CrossVariant, args: B
                 arg = if h.taken
                     if has_mirror(traits, h.mirror) then h.name else s"share_${h.site}(${h.name})"
                 elif has_mirror(traits, h.mirror) then s"cell_${h.mirror}(${h.name}).r"
+                elif w.lendable[h.mirror] then s"pass_${h.site}(ctx, ${h.name})"
                 else s"pass_${h.site}(${h.name})"
             given.push(arg)
         put(w, indent + prefix + construction(w, c, v, given) + "\n")
@@ -1561,6 +1646,15 @@ unsaid_answers(output: string, shim: ShimSource, bindings: Buf[MirBinding]) -> B
     var unrounded = false
     var parks = false
     for text in output.split("\n")
+        // A handle's method Sysl refuses to call on a pointer is called on a lent one by no pointer.
+        if text.trim().starts_with("--> ") && text.contains("/avin/shims/shims.sysl:")
+            val line = line_of(text.trim()["--> ".bytes.len..])
+            for c in shim.lent_calls
+                if line >= c.first && line <= c.last then out = add_name(out, s"unlent_${c.mirror}")
+        // A handle Sysl hands a closure by a counted reference it does not let it keep is lent.
+        lent_parameter(text) match
+            Some(name) -> out = add_name(out, name)
+            None -> ()
         // The place of an error that left another type argument unsaid names its binding.
         if stalled && text.trim().starts_with("--> ") && text.contains("/avin/shims/shims.sysl:")
             stalled = false
@@ -1616,6 +1710,28 @@ unsaid_answers(output: string, shim: ShimSource, bindings: Buf[MirBinding]) -> B
         if rest.len < 2 then continue
         out = add_name(out, rest[0])
     out
+
+/** The callback's handle parameter, `lend_<i>_<k>_<j>`, that Sysl's diagnostic `message` says its
+ * closure keeps although the closure's type lets it only borrow it: `… keeps its parameter 'q0' (it is
+ * passed to 'call_1_0', which keeps it) …`. */
+lent_parameter(message: string) -> Option[string]
+    val marker = "keeps its parameter 'q"
+    val at = message.split(marker)
+    if at.len != 2 || !message.contains("a closure borrows what it is handed") then return None
+    val j = leading(at[1], false)
+    val called = at[1].split("call_")
+    if j == "" || called.len < 2 then return None
+    val site = leading(called[1], true)
+    if !site.contains("_") then return None
+    Some(s"lend_${site}_$j")
+
+// The digits `text` starts with, and the underscores among them where `underscores` says so.
+private leading(text: string, underscores: bool) -> string
+    var n = 0usize
+    for b in text.bytes
+        if !(b >= u8('0') && b <= u8('9')) && !(underscores && b == u8('_')) then break
+        n += 1
+    text[0..<n]
 
 /** Whether Sysl's diagnostic `message` refuses a real given as it is to a parameter of one other
  * type, `'x' of 'f' is f32, but real was given`; a real inside an option or a collection is not

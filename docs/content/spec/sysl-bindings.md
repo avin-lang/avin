@@ -879,6 +879,33 @@ runEvery(ms: long, @threaded tick: () -> bool)
   error: the Sysl binding `wrongParameter` does not match `avintest.callbacks.apply`: the function's parameter 1 is string, but Sysl calls it with int
   ```
 
+- **A handle Sysl only lends the callback is lent for the call.** A parameter Sysl gives by a
+  pointer, `*Sheet` or `*Pen`, or by a counted reference it does not let the closure keep, as a
+  trait's `&Shape` without `@keeps`, is a handle whose object holds what Sysl gave, for that call.
+  Inside the call it is every other handle, owner-checked: its methods run, and it goes back into
+  Sysl as a pointer or a copy where a struct's parameter takes one, and as its counted reference
+  where it was lent one. Lent a pointer, it has no counted reference, so a method taking `&self`, or
+  a parameter taking a counted reference, stops the program at the call; so does any trait handle
+  lent a pointer, which goes into Sysl only by a counted reference:
+
+  ```text
+  avin: trap: `Sheet` was lent by a pointer, and its method `seen` takes a counted reference at main.avin:17:13
+  avin: trap: `Sheet` was lent by a pointer, and Sysl takes a counted reference here at main.avin:20:13
+  ```
+
+  When the call returns the loan ends, before Sysl's frame goes, and the handle holds nothing: kept
+  past the call, its next use stops the program at the place of that use:
+
+  ```text
+  avin: trap: `Sheet` was lent for a call that has returned at main.avin:18:3
+  ```
+
+  Several parameters are lent at once, each call lends afresh, and calls nest: what an outer call
+  lent stays lent through the inner ones. Closing a lent handle, or collecting it, gives nothing
+  back. A parameter the closure's type marks `@keeps`, and a struct's counted reference, which Sysl
+  lets a closure keep, is a counted handle like a binding's result, valid after the call; a `shared`
+  handle is always one.
+
 - **A callback's integer answer goes into whatever integer the closure answers**, converted with
   the same check. Avin has no unsigned integers, so a Sysl closure answering a `u32`, a `u64` or a
   `usize` takes an Avin function answering a `long` (or an `int`), and one answering an `i8` takes
