@@ -16904,7 +16904,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `pathLen` parameter (no caller yet); a separate `issueCa` function (`isCa` is one flag on both).
   Review with the user: two new `X509Error` cases break an exhaustive `match` on it.
 
-- Proposed 2026-12-16 (built on branch `derive-type-data`; [values of the
+- Settled on the user's delegation 2026-12-16 (built on branch `derive-type-data`; [values of the
   type](/spec/declarations/#values-of-the-type-static-lazy-val)): **an impl or a derive template keeps a
   value computed once for each type it is for with `static lazy val name = expr`.** A generic impl keeps
   one for each list of its type arguments (`Box[int]`, `Box[string]` and `Box[Box[int]]` each their
