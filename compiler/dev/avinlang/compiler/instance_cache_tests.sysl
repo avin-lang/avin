@@ -1095,6 +1095,79 @@ reused_real_constants_after_new_function()
     val after = "first() -> (Option[real], P) = (Some(9.5), P(8.5, 0.25))\n\n" + RealShapes + "\nmain()\n    println(first())\n" + RealShapesMain
     rebuild_prints(before, PlainGeo, PlainExtra, after, PlainGeo, PlainExtra, "<program>.pair", "(Some(9.5), P(8.5, 0.25))\n" + RealShapesOut)
 
+// The storage a `static lazy val` keeps for each type is a module-level value no source declares,
+// named in the text of the instance reading it. It used to be named by its place among the values
+// the build had made so far, which the instance's key does not cover, so a build that made them in
+// another order reused a text naming a value it no longer defined, or another type's. A plain
+// impl's values are made in the order the impls are declared, a generic impl's as its instances are
+// asked for, so each test below makes one first that the earlier build did not.
+
+private const Statics: string = "trait Describe\n    static describe() -> string\n\ndata Point(x: int)\n\nimpl Describe for Point\n    static lazy val text: string = \"point\"\n    static describe() -> string = text\n\nimpl Describe for int\n    static lazy val text: string = \"int\"\n    static describe() -> string = text\n\ndata Box[A](value: A)\n\nimpl[A: Describe] Describe for Box[A]\n    static lazy val text: string = \"box of \" + A.describe()\n    static describe() -> string = text\n"
+
+private const StaticsGeo: string = "module geo\n\n" + Statics + "\nboth() -> string = Box[int].describe()\n"
+
+/** `Statics` with an impl for `string` declared ahead of the others. */
+private const StringFirst: string = "impl Describe for string\n    static lazy val text: string = \"string\"\n    static describe() -> string = text\n\ndata Point"
+
+@test("a plain impl's `static lazy val` declared ahead of the others leaves each of theirs its own value, with a clean build's text")
+static_lazy_val_declared_ahead()
+    val before = Statics + "\nmain()\n    println(Point.describe())\n    println(int.describe())\n"
+    val after = edited(Statics, "data Point", StringFirst) + "\nmain()\n    println(string.describe())\n    println(Point.describe())\n    println(int.describe())\n"
+    rebuild_prints(before, PlainGeo, PlainExtra, after, PlainGeo, PlainExtra, "", "string\npoint\nint\n")
+
+@test("a generic impl's `static lazy val`s at two type arguments read in the other order each keep their own value")
+static_lazy_vals_read_in_the_other_order()
+    val before = Statics + "\nmain()\n    println(Box[Point].describe())\n    println(Box[int].describe())\n"
+    val after = Statics + "\nmain()\n    println(Box[int].describe())\n    println(Box[Point].describe())\n"
+    rebuild_prints(before, PlainGeo, PlainExtra, after, PlainGeo, PlainExtra, "", "box of int\nbox of point\n")
+
+@test("a generic impl's `static lazy val` at a new type argument, read first, leaves the other instance's value its own")
+static_lazy_val_new_instance_first()
+    val before = Statics + "\nmain()\n    println(Box[int].describe())\n"
+    val after = Statics + "\nmain()\n    println(Box[Point].describe())\n    println(Box[int].describe())\n"
+    rebuild_prints(before, PlainGeo, PlainExtra, after, PlainGeo, PlainExtra, "", "box of point\nbox of int\n")
+
+@test("a `static lazy val` removed from the build leaves the ones still read their own values")
+static_lazy_val_removed()
+    val before = Statics + "\nmain()\n    println(Box[Point].describe())\n    println(Box[int].describe())\n"
+    val after = Statics + "\nmain()\n    println(Box[int].describe())\n"
+    rebuild_prints(before, PlainGeo, PlainExtra, after, PlainGeo, PlainExtra, "", "box of int\n")
+
+@test("the module defining `static lazy val`s edited to make a new one first, the module using them unchanged")
+static_lazy_vals_defining_module_edited()
+    val main = "import geo.both\n\nmain()\n    println(both())\n"
+    val ahead = edited(StaticsGeo, "both() -> string = Box[int].describe()", "both() -> string = Box[Point].describe() + \", \" + Box[int].describe()")
+    rebuild_prints(main, StaticsGeo, PlainExtra, main, ahead, PlainExtra, "", "box of point, box of int\n")
+
+@test("the module using another's `static lazy val`s edited to read a new one first, the defining module unchanged")
+static_lazy_vals_using_module_edited()
+    val before = "import geo.{Describe, Point, Box}\n\nmain()\n    println(Box[int].describe())\n"
+    val after = "import geo.{Describe, Point, Box}\n\nmain()\n    println(Box[Point].describe())\n    println(Box[int].describe())\n"
+    rebuild_prints(before, StaticsGeo, PlainExtra, after, StaticsGeo, PlainExtra, "", "box of point\nbox of int\n")
+
+private const DerivedStatics: string = "trait Tagged\n    static tag() -> string\n\nderive Tagged for T\n    static lazy val made: string = T.shape().name\n    static tag() -> string = made\n\ndata P(x: int) derives Tagged\n\ndata Q(y: int) derives Tagged\n\ndata G[A](a: A) derives Tagged\n"
+
+@test("a derive template's `static lazy val` for a type declared ahead leaves each other type's value its own")
+derived_static_lazy_val_declared_ahead()
+    val before = DerivedStatics + "\nmain()\n    println(P.tag())\n    println(Q.tag())\n"
+    val after = edited(DerivedStatics, "data P(", "data R(z: int) derives Tagged\n\ndata P(") + "\nmain()\n    println(R.tag())\n    println(P.tag())\n    println(Q.tag())\n"
+    rebuild_prints(before, PlainGeo, PlainExtra, after, PlainGeo, PlainExtra, "", "R\nP\nQ\n")
+
+@test("a derive template's `static lazy val` for a generic type at a new type argument, read first, leaves the other's value its own")
+derived_static_lazy_val_new_instance_first()
+    val before = DerivedStatics + "\nmain()\n    println(G[P].tag())\n    println(P.tag())\n"
+    val after = DerivedStatics + "\nmain()\n    println(G[Q].tag())\n    println(G[P].tag())\n    println(P.tag())\n"
+    rebuild_prints(before, PlainGeo, PlainExtra, after, PlainGeo, PlainExtra, "", "G\nG\nP\n")
+
+private const UnionStatics: string = "trait Pick\n    static pick() -> Option[string]\n    static tally() -> Option[int]\n\nimpl Pick for int\n    static lazy val picked: Option[string] = Some(\"int\")\n    static lazy val counted: Option[int] = Some(1)\n    static pick() -> Option[string] = picked\n    static tally() -> Option[int] = counted\n\nimpl Pick for string\n    static lazy val picked: Option[string] = Some(\"string\")\n    static lazy val counted: Option[int] = None\n    static pick() -> Option[string] = picked\n    static tally() -> Option[int] = counted\n"
+
+@test("`static lazy val`s holding unions, with their reference words, keep their own values after one is declared ahead of them")
+union_static_lazy_vals_after_one_declared_ahead()
+    val before = UnionStatics + "\nmain()\n    println(int.pick())\n    println(int.tally())\n    println(string.pick())\n    println(string.tally())\n"
+    val long = "impl Pick for long\n    static lazy val picked: Option[string] = Some(\"long\")\n    static lazy val counted: Option[int] = Some(8)\n    static pick() -> Option[string] = picked\n    static tally() -> Option[int] = counted\n\nimpl Pick for int\n"
+    val after = edited(UnionStatics, "impl Pick for int\n", long) + "\nmain()\n    println(long.tally())\n    println(string.tally())\n    println(string.pick())\n    println(int.tally())\n    println(int.pick())\n"
+    rebuild_prints(before, PlainGeo, PlainExtra, after, PlainGeo, PlainExtra, "", "Some(8)\nNone\nSome(string)\nSome(1)\nSome(int)\n")
+
 // A trap site the compiler made in a function is one site however many places it is asked for at,
 // so it is reported where the function is declared, whichever place asked for it first.
 @test("lines added above derived data types leave their compiler-made trap sites where a clean build puts them")
