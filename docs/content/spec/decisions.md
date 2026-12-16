@@ -16601,6 +16601,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   size fell from about 18 ms to 8 ms (best). Until gc fixes the chain case the default is 1
   (`DefaultMarkers` in `runtime/avin/rt/heap.sysl`); a program whose heap is wide opts in with
   `AVIN_GC_MARKERS`.
+  Restored 2026-12-16 (branch `gc-061`): gc 0.6.1 marks a chain no more than 1.2-1.3 times slower
+  in parallel than alone, so the default is eight again (`DefaultMarkers`), held to the processors.
 - Proposed 2026-12-13 (branch `stdin-fairness`): **threads reading standard input at once share it
   as the lock decides, and no share is promised to a reader of an input that ends within a few
   milliseconds** ([system library](/spec/system-library/#standard-input),
