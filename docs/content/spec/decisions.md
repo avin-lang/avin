@@ -1131,9 +1131,10 @@ Settled by the user on 2026-11-04:
   inference and trailing blocks as for any call (`Future(fetch(url))`, `Future` + block). Type
   arguments written at the call are the chosen candidate's: the class's or data type's for the
   constructor, the method's for an `apply`. An `apply` with the constructor's parameter types, up to
-  type parameter names, is an error at its declaration. A name with no constructor in call position
-  (a data type with no variant of its name, an abstract class, a plain object) calls its `apply`
-  alone, and the library's `List`, `Set` and `Map` companions take their elements that way:
+  type parameter names, is an error at its declaration (beside a private constructor it is the
+  smart constructor, as the Proposed entry of 2026-12-16 on branch `ctor-apply` says). A name with
+  no constructor in call position (a data type with no variant of its name, an abstract class, a
+  plain object) calls its `apply` alone, and the library's `List`, `Set` and `Map` companions take their elements that way:
   `List(1, 2, 3)`, `Set(…)`, `Map((k, v), …)`. Where a function type is expected, the name is the
   constructor or `apply` that type chooses, as for an overloaded function value; elsewhere the bare
   name stays the object. This amends the earlier rule that the name in call position is only the
@@ -17228,6 +17229,32 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   that static members belong to traits, and one a companion's one-line member already gives); a
   separate `@sysl` form or annotation argument for associated functions (the path says it, as Sysl
   code importing the type would write it).
+
+- Proposed 2026-12-16 (branch `ctor-apply`; [a companion's `apply`](/spec/declarations/#a-companions-apply)):
+  **a private constructor may sit beside a companion `apply` of its own parameter types: the smart
+  constructor.** `class Rational private (n: int, d: int)` with `object Rational` declaring
+  `apply(n: int, d: int)`, which reduces and then makes one. Outside the class's module the
+  constructor is not callable, so `Rational(a, b)` (and the name as a function value) is the
+  `apply`; inside the module, the class and its companion included, `Rational(a, b)` is the
+  constructor and `Rational.apply(a, b)` the `apply`. Both spellings already existed: the name in
+  call position has always been the constructor where it is callable, and `Name.apply(…)` always
+  chooses among the `apply` methods alone; the rule only stops refusing the declaration when the
+  constructor is private. The clash stays an error beside a public constructor or a data type's
+  variant, where every caller sees both, and its message now names the remedy (``make the
+  constructor private, `class Meter private (…)`, so that `Meter(arguments)` is the constructor in
+  module `m` and `apply` outside it``; for a variant, other parameter types or a class).
+  *Why*: a private raw constructor behind a public validating factory of the same shape is the
+  everyday way to keep an invariant (a reduced fraction, a sorted pair, a checked range), and
+  `avin.math.Rational` needed it: the workaround was a dummy third constructor parameter. The
+  ambiguity the clash rule prevents only exists where one caller sees both candidates.
+  *Alternatives weighed*: `apply` winning everywhere, with the raw constructor reached by a new
+  spelling such as `new Rational(…)` (one more form, for a call only the module makes); `apply`
+  winning inside the class and its companion too, except inside `apply` itself (the meaning of
+  `Rational(…)` would change between a method and the companion's other members of one module);
+  preferring the constructor everywhere a call is ambiguous (silently skips the validation outside
+  the module once the constructor is made public). **Review with the user**: one name, `Rational(…)`,
+  means the constructor in the class's module and the `apply` everywhere else, which a reader of the
+  module must keep in mind; tests in `tests/programs/run/private_constructor_apply`.
 
 ## Open
 
