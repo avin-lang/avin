@@ -20839,7 +20839,8 @@ private compound_assign(c: *Checker, e: &Expr, target: &Expr, spelling: string, 
             else result = assign_place(c, e, place, op, value, false, op_span)
         else
             val name = spelling[0..<spelling.bytes.len - 1]
-            if language_operator(name) || groups_right(name)
+            // `x |>= f` pipes as `|>` does: `x = f(x)`.
+            if (language_operator(name) && name != "|>") || groups_right(name)
                 c.note(unit, op_span, s"`${type_name(current.ty)}` has no method `$spelling`, and `$name` is not a method that `$spelling` can assign through")
                 check_ignored(c, value)
             else
@@ -21727,9 +21728,15 @@ private prefix_method_call(c: *Checker, at: Span, op: UnaryOp, x: &TExpr, wanted
 private binary_expr(c: *Checker, e: &Expr, op: BinaryOp, left: &Expr, right: &Expr, op_span: Span, wanted: Option[&Type]) -> &TExpr
     if op is And || op is Or then return check_condition(c, e).expr
     val expected = operand_hint(c, wanted)
+    // A result type still partly unknown says nothing of an operand's: an operator method may yield
+    // another type than its receiver's, and the operand checked against it would settle the unknown
+    // wrongly, as `inc >> (double >> show)` would make `double >> show` yield an `int`.
+    var operand_expected = expected
+    if expected is Some(t)
+        if has_unknowns(zonk(c, t)) then operand_expected = None
     // A real literal waits for the other operand too, unless that is a literal: `1 + 0.5` is a real.
     if (is_literal(left) && !is_literal(right)) || (is_real_literal(left) && !is_number_literal(right))
-        val r = refined_operand(c, check_expr(c, right, expected))
+        val r = refined_operand(c, check_expr(c, right, operand_expected))
         val l = check_expr(c, left, Some(r.ty))
         // A literal that became a value of a type with a method of the operator's name calls it.
         if operator_method(c, op, l.ty) then return operator_method_call(c, e.span, op_span, left, l, binary_spelling(op), checked_slot(c, r), expected)
@@ -21739,7 +21746,7 @@ private binary_expr(c: *Checker, e: &Expr, op: BinaryOp, left: &Expr, right: &Ex
             val receiver = if same_type(as_type, zonk(c, l.ty)) then l else check_expr(c, left, Some(as_type))
             return operator_method_call(c, e.span, op_span, left, receiver, binary_spelling(op), checked_slot(c, r), expected)
         return operate(c, e.span, op_span, op, binary_spelling(op), l, r)
-    val l = refined_operand(c, check_expr(c, left, expected))
+    val l = refined_operand(c, check_expr(c, left, operand_expected))
     if operator_method(c, op, l.ty)
         // An integer argument of a method on a type that takes integers is converted to that type,
         // as an operand of the core trait's operator is, unless an overload takes an integer itself.
@@ -25852,6 +25859,7 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
 // `a m b` is the call `a.m(b)`. It names a method of `a`'s type: a field holding a function and a
 // function `m` of two parameters are not called infix.
 private infix_call(c: *Checker, at: Span, target: &Expr, name: string, name_span: Span, arg: &Expr, expected: Option[&Type]) -> &TExpr
+    if name == "|>" then return pipe_call(c, at, target, arg, expected)
     var args: Buf[Argument] = buf()
     args.push(Argument(arg.span, None, arg, false))
     var callee_span = target.span.to(name_span)
@@ -25896,6 +25904,38 @@ private infix_call(c: *Checker, at: Span, target: &Expr, name: string, name_span
             c.checked_slots.push(evaluated)
     val callee = Expr(callee_span, Member(receiver, name))
     member_call(c, at, callee, name_span, receiver, name, args, None, expected, true)
+
+// `x |> f`, the pipe, is the call `f(x)` with `x` evaluated first, so whatever `f(x)` may call, `f`
+// may be: a function by its name, generic or overloaded, a method value, a lambda, a variant, any
+// value that is a function. The value is checked first, and a lambda or a `match` function on the
+// right takes it as its parameter, so `n |> (k -> k + 1)` needs no type written.
+private pipe_call(c: *Checker, at: Span, value: &Expr, function: &Expr, expected: Option[&Type]) -> &TExpr
+    val v = check_expr(c, value, None)
+    if *zonk(c, v.ty) is ErrorType
+        check_ignored(c, function)
+        return TExpr(at, ErrorType, UnitConst)
+    var setup: Option[&TExpr] = None
+    var passed = v
+    if !(v.kind is Local(_) || v.kind is Param(_) || v.kind is IntConst(_) || v.kind is BoolConst(_) || v.kind is CharConst(_) || v.kind is RealConst(_) || v.kind is StrConst(_))
+        val held = hidden_local(c, v.ty)
+        setup = Some(TExpr(value.span, Unit, Let(held, v)))
+        passed = TExpr(value.span, v.ty, Local(held))
+    var callee = function
+    if function.kind is Lambda(_, _) || function.kind is MatchFunction(_)
+        var params: Buf[&Type] = buf()
+        params.push(v.ty)
+        val f = check_expr(c, function, Some(Function(params, fresh_var(c), false)))
+        callee = Expr(function.span, Checked(c.checked_slots.len()))
+        c.checked_slots.push(f)
+    var args: Buf[Argument] = buf()
+    args.push(Argument(value.span, None, Expr(value.span, Checked(c.checked_slots.len())), false))
+    c.checked_slots.push(passed)
+    val call = call_expr(c, at, callee, args, expected)
+    if setup is None then return call
+    var items: Buf[&TExpr] = buf()
+    items.push(setup.unwrap())
+    items.push(call)
+    TExpr(at, call.ty, Block(items))
 
 // The right operand of an operator some companion declares by name, checked as the delayed
 // expression it is passed as: a lambda of no parameters, yielding `hint` where one is given.

@@ -825,8 +825,13 @@ reference to a function, a method value (of a method declared with a parameter l
 with an empty list `()` only where a function type is expected; a
 [parameterless method](/spec/declarations/#parameterless-methods) has none, and `() -> x.head` is the
 function that reads one), and a value of a type naming a function type, a sequence or a map among
-them. A type's own method of the same name and parameter types is found first.
-`identity`, in the prelude, is the function that gives back its argument, for passing where a
+them. A type's own method of the same name and parameter types is found first. `f >> g` is
+`f.andThen(g)` and `f << g` is `f.compose(g)`, methods of the same functions named by the shifts,
+which on any type but the integers and bytes are free names
+([methods named by symbols](/spec/operators-and-control-flow/#methods-named-by-symbols)): they bind
+as `*` does and group to the left, so `f >> g >> h` runs `f`, `g`, `h` in turn and `h << g << f` is
+the same function. Applying a function is the language's [pipe](/spec/operators-and-control-flow/#the-pipe),
+`x |> f`. `identity`, in the prelude, is the function that gives back its argument, for passing where a
 function is asked for and nothing should change.
 
 ```text
@@ -834,6 +839,8 @@ val inc = (x: int) -> x + 1
 inc.andThen(x -> x * 2)(3)              // 8
 inc.compose((x: int) -> x * 2)(3)       // 7
 ((a: int, b: int) -> a + b).tupled()((2, 3))   // 5
+(inc >> (x -> x * 2))(3)                // 8
+(inc << ((x: int) -> x * 2))(3)         // 7
 [1, 2, 3].andThen(n -> n * 10)(0)       // 10: a sequence is a function of its index
 [[1], [2, 3]].flatMap(identity)         // [1, 2, 3]
 ```

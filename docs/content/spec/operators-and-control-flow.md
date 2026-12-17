@@ -156,7 +156,7 @@ class Bag(val items: Vector[int])
 named by a symbol. Some of the language's own operators are not method names: declaring a method
 named `==` is an error that says to implement `Eq`. The reserved spellings are the wrapping and
 saturating `+%` `-%` `*%` `+|` `-|` `*|`, `&&` `||`, `==` `!=` `===` `!==`, `::`, `=` `:=`
-`:` `?` `->` `=>`, and each yielding compound form such as `+:=` and `<<:=`. Every other run is
+`:` `?` `->` `=>`, the [pipe](#the-pipe) `|>`, and each yielding compound form such as `+:=` and `<<:=`. Every other run is
 free, `++`, `--` and the plain compound spellings `+=` and `-=` among them.
 
 `&`, `^`, `|`, `~` between two operands, and the shifts `<<`, `>>` and `>>>`, are free too, on every type
@@ -293,7 +293,7 @@ single `#` is no operator. The levels, tightest first:
 | Additive | `+` `-` `+%` `-%` `+\|` `-\|` | `+` `-`: `++`, `+:`, `--` |
 | Bitwise and | `&` | `&`: `&&&` |
 | Bitwise exclusive or | `^` | `^`: `^^` |
-| Bitwise or | `\|` | `\|`: `\|>` |
+| Bitwise or | `\|`, the pipe `\|>` | `\|`: `\|?`, `\|+\|` |
 | Cons | `::` | `:`: `:+`, `:::`, `#::` |
 | Range | `..` `..<` | |
 | Named calls | `a max b` | |
@@ -337,11 +337,11 @@ class Column(val name: string)
 
 class Rows(val sql: string)
   @precedence("||")
-  |>(c: Cond) -> Rows = Rows(s"$sql WHERE ${c.sql}")
+  |?(c: Cond) -> Rows = Rows(s"$sql WHERE ${c.sql}")
 
 val p = a ~ b <|> c ~ d             // (a ~ b) <|> (c ~ d), where `<|>` would bind as `<` does
 val big = two ^^ three ^^ two       // two ^^ (three ^^ two)
-val adults = people |> age >= 18    // people |> (age >= 18)
+val adults = people |? age >= 18    // people |? (age >= 18)
 ```
 
 The level is one row of the table, named by any operator of it: `"~"` for the tightest symbol
@@ -416,6 +416,40 @@ always been; where `op` is a symbol method, or `&`, `^`, `|`, `<<`, `>>`, `>>>` 
 value or an element `xs(i)`, and its object and indices are evaluated once. A right-grouping name
 has no compound form, and the yielding forms (`+:=`) belong to the language's operators alone. A
 multiple assignment uses only the language's compound forms.
+
+### The pipe
+
+`x |> f` is the call `f(x)`: the value on the left is given to the function on the right, so a
+chain of steps reads in the order they run. Whatever `f(x)` may call, `f` may be: a function named,
+generic or overloaded (the value's type chooses, as an argument's does), one with defaults for its
+other parameters, a method value, a variant, a lambda, a `match` function, any expression yielding a
+function, and a value of a type that is a function, a sequence or a map among them. A lambda or a
+`match` function written there takes the value as its parameter, so its parameter's type comes from
+the value. A `_` in the right operand makes that operand a [placeholder
+lambda](/spec/types/#placeholder-lambdas) of its own, so `x |> _ * 2` is `x |> (n -> n * 2)` and
+`x |> f(1, _)` is `x |> (n -> f(1, n))`; a `_` on the left belongs to the expression around the
+pipe, as it does through any operator, so `xs.map(_ |> f |> g)` is `xs.map(x -> g(f(x)))`. The value
+is evaluated before the function, each once.
+
+```text
+val label = 5 |> double |> addOne |> show    // show(addOne(double(5)))
+val squared = 5 |> (n -> n * n)
+val sorted = [3, 1, 2]
+  |> (xs -> xs.sorted)
+  |> (xs -> xs.map(double))
+var n = 5
+n |>= double                                 // n = double(n)
+```
+
+`|>` binds as `|` does and groups to the left: below arithmetic, the shifts and function composition
+(`f >> g`, [function types](/spec/types/#function-types)), above `::`, ranges, comparisons and the
+logical operators. So `1 + 2 |> f` is `f(1 + 2)`, `x |> f >> g` is `x |> (f >> g)`, `x |> f == y`
+compares `f(x)` with `y`, and `x |> f |> g` is `g(f(x))`. A step that does arithmetic is written as a
+lambda, since `x |> f + 1` reads `x |> (f + 1)`. A line may begin with `|>`, continuing the
+expression above it. `x |>= f` is `x = f(x)`, on any target `x op= y` takes.
+
+`|>` is the language's on every type: no method may be named `|>`, and none declares its level
+([a declared precedence](#a-declared-precedence)), so every program reads a pipe alike.
 
 ### Continuation lines
 

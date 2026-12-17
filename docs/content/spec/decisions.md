@@ -17348,6 +17348,44 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   thing a writer loses is an override that would be unsound anyway). Review with the user: a
   method's dispatch now follows from its signature, which a reader sees only in the error an
   override gets.
+- **Proposed** (branch `compose`, 2026-12-16): **function composition is `f >> g` and `f << g`,
+  library methods of every one-parameter function, and the pipe `x |> f` is the language's**
+  ([function types](/spec/types/#function-types), [the pipe](/spec/operators-and-control-flow/#the-pipe)).
+  - **`f >> g` runs `f` then `g`; `f << g` runs `g` then `f`**, the same functions as `andThen`
+    and `compose`, declared beside them in `impl[A, B] (A) -> B` (`library/avin/function.avin`).
+    The shifts are already free method names on every type but the integers and bytes, so a
+    function's `>>` never meets an integer's: `1 << 4` and `x >> 2` stay the machine's shifts, and
+    no compiler change was needed. They bind at the shifts' level, `*`'s, and group to the left;
+    composition is associative, so left grouping changes nothing a program can see, and `*`'s level
+    puts a chain of compositions inside any pipe or comparison around it. `compose` already existed
+    as the named method, so nothing new was named.
+  - **`x |> f` is the call `f(x)`, with `x` evaluated first**, a language operator rather than a
+    library method: a method has a receiver, and the left operand is any value at all, which only
+    `impl[T] T` could reach, and the checker refuses impls on unbounded type parameters
+    (`clamp`'s entry). Checked as the call `f(x)`, the right operand is anything `f(x)` can call: a
+    generic or overloaded function (the value's type chooses), defaults, method values, variants and
+    every value that is a function. A lambda or `match` function there is checked expecting a
+    function of the value's type, so its parameter needs no type, and a `_` in the right operand
+    makes it a placeholder lambda of its own (`x |> _ * 2`). It keeps `|`'s level, the one its first
+    character gave it as a symbol method: below arithmetic, shifts and composition, above
+    comparisons, so `x |> f |> g`, `1 + 2 |> f` and `x |> f == y` all read as written. `x |>= f` is
+    `x = f(x)`, through the existing rule that `x op= y` is `x = x op y`.
+  - **`|>` names no method**, and so declares no level: the pipe reads alike in every program. It
+    was a free symbol until now, used only by tests and the declared-precedence chapter's example,
+    which now use `|?`. A program with a method `|>` must rename it.
+  - A bug met on the way and fixed: an operator method's operands were checked against the
+    expression's expected type even when that type held unknowns, so `inc >> (double >> show)`
+    settled the inner composition's result as `int` and failed. A partly unknown expected type is
+    no longer passed to an operand.
+  - *Rejected:* `>>>` / `<<<` for composition (`>>>` is the integers' logical shift); `.` or `∘`
+    (`.` is member access; `∘` is no operator character and hard to type); `|>` as the free symbol
+    it was, with the pipe as its meaning only where the left type has no method `|>` (a type's own
+    `|>` or a library's `@precedence` on it would change what every pipe in a program means);
+    `|>` at `||`'s level, below comparisons (then `x |> f == y` would compare the function, and the
+    common `xs |> sum > 10` would need parentheses); a `pipe` or `let` method on every value (needs
+    `impl[T] T`, and reads worse than an operator); `<|` for backward application (`f(x)` already
+    says it); `|>` grouping right (a pipe chain is read left to right).
+  - **Review with the user:** the spellings, `|>`'s level, and reserving `|>` from methods.
 
 ## Open
 
