@@ -126,6 +126,61 @@ private transcript(script: string) -> string
     _ = remove_dir_all(dir)
     said
 
+// A session fed `script` as piped input is, with `echo` or not: what it wrote to standard output, then
+// a line `--` and what it wrote to standard error, then a line `status N` as `avin repl` would exit.
+private piped_session(script: string, echo: bool) -> string
+    val tc = repository_toolchain()
+    val dir = make_temp_dir("avin-repl-test").unwrap()
+    var s = repl_session(tc, dir).unwrap()
+    var said = ""
+    var noted = ""
+    val say: &Fn(string) -> unit = text -> said = said + text
+    val note: &Fn(string) -> unit = text -> noted = noted + text + "\n"
+    val held: Buf[string] = buf()
+    var going = true
+    for line in script.lines()
+        if going then going = repl_feed(&s, line, held, echo, say, note)
+    repl_feed_end(&s, held, echo, say, note)
+    val status = if s.failed > 0 then 1 else 0
+    _ = remove_dir_all(s.scratch)
+    _ = remove_dir_all(build_cache(tc.builds, s.file))
+    _ = remove_dir_all(parent(parent(s.file).unwrap()).unwrap())
+    _ = remove_dir_all(dir)
+    s"${said}--\n${noted}status $status\n"
+
+@test("echo writes a transcript: the prompt and the input as read, then its result as the terminal shows it")
+session_echo_transcript()
+    val said = piped_session("val x = 40\nx + 2\ntwice(n: int) -> int\n  n * 2\n\ntwice(x)\n", true)
+    assert_eq(said, "avin> val x = 40\nx: int = 40\navin> x + 2\nres0: int = 42\navin> twice(n: int) -> int\n    |   n * 2\n    | \ntwice(n: int) -> int\navin> twice(x)\nres1: int = 80\n--\nstatus 0\n")
+
+@test("echo shows an error in place on standard output, goes on, and the status is 1")
+session_echo_error()
+    val said = piped_session("1 + 1\nundefinedName\n2 + 2\n", true)
+    assert(said.starts_with("avin> 1 + 1\nres0: int = 2\navin> undefinedName\nerror: "), said)
+    assert(said.ends_with("\navin> 2 + 2\nres1: int = 4\n--\nstatus 1\n"), said)
+    // A trap is in place too.
+    val trapped = piped_session("val zero = 0\n1 / zero\n3\n", true)
+    assert(trapped.contains("avin> 1 / zero\navin: trap: division by zero"), trapped)
+    assert(trapped.ends_with("avin> 3\nres0: int = 3\n--\nstatus 1\n"), trapped)
+
+@test("echo shows empty lines and comment lines as typed, ends a block at its empty line, and enters an input the end leaves unfinished")
+session_echo_blank_and_end()
+    val said = piped_session("\n// a note\n1\n\nif true\n  2\n", true)
+    assert(said.starts_with("avin> \navin> // a note\navin> 1\nres0: int = 1\navin> \navin> if true\n    |   2\n"), said)
+    assert(said.ends_with("--\nstatus 0\n"), said)
+    assert(said.ends_with("avin> if true\n    |   2\n--\nstatus 0\n"), said)
+    // A function left open at the end of the input is entered there.
+    assert_eq(piped_session("f(n: int) -> int\n  n + 1", true), "avin> f(n: int) -> int\n    |   n + 1\nf(n: int) -> int\n--\nstatus 0\n")
+    // A command is echoed, and `:quit` ends the transcript there.
+    assert_eq(piped_session(":quit\n1\n", true), "avin> :quit\n--\nstatus 0\n")
+
+@test("without echo piped input has no prompts and failures go to standard error")
+session_piped_without_echo()
+    assert_eq(piped_session("1 + 1\nundefinedName\n", false).starts_with("res0: int = 2\n--\nerror: "), true)
+    assert(piped_session("1 + 1\nundefinedName\n", false).ends_with("status 1\n"))
+    // A comment line is no input, so it neither shows nor fails.
+    assert_eq(piped_session("// only a note\n1\n", false), "res0: int = 1\n--\nstatus 0\n")
+
 @test("an expression's value is shown with its type and kept as the next resN; a val by its name; a unit one shows nothing")
 session_values()
     val said = transcript("1 + 2\nval x = 40\nx + res0\n\"hi\"\nprintln(\"out\")\n()\ndouble(n: int) = n * 2\ndouble(x)\n[1, 2, 3]\nSome(3)\n'é'\n\"世界\"\nvar v = -2147483648\nv\nres7.charCount\n")

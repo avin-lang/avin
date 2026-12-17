@@ -134,11 +134,15 @@ struct ReplSession
 
 /** `avin repl [<program>]`. */
 repl_command(here: string, args: []const string, tc: Option[Toolchain], say: string -> unit, note: string -> unit) -> int
-    if args.len > 3
+    var echo = false
+    var operands: Buf[string] = buf()
+    for i in 2..<args.len
+        if args[i] == "--echo" then echo = true else operands.push(args[i])
+    if operands.len() > 1
         note(Usage)
         return 2
-    val dir = if args.len == 3 then args[2] else here
-    if args.len == 3 && args[2].starts_with("-")
+    val dir = if operands.len() == 1 then operands[0] else here
+    if operands.len() == 1 && operands[0].starts_with("-")
         note(Usage)
         return 2
     val toolchain = tc match
@@ -170,7 +174,7 @@ repl_command(here: string, args: []const string, tc: Option[Toolchain], say: str
     // A session builds each input with this compiler: a build handed on to a new compiler would start
     // `avin repl` over, and lose the input still to be read.
     stop_link_handoff()
-    repl_terminal(&session, note)
+    repl_terminal(&session, echo, note)
 
 /** A new session for the program at `dir`: the package `dir` is in, or the program of many files it
  * holds, whose modules the session may import; or, where it holds no program, a session of its own. */
@@ -207,8 +211,10 @@ private no_feature_flags() -> FeatureFlags = FeatureFlags(false, false, false, b
  * session's editor (`repl_editor.sysl`), an input of many lines at a time, and otherwise a line at a
  * time with no prompt and no editing codes. Away from a terminal, what an input shows goes to
  * standard output, and what a failed input says (its errors, a trap, a refusal) to standard error,
- * and the session goes on; it ends with 0 at the end of the input, or with 1 if any input failed. */
-repl_terminal(session: *ReplSession, note: string -> unit) -> int
+ * and the session goes on; it ends with 0 at the end of the input, or with 1 if any input failed.
+ * With `echo`, away from a terminal, the session writes a transcript instead (`repl_feed`); at a
+ * terminal `echo` changes nothing. */
+repl_terminal(session: *ReplSession, echo: bool, note: string -> unit) -> int
     val out: &Fn(string) -> unit = text -> repl_write(text)
     if is_tty(0) && raw()
         cooked()
@@ -228,28 +234,45 @@ repl_terminal(session: *ReplSession, note: string -> unit) -> int
         return 0
     var input = stdin()
     val held: Buf[string] = buf()
-    val piped: &Fn(string) -> unit = text -> held.push(text)
+    val shown: &Fn(string) -> unit = text -> repl_write(text)
     for line in console_lines(&input)
-        val before = session.failed
-        val going = repl_line(session, line, piped)
-        repl_pass(session.failed != before, held, note)
-        if !going then break
-    if session.pending.len() > 0
-        val before = session.failed
-        repl_finish(session, piped)
-        repl_pass(session.failed != before, held, note)
+        if !repl_feed(session, line, held, echo, shown, note) then break
+    repl_feed_end(session, held, echo, shown, note)
     if session.failed > 0 then 1 else 0
 
+/** Takes one line of piped input. With `echo`, the transcript gets the line first, after the prompt
+ * the terminal shows before it (`avin> `, or `    | ` for a line after an input's first; an empty
+ * line and a comment line are shown like any other), and what the input says follows it on `say`,
+ * failures too. Without `echo`, what the input shows goes to `say` and what a failed one says to
+ * `note`. Answers false once the session is to end. */
+repl_feed(session: *ReplSession, line: string, held: Buf[string], echo: bool, say: string -> unit, note: string -> unit) -> bool
+    if echo then say((if session.pending.len() == 0 then ReplPrompt else ReplMorePrompt) + line + "\n")
+    val piped: &Fn(string) -> unit = text -> held.push(text)
+    val before = session.failed
+    val going = repl_line(session, line, piped)
+    repl_pass(session.failed != before, held, echo, say, note)
+    going
+
+/** Enters what piped input leaves unfinished when it ends. */
+repl_feed_end(session: *ReplSession, held: Buf[string], echo: bool, say: string -> unit, note: string -> unit)
+    if session.pending.len() == 0 then return
+    val piped: &Fn(string) -> unit = text -> held.push(text)
+    val before = session.failed
+    repl_finish(session, piped)
+    repl_pass(session.failed != before, held, echo, say, note)
+
 /** Passes on what the newest input of a session away from a terminal said: to standard error when it
- * failed, and to standard output otherwise. */
-private repl_pass(failed: bool, held: Buf[string], note: string -> unit)
+ * failed, and to standard output otherwise; in a transcript (`echo`) all of it to standard output. */
+private repl_pass(failed: bool, held: Buf[string], echo: bool, say: string -> unit, note: string -> unit)
     var text = str_builder()
     for piece in held
         text.push(piece)
     held.clear()
     val said = text.finish()
     if said == "" then return
-    if failed then note(said.trim_end()) else repl_write(said)
+    if failed && echo then say(said.trim_end() + "\n")
+    else if failed then note(said.trim_end())
+    else say(said)
 
 /** Reads one input at the terminal, which is in raw mode, a key at a time: `None` once the input ends
  * or Ctrl-D is typed on an empty input. */
@@ -317,7 +340,7 @@ completion_listing(labels: Buf[string], width: usize, ending: string) -> string
  * session is to end. */
 repl_submit(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
     val trimmed = text.trim()
-    if trimmed == "" then return true
+    if trimmed == "" || (trimmed.starts_with("//") && !trimmed.contains("\n")) then return true
     if trimmed.starts_with(":") && !trimmed.contains("\n") then return repl_command_line(s, trimmed, out)
     s.pending.clear()
     s.block = false
@@ -334,7 +357,7 @@ private repl_write(text: string)
 repl_line(s: *ReplSession, line: string, out: &Fn(string) -> unit) -> bool
     if s.pending.len() == 0
         val trimmed = line.trim()
-        if trimmed == "" then return true
+        if trimmed == "" || trimmed.starts_with("//") then return true
         if trimmed.starts_with(":") then return repl_command_line(s, trimmed, out)
     s.pending.push(line)
     if repl_wants_more(s) then return true
