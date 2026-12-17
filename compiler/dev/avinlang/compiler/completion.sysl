@@ -96,11 +96,26 @@ private marker_of(c: *Checker) -> string = c.index match
 private is_marker(name: string, marker: string) -> bool = marker != "" && (name == marker || name.ends_with("." + marker))
 
 private begin_site(c: *Checker, site: CompletionSite)
+    if c.suggesting then return
     if c.index is Some(ix)
         ix.probe = CompletionProbe(site, buf())
 
+// While a "did you mean" note gathers the names in scope (`suggest.sysl`), they go to it, and the
+// completion an editor asked for, if any, is left as it was.
 private add_candidate(c: *Checker, cand: Candidate)
-    if c.index is Some(ix) then ix.probe.candidates.push(cand)
+    if c.suggesting then c.suggested.push(cand)
+    elif c.index is Some(ix) then ix.probe.candidates.push(cand)
+
+/** The candidates gathered so far, for a suggestion or a completion; `None` where neither is. */
+private gathered(c: *Checker) -> Option[Buf[Candidate]]
+    if c.suggesting then return Some(c.suggested)
+    c.index match
+        Some(ix) -> Some(ix.probe.candidates)
+        None -> None
+
+private set_gathered(c: *Checker, cands: Buf[Candidate])
+    if c.suggesting then c.suggested = cands
+    elif c.index is Some(ix) then ix.probe.candidates = cands
 
 /** Whether `e` is the stand-in, or a member or a call of it; if so, what may be written there is
  * recorded, and the expression is checked as nothing more. */
@@ -131,6 +146,11 @@ completing_type(c: *Checker, unit: usize, path: string) -> bool
         val binding = path[0..<path.bytes.len - marker.bytes.len - 1]
         if c.files[unit].modules.get(binding) is Some(module_path) then declaration_candidates(c, module_path, true, 1, true)
         return true
+    type_candidates(c, unit)
+    true
+
+/** The types a bare type name written in `unit` may name, nearest first. */
+type_candidates(c: *Checker, unit: usize)
     for name in ["int", "long", "bool", "string", "char", "real", "byte", "unit", "Any", "i8", "i16", "i32", "i64"]
         add_candidate(c, Candidate(name, 4, TypeParamTarget(name), None, false, None, true))
     if c.generic is Some(scope)
@@ -144,7 +164,6 @@ completing_type(c: *Checker, unit: usize, path: string) -> bool
     for (binding, module_path) in scope.modules
         add_candidate(c, Candidate(binding, 3, ModuleTarget(module_path), None, false, None, false))
     declaration_candidates(c, CoreModule, true, 4, true)
-    true
 
 /** Whether an import names the stand-in; if so, the modules and declarations it may name are
  * recorded. */
@@ -181,7 +200,7 @@ completing_import(c: *Checker, unit: usize, i: Import) -> bool
     true
 
 // A bare name: what is in scope where it is written, nearest first.
-private completing_scope(c: *Checker)
+completing_scope(c: *Checker)
     begin_site(c, ValueSite)
     val unit = unit_of(c)
     for index in c.body.visible
@@ -239,7 +258,7 @@ private completing_member(c: *Checker, target: &Expr)
 // Whether a name is one a program writes, not one the compiler made: no name a program writes holds
 // a `$` or a space, as the hidden members of a machine and an actor and the class holding an actor's
 // state do.
-private plain_name(name: string) -> bool
+plain_name(name: string) -> bool
     if name == "" || name == "_" || name.contains("$") || name.contains(" ") then return false
     val first = name.bytes[0]
     first == u8('_') || (first >= u8('a') && first <= u8('z')) || (first >= u8('A') && first <= u8('Z')) || first >= 0x80
@@ -247,7 +266,7 @@ private plain_name(name: string) -> bool
 /** The members of a value of type `t` (`instance`), or the static members of type `t`: fields, the
  * `val`s of its traits, and its methods, inherited and added by impls and traits included, each as
  * the code being checked may see it. */
-private member_candidates(c: *Checker, t: &Type, group: usize, instance: bool) = member_candidates_at(c, t, group, instance, 0)
+member_candidates(c: *Checker, t: &Type, group: usize, instance: bool) = member_candidates_at(c, t, group, instance, 0)
 
 // `depth` counts the exports followed to reach `t`, which stops a round of them.
 private member_candidates_at(c: *Checker, t: &Type, group: usize, instance: bool, depth: usize)
@@ -305,23 +324,24 @@ private member_candidates_at(c: *Checker, t: &Type, group: usize, instance: bool
 // the names the export presents, an export by name keeping the one it names and a wildcard those the
 // value does not already have.
 private forward_candidates(c: *Checker, ty: &Type, group: usize, depth: usize)
-    val ix = c.index match
-        Some(ix) -> ix
+    val before = gathered(c) match
+        Some(cands) -> cands
         None -> return
     if depth > c.classes.len() + c.data.len() then return
     var own: Buf[string] = buf()
-    for cand in ix.probe.candidates
+    for cand in before
         own.push(cand.label)
     for f in visible_forwards(c, ty)
-        val first = ix.probe.candidates.len()
+        val first = gathered(c).unwrap().len()
         member_candidates_at(c, forward_via_type(c, f, ty), group, true, depth + 1)
+        val all = gathered(c).unwrap()
         var kept: Buf[Candidate] = buf()
         for i in 0..<first
-            kept.push(ix.probe.candidates[i])
+            kept.push(all[i])
         val binding = forward_binding(c, f)
         val via = forward_via_type(c, f, ty)
-        for i in first..<ix.probe.candidates.len()
-            var cand = ix.probe.candidates[i]
+        for i in first..<all.len()
+            var cand = all[i]
             // An export presents public members only, in the declaring module too.
             if private_candidate(c, via, cand) then continue
             if binding != ""
@@ -331,7 +351,7 @@ private forward_candidates(c: *Checker, ty: &Type, group: usize, depth: usize)
             if contains_label(own, cand.label) then continue
             own.push(cand.label)
             kept.push(cand)
-        ix.probe.candidates = kept
+        set_gathered(c, kept)
 
 // Whether a member offered on a value of type `via` is a private one: a private method, or a private
 // field of the class.
@@ -346,7 +366,7 @@ private private_candidate(c: *Checker, via: &Type, cand: Candidate) -> bool
         _ -> ()
     false
 
-private contains_label(labels: Buf[string], label: string) -> bool
+contains_label(labels: Buf[string], label: string) -> bool
     for l in labels
         if l == label then return true
     false
@@ -389,7 +409,7 @@ private function_candidate(c: *Checker, id: usize, group: usize)
 
 /** The declarations of module `module_name` at the top level, only the public ones where `public`,
  * only the types where `types`. */
-private declaration_candidates(c: *Checker, module_name: string, public: bool, group: usize, types: bool)
+declaration_candidates(c: *Checker, module_name: string, public: bool, group: usize, types: bool)
     var type_names: Map[string, bool] = map()
     for k in 0..<c.classes.len()
         val cls = c.classes[k]

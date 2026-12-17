@@ -1,0 +1,237 @@
+module dev.avinlang.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+
+// "Did you mean": the note under an error about a name nothing declares, offering the name in scope
+// the writer most likely misspelled. The names offered are those a completion would offer at the
+// same place (`completion.sysl`), so a suggestion is always a name the use site can see: never a
+// private member of another module's type, never a local out of scope. The search runs only when an
+// error is reported, and not while a check is muted, so a program that compiles pays nothing.
+//
+// The policy, in the order a candidate is preferred:
+//
+// - A name that differs from the one written only in letter case is always offered.
+// - Otherwise the edit distance, counting an insertion, a deletion, a replacement and a swap of two
+//   neighbouring letters as one edit each, is at most 1 for a name of up to four bytes and at most 2
+//   for a longer one, and less than the length of the name written: a one-letter name is never
+//   taken for a misspelling of another.
+// - Of those, the nearest in distance; then one that keeps every letter written, in order (`printn`
+//   is `println` with a letter left out rather than `print` with one added); then one that begins
+//   with the letter written, since a slip is seldom in the first letter (`Sone` is `Some`, not
+//   `None`); then the nearest in
+//   scope (locals and parameters, members, the module's own, imports, the core library's); then the
+//   first in alphabetical order.
+// - At most one name is offered.
+
+/** The note offering `name`, or "" for none. */
+did_you_mean(name: Option[string]) -> string = name match
+    Some(n) -> s"did you mean `$n`?"
+    None -> ""
+
+/** The name among `cands` that `want` most likely misspells, by the policy above. */
+suggestion(want: string, cands: Buf[Candidate]) -> Option[string]
+    var best: Option[Candidate] = None
+    var best_key: Buf[usize] = buf()
+    val limit: usize = if want.bytes.len <= 4 then 1 else 2
+    for cand in cands
+        val label = cand.label
+        if label == want || !plain_name(label) || label.contains(":") then continue
+        val case_only = same_ignoring_case(label, want)
+        var d = 0usize
+        if !case_only
+            val longer = if label.bytes.len > want.bytes.len then label.bytes.len - want.bytes.len else want.bytes.len - label.bytes.len
+            if longer > limit then continue
+            d = swap_distance(want, label)
+            if d > limit || d >= want.bytes.len then continue
+        var key: Buf[usize] = buf()
+        key.push(if case_only then 0 else 1)
+        key.push(d)
+        key.push(if keeps_letters(want, label) then 0 else 1)
+        key.push(if lower_byte(label.bytes[0]) == lower_byte(want.bytes[0]) then 0 else 1)
+        key.push(cand.group)
+        val better = best match
+            None -> true
+            Some(b) ->
+                val order = compare_keys(key, best_key)
+                order < 0 || order == 0 && bytes_before(label, b.label)
+        if better
+            best = Some(cand)
+            best_key = key
+    best match
+        Some(b) -> Some(b.label)
+        None -> None
+
+/** Whether `a` comes before `b` in byte order. */
+private bytes_before(a: string, b: string) -> bool
+    val n = if a.bytes.len < b.bytes.len then a.bytes.len else b.bytes.len
+    for i in 0..<n
+        if a.bytes[i] != b.bytes[i] then return a.bytes[i] < b.bytes[i]
+    a.bytes.len < b.bytes.len
+
+private compare_keys(a: Buf[usize], b: Buf[usize]) -> int
+    for i in 0..<a.len()
+        if a[i] < b[i] then return -1
+        if a[i] > b[i] then return 1
+    0
+
+/** Whether `a` and `b` are the same name but for the case of ASCII letters. */
+same_ignoring_case(a: string, b: string) -> bool
+    if a.bytes.len != b.bytes.len then return false
+    for i in 0..<a.bytes.len
+        if lower_byte(a.bytes[i]) != lower_byte(b.bytes[i]) then return false
+    true
+
+private lower_byte(b: u8) -> u8 = if b >= u8('A') && b <= u8('Z') then b + 32 else b
+
+/** Whether every byte of `written` is in `name`, in order. */
+keeps_letters(written: string, name: string) -> bool
+    var j = 0usize
+    for i in 0..<name.bytes.len
+        if j < written.bytes.len && name.bytes[i] == written.bytes[j] then j += 1
+    j == written.bytes.len
+
+/** The number of single-byte insertions, deletions, replacements and swaps of two neighbouring bytes
+ * that turn `a` into `b`, no part of the text being edited twice. */
+swap_distance(a: string, b: string) -> usize
+    val x = a.bytes
+    val y = b.bytes
+    val m = y.len + 1
+    // Three rows of the table: the one before the previous, the previous and the current.
+    var before: Buf[usize] = buf()
+    var previous: Buf[usize] = buf()
+    var current: Buf[usize] = buf()
+    for j in 0..<m
+        before.push(0)
+        previous.push(j)
+        current.push(0)
+    for i in 1..<x.len + 1
+        current[0] = i
+        for j in 1..<m
+            val cost: usize = if x[i - 1] == y[j - 1] then 0 else 1
+            var least = previous[j - 1] + cost
+            if previous[j] + 1 < least then least = previous[j] + 1
+            if current[j - 1] + 1 < least then least = current[j - 1] + 1
+            if i > 1 && j > 1 && x[i - 1] == y[j - 2] && x[i - 2] == y[j - 1]
+                if before[j - 2] + 1 < least then least = before[j - 2] + 1
+            current[j] = least
+        for j in 0..<m
+            before[j] = previous[j]
+            previous[j] = current[j]
+    previous[y.len]
+
+// ---- what is gathered where ----
+
+/** What the code being checked is about to report, as a "did you mean" note: the gathering is
+ * skipped where nothing would be reported. */
+private quiet(c: *Checker) -> bool = c.muted > 0 || c.derived_context is Some(_)
+
+private begin_gathering(c: *Checker)
+    c.suggesting = true
+    c.suggested = buf()
+
+private end_gathering(c: *Checker) -> Buf[Candidate]
+    val cands = c.suggested
+    c.suggesting = false
+    c.suggested = buf()
+    cands
+
+/** The note for a bare name `name` written as a value that nothing in scope declares. */
+value_name_note(c: *Checker, name: string) -> string
+    if quiet(c) || name.contains(".") then return ""
+    begin_gathering(c)
+    completing_scope(c)
+    did_you_mean(suggestion(name, end_gathering(c)))
+
+/** The note for a pattern `name(...)` naming no variant or extractor: the variants and objects in
+ * scope. */
+pattern_name_note(c: *Checker, name: string) -> string
+    if quiet(c) || name.contains(".") then return ""
+    begin_gathering(c)
+    completing_scope(c)
+    var kept: Buf[Candidate] = buf()
+    for cand in end_gathering(c)
+        cand.target match
+            VariantTarget(_, _) -> kept.push(cand)
+            ClassTarget(_) -> kept.push(cand)
+            _ -> ()
+    did_you_mean(suggestion(name, kept))
+
+/** The note for a type `path` written in `unit` that names no type: a bare name among the types in
+ * scope, `m.X` among the types of the module `m` names. */
+type_name_note(c: *Checker, unit: usize, path: string) -> string
+    if quiet(c) then return ""
+    var dot: Option[usize] = None
+    for k in 0..<path.bytes.len
+        if path.bytes[k] == u8('.') then dot = Some(k)
+    begin_gathering(c)
+    var want = path
+    dot match
+        Some(k) ->
+            if c.files[unit].modules.get(path[0..<k]) is Some(module_path)
+                declaration_candidates(c, module_path, true, 1, true)
+                want = path[k + 1..]
+        None -> type_candidates(c, unit)
+    var types: Buf[Candidate] = buf()
+    for cand in end_gathering(c)
+        if !(cand.target is ModuleTarget(_)) then types.push(cand)
+    if want.contains(".") then return ""
+    did_you_mean(suggestion(want, types))
+
+/** The note for `name` read or called on a value of type `ty` that has no member of that name: the
+ * members the code being checked can see. */
+member_name_note(c: *Checker, ty: &Type, name: string) -> string
+    if quiet(c) then return ""
+    begin_gathering(c)
+    member_candidates(c, ty, 1, true)
+    did_you_mean(suggestion(name, end_gathering(c)))
+
+/** The note for `name` assigned on a value of type `ty` that has no field of that name: the fields
+ * the code being checked can see. */
+field_name_note(c: *Checker, ty: &Type, name: string) -> string
+    if quiet(c) then return ""
+    begin_gathering(c)
+    member_candidates(c, ty, 1, true)
+    var fields: Buf[Candidate] = buf()
+    for cand in end_gathering(c)
+        if cand.target is ValueTarget(_, _, _, _) then fields.push(cand)
+    did_you_mean(suggestion(name, fields))
+
+/** The note for a field `name` that a `with` names among `names`, the fields of a data type's one
+ * variant, none of which it is. */
+field_among_note(c: *Checker, names: Buf[string], name: string) -> string
+    if quiet(c) then return ""
+    var cands: Buf[Candidate] = buf()
+    for n in names
+        cands.push(Candidate(n, 0, ValueTarget("val ", n, ErrorType, FieldRole), None, false, None, false))
+    did_you_mean(suggestion(name, cands))
+
+/** The note for an import of `name` from `module_name`, which declares no such public name. */
+import_name_note(c: *Checker, module_name: string, name: string) -> string
+    if quiet(c) then return ""
+    begin_gathering(c)
+    declaration_candidates(c, module_name, true, 1, false)
+    did_you_mean(suggestion(name, end_gathering(c)))
+
+/** The note for an import from `module_name`, which is no module of the program: the modules that
+ * share every part of its path but the last. */
+module_name_note(c: *Checker, module_name: string) -> string
+    if quiet(c) then return ""
+    var dot: Option[usize] = None
+    for k in 0..<module_name.bytes.len
+        if module_name.bytes[k] == u8('.') then dot = Some(k)
+    val (prefix, last) = dot match
+        Some(k) -> (module_name[0..<k + 1], module_name[k + 1..])
+        None -> ("", module_name)
+    var cands: Buf[Candidate] = buf()
+    var seen: Buf[string] = buf()
+    for f in c.files
+        val m = f.module_name
+        if m == "" || !m.starts_with(prefix) then continue
+        val rest = m[prefix.bytes.len..]
+        if rest.contains(".") || contains_label(seen, rest) then continue
+        seen.push(rest)
+        cands.push(Candidate(rest, 0, ModuleTarget(m), None, false, None, false))
+    suggestion(last, cands) match
+        Some(n) -> s"did you mean `$prefix$n`?"
+        None -> ""
