@@ -396,8 +396,28 @@ not in it and fails, for a build or a commit hook:
 ./compiler/avin fmt --check hello
 ```
 
-Each block level is two spaces in, and a line is broken only past 120 characters, one item of a list
-to a line; a sequence or set literal of short numbers, characters, strings, booleans or names is
+Each block level is two spaces in, and a line is broken only past the width, 100 characters unless
+the package says otherwise, its indentation counted and a comment after its code not. The bracket
+broken is the outermost on the line: a call's arguments, a parameter list, a tuple or a collection
+literal, one item to a line, a step in, a comma after the last item and the closing bracket on a
+line of its own; an item still too long is broken the same way in turn. A string is never broken
+inside, and a line that cannot be made to fit, a long name or string, is left as it is. A list
+written one item per line, its opening bracket ending a line and its closing one starting one,
+stays that way though it would fit, and a list written on one line that fits stays on it.
+
+The width is the package's to choose, in its `avin.hocon`, and `--width` chooses it for one run:
+
+```hocon
+fmt { width = 72 }
+```
+
+```sh
+./compiler/avin fmt --width 80 hello
+```
+
+A file takes the width of the `avin.hocon` nearest above it, or 100 where there is none or it names
+none; `--width` overrides both. A width is a whole number above zero, and any other is refused.
+A sequence or set literal of short numbers, characters, strings, booleans or names is
 instead filled, as many items to a line as fit, so a table stays a table, and so are a call's
 arguments when they are all such literals, as in `Vector(0, 1, 2, …)`. Comments and blank lines stay where they are, at most one blank line in a row, except
 that a function's signature and its clauses stay together with no blank line among them. In a
