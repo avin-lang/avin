@@ -385,6 +385,34 @@ and carries on with the lines after it. At the end of the input, or at `:quit`, 
 status 0 when every input worked and 1 when any failed, so a script can tell a clean run from one
 that was not.
 
+### A transcript of piped input
+
+`avin repl --echo` reads piped input the same way but writes the transcript a terminal session would
+show, for a page that shows a session: before each input the prompt (`avin> `, and `    | ` before
+each further line of an input over several lines), then the input exactly as read, then its answer.
+An empty line and a comment line are shown after the prompt like any other, and a comment line is no
+input. Everything goes to standard output, an error in place under its input, and the status is still
+1 when any input failed. At a terminal `--echo` does nothing more.
+
+```sh
+printf 'val x = 40\nx + 2\ntwice(n: int) -> int\n  n * 2\n\ntwice(x)\nundefinedName\n' | avin repl --echo
+```
+
+```text
+avin> val x = 40
+x: int = 40
+avin> x + 2
+res0: int = 42
+avin> twice(n: int) -> int
+    |   n * 2
+    | 
+twice(n: int) -> int
+avin> twice(x)
+res1: int = 80
+avin> undefinedName
+error: `undefinedName` is not defined
+```
+
 ## Formatting
 
 `avin fmt` rewrites every `.avin` and `.lavin` file under the paths it is given (the current

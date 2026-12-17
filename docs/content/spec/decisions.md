@@ -17661,6 +17661,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVES: several suggestions (noise); plain Levenshtein (a transposition costs 2, so
   `lenght` would need the larger bound); suggesting in the message line (machine tools read the
   message as what is missing).
+  - Proposed: **`avin repl --echo` writes piped input as a transcript**: the terminal's prompt
+    (`avin> `, `    | ` on a later line of an input), the line as read, then the answer, errors in place on
+    standard output, the status 1 if any input failed. An empty line is shown after the prompt; a
+    comment-only line is shown and is no input (it is ignored at a terminal and piped alike).
+    ALTERNATIVES: echoing only complete inputs (loses the continuation prompts); errors on standard
+    error (a transcript would lose their place).
 
 ## Open
 
