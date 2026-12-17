@@ -91,6 +91,15 @@ c-libraries {
 }
 ```
 
+**Only a package names C libraries.** A program of one file has no manifest, only a header of
+`dependencies`, and a `c-libraries` block in it is refused:
+
+```text
+error: `c-libraries` is not a key of a dependencies header, which holds only `dependencies`: a program that needs more is a package, with an avin.hocon
+```
+
+A binding that needs a library lives in a package ([Packages](/spec/packages/); `avin new` writes one).
+
 - `pkg-config` names the module whose `--cflags` the C unit is compiled with and whose `--libs` the
   program is linked with; both are asked at every build, so a library that moved is still found.
   `link = ["z"]` names libraries directly instead, each passed as `-l<name>`; an entry with neither
