@@ -16323,7 +16323,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (cached on the map), which makes `head` and a first iteration O(n log n).
   **Review with the user**: whether that iteration cost is acceptable for literal order.
 
-- Proposed 2026-12-17 (branch `trait-member-shim`; [Sysl traits](/spec/sysl-bindings/#sysl-traits)):
+- Settled on the user's delegation 2026-12-17 (branch `trait-member-shim`; [Sysl traits](/spec/sysl-bindings/#sysl-traits)):
   **a Sysl handle's member of a `@sysl` trait is called through the trait.** The shim makes the
   handle's counted reference the trait's object (`&Trait`, the same value, shared) and calls the
   member on it, so Sysl resolves the call among the trait's members only; a member the handle
@@ -16337,7 +16337,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type's own of the member's name, which Sysl then refuses rather than answers, so such a handle lent
   by a pointer stops the program at that member.
 
-- Proposed 2026-12-17 (built on branch `diag-string`; [strings](/spec/strings-and-formatting/)):
+- Settled on the user's delegation 2026-12-17 (built on branch `diag-string`; [strings](/spec/strings-and-formatting/)):
   **a one-quote literal ends on the line it begins on, and one left unclosed is one error.**
   The rule is the string reference's own ("a one-quote literal may not span a line break"); the
   lexer had read `"…"` on over line breaks, so `println("Hello, world!)` ran to the end of the file
@@ -16693,7 +16693,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `>>>` and `>>>=` as one operator run. Review with the user: a program that used `>>>` as an
   operator method with `@precedence` must rename it.
 
-- Proposed 2026-12-17 (branch `diag-mixed-plus`): **`+` of a string and another value is one error
+- Settled on the user's delegation 2026-12-17 (branch `diag-mixed-plus`): **`+` of a string and another value is one error
   naming the operands in the order written, with a note on how the value goes into a string.**
   `5 + " apples"` reads "`+` adds two numbers or joins two strings, not int and string" under the
   whole sum, and `+=` names itself the same way. Where the other operand implements `Display` the
@@ -17539,7 +17539,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     says it); `|>` grouping right (a pipe chain is read left to right).
   - **Review with the user:** the spellings, `|>`'s level, and reserving `|>` from methods.
 
-- Proposed 2026-12-17 (branch `clause-lambdas`, on `lambda-patterns`; the user, as a teaching
+- Settled on the user's delegation 2026-12-17 (branch `clause-lambdas`, on `lambda-patterns`; the user, as a teaching
   feature: *"any deep pattern match should work"*): **a lambda may be written as clauses**
   ([lambdas written as clauses](/spec/types/#lambdas-written-as-clauses)), one to a line, each the
   single pattern lambda's own head: `(patterns) -> body`, `(patterns) | guard -> body`, or the head
@@ -17636,7 +17636,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     for 64-bit words; WASI preview 1 has no processes, server sockets or signals. ALTERNATIVES:
     compiling to resumable functions (cost in every program), one thread only (not the language
     the book teaches).
-- Proposed: **an error about a name nothing declares carries a "did you mean" note** (``= note: did
+- Settled on the user's delegation 2026-12-17 (branch `diag-did-you-mean`): **an error about a name nothing declares carries a "did you mean" note** (``= note: did
   you mean `println`?`` under `` `printn` is not defined ``), for an undefined value, function or
   constructor, type (bare or `m.X`), member or field of a known type, pattern, an imported
   declaration and a module of the program. The candidates are exactly what a completion would
@@ -17657,12 +17657,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVES: several suggestions (noise); plain Levenshtein (a transposition costs 2, so
   `lenght` would need the larger bound); suggesting in the message line (machine tools read the
   message as what is missing).
-  - Proposed: **`avin repl --echo` writes piped input as a transcript**: the terminal's prompt
-    (`avin> `, `    | ` on a later line of an input), the line as read, then the answer, errors in place on
-    standard output, the status 1 if any input failed. An empty line is shown after the prompt; a
-    comment-only line is shown and is no input (it is ignored at a terminal and piped alike).
-    ALTERNATIVES: echoing only complete inputs (loses the continuation prompts); errors on standard
-    error (a transcript would lose their place).
+- Settled on the user's delegation 2026-12-17 (branch `repl-echo`): **`avin repl --echo` writes piped input as a transcript**: the terminal's prompt
+  (`avin> `, `    | ` on a later line of an input), the line as read, then the answer, errors in place on
+  standard output, the status 1 if any input failed. An empty line is shown after the prompt; a
+  comment-only line is shown and is no input (it is ignored at a terminal and piped alike).
+  ALTERNATIVES: echoing only complete inputs (loses the continuation prompts); errors on standard
+  error (a transcript would lose their place).
 
 ## Open
 
