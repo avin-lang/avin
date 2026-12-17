@@ -16183,6 +16183,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   not combining is a gap a reader meets at once; closing it needs the variance rule changed for
   impl-added methods on an abstract class (for example dispatching them statically, as on a final
   class), a language decision. Tests: `library/tests/monoid.avin`.
+- Proposed 2026-12-16 (built on branch `ordered-map`; [maps and sets](/spec/collections/#maps-and-sets)):
+  **the mutable `Map` and `Set` iterate, display and debug-print in insertion order.** A new key goes
+  last, rebinding a present key keeps its place, a key removed and bound again goes last, and
+  `clear()` forgets the order. A set's `union` is the receiver's order then the other set's new
+  elements in theirs; `intersect` and `diff` keep the receiver's order. Equality and hashing ignore
+  the order. *Why*: a program's printed output must follow from its source (a textbook prints maps),
+  and an order fixed by hashes did not. *How*: the compact layout — entries in insertion order in
+  dense arrays, a removed one leaving a gap, and an open-addressed index of positions with
+  backward-shift deletion; a full entry array is rebuilt without its gaps at the size the live
+  entries need. Measured on `tests/bench/map_ops.avin` (200 000 int keys, -O2, best of 5), before
+  and after, in ns an operation: insert 56 → 54, lookup 21 → 17, iterate 18 → 8, remove 33 → 33.
+  Rejected: keeping hash order and pointing programs at `LinkedMap` (the everyday map is the one a
+  textbook prints). *Not done here, awaiting a decision*: the immutable `HashMap`/`HashSet` (which a
+  map or set literal builds) are hash tries; making them insertion-ordered means building literals
+  as `OrderedMap`/`OrderedSet` (a trie of positions beside a vector of entries), which the same
+  benchmark measures as 1.4–1.6× slower to insert, 1.1–1.5× slower to look up and 1.6–2.4× slower
+  to remove than `HashMap`, and 5× faster to iterate.
+  **Review with the user**: whether literals pay that cost for a predictable order.
 
 - Settled on the user's delegation 2026-12-15 (built on branch `peer-certificates`;
   [client certificates](/spec/system-library/#client-certificates)): **a TLS connection answers its
