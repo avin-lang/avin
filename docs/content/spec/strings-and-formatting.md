@@ -216,7 +216,10 @@ pasted into its text.
 A hole is rendered by its type's `Display` implementation, or by `Debug` for `%?`. The built-in
 types display as their literals read: an integer of any width as its decimal digits with a sign when
 negative, a `byte` as its number, a `char` as itself, a `real` as the fewest digits that read back
-as the same value, written out without an exponent (`2.5`, `1`, `0.1`), a `bool` as `true` or
+as the same value, written out in full while its decimal exponent is at least -4 and below 16
+(`2.5`, `1`, `0.1`, `0.0001`, `9999999999999998`) and otherwise as one digit, any others after a
+point, and an exponent (`1e16`, `6.02e23`, `1e-5`, `2.220446049250313e-16`), each a real literal
+that reads back as the same value, a `bool` as `true` or
 `false`, `()` as `()`, and a string as itself. A value whose type
 implements neither is a compile error. There is no fallback that prints an address. The specifier
 applies to the whole rendered value.
