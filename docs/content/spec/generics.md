@@ -236,6 +236,13 @@ digits[T: Integer](x: T) -> int
   one trait for it and an impl of another for every width, as `zero` from a program's `Zero` for `int`
   and from `Numeric`: a call through a bound or a trait value runs that trait's, and a call on the
   value or the type itself, which names neither trait, is ambiguous.
+- **Impls of two traits may each give any class or data type a static member of one name and
+  parameter types**, as a program's `impl Empty for Option` gives `Option` an `empty[X]()` beside
+  `Monoid`'s `empty()`. Each implements its own trait and the traits that trait requires, and no
+  other: a call through a bound, or a function value taken through one, runs that trait's, and
+  `Option.empty[int]()`, which names neither, is ambiguous, as a call and as a function value. Where
+  one trait requires the other, or the type declares the member itself, the two clash as any
+  overloads of one parameter types do.
 
 ```avin run
 trait Enc

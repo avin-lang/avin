@@ -16174,6 +16174,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed (built on branch `train-0069-fix`; [generics](/spec/generics/#bounds)): **impls of two
+  traits may each give a class or data type a static member of one name and parameter types**, each
+  implementing only its own trait and those that trait requires; a call or function value on the
+  type itself is ambiguous, and one through a bound runs the bound's. Widths already had this rule.
+  Found when `Monoid`'s `empty()` for `Option[A]` and `List[A]` made a program's own `impl Empty for
+  Option` (`static empty[X]()`) an error: "already a method of `Option`", and the conformance check
+  took `Monoid`'s `empty` for `Empty`'s. Each such member's symbol records its impl's trait, which
+  the overload check, every conformance match and lowering's choice among several conformances
+  consult, and its symbol name carries `as <trait>`. Rejected: refusing the second impl (every core
+  trait's static member would take its name from every program), and letting one member implement
+  both traits (their signatures differ, as `empty()` and `empty[X]()` do).
+
 - Settled on the user's delegation 2026-12-17 (built on branch `monoid`; [Semigroup and Monoid](/spec/generics/#semigroup-and-monoid)):
   **the core library declares `trait Semigroup` (`combine(other: Self) -> Self`) and `trait Monoid:
   Semigroup` (`static empty() -> Self`)**, asked for by a textbook's type-classes chapter.
