@@ -17764,6 +17764,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `Option` as a callback's answer or a mirror's field stay refused. ALTERNATIVES: a nullable
   pointer parameter (Sysl's own type is the option); allowing every handle-holding shape at once
   (each needs its own conversion and checks, with no program asking).
+- Proposed (branch `real-exponent`; the ±16 bound settled by the director): **a `real`'s text takes
+  an exponent outside a range.** `toString`, `println`, interpolation, `debug` and the REPL's echo
+  keep the shortest round-trip digits, written out in full while the decimal exponent is at least
+  -4 and below 16 (`0.0001`, `9999999999999998`), and otherwise as one digit, any further digits
+  after a point, `e` and the exponent: `1e16`, `1e-5`, `6.02e23`, `2.220446049250313e-16`,
+  `1.7976931348623157e308`, `5e-324`. A whole mantissa has no point (`1e300`, not `1.0e300`), as a
+  whole real is written without one (`3.0` prints `3`); a negative exponent is `e-16` and a
+  positive one has no sign (`e23`, not `e+23`). Every such form is an Avin real literal (the lexer
+  takes `1e300` as a real) and `toReal` reads it back to the same value. NaN, the infinities and
+  both zeros are unchanged. `f"…"`'s `%f`, `%e` and `%g` keep their own spellings;
+  `BigDecimal.fromRealShortest` reads the exponent form and is unchanged. WHY: written out in full,
+  `1e300` was 301 digits and `math.ulp(1.0)` was `0.0000000000000002220446049250313`; with the
+  range, a number written out has only meaningful digits. ALTERNATIVES: `1.0e300` (a point no whole
+  real otherwise has); `e+23` (a sign the literal does not need); the bound at 21 (whole numbers up
+  to 10^21 would still print up to five invented zeros). Packages that parse a real's text as
+  positional digits (`json`'s `writeReal`, `sift`'s `realText`) must read the exponent form.
 
 ## Open
 
