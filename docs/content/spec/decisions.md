@@ -7000,7 +7000,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `compare` method. Review with the user: how `Vector` should be `Ord`. The recommendation is that
   a method a trait impl adds, and no subclass overrides, is called through the static type rather
   than the method table, which would make `compare` on a covariant abstract class sound; that is a
-  language change, so it waits for the user.
+  language change, so it waits for the user. (Built as the 2026-12-16 entry under Proposed:
+  `Vector` is `Ord`.)
 - Settled on the user's delegation 2026-11-11 (built on branch `stdlib-ordering`): **`Reverse`,
   `compareBy`, `reverseOrder` and `thenBy` are in `avin` as plain names.**
   `Reverse` is a `data` type with `Ord` reversed and equality as `T`'s; descending sorts are written
@@ -17194,6 +17195,39 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   that static members belong to traits, and one a companion's one-line member already gives); a
   separate `@sysl` form or annotation argument for associated functions (the path says it, as Sysl
   code importing the type would write it).
+
+- Proposed 2026-12-16 (built on branch `impl-variance`; [variance](/spec/generics/#variance)):
+  **a method an impl adds to an `open` or `abstract` class whose parameters take the class's
+  covariant (or contravariant) parameter where its variance forbids it is called at the type the
+  receiver is seen as, never through the method table, and so is every method of the trait it
+  implements; no subclass overrides them.** `impl[A] Combine for Box[A]` with `combine(other:
+  Box[A]) -> Box[A]` on an `abstract class Box[+A]`, and `impl[T: Ord] Ord for Vector[T]`, are
+  accepted; the library's `Vector` is `Ord` by it. This narrows the 2026-11-05 entry making every
+  such method a variance position. *Why it is sound:* the unsoundness that entry closed is a call
+  through a wider view running the copy for the object's own type arguments, which receives a
+  `Box[Cat]` as a `Box[Dog]`; called at the view's type, the `Box[Animal]` copy runs, which a
+  `Box[Cat]` fits, exactly as a `data` type's added methods already are. The trait's defaults go
+  with it, since `less` calls `compare` on its `Self`, and a subclass overriding any of them is an
+  error, since the override would never run. A trait whose `equals` is decided by the value's own
+  type (`Eq`) is never called so: `==` on an `Any` reaches it through the table, so such an impl
+  stays a variance position and is refused. Results stay positions, since every view reads them.
+  The attacks tested (`tests/run/impl_open_class_static.avin`, `tests/reject/impl_open_class_variance.avin`):
+  a call on the wider view, through a bound, through a trait default on `Self`, through an operator,
+  through a final subclass fixing the argument; an override in a subclass (of the method and of a
+  default), and `Eq`. *Found with it, and fixed (a bug against the chapter's claim that a `data`
+  type's or final class's added methods are called at the type the value is seen as):* a trait's
+  default body was compiled once for every conforming type and called `Self`'s methods through the
+  object's own table, so `pd.less(pc)` on a `Pair[Dog]` seen as a `Pair[Animal]` ran the `Pair[Dog]`
+  copy of `compare` on a `Pair[Cat]` and crashed. A default of a trait taking `Self` in a parameter,
+  called on a value whose conforming type has a covariant or contravariant parameter, is now
+  compiled for the instance the value is seen as (`tests/run/variant_default_view.avin`); other
+  defaults stay shared. *Alternatives weighed:* keeping the rule and giving `Vector` no `Ord` (a
+  reader writes `[1, 2] < [1, 3]` at once); making every added method non-virtual (an added method
+  that takes no element in could no longer be overridden, unlike one written in the class body);
+  making it explicit with a modifier (the compiler can tell which methods need it, and the only
+  thing a writer loses is an override that would be unsound anyway). Review with the user: a
+  method's dispatch now follows from its signature, which a reader sees only in the error an
+  override gets.
 
 ## Open
 

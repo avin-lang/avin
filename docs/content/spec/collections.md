@@ -1281,7 +1281,7 @@ val scores: Array[int] = [3, 1, 2]
 scores.sortInPlace()                                 // [1, 2, 3]
 ```
 
-**Ordering toolkit.** An `ArraySeq` is `Ord` where its elements are, as a `List` is: element by
+**Ordering toolkit.** A `Vector` and an `ArraySeq` are `Ord` where their elements are, as a `List` is: element by
 element, the first pair that differs deciding, and a sequence ordering before every longer one it
 begins. **Descending order by a key is `Reverse`**; `sortedDescending` is only the whole elements'
 order turned round, and being stable it keeps equal elements in their order, which `sorted.reverse`

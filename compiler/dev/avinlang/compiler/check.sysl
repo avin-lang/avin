@@ -135,6 +135,12 @@ struct ClassSymbol
      * A class meets such a trait as a bound only where no superclass of it conforms to it, since the
      * superclass's implementation answers the superclass (`meets_bound`). */
     self_read_out: Option[string]
+    /** For an `open` or `abstract` class with a covariant or contravariant parameter, the positions
+     * of its method table whose methods are called at the type the receiver is seen as, never through
+     * the table: those of a method an impl adds taking a parameter in a value its variance forbids
+     * there, and every position of the trait such a method implements (`mark_static_impl_methods`).
+     * No subclass overrides them. */
+    static_slots: Buf[usize]
 
 /** A field a trait declares with a value. The trait reads it through `getter`, the `val` the field
  * is to every type conforming to it, and assigns a `var` one through `setter`; `init` computes its
@@ -1452,6 +1458,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         c.constructions.push(None)
     // Class bodies first: a function a body calls then finds each field the body declared before
     // the call already typed, and a field whose type needs itself is reported by name.
+    mark_static_impl_methods(&c)
     for k in 0..<c.classes.len()
         val init = c.classes[k].initializer
         if c.symbols[init].owner_class is Some(owner) && owner == k then check_function(&c, init)
@@ -1461,6 +1468,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         settle_inherited_fields(&c, id)
         check_override_results(&c, id)
         check_class_variance(&c, id)
+        check_static_overrides(&c, id)
     settle_unknowns(&c, 0)
     check_sendable_declarations(&c)
     check_late_sendables(&c)
@@ -2024,7 +2032,7 @@ private declare_types(c: *Checker, unit: usize)
             check_handle_declaration(c, unit, d)
             check_c_handle_declaration(c, unit, d)
             c.class_types.put(key, c.classes.len())
-            c.classes.push(ClassSymbol(unit, file.module_name, d.name, d, buf(), buf(), 0, 0, None, 0, 0, buf(), buf(), 0, None, None, buf(), buf(), 0, None, buf(), None, buf(), buf(), false, None))
+            c.classes.push(ClassSymbol(unit, file.module_name, d.name, d, buf(), buf(), 0, 0, None, 0, 0, buf(), buf(), 0, None, None, buf(), buf(), 0, None, buf(), None, buf(), buf(), false, None, buf()))
 
 // An object is a class with one instance. Named after a class or a data type of its module, in any of
 // the module's files, it is that type's companion and its type has no name of its own; otherwise its
@@ -2058,7 +2066,7 @@ private declare_objects(c: *Checker, unit: usize)
             else
                 c.class_types.put(key, id)
                 if file.private_items[i] then c.private_names.put(key, true)
-            c.classes.push(ClassSymbol(unit, file.module_name, d.name, d, buf(), buf(), 0, 0, None, 0, 0, buf(), buf(), 0, companion, None, buf(), buf(), 0, companion_data, buf(), None, buf(), buf(), false, None))
+            c.classes.push(ClassSymbol(unit, file.module_name, d.name, d, buf(), buf(), 0, 0, None, 0, 0, buf(), buf(), 0, companion, None, buf(), buf(), 0, companion_data, buf(), None, buf(), buf(), false, None, buf()))
 
 // Each type alias of a file, named once every data type, class and object is, so a clash with any of
 // them is reported at the alias. An alias is another name for a type, so its parameters take no
@@ -7787,6 +7795,95 @@ private shape_mismatch(c: *Checker, m: usize, target: usize) -> Option[string]
     val name = c.symbols[m].decl.name
     if mine then Some(s"which is declared with a parameter list, `$name()`; declare this one `$name() -> body` too") else Some(s"which is declared without a parameter list; declare this one `$name -> body` too")
 
+// A method an impl adds to an `open` or `abstract` class whose parameters, or the bounds of whose own
+// type parameters, name a covariant or contravariant parameter of the class where its variance forbids
+// it (`combine(other: Box[A])` for a `Box[+A]`) is called at the type its receiver is seen as, never
+// through the method table, as a `data` type's are: a `Box[Dog]` seen as a `Box[Animal]` then runs the
+// copy for `Box[Animal]`, which a `Box[Cat]` argument fits. Every method of the trait it implements
+// is called so too, its defaults included, since they reach it through their receiver's `Self`; a
+// trait whose `equals` is decided by the value's own type is never one (`is_universal`). The class's
+// own positions are recorded before any body is checked, so its calls are made the right way.
+private mark_static_impl_methods(c: *Checker)
+    for id in 0..<c.classes.len()
+        val k = c.classes[id]
+        if k.decl.modifier != "open" && k.decl.modifier != "abstract" then continue
+        var variant = false
+        for tp in k.decl.type_params
+            if !(tp.variance is Invariant) then variant = true
+        if !variant then continue
+        var slots: Buf[usize] = buf()
+        for m in k.methods
+            if !contains_id(c.impl_methods, m) || c.symbols[m].static_member || contains_id(c.trait_setters, m) then continue
+            if variance_free_parameters(c, id, m) then continue
+            val p = table_position(c, id, m) match
+                Some(p) -> p
+                None -> continue
+            implemented_trait(c, id, m) match
+                Some(t) ->
+                    var universal = false
+                    for x in c.classes[t].methods
+                        if is_universal(c, x) then universal = true
+                    if universal then continue
+                    for x in c.classes[t].methods
+                        val q = trait_slot(c, x)
+                        if !contains_id(slots, q) then slots.push(q)
+                None -> if !contains_id(slots, p) then slots.push(p)
+        c.classes[id].static_slots = slots
+
+/** Whether method `m` of class `id` takes no value in its parameters, or the bounds of its own type
+ * parameters, at a type its class's variance forbids there; checked without reporting. */
+private variance_free_parameters(c: *Checker, id: usize, m: usize) -> bool
+    val k = c.classes[id]
+    val params = k.decl.type_params
+    val owner = class_owner(id)
+    val symbol = c.symbols[m]
+    val at = symbol.decl.name_span
+    val muted_notes = c.muted_notes
+    c.muted = c.muted + 1
+    var ok = true
+    for j in 1..<symbol.params.len()
+        if !variance_in(c, k.unit, params, owner, symbol.params[j], -1, at, "") then ok = false
+    for j in params.len()..<symbol.type_params.len()
+        for b in bounds_at(c, owner, symbol.type_params, j)
+            if !variance_in(c, k.unit, params, owner, b, -1, at, "") then ok = false
+        if upper_at(c, owner, symbol.type_params, j) is Some(u)
+            if !variance_in(c, k.unit, params, owner, u, -1, at, "") then ok = false
+    c.muted = c.muted - 1
+    c.muted_notes = muted_notes
+    ok
+
+/** The trait whose impl for class `id` declares method `m`, if one does. */
+private implemented_trait(c: *Checker, id: usize, m: usize) -> Option[usize]
+    val name = c.symbols[m].decl.name
+    for i in c.impls
+        val target = *i.target match
+            Class(k, _, _) -> k
+            _ -> continue
+        if target != id then continue
+        val t = i.trait_type match
+            Some(tt) -> *tt match
+                Class(t, _, _) -> t
+                _ -> continue
+            None -> continue
+        for member in i.decl.members
+            if member is MethodMember(f, _, _, _) && f.name == name then return Some(t)
+    None
+
+/** Whether table position `p` of class `k` is called at the type its receiver is seen as: it is one of
+ * the static positions of `k` or of a superclass (`mark_static_impl_methods`). */
+private static_slot(c: *Checker, k: usize, p: usize) -> bool
+    var at = k
+    var steps = 0usize
+    while steps <= c.classes.len()
+        if contains_id(c.classes[at].static_slots, p) then return true
+        at = c.classes[at].superclass match
+            Some(s) -> *s match
+                Class(sk, _, _) -> sk
+                _ -> return false
+            None -> return false
+        steps += 1
+    false
+
 // The results of overrides, compared once every body is checked, since a result may be inferred: an
 // override yields the overridden method's result or, where that is a class, a subclass of it.
 // A trait's method may also be implemented by a method the class inherits, from its superclass or
@@ -7858,7 +7955,13 @@ private check_class_variance(c: *Checker, id: usize)
         if !is_trait_type && c.symbols[m].static_member then continue
         val symbol = c.symbols[m]
         val name = symbol.decl.name
+        // A method called at the type its receiver is seen as receives what that type takes, as a
+        // `data` type's does; its result is still read out through any view.
+        var called_statically = false
+        if k.static_slots.len() > 0
+            if table_position(c, id, m) is Some(p) then called_statically = contains_id(k.static_slots, p)
         for j in 1..<symbol.params.len()
+            if called_statically then break
             val span = if j - 1 < symbol.decl.params.len() then symbol.decl.params[j - 1].span else symbol.decl.name_span
             val pname = if j < symbol.param_names.len() then symbol.param_names[j] else "_"
             variance_in(c, k.unit, params, owner, symbol.params[j], -1, span, s"the parameter `$pname` of `$name`")
@@ -7869,6 +7972,7 @@ private check_class_variance(c: *Checker, id: usize)
         // A bound on a method's own type parameter limits what a caller passes in, as a parameter
         // type does.
         for j in params.len()..<symbol.type_params.len()
+            if called_statically then break
             val tp = symbol.type_params[j]
             for b in bounds_at(c, owner, symbol.type_params, j)
                 variance_in(c, k.unit, params, owner, b, -1, tp.span, s"the bound of `${tp.name}` in `$name`")
@@ -7880,6 +7984,25 @@ private check_class_variance(c: *Checker, id: usize)
             // `prepended[W >: T](x: W) -> List[W]`, and a `-T` may not.
             if lower_at(c, owner, symbol.type_params, j) is Some(l)
                 variance_in(c, k.unit, params, owner, l, 1, tp.span, s"the lower bound of `${tp.name}` in `$name`")
+
+// A method at a position a superclass calls at the type its receiver is seen as is never reached
+// through the method table, so a subclass's own method there would never run: it is an error.
+private check_static_overrides(c: *Checker, id: usize)
+    val k = c.classes[id]
+    if k.decl.modifier == "trait" then return
+    val sup = k.superclass match
+        Some(s) -> *s match
+            Class(sk, _, _) -> sk
+            _ -> return
+        None -> return
+    for m in k.methods
+        if c.symbols[m].static_member then continue
+        val p = table_position(c, id, m) match
+            Some(p) -> p
+            None -> continue
+        if !static_slot(c, sup, p) then continue
+        val name = c.symbols[m].decl.name
+        c.note(k.unit, c.symbols[m].decl.name_span, s"`$name` cannot be overridden: a superclass's impl gives it a parameter its class's variance forbids there, so it is called at the type the receiver is seen as, never through the method table")
 
 // A data type's fields are immutable, so a `+T` may appear in them and a `-T` may not; the traits
 // its impls make it conform to are parents, whose arguments follow their own variance.
@@ -26065,7 +26188,12 @@ private receiver_type_args(c: *Checker, receiver_type: &Type, m: usize) -> Buf[&
 private dispatch_slot(c: *Checker, receiver_type: &Type, m: usize) -> Option[usize]
     if *zonk(c, receiver_type) is Class(r, _, _)
         if is_trait(c, r) then return Some(trait_slot(c, m))
-        if is_open(c, r) then return table_position(c, r, m)
+        if is_open(c, r)
+            // A method an impl gives a parameter the class's variance forbids is the receiver's
+            // type's own, at the arguments it is seen with (`mark_static_impl_methods`).
+            val p = table_position(c, r, m)
+            if p is Some(at) && static_slot(c, r, at) then return None
+            return p
     // A union's method of the class its members join on is called as on that class.
     if *zonk(c, receiver_type) is Union(_)
         if union_members_join(c, zonk(c, receiver_type)) is Some(j)
