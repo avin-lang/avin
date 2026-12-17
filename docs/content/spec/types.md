@@ -968,7 +968,10 @@ another are decided together, so a `val` capturing another such `val` is `@senda
 Since the `@sendable` type is a subtype of the plain one, a `val` that takes it is used everywhere
 the plain type was. Where one that keeps the plain type is used as a `@sendable` function, the error
 is at that use, and names the `val`, the line it is declared on, and the capture or the module-level
-state that keeps it plain.
+state that keeps it plain. The mark so taken is not written, so it is not shown either: hover and the
+interactive session give such a `val`, and `:type` of a function reference or a lambda, the plain
+type, as a reader would write it; a type written `@sendable` is shown so, and a diagnostic about
+sendability names the `@sendable` type it wanted.
 
 ```text
 val step: @sendable (int) -> int = (x) -> x + 1 // checked: captures nothing
