@@ -41,7 +41,9 @@ magnitude is at most 2^53.
 Conversions: widening sign-extends; narrowing traps when the value does not fit the narrower width
 (`i8(300)` traps, `i8(127)` is `127`), and `i8.wrap(300)` is the explicit wrapping form, which keeps the low
 bits (`44`); real-to-integer
-truncates toward zero, saturates at the bounds and maps NaN to zero; `char(n)` traps on a value that
+truncates toward zero and traps on NaN, on an infinity and on a value whose truncation the width does
+not hold (`int(2147483647.9)` is `2147483647`, `int(2147483648.0)` and `i8(-129.0)` trap), and a real
+has no `wrap` form; `char(n)` traps on a value that
 is not a Unicode scalar. Conversions are written as a call of the target type, and these exist: between
 any two integer types; integers and `real` in both directions; an integer or `byte` to `byte` and
 `char`; `byte` and `char` to any integer type; `byte` to `real`. A conversion to the same type is
@@ -421,8 +423,9 @@ letter
 `real` arithmetic follows IEEE 754, including NaN and signed zero; comparisons with NaN are false
 except `!=`. `x.isNaN`, `x.isInfinite` (either infinity) and `x.isFinite` (neither) classify a
 value, and each value is exactly one of NaN, infinite or finite. `x.toInt` and `x.toLong` are
-`int(x)` and `long(x)`, truncating toward zero, saturating at the bounds and mapping NaN to zero;
-`x.toReal` is `x`. There is no implicit fused multiply-add. The square root, logarithms,
+`int(x)` and `long(x)`, truncating toward zero and trapping on NaN, an infinity and a value beyond
+the bounds; `x.toIntOption` and `x.toLongOption` answer `Some` of the same number, or `None` where
+those trap, for numbers from outside the program. `x.toReal` is `x`. There is no implicit fused multiply-add. The square root, logarithms,
 trigonometry and the other elementary functions are in the module
 [`avin.math`](/spec/system-library/#avin-math): `math.sqrt(x)`.
 

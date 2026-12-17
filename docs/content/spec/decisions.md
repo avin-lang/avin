@@ -1289,7 +1289,9 @@ Settled by the user on 2026-11-04:
   (`int.MaxValue`, `long.MinValue`, `i8.MaxValue`, any `iN`), on `byte` and on `char`, and on `real`
   `MaxValue`, `MinValue`, `MinPositiveValue`, `PositiveInfinity`, `NegativeInfinity` and `NaN`, all
   compile-time constants. Narrowing integer conversions (`i8(x)`, `int(l)`, `T(n)`, and a byte or char to
-  a narrower integer) trap when the value does not fit; real-to-integer still saturates. The wrapping
+  a narrower integer) trap when the value does not fit; real-to-integer traps too, on NaN, an
+  infinity and a value beyond the bounds (the Proposed entry of 2026-12-17, branch `real-int-trap`,
+  replacing saturation). The wrapping
   form, `i8.wrap(x)` (spelling proposed below), keeps the low bits. A type parameter bounded by `Integer` has the limits too, `T.MaxValue` and
   `T.MinValue`, each instance's own ([generics](/spec/generics/)).
 - Settled by the user 2026-11-04: Nested data types ([generics](/spec/generics/#polymorphic-recursion)): a data type naming itself
@@ -8527,7 +8529,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   parameterless members, each exactly the conversion call of its type.** Every integer type has
   `n.toInt` and `n.toLong` (`int(n)`, `long(n)`: a narrowing one traps when the value does not fit,
   as the call does); `real` has `x.toInt` and `x.toLong` (`int(x)`, `long(x)`: truncation toward zero,
-  saturation at the bounds, NaN to zero); `toReal` was already `Numeric`'s. They are members of the
+  and, since the Proposed entry of 2026-12-17 (branch `real-int-trap`), a trap on NaN and beyond the
+  bounds, with `toIntOption` and `toLongOption` beside them); `toReal` was already `Numeric`'s. They are members of the
   integer family's impl and of `real`'s, not of `Numeric`, so a number type of a program's own owes
   only `toReal`. WHY: `string.toLong()` and `xs.sum.toReal` put conversions where a reader reaches for
   them, and `n.toLong` answering ``int has no field `toLong` `` was the surprise; making the member the
@@ -8537,9 +8540,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVES: no members, only a hint naming `long(n)` (leaves `toReal` the odd one out); a
   narrowing `toInt` answering `Option[int]` (differs from `int(n)` and from `string.toInt()`); no
   narrowing members at all, `toLong` only (an `int` from a `long` is as common as the reverse); members
-  on `byte` too (a byte is not a number, and `int(b)` reads as what it is). Review with the user:
-  whether `real.toInt` should trap on NaN and out-of-range values instead of saturating, as
-  `string.toInt()` traps on text that is no number.
+  on `byte` too (a byte is not a number, and `int(b)` reads as what it is). The review this entry
+  asked for, whether `real.toInt` should trap rather than saturate, was answered by the trap.
 - Settled on the user's delegation 2026-11-13 (built on branch `numeric-widths`): **mixed-width arithmetic stays an error, and its diagnostic
   names the conversion**, pointing at the operand to convert: ``error: `*` needs two numbers of one
   type, not long and int; write `long(n)` ``, the operand quoted as written (or, when it is longer
@@ -17764,6 +17766,33 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `Option` as a callback's answer or a mirror's field stay refused. ALTERNATIVES: a nullable
   pointer parameter (Sysl's own type is the option); allowing every handle-holding shape at once
   (each needs its own conversion and checks, with no program asking).
+- Proposed 2026-12-17 (branch `real-int-trap`; the trap itself decided by the director,
+  [types](/spec/types/#integers)): **a real converted to an integer traps on NaN, on an infinity
+  and on a value whose truncation toward zero the width does not hold**, with the integer
+  narrowing's message, `value out of range for <type>`, at every width (`i1` to past 1024 bits,
+  where only NaN and the infinities trap), through `T(x)` for a type parameter bounded by
+  `Integer`, `x.toInt`, `x.toLong` and `math.round`. In-range values truncate as before. A
+  constant is no compile error: `int(1e10)` traps when it runs, as `i8(300)` does. The choices
+  this branch made:
+  - **The checked forms are `x.toIntOption` and `x.toLongOption`**, parameterless members of
+    `real` answering `Option[int]` and `Option[long]`, spelled as `BigInt`'s and `BigDecimal`'s
+    are (a string's take parentheses, as its `toInt()` does). Integer narrowing has no checked
+    form to mirror, so there is none for the other widths either. ALTERNATIVES: a generic
+    `T.option(x)` for every width (a new form for one use, and none for integer narrowing);
+    `Result` forms naming why (NaN or out of range), as a string's `toIntResult()` does (a real's
+    two failures need no telling apart yet).
+  - **`T.wrap(x)` refuses a real**: ``error: `wrap` keeps the low bits of an integer, and a real
+    has none; convert it with `int(x)`, which traps where it does not fit``. It used to compile
+    to the saturating conversion, which would have left a quiet way round the trap that reads as
+    wrapping. ALTERNATIVES: truncate and keep the low bits of the whole number (well defined, but
+    no program asked for it and NaN and the infinities would still need a trap); accept it and
+    trap as `T(x)` does (a `wrap` that never wraps).
+  - **No saturating form.** Nothing in the library, its tests or the corpus needed one: the
+    library's two places that leaned on saturation or NaN-to-zero (`RetryPolicy.backoff` with a
+    zero initial delay, whose product with an infinite power is NaN, and `delay`'s jitter with an
+    out-of-range draw) now clamp in `real` before converting. ALTERNATIVE: `int.saturate(x)`.
+  Review with the user: whether a constant conversion that is sure to trap should be a compile
+  error instead, for reals and for integer narrowing alike.
 
 ## Open
 

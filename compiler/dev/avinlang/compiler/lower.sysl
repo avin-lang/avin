@@ -7924,7 +7924,7 @@ private convert(l: *Lowering, from: &Type, to: &Type, x: Operand, at: Span, wrap
         Byte -> convert_op(l, UnsignedToReal, MReal, x)
         _ -> convert_op(l, SignedToReal, MReal, x)
     Int(bits) -> *from match
-        Real -> convert_op(l, RealToInt, MInt(bits), x)
+        Real -> real_to_int(l, x, bits, to, at)
         Int(width) -> if wrap then resize(l, x, width, bits, true) else narrow_signed(l, x, width, bits, to, at)
         _ -> if wrap then resize(l, x, int_bits(from), bits, false) else narrow_unsigned(l, x, int_bits(from), bits, to, at)
     Byte -> *from match
@@ -7944,6 +7944,31 @@ private narrow_signed(l: *Lowering, x: Operand, from: u32, to: u32, target: &Typ
     val back = resize(l, narrow, to, from, true)
     trap_if(l, compare(l, CmpNe, back, x), s"value out of range for ${type_name(target)}", at)
     narrow
+
+// A real becomes a signed integer by truncation toward zero, and traps when it is NaN, an infinity,
+// or a number whose truncation the width does not hold.
+private real_to_int(l: *Lowering, x: Operand, bits: u32, target: &Type, at: Span) -> Operand
+    val outside = binary(l, MBool, OpXor, real_fits(l, x, bits), ConstBool(true))
+    trap_if(l, outside, s"value out of range for ${type_name(target)}", at)
+    convert_op(l, RealToInt, MInt(bits), x)
+
+// Whether the real `x` truncates to a value a signed `bits`-wide integer holds: it is below
+// 2^(bits - 1) and above -2^(bits - 1) - 1. Each bound is compared exactly. Up to 53 bits the lower
+// bound is a real; past that it is none, and as no real lies between it and -2^(bits - 1), the least
+// value itself is the bound, inclusive. Past 1024 bits both bounds are beyond every finite real, and
+// only the infinities fail. Every comparison with NaN is false, so NaN never fits.
+private real_fits(l: *Lowering, x: Operand, bits: u32) -> Operand
+    // 2^(bits - 1), which doubling makes infinite once it passes the greatest finite real.
+    var top = 1.0
+    var doublings = 1u32
+    while doublings < bits && doublings <= 1024
+        top = top * 2.0
+        doublings += 1
+    val below_top = compare(l, FLt, x, ConstReal(top))
+    val inclusive = 53 < bits && bits <= 1024
+    val bottom = if bits <= 53 then -top - 1.0 else -top
+    val above_bottom = compare(l, if inclusive then FGe else FGt, x, ConstReal(bottom))
+    binary(l, MBool, OpAnd, below_top, above_bottom)
 
 // A byte or a char, whose bits are unsigned, becomes a signed integer: it traps when the value is
 // above the greatest the width holds.
