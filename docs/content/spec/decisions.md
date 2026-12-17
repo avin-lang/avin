@@ -17229,6 +17229,48 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   separate `@sysl` form or annotation argument for associated functions (the path says it, as Sysl
   code importing the type would write it).
 
+- **The supported machines, and Windows' toolchain** (branch `platforms-plan`, 2026-12-17; the
+  user: *"by the time the book is done, we should aim for an avin compiler that runs on windows and
+  pretty much everywhere"*). The plans are [FreeBSD](/compiler/freebsd/),
+  [Windows](/compiler/windows/) and [other platforms](/compiler/other-platforms/).
+  - The user's, 2026-12-17: **macOS is arm64 only** (*"don't need to support intel macs"*);
+    **Windows is x86_64 only**, since there is no Arm Windows machine to test on, and an x86_64 Avin
+    under Windows' emulation is not claimed; **FreeBSD is a target** (*"we should support
+    freebsd"*), amd64 first and aarch64 once CI runs it.
+  - Proposed: **Windows uses Microsoft's C ABI**, `x86_64-pc-windows-msvc` (Sysl's
+    `x86_64-windows`), clang and `lld-link` against the Universal C Runtime and the Windows SDK,
+    installed with the Visual Studio Build Tools' C++ workload. WHY: it is the only Windows target
+    in Sysl's registry, and Sysl's C ABI work (empty structs, bitfields, `long double`) is measured
+    against Microsoft's compiler; the system's own DLLs and the C libraries a reader can download
+    (OpenSSL, SQLite) are built for it; CodeView debug information is read by every Windows
+    debugger. ALTERNATIVES: MinGW-w64 (`x86_64-w64-windows-gnu`, as LLVM's self-contained
+    `llvm-mingw`), which Avin could ship whole in its zip with nothing else to install, but which
+    needs a second Windows target in Sysl with C layouts not yet measured, links C libraries built
+    for MinGW only, and differs in `long double`; both (twice the testing, for a choice no reader
+    needs). **Review with the user:** the Build Tools are a large download a reader must make
+    first; if that proves a barrier, MinGW is the way to a zip with nothing beside it.
+  - Proposed: **FreeBSD comes before Windows** (stage 16, Windows 17). WHY: it reuses macOS's BSD
+    libc and kqueue and Linux's ELF, `lld`, tarball and install script, and is eight small items
+    against Windows' eighteen, so it adds a system in weeks and delays Windows little.
+    ALTERNATIVES: Windows first, as more of the book's readers run it (FreeBSD's small stage would
+    wait months behind Windows' large one for no gain to Windows).
+  - Proposed: **on Windows, output is never translated** (`\n` stays `\n`; the standard streams in
+    binary mode), **signals are console control events** (Ctrl-C interrupt, Ctrl-Break quit,
+    closing the console hangup, log-off and shutdown terminate), **a child's end is an exit code**
+    (a crash named by its exception code), and **paths are read with either separator and written
+    with `\`**. WHY: each keeps a program's meaning the same on every machine with the least
+    surprise to Windows' own tools. ALTERNATIVES: text-mode output translating `\n` (a program's
+    bytes would differ by machine); a separate Windows path type (every path-taking API doubled).
+  - Proposed: **the Windows poller keeps readiness semantics over an I/O completion port** (sockets
+    through the AFD poll request, pipes through a zero-byte overlapped read), so the runtime's
+    scheduler is one design everywhere. ALTERNATIVES: completion-based I/O through the runtime (a
+    second scheduler design, for one system).
+  - Proposed: **WebAssembly is not a target yet**: lightweight threads need stack switching, which
+    WebAssembly lacks until its stack-switching proposal ships; Avin's layouts have only been made
+    for 64-bit words; WASI preview 1 has no processes, server sockets or signals. ALTERNATIVES:
+    compiling to resumable functions (cost in every program), one thread only (not the language
+    the book teaches).
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is
