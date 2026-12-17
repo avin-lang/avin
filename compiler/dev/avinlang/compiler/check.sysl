@@ -2048,6 +2048,7 @@ private declare_types(c: *Checker, unit: usize)
                 continue
             if file.private_items[i] then c.private_names.put(key, true)
             check_c_enum_declaration(c, unit, d)
+            check_sysl_field_names(c, unit, d)
             for a in d.annotations
                 if a.name == "c" then continue
                 if a.name != "sysl"
@@ -2076,6 +2077,9 @@ private declare_types(c: *Checker, unit: usize)
             if file.private_items[i] then c.private_names.put(key, true)
             check_handle_declaration(c, unit, d)
             check_c_handle_declaration(c, unit, d)
+            for p in d.params
+                for a in p.param.annotations
+                    if a.name == "sysl" then c.note(unit, a.span, s"`@sysl` on a field names the Sysl field a field of a Sysl struct mirror stands for, and a class mirrors no Sysl struct: a mirror is a data type, as in `@sysl(\"module.Name\") data ${d.name}(…)`")
             c.class_types.put(key, c.classes.len())
             c.classes.push(ClassSymbol(unit, file.module_name, d.name, d, buf(), buf(), 0, 0, None, 0, 0, buf(), buf(), 0, None, None, buf(), buf(), 0, None, buf(), None, buf(), buf(), false, None, buf()))
 
@@ -14725,6 +14729,72 @@ private has_underscore(name: string) -> bool
     for b in name.bytes
         if b == u8('_') then return true
     false
+
+/** The Sysl field a field of a Sysl struct mirror stands for: the one its own `@sysl("name")` names,
+ * or its name's words in snake_case. */
+mirror_field_name(field: Param) -> string
+    if field_sysl_name(field) is Some(named) then return named
+    field.pattern.kind match
+        Name(n) -> sysl_field_of(n)
+        _ -> ""
+
+// The Sysl field a field's own `@sysl("name")` names, when it has one.
+private field_sysl_name(field: Param) -> Option[string]
+    for a in field.annotations
+        if a.name == "sysl" && a.args.len() == 1 && a.args[0].name is None
+            if a.args[0].value.kind is StringLit(t) then return Some(t)
+    None
+
+// A field of a Sysl struct mirror may name the Sysl field it stands for with `@sysl("name")`, where
+// its words in snake_case cannot: a Sysl field named as a built-in type or a keyword of Avin. The
+// annotation is a struct mirror's alone, one to a field, naming one Sysl name, written as the word
+// without Sysl's backticks; two fields never stand for one Sysl field. Whether the Sysl struct has
+// the field, Sysl checks when it checks the shim that reads it.
+private check_sysl_field_names(c: *Checker, unit: usize, d: &DataDecl)
+    val mirror = mirror_target(d) is Some(_)
+    val structure = mirror && d.variants.len() == 1 && d.variants[0].name == d.name
+    for v in d.variants
+        var names: Buf[string] = buf()
+        for field in v.fields
+            var annotated = false
+            for fa in field.annotations
+                if fa.name != "sysl" then continue
+                if !mirror
+                    c.note(unit, fa.span, s"`@sysl` on a field names the Sysl field a field of a Sysl struct mirror stands for, and `${d.name}` mirrors no Sysl type")
+                    continue
+                if !structure
+                    c.note(unit, fa.span, s"`@sysl` on a field names a Sysl struct's field, and the variant `${v.name}` of the Sysl enum mirror `${d.name}` has its fields matched by position")
+                    continue
+                if annotated
+                    c.note(unit, fa.span, "a field of a Sysl struct mirror has one `@sysl`")
+                    continue
+                annotated = true
+                val named = field_sysl_name(field) match
+                    Some(t) -> t
+                    None ->
+                        c.note(unit, fa.span, "`@sysl` on a field names the Sysl field it stands for as one string, as in `@sysl(\"type\")`")
+                        continue
+                if named.starts_with("`")
+                    c.note(unit, fa.span, s"`@sysl` on a field names the Sysl field as its word, without backticks, which the compiler writes where Sysl needs them: `@sysl(\"${named.replace_all("`", "")}\")`")
+                elif !is_sysl_name(named)
+                    c.note(unit, fa.span, s"`@sysl` on a field names the Sysl field it stands for, and `$named` is not a Sysl name")
+                elif field.pattern.kind is Name(n) && sysl_field_of(n) == named
+                    c.note(unit, fa.span, s"the field `$n` stands for the Sysl field `$named` by its words in snake_case already; `@sysl` names a Sysl field that spelling cannot reach")
+            if !structure then continue
+            val name = mirror_field_name(field)
+            if name == "" then continue
+            if contains_name(names, name) then c.note(unit, field.span, s"two fields of the Sysl struct mirror `${d.name}` stand for the Sysl field `$name`")
+            names.push(name)
+
+// Whether `name` is one Sysl name: a letter or an underscore, then letters, digits and underscores;
+// a byte past ASCII is part of a letter.
+private is_sysl_name(name: string) -> bool
+    if name.bytes.len == 0 then return false
+    for i in 0..<name.bytes.len
+        val b = name.bytes[i]
+        val letter = u8('a') <= b <= u8('z') || u8('A') <= b <= u8('Z') || b == u8('_') || b >= 128u8
+        if !letter && !(i > 0 && u8('0') <= b <= u8('9')) then return false
+    true
 
 /** The Sysl field a mirror's field `name` stands for: each uppercase letter becomes an underscore
  * and its lowercase, and digits stay, so `restArePositional` is `rest_are_positional` and
