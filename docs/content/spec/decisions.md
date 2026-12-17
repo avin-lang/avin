@@ -2946,7 +2946,7 @@ their words are reserved.
   - `@sendable (A) -> B` is a subtype of `(A) -> B`, so nothing that compiled before changes meaning.
     Overloads that differ only in the mark are still one overload; resolution erases the mark. Hover
     and the interactive session show such a `val`'s type as written, with no `@sendable`
-    (Proposed `type-shown-as-written`, below).
+    (settled `type-shown-as-written`, below).
   - *Alternatives*: a better diagnostic only, pointing at the missing annotation (leaves the plain
     case, the one the report hit, refused for no reason a reader can see); requiring the annotation
     (sound, but a lambda written in place and the same lambda named one line earlier stay two
@@ -16267,7 +16267,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
-- Proposed 2026-12-17 (branch `repl-type-sendable`; [function types](/spec/types/#function-types)):
+- Settled on the user's delegation 2026-12-17 (branch `repl-type-sendable`; [function types](/spec/types/#function-types)):
   **`type-shown-as-written`: a type shown to a reader is the type as the reader would write it at
   that spot; `@sendable` appears only where a type written in the source says it, or in a
   diagnostic.** Reported by a textbook author: after `twice(n: int) = n * 2`, the interactive
@@ -16289,6 +16289,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     before they pass it; the use says so. Alternatives: showing the mark everywhere (the report);
     dropping it from every type shown, the written ones too (loses what a field or a parameter's
     declared type says, which is the point of writing it).
+  - **Review with the user:** it reverses the 2026-12-13 `sendable-vals` choice that hover shows `@sendable` on a `val` that takes it; hover no longer says in advance whether a `val` may go to `spawn`.
 
 - Settled on the user's delegation 2026-12-17 (branch `train-0069-fix`; [generics](/spec/generics/#bounds)): **impls of two
   traits may each give a class or data type a static member of one name and parameter types**, each
@@ -17706,7 +17707,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   comment-only line is shown and is no input (it is ignored at a terminal and piped alike).
   ALTERNATIVES: echoing only complete inputs (loses the continuation prompts); errors on standard
   error (a transcript would lose their place).
-- Proposed (branch `diag-note-width`, 2026-12-17): **a diagnostic's note fits an 80-column
+- Settled on the user's delegation 2026-12-17 (branch `diag-note-width`): **a diagnostic's note fits an 80-column
   terminal and a book page.** A note's fixed text is written so that, with the `  = note: ` before
   it, it fits in 72 columns: the unterminated-literal notes (``a string ends on the line it starts;
   for more lines, use `"""` ``), the `+` of a string and a value (``to put a value in a string,
