@@ -144,6 +144,41 @@ function the type does not have and a method of the type's values at the binding
 error: the Sysl binding `steps` does not match `avintest.statics.Spot.steps`: 'steps' is an instance method of 'Spot' — call it on a value, not the type: a method of a Sysl value is bound in an `impl` of its mirror or in its handle's class
 ```
 
+## Constants
+
+A module-level `val` with `@sysl`, a declared type and no initializer binds a Sysl constant, named by
+its module and name:
+
+```text
+@sysl("sh.sysl.sdl3.KMOD_LGUI")
+val kmodLgui: int
+
+@sysl("sh.sysl.sdl3.EVENT_QUIT")
+private val eventQuit: long
+
+hasGui(mods: int) -> bool = (mods & kmodLgui) != 0
+```
+
+- **It is read once**, as the module's values are initialized, and reading the `val` anywhere, in a
+  function, a lambda or another value's initializer, gives the constant.
+- **Its type is any type a binding's result may be**, converted as a result is: an integer of any
+  Sysl width becomes the declared Avin integer with the same check, so a Sysl `u32` past an `int`'s
+  range stops the program as it starts (declare it `long`); `bool`, `real`, `char`, `string` and an
+  enum [mirror](#mirrors) cross as they do from a function. A Sysl module-level `val` binds the same
+  way.
+- **It is a `val`**, never `var` or `lazy val`, with a type and no initializer; `@sysl` takes the
+  constant's name alone, and the value binds one constant, so neither a second `@sysl` nor a `@c`
+  stands beside it. Sysl declares constants only at a module's top level, so a target naming a member
+  of a type is refused.
+
+Sysl checks the constant as it checks a binding, and reports a name the module does not declare, a
+function, and a value of a type the `val`'s does not cross from at the value, in its words:
+
+```text
+error: the Sysl constant `function` does not match `avintest.constants.twice`: 'avintest.constants.twice' is a function, not a constant: a Sysl function is bound by a top-level function without a body
+error: the Sysl constant `wrongType` does not match `avintest.constants.NAME`: an integer is made from a Sysl integer, but the value is string
+```
+
 ## Arguments passed by name
 
 A binding passes its arguments by position: its first parameter is the Sysl function's first, and

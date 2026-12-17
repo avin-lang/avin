@@ -17487,6 +17487,36 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   separate `@sysl` form or annotation argument for associated functions (the path says it, as Sysl
   code importing the type would write it).
 
+- Settled on the user's delegation 2026-12-17 (built on branch `sysl-const`, asked for by the
+  forgeide session, whose `ui` tests wrote sdl3's `KMOD_LGUI`, `KMOD_LSHIFT` and `SDL_EVENT_QUIT` as
+  literals; [constants](/spec/sysl-bindings/#constants)): **a module-level
+  `@sysl("<module>.<NAME>") val name: T`, with a declared type and no initializer, binds a Sysl
+  constant**, `private` or not. Its value is **read once, as the module's values are initialized**,
+  by a binding the compiler makes of the declaration: a function without parameters whose result is
+  `T`, whose shim imports the constant and returns it, unconverted by a call. So `T` is any type a
+  binding's result may be, converted the same way: an integer of any Sysl width into the declared
+  Avin integer with the result's range check (a Sysl `u32` past `int` stops the program at
+  initialization; declare it `long`), `bool`, `real`, `char`, `string`, an enum mirror, and so on;
+  and Sysl checks the shim, reporting a name the module does not declare, a function, and a value of
+  a type `T` does not cross from at the value, as `the Sysl constant `x` does not match …`. A Sysl
+  module-level `val` binds the same way. A `var`, a `lazy val`, an initializer, a missing type, an
+  annotation other than one string, a second `@sysl` or a `@c` beside it are refused where they are
+  written; a target naming a member of a type is refused, since Sysl declares constants only at a
+  module's top level (`const` in a struct or impl body does not parse, probed on Sysl 0.20.1), and
+  Sysl has no struct constants (`a constant is a scalar`), so the enum value is the only composite.
+  *Why read through the shim rather than inline the value:* a Sysl constant's value may be a C
+  header's (`c const`, as every sdl3 constant is), known only once Sysl compiles it; reading it
+  through the binding reuses every conversion and every diagnostic a binding has, at the cost of one
+  call per constant at start-up.
+
+  *Rejected:* inlining the value at compile time (it would need the shim built and run, or Sysl's
+  constant evaluation, before Avin's checker; and a `c const` is the C compiler's); reading it lazily
+  at first use (a check on every read for a value that never changes); a bodyless function as the
+  spelling (`kmodLgui()` reads as a call, not a constant). Built beside it: a binding answering an
+  enum mirror whose Sysl value is of another type, which Sysl reports inside the mirror's generic
+  conversion with no place, is now reported at the binding when one binding answers the mirror, else
+  at the mirror, naming the type Sysl's value is.
+
 - Settled on the user's delegation 2026-12-17 (branch `ctor-apply`; [a companion's `apply`](/spec/declarations/#a-companions-apply)):
   **a private constructor may sit beside a companion `apply` of its own parameter types: the smart
   constructor.** `class Rational private (n: int, d: int)` with `object Rational` declaring

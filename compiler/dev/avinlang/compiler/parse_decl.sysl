@@ -1498,12 +1498,26 @@ private parse_class_body(p: *Parser, name: string) -> Buf[ClassMember]
 // A module-level `val x = …`, `var x: T = …` or `lazy val x = …`, one name to a declaration.
 private parse_value(p: *Parser, start: Span, annotations: Buf[Annotation], lazy: bool) -> Item
     var constant: Option[string] = None
+    var sysl: Option[string] = None
     for a in annotations
+        if a.name == "sysl"
+            if sysl is Some(_) || constant is Some(_)
+                p.report.add(error(a.span, "a module-level value binds one constant: one `@sysl` or one `@c`"))
+                continue
+            var named: Option[string] = None
+            if a.args.len() == 1 && a.args[0].name is None
+                if a.args[0].value.kind is StringLit(text) then named = Some(text)
+            named match
+                Some(text) -> sysl = Some(text)
+                None ->
+                    p.report.add(error(a.span, "`@sysl` on a module-level value takes one string, the Sysl constant's module and name: `@sysl(\"sh.sysl.sdl3.KMOD_LGUI\")`"))
+                    sysl = Some("")
+            continue
         if a.name != "c"
             p.report.add(error(a.span, s"unknown annotation `@${a.name}`"))
             continue
-        if constant is Some(_)
-            p.report.add(error(a.span, "a C constant has one `@c`"))
+        if constant is Some(_) || sysl is Some(_)
+            p.report.add(error(a.span, if sysl is Some(_) then "a module-level value binds one constant: one `@sysl` or one `@c`" else "a C constant has one `@c`"))
             continue
         var named: Option[string] = None
         if a.args.len() == 1 && a.args[0].name == Some("const")
@@ -1517,6 +1531,21 @@ private parse_value(p: *Parser, start: Span, annotations: Buf[Annotation], lazy:
                 constant = Some("")
     val mutable = p.at("var")
     if lazy then reject_lazy_var(p, start, mutable)
+    if sysl is Some(target)
+        if mutable || lazy then p.report.add(error(p.toks.here(), "a Sysl constant is a `val`: its value is Sysl's, read once"))
+        p.toks.advance()
+        val at = p.toks.here()
+        val declared_at = p.toks.here()
+        val value_name = declared_name(p, "a value")
+        var declared: Option[&TypeExpr] = None
+        if p.accept(":") then declared = Some(parse_type(p))
+        else p.report.add(error(declared_at, "a Sysl constant declares its type, which crosses from Sysl as a binding's result does, as in `val kmodLgui: int`"))
+        if p.at("=")
+            p.report.add(error(p.toks.here(), "a Sysl constant has no initializer: its value is Sysl's"))
+            p.toks.advance()
+            _ = parse_line_body(p, false)
+        val span = start.to(p.ended())
+        return ValueItem(FieldDecl(span, value_name, declared, Expr(at.to(p.ended()), SyslConstant(target)), false, true, false, false))
     if constant is Some(name)
         if mutable || lazy then p.report.add(error(p.toks.here(), "a C constant is a `val`: its value is the header's"))
         p.toks.advance()

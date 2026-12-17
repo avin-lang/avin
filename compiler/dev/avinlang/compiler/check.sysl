@@ -6214,7 +6214,7 @@ private declare_globals(c: *Checker, unit: usize)
         file.items[i] match
             ValueItem(v) ->
                 if v.name == "_" || global_name_taken(c, unit, v.name, v.span, false) then continue
-                val f = Function(buf(), v.span, v.span, v.name, buf(), buf(), v.declared, Some(v.value), buf(), false)
+                val f = sysl_constant_init(v)
                 val init = c.symbols.len()
                 c.symbols.push(signature(c, unit, file.module_name, f, init, buf(), false, None))
                 c.states.push(0)
@@ -6234,6 +6234,31 @@ private declare_globals(c: *Checker, unit: usize)
                         c.global_names.put(key, c.globals.len())
                         c.globals.push(GlobalSymbol(unit, file.module_name, d.name, d.name_span, false, cls.constructor, Some(k), false, false))
             _ -> ()
+
+/** The function a module-level value is initialized by: one with no parameters whose body is the
+ * value's initializer, or, for a `@sysl("module.NAME") val`, a Sysl binding without a body whose
+ * result is the value's declared type, whose shim reads the Sysl constant `NAME`. The binding is
+ * checked, lowered and built as every binding is, so the constant crosses as a binding's result does. */
+private sysl_constant_init(v: FieldDecl) -> &Function
+    if v.value.kind is SyslConstant(target)
+        var args: Buf[AnnotationArg] = buf()
+        args.push(AnnotationArg(None, Expr(v.value.span, StringLit(target))))
+        var annotations: Buf[Annotation] = buf()
+        annotations.push(Annotation(v.value.span, "sysl", args))
+        annotations.push(Annotation(v.value.span, SyslConstantMark, buf()))
+        // A constant with no type was reported where it is declared, and is not checked again.
+        val result = v.declared match
+            Some(t) -> Some(t)
+            None -> return Function(buf(), v.span, v.span, v.name, buf(), buf(), None, Some(Expr(v.value.span, Invalid)), buf(), false)
+        return Function(annotations, v.span, v.value.span, v.name, buf(), buf(), result, None, buf(), false)
+    Function(buf(), v.span, v.span, v.name, buf(), buf(), v.declared, Some(v.value), buf(), false)
+
+/** The annotation that marks the binding a `@sysl` module-level value is initialized by, which no
+ * program can write. */
+const SyslConstantMark: string = "sysl constant"
+
+/** Whether `f` is the binding a `@sysl` module-level value is initialized by. */
+is_sysl_constant(f: &Function) -> bool = has_annotation(f, SyslConstantMark)
 
 // A companion's `apply` overloads the constructor its name has in call position, so it cannot take
 // the same parameter types where both are callable: no call could choose between them. Two are the
@@ -8912,7 +8937,7 @@ private declare_defaults(c: *Checker, id: usize)
 private intrinsic_of(c: *Checker, unit: usize, module_name: string, f: &Function) -> Option[string]
     var out: Option[string] = None
     for a in f.annotations
-        if a.name == "sysl" || a.name == "c" || a.name == "test" || a.name == "tailrec" || is_hook_annotation(a.name) then continue
+        if a.name == "sysl" || a.name == SyslConstantMark || a.name == "c" || a.name == "test" || a.name == "tailrec" || is_hook_annotation(a.name) then continue
         if a.name == "sendable_result"
             if !in_standard_library(module_name) then c.note(unit, a.span, "`@sendable_result` is the standard library's promise about a method it defines, which nothing checks against the method's body; a function outside it returns a value of a sendable type or a `@sendable` function")
             elif a.args.len() > 0 || f.body is None then c.note(unit, a.span, "`@sendable_result` takes no arguments and marks a function with a body")
@@ -12889,7 +12914,12 @@ private check_binding(c: *Checker, unit: usize, f: &Function, params: Buf[&Type]
         if path is Some(_) then check_binding_flags(c, unit, a, 1)
         path match
             Some(p) ->
-                if p.contains("[") then c.note(unit, a.span, s"`@sysl` names a generic Sysl type's associated function without type arguments, as in `module.Type.function`, and the binding's own type parameters give them; `$p` names an instance")
+                if is_sysl_constant(f)
+                    // An annotation without a string was reported where it is written.
+                    if p == "" then ()
+                    elif !is_sysl_path(p) then c.note(unit, a.span, s"`@sysl` on a module-level value names a Sysl constant by its module and name, as in `sh.sysl.sdl3.KMOD_LGUI`; `$p` is not one")
+                    elif names_type_member(p) then c.note(unit, a.span, s"`@sysl` on a module-level value names a Sysl constant by its module and name, as in `sh.sysl.sdl3.KMOD_LGUI`, and `$p` names a member of a type: Sysl declares constants only at a module's top level")
+                elif p.contains("[") then c.note(unit, a.span, s"`@sysl` names a generic Sysl type's associated function without type arguments, as in `module.Type.function`, and the binding's own type parameters give them; `$p` names an instance")
                 elif !is_sysl_path(p) then c.note(unit, a.span, s"`@sysl` names a Sysl function by its module and name, as in `sysl.text.to_upper`, or a type's associated function by its module, type and name, as in `sysl.math.bigint.BigInt.parse`; `$p` is not one")
             None -> c.note(unit, a.span, "`@sysl` takes one string, the module and name of the Sysl function, as in `@sysl(\"sysl.text.to_upper\")`")
         if intrinsic then c.note(unit, a.span, "a function is an intrinsic or a Sysl binding, not both")
@@ -14922,6 +14952,11 @@ sysl_instance_argument(text: string) -> string
 is_word_byte(b: u8) -> bool = b >= u8('a') && b <= u8('z') || b >= u8('A') && b <= u8('Z') || b == u8('_') || b >= u8('0') && b <= u8('9')
 
 // A module path and a name: two or more identifiers joined by dots.
+// Whether a Sysl path's last part but one is a type's name, so the path names a member of the type.
+private names_type_member(p: string) -> bool
+    val parts = p.split(".")
+    parts.len >= 2 && is_capitalized(parts[parts.len - 2])
+
 private is_sysl_path(p: string) -> bool
     var parts = 0
     var from = 0usize
@@ -17132,6 +17167,8 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
     Interpolate(prefix, chunks, parts, holes) -> interpolate_expr(c, e, prefix, chunks, parts, holes, expected)
     UnitLit -> TExpr(e.span, Unit, UnitConst)
     CConstant(name) -> c_constant_expr(c, e, name, expected)
+    // A Sysl constant's value is read by the binding its module-level value is initialized by.
+    SyslConstant(_) -> TExpr(e.span, ErrorType, UnitConst)
     Name(name) -> name_expr(c, e.span, name, expected)
     TypeApply(target, types) -> type_apply(c, e, target, types, expected)
     TypeParent(_) ->

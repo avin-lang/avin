@@ -858,12 +858,15 @@ private call_lines(w: *ShimWriter, b: &MirBinding, callee: string, args: Buf[str
         for k in 0..<args.len()
             given.push(wrapped(wrappers[k], args[k]))
     // A `named` binding names every argument, so a parameter it leaves out takes its Sysl default.
-    var call = target + "("
-    for k in 0..<given.len()
-        if k > 0 then call = call + ", "
-        if k < b.names.len() then call = call + b.names[k] + " = "
-        call = call + given[k]
-    call = call + ")"
+    // A constant is read, not called.
+    var call = target
+    if !b.constant
+        call = call + "("
+        for k in 0..<given.len()
+            if k > 0 then call = call + ", "
+            if k < b.names.len() then call = call + b.names[k] + " = "
+            call = call + given[k]
+        call = call + ")"
     // A handle's method may answer a view of the handle's Sysl value, which Sysl lets no local hold
     // across a call that may free the value, as the conversion's allocation may: the conversion
     // takes the answer where the call gives it.
@@ -2062,6 +2065,23 @@ shim_diagnostics(output: string, shim: ShimSource, bindings: Buf[MirBinding], un
             rendered = once(rendered, r.render(units[mirror.unit].src))
         elif m is Some(j)
             val mirror = shim.mirrors[j]
+            // A binding answering an enum mirror whose Sysl function or constant answers a value of
+            // another type has it converted by the mirror's generic conversion, where Sysl finds no
+            // variant of that type: said at the binding where one answers the mirror, else at the
+            // mirror.
+            if foreign_variant(message, mirror) is Some(other)
+                val answering = bindings_answering(bindings, mirror)
+                var r = report()
+                if answering.len() == 1
+                    val b = bindings[answering[0]]
+                    val what = if b.constant then "constant" else "binding"
+                    r.add(error(b.span, s"the Sysl $what `${b.name}` does not match `${b.target}`: `${mirror.name}` mirrors `${mirror.target}`, but the value is $other"))
+                    rendered = once(rendered, r.render(units[b.unit].src))
+                else
+                    r.add(error(mirror.span, s"the Sysl mirror `${mirror.name}` is answered by a Sysl binding whose value is $other, but it mirrors `${mirror.target}`"))
+                    rendered = once(rendered, r.render(units[mirror.unit].src))
+                message = ""
+                continue
             // A mirror whose import failed is also undefined where the shim names it, and a variant
             // Sysl's type lacks, or every variant of a type Sysl could not find, is also a pattern
             // naming no variant where the shim converts it: each says nothing more.
@@ -2085,6 +2105,10 @@ shim_diagnostics(output: string, shim: ShimSource, bindings: Buf[MirBinding], un
                     // A method of the type's values is bound on its mirror or handle, not at the top level.
                     if message.contains("is an instance method of '") && associated_parts(b.target) is Some(_)
                         message = message + ": a method of a Sysl value is bound in an `impl` of its mirror or in its handle's class"
+                    // A constant names a function where Sysl's message says its import, read as a
+                    // value, is one.
+                    if b.constant && message.starts_with(s"'bound_$i' is a function")
+                        message = s"'${b.target}' is a function, not a constant: a Sysl function is bound by a top-level function without a body"
                     if message.starts_with("no module is called ")
                         message = message + ": a binding reaches Sysl's standard library and the Sysl packages the manifest names in `sysl-dependencies`"
                     // A closure Sysl takes as a `&sync Fn` may be called from any thread, which the
@@ -2093,12 +2117,39 @@ shim_diagnostics(output: string, shim: ShimSource, bindings: Buf[MirBinding], un
                         message = "Sysl may call the function it is given from another thread, so the parameter that takes it is marked `@threaded`"
                     message = count_message(site_message(nested_integer_message(listed_message(callback_parameter_message(message)))), None)
                     var r = report()
-                    r.add(error(b.span, s"the Sysl binding `${b.name}` does not match `${b.target}`: $message"))
+                    val what = if b.constant then "constant" else "binding"
+                    r.add(error(b.span, s"the Sysl $what `${b.name}` does not match `${b.target}`: $message"))
                     rendered = once(rendered, r.render(units[b.unit].src))
                 None -> unplaced = true
         message = ""
     if unplaced || rendered == "" then return "avin: Sysl could not build the bindings' shims:\n" + output
     rendered
+
+/** The Sysl type named where Sysl's `message` says a variant of the enum `mirror` mirrors is no
+ * variant of it, as a value of another type converted into the mirror makes it say:
+ * `'mirror_0.Light' names no variant of long and no constant, …`; `None` for any other message and
+ * for one naming the mirror's own type. */
+foreign_variant(message: string, mirror: Mirrored) -> Option[string]
+    if !message.starts_with("'mirror_") then return None
+    val marker = " names no variant of "
+    val at = message.index_of(marker) match
+        Some(k) -> k + marker.bytes.len
+        None -> return None
+    var end = at
+    while end < message.bytes.len && message.bytes[end] != u8(' ')
+        end += 1
+    val other = message[at..<end]
+    val parts = mirror.target.split(".")
+    val own = parts[parts.len - 1]
+    if other == own || other.starts_with(own + "[") then None else Some(other)
+
+// The positions of the bindings whose result is the mirror `mirror` itself.
+private bindings_answering(bindings: Buf[MirBinding], mirror: Mirrored) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    for i in 0..<bindings.len()
+        if bindings[i].result.form is Mirror(name, target, _, _, _)
+            if name == mirror.name && target == mirror.target then out.push(i)
+    out
 
 /** The Sysl type and the name of the associated function a binding's `target` names, where it names
  * one: `module.Type.function`, whose last part but one is a type's name, beginning with a capital

@@ -1,7 +1,7 @@
 module dev.avinlang.compiler
 @tests
 
-import sh.sysl.parsing.source_of
+import sh.sysl.parsing.{Span, source_of}
 import sysl.buf.{Buf, buf}
 import sysl.fs.{canonicalize, exists, make_dir_all, make_temp_dir, metadata, read_text, remove_dir_all, remove_file, symlink, write_text}
 
@@ -63,6 +63,41 @@ associated_function_parts()
     assert_eq(f, "c")
     for plain in ["sysl.text.to_upper", "sysl.prints", "B.c", "parse", "", "a.b.C", "a..c"]
         assert(associated_parts(plain) is None, plain)
+
+@test("a `@sysl` module-level value's binding imports the Sysl constant and reads it, uncalled, converting it as a result is")
+shim_constants()
+    val program = lower_source(repository_toolchain(), source_of("/probe/constants.avin", "@sysl(\"sh.sysl.sdl3.KMOD_LGUI\")\nval kmodLgui: int\n\n@sysl(\"avintest.constants.HALF\")\nprivate val half: real\n\n@sysl(\"avintest.constants.NAME\")\nval name: string\n\n@sysl(\"sysl.text.to_upper\")\nupper(s: string) -> string\n\nmain()\n    println(kmodLgui)\n    println(half)\n    println(upper(name))\n")).unwrap()
+    assert_eq(program.bindings.len(), 4usize)
+    val shim = shim_source(program.bindings, program.handles)
+    val text = lines(shim.text)
+    for b in program.bindings
+        assert_eq(b.constant, b.target != "sysl.text.to_upper")
+    for i in 0..<program.bindings.len()
+        val b = program.bindings[i]
+        assert_eq(text[shim.imports[i] - 1], s"import ${b.target} as bound_$i")
+        // The shim function takes only the context, as a binding without parameters does.
+        if b.constant then assert(text[shim.first[i] + 1].starts_with(s"shim_$i(ctx: *Context) -> "), shim.text)
+        if b.target == "sh.sysl.sdl3.KMOD_LGUI" then assert(shim.text.contains(s"    val r: int = integer_to(ctx, bound_$i, \"int\")\n"), shim.text)
+        if b.target == "avintest.constants.HALF" then assert(shim.text.contains(s"    val r: real = real_to(bound_$i)\n"), shim.text)
+        if b.constant then assert(!shim.text.contains(s"bound_$i("), shim.text)
+        else assert(shim.text.contains(s"bound_$i("), shim.text)
+    // The binding is named by the value.
+    for b in program.bindings
+        if b.target == "sh.sysl.sdl3.KMOD_LGUI" then assert_eq(b.name, "kmodLgui")
+        if b.target == "avintest.constants.HALF" then assert_eq(b.name, "half")
+        if b.target == "avintest.constants.NAME" then assert_eq(b.name, "name")
+
+@test("Sysl's refusal of an enum mirror's variant names a foreign type only where the value converted is not of the mirrored enum")
+shim_foreign_variant()
+    val shade = Mirrored("Shade", "avintest.constants.Shade", 0, Span(0, 0), "", buf(), false, buf())
+    val rest = " and no constant, and a qualified name cannot bind — write the name a program can declare"
+    assert_eq(foreign_variant("'mirror_0.Light' names no variant of long" + rest, shade).unwrap(), "long")
+    assert_eq(foreign_variant("'mirror_0.Light' names no variant of uint" + rest, shade).unwrap(), "uint")
+    assert_eq(foreign_variant("'mirror_0.Light' names no variant of Color" + rest, shade).unwrap(), "Color")
+    // A variant the mirrored enum lacks names the enum itself, which its import reports.
+    assert(foreign_variant("'mirror_0.Medium' names no variant of Shade" + rest, shade) is None)
+    assert(foreign_variant("'mirror_0.Medium' names no variant of Shade[int]" + rest, shade) is None)
+    assert(foreign_variant("undefined name 'avin.shims.mirror_0'", shade) is None)
 
 @test("an integer result is converted, with a check, from whatever integer the Sysl function returns")
 shim_integer_result()
