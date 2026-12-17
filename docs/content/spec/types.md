@@ -757,10 +757,67 @@ main()
   give each name in it its type``.
 - The patterns must cover every value of the type they take, as a `match`'s arms must; patterns that
   do not are an error naming a value they miss: ``this lambda's pattern does not cover every Shape
-  value, such as `Square(_)` ``. Take such a value apart with a
-  [`match` function](/spec/operators-and-control-flow/#match-functions), whose arms cover the rest.
+  value, such as `Square(_)` ``. Take such a value apart with [clauses](#lambdas-written-as-clauses)
+  or a [`match` function](/spec/operators-and-control-flow/#match-functions), which cover the rest.
 - Without its parentheses a deconstruction before `->` reads as a call, and the arrow reports it:
   ``a lambda's parameter written as a pattern is in parentheses: `(Point(x, y)) -> …` ``.
+
+### Lambdas written as clauses
+
+A lambda may be written as **clauses**, one to a line, as a [function](/spec/declarations/#clauses)
+is: each clause its parameters as patterns in parentheses, then `->` and a body, a guard
+`| condition -> body`, or the head alone with an indented block of guards under it, where
+`| _ -> body` always holds. The clauses stand on the lines after `=`, after a call's `(` or a comma
+that ends its line, or after an infix method's name or a trailing call at the end of a line.
+
+```text run
+data Shape
+  Circle(r: int)
+  Rect(w: int, h: int)
+
+main()
+  val shapes = [Shape.Circle(1), Shape.Rect(3, 4)]
+  println(shapes.map(
+    (Shape.Circle(r)) -> 3 * r * r
+    (Shape.Rect(w, h)) -> w * h))
+  println([Some(2), None, Some(5)].foldLeft(0,
+    (sum, Some(n)) | n > 3 -> sum + 10 * n
+    (sum, Some(n)) -> sum + n
+    (sum, None) -> sum))
+  val size: (int, int) -> string =
+    (0, 0) -> "empty"
+    (w, h)
+      | w * h < 10 -> "small"
+      | _ -> "large"
+  println([size(0, 0), size(2, 3), size(5, 5)])
+```
+
+```text output
+[3, 12]
+52
+[empty, small, large]
+```
+
+- The clauses are one lambda: `(p) -> a` then `(q) -> b` is `(x) -> x match { p -> a; q -> b }`, a
+  clause with several parameters matching them together as a tuple, and a block of guards
+  an arm for each guard, with that clause's patterns. A call tries the clauses in order and runs the
+  first whose patterns match and whose guard holds; a closure made in a body keeps what the clause
+  bound and what the lambda captured.
+- Every clause takes as many parameters as the first, and at least one: ``every clause of a lambda
+  takes the same number of parameters: the first clause takes 2 parameters, this one 1``.
+- The parameter types come from the function expected, as any lambda's do, or from types written in
+  the first clause, as a single pattern parameter declares its type: `(0: int) -> 0` then
+  `(n) -> n * 2`. In a later clause `name: T` is a type pattern, as in a `match`. With no type known
+  the lambda is an error asking for one, naming the first clause's pattern.
+- The clauses must cover every argument, as a function's clauses and a `match`'s arms must. A
+  guarded clause counts toward that only when one of its bodies has no guard, or `| _`: ``this lambda's
+  clauses do not cover every Option[int] value, such as `Some(_)` ``. A clause the clauses before it
+  already match is an error, ``this clause is never reached: the clause on line 4 already matches
+  every argument it would``, and so is a body after one with no guard in the same clause.
+- Every line of the lambda is a clause; a line that is not is an error. An indented block whose
+  first line is one unguarded clause and that has no second clause is that one lambda, as it always
+  was. On one line, lambdas separated by commas are separate arguments, never one lambda's clauses.
+- Recursion goes through a named function: a lambda's own `val` is not in scope in its body.
 
 ## Function types
 

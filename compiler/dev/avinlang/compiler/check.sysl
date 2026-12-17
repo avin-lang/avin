@@ -29115,10 +29115,12 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
             if missing.len() > 0
                 c.note(unit, e.span, s"actor `${site.name}` does not handle ${case_list(missing)}; a message it ignores is handled by an arm that does nothing, as `_ -> ()`")
         elif !empty && pattern_params_subject(subject) && missing_case(typed, seen, c.data, false) is Some(_)
-            // A lambda's parameters written as patterns are its one arm, so the diagnostic names the
+            // A lambda's parameters written as patterns are its one arm, and a lambda written as
+            // clauses has an arm for each guarded body of each clause, so the diagnostic names the
             // value they miss and adds no arm.
             val shown = if *seen is Union(_) then s"`${type_name(seen)}`" else type_name(seen)
-            val missed = s"this lambda's ${if subject.kind is Tuple(_) then "patterns do" else "pattern does"} not cover every $shown value"
+            val what = if lambda_clauses(arms) then "clauses do" elif subject.kind is Tuple(_) then "patterns do" else "pattern does"
+            val missed = s"this lambda's $what not cover every $shown value"
             missing_case(typed, seen, c.data, true) match
                 Some(case) ->
                     if case == "_" then c.note(unit, e.span, missed)
@@ -29134,8 +29136,12 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
                     elif case == "_" then c.note(unit, e.span, s"$subject; add an arm for the rest, such as `_`")
                     else c.note(unit, e.span, s"$subject, such as `$case`; add an arm for it, or `_` for the rest")
                 None -> c.note(unit, e.span, s"$subject, since an extractor may answer that it does not match; add an arm for the rest, such as `_`")
-        if !pattern_errors && !empty then report_match_unreached(c, unit, e.span, typed, seen)
+        if !pattern_errors && !empty then report_match_unreached(c, unit, e.span, typed, seen, pattern_params_subject(subject) && lambda_clauses(arms))
     TExpr(e.span, ty, Match(s, typed))
+
+/** Whether the arms of a lambda's `match` over its parameters were written as clauses: more than one,
+ * or one with a guard. */
+private lambda_clauses(arms: Buf[Arm]) -> bool = arms.len() > 1 || arms.len() == 1 && arms[0].guard is Some(_)
 
 // A `match` on an instance of a data type that none of its variants makes has no value to match,
 // which is an error, reported at the value matched.
@@ -29152,7 +29158,10 @@ private empty_instance_matched(c: *Checker, unit: usize, at: Span, ty: &Type) ->
     true
 
 // The arms of a match no value reaches, each an error.
-private report_match_unreached(c: *Checker, unit: usize, at: Span, typed: Buf[TArm], ty: &Type)
+private report_match_unreached(c: *Checker, unit: usize, at: Span, typed: Buf[TArm], ty: &Type, clauses: bool)
+    if clauses
+        report_unreached_clauses(c, unit, typed, ty)
+        return
     machine_site(c, unit, at) match
         // A state's match holds its own arms and then the shared ones, which a state may override
         // by handling an event itself; so its own arms are judged here, and the shared ones
@@ -29191,6 +29200,24 @@ private report_unreached_arms(c: *Checker, unit: usize, typed: Buf[TArm], ty: &T
                 patterns.push(earlier)
                 c.note(unit, at, s"this arm is never reached: ${arm_named(c, unit, earlier)} already matches every value it would${binds_hint(c, patterns)}")
             None -> c.note(unit, at, "this arm is never reached: the arms before it already match every value it would")
+
+// The arms of a lambda written as clauses that no argument reaches, each an error worded as a
+// function's clauses are. A clause's guarded bodies are arms sharing its patterns, so an arm whose
+// patterns are those of the arm that hides it is a body after an unguarded one in the same clause.
+private report_unreached_clauses(c: *Checker, unit: usize, typed: Buf[TArm], ty: &Type)
+    for u in unreached_arms(typed, ty, c.data)
+        val arm = typed[u.index]
+        u.by match
+            Some(j) ->
+                val earlier = typed[j].pattern
+                if earlier.span.start == arm.pattern.span.start && earlier.span.end == arm.pattern.span.end
+                    c.note(unit, arm.body.span, "this body is never reached: a body before it in the clause has no guard, so it is always taken")
+                else
+                    var patterns: Buf[&TPattern] = buf()
+                    patterns.push(earlier)
+                    val line = c.units[unit].src.locate(earlier.span.start).line
+                    c.note(unit, arm.pattern.span, s"this clause is never reached: the clause on line $line already matches every argument it would${binds_hint(c, patterns)}")
+            None -> c.note(unit, arm.pattern.span, "this clause is never reached: the clauses before it already match every argument it would")
 
 // An earlier arm as an unreachable arm's message names it: its pattern, when that is short, and its
 // line. An `else` arm has no pattern of its own to show.

@@ -17267,6 +17267,61 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   separate `@sysl` form or annotation argument for associated functions (the path says it, as Sysl
   code importing the type would write it).
 
+- Proposed 2026-12-17 (branch `clause-lambdas`, on `lambda-patterns`; the user, as a teaching
+  feature: *"any deep pattern match should work"*): **a lambda may be written as clauses**
+  ([lambdas written as clauses](/spec/types/#lambdas-written-as-clauses)), one to a line, each the
+  single pattern lambda's own head: `(patterns) -> body`, `(patterns) | guard -> body`, or the head
+  alone over an indented block of `| guard -> body` lines ending in `| _ -> body`. It is a function
+  defined by clauses with the name dropped and `=` written `->`, so a reader who knows clause
+  functions, and the one-clause pattern lambda, reads it at once:
+
+  ```text
+  xs.map(
+    (Some(n)) | n > 10 -> "big"
+    (Some(n)) -> s"small $n"
+    (None) -> "nothing")
+  ```
+
+  *Lowering*: the parser makes it the lambda `lambda_patterns` makes of one pattern clause, taking
+  hidden parameters named from the first clause (`pattern i <text>`), whose body is a `match` of
+  them (a tuple of them where there are several) with an arm per guarded body, each with its
+  clause's patterns. Typing, coverage, unreachable arms and code generation are the `match`'s;
+  the checker words the diagnostics for clauses when the lambda's `match` has more than one arm or
+  a guard (`this lambda's clauses do not cover every … value, such as …`, `this clause is never
+  reached: the clause on line N already matches every argument it would`, `this body is never
+  reached: a body before it in the clause has no guard, so it is always taken`, the last two the
+  clause functions' own wording). *Types* come from the expected function or from the first
+  clause, as a single pattern parameter's do; in a later clause `name: T` is the type pattern it is
+  in a `match`, and a type on any other later pattern is refused. Every clause takes as many
+  parameters as the first, at least one. Every parameter of a clause is a pattern, so `(None)` in a
+  clause is the variant, where a lone `(None) -> …` lambda keeps binding a name as before.
+
+  *Where it is written, and why there is no ambiguity*: an indented block whose first line is a
+  clause head (`(…)` then `->`, or `|` with an `->` later on the line, or a head alone over an
+  indented `|` line with an `->`) and that is guarded or has a second clause line. Outside
+  brackets that is a block after `=`, an infix method's name or a trailing call; such a block of
+  several lambda lines used to evaluate and drop every lambda but the last, which no program means.
+  A single unguarded lambda in a block is still that lambda. Inside brackets line breaks make no
+  layout, so the lexer opens the block itself, as it does after `->` and `match`: under a line
+  ending at a call's `(` or a `,`, when the next line, indented under the bracket's line, is a
+  clause head that is guarded or followed at its column by another clause head, with no comma
+  ending the item between them. Those lines used to read as `body (head) -> …`, a call followed by
+  an arrow, always an error. Lambdas one to a line that each end at a comma stay separate
+  arguments, and tuples one to a line stay items. The formatter takes the lexer's block and puts
+  the clauses after an item ending at a comma in line with that item.
+
+  *Alternatives weighed*: making `match` functions take several parameters
+  (`foldLeft(0, match` then `(acc, Some(x)) -> …` arms): no lexer change, but arms are not clauses,
+  guards are `if` rather than the clause functions' `|`, and the user asked for the clause form; a
+  leading marker on every clause (`| (Some(x)) -> x`), unambiguous without lexer work but unlike
+  any clause function; clauses separated by `|` or `;` on one line (`(Some(x)) -> x | (None) -> 0`),
+  which collides with `|` inside a body and reads poorly past two clauses; naming the lambda to
+  reuse clause-function syntax exactly (that is a local function, which already exists). Review
+  with the user: one-line clause lambdas have no form; recursion goes through a named function,
+  since a lambda's own `val` is not in scope in its body, as for every lambda. Tests:
+  `tests/run/lambda_clauses`, `tests/reject/lambda_clause_{coverage,syntax,misuse}`, parse tests
+  `lambda_clauses*`, `lambda_clause_errors`, formatter test `fmt_lambda_clauses`.
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is

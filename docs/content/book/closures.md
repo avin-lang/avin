@@ -71,6 +71,35 @@ main()
 [3, 7]
 ```
 
+A lambda can also have several **clauses**, one to a line, each its parameters as patterns in
+parentheses, an optional guard after `|`, then `->` and the body. They are tried in order, as a
+[function's clauses](/spec/declarations/#clauses) are, and together they must cover every argument.
+The clauses go on the lines below a call's `(`, after a comma, or after `=`:
+
+```text run
+main()
+  val xs = [Some(3), None, Some(12)]
+  println(xs.map(
+    (Some(n)) | n > 10 -> "big"
+    (Some(n)) -> s"small $n"
+    (None) -> "nothing"))
+  println(xs.foldLeft(0,
+    (total, Some(n)) -> total + n
+    (total, None) -> total))
+  val sign: (int) -> string =
+    (0) -> "zero"
+    (n)
+      | n < 0 -> "negative"
+      | _ -> "positive"
+  println([-4, 0, 9].map(sign))
+```
+
+```text output
+[small 3, nothing, big]
+15
+[negative, zero, positive]
+```
+
 A lambda that uses each parameter once, in order, can use `_` for them: `_ + 3` is `x -> x + 3` and
 `_ * _` is `(a, b) -> a * b`. The [function types](/spec/types/#function-types) section of the
 specification has the rules, and the [placeholder](/spec/types/#placeholder-lambdas) form.
