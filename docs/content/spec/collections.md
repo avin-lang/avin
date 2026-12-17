@@ -478,8 +478,12 @@ answers a `TreeMap`. The same holds for `++`, `--`, `updatedWith`, `filter`, `fi
 `transform`, `mapValues` and a set's `union`, `intersect` and `diff`. The methods that make keys or
 elements of another type, `map`, `collect` and `flatMap`, answer a hash-based collection through the
 trait, and the tree collection's own versions answer a tree collection where its type is known. The
-hash-based kinds are hash tries, branching on one bit of the spread hash at a time, so an update
-copies a path proportional to the logarithm of the size.
+hash-based kinds are compressed hash tries 32 ways wide: each node marks in two bitmaps which of
+the 32 values of its five bits of the spread hash hold an entry inline and which a subtrie, and keeps
+only those, so a lookup in a million keys reads four nodes and an update copies the four on its path.
+Keys whose hashes are fully equal share one node and are told apart by `==`. The shape depends only
+on the keys present, never on the order they were added, so iteration visits a hash map's entries in
+an order fixed by their hashes alone: two hash maps of the same keys iterate alike.
 
 `OrderedMap` and `OrderedSet`, the `SeqMap` and `SeqSet` data types, find keys by hash as the hash-based
 kinds do and iterate in the order their keys were first added: `OrderedMap(("b", 1), ("a", 2))` visits
