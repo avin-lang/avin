@@ -5375,7 +5375,7 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   longer add "expected int, found (<error>) -> <error>" or "the branches agree on no type". Why: the
   second message only repeats the first in worse words. Alternative weighed: keeping the function of
   errors, which is what a written lambda's unknown parameter still gives.
-- Proposed 2026-12-16 (branch `partial-infer`): **a partial application needs no declared type.**
+- Settled on the user's delegation 2026-12-17 (branch `partial-infer`): **a partial application needs no declared type.**
   A `val` or `var` with no declared type whose value is a call with a `_` alone as an argument,
   `val add5 = add(5, _)`, is a placeholder lambda; each `_` is an unknown that its use as the
   callee's argument solves, so it takes that parameter's type, whatever its position, named or
@@ -16174,7 +16174,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
-- Proposed 2026-12-16 (built on branch `monoid`; [Semigroup and Monoid](/spec/generics/#semigroup-and-monoid)):
+- Settled on the user's delegation 2026-12-17 (built on branch `monoid`; [Semigroup and Monoid](/spec/generics/#semigroup-and-monoid)):
   **the core library declares `trait Semigroup` (`combine(other: Self) -> Self`) and `trait Monoid:
   Semigroup` (`static empty() -> Self`)**, asked for by a textbook's type-classes chapter.
   *`combine` is a method of the value*, as `Add`'s `add` and `Ord`'s `compare` are, and *`empty` a
@@ -16199,7 +16199,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   not combining is a gap a reader meets at once; closing it needs the variance rule changed for
   impl-added methods on an abstract class (for example dispatching them statically, as on a final
   class), a language decision. Tests: `library/tests/monoid.avin`.
-- Proposed 2026-12-16 (built on branch `ordered-map`; [maps and sets](/spec/collections/#maps-and-sets)):
+- Settled on the user's delegation 2026-12-17 (built on branch `ordered-map`; [maps and sets](/spec/collections/#maps-and-sets)):
   **the mutable `Map` and `Set` iterate, display and debug-print in insertion order.** A new key goes
   last, rebinding a present key keeps its place, a key removed and bound again goes last, and
   `clear()` forgets the order. A set's `union` is the receiver's order then the other set's new
@@ -16218,7 +16218,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   to remove than `HashMap`, and 5× faster to iterate.
   **Review with the user**: whether literals pay that cost for a predictable order.
 
-- Proposed 2026-12-16 (built on branch `immutable-map`; [maps and sets](/spec/collections/#maps-and-sets)):
+- Settled on the user's delegation 2026-12-17 (built on branch `immutable-map`; [maps and sets](/spec/collections/#maps-and-sets)):
   **the immutable hash map and set are a compressed 32-way hash trie.** Each node holds two
   bitmaps over the 32 values of its five bits of the hash (entries inline, subtries) and only the
   marked slots, in a key array, a value array and a subtrie array; a subtrie left with one entry
@@ -17315,7 +17315,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   separate `@sysl` form or annotation argument for associated functions (the path says it, as Sysl
   code importing the type would write it).
 
-- Proposed 2026-12-16 (branch `ctor-apply`; [a companion's `apply`](/spec/declarations/#a-companions-apply)):
+- Settled on the user's delegation 2026-12-17 (branch `ctor-apply`; [a companion's `apply`](/spec/declarations/#a-companions-apply)):
   **a private constructor may sit beside a companion `apply` of its own parameter types: the smart
   constructor.** `class Rational private (n: int, d: int)` with `object Rational` declaring
   `apply(n: int, d: int)`, which reduces and then makes one. Outside the class's module the
@@ -17340,7 +17340,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the module once the constructor is made public). **Review with the user**: one name, `Rational(…)`,
   means the constructor in the class's module and the `apply` everywhere else, which a reader of the
   module must keep in mind; tests in `tests/programs/run/private_constructor_apply`.
-- Proposed 2026-12-16 (built on branch `impl-variance`; [variance](/spec/generics/#variance)):
+- Settled on the user's delegation 2026-12-17 (built on branch `impl-variance`; [variance](/spec/generics/#variance)):
   **a method an impl adds to an `open` or `abstract` class whose parameters take the class's
   covariant (or contravariant) parameter where its variance forbids it is called at the type the
   receiver is seen as, never through the method table, and so is every method of the trait it
@@ -17372,7 +17372,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   thing a writer loses is an override that would be unsound anyway). Review with the user: a
   method's dispatch now follows from its signature, which a reader sees only in the error an
   override gets.
-- **Proposed** (branch `compose`, 2026-12-16): **function composition is `f >> g` and `f << g`,
+- Settled on the user's delegation 2026-12-17 (branch `compose`): **function composition is `f >> g` and `f << g`,
   library methods of every one-parameter function, and the pipe `x |> f` is the language's**
   ([function types](/spec/types/#function-types), [the pipe](/spec/operators-and-control-flow/#the-pipe)).
   - **`f >> g` runs `f` then `g`; `f << g` runs `g` then `f`**, the same functions as `andThen`
