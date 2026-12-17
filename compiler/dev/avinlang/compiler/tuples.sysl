@@ -2,11 +2,13 @@ module dev.avinlang.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
+import sysl.text.{StrBuilder, str_builder}
 
 // A tuple is `Display`, `Debug` and `Ord` where each of its parts is. Code cannot be generic over a
 // tuple's arity, so the core library's impls for tuples are written here, one of each trait for
-// every arity from two up to the widest tuple the program writes, as a type, a value or a pattern.
-// No tuple wider than that can arise: a tuple type is written somewhere before a value of it exists.
+// every arity the program writes a tuple of, as a type, a value or a pattern. No tuple of another
+// arity can arise: a tuple type is written somewhere before a value of it exists. Only the arities
+// written are given impls, so a program's one wide tuple costs impls for that width alone.
 //
 // The impls are Avin, checked and lowered as the core library's own are. The parameters of each
 // arity's impls are its tuple family, `(A0, A1, …)`, and a tuple of that many parts meets an impl
@@ -15,80 +17,108 @@ import sysl.buf.{Buf, buf}
 /** The file of the core library holding the impls for tuples, or `None` where the program writes no
  * tuple or is checked without the core library. */
 tuple_impls_unit(units: Buf[SourceUnit]) -> Option[SourceUnit]
-    var widest = 0usize
+    var seen: Buf[bool] = buf()
     var core = false
     for u in units
-        if u.file.widest_tuple > widest then widest = u.file.widest_tuple
+        for n in u.file.tuple_widths
+            while seen.len() <= n
+                seen.push(false)
+            seen[n] = true
         if u.file.module_name == CoreModule then core = true
-    if !core || widest < 2 then return None
-    val parsed = parse(source_of("tuples.avin", tuple_impls(widest)))
+    var widths: Buf[usize] = buf()
+    for n in 2..<seen.len()
+        if seen[n] then widths.push(n)
+    if !core || widths.len() == 0 then return None
+    val parsed = parse(source_of("tuples.avin", tuple_impls(widths)))
     Some(SourceUnit(parsed.source, parsed.file, parsed.report))
 
-/** The source of the impls for tuples of two to `widest` parts. */
-tuple_impls(widest: usize) -> string
-    var text = "module avin\n"
-    for n in 2..<widest + 1
-        text = text + display_impl(n) + debug_impl(n) + ord_impl(n)
-    text
+/** The source of the impls for tuples of each of `widths` parts, each two or more. */
+tuple_impls(widths: Buf[usize]) -> string
+    var text = str_builder()
+    text.push("module avin\n")
+    for n in widths
+        display_impl(&text, n)
+        debug_impl(&text, n)
+        ord_impl(&text, n)
+    text.finish()
 
 /** `A0: bound, A1: bound, …` for `n` parts. */
-private bounded_params(n: usize, bound: string) -> string
-    var text = ""
+private bounded_params(out: *StrBuilder, n: usize, bound: string)
     for i in 0..<n
-        if i > 0 then text = text + ", "
-        text = text + s"A$i: $bound"
-    text
+        if i > 0 then out.push(", ")
+        out.push(s"A$i: $bound")
 
 /** `(A0, A1, …)` for `n` parts. */
-private family(n: usize) -> string
-    var text = "("
+private family(out: *StrBuilder, n: usize)
+    out.push("(")
     for i in 0..<n
-        if i > 0 then text = text + ", "
-        text = text + s"A$i"
-    text + ")"
+        if i > 0 then out.push(", ")
+        out.push(s"A$i")
+    out.push(")")
+
+/** `val (p0, p1, …) = value`, at `indent`: the parts taken apart once, so each is then a local of its
+ * own part type and the body names the whole tuple's type once, not once for every part. */
+private parts_bound(out: *StrBuilder, n: usize, indent: string, prefix: string, value: string)
+    out.push(s"${indent}val (")
+    for i in 0..<n
+        if i > 0 then out.push(", ")
+        out.push(s"$prefix$i")
+    out.push(s") = $value\n")
 
 // `(a, b)`: the parts in their own form, separated by `, ` between parentheses. A field width pads
 // the whole, rendered into a string first, as it does a data value.
-private parts_written(n: usize, method: string) -> string
-    var text = "            out.write(\"(\")\n"
+private parts_written(out: *StrBuilder, n: usize, method: string)
+    parts_bound(out, n, "            ", "p", "self")
+    out.push("            out.write(\"(\")\n")
     for i in 0..<n
-        if i > 0 then text = text + "            out.write(\", \")\n"
-        text = text + s"            self.${i}.${method}(out, FormatSpec())\n"
-    text + "            out.write(\")\")\n"
+        if i > 0 then out.push("            out.write(\", \")\n")
+        out.push(s"            p${i}.${method}(out, FormatSpec())\n")
+    out.push("            out.write(\")\")\n")
 
-private display_impl(n: usize) -> string
-    var text = s"\nimpl[${bounded_params(n, "Display")}] Display for ${family(n)}\n"
-    text = text + "    display(out: Writer, spec: FormatSpec)\n"
-    text = text + "        if spec.width > 0\n"
-    text = text + "            out.writeField(self.toString(), spec)\n"
-    text = text + "        else\n"
-    text = text + parts_written(n, "display")
-    text = text + "    toString() -> string\n"
-    text = text + "        val text = StringWriter()\n"
-    text = text + "        self.display(text, FormatSpec())\n"
-    text + "        text.text\n"
+private impl_head(out: *StrBuilder, n: usize, bound: string)
+    out.push("\nimpl[")
+    bounded_params(out, n, bound)
+    out.push(s"] $bound for ")
+    family(out, n)
+    out.push("\n")
 
-private debug_impl(n: usize) -> string
-    var text = s"\nimpl[${bounded_params(n, "Debug")}] Debug for ${family(n)}\n"
-    text = text + "    debug(out: Writer, spec: FormatSpec)\n"
-    text = text + "        if spec.width > 0\n"
-    text = text + "            val text = StringWriter()\n"
-    text = text + "            self.debug(text, FormatSpec())\n"
-    text = text + "            out.writeField(text.text, spec)\n"
-    text = text + "        else\n"
-    text + parts_written(n, "debug")
+private display_impl(out: *StrBuilder, n: usize)
+    impl_head(out, n, "Display")
+    out.push("    display(out: Writer, spec: FormatSpec)\n")
+    out.push("        if spec.width > 0\n")
+    out.push("            out.writeField(self.toString(), spec)\n")
+    out.push("        else\n")
+    parts_written(out, n, "display")
+    out.push("    toString() -> string\n")
+    out.push("        val text = StringWriter()\n")
+    out.push("        self.display(text, FormatSpec())\n")
+    out.push("        text.text\n")
+
+private debug_impl(out: *StrBuilder, n: usize)
+    impl_head(out, n, "Debug")
+    out.push("    debug(out: Writer, spec: FormatSpec)\n")
+    out.push("        if spec.width > 0\n")
+    out.push("            val text = StringWriter()\n")
+    out.push("            self.debug(text, FormatSpec())\n")
+    out.push("            out.writeField(text.text, spec)\n")
+    out.push("        else\n")
+    parts_written(out, n, "debug")
 
 // Lexicographically: the first part whose `compare` is not zero decides.
-private ord_impl(n: usize) -> string
-    val t = family(n)
-    var text = s"\nimpl[${bounded_params(n, "Ord")}] Ord for $t\n"
-    text = text + s"    compare(other: $t) -> int\n"
+private ord_impl(out: *StrBuilder, n: usize)
+    impl_head(out, n, "Ord")
+    out.push("    compare(other: ")
+    family(out, n)
+    out.push(") -> int\n")
+    parts_bound(out, n, "        ", "a", "self")
+    parts_bound(out, n, "        ", "b", "other")
     for i in 0..<n - 1
-        text = text + s"        val c$i = self.${i}.compare(other.${i})\n"
-        text = text + s"        if c$i != 0 then return c$i\n"
-    text = text + s"        self.${n - 1}.compare(other.${n - 1})\n"
+        out.push(s"        val c$i = a${i}.compare(b${i})\n")
+        out.push(s"        if c$i != 0 then return c$i\n")
+    out.push(s"        a${n - 1}.compare(b${n - 1})\n")
     val names = ["less", "lessOrEqual", "greater", "greaterOrEqual"]
     val ops = ["<", "<=", ">", ">="]
     for i in 0..<4
-        text = text + s"    ${names[i]}(other: $t) -> bool = self.compare(other) ${ops[i]} 0\n"
-    text
+        out.push(s"    ${names[i]}(other: ")
+        family(out, n)
+        out.push(s") -> bool = self.compare(other) ${ops[i]} 0\n")

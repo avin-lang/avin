@@ -105,7 +105,8 @@ private struct ShimWriter
     // into; and the bindings, `waits_<i>`, whose Sysl function may park the thread, which hold the
     // strings they pass by an atomic count. A callback's handle parameter `lend_<i>_<k>_<j>` is lent,
     // since Sysl does not let the closure keep it; a method binding `unlent_<i>` cannot be called on a
-    // value lent by a pointer.
+    // value lent by a pointer. A collection of mirrors `referenced_<i>_<k>` goes in as counted
+    // references to copies of its elements, which the Sysl parameter takes.
     fixed: Buf[string]
     // The handles a callback may be lent, by their position.
     lendable: Buf[bool]
@@ -289,6 +290,9 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
             // made the slice the Sysl parameter asks for at the call. An integer is converted, with a
             // check, into whatever integer the Sysl parameter is, which Sysl infers at the call.
             if converted_parameter(&w, p, i, k) then lists.push(s"param_${i}_$k")
+            // A collection of mirrors goes in as counted references to copies of its elements where
+            // Sysl refused their values.
+            elif is_fixed(&w, s"referenced_${i}_$k") then lists.push(if p.form is Elements(_, true) then "referenced_all" else "referenced_reading")
             else lists.push(handle_elements(p) match
                 Some(e) -> (if p.form is Elements(_, true) then "given_all_" else "given_reading_") + s"${handle_index(&w, e)}"
                 None -> "")
@@ -910,6 +914,22 @@ private const ConversionHelpers: string =
     "\n// A copy of an Avin array as a Sysl function may only read it: what it wrote would never reach\n" +
     "// the array.\n" +
     "private read_only[T](s: []T) -> []const T = s\n" +
+    "\n// Mirrored values as the elements a Sysl parameter takes: themselves, or counted references to\n" +
+    "// copies of them, each lent for the call.\n" +
+    "private referenced_all[E, M](s: []M) -> []E\n" +
+    "    if const E::Kind == Kind.Ref\n" +
+    "        var b: Buf[E] = buf()\n" +
+    "        for x in s do b.push(x)\n" +
+    "        b.into_view()\n" +
+    "    else\n" +
+    "        s\n" +
+    "private referenced_reading[E, M](s: []const M) -> []const E\n" +
+    "    if const E::Kind == Kind.Ref\n" +
+    "        var b: Buf[E] = buf()\n" +
+    "        for x in s do b.push(x)\n" +
+    "        read_only(b.into_view())\n" +
+    "    else\n" +
+    "        s\n" +
     "\n// A Sysl slice of bytes, copied into a new Avin array laid out by `d`.\n" +
     "private bytes_of(ctx: *Context, b: []const u8, d: *u8) -> *u8\n" +
     "    val p = new_array(ctx, ptr_cast(d), b.len)\n" +
@@ -1300,6 +1320,11 @@ private spellings(w: *ShimWriter, c: &Crossing, generic: bool, n: *Buf[string]) 
         Handle(_) ->
             out.push(sysl_type(w, c))
             out.push(reference_type(w, handle_index(w, c)))
+        // A mirror is a value copied across the boundary, so it is made of a Sysl value of its type
+        // or of a counted reference to one alike.
+        Mirror(_, _, _, _, _) ->
+            out.push(sysl_type(w, c))
+            out.push("&" + sysl_type(w, c))
         _ -> out.push(sysl_type(w, c))
     out
 
@@ -1497,8 +1522,10 @@ private out_function(w: *ShimWriter, k: usize)
         put(w, s"private out_$k[V](ctx: *Context, v: V, ds: **u8) -> *u8\n    val o = allocate(ctx, ptr_cast(ds[0]))\n    hold_$m(ctx, o, v)\n    o\n")
         w.mirror_lines.push(MirrorLines(m, start, w.line - 1))
         return
-    // A mirror is its one Sysl type, whatever its fields hold.
-    if holds_handle(c) && !(c.form is Mirror(_, _, _, _, _)) then out_overload(w, k, c, "", "")
+    // A mirror is made of a value of its one Sysl type or of a counted reference to one, which a value
+    // would convert to, so its conversion is generic too, and Sysl checks it for the type it is
+    // called with.
+    if holds_handle(c) || c.form is Mirror(_, _, _, _, _) then out_overload(w, k, c, "", "")
     else
         // A conversion that holds a number is generic in the Sysl type of each.
         var n: Buf[string] = buf()
@@ -1512,15 +1539,26 @@ private out_function(w: *ShimWriter, k: usize)
 // Sysl type `spelling` with the type parameters `parameters`, or the conversion generic in it where
 // `spelling` is empty.
 private out_overload(w: *ShimWriter, k: usize, c: &Crossing, spelling: string, parameters: string)
-    val structure = c.form is Mirror(_, _, _, _, true)
     if spelling == "" then put(w, s"private out_$k[V](ctx: *Context, v: V, ds: **u8) -> *u8\n")
     else put(w, s"private out_$k$parameters(ctx: *Context, v: $spelling, ds: **u8) -> *u8\n")
+    // A mirror's conversion reads the fields of a value or of a counted reference alike; Sysl checks
+    // a generic body where it is declared, but an arm of `if const` for each type it is called with.
+    if spelling == "" && c.form is Mirror(_, _, _, _, _)
+        put(w, "    if const V::Kind == Kind.Ref\n")
+        out_body(w, c, "    ")
+        put(w, "    else\n")
+        out_body(w, c, "    ")
+    else out_body(w, c, "")
+
+// The body of a conversion out of Sysl of a value of `c`'s type, `v`, each line after `pad`.
+private out_body(w: *ShimWriter, c: &Crossing, pad: string)
+    val structure = c.form is Mirror(_, _, _, _, true)
     if c.form is OptionForm(true)
         val f = payload_field(c)
-        put(w, "    v match\n        None -> null\n")
-        put(w, "        Some(f0) -> " + out_expr(w, f.crossing, "f0", "ds", f.base) + "\n")
+        put(w, pad + "    v match\n" + pad + "        None -> null\n")
+        put(w, pad + "        Some(f0) -> " + out_expr(w, f.crossing, "f0", "ds", f.base) + "\n")
         return
-    if !structure then put(w, "    v match\n")
+    if !structure then put(w, pad + "    v match\n")
     for t in 0..<c.variants.len()
         val v = c.variants[t]
         var values: Buf[string] = buf()
@@ -1529,15 +1567,15 @@ private out_overload(w: *ShimWriter, k: usize, c: &Crossing, spelling: string, p
             if structure then values.push(s"v.${sysl_field_of(v.fields[i].name)}")
             else values.push(s"f$i")
             names.push(if *v.fields[i].crossing.ty is Unit then "_" else s"f$i")
-        val indent = if structure then "    " else "            "
+        val indent = pad + (if structure then "    " else "            ")
         if !structure
-            put(w, "        " + construction(w, c, v, names) + " ->")
+            put(w, pad + "        " + construction(w, c, v, names) + " ->")
             if v.constant
                 put(w, s" ds[$t]\n")
                 continue
             put(w, "\n")
         elif v.constant
-            put(w, s"    ds[$t]\n")
+            put(w, pad + s"    ds[$t]\n")
             continue
         put(w, indent + "var root = Root(Frame(ctx.top, 1usize), null)\n")
         put(w, indent + "ctx.top = ptr_cast(&root)\n")
@@ -1737,6 +1775,7 @@ unsaid_answers(output: string, shim: ShimSource, bindings: Buf[MirBinding]) -> B
     var untyped = false
     var unrounded = false
     var parks = false
+    var referenced = false
     for text in output.split("\n")
         // A handle's method Sysl refuses to call on a pointer is called on a lent one by no pointer.
         if text.trim().starts_with("--> ") && text.contains("/avin/shims/shims.sysl:")
@@ -1783,8 +1822,20 @@ unsaid_answers(output: string, shim: ShimSource, bindings: Buf[MirBinding]) -> B
                 Some(i) -> out = add_name(out, s"waits_$i")
                 None -> ()
             continue
+        // A collection of mirrors passed where Sysl takes counted references to their values goes in
+        // as references to copies: each such parameter of that binding is `referenced_<i>_<k>`.
+        if referenced && text.trim().starts_with("--> ") && text.contains("/avin/shims/shims.sysl:")
+            referenced = false
+            owner_of(shim, line_of(text.trim()["--> ".bytes.len..])) match
+                Some(i) ->
+                    for k in 0..<bindings[i].params.len()
+                        if bindings[i].params[k].form is Elements(element, _) && element.form is Mirror(_, _, _, _, _) then out = add_name(out, s"referenced_${i}_$k")
+                None -> ()
+            continue
         if text.starts_with("error: ")
             stalled = false
+            referenced = refuses_mirrors(text)
+            if referenced then continue
             parks = text.contains("can reach 'sysl.fiber.switch'")
             if parks then continue
             unrounded = refuses_real(text)
@@ -1837,6 +1888,19 @@ refuses_real(message: string) -> bool
     if parts.len < 2 then return false
     val wanted = parts[parts.len - 1]
     !wanted.contains("[") && !wanted.contains("(")
+
+/** Whether Sysl's diagnostic `message` refuses mirrored values given as a collection to a parameter
+ * whose elements are counted references, `'ss' of 'f' is []&Size, but []mirror_0 (aka []Size) was
+ * given`, or the same of slices it may only read. */
+refuses_mirrors(message: string) -> bool
+    val text = message.trim()
+    if !text.starts_with("error: ") then return false
+    val parts = text.split(", but ")
+    if parts.len != 2 then return false
+    val given = parts[1]
+    if text.contains("' is []&") then given.starts_with("[]") && !given.starts_with("[]&") && !given.starts_with("[]const ")
+    elif text.contains("' is []const &") then given.starts_with("[]const ") && !given.starts_with("[]const &")
+    else false
 
 // `names` with `name` added, unless it is there already.
 private add_name(names: Buf[string], name: string) -> Buf[string]

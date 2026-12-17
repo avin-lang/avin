@@ -365,6 +365,38 @@ member's own method. So `println(u)` writes the member as it would write it alon
 between its members, and sorting a `Vector[int | string]` is an error saying so. `Sendable` holds where
 every member is sendable.
 
+**Static members on a union.** A static member is called on the type, with no value to choose a
+member by, and a union has no impl of its own, so a static member called on a union runs the
+trait's default, with the union for `Self`: a union conforms only where every static member of the
+trait, and of the traits it requires, names no `Self` and has a default. A static member with none
+is named in the error, as one naming `Self` is. An impl's own `static lazy val` is its type's, and a
+union reads none.
+
+```avin run
+trait Enc
+  enc() -> string
+  static kind() -> string = "any"
+
+impl Enc for int
+  enc() -> string = "i"
+  static kind() -> string = "int"
+
+impl Enc for string
+  enc() -> string = "s"
+
+show[A: Enc](a: A) -> string = a.enc() + A.kind()
+
+main()
+  val u: int | string = 3
+  println(show(u))
+  println(show(4))
+```
+
+```text output
+iany
+iint
+```
+
 **Member calls.** `u.m(args)` on a union is looked up where it would be on the members' join, the
 type the branches of an `if` yielding each member agree on, and in the traits the union conforms to:
 
