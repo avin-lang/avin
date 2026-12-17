@@ -7,7 +7,7 @@ import sysl.env.get
 import sysl.fs.{create, current_dir, entries, exists, is_dir, make_dir_all, make_temp_dir, read_text, remove_dir_all, set_permissions, write_text}
 import sysl.process.{Exited, FromPath, Signalled, Stdio, ToFile, Var, capture, run}
 import sysl.slices.sort
-import sysl.text.from_utf8_unchecked
+import sysl.text.{from_utf8_unchecked, str_builder}
 
 // The execution corpus: Avin programs under `tests/` with their expected behaviour.
 //
@@ -974,8 +974,9 @@ private reject_all(tc: Toolchain, all: Buf[string]) -> Tally
         if compiled.diagnostics == "" then failures = failures + s"$path: compiled\n"
         // A binding's diagnostic is in the program's terms, never naming the shim's own functions.
         if compiled.diagnostics.contains("avin.shims.") || compiled.diagnostics.contains("'mirror_") then failures = failures + s"$path: a diagnostic names the shim's internals:\n${compiled.diagnostics}\n"
+        val flat = unwrapped_notes(compiled.diagnostics)
         for message in want.errors
-            if !compiled.diagnostics.contains(message)
+            if !flat.contains(message)
                 failures = failures + s"$path: no `$message` in:\n${compiled.diagnostics}\n"
         if want.exact
             val reported = errors_in(compiled.diagnostics)
@@ -1005,6 +1006,27 @@ private names_place(text: string) -> bool
         for k in 0..<digits.len
             if digits[k] < u8('0') || digits[k] > u8('9') then return false
     true
+
+/** `rendered` with every note that the renderer wrapped joined back onto one line, so an expectation
+ * states a note's text rather than its layout. A note's continuation line starts exactly under the
+ * note's first word (the column after `= note: `), and the renderer broke the note at one space
+ * there; any other line ends the note. */
+unwrapped_notes(rendered: string) -> string
+    var b = str_builder()
+    var under = 0usize
+    var first = true
+    for line in rendered.split("\n")
+        val text = line.trim_start()
+        val lead = line.bytes.len - text.bytes.len
+        if under > 0 && lead == under && text.bytes.len > 0
+            b.push(" ")
+            b.push(text)
+            continue
+        under = if text.starts_with("= note: ") then lead + "= note: ".bytes.len else 0
+        if !first then b.push("\n")
+        b.push(line)
+        first = false
+    b.finish()
 
 /** How many errors `diagnostics` reports: the lines that begin one. */
 private errors_in(diagnostics: string) -> usize
@@ -1152,6 +1174,37 @@ corpus_note_lines_are_not_errors()
     val noted = reject_all(tc, cases_in(dir))
     assert(noted.failures == "", noted.failures)
     write_text(dir + "/one.avin", "// errors: exactly\n// error: `printn` is not defined\n// error: = note: did you mean `print`?\n" + program).unwrap()
+    assert(reject_all(tc, cases_in(dir)).failed == 1)
+
+@test("a wrapped note is matched by its text on one line: the renderer's continuation lines join back with one space")
+corpus_wrapped_notes_join()
+    val wrapped = "error: hidden\n --> a.avin:1:1\n  |\n1 | f()\n  | ^\n  |\n  = note: the prelude's `f` would take these\n          arguments, but yours hides it\n"
+    assert(unwrapped_notes(wrapped) == "error: hidden\n --> a.avin:1:1\n  |\n1 | f()\n  | ^\n  |\n  = note: the prelude's `f` would take these arguments, but yours hides it\n")
+    // A note that fits is left as it was, and so is everything that is no note.
+    val plain = "error: x\n --> a.avin:1:1\n  |\n1 | f()\n  | ^\n  |\n  = note: short\nerror: y\n"
+    assert(unwrapped_notes(plain) == plain)
+    assert(unwrapped_notes("") == "")
+    // Only a line starting exactly under the note's text continues it: one further in, or one
+    // further out (the next diagnostic's `-->`), does not; a blank line ends the note.
+    val deeper = "  = note: a\n           b\n"
+    assert(unwrapped_notes(deeper) == deeper)
+    val next = "   = note: a\n   --> b.avin:2:1\n"
+    assert(unwrapped_notes(next) == next)
+    val blank = "  = note: a\n\n          b\n"
+    assert(unwrapped_notes(blank) == blank)
+    // Two notes in a row each join their own lines, under their own gutters.
+    assert(unwrapped_notes("  = note: a\n          b\n   = note: c\n           d\n") == "  = note: a b\n   = note: c d\n")
+    // Through the harness: a long note's text, written on one `// error:` line, matches the wrapped
+    // rendering, and a word the note does not hold still fails.
+    val tc = repository_toolchain()
+    val dir = make_temp_dir("avin-corpus-wrapped").unwrap()
+    defer _ = remove_dir_all(dir)
+    val program = "assertEq(a: int, b: int, c: int) = println(a + b + c)\n\nmain() = assertEq(1, 1)\n"
+    val note = "the prelude's `assertEq[T](actual: T, expected: T)` would take these arguments, but this module's own `assertEq` hides it"
+    write_text(dir + "/one.avin", s"// errors: exactly\n// error: `assertEq` takes 3 arguments, not 2\n// error: = note: $note\n" + program).unwrap()
+    val matched = reject_all(tc, cases_in(dir))
+    assert(matched.failures == "", matched.failures)
+    write_text(dir + "/one.avin", s"// error: $note entirely\n" + program).unwrap()
     assert(reject_all(tc, cases_in(dir)).failed == 1)
 
 @test("a thread's body reaches a program's method that reads module state only where its code may call it, through generic code at its type arguments and through the classes a receiver may have")
