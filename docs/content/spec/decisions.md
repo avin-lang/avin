@@ -16205,12 +16205,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `Iterable`, parameterless where they take nothing, as `sum` is; not `fold`, which `Option`,
   `Result` and `Either` already have with another meaning. *No `derives`*: a derive template can walk
   two values' fields or build a value from a builder, but has no way to build from the fields a walk
-  combined. *`Vector` has no instance*: `abstract class Vector[+T]` refuses a value-taking method an
-  impl adds (the variance rule for open and abstract classes, whose added methods sit in the method
-  table), the same reason it has no `Ord`. **Review with the user**: `Vector`, the default collection,
-  not combining is a gap a reader meets at once; closing it needs the variance rule changed for
-  impl-added methods on an abstract class (for example dispatching them statically, as on a final
-  class), a language decision. Tests: `library/tests/monoid.avin`.
+  combined. *`Vector` is an instance too* (added once impl-added methods on an abstract class could take
+  the covariant parameter, as `Ord` does), by concatenation. Tests: `library/tests/monoid.avin`.
 - Settled on the user's delegation 2026-12-17 (built on branch `ordered-map`; [maps and sets](/spec/collections/#maps-and-sets)):
   **the mutable `Map` and `Set` iterate, display and debug-print in insertion order.** A new key goes
   last, rebinding a present key keeps its place, a key removed and bound again goes last, and
