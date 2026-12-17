@@ -4,7 +4,7 @@ module dev.avinlang.compiler
 import sysl.buf.{Buf, buf}
 import sysl.env.get
 import sysl.fs.{current_dir, exists, make_dir_all, make_temp_dir, read_text, remove_dir_all, remove_file, set_permissions, write_text}
-import sysl.process.{Exited, Output, Stdio, Var, capture}
+import sysl.process.{Exited, Output, Status, Stdio, Var, capture}
 import sysl.text.join
 
 // The link handed to a compiler that never compiled (`link_handoff.sysl`): the command line split,
@@ -424,3 +424,61 @@ executable_failures_are_unchanged()
         assert(err.starts_with("avin: cannot run `clang` ("), err)
         assert(err.contains("xcode-select --install"), err)
     assert_eq(handoffs_left(b), 0)
+
+// What `avin repl <dir>` says for `input` on its standard input, which is a file and no terminal:
+// the status, standard output and standard error.
+private repl_piped(b: Bench, name: string, input: string) -> (Status, string, string)
+    val dir = b.dir + "/repl-" + name
+    make_dir_all(dir).unwrap()
+    val file = b.dir + "/" + name + ".in"
+    write_text(file, input).unwrap()
+    val ran = capture(b.bin, ["repl", dir], env = bench_env(b, []).view(), stderr = true, stdin = Stdio.FromPath(file), timeout = 600000).unwrap()
+    (ran.status, ran.text, ran.err.unwrap_or(""))
+
+@test("avin repl reads piped input a line at a time: it shows each result as at a terminal, with no prompt or editing code, and ends with 0")
+repl_runs_piped_input()
+    val b = bench()
+    defer _ = remove_dir_all(b.dir)
+    // Expressions and definitions the later lines use, and a block over several lines ended by an empty one.
+    val (status, said, noted) = repl_piped(b, "ok", "1 + 2\nval x = 40\nx + res0\ndouble(n: int) -> int\n  n * 2\n\ndouble(x)\nprintln(\"out\")\n")
+    assert_eq(status, Exited(0), said + noted)
+    assert_eq(noted, "")
+    assert_eq(said, "res0: int = 3\nx: int = 40\nres1: int = 43\ndouble(n: int) -> int\nres2: int = 80\nout\n")
+    assert(!said.contains("\u{1b}") && !said.contains("avin 0") && !said.contains("avin>") && !said.contains("|"), said)
+    // A block at the end of the input needs no empty line after it.
+    val (end_status, end_said, _) = repl_piped(b, "end", "1 + 1\ndouble(n: int) -> int\n  n * 2")
+    assert_eq(end_status, Exited(0))
+    assert_eq(end_said, "res0: int = 2\ndouble(n: int) -> int\n")
+    // Nothing to read: nothing said, and 0.
+    val (empty_status, empty_said, empty_noted) = repl_piped(b, "empty", "")
+    assert_eq(empty_status, Exited(0))
+    assert_eq(empty_said, "")
+    assert_eq(empty_noted, "")
+    // Blank lines and a command alone.
+    val (blank_status, blank_said, _) = repl_piped(b, "blank", "\n\n:imports\n\n")
+    assert_eq(blank_status, Exited(0))
+    assert_eq(blank_said, "no imports\n")
+    // :quit ends the session before the lines after it.
+    val (quit_status, quit_said, _) = repl_piped(b, "quit", "1 + 1\n:quit\n2 + 2\n")
+    assert_eq(quit_status, Exited(0))
+    assert_eq(quit_said, "res0: int = 2\n")
+
+@test("avin repl piped: a failed input is reported on standard error, the session goes on with the lines after it, and the status is 1")
+repl_piped_input_recovers_from_errors()
+    val b = bench()
+    defer _ = remove_dir_all(b.dir)
+    val (status, said, noted) = repl_piped(b, "bad", "val a = 1\nval b: int = \"no\"\na + 1\nnot_defined\n10 / 0\na + 2\n")
+    assert_eq(status, Exited(1), said + noted)
+    // What the inputs that worked show is on standard output, and nothing of a failure is.
+    assert_eq(said, "a: int = 1\nres0: int = 2\nres1: int = 3\n")
+    assert(noted.contains("error"), noted)
+    assert(noted.contains("not_defined"), noted)
+    assert(!said.contains("error"), said)
+    // A session whose every input works ends with 0 with nothing on standard error.
+    val (ok_status, _, ok_noted) = repl_piped(b, "fine", "1\n2\n")
+    assert_eq(ok_status, Exited(0))
+    assert_eq(ok_noted, "")
+    // A failure in the last input, which has no empty line after it, counts too.
+    val (last_status, _, last_noted) = repl_piped(b, "last", "1\nnot_defined")
+    assert_eq(last_status, Exited(1))
+    assert(last_noted.contains("not_defined"), last_noted)

@@ -129,6 +129,8 @@ struct ReplSession
     block: bool
     /** What the packages of the program the session was started in embed, which its inputs read. */
     resources: Buf[PackageResources]
+    /** How many inputs entered so far did not run: checked wrong, trapped, or refused. */
+    failed: int
 
 /** `avin repl [<program>]`. */
 repl_command(here: string, args: []const string, tc: Option[Toolchain], say: string -> unit, note: string -> unit) -> int
@@ -165,8 +167,10 @@ repl_command(here: string, args: []const string, tc: Option[Toolchain], say: str
             return 1
     if chosen != IncrementalOff then open_incremental(program_instance_cache(toolchain.builds, session.file, false, "-O0"), chosen)
     defer close_incremental()
-    repl_terminal(&session)
-    0
+    // A session builds each input with this compiler: a build handed on to a new compiler would start
+    // `avin repl` over, and lose the input still to be read.
+    stop_link_handoff()
+    repl_terminal(&session, note)
 
 /** A new session for the program at `dir`: the package `dir` is in, or the program of many files it
  * holds, whose modules the session may import; or, where it holds no program, a session of its own. */
@@ -194,15 +198,17 @@ repl_session(tc: Toolchain, dir: string) -> Result[ReplSession, string]
     val home = build_cache(tc.builds, root) + "/repl"
     make_dir_all(home).map_err(e -> s"avin: $home: ${e.to_string()}")?
     val scratch = make_temp_dir("avin-repl").map_err(e -> s"avin: ${e.to_string()}")?
-    Ok(ReplSession(tc, home + "/repl.avin", scratch, base, package, sysl, c, buf(), buf(), 1, 0, buf(), false, resources))
+    Ok(ReplSession(tc, home + "/repl.avin", scratch, base, package, sysl, c, buf(), buf(), 1, 0, buf(), false, resources, 0))
 
 /** The feature flags of a command given none. */
 private no_feature_flags() -> FeatureFlags = FeatureFlags(false, false, false, buf())
 
 /** Reads the session's inputs from standard input until it ends or `:quit`: at a terminal through the
  * session's editor (`repl_editor.sysl`), an input of many lines at a time, and otherwise a line at a
- * time with no prompt. */
-repl_terminal(session: *ReplSession)
+ * time with no prompt and no editing codes. Away from a terminal, what an input shows goes to
+ * standard output, and what a failed input says (its errors, a trap, a refusal) to standard error,
+ * and the session goes on; it ends with 0 at the end of the input, or with 1 if any input failed. */
+repl_terminal(session: *ReplSession, note: string -> unit) -> int
     val out: &Fn(string) -> unit = text -> repl_write(text)
     if is_tty(0) && raw()
         cooked()
@@ -217,13 +223,33 @@ repl_terminal(session: *ReplSession)
             got match
                 Some(text) ->
                     ed.remember(text)
-                    if !repl_submit(session, text, out) then return
-                None -> return
-        return
+                    if !repl_submit(session, text, out) then return 0
+                None -> return 0
+        return 0
     var input = stdin()
+    val held: Buf[string] = buf()
+    val piped: &Fn(string) -> unit = text -> held.push(text)
     for line in console_lines(&input)
-        if !repl_line(session, line, out) then return
-    repl_finish(session, out)
+        val before = session.failed
+        val going = repl_line(session, line, piped)
+        repl_pass(session.failed != before, held, note)
+        if !going then break
+    if session.pending.len() > 0
+        val before = session.failed
+        repl_finish(session, piped)
+        repl_pass(session.failed != before, held, note)
+    if session.failed > 0 then 1 else 0
+
+/** Passes on what the newest input of a session away from a terminal said: to standard error when it
+ * failed, and to standard output otherwise. */
+private repl_pass(failed: bool, held: Buf[string], note: string -> unit)
+    var text = str_builder()
+    for piece in held
+        text.push(piece)
+    held.clear()
+    val said = text.finish()
+    if said == "" then return
+    if failed then note(said.trim_end()) else repl_write(said)
 
 /** Reads one input at the terminal, which is in raw mode, a key at a time: `None` once the input ends
  * or Ctrl-D is typed on an empty input. */
@@ -315,7 +341,7 @@ repl_line(s: *ReplSession, line: string, out: &Fn(string) -> unit) -> bool
     val text = repl_joined(s.pending)
     s.pending.clear()
     s.block = false
-    repl_enter(s, text, out)
+    if !repl_enter(s, text, out) then s.failed += 1
     true
 
 /** Enters what is left of an input when the input ends without an empty line after it. */
@@ -324,7 +350,7 @@ repl_finish(s: *ReplSession, out: &Fn(string) -> unit)
     val text = repl_joined(s.pending)
     s.pending.clear()
     s.block = false
-    if text.trim() != "" then _ = repl_enter(s, text, out)
+    if text.trim() != "" && !repl_enter(s, text, out) then s.failed += 1
 
 // The lines of an input as one text, the empty lines at its end left off.
 private repl_joined(lines: Buf[string]) -> string
