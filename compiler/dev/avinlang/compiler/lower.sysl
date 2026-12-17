@@ -3273,6 +3273,18 @@ private direct_call_keeping(l: *Lowering, e: &TExpr, function: usize, args: Buf[
     if static_default(l, callee) && args.len() > 0
         val operands = call_operands(l, callee, args, false, kept)?
         return call_resolved(l, e, function, callee, args, operands, with_static_self(l, callee, args[0].ty, type_args))
+    // A trait's default body called on a value of a type with a covariant or contravariant parameter
+    // is compiled for the instance the value is seen as, which its `Self` then is: the methods it
+    // calls on `Self` are that instance's. Through the object's method table they would be its own
+    // instance's, which a `Pair[Dog]` seen as a `Pair[Animal]` would run on a `Pair[Cat]` argument.
+    if is_trait_method(l, callee) && !callee.static_member && !is_abstract_method(callee) && args.len() > 0 && type_args.len() >= callee.type_params.len()
+        if variant_view(l, callee, args[0].ty) is Some(view)
+            val operands = call_operands(l, callee, args, false, kept)?
+            var with_self: Buf[&Type] = buf()
+            for i in 0..<callee.type_params.len()
+                with_self.push(type_args[i])
+            with_self.push(view)
+            return call_resolved(l, e, function, callee, args, operands, with_self)
     // A trait's default body is compiled once for every conforming type, its `Self` an object: an
     // option kept as a pointer goes in as the object it stands for, and comes out as a pointer again.
     val default_body = is_trait_method(l, callee)
@@ -3285,6 +3297,65 @@ private direct_call_keeping(l: *Lowering, e: &TExpr, function: usize, args: Buf[
         val object = call_resolved(l, e, function, callee, args, operands, type_args)?
         return unbox(l, e.ty, object)
     call_resolved(l, e, function, callee, args, operands, type_args)
+
+/** The instance of the type conforming to default `callee`'s trait that a receiver of type `receiver`
+ * is seen as, where that type has a covariant or contravariant parameter: a `data` type, or the class
+ * whose method implements the trait's first abstract one. `None` for any other receiver, whose
+ * default body is shared. */
+private variant_view(l: *Lowering, callee: FunctionSymbol, receiver: &Type) -> Option[&Type]
+    val k = callee.owner_class?
+    if callee.lambda || !takes_self(l, k) then return None
+    val t = concrete(l, receiver)
+    *t match
+        Data(d, _, _) -> if has_variance(l.program.data[d].decl.type_params) then Some(t) else None
+        Class(r, _, _) ->
+            if l.program.classes[r].decl.modifier == "trait" then return None
+            val table = checker_table(l, t)
+            val methods = l.program.classes[k].methods
+            for j in 0..<methods.len()
+                if !is_abstract_method(l.program.symbols[methods[j]]) then continue
+                val p = l.program.classes[k].base + j
+                if p >= table.len() then return None
+                val e = table[p] match
+                    Some(e) -> e
+                    None -> return None
+                val o = l.program.symbols[e].owner_class match
+                    Some(o) -> o
+                    None -> return None
+                if l.program.classes[o].decl.modifier == "trait" || !has_variance(l.program.classes[o].decl.type_params) then return None
+                return ancestor_type(l.program.classes, l.program.data, t, o)
+            None
+        _ -> None
+
+/** Whether a method of trait `k` takes a `Self` in a parameter, where only the instance a value is
+ * seen as may be passed. */
+private takes_self(l: *Lowering, k: usize) -> bool
+    for x in l.program.classes[k].methods
+        val params = l.program.symbols[x].params
+        for j in 1..<params.len()
+            if names_self(params[j]) then return true
+    false
+
+private names_self(t: &Type) -> bool = *t match
+    TypeVar(owner, _, _) -> is_self_owner(owner)
+    Tuple(items) -> any_names_self(items)
+    Function(params, result, _) -> any_names_self(params) || names_self(result)
+    ByName(inner) -> names_self(inner)
+    Data(_, _, args) -> any_names_self(args)
+    Class(_, _, args) -> any_names_self(args)
+    Opaque(_, _, args, _) -> any_names_self(args)
+    _ -> false
+
+private any_names_self(items: Buf[&Type]) -> bool
+    for item in items
+        if names_self(item) then return true
+    false
+
+/** Whether any of `params` is covariant or contravariant. */
+private has_variance(params: Buf[TypeParam]) -> bool
+    for p in params
+        if !(p.variance is Invariant) then return true
+    false
 
 /** Whether `symbol` is the default body of a static member a trait for types declares. */
 private static_default(l: *Lowering, symbol: FunctionSymbol) -> bool
@@ -3469,9 +3540,15 @@ private bound_call(l: *Lowering, e: &TExpr, function: usize, slot: Option[usize]
     // the type could be of a subclass.
     val on_type = args[0].kind is TypeReceiver
     if *receiver is Class(k, _, _)
-        // A method of a trait type's own conformance is the impl's, whatever type the object is of.
-        if l.program.classes[k].decl.modifier != "" && !on_type && !own_conformance_places(l, receiver, position) then return dispatch(l, function, position, args, type_args)
+        // A method of a trait type's own conformance is the impl's, whatever type the object is of;
+        // so is one an open class calls at the type its receiver is seen as.
+        if l.program.classes[k].decl.modifier != "" && !on_type && !own_conformance_places(l, receiver, position) && !lowered_static_slot(l, k, position) then return dispatch(l, function, position, args, type_args)
     val entries = checker_table(l, receiver)
+    // A trait's default an open class calls at the type its receiver is seen as is called so even
+    // where the class's table leaves the position to the conforming objects' own tables.
+    if position >= entries.len() || entries[position] is None
+        if *receiver is Class(rk, _, _)
+            if lowered_static_slot(l, rk, position) && !is_abstract_method(l.program.symbols[function]) then return direct_call(l, e, function, args, type_args)
     if position >= entries.len() then return dispatch(l, function, position, args, type_args)
     var m = entries[position] match
         Some(m) -> m
@@ -3498,6 +3575,22 @@ private bound_call(l: *Lowering, e: &TExpr, function: usize, slot: Option[usize]
     for i in type_args.len() - own..<type_args.len()
         concrete_args.push(concrete(l, type_args[i]))
     direct_call(l, e, m, args, concrete_args)
+
+/** Whether table position `p` of class `k` is called at the type its receiver is seen as, by `k`'s
+ * choice or a superclass's (the checker's `mark_static_impl_methods`). */
+private lowered_static_slot(l: *Lowering, k: usize, p: usize) -> bool
+    var at = k
+    var steps = 0usize
+    while steps <= l.program.classes.len()
+        for s in l.program.classes[at].static_slots
+            if s == p then return true
+        at = l.program.classes[at].superclass match
+            Some(s) -> *s match
+                Class(sk, _, _) -> sk
+                _ -> return false
+            None -> return false
+        steps += 1
+    false
 
 // A type implementing a trait at several type arguments has one static member of a name for each,
 // and its table holds only one of them: the one called is the one taking the parameter types the
@@ -3724,8 +3817,10 @@ private set_self(l: *Lowering, function: usize)
     val k = symbol.owner_class match
         Some(k) -> k
         None -> return
-    // A static member's default body is given the type taking it the same way.
-    if !(l.program.classes[k].constructor_trait || static_default(l, symbol)) || l.subst.len() <= symbol.type_params.len() then return
+    // A static member's default body is given the type taking it the same way, and so is a default
+    // body compiled for the instance its receiver is seen as (`variant_view`).
+    val own_self = l.program.classes[k].decl.modifier == "trait" && !symbol.lambda && !symbol.static_member && !is_abstract_method(symbol) && takes_self(l, k)
+    if !(l.program.classes[k].constructor_trait || static_default(l, symbol) || own_self) || l.subst.len() <= symbol.type_params.len() then return
     l.self_owner = self_owner(k)
     var args: Buf[&Type] = buf()
     args.push(l.subst[symbol.type_params.len()])
@@ -8732,6 +8827,10 @@ private operator_call(l: *Lowering, t: &Type, name: string, args: []Operand, res
 
 private operator_values(l: *Lowering, t: &Type, name: string, values: Buf[Operand], result: Option[MirType]) -> Option[Operand]
     val m = l.program.core.method_named(name).unwrap()
+    // A default body is compiled for the instance a value of a type with a covariant or
+    // contravariant parameter is seen as (`variant_view`), whose table an open class's static
+    // position does not consult.
+    if seen_default(l, t, m) is Some(index) then return call_instance(l, index, values, result)
     if decided_at_run_time(l, t) then return dispatch_operands(l, core_position(l, m), name, values, result)
     explicit_implementation(l, t, m) match
         Some(index) ->
@@ -8748,6 +8847,29 @@ private operator_values(l: *Lowering, t: &Type, name: string, values: Buf[Operan
             // arguments that do not meet its bounds.
             leave(l, Unreachable)
             None
+
+/** The instance of the trait default that core method `m` is for `t`, compiled for the instance of
+ * the conforming type `t` is seen as, where that type has a covariant or contravariant parameter. */
+private seen_default(l: *Lowering, t: &Type, m: usize) -> Option[usize]
+    val position = core_position(l, m)
+    val entries = checker_table(l, t)
+    var x = m
+    if position < entries.len() && entries[position] is Some(e) then x = e
+    elif *t is Class(k, _, _)
+        if !lowered_static_slot(l, k, position) then return None
+    else return None
+    val symbol = l.program.symbols[x]
+    if is_abstract_method(symbol) || symbol.static_member then return None
+    val k = symbol.owner_class?
+    if l.program.classes[k].decl.modifier != "trait" then return None
+    val view = variant_view(l, symbol, t)?
+    val own = implementation_args(l, t, x)
+    if own.len() < symbol.type_params.len() then return None
+    var args: Buf[&Type] = buf()
+    for i in 0..<symbol.type_params.len()
+        args.push(own[i])
+    args.push(view)
+    Some(instance(l, x, args))
 
 /** Whether the method table of `t` holds a trait's default body at `m`'s position. */
 private implemented_by_trait(l: *Lowering, t: &Type, m: usize) -> bool

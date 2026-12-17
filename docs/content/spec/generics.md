@@ -532,11 +532,22 @@ The checker verifies each declared parameter's positions:
   seen as; a class with a `var` field keeps every method a position. So, too, for the methods an
   `impl` adds to a trait (`impl[T] Seq[T]`), which reach the value only through the trait's own
   methods.
-- The methods an `impl` adds to an `open` or `abstract` class are positions like its own: they are
-  in its method table, so a call through a wider view runs the copy for the object's own type
-  arguments, and an `abstract class Box[+T]` adding `with(y: T) -> Box[T]` would let a `Box[Dog]`
-  seen as a `Box[Animal]` make a `Box[Dog]` holding a cat. Such a method takes an element through a
-  lower bound instead: `Vector[+T]` declares `:+[W >: T](element: W) -> Vector[W]`.
+- The methods an `impl` adds to an `open` or `abstract` class are in its method table, so a call
+  through a wider view runs the copy for the object's own type arguments, and their results are
+  positions like its own methods'. **One whose parameters take a covariant or contravariant
+  parameter where its variance forbids it is instead called at the type the receiver is seen as,
+  never through the table, as a `data` type's are**, and so is every method of the trait it
+  implements, its defaults included: `impl[A] Combine for Box[A]` with `combine(other: Box[A]) ->
+  Box[A]` on an `abstract class Box[+A]` is allowed, and a `Box[Dog]` seen as a `Box[Animal]` and
+  given a `Box[Cat]` runs the `Box[Animal]` copy, which takes it. No subclass may override such a
+  method, since the override would never run. `Eq` is the exception: `==` on any value reaches
+  `equals` through the object's own table, so an `equals` taking the class's covariant parameter is
+  an error. A method taking no element in stays in the table and may be overridden; one that
+  should be overridable takes its element through a lower bound: `Vector[+T]` declares
+  `:+[W >: T](element: W) -> Vector[W]`.
+- A trait's default body called on a value of a type with a covariant or contravariant parameter
+  runs for the instance the value is seen as, where the trait takes `Self` in a parameter: `less`
+  on a `Pair[Dog]` seen as a `Pair[Animal]` calls `Pair[Animal]`'s `compare`.
 - **Static members are not positions of a class or a `data` type, and neither is a conformance to a
   trait whose members are all static** (with those of the traits it requires). A static member is
   reached through a type, never through a value: on the type at the arguments the call names
