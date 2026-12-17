@@ -5342,7 +5342,9 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   the lambda's extent never depends on type inference. Alternative weighed: any expression with an
   expected function type, which makes the extent of a lambda depend on checking. (Amended
   2026-11-19, branch `underscore-fn-expected`: a function's body with a written result type is a
-  place too, since its type is written as a declared value's is; see the entries below.)
+  place too, since its type is written as a declared value's is; see the entries below. Amended
+  2026-12-16, branch `partial-infer`: an undeclared value that is a partial application is a place
+  too; see the entry below.)
 - Settled on the user's delegation 2026-11-19 (branch `underscore-fn-expected`): **a branch is a
   place of its own.** Where an `if`, a `match` or a block stands where a placeholder lambda may (a
   call's argument, a declared value, a function's body with a declared result), each branch of the
@@ -5372,6 +5374,20 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   longer add "expected int, found (<error>) -> <error>" or "the branches agree on no type". Why: the
   second message only repeats the first in worse words. Alternative weighed: keeping the function of
   errors, which is what a written lambda's unknown parameter still gives.
+- Proposed 2026-12-16 (branch `partial-infer`): **a partial application needs no declared type.**
+  A `val` or `var` with no declared type whose value is a call with a `_` alone as an argument,
+  `val add5 = add(5, _)`, is a placeholder lambda; each `_` is an unknown that its use as the
+  callee's argument solves, so it takes that parameter's type, whatever its position, named or
+  among defaulted arguments, on a function or a method. A type parameter the other arguments do not
+  fix leaves the `_` open, an error asking for the value's type to be declared; overloads must be
+  narrowed to one by the arguments written, and an ambiguous call is reported once, as the call.
+  The place is still syntactic, the value being the call alone: `val g = add(5, _) + 1`, a
+  function's body with no declared result and an assignment's right side are no place. Why: the
+  callee already says what each `_` is, so asking for the type repeats it; the extent of the lambda
+  still never depends on checking, only the parameter types do. Alternatives weighed: inferring any
+  undeclared value holding a `_` (`val y = x + _` would then be a lambda of an unknown, a likelier
+  mistake than a function), and inferring from the callee in the parser (it does not know which
+  overload or what a method's receiver is).
 
 - Settled on the user's delegation 2026-11-09 (branch `type-aliases`): **type aliases are transparent**, `type Name[T] =
   Body` ([type](/spec/declarations/#type)): each use is the body with the type arguments
