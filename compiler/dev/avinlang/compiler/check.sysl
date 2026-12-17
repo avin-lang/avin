@@ -875,8 +875,9 @@ struct Checker
      * one's index there by `sendable_val_key`. */
     sendable_vals: Buf[SendableVal]
     sendable_val_keys: Map[string, usize]
-    /** For each of `builtin_methods`, the trait whose impl declares it; `None` for one of no trait. */
-    builtin_method_traits: Buf[Option[usize]]
+    /** For each of `builtin_methods`, the instance of the trait whose impl declares it, its type
+     * parameters named as the method names them; `None` for one of no trait. */
+    builtin_method_traits: Buf[Option[&Type]]
     /** Every `static lazy val` of an impl, and each one's place there by its function's symbol. */
     type_values: Buf[TypeValue]
     type_value_of: Map[usize, usize]
@@ -5714,7 +5715,16 @@ private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, o
             c.data[d].implementing = implementing
         _ ->
             c.builtin_methods.push(id)
-            c.builtin_method_traits.push(trait_id)
+            // The trait's arguments name the impl's parameters as the method does, which are the
+            // method's own first ones where the impl's are not shared with a family or a type.
+            var stated = block.trait_type
+            if owner == id && block.decl.type_params.len() > 0
+                if block.trait_type is Some(t)
+                    var names: Buf[&Type] = buf()
+                    for j in 0..<block.decl.type_params.len()
+                        names.push(TypeVar(id, j, block.decl.type_params[j].name))
+                    stated = Some(substitute(t, block.owner, names))
+            c.builtin_method_traits.push(if trait_id is Some(_) then stated else None)
 
 /** The method named `name` that a value of data or built-in type `t` has: one its impls add, or for a
  * data type, what its method table holds under the name through a trait it conforms to. */
@@ -6894,17 +6904,18 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
             for i in 0..<c.builtin_methods.len()
                 val m = c.builtin_methods[i]
                 val receiver = c.symbols[m].receiver.unwrap()
+                val trait_of = c.builtin_method_traits[i]
                 if named is None && !several && builtin_covers(receiver, ty) && c.symbols[m].decl.name == name && c.symbols[m].static_member == c.symbols[methods[j]].static_member
-                    if c.builtin_method_traits[i] is Some(of)
+                    if stated_trait_id(trait_of) is Some(of)
                         // One implementing another overload of the name is that overload's.
                         var other = false
                         for o in methods
-                            if same_method(c, receiver, m, o) then other = true
+                            if same_builtin_method(c, receiver, m, o, trait_of) then other = true
                         for o in c.classes[of].methods
-                            if same_method(c, receiver, m, o) then other = true
+                            if same_builtin_method(c, receiver, m, o, trait_of) then other = true
                         if !other && (of == t || requires_trait(c, t, of, 0)) then named = Some(m)
-                if stated || !builtin_covers(receiver, ty) || !(if several then c.symbols[m].decl.name == name && c.symbols[m].static_member else same_method(c, receiver, m, methods[j])) then continue
-                stated = c.builtin_method_traits[i] match
+                if stated || !builtin_covers(receiver, ty) || !(if several then c.symbols[m].decl.name == name && c.symbols[m].static_member else same_builtin_method(c, receiver, m, methods[j], trait_of)) then continue
+                stated = stated_trait_id(trait_of) match
                     Some(of) -> of == t || requires_trait(c, t, of, 0)
                     None -> false
                 if stated || own is None then own = Some(m)
@@ -6921,13 +6932,20 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
             own match
                 Some(m) ->
                     if !several
-                        if bound_mismatch(c, c.symbols[m].receiver.unwrap(), m, methods[j]) is Some(text)
+                        val outer = c.seen_instance
+                        c.seen_instance = builtin_seen(c, builtin_method_trait(c, m), methods[j])
+                        val wrong = bound_mismatch(c, c.symbols[m].receiver.unwrap(), m, methods[j])
+                        c.seen_instance = outer
+                        if wrong is Some(text)
                             c.note(c.symbols[m].unit, c.symbols[m].decl.name_span, s"`${c.symbols[m].name}` implements `${c.symbols[methods[j]].name}`, $text")
                     inherit_defaults(c, m, methods[j])
                     table[c.classes[t].base + j] = Some(m)
                 None ->
                     if named is Some(m)
+                        val outer = c.seen_instance
+                        c.seen_instance = builtin_seen(c, builtin_method_trait(c, m), methods[j])
                         val text = param_mismatch(c, c.symbols[m].receiver.unwrap(), m, methods[j]).unwrap_or("")
+                        c.seen_instance = outer
                         c.note(c.symbols[m].unit, c.symbols[m].decl.name_span, s"`${c.symbols[m].name}` implements `${c.symbols[methods[j]].name}`, $text")
                         continue
                     // The impl that owes the method is the type's impl of this trait, or else one of
@@ -6946,6 +6964,39 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
                     val what = if is_trait_field(c, methods[j]) then s"`val $name`$through, which a built-in type has no field to supply" else s"`$name`$through; a built-in type takes no default bodies, so its impl implements every method of the trait"
                     c.note(c.builtins[at].unit, c.builtins[at].span, s"`$name_of` does not implement ${c.classes[t].name}'s $what")
     c.builtins[b].table = table
+
+/** The trait `stated`, an instance of a trait, is of. */
+private stated_trait_id(stated: Option[&Type]) -> Option[usize] = stated match
+    Some(t) -> *t match
+        Class(k, _, _) -> Some(k)
+        _ -> None
+    None -> None
+
+/** The trait instance the impl declaring built-in method `m` states, as `m` names its parameters. */
+private builtin_method_trait(c: *Checker, m: usize) -> Option[&Type]
+    for i in 0..<c.builtin_methods.len()
+        if c.builtin_methods[i] == m then return c.builtin_method_traits[i]
+    None
+
+/** What trait method `o` is seen as by a built-in method of an impl stating the trait instance
+ * `stated`: the instance of `o`'s trait that `stated` is or requires, so its type parameters are the
+ * impl's arguments to it. */
+private builtin_seen(c: *Checker, stated: Option[&Type], o: usize) -> Option[&Type]
+    val s = stated match
+        Some(s) -> s
+        None -> return None
+    c.symbols[o].owner_class match
+        Some(k) -> ancestor_type(c.classes, c.data, s, k)
+        None -> None
+
+/** Whether built-in method `m`, of an impl stating the trait instance `stated`, takes the parameters
+ * trait method `o` takes as that impl sees them. */
+private same_builtin_method(c: *Checker, receiver: &Type, m: usize, o: usize, stated: Option[&Type]) -> bool
+    val outer = c.seen_instance
+    c.seen_instance = builtin_seen(c, stated, o)
+    val same = same_method(c, receiver, m, o)
+    c.seen_instance = outer
+    same
 
 /** Whether `a` and `b` are instances of one class or data type. */
 private same_head(a: &Type, b: &Type) -> bool = *a match
