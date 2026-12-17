@@ -764,9 +764,108 @@ map.filter((k, _) -> k != "skip")
   error naming both shapes: `expected a function of 1 parameter, (int, int), but this lambda takes
   3: a lambda takes that tuple as one parameter or as 2 parameters, one for each element`.
 
-A [`match` function](/spec/operators-and-control-flow/#match-functions), `match (x, y) -> …`, still
-takes a tuple apart by a pattern, for shapes a list of names cannot write: nested tuples, literals,
-variants.
+### Patterns as lambda parameters
+
+A lambda's parameter may be written as any pattern a `match` arm takes: a tuple nested to any depth,
+a data type's or a variant's deconstruction, a literal, `_` inside it and `name @` around it. Names
+and patterns mix in one list. A pattern parameter is always written inside the parentheses, even
+alone: `((x, y)) -> …` takes one pair, and `(Point(x, y)) -> …` one point.
+
+```text run
+data Point(x: int, y: int)
+
+main()
+  val path = [(0, 0), (1, 2), (4, 6)]
+  println(path.zip(path.tail).map(((x0, y0), (x1, y1)) -> (x1 - x0, y1 - y0)))
+  println([Point(1, 2), Point(3, 4)].map((Point(x, y)) -> x * y))
+  println([(1, 10), (2, 20)].foldLeft((0, 0), ((sa, sb), (a, b)) -> (sa + a, sb + b)))
+  val swap = ((a: int, b: string)) -> (b, a)
+  println(swap((1, "one")))
+```
+
+```text output
+[(1, 2), (3, 4)]
+[2, 12]
+(3, 30)
+(one, 1)
+```
+
+- A lambda `(p) -> body` whose parameter is the pattern `p` is the lambda that takes its argument
+  and evaluates `argument match { p -> body }`: the pattern's names are bound in the body and only
+  there, shadowing names outside it, each typed from the part of the argument it matches, and a
+  closure made in the body keeps them. Several pattern parameters are matched together, as a tuple
+  of them in order. Where the expected function takes one tuple and the lambda has one parameter for
+  each element, [each element is a parameter](#tuples), and a parameter there may be a pattern too.
+- The parameter's type comes from the function expected, as a name's does. With none, a type written
+  after the pattern declares it, `((a, b): (int, int)) -> a + b`, and so does a tuple pattern with a
+  type on every name or `_` in it, `((a: int, b: string)) -> …`, which is then a declaration, held
+  to an expected type as `(a: int)` is. In a pattern where some name has no type, `name: T` is the
+  type pattern it is in a `match`. A pattern with no type known is an error asking for it:
+  ``cannot infer the type of `(a, b)`; write it after the pattern, as in `((a, b): T) -> body`, or
+  give each name in it its type``.
+- The patterns must cover every value of the type they take, as a `match`'s arms must; patterns that
+  do not are an error naming a value they miss: ``this lambda's pattern does not cover every Shape
+  value, such as `Square(_)` ``. Take such a value apart with [clauses](#lambdas-written-as-clauses)
+  or a [`match` function](/spec/operators-and-control-flow/#match-functions), which cover the rest.
+- Without its parentheses a deconstruction before `->` reads as a call, and the arrow reports it:
+  ``a lambda's parameter written as a pattern is in parentheses: `(Point(x, y)) -> …` ``.
+
+### Lambdas written as clauses
+
+A lambda may be written as **clauses**, one to a line, as a [function](/spec/declarations/#clauses)
+is: each clause its parameters as patterns in parentheses, then `->` and a body, a guard
+`| condition -> body`, or the head alone with an indented block of guards under it, where
+`| _ -> body` always holds. The clauses stand on the lines after `=`, after a call's `(` or a comma
+that ends its line, or after an infix method's name or a trailing call at the end of a line.
+
+```text run
+data Shape
+  Circle(r: int)
+  Rect(w: int, h: int)
+
+main()
+  val shapes = [Shape.Circle(1), Shape.Rect(3, 4)]
+  println(shapes.map(
+    (Shape.Circle(r)) -> 3 * r * r
+    (Shape.Rect(w, h)) -> w * h))
+  println([Some(2), None, Some(5)].foldLeft(0,
+    (sum, Some(n)) | n > 3 -> sum + 10 * n
+    (sum, Some(n)) -> sum + n
+    (sum, None) -> sum))
+  val size: (int, int) -> string =
+    (0, 0) -> "empty"
+    (w, h)
+      | w * h < 10 -> "small"
+      | _ -> "large"
+  println([size(0, 0), size(2, 3), size(5, 5)])
+```
+
+```text output
+[3, 12]
+52
+[empty, small, large]
+```
+
+- The clauses are one lambda: `(p) -> a` then `(q) -> b` is `(x) -> x match { p -> a; q -> b }`, a
+  clause with several parameters matching them together as a tuple, and a block of guards
+  an arm for each guard, with that clause's patterns. A call tries the clauses in order and runs the
+  first whose patterns match and whose guard holds; a closure made in a body keeps what the clause
+  bound and what the lambda captured.
+- Every clause takes as many parameters as the first, and at least one: ``every clause of a lambda
+  takes the same number of parameters: the first clause takes 2 parameters, this one 1``.
+- The parameter types come from the function expected, as any lambda's do, or from types written in
+  the first clause, as a single pattern parameter declares its type: `(0: int) -> 0` then
+  `(n) -> n * 2`. In a later clause `name: T` is a type pattern, as in a `match`. With no type known
+  the lambda is an error asking for one, naming the first clause's pattern.
+- The clauses must cover every argument, as a function's clauses and a `match`'s arms must. A
+  guarded clause counts toward that only when one of its bodies has no guard, or `| _`: ``this lambda's
+  clauses do not cover every Option[int] value, such as `Some(_)` ``. A clause the clauses before it
+  already match is an error, ``this clause is never reached: the clause on line 4 already matches
+  every argument it would``, and so is a body after one with no guard in the same clause.
+- Every line of the lambda is a clause; a line that is not is an error. An indented block whose
+  first line is one unguarded clause and that has no second clause is that one lambda, as it always
+  was. On one line, lambdas separated by commas are separate arguments, never one lambda's clauses.
+- Recursion goes through a named function: a lambda's own `val` is not in scope in its body.
 
 ## Function types
 

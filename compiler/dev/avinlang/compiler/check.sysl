@@ -16921,7 +16921,7 @@ private calling_lambda_of(c: *Checker, at: Span, callee: &Expr, arity: usize, wa
     var args: Buf[Argument] = buf()
     for i in 0..<arity
         val param = s"adapted $i"
-        params.push(LambdaParam(at, param, None, false))
+        params.push(LambdaParam(at, param, None, false, None))
         args.push(Argument(at, None, name_at(at, param), false))
     val body = Expr(at, Call(callee, args))
     lambda_expr(c, Expr(at, Lambda(params, body)), params, body, Some(want), false)
@@ -17134,6 +17134,10 @@ private untyped_param(name: string, more: bool) -> string
     val rest = if more then ", other: int" else ""
     if name.starts_with("_$") then return s"cannot infer the type of this `_`; write the lambda out with the type, as in `(x: int$rest) -> body`"
     if name.starts_with("yield ") then return untyped_generator(name)
+    if name.starts_with(PatternParam)
+        val shown = shown_param_name(name)
+        val leaves = if shown.starts_with("(") then ", or give each name in it its type" else ""
+        return s"cannot infer the type of `$shown`; write it after the pattern, as in `($shown: T$rest) -> body`$leaves"
     s"cannot infer the type of `$name`; write it, as in `($name: int$rest) -> body`"
 
 /** `untyped_param` for a parameter whose type is a call's type argument held to bounds, which no
@@ -17142,6 +17146,7 @@ private untyped_bounded_param(name: string, of: BoundedVar) -> string
     val held = s"where `T` is a type that conforms to `${of.bounds}`, the bound of `${of.param}`"
     if name.starts_with("_$") then return s"cannot infer the type of this `_`; write the lambda out with the type, as in `(x: T) -> body`, $held"
     if name.starts_with("yield ") then return untyped_generator(name)
+    if name.starts_with(PatternParam) then return s"cannot infer the type of `${shown_param_name(name)}`; write it after the pattern, as in `(${shown_param_name(name)}: T) -> body`, $held"
     s"cannot infer the type of `$name`; write it, as in `($name: T) -> body`, $held"
 
 /** The diagnostic for the function a `for` with `yield` makes of a generator, whose parameter is
@@ -23504,7 +23509,7 @@ private yield_param(kind: string, start: usize, pattern: &Pattern) -> string = p
  * `body`. */
 private element_function(pattern: &Pattern, item: string, definitions: Buf[&Expr], body: &Expr) -> &Expr
     var params: Buf[LambdaParam] = buf()
-    params.push(LambdaParam(pattern.span, item, None, false))
+    params.push(LambdaParam(pattern.span, item, None, false, None))
     var items: Buf[&Expr] = buf()
     items.push(element_binding(pattern, name_at(pattern.span, item)))
     for d in definitions do items.push(d)
@@ -25174,7 +25179,7 @@ private written_parameters(value: &Expr) -> Option[string]
     var out = "("
     for i in 0..<params.len()
         if i > 0 then out = out + ", "
-        val name = if params[i].name.starts_with("_$") then "_" else params[i].name
+        val name = if params[i].name.starts_with("_$") then "_" else shown_param_name(params[i].name)
         params[i].declared match
             Some(d) ->
                 any = true
@@ -28114,6 +28119,7 @@ private lambda_parameter_wider(c: *Checker, declared: &Type, wanted: &Type) -> b
 // written or come from the function type expected there, and its result type comes from that type
 // or from its body.
 private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr, expected: Option[&Type], delayed: bool) -> &TExpr
+    if lambda_patterns(params, body) is Some((plain, matched)) then return lambda_expr(c, e, plain, matched, expected, delayed)
     val unit = unit_of(c)
     var wanted: Buf[&Type] = buf()
     var wanted_result: Option[&Type] = None
@@ -28188,7 +28194,7 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
                         local = Some(ty)
                         ty = zonk(c, wanted[i])
                     elif !unify(c, wanted[i], ty)
-                        val shown = if p.name.starts_with("_$") then "_" else p.name
+                        val shown = if p.name.starts_with("_$") then "_" else shown_param_name(p.name)
                         c.note(unit, p.span, s"`$shown` is declared ${type_name(ty)}, but this lambda is expected to take ${type_name(zonk(c, wanted[i]))}")
                         ty = ErrorType
             None ->
@@ -28315,6 +28321,44 @@ private give_up_unknowns(c: *Checker, t: &Type)
         Opaque(_, _, args, _) -> for a in args do give_up_unknowns(c, a)
         _ -> ()
 
+// A lambda with parameters written as patterns is the lambda that takes each of them under its hidden
+// name, whose body is a `match` of those arguments against the patterns, with one arm, holding the
+// lambda's own body: `(p) -> { val <pattern> = p; body }`, but with the coverage of a `match`, so a
+// pattern that does not cover its type is reported as a `match`'s arms are, by the case it misses.
+// One parameter written as a pattern is matched alone; several are matched as a tuple, in order.
+// None where every parameter is a name.
+private lambda_patterns(params: Buf[LambdaParam], body: &Expr) -> Option[(Buf[LambdaParam], &Expr)]
+    var plain: Buf[LambdaParam] = buf()
+    var subjects: Buf[&Expr] = buf()
+    var patterns: Buf[&Pattern] = buf()
+    for p in params
+        plain.push(LambdaParam(p.span, p.name, p.declared, p.contextual, None))
+        if p.pattern is Some(pattern)
+            subjects.push(Expr(pattern.span, Name(p.name)))
+            patterns.push(pattern)
+    if patterns.len() == 0 then return None
+    val at = patterns[0].span.to(patterns[patterns.len() - 1].span)
+    val subject: &Expr = if subjects.len() == 1 then subjects[0] else Expr(at, Tuple(subjects))
+    val pattern: &Pattern = if patterns.len() == 1 then patterns[0] else Pattern(at, Tuple(patterns))
+    var arms: Buf[Arm] = buf()
+    arms.push(Arm(pattern, None, body))
+    Some((plain, Expr(at, Match(subject, arms))))
+
+/** Whether `subject` is what a lambda with parameters written as patterns matches them by
+ * (`lambda_patterns`): a hidden parameter's name, or a tuple of them. */
+private pattern_params_subject(subject: &Expr) -> bool = subject.kind match
+    Name(name) -> name.starts_with(PatternParam)
+    Tuple(items) -> items.len() > 0 && pattern_params_subject(items[0])
+    _ -> false
+
+/** A parameter's name as a diagnostic shows it: a parameter written as a pattern by its pattern. */
+private shown_param_name(name: string) -> string
+    if !name.starts_with(PatternParam) then return name
+    val rest = name[PatternParam.len..<name.len]
+    rest.index_of(" ") match
+        Some(space) -> rest[space + 1..<rest.len]
+        None -> rest
+
 /** The elements of `t` where it is a tuple, and none otherwise. */
 private tuple_elements(t: &Type) -> Buf[&Type] = *t match
     Tuple(items) -> items
@@ -28339,7 +28383,7 @@ private untupled_lambda(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &
             if *ty is ErrorType
                 keep = None
             elif !lambda_parameter_wider(c, ty, element) && !unify(c, element, ty)
-                c.note(unit, p.span, s"`${p.name}` is declared ${type_name(ty)}, but it takes element ${i} of ${type_name(zonk(c, Tuple(elements)))}, which is ${type_name(element)}")
+                c.note(unit, p.span, s"`${shown_param_name(p.name)}` is declared ${type_name(ty)}, but it takes element ${i} of ${type_name(zonk(c, Tuple(elements)))}, which is ${type_name(element)}")
                 keep = None
                 ok = false
         elif has_unknowns(element) && p.name != "_"
@@ -28357,7 +28401,7 @@ private untupled_lambda(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &
             items.push(Expr(p.span, Binding(p.name, declared[i], element, false)))
     items.push(body)
     var one: Buf[LambdaParam] = buf()
-    one.push(LambdaParam(e.span, whole, None, false))
+    one.push(LambdaParam(e.span, whole, None, false, None))
     val wrapped = Expr(body.span, Block(items, false))
     lambda_expr(c, e, one, wrapped, expected, delayed)
 
@@ -28401,7 +28445,7 @@ private matched_type_known(c: *Checker, e: &Expr, t: &Type) -> bool
 
 private match_params(at: Span) -> Buf[LambdaParam]
     var params: Buf[LambdaParam] = buf()
-    params.push(LambdaParam(at, MatchParam, None, false))
+    params.push(LambdaParam(at, MatchParam, None, false, None))
     params
 
 private match_body(at: Span, arms: Buf[Arm]) -> &Expr = Expr(at, Match(Expr(at, Name(MatchParam)), arms))
@@ -29399,6 +29443,18 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
             val missing = missing_cases(typed, seen, c.data)
             if missing.len() > 0
                 c.note(unit, e.span, s"actor `${site.name}` does not handle ${case_list(missing)}; a message it ignores is handled by an arm that does nothing, as `_ -> ()`")
+        elif !empty && pattern_params_subject(subject) && missing_case(typed, seen, c.data, false) is Some(_)
+            // A lambda's parameters written as patterns are its one arm, and a lambda written as
+            // clauses has an arm for each guarded body of each clause, so the diagnostic names the
+            // value they miss and adds no arm.
+            val shown = if *seen is Union(_) then s"`${type_name(seen)}`" else type_name(seen)
+            val what = if lambda_clauses(arms) then "clauses do" elif subject.kind is Tuple(_) then "patterns do" else "pattern does"
+            val missed = s"this lambda's $what not cover every $shown value"
+            missing_case(typed, seen, c.data, true) match
+                Some(case) ->
+                    if case == "_" then c.note(unit, e.span, missed)
+                    else c.note(unit, e.span, s"$missed, such as `$case`")
+                None -> c.note(unit, e.span, s"$missed, since an extractor may answer that it does not match")
         elif !empty && missing_case(typed, seen, c.data, false) is Some(_)
             val subject = s"this `match` does not cover every ${type_name(seen)} value"
             // A value is named only when no arm can match it whatever the extractors answer, and
@@ -29409,8 +29465,12 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
                     elif case == "_" then c.note(unit, e.span, s"$subject; add an arm for the rest, such as `_`")
                     else c.note(unit, e.span, s"$subject, such as `$case`; add an arm for it, or `_` for the rest")
                 None -> c.note(unit, e.span, s"$subject, since an extractor may answer that it does not match; add an arm for the rest, such as `_`")
-        if !pattern_errors && !empty then report_match_unreached(c, unit, e.span, typed, seen)
+        if !pattern_errors && !empty then report_match_unreached(c, unit, e.span, typed, seen, pattern_params_subject(subject) && lambda_clauses(arms))
     TExpr(e.span, ty, Match(s, typed))
+
+/** Whether the arms of a lambda's `match` over its parameters were written as clauses: more than one,
+ * or one with a guard. */
+private lambda_clauses(arms: Buf[Arm]) -> bool = arms.len() > 1 || arms.len() == 1 && arms[0].guard is Some(_)
 
 // A `match` on an instance of a data type that none of its variants makes has no value to match,
 // which is an error, reported at the value matched.
@@ -29427,7 +29487,10 @@ private empty_instance_matched(c: *Checker, unit: usize, at: Span, ty: &Type) ->
     true
 
 // The arms of a match no value reaches, each an error.
-private report_match_unreached(c: *Checker, unit: usize, at: Span, typed: Buf[TArm], ty: &Type)
+private report_match_unreached(c: *Checker, unit: usize, at: Span, typed: Buf[TArm], ty: &Type, clauses: bool)
+    if clauses
+        report_unreached_clauses(c, unit, typed, ty)
+        return
     machine_site(c, unit, at) match
         // A state's match holds its own arms and then the shared ones, which a state may override
         // by handling an event itself; so its own arms are judged here, and the shared ones
@@ -29466,6 +29529,24 @@ private report_unreached_arms(c: *Checker, unit: usize, typed: Buf[TArm], ty: &T
                 patterns.push(earlier)
                 c.note(unit, at, s"this arm is never reached: ${arm_named(c, unit, earlier)} already matches every value it would${binds_hint(c, patterns)}")
             None -> c.note(unit, at, "this arm is never reached: the arms before it already match every value it would")
+
+// The arms of a lambda written as clauses that no argument reaches, each an error worded as a
+// function's clauses are. A clause's guarded bodies are arms sharing its patterns, so an arm whose
+// patterns are those of the arm that hides it is a body after an unguarded one in the same clause.
+private report_unreached_clauses(c: *Checker, unit: usize, typed: Buf[TArm], ty: &Type)
+    for u in unreached_arms(typed, ty, c.data)
+        val arm = typed[u.index]
+        u.by match
+            Some(j) ->
+                val earlier = typed[j].pattern
+                if earlier.span.start == arm.pattern.span.start && earlier.span.end == arm.pattern.span.end
+                    c.note(unit, arm.body.span, "this body is never reached: a body before it in the clause has no guard, so it is always taken")
+                else
+                    var patterns: Buf[&TPattern] = buf()
+                    patterns.push(earlier)
+                    val line = c.units[unit].src.locate(earlier.span.start).line
+                    c.note(unit, arm.pattern.span, s"this clause is never reached: the clause on line $line already matches every argument it would${binds_hint(c, patterns)}")
+            None -> c.note(unit, arm.pattern.span, "this clause is never reached: the clauses before it already match every argument it would")
 
 // An earlier arm as an unreachable arm's message names it: its pattern, when that is short, and its
 // line. An `else` arm has no pattern of its own to show.

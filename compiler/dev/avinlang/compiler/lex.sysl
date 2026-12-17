@@ -183,6 +183,132 @@ private argument_block(out: Tokens[Token], text: []const u8) -> bool
         operands += 1
     operands % 2 == 1
 
+// Whether the tokens so far end at an opening `(` or a `,`, where an item of a parenthesized list
+// begins.
+private ends_item_start(out: Tokens[Token], text: []const u8) -> bool
+    if out.len() == 0 then return false
+    val last = out.items[out.len() - 1]
+    if layout_token(last) || last.span.end != last.span.start + 1 then return false
+    val c = text[last.span.start]
+    c == u8('(') || c == u8(',')
+
+/** Whether the code line `first`, inside brackets, begins a lambda written as clauses, one to a line:
+ * it is a clause (`clause_line`), and it has a guard or the next line at its depth is a clause too.
+ * The scanner stays where it is. */
+private clause_block_follows(s: *Scanner, text: []const u8, margin: usize, first: CodeLine) -> bool
+    val from = s.mark()
+    val opens = clause_lines_follow(s, text, margin, first)
+    s.reset(from)
+    opens
+
+private clause_lines_follow(s: *Scanner, text: []const u8, margin: usize, first: CodeLine) -> bool
+    val guarded = clause_line(text, first.offset) match
+        Some(g) -> g
+        None -> return false
+    if guarded then return true
+    var line = first.offset
+    loop
+        // A line ending in a comma ends the item: the lines after it are the list's next items.
+        if ends_in_comma(text, line) then return false
+        s.reset(line)
+        s.skip_line()
+        val next = next_code_line(s, text, margin) match
+            Some(n) -> n
+            None -> return false
+        if next.column < first.column then return false
+        if next.column == first.column then return clause_line(text, next.offset) is Some(_)
+        line = next.offset
+
+// Whether the line holding `at` ends in a comma, before any comment; quoted text is stepped over.
+private ends_in_comma(text: []const u8, at: usize) -> bool
+    var last = u8(' ')
+    var i = at
+    while i < text.len && text[i] != u8('\n')
+        val c = text[i]
+        if c == u8('"') || c == u8('\'')
+            i = quoted_end(text, i)
+            last = c
+            continue
+        if c == u8('/') && i + 1 < text.len && text[i + 1] == u8('/') then break
+        if c != u8(' ') && c != u8('\t') && c != u8('\r') then last = c
+        i += 1
+    last == u8(',')
+
+/** Whether a clause of a lambda starts at `at`: a parenthesized group on one line, then `->`, a guard's
+ * `|` with an `->` later on the line, or the end of the line with a guard starting the next line.
+ * Some(true) when the clause is guarded. */
+private clause_line(text: []const u8, at: usize) -> Option[bool]
+    if at >= text.len || text[at] != u8('(') then return None
+    val closed = group_end(text, at) match
+        Some(i) -> i
+        None -> return None
+    var i = blanks_from(text, closed)
+    if i + 1 < text.len && text[i] == u8('-') && text[i + 1] == u8('>') then return Some(false)
+    if i < text.len && text[i] == u8('|') && !(i + 1 < text.len && text[i + 1] == u8('|'))
+        return if arrow_later(text, i + 1) then Some(true) else None
+    if i < text.len && text[i] != u8('\n') && !(i + 1 < text.len && text[i] == u8('/') && text[i + 1] == u8('/')) then return None
+    // A head alone on its line: the guards are on the lines below it.
+    while i < text.len && text[i] != u8('\n') do i += 1
+    loop
+        if i >= text.len then return None
+        i = blanks_from(text, i + 1)
+        if i < text.len && text[i] != u8('\n') then break
+    if text[i] == u8('|') && !(i + 1 < text.len && text[i + 1] == u8('|')) && arrow_later(text, i + 1) then Some(true) else None
+
+// The offset just past the bracket that closes the one at `at`, on the same line; quoted text is
+// stepped over.
+private group_end(text: []const u8, at: usize) -> Option[usize]
+    var depth = 0
+    var i = at
+    while i < text.len
+        val c = text[i]
+        if c == u8('\n') then return None
+        if c == u8('"') || c == u8('\'')
+            i = quoted_end(text, i)
+            continue
+        if c == u8('(') || c == u8('[') || c == u8('{') then depth += 1
+        elif c == u8(')') || c == u8(']') || c == u8('}')
+            depth -= 1
+            if depth == 0 then return Some(i + 1)
+        i += 1
+    None
+
+// Whether an `->` stands outside brackets on the rest of the line from `at`.
+private arrow_later(text: []const u8, at: usize) -> bool
+    var depth = 0
+    var i = at
+    while i < text.len
+        val c = text[i]
+        if c == u8('\n') then return false
+        if c == u8('"') || c == u8('\'')
+            i = quoted_end(text, i)
+            continue
+        if c == u8('(') || c == u8('[') || c == u8('{') then depth += 1
+        elif c == u8(')') || c == u8(']') || c == u8('}')
+            if depth == 0 then return false
+            depth -= 1
+        elif depth == 0 && c == u8('-') && i + 1 < text.len && text[i + 1] == u8('>') then return true
+        i += 1
+    false
+
+// The offset just past the quoted text opening at `at`, or the end of its line where it does not close.
+private quoted_end(text: []const u8, at: usize) -> usize
+    val quote = text[at]
+    var i = at + 1
+    while i < text.len
+        val c = text[i]
+        if c == u8('\n') then return i
+        if c == u8('\\') then i += 2
+        elif c == quote then return i + 1
+        else i += 1
+    i
+
+// The first offset from `at` that is not a space or a tab.
+private blanks_from(text: []const u8, at: usize) -> usize
+    var i = at
+    while i < text.len && (text[i] == u8(' ') || text[i] == u8('\t')) do i += 1
+    i
+
 // Whether nothing but blanks or a comment follows on the scanner's line; the scanner stays where it is.
 private ends_line(s: *Scanner) -> bool
     val after = s.mark()
@@ -615,6 +741,12 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
                 // block, the operand's trailing block or the body of the form it heads.
                 if next_code_line(&s, text, margin) is Some(next)
                     if next.begins_block && next.column > line_column && next.column > lay.margin() && argument_block(out, text)
+                        lay.opens_block()
+                        argument_blocks.push(next.offset)
+                    elif brackets.len() > 0 && brackets[brackets.len() - 1] == u8('(') && next.column > bracket_columns[bracket_columns.len() - 1] && next.column > lay.margin() && ends_item_start(out, text) && clause_block_follows(&s, text, margin, next)
+                        // After a line ending at `(` or `,`, a lambda written as clauses, one to a
+                        // line and indented under the line its bracket opened on, is a block, so
+                        // that its lines stay apart.
                         lay.opens_block()
                         argument_blocks.push(next.offset)
                     else line_column = next.column

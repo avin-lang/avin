@@ -2710,7 +2710,45 @@ their words are reserved.
   the same way. Alternatives weighed: keeping the `match` function as the only way (no new rule,
   but the common case pays for a pattern); allowing a pattern in any lambda parameter position,
   `((a, b), c) -> …` (more general, but a second pattern syntax beside the `match` function, which
-  already covers nested and refutable shapes).
+  already covers nested and refutable shapes). That alternative was taken up on 2026-12-17; see the
+  next entry.
+
+- Settled on the user's delegation 2026-12-17 (built on branch `lambda-patterns`; the user, the same
+  day: *"any deep pattern match should work"*): **a lambda's parameter may be any pattern a `match`
+  arm takes** ([patterns as lambda parameters](/spec/types/#patterns-as-lambda-parameters)), nested
+  to any depth: tuples, data and variant deconstruction, literals, comparison patterns, `_` and
+  `name @`, mixed with plain names. `(p) -> body` is `(x) -> x match { p -> body }`: the same
+  bindings, scoping, shadowing and types; several pattern parameters are matched together as a
+  tuple of them, in order. The rewrite is the checker's, done once at the top of `lambda_expr`
+  (`lambda_patterns`), so the existing untupling rule applies unchanged (a parameter taking a tuple
+  element may be a pattern) and a later clause list for lambdas reuses the same `match`.
+  *Coverage is the `match`'s*: patterns that do not cover the expected type are not refused up
+  front as refutable; the `match` reports them with its own missing-case search and listing,
+  worded for the lambda: `this lambda's pattern does not cover every Shape value, such as
+  `Square(_)``, with no "add an arm" advice, since a lambda of one clause has no arm to add.
+  *Types*: from the expected function, as a name's. With none, a type written after the whole
+  pattern declares it (`((a, b): (int, int)) -> …`, the parameter list's own `:`), and a tuple
+  pattern with a type on every name or `_`, nested to any depth, declares the tuple of those types
+  and its leaves become plain names, so `((a: int, b: string)) -> …` is a declaration held to an
+  expected type as `(a: int)` is. A tuple with some leaf untyped keeps `name: T` as the type pattern
+  it is in `match`. With no type known the diagnostic is the plain parameter's, showing the pattern:
+  ``cannot infer the type of `(a, b)`; write it after the pattern, as in `((a, b): T) -> body`, or
+  give each name in it its type``. *Syntax*: a pattern parameter is always inside the parentheses;
+  a single unparenthesized `x ->` stays a name, and `Point(x, y) -> …` (a call before the arrow)
+  reports ``a lambda's parameter written as a pattern is in parentheses: `(Point(x, y)) -> …` ``.
+  A word that a `,`, `)` or `:` follows is a name, as before, so a bare `None` stays a parameter
+  name. Why: `path.zip(path.tail).map(((x0, y0), (x1, y1)) -> …)` is the natural spelling, and a
+  `match` function wrapping a tuple of tuples costs a pattern and a level for no information.
+  Alternatives weighed: irrefutable patterns only, with a "use `match`" error for the rest (the
+  first form of the brief; replaced by the user's "any deep pattern"); a `val <pattern> = p`
+  binding as the rewrite (its coverage error, "a binding's pattern must match every value", would
+  be a second wording for the same miss, and it cannot grow into a clause list); a guard on a
+  parameter (no arm syntax in a parameter list; arrives with multi-clause lambdas if at all).
+  Review with the user: inferring the parameter's type from a deconstruction's own type when no
+  function is expected (`(Point(x, y)) -> x` with nothing expected is today an error asking for
+  the type). Tests: `tests/run/lambda_pattern_parameters`, `tests/reject/lambda_pattern_coverage`,
+  `tests/reject/lambda_pattern_untyped`, `tests/reject/lambda_pattern_parentheses`, parse test
+  `lambda_pattern_parameters`, formatter test `fmt_lambda_pattern_parameters`.
 
 - Settled on the user's delegation 2026-11-05 (built on branch `iterable-size`): **every `Iterable` has `size()`, `knownSize()` and `sizeCompare(n)`** ([collections](/spec/collections/)), following the reference library: `size()` counts by iterating unless a collection overrides it with its own count, `knownSize()` is the count where it is known without iterating and -1 otherwise (a `List` other than `Nil`, an iterator, a view), and `sizeCompare(n)` answers -1, 0 or 1, reading at most `n` elements when the count is unknown. Sequences have `size()` and `length()`, equal. They are overridable trait members rather than `impl` methods, so a call through `Iterable[T]` reaches the collection's own count. Consequence: a class implementing `Iterable` that declares its own `size`, `knownSize` or `sizeCompare` must mark it `override`. Alternatives weighed: an arbitrary-sign `sizeCompare` (the reference library's contract, but -1/0/1 is what every caller tests); `length()` on every `Iterable` (left to sequences, whose length is their defining measure); `sizeIs` (needs special syntax). Review with the user: the `override` requirement on existing user classes.
 
@@ -17457,6 +17495,62 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `impl[T] T`, and reads worse than an operator); `<|` for backward application (`f(x)` already
     says it); `|>` grouping right (a pipe chain is read left to right).
   - **Review with the user:** the spellings, `|>`'s level, and reserving `|>` from methods.
+
+- Proposed 2026-12-17 (branch `clause-lambdas`, on `lambda-patterns`; the user, as a teaching
+  feature: *"any deep pattern match should work"*): **a lambda may be written as clauses**
+  ([lambdas written as clauses](/spec/types/#lambdas-written-as-clauses)), one to a line, each the
+  single pattern lambda's own head: `(patterns) -> body`, `(patterns) | guard -> body`, or the head
+  alone over an indented block of `| guard -> body` lines ending in `| _ -> body`. It is a function
+  defined by clauses with the name dropped and `=` written `->`, so a reader who knows clause
+  functions, and the one-clause pattern lambda, reads it at once:
+
+  ```text
+  xs.map(
+    (Some(n)) | n > 10 -> "big"
+    (Some(n)) -> s"small $n"
+    (None) -> "nothing")
+  ```
+
+  *Lowering*: the parser makes it the lambda `lambda_patterns` makes of one pattern clause, taking
+  hidden parameters named from the first clause (`pattern i <text>`), whose body is a `match` of
+  them (a tuple of them where there are several) with an arm per guarded body, each with its
+  clause's patterns. Typing, coverage, unreachable arms and code generation are the `match`'s;
+  the checker words the diagnostics for clauses when the lambda's `match` has more than one arm or
+  a guard (`this lambda's clauses do not cover every … value, such as …`, `this clause is never
+  reached: the clause on line N already matches every argument it would`, `this body is never
+  reached: a body before it in the clause has no guard, so it is always taken`, the last two the
+  clause functions' own wording). *Types* come from the expected function or from the first
+  clause, as a single pattern parameter's do; in a later clause `name: T` is the type pattern it is
+  in a `match`, and a type on any other later pattern is refused. Every clause takes as many
+  parameters as the first, at least one. Every parameter of a clause is a pattern, so `(None)` in a
+  clause is the variant, where a lone `(None) -> …` lambda keeps binding a name as before.
+
+  *Where it is written, and why there is no ambiguity*: an indented block whose first line is a
+  clause head (`(…)` then `->`, or `|` with an `->` later on the line, or a head alone over an
+  indented `|` line with an `->`) and that is guarded or has a second clause line. Outside
+  brackets that is a block after `=`, an infix method's name or a trailing call; such a block of
+  several lambda lines used to evaluate and drop every lambda but the last, which no program means.
+  A single unguarded lambda in a block is still that lambda. Inside brackets line breaks make no
+  layout, so the lexer opens the block itself, as it does after `->` and `match`: under a line
+  ending at a call's `(` or a `,`, when the next line, indented under the bracket's line, is a
+  clause head that is guarded or followed at its column by another clause head, with no comma
+  ending the item between them. Those lines used to read as `body (head) -> …`, a call followed by
+  an arrow, always an error. Lambdas one to a line that each end at a comma stay separate
+  arguments, and tuples one to a line stay items. The formatter takes the lexer's block and puts
+  the clauses after an item ending at a comma in line with that item.
+
+  *Alternatives weighed*: making `match` functions take several parameters
+  (`foldLeft(0, match` then `(acc, Some(x)) -> …` arms): no lexer change, but arms are not clauses,
+  guards are `if` rather than the clause functions' `|`, and the user asked for the clause form; a
+  leading marker on every clause (`| (Some(x)) -> x`), unambiguous without lexer work but unlike
+  any clause function; clauses separated by `|` or `;` on one line (`(Some(x)) -> x | (None) -> 0`),
+  which collides with `|` inside a body and reads poorly past two clauses; naming the lambda to
+  reuse clause-function syntax exactly (that is a local function, which already exists). Review
+  with the user: one-line clause lambdas have no form; recursion goes through a named function,
+  since a lambda's own `val` is not in scope in its body, as for every lambda. Tests:
+  `tests/run/lambda_clauses`,
+  `tests/reject/lambda_clause_{coverage,unreachable,syntax,guards,misuse,commas}`, parse tests
+  `lambda_clauses*`, `lambda_clause_errors`, formatter test `fmt_lambda_clauses`.
 
 - **The supported machines, and Windows' toolchain** (branch `platforms-plan`, 2026-12-17; the
   user: *"by the time the book is done, we should aim for an avin compiler that runs on windows and
