@@ -1019,6 +1019,135 @@ check left for run time and no unchecked conversion anywhere:
   instance is monomorphized, its values reified at their exact types, and a downcast stays a
   type-checked `match`.
 
+## Semigroup and Monoid
+
+A **semigroup** is a type whose values combine, two into one of the same type, where the grouping
+never matters. A **monoid** is a semigroup with an identity: a value that combining leaves every
+value unchanged by, on either side. The core library declares both in module `avin`:
+
+```text
+trait Semigroup
+  combine(other: Self) -> Self
+
+trait Monoid: Semigroup
+  static empty() -> Self
+```
+
+`combine` is a method of the value, `a.combine(b)`, and `empty` a static member of the type, called
+on the type, `string.empty()`, or on a bounded type parameter, `A.empty()`, as `Add`'s `zero` is.
+Every instance keeps the laws, which the library's tests check on sample values for each:
+
+- associativity: `a.combine(b).combine(c)` is `a.combine(b.combine(c))`;
+- identity: `A.empty().combine(a)` and `a.combine(A.empty())` are both `a`.
+
+The order may matter: `"ab".combine("cd")` is `"abcd"`. The instances:
+
+| Type | `combine` | `empty` |
+| --- | --- | --- |
+| `string` | concatenation | `""` |
+| `unit` | `()` | `()` |
+| `List[A]`, `ArraySeq[A]` | concatenation | the empty sequence |
+| `Set[A]`, `HashSet[A]`, `TreeSet[A]` | union | the empty set |
+| `Map[K, V]`, `HashMap[K, V]`, `TreeMap[K, V]`, for `V: Semigroup` | by key; a key both hold takes its values combined, the left's first | the empty map |
+| `Option[A]`, for `A: Semigroup` | the values held combined; `None` on either side gives the other | `None` |
+| tuples of two to four semigroups | position by position | the tuple of the parts' `empty`, where every part is a monoid |
+| `Sum[A]`, for `A: Add` | `+` | `A.zero()` |
+| `Product[A]`, for `A: Mul` | `*` | `A.one()` |
+| `Min[A]`, `Max[A]`, for `A: Ord` | the lesser, the greater; the left of equal ones | none: semigroups only |
+
+- **A number is no monoid by itself.** It combines lawfully two ways, adding from zero and
+  multiplying from one, and neither is more right than the other, so the wrappers `Sum` and `Product`
+  say which; their field is `value`. They hold any type with `+` or `*`: `BigInt`, `real`, a `Sum` of
+  strings concatenates. Overflow traps as the operator does.
+- **`Min` and `Max` are semigroups only**, since a type need have no least or greatest value. An
+  `Option[Max[A]]` is a monoid, `None` its identity, and a collection of them combines with
+  `combineAllOption`.
+- **A map combines its values, not just its keys**, so maps of counts under `Sum` add up and maps of
+  lists gather. The union where the right map's value wins outright is `++`, which needs no
+  semigroup of the values.
+- **`Vector` has no instance.** A method an impl adds to an abstract class with a covariant parameter
+  may take no value of the class ([variance](#variance)), and `combine` takes one; `List` and
+  `ArraySeq` are the sequences that combine, and `++` concatenates vectors.
+
+Every collection of semigroup values has `combineAllOption`, every collection of monoid values
+`combineAll`, and every collection `foldMap`, which maps each element into a monoid and combines the
+results; all three go left to right, and on an iterator they consume it:
+
+```text
+impl[T: Semigroup] Iterable[T]
+  combineAllOption -> Option[T]
+
+impl[T: Monoid] Iterable[T]
+  combineAll -> T
+
+impl[T] Iterable[T]
+  foldMap[M: Monoid](f: (T) -> M) -> M
+```
+
+A program's own type becomes a monoid with one impl, which gives `combine` and `empty` together and
+makes the type a `Semigroup` as well, and then works everywhere a core monoid does:
+
+```text run
+// The smallest interval covering both; the empty interval, from the greatest `int` down to the
+// least, covers nothing.
+data Interval(lo: int, hi: int)
+
+impl Monoid for Interval
+  combine(other: Interval) -> Interval = Interval(lo.min(other.lo), hi.max(other.hi))
+  static empty() -> Interval = Interval(2147483647, -2147483647 - 1)
+
+// Any number of values combined, through the bound alone.
+total[A: Monoid](xs: List[A]) -> A = xs.foldLeft(A.empty(), (acc, x) -> acc.combine(x))
+
+main()
+  println("ab".combine("cd"))
+  println(List(1, 2).combine(List(3)))
+  println(Some("a").combine(None))
+  println(["x", "y", "z"].combineAll)
+  println([Sum(1), Sum(2), Sum(3)].combineAll)
+  println([Product(2), Product(5)].combineAll)
+  println([Max(3), Max(9), Max(4)].combineAllOption)
+  println(Vector.empty[Max[int]]().combineAllOption)
+  val words = ["one", "three", "five"]
+  println(words.foldMap(w -> (Sum(1), Sum(w.charCount))))
+  val counts: TreeMap[string, Sum[int]] = {"a": Sum(1), "b": Sum(2)}
+  println(counts.combine({"a": Sum(10)}))
+  println(total(List(Interval(4, 5), Interval(-1, 0))))
+  println(total(List.empty[string]()) == "")
+```
+
+```text output
+abcd
+[1, 2, 3]
+Some(a)
+xyz
+Sum(6)
+Product(10)
+Some(Max(9))
+None
+(Sum(3), Sum(12))
+{a: Sum(11), b: Sum(2)}
+Interval(-1, 5)
+true
+```
+
+A generic type is a semigroup or a monoid where its parts are, with an impl of each, the first
+bounded by `Semigroup` and the second by `Monoid`, as the core's tuples and `Option` are written:
+
+```text
+data Pair[A](first: A, second: A)
+
+impl[A: Semigroup] Semigroup for Pair[A]
+  combine(other: Pair[A]) -> Pair[A] = Pair(first.combine(other.first), second.combine(other.second))
+
+impl[A: Monoid] Monoid for Pair[A]
+  static empty() -> Pair[A] = Pair(A.empty(), A.empty())
+```
+
+No type derives them. A derived `combine` would combine two values field by field into a new one,
+and a [derive template](/spec/derivation/) walks one value or two but builds only from what a
+builder reads, with no way to hand the builder the fields a walk combined.
+
 ## Functor, Applicative, Monad, Traverse
 
 The core library declares the standard constructor traits, in module `avin`, and `Foldable`, a

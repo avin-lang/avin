@@ -16157,6 +16157,32 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-16 (built on branch `monoid`; [Semigroup and Monoid](/spec/generics/#semigroup-and-monoid)):
+  **the core library declares `trait Semigroup` (`combine(other: Self) -> Self`) and `trait Monoid:
+  Semigroup` (`static empty() -> Self`)**, asked for by a textbook's type-classes chapter.
+  *`combine` is a method of the value*, as `Add`'s `add` and `Ord`'s `compare` are, and *`empty` a
+  static of the type*, as `Add`'s `zero` is; no operator spelling (`|+|`), since the operator set is
+  the language's and `combine` reads plainly. One `impl Monoid for T` may give both methods and makes
+  `T` a `Semigroup` too. *Instances*: `string`, `unit`, `List`, `ArraySeq`; `Set`, `HashSet`,
+  `TreeSet` by union; `Option[A: Semigroup]` with `None` the identity; tuples of two to four parts;
+  and `Map`, `HashMap`, `TreeMap` for `V: Semigroup`, *combining the values of a key both hold, the
+  left's first*. Rejected for maps: right-biased union (lawful for any `V`, but it is `++` already,
+  and value-combining is what makes maps of counts and of lists gather). *Numbers get no instance of
+  their own*: two lawful monoids exist (adding from zero, multiplying from one), so the wrappers
+  `data Sum[A: Add]` and `data Product[A: Mul]` choose, and `Min[A: Ord]`/`Max[A: Ord]` are
+  semigroups only (a type need have no least or greatest value), the left of equal ones kept.
+  Rejected: `int` a monoid under `+` (a silent choice, and `sum` already covers it). *Collection
+  methods*: `combineAll` (`T: Monoid`), `combineAllOption` (`T: Semigroup`) and `foldMap(f)` on every
+  `Iterable`, parameterless where they take nothing, as `sum` is; not `fold`, which `Option`,
+  `Result` and `Either` already have with another meaning. *No `derives`*: a derive template can walk
+  two values' fields or build a value from a builder, but has no way to build from the fields a walk
+  combined. *`Vector` has no instance*: `abstract class Vector[+T]` refuses a value-taking method an
+  impl adds (the variance rule for open and abstract classes, whose added methods sit in the method
+  table), the same reason it has no `Ord`. **Review with the user**: `Vector`, the default collection,
+  not combining is a gap a reader meets at once; closing it needs the variance rule changed for
+  impl-added methods on an abstract class (for example dispatching them statically, as on a final
+  class), a language decision. Tests: `library/tests/monoid.avin`.
+
 - Settled on the user's delegation 2026-12-15 (built on branch `peer-certificates`;
   [client certificates](/spec/system-library/#client-certificates)): **a TLS connection answers its
   peer's certificates by `peerCertificates()`, and a server asks for client certificates by

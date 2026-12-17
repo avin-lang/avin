@@ -152,7 +152,7 @@ Collections they make are vectors, maps and sets; n is the number of elements.
 read by name with no parentheses, `xs.head`, `xs.size`, `m.keys`, on every collection and through
 `Iterable[T]`, `Seq[T]`, `Map[K, V]` and `Set[A]` alike: `head`, `last`, `headOption`, `lastOption`,
 `tail`, `init`, `size`, `length`, `knownSize`, `isEmpty`, `nonEmpty`, `min`, `max`, `minOption`,
-`maxOption`, `sum`, `product`, `average`, `averageOption`, `reverse`, `distinct`, `indices`, `flatten`, `transpose`, `unzip`,
+`maxOption`, `sum`, `product`, `combineAll`, `combineAllOption`, `average`, `averageOption`, `reverse`, `distinct`, `indices`, `flatten`, `transpose`, `unzip`,
 `zipWithIndex`, `keys`, `values`, `keySet`, and the conversions to immutable collections `toList`,
 `toVector`, `toArraySeq`, `toSet`, `toMap`, `toSortedSet` and `toSortedMap`; so are `sorted`, a
 sorted map's or set's `firstKey` and `lastKey`, a mutable tree map's `toTreeMap`, a bit set's
@@ -184,6 +184,9 @@ parameterless accessors, and on an iterator they read from it: `it.head` takes o
 | `min`, `max` (`T: Ord`) | `T`, the first of equal ones; traps when empty | O(n) |
 | `minOption`, `maxOption` (`T: Ord`) | `Option[T]`, the first of equal ones | O(n) |
 | `sum` (`T: Add`), `product` (`T: Mul`) | `T`; the identity when empty | O(n) |
+| `combineAll` (`T: Monoid`) | `T`, the elements [combined](/spec/generics/#semigroup-and-monoid) left to right; `T.empty()` when empty | O(n) combines |
+| `combineAllOption` (`T: Semigroup`) | `Option[T]`, the elements combined, or `None` when empty | O(n) combines |
+| `foldMap(f)` (`M: Monoid`) | `M`, `f` of each element combined; `M.empty()` when empty | O(n) |
 | `average` (`T: Numeric`) | `real`, the mean; traps when empty | O(n) |
 | `averageOption` (`T: Numeric`) | `Option[real]`, the mean, or `None` when empty | O(n) |
 | `mkString(sep)`, `mkString(start, sep, end)` (`T: Display`) | `string` | O(n) |
