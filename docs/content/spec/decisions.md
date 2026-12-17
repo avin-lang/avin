@@ -17722,6 +17722,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   while a split code span could no longer be copied. ALTERNATIVES: no wrap (lines of 100 to 200
   columns under the hidden-function and derive errors); wrapping at the terminal's width (output
   that differs between a terminal, a pipe and a test).
+- Settled on the user's delegation 2026-12-17 (branch `option-handle`; asked for by forgeide's file
+  dialogs, sdl3's `ask_open_file(callback, window: Option[&Window], …)`): **an `Option` of a Sysl
+  handle goes into Sysl as a binding's parameter** (a handle's method's included), as an `Option`
+  of what the Sysl parameter takes for the handle by itself: `Option[&T]` its counted reference,
+  shared rather than copied; `Option[*T]` a pointer to its value; `Option[T]` a copy; a `shared`
+  handle's `Option[&sync T]`. `None` is Sysl's `None`; `Some`'s handle is checked as a bare one is
+  (owner, closed, lent). The return direction (`Option[&T]` out of Sysl as `Option[H]`) already
+  worked and is pinned by a test. Tuples, `Result`s, options of options or of tuples, and an
+  `Option` as a callback's answer or a mirror's field stay refused. ALTERNATIVES: a nullable
+  pointer parameter (Sysl's own type is the option); allowing every handle-holding shape at once
+  (each needs its own conversion and checks, with no program asking).
 
 ## Open
 

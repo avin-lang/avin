@@ -639,8 +639,15 @@ parseBigInt(s: string) -> Option[BigInt]
   a copy; as a pointer to the handle's own value; or, at a `&T`, as the handle's own counted
   reference, so what the Sysl function sets through it the handle reads. A
   [mirror's field](#mirrors) that is a handle is passed the same way, and so is each element of a
-  [collection of handles](#collections-of-handles) that is a parameter. A handle inside an
-  `Option`, a tuple or any other collection does not go into Sysl, nor is it a mirror's field; a
+  [collection of handles](#collections-of-handles) that is a parameter.
+- **An `Option` of a handle that is a parameter goes into Sysl as an `Option`**: `None` is Sysl's
+  `None`, and `Some` holds the handle as the Sysl parameter takes it by itself — at an
+  `Option[&T]`, the handle's own counted reference; at an `Option[*T]`, a pointer to its value; at an
+  `Option[T]`, a copy — checked as a handle passed by itself is, so a closed one stops the program
+  at the call. A `shared` handle goes in at an `Option[&sync T]`, or as a copy. sdl3's
+  `ask_open_file(callback, window: Option[&Window], …)` takes `Option[Window]`. A handle in any
+  other `Option` (of a tuple, of an option), a tuple, a `Result` or any other collection does not
+  go into Sysl, nor is it a mirror's field, a callback's answer or held in one; a
   tuple holding a handle crosses out of Sysl as a result, the value of its `Option` or `Result`, or
   a part of a tuple that is one of these, as `accept` answers `Result[(Socket, Address), IoError]`,
   and never sits in a collection. Its Sysl value's fields are not the handle's members.
