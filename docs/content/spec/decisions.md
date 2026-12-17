@@ -16218,6 +16218,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   to remove than `HashMap`, and 5× faster to iterate.
   **Review with the user**: whether literals pay that cost for a predictable order.
 
+- Proposed 2026-12-16 (built on branch `immutable-map`; [maps and sets](/spec/collections/#maps-and-sets)):
+  **the immutable hash map and set are a compressed 32-way hash trie.** Each node holds two
+  bitmaps over the 32 values of its five bits of the hash (entries inline, subtries) and only the
+  marked slots, in a key array, a value array and a subtrie array; a subtrie left with one entry
+  folds into its parent, so the shape depends only on the keys; keys with fully equal hashes share
+  a collision node. Hashes are not stored beside the keys: a split re-hashes the one entry it moves
+  down, and storing them would add an array to every update's path. Iteration keeps the order the
+  binary trie had (bit-reversed spread hash, read unsigned), so no printed map changed. *Why*: the
+  binary trie it replaces was ~18 levels deep at 200 000 keys, a dependent load and a node
+  allocation per level. Measured on `tests/bench/map_ops.avin` (200 000 int keys, -O2, best of 5),
+  before → after, ns an operation: `Map` insert 897 → 585, lookup 243 → 88, iterate 96 → 44,
+  remove 952 → 574; `Set` insert 856 → 676, lookup 209 → 71, iterate 91 → 43, remove 882 → 541;
+  `OrderedMap` insert 1108 → 799, lookup 286 → 126, remove 1814 → 1353 (the mutable map: 42, 15, 7,
+  33). *What stays*: an update allocates about 1 KB (the four nodes on the path and their arrays),
+  and that, not the trie's code, is now most of an insert's or remove's time: in a profile, zeroing
+  and first-touching fresh memory and the collections it brings on take over half. Getting insert
+  near 5× the mutable map's needs allocation that reuses cache-hot memory (a young generation), a
+  runtime change. *Not done, awaiting a decision*: insertion order for literals and `Map(...)`;
+  `OrderedMap` is 1.4× `HashMap` on insert, 1.4× on lookup and 2.4× on remove, far from the 10% that
+  was the bar. The design that could reach it keeps a sequence number beside each entry in the trie
+  (no second structure on update or removal) and orders at iteration, sorting the entries by it
+  (cached on the map), which makes `head` and a first iteration O(n log n).
+  **Review with the user**: whether that iteration cost is acceptable for literal order.
+
 - Settled on the user's delegation 2026-12-15 (built on branch `peer-certificates`;
   [client certificates](/spec/system-library/#client-certificates)): **a TLS connection answers its
   peer's certificates by `peerCertificates()`, and a server asks for client certificates by

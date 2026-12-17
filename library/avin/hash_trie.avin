@@ -1,23 +1,32 @@
 module avin
 
-// The structure under the immutable `Map` and `Set`: a binary trie over the spread hashes of the
-// keys, branching on one bit at a time, lowest bits first. A branch holds the bits its keys share
-// below its branching bit, and has a subtrie for each value of that bit. The shape depends only on
-// which hashes are present, never on the order they arrived in, and every update copies only the
-// path from the root to the changed entry, sharing the rest with the trie it came from.
+// The structure under the immutable `Map` and `Set`: a compressed hash trie over the spread hashes of
+// the keys, 32 ways wide, consuming five bits of the hash a level, lowest bits first, so a map of a
+// million keys is four levels deep. A node keeps two bitmaps of the 32 values its five bits can take:
+// `dataMap` marks those holding one entry inline, in the node's own arrays, and `nodeMap` those
+// holding a subtrie. An entry's place in the arrays is the number of marked bits below its own, so the
+// arrays hold no gaps. The keys' hashes are not kept: a search that reaches an entry compares its key
+// with `==`, and only a split, which moves an entry one level down, hashes that entry's key again.
+// Keeping them would add an array to every node and to every update's path.
+//
+// The shape is canonical: it depends only on which keys are present, never on the order they arrived
+// in, since a subtrie left holding one entry is folded back into its parent. An update copies only the
+// nodes on the path from the root to the changed entry and shares the rest with the trie it came from,
+// which is left as it was.
 //
 // Keys whose spread hashes are equal and that are not themselves equal share a `Collision`, which
-// holds two or more entries.
+// holds two or more entries, the last added first.
 private data HashTrie[K, +V]
   Empty
-  Leaf(hash: long, key: K, value: V)
-  Collision(hash: long, size: int, entries: Chain[K, V])
-  Branch(prefix: long, bit: long, size: int, zero: HashTrie[K, V], one: HashTrie[K, V])
-
-// The entries of a collision, in no particular order.
-private data Chain[K, +V]
-  Link(key: K, value: V, next: Chain[K, V])
-  End
+  Bitmap(
+      dataMap: long,
+      nodeMap: long,
+      size: int,
+      keys: FrozenArray[K],
+      values: FrozenArray[V],
+      nodes: FrozenArray[HashTrie[K, V]]
+  )
+  Collision(hash: long, keys: FrozenArray[K], values: FrozenArray[V])
 
 // Spreads a key's hash over all 64 bits, so that keys whose hashes differ only in their high bits, or
 // form a sequence, still differ in the low bits the trie branches on first. It is the finalizer of
@@ -30,136 +39,278 @@ private spreadHash(h: long) -> long
   x = x *% -0x3b314601e57a13ad
   x ^ ((x >> 33) & 0x7fffffff)
 
+// The bits a level consumes. The trie works on the spread hash with its bits in reverse order, its
+// lowest bit on top, and each level takes the next five bits from the top: the levels at shifts 0 to
+// 55 take five bits each, and the one at shift 60 the last four. Taken that way, the entries visited
+// in the order of the bits they sit at, level by level, come in the order of their reversed hashes
+// read as unsigned numbers, an order that depends on nothing but the keys.
+private val trieBits: long = 5
+
+// The hash the trie places `key` by: its spread hash, reversed.
+private trieHash[K: Hash](key: K) -> long = reverseBits(spreadHash(key.hash()))
+
+// `x` with its 64 bits in reverse order: adjacent bits swapped, then pairs, fours, bytes, sixteens
+// and halves.
+private reverseBits(x: long) -> long
+  var y = ((x >>> 1) & 0x5555555555555555) | ((x & 0x5555555555555555) << 1)
+  y = ((y >>> 2) & 0x3333333333333333) | ((y & 0x3333333333333333) << 2)
+  y = ((y >>> 4) & 0x0f0f0f0f0f0f0f0f) | ((y & 0x0f0f0f0f0f0f0f0f) << 4)
+  y = ((y >>> 8) & 0x00ff00ff00ff00ff) | ((y & 0x00ff00ff00ff00ff) << 8)
+  y = ((y >>> 16) & 0x0000ffff0000ffff) | ((y & 0x0000ffff0000ffff) << 16)
+  (y >>> 32) | (y << 32)
+
 // The number of entries in `t`.
 private trieSize[K, V](t: HashTrie[K, V]) -> int = t match
   Empty -> 0
-  Leaf(_, _, _) -> 1
-  Collision(_, n, _) -> n
-  Branch(_, _, n, _, _) -> n
+  Bitmap(_, _, n, _, _, _) -> n
+  Collision(_, ks, _) -> ks.length
 
-// The lowest bit at which `a` and `b` differ, which must exist.
-private lowestDifference(a: long, b: long) -> long
-  val d = a ^ b
-  d & (0 -% d)
+// The one bit of a node's bitmaps that the trie hash `r` selects at the level of `shift`.
+private bitAt(r: long, shift: long) -> long =
+  1 << (if shift < 60 then (r >>> (59 - shift)) & 31 else (r & 15) << 1)
 
-// The bits of `h` below `bit`.
-private below(h: long, bit: long) -> long = h & (bit -% 1)
+// The place in a node's arrays of the entry or subtrie at `bit`: the bits of `map` below it.
+private slotOf(map: long, bit: long) -> int = onesIn32(map & (bit -% 1))
 
-// A branch over two tries whose hashes, `h1` and `h2`, differ below every branching bit either has.
-private join[K, V](h1: long, t1: HashTrie[K, V], h2: long, t2: HashTrie[K, V]) -> HashTrie[K, V]
-  val bit = lowestDifference(h1, h2)
-  val n = trieSize(t1) + trieSize(t2)
-  if h1 & bit == 0 then Branch(below(h1, bit), bit, n, t1, t2) else Branch(below(h1, bit), bit, n, t2, t1)
+// The number of one bits in `x`, which holds at most the low 32: the bits are summed in pairs, then
+// fours, then bytes, and the bytes added by one multiplication into the top one, a form the optimizer
+// turns into the processor's own population count.
+private onesIn32(x: long) -> int
+  var y = x -% ((x >> 1) & 0x5555555555555555)
+  y = (y & 0x3333333333333333) +% ((y >> 2) & 0x3333333333333333)
+  y = (y +% (y >> 4)) & 0x0f0f0f0f0f0f0f0f
+  int((y *% 0x0101010101010101) >> 56)
 
-// A branch from its two halves, or the one half that is not empty.
-private branch[K, V](prefix: long, bit: long, zero: HashTrie[K, V], one: HashTrie[K, V]) -> HashTrie[K, V]
-  if zero is Empty then one
-  elif one is Empty then zero
-  else Branch(prefix, bit, trieSize(zero) + trieSize(one), zero, one)
-
-// The value at `key`, whose spread hash is `h`, found by descending in a loop. A branch whose shared
-// bits differ from `h`'s ends the search early, since `key` would have to lie below it.
-private trieFind[K: Eq, V](root: HashTrie[K, V], h: long, key: K) -> Option[V]
+// The value at `key`, whose spread hash is `spread`, found by descending in a loop.
+private trieFind[K: Eq, V](root: HashTrie[K, V], spread: long, key: K) -> Option[V]
+  val h = reverseBits(spread)
   var t = root
+  var shift: long = 0
   loop
     t match
-      Branch(p, b, _, z, o) ->
-        if below(h, b) != p then return None
-        t = if h & b == 0 then z else o
-      Leaf(lh, k, v) -> return if lh == h && k == key then Some(v) else None
-      Collision(ch, _, entries) -> return if ch == h then chainFind(entries, key) else None
+      Bitmap(dm, nm, _, ks, vs, ns) ->
+        val bit = bitAt(h, shift)
+        if dm & bit != 0
+          val i = slotOf(dm, bit)
+          return if ks(i) == key then Some(vs(i)) else None
+        if nm & bit == 0 then return None
+        t = ns(slotOf(nm, bit))
+        shift += trieBits
+      Collision(ch, ks, vs) ->
+        if ch != h then return None
+        val i = collisionSlot(ks, key)
+        return if i < 0 then None else Some(vs(i))
       Empty -> return None
 
-// The value at `key` in a collision's entries.
-private chainFind[K: Eq, V](entries: Chain[K, V], key: K) -> Option[V]
-  var c = entries
+// Whether `key`, whose spread hash is `spread`, is in the trie.
+private trieContains[K: Eq, V](root: HashTrie[K, V], spread: long, key: K) -> bool
+  val h = reverseBits(spread)
+  var t = root
+  var shift: long = 0
   loop
-    c match
-      Link(k, v, next) ->
-        if k == key then return Some(v)
-        c = next
-      End -> return None
+    t match
+      Bitmap(dm, nm, _, ks, _, ns) ->
+        val bit = bitAt(h, shift)
+        if dm & bit != 0 then return ks(slotOf(dm, bit)) == key
+        if nm & bit == 0 then return false
+        t = ns(slotOf(nm, bit))
+        shift += trieBits
+      Collision(ch, ks, _) -> return ch == h && collisionSlot(ks, key) >= 0
+      Empty -> return false
 
-// Updates recurse, rebuilding the path on the way back up. Each level consumes one bit of the 64-bit
-// hash, so the recursion is never deeper than 64, however large the map.
+// The place of `key` among a collision's keys, or -1.
+private collisionSlot[K: Eq](keys: FrozenArray[K], key: K) -> int
+  var i = 0
+  while i < keys.length
+    if keys(i) == key then return i
+    i += 1
+  -1
+
+// A node of one entry at the level of `shift`.
+private singleNode[K, V](h: long, key: K, value: V, shift: long) -> HashTrie[K, V] =
+  Bitmap(bitAt(h, shift), 0, 1, single(key), single(value), emptyArray[HashTrie[K, V]]())
+
+// A subtrie at the level of `shift` of two entries whose keys differ.
+private pairNode[K, V](h1: long, k1: K, v1: V, h2: long, k2: K, v2: V, shift: long) -> HashTrie[K, V]
+  if h1 == h2 then return Collision(h1, pairArray(k2, k1), pairArray(v2, v1))
+  val b1 = bitAt(h1, shift)
+  val b2 = bitAt(h2, shift)
+  if b1 == b2
+    val sub = pairNode(h1, k1, v1, h2, k2, v2, shift + trieBits)
+    Bitmap(0, b1, 2, emptyArray[K](), emptyArray[V](), single(sub))
+  elif b1 < b2
+    Bitmap(b1 | b2, 0, 2, pairArray(k1, k2), pairArray(v1, v2), emptyArray[HashTrie[K, V]]())
+  else
+    Bitmap(b1 | b2, 0, 2, pairArray(k2, k1), pairArray(v2, v1), emptyArray[HashTrie[K, V]]())
+
+// A subtrie at the level of `shift` holding the collision `c`, whose keys' hash is `ch`, and one more
+// entry whose hash differs from it.
+private besideCollision[K, V](ch: long, c: HashTrie[K, V], h: long, key: K, value: V, shift: long) -> HashTrie[K, V]
+  val cb = bitAt(ch, shift)
+  val b = bitAt(h, shift)
+  val n = trieSize(c) + 1
+  if cb == b
+    val sub = besideCollision(ch, c, h, key, value, shift + trieBits)
+    Bitmap(0, cb, n, emptyArray[K](), emptyArray[V](), single(sub))
+  else
+    Bitmap(b, cb, n, single(key), single(value), single(c))
 
 // The trie with `key` bound to `value`, replacing any value it had.
-private trieInsert[K: Eq, V](t: HashTrie[K, V], h: long, key: K, value: V) -> HashTrie[K, V] = t match
-  Empty -> Leaf(h, key, value)
-  Leaf(lh, k, v) ->
-    if lh != h then join(h, Leaf(h, key, value), lh, t)
-    elif k == key then Leaf(h, key, value)
-    else Collision(h, 2, Link(key, value, Link(k, v, End)))
-  Collision(ch, n, entries) ->
-    if ch != h then join(h, Leaf(h, key, value), ch, t)
-    elif chainFind(entries, key) is Some(_) then Collision(h, n, Link(key, value, chainRemove(entries, key)))
-    else Collision(h, n + 1, Link(key, value, entries))
-  Branch(p, b, _, z, o) ->
-    if below(h, b) != p then join(h, Leaf(h, key, value), p, t)
-    elif h & b == 0 then branch(p, b, trieInsert(z, h, key, value), o)
-    else branch(p, b, z, trieInsert(o, h, key, value))
+// `spread` is the key's spread hash; below, `h` is always a trie hash (`trieHash`).
+private trieInsert[K: Eq & Hash, V](t: HashTrie[K, V], spread: long, key: K, value: V) -> HashTrie[K, V] =
+  insertAt(t, reverseBits(spread), key, value, 0)
 
-// The trie without `key`, which must be in it.
-private trieRemove[K: Eq, V](t: HashTrie[K, V], h: long, key: K) -> HashTrie[K, V] = t match
-  Empty -> Empty
-  Leaf(_, _, _) -> Empty
-  Collision(ch, n, entries) ->
-    val rest = chainRemove(entries, key)
-    if n > 2 then Collision(ch, n - 1, rest)
-    else rest match
-      Link(k, v, _) -> Leaf(ch, k, v)
-      End -> Empty
-  Branch(p, b, _, z, o) ->
-    if h & b == 0 then branch(p, b, trieRemove(z, h, key), o)
-    else branch(p, b, z, trieRemove(o, h, key))
+// Updates recurse, rebuilding the path on the way back up; each level consumes five bits of the 64-bit
+// hash, so the recursion is never deeper than thirteen, however large the map.
+private insertAt[K: Eq & Hash, V](t: HashTrie[K, V], h: long, key: K, value: V, shift: long) -> HashTrie[K, V] = t match
+  Empty -> singleNode(h, key, value, shift)
+  Bitmap(dm, nm, n, ks, vs, ns) ->
+    val bit = bitAt(h, shift)
+    if dm & bit != 0
+      val i = slotOf(dm, bit)
+      val ok = ks(i)
+      if ok == key then return Bitmap(dm, nm, n, ks, replacedArray(vs, i, value), ns)
+      val sub = pairNode(trieHash(ok), ok, vs(i), h, key, value, shift + trieBits)
+      Bitmap(dm ^ bit, nm | bit, n + 1, removedArray(ks, i), removedArray(vs, i), insertedArray(ns, slotOf(nm, bit), sub))
+    elif nm & bit != 0
+      val j = slotOf(nm, bit)
+      val child = ns(j)
+      val updated = insertAt(child, h, key, value, shift + trieBits)
+      Bitmap(dm, nm, n - trieSize(child) + trieSize(updated), ks, vs, replacedArray(ns, j, updated))
+    else
+      val i = slotOf(dm, bit)
+      Bitmap(dm | bit, nm, n + 1, insertedArray(ks, i, key), insertedArray(vs, i, value), ns)
+  Collision(ch, ks, vs) ->
+    if ch != h then return besideCollision(ch, t, h, key, value, shift)
+    val i = collisionSlot(ks, key)
+    if i >= 0 then Collision(ch, ks, replacedArray(vs, i, value))
+    else Collision(ch, insertedArray(ks, 0, key), insertedArray(vs, 0, value))
 
-// A collision's entries without `key`. A collision's entries are in no particular order, so the ones
-// kept are moved onto a new chain in a loop, which reverses them.
-private chainRemove[K: Eq, V](entries: Chain[K, V], key: K) -> Chain[K, V]
-  var kept: Chain[K, V] = End
-  var c = entries
-  loop
-    c match
-      Link(k, v, next) ->
-        if k != key then kept = Link(k, v, kept)
-        c = next
-      End -> return kept
+// The trie without `key`; the very same trie when `key` is not in it.
+private trieRemove[K: Eq & Hash, V](t: HashTrie[K, V], spread: long, key: K) -> HashTrie[K, V]
+  val r = removeAt(t, reverseBits(spread), key, 0)
+  if r is Bitmap(_, _, 0, _, _, _) then Empty else r
 
-// Steps through a trie's entries, depth first, the subtries still to visit on `pending` and the
-// remaining entries of a collision on `chain`.
+// Removal at the level of `shift`. A node left with no entries answers an empty node, and a subtrie left
+// with one entry is folded into its parent, so the shape stays the one the remaining keys alone give.
+private removeAt[K: Eq & Hash, V](t: HashTrie[K, V], h: long, key: K, shift: long) -> HashTrie[K, V] = t match
+  Empty -> t
+  Bitmap(dm, nm, n, ks, vs, ns) ->
+    val bit = bitAt(h, shift)
+    if dm & bit != 0
+      val i = slotOf(dm, bit)
+      if ks(i) != key then return t
+      Bitmap(dm ^ bit, nm, n - 1, removedArray(ks, i), removedArray(vs, i), ns)
+    elif nm & bit != 0
+      val j = slotOf(nm, bit)
+      val child = ns(j)
+      val updated = removeAt(child, h, key, shift + trieBits)
+      val m = trieSize(updated)
+      if m == trieSize(child) then return t
+      if m != 1 then return Bitmap(dm, nm, n - 1, ks, vs, replacedArray(ns, j, updated))
+      // The subtrie holds one entry: it moves up into this node, or, when it is all this node holds,
+      // this node becomes a node of that one entry at its own level.
+      updated match
+        Bitmap(_, _, _, uk, uv, _) ->
+          if dm == 0 && nm == bit then return singleNode(trieHash(uk(0)), uk(0), uv(0), shift)
+          val i = slotOf(dm, bit)
+          Bitmap(dm | bit, nm ^ bit, n - 1, insertedArray(ks, i, uk(0)), insertedArray(vs, i, uv(0)), removedArray(ns, j))
+        _ -> fail("a hash trie's subtrie of one entry is a node")
+    else t
+  Collision(ch, ks, vs) ->
+    if ch != h then return t
+    val i = collisionSlot(ks, key)
+    if i < 0 then t
+    elif ks.length == 2 then singleNode(ch, ks(1 - i), vs(1 - i), shift)
+    else Collision(ch, removedArray(ks, i), removedArray(vs, i))
+
+// The arrays of a node, each a new array.
+
+private pairArray[C](a: C, b: C) -> FrozenArray[C]
+  val c = newArray[C](2)
+  c(0) = a
+  c(1) = b
+  publish(c)
+  freeze(c)
+
+// `a` with `x` at `index`, the elements from there on one place later.
+private insertedArray[C](a: FrozenArray[C], index: int, x: C) -> FrozenArray[C]
+  val n = a.length
+  val b = newArray[C](n + 1)
+  copyFrozen(a, 0, b, 0, index)
+  b(index) = x
+  copyFrozen(a, index, b, index + 1, n - index)
+  publish(b)
+  freeze(b)
+
+// `a` without the element at `index`.
+private removedArray[C](a: FrozenArray[C], index: int) -> FrozenArray[C]
+  val n = a.length
+  val b = newArray[C](n - 1)
+  copyFrozen(a, 0, b, 0, index)
+  copyFrozen(a, index + 1, b, index, n - 1 - index)
+  publish(b)
+  freeze(b)
+
+// The most nodes a path from the root can hold: thirteen levels and a collision below them.
+private val trieMostDepth = 14
+
+// Steps through a trie's entries, depth first, visiting each node's entries and subtries in the order
+// of the bits they sit at, so the entries come in the order of their trie hashes. `path` holds the
+// nodes from the root to the one being visited, down to `depth`, and `rest` the bits of each still to
+// visit (for a collision, the place of its next entry). The entry `next` answers is the one at `at`
+// in `keys` and `values`, when `ready`.
 private class HashTrieIterator[K, V](root: HashTrie[K, V]): Iterator[(K, V)]
-  private var pending: List[HashTrie[K, V]] = [root]
-  private var chain: Chain[K, V] = End
-  private var ready: Option[(K, V)] = None
-  advance()
+  private val path = Array.fill(trieMostDepth, root)
+  private val rest = Array.fill(trieMostDepth, long(0))
+  private var depth = -1
+  private var keys: FrozenArray[K] = emptyArray[K]()
+  private var values: FrozenArray[V] = emptyArray[V]()
+  private var at = 0
+  private var ready = false
+  if !(root is Empty)
+    enter(root, 0)
+    advance()
 
-  override hasNext() -> bool = ready is Some(_)
+  override hasNext() -> bool = ready
 
-  override next() -> (K, V) = ready match
-    Some(entry) ->
-      advance()
-      entry
-    None -> fail("next on an exhausted iterator")
+  override next() -> (K, V)
+    if !ready then fail("next on an exhausted iterator")
+    val entry = (keys(at), values(at))
+    advance()
+    entry
 
-  // Moves the next entry, if any, into `ready`.
+  // Makes `t` the node at depth `d`, with all of it still to visit.
+  private enter(t: HashTrie[K, V], d: int)
+    depth = d
+    path(d) = t
+    rest(d) = t match
+      Bitmap(dm, nm, _, _, _, _) -> dm | nm
+      _ -> 0
+
+  // Finds the next entry, if any, and makes it the one `next` answers.
   private advance()
-    ready = None
-    chain match
-      Link(k, v, next) ->
-        ready = Some((k, v))
-        chain = next
-        return
-      End -> ()
-    while ready is None
-      pending match
-        t :: rest ->
-          pending = rest
-          t match
-            Empty -> ()
-            Leaf(_, k, v) -> ready = Some((k, v))
-            Collision(_, _, Link(k, v, next)) ->
-              ready = Some((k, v))
-              chain = next
-            Collision(_, _, End) -> ()
-            Branch(_, _, _, z, o) -> pending = z :: o :: rest
-        [] -> return
+    ready = false
+    while depth >= 0 && !ready
+      val bits = rest(depth)
+      path(depth) match
+        Bitmap(dm, nm, _, ks, vs, ns) ->
+          if bits == 0 then depth -= 1
+          else
+            val bit = bits & (0 -% bits)
+            rest(depth) = bits ^ bit
+            if dm & bit != 0
+              keys = ks
+              values = vs
+              at = slotOf(dm, bit)
+              ready = true
+            else enter(ns(slotOf(nm, bit)), depth + 1)
+        Collision(_, ks, vs) ->
+          if bits >= long(ks.length) then depth -= 1
+          else
+            rest(depth) = bits + 1
+            keys = ks
+            values = vs
+            at = int(bits)
+            ready = true
+        Empty -> depth -= 1
