@@ -161,7 +161,7 @@ println(BigInt.parse("12x"))            // None
 ### Integers meet a type that takes them
 
 A type that implements the core trait `FromInteger` takes integers, of every width and without loss.
-`BigInt` is the library's one; a program's own number type joins by implementing it:
+`BigInt` and `Rational` are the library's; a program's own number type joins by implementing it:
 
 ```text
 trait FromInteger
@@ -308,6 +308,54 @@ trait FromDecimal: FromInteger
   the comparisons and `==`, on either side, as an integer operand is for `FromInteger`. A type that
   takes integers alone takes no `BigInt`.
 - **A `real` value is never converted**, and a decimal literal is no pattern for such a type.
+
+## Rational
+
+`Rational`, a class of the `avin.math` module (`import avin.math.Rational`), is an exact fraction: a
+`BigInt` numerator over a positive `BigInt` denominator. Where a `real` holds the nearest binary
+fraction, a `Rational` holds the quotient itself, so `1/3` is one third and three of them are
+exactly one. It is immutable, and a number, an ordered value and a key: it implements `Numeric`,
+`Eq`, `Hash` and `FromInteger`.
+
+```text
+import avin.math.Rational
+
+val a = Rational(1, 10) + Rational(2, 10)
+println(a)                              // 3/10
+println(a == Rational(3, 10))           // true
+println(0.1 + 0.2 == 0.3)               // false
+println(Rational(1, 3) * 3)             // 1
+println(Rational(2, -4))                // -1/2
+println(Rational(2, 3).pow(-2))         // 9/4
+println(Rational(-7, 2).floor)          // -4
+println(Rational(-5, 2).round)          // -3
+println(Rational(1, 3).toReal)          // 0.3333333333333333
+```
+
+- **Always in lowest terms.** Every `Rational` has a positive denominator and shares no factor
+  with its numerator, whatever way it was written: `Rational(2, -4)` is `-1/2`, `Rational(6, 3)` is
+  `2/1`, and zero is `0/1`. So equal values are `==`, compare equal and hash alike, and
+  `numerator` and `denominator` are one answer for a value.
+- **Making one.** `Rational(n, d)` takes two `BigInt`s, two integers of one width, or a `BigInt`
+  and an integer in either order; `Rational(n)` takes one of either, making `n/1`. A zero
+  denominator traps with `division by zero`, as a zero divisor does for an integer. A `Rational`
+  takes integers by [`FromInteger`](#integers-meet-a-type-that-takes-them): `val r: Rational = 5`,
+  `r * 2`, `3 - r` and `r == 0` work, chains included.
+- **Arithmetic is exact.** `+`, `-`, `*`, `/` and unary `-` answer the exact fraction and never round;
+  only a zero divisor traps. `%` is the remainder of a division rounded towards zero, taking the
+  dividend's sign as on the integer types. Ordering compares by cross-multiplication.
+- **Methods.** `numerator`, `denominator`, `isZero`, `isInteger`, `sign`, `abs`, `reciprocal`
+  (trapping for zero), and `pow(n)` for any `int`, a negative `n` being the reciprocal's power,
+  `x.pow(0)` being `1` (zero included) and `0.pow(-1)` trapping with `division by zero`.
+- **Rounding to a whole number.** `floor` (towards negative infinity), `ceil` (towards positive),
+  `truncate` (towards zero) and `round`, each a `BigInt`. `round` takes the nearest whole number
+  and sends a tie away from zero, as `math.round` does for a `real`: `5/2` rounds to `3` and `-5/2`
+  to `-3`. `fraction` is `self - self.truncate`, with the value's sign.
+- **Text.** A `Rational` displays as `n/d`, or as `n` when the denominator is 1, and its `Debug`
+  form is the same; a width and alignment apply to the whole text.
+- **To a `real`.** `toReal` is the nearest `real` to the exact value, a tie going to the even one,
+  however large the parts are, and an infinity of the value's sign beyond the greatest finite `real`.
+  A value too small for a normal `real` is rounded twice and may be one unit in the last place off.
 
 ## byte
 
