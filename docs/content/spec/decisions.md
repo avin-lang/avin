@@ -16697,6 +16697,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `>>>` and `>>>=` as one operator run. Review with the user: a program that used `>>>` as an
   operator method with `@precedence` must rename it.
 
+- Proposed 2026-12-17 (branch `diag-mixed-plus`): **`+` of a string and another value is one error
+  naming the operands in the order written, with a note on how the value goes into a string.**
+  `5 + " apples"` reads "`+` adds two numbers or joins two strings, not int and string" under the
+  whole sum, and `+=` names itself the same way. Where the other operand implements `Display` the
+  error carries a note suggesting interpolation (`s"$n apples"`) or a call of `toString()`, its
+  example's text on the side the program wrote its string; a value that does
+  not display, or a number target of `+=`, gets no note, since neither remedy would compile. The
+  language is unchanged: `+` on strings still joins two strings only. Alternatives weighed: "cannot
+  add `int` and `string`" (reads as if the fix were a conversion of the string, and breaks with the
+  "`op` needs …, not A and B" family the other operators use); a note naming the operand's own
+  source text (needs escaping of `$`, `{` and quotes from a literal, for little gain).
+
 - Proposed 2026-12-15 (branch `checked-conversions`): **a conversion of outside data says why it
   failed, and arithmetic on it can answer instead of trapping.** Met by a reader of a data format
   in which an unquoted word is a string: `toRealOption()` answers `None` for `hello` and for `1e9999`
