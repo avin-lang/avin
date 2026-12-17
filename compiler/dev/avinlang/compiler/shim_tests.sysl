@@ -122,6 +122,33 @@ shim_refuses_real()
     assert(!refuses_real("error: 'p' of 'f' is (f32, i32), but real was given"))
     assert(!refuses_real("error: 'x' of 'f' is f32, but int was given"))
 
+@test("Sysl's refusal of mirrors given as a collection where it takes references is what passes references to copies")
+shim_refuses_mirrors()
+    assert(refuses_mirrors("error: 'ss' of 'avintest.widgets.total_area' is []&Size, but []mirror_0 (aka []Size) was given"))
+    assert(refuses_mirrors("error: 'ss' of 'f' is []const &Size, but []const mirror_12 (aka []const Size) was given  "))
+    assert(refuses_mirrors("error: 'ss' of 'avintest.widgets.widest' is []const &Size, but []const Size was given"))
+    assert(!refuses_mirrors("error: 'ss' of 'f' is []&Size, but []const Size was given"))
+    assert(!refuses_mirrors("error: 'ss' of 'f' is []const &Size, but []const &Size was given"))
+    // A handle's slice, a value's slice, and a mirror where no collection is are no such refusal.
+    assert(!refuses_mirrors("error: 'ss' of 'f' is []Size, but []mirror_0 (aka []Size) was given"))
+    assert(!refuses_mirrors("error: 'ss' of 'f' is []&Size, but []&mirror_0 was given"))
+    assert(!refuses_mirrors("error: 's' of 'f' is Option[&Size], but Option[mirror_0] was given"))
+    assert(!refuses_mirrors("note: 'ss' of 'f' is []&Size, but []mirror_0 (aka []Size) was given"))
+
+@test("a collection of mirrors Sysl refused goes in as counted references to copies of its elements, a vector's and an array's each")
+shim_referenced_mirrors()
+    val source = "@sysl(\"sysl.time.LocalDate\")\ndata LocalDate(day: int)\n\n@sysl(\"sysl.hint.black_box\")\nall(v: Vector[LocalDate]) -> int\n\n@sysl(\"sysl.hint.black_box\")\nread(a: Array[LocalDate]) -> int\n\nmain() = 0\n"
+    val program = lower_source(repository_toolchain(), source_of("/probe/referenced.avin", source)).unwrap()
+    val plain = shim_source(program.bindings, program.handles)
+    assert(!plain.text.contains("referenced_all(in_"))
+    assert(!plain.text.contains("referenced_reading(read_only("))
+    var fixed: Buf[string] = buf()
+    fixed.push("referenced_0_0")
+    fixed.push("referenced_1_0")
+    val referenced = shim_source_fixing(program.bindings, program.handles, fixed)
+    assert(referenced.text.contains("referenced_all(in_"))
+    assert(referenced.text.contains("referenced_reading(read_only(in_"))
+
 @test("Sysl's refusal to let a closure keep the handle it borrows names the callback parameter that is lent")
 shim_lent_parameter()
     val said = "error: a closure borrows what it is handed for the call, and this one keeps its parameter 'q0' (it is passed to 'avin.shims.call_0_1', which keeps it) — whoever calls it may hand it the address of their own storage."
@@ -161,14 +188,20 @@ shim_conversions()
     val shim = shim_source(program.bindings, program.handles)
     val text = lines(shim.text)
     // Two bindings return an `Option[LocalDate]` and one takes one: one conversion each way for it
-    // and one for the mirror inside it.
+    // and one for the mirror inside it. The option comes out of an option of the Sysl value or of a
+    // counted reference to it, an overload each; the mirror's own conversion is generic in which.
     var outs = 0
     var ins = 0
     for line in text
         if line.starts_with("private out_") then outs += 1
         if line.starts_with("private in_") then ins += 1
-    assert_eq(outs, 2)
+    assert_eq(outs, 3)
     assert_eq(ins, 2)
+    assert(shim.text.contains("[V](ctx: *Context, v: V, ds: **u8) -> *u8\n    if const V::Kind == Kind.Ref\n"))
+    assert(shim.text.contains("(ctx: *Context, v: Option[mirror_0], ds: **u8) -> *u8\n"))
+    assert(shim.text.contains("(ctx: *Context, v: Option[&mirror_0], ds: **u8) -> *u8\n"))
+    // A collection of mirrors goes in as references to copies of them only where Sysl refused it.
+    assert(!shim.text.contains("referenced_all("))
     assert_eq(shim.mirrors.len(), 1usize)
     assert_eq(shim.mirrors[0].target, "sysl.time.LocalDate")
     // The mirror's import, and the first line of each of its conversions, are among its lines.
@@ -351,12 +384,11 @@ shim_mirror_handle_fields()
     assert(shim.text.contains("(h0), pass_in_"))
     assert(shim.text.contains(".Both(pass_in_"))
     assert(!shim.text.contains("passed_0"))
-    // Out of Sysl, the mirror is its own Sysl type, and each field becomes a handle by the handle's
-    // conversion, generic in what Sysl holds.
-    var exact = false
-    for line in lines(shim.text)
-        if line.starts_with("private out_") && line.contains("(ctx: *Context, v: mirror_") then exact = true
-    assert(exact)
+    // Out of Sysl, the mirror is made of its own Sysl type or a counted reference to it, an arm of
+    // `if const` each, and each field becomes a handle by the handle's conversion, generic in what
+    // Sysl holds.
+    assert(shim.text.contains("[V](ctx: *Context, v: V, ds: **u8) -> *u8\n    if const V::Kind == Kind.Ref\n        v match\n"))
+    assert(shim.text.contains("\n    else\n        v match\n"))
     assert(shim.text.contains(".Both(f0, f1) ->\n"))
     assert(shim.text.contains("ds: **u8) -> *u8\n    val o = allocate(ctx, ptr_cast(ds[0]))\n"))
 

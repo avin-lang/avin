@@ -5249,7 +5249,15 @@ private declare_methods(c: *Checker, unit: usize)
                             if m is MethodMember(g, _, _, _)
                                 if g.name == f.name then own = true
                         if own then continue
-                        declared.push(MethodDecl(f, true, true, c.classes[t].unit, c.classes[t].module_name, d.type_params, false, false, false, 0, 0))
+                        // It implements the trait's member, so it takes that member's defaults
+                        // rather than declaring them again.
+                        var params: Buf[Param] = buf()
+                        for p in f.params
+                            var q = p
+                            q.default = None
+                            params.push(q)
+                        val member = Function(f.annotations, f.span, f.name_span, f.name, f.type_params, params, f.result, f.body, f.clauses, f.parameterless)
+                        declared.push(MethodDecl(member, true, true, c.classes[t].unit, c.classes[t].module_name, d.type_params, false, false, false, 0, 0))
                         made_from.push(None)
             copies_to = declared.len()
         // A trait's field with a value is a `val` of the trait, which each conforming class supplies
@@ -5730,7 +5738,7 @@ private receiver_method(c: *Checker, t: &Type, name: string) -> Option[usize]
         ErrorType -> None
         _ ->
             for m in c.builtin_methods
-                if builtin_covers(c.symbols[m].receiver.unwrap(), t) && c.symbols[m].decl.name == name && method_holds(c, m, t) then return Some(m)
+                if c.symbols[m].decl.name == name && builtin_covers(c.symbols[m].receiver.unwrap(), t) && method_holds(c, m, t) then return Some(m)
             val defaults = opaque_defaults(c, t, name)
             if defaults.len() > 0 then Some(defaults[0]) else None
 
@@ -5770,8 +5778,9 @@ receiver_methods(c: *Checker, t: &Type, name: string) -> Buf[usize]
                     if same_type(c.symbols[m].receiver.unwrap(), t) && c.symbols[m].decl.name == name then out.push(m)
         ErrorType -> ()
         _ ->
+            // The name first: it is the cheap test, and most built-in methods fail it.
             for m in c.builtin_methods
-                if builtin_covers(c.symbols[m].receiver.unwrap(), t) && c.symbols[m].decl.name == name && method_holds(c, m, t) then out.push(m)
+                if c.symbols[m].decl.name == name && builtin_covers(c.symbols[m].receiver.unwrap(), t) && method_holds(c, m, t) then out.push(m)
             for m in opaque_defaults(c, t, name)
                 if !contains_id(out, m) then out.push(m)
     out
@@ -9664,7 +9673,7 @@ meets_bound(f: Conformances, x: &Type, bound: &Type) -> bool
     // receiver: a call through it runs the member's own method. It is shown as its member is, so it
     // has `Display` and `Debug` where every member does.
     if *x is Union(members)
-        if !names_rendering_trait(f.core, k) && !self_only_as_receiver(f.classes, k, 0) then return false
+        if !names_rendering_trait(f.core, k) && !union_conformable(f.classes, k) then return false
         for m in members
             if !meets_bound(f, m, bound) then return false
         return true
@@ -12321,11 +12330,10 @@ private inherited_conformance_class(c: *Checker, t: &Type, k: usize) -> &Type
     if ancestor_type(c.classes, c.data, sup, k) is None then return t
     conforming_class(c.classes, c.data, sup, k)
 
-/** Whether `k` is a trait whose methods, and those of every trait it requires, take `Self` only as
- * their receiver, with no static member: the traits a union conforms to where its members do. */
 /** Why the union `t` does not conform to `bound`, said after the message that it does not: a union
  * has no order, a member that does not conform is named, and a trait taking `Self` other than as
- * the receiver is one no union conforms to. Empty where `t` is no union. */
+ * the receiver, or with a static member naming `Self` or with no default, is one no union conforms
+ * to, the static member named. Empty where `t` is no union. */
 private union_reason(c: *Checker, t: &Type, bound: &Type) -> string
     val members = *zonk(c, t) match
         Union(ms) -> ms
@@ -12337,9 +12345,41 @@ private union_reason(c: *Checker, t: &Type, bound: &Type) -> string
     val f = conformances(c)
     for m in members
         if !meets_bound(f, m, zonk(c, bound)) then return s": its member `${type_name(m)}` does not"
-    if !self_only_as_receiver(c.classes, k, 0) then return s": `${type_name(bound)}` takes `Self` other than as the receiver, and a union conforms only to a trait whose methods take it as the receiver alone"
+    union_trait_refusal(c.classes, k, type_name(bound), 0)
+
+/** Whether a union whose members conform to trait `k` conforms to it too: `k`'s methods, and those
+ * of every trait it requires, take `Self` only as their receiver, and each static member names no
+ * `Self` and has a default. A union has no impl of its own and no member to choose without a value,
+ * so `U.m()` for a union `U` runs the trait's default. */
+private union_conformable(classes: Buf[ClassSymbol], k: usize) -> bool = union_trait_refusal(classes, k, "", 0).len == 0
+
+/** Why a union does not conform to trait `k` where its members do, said after the message that it
+ * does not; empty where it does (`union_conformable`). */
+private union_trait_refusal(classes: Buf[ClassSymbol], k: usize, shown: string, depth: usize) -> string
+    val name = classes[k].name
+    val receiver_only = s": `$shown` takes `Self` other than as the receiver, and a union conforms only to a trait whose methods take it as the receiver alone"
+    if depth > classes.len() || classes[k].decl.modifier != "trait" then return receiver_only
+    for m in classes[k].decl.members
+        m match
+            MethodMember(f, _, _, static_member) ->
+                var takes_self = false
+                for p in f.params
+                    if names_self(p.ty) then takes_self = true
+                if f.result is Some(r)
+                    if names_self(r) then takes_self = true
+                if static_member && takes_self then return s": `$name`'s static `${f.name}` names `Self`, and a union, which has no impl of its own, has no `Self` to make or take there"
+                if static_member && f.body is None && f.clauses.len() == 0 then return s": `$name`'s static `${f.name}` has no default, and a union, which has no impl of its own, has no `${f.name}` to call"
+                if takes_self then return receiver_only
+            AbstractFieldMember(f) -> if names_self(f.declared) then return receiver_only
+            _ -> ()
+    for t in classes[k].traits
+        if *t is Class(p, _, _)
+            val why = union_trait_refusal(classes, p, shown, depth + 1)
+            if why.len > 0 then return why
     ""
 
+/** Whether `k` is a trait whose methods, and those of every trait it requires, take `Self` only as
+ * their receiver, with no static member. */
 private self_only_as_receiver(classes: Buf[ClassSymbol], k: usize, depth: usize) -> bool
     if depth > classes.len() || classes[k].decl.modifier != "trait" then return false
     for m in classes[k].decl.members
