@@ -5822,9 +5822,25 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
     side holds only objects (`Dog | int` against an `Any`). *Why*: the identity chapter's rule for
     `Any`, which the union chapter says the union follows. *Alternatives*: refuse every `===` on a
     union with a value member (stricter than `Any`, with no added safety).
+  - Settled on the user's delegation 2026-12-16 (built on branch `union-static`;
+    [static members on a union](/spec/unions/#what-a-union-value-can-do)): **a union conforms to a trait with static
+    members where each of them, and each of every trait it requires, names no `Self` and has a
+    default; `U.m()` for a union `U` runs the trait's default, with the union for `Self`.** A static
+    member with no default, or one naming `Self` in a parameter or its result, keeps the union out,
+    and the error names that member. A trait declares no `static lazy val` (an impl or a derive
+    template does), and an impl's own is its type's: the union reads none. *Why*: the chapter ruled
+    out only a static member *of type `Self`* and named `JsonEncoder` as a trait a union conforms
+    to, yet any static member at all kept a union out, so a library adding a defaulted static (json's
+    schema hooks) stopped `data Mixed(value: int | string) derives JsonEncoder` compiling. A union
+    has no impl of its own and a static member is called with no value to choose a member by, so the
+    default is the only answer that does not invent one. *Alternatives*: refuse every static member
+    (the old behaviour; contradicts the chapter); pick the first member's impl (arbitrary, and
+    changes meaning with the order the union is written in); make an abstract static a run-time
+    trap on a union (turns a compile-time error into a crash).
   - **The diagnostics' wording**: a union argument to overloads of its members says the member is
     known only while running and suggests a `match`; a bound a union misses says why (no order;
-    the member that does not conform; a trait taking `Self` other than as the receiver); a result
+    the member that does not conform; a trait taking `Self` other than as the receiver; the static
+    member naming `Self` or with no default); a result
     with a scalar error union names `mapErr(e -> e)`. *Why*: each names the fix. *Alternatives*: the
     general messages alone.
 - Settled on the user's delegation 2026-11-10 (built on branch `lwt-sockets`): **a socket wait parks on one poller with a thread of its own, one
@@ -16123,6 +16139,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   makes each nested conversion generic in its target for a shape no binding has asked for yet.
   Tests: `tests/programs/run/sysl_mirror_buffers`, `tests/programs/reject/sysl_mirror_buffer_mismatch`
   (fixture `tests/sysl/shelves`), and `shim_mirror_vector_fields`, `mirror_vector_field_messages`.
+- Settled on the user's delegation 2026-12-16 (built on branch `mirror-from-ref`, asked for by
+  syslui's `DockArrangement.parse`, a `Result[&DockArrangement, DockTextError]`;
+  [a reference is a value copied](/spec/sysl-bindings/#a-reference-is-a-value-copied)): **a Sysl
+  `&T` of a mirrored type reads into the mirror exactly as a `T` does**, as a binding's result and
+  inside an `Option`, a `Result`, a tuple, a collection or a mirror's field. Why: a mirror is a value
+  copied across the boundary, so whether Sysl holds the value behind a counted reference says
+  nothing Avin keeps; the copy shares nothing with Sysl's. How: the mirror's own conversion out of
+  Sysl is generic in its argument, an `if const` arm reading a reference and one reading a value, and
+  each conversion holding a mirror has an overload for each spelling. Going in, a mirror is the value,
+  which Sysl copies into a reference where a parameter or a field takes one, the copy lent for the
+  call; a collection of mirrors whose Sysl slice holds references (`[]&T`, `[]const &T`) goes in as
+  references to copies of its elements, chosen only where Sysl refused the values, as integer
+  parameters are. Scope kept: an `Option`, `Result` or tuple of references going in is refused in
+  Sysl's words, since those conversions are not generic in their target, the same bound as for a
+  nested integer parameter. Rejected: asking Sysl libraries to return values, which pushes Avin's
+  need onto every Sysl API. Tests: `tests/programs/run/sysl_mirror_from_references`,
+  `tests/programs/reject/sysl_mirror_reference_nested` (fixture `tests/sysl/widgets`, `sizes.sysl`),
+  and `shim_conversions`, `shim_referenced_mirrors`, `shim_refuses_mirrors`.
 
 - Settled on the user's delegation 2026-12-17 (built on branch `fmt-width`): **`avin fmt` has a
   maximum line width, 100 by default, set by a package in `avin.hocon` as `fmt { width = 72 }` and

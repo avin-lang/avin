@@ -1,7 +1,6 @@
 # Avin documentation
 
-This directory is the Juicer site published at **https://avin-lang.github.io/avin/** (and at
-**https://avinlang.dev/** once its DNS points there). Pages link to one another by site paths
+This directory is the Juicer site published at **https://avinlang.dev/**. Pages link to one another by site paths
 (`/spec/`), so read them on the site rather than here. Pages live in
 `content/`, configuration in `site.toml`, and copied static files in `static/`.
 Keep language documentation and compiler changes in the same repository.
