@@ -17099,6 +17099,10 @@ private untyped_generator(name: string) -> string
     val written = if parts.len == 4 then s"`${parts[3]}`" else "an element"
     s"cannot infer the type of $written, which comes from this generator's source; give the source its type arguments where it is made, as in `Err[int, string](message)`, or the collection a type, as in `val source: Vector[int] = items`"
 
+/** The diagnostic for a partial application's `_` whose parameter fixes no type, `pair(5, _)` of a
+ * generic `pair[A, B]`. */
+private untyped_partial() -> string = "cannot infer the type of this `_`: the parameter it stands for does not fix one; declare the value's type, as in `val f: (int) -> int = …`, or write the lambda out, as in `(x: int) -> body`"
+
 private placeholder_lambda(params: Buf[LambdaParam]) -> bool = params.len() > 0 && params[0].name.starts_with("_$")
 
 private unsupported(c: *Checker, e: &Expr, what: string) -> &TExpr
@@ -27993,6 +27997,11 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
     // Expected a function type with a `using` section, a lambda written with only the parameters
     // before it takes the section's as givens of its body, with no names of their own.
     var hidden = 0usize
+    // A partial application where no function is expected, `val add5 = add(5, _)`: each `_` is an
+    // unknown its use as the callee's argument solves, so it takes that parameter's type.
+    val partial = expected is None && placeholder_lambda(params) && body.kind is Call(_, _)
+    if partial
+        for _ in params do wanted.push(fresh_var(c))
     if expected is Some(want)
         val known = zonk(c, want)
         if *known is Function(ps, r, _)
@@ -28063,7 +28072,8 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
                 // A parameter whose type is known in shape but not in every argument, a `Promise[T]`
                 // of an open `T`, takes that shape, and the body's use of it decides the rest:
                 // `p -> ReadLine(p)` passes it where a `Promise[Option[string]]` is expected.
-                elif i < wanted.len() && !(*known is Var(_)) && !mismatched
+                // A partial application's `_` is open whole, and its call decides it.
+                elif i < wanted.len() && (partial || !(*known is Var(_))) && !mismatched
                     ty = known
                     open_params.push(i)
                 elif !mismatched
@@ -28119,13 +28129,19 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
         if !written || params[i].contextual then c.body.givens.push(GivenLocal(param_locals[i], at, mark))
     c.symbols[id].param_locals = param_locals
     note_refined_function(c, id)
+    val reported = c.reported_count
     check_body(c, id, body, hint)
+    // A partial application whose call was itself in error, an ambiguous one, has said why its
+    // `_` is open.
+    val call_failed = partial && c.reported_count > reported
     // One the body left open is reported here, and its unknowns are made errors, so the call does
     // not report the same gap a second time.
     for i in open_params
         val left = zonk(c, types[i])
         if has_unknowns(left)
-            c.note(unit, params[i].span, untyped_param(params[i].name, false))
+            if partial
+                if !call_failed then c.note(unit, params[i].span, untyped_partial())
+            else c.note(unit, params[i].span, untyped_param(params[i].name, false))
             give_up_unknowns(c, left)
     c.body.visible.truncate(mark)
     c.body.block_start = outer_start

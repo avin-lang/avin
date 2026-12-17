@@ -887,7 +887,9 @@ as it is written, `@sendable (int) -> int`.
 
 A call's argument that holds `_` is a lambda: each `_` is a parameter of its own, in the order
 written, and the argument is the body. A `val` or `var` with a declared type takes one the same way,
-as does the body of a function with a declared result type, and each of its clauses' bodies.
+as does the body of a function with a declared result type, and each of its clauses' bodies. A
+`val` or `var` with no declared type takes one when its value is a partial application, a call with
+a `_` alone as an argument (see below).
 
 ```text
 xs.map(_ + 1)                 // xs.map(x -> x + 1)
@@ -940,6 +942,20 @@ adder(n: int) -> (int) -> int = _ + n
   that fits neither is an error naming both counts, and a `_` whose type nothing gives is an error
   asking for the lambda to be written out with a type. Overloads see the lambda as they see one
   written out: the number of `_`s picks among overloads of different counts.
+- **A partial application needs no declared type.** `val add5 = add(5, _)` is a function: each `_`
+  takes the type of the parameter it stands for in the callee, a function's or a method's, in any
+  position and among named and defaulted arguments. A generic callee's type parameter must be fixed
+  by the other arguments (`same(5, _)` of `same[T](a: T, b: T)` takes an `int`); one nothing fixes,
+  `pair(5, _)` of `pair[A, B]`, is an error asking for the value's type to be declared. Of
+  overloads, the arguments written must leave one candidate; where more than one fits, the call is
+  ambiguous. The value is the call alone: `val g = add(5, _) + 1` and a function's body with no
+  declared result are no lambda, and are errors.
+
+  ```text
+  val add5 = add(5, _)          // (int) -> int
+  val from1 = s.slice(1, _)     // (int) -> string
+  val named = add(b = 1, a = _)
+  ```
 - Each `_` is used once, so a parameter read twice, or a parameter not read at all, is written as
   an ordinary lambda.
 
