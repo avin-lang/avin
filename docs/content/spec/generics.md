@@ -1064,7 +1064,7 @@ The order may matter: `"ab".combine("cd")` is `"abcd"`. The instances:
 | --- | --- | --- |
 | `string` | concatenation | `""` |
 | `unit` | `()` | `()` |
-| `List[A]`, `ArraySeq[A]` | concatenation | the empty sequence |
+| `Vector[A]`, `List[A]`, `ArraySeq[A]` | concatenation | the empty sequence |
 | `Set[A]`, `HashSet[A]`, `TreeSet[A]` | union | the empty set |
 | `Map[K, V]`, `HashMap[K, V]`, `TreeMap[K, V]`, for `V: Semigroup` | by key; a key both hold takes its values combined, the left's first | the empty map |
 | `Option[A]`, for `A: Semigroup` | the values held combined; `None` on either side gives the other | `None` |
@@ -1083,9 +1083,9 @@ The order may matter: `"ab".combine("cd")` is `"abcd"`. The instances:
 - **A map combines its values, not just its keys**, so maps of counts under `Sum` add up and maps of
   lists gather. The union where the right map's value wins outright is `++`, which needs no
   semigroup of the values.
-- **`Vector` has no instance.** A method an impl adds to an abstract class with a covariant parameter
-  may take no value of the class ([variance](#variance)), and `combine` takes one; `List` and
-  `ArraySeq` are the sequences that combine, and `++` concatenates vectors.
+- **`Vector` combines as `List` does**, by concatenation. Its `combine` takes a `Vector` though the
+  element type is covariant: an impl-added method of an abstract class is dispatched statically
+  ([variance](#variance)), as `Vector`'s `Ord` is.
 
 Every collection of semigroup values has `combineAllOption`, every collection of monoid values
 `combineAll`, and every collection `foldMap`, which maps each element into a monoid and combines the
