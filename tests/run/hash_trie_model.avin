@@ -1,0 +1,150 @@
+// expect: exit 0
+// The immutable hash map and hash set against a mutable model, through long runs of random updates
+// and removals, at sizes from empty to thousands of keys: with keys whose hashes are all distinct,
+// keys whose hashes come in groups of four (collisions beside ordinary entries, at every depth), and
+// keys whose hashes are all equal (one collision). Every version kept along the way still holds what
+// it held when it was made, an update of an absent key or a removal of an absent one changes
+// nothing, removal goes all the way down to empty, and two maps of the same keys visit them in the
+// same order whatever order they were added in.
+import avin.collections.mutable
+
+// Four keys share each hash.
+data Grouped(n: int)
+
+impl Eq for Grouped
+  equals(other: Grouped) -> bool = n == other.n
+
+impl Hash for Grouped
+  hash() -> long = long(n / 4)
+
+// Every key has the same hash.
+data Clash(n: int)
+
+impl Eq for Clash
+  equals(other: Clash) -> bool = n == other.n
+
+impl Hash for Clash
+  hash() -> long = 7
+
+class Random(private var seed: long)
+  next(bound: int) -> int
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    int((seed >>> 33) % long(bound))
+
+// The entries of `m`, as a mutable model of them.
+snapshot[K: Eq & Hash](m: Map[K, int]) -> mutable.Map[K, int]
+  val copy = mutable.Map[K, int]()
+  for (k, v) in m do copy(k) = v
+  copy
+
+// Whether `m` holds exactly the entries of `model`: its size, a lookup of each, and a walk over it.
+agrees[K: Eq & Hash](m: Map[K, int], model: mutable.Map[K, int]) -> bool
+  if m.size != model.size || m.isEmpty != (model.size == 0) then return false
+  for (k, v) in model
+    if m.get(k) != Some(v) || !m.contains(k) then return false
+  var walked = 0
+  for (k, v) in m
+    if model.get(k) != Some(v) then return false
+    walked += 1
+  walked == model.size
+
+mapModel[K: Eq & Hash](name: string, key: (int) -> K, range: int, steps: int)
+  val rnd = Random(long(range) *% 31 +% long(steps))
+  val model = mutable.Map[K, int]()
+  var m = Map.empty[K, int]()
+  var kept: List[(Map[K, int], mutable.Map[K, int])] = []
+  var ok = true
+  var largest = 0
+  for step in 0 ..< steps
+    val k = key(rnd.next(range))
+    if rnd.next(3) == 0
+      val before = m
+      m = m.removed(k)
+      if model.remove(k) is None && m.size != before.size then ok = false
+    else
+      m = m.updated(k, step)
+      model(k) = step
+    if m.get(key(range + rnd.next(range))) is Some(_) then ok = false
+    largest = max(largest, m.size)
+    if step % (steps / 8) == 0
+      if !agrees(m, model) then ok = false
+      kept = (m, snapshot(m)) :: kept
+  if !agrees(m, model) then ok = false
+  for (old, saved) in kept
+    if !agrees(old, saved) then ok = false
+  // Removed all the way down to empty, one key at a time.
+  val walkedOk = ok
+  for k in model.keys.toVector
+    m = m.removed(k)
+    model.remove(k)
+    if m.size != model.size then ok = false
+  ok = ok && m.isEmpty && m == Map.empty[K, int]() && agrees(m, model)
+  m = m.updated(key(0), 1)
+  ok = ok && m.size == 1 && m.get(key(0)) == Some(1)
+  println(s"$name map: $walkedOk $ok, largest ${largest > range / 4}, kept ${kept.length}")
+
+setModel[K: Eq & Hash](name: string, key: (int) -> K, range: int, steps: int)
+  val rnd = Random(long(range) +% long(steps) *% 17)
+  val model = mutable.Set[K]()
+  var s = Set.empty[K]()
+  var ok = true
+  for step in 0 ..< steps
+    val k = key(rnd.next(range))
+    if rnd.next(3) == 0
+      s = s.excl(k)
+      model.remove(k)
+    else
+      val before = s
+      s = s.incl(k)
+      if model.contains(k) && s.size != before.size then ok = false
+      model.add(k)
+    if s.size != model.size then ok = false
+  for k in model
+    if !s.contains(k) then ok = false
+  var walked = 0
+  for k in s
+    if !model.contains(k) then ok = false
+    walked += 1
+  ok = ok && walked == model.size
+  for k in model.toVector
+    s = s.excl(k)
+  ok = ok && s.isEmpty && s.size == 0 && s == Set.empty[K]()
+  println(s"$name set: $ok")
+
+// The order of a map's keys depends on its keys alone: added upwards, downwards, or with others
+// added and removed again, the same keys are visited in the same order.
+canonicalOrder()
+  var up = Map.empty[int, int]()
+  for i in 0 ..< 3000 do up = up.updated(i *% 7919, i)
+  var down = Map.empty[int, int]()
+  var i = 2999
+  while i >= 0
+    down = down.updated(i *% 7919, i)
+    i -= 1
+  var detour = down
+  for j in 3000 ..< 6000 do detour = detour.updated(j *% 7919, j)
+  for j in 3000 ..< 6000 do detour = detour.removed(j *% 7919)
+  println(s"canonical order: ${up.keys.toVector == down.keys.toVector} ${up.keys.toVector == detour.keys.toVector}")
+  println(s"equal and hashed alike: ${up == down} ${up == detour} ${up.hash() == detour.hash()}")
+
+// An update leaves the map it came from as it was.
+sharing()
+  val a = {"x": 1, "y": 2}
+  val b = a.updated("x", 10)
+  val c = b.updated("z", 3)
+  val d = c.removed("y")
+  println(s"${a("x")} ${a.size} ${b("x")} ${b.size} ${c.size} ${c("y")} ${d.size} ${d.contains("y")}")
+  val e = a.removed("absent")
+  val f = a -- ["absent", "x"]
+  println(s"${e == a} ${e.size} ${f.size} ${f.contains("x")} ${a.contains("x")}")
+
+main()
+  mapModel("distinct", n -> n, 4000, 20000)
+  mapModel("grouped", n -> Grouped(n), 2000, 12000)
+  mapModel("clashing", n -> Clash(n), 60, 600)
+  mapModel("string", n -> s"key-$n", 1500, 6000)
+  setModel("distinct", n -> n, 4000, 20000)
+  setModel("grouped", n -> Grouped(n), 2000, 12000)
+  setModel("clashing", n -> Clash(n), 60, 600)
+  canonicalOrder()
+  sharing()
