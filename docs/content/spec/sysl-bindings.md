@@ -454,6 +454,24 @@ readText(file: string) -> Result[string, IoError]
   `utf8Offset` is `utf8_offset`. A field written with an underscore is an error that names the
   lowerCamelCase spelling, so a field has one spelling. Variants of an enum keep Sysl's names,
   which are PascalCase in both languages, and a variant's fields are matched by position.
+- **A field names its Sysl field with `@sysl("name")`** where its words in snake_case cannot reach
+  it: a Sysl field named as a built-in type (`string`, `int`) or a keyword of Avin's (`match`),
+  which no Avin field may be named. The field keeps its own name in Avin, where it is read, written
+  and given by name, and stands for the Sysl field the annotation names:
+
+  ```text
+  @sysl("sh.sysl.ui_highlight.Palette")
+  data Palette(keyword: int, @sysl("string") strings: int, comment: int, number: int, type: int, function: int, variable: int, punctuation: int)
+  ```
+
+  The annotation is the word alone: a Sysl field Sysl writes quoted, as `` `type` `` is, is named
+  `@sysl("type")`, and here needs no annotation at all, since `type` is no keyword of Avin's; the
+  compiler quotes every field it reads. Annotating a field whose own words already reach its Sysl
+  field is an error, as are two `@sysl` on one field, an argument that is not one string naming
+  one Sysl name, two fields standing for one Sysl field, and `@sysl` on a field of a data type that
+  mirrors nothing, of a variant of an enum mirror (matched by position) or on a class parameter. A
+  name the Sysl struct does not have is reported at the mirror when Sysl checks it, naming the
+  field it looked for.
 - **A field is a boundary type.** An integer field takes any Sysl integer, converted with a check in
   each direction as an [integer result](#integer-results) is: Avin has no unsigned integers, so
   Sysl's `usize` offset above is a `long`, and a value the other side's type cannot hold stops the

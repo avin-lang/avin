@@ -2754,6 +2754,25 @@ their words are reserved.
   `tests/reject/lambda_pattern_untyped`, `tests/reject/lambda_pattern_parentheses`, parse test
   `lambda_pattern_parameters`, formatter test `fmt_lambda_pattern_parameters`.
 
+- Settled on the user's delegation 2026-12-17 (built on branch `mirror-field-name`; the gap came from
+  forgeide, whose `sh.sysl.ui_highlight.Palette` has a `string` field): **a field of a Sysl struct
+  mirror may name the Sysl field it stands for with `@sysl("name")` before it**
+  ([mirrors](/spec/sysl-bindings/)), as in `@sysl("string") strings: int`. The field keeps its
+  Avin name for reading, writing and naming arguments; the shim reads the Sysl field by the
+  annotation's name. Without it the snake_case rule applies as before. The annotation is the bare
+  word (no backticks); the shim now reads every struct field quoted (`` v.`type` ``), so a Sysl
+  field named as a keyword of Sysl's crosses whether named by the rule or by `@sysl`, and `type`
+  and `function`, which are no keywords of Avin's, need no annotation. Errors, all reported by
+  Avin before Sysl sees the shim: `@sysl` on a field of a data type that mirrors nothing, on a
+  field of an enum mirror's variant (matched by position), on a class parameter; two on one field;
+  an argument that is not one string; backticks; a string that is not one Sysl name; an annotation
+  the snake_case rule already reaches; two fields standing for one Sysl field. A name the Sysl
+  struct lacks is Sysl's refusal of the shim, reported at the mirror naming the field. Alternative
+  weighed and declined: (b) allowing built-in type names as field names, which reopens the user's
+  decision of 2026-11-14 that such a name never names a value. Tests: `tests/programs/run/
+  sysl_mirror_field_names`, `tests/reject/sysl_mirror_field_name_{places,arguments,duplicates,unknown}`, shim tests `shim_mirror_field_names` and
+  `mirror_field_name_of`, parse test `inline_annotations`.
+
 - Settled on the user's delegation 2026-11-05 (built on branch `iterable-size`): **every `Iterable` has `size()`, `knownSize()` and `sizeCompare(n)`** ([collections](/spec/collections/)), following the reference library: `size()` counts by iterating unless a collection overrides it with its own count, `knownSize()` is the count where it is known without iterating and -1 otherwise (a `List` other than `Nil`, an iterator, a view), and `sizeCompare(n)` answers -1, 0 or 1, reading at most `n` elements when the count is unknown. Sequences have `size()` and `length()`, equal. They are overridable trait members rather than `impl` methods, so a call through `Iterable[T]` reaches the collection's own count. Consequence: a class implementing `Iterable` that declares its own `size`, `knownSize` or `sizeCompare` must mark it `override`. Alternatives weighed: an arbitrary-sign `sizeCompare` (the reference library's contract, but -1/0/1 is what every caller tests); `length()` on every `Iterable` (left to sequences, whose length is their defining measure); `sizeIs` (needs special syntax). Review with the user: the `override` requirement on existing user classes.
 
 - Settled on the user's delegation 2026-11-05 (built on branch `ui-binding`): **A callback's integer answer goes into whatever integer the closure Sysl takes answers, with a
