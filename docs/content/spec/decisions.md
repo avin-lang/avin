@@ -17663,6 +17663,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   comment-only line is shown and is no input (it is ignored at a terminal and piped alike).
   ALTERNATIVES: echoing only complete inputs (loses the continuation prompts); errors on standard
   error (a transcript would lose their place).
+- Proposed (branch `diag-note-width`, 2026-12-17): **a diagnostic's note fits an 80-column
+  terminal and a book page.** A note's fixed text is written so that, with the `  = note: ` before
+  it, it fits in 72 columns: the unterminated-literal notes (``a string ends on the line it starts;
+  for more lines, use `"""` ``), the `+` of a string and a value (``to put a value in a string,
+  interpolate it: `s"$n apples"` ``, the string's side where the program wrote it), and the call at
+  the top level (``statements go in a function: indent them under `main()` ``). A note longer than
+  76 columns in all, one with a long name in it or a long explanation, is wrapped at word
+  boundaries so that no line passes column 76, each continuation line indented under the note's
+  first word (the column after `= note: `); a backtick-quoted code span is never broken, and a
+  word or span longer than the width stands on its own line whole. The same holds for any other
+  trailing line a diagnostic has. The wrap belongs to the renderer, `Diagnostic.draw` in the
+  `parsing` library, and lands there. WHY: the textbook's pages hold about 78 monospace columns
+  and 80-column terminals are common; a note is prose, so breaking it between words loses nothing,
+  while a split code span could no longer be copied. ALTERNATIVES: no wrap (lines of 100 to 200
+  columns under the hidden-function and derive errors); wrapping at the terminal's width (output
+  that differs between a terminal, a pipe and a test).
 
 ## Open
 
