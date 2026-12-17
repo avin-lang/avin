@@ -182,8 +182,10 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
     // so does each handle of a collection a binding passes, whose shares are then made the slice the
     // Sysl parameter asks for.
     var listed: Buf[bool] = buf()
+    var optional: Buf[bool] = buf()
     for _ in 0..<w.mirrors.len()
         listed.push(false)
+        optional.push(false)
     for b in bindings
         for p in b.params
             if p.form is Callback(_, result, _, _, _)
@@ -193,6 +195,12 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
             if handle_elements(p) is Some(e)
                 held[handle_index(&w, e)] = true
                 listed[handle_index(&w, e)] = true
+                holds = true
+            // An option of a handle is checked as a collection's handles are, and its share made the
+            // option the Sysl parameter asks for.
+            if handle_option(p) is Some(e)
+                held[handle_index(&w, e)] = true
+                optional[handle_index(&w, e)] = true
                 holds = true
     put(&w, "module avin.shims\n\nimport avin.rt.{Context, stop_in_binding, text_bytes, text_length, text_of}\nimport sysl.math.Float\nimport sysl.raw.str_cast\n")
     if holds then put(&w, "import avin.rt.handle_claim\n")
@@ -267,7 +275,7 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
             if b.params[k].form is Callback(_, result, _, _, _)
                 if result.form is Handle(_) then passed[handle_index(&w, result)] = true
     for m in 0..<w.mirrors.len()
-        if w.mirrors[m].finalizer != "" then handle_lines(&w, m, passed[m] || held[m], held[m], listed[m])
+        if w.mirrors[m].finalizer != "" then handle_lines(&w, m, passed[m] || held[m], held[m], listed[m], optional[m])
     if calls_back then callback_declarations(&w, bindings)
     for i in 0..<bindings.len()
         val b = bindings[i]
@@ -308,10 +316,11 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
             // A collection of mirrors goes in as counted references to copies of its elements where
             // Sysl refused their values.
             elif is_fixed(&w, s"referenced_${i}_$k") then lists.push(if p.form is Elements(_, true) then "referenced_all" else "referenced_reading")
+            elif handle_option(p) is Some(e) then lists.push(s"given_some_${handle_index(&w, e)}")
             else lists.push(handle_elements(p) match
                 Some(e) -> (if p.form is Elements(_, true) then "given_all_" else "given_reading_") + s"${handle_index(&w, e)}"
                 None -> "")
-            if handle_elements(p) is Some(_) then args.push(s"in_${function_of(&w, p, false).unwrap()}(ctx, a$k, ep$k)")
+            if handle_elements(p) is Some(_) || handle_option(p) is Some(_) then args.push(s"in_${function_of(&w, p, false).unwrap()}(ctx, a$k, " + (if passed_layouts(p) == 0 then "null" else s"ep$k") + ")")
             elif p.form is Callback(_, _, _, _, _) then args.push(callback_lambda(&w, b, i, k))
             elif p.form is Handle(_)
                 val m = handle_index(&w, p)
@@ -1167,10 +1176,12 @@ private is_shared(w: *ShimWriter, m: usize) -> bool = w.mirrors[m].shared
 // it is `held`: a third helper checks the handle as compiled code checks one passed as a parameter,
 // stopping the program at the call where it belongs to another thread or holds nothing. Where a
 // collection of the handles is a binding's parameter, they are `listed`: the shares the collection's
-// conversion takes are made the slice the Sysl parameter asks for.
-private handle_lines(w: *ShimWriter, m: usize, passed: bool, held: bool, listed: bool)
+// conversion takes are made the slice the Sysl parameter asks for. Where an option of the handle is a
+// binding's parameter, it is `optional`: the share its conversion takes is made the option the Sysl
+// parameter asks for.
+private handle_lines(w: *ShimWriter, m: usize, passed: bool, held: bool, listed: bool, optional: bool)
     if is_shared(w, m)
-        shared_handle_lines(w, m, passed, listed)
+        shared_handle_lines(w, m, passed, listed, optional)
         return
     val start = w.line + 1
     val name = w.mirrors[m].name
@@ -1225,7 +1236,13 @@ private handle_lines(w: *ShimWriter, m: usize, passed: bool, held: bool, listed:
     if listed
         put(w, s"\nprivate given_all_$m[E](s: []&mirror_$m) -> []E\n    if const E::Kind == Kind.Ref\n        s\n    else\n        var b: Buf[E] = buf()\n        for r in s do b.push(given_$m(r))\n        b.into_view()\n")
         put(w, s"\nprivate given_reading_$m[E](s: []&mirror_$m) -> []const E = given_all_$m[E](s)\n")
+    if optional then put(w, some_helper(w, m))
     w.passing.push(MirrorLines(m, helpers, w.line - 1))
+
+// The helper making the option of a handle's share, as an option of a handle a binding passes is
+// converted, the option the Sysl parameter asks for: `None`, or the share given as the handle by
+// itself would be, its counted reference, a pointer to its value or its value.
+private some_helper(w: *ShimWriter, m: usize) -> string = s"\nprivate given_some_$m[E](o: Option[${reference_type(w, m)}]) -> Option[E]\n    if const E::Kind == Kind.Ref\n        o\n    else\n        o match\n            Some(r) -> Some(given_$m[E](r))\n            None -> None\n"
 
 // What a `shared` handle's object is to Sysl: the same two words as any handle's, the first always
 // pointing at a cell of its own, made with the object and freed only by its finalizer, which holds
@@ -1237,7 +1254,7 @@ private handle_lines(w: *ShimWriter, m: usize, passed: bool, held: bool, listed:
 // program; a handle's owner is never checked. A shared handle goes into Sysl as its `&sync` reference,
 // a copy of its value, or, as a binding's own parameter or the receiver of its method, a pointer to the
 // value, which the share the call took keeps alive until it returns.
-private shared_handle_lines(w: *ShimWriter, m: usize, passed: bool, listed: bool)
+private shared_handle_lines(w: *ShimWriter, m: usize, passed: bool, listed: bool, optional: bool)
     val start = w.line + 1
     val name = w.mirrors[m].name
     put(w, s"\n// The shared handle `$name`'s object.\nprivate struct Slot_$m\n    word: *u8\n    owner: u64\n")
@@ -1256,6 +1273,7 @@ private shared_handle_lines(w: *ShimWriter, m: usize, passed: bool, listed: bool
     if listed
         put(w, s"\nprivate given_all_$m[E](s: []&sync mirror_$m) -> []E\n    if const E::Kind == Kind.Ref\n        s\n    else\n        var b: Buf[E] = buf()\n        for r in s do b.push(given_$m(r))\n        b.into_view()\n")
         put(w, s"\nprivate given_reading_$m[E](s: []&sync mirror_$m) -> []const E = given_all_$m[E](s)\n")
+    if optional then put(w, some_helper(w, m))
     w.passing.push(MirrorLines(m, helpers, w.line - 1))
 
 // The Sysl type a value of `c`'s type is converted to. A collection goes into Sysl as a slice, and an
@@ -1357,6 +1375,13 @@ private handle_elements(c: &Crossing) -> Option[&Crossing] = c.form match
     Elements(element, _) -> if element.form is Handle(_) then Some(element) else None
     _ -> None
 
+// The handle's crossing where `c` is an option of one, which goes into Sysl as an option of the share
+// of its Sysl value.
+private handle_option(c: &Crossing) -> Option[&Crossing]
+    if !(c.form is OptionForm(_)) then return None
+    val e = payload(c, "Some")
+    if e.form is Handle(_) then Some(e) else None
+
 // Whether a value of `c`'s type holds a handle, so that its conversion out of Sysl takes whatever
 // Sysl type it is called with: a value or a counted reference, which a type with a destructor can
 // only be.
@@ -1433,6 +1458,9 @@ private in_function(w: *ShimWriter, k: usize)
     if c.form is Elements(element, vector)
         in_elements(w, k, c, element, vector)
         return
+    if handle_option(c) is Some(e)
+        in_handle_option(w, k, c, e)
+        return
     val mirrored = c.form is Mirror(_, _, _, _, _)
     put(w, "\n")
     val start = w.line
@@ -1490,6 +1518,25 @@ private in_function(w: *ShimWriter, k: usize)
     for s in sequences
         put(w, s"\nprivate $s[C, E](b: Buf[E]) -> C\n    if const C::Kind == Kind.Slice\n        b.into_view()\n    else\n        b\n")
     mirror_lines(w, c, start)
+
+// The conversion into Sysl of the `k`th data type, `c`, an option of the handle `e`: `None`, or the
+// share of the handle's Sysl value, the handle checked as one passed by itself is. The binding's call
+// makes it the option its Sysl parameter asks for (`given_some_`).
+private in_handle_option(w: *ShimWriter, k: usize, c: &Crossing, e: &Crossing)
+    val m = handle_index(w, e)
+    val reference = reference_type(w, m)
+    put(w, s"\n// ${type_name(c.ty)} into Sysl.\nprivate in_$k(ctx: *Context, p: *u8, ds: **u8) -> Option[$reference]\n")
+    var held = "p"
+    if c.form is OptionForm(true)
+        put(w, "    if p == null then return None\n")
+    else
+        var some = 0usize
+        for t in 0..<c.variants.len()
+            if c.variants[t].name == "Some" then some = t
+        put(w, s"    if descriptor_of(p).tag != ${some}usize then return None\n")
+        put(w, s"    val q: **u8 = ptr_cast(usize(p) + ${payload_field(c).offset.unwrap()}usize)\n")
+        held = "q[0]"
+    put(w, "    Some(" + (if is_shared(w, m) then s"take_$m(ctx, $held)" else reference_of(w, m, s"held_$m(ctx, $held)")) + ")\n")
 
 // Whether `items` holds `m`.
 private has_mirror(items: Buf[usize], m: usize) -> bool
@@ -2085,13 +2132,17 @@ private once(rendered: string, more: string) -> string = if rendered.contains(mo
 // Sysl's words for a collection of handles whose slice is not the one the Sysl parameter takes,
 // `function 'avin.shims.given_all_0' should return []&A, but its body yields []&B`, said of the
 // collection, or whose slice is not what the parameter takes at all; any other message as it is.
+// An option of handles is said the same way, by its own words.
 private listed_message(message: string) -> string
-    if message.starts_with("cannot infer the type argument 'E' of 'avin.shims.given_") then return "a collection of handles goes into Sysl as a slice, which the Sysl parameter does not take"
+    val optional = message.contains("'avin.shims.given_some_")
+    if message.starts_with("cannot infer the type argument 'E' of 'avin.shims.given_")
+        return if optional then "an option of a handle goes into Sysl as an `Option`, which the Sysl parameter does not take" else "a collection of handles goes into Sysl as a slice, which the Sysl parameter does not take"
     if !message.starts_with("function 'avin.shims.given_") then return message
     val halves = message.split("' should return ")
     if halves.len != 2 then return message
     val types = halves[1].split(", but its body yields ")
     if types.len != 2 then return message
+    if optional then return s"the option goes in as `${types[1]}`, and the parameter takes `${types[0]}`"
     s"the collection's handles go in as a `${types[1]}`, and the parameter takes a `${types[0]}`"
 
 // Sysl's diagnostic `message`, or when it says that no overload of a conversion out of Sysl takes the
