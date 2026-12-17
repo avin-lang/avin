@@ -17,6 +17,10 @@ enum Token
     /** A name and a quoted literal with nothing between them: `s"total: $n"`. */
     Interpolated
     CharQuoted
+    /** A string, character or text-block literal whose closing quote never came. Its error is
+     * reported where it opens; the token stands in for the value so nothing else is reported missing,
+     * and a closing bracket due straight after it is taken as read, since the literal swallowed it. */
+    Unclosed
     Symbol
     AddOp
     MultiplyOp
@@ -116,10 +120,17 @@ private operand_token(t: Spanned[Token], text: []const u8) -> bool
         Word ->
             val w = from_utf8_unchecked(text[t.span.start..<t.span.end])
             !is_keyword(w) || w == "self" || w == "super" || w == "true" || w == "false"
-        Number | RealNumber | Quoted | Interpolated | CharQuoted -> true
+        Number | RealNumber | Quoted | Interpolated | CharQuoted | Unclosed -> true
         _ -> false
 
 private layout_token(t: Spanned[Token]) -> bool = t.value == Newline || t.value == Indent || t.value == Dedent
+
+/** Whether the last of the first `end` tokens that is not layout is a literal left unclosed, which
+ * took with it any closing bracket due after it. */
+unclosed_before(toks: Tokens[Token], end: usize) -> bool
+    var i = end
+    while i > 0 && layout_token(toks.items[i - 1]) do i -= 1
+    i > 0 && toks.items[i - 1].value == Unclosed
 
 private closer_token(t: Spanned[Token], text: []const u8) -> bool
     if layout_token(t) || t.span.end != t.span.start + 1 then return false
@@ -262,6 +273,70 @@ struct BlockText
     parts: Buf[string]
     holes: Buf[Span]
 
+/** The error of a text block with no closing `"""` after it, at its opening. */
+unterminated_text_block(opening: Span) -> Diagnostic =
+    error(opening, "unterminated text block").with_note("a text block ends at the next `\"\"\"`, and there is none after this one, so it runs to the end of the file")
+
+// The error of a one-line literal whose closing quote is not on its line, at its opening.
+private unterminated_literal(opening: Span, what: string) -> Diagnostic
+    val char_note = "a character literal is one character between two `'` on the same line"
+    val string_note = "a string literal ends with `\"` on the same line; a text block, which spans lines, is written between `\"\"\"` and `\"\"\"`"
+    error(opening, "unterminated " + what).with_note(if what == "character literal" then char_note else string_note)
+
+// The offset of the line break ending the line that `at` is on, or `limit` where the text ends
+// before one.
+private line_end_from(text: []const u8, at: usize, limit: usize) -> usize
+    var i = at
+    while i < limit && text[i] != u8('\n') do i += 1
+    i
+
+// Where an interpolated literal opening at `quote` ends. Its text ends on the line it is on, while a
+// `${…}` hole may run on over lines, and a string or character literal inside a hole ends on its own
+// line. `closed` says whether the closing quote came; `end` is just past it, or where the text ran
+// out: a line break or the end. `opening` is the quote of what was left open, the literal's own or
+// one inside a hole (`inner`).
+private struct LiteralScan
+    closed: bool
+    end: usize
+    opening: usize
+    inner: bool
+
+private scan_interpolated(text: []const u8, quote: usize, limit: usize, decode: bool) -> LiteralScan
+    var i = quote + 1
+    loop
+        if i >= limit || text[i] == u8('\n') then return LiteralScan(false, i, quote, false)
+        val c = text[i]
+        val next = if i + 1 < limit then text[i + 1] else u8('\n')
+        if c == u8('"') then return LiteralScan(true, i + 1, quote, false)
+        if c == u8('\\')
+            i += if next != u8('\n') && (decode || next == u8('"') || next == u8('\\')) then 2 else 1
+        elif c == u8('$') && (next == u8('$') || next == u8('"'))
+            i += 2
+        elif c == u8('$') && next == u8('{')
+            i += 2
+            var depth = 1usize
+            while depth > 0
+                if i >= limit then return LiteralScan(false, i, quote, false)
+                val b = text[i]
+                i += 1
+                if b == u8('{') then depth += 1
+                elif b == u8('}') then depth -= 1
+                elif b == u8('"') || b == u8('\'')
+                    val inner = i - 1
+                    loop
+                        if i >= limit || text[i] == u8('\n') then return LiteralScan(false, i, inner, true)
+                        val q = text[i]
+                        i += 1
+                        if q == u8('\\') && i < limit && text[i] != u8('\n') then i += 1
+                        elif q == b then break
+        else i += 1
+
+// The offset of the start of the line that `at` is on, no earlier than `limit`.
+private line_start_from(text: []const u8, at: usize, limit: usize) -> usize
+    var i = at
+    while i > limit && text[i - 1] != u8('\n') do i -= 1
+    i
+
 /** Whether the cursor is on `"""`, which opens a text block after any prefix and ends one. */
 opens_text_block(s: *Scanner) -> bool =
     s.peek() == Some(u8('"')) && s.peek_at(1) == Some(u8('"')) && s.peek_at(2) == Some(u8('"'))
@@ -315,7 +390,7 @@ read_text_block(s: *Scanner, decode: bool, holes: bool) -> Result[BlockText, Dia
     var failure: Option[LitError] = None
     skip_block_indent(s, strip)
     loop
-        if s.at_end() then return Err(error(opening, "unterminated text block"))
+        if s.at_end() then return Err(unterminated_text_block(opening))
         if opens_text_block(s)
             s.skip(3)
             break
@@ -354,7 +429,7 @@ read_text_block(s: *Scanner, decode: bool, holes: bool) -> Result[BlockText, Dia
         elif holes && c == u8('$') && s.peek_at(1) == Some(u8('{'))
             s.skip(2)
             val from = s.offset
-            if skip_raw_hole(s, start).is_err() then return Err(error(opening, "unterminated text block"))
+            if skip_raw_hole(s, start).is_err() then return Err(unterminated_text_block(opening))
             spans.push(Span(from, s.offset - 1))
             chunks.push(chunk.finish())
             parts.push(part.finish())
@@ -364,7 +439,7 @@ read_text_block(s: *Scanner, decode: bool, holes: bool) -> Result[BlockText, Dia
             s.bump()
             read_name(s) match
                 Some(at) -> spans.push(at)
-                None -> return Err(error(opening, "unterminated text block"))
+                None -> return Err(unterminated_text_block(opening))
             chunks.push(chunk.finish())
             parts.push(part.finish())
             chunk = str_builder()
@@ -394,7 +469,7 @@ read_text_block(s: *Scanner, decode: bool, holes: bool) -> Result[BlockText, Dia
                 Some(ch) ->
                     chunk.push_char(ch)
                     part.push_char(ch)
-                None -> return Err(error(opening, "unterminated text block"))
+                None -> return Err(unterminated_text_block(opening))
     failure match
         Some(e) -> return Err(error(where(e), e.to_string()))
         None -> ()
@@ -416,7 +491,7 @@ private block_strip(s: *Scanner, decode: bool, holes: bool, opening: Span) -> Re
     loop
         // An unterminated block leaves the cursor at the end, so nothing after the opening is read as
         // code.
-        if s.at_end() then return Err(error(opening, "unterminated text block"))
+        if s.at_end() then return Err(unterminated_text_block(opening))
         if opens_text_block(s)
             val strip = least match
                 Some(n) -> if n < indent then n else indent
@@ -447,7 +522,7 @@ private block_strip(s: *Scanner, decode: bool, holes: bool, opening: Span) -> Re
             s.skip(2)
         elif holes && c == u8('$') && next == Some(u8('{'))
             s.skip(2)
-            if skip_raw_hole(s, opening.start).is_err() then return Err(error(opening, "unterminated text block"))
+            if skip_raw_hole(s, opening.start).is_err() then return Err(unterminated_text_block(opening))
         else
             s.bump()
 end block_strip
@@ -497,6 +572,8 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
     // where that is less: what a block indented under the line is deeper than.
     var line_column: usize = 0
     var bracket_columns: Buf[usize] = buf()
+    // Where each open bracket is.
+    var bracket_offsets: Buf[usize] = buf()
     var argument_blocks: Buf[usize] = buf()
     var closing_commas: Buf[usize] = buf()
     var head = lines
@@ -545,6 +622,8 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
             continue
         val start = s.mark()
         val c = s.peek().unwrap()
+        // The start of the line of a literal left unclosed at the line's end, read below.
+        var unclosed_line: Option[usize] = None
         if at_name_start(&s)
             read_name(&s)
             val word = from_utf8_unchecked(text[start..<s.mark()])
@@ -553,12 +632,42 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
             if opens_text_block(&s)
                 // A block in error is still a token, so the expression it stands in is not reported
                 // as missing as well.
-                if read_text_block(&s, word == "s" || word == "f", true) is Err(d) then rep.add(d)
-                out.push(Interpolated, s.span_from(start))
+                if read_text_block(&s, word == "s" || word == "f", true) is Err(d)
+                    rep.add(d)
+                    out.push(if s.at_end() then Unclosed else Interpolated, s.span_from(start))
+                else out.push(Interpolated, s.span_from(start))
             elif s.peek() == Some(u8('"'))
-                read_interpolated_literal(&s, word) match
-                    Ok(_) -> out.push(Interpolated, s.span_from(start))
-                    Err(e) -> rep.add(error(where(e), e.to_string()))
+                // The literal's text ends on its line, so it is read no further than the closing
+                // quote found there.
+                val quote = s.mark()
+                val what = if word == "raw" then "raw string literal" else "interpolated string literal"
+                val scan = scan_interpolated(text, quote, range.end, word == "s" || word == "f")
+                if scan.closed
+                    var lit = scanner(text[0..<scan.end])
+                    lit.reset(quote)
+                    val read = read_interpolated_literal(&lit, word)
+                    s.reset(lit.mark())
+                    read match
+                        Ok(_) -> out.push(Interpolated, s.span_from(start))
+                        Err(Unterminated(_)) ->
+                            rep.add(unterminated_literal(Span(start, quote + 1), what))
+                            s.reset(scan.end)
+                            out.push(Unclosed, s.span_from(start))
+                            unclosed_line = Some(line_start_from(text, start, range.start))
+                        Err(e) -> rep.add(error(where(e), e.to_string()))
+                else
+                    // A literal left open inside a hole on the literal's own line is the mistake, and
+                    // is shown where it opens. Where a hole ran on over lines before the text gave
+                    // out, the literal's own closing quote is the likelier thing missing. Either way
+                    // the literal ends with its first line, and the next line is read as code.
+                    val eol = line_end_from(text, quote, range.end)
+                    if scan.inner && scan.end <= eol
+                        val inner = if text[scan.opening] == u8('\'') then "character literal" else "string literal"
+                        rep.add(unterminated_literal(Span(scan.opening, scan.opening + 1), inner))
+                    else rep.add(unterminated_literal(Span(start, quote + 1), what))
+                    s.reset(eol)
+                    out.push(Unclosed, s.span_from(start))
+                    unclosed_line = Some(line_start_from(text, start, range.start))
             elif word == "match" && after_end > 0 && out.len() == after_end
                 // `end match` closes a match: the label is a name, and it opens nothing.
                 out.push(Word, s.span_from(start))
@@ -581,15 +690,48 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
                 Ok(floating) -> out.push(if floating then RealNumber else Number, s.span_from(start))
                 Err(e) -> rep.add(error(where(e), e.to_string()))
         elif c == u8('\'')
-            read_char_literal(&s, c) match
+            // Read within its line, which is where it has to end.
+            val eol = line_end_from(text, start, range.end)
+            var line = scanner(text[0..<eol])
+            line.reset(start)
+            val read = read_char_literal(&line, c)
+            s.reset(line.mark())
+            read match
                 Ok(_) -> out.push(CharQuoted, s.span_from(start))
+                Err(Unterminated(_)) ->
+                    // More than one character before a closing quote on the line is a literal
+                    // holding too many; with no closing quote after it, the literal is unterminated.
+                    var close = s.mark()
+                    while close < eol && text[close] != c do close += 1
+                    if s.mark() < eol && close < eol
+                        rep.add(error(Span(start, close + 1), "a character literal holds one character; text of any length is a string, written between `\"`"))
+                        s.reset(close + 1)
+                        out.push(CharQuoted, s.span_from(start))
+                    else
+                        rep.add(unterminated_literal(Span(start, start + 1), "character literal"))
+                        s.reset(eol)
+                        out.push(Unclosed, s.span_from(start))
+                        unclosed_line = Some(line_start_from(text, start, range.start))
                 Err(e) -> rep.add(error(where(e), e.to_string()))
         elif opens_text_block(&s)
-            if read_text_block(&s, true, false) is Err(d) then rep.add(d)
-            out.push(Quoted, s.span_from(start))
+            if read_text_block(&s, true, false) is Err(d)
+                rep.add(d)
+                out.push(if s.at_end() then Unclosed else Quoted, s.span_from(start))
+            else out.push(Quoted, s.span_from(start))
         elif c == u8('"')
-            read_quoted(&s, c) match
+            // Read within its line, which is where it has to end.
+            val eol = line_end_from(text, start, range.end)
+            var line = scanner(text[0..<eol])
+            line.reset(start)
+            val read = read_quoted(&line, c)
+            s.reset(line.mark())
+            read match
                 Ok(_) -> out.push(Quoted, s.span_from(start))
+                Err(Unterminated(_)) ->
+                    rep.add(unterminated_literal(Span(start, start + 1), "string literal"))
+                    s.reset(eol)
+                    out.push(Unclosed, s.span_from(start))
+                    unclosed_line = Some(line_start_from(text, start, range.start))
                 Err(e) -> rep.add(error(where(e), e.to_string()))
         elif c >= 0x80
             // A character above ASCII that does not begin a name is no token at all: it is reported
@@ -601,6 +743,7 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
             if c == u8('(') || c == u8('[') || c == u8('{')
                 brackets.push(c)
                 bracket_columns.push(line_column)
+                bracket_offsets.push(start)
                 lay.open_bracket()
             if c == u8(')') || c == u8(']') || c == u8('}')
                 val want = if c == u8(')') then u8('(') elif c == u8(']') then u8('[') else u8('{')
@@ -609,6 +752,7 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
                 else
                     val opener = brackets.pop().unwrap()
                     val opened = bracket_columns.pop().unwrap()
+                    bracket_offsets.pop()
                     if opened < line_column then line_column = opened
                     if opener != want then rep.add(error(s.span_from(start), "mismatched closing delimiter"))
                 val closed = lay.close_bracket()
@@ -641,8 +785,21 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
                         for i in 0..<closed do out.push(Dedent, Span(span.start, span.start))
                         closing_commas.push(span.start)
             out.push(operator_token(word), span)
+        if unclosed_line is Some(line_start)
+            // A literal left open at its line's end most likely holds the closing brackets that
+            // were meant to follow it, so they close with it: those opened on its line, and those
+            // whose lines it continues, back to the nearest block opened inside brackets, whose
+            // lines are its own. The next line is read as a line of its own.
+            while bracket_offsets.len() > 0 && (bracket_offsets[bracket_offsets.len() - 1] >= line_start || !lay.significant())
+                brackets.pop()
+                bracket_offsets.pop()
+                val opened = bracket_columns.pop().unwrap()
+                if opened < line_column then line_column = opened
+                val closed = lay.close_bracket()
+                for i in 0..<closed do out.push(Dedent, s.here())
     val at = s.here()
-    if brackets.len() > 0 then rep.add(error(at, "unclosed delimiter"))
+    // Brackets left open by a literal that ran on to the end are part of that one mistake.
+    if brackets.len() > 0 && !unclosed_before(out, out.len()) then rep.add(error(at, "unclosed delimiter"))
     val closed = lay.finish()
     for i in 0..<closed do out.push(Dedent, at)
     Lexed(out, rep, argument_blocks, closing_commas)

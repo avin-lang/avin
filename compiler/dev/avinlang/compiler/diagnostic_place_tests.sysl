@@ -299,3 +299,86 @@ no_body_at_end_of_file()
 no_body_method_then_class_statement()
     val rendered = checked_diagnostics("class C()\n  m(x: int)\n  println(\"x\")\n\nmain() = println(C())\n")
     assert_one(rendered, "error: `m` has no body; only an abstract class may leave a method without one\n")
+
+// ---- a literal left unclosed ----
+
+private string_note() -> string = "a string literal ends with `\"` on the same line; a text block, which spans lines, is written between `\"\"\"` and `\"\"\"`"
+
+/** `shown`, with the note under it, for a line number of one digit. */
+private shown_noted(message: string, line: usize, column: usize, text: string, carets: string, note: string) -> string =
+    shown(message, line, column, text, carets) + "  |\n  = note: " + note + "\n"
+
+@test("a string with no closing quote is one error at its opening quote, with a note, and the call around it closes")
+unterminated_string_is_one_error()
+    val src = "main()\n  println(\"Hello, world!)\n"
+    val want = shown_noted("unterminated string literal", 2, 11, "  println(\"Hello, world!)", "^", string_note())
+    assert_eq(parsed_diagnostics(src), want)
+    assert_eq(checked_diagnostics(src), want)
+    // The whole text, as `avin check` prints it.
+    assert_eq(want, "error: unterminated string literal\n --> test.avin:2:11\n  |\n2 |   println(\"Hello, world!)\n  |           ^\n  |\n  = note: a string literal ends with `\"` on the same line; a text block, which spans lines, is written between `\"\"\"` and `\"\"\"`\n")
+
+@test("each kind of literal left unclosed is named, at its opening")
+unterminated_literal_kinds()
+    assert_eq(parsed_diagnostics("main()\n  val b = s\"total: $b\n"), shown_noted("unterminated interpolated string literal", 2, 11, "  val b = s\"total: $b", "^^", string_note()))
+    assert_eq(parsed_diagnostics("main()\n  val b = f\"${1}%5d\n"), shown_noted("unterminated interpolated string literal", 2, 11, "  val b = f\"${1}%5d", "^^", string_note()))
+    assert_eq(parsed_diagnostics("main()\n  val c = raw\"C:\\dir\n"), shown_noted("unterminated raw string literal", 2, 11, "  val c = raw\"C:\\dir", "^^^^", string_note()))
+    assert_eq(parsed_diagnostics("main()\n  val c = json\"{\n"), shown_noted("unterminated interpolated string literal", 2, 11, "  val c = json\"{", "^^^^^", string_note()))
+    assert_eq(parsed_diagnostics("main()\n  val d = 'x\n"), shown_noted("unterminated character literal", 2, 11, "  val d = 'x", "^", "a character literal is one character between two `'` on the same line"))
+    assert_eq(parsed_diagnostics("main()\n  val d = '\n"), shown_noted("unterminated character literal", 2, 11, "  val d = '", "^", "a character literal is one character between two `'` on the same line"))
+    val block = "a text block ends at the next `\"\"\"`, and there is none after this one, so it runs to the end of the file"
+    assert_eq(parsed_diagnostics("main()\n  val t = \"\"\"\n    one\n  val u = 1 2\n"), shown_noted("unterminated text block", 2, 11, "  val t = \"\"\"", "^^^", block))
+    assert_eq(parsed_diagnostics("main()\n  println(s\"\"\"\n    ${1}\n"), shown_noted("unterminated text block", 2, 12, "  println(s\"\"\"", "^^^", block))
+
+@test("a string left unclosed inside a hole is shown at its own quote; a hole that runs on over lines shows the literal's")
+unterminated_string_in_a_hole()
+    assert_eq(parsed_diagnostics("main()\n  val h = s\"in: ${ \"x }\n"), shown_noted("unterminated string literal", 2, 20, "  val h = s\"in: ${ \"x }", "^", string_note()))
+    assert_eq(parsed_diagnostics("main()\n  val h = s\"in: ${ 'x }\n"), shown_noted("unterminated character literal", 2, 20, "  val h = s\"in: ${ 'x }", "^", "a character literal is one character between two `'` on the same line"))
+    val over = parsed_diagnostics("main()\n  println(s\"in: ${ \"x }\")\n  val e = 1\n  val f = \"two\n")
+    assert_has(over, 2, shown_noted("unterminated interpolated string literal", 2, 11, "  println(s\"in: ${ \"x }\")", "^^", string_note()))
+    assert(over.contains(shown_noted("unterminated string literal", 4, 11, "  val f = \"two", "^", string_note())), over)
+    // A hole may run on over lines, and its literal is read whole.
+    assert_eq(parsed_diagnostics("main()\n  println(s\"a ${\n    1 + 2} b\")\n"), "")
+
+@test("an escaped quote at a line's end closes nothing, and the string is unterminated")
+unterminated_after_escaped_quote()
+    assert_eq(parsed_diagnostics("main()\n  println(\"abc\\\")\n  println(1)\n"), shown_noted("unterminated string literal", 2, 11, "  println(\"abc\\\")", "^", string_note()))
+    assert_eq(parsed_diagnostics("main()\n  println(\"abc\\\\\")\n"), "")
+
+@test("a string left unclosed at the end of a file with no line break after it is one error")
+unterminated_string_at_end_of_file()
+    assert_eq(parsed_diagnostics("main()\n  println(\"last"), shown_noted("unterminated string literal", 2, 11, "  println(\"last", "^", string_note()))
+    assert_eq(parsed_diagnostics("main()\n  println(\""), shown_noted("unterminated string literal", 2, 11, "  println(\"", "^", string_note()))
+    assert_eq(parsed_diagnostics("main()\n  val c = 'a"), shown_noted("unterminated character literal", 2, 11, "  val c = 'a", "^", "a character literal is one character between two `'` on the same line"))
+
+@test("two strings left unclosed on two lines are two errors, and a separate mistake after them is still reported")
+two_unterminated_strings()
+    val two = parsed_diagnostics("main()\n  println(\"one\n  println(\"two\n")
+    assert_has(two, 2, shown_noted("unterminated string literal", 2, 11, "  println(\"one", "^", string_note()))
+    assert(two.contains(shown_noted("unterminated string literal", 3, 11, "  println(\"two", "^", string_note())), two)
+    val later = parsed_diagnostics("main()\n  println(\"one\n  val n = 1 2\n  println(n)\n")
+    assert_has(later, 2, shown_noted("unterminated string literal", 2, 11, "  println(\"one", "^", string_note()))
+    assert(later.contains(shown("expected a new line between block items", 3, 13, "  val n = 1 2", "^")), later)
+
+@test("the brackets a string left unclosed swallowed close with it, those of its line and the lines it continues")
+unterminated_string_closes_its_brackets()
+    val nested = parsed_diagnostics("main()\n  println(f(g(\"a, 3)\n  println(2)\n")
+    assert_eq(nested, shown_noted("unterminated string literal", 2, 15, "  println(f(g(\"a, 3)", "^", string_note()))
+    assert_eq(parsed_diagnostics("main()\n  val xs = [1, \"two]\n  println(xs)\n"), shown_noted("unterminated string literal", 2, 16, "  val xs = [1, \"two]", "^", string_note()))
+    assert_eq(parsed_diagnostics("main()\n  println(1,\n    \"two)\n  println(3)\n"), shown_noted("unterminated string literal", 3, 5, "    \"two)", "^", string_note()))
+    // A block opened inside brackets keeps its own lines: the call around it still closes below.
+    assert_eq(parsed_diagnostics("main()\n  [1].foreach(x ->\n    println(\"bad)\n    println(x)\n  )\n"), shown_noted("unterminated string literal", 3, 13, "    println(\"bad)", "^", string_note()))
+
+@test("a line that opens with a string left unclosed, outside any declaration, is one error")
+unterminated_string_at_top_level()
+    val rendered = parsed_diagnostics("main()\n  println(\"a\nb\")\n")
+    assert_has(rendered, 2, shown_noted("unterminated string literal", 2, 11, "  println(\"a", "^", string_note()))
+    assert(rendered.contains(shown_noted("unterminated interpolated string literal", 3, 1, "b\")", "^^", string_note())), rendered)
+
+@test("a character literal holding more than one character is one error over the whole literal")
+character_literal_too_long()
+    assert_eq(parsed_diagnostics("main()\n  val c = 'ab'\n  println(c)\n"), shown("a character literal holds one character; text of any length is a string, written between `\"`", 2, 11, "  val c = 'ab'", "^^^^"))
+
+@test("text blocks, strings with escaped quotes and holes over lines are unaffected")
+closed_literals_unaffected()
+    val src = "main()\n  val t = \"\"\"\n    one \"quoted\" \"\" two\n      three\n    \"\"\"\n  val u = s\"\"\"\n    ${t.charCount} $$ \\\"\n    \"\"\"\n  println(t + u + \"a\\\"b\" + raw\"c\\\"d\" + s\"${\"}\"}\")\n  println('x')\n"
+    assert_eq(checked_diagnostics(src), "")
