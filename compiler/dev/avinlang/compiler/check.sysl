@@ -6155,17 +6155,22 @@ private declare_globals(c: *Checker, unit: usize)
             _ -> ()
 
 // A companion's `apply` overloads the constructor its name has in call position, so it cannot take
-// the same parameter types: no call could choose between them. Two are the same as two overloads of
-// a function are, each accepting the other's parameter types.
+// the same parameter types where both are callable: no call could choose between them. Two are the
+// same as two overloads of a function are, each accepting the other's parameter types. A private
+// constructor leaves no such call: outside its module only the `apply` is callable, and inside it
+// `Name(…)` is the constructor and `Name.apply(…)` the `apply` (see `object_applies`).
 private check_apply_overloads(c: *Checker, o: usize)
     val k = c.classes[o]
     if !k.decl.object then return
+    if k.companion is Some(cls) && c.classes[cls].decl.private_constructor then return
     val made = made_by(c, o) match
         Some(m) -> m
         None -> return
+    val generic = if k.companion is Some(cls) && c.classes[cls].decl.type_params.len() > 0 then "[…]" else ""
+    val remedy = if k.companion is Some(_) then s"make the constructor private, `class ${k.name}$generic private (…)`, so that `${k.name}(arguments)` is the constructor in ${module_label(k.module_name)} and `apply` outside it" else s"give `apply` other parameter types, or declare `${k.name}` as a class with a private constructor"
     for m in k.methods
         if c.symbols[m].decl.name == "apply" && clashes(c, made, m)
-            c.note(k.unit, c.symbols[m].decl.name_span, s"`apply` takes the same parameter types as ${made.what}, which `${k.name}(arguments)` also calls, so no call could choose between them")
+            c.note(k.unit, c.symbols[m].decl.name_span, s"`apply` takes the same parameter types as ${made.what}, which `${k.name}(arguments)` also calls, so no call could choose between them; $remedy")
 
 // A method declared without a parameter list is the only method of its name a class, trait or data
 // type has: `x.name` calls it, so there is no call left to choose another overload with. Each of
@@ -6266,9 +6271,13 @@ private clashes(c: *Checker, made: MadeBy, m: usize) -> bool
     accepts(c, own, f.type_owner, f.type_params.len(), made.params) && accepts(c, made.params, made.owner, made.count, own)
 
 /** The `apply` methods of object `o` a call by its name may choose: those the code being checked may
- * call, less any refused for taking its constructor's parameter types. */
+ * call, less any taking its constructor's parameter types. Such an `apply` is refused beside a
+ * public constructor; beside a private one it is left to `Name.apply(…)` inside the class's module,
+ * where `Name(…)` is the constructor, and is the one `Name(…)` calls outside it, where the
+ * constructor is not callable. */
 private object_applies(c: *Checker, o: usize) -> Buf[usize]
     val ms = methods_named(c, o, "apply")
+    if c.classes[o].companion is Some(cls) && constructor_hidden(c, cls) then return ms
     val made = made_by(c, o) match
         Some(m) -> m
         None -> return ms

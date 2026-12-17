@@ -728,8 +728,10 @@ class Savings(owner: string, balance: int, rate: real): Account(owner, balance),
   constructor of `File` is private to module `files`". The type itself stays public: other modules
   name it, hold its values, call its methods and match on it with a type pattern or an extractor.
   The module hands instances out through functions or the companion's `apply`, which the class's
-  name then calls from outside. A private constructor's parameters are the module's alone, so they
-  may be of private types, and `avin doc` shows the class as `class File private (…)`.
+  name then calls from outside, even an `apply` taking the constructor's own parameter types (a
+  smart constructor, as "A companion's `apply`" below describes). A private constructor's
+  parameters are the module's alone, so they may be of private types, and `avin doc` shows the
+  class as `class File private (…)`.
 - **Class parameters are fields.** A plain parameter (`owner`) is a private, immutable field: the
   class's module can read it, and nothing outside can. `val` makes it a public read-only field
   and `var` a public mutable one (`balance` above); `private var` keeps a mutable one private.
@@ -1689,9 +1691,25 @@ the constructor's parameter type is the more specific.
 
 - **Type arguments** written at the call, `Future[int](…)`, are the chosen candidate's own: the
   class's or the data type's type parameters for the constructor, the method's for an `apply`.
-- **Same parameter types.** An `apply` taking the same parameter types as the constructor, up to the
-  names of type parameters, is refused where it is declared, since no call could choose between
-  them; whether a parameter is by-name does not tell two apart.
+- **Same parameter types.** An `apply` taking the same parameter types as a public constructor or a
+  variant, up to the names of type parameters, is refused where it is declared, since no call could
+  choose between them; whether a parameter is by-name does not tell two apart. Beside a **private**
+  constructor it is allowed, and is the smart constructor: outside the class's module the
+  constructor is not callable, so `Name(…)` calls that `apply`; inside the module, the class and its
+  companion included, `Name(…)` is the constructor and `Name.apply(…)` the `apply`. The name used as
+  a function value follows the call.
+
+```text
+class Rational private (val n: int, val d: int)
+
+object Rational
+  apply(n: int, d: int) -> Rational =
+    val g = gcd(n.abs, d.abs)
+    Rational(n / g, d / g) // the constructor: this is the class's module
+
+main()
+  val half = Rational(2, 4) // in another module, the `apply`: 1/2
+```
 - **No constructor of the name.** Where the name has no constructor in call position (a data type
   with no variant of its name, such as `List`, or an abstract class), `Name(…)` calls the
   companion's `apply` alone. The library gives `List`, `Set` and `Map` one taking their elements:
