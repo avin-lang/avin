@@ -17795,8 +17795,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   error instead, for reals and for integer narrowing alike.
 - Settled on the user's delegation 2026-12-17 (branch `real-exponent`; the ±16 bound chosen by the
   director): **a `real`'s text takes an exponent outside a range.** `toString`, `println`,
-  interpolation, `debug` and the REPL's echo keep the shortest round-trip digits, written out in full while the decimal exponent is at least
-  -4 and below 16 (`0.0001`, `9999999999999998`), and otherwise as one digit, any further digits
+  interpolation, `debug` and the REPL's echo keep the shortest round-trip digits, written out in
+  full while the decimal exponent is at least -4 and below 16 (`0.0001`, `9999999999999998`), and otherwise as one digit, any further digits
   after a point, `e` and the exponent: `1e16`, `1e-5`, `6.02e23`, `2.220446049250313e-16`,
   `1.7976931348623157e308`, `5e-324`. A whole mantissa has no point (`1e300`, not `1.0e300`), as a
   whole real is written without one (`3.0` prints `3`); a negative exponent is `e-16` and a
