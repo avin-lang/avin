@@ -3,21 +3,29 @@ module avin.collections.mutable
 import avin.{Map as ImmutableMap, Set as ImmutableSet}
 
 // A mutable map from keys to values, each key present at most once, found by its hash and compared
-// with `==`. `m(key) = value` binds a key and `remove` unbinds one, in place. The entries sit in an
-// open-addressed table, probed linearly from the slot the key's spread hash picks, and the table
-// doubles before it is two thirds full; a removal moves later entries of the same run back, so no
-// slot is ever marked deleted. Iteration visits the entries in table order, which depends on the
-// keys' hashes and the order of the updates, not on any order the program can rely on. A map is the
-// function `(K) -> V` from its keys to their values, its `apply`.
+// with `==`. `m(key) = value` binds a key and `remove` unbinds one, in place. Iteration, display and
+// every method that visits the entries go in insertion order: a new key goes after every key already
+// there, binding a key that is there keeps its place, and a key removed and bound again goes last. A
+// map is the function `(K) -> V` from its keys to their values, its `apply`.
+//
+// The entries sit in insertion order in three parallel arrays, and an open-addressed index of
+// positions in them, probed linearly from the slot the key's spread hash picks, finds a key. The
+// index has room for half as many entries again as the arrays, so it is never more than two thirds
+// full; a removal leaves its entry empty and moves later index slots of the same run back, so no
+// index slot is ever marked deleted. When the arrays are full they are rebuilt with the empty entries
+// left out, at the size the entries that remain need.
 class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
-  // The table has `mask + 1` slots, a power of two, and slot `i` holds an entry when `hashes(i)` is
-  // not 0, its key and value at `i` in `slotKeys` and `slotValues`. The arrays have one element more,
-  // past the slots: the first key and value the map was given, which every slot without an entry
-  // holds too, so that every element of the arrays is a value and none holds on to a removed entry.
+  // The index has `mask + 1` slots, a power of two; a slot holds 0 or one more than the position of
+  // an entry. Entry `e`, for `e` below `used`, holds a key when `hashes(e)` is not 0, the key and its
+  // value at `e` in `entryKeys` and `entryValues`. The arrays have one element more than the entries
+  // they have room for: the first key and value the map was given, which every empty entry holds too,
+  // so that every element of the arrays is a value and none holds on to a removed entry.
+  private var index = Array.empty[int]()
   private var hashes = Array.empty[long]()
-  private var slotKeys = Array.empty[K]()
-  private var slotValues = Array.empty[V]()
+  private var entryKeys = Array.empty[K]()
+  private var entryValues = Array.empty[V]()
   private var mask = 0
+  private var used = 0
   private var count = 0
 
   // The number of entries.
@@ -32,66 +40,77 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
 
   // The value bound to `key`, or `None` when there is none.
   get(key: K) -> Option[V]
-    val i = find(key, slotHash(key))
-    if i < 0 then None else Some(slotValues(i))
+    val e = find(key, slotHash(key))
+    if e < 0 then None else Some(entryValues(e))
 
   // The value bound to `key`, which traps when there is none.
   apply(key: K) -> V
-    val i = find(key, slotHash(key))
-    if i < 0 then fail("key not found in the map")
-    slotValues(i)
+    val e = find(key, slotHash(key))
+    if e < 0 then fail("key not found in the map")
+    entryValues(e)
 
   // The value bound to `key`, or `default`, which is evaluated only when there is none.
   getOrElse(key: K, default: -> V) -> V
-    val i = find(key, slotHash(key))
-    if i < 0 then default else slotValues(i)
+    val e = find(key, slotHash(key))
+    if e < 0 then default else entryValues(e)
 
   contains(key: K) -> bool = find(key, slotHash(key)) >= 0
 
-  // Binds `key` to `value`, replacing the value it had; `m(key) = value` calls it.
+  // Binds `key` to `value`, replacing the value it had and keeping its place; a new key goes last.
+  // `m(key) = value` calls it.
   update(key: K, value: V)
     val h = slotHash(key)
-    val i = find(key, h)
-    if i >= 0
-      slotValues(i) = value
+    val e = find(key, h)
+    if e >= 0
+      entryValues(e) = value
       return
-    if hashes.length == 0 || (count + 1) * 3 > (mask + 1) * 2 then grow(key, value)
-    place(h, key, value)
+    if used + 1 >= hashes.length then rebuild(key, value)
+    hashes(used) = h
+    entryKeys(used) = key
+    entryValues(used) = value
+    place(h, used)
+    used += 1
     count += 1
 
   // The value bound to `key`; when there is none, `default` is evaluated, bound to `key` and
   // returned.
   getOrElseUpdate(key: K, default: -> V) -> V
-    val i = find(key, slotHash(key))
-    if i >= 0 then return slotValues(i)
+    val e = find(key, slotHash(key))
+    if e >= 0 then return entryValues(e)
     val value = default
     update(key, value)
     value
 
-  // Unbinds `key`, answering the value it had, or `None` when it had none.
+  // Unbinds `key`, answering the value it had, or `None` when it had none. A key bound again later
+  // goes last.
   remove(key: K) -> Option[V]
-    var i = find(key, slotHash(key))
+    var i = findSlot(key, slotHash(key))
     if i < 0 then return None
-    val removed = slotValues(i)
+    val e = index(i) - 1
+    val removed = entryValues(e)
     var j = (i + 1) & mask
-    // Each later entry of the run moves back into the hole unless the slot its hash picks lies
-    // after the hole, where a lookup for it would never reach the hole.
-    while hashes(j) != 0
-      val home = int(hashes(j) & long(mask))
+    // Each later slot of the run moves back into the hole unless the slot its hash picks lies after
+    // the hole, where a lookup for it would never reach the hole.
+    while index(j) != 0
+      val home = int(hashes(index(j) - 1) & long(mask))
       if ((j - home) & mask) >= ((j - i) & mask)
-        hashes(i) = hashes(j)
-        slotKeys(i) = slotKeys(j)
-        slotValues(i) = slotValues(j)
+        index(i) = index(j)
         i = j
       j = (j + 1) & mask
-    vacate(i)
+    index(i) = 0
+    vacate(e)
     count -= 1
+    // Empty entries at the end are given back, so that removing the last key added and adding
+    // another leaves no hole.
+    while used > 0 && hashes(used - 1) == 0 do used -= 1
     Some(removed)
 
-  // Removes every entry, keeping the table's capacity.
+  // Removes every entry, keeping the map's capacity.
   clear()
-    for i in 0 ..< hashes.length
-      if hashes(i) != 0 then vacate(i)
+    for e in 0 ..< used
+      if hashes(e) != 0 then vacate(e)
+    for i in 0 ..< index.length do index(i) = 0
+    used = 0
     count = 0
 
   // Binds every key of `entries` to its value, in order.
@@ -99,10 +118,10 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
     for (k, v) in entries do update(k, v)
 
   // The keys, in iteration order.
-  keysIterator() -> Iterator[K] = TableKeys(hashes, slotKeys)
+  keysIterator() -> Iterator[K] = TableKeys(hashes, entryKeys, used)
 
   // The values, in iteration order.
-  valuesIterator() -> Iterator[V] = TableValues(hashes, slotValues)
+  valuesIterator() -> Iterator[V] = TableValues(hashes, entryValues, used)
 
   // The keys in iteration order, as a vector snapshot.
   keys -> Vector[K] = keysIterator().toVector
@@ -117,10 +136,10 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
     for k in keysIterator() do result = result.incl(k)
     result
 
-  // Calls `f` with each key and its value.
+  // Calls `f` with each key and its value, in insertion order.
   foreach(f: (K, V) -> unit)
-    for i in 0 ..< hashes.length
-      if hashes(i) != 0 then f(slotKeys(i), slotValues(i))
+    for e in 0 ..< used
+      if hashes(e) != 0 then f(entryKeys(e), entryValues(e))
 
   // Binds `key` to `value`: `m += (key, value)`, which needs no `var`.
   +=(entry: (K, V))
@@ -224,47 +243,65 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
     foreach((k, v) -> result = result.updated(k, v))
     result
 
-  // The entries as `(key, value)` pairs, in table order.
-  override iterator() -> Iterator[(K, V)] = TableEntries(hashes, slotKeys, slotValues)
+  // The entries as `(key, value)` pairs, in insertion order.
+  override iterator() -> Iterator[(K, V)] = TableEntries(hashes, entryKeys, entryValues, used)
 
-  // The index of `key`'s slot, or -1 when it has none.
+  // The position of `key`'s entry, or -1 when it has none.
   private find(key: K, h: long) -> int
+    val i = findSlot(key, h)
+    if i < 0 then -1 else index(i) - 1
+
+  // The index slot that holds the position of `key`'s entry, or -1 when there is none.
+  private findSlot(key: K, h: long) -> int
     if count == 0 then return -1
     var i = int(h & long(mask))
-    while hashes(i) != 0
-      if hashes(i) == h && slotKeys(i) == key then return i
+    while index(i) != 0
+      val e = index(i) - 1
+      if hashes(e) == h && entryKeys(e) == key then return i
       i = (i + 1) & mask
     -1
 
-  // Puts an entry in the first free slot of its run, which there must be.
-  private place(h: long, key: K, value: V)
+  // Puts the position `e` of an entry whose key hashes to `h` in the first free index slot of its
+  // run, which there must be.
+  private place(h: long, e: int)
     var i = int(h & long(mask))
-    while hashes(i) != 0 do i = (i + 1) & mask
-    hashes(i) = h
-    slotKeys(i) = key
-    slotValues(i) = value
+    while index(i) != 0 do i = (i + 1) & mask
+    index(i) = e + 1
 
-  // Empties slot `i`, giving it the filler's key and value.
-  private vacate(i: int)
-    hashes(i) = 0
-    slotKeys(i) = slotKeys(mask + 1)
-    slotValues(i) = slotValues(mask + 1)
+  // Empties entry `e`, giving it the filler's key and value.
+  private vacate(e: int)
+    val filler = hashes.length - 1
+    hashes(e) = 0
+    entryKeys(e) = entryKeys(filler)
+    entryValues(e) = entryValues(filler)
 
-  // Doubles the table, or makes the first one, whose filler is `key` and `value`.
-  private grow(key: K, value: V)
+  // Makes room for one more entry: new arrays holding the entries in order with the empty ones left
+  // out, with room for half as many again as there are, and an index a third larger again. The
+  // first arrays' filler is `key` and `value`.
+  private rebuild(key: K, value: V)
     val oldHashes = hashes
-    val oldKeys = slotKeys
-    val oldValues = slotValues
+    val oldKeys = entryKeys
+    val oldValues = entryValues
+    val oldUsed = used
     val first = oldHashes.length == 0
-    val capacity = if first then 8 else (mask + 1) * 2
-    val fillKey = if first then key else oldKeys(mask + 1)
-    val fillValue = if first then value else oldValues(mask + 1)
-    hashes = Array.fill(capacity + 1, long(0))
-    slotKeys = Array.fill(capacity + 1, fillKey)
-    slotValues = Array.fill(capacity + 1, fillValue)
-    mask = capacity - 1
-    for i in 0 ..< oldHashes.length
-      if oldHashes(i) != 0 then place(oldHashes(i), oldKeys(i), oldValues(i))
+    val fillKey = if first then key else oldKeys(oldHashes.length - 1)
+    val fillValue = if first then value else oldValues(oldHashes.length - 1)
+    var slots = 8
+    while (count + count / 2 + 1) * 3 > slots * 2 do slots *= 2
+    val room = slots * 2 / 3
+    hashes = Array.fill(room + 1, long(0))
+    entryKeys = Array.fill(room + 1, fillKey)
+    entryValues = Array.fill(room + 1, fillValue)
+    index = Array.fill(slots, 0)
+    mask = slots - 1
+    used = 0
+    for e in 0 ..< oldUsed
+      if oldHashes(e) != 0
+        hashes(used) = oldHashes(e)
+        entryKeys(used) = oldKeys(e)
+        entryValues(used) = oldValues(e)
+        place(oldHashes(e), used)
+        used += 1
 
 // A mutable map seen through a test of its entries, which a guard of a `for` with `yield` makes: each
 // entry is tested just before the call after it would use it, so a guard runs in turn with the rest of
@@ -339,7 +376,7 @@ impl[K, V: Eq] Eq for Map[K, V]
         None -> return false
     true
 
-// A sum over the entries, so that the hash does not depend on the table's order.
+// A sum over the entries, so that the hash does not depend on their order.
 impl[K, V: Hash] Hash for Map[K, V]
   hash() -> long
     var h: long = 0
@@ -380,47 +417,47 @@ private writeBraced[T](out: Writer, spec: FormatSpec, items: Iterator[T], item: 
     first = false
   out.write("}")
 
-// Steps through the occupied slots of a table.
-private class TableEntries[K, V](hashes: Array[long], keys: Array[K], values: Array[V]): Iterator[(K, V)]
-  private var index = nextOccupied(hashes, 0)
+// Steps through the first `end` entries of a map, in order, passing over the empty ones.
+private class TableEntries[K, V](hashes: Array[long], keys: Array[K], values: Array[V], end: int): Iterator[(K, V)]
+  private var index = nextOccupied(hashes, 0, end)
 
-  override hasNext() -> bool = index < hashes.length
+  override hasNext() -> bool = index < end
 
   override next() -> (K, V)
-    if index >= hashes.length then fail("next on an exhausted iterator")
+    if index >= end then fail("next on an exhausted iterator")
     val entry = (keys(index), values(index))
-    index = nextOccupied(hashes, index + 1)
+    index = nextOccupied(hashes, index + 1, end)
     entry
 
-private class TableKeys[K](hashes: Array[long], keys: Array[K]): Iterator[K]
-  private var index = nextOccupied(hashes, 0)
+private class TableKeys[K](hashes: Array[long], keys: Array[K], end: int): Iterator[K]
+  private var index = nextOccupied(hashes, 0, end)
 
-  override hasNext() -> bool = index < hashes.length
+  override hasNext() -> bool = index < end
 
   override next() -> K
-    if index >= hashes.length then fail("next on an exhausted iterator")
+    if index >= end then fail("next on an exhausted iterator")
     val key = keys(index)
-    index = nextOccupied(hashes, index + 1)
+    index = nextOccupied(hashes, index + 1, end)
     key
 
-private class TableValues[V](hashes: Array[long], values: Array[V]): Iterator[V]
-  private var index = nextOccupied(hashes, 0)
+private class TableValues[V](hashes: Array[long], values: Array[V], end: int): Iterator[V]
+  private var index = nextOccupied(hashes, 0, end)
 
-  override hasNext() -> bool = index < hashes.length
+  override hasNext() -> bool = index < end
 
   override next() -> V
-    if index >= hashes.length then fail("next on an exhausted iterator")
+    if index >= end then fail("next on an exhausted iterator")
     val value = values(index)
-    index = nextOccupied(hashes, index + 1)
+    index = nextOccupied(hashes, index + 1, end)
     value
 
-// The first occupied slot at or after `from`, or the table's length when there is none.
-private nextOccupied(hashes: Array[long], from: int) -> int
+// The first entry holding a key at or after `from`, or `end` when there is none before it.
+private nextOccupied(hashes: Array[long], from: int, end: int) -> int
   var i = from
-  while i < hashes.length && hashes(i) == 0 do i += 1
+  while i < end && hashes(i) == 0 do i += 1
   i
 
-// The hash a table stores for `key`: its spread hash, with 0, which marks a free slot, moved to 1.
+// The hash a map stores for `key`: its spread hash, with 0, which marks an empty entry, moved to 1.
 private slotHash[K: Hash](key: K) -> long
   val h = spreadHash(key.hash())
   if h == 0 then 1 else h

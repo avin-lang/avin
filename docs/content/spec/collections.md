@@ -573,9 +573,33 @@ that build a collection — `map`, `flatMap`, `filter`, `mapValues`, `transform`
 set's `union`, `intersect` and `diff` — answer a new mutable one; a mutable map's `keys` and
 `values` are vector snapshots and its `keySet` an immutable set.
 
-Iteration visits a map's entries as `(key, value)` pairs in an order the program cannot rely on. For
-the immutable collections it depends only on the keys' hashes, so equal maps iterate alike; for the
-mutable ones it is the table's order.
+**A mutable `Map` and `Set` keep insertion order.** Iteration visits a mutable map's entries as
+`(key, value)` pairs, and a mutable set's elements, in the order their keys were added: a new key
+goes last, binding a key already present replaces its value and keeps its place, and a key removed
+and bound again goes last. `keys`, `values`, `foreach`, the display, the diagnostic form and every
+method that builds a new map or set (`filter`, `mapValues`, `transform`, `copy`, `map`) follow that
+order, so what a program prints follows from the program:
+
+```avin
+import avin.collections.mutable
+
+val m = mutable.Map[string, int]()
+m("b") = 2
+m("a") = 1
+m("b") = 20
+println(m)
+```
+
+prints `{b: 20, a: 1}`. A set's `union` keeps the receiver's order and adds the other set's new
+elements after it in theirs; `intersect` and `diff` keep the receiver's order. `clear()` forgets the
+order with the entries. Two maps or sets with the same entries are equal and hash alike whatever
+order they were built in. A mutable map holds its entries in insertion order in arrays, a removed
+entry leaving a gap that the next growth squeezes out, with an open-addressed index of positions
+that finds a key, so a lookup, an insertion and a removal take amortized constant time.
+
+The immutable `HashMap` and `HashSet` iterate in an order that depends only on the keys' hashes, so
+equal maps iterate alike, but not on the order the keys were added; `OrderedMap` and `OrderedSet`
+(below) are the immutable ones in insertion order.
 
 `avin.collections.mutable` also holds `LinkedMap[K, V]` and `LinkedSet[A]`, which have everything
 `Map` and `Set` have and iterate in insertion order, oldest first, in `keys`, `values`, the
