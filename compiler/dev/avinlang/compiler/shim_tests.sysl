@@ -178,7 +178,69 @@ shim_lent_handles()
     assert(!refused.text.contains("val lp: *mirror_0"))
     assert(refused.text.contains("    held.slots[1] = lend_0(ctx, q0, ep, &lent0)\n"))
 
-private const LentProgram: string = "@sysl(\"avintest.pens.Sheet\")\nclass Sheet\n    mark(x: int)\n\n@sysl(\"avintest.pens.with_sheet\")\nwithSheet(f: (Sheet) -> unit) -> int\n\nmain()\n    println(withSheet(s -> s.mark(1)))\n"
+@test("a Sysl handle's member of a `@sysl` trait, its own or the trait's, is called on its value as the trait's object, and a method of no trait on the value itself")
+shim_trait_members()
+    val program = lower_source(repository_toolchain(), source_of("/probe/members.avin", TraitMemberProgram)).unwrap()
+    val shim = shim_source(program.bindings, program.handles)
+    var through = 0
+    for i in 0..<program.bindings.len()
+        val b = program.bindings[i]
+        val name = b.reach match
+            Method(m, Some(t)) ->
+                assert_eq(t, "avintest.shadows.Shape")
+                through += 1
+                m
+            Method(m, None) ->
+                // `close()` is the handle's own; `own` belongs to no trait.
+                assert_eq(m, "own")
+                assert(shim.text.contains(s"s.r.own("))
+                continue
+            _ -> continue
+        assert(shim.text.contains(s"import avintest.shadows.Shape as bound_$i\n"))
+        assert(shim.text.contains(s"private as_trait_$i(r: &mirror_"))
+        assert(shim.text.contains(s") -> &bound_$i = r\n"))
+        assert(shim.text.contains(s"as_trait_$i(s.r).$name("))
+        // The import of the trait places Sysl's diagnostics of it at the member.
+        assert(shim.imports[i] > 0)
+    // `frame`, which the handle has from the trait, and `name`, which it overrides.
+    assert_eq(through, 2)
+
+@test("a callback lent a Sysl handle by a pointer calls a `@sysl` trait's member on the pointer as the trait's object, on the pointer itself where Sysl refuses that object, and stops where Sysl refuses both")
+shim_lent_trait_members()
+    val program = lower_source(repository_toolchain(), source_of("/probe/lent-members.avin", LentTraitMemberProgram)).unwrap()
+    var at = program.bindings.len()
+    for i in 0..<program.bindings.len()
+        if program.bindings[i].reach is Method(_, Some(_)) then at = i
+    assert(at < program.bindings.len())
+    val shim = shim_source(program.bindings, program.handles)
+    assert(shim.text.contains(s"(a0)\n        val lp: *bound_$at = lm\n"))
+    assert(shim.text.contains("        val lm: *mirror_"))
+    assert_eq(shim.lent_trait_calls.len(), 1)
+    assert_eq(shim.lent_calls.len(), 0)
+    // Sysl's refusal of the trait's pointer object, inside those lines, names the binding.
+    val refusal = s"error: 'step' of 'Counter' takes '&self'\n   --> /cache/build/x/avin/shims/shims.sysl:${shim.lent_trait_calls[0].first + 1}:9\n"
+    val named = unsaid_answers(refusal, shim, program.bindings)
+    assert_eq(named.len(), 1usize)
+    assert_eq(named[0], s"unlent_trait_$at")
+    var fixed: Buf[string] = buf()
+    fixed.push(s"unlent_trait_$at")
+    val direct = shim_source_fixing(program.bindings, program.handles, fixed)
+    assert(!direct.text.contains(s"val lp: *bound_$at"))
+    assert(direct.text.contains("        val lp: *mirror_"))
+    assert(!direct.text.contains("val lm:"))
+    assert_eq(direct.lent_trait_calls.len(), 0)
+    assert_eq(direct.lent_calls.len(), 1)
+    // Refused on the pointer too, the handle lent one stops the program.
+    fixed.push(s"unlent_$at")
+    val stopped = shim_source_fixing(program.bindings, program.handles, fixed)
+    assert(stopped.text.contains("its method `step` takes a counted reference"))
+    assert(!stopped.text.contains("val lp:"))
+
+private const TraitMemberProgram: string = "@sysl(\"avintest.shadows.Shape\")\ntrait Shape\n  name() -> string\n  frame(w: int, h: int) -> string\n\n@sysl(\"avintest.shadows.Box\")\nclass Box: Shape\n  override name() -> string\n  own() -> int\n\n@sysl(\"avintest.shadows.box\")\nbox(n: int) -> Box\n\nmain()\n  val b = box(1)\n  println(b.name())\n  println(b.frame(1, 2))\n  println(b.own())\n"
+
+private const LentTraitMemberProgram: string = "@sysl(\"avintest.shadows.Counter\")\ntrait Counter\n  step(by: int) -> int\n\n@sysl(\"avintest.shadows.Box\")\nclass Box: Counter\n\n@sysl(\"avintest.shadows.with_box\")\nwithBox(n: int, f: (Box) -> string) -> string\n\nmain()\n  println(withBox(1, x -> s\"${x.step(1)}\"))\n"
+
+private const LentProgram: string ="@sysl(\"avintest.pens.Sheet\")\nclass Sheet\n    mark(x: int)\n\n@sysl(\"avintest.pens.with_sheet\")\nwithSheet(f: (Sheet) -> unit) -> int\n\nmain()\n    println(withSheet(s -> s.mark(1)))\n"
 
 private const MirrorProgram: string ="@sysl(\"sysl.time.LocalDate\")\ndata LocalDate\n    LocalDate(day: int)\n\n@sysl(\"sysl.time.checked_date\")\nchecked(y: int, m: int, d: int) -> Option[LocalDate]\n\n@sysl(\"sysl.hint.black_box\")\nsame(o: Option[LocalDate]) -> Option[LocalDate]\n\n@sysl(\"sysl.hint.black_box\")\nbytes(b: Array[byte]) -> Array[byte]\n\nmain() = 0\n"
 
@@ -757,7 +819,7 @@ private val WaitingProgram =
 
 // A binding as the test names it: its Sysl function, or its handle's Sysl type and method.
 private binding_key(b: MirBinding) -> string = b.reach match
-    Method(m) -> b.target + "." + m
+    Method(m, _) -> b.target + "." + m
     ValueMethod(m) -> b.target + "." + m
     _ -> b.target
 

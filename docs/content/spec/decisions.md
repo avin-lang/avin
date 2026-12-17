@@ -16156,6 +16156,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-17 (branch `trait-member-shim`; [Sysl traits](/spec/sysl-bindings/#sysl-traits)):
+  **a Sysl handle's member of a `@sysl` trait is called through the trait.** The shim makes the
+  handle's counted reference the trait's object (`&Trait`, the same value, shared) and calls the
+  member on it, so Sysl resolves the call among the trait's members only; a member the handle
+  declares with `override` is the trait's member too. Rejected: calling it on the Sysl value itself,
+  which let a method of the Sysl type's own of the same name take the call (refused when private,
+  answering wrongly when public); and a generic helper bounded by the trait, which would have to
+  spell every parameter's Sysl type the shim leaves Sysl to infer. *On a value lent by a pointer*
+  the member is called through `*Trait`, which Sysl refuses for a trait with a `&self` member; there
+  the shim falls back to calling it on the pointer itself, as before, and stops the program where
+  Sysl refuses that too. Review with the user: the fallback can still meet a method of the Sysl
+  type's own of the member's name, which Sysl then refuses rather than answers, so such a handle lent
+  by a pointer stops the program at that member.
+
 - Settled on the user's delegation 2026-12-15 (built on branch `peer-certificates`;
   [client certificates](/spec/system-library/#client-certificates)): **a TLS connection answers its
   peer's certificates by `peerCertificates()`, and a server asks for client certificates by

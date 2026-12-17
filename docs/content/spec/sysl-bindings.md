@@ -806,7 +806,12 @@ column([text("title"), e.padding(2)])
   one, and every bound member runs in Sysl. It is a [trait handle](#handles-on-traits) in every other
   way: closed, given back by its finalizer, owned by the code that made it.
 - **A Sysl handle conforms to the trait by naming it after `:`**, and has each of the trait's bound
-  members it does not declare itself, bound to its own Sysl value. It is a value of the trait as a
+  members it does not declare itself, bound to its own Sysl value. Each such member, and each it
+  declares with `override`, is called on that value as the trait's member, through the trait, on
+  the same value and with no copy: a method of the Sysl type's own of the same name, private or
+  public with other parameters, is never the one called. A callback lent the value by a pointer
+  calls it through the trait's pointer object where Sysl forms one, and on the pointer itself where
+  it does not, as for a trait with a `&self` member. It is a value of the trait as a
   parameter, an element of a collection, a mirror's field, a callback's answer and a function's
   result, and goes into Sysl as the trait object its own counted reference makes, so what Sysl does
   through the trait the handle sees. The shim tells it from a Sysl-made value by its class. Sysl
