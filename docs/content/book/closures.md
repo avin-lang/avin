@@ -53,6 +53,24 @@ main()
 3 dogs
 ```
 
+A parameter can also be a pattern, which takes its argument apart as a `match` arm would: a tuple
+inside a tuple, or a data value's fields. A pattern parameter is written inside the parentheses even
+when it is the only one.
+
+```text run
+data Point(x: int, y: int)
+
+main()
+  val path = [(0, 0), (1, 2), (4, 6)]
+  println(path.zip(path.tail).map(((x0, y0), (x1, y1)) -> (x1 - x0, y1 - y0)))
+  println([Point(1, 2), Point(3, 4)].map((Point(x, y)) -> x + y))
+```
+
+```text output
+[(1, 2), (3, 4)]
+[3, 7]
+```
+
 A lambda that uses each parameter once, in order, can use `_` for them: `_ + 3` is `x -> x + 3` and
 `_ * _` is `(a, b) -> a * b`. The [function types](/spec/types/#function-types) section of the
 specification has the rules, and the [placeholder](/spec/types/#placeholder-lambdas) form.

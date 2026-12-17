@@ -2709,7 +2709,45 @@ their words are reserved.
   the same way. Alternatives weighed: keeping the `match` function as the only way (no new rule,
   but the common case pays for a pattern); allowing a pattern in any lambda parameter position,
   `((a, b), c) -> …` (more general, but a second pattern syntax beside the `match` function, which
-  already covers nested and refutable shapes).
+  already covers nested and refutable shapes). That alternative was taken up on 2026-12-17; see the
+  next entry.
+
+- Settled on the user's delegation 2026-12-17 (built on branch `lambda-patterns`; the user, the same
+  day: *"any deep pattern match should work"*): **a lambda's parameter may be any pattern a `match`
+  arm takes** ([patterns as lambda parameters](/spec/types/#patterns-as-lambda-parameters)), nested
+  to any depth: tuples, data and variant deconstruction, literals, comparison patterns, `_` and
+  `name @`, mixed with plain names. `(p) -> body` is `(x) -> x match { p -> body }`: the same
+  bindings, scoping, shadowing and types; several pattern parameters are matched together as a
+  tuple of them, in order. The rewrite is the checker's, done once at the top of `lambda_expr`
+  (`lambda_patterns`), so the existing untupling rule applies unchanged (a parameter taking a tuple
+  element may be a pattern) and a later clause list for lambdas reuses the same `match`.
+  *Coverage is the `match`'s*: patterns that do not cover the expected type are not refused up
+  front as refutable; the `match` reports them with its own missing-case search and listing,
+  worded for the lambda: `this lambda's pattern does not cover every Shape value, such as
+  `Square(_)``, with no "add an arm" advice, since a lambda of one clause has no arm to add.
+  *Types*: from the expected function, as a name's. With none, a type written after the whole
+  pattern declares it (`((a, b): (int, int)) -> …`, the parameter list's own `:`), and a tuple
+  pattern with a type on every name or `_`, nested to any depth, declares the tuple of those types
+  and its leaves become plain names, so `((a: int, b: string)) -> …` is a declaration held to an
+  expected type as `(a: int)` is. A tuple with some leaf untyped keeps `name: T` as the type pattern
+  it is in `match`. With no type known the diagnostic is the plain parameter's, showing the pattern:
+  ``cannot infer the type of `(a, b)`; write it after the pattern, as in `((a, b): T) -> body`, or
+  give each name in it its type``. *Syntax*: a pattern parameter is always inside the parentheses;
+  a single unparenthesized `x ->` stays a name, and `Point(x, y) -> …` (a call before the arrow)
+  reports ``a lambda's parameter written as a pattern is in parentheses: `(Point(x, y)) -> …` ``.
+  A word that a `,`, `)` or `:` follows is a name, as before, so a bare `None` stays a parameter
+  name. Why: `path.zip(path.tail).map(((x0, y0), (x1, y1)) -> …)` is the natural spelling, and a
+  `match` function wrapping a tuple of tuples costs a pattern and a level for no information.
+  Alternatives weighed: irrefutable patterns only, with a "use `match`" error for the rest (the
+  first form of the brief; replaced by the user's "any deep pattern"); a `val <pattern> = p`
+  binding as the rewrite (its coverage error, "a binding's pattern must match every value", would
+  be a second wording for the same miss, and it cannot grow into a clause list); a guard on a
+  parameter (no arm syntax in a parameter list; arrives with multi-clause lambdas if at all).
+  Review with the user: inferring the parameter's type from a deconstruction's own type when no
+  function is expected (`(Point(x, y)) -> x` with nothing expected is today an error asking for
+  the type). Tests: `tests/run/lambda_pattern_parameters`, `tests/reject/lambda_pattern_coverage`,
+  `tests/reject/lambda_pattern_untyped`, `tests/reject/lambda_pattern_parentheses`, parse test
+  `lambda_pattern_parameters`, formatter test `fmt_lambda_pattern_parameters`.
 
 - Settled on the user's delegation 2026-11-05 (built on branch `iterable-size`): **every `Iterable` has `size()`, `knownSize()` and `sizeCompare(n)`** ([collections](/spec/collections/)), following the reference library: `size()` counts by iterating unless a collection overrides it with its own count, `knownSize()` is the count where it is known without iterating and -1 otherwise (a `List` other than `Nil`, an iterator, a view), and `sizeCompare(n)` answers -1, 0 or 1, reading at most `n` elements when the count is unknown. Sequences have `size()` and `length()`, equal. They are overridable trait members rather than `impl` methods, so a call through `Iterable[T]` reaches the collection's own count. Consequence: a class implementing `Iterable` that declares its own `size`, `knownSize` or `sizeCompare` must mark it `override`. Alternatives weighed: an arbitrary-sign `sizeCompare` (the reference library's contract, but -1/0/1 is what every caller tests); `length()` on every `Iterable` (left to sequences, whose length is their defining measure); `sizeIs` (needs special syntax). Review with the user: the `override` requirement on existing user classes.
 

@@ -505,7 +505,7 @@ private word_prefix(t: Spanned[Token], text: string, p: *Parser) -> &Expr
     if p.lambda_boundary != Some(p.toks.position) && p.accept("->")
         var params: Buf[LambdaParam] = buf()
         refuse_builtin_name(p, t.span, text, "a parameter")
-        params.push(LambdaParam(t.span, text, None, false))
+        params.push(LambdaParam(t.span, text, None, false, None))
         val body = parse_body(p, false)
         return Expr(t.span.to(body.span), Lambda(params, body))
     // `using tx -> body`: a lambda whose one parameter is a given in its body.
@@ -514,7 +514,7 @@ private word_prefix(t: Spanned[Token], text: string, p: *Parser) -> &Expr
         p.toks.advance()
         var params: Buf[LambdaParam] = buf()
         refuse_builtin_name(p, name.span, p.spelling(name), "a parameter")
-        params.push(LambdaParam(t.span.to(name.span), p.spelling(name), None, true))
+        params.push(LambdaParam(t.span.to(name.span), p.spelling(name), None, true, None))
         val body = parse_body(p, false)
         return Expr(t.span.to(body.span), Lambda(params, body))
     if text == "true" then return Expr(t.span, BoolLit(true))
@@ -930,6 +930,10 @@ private call(left: &Expr, p: *Parser) -> &Expr
 private misread_item(p: *Parser, callee: Option[string], value: &Expr, reported: usize)
     val at = p.toks.here()
     if p.report.len() > reported || p.at("=>") then ()
+    elif p.at("->") && value.kind is Call(_, _)
+        // `Point(x, y) -> body`: a lambda whose parameter is a pattern, without its parentheses.
+        val item = from_utf8_unchecked(p.src.text(value.span))
+        p.report.add(error(at, s"a lambda's parameter written as a pattern is in parentheses: `($item) -> …`"))
     elif p.at("->")
         val message = if callee is Some(name) && name.ends_with("Map")
             s"write a map as `{\"a\": 1}`: a key and its value are joined by `:` inside braces, not by `->`"
@@ -1074,7 +1078,7 @@ private with_placeholders(e: &Expr, params: *Buf[LambdaParam]) -> &Expr
         Name(n) ->
             if n != "_" then return e
             val name = "_$" + (params.len() + 1).to_string()
-            params.push(LambdaParam(e.span, name, None, false))
+            params.push(LambdaParam(e.span, name, None, false, None))
             Expr(e.span, Name(name))
         Unary(op, operand) -> Expr(e.span, Unary(op, with_placeholders(operand, params)))
         Binary(op, left, right, at) ->
@@ -1102,7 +1106,7 @@ private with_placeholders(e: &Expr, params: *Buf[LambdaParam]) -> &Expr
         // `(_: long)` is a parameter of that type.
         Ascribe(value, ty) ->
             val inner = with_placeholders(value, params)
-            if value.kind is Name("_") then params[params.len() - 1] = LambdaParam(value.span, params[params.len() - 1].name, Some(ty), false)
+            if value.kind is Name("_") then params[params.len() - 1] = LambdaParam(value.span, params[params.len() - 1].name, Some(ty), false, None)
             Expr(e.span, Ascribe(inner, ty))
         With(base, changes) -> Expr(e.span, With(with_placeholders(base, params), changes))
         Tuple(items) ->
@@ -1167,7 +1171,7 @@ private trailing_block(p: *Parser, parenthesized: bool) -> Option[&Expr]
         p.toks.advance()
         var params: Buf[LambdaParam] = buf()
         refuse_builtin_name(p, name.span, p.spelling(name), "a parameter")
-        params.push(LambdaParam(name.span, p.spelling(name), None, false))
+        params.push(LambdaParam(name.span, p.spelling(name), None, false, None))
         val body = parse_body(p, false)
         return Some(Expr(name.span.to(body.span), Lambda(params, body)))
     // `call using tx ->` and an indented block: the trailing lambda's one parameter is a given.
@@ -1181,7 +1185,7 @@ private trailing_block(p: *Parser, parenthesized: bool) -> Option[&Expr]
         p.toks.advance()
         var params: Buf[LambdaParam] = buf()
         refuse_builtin_name(p, name.span, p.spelling(name), "a parameter")
-        params.push(LambdaParam(using_at.span.to(name.span), p.spelling(name), None, true))
+        params.push(LambdaParam(using_at.span.to(name.span), p.spelling(name), None, true, None))
         val body = parse_body(p, false)
         return Some(Expr(using_at.span.to(body.span), Lambda(params, body)))
     if parenthesized && p.at("(")
@@ -1346,15 +1350,68 @@ private parse_lambda(p: *Parser, at: Span) -> &Expr
                 if contextual then p.report.add(error(start, "`using` begins the contextual section once: every parameter after it is contextual already"))
                 p.toks.advance()
                 contextual = true
+            if pattern_parameter_ahead(p)
+                params.push(pattern_parameter(p, start, params.len(), contextual))
+                if !p.accept(",") || p.at(")") then break
+                continue
             val name = declared_name(p, "a parameter")
             var declared: Option[&TypeExpr] = None
             if p.accept(":") then declared = Some(parse_type(p))
-            params.push(LambdaParam(start.to(p.ended()), name, declared, contextual))
+            params.push(LambdaParam(start.to(p.ended()), name, declared, contextual, None))
             if !p.accept(",") || p.at(")") then break
         p.expect(")")
     p.expect("->")
     val body = parse_body(p, false)
     Expr(at.to(body.span), Lambda(params, body))
+
+/** Whether a lambda's next parameter is written as a pattern other than a name: anything but a word
+ * that a `,`, a `)` or a `:` follows, or a keyword, which `declared_name` reports. */
+private pattern_parameter_ahead(p: *Parser) -> bool
+    if is_keyword(p.ahead(0)) then return false
+    if !p.at_kind(Word) then return true
+    val after = p.ahead(1)
+    !(after == "," || after == ")" || after == ":")
+
+/** The prefix of the name a lambda takes a parameter written as a pattern under: a space keeps any
+ * program from writing it. The pattern's own text follows, which diagnostics show. */
+const PatternParam: string = "pattern "
+
+// A lambda's parameter written as a pattern, the `index`th parameter. A pattern that is a tuple of
+// names and `_`s, nested to any depth, each written with its type, declares the parameter's type, as
+// `(a: int)` does: `((a: int, b: int)) -> …` takes an `(int, int)`. Written after the whole pattern,
+// `((a, b): (int, int))`, the type is declared as any parameter's.
+private pattern_parameter(p: *Parser, start: Span, index: usize, contextual: bool) -> LambdaParam
+    var pattern = parse_untyped_pattern(p)
+    val text = from_utf8_unchecked(p.src.text(pattern.span))
+    var declared: Option[&TypeExpr] = None
+    if p.accept(":") then declared = Some(parse_type(p))
+    elif declared_leaves(pattern) is Some(ty)
+        declared = Some(ty)
+        pattern = untyped_leaves(pattern)
+    LambdaParam(start.to(p.ended()), s"$PatternParam$index $text", declared, contextual, Some(pattern))
+
+// The type a tuple pattern declares when each of its leaves, nested to any depth, is a name or `_`
+// written with its type; None for any other pattern.
+private declared_leaves(pattern: &Pattern) -> Option[&TypeExpr] = pattern.kind match
+    Typed(binder, ty) -> if binder.kind is Name(_) || binder.kind is Wildcard then Some(ty) else None
+    Tuple(items) ->
+        var types: Buf[&TypeExpr] = buf()
+        for item in items
+            declared_leaves(item) match
+                Some(t) -> types.push(t)
+                None -> return None
+        Some(TypeExpr(pattern.span, Tuple(types)))
+    _ -> None
+
+// `pattern` with the types written on its leaves dropped, once they are the parameter's declared type.
+private untyped_leaves(pattern: &Pattern) -> &Pattern = pattern.kind match
+    Typed(binder, _) -> binder
+    Tuple(items) ->
+        var plain: Buf[&Pattern] = buf()
+        for item in items
+            plain.push(untyped_leaves(item))
+        Pattern(pattern.span, Tuple(plain))
+    _ -> pattern
 
 // The top-level arrow ends a match guard; arrows inside brackets or nested blocks can still
 // introduce lambdas.
