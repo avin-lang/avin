@@ -103,6 +103,51 @@ HELLO!
 the result of the first is what the second takes. Each call works out `A`, `B` and `C` from its
 arguments. `f.andThen(g)` is the library's own way of writing `compose(f, g)`.
 
+## Composing and piping
+
+Three operators join functions without naming their argument. `f >> g` is the function that runs
+`f` and then `g` on its result, the same as `f.andThen(g)`. `g << f` is the same function read the
+other way, as `g(f(x))` is written, the same as `g.compose(f)`. And `x |> f` gives `x` to `f`: it is
+the call `f(x)`, written in the order the work happens.
+
+```text run
+double(x: int) -> int = x * 2
+
+addOne(x: int) -> int = x + 1
+
+label(x: int) -> string = s"<$x>"
+
+adder(n: int) -> (int) -> int = x -> x + n
+
+main()
+  val doubleThenAdd = double >> addOne
+  val addThenDouble = double << addOne
+  println(doubleThenAdd(5), addThenDouble(5))
+  println(5 |> double |> addOne |> label)
+  println(5 |> double >> addOne >> label)
+  println(5 |> (n -> n * n), 5 |> _ - 1, 5 |> adder(10))
+  println([3, 1, 2] |> (xs -> xs.sorted) |> (xs -> xs.map(double)))
+```
+
+```text output
+11, 12
+<11>
+<11>
+25, 4, 15
+[2, 4, 6]
+```
+
+A chain reads left to right, in the order its steps run: `5 |> double |> addOne` doubles first.
+The right of `|>` may be any function: one named, a lambda, a placeholder lambda such as `_ - 1`, a
+function another call returns, or a chain built with `>>`. A lambda there takes the value's type, so
+`n` needs none written.
+
+`>>` and `<<` bind as tightly as `*`, and `|>` as loosely as `|`: below arithmetic, above
+comparisons. So `x |> f >> g` is `x |> (f >> g)`, `1 + 2 |> double` doubles `3`, and
+`x |> double == 10` compares the result. Both group to the left. On integers, `<<` and `>>` are
+still the bit shifts: `1 << 4` is `16`. A step that does arithmetic is written as a lambda,
+`x |> (n -> n + 1)` or `x |> _ + 1`, since `x |> f + 1` would add `1` to the function `f`.
+
 ## Closures remember
 
 A lambda that uses a name from around it is a **closure**: it captures the name itself, not a copy of
