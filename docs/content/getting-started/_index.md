@@ -358,6 +358,30 @@ In a package, or a directory holding a program, the session may import the progr
 reads its dependencies; the program's own root module, with its `main`, is left out, the session
 taking its place.
 
+### Piped input
+
+Away from a terminal, `avin repl` reads its standard input a line at a time, enters each input as it
+would be at the terminal (a block over several lines ends at an empty line or at the end of the
+input) and shows what it shows there, with no prompt, banner or editing code, so a session can be
+reproduced from a file:
+
+```sh
+printf 'val x = 40\nx + 2\ntwice(n: int) -> int\n  n * 2\n\ntwice(x)\n' | avin repl
+```
+
+```text
+x: int = 40
+res0: int = 42
+twice(n: int) -> int
+res1: int = 80
+```
+
+What an input that works shows goes to standard output. What one that fails says (its diagnostics, a
+trap, a refusal) goes to standard error, the session leaves that input out as it does at a terminal,
+and carries on with the lines after it. At the end of the input, or at `:quit`, the session ends with
+status 0 when every input worked and 1 when any failed, so a script can tell a clean run from one
+that was not.
+
 ## Formatting
 
 `avin fmt` rewrites every `.avin` and `.lavin` file under the paths it is given (the current
