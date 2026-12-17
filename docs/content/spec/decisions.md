@@ -2926,7 +2926,8 @@ their words are reserved.
     `@sendable` closure capturing such a `val` says the same.
   - `@sendable (A) -> B` is a subtype of `(A) -> B`, so nothing that compiled before changes meaning.
     Overloads that differ only in the mark are still one overload; resolution erases the mark. Hover
-    shows `@sendable` on a `val` that takes it.
+    and the interactive session show such a `val`'s type as written, with no `@sendable`
+    (Proposed `type-shown-as-written`, below).
   - *Alternatives*: a better diagnostic only, pointing at the missing annotation (leaves the plain
     case, the one the report hit, refused for no reason a reader can see); requiring the annotation
     (sound, but a lambda written in place and the same lambda named one line earlier stay two
@@ -16246,6 +16247,29 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   comma alone); they are left for the user's go-ahead to reformat.
 
 ## Proposed
+
+- Proposed 2026-12-17 (branch `repl-type-sendable`; [function types](/spec/types/#function-types)):
+  **`type-shown-as-written`: a type shown to a reader is the type as the reader would write it at
+  that spot; `@sendable` appears only where a type written in the source says it, or in a
+  diagnostic.** Reported by a textbook author: after `twice(n: int) = n * 2`, the interactive
+  session's `:type twice` answered `@sendable (int) -> int`. The `@sendable` a `val` declared with no
+  type takes (settled 2026-12-13, `sendable-vals`, above) is inferred, and hover and the session
+  showed it on every such `val` and on `:type` of a function reference or a lambda.
+  - Now `:type twice`, `val f = twice` (`f: (int) -> int = <function>`), `:type (x: int) -> x` and
+    hover on such a `val`, where declared and where read, show the plain type. A type written with
+    the mark is shown with it: `val h: @sendable (int) -> int = twice` shows `h: @sendable (int) ->
+    int`, and `:type spawn[int]` is `(@sendable () -> int, long) -> Thread[int]`, its parameter's
+    mark coming from `spawn`'s declaration. Diagnostics are unchanged: a sendability error names the
+    `@sendable` type it wanted.
+  - Why: the inferred mark is no part of what a reader writes or needs. A reader never writes
+    `@sendable` on such a `val`, since the checker infers it; the `val` reads as the plain type
+    everywhere except where a `@sendable` function is expected, which is checked at that use and
+    reported there with the reason; and a `@sendable (A) -> B` is a `(A) -> B`. Showing the mark
+    taught readers of ordinary code a thread annotation they had not used.
+  - Cost: hover no longer tells a reader whether a `val` with no written type may go to `spawn`
+    before they pass it; the use says so. Alternatives: showing the mark everywhere (the report);
+    dropping it from every type shown, the written ones too (loses what a field or a parameter's
+    declared type says, which is the point of writing it).
 
 - Settled on the user's delegation 2026-12-17 (branch `train-0069-fix`; [generics](/spec/generics/#bounds)): **impls of two
   traits may each give a class or data type a static member of one name and parameter types**, each
