@@ -891,8 +891,15 @@ struct Checker
      * type, by the member's symbol: that member implements that trait and those it requires, and no
      * other, so impls of two traits may each give a type a static member of one name. */
     static_impl_trait: Map[usize, usize]
+    /** Whether the names in scope are being gathered for a "did you mean" note (`suggest.sysl`),
+     * and what has been gathered: the candidates a completion would offer go here instead. */
+    suggesting: bool
+    suggested: Buf[Candidate]
 
-    note(*self, unit: usize, at: Span, message: string)
+    note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, "")
+
+    /** An error, with `extra` as the note under it when it is not empty. */
+    note_with(*self, unit: usize, at: Span, message: string, extra: string)
         if self.muted > 0
             self.muted_notes = self.muted_notes + 1
             return
@@ -904,16 +911,8 @@ struct Checker
             self.derived[i].notes = notes
             return
         self.reported_count = self.reported_count + 1
-        self.units[unit].report.add(error(shown_at(self.shown, at), message))
-
-    /** `note`'s error with `remark` shown under it, as `= note:`, saying what would have been right.
-     * Where the error goes to a template's deriving type, only `message` goes with it. */
-    note_with(*self, unit: usize, at: Span, message: string, remark: string)
-        if self.muted > 0 || self.derived_context is Some(_)
-            self.note(unit, at, message)
-            return
-        self.reported_count = self.reported_count + 1
-        self.units[unit].report.add(error(shown_at(self.shown, at), message).with_note(remark))
+        val d = error(shown_at(self.shown, at), message)
+        self.units[unit].report.add(if extra == "" then d else d.with_note(extra))
 end Checker
 
 /** An inference variable `id` of a type argument whose parameter a type parameter bounds, and `upper`,
@@ -1204,12 +1203,12 @@ private check_imports(c: *Checker, unit: usize)
             continue
         if !module_exists(c, module_name)
             if module_exists(c, i.path) then c.note(unit, i.module_span.to(i.name_span), s"`${i.path}` is a module; an import names its declarations, as in `import ${i.path}.{Name}`")
-            else c.note(unit, i.module_span, s"unknown module `$module_name`")
+            else c.note_with(unit, i.module_span, s"unknown module `$module_name`", module_name_note(c, module_name))
             continue
         // A name another module exports means the declaration the export presents.
         val target = through_exports(c, i.path)
         if !declared(c, target)
-            c.note(unit, i.name_span, s"module `$module_name` declares no `$name`")
+            c.note_with(unit, i.name_span, s"module `$module_name` declares no `$name`", import_name_note(c, module_name, name))
             continue
         if !exported(c, target)
             c.note(unit, i.name_span, s"`$name` is private to module `$module_name`")
@@ -1368,7 +1367,7 @@ private export_problem(c: *Checker, own: string, e: Import) -> (string, Span)
  * `completing`, a name written in the program as a stand-in for the one being typed, the check also
  * records what could be written there, in `Checked.completions`. */
 check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "") -> Checked
-    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map(), map())
+    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map(), map(), false, buf())
     // The core library's impls for tuples are a file made for the program, after the program's own:
     // see `tuples.sysl`.
     val given = c.units.len()
@@ -2406,7 +2405,7 @@ private resolve_impl(c: *Checker, unit: usize, module_name: string, written_decl
         c.note(unit, d.target.span, s"`$path` is a type alias, for ${alias_shown(c, a)}; an impl names the type itself")
         return invalid
     else
-        c.note(unit, d.target.span, s"unknown type `$path`")
+        c.note_with(unit, d.target.span, s"unknown type `$path`", type_name_note(c, unit, path))
         return invalid
     // The arguments written on the type are the impl's parameters, in order.
     var in_order = written.len() == d.type_params.len()
@@ -15169,7 +15168,7 @@ resolve_type(c: *Checker, unit: usize, t: &TypeExpr) -> &Type = t.kind match
                 if path == "Nothing" && args.len() == 0 then return Nothing
                 c.variants.get(key) match
                     Some(_) -> c.note(unit, t.span, s"`$path` is a variant of ${variant_owners(c, key)}, not a type")
-                    None -> c.note(unit, t.span, unknown_type_message(c, unit, path))
+                    None -> c.note_with(unit, t.span, unknown_type_message(c, unit, path), type_name_note(c, unit, path))
                 ErrorType
     Tuple(items) ->
         var types: Buf[&Type] = buf()
@@ -16248,7 +16247,7 @@ private module_use(c: *Checker, e: &Expr) -> Option[&Expr]
             if c.files[unit].modules.get(m) is Some(module_path)
                 val key = through_exports(c, qualified(module_path, name))
                 if !declared(c, key)
-                    c.note(unit, e.span, s"module `$module_path` declares no `$name`")
+                    c.note_with(unit, e.span, s"module `$module_path` declares no `$name`", import_name_note(c, module_path, name))
                     return Some(Expr(e.span, Invalid))
                 if !exported(c, key)
                     c.note(unit, e.span, s"`$name` is private to module `$module_path`")
@@ -17300,7 +17299,7 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
     elif tested_named(c, name) then c.note(symbol.unit, at, s"`$name` is bound by an `is` test, and is in scope only where that test is known to hold")
     elif alias_not_value(c, unit_of(c), name) is Some(message) then c.note(symbol.unit, at, message)
     elif outside_repr(c, name) is Some(id) then c.note(symbol.unit, at, opaque_hidden(c, id))
-    else c.note(symbol.unit, at, s"`$name` is not defined")
+    else c.note_with(symbol.unit, at, s"`$name` is not defined", value_name_note(c, name))
     TExpr(at, ErrorType, UnitConst)
 
 /** The `static lazy val` named `name` of the impl whose body holds the code being checked, by its
@@ -18089,7 +18088,7 @@ private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: 
                     for field in v.field_names
                         if field == name then a_field = true
                 if a_field then c.note(unit, e.span, s"`${type_name(ty)}` has several variants, so its fields are reached by `match`")
-                else c.note(unit, e.span, s"`${type_name(ty)}` has no member `$name`")
+                else c.note_with(unit, e.span, s"`${type_name(ty)}` has no member `$name`", member_name_note(c, ty, name))
                 return TExpr(e.span, ErrorType, UnitConst)
             if d.variants.len() == 1
                 val names = d.variants[0].field_names
@@ -18097,14 +18096,16 @@ private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: 
                     if names[i] == name
                         if refines_type(d, 0) && c.derived_context is None then return refined_field(c, e, value, id, i)
                         return TExpr(e.span, variant_fields(d, id, 0, args)[i], Field(value, i))
-            c.note(unit, e.span, s"`${type_name(ty)}` has no field `$name`")
+            c.note_with(unit, e.span, s"`${type_name(ty)}` has no field `$name`", member_name_note(c, ty, name))
         Class(k, _, _) -> return class_member_value(c, e.span, value, k, name, expected)
         TypeVar(_, _, _) -> return bound_member_value(c, e.span, value, ty, name, expected)
         Applied(_, _) -> if bounded_receiver(ty) then return bound_member_value(c, e.span, value, ty, name, expected)
         ErrorType -> ()
         Nothing -> return value
         Union(_) -> c.note(unit, e.span, union_no_member(ty, name))
-        _ -> c.note(unit, e.span, s"${type_name(ty)} has no field `$name`${string_length_hint(ty, name)}${tuple_part_hint(ty, name)}")
+        _ ->
+            val hint = s"${string_length_hint(ty, name)}${tuple_part_hint(ty, name)}"
+            c.note_with(unit, e.span, s"${type_name(ty)} has no field `$name`$hint", if hint == "" then member_name_note(c, ty, name) else "")
     TExpr(e.span, ErrorType, UnitConst)
 
 // A field of a refined type's one variant, read by name: every value of the instance is the
@@ -18234,7 +18235,7 @@ private class_member_value(c: *Checker, at: Span, object: &TExpr, k: usize, name
     if method_named(c, k, name) is Some(m) then return member_method_value(c, at, object, m, None, expected)
     if ms.len() == 1 then return member_method_value(c, at, object, ms[0], None, expected)
     if forward_read(c, at, object, name, expected) is Some(read) then return read
-    c.note(unit_of(c), at, s"`${cls.name}` has no member `$name`")
+    c.note_with(unit_of(c), at, s"`${cls.name}` has no member `$name`", member_name_note(c, object.ty, name))
     TExpr(at, ErrorType, UnitConst)
 
 // ---- member exports ----
@@ -19077,10 +19078,7 @@ private with_path(c: *Checker, ty: &Type, change: FieldChange) -> Option[(Buf[us
                 if methods_of(c, current, name).len() > 0
                     c.note(unit, at, s"`$name` is a method of `${type_name(current)}`, not a field: `with` changes only the fields its variant declares")
                 else
-                    val hint = nearest_name(names, name) match
-                        Some(n) -> s": did you mean `$n`?"
-                        None -> ""
-                    c.note(unit, at, s"`${type_name(current)}` has no field `$name`$hint")
+                    c.note_with(unit, at, s"`${type_name(current)}` has no field `$name`", field_among_note(c, names, name))
                 return None
         indices.push(index)
         current = variant_fields(d, id, 0, args)[index]
@@ -19132,35 +19130,6 @@ private joined_path(names: Buf[string], count: usize) -> string
     for i in 0..<count
         out = if i == 0 then names[i] else out + "." + names[i]
     out
-
-/** The name among `names` nearest to `name` in edit distance, where it is near enough to be a
- * misspelling: at most two edits, and fewer than the name's length. */
-nearest_name(names: Buf[string], name: string) -> Option[string]
-    var best: Option[string] = None
-    var best_distance = 3usize
-    for candidate in names
-        val d = edit_distance(candidate, name)
-        if d < best_distance && d < name.bytes.len
-            best = Some(candidate)
-            best_distance = d
-    best
-
-/** The number of single-byte insertions, deletions and replacements that turn `a` into `b`. */
-edit_distance(a: string, b: string) -> usize
-    val n = b.bytes.len
-    var previous: Buf[usize] = buf()
-    for j in 0..n do previous.push(j)
-    for i in 0..<a.bytes.len
-        var row: Buf[usize] = buf()
-        row.push(i + 1)
-        for j in 0..<n
-            val replace = previous[j] + (if a.bytes[i] == b.bytes[j] then 0 else 1)
-            var best = replace
-            if previous[j + 1] + 1 < best then best = previous[j + 1] + 1
-            if row[j] + 1 < best then best = row[j] + 1
-            row.push(best)
-        previous = row
-    previous[n]
 
 /** Whether an expression is `self` in a constructor, the object it is still initializing. */
 private is_self(c: *Checker, t: &TExpr) -> bool = t.kind match
@@ -19761,7 +19730,7 @@ private assignable(c: *Checker, target: &Expr) -> Option[usize]
             elif is_type_name(c, resolve_name(c, unit, name)) then c.note(unit, target.span, s"`$name` is a type, which cannot be assigned")
             elif lookup_function(c, name) is Some(_) then c.note(unit, target.span, s"`$name` is a function, which cannot be assigned")
             elif declared(c, resolve_name(c, unit, name)) then c.note(unit, target.span, s"`$name` is not a variable; only a `var` can be assigned")
-            else c.note(unit, target.span, s"`$name` is not defined")
+            else c.note_with(unit, target.span, s"`$name` is not defined", value_name_note(c, name))
     None
 
 /** Whether the qualified name `key` is a type's: a class's, a trait's or a data type's. */
@@ -19920,7 +19889,7 @@ private field_place(c: *Checker, target: &Expr) -> Option[FieldPlace]
             else
                 if target.kind is Member(_, _)
                     if forwarded_place(c, target.span, object, name) is Some(place) then return place
-                c.note(unit, target.span, s"`${cls.name}` has no member `$name`")
+                c.note_with(unit, target.span, s"`${cls.name}` has no member `$name`", field_name_note(c, object.ty, name))
             return None
     val field = cls.fields[index]
     if !field_visible(c, field)
@@ -24266,7 +24235,9 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
                         check_ignored(c, a.value)
                     return TExpr(at, ErrorType, UnitConst)
         if opaque_named(c, unit, name) is Some(id) then return opaque_wrap(c, at, named.span, id, args, explicit, expected)
-        c.note(unit, named.span, alias_not_value(c, unit, name).unwrap_or(s"`$name` is not defined"))
+        alias_not_value(c, unit, name) match
+            Some(message) -> c.note(unit, named.span, message)
+            None -> c.note_with(unit, named.span, s"`$name` is not defined", value_name_note(c, name))
         return TExpr(at, ErrorType, UnitConst)
     // A call the functions in scope refuse may be one a function they hide would take: the error
     // then says so, since nothing else tells the reader that function is out of reach.
@@ -30781,7 +30752,9 @@ private extractor_pattern(c: *Checker, p: &Pattern, path: string, args: Buf[&Pat
     val t = extractor_type(c, target) match
         Some(t) -> t
         None ->
-            c.note(unit, at, alias_not_value(c, unit, path).unwrap_or(s"`$path` is not a variant or an extractor"))
+            alias_not_value(c, unit, path) match
+                Some(message) -> c.note(unit, at, message)
+                None -> c.note_with(unit, at, s"`$path` is not a variant or an extractor", pattern_name_note(c, path))
             return failed_extractor(c, p, args, no_bind)
     val instances = extractor_instances(c, t)
     if instances.len() == 0

@@ -17640,6 +17640,27 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     for 64-bit words; WASI preview 1 has no processes, server sockets or signals. ALTERNATIVES:
     compiling to resumable functions (cost in every program), one thread only (not the language
     the book teaches).
+- Proposed: **an error about a name nothing declares carries a "did you mean" note** (``= note: did
+  you mean `println`?`` under `` `printn` is not defined ``), for an undefined value, function or
+  constructor, type (bare or `m.X`), member or field of a known type, pattern, an imported
+  declaration and a module of the program. The candidates are exactly what a completion would
+  offer at that place, so a name the use site cannot see (another module's private member, a
+  local out of scope) is never offered. The policy: a name differing only in letter case is
+  always offered; otherwise the edit distance (insertion, deletion, replacement and a swap of two
+  neighbouring letters each count one) is at most 1 for a name of up to four bytes and 2 for a
+  longer one, and below the written name's length, so a one-letter name is never "corrected";
+  ties go to the nearest distance, then to the name that keeps every letter written in order
+  (`printn` is `println` missing a letter, not `print` with one extra), then the name that begins
+  with the letter written (`Sone` is `Some`, not `None`), then the nearest scope
+  (locals and parameters, members, the module's own, imports, the core library's), then the first
+  alphabetically; at most one name. The search runs only when the error is reported, never while a
+  check is muted. WHY: the length-scaled bound is the one that keeps `recieve`→`receive` and
+  rejects `xs`→`ys` as a guess; the letter-keeping rule makes the textbook's first mistake land on
+  `println`. The `with` update's field hint, which put its guess in the message itself, now uses
+  the note too. The standard library's unknown-module error lists every module instead.
+  ALTERNATIVES: several suggestions (noise); plain Levenshtein (a transposition costs 2, so
+  `lenght` would need the larger bound); suggesting in the message line (machine tools read the
+  message as what is missing).
 
 ## Open
 

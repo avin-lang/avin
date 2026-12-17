@@ -2,6 +2,7 @@ module dev.avinlang.compiler
 @tests
 
 import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
 
 // Where a diagnostic points, and how many one mistake makes. A mistake in calling or reading a
 // member is shown at the member's name and its arguments, not across a receiver chain that may
@@ -421,3 +422,104 @@ minus_and_times_number_and_string()
     assert_eq(checked_diagnostics("main()\n  println(5 - \" apples\")\n"), shown("`-` needs two numbers of one type, not int and string", 2, 11, "  println(5 - \" apples\")", "^^^^^^^^^^^^^"))
     assert_eq(checked_diagnostics("main()\n  println(\"apples\" - 5)\n"), shown("`-` needs two numbers of one type, not string and int", 2, 11, "  println(\"apples\" - 5)", "^^^^^^^^^^^^"))
     assert_eq(checked_diagnostics("main()\n  println(5 * \" apples\")\n"), shown("`*` needs two numbers of one type, not int and string; a string is repeated by `repeat`, as in `text.repeat(n)`", 2, 11, "  println(5 * \" apples\")", "^^^^^^^^^^^^^"))
+
+// ---- did you mean ----
+
+/** The one error `text` makes, `message` at `line`, `column` under `carets`, with no note. */
+private assert_no_note(text: string, message: string, line: usize, column: usize, code: string, carets: string)
+    val rendered = checked_diagnostics(text)
+    assert_one(rendered, shown(message, line, column, code, carets))
+    if rendered.contains("= note:") then panic(s"expected no note, got\n$rendered")
+
+@test("the first program a reader mistypes is told the name it meant, exactly")
+did_you_mean_println()
+    val rendered = checked_diagnostics("main()\n  printn(\"Hello, world!\")\n")
+    val want = "error: `printn` is not defined\n --> test.avin:2:3\n  |\n2 |   printn(\"Hello, world!\")\n  |   ^^^^^^\n  |\n  = note: did you mean `println`?\n"
+    if rendered != want then panic(s"expected exactly\n$want\ngot\n$rendered")
+
+@test("an undefined local, parameter or constructor is offered the nearest name in scope, a swap of two letters counting one edit")
+did_you_mean_values()
+    assert_one(checked_diagnostics("main()\n  val count = 1\n  println(cuont)\n"), shown_noted("`cuont` is not defined", 3, 11, "  println(cuont)", "^^^^^", "did you mean `count`?"))
+    assert_one(checked_diagnostics("add(total: int) -> int = totl + 1\nmain() = println(add(1))\n"), shown_noted("`totl` is not defined", 1, 26, "add(total: int) -> int = totl + 1", "^^^^", "did you mean `total`?"))
+    assert_one(checked_diagnostics("main()\n  val o: Option[int] = Som(1)\n"), shown_noted("`Som` is not defined", 2, 24, "  val o: Option[int] = Som(1)", "^^^", "did you mean `Some`?"))
+    // A local function, and a name read rather than called.
+    assert_one(checked_diagnostics("main()\n  twice(n: int) -> int = n * 2\n  val f = twise\n"), shown_noted("`twise` is not defined", 3, 11, "  val f = twise", "^^^^^", "did you mean `twice`?"))
+
+@test("a name differing only in letter case is always offered, however far apart the letters")
+did_you_mean_case_only()
+    assert_one(checked_diagnostics("main() = Println(1)\n"), shown_noted("`Println` is not defined", 1, 10, "main() = Println(1)", "^^^^^^^", "did you mean `println`?"))
+    assert_one(checked_diagnostics("main()\n  val myValue = 1\n  println(MYVALUE)\n"), shown_noted("`MYVALUE` is not defined", 3, 11, "  println(MYVALUE)", "^^^^^^^", "did you mean `myValue`?"))
+    // Case beats distance: `ab` is one edit from `ac` but only a case away from `AB`.
+    assert_one(checked_diagnostics("main()\n  val ac = 1\n  val AB = 2\n  println(ab)\n"), shown_noted("`ab` is not defined", 4, 11, "  println(ab)", "^^", "did you mean `AB`?"))
+
+@test("the bound on edits grows with the name: none for one letter, one up to four bytes, two beyond")
+did_you_mean_thresholds()
+    assert_no_note("main()\n  val y = 1\n  println(x)\n", "`x` is not defined", 3, 11, "  println(x)", "^")
+    assert_one(checked_diagnostics("main()\n  val xs = 1\n  println(ys)\n"), shown_noted("`ys` is not defined", 3, 11, "  println(ys)", "^^", "did you mean `xs`?"))
+    assert_no_note("main()\n  val abcd = 1\n  println(abxy)\n", "`abxy` is not defined", 3, 11, "  println(abxy)", "^^^^")
+    assert_one(checked_diagnostics("main()\n  val amount = 1\n  println(anoumt)\n"), shown_noted("`anoumt` is not defined", 3, 11, "  println(anoumt)", "^^^^^^", "did you mean `amount`?"))
+    assert_no_note("main()\n  val amount = 1\n  println(anoxmt)\n", "`anoxmt` is not defined", 3, 11, "  println(anoxmt)", "^^^^^^")
+    assert_no_note("main() = zzzzzz()\n", "`zzzzzz` is not defined", 1, 10, "main() = zzzzzz()", "^^^^^^")
+
+@test("ties go to the name keeping every letter written, then the one with its first letter, then the nearer scope, then the alphabet")
+did_you_mean_ties()
+    // `print` and `println` are each one edit from `printn`; only `println` keeps every letter.
+    assert(checked_diagnostics("main() = printn(1)\n").contains("did you mean `println`?"))
+    // `None` and `Some` are each one edit from `Sone`; `Some` begins as it does.
+    assert(checked_diagnostics("main()\n  val o = Sone(1)\n").contains("did you mean `Some`?"))
+    // A local is nearer than a function of the module, whatever the alphabet says.
+    assert_one(checked_diagnostics("fop() -> int = 1\nmain()\n  val fot = 2\n  println(foo)\n"), shown_noted("`foo` is not defined", 4, 11, "  println(foo)", "^^^", "did you mean `fot`?"))
+    // Two locals alike in every other way: the first alphabetically.
+    assert_one(checked_diagnostics("main()\n  val cat = 1\n  val bat = 2\n  println(hat)\n"), shown_noted("`hat` is not defined", 4, 11, "  println(hat)", "^^^", "did you mean `bat`?"))
+
+@test("a local out of scope is never offered")
+did_you_mean_out_of_scope()
+    assert_no_note("main()\n  if true\n    val inner = 1\n  println(iner)\n", "`iner` is not defined", 4, 11, "  println(iner)", "^^^^")
+
+@test("a member a type lacks is offered the nearest member the code can see, never another module's private one")
+did_you_mean_members()
+    assert_one(checked_diagnostics("main()\n  val xs = [1, 2]\n  println(xs.lenght)\n"), shown_noted("`Vector` has no member `lenght`", 3, 14, "  println(xs.lenght)", "^^^^^^", "did you mean `length`?"))
+    val counter = "class Counter()\n  var total = 0\n  bump() = total += 1\n"
+    assert_one(checked_diagnostics(counter + "main() = Counter().bumpp()\n"), shown_noted("`Counter` has no member `bumpp`", 4, 20, "main() = Counter().bumpp()", "^^^^^", "did you mean `bump`?"))
+    assert_one(checked_diagnostics(counter + "main()\n  val k = Counter()\n  k.totl = 2\n"), shown_noted("`Counter` has no member `totl`", 6, 3, "  k.totl = 2", "^^^^^^", "did you mean `total`?"))
+    assert_one(checked_diagnostics("data Point(x: int, yy: int)\nmain() = println(Point(1, 2).y)\n"), shown("`Point` has no field `y`", 2, 30, "main() = println(Point(1, 2).y)", "^"))
+    assert_one(checked_diagnostics("data Point(name: string)\nmain() = println(Point(\"a\").nmae)\n"), shown_noted("`Point` has no field `nmae`", 2, 29, "main() = println(Point(\"a\").nmae)", "^^^^", "did you mean `name`?"))
+    assert_no_note("import avin.threads.Atomic\nmain()\n  println(Atomic(1).heldByValu())\n", "`Atomic` has no member `heldByValu`", 3, 21, "  println(Atomic(1).heldByValu())", "^^^^^^^^^^")
+
+@test("a type nothing declares is offered the nearest type in scope, a type parameter and a module's type included")
+did_you_mean_types()
+    assert_one(checked_diagnostics("main()\n  val x: Strin = \"a\"\n"), shown_noted("unknown type `Strin`", 2, 10, "  val x: Strin = \"a\"", "^^^^^", "did you mean `string`?"))
+    assert_one(checked_diagnostics("main()\n  val x: String = \"a\"\n"), shown_noted("unknown type `String`", 2, 10, "  val x: String = \"a\"", "^^^^^^", "did you mean `string`?"))
+    assert_one(checked_diagnostics("first[Elem](xs: Vector[Elm]) -> int = 0\nmain() = ()\n"), shown_noted("unknown type `Elm`", 1, 24, "first[Elem](xs: Vector[Elm]) -> int = 0", "^^^", "did you mean `Elem`?"))
+    assert_one(checked_diagnostics("import avin.fs\nmain()\n  val f: Option[fs.Fil] = None\n"), shown_noted("module `avin.fs` declares no type `Fil`", 3, 17, "  val f: Option[fs.Fil] = None", "^^^^^^", "did you mean `File`?"))
+
+@test("a pattern naming no variant is offered the nearest variant in scope")
+did_you_mean_patterns()
+    val src = "main()\n  val o: Option[int] = Some(1)\n  o match\n    Soem(v) -> println(v)\n    _ -> ()\n"
+    assert_one(checked_diagnostics(src), shown_noted("`Soem` is not a variant or an extractor", 4, 5, "    Soem(v) -> println(v)", "^^^^^^^", "did you mean `Some`?"))
+
+@test("an import of a name a module does not declare is offered its nearest public declaration")
+did_you_mean_imports()
+    assert_one(checked_diagnostics("import avin.fs.Fil\nmain() = ()\n"), shown_noted("module `avin.fs` declares no `Fil`", 1, 16, "import avin.fs.Fil", "^^^", "did you mean `File`?"))
+
+@test("a field a `with` names that the data type lacks is offered in the note, as every other name is")
+did_you_mean_with_field()
+    val src = "data Sprite(x: int, name: string)\nmain()\n  val s = Sprite(1, \"s\")\n  val t = s with {nmae = \"t\"}\n"
+    assert(checked_diagnostics(src).contains("error: `Sprite` has no field `nmae`\n"))
+    assert(checked_diagnostics(src).contains("  = note: did you mean `name`?\n"))
+
+@test("the edit distance counts a swap of neighbours as one edit, and the policy's pieces hold at their edges")
+did_you_mean_policy()
+    assert(swap_distance("lenght", "length") == 1)
+    assert(swap_distance("", "abc") == 3)
+    assert(swap_distance("abc", "") == 3)
+    assert(swap_distance("abc", "abc") == 0)
+    assert(swap_distance("ca", "abc") == 3)
+    assert(swap_distance("kitten", "sitting") == 3)
+    assert(same_ignoring_case("HashMap", "hashmap"))
+    assert(!same_ignoring_case("ab", "abc"))
+    assert(keeps_letters("printn", "println"))
+    assert(!keeps_letters("printn", "print"))
+    assert(did_you_mean(None) == "")
+    var none: Buf[Candidate] = buf()
+    assert(suggestion("anything", none) is None)
