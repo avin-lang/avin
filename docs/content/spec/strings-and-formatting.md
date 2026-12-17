@@ -13,7 +13,7 @@ take) and a character count (what `take`, `drop` and the padding widths take), a
 
 | Form | Meaning |
 | --- | --- |
-| `"…"` | Ordinary string with escapes |
+| `"…"` | Ordinary string with escapes. Every one-quote form ends on the line it begins on, though a `${…}` hole may run on over lines; a literal left unclosed is one error, at its opening |
 | `raw"…"` | Raw string, with no escape processing: a backslash is an ordinary character (`raw"C:\dir"`), though `\"` does not end the literal |
 | `"""…"""` | Text block: a literal over several lines, its incidental indentation dropped ([below](#text-blocks)); every prefix composes with it, `s"""…"""` and `raw"""…"""` included |
 | `s"…"` | Interpolation: `$name`, `${expression}`, `$$` for a dollar sign, `$"` for a double quote |

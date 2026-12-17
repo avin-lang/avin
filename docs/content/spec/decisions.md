@@ -16156,6 +16156,27 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-17 (built on branch `diag-string`; [strings](/spec/strings-and-formatting/)):
+  **a one-quote literal ends on the line it begins on, and one left unclosed is one error.**
+  The rule is the string reference's own ("a one-quote literal may not span a line break"); the
+  lexer had read `"…"` on over line breaks, so `println("Hello, world!)` ran to the end of the file
+  and four errors came out of it. *Its text ends on its line; a `${…}` hole may still run on over
+  lines*, as the text-block section says, and a string or character literal inside a hole ends on
+  its own line. *The error names the literal and stands at its opening*: `unterminated string
+  literal`, `interpolated string literal`, `raw string literal`, `character literal` or `text block`,
+  with a note saying where such a literal ends; a literal left open in a hole is shown at its own
+  quote, unless the hole ran on over lines first, when the interpolated literal is the one shown.
+  *Recovery*: the literal ends at its line's end (a text block at the file's end), and the brackets
+  it most likely swallowed close with it: those opened on its line and those whose continuation
+  lines it is on, back to the nearest block opened inside brackets. A closing bracket due straight
+  after such a literal is taken as read, so no follow-on error comes of it; the next line is read as
+  code, and its own mistakes are still reported. *A character literal holding several characters
+  before a closing quote on its line* is one error over the whole literal (`'ab'`). Rejected:
+  reporting at the end of the file (the place says nothing about the mistake) and closing every open
+  bracket (a lambda's block inside a call keeps its own lines). Avin has no block comments, so there
+  is no unterminated comment. A program that wrote a line break inside `"…"` must write `\n` or a
+  text block; none in this repository or its packages did.
+
 - Settled on the user's delegation 2026-12-15 (built on branch `peer-certificates`;
   [client certificates](/spec/system-library/#client-certificates)): **a TLS connection answers its
   peer's certificates by `peerCertificates()`, and a server asks for client certificates by
