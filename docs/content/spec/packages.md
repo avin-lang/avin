@@ -898,6 +898,10 @@ error: `gone` is a path dependency, and `../gone` is not a directory
   `avin.sum` is, a line for every fetched package and version it reads, and committed with the file.
   A program of one file with only path dependencies, or none, has none. `avin tidy tool.avin`
   rewrites it, and removes it from a file whose header is gone.
+- **It cannot declare `c-libraries`.** A C library is bound by a package: the header holds only
+  `dependencies`, and a `c-libraries` block in it is refused at the key (see [C bindings](/spec/c-bindings/#c-libraries)).
+  A program of one file that needs a C library depends on a package that binds it, or becomes a
+  package itself with `avin new`.
 - **It is not vendored.** `vendor/` belongs to one project, and a directory of programs of one file
   would share one; `avin vendor tool.avin` is refused, naming a package as the way to build with the
   network off. `avin add` writes into a manifest, so it is refused too: the header is edited by hand.
@@ -944,7 +948,9 @@ error: the standard library has no module `avin.regx`; the modules under `avin` 
   strings, formatting) and what talks to the operating system (`avin.io`, `avin.fs`, `avin.process`,
   `avin.time`, `avin.threads`), so a script of one file with no manifest has them. A library for one
   format or domain is a package of its own, fetched like any other: JSON is the package
-  `dev.avinlang.json` (see [JSON](/spec/json/)).
+  `dev.avinlang.json` (see [JSON](/spec/json/)), and a native window is the package
+  `dev.avinlang.ui`, `ui { git = "github.com/avin-lang/ui", version = "0.0.1" }` in `dependencies`
+  (see [User interfaces](/spec/ui/)).
 - **An import that leaves out `avin.`** is an error that writes out the import meant, where the
   library has a module of that name and the program has no module or declaration of its own by it:
 
