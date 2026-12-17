@@ -944,13 +944,17 @@ Settled by the user on 2026-11-04:
   declarations unless both are one line; a declaration's comments and annotations stay with it,
   and a function's clauses are one declaration with its signature, no blank line among them
   (Proposed, under [Proposed](#proposed)).
-  Comments are kept exactly, a trailing one a space after the code. A line longer than 120
-  characters has a list broken one item per line, a call's or a literal's items two columns in and
-  a parameter list's four, the closing bracket on its own line; a list the source wrote one item
+  Comments are kept exactly, a trailing one a space after the code. A line longer than the width
+  (100 characters unless the package's `fmt { width = … }` or `avin fmt --width` says otherwise,
+  settled 2026-12-17, branch `fmt-width`; 120 before) has a list broken one item per line, a call's
+  or a literal's items two columns in and a parameter list's four, a comma after the last item, the
+  closing bracket on its own line; a list the source wrote one item
   per line stays so, except that a broken sequence or set literal of short, simple items is filled
   as many to a line as fit, and so is a call's or tuple's list of short literals too long for its line (settled 2026-12-16, branch `fmt-pack-literals`); a binding's value with no list to break is broken before its loosest operators
   as continuation lines, though only after the last `then`, `elif` or `else` of a one-line `if`
-  (a line after an `if`'s test is its block, so a test and an earlier branch stay whole). No trailing commas are added. The formatter keeps every token and
+  (a line after an `if`'s test is its block, so a test and an earlier branch stay whole). A comma
+  is added after the last item of a list broken one item per line (not a filled one, and not in
+  parentheses holding one item); the formatter keeps every other token and
   refuses a file that does not parse; its result parses to the same syntax tree.
 
 - **`compareAndSet` on a value without identity** — a data value, tuple, string, `Option` or `Any` —
@@ -16119,6 +16123,37 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   makes each nested conversion generic in its target for a shape no binding has asked for yet.
   Tests: `tests/programs/run/sysl_mirror_buffers`, `tests/programs/reject/sysl_mirror_buffer_mismatch`
   (fixture `tests/sysl/shelves`), and `shim_mirror_vector_fields`, `mirror_vector_field_messages`.
+
+- Settled on the user's delegation 2026-12-17 (built on branch `fmt-width`): **`avin fmt` has a
+  maximum line width, 100 by default, set by a package in `avin.hocon` as `fmt { width = 72 }` and
+  for one run by `avin fmt --width 72`, which overrides the manifest.** A file takes the width of
+  the `avin.hocon` nearest above it; the language server's formatting does the same. A width is a
+  whole number above zero; any other, a key in `fmt` other than `width`, or `fmt` not a block, is
+  an error at its place (`avin fmt` exits 2 on a bad `--width`, 1 on a bad manifest). The width
+  counts columns from the start of the line, indentation included (the formatter indents with
+  spaces, two a level), and a comment after the code is not counted. A line over the width has its
+  outermost bracket broken (of several side by side, as a method chain's, the widest whose opening
+  bracket fits), one item per line, a step in, **a comma after the last item**, the closer on its
+  own line, and each item still too long is broken the same way in turn; a binding's value, or an
+  argument, too wide breaks before its loosest operators first. Nothing breaks inside a string or an
+  interpolation, and a line that cannot be made to fit stays long. A list the source wrote one item
+  per line stays so though it fits, with or without the comma; a list on one line that fits stays
+  on it, a comma after its last item kept. The comma is not added in parentheses holding one item
+  (`(x,)` is a one-item tuple), nor to a filled literal, which keeps the source's. The parser now
+  takes a comma after a repeated parameter, the last in its list (`f(xs: int*,)`), which it refused,
+  so a parameter list ending in one can be broken. Two instabilities a narrower width exposed are
+  fixed, both where a source-broken list sat inside an expression too wide for one line: such a
+  list no longer stops the expression breaking at its operators, in a value and in an `if` test,
+  so a second run gives what the first did. WHY: 120 columns let a six-item tuple join into one
+  113-column line; 100 reads in a side-by-side diff, and a package that wants less says so once.
+  The trailing comma makes adding an item a one-line diff and marks a broken list as broken.
+  ALTERNATIVES: break the innermost bracket first (leaves the outer line long and splits the
+  detail first); a width per directory or per file (one per package is enough so far); keep the
+  source's comma state on a broken list (the style would then depend on who broke it); count a
+  trailing comment (a comment would then reflow code). Review with the user: with the default at
+  100 and the comma added, `avin fmt` changes 216 of the 284 `.avin` files under `library/` and
+  `examples/` (149 at width 120, all but one, `examples/nbody/main.avin`, unformatted before, by the
+  comma alone); they are left for the user's go-ahead to reformat.
 
 ## Proposed
 

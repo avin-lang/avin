@@ -10,8 +10,10 @@ import sysl.text.{chars_of, from_utf8_unchecked, str_builder}
 // and no blank lines, and a formatter has to keep both exactly; the tokens, with the text between
 // them, keep everything. What the formatter decides is only the white space: the spaces between
 // two tokens on a line, each line's indentation, the blank lines, and where a line too long for
-// `FormatWidth` columns is broken. The tokens themselves come out in the order and spelling they
-// went in.
+// the width (`FormatWidth` columns unless the package's `fmt { width = … }` or `avin fmt --width`
+// says otherwise) is broken. The tokens themselves come out in the order and spelling they went
+// in, but for the comma the formatter puts after the last item of a list it lays out one item per
+// line.
 //
 // **Indentation follows the lexer's own layout.** The formatter runs the same `Layout` the lexer
 // does over the file's columns, so it knows which lines open a block, which continue one and which
@@ -21,9 +23,12 @@ import sysl.text.{chars_of, from_utf8_unchecked, str_builder}
 //
 // **A line is re-broken only where a line break means nothing.** Inside brackets a line break is
 // not significant, so a list too long for one line is broken one item per line there, the items
-// `FormatCallIndent` columns in (a parameter list `FormatDefinitionIndent`), the closing bracket on
-// a line of its own. A list the source already wrote one item per line, with a line break after
-// its opening bracket and before its closing one, is kept that way. A sequence or set literal whose
+// `FormatCallIndent` columns in (a parameter list `FormatDefinitionIndent`), a comma after the last
+// (but in parentheses holding one item, where it would make a tuple), the closing bracket on a line
+// of its own. Of a line's brackets the one broken is outside every other, the widest where several
+// are; an item still too long is broken the same way in turn. A list the source already wrote one
+// item per line, with a line break after its opening bracket and before its closing one, is kept
+// that way, though it would fit. A sequence or set literal whose
 // items are all short and simple (`fmt_atom`: literals and names) is broken where any list would be,
 // but its lines are filled, as many items to a line as fit, however the source spread them; a call's
 // arguments or a tuple's items that are all short literals (names excluded) are filled the same way
@@ -35,10 +40,14 @@ import sysl.text.{chars_of, from_utf8_unchecked, str_builder}
 // **The result is checked before it is given back.** The new text is parsed, and its syntax tree,
 // without positions, and its tokens must be the old one's; where re-breaking lines would change
 // either, the file is formatted again keeping every line break, and where even that would, the file
-// is refused. A file that does not parse is refused with its diagnostics.
+// is refused. A file that does not parse is refused with its diagnostics. A comma before a closing
+// bracket is left out of the tokens compared, so the one the formatter adds is no change, while a
+// comma that would change the tree (`(x,)`, a tuple) still is.
 
-/** The widest a formatted line is, in characters, before the formatter breaks it. */
-const FormatWidth: usize = 120
+/** The widest a formatted line is by default, in characters, before the formatter breaks it. A
+ * package sets its own with `fmt { width = … }` in its avin.hocon, and `avin fmt --width` overrides
+ * both. The indentation counts toward it, a comment after the code does not. */
+const FormatWidth: usize = 100
 
 /** The columns one block level is indented by. */
 const FormatIndent: usize = 2
@@ -112,16 +121,27 @@ private struct Fmt
     /** For each token, whether a space goes before it when it shares a line with the one before. */
     space: Buf[bool]
     margin: usize
+    /** The widest a line may be before it is broken. */
+    width: usize
 
 /** A source file formatted, or why it is not: its diagnostics where it does not parse. */
-format_source(doc: Source) -> Result[string, string] = fmt_checked(doc, true)
+format_source(doc: Source) -> Result[string, string] = fmt_checked(doc, true, FormatWidth)
+
+/** A source file formatted with lines up to `width` characters wide. */
+format_source_at(doc: Source, width: usize) -> Result[string, string] = fmt_checked(doc, true, width)
 
 /** The text of the file `name` formatted. */
 format_text(name: string, text: string) -> Result[string, string] = format_source(source_of(name, text))
 
+/** The text of the file `name` formatted with lines up to `width` characters wide. */
+format_text_at(name: string, text: string, width: usize) -> Result[string, string] = format_source_at(source_of(name, text), width)
+
 /** The file formatted with its lines re-broken, refused rather than formatted again keeping its line
  * breaks where re-breaking would change its meaning. */
-format_reflowed(doc: Source) -> Result[string, string] = fmt_checked(doc, false)
+format_reflowed(doc: Source) -> Result[string, string] = fmt_checked(doc, false, FormatWidth)
+
+/** `format_reflowed` with lines up to `width` characters wide. */
+format_reflowed_at(doc: Source, width: usize) -> Result[string, string] = fmt_checked(doc, false, width)
 
 /** A replacement of part of a file: the bytes of the old text it covers, and the text that goes there. */
 struct FormatEdit
@@ -137,8 +157,8 @@ struct FormatEdit
  * included). The file is formatted as a whole and the same declarations, counted from the top, are
  * cut from the result, so nothing outside the grown range changes and the text inside it is what
  * formatting the whole file gives. A file that does not parse is refused with its diagnostics. */
-format_range(doc: Source, from: usize, to: usize) -> Result[Option[FormatEdit], string]
-    val whole = format_source(doc)?
+format_range(doc: Source, from: usize, to: usize, width: usize = FormatWidth) -> Result[Option[FormatEdit], string]
+    val whole = format_source_at(doc, width)?
     val old_units = fmt_units(parse(doc).source)
     val formatted = source_of(doc.name, whole)
     val new_units = fmt_units(parse(formatted).source)
@@ -180,14 +200,14 @@ private fmt_units(program: Source) -> Buf[Span]
             if units.len() > 0 then units[units.len() - 1].end = t.span.end
     units
 
-private fmt_checked(doc: Source, keep_breaks: bool) -> Result[string, string]
+private fmt_checked(doc: Source, keep_breaks: bool, width: usize) -> Result[string, string]
     val parsed = parse(doc)
     if parsed.report.has_errors() then return Err(parsed.report.render(parsed.source).trim_end())
     val before = fmt_shape(parsed.file, parsed.source)
-    val text = fmt_layout(doc, parsed.source, true)?
+    val text = fmt_layout(doc, parsed.source, true, width)?
     if fmt_same_program(doc.name, text, before) then return Ok(text)
     if keep_breaks
-        val kept = fmt_layout(doc, parsed.source, false)?
+        val kept = fmt_layout(doc, parsed.source, false, width)?
         if fmt_same_program(doc.name, kept, before) then return Ok(kept)
     Err(s"${doc.name}: the formatter would change what the file means, so it is left as it is")
 
@@ -218,6 +238,10 @@ private fmt_shape(file: SourceFile, program: Source) -> string
             if o > 0 && texts[o] == "(" && texts[i] == ")" && ends && fmt_test_word(texts[o - 1])
                 dropped[o] = true
                 dropped[i] = true
+    // A comma before a closing bracket adds nothing the tree does not show where it changes nothing,
+    // and the formatter puts one after the last item of a list it breaks.
+    for i in 0..<texts.len()
+        if texts[i] == "," && i + 1 < texts.len() && is_closer(texts[i + 1]) then dropped[i] = true
     for i in 0..<texts.len()
         if dropped[i] then continue
         out.push("\n")
@@ -248,7 +272,7 @@ private fmt_line_count(src: Source) -> usize
     val n = src.line_count()
     if n > 1 && src.line_span(n).is_empty() then n - 1 else n
 
-private fmt_scan(doc: Source, program: Source, margin: usize) -> Result[Fmt, string]
+private fmt_scan(doc: Source, program: Source, margin: usize, width: usize) -> Result[Fmt, string]
     val lexed = lex(program)
     if lexed.report.has_errors() then return Err(lexed.report.render(program).trim_end())
     val n = fmt_line_count(program)
@@ -309,7 +333,7 @@ private fmt_scan(doc: Source, program: Source, margin: usize) -> Result[Fmt, str
         elif is_closer(toks[k].text)
             if open.pop() is Some(o) then partner[o] = k
     fmt_measure(&lines, toks, n, lexed.argument_blocks, lexed.closing_commas)?
-    var f = Fmt(toks, lines, partner, buf(), margin)
+    var f = Fmt(toks, lines, partner, buf(), margin, width)
     for k in 0..<f.toks.len()
         f.space.push(k > 0 && fmt_space(f, k))
     Ok(f)
@@ -675,7 +699,7 @@ private fmt_pack(f: Fmt, o: usize, c: usize, indent: usize, out: *Buf[string])
         val item = fmt_flat(f, e, to) + (if to < c then "," else "")
         if line == ""
             line = item
-        elif indent + fmt_width(line) + 1 + fmt_width(item) <= FormatWidth
+        elif indent + fmt_width(line) + 1 + fmt_width(item) <= f.width
             line = line + " " + item
         else
             out.push(fmt_spaces(indent) + line)
@@ -700,7 +724,7 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
                 // A list is broken only where the line up to it fits: breaking one whose opening
                 // bracket is past the limit would leave the long line long and the list split.
                 val inside = fmt_width(fmt_flat(f, k + 1, c))
-                val fits = indent + fmt_width(fmt_flat(f, a, k + 1)) <= FormatWidth
+                val fits = indent + fmt_width(fmt_flat(f, a, k + 1)) <= f.width
                 if fits && (longest is None || inside > widest)
                     longest = Some(k)
                     widest = inside
@@ -708,12 +732,16 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
         else
             k += 1
     val text = fmt_flat(f, a, b)
-    if forced is None && indent + fmt_width(text) <= FormatWidth
+    if forced is None && indent + fmt_width(text) <= f.width
         out.push(fmt_spaces(indent) + text)
         return
     // Where the tokens may go on in continuation lines, they break before their loosest operators
-    // first, so an argument list is split only where one operand alone is still too long.
-    if forced is None && fmt_break_operators(f, a, b, indent, nested, value_from, out) then return
+    // first, so an argument list is split only where one operand alone is still too long. A list
+    // the source broke counts for nothing here when the tokens would not fit on one line anyway:
+    // breaking at the operators is what a first run did with them on one line, so a second run
+    // gives the same.
+    val too_wide = indent + fmt_width(text) > f.width
+    if (forced is None || too_wide) && fmt_break_operators(f, a, b, indent, nested, value_from, out) then return
     val group = if forced is Some(g) then Some(g) else longest
     if group is Some(o)
         val c = f.partner[o]
@@ -722,22 +750,31 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
         // Brackets of short, simple items are filled. Parentheses only where their items cannot
         // share the line: a call the source wrote one argument per line that would fit on one
         // keeps its lines, as any call's do.
-        val overflows = indent + fmt_width(text) > FormatWidth
+        val overflows = indent + fmt_width(text) > f.width
         if fmt_packable(f, o, c) && (f.toks[o].text != "(" || overflows)
             fmt_pack(f, o, c, indent + step, out)
             fmt_render(f, c, b, indent, nested, 0, out)
             return
         var e = o + 1
+        var items = 0usize
+        var comma_last = false
         while e < c
             var to = e
             while to < c && f.toks[to].text != ","
                 if is_opener(f.toks[to].text) then to = f.partner[to]
                 to += 1
-            if to > e then fmt_render(f, e, to, indent + step, true, 0, out)
+            if to > e
+                fmt_render(f, e, to, indent + step, true, 0, out)
+                items += 1
+            comma_last = to < c
             if to < c
                 out[out.len() - 1] = out[out.len() - 1] + ","
                 to += 1
             e = to
+        // The last item takes a comma too, so the list reads one item to a line throughout, but in
+        // parentheses holding one item, where the comma would make a one-item tuple.
+        if items > 0 && !comma_last && (f.toks[o].text != "(" || items > 1)
+            out[out.len() - 1] = out[out.len() - 1] + ","
         fmt_render(f, c, b, indent, nested, 0, out)
         return
     // Nothing may be broken: the line stays long.
@@ -801,7 +838,7 @@ private fmt_test_start(f: Fmt, l: usize) -> usize
  * loosest operators, each operand on a continuation line four columns in, clear of the block's two;
  * the closing parenthesis ends the last. */
 private fmt_render_test(f: Fmt, a: usize, t: usize, b: usize, indent: usize, out: *Buf[string])
-    if indent + fmt_width(fmt_flat(f, a, b)) <= FormatWidth
+    if indent + fmt_width(fmt_flat(f, a, b)) <= f.width
         fmt_render(f, a, b, indent, false, 0, out)
         return
     val wrapped = f.toks[t].text == "(" && f.partner[t] == b - 1
@@ -811,10 +848,9 @@ private fmt_render_test(f: Fmt, a: usize, t: usize, b: usize, indent: usize, out
     var depth = 0usize
     for i in lo..<hi
         val tok = f.toks[i]
-        // A list the source broke one item per line keeps its lines, as `fmt_render` keeps them.
-        if is_opener(tok.text) && f.toks[i + 1].line > tok.line && f.toks[f.partner[i]].line > f.toks[f.partner[i] - 1].line
-            fmt_render(f, a, b, indent, false, 0, out)
-            return
+        // A list the source broke one item per line counts for nothing here, as in `fmt_render`: the
+        // test is too wide for one line, so it breaks at its operators as it would written on one,
+        // and the list keeps its lines inside its operand.
         if is_opener(tok.text) then depth += 1
         elif is_closer(tok.text) && depth > 0 then depth -= 1
         elif depth == 0 && i > lo && fmt_binary(f, i)
@@ -1038,9 +1074,9 @@ private fmt_out() -> FmtOut = FmtOut(buf(), buf(), buf(), 0, false, 0, false, 0,
 private fmt_with_comment(text: string, comment: string) -> string =
     if comment == "" then text elif text.trim_end() == "" then text + comment else text + " " + comment
 
-private fmt_layout(doc: Source, program: Source, reflow: bool) -> Result[string, string]
+private fmt_layout(doc: Source, program: Source, reflow: bool, width: usize) -> Result[string, string]
     val margin = literate_margin(doc)
-    val f = fmt_scan(doc, program, margin)?
+    val f = fmt_scan(doc, program, margin, width)?
     val n = f.lines.len() - 1
     val pad = fmt_spaces(margin)
     var out = fmt_out()

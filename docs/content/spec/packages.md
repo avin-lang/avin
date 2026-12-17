@@ -62,7 +62,7 @@ and [`targets`](#which-machines-a-package-builds-for) are optional. Beside it a 
 `dependencies`, [`features`](#features),
 [`workspace`](#workspaces), and for its C bindings [`c-libraries`](#c-libraries),
 [`c-linking`](/spec/c-bindings/#how-a-program-links-its-c-libraries) and its shorthand
-[`static-c-libraries`](/spec/c-bindings/#linking-statically).
+[`static-c-libraries`](/spec/c-bindings/#linking-statically), and for `avin fmt` [`fmt`](#formatting).
 
 - **A name** begins with a lowercase letter and holds lowercase letters, digits, `_` and `-`
   (`geom-tools`). It names the package, not a module: modules are named by their directories.
@@ -107,6 +107,21 @@ error: `1.0` is not a version: a version is three numbers, `major.minor.patch`, 
 3 |   version = "1.0"
   |             ^^^^^
 ```
+
+### Formatting
+
+`fmt` is a block saying how [`avin fmt`](/getting-started/#formatting) lays out the package's files,
+and the language server's formatting with it. It holds one key, `width`: the widest line, in
+characters, before the formatter breaks it, a whole number above zero. Without it the width is 100.
+
+```hocon
+fmt { width = 72 }
+```
+
+A file is formatted at the width of the `avin.hocon` nearest above it, a workspace member's own
+manifest included; `avin fmt --width` overrides it for one run. A `width` that is not a whole number
+above zero is an error at its value, any other key in `fmt` an error at the key, and `fmt` written as
+anything but a block an error at its value.
 
 ### What a package reads of itself
 
