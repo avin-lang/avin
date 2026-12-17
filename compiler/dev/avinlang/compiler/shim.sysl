@@ -37,6 +37,10 @@ struct ShimSource
     /** Lines of the calls of a handle's method on a value lent by a pointer, by the binding's
      * position: where Sysl refuses one, the method takes no such receiver. */
     lent_calls: Buf[MirrorLines]
+    /** Lines of the calls of a `@sysl` trait's member on a value lent by a pointer, made the trait's
+     * pointer object, by the binding's position: where Sysl refuses that object, as it does one of a
+     * trait with a `&self` member, the member is called on the pointer itself. */
+    lent_trait_calls: Buf[MirrorLines]
 
 /** A data type's `@sysl` mirror of the Sysl enum or struct `target`, declared at `span`; or, where
  * `finalizer` names the shim's finalizer for it, a class's `@sysl` handle on the Sysl type
@@ -105,12 +109,14 @@ private struct ShimWriter
     // into; and the bindings, `waits_<i>`, whose Sysl function may park the thread, which hold the
     // strings they pass by an atomic count. A callback's handle parameter `lend_<i>_<k>_<j>` is lent,
     // since Sysl does not let the closure keep it; a method binding `unlent_<i>` cannot be called on a
-    // value lent by a pointer. A collection of mirrors `referenced_<i>_<k>` goes in as counted
-    // references to copies of its elements, which the Sysl parameter takes.
+    // value lent by a pointer, and a member of a `@sysl` trait `unlent_trait_<i>` cannot be called on
+    // such a value made the trait's pointer object. A collection of mirrors `referenced_<i>_<k>` goes
+    // in as counted references to copies of its elements, which the Sysl parameter takes.
     fixed: Buf[string]
     // The handles a callback may be lent, by their position.
     lendable: Buf[bool]
     lent_calls: Buf[MirrorLines]
+    lent_trait_calls: Buf[MirrorLines]
 
 // Whether `name` is one of the callbacks or parameters `w` leaves unconverted.
 private is_fixed(w: *ShimWriter, name: string) -> bool
@@ -131,7 +137,7 @@ shim_source(bindings: Buf[MirBinding], handles: Buf[MirHandle]) -> ShimSource = 
  * integer parameters it names, `param_<i>_<k>`, passed as the Avin type itself rather than converted
  * into the Sysl parameter's type. */
 shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Buf[string]) -> ShimSource
-    var w = ShimWriter(str_builder(), 1, buf(), buf(), buf(), buf(), buf(), fixed, buf(), buf())
+    var w = ShimWriter(str_builder(), 1, buf(), buf(), buf(), buf(), buf(), fixed, buf(), buf(), buf())
     var imports: Buf[usize] = buf()
     var first: Buf[usize] = buf()
     var last: Buf[usize] = buf()
@@ -220,6 +226,11 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
     // The conversion helpers copy bytes out of a `Buf` as out of a slice.
     if collects || owns_bytes || converts then put(&w, "import sysl.buf.{Buf, buf}\n")
     for i in 0..<bindings.len()
+        // A member of a `@sysl` trait is reached through the trait's import.
+        if bindings[i].reach is Method(_, Some(through))
+            imports.push(w.line)
+            put(&w, s"import $through as bound_$i\n")
+            continue
         // A handle's method is reached through the handle's import.
         if !(bindings[i].reach is TopLevel)
             imports.push(0)
@@ -262,6 +273,10 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
         val b = bindings[i]
         put(&w, "\n")
         first.push(w.line)
+        // A handle's member of a `@sysl` trait is called on its value as the trait's object, the
+        // same value, so a method of the value's own type of the same name is never reached.
+        if b.reach is Method(_, Some(_))
+            put(&w, s"// The receiver of `${b.name}` as the trait whose member it is.\nprivate as_trait_$i(r: &${sysl_type(&w, b.params[0])}) -> &bound_$i = r\n\n")
         put(&w, s"// ${b.name}\n@export(\"${b.shim}\")\nshim_$i(ctx: *Context")
         var args: Buf[string] = buf()
         var lists: Buf[string] = buf()
@@ -372,7 +387,7 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
             last.push(w.line - 1)
             continue
         var callee = b.reach match
-            Method(name) -> s"s.r.$name"
+            Method(name, through) -> if through is Some(_) then s"as_trait_$i(s.r).$name" else s"s.r.$name"
             ValueMethod(name) -> s"s.$name"
             _ -> associated_parts(b.target) match
                 Some((_, name)) -> s"bound_$i.$name"
@@ -405,21 +420,28 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
         // was lent one; where Sysl refuses that call, as it does a `&self` method's, such a handle
         // stops the program instead.
         val lent_receiver = receiver match
-            Some(m) -> w.lendable[m] && b.reach is Method(_)
+            Some(m) -> w.lendable[m] && b.reach is Method(_, _)
             None -> false
         if lent_receiver
             val m = receiver.unwrap()
             val name = w.mirrors[m].name
             val method = b.reach match
-                Method(n) -> n
+                Method(n, _) -> n
                 _ -> ""
             put(&w, s"    if lent_pointer_$m(a0)\n")
             val from = w.line
+            // A trait's member is called on the pointer as the trait's pointer object; where Sysl
+            // refuses that object, as it does one of a trait with a `&self` member, on the pointer
+            // itself, as any other method is.
             if is_fixed(&w, s"unlent_$i") then put(&w, s"        stop_in_binding(ctx, \"`$name` was lent by a pointer, and its method `$method` takes a counted reference\")\n")
+            elif b.reach is Method(_, Some(_)) && !is_fixed(&w, s"unlent_trait_$i")
+                put(&w, s"        val lm: *mirror_$m = lent_at_$m(a0)\n        val lp: *bound_$i = lm\n")
+                call_arms(&w, b, s"lp.$method", args, lists, handles, types, 0, buf(), true, fills, "        ")
             else
                 put(&w, s"        val lp: *mirror_$m = lent_at_$m(a0)\n")
                 call_arms(&w, b, s"lp.$method", args, lists, handles, types, 0, buf(), true, fills, "        ")
-            w.lent_calls.push(MirrorLines(i, from, w.line - 1))
+            if b.reach is Method(_, Some(_)) && !is_fixed(&w, s"unlent_trait_$i") && !is_fixed(&w, s"unlent_$i") then w.lent_trait_calls.push(MirrorLines(i, from, w.line - 1))
+            else w.lent_calls.push(MirrorLines(i, from, w.line - 1))
             put(&w, "    else\n")
             call_arms(&w, b, callee, args, lists, handles, types, 0, buf(), true, fills, "        ")
         else call_arms(&w, b, callee, args, lists, handles, types, 0, buf(), receiver is Some(_) || by_value, fills, "    ")
@@ -484,7 +506,7 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
             spelled.push(sysl_type(&w, a))
         if spelled.len() == 0 then continue
         text = replace_word(text, s"mirror_$m", s"instance_$m[${comma_list(spelled)}]")
-    ShimSource(text, imports, first, last, w.mirrors, w.mirror_lines, unconverted, w.passing, w.lent_calls)
+    ShimSource(text, imports, first, last, w.mirrors, w.mirror_lines, unconverted, w.passing, w.lent_calls, w.lent_trait_calls)
 
 // `text` with each `word` that is a whole word, not the start of a longer one, replaced by `by`.
 private replace_word(text: string, word: string, by: string) -> string
@@ -809,13 +831,14 @@ private call_lines(w: *ShimWriter, b: &MirBinding, callee: string, args: Buf[str
             put(w, indent + s"val x$k = ${args[k]}\n")
             given.push(wrapped(wrappers[k], s"x$k"))
         b.reach match
-            Method(name) ->
+            Method(name, _) ->
                 // Bytes the method answers may be a view of the handle's value, which no local may
                 // hold past the end of the safe region: they are copied, while the thread is still
                 // safe, into a buffer bound before the value's share.
                 if b.result.form is Bytes then put(w, indent + "var owned: Buf[u8] = buf()\n")
-                // The receiver is the handle's counted reference, or the pointer it was lent.
-                put(w, indent + (if callee.starts_with("lp.") then "val h = lp\n" else "val h = s.r\n"))
+                // The receiver is the handle's counted reference, or the pointer it was lent, as the
+                // callee reads it: itself, or as the trait whose member the method is.
+                put(w, indent + s"val h = ${callee[0..<callee.bytes.len - name.bytes.len - 1]}\n")
                 target = s"h.$name"
             // A mirror's value is the shim's own local, converted before the call.
             ValueMethod(_) ->
@@ -1782,6 +1805,8 @@ unsaid_answers(output: string, shim: ShimSource, bindings: Buf[MirBinding]) -> B
             val line = line_of(text.trim()["--> ".bytes.len..])
             for c in shim.lent_calls
                 if line >= c.first && line <= c.last then out = add_name(out, s"unlent_${c.mirror}")
+            for c in shim.lent_trait_calls
+                if line >= c.first && line <= c.last then out = add_name(out, s"unlent_trait_${c.mirror}")
         // A handle Sysl hands a closure by a counted reference it does not let it keep is lent.
         lent_parameter(text) match
             Some(name) -> out = add_name(out, name)
