@@ -24831,6 +24831,9 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         elif is_real_literal(value) && decimals_offered(c, bound_signatures, views, bindings, args, j) then typed.push(None)
         elif delayed then typed.push(Some(delayed_unchosen(c, args[j], if agree then Some(strict(shared)) else None)))
         elif agree then typed.push(Some(check_expr(c, value, Some(shared))))
+        // One that takes its type from what the others decide is tried against each candidate's
+        // parameter once they have, as it is checked in a call to one function.
+        elif follows_parameter(c, value) then typed.push(None)
         elif value.kind is CharLit(_) && char_literal_byte_only(c, bound_signatures, views, bindings, args, j) then typed.push(Some(check_expr(c, value, Some(Byte))))
         elif block_body
             typed.push(None)
@@ -25145,6 +25148,7 @@ private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argumen
             val declared = strict(argument_type(c, s, params, binding, args, j).unwrap())
             val p = zonk(c, declared)
             val value = argument_value(args[j])
+            if follows_parameter(c, value) then continue
             if !is_literal(value) && !takes_parameter_type(value) && holds_literal(value)
                 // A value built around number literals fits where it checks against the parameter,
                 // its literals taking the numbers the parameter decides.
@@ -25158,10 +25162,36 @@ private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argumen
             else
                 if !open_argument_fits(value, p) then ok = false
                 elif !written_parameters_fit(c, value, p, &open) then ok = false
+    // Then the arguments that take their type from what the others decide, as they do in a call to
+    // one function: an expression of number literals alone, a decimal one first, then a variant name
+    // more than one data type declares.
+    for pass in 0..<2
+        for j in 0..<args.len()
+            if ok && typed[j] is None
+                val value = argument_value(args[j])
+                if !follows_parameter(c, value) || (pass == 0) != decimal_first(value) then continue
+                val declared = strict(argument_type(c, s, params, binding, args, j).unwrap())
+                muted_check(c, value, follower_expected(c, value, declared, &open)) match
+                    Some(t) ->
+                        val q = strict(t.ty)
+                        if !(if mentions_open(declared, &open) then constrain(c, declared, q, &open, true) else fits(c, q, zonk(c, declared))) then ok = false
+                    None -> ok = false
     while c.late_sendables.len() > sendables
         c.late_sendables.pop()
     restore_vars(c, saved)
     ok
+
+// The type an argument that takes its type from what the others decide (`follows_parameter`) is
+// checked against for a parameter of type `p`, as `call_argument` gives it in a call to one function:
+// the type they decided, a type that takes number literals for an expression of them, or the data type
+// a shared variant name is a variant of; None where they decided nothing, and it is checked by itself.
+private follower_expected(c: *Checker, value: &Expr, p: &Type, open: *Buf[usize]) -> Option[&Type]
+    val known = loosen_for(c, p, open, true, holds_literal(value) || holds_decimal(value))
+    if !(*known is Var(_)) then return Some(known)
+    if number_expression(value)
+        val decided = zonk(c, p)
+        if takes_integers(c, decided) || takes_decimals(c, decided) then return Some(decided)
+    shared_variant_expected(c, p, shared_variant_owners(c, value))
 
 // Whether a number literal, possibly negated, can be given for a parameter of type `p` of candidate
 // `s`, whose type arguments are `type_args`, those in `open` still undecided. A literal takes a
@@ -25511,6 +25541,14 @@ private shared_variant_owners(c: *Checker, value: &Expr) -> Buf[usize]
     for v in vs
         owners.push(v.data)
     owners
+
+/** Whether an argument takes its type wholly from the parameter it is given for, once the other
+ * arguments have decided that parameter: an expression of number literals alone other than a bare
+ * literal, `1_000_000_000_000 + 1`, or a variant name more than one data type declares,
+ * `MoveTo(1.0, 2.0)`. Choosing among overloads, it is set aside as a bare literal is and tried against
+ * each candidate's parameter after the others. */
+private follows_parameter(c: *Checker, value: &Expr) -> bool =
+    (number_expression(value) && !is_number_literal(value)) || shared_variant_owners(c, value).len() > 0
 
 /** The expected type that decides a shared variant name passed for a parameter of type `p`, where
  * the arguments checked before it have decided `p` to be one of `owners`: that data type, with its
