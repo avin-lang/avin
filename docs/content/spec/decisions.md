@@ -16280,7 +16280,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (evaluates the string on every passing row). `assert(condition, message)` keeps its own
   `assertion failed: message` wording, and `assertEq` is the only comparison assertion in the
   library, so there are no siblings to extend.
-- Proposed 2026-12-18 (branch `train-0076`; [overloading](/spec/declarations/#default-and-named-arguments)).
+- Settled on the user's delegation 2026-12-18 (branch `train-0076`; [overloading](/spec/declarations/#default-and-named-arguments)).
   **An overloaded call types an argument that takes its type from the others, an expression of
   number literals alone (`1_000_000_000_000 + 1`, `-9223372036854775807 - 1`, `if c then 1 else 0`)
   or a variant name two data types share (`MoveTo(1.0, 2.0)`), after the arguments that decide it,
