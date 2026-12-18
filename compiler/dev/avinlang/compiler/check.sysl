@@ -17199,7 +17199,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
     CharLit(value) -> char_literal(c, e.span, value, expected)
     RealLit(value, spelling) -> real_literal(c, e.span, value, spelling, false, expected)
     StringLit(value) ->
-        warn_stray_hole(c, e.span)
+        warn_stray_hole(c, e.span, value)
         TExpr(e.span, Str, StrConst(value))
     Interpolate(prefix, chunks, parts, holes) -> interpolate_expr(c, e, prefix, chunks, parts, holes, expected)
     UnitLit -> TExpr(e.span, Unit, UnitConst)
@@ -17388,7 +17388,7 @@ private adapted_function(c: *Checker, at: Span, name: string, id: usize, expecte
 // scope where the literal is, is almost always one whose `s` was left off: it is warned of, once, at
 // the first such hole. A hole naming nothing in scope (a shell's `$HOME`, a regular expression's
 // `${2,}`, a PHC hash's `$argon2i`) is text meant as written. The literal keeps its meaning either way.
-private warn_stray_hole(c: *Checker, at: Span)
+private warn_stray_hole(c: *Checker, at: Span, value: string)
     // A literal checked while errors are muted, as an overloaded call's argument is against each
     // candidate, is warned of all the same: the literal and the names in scope are the same whichever
     // candidate is taken, and the trial's result may be the one kept.
@@ -17397,7 +17397,14 @@ private warn_stray_hole(c: *Checker, at: Span)
     val key = s"$unit:${at.start}"
     if c.stray_warned.get(key) is Some(_) then return
     val src = c.units[unit].src
+    // An expression checked in a unit other than its own (a default argument's, at a call in
+    // another file) has its span in that file: only a literal whose span here holds it is read.
+    if at.start >= at.end || at.end > src.bytes.len || src.bytes[at.start] != u8('"') then return
     val text = src.text(at)
+    val holds = plain_literal_value(from_utf8_unchecked(text)) match
+        Some(v) -> v == value
+        None -> false
+    if !holds then return
     var from = 0usize
     loop
         val hole = stray_hole(text, from) match
@@ -17409,9 +17416,12 @@ private warn_stray_hole(c: *Checker, at: Span)
             Some(ns) -> ns
             None -> continue
         if names.len() == 0 then continue
+        // A bare `$name` must name a value: `"$argon2$v=19"` beside a function `argon2` is a hash's
+        // text. In braces a function's name is read as the expression reads it, `${hex(b)}`.
+        val functions = src.bytes[place.start + 1] == u8('{')
         var all = true
         for n in names
-            if !named_in_scope(c, n) then all = false
+            if !named_in_scope(c, n, functions) then all = false
         if !all then continue
         c.stray_warned.put(key, true)
         val written = from_utf8_unchecked(src.text(place))
@@ -17423,9 +17433,15 @@ private warn_stray_hole(c: *Checker, at: Span)
             .with_note(s"write the $form with an `s` before it to fill this in; for the text `$shown` as written, write it with the `s` and the dollar doubled, `$doubled`"))
         return
 
-// Whether `name` is a value, member or function in scope where the checker is.
-private named_in_scope(c: *Checker, name: string) -> bool =
-    lookup_local(c, name).is_some() || param_index(c, name).is_some() || class_member(c, name).is_some() || global_named(c, name).is_some() || lookup_function(c, name).is_some()
+// Whether `name` is a value in scope where the checker is (a local, a parameter, a field, a module's
+// value), or with `functions` a method or function as well.
+private named_in_scope(c: *Checker, name: string, functions: bool) -> bool
+    if lookup_local(c, name).is_some() || param_index(c, name).is_some() || global_named(c, name).is_some() then return true
+    class_member(c, name) match
+        Some(MethodOf(_)) -> if functions then return true
+        Some(_) -> return true
+        None -> ()
+    functions && lookup_function(c, name).is_some()
 
 private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) -> &TExpr
     if name == "_"

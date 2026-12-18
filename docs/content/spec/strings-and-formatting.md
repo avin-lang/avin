@@ -227,8 +227,9 @@ A literal with no prefix, `"…"` or `"""…"""`, has no holes: a `$` in it is a
 `"$name"` is the five characters as written. Where `name` is in scope that is almost always an `s`
 left off, so the compiler **warns** where a plain literal holds what an `s` literal of the same text
 would read as a hole (a `$` before the start of a name, or before `{`) and every name the hole reads
-is in scope there: a local, a parameter, a member, a module's value or a function. For `${…}`, the
-braces must hold an expression, and its names are those it reads, not a member after a `.`. The
+is in scope there. A bare `$name` must name a value: a local, a parameter, a field or a module's
+value, not a function or a method. For `${…}`, the braces must hold an expression, and its names
+are those it reads, not a member after a `.`, a function or method it calls among them. The
 warning points at the first such hole, once per literal, and says how to have either meaning: an
 `s` before the literal fills the hole in, and `s` with the dollar doubled (`s"…$$name…"`) keeps the
 text.

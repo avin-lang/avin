@@ -16272,9 +16272,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 - Proposed 2026-12-18 (branch `interp-warning`; [strings](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of)).
   **A plain literal (`"…"`, `"""…"""`) holding what an `s` literal would read as a hole is a
-  compiler warning** where **every name the hole reads is in scope** (local, parameter, member,
-  module value or function), once per literal at the first such hole: a `$` before a name's start,
-  or `${…}` holding an expression (its names those it reads, not members after `.`). `$$` is
+  compiler warning** where **every name the hole reads is in scope**, once per literal at the first
+  such hole: a `$` before the name of a value (local, parameter, field, module value; not a function
+  or method, so `"$argon2$v=19"` beside a function `argon2` is text), or `${…}` holding an expression
+  whose names (not members after `.`; functions and methods included) are all in scope. `$$` is
   stepped over as in an `s` literal, so `"$$x"`, `"$5"`, `"$"`, `"$ "` and `"$."` are not warned of,
   and neither are `"$HOME"`, `"${2,}"` or `"${}"`. The note says how to get either meaning: an `s`
   prefix fills the hole in, and `s` with the dollar doubled keeps the text (a plain literal has no
