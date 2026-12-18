@@ -27136,6 +27136,32 @@ private index_argument_names(c: *Checker, unit: usize, s: Signature, args: Buf[A
         if s.sites[i] is Some(site)
             index_argument_name(c, unit, Span(args[j].span.start, args[j].span.start + n.bytes.len), site, s.params[i])
 
+/** The callee of a call of `s` as a mismatch of one of its arguments names it: `area`, or `Point.area`
+ * for a method, named with the head of its receiver's type (an actor's by its own name), and `Array`
+ * for a type's `apply` called as the type. Empty where the program does not write the callee's name
+ * at `name_span` (`writes_name`): an operator (`a + b`, and `x :: rest`, which makes a `Cons`), whose operands are no
+ * parameters a reader named, and a call the compiler writes for a form, a collection literal's
+ * `addOne` or a `select`'s makers. A method named by an operator is empty even called by name. */
+private callee_named(c: *Checker, s: Signature, name_span: Span) -> string
+    if s.name.bytes.len == 0 || !is_name_start(s.name.bytes[0]) then return ""
+    val src = c.units[unit_of(c)].src
+    val written = if name_span.start < name_span.end && name_span.end <= src.bytes.len then from_utf8_unchecked(src.text(name_span)) else ""
+    s.receiver match
+        Some(r) ->
+            var head = head_name(zonk(c, r.ty))
+            if head.starts_with(ActorClassPrefix) then head = head[ActorClassPrefix.bytes.len..]
+            // A type's `apply` written as a call of the type, `Array(1, 2)`, is named as written.
+            if s.name == "apply" && writes_name(written, head) then return head
+            if !writes_name(written, s.name) then return ""
+            s"$head.${s.name}"
+        None -> if writes_name(written, s.name) then s.name else ""
+
+/** Whether the callee text `written` names `name`: as it is, or as the last part of a path or of a
+ * method selection, `math.sqrt` or `p.moved`. */
+private writes_name(written: string, name: string) -> bool = written == name || written.ends_with("." + name)
+
+private is_name_start(b: u8) -> bool = u8('a') <= b <= u8('z') || u8('A') <= b <= u8('Z') || b == u8('_') || b >= 128u8
+
 // Checks a call against a signature: binds its arguments to the parameters, solves the type
 // arguments, and checks each argument against its parameter's type. `checked` holds, for an
 // overloaded call, the arguments checked while its overload was chosen; it is empty otherwise.
@@ -27227,7 +27253,16 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
         passed_args.push(Argument(a.span, a.name, argument_value(a), a.block))
     val outer_sendable = c.sendable_args
     c.sendable_args = sendable_args
-    var typed = check_arguments_after(c, passed_args, targets, checked, &open, &later_declared, &later_wanted)
+    val callee = callee_named(c, s, name_span)
+    var places: Buf[string] = buf()
+    for j in 0..<args.len()
+        var place = ""
+        if callee != "" && j < binding.targets.len()
+            if binding.targets[j] is Some(i)
+                if i < s.names.len() && !is_contextual_argument(args[j])
+                    place = argument_place(callee, s.names[i], args[j].name is Some(_), j + 1)
+        places.push(place)
+    var typed = check_arguments_after(c, passed_args, targets, checked, &open, &later_declared, &later_wanted, places)
     c.sendable_args = outer_sendable
     val sent_matches = sendable_match_args(c, type_params, known.len(), type_args, sendable_args, targets, typed)
     // A type argument the arguments settled settles those its bounds name: `[S: Source[A], A]`
@@ -27820,14 +27855,16 @@ private exits_option(e: Option[&Expr]) -> bool = e match
 // `pick(s -> s.toLongOption(), 0)` makes the `0` a `long` (`lambda_tier`).
 // `wanted` has an entry per argument, `None` for one that fits no parameter.
 // An argument with an entry in `checked` was checked already, and only its type is matched here.
-private check_arguments(c: *Checker, args: Buf[Argument], wanted: Buf[Option[&Type]], checked: Buf[Option[&TExpr]], open: *Buf[usize]) -> Buf[&TExpr]
+// `places` has, for each argument, what a mismatch says it is wanted for (`argument_place`), or is
+// empty where none is said.
+private check_arguments(c: *Checker, args: Buf[Argument], wanted: Buf[Option[&Type]], checked: Buf[Option[&TExpr]], open: *Buf[usize], places: Buf[string]) -> Buf[&TExpr]
     var none_declared: Buf[&Type] = buf()
     var none_wanted: Buf[&Type] = buf()
-    check_arguments_after(c, args, wanted, checked, open, &none_declared, &none_wanted)
+    check_arguments_after(c, args, wanted, checked, open, &none_declared, &none_wanted, places)
 
 // `check_arguments`, unifying each of `later_declared` with its `later_wanted` where the arguments
 // other than lambdas leave it unknown, before the lambdas, which may need it for their parameters.
-private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Option[&Type]], checked: Buf[Option[&TExpr]], open: *Buf[usize], later_declared: *Buf[&Type], later_wanted: *Buf[&Type]) -> Buf[&TExpr]
+private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Option[&Type]], checked: Buf[Option[&TExpr]], open: *Buf[usize], later_declared: *Buf[&Type], later_wanted: *Buf[&Type], places: Buf[string]) -> Buf[&TExpr]
     var early: Buf[Option[&TExpr]] = buf()
     for _ in args
         early.push(None)
@@ -27858,7 +27895,7 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                             if converts_none(c, t.ty, p) then t = TExpr(t.span, p, NoneAs(t))
                             val agrees = *t.ty is Nothing || same_type(t.ty, p) || constrain(c, p, t.ty, open, true)
                             if !agrees
-                                c.note(unit_of(c), value.span, mismatch(c, zonk(c, p), t.ty))
+                                c.note(unit_of(c), value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i)))
                         early[i] = Some(t)
                     continue
             // Values built around literals take what the plain arguments decide; expressions of
@@ -27866,7 +27903,7 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
             // A shared variant name goes with the literals, after what decides its type.
             val rank = if takes_parameter_type(value) then 3 elif literal_expression(value) || shared_variant_owners(c, value).len() > 0 then 2 elif holds_literal(value) then 1 else 0
             if rank != pass then continue
-            early[i] = Some(call_argument(c, args[i], param, open))
+            early[i] = Some(call_argument(c, args[i], param, open, place_of(places, i)))
         // Then the lambdas whose results belong to this tier, each once its parameter types are known.
         var progress = true
         while progress
@@ -27878,7 +27915,7 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                 if lambda_tier(value) != pass then continue
                 val param = if i < wanted.len() then wanted[i] else None
                 if param is None || !lambda_ready(c, value, param) then continue
-                early[i] = Some(call_argument(c, args[i], param, open))
+                early[i] = Some(call_argument(c, args[i], param, open, place_of(places, i)))
                 progress = true
     for i in 0..<later_declared.len()
         if *zonk(c, (*later_declared)[i]) is Var(_) then unify(c, (*later_declared)[i], (*later_wanted)[i])
@@ -27900,11 +27937,13 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
         for k in 0..<waiting.len()
             if k != pick then rest.push(waiting[k])
         waiting = rest
-        early[i] = Some(call_argument(c, args[i], if i < wanted.len() then wanted[i] else None, open))
+        early[i] = Some(call_argument(c, args[i], if i < wanted.len() then wanted[i] else None, open, place_of(places, i)))
     var typed: Buf[&TExpr] = buf()
     for t in early
         typed.push(t.unwrap())
     typed
+
+private place_of(places: Buf[string], i: usize) -> string = if i < places.len() then places[i] else ""
 
 // A use of a local function, by a call or as a value, needs what the function captures where it is
 // used; a use before the function's declaration needs those captures initialized already.
@@ -28136,7 +28175,10 @@ private call_checked(c: *Checker, at: Span, callee_span: Span, f: &TExpr, args: 
             for i in 0..<before
                 wanted.push(Some(params[i]))
             var none: Buf[usize] = buf()
-            var typed = check_arguments(c, written, wanted, buf(), &none)
+            var places: Buf[string] = buf()
+            for i in 0..<written.len()
+                places.push(argument_place("", "", false, i + 1))
+            var typed = check_arguments(c, written, wanted, buf(), &none, places)
             if written.len() != before
                 val besides = if section > 0 then " before its `using` section" else ""
                 c.note(unit, at, s"this function takes ${count(before, "argument")}$besides, not ${written.len()}")
@@ -28177,7 +28219,7 @@ private contextual_value_arguments(c: *Checker, at: Span, ty: &Type, params: Buf
         for i in before..<params.len()
             wanted.push(Some(uncontextual(zonk(c, params[i]))))
         var none: Buf[usize] = buf()
-        val typed = check_arguments(c, passed, wanted, buf(), &none)
+        val typed = check_arguments(c, passed, wanted, buf(), &none, buf())
         if passed.len() != section
             c.note(unit, passed[0].span, s"the `using` section of `${type_name(ty)}` takes ${count(section, "argument")}, not ${passed.len()}: an argument after `using` passes each of them, in order")
         return typed
@@ -28597,7 +28639,7 @@ private partial_match(c: *Checker, e: &Expr, arms: Buf[Arm], from: &Type, to: &T
 // far (see `constrain`): an argument is checked expecting what the others have decided of them only
 // where it is decided for good, so `Some(dog)` after a `cat` is an `Option[Dog]`, which widens the
 // type argument, rather than an `Option[Cat]` it cannot be.
-private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *Buf[usize]) -> &TExpr
+private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *Buf[usize], place: string) -> &TExpr
     val unit = unit_of(c)
     var wanted: Option[&Type] = None
     if param is Some(p)
@@ -28635,7 +28677,7 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
                 val given = delayed_argument(c, arg, p, inner)
                 if c.units[unit].report.len() == before && *given.ty is ByName(yields)
                     if !(*yields is Nothing) && !same_type(zonk(c, yields), zonk(c, inner)) && !constrain(c, raw, yields, open, true)
-                        c.note(unit, arg.value.span, mismatch(c, zonk(c, raw), yields))
+                        c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place))
                 return given
             val delayed = delayed_argument(c, arg, ByName(loose), loose)
             if *delayed.ty is ByName(yields)
@@ -28647,7 +28689,7 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
                         c.symbols[id].result = Some(raw)
                         return TExpr(delayed.span, ByName(raw), delayed.kind)
                 if !(*yields is Nothing) && !constrain(c, raw, yields, open, true)
-                    c.note(unit, arg.value.span, mismatch(c, zonk(c, raw), yields))
+                    c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place))
             return delayed
     // A `match` function so passed where a `PartialFunction` is expected makes its two lambdas as
     // `@sendable` functions, checked where they are made as a lambda passed there is.
@@ -28674,10 +28716,10 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
             val element = fresh_var(c)
             if *element is Var(v) then c.unknowns.push(Unknown(v, unit, arg.value.span, "", true))
             val taken = TExpr(value.span, option_of(c, element), NoneAs(value))
-            if !constrain(c, p, taken.ty, open, true) then c.note(unit, arg.value.span, mismatch(c, zonk(c, p), value.ty))
+            if !constrain(c, p, taken.ty, open, true) then c.note(unit, arg.value.span, mismatch_for(c, zonk(c, p), value.ty, place))
             return taken
         if !(*value.ty is Nothing) && !constrain(c, p, value.ty, open, true)
-            c.note(unit, arg.value.span, mismatch(c, zonk(c, p), value.ty) + (if *p is Var(_) then type_argument_union_hint(c, zonk(c, p), value.ty) else ""))
+            c.note(unit, arg.value.span, mismatch_for(c, zonk(c, p), value.ty, place) + (if *p is Var(_) then type_argument_union_hint(c, zonk(c, p), value.ty) else ""))
     value
 
 // Where two arguments give one type argument types that agree on none, the union to write as the
@@ -28692,9 +28734,13 @@ private type_argument_union_hint(c: *Checker, a: &Type, b: &Type) -> string
     s"; a type argument is never inferred as a union: to take either, write it, as in `[${type_name(union_of(both))}]`"
 
 /** "expected T, found U", and why two classes that share several traits do not join to one. */
-private mismatch(c: *Checker, wanted: &Type, found: &Type) -> string
+private mismatch(c: *Checker, wanted: &Type, found: &Type) -> string = mismatch_for(c, wanted, found, "")
+
+/** `mismatch`, saying after the wanted type what it is wanted for: `place`, as `argument_place`
+ * words it, is " for `height`, the second argument of `area`", or empty. */
+private mismatch_for(c: *Checker, wanted: &Type, found: &Type, place: string) -> string
     if constructor_mismatch(c, zonk(c, wanted), zonk(c, found)) is Some(why) then return why
-    val text = expected_found(c, wanted, found)
+    val text = expected_found_for(c, wanted, found, place)
     val traits = shared_traits(c, wanted, zonk(c, found))
     if traits.len() < 2 then return text
     var names = ""
@@ -28727,9 +28773,40 @@ private scalar_union_inside(c: *Checker, wanted: &Type, found: &Type) -> Option[
     None
 
 /** "expected `wanted`, found `found`", the two named apart where they read the same. */
-private expected_found(c: *Checker, wanted: &Type, found: &Type) -> string
+private expected_found(c: *Checker, wanted: &Type, found: &Type) -> string = expected_found_for(c, wanted, found, "")
+
+private expected_found_for(c: *Checker, wanted: &Type, found: &Type, place: string) -> string
     val (w, f) = names_apart(c, wanted, found)
-    s"expected $w, found $f${sendable_hint(c, wanted, found)}"
+    s"expected $w$place, found $f${sendable_hint(c, wanted, found)}"
+
+/** The ordinal word of a 1-based position from "first" to "tenth", and `None` past that. */
+private ordinal_word(n: usize) -> Option[string] = n match
+    1 -> Some("first")
+    2 -> Some("second")
+    3 -> Some("third")
+    4 -> Some("fourth")
+    5 -> Some("fifth")
+    6 -> Some("sixth")
+    7 -> Some("seventh")
+    8 -> Some("eighth")
+    9 -> Some("ninth")
+    10 -> Some("tenth")
+    _ -> None
+
+/** The argument at 1-based position `n`, as a mismatch names it: "the second argument", and
+ * "argument 11" from the eleventh on. */
+private argument_ordinal(n: usize) -> string = ordinal_word(n) match
+    Some(w) -> s"the $w argument"
+    None -> s"argument $n"
+
+/** What an argument of a call of `callee` is wanted for, as a mismatch says it after the wanted type:
+ * " for `height`, the second argument of `area`" for the one at 1-based position `n` given to the
+ * parameter `param`, " for `height` of `area`" where it is written with that name, and
+ * " for the second argument" where the callee is a function value, whose parameters have no names. */
+private argument_place(callee: string, param: string, named: bool, n: usize) -> string
+    if callee == "" || param == "" then return s" for ${argument_ordinal(n)}"
+    if named then return s" for `$param` of `$callee`"
+    s" for `$param`, ${argument_ordinal(n)} of `$callee`"
 
 /** The names of two types for a message that sets them side by side. Where they differ and read the
  * same, each type a refining pattern takes from the value it matches is named with its pattern, so

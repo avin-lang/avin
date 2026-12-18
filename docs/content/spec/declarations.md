@@ -97,6 +97,18 @@ class Rect(w: real, h: real): Shape
 - A function defined by clauses takes `def` on its signature, never on its clauses.
 - `def` is a keyword: it names no function, type, value or parameter.
 
+**An argument of the wrong type is reported with the parameter it is given to**, under the argument:
+`area(2, "3")` against `area(width: real, height: real)` is ``expected real for `height`, the second
+argument of `area`, found string``. The place is an ordinal word from "first" to "tenth", then
+"argument 11" on. An argument written with its name is named by it alone (``for `height` of
+`area` ``); a method is named with its receiver's type (`` `Point.area` ``), a constructor by its
+class (`` `Point` ``), a variant by its own name (`` `Circle` ``), and a type's `apply` called as the
+type by the type (`` `Array` ``). A function value's parameters have no names, so its argument is
+named by its place alone (`for the second argument`). Where the program does not write the callee's
+name, the argument is named by its type alone: an operator's operand (`a + b`, `x :: rest`), an
+element of a collection literal, the index of `xs(i)`, and the operands of a `select`. Any hint the
+message gives follows the found type.
+
 ### Default and named arguments
 
 ```text

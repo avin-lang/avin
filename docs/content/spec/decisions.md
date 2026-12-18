@@ -16269,6 +16269,33 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- **Proposed** 2026-12-17 (branch `arg-error-param`; [functions](/spec/declarations/#functions)):
+  **`arg-error-param`: a wrong argument's type error names the parameter and the callee.**
+  `area(2, "3")` against `area(width: real, height: real)` is ``expected real for `height`, the
+  second argument of `area`, found string``, the caret still under the argument. The shape was
+  settled by the director: ordinal words "first" to "tenth", then "argument 11"; ``for `height` of
+  `area` `` for an argument written with its name; `` `Point.area` `` for a method, `` `Point` `` for
+  a constructor, the variant's name for a variant; `for the second argument` for a function value,
+  whose parameters have no names. Trailing hints (the union, shared-traits and `@sendable` ones) stay
+  after the found type. Decided while building it:
+  - **The callee is named only where the program writes its name at the call** (the text at the
+    callee's span is the name, or ends in `.name`): an operator's operand (`a + b`, `x :: rest`
+    making a `Cons`), a collection literal's element (passed to its builder's `addOne`), `xs(i)`
+    (an `apply` on a value), `xs(i) = v` (`update`) and a `select`'s operands (`SelectReceive`,
+    `selectWithin`) keep `expected T, found U`, since naming a parameter or a method the reader
+    never wrote would mislead. Alternatives weighed: a flag on every call the parser or checker
+    writes (more plumbing through each desugaring, and every new one must remember it); naming the
+    hidden method anyway (`` `Array.update` `` for `xs(0) = "x"`) — accurate but confusing.
+  - **A type's `apply` called as the type is named as written** (`Array(1, "x")` says `` `Array` ``,
+    not `` `Array.apply` ``).
+  - **A method is named with the head of its receiver's static type**, so an inherited method
+    called on a subclass names the subclass; an actor's own methods name the actor without its
+    internal `actor ` prefix (`` `Typed.after` ``).
+  - **A repeated parameter's argument is placed by its position in the call** (`total(1, 2, "3")`
+    is the third argument, for `xs`); an argument after `using` names no place.
+  - Review with the user: whether an operator's operand should say "the right operand of `+`"
+    rather than nothing.
+
 - Settled on the user's delegation 2026-12-17 (branch `repl-type-sendable`; [function types](/spec/types/#function-types)):
   **`type-shown-as-written`: a type shown to a reader is the type as the reader would write it at
   that spot; `@sendable` appears only where a type written in the source says it, or in a
