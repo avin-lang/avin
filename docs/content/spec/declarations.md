@@ -176,6 +176,16 @@ their parameter types differ. A call chooses among them by its arguments:
 - The candidates are the overloads that accept the call's arguments: their number, their names and
   their types. Inference runs for each candidate separately, so a literal argument fits any overload
   whose parameter it can become.
+- A number literal reaches for a type in steps, and the first step at which some candidate fits
+  decides the call. First it takes the built-in numbers it can be, `int`, `long`, `byte` or `real`
+  and the traits they implement, and a type parameter whose bounds its own type (`int`, `long` or
+  `real`) meets. Where no candidate fits so, it also takes a type that takes its kind of literal and
+  no wider kind, an integer literal a type that [takes integers](/spec/types/#integers-meet-a-type-that-takes-them)
+  and not decimals (`BigInt`), a decimal literal a type that
+  [takes decimals](/spec/types/#decimals-meet-a-type-that-takes-them) (`BigDecimal`), and any type
+  parameter; and last, an integer literal a type that takes decimals. So `BigDecimal(4.50)` calls
+  `BigDecimal.apply(n: BigDecimal)` and reads `4.50` exactly, `BigDecimal(2)` calls
+  `apply(n: long)`, and `f(0.1)` beside `f(x: real)` and `f(x: BigDecimal)` calls the first.
 - When more than one candidate remains, the most specific wins: the one whose every parameter type
   conforms to the corresponding parameter type of each other. A call with no candidate, or with no
   single most specific one, is an error that lists the overloads, except that an integer literal
