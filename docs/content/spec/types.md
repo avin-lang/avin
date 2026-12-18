@@ -129,7 +129,8 @@ println(BigInt.parse("12x"))            // None
   where one is expected, an integer literal of any size and base is that `BigInt`
   (`val big: BigInt = 123456789012345678901234567890`, `val m: BigInt = 0xffffffffffffffffffffffff`),
   and an integer of any width beside one under an operator is converted to one. `BigInt(n)` takes an
-  integer of any width; a literal argument there is a `long`, so it may be as large as one.
+  integer of any width or an integer literal of any size, `BigInt(123456789012345678901234567890)`;
+  a decimal literal or a `real` there is an error, the second naming its conversion.
   `BigInt(text)` reads decimal and `BigInt(text, radix)` digits of base 2 to
   36 (`0` to `9`, then `a` to `z` in either case), each after an optional `-` or `+`, with at least
   one digit and nothing else: no white space, separators, prefix or exponent. Text that is not that
@@ -218,6 +219,7 @@ main()
   val two: BigDecimal = 2.0
   println(two == 2.00) // true
   println(BigDecimal.fromRealShortest(0.1)) // 0.1
+  println(BigDecimal(4.50)) // 4.50
   println(f"$x%.1f") // 2.3
 ```
 
@@ -232,6 +234,7 @@ None
 2.35
 true
 0.1
+4.50
 2.3
 ```
 
@@ -239,14 +242,16 @@ true
   digits, never through a `real`: `val price: BigDecimal = 19.99` holds exactly 19.99, and `1.5e-3`,
   `1_000.25` and `-0.5` are read the same way. An integer literal of any size is one at scale 0, and
   an integer or a `BigInt` beside one under an operator is converted to one. `BigDecimal(n)` takes an
-  integer of any width or a `BigInt`, and `BigDecimal(unscaled, scale)` names both parts; a negative
-  scale traps. `BigDecimal(text)` reads an optional `-` or `+`, digits with an optional point among or
+  integer of any width, a `BigInt` or a number literal, read as it is where a `BigDecimal` is
+  expected: `BigDecimal(4.50)` is `4.50` at scale 2, `BigDecimal(1e-30)` is exact, and
+  `BigDecimal(0.1) + BigDecimal(0.2) == 0.3`. `BigDecimal(unscaled, scale)` names both parts; a
+  negative scale traps. `BigDecimal(text)` reads an optional `-` or `+`, digits with an optional point among or
   around them, and an optional exponent (`e` or `E`, an optional sign, digits); the scale is the
   digits after the point less the exponent, and 0 where that is below 0, so `"1.50"` is scale 2 and
   `"1.5e3"` is `1500`. Nothing else is read, no white space or separators; other text traps, and
   `BigDecimal.parse(text)` answers `None` instead, as it does for a scale beyond an `int`.
-- **From a `real`, only explicitly.** A `real` never converts on its own: `d + r` is an error that
-  names the two conversions. `BigDecimal.fromRealExact(x)` is the binary fraction `x` holds, every
+- **From a `real`, only explicitly.** A `real` never converts on its own: `d + r` and
+  `BigDecimal(r)` are errors that name the two conversions. `BigDecimal.fromRealExact(x)` is the binary fraction `x` holds, every
   digit of it (`0.1` gives `0.1000000000000000055511151231257827021181583404541015625`), and
   `BigDecimal.fromRealShortest(x)` the shortest decimal that reads back as `x`, as `x` prints (`0.1`).
   Both take the least scale that holds the value, and NaN and the infinities trap. `toReal` is the
@@ -596,8 +601,8 @@ A string has no `length` or `size`, since its length is counted in characters or
 asking for one names both; nor does `*` repeat it, and the error names `repeat`:
 
 ```text
-word.length    // string has no field `length`; a string counts its characters with `charCount` and its bytes with `byteLength`
-word.toUpperCase  // string has no field `toUpperCase`; a string maps its case with `toUpper` and `toLower`, as a `char` does
+word.length    // `string` has no member `length`; a string counts its characters with `charCount` and its bytes with `byteLength`
+word.toUpperCase  // `string` has no member `toUpperCase`; a string maps its case with `toUpper` and `toLower`, as a `char` does
 "-" * 3        // `*` needs two numbers of one type, not string and int; a string is repeated by `repeat`, as in `text.repeat(n)`
 ```
 

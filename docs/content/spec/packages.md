@@ -243,7 +243,7 @@ nothing more in its own manifest than the package:
 
 ```hocon
 sysl-dependencies {
-  sqlite3 { git = "github.com/sysl-lang/sqlite3", version = "0.7.1" }
+  sqlite3 { git = "github.com/sysl-lang/sqlite3", version = "0.7.2" }
 }
 ```
 
@@ -719,7 +719,7 @@ Linux. A diagnostic every check reports is told once, as it is; one that only so
 once, with the machines it is for:
 
 ```text
-error: string has no field `length`; a string counts its characters with `charCount` and its bytes with `byteLength` (on `x86_64-linux` and `aarch64-linux`)
+error: `string` has no member `length`; a string counts its characters with `charCount` and its bytes with `byteLength` (on `x86_64-linux` and `aarch64-linux`)
  --> probe/probe/watch/watch.linux.avin:3:41
 ```
 

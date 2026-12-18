@@ -9,8 +9,9 @@ executables, but the language it accepts is still a small part of the [specifica
 
 ## Install
 
-**Supported platforms.** Avin runs on macOS on Apple silicon today. Linux is planned: it depends on
-the Sysl toolchain's Linux builds. Windows is not currently planned.
+**Supported platforms.** Avin runs on macOS on Apple silicon today. Linux, FreeBSD and Windows
+(x86-64) are planned, each following the Sysl toolchain's builds for it; [other
+platforms](/compiler/other-platforms/) has the plan.
 
 On an Apple silicon Mac, with Homebrew:
 
@@ -42,7 +43,7 @@ A missing tool is reported by name, with what installs it.
 
 Working on the compiler, the library or the runtime needs:
 
-- Sysl 0.20.1, with a checkout of Sysl's `parsing` package at `../../sysl-lang/parsing` relative to
+- Sysl 0.21.0, with a checkout of Sysl's `parsing` package at `../../sysl-lang/parsing` relative to
   the repository: the repository is cloned into a directory named for its organization
   (`avin-lang/avin`), beside a `sysl-lang` directory holding `sysl-lang/parsing`
 - clang on `PATH`
@@ -157,7 +158,20 @@ leavesInRange()
 
 `assert(condition)` and `assert(condition, message)` stop the program when the condition is false;
 `assertEq(actual, expected)` stops it when the two differ, showing both in their `Debug` form. Each
-reports the place of the assertion itself.
+reports the place of the assertion itself. `assertEq(actual, expected, message)` adds a message in
+parentheses after "assertion failed", which names the case a table-driven test failed on:
+
+```avin
+grade(score: int) -> string = if score >= 90 then "A" else "B"
+
+@test("grades each score")
+grades()
+  for (score, letter) in [(95, "A"), (70, "B")]
+    assertEq(grade(score), letter, s"score $score")
+```
+
+A failure reads `assertion failed (score 80): expected "A", found "B"`. The message is evaluated
+only when the assertion fails, and an empty one leaves the parentheses out.
 
 `avin test` builds the program's tests into one executable and runs each test in a process of its
 own, so a test that traps stops only itself. A test's process, and whatever it starts, ends with the
@@ -214,8 +228,9 @@ clamp.avin
 ```
 
 Tests are grouped by the file they are written in, in the order they are declared. A failing test
-shows why it failed, then everything it printed, each line after `>`; a passing test's output is
-not shown. The exit status is 1 when any test failed. A second argument keeps only the tests whose
+shows why it failed, wrapped at spaces to fit 76 columns with no quoted value or backquoted span
+broken, then everything it printed, each line after `>` as it was printed; a passing test's output
+is not shown. The exit status is 1 when any test failed. A second argument keeps only the tests whose
 name or file contains it. A program built for its tests need not have `main`, and `avin run` and
 `avin build` never run its tests.
 

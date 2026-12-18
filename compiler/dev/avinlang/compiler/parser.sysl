@@ -451,6 +451,45 @@ private hole(p: *Parser, span: Span) -> &Expr
     p.report.absorb(inner.report)
     e
 
+/** The names read by what an `s` literal would take for the hole at `hole` (absolute, from its `$`)
+ * in a plain literal of `src`: the name of `$name`, or for `${…}` each name its expression reads that
+ * is not a member after a `.`. `None` where the braces hold no expression, or one with a mistake in
+ * it, as a regular expression's `${2,}` or a shell's `${HOME-unset}` with no such names in scope would. */
+hole_names(src: Source, hole: Span) -> Option[Buf[string]]
+    val text = from_utf8_unchecked(src.text(hole))
+    var names: Buf[string] = buf()
+    if !text.starts_with("${")
+        names.push(text[1..])
+        return Some(names)
+    if text.len < 3 || !text.ends_with("}") then return None
+    val inner = Span(hole.start + 2, hole.end - 1)
+    if inner.start == inner.end then return None
+    val lexed = lex_hole(src, inner)
+    if lexed.report.has_errors() then return None
+    var p = Parser(src, lexed.items, lexed.report, None, false, 0, buf(), false, 0, buf(), 0, buf())
+    _ = expression(&p, 0)
+    if p.report.has_errors() || !p.toks.at_end() then return None
+    var toks = lex_hole(src, inner).items
+    var after_dot = false
+    while toks.peek() is Some(t)
+        val word = from_utf8_unchecked(src.text(t.span))
+        if t.value == Word && !after_dot && !is_keyword(word) then names.push(word)
+        after_dot = word == "."
+        toks.advance()
+    Some(names)
+
+/** The value of `text` read as a plain string literal or text block is, or `None` where it is not
+ * one. */
+plain_literal_value(text: string) -> Option[string]
+    var s = scanner_of(text)
+    if opens_text_block(&s)
+        return read_text_block(&s, true, false) match
+            Ok(v) -> if s.at_end() then Some(v.chunks[0]) else None
+            Err(_) -> None
+    read_quoted(&s, u8('"')) match
+        Ok(v) -> if s.at_end() then Some(v) else None
+        Err(_) -> None
+
 private prefix(t: Spanned[Token], p: *Parser) -> &Expr
     val text = p.spelling(t)
     t.value match

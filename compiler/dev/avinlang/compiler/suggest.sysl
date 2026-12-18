@@ -23,11 +23,74 @@ import sysl.buf.{Buf, buf}
 //   scope (locals and parameters, members, the module's own, imports, the core library's); then the
 //   first in alphabetical order.
 // - At most one name is offered.
+//
+// Among a type's members, a name is often written as one word of a longer name, `real.infinity` for
+// `PositiveInfinity` or `int.max` for `MaxValue`, which no misspelling explains. Where the policy above
+// finds nothing, a member note offers the members having the name written as a whole word, ignoring
+// case: a word begins the name or begins at an upper-case letter or after `_`, and ends the name or
+// ends before an upper-case letter, a `_` or a digit. The name written must be at least three bytes,
+// and at most three such members are offered, in alphabetical order.
 
 /** The note offering `name`, or "" for none. */
 did_you_mean(name: Option[string]) -> string = name match
     Some(n) -> s"did you mean `$n`?"
     None -> ""
+
+/** The note offering each of `names`, "" for none: `A`, `A or B`, `A, B or C`. */
+did_you_mean_any(names: Buf[string]) -> string
+    if names.len() == 0 then return ""
+    var text = ""
+    for i in 0..<names.len()
+        if i > 0 then text = text + (if i + 1 == names.len() then " or " else ", ")
+        text = text + s"`${names[i]}`"
+    s"did you mean $text?"
+
+/** The note under an error about a member `want` that a type does not have, `cands` its members: the
+ * one `want` most likely misspells, or else those having it as a word. */
+member_note(want: string, cands: Buf[Candidate]) -> string
+    if suggestion(want, cands) is Some(n) then return did_you_mean(Some(n))
+    did_you_mean_any(word_matches(want, cands))
+
+/** The plain names among `cands` having `want` as a whole word, ignoring case, by the policy above:
+ * at most three, in byte order. */
+word_matches(want: string, cands: Buf[Candidate]) -> Buf[string]
+    var found: Buf[string] = buf()
+    if want.bytes.len < 3 then return found
+    for cand in cands
+        val label = cand.label
+        if label == want || !plain_name(label) || label.contains(":") || contains_label(found, label) then continue
+        if has_word(label, want)
+            // Kept in byte order as each is added.
+            found.push(label)
+            var k = found.len() - 1
+            while k > 0 && bytes_before(found[k], found[k - 1])
+                val moved = found[k - 1]
+                found[k - 1] = found[k]
+                found[k] = moved
+                k -= 1
+    var kept: Buf[string] = buf()
+    for i in 0..<found.len()
+        if i < 3 then kept.push(found[i])
+    kept
+
+/** Whether `word` is a whole word of `name`, ignoring case, by the policy above. */
+has_word(name: string, word: string) -> bool
+    val n = name.bytes
+    val w = word.bytes
+    if w.len == 0 || w.len > n.len then return false
+    for start in 0..<n.len - w.len + 1
+        val begins = start == 0 || upper_byte(n[start]) || n[start - 1] == u8('_')
+        if !begins then continue
+        val end = start + w.len
+        val ends = end == n.len || upper_byte(n[end]) || n[end] == u8('_') || (n[end] >= u8('0') && n[end] <= u8('9'))
+        if !ends then continue
+        var same = true
+        for i in 0..<w.len
+            if lower_byte(n[start + i]) != lower_byte(w[i]) then same = false
+        if same then return true
+    false
+
+private upper_byte(b: u8) -> bool = b >= u8('A') && b <= u8('Z')
 
 /** The name among `cands` that `want` most likely misspells, by the policy above. */
 suggestion(want: string, cands: Buf[Candidate]) -> Option[string]
@@ -184,7 +247,27 @@ member_name_note(c: *Checker, ty: &Type, name: string) -> string
     if quiet(c) then return ""
     begin_gathering(c)
     member_candidates(c, ty, 1, true)
-    did_you_mean(suggestion(name, end_gathering(c)))
+    member_note(name, end_gathering(c))
+
+/** The note for `name` read or called on type `ty`, which has no static member of that name: the
+ * static members the code being checked can see, the limits of a built-in numeric type and `char`
+ * among them. */
+static_member_note(c: *Checker, ty: &Type, name: string) -> string
+    if quiet(c) then return ""
+    begin_gathering(c)
+    member_candidates(c, ty, 1, false)
+    var cands = end_gathering(c)
+    for limit in language_statics(ty)
+        cands.push(Candidate(limit, 1, ValueTarget("val ", limit, ty, FieldRole), None, false, None, false))
+    member_note(name, cands)
+
+/** The note for a member `name` among the members `names` that a type has. */
+names_note(c: *Checker, name: string, names: Buf[string]) -> string
+    if quiet(c) then return ""
+    var cands: Buf[Candidate] = buf()
+    for n in names
+        cands.push(Candidate(n, 1, ValueTarget("val ", n, ErrorType, FieldRole), None, false, None, false))
+    member_note(name, cands)
 
 /** The note for `name` assigned on a value of type `ty` that has no field of that name: the fields
  * the code being checked can see. */
@@ -195,7 +278,7 @@ field_name_note(c: *Checker, ty: &Type, name: string) -> string
     var fields: Buf[Candidate] = buf()
     for cand in end_gathering(c)
         if cand.target is ValueTarget(_, _, _, _) then fields.push(cand)
-    did_you_mean(suggestion(name, fields))
+    member_note(name, fields)
 
 /** The note for a field `name` that a `with` names among `names`, the fields of a data type's one
  * variant, none of which it is. */

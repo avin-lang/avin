@@ -63,8 +63,9 @@ private path_key(full: string, target: string) -> string
 /** The executable of the program at `program`, made of `files`: the program itself, or with
  * `testing` the executable that runs its tests, at `optimization` (`-O0` or `-O2`). It is taken from
  * the cache when one there was built from the same inputs, and otherwise built and kept there. An
- * error is the program's diagnostics, rendered, or a message saying why it could not be built. */
-cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], resources: Buf[PackageResources] = buf()) -> Result[Built, string]
+ * error is the program's diagnostics, rendered, or a message saying why it could not be built. A
+ * build that compiles tells `warn` the warnings of the program's own files, before it links. */
+cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], resources: Buf[PackageResources] = buf(), warn: string -> unit = _ -> ()) -> Result[Built, string]
     val cache = build_cache_for(tc.builds, program, tc.target)
     // Touched before anything in it is read, so a sweep of the cache sees it in use (`cache.sysl`).
     _ = touch_entry(cache)
@@ -87,6 +88,7 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
         Some(handed) -> handed
         None -> compile_program(tc, files, testing, sysl, c, resources = resources)
     if compiled.diagnostics != "" then return Err(compiled.diagnostics)
+    if compiled.warnings != "" then warn(compiled.warnings)
     make_dir_all(cache).map_err(e -> s"avin: $cache: ${e.to_string()}")?
     hand_off_link(compiled, key)
     // Linked under a name of this build's own, so its stamp is this executable's and no other's.
@@ -280,8 +282,9 @@ no_test_within_matches(shown: string, filter: string) -> string = s"avin: no tes
 /** Runs the tests of `built` that `filter` selects (`filter_selects`), each once and in a process of
  * its own, so a test that traps stops only itself. The report goes through `say`: the
  * tests grouped by file, in the order they are declared, each `ok` or `FAIL` with its name and how
- * long it took, or `skip` with the reason an ignored test is not run; under a failure, why it failed
- * and everything it printed, each line after `> `; a hook that failed on a row of its own; then how
+ * long it took, or `skip` with the reason an ignored test is not run; under a failure, why it failed,
+ * kept within `ReportWidth` columns (`wrap_detail`), and everything it printed, each line after `> `,
+ * as it was printed; a hook that failed on a row of its own; then how
  * many passed, failed and were ignored. With `times` false no duration is shown, on a result line or
  * in the summary, and a result line that ends at the test's name is not padded. Files are named from `root`, the program's directory, when
  * it is one. Answers 0 when every test that ran passed and every hook succeeded, and 1 otherwise.
@@ -356,7 +359,7 @@ run_tests(built: Built, root: string, filter: string, prefix: bool, say: string 
             if fault != ""
                 failed += 1
                 out(s"  FAIL  ${t.name}")
-                out(s"        not run: `@setup_all` `${t.setup_all}` failed")
+                detail(s"not run: `@setup_all` `${t.setup_all}` failed", out)
                 live_end(slot)
                 note_finished()
                 continue
@@ -394,7 +397,7 @@ run_tests(built: Built, root: string, filter: string, prefix: bool, say: string 
         else
             failed += 1
             out(if times then s"  FAIL  $padded  ${ms}ms" else s"  FAIL  ${t.name}")
-            out("        " + verdict)
+            detail(verdict, out)
             if !teardown_failed then printed(ran, out)
         if teardown_failed
             failed += 1
@@ -478,12 +481,96 @@ private run_part(built: Built, i: usize, part: string, limit: int) -> Ran
 
 // A failed hook's report: why it stopped, then what it printed.
 private report(ran: Ran, say: string -> unit)
-    say("        " + ran.reason)
+    detail(ran.reason, say)
     printed(ran, say)
 
 private printed(ran: Ran, say: string -> unit)
     for line in ran.printed
         say("        > " + line)
+
+/** The widest a line of why a test failed may be, so that a report fits a printed page; a
+ * diagnostic's notes are kept to the same width. */
+const ReportWidth: usize = 76
+
+/** How far under a result line why the test failed is written: under its name. */
+private const DetailIndent: usize = 8
+
+// Says why a test or hook failed, under its result line.
+private detail(text: string, say: string -> unit)
+    for line in wrap_detail(text, DetailIndent)
+        say(line)
+
+/** `text` as the lines that say it `indent` columns in, each within `width` columns. A line that
+ * already fits is kept as it is; a longer one breaks at spaces, and each line after the first starts
+ * under the text's first character. **A quoted value is never broken** -- one that starts a word
+ * with `'` or `"` and runs to the same quote ending a word -- **nor a backquoted span**; a word,
+ * value or span wider than the room is kept whole on a line of its own. Each line of a text that
+ * holds newlines is wrapped on its own terms and starts under the first. Columns are counted in
+ * characters. */
+wrap_detail(text: string, indent: usize, width: usize = ReportWidth) -> Buf[string]
+    var lines: Buf[string] = buf()
+    val pad = " ".repeat(indent)
+    val room = if width > indent then width - indent else 1
+    for line in text.split("\n")
+        wrap_detail_line(line, pad, room, &lines)
+    lines
+
+// The characters in `bytes[from..<to]`, which is UTF-8.
+private columns_of(bytes: []const u8, from: usize, to: usize) -> usize
+    var n = 0usize
+    for i in from..<to
+        if (bytes[i] & u8(0xC0)) != u8(0x80) then n += 1
+    n
+
+// Whether the quote at `bytes[at]` is one a word ends with: the last byte, or followed by a space or
+// by punctuation that may follow a value.
+private ends_word(bytes: []const u8, at: usize) -> bool
+    if at + 1 >= bytes.len then return true
+    val next = bytes[at + 1]
+    next == u8(' ') || next == u8(',') || next == u8('.') || next == u8(':') || next == u8(';') || next == u8(')') || next == u8(']') || next == u8('}')
+
+private wrap_detail_line(line: string, pad: string, room: usize, lines: *Buf[string])
+    val bytes = line.bytes
+    if columns_of(bytes, 0, bytes.len) <= room
+        lines.push(pad + line)
+        return
+    var b = str_builder()
+    b.push(pad)
+    var used = 0usize
+    var i = 0usize
+    loop
+        while i < bytes.len && bytes[i] == u8(' ')
+            i += 1
+        if i >= bytes.len then break
+        val start = i
+        // A quote that starts the word opens a value, which ends at the same quote ending a word; an
+        // unclosed quote is an ordinary character.
+        if bytes[i] == u8('\'') || bytes[i] == u8('"')
+            var close = i + 1
+            while close < bytes.len && !(bytes[close] == bytes[i] && ends_word(bytes, close))
+                close += 1
+            i = if close < bytes.len then close + 1 else i + 1
+        while i < bytes.len && bytes[i] != u8(' ')
+            if bytes[i] == u8('`')
+                var close = i + 1
+                while close < bytes.len && bytes[close] != u8('`')
+                    close += 1
+                // An unclosed backtick is an ordinary character.
+                i = if close < bytes.len then close + 1 else i + 1
+            else i += 1
+        val w = columns_of(bytes, start, i)
+        if used == 0
+            used = w
+        elif used + 1 + w <= room
+            b.push(" ")
+            used += 1 + w
+        else
+            lines.push(b.finish())
+            b = str_builder()
+            b.push(pad)
+            used = w
+        b.push(line[start..<i])
+    lines.push(b.finish())
 
 /** How the runtime begins its report of a trap on standard error. */
 private const TrapPrefix: string = "avin: trap: "

@@ -176,13 +176,23 @@ their parameter types differ. A call chooses among them by its arguments:
 - The candidates are the overloads that accept the call's arguments: their number, their names and
   their types. Inference runs for each candidate separately, so a literal argument fits any overload
   whose parameter it can become.
+- A number literal reaches for a type in steps, and the first step at which some candidate fits
+  decides the call. First it takes the built-in numbers it can be, `int`, `long`, `byte` or `real`
+  and the traits they implement, and a type parameter whose bounds its own type (`int`, `long` or
+  `real`) meets. Where no candidate fits so, it also takes a type that takes its kind of literal and
+  no wider kind, an integer literal a type that [takes integers](/spec/types/#integers-meet-a-type-that-takes-them)
+  and not decimals (`BigInt`), a decimal literal a type that
+  [takes decimals](/spec/types/#decimals-meet-a-type-that-takes-them) (`BigDecimal`), and any type
+  parameter; and last, an integer literal a type that takes decimals. So `BigDecimal(4.50)` calls
+  `BigDecimal.apply(n: BigDecimal)` and reads `4.50` exactly, `BigDecimal(2)` calls
+  `apply(n: long)`, and `f(0.1)` beside `f(x: real)` and `f(x: BigDecimal)` calls the first.
 - When more than one candidate remains, the most specific wins: the one whose every parameter type
   conforms to the corresponding parameter type of each other. A call with no candidate, or with no
   single most specific one, is an error that lists the overloads, except that an integer literal
   breaks a tie in favour of its own type (below).
 - Overloads must differ in their parameter types; differing only in result type or parameter names
-  is an error. A default argument that makes two overloads accept the same call makes that call
-  ambiguous.
+  is an error. Where a default argument makes two overloads accept the same call, the one the call
+  fills without a default is chosen; where both need one, the call is ambiguous (below).
 - A function used as a value takes its overload from the expected function type.
 - Where candidates differ only in what a function argument returns, `flatMap` taking `(T) ->
   Iterable[U]` or `(T) -> Option[U]`, a lambda's body decides its result first. An argument that
@@ -249,10 +259,24 @@ Choosing an overload works as follows:
   specific than `which[T](x: T)`, because `which[T]` accepts an `int` and `which(int)` does not
   accept a `T`. Of `f[T](x: T)` and `f[T](x: Maybe[T])`, the second is the more specific. Written
   type arguments, as in `which[int](1)`, leave only the overloads with at least that many type
-  parameters.
+  parameters. A type parameter that a candidate's parameters and result never name is decided by
+  nothing at the call, so such a candidate is set aside where another accepts the arguments and the
+  call does not write that type argument: beside `tag[T](x: T)`, `tag[A](text: string)` takes
+  `tag[int]("t")` but not `tag("t")`. Alone, it is chosen and the call is an error asking for the
+  type argument, as a call to one function is.
 - **Defaults.** The most specific is compared over the parameters the call's arguments are given
   to, so `sized(n: int)` and `sized(n: int, scale: int = 2)` both accept `sized(1)` and neither is
-  more specific: the call is ambiguous. `sized(1, 3)` is not.
+  more specific. Where no candidate is the most specific, the one whose every parameter the call
+  gives a value, using no default, is chosen, provided each other candidate accepts its parameter
+  types: `sized(1)` calls `sized(n: int)`, and `sized(1, 3)` the other. So adding an overload with a
+  defaulted parameter leaves every call written for the old one calling it, and
+  `failure[A](text: string, options: Options = Options())` beside `failure(text: string)` takes
+  only the calls that write `[A]` or pass `options`. A `using` section and a repeated parameter that
+  takes no argument use no default. Specificity comes first: beside `greet(a: Animal)`,
+  `greet(d: Dog, times: int = 1)` takes `greet(dog)`. Where every candidate needs a default,
+  `sized(n: int, scale: int = 2)` beside `sized(n: int, label: string = "")`, or where the one that
+  needs none takes a type another does not accept, `wide(n: long)` beside `wide(r: real, k: int =
+  0)`, the call is ambiguous, unless an integer literal's own type decides it.
 - **By-name parameters.** Whether a parameter is by-name does not tell two overloads apart:
   `f(x: -> int)` and `f(x: int)` are the same parameter types. An argument that some candidate takes
   by name is delayed, as that candidate needs it; when the chosen overload takes it strictly, it is

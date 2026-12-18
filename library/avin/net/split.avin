@@ -45,6 +45,13 @@ private halfReceive(s: ReadSocket, max: int, limitMs: int) -> Result[Array[byte]
 @sysl("avin.rt.socket_readable")
 private halfReadable(s: ReadSocket) -> bool
 
+// Checks a half belongs to the code running, and answers nothing, as `socketOwned` does.
+@sysl("avin.rt.socket_owned")
+private readerOwned(s: ReadSocket)
+
+@sysl("avin.rt.socket_owned")
+private writerOwned(s: WriteSocket)
+
 @sysl("avin.rt.socket_send_all")
 private halfSendAll(s: WriteSocket, bytes: Array[byte], limitMs: int) -> Result[unit, SyslError]
 
@@ -94,7 +101,7 @@ private class SocketReader(
   override read(max: int) -> Result[Array[byte], IoError]
     mine()
     if closed then return Err(closedError("read from", peer))
-    buffered.read(max, received)
+    if buffered.serves(max) then Ok(buffered.take(max)) else received(max)
 
   override readLine() -> Result[Option[string], IoError]
     mine()
@@ -132,14 +139,15 @@ private class SocketReader(
       conn.close()
     Ok(())
 
-  // Stops the program where the half belongs to another thread. `held()` checks the owner of a
-  // handle that still holds its share, the other half's closing having closed the descriptor or
+  // Stops the program where the half belongs to another thread. `readerOwned` checks the owner of
+  // a handle that still holds its share, the other half's closing having closed the descriptor or
   // not, and `close()` of a handle that has given its share back checks it and does nothing else.
   private mine()
-    if closed then _ = conn.close() else _ = conn.held()
+    if closed then _ = conn.close() else readerOwned(conn)
 
-  private received(max: int) -> Result[Array[byte], IoError]
-    afterWait(halfReceive(conn, max, limitMs)).mapErr(failed("read from", peer))
+  private received(max: int) -> Result[Array[byte], IoError] = halfReceive(conn, max, limitMs) match
+    Ok(bytes) -> Ok(bytes)
+    Err(e) -> Err(waitFailed(e, "read from", peer))
 
 // The writing half of a TCP or Unix connection.
 @trusted_sendable(
@@ -157,12 +165,16 @@ private class SocketWriter(
   override write(bytes: Array[byte]) -> Result[unit, IoError]
     mine()
     if closed then return Err(closedError("write to", peer))
-    afterWait(halfSendAll(conn, bytes, limitMs)).mapErr(failed("write to", peer))
+    halfSendAll(conn, bytes, limitMs) match
+      Ok(_) -> Ok(())
+      Err(e) -> Err(waitFailed(e, "write to", peer))
 
   override writeSome(bytes: Array[byte]) -> Result[int, IoError]
     mine()
     if closed then return Err(closedError("write to", peer))
-    afterWait(halfSendSome(conn, bytes, limitMs)).map(n -> int(n)).mapErr(failed("write to", peer))
+    halfSendSome(conn, bytes, limitMs) match
+      Ok(n) -> Ok(int(n))
+      Err(e) -> Err(waitFailed(e, "write to", peer))
 
   override writeText(text: string) -> Result[unit, IoError] = write(utf8Of(text))
 
@@ -196,4 +208,4 @@ private class SocketWriter(
 
   // Stops the program where the half belongs to another thread, as the reading half's does.
   private mine()
-    if closed then _ = conn.close() else _ = conn.held()
+    if closed then _ = conn.close() else writerOwned(conn)

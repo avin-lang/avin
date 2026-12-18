@@ -67,7 +67,7 @@ struct MirrorLines
  * the Sysl packages `sysl` the program's manifests name. */
 shim_manifest(runtime_dir: string, sysl: Buf[SyslPackage]) -> string
     var out = str_builder()
-    out.push("package { name = \"avin-shims\", version = \"0.1.0\", sysl = \"0.20.1\" }\n")
+    out.push("package { name = \"avin-shims\", version = \"0.1.0\", sysl = \"0.21.0\" }\n")
     out.push("dependencies {\n  avin-runtime { path = " + hocon_text(runtime_dir) + " }\n")
     for p in sysl
         val entry = p.origin match
@@ -358,7 +358,7 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
             for j in 0..<n
                 if j > 0 then put(&w, ", ")
                 put(&w, s"e${k}_$j")
-            put(&w, s"]\n    val ep$k: **u8 = ptr_cast(&es$k)")
+            put(&w, s"]\n    val ep$k: *const *u8 = ptr_cast(&es$k)")
         receiver match
             // A shared handle's method takes a share of its own, which `close()` takes none of.
             Some(m) ->
@@ -635,7 +635,7 @@ private callback_functions(w: *ShimWriter, b: &MirBinding, i: usize, k: usize)
     elif integral then put(w, s"    val r: R = run_${i}_$k(e.ctx, cb$passed)\n    callback_leave(e)\n    r\n")
     else put(w, s"    val r = run_${i}_$k(e.ctx, cb$passed)\n    callback_leave(e)\n    r\n")
     put(w, s"\nprivate run_${i}_$k$generic(ctx: *Context, cb: *Callback$declared)$answer\n")
-    if b.params[k].layouts > 0 then put(w, "    val ep: **u8 = callback_layouts(cb)\n")
+    if b.params[k].layouts > 0 then put(w, "    val ep: *const *u8 = callback_layouts(cb)\n")
     val n = held_slots(params)
     put(w, s"    var held = Held_$n(Frame(ctx.top, ${n}usize), [null; $n])\n    ctx.top = ptr_cast(&held)\n    held.slots[0] = cb.object\n")
     var call = s"invoke_${i}_$k(ctx, held.slots[0]"
@@ -904,7 +904,7 @@ private call_lines(w: *ShimWriter, b: &MirBinding, callee: string, args: Buf[str
         for k in 0..<b.result.layouts
             if k > 0 then put(w, ", ")
             put(w, s"d$k")
-        put(w, "]\n" + indent + "val dp: **u8 = ptr_cast(&ds)\n")
+        put(w, "]\n" + indent + "val dp: *const *u8 = ptr_cast(&ds)\n")
         value = out_expr(w, b.result, r, "dp", 0)
     if fills.len() == 0
         if value != "" then put(w, indent + value + "\n")
@@ -1197,7 +1197,7 @@ private handle_lines(w: *ShimWriter, m: usize, passed: bool, held: bool, listed:
         put(w, s"\nprivate cell_$m(p: *u8) -> *Cell_$m\n    val s: *Slot_$m = ptr_cast(p)\n    if usize(s.word) % 2usize == 1usize\n        ptr_cast(usize(s.word) - 1usize)\n    else\n        if const wide_$m()\n            ptr_cast(s.word)\n        else\n            ptr_cast(p)\n")
         put(w, s"\n// Whether the handle is lent a pointer.\nprivate lent_pointer_$m(p: *u8) -> bool\n    val s: *Slot_$m = ptr_cast(p)\n    if usize(s.word) % 2usize == 0usize then return false\n    val c: *Lent_$m = ptr_cast(usize(s.word) - 1usize)\n    c.pointer\n")
         put(w, s"\n// The pointer a handle lent one holds.\nprivate lent_at_$m[P](p: *u8) -> P\n    val s: *Slot_$m = ptr_cast(p)\n    val at: *P = ptr_cast(usize(s.word) - 1usize)\n    *at\n")
-        put(w, s"\n// A new handle's object lent `v` for one call, which `c`, on the frame of the code calling back, keeps.\nprivate lend_$m[V](ctx: *Context, v: V, ds: **u8, c: *Lent_$m) -> *u8\n    val o = allocate(ctx, ptr_cast(ds[0]))\n    val from: *u8 = ptr_cast(&v)\n    val to: *u8 = ptr_cast(&c.bits)\n    for i in 0..<sizeof(V)\n        to[i] = from[i]\n    if const V::Kind == Kind.Pointer\n        c.pointer = true\n    val s: *Slot_$m = ptr_cast(o)\n    s.word = ptr_cast(usize(c) + 1usize)\n    s.owner = ctx.owner\n    o\n")
+        put(w, s"\n// A new handle's object lent `v` for one call, which `c`, on the frame of the code calling back, keeps.\nprivate lend_$m[V](ctx: *Context, v: V, ds: *const *u8, c: *Lent_$m) -> *u8\n    val o = allocate(ctx, ptr_cast(ds[0]))\n    val from: *u8 = ptr_cast(&v)\n    val to: *u8 = ptr_cast(&c.bits)\n    for i in 0..<sizeof(V)\n        to[i] = from[i]\n    if const V::Kind == Kind.Pointer\n        c.pointer = true\n    val s: *Slot_$m = ptr_cast(o)\n    s.word = ptr_cast(usize(c) + 1usize)\n    s.owner = ctx.owner\n    o\n")
         put(w, s"\n// Ends the loan of a handle lent for a call that is returning: what it held is Sysl's again.\nprivate unlend_$m(p: *u8)\n    val s: *Slot_$m = ptr_cast(p)\n    if usize(s.word) % 2usize == 1usize then s.word = ptr_cast(1usize)\n")
         // A conforming handle reaches this unchecked, as a callback's answer of the trait's type,
         // so a loan that has ended is stopped here too.
@@ -1467,7 +1467,7 @@ private in_function(w: *ShimWriter, k: usize)
     val mirrored = c.form is Mirror(_, _, _, _, _)
     put(w, "\n")
     val start = w.line
-    put(w, s"// ${type_name(c.ty)} into Sysl.\nprivate in_$k(ctx: *Context, p: *u8, ds: **u8) -> ${sysl_type(w, c)}\n")
+    put(w, s"// ${type_name(c.ty)} into Sysl.\nprivate in_$k(ctx: *Context, p: *u8, ds: *const *u8) -> ${sysl_type(w, c)}\n")
     // An option Avin keeps as a pointer is `None` where it is null, and otherwise its value.
     if c.form is OptionForm(true)
         val f = payload_field(c)
@@ -1528,7 +1528,7 @@ private in_function(w: *ShimWriter, k: usize)
 private in_handle_option(w: *ShimWriter, k: usize, c: &Crossing, e: &Crossing)
     val m = handle_index(w, e)
     val reference = reference_type(w, m)
-    put(w, s"\n// ${type_name(c.ty)} into Sysl.\nprivate in_$k(ctx: *Context, p: *u8, ds: **u8) -> Option[$reference]\n")
+    put(w, s"\n// ${type_name(c.ty)} into Sysl.\nprivate in_$k(ctx: *Context, p: *u8, ds: *const *u8) -> Option[$reference]\n")
     var held = "p"
     if c.form is OptionForm(true)
         put(w, "    if p == null then return None\n")
@@ -1592,7 +1592,7 @@ private out_function(w: *ShimWriter, k: usize)
     // counted reference both convert, and Sysl checks each where it is called.
     if c.form is Handle(_)
         val m = handle_index(w, c)
-        put(w, s"private out_$k[V](ctx: *Context, v: V, ds: **u8) -> *u8\n    val o = allocate(ctx, ptr_cast(ds[0]))\n    hold_$m(ctx, o, v)\n    o\n")
+        put(w, s"private out_$k[V](ctx: *Context, v: V, ds: *const *u8) -> *u8\n    val o = allocate(ctx, ptr_cast(ds[0]))\n    hold_$m(ctx, o, v)\n    o\n")
         w.mirror_lines.push(MirrorLines(m, start, w.line - 1))
         return
     // A mirror is made of a value of its one Sysl type or of a counted reference to one, which a value
@@ -1612,8 +1612,8 @@ private out_function(w: *ShimWriter, k: usize)
 // Sysl type `spelling` with the type parameters `parameters`, or the conversion generic in it where
 // `spelling` is empty.
 private out_overload(w: *ShimWriter, k: usize, c: &Crossing, spelling: string, parameters: string)
-    if spelling == "" then put(w, s"private out_$k[V](ctx: *Context, v: V, ds: **u8) -> *u8\n")
-    else put(w, s"private out_$k$parameters(ctx: *Context, v: $spelling, ds: **u8) -> *u8\n")
+    if spelling == "" then put(w, s"private out_$k[V](ctx: *Context, v: V, ds: *const *u8) -> *u8\n")
+    else put(w, s"private out_$k$parameters(ctx: *Context, v: $spelling, ds: *const *u8) -> *u8\n")
     // A mirror's conversion reads the fields of a value or of a counted reference alike; Sysl checks
     // a generic body where it is declared, but an arm of `if const` for each type it is called with.
     if spelling == "" && c.form is Mirror(_, _, _, _, _)
@@ -1675,8 +1675,8 @@ private in_elements(w: *ShimWriter, k: usize, c: &Crossing, element: &Crossing, 
     // A collection of handles becomes the shares of their Sysl values, each handle checked as one
     // passed by itself is.
     val shared = if element.form is Handle(_) then reference_type(w, handle_index(w, element)) else sysl_type(w, element)
-    put(w, s"\n// ${type_name(c.ty)} into Sysl.\nprivate in_$k(ctx: *Context, p: *u8, ds: **u8) -> []$shared = in_buf_$k(ctx, p, ds).into_view()\n")
-    put(w, s"private in_buf_$k(ctx: *Context, p: *u8, ds: **u8) -> Buf[$shared]\n")
+    put(w, s"\n// ${type_name(c.ty)} into Sysl.\nprivate in_$k(ctx: *Context, p: *u8, ds: *const *u8) -> []$shared = in_buf_$k(ctx, p, ds).into_view()\n")
+    put(w, s"private in_buf_$k(ctx: *Context, p: *u8, ds: *const *u8) -> Buf[$shared]\n")
     put(w, s"    var b: Buf[$shared] = buf()\n")
     var indent = "    "
     if vector
@@ -1722,8 +1722,8 @@ private out_elements(w: *ShimWriter, k: usize, c: &Crossing, element: &Crossing,
         parameters = "[E]"
     for j in 0..<elements.len()
         val t = elements[j]
-        put(w, s"private out_$k$parameters(ctx: *Context, v: Buf[$t], ds: **u8) -> *u8 = out_$k(ctx, v.view(), ds)\n")
-        put(w, s"private out_$k$parameters(ctx: *Context, v: []const $t, ds: **u8) -> *u8\n")
+        put(w, s"private out_$k$parameters(ctx: *Context, v: Buf[$t], ds: *const *u8) -> *u8 = out_$k(ctx, v.view(), ds)\n")
+        put(w, s"private out_$k$parameters(ctx: *Context, v: []const $t, ds: *const *u8) -> *u8\n")
         put(w, "    var root = Root(Frame(ctx.top, 1usize), null)\n")
         put(w, "    ctx.top = ptr_cast(&root)\n")
         put(w, "    root.object = new_array(ctx, ptr_cast(ds[0]), v.len)\n")

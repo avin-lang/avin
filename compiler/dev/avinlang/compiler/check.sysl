@@ -11,6 +11,33 @@ struct SourceUnit
     file: SourceFile
     report: Report
 
+/** How a message numbers the lines it names. Lines `line` to `line + count - 1` of the file named
+ * `file` are what a reader typed, numbered from 1, as a REPL's input is: a message naming one of
+ * them names it as typed, and one naming any other line of that file says it is in an earlier
+ * input. Every other file's lines are named as they are. The typed lines are written `indent`
+ * columns in, and the first of them a further `first`: those columns are no part of what was typed. */
+struct ShownLines
+    file: string
+    line: usize
+    count: usize
+    indent: usize
+    first: usize
+
+/** Every file's lines named as they are. */
+whole_files() -> ShownLines = ShownLines("", 1, 0, 0, 0)
+
+/** Line `line` of the file named `file` as `shown` numbers it, `None` for a line no reader typed. */
+shown_line(shown: ShownLines, file: string, line: usize) -> Option[usize]
+    if file != shown.file then return Some(line)
+    if shown.line <= line < shown.line + shown.count then return Some(line - shown.line + 1)
+    None
+
+/** Column `col` of line `line` of the file named `file` as `shown` numbers it. */
+shown_column(shown: ShownLines, file: string, line: usize, col: usize) -> usize
+    if file != shown.file then return col
+    val skip = shown.indent + (if line == shown.line then shown.first else 0)
+    if col > skip then col - skip else 1
+
 /** A function's signature and where it was declared. */
 struct FunctionSymbol
     unit: usize
@@ -895,6 +922,14 @@ struct Checker
      * and what has been gathered: the candidates a completion would offer go here instead. */
     suggesting: bool
     suggested: Buf[Candidate]
+    /** The lines a message names as the reader numbers them: see `line_label`. */
+    lines_shown: ShownLines
+    /** Whether a pattern's literal is being checked: it is matched as written and cannot
+     * interpolate, so no `$name` in its string is taken for a missing `s`. */
+    in_pattern: bool = false
+    /** The plain literals warned of as missing their `s`, by `"<unit>:<offset>"`, so a literal
+     * checked more than once is warned of once. */
+    stray_warned: Map[string, bool] = map()
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, "")
 
@@ -1365,9 +1400,10 @@ private export_problem(c: *Checker, own: string, e: Import) -> (string, Span)
  * the core library's public declarations, in that order: an inner name hides an outer one. With
  * `indexing`, the check also records where each name resolved to, in `Checked.references`. With
  * `completing`, a name written in the program as a stand-in for the one being typed, the check also
- * records what could be written there, in `Checked.completions`. */
-check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "") -> Checked
-    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map(), map(), false, buf())
+ * records what could be written there, in `Checked.completions`. `shown` says how a message numbers
+ * the lines it names. */
+check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "", shown: ShownLines = whole_files()) -> Checked
+    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map(), map(), false, buf(), shown)
     // The core library's impls for tuples are a file made for the program, after the program's own:
     // see `tuples.sysl`.
     val given = c.units.len()
@@ -3937,6 +3973,24 @@ private language_static(t: &Type, name: string) -> bool
     if name == "MaxValue" || name == "MinValue" then return true
     *t is Real && (name == "MinPositiveValue" || name == "PositiveInfinity" || name == "NegativeInfinity" || name == "NaN")
 
+/** The constants the language gives built-in type `t` (`language_static`), as a "did you mean" note
+ * offers them. */
+language_statics(t: &Type) -> Buf[string]
+    if !(*t is Int(_) || *t is Byte || *t is Char || *t is Real) then return buf()
+    limit_names(*t is Real)
+
+/** The names of the limits of a built-in numeric type or `char`, and with `real` those `real` adds. */
+limit_names(real: bool) -> Buf[string]
+    var out: Buf[string] = buf()
+    out.push("MaxValue")
+    out.push("MinValue")
+    if real
+        out.push("MinPositiveValue")
+        out.push("PositiveInfinity")
+        out.push("NegativeInfinity")
+        out.push("NaN")
+    out
+
 // A variant's fields are resolved with its type's parameters in scope. A variant is a name of its
 // module, named on its own (`Some(1)`, `None`) wherever it is used, and several data types of one
 // module may each have a variant of one name: a bare use of it is then decided by the type expected
@@ -5106,6 +5160,53 @@ private method_visible(c: *Checker, m: usize) -> bool
  * declares, where code of another module uses it. */
 private private_member_message(name: string, owner: string, module_name: string) -> string =
     s"`$name` of `$owner` is private to ${module_label(module_name)}"
+
+/** The note under an error about the private member `name` of a type, used from code that may not:
+ * the public members that read it, which the code may use instead. `owner` is the class declaring
+ * it, or `receiver` the data or built-in type an impl adds it to. A public member reads it where it
+ * takes no parameters and its whole body is the private member: `length -> int = count` reads the
+ * private field `count`, and `size() -> int = tally()` the private method `tally`. "" where no such
+ * member is public. */
+private public_reader_note(c: *Checker, owner: Option[usize], receiver: Option[&Type], name: string) -> string
+    if c.muted > 0 || c.derived_context is Some(_) then return ""
+    var found: Buf[string] = buf()
+    for m in 0..<c.symbols.len()
+        val s = c.symbols[m]
+        if !s.public || s.static_member || s.constructor || s.lambda || s.root is Some(_) || s.default_param is Some(_) then continue
+        if s.decl.params.len() > 0 || s.decl.clauses.len() > 0 || s.decl.name == name then continue
+        var ours = false
+        owner match
+            Some(k) ->
+                if s.owner_class is Some(j) then ours = j == k
+            None ->
+                if receiver is Some(t)
+                    if s.receiver is Some(r) then ours = same_receiver_owner(t, r)
+        if !ours || !method_visible(c, m) then continue
+        if s.decl.body is Some(body)
+            if reads_member(body, name) && !contains_label(found, s.decl.name) then found.push(s.decl.name)
+    if found.len() == 0 then return ""
+    var text = ""
+    for i in 0..<found.len()
+        if i > 0 then text = text + (if i + 1 == found.len() then " or " else ", ")
+        text = text + s"`${found[i]}`"
+    val verb = if found.len() == 1 then "reads" else "read"
+    s"use $text, which $verb it"
+
+/** Whether `body` is a read of the member `name` of its receiver and nothing more: `name`,
+ * `self.name`, `name()` or `self.name()`. */
+private reads_member(body: &Expr, name: string) -> bool = body.kind match
+    Name(n) -> n == name
+    Member(target, n) -> n == name && target.kind is Name("self")
+    Call(callee, args) -> args.len() == 0 && reads_member(callee, name) && !(callee.kind is Call(_, _))
+    Block(items, _) -> items.len() == 1 && reads_member(items[0], name)
+    _ -> false
+
+/** Whether receivers `a` and `b` are of one type: one data type, or one built-in type. */
+private same_receiver_owner(a: &Type, b: &Type) -> bool
+    if *a is Data(x, _, _)
+        if *b is Data(y, _, _) then return x == y
+        return false
+    same_type(a, b)
 
 /** Whether the code being checked is a method an impl adds to the data or built-in type of `t`, or
  * code of a data type's companion object, so it may call that type's private methods. */
@@ -15938,8 +16039,7 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
             val at = decl.clauses[u.index].span
             u.by match
                 Some(j) ->
-                    val line = c.units[unit].src.locate(decl.clauses[j].span.start).line
-                    c.note(unit, at, s"this clause is never reached: the clause on line $line already matches every argument it would${binds_hint(c, typed[j].patterns)}")
+                    c.note(unit, at, s"this clause is never reached: the clause ${on_line(c, unit, decl.clauses[j].span.start)} already matches every argument it would${binds_hint(c, typed[j].patterns)}")
                 None -> c.note(unit, at, "this clause is never reached: the clauses before it already match every argument it would")
     // A body after one with no guard is never tried.
     for clause in decl.clauses
@@ -17163,7 +17263,9 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
     BoolLit(value) -> TExpr(e.span, Bool, BoolConst(value))
     CharLit(value) -> char_literal(c, e.span, value, expected)
     RealLit(value, spelling) -> real_literal(c, e.span, value, spelling, false, expected)
-    StringLit(value) -> TExpr(e.span, Str, StrConst(value))
+    StringLit(value) ->
+        warn_stray_hole(c, e.span, value)
+        TExpr(e.span, Str, StrConst(value))
     Interpolate(prefix, chunks, parts, holes) -> interpolate_expr(c, e, prefix, chunks, parts, holes, expected)
     UnitLit -> TExpr(e.span, Unit, UnitConst)
     CConstant(name) -> c_constant_expr(c, e, name, expected)
@@ -17181,8 +17283,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
         // The rewritten use is judged as this one is, by the caller, so it is checked as used.
         if module_use(c, e) is Some(q) then check_form(c, q, expected, true)
         elif variant_use(c, e.span, target, name) is Some((found, explicit)) then qualified_variant_value(c, e, found, explicit, expected)
-        elif limit_constant(c, e.span, target, name) is Some(k) then k
-        elif static_value(c, e.span, target, name, expected) is Some(v) then v
+        elif static_read(c, e, target, name, expected) is Some(v) then v
         else member_expr(c, e, target, name, expected)
     Call(callee, args) ->
         if bare_placeholder(args) is Some(blank)
@@ -17346,6 +17447,65 @@ private adapted_function(c: *Checker, at: Span, name: string, id: usize, expecte
     if !adapts && widens_results(c, Function(symbol.params, result_of(c, id, at), is_sendable_function(want)), want) then adapts = true
     if !adapts then return None
     Some(calling_lambda(c, at, name, ps.len(), want))
+
+// A plain string literal holding what an `s` literal would read as a hole, every name of which is in
+// scope where the literal is, is almost always one whose `s` was left off: it is warned of, once, at
+// the first such hole. A hole naming nothing in scope (a shell's `$HOME`, a regular expression's
+// `${2,}`, a PHC hash's `$argon2i`) is text meant as written. The literal keeps its meaning either way.
+private warn_stray_hole(c: *Checker, at: Span, value: string)
+    // A literal checked while errors are muted, as an overloaded call's argument is against each
+    // candidate, is warned of all the same: the literal and the names in scope are the same whichever
+    // candidate is taken, and the trial's result may be the one kept.
+    if c.in_pattern || c.suggesting || c.derived_context is Some(_) then return
+    val unit = unit_of(c)
+    val key = s"$unit:${at.start}"
+    if c.stray_warned.get(key) is Some(_) then return
+    val src = c.units[unit].src
+    // An expression checked in a unit other than its own (a default argument's, at a call in
+    // another file) has its span in that file: only a literal whose span here holds it is read.
+    if at.start >= at.end || at.end > src.bytes.len || src.bytes[at.start] != u8('"') then return
+    val text = src.text(at)
+    val holds = plain_literal_value(from_utf8_unchecked(text)) match
+        Some(v) -> v == value
+        None -> false
+    if !holds then return
+    var from = 0usize
+    loop
+        val hole = stray_hole(text, from) match
+            Some(h) -> h
+            None -> return
+        from = hole.end
+        val place = Span(at.start + hole.start, at.start + hole.end)
+        val names = hole_names(src, place) match
+            Some(ns) -> ns
+            None -> continue
+        if names.len() == 0 then continue
+        // A bare `$name` must name a value: `"$argon2$v=19"` beside a function `argon2` is a hash's
+        // text. In braces a function's name is read as the expression reads it, `${hex(b)}`.
+        val functions = src.bytes[place.start + 1] == u8('{')
+        var all = true
+        for n in names
+            if !named_in_scope(c, n, functions) then all = false
+        if !all then continue
+        c.stray_warned.put(key, true)
+        val written = from_utf8_unchecked(src.text(place))
+        val shown = if written.len > 40 || written.contains("\n") then "${…}" else written
+        val form = if text.len >= 6 && text[1] == u8('"') && text[2] == u8('"') then "text block" else "string literal"
+        val doubled = "$" + shown
+        c.units[unit].report.add(warning(place, s"`$shown` in this $form is text: a literal without the `s` prefix does not interpolate")
+            .with_label("not interpolated")
+            .with_note(s"write the $form with an `s` before it to fill this in; for the text `$shown` as written, write it with the `s` and the dollar doubled, `$doubled`"))
+        return
+
+// Whether `name` is a value in scope where the checker is (a local, a parameter, a field, a module's
+// value), or with `functions` a method or function as well.
+private named_in_scope(c: *Checker, name: string, functions: bool) -> bool
+    if lookup_local(c, name).is_some() || param_index(c, name).is_some() || global_named(c, name).is_some() then return true
+    class_member(c, name) match
+        Some(MethodOf(_)) -> if functions then return true
+        Some(_) -> return true
+        None -> ()
+    functions && lookup_function(c, name).is_some()
 
 private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) -> &TExpr
     if name == "_"
@@ -17778,8 +17938,8 @@ private member_method_value(c: *Checker, at: Span, object: &TExpr, m: usize, exp
     if !method_visible(c, m)
         val name = c.symbols[m].decl.name
         c.symbols[m].owner_class match
-            Some(k) -> c.note(unit_of(c), at, private_member_message(name, c.classes[k].name, c.symbols[m].module_name))
-            None -> c.note(unit_of(c), at, private_member_message(name, impls_owner(c, m), c.symbols[m].module_name))
+            Some(k) -> c.note_with(unit_of(c), at, private_member_message(name, c.classes[k].name, c.symbols[m].module_name), public_reader_note(c, Some(k), None, name))
+            None -> c.note_with(unit_of(c), at, private_member_message(name, impls_owner(c, m), c.symbols[m].module_name), public_reader_note(c, None, c.symbols[m].receiver, name))
         return TExpr(at, ErrorType, UnitConst)
     method_value(c, at, object, m, explicit, expected)
 
@@ -18114,7 +18274,7 @@ private limit_constant(c: *Checker, at: Span, target: &Expr, name: string) -> Op
     // own: the constant is folded at the width the instance is made at.
     if is_integer_param(c, t)
         if greatest || least then return Some(TExpr(at, t, IntLimit(greatest)))
-        c.note(unit_of(c), at, s"`${type_name(t)}` has no member `$name`")
+        c.note_with(unit_of(c), at, s"`${type_name(t)}` has no member `$name`", names_note(c, name, limit_names(false)))
         return Some(TExpr(at, ErrorType, UnitConst))
     if *t is TypeVar(_, _, _) && (greatest || least)
         c.note(unit_of(c), at, s"`${type_name(t)}` has no member `$name`: a type parameter has the integer limits where it is bounded by `Integer`, as in `[${type_name(t)}: Integer]`")
@@ -18139,8 +18299,18 @@ private limit_constant(c: *Checker, at: Span, target: &Expr, name: string) -> Op
             if name == "PositiveInfinity" then return Some(TExpr(at, t, RealConst(infinity)))
             if name == "NegativeInfinity" then return Some(TExpr(at, t, RealConst(-infinity)))
             if name == "NaN" then return Some(TExpr(at, t, RealConst(infinity - infinity)))
-    c.note(unit_of(c), at, s"`${type_name(t)}` has no member `$name`")
+    c.note_with(unit_of(c), at, s"`${type_name(t)}` has no member `$name`", static_member_note(c, t, name))
     Some(TExpr(at, ErrorType, UnitConst))
+
+/** `Type.name` read where `target` names a type: a limit of a built-in type (`limit_constant`) or a
+ * static member (`static_value`). A mistake in it is shown at the member's name, as in a read of a
+ * value's member. `None` where `target` names no type. */
+private static_read(c: *Checker, e: &Expr, target: &Expr, name: string, expected: Option[&Type]) -> Option[&TExpr]
+    c.shown.push((e.span, member_name_span(c, e, name)))
+    var read = limit_constant(c, e.span, target, name)
+    if read is None then read = static_value(c, e.span, target, name, expected)
+    c.shown.pop()
+    read
 
 private member_expr(c: *Checker, e: &Expr, target: &Expr, name: string, expected: Option[&Type]) -> &TExpr
     // `super.name` with no call reads a superclass's method declared without a parameter list.
@@ -18213,7 +18383,9 @@ private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: 
         Union(_) -> c.note(unit, e.span, union_no_member(ty, name))
         _ ->
             val hint = s"${string_length_hint(ty, name)}${tuple_part_hint(ty, name)}"
-            c.note_with(unit, e.span, s"${type_name(ty)} has no field `$name`$hint", if hint == "" then member_name_note(c, ty, name) else "")
+            // A tuple's parts are its fields; any other type's members are its methods.
+            val said = if *ty is Tuple(_) then s"${type_name(ty)} has no field `$name`" else s"`${type_name(ty)}` has no member `$name`"
+            c.note_with(unit, e.span, s"$said$hint", if hint == "" then member_name_note(c, ty, name) else "")
     TExpr(e.span, ErrorType, UnitConst)
 
 // A field of a refined type's one variant, read by name: every value of the instance is the
@@ -18334,7 +18506,8 @@ private class_member_value(c: *Checker, at: Span, object: &TExpr, k: usize, name
     val cls = c.classes[k]
     if class_field(c, k, name) is Some(i)
         if !field_visible(c, cls.fields[i])
-            c.note(unit_of(c), at, private_member_message(name, c.classes[cls.fields[i].owner].name, c.classes[cls.fields[i].owner].module_name))
+            val owner = cls.fields[i].owner
+            c.note_with(unit_of(c), at, private_member_message(name, c.classes[owner].name, c.classes[owner].module_name), public_reader_note(c, Some(owner), None, name))
             return TExpr(at, ErrorType, UnitConst)
         return field_read(c, at, at, object, k, i, is_self(c, object))
     if trait_field_named(c, k, name) is Some(m) then return trait_field_read(c, at, object, m, expected)
@@ -19253,8 +19426,7 @@ private report_clashes_with_functions(c: *Checker, at: Span, before: usize, firs
         if name == "_" then continue
         for k in first..<c.body.functions.len()
             if c.symbols[c.body.functions[k]].name == name
-                val line = c.units[unit_of(c)].src.locate(c.symbols[c.body.functions[k]].decl.name_span.start).line
-                c.note(unit_of(c), at, s"`$name` is already declared as a local function in this block, on line $line")
+                c.note(unit_of(c), at, s"`$name` is already declared as a local function in this block, ${on_line(c, unit_of(c), c.symbols[c.body.functions[k]].decl.name_span.start)}")
                 break
 
 // A block's locals go out of scope at its end. A block that contains an expression which never
@@ -19554,7 +19726,7 @@ private check_givens(c: *Checker)
                         continue
                     for j in 0..<names.len()
                         if same_type(types[j], ty)
-                            c.note(cls.unit, f.span, s"`${f.name}` is a second given of type `${type_name(ty)}` in `${cls.name}`, beside `${names[j]}` (line ${c.units[cls.unit].src.locate(spans[j].start).line})")
+                            c.note(cls.unit, f.span, s"`${f.name}` is a second given of type `${type_name(ty)}` in `${cls.name}`, beside `${names[j]}` (${line_label(c, cls.unit, spans[j].start)})")
                             break
                     names.push(f.name)
                     types.push(ty)
@@ -19563,8 +19735,23 @@ private check_givens(c: *Checker)
 
 /** Where `span` of `unit` is, said from `from`: its line, and its file's name where that is another. */
 private place_of(c: *Checker, unit: usize, from: usize, span: Span) -> string
-    val line = c.units[unit].src.locate(span.start).line
-    if unit == from then s"line $line" else s"${c.units[unit].src.name}, line $line"
+    if unit == from then return line_label(c, unit, span.start)
+    s"${c.units[unit].src.name}, ${line_label(c, unit, span.start)}"
+
+/** The line of `unit` that offset `at` is on, as a message names it: `line 5`, numbered as the reader
+ * does (see `ShownLines`), or `an earlier input` for a line the reader did not just type. */
+line_label(c: *Checker, unit: usize, at: usize) -> string
+    val src = c.units[unit].src
+    shown_line(c.lines_shown, src.name, src.locate(at).line) match
+        Some(n) -> s"line $n"
+        None -> "an earlier input"
+
+/** Where offset `at` of `unit` is, after a noun: `on line 5`, or `in an earlier input`. */
+on_line(c: *Checker, unit: usize, at: usize) -> string
+    val src = c.units[unit].src
+    shown_line(c.lines_shown, src.name, src.locate(at).line) match
+        Some(n) -> s"on line $n"
+        None -> "in an earlier input"
 
 /** A contextual parameter's type, `written`: a type a given may have, naming no type parameter, of the
  * function or of an enclosing class, trait or impl, since every call resolves it the same way. */
@@ -19620,7 +19807,7 @@ private given_binding_expr(c: *Checker, e: &Expr, name: string, declared: Option
             if !local_in_block(c, g.local) then continue
             val other = c.body.locals[g.local]
             if same_type(zonk(c, other.ty), ty)
-                c.note(unit, e.span, s"`$name` is a second given of type `${type_name(ty)}` in this block, beside `${other.name}` (line ${c.units[unit].src.locate(g.span.start).line})")
+                c.note(unit, e.span, s"`$name` is a second given of type `${type_name(ty)}` in this block, beside `${other.name}` (${line_label(c, unit, g.span.start)})")
                 break
     val index = declare_local(c, e.span, name, ty, false)
     c.body.givens.push(GivenLocal(index, e.span, c.body.block_start))
@@ -24599,8 +24786,11 @@ private apply_call(c: *Checker, at: Span, name_span: Span, name: string, o: usiz
         labels.push(candidate_text(s.name, s.type_params, s.names, s.params, repeated_of(s)))
     val first_method = signatures.len()
     for m in ms
-        signatures.push(method_signature(c, receiver, m, ErrorType))
+        signatures.push(method_signature(c, receiver, m, declared_result(c, m)))
         labels.push(apply_text(c, o, m))
+    if big_number_refusal(c, o, args) is Some(why)
+        c.note(unit_of(c), name_span, why)
+        return TExpr(at, ErrorType, UnitConst)
     var typed: Buf[Option[&TExpr]] = buf()
     var chosen = 0usize
     if signatures.len() > 1
@@ -24612,6 +24802,36 @@ private apply_call(c: *Checker, at: Span, name_span: Span, name: string, o: usiz
     if chosen < constructors.len() then return call_function(c, at, name_span, constructors[chosen], args, explicit, expected, typed)
     if chosen < first_method then return construct_checked(c, at, name_span, variant.unwrap(), args, explicit, expected, typed)
     method_call(c, at, name_span, receiver, ms[chosen - first_method], args, explicit, expected, false, typed)
+
+// Why a call `BigDecimal(x)` or `BigInt(x)`, by the name of object `o`, is refused before any overload
+// is tried, where its one argument is a `real` neither takes: a `real` value for either, or a decimal
+// literal for `BigInt`, which holds whole numbers only. A decimal literal is a `BigDecimal`'s value.
+// None for every other call.
+private big_number_refusal(c: *Checker, o: usize, args: Buf[Argument]) -> Option[string]
+    if args.len() != 1 || args[0].name is Some(_) then return None
+    val k = c.classes[o].companion match
+        Some(k) -> k
+        None -> return None
+    if c.classes[k].module_name != CoreModule then return None
+    val decimal = c.classes[k].name == "BigDecimal"
+    if !decimal && c.classes[k].name != "BigInt" then return None
+    val value = argument_value(args[0])
+    if is_real_literal(value)
+        if decimal then return None
+        val spelling = value.kind match
+            RealLit(_, s) -> s
+            Unary(_, operand) -> operand.kind match
+                RealLit(_, s) -> "-" + s
+                _ -> ""
+            _ -> ""
+        return Some(s"`BigInt(…)` takes an integer, and `$spelling` is a decimal literal; a `BigInt` holds whole numbers only")
+    if is_literal(value) then return None
+    val t = muted_check(c, value, None) match
+        Some(t) -> zonk(c, t.ty)
+        None -> return None
+    if !(*t is Real) then return None
+    if decimal then return Some("`BigDecimal(…)` takes an integer or a number literal, not a `real`; to turn a `real` into a `BigDecimal` use `BigDecimal.fromRealShortest(x)` (its shortest decimal) or `BigDecimal.fromRealExact(x)` (its exact binary value)")
+    Some("`BigInt(…)` takes an integer, not a `real`; to turn a `real` into a `BigInt` use `BigDecimal.fromRealExact(x).toBigInt` (its whole part, toward zero)")
 
 // The name of object `o`, which declares `apply`, where a function type is expected: of its `apply`
 // methods and its companion class's constructor, the one whose parameters accept the expected
@@ -24687,8 +24907,12 @@ private struct Choice
 private choose_overload(c: *Checker, at: Span, name_span: Span, name: string, ids: Buf[usize], args: Buf[Argument], explicit: Option[Buf[&TypeExpr]]) -> Choice
     var signatures: Buf[Signature] = buf()
     for id in ids
-        signatures.push(function_signature(c, id, ErrorType))
+        signatures.push(function_signature(c, id, declared_result(c, id)))
     choose(c, at, name_span, name, ids, signatures, args, explicit)
+
+// The result type of function `id` where it is already known, its written one; `ErrorType` for one
+// still to be inferred from its body, which choosing an overload does not check.
+private declared_result(c: *Checker, id: usize) -> &Type = c.symbols[id].result.unwrap_or(ErrorType)
 
 // Chooses among the functions `ids`, called through `signatures`: a function's own, or a method's
 // past its receiver, with the type arguments its receiver decides already known.
@@ -24717,6 +24941,11 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     // Each bound candidate's parameter types with the known type arguments in place.
     var views: Buf[Buf[&Type]] = buf()
     var bindings: Buf[Binding] = buf()
+    // A candidate with a type parameter that the call does not write and that its parameters and
+    // result never name can be called only with it written, so it is no candidate where another one
+    // binds the arguments; alone, it is chosen and reports that the type argument must be written.
+    var undecided: Buf[bool] = buf()
+    var any_decided = false
     for i in 0..<signatures.len()
         val s = signatures[i]
         if s.type_params.len() - s.known.len() < written.len() then continue
@@ -24726,6 +24955,24 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
             bound_signatures.push(s)
             views.push(substitute_all(s.params, s.owner, s.known))
             bindings.push(binding)
+            val open = !type_params_decidable(s, written.len())
+            undecided.push(open)
+            if !open then any_decided = true
+    if any_decided && bound.len() > 1
+        var kept: Buf[usize] = buf()
+        var kept_signatures: Buf[Signature] = buf()
+        var kept_views: Buf[Buf[&Type]] = buf()
+        var kept_bindings: Buf[Binding] = buf()
+        for k in 0..<bound.len()
+            if undecided[k] then continue
+            kept.push(bound[k])
+            kept_signatures.push(bound_signatures[k])
+            kept_views.push(views[k])
+            kept_bindings.push(bindings[k])
+        bound = kept
+        bound_signatures = kept_signatures
+        views = kept_views
+        bindings = kept_bindings
     var typed: Buf[Option[&TExpr]] = buf()
     // Arguments that could not be checked before an overload is chosen, each tried against every
     // candidate in turn.
@@ -24736,6 +24983,10 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     if bound.len() == 0
         c.note(unit, name_span, s"no overload of `$name` accepts these arguments; the overloads are ${joined_labels(labels)}")
         return Choice(None, typed)
+    // Where one candidate alone takes this many arguments by these names, the call is a call to it,
+    // typed and reported as a call to one function is: an overload that cannot take the call, as
+    // `assertEq`'s with a message cannot take two arguments, changes nothing about it.
+    if bound.len() == 1 then return Choice(Some(bound[0]), typed)
     for j in 0..<args.len()
         val value = argument_value(args[j])
         var delayed = false
@@ -24751,13 +25002,17 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                 if ps.len() > 0 && contextual_count(ps) == ps.len() then block_body = true
             if bound_signatures[k].type_params.len() > bound_signatures[k].known.len() || !same_type(p, shared) then agree = false
         if takes_parameter_type(value) || is_literal(value) then typed.push(None)
+        // A decimal literal, where some candidate takes decimals, is read by the parameter chosen.
+        elif is_real_literal(value) && decimals_offered(c, bound_signatures, views, bindings, args, j) then typed.push(None)
         elif delayed then typed.push(Some(delayed_unchosen(c, args[j], if agree then Some(strict(shared)) else None)))
         elif agree then typed.push(Some(check_expr(c, value, Some(shared))))
+        // One that takes its type from what the others decide, a decimal literal among them, is tried
+        // against each candidate's parameter once they have, as it is checked in a call to one function.
+        elif follows_parameter(c, value) || is_real_literal(value) then typed.push(None)
         elif value.kind is CharLit(_) && char_literal_byte_only(c, bound_signatures, views, bindings, args, j) then typed.push(Some(check_expr(c, value, Some(Byte))))
         elif block_body
             typed.push(None)
             trials.push(j)
-        elif bound.len() < 2 && !holds_literal(value) then typed.push(Some(check_expr(c, value, None)))
         else
             // Checked by itself first; one that needs the parameter's type to be checked at all, a
             // generic function named as a value, is tried against each candidate below. One built
@@ -24772,33 +25027,43 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                     if !holds_literal(value) then trials.push(j)
     var fitting: Buf[usize] = buf()
     var compared: Buf[Buf[&Type]] = buf()
+    // Whether each fitting candidate takes the call without a default.
+    var exact: Buf[bool] = buf()
+    // How far a number literal reaches for a type (`number_literal_fits`): to the built-in numbers where
+    // a candidate takes the call so, then to the types that take its kind of literal and no wider kind,
+    // then to every type that takes it. `BigDecimal(2)` keeps `apply(n: long)`, `BigDecimal(4.50)`
+    // reaches `apply(n: BigDecimal)` and reads the literal exactly, and an integer literal too large
+    // for a `long` reaches `apply(n: BigInt)` before `apply(n: BigDecimal)`.
+    var reach = 0
+    while reach < 2 && !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
+        reach += 1
     // A candidate with a repeated parameter is chosen only where no candidate without one fits.
     var fixed_fits = false
     for k in 0..<bound.len()
-        if !bound_signatures[k].variadic && fits_call(c, bound_signatures[k], bindings[k], args, typed, written) then fixed_fits = true
+        if !bound_signatures[k].variadic && fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach) then fixed_fits = true
     // A candidate that has a lambda take a tuple apart is chosen only where none takes it as written.
     var direct_fits = false
     var untupling: Buf[bool] = buf()
     for k in 0..<bound.len()
         val apart = untuples_lambda(c, bound_signatures[k], views[k], bindings[k], args)
         untupling.push(apart)
-        if !apart && fits_call(c, bound_signatures[k], bindings[k], args, typed, written) then direct_fits = true
+        if !apart && fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach) then direct_fits = true
     // Where no candidate takes them so, those arguments take their literals' types from each
     // candidate's parameter instead, as a bare literal does: `longs ++ [400]` is a `Vector[long]`.
-    if built.len() > 0 && !any_fits(c, bound_signatures, bindings, args, typed, written)
+    if built.len() > 0 && !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
         for j in built
             typed[j] = None
         fixed_fits = false
         direct_fits = false
         for k in 0..<bound.len()
-            val fit = fits_call(c, bound_signatures[k], bindings[k], args, typed, written)
+            val fit = fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach)
             if !bound_signatures[k].variadic && fit then fixed_fits = true
             if !untupling[k] && fit then direct_fits = true
     // A collection literal checked by itself took its elements' own types, `{"a": "x"}` a
     // `Map[string, string]`. Where no candidate takes it so, it is tried against each candidate's
     // parameter instead, as it would be checked against a single function's, so it becomes the
     // `Map[string, Param]` the one candidate it can be asks for.
-    if !any_fits(c, bound_signatures, bindings, args, typed, written)
+    if !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
         var retried = false
         for j in 0..<args.len()
             if typed[j] is Some(_) && collection_literal(argument_value(args[j]))
@@ -24809,12 +25074,12 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
             fixed_fits = false
             direct_fits = false
             for k in 0..<bound.len()
-                val fit = fits_call(c, bound_signatures[k], bindings[k], args, typed, written)
+                val fit = fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach)
                 if !bound_signatures[k].variadic && fit then fixed_fits = true
                 if !untupling[k] && fit then direct_fits = true
     var considered: Buf[bool] = buf()
     for k in 0..<bound.len()
-        considered.push(!(fixed_fits && bound_signatures[k].variadic) && !(direct_fits && untupling[k]) && fits_call(c, bound_signatures[k], bindings[k], args, typed, written))
+        considered.push(!(fixed_fits && bound_signatures[k].variadic) && !(direct_fits && untupling[k]) && fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach))
     // A lambda whose body never returns fits every candidate alike, so the first is chosen.
     var never_returns = false
     var opened: Buf[Option[&Type]] = buf()
@@ -24879,8 +25144,9 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         if direct_fits && untupling[k] then continue
         if only is Some(o) && o != k then continue
         if dropped[k] then continue
-        if !fits_call(c, bound_signatures[k], bindings[k], args, typed, written) then continue
+        if !fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach) then continue
         fitting.push(bound[k])
+        exact.push(fills_without_defaults(bound_signatures[k], bindings[k]))
         var params: Buf[&Type] = buf()
         for j in 0..<args.len()
             params.push(argument_type(c, bound_signatures[k], views[k], bindings[k], args, j).unwrap())
@@ -24920,7 +25186,9 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         owners.push(signatures[i].owner)
         counts.push(signatures[i].type_params.len())
         fitting_labels.push(labels[i])
-    most_specific_of(c, owners, counts, compared) match
+    var chosen = most_specific_of(c, owners, counts, compared)
+    if chosen is None then chosen = filled_without_defaults(c, owners, counts, compared, exact)
+    chosen match
         Some(k) -> Choice(Some(fitting[k]), typed)
         None ->
             literal_preferred(c, owners, counts, compared, args) match
@@ -24944,16 +25212,19 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                     c.note(unit, name_span, s"this call to `$name` is ambiguous: ${joined_labels(fitting_labels)} each accept it, and none is more specific than the others")
                     Choice(None, typed)
 
-// Where no overload is the most specific, the one that takes each integer literal argument as the
-// literal's own type: `int`, or `long` for a literal too large for `int`. It must also be the most
-// specific one by the arguments that are not literals alone, so the literals break only the ties
-// they cause. None when there is no such overload, or more than one.
+// Where no overload is the most specific, the one that takes each argument of number literals alone as
+// its own type: `int`, `long` for an integer too large for `int`, or `real` with a decimal among them.
+// It must also be the most specific one by the arguments that are not literals alone, so the literals
+// break only the ties they cause. None when there is no such overload, or more than one.
 private literal_preferred(c: *Checker, owners: Buf[usize], counts: Buf[usize], compared: Buf[Buf[&Type]], args: Buf[Argument]) -> Option[usize]
     var own: Buf[Option[&Type]] = buf()
     var any_literal = false
     for a in args
         if is_literal(a.value)
             own.push(Some(literal_own_type(a.value)))
+            any_literal = true
+        elif number_expression(a.value)
+            own.push(Some(number_own_type(c, a.value)))
             any_literal = true
         else
             own.push(None)
@@ -24975,6 +25246,14 @@ private literal_preferred(c: *Checker, owners: Buf[usize], counts: Buf[usize], c
         if a != b
             if !accepts_conforming(c, rest[b], owners[b], counts[b], rest[a]) then return None
     Some(a)
+
+// The type an expression of number literals alone other than a bare integer literal has where nothing
+// else decides it: `real` with a decimal among them, otherwise `int`, or `long` where its value is too
+// large for an `int`.
+private number_own_type(c: *Checker, e: &Expr) -> &Type
+    if !literal_expression(e) then return Real
+    if muted_check(c, e, None) is Some(t) then return zonk(c, t.ty)
+    Int(64)
 
 // The type an integer literal, possibly negated, has where nothing else decides it.
 private literal_own_type(e: &Expr) -> &Type
@@ -25019,6 +25298,67 @@ private most_specific(c: *Checker, ids: Buf[usize], compared: Buf[Buf[&Type]]) -
         Some(k) -> Some(ids[k])
         None -> None
 
+// Where no candidate is the most specific, the one the call's arguments fill without a default whose
+// parameter types, over the parameters given, every other candidate accepts: `sized(1)` calls
+// `sized(n: int)` beside `sized(n: int, scale: int = 2)`. Adding a parameter with a default in a new
+// overload so leaves every call written for the old one calling it. None when there is no such
+// candidate, or more than one.
+private filled_without_defaults(c: *Checker, owners: Buf[usize], counts: Buf[usize], compared: Buf[Buf[&Type]], exact: Buf[bool]) -> Option[usize]
+    var found: Option[usize] = None
+    for a in 0..<compared.len()
+        if !exact[a] then continue
+        var wins = true
+        for b in 0..<compared.len()
+            if a != b && wins
+                if !accepts_conforming(c, compared[b], owners[b], counts[b], compared[a]) then wins = false
+        if wins
+            if found is Some(_) then return None
+            found = Some(a)
+    found
+
+// Whether a call writing `written` type arguments could decide each of `s`'s other type parameters:
+// one that neither its parameters nor its result name is decided by nothing at the call. One that
+// another type parameter's bound may name can be decided through that bound, so a signature with
+// bounds on its type parameters is taken as deciding them all.
+private type_params_decidable(s: Signature, written: usize) -> bool
+    // A result still to be inferred may name any of them.
+    if *s.result is ErrorType then return true
+    for tp in s.type_params
+        if tp.bounds.len() > 0 then return true
+    for i in (s.known.len() + written)..<s.type_params.len()
+        if i < s.fixed.len()
+            if s.fixed[i] is Some(_) then continue
+        if !any_mentions_param(s.params, s.owner, i) && !mentions_param(s.result, s.owner, i) then return false
+    true
+
+// Whether type `t` names the `index`th type parameter of `owner` anywhere in it.
+private mentions_param(t: &Type, owner: usize, index: usize) -> bool = *t match
+    TypeVar(o, i, _) -> o == owner && i == index
+    Applied(head, args) -> mentions_param(head, owner, index) || any_mentions_param(args, owner, index)
+    Tuple(items) -> any_mentions_param(items, owner, index)
+    Union(members) -> any_mentions_param(members, owner, index)
+    Function(params, result, _) -> any_mentions_param(params, owner, index) || mentions_param(result, owner, index)
+    ByName(inner) -> mentions_param(inner, owner, index)
+    Contextual(inner) -> mentions_param(inner, owner, index)
+    Constructor(body, _) -> mentions_param(body, owner, index)
+    Data(_, _, args) -> any_mentions_param(args, owner, index)
+    Class(_, _, args) -> any_mentions_param(args, owner, index)
+    Opaque(_, _, args, _) -> any_mentions_param(args, owner, index)
+    _ -> false
+
+private any_mentions_param(items: Buf[&Type], owner: usize, index: usize) -> bool
+    for t in items
+        if mentions_param(t, owner, index) then return true
+    false
+
+// Whether a call's arguments give every parameter of `s` a value, so it uses no default. The `using`
+// section is filled from the givens and a repeated parameter may take no argument, so neither counts.
+private fills_without_defaults(s: Signature, binding: Binding) -> bool
+    val repeated = repeated_of(s)
+    for i in 0..<(s.params.len() - s.section)
+        if binding.slots[i] is None && repeated != Some(i) then return false
+    true
+
 // The position of the candidate more specific than each other one, where candidate `k` takes the
 // parameter types `compared[k]`, written in the `counts[k]` type parameters of `owners[k]`.
 private most_specific_of(c: *Checker, owners: Buf[usize], counts: Buf[usize], compared: Buf[Buf[&Type]]) -> Option[usize]
@@ -25033,7 +25373,7 @@ private most_specific_of(c: *Checker, owners: Buf[usize], counts: Buf[usize], co
 
 // Whether one candidate of an overloaded call accepts its arguments: those already typed, then the
 // literals and lambdas, by what their parameter types allow.
-private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type]) -> bool
+private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], reach: int) -> bool
     val saved = save_vars(c)
     var type_args: Buf[&Type] = buf()
     for i in 0..<s.type_params.len()
@@ -25059,6 +25399,7 @@ private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argumen
             val declared = strict(argument_type(c, s, params, binding, args, j).unwrap())
             val p = zonk(c, declared)
             val value = argument_value(args[j])
+            if follows_parameter(c, value) then continue
             if !is_literal(value) && !takes_parameter_type(value) && holds_literal(value)
                 // A value built around number literals fits where it checks against the parameter,
                 // its literals taking the numbers the parameter decides.
@@ -25067,14 +25408,84 @@ private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argumen
                         val q = strict(t.ty)
                         if !(if mentions_open(declared, &open) then constrain(c, declared, q, &open, true) else fits(c, q, p)) then ok = false
                     None -> ok = false
+            elif is_number_literal(value)
+                if !number_literal_fits(c, s, type_args, &open, value, p, reach) then ok = false
             else
-                val boxed = is_literal(value) && boxes_to(c, literal_own_type(value), p)
-                if !boxed && !open_argument_fits(value, p) then ok = false
+                if !open_argument_fits(value, p) then ok = false
                 elif !written_parameters_fit(c, value, p, &open) then ok = false
+    // Then the arguments that take their type from what the others decide, as they do in a call to
+    // one function: an expression of number literals alone, a decimal one first, then a variant name
+    // more than one data type declares.
+    for pass in 0..<2
+        for j in 0..<args.len()
+            if ok && typed[j] is None
+                val value = argument_value(args[j])
+                if !follows_parameter(c, value) || (pass == 0) != decimal_first(value) then continue
+                val declared = strict(argument_type(c, s, params, binding, args, j).unwrap())
+                muted_check(c, value, follower_expected(c, value, declared, &open)) match
+                    Some(t) ->
+                        val q = strict(t.ty)
+                        if !(if mentions_open(declared, &open) then constrain(c, declared, q, &open, true) else fits(c, q, zonk(c, declared))) then ok = false
+                    None -> ok = false
     while c.late_sendables.len() > sendables
         c.late_sendables.pop()
     restore_vars(c, saved)
     ok
+
+// The type an argument that takes its type from what the others decide (`follows_parameter`) is
+// checked against for a parameter of type `p`, as `call_argument` gives it in a call to one function:
+// the type they decided, a type that takes number literals for an expression of them, or the data type
+// a shared variant name is a variant of; None where they decided nothing, and it is checked by itself.
+private follower_expected(c: *Checker, value: &Expr, p: &Type, open: *Buf[usize]) -> Option[&Type]
+    val known = loosen_for(c, p, open, true, holds_literal(value) || holds_decimal(value))
+    if !(*known is Var(_)) then return Some(known)
+    if number_expression(value)
+        val decided = zonk(c, p)
+        if takes_integers(c, decided) || takes_decimals(c, decided) then return Some(decided)
+    shared_variant_expected(c, p, shared_variant_owners(c, value))
+
+// Whether a number literal, possibly negated, can be given for a parameter of type `p` of candidate
+// `s`, whose type arguments are `type_args`, those in `open` still undecided. A literal takes a
+// built-in number it can be, `int`, `long`, `byte` or `real` and the traits they box to, and a type
+// argument still open whose bounds its own type, `int`, `long` or `real`, meets. At `reach` 1, where no
+// candidate takes the call so, it also becomes a type that takes it, as it does where that one type is
+// expected: an integer literal a type that takes integers but not decimals (`BigInt`), a decimal
+// literal a type that takes decimals (`BigDecimal`), and either an open type argument whatever its
+// bounds. At `reach` 2 an integer literal becomes a type that takes decimals too.
+private number_literal_fits(c: *Checker, s: Signature, type_args: Buf[&Type], open: *Buf[usize], value: &Expr, p: &Type, reach: int) -> bool
+    if *p is ErrorType then return true
+    val integer = is_literal(value)
+    val own: &Type = if integer then literal_own_type(value) else Real
+    if *p is Var(v)
+        if reach > 0 then return true
+        if integer && !literal_fits(value, own) then return false
+        return literal_meets_bounds(c, s, type_args, open, v, own)
+    if integer
+        if literal_fits(value, p) || boxes_to(c, own, p) then return true
+        return reach > 0 && takes_integers(c, p) && (reach > 1 || !takes_decimals(c, p))
+    if fits(c, Real, p) || boxes_to(c, Real, p) then return true
+    reach > 0 && takes_decimals(c, p)
+
+// Whether `own`, a literal's own type, meets each bound of the type parameter of candidate `s` whose
+// type argument is the inference variable `v`. A bound that still mentions an undecided type argument
+// is taken as met, being decided only with the others.
+private literal_meets_bounds(c: *Checker, s: Signature, type_args: Buf[&Type], open: *Buf[usize], v: usize, own: &Type) -> bool
+    for i in s.known.len()..<type_args.len()
+        if *type_args[i] is Var(w)
+            if w == v
+                for b in bounds_at(c, s.owner, s.type_params, i)
+                    val bound = substitute(b, s.owner, type_args)
+                    if sendable_trait_of(c, bound) is Some(_) || mentions_open(bound, open) then continue
+                    if !conforms_to_bound(c, own, bound) then return false
+    true
+
+// Whether some candidate takes decimals for argument `j`: a type that implements `FromDecimal`, which a
+// decimal literal passed there becomes where no candidate takes it as a `real`.
+private decimals_offered(c: *Checker, signatures: Buf[Signature], views: Buf[Buf[&Type]], bindings: Buf[Binding], args: Buf[Argument], j: usize) -> bool
+    for k in 0..<signatures.len()
+        if argument_type(c, signatures[k], views[k], bindings[k], args, j) is Some(t)
+            if takes_decimals(c, strict(t)) then return true
+    false
 
 // Whether a character literal given as argument `j` is a byte for choosing among the candidates: no
 // candidate takes a `char` there, nor a type parameter, which keeps the literal's own type, but one
@@ -25092,9 +25503,9 @@ private char_literal_byte_only(c: *Checker, signatures: Buf[Signature], views: B
     takes_byte
 
 /** Whether any of the candidates `signatures` fits the call as its arguments are `typed` so far. */
-private any_fits(c: *Checker, signatures: Buf[Signature], bindings: Buf[Binding], args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type]) -> bool
+private any_fits(c: *Checker, signatures: Buf[Signature], bindings: Buf[Binding], args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], reach: int) -> bool
     for k in 0..<signatures.len()
-        if fits_call(c, signatures[k], bindings[k], args, typed, written) then return true
+        if fits_call(c, signatures[k], bindings[k], args, typed, written, reach) then return true
     false
 
 /** Whether candidate `s` has a lambda among `args` take a tuple apart: a lambda whose parameters are
@@ -25382,6 +25793,14 @@ private shared_variant_owners(c: *Checker, value: &Expr) -> Buf[usize]
         owners.push(v.data)
     owners
 
+/** Whether an argument takes its type wholly from the parameter it is given for, once the other
+ * arguments have decided that parameter: an expression of number literals alone other than a bare
+ * literal, `1_000_000_000_000 + 1`, or a variant name more than one data type declares,
+ * `MoveTo(1.0, 2.0)`. Choosing among overloads, it is set aside as a bare literal is and tried against
+ * each candidate's parameter after the others. */
+private follows_parameter(c: *Checker, value: &Expr) -> bool =
+    (number_expression(value) && !is_number_literal(value)) || shared_variant_owners(c, value).len() > 0
+
 /** The expected type that decides a shared variant name passed for a parameter of type `p`, where
  * the arguments checked before it have decided `p` to be one of `owners`: that data type, with its
  * type arguments left for the variant's own fields to decide, so a later argument may still widen
@@ -25636,9 +26055,15 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
         return Some(TExpr(at, ErrorType, UnitConst))
     if *t is ErrorType then return None
     var statics: Buf[usize] = buf()
-    for m in members_of_type(c, t, name)
+    val all = members_of_type(c, t, name)
+    for m in all
         if c.symbols[m].static_member then statics.push(m)
-    if statics.len() == 0 then return None
+    if statics.len() == 0
+        // The name of a data type whose variant of its own name has no fields is also that value,
+        // whose members are read as any value's.
+        if names_fieldless_value(c, target) is Some(_) then return None
+        no_static_member(c, at, t, name, instance_member_kind(c, t, name, all.len() > 0), false)
+        return Some(TExpr(at, ErrorType, UnitConst))
     if refuse_statics_of_two_traits(c, at, t, statics, name) then return Some(TExpr(at, ErrorType, UnitConst))
     val receiver = TExpr(target.span, t, TypeReceiver)
     if statics.len() == 1 then return Some(method_value(c, at, receiver, statics[0], None, expected))
@@ -25653,6 +26078,43 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
                     if fits then return Some(method_value(c, at, receiver, m, None, expected))
     c.note(unit_of(c), at, s"`${type_name(t)}.$name` has several overloads, and nothing here says which is meant; give it a function type, as in `val f: (int) -> int = ${type_name(t)}.$name`")
     Some(TExpr(at, ErrorType, UnitConst))
+
+/** Reports `name` read (or, with `call`, called) on type `t`, which has no static member of that
+ * name. Where a value of the type has a member of the name, `instance` says what it is, a method or a
+ * field, and the error says to use it on a value; otherwise it says the type has no such member,
+ * offering the static members the code can see whose names are nearest. */
+private no_static_member(c: *Checker, at: Span, t: &Type, name: string, instance: string, call: bool)
+    val unit = unit_of(c)
+    val shown = type_name(t)
+    if instance != ""
+        val how = if call then "call it on a value" else "read it on a value"
+        // The static member meant may be one with a name close to it: `int.max` for `int.MaxValue`.
+        c.note_with(unit, at, s"`$name` is a $instance of a value of `$shown`, not of the type; $how", static_member_note(c, t, name))
+        return
+    if scalar_builtin(t) && refuse_private_trait_method(c, at, t, name) then return
+    val said = if call then s"`$shown` has no static member `$name`" else s"`$shown` has no member `$name`"
+    c.note_with(unit, at, said, static_member_note(c, t, name))
+
+/** What a value of type `t` has named `name`: "method" where it has methods of the name (`methods`),
+ * "field" where it has a field, "" where neither. */
+private instance_member_kind(c: *Checker, t: &Type, name: string, methods: bool) -> string
+    if methods then return "method"
+    if has_instance_field(c, t, name) then return "field"
+    ""
+
+/** Whether a value of type `t` has a field `name`: a class's, or that of a data type's one variant. */
+private has_instance_field(c: *Checker, t: &Type, name: string) -> bool
+    *t match
+        Class(k, _, _) ->
+            for f in c.classes[k].fields
+                if f.name == name then return true
+        Data(id, _, _) ->
+            val d = c.data[id]
+            if d.variants.len() == 1
+                for field in d.variants[0].field_names
+                    if field == name then return true
+        _ -> ()
+    false
 
 /** `T.name` without a call, `ms` the static members of that name `T`'s bounds declare: a function value
  * of the one meant, an overload chosen by the function type expected as on a value. A trait `T` is
@@ -25707,9 +26169,7 @@ private static_call(c: *Checker, at: Span, name_span: Span, target: &Expr, ty: &
         if widening is Some(b)
             c.note(unit, name_span, s"`$name` is a static member of `${type_name(b)}`, which is not reached through the bound of `${type_name(t)}`: a type argument meeting `${type_name(b)}` may be the type at other type arguments, through its variance, and its static members are its own; bound `${type_name(t)}` by the trait declaring `$name`")
             reported = true
-        if !reported
-            if ms.len() > 0 then c.note(unit, name_span, s"`$name` is a method of a value of `${type_name(t)}`, not of the type; call it on a value")
-            elif !(scalar_builtin(t) && refuse_private_trait_method(c, name_span, t, name)) then c.note(unit, name_span, s"`${type_name(t)}` has no static member `$name`")
+        if !reported then no_static_member(c, name_span, t, name, instance_member_kind(c, t, name, ms.len() > 0), true)
         for a in args
             check_ignored(c, a.value)
         return TExpr(at, ErrorType, UnitConst)
@@ -25985,7 +26445,8 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
             if infix && !takes_one_argument(c, ms) then return infix_arity_error(c, at, name_span, target, name, ms, args)
             return call_method(c, at, name_span, object, name, ms, args, explicit, expected, false)
         if method_named(c, k, name) is Some(m)
-            c.note(unit, name_span, private_member_message(name, c.classes[c.symbols[m].owner_class.unwrap()].name, c.symbols[m].module_name))
+            val owner = c.symbols[m].owner_class.unwrap()
+            c.note_with(unit, name_span, private_member_message(name, c.classes[owner].name, c.symbols[m].module_name), public_reader_note(c, Some(owner), None, name))
             for a in args
                 check_ignored(c, a.value)
             return TExpr(at, ErrorType, UnitConst)
@@ -26013,7 +26474,8 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
     val ms = in_scope_on_context(c, zonk(c, object.ty), with_trait_methods(c, object.ty, name, visible_methods(c, all)))
     if all.len() > 0 || ms.len() > 0
         if ms.len() == 0
-            c.note(unit, name_span, private_member_message(name, type_name(c.symbols[all[0]].receiver.unwrap()), c.symbols[all[0]].module_name))
+            val receiver = c.symbols[all[0]].receiver.unwrap()
+            c.note_with(unit, name_span, private_member_message(name, type_name(receiver), c.symbols[all[0]].module_name), public_reader_note(c, None, Some(receiver), name))
             for a in args
                 check_ignored(c, a.value)
             return TExpr(at, ErrorType, UnitConst)
@@ -26293,7 +26755,7 @@ private pick_method(c: *Checker, at: Span, name_span: Span, receiver: &TExpr, na
     if ms.len() == 1 || *receiver.ty is Nothing then return Choice(Some(ms[0]), buf())
     var signatures: Buf[Signature] = buf()
     for m in ms
-        signatures.push(method_signature(c, receiver, m, ErrorType))
+        signatures.push(method_signature(c, receiver, m, declared_result(c, m)))
     choose(c, at, name_span, name, ms, signatures, args, explicit)
 
 // A call of a method of `name` on `receiver`, chosen among the overloads `ms` its type has.
@@ -28907,9 +29369,12 @@ private with_sites_named(c: *Checker, t: &Type, column: bool) -> &Type = *t matc
         val k = o - pattern_owner(0)
         if k >= c.sites.len() then return t
         val site = c.sites[k]
-        val at = c.units[site.unit].src.locate(site.span.start)
-        val place = if column then s"line ${at.line}, column ${at.col}" else s"line ${at.line}"
-        TypeVar(o, i, s"$name of `${site_variant_name(c, k)}` on $place")
+        val src = c.units[site.unit].src
+        val at = src.locate(site.span.start)
+        val place = shown_line(c.lines_shown, src.name, at.line) match
+            Some(n) -> if column then s"on line $n, column ${shown_column(c.lines_shown, src.name, at.line, at.col)}" else s"on line $n"
+            None -> "in an earlier input"
+        TypeVar(o, i, s"$name of `${site_variant_name(c, k)}` $place")
     Tuple(items) -> Tuple(all_sites_named(c, column, items))
     Function(params, result, sendable) -> Function(all_sites_named(c, column, params), with_sites_named(c, result, column), sendable)
     ByName(inner) -> ByName(with_sites_named(c, inner, column))
@@ -29817,19 +30282,18 @@ private report_unreached_clauses(c: *Checker, unit: usize, typed: Buf[TArm], ty:
                 else
                     var patterns: Buf[&TPattern] = buf()
                     patterns.push(earlier)
-                    val line = c.units[unit].src.locate(earlier.span.start).line
-                    c.note(unit, arm.pattern.span, s"this clause is never reached: the clause on line $line already matches every argument it would${binds_hint(c, patterns)}")
+                    c.note(unit, arm.pattern.span, s"this clause is never reached: the clause ${on_line(c, unit, earlier.span.start)} already matches every argument it would${binds_hint(c, patterns)}")
             None -> c.note(unit, arm.pattern.span, "this clause is never reached: the clauses before it already match every argument it would")
 
 // An earlier arm as an unreachable arm's message names it: its pattern, when that is short, and its
 // line. An `else` arm has no pattern of its own to show.
 private arm_named(c: *Checker, unit: usize, p: &TPattern) -> string
     val src = c.units[unit].src
-    val line = src.locate(p.span.start).line
+    val placed = on_line(c, unit, p.span.start)
     val text = from_utf8_unchecked(src.text(p.span))
-    if p.kind is PWildcard && text != "_" then return s"the `else` arm on line $line"
-    if text.len == 0 || text.len > 40 || text.contains("\n") then return s"the arm on line $line"
-    s"the arm `$text` on line $line"
+    if p.kind is PWildcard && text != "_" then return s"the `else` arm $placed"
+    if text.len == 0 || text.len > 40 || text.contains("\n") then return s"the arm $placed"
+    s"the arm `$text` $placed"
 
 // Where an arm that hides later ones binds a name spelled as a type or a variant is, says so: the
 // name was most likely meant as a variant that is not in scope, and binds whatever value comes.
@@ -30028,7 +30492,10 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
             val nested = check_pattern(c, inner, ty, no_bind)
             TPattern(p.span, ty, PNamed(declare_local(c, p.span, name, ty, c.binds_var), nested))
         Literal(value) ->
+            val was_pattern = c.in_pattern
+            c.in_pattern = true
             val t = pattern_constant(c, value, ty)
+            c.in_pattern = was_pattern
             if !settled(t.ty) then return TPattern(p.span, ErrorType, PWildcard)
             TPattern(p.span, ty, PLiteral(t))
         Range(lower, upper, inclusive) ->

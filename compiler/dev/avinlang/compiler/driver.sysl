@@ -155,6 +155,9 @@ struct Compilation
     /** What the link adds for the program's C libraries: its C unit's object, when it has C
      * bindings, then the libraries' link flags. */
     c_link: Buf[string]
+    /** The warnings of the program's own files, rendered, for a compilation that succeeded; a
+     * compilation that failed renders its warnings among its diagnostics. */
+    warnings: string = ""
 
 /** A test a program holds: its name, which is its description or else its function's name; the
  * name of its `@test` function, and the file and line of that function; what its annotation says
@@ -322,7 +325,7 @@ private compile_with(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl
     if caching
         val written = store_entries(lowered, emitted)
         _ = phase_done("store", began, s"written=${written.written} kept=${written.kept} trimmed=${written.trimmed}")
-    Compilation("", Some(ll), archive, lowered.tests, lowered.c_link)
+    Compilation("", Some(ll), archive, lowered.tests, lowered.c_link, lowered.warnings)
 
 /** Writes the instance cache's entries of a build: each function's lowered entry and its text entry,
  * in the file of its module. */
@@ -395,6 +398,8 @@ private struct Lowered
      * by the function's index. */
     store: InstanceStore
     modules: Buf[string]
+    /** The warnings of the program's own files, rendered. */
+    warnings: string
 
 /** A file of the standard library, found before it is read: its path and the module its directory
  * names. */
@@ -815,7 +820,7 @@ private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Bu
     var modules: Buf[string] = buf()
     for inst in mir.key_inputs.instances
         modules.push(if inst.generated == Written then module_prefix(program.symbols[inst.function].module_name) else "<generated>")
-    Ok(Lowered(mir, front.units, tests, c_link, store, modules))
+    Ok(Lowered(mir, front.units, tests, c_link, store, modules, front.warnings))
 
 /** A program through checking and its C unit: the diagnostics of a program that is wrong, or "" for a
  * program that checks. The C unit is built, as a build builds it, so a binding its headers refuse is
@@ -835,12 +840,17 @@ private struct FrontEnd
     loaded: LoadedUnits
     units: Buf[SourceUnit]
     program: TProgram
+    /** The warnings of the program's own files, rendered: a dependency's and the core library's are
+     * theirs to heed. */
+    warnings: string
 
 /** What checking a program for one machine reported, unrendered: the units whose reports hold its
- * diagnostics, and what can only be said as text (a file that cannot be read, the C unit's errors). */
+ * diagnostics, and what can only be said as text (a file that cannot be read, the C unit's errors);
+ * and for a program that checks, the warnings of its own files, rendered. */
 struct MachineReport
     units: Buf[SourceUnit]
     text: string
+    warnings: string = ""
 
     /** Whether it reported nothing wrong. */
     clean(self) -> bool
@@ -865,9 +875,9 @@ check_for(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary
         Ok(f) -> f
         Err(r) -> return r
     if check_resources(resources, testing) is Err(message) then return MachineReport(buf(), message)
-    if target != host_target() then return MachineReport(buf(), "")
+    if target != host_target() then return MachineReport(buf(), "", front.warnings)
     ensure_c_unit_of(tc, c_parts(front.program, files, front.loaded.library), c, front.program.sources) match
-        Ok(_) -> MachineReport(buf(), "")
+        Ok(_) -> MachineReport(buf(), "", front.warnings)
         Err(diagnostics) -> MachineReport(buf(), diagnostics)
 
 // A program loaded, checked, and with the tests of its dependencies and of the core library taken
@@ -898,7 +908,12 @@ private check_units_for(tc: Toolchain, files: Buf[ProgramFile], testing: bool, t
                 val unit = program.symbols[t.symbol].unit
                 if unit >= loaded.library && !files[unit - loaded.library].dependency then own.push(t)
             program.tests = own
-            Ok(FrontEnd(loaded, checked.units, program))
+            var warnings = ""
+            for i in loaded.library..<checked.units.len()
+                if i - loaded.library >= files.len() then break
+                val u = checked.units[i]
+                if !files[i - loaded.library].dependency && !u.report.is_empty() then warnings = warnings + u.report.render(u.src)
+            Ok(FrontEnd(loaded, checked.units, program, warnings))
         None -> Err(MachineReport(buf(), "avin: checking produced no program\n"))
 
 private c_parts(program: TProgram, files: Buf[ProgramFile], library: usize) -> CUnitParts

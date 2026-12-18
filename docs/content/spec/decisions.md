@@ -16270,6 +16270,124 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Settled on the user's delegation 2026-12-18 (branch `interp-warning`; [strings](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of)).
+  **A plain literal (`"…"`, `"""…"""`) holding what an `s` literal would read as a hole is a
+  compiler warning** where **every name the hole reads is in scope**, once per literal at the first
+  such hole: a `$` before the name of a value (local, parameter, field, module value; not a function
+  or method, so `"$argon2$v=19"` beside a function `argon2` is text), or `${…}` holding an expression
+  whose names (not members after `.`; functions and methods included) are all in scope. `$$` is
+  stepped over as in an `s` literal, so `"$$x"`, `"$5"`, `"$"`, `"$ "` and `"$."` are not warned of,
+  and neither are `"$HOME"`, `"${2,}"` or `"${}"`. The note says how to get either meaning: an `s`
+  prefix fills the hole in, and `s` with the dollar doubled keeps the text (a plain literal has no
+  escape for `$`). **In scope, not regardless**: the first build of the rule warned regardless of
+  scope and gave 52 warnings across the repository's own sources, every one deliberate text but one
+  (shell scripts' `$i`/`$HOME`, regular expressions' `${1,3}` and replacements' `${month}`, PHC
+  hashes' `$argon2i$`), against one real bug (`"M${cents}"` in
+  `tests/run/spec_strings_formatting_edges.avin`, now `s"M${cents}"`), which the in-scope rule
+  still catches, as it catches the yaml case. Not warned: any
+  prefixed literal (`s`, `f`, `raw`, a custom interpolator), and a string written as a `match`
+  pattern or clause parameter, which cannot interpolate. **This is the language's first warning**,
+  so it also settles how warnings travel: they never fail `check`, `build`, `run` or `test`; the
+  warnings of the program's own files (not a dependency's or the core library's) go to standard
+  error after a successful check and before the link; a failing compilation renders a file's
+  warnings beside its errors; the editor shows every unit's. WHY: `"!$suffix"` meaning
+  `s"!$suffix"` was silently literal in the yaml package and only a test caught it.
+  ALTERNATIVES: an error (refuses legitimate text such as shell snippets, with no escape for `$` in
+  a plain literal); warning regardless of scope (52 false alarms to 1 bug in this repository, and a
+  user would have to rewrite every shell command as `s"…$$i…"`; it would also catch a name not yet
+  declared, which the in-scope rule misses); warning for `$$` in a plain literal (the doubled dollar already reads as
+  deliberate); a `\$` escape for plain literals (a lexical change beyond this item). Review with the
+  user: whether a plain literal should get a `\$` escape, or a way to silence the warning per literal
+  other than `s"…$$…"`.
+- Settled on the user's delegation 2026-12-18 (branch `overload-uninferable`; [overloading](/spec/declarations/#default-and-named-arguments)).
+  **Where no overload is the most specific, the one a call fills without a default wins**, provided
+  every other candidate accepts its parameter types over the arguments given: `sized(1)` calls
+  `sized(n: int)` beside `sized(n: int, scale: int = 2)`. This reverses the chapter's earlier rule
+  that such a call is ambiguous. Found writing the yaml package: adding `failure[A](text: string,
+  options: LoadOptions = LoadOptions())` beside a test module's `failure(text: string)` made every
+  `failure("…")` ambiguous. WHY: adding an overload must not change what the existing calls mean
+  (the rule settled today for `assertEq`); a defaulted parameter is how an API grows, and refusing
+  every old call makes that growth a breaking change. Specificity stays first (`greet(d: Dog,
+  times: int = 1)` beats `greet(a: Animal)` for a `Dog`), and an integer literal's own type still
+  breaks the ties this rule leaves (`lit(n: long)` beside `lit(n: int, extra: int = 0)`: `lit(1)`
+  calls the second). Where every candidate needs a default, or the exact one takes a type another does
+  not accept (`wide(n: long)` beside `wide(r: real, k: int = 0)`), the call stays ambiguous. A
+  `using` section and a repeated parameter given no argument count as filled. **With it, a candidate
+  whose type parameter its parameters and result never name is set aside where another candidate
+  binds the arguments and the call does not write that type argument** (`tag[A](text: string)`
+  beside `tag[T](x: T)`: `tag("t")` calls the second): the [inference](/spec/generics/#inference)
+  chapter makes such a call an error ("a type argument nothing at the call names"), so the candidate
+  could never be called so. Alone, or beside candidates that are all so, it is still chosen and
+  reports the missing type argument. A signature with bounds on its type parameters is taken as
+  deciding them all, since a bound may name another parameter (a conservative cut). A type parameter
+  the result names (`failure[A](…) -> Option[A]`) stays decidable, by the expected type, a later use,
+  or `Nothing`, so that candidate is viable and the defaults rule separates it. **Weighed and not
+  adopted:** (1) dropping every generic candidate whose type parameter the arguments alone leave open:
+  the inference chapter makes those calls legal; (2) a general preference for a
+  non-generic candidate over a generic one that fits equally: two candidates of the same parameter
+  types are refused at declaration, so an equal fit arises only through defaults, which this rule
+  decides, and where both need defaults a genericity preference would hide a real ambiguity;
+  (3) letting the expected result type choose (`val v: Option[int] = failure("x")`): overloads
+  differ by parameter types only, so the result never chooses, and that call reports the mismatch
+  against `failure(text: string)`. Review with the user: it reverses a rule the chapter stated.
+- Settled on the user's delegation 2026-12-18 (branch `asserteq-message`; getting-started, assertions). **`assertEq` takes an
+  optional third parameter `message: -> string`.** A failure reads `assertion failed (score 80):
+  expected "B", found "C"` at the assertion's place; the two-argument report is unchanged. The
+  message is a by-name parameter (as `require`'s is), so it is evaluated once and only on failure;
+  the named form `message = …` works. **An empty message leaves the parentheses out**, so a message
+  built from nothing reads as the plain report. WHY: table-driven tests need to say which row
+  failed. ALTERNATIVES: printing `()` for an empty message (noise); a strict `message: string`
+  (evaluates the string on every passing row). `assert(condition, message)` keeps its own
+  `assertion failed: message` wording, and `assertEq` is the only comparison assertion in the
+  library, so there are no siblings to extend.
+- Settled on the user's delegation 2026-12-18 (branch `train-0076`; [overloading](/spec/declarations/#default-and-named-arguments)).
+  **An overloaded call types an argument that takes its type from the others, an expression of
+  number literals alone (`1_000_000_000_000 + 1`, `-9223372036854775807 - 1`, `if c then 1 else 0`)
+  or a variant name two data types share (`MoveTo(1.0, 2.0)`), after the arguments that decide it,
+  exactly as a call to one function does.** Choosing among candidates, such an argument is set aside
+  as a bare literal is, tried against each candidate's parameter once the other arguments have
+  decided it (a decimal expression first), and checked for good against the chosen one's. Before,
+  the chooser checked it by itself, as an `int` or an ambiguous name, so `assertEq(big(1),
+  1_000_000_000_000 + 1)` broke the moment `assertEq` gained its message overload. A bare decimal
+  literal is set aside the same way, so `both(price, 30.00)` takes `BigDecimal` from `price` among
+  candidates of one arity. Where they tie, an expression of literals chooses by its own type (`int`,
+  `long` too large for `int`, `real` with a decimal) as a bare literal does. **Where only one candidate
+  binds the arguments (their count and names), the call is a call to that one**, typed and reported
+  exactly as with no overloads: `assertEq(longs(), ["a"])` reports the mismatched argument, not "no
+  overload accepts". WHY: adding an overload must not change how the existing calls type or what
+  they report. ALTERNATIVES: keeping `assertEq` a single function with a default message (hides a
+  chooser bug every user overload set of one arity still meets).
+- Settled on the user's delegation 2026-12-18 (branch `bigdecimal-literal-ctor`; [BigDecimal](/spec/types/#bigdecimal),
+  [overloading](/spec/declarations/#default-and-named-arguments)): **a number literal passed to an overloaded
+  function reaches a type that takes it only where no candidate takes it as a built-in number.**
+  `BigDecimal(4.50)` was refused naming the bound of the integer overload's type parameter. Decided:
+  - The route is general, in overload resolution, not keyed on `BigDecimal`: a number literal is
+    tried at three reaches, the first at which some candidate fits deciding the call. First the
+    built-in numbers (`int`, `long`, `byte`, `real`, the traits they box to) and type parameters whose
+    bounds the literal's own type meets; then also a type that takes the literal's kind and no wider
+    kind (an integer literal a `FromInteger` type that is not `FromDecimal`, a decimal literal a
+    `FromDecimal` type) and any type parameter; then an integer literal a `FromDecimal` type too. A
+    decimal literal is read by the chosen parameter wherever some candidate takes decimals. With
+    `BigDecimal.apply(n: BigDecimal)` and `BigInt.apply(n: BigInt)` in the library, `BigDecimal(4.50)`
+    is `4.50` at scale 2 as `val p: BigDecimal = 4.50` is, `BigDecimal(2)` keeps `apply(n: long)`,
+    `BigInt(123456789012345678901234567890)` reads the literal, and a too-large integer literal to
+    `BigDecimal(…)` reaches its `BigInt` overload before its `BigDecimal` one, which would tie.
+    `f(0.1)` beside `f(x: real)` and `f(x: BigDecimal)` keeps the `real`. Alternatives weighed: a
+    rule keyed on the constructor's name (one case of a general mismatch: any overloaded function
+    with a `BigDecimal` parameter refused the literal the same way); every candidate at one reach
+    (`f(x: real)` beside `f(x: BigDecimal)`, and `long` beside `BigInt`, became ambiguous).
+  - A type parameter whose bound the literal's own type fails no longer fits at the first reach, so a
+    concrete candidate that fits wins over it rather than tying or being refused for the bound.
+  - A `real` value passed to `BigDecimal(…)` or `BigInt(…)`, and a decimal literal passed to
+    `BigInt(…)`, are refused before overloads are tried, with a message naming the explicit
+    conversions (`BigDecimal.fromRealShortest(x)`, `BigDecimal.fromRealExact(x)`; for `BigInt`,
+    `BigDecimal.fromRealExact(x).toBigInt`). These diagnostics are keyed on the two core types, as the
+    operator diagnostics naming the conversions already are. `BigInt(4.0)` and `BigInt(1e3)` are
+    refused too: a decimal literal is never a `BigInt`, whole or not, as `val b: BigInt = 4.0` is not.
+  - Left as it was: with `pick(x: real)` and `pick[T: Integer](x: T)` both declared, `pick(7)` calls
+    the `real` one. Review with the user: whether a bounded type parameter the literal's own type
+    meets should win over a widening to `real`.
+
 - Settled on the user's delegation 2026-12-17 (branch `arg-error-param`;
   [functions](/spec/declarations/#functions)). Review with the user: whether an operator's operand
   should be named too ("the right operand of `+`"); it is left unnamed here.
@@ -17905,6 +18023,74 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   grouping the fraction too (no reading of a decimal fraction groups it); grouping `%g`'s exponent
   mantissa (a single digit, nothing to group, and refusing `,` under `%g` would make the flag's
   validity depend on the value).
+- Settled on the user's delegation 2026-12-17 (branch `net-read-alloc`): **a connection's read and write allocate nothing beyond
+  what they answer**. A read of a TCP, Unix or TLS connection, or of a split half, branches on
+  `ReadAhead.serves(max)` and takes the bytes that have arrived with `take(max)`, rather than
+  passing its receiving method to `ReadAhead.read` (which stays, for readers outside `avin.net`);
+  a read or write of a socket branches on the runtime's result and builds the `IoError` on the
+  error arm alone, rather than mapping through an error function made per call; and the owner
+  check each operation starts with calls the runtime's `socket_owned` (`unix_listener_owned` for a
+  Unix listener), which does nothing and answers nothing, rather than the descriptor's `Result`.
+  Compiled code checks the owner of every handle a call passes, so the check and its trap text are
+  unchanged. A read of bytes that have arrived now allocates the array and two results (the
+  runtime's answer and the read's `Ok`), a `write` nothing, a `writeSome` two results; pinned by
+  `tests/run/net_read_allocation_bound`. WHY: a read is a server's hottest path (reads/s over
+  loopback in 64-byte reads rose about 10%). ALTERNATIVES: leaving the shape and waiting for the
+  compiler to remove the closures (it cannot see through a function value stored for a call);
+  having the runtime answer the array alone with errors reported apart (the empty array is already
+  the end of the input, so the error would need a side channel). The runtime's result is still
+  boxed where a binding's `Result` is matched at once; removing that is compiler work, not library
+  work.
+- Settled on the user's delegation 2026-12-18 (branch `member-diagnostics`): **a member a type lacks is reported as no member of
+  the type, with the static members it most likely means offered.** `real.infinity` said
+  `` `real` is not defined ``: a lowercase read on a type's name that named no static member fell
+  through to reading the name as a value. It now says `` `real` has no member `infinity` `` at the
+  member's name, for every type a name can stand for (built-in, data, class, alias, opaque), read
+  or called; a member that only the type's values have says so (`` `total` is a field of a value
+  of `Counter`, not of the type; read it on a value ``), where a class's name read the member on
+  its constructor (`` (int) -> Counter has no field `count` ``). A value of a type other than a
+  tuple has *members*: `` int has no field `x` `` became `` `int` has no member `x` ``, the shape
+  every other type's error already had; a tuple's parts stay its fields. The "did you mean" note
+  of a member error gains one rule over the 2026-12-17 policy: where no misspelling explains the
+  name, the members having it as a whole word, ignoring case, are offered (a word begins the name
+  or at an upper-case letter or `_`, and ends it or before an upper-case letter, `_` or a digit;
+  at least three bytes written; at most three offered, alphabetically), so `real.infinity` is
+  offered `NegativeInfinity` and `PositiveInfinity`, and `int.max` `MaxValue`. A type's static
+  members as candidates include the language's limits (`MaxValue`, `MinValue`, and `real`'s
+  `MinPositiveValue`, the infinities and `NaN`). WHY: an error naming the receiver as undefined
+  sends the reader to the wrong place; a word of a longer name is how a member is half-remembered,
+  which no edit distance catches. ALTERNATIVES: a larger edit bound for members (offers noise for
+  short names); offering every member sharing a prefix (`int.m` would list a dozen); the word rule
+  for every name, not just members (a scope is too large for the rule to stay quiet).
+- Settled on the user's delegation 2026-12-18 (branch `member-diagnostics`): **a private member used from another module names
+  the public member that reads it.** `` `count` of `Buffer` is private to module `avin` `` gains
+  ``= note: use `length`, which reads it``. A public member *reads* the private one when it takes
+  no parameters and its whole body is the private member: `name`, `self.name`, `name()` or
+  `self.name()` (`override length -> int = count`). It is looked for among the class declaring the
+  member, or the impls of the data or built-in type an impl adds it to; several are all named in
+  declaration order. An assignment to a private field gets no note. WHY: the relation is in the
+  code already, exact, and costs a library author nothing: a getter written for a private field is
+  the answer to "what do I use instead". ALTERNATIVES: suggesting public members with a close name
+  or the same result type and no parameters (guesswork: `Buffer` has several parameterless `int`
+  members, and `count`/`length` are no near spelling); an annotation on the private member naming
+  its public alternative, as `@use(length)` (new surface every library must keep in step by hand,
+  and avin has no such annotation today; worth adding only if a case appears that no getter
+  expresses, such as a private member whose public counterpart computes more than it). **Review
+  with the user:** whether an annotation is wanted as well.
+- Settled on the user's delegation 2026-12-18 (branch `test-report-wrap`): **`avin test` keeps why a test or hook failed
+  within 76 columns**, the width a diagnostic's notes are kept to, so a report fits a printed page.
+  The line under `FAIL` breaks at spaces, each line after the first starting under its first
+  character (eight columns in); a quoted value (`'…'` or `"…"` starting a word and ending at the
+  same quote ending one, so an apostrophe inside does not end it) and a backquoted span are never
+  broken, and a word wider than the room stands whole on a line of its own. A message that holds
+  newlines has each line wrapped on its own, all under the first. Columns are counted in
+  characters. It wraps always, whatever standard output is: a captured report (a book's, a CI
+  log's) is the case it is for. Under `--prefix` the lines are wrapped as without it and each is
+  prefixed. What a test printed (`> ` lines) is shown as printed, never wrapped. WHY: a book page
+  holds 76 columns and the report is captured verbatim. ALTERNATIVES: wrapping only on a terminal
+  (the captured report is the one that overruns); the terminal's width (a report would differ
+  between machines); reusing the parsing library's note wrapper (private there, and it knows no
+  quoted values).
 
 ## Open
 
