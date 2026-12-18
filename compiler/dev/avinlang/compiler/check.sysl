@@ -24601,6 +24601,9 @@ private apply_call(c: *Checker, at: Span, name_span: Span, name: string, o: usiz
     for m in ms
         signatures.push(method_signature(c, receiver, m, ErrorType))
         labels.push(apply_text(c, o, m))
+    if big_number_refusal(c, o, args) is Some(why)
+        c.note(unit_of(c), name_span, why)
+        return TExpr(at, ErrorType, UnitConst)
     var typed: Buf[Option[&TExpr]] = buf()
     var chosen = 0usize
     if signatures.len() > 1
@@ -24612,6 +24615,36 @@ private apply_call(c: *Checker, at: Span, name_span: Span, name: string, o: usiz
     if chosen < constructors.len() then return call_function(c, at, name_span, constructors[chosen], args, explicit, expected, typed)
     if chosen < first_method then return construct_checked(c, at, name_span, variant.unwrap(), args, explicit, expected, typed)
     method_call(c, at, name_span, receiver, ms[chosen - first_method], args, explicit, expected, false, typed)
+
+// Why a call `BigDecimal(x)` or `BigInt(x)`, by the name of object `o`, is refused before any overload
+// is tried, where its one argument is a `real` neither takes: a `real` value for either, or a decimal
+// literal for `BigInt`, which holds whole numbers only. A decimal literal is a `BigDecimal`'s value.
+// None for every other call.
+private big_number_refusal(c: *Checker, o: usize, args: Buf[Argument]) -> Option[string]
+    if args.len() != 1 || args[0].name is Some(_) then return None
+    val k = c.classes[o].companion match
+        Some(k) -> k
+        None -> return None
+    if c.classes[k].module_name != CoreModule then return None
+    val decimal = c.classes[k].name == "BigDecimal"
+    if !decimal && c.classes[k].name != "BigInt" then return None
+    val value = argument_value(args[0])
+    if is_real_literal(value)
+        if decimal then return None
+        val spelling = value.kind match
+            RealLit(_, s) -> s
+            Unary(_, operand) -> operand.kind match
+                RealLit(_, s) -> "-" + s
+                _ -> ""
+            _ -> ""
+        return Some(s"`BigInt(…)` takes an integer, and `$spelling` is a decimal literal; a `BigInt` holds whole numbers only")
+    if is_literal(value) then return None
+    val t = muted_check(c, value, None) match
+        Some(t) -> zonk(c, t.ty)
+        None -> return None
+    if !(*t is Real) then return None
+    if decimal then return Some("`BigDecimal(…)` takes an integer or a number literal, not a `real`; to turn a `real` into a `BigDecimal` use `BigDecimal.fromRealShortest(x)` (its shortest decimal) or `BigDecimal.fromRealExact(x)` (its exact binary value)")
+    Some("`BigInt(…)` takes an integer, not a `real`; to turn a `real` into a `BigInt` use `BigDecimal.fromRealExact(x).toBigInt` (its whole part, toward zero)")
 
 // The name of object `o`, which declares `apply`, where a function type is expected: of its `apply`
 // methods and its companion class's constructor, the one whose parameters accept the expected
@@ -24751,6 +24784,8 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                 if ps.len() > 0 && contextual_count(ps) == ps.len() then block_body = true
             if bound_signatures[k].type_params.len() > bound_signatures[k].known.len() || !same_type(p, shared) then agree = false
         if takes_parameter_type(value) || is_literal(value) then typed.push(None)
+        // A decimal literal, where some candidate takes decimals, is read by the parameter chosen.
+        elif is_real_literal(value) && decimals_offered(c, bound_signatures, views, bindings, args, j) then typed.push(None)
         elif delayed then typed.push(Some(delayed_unchosen(c, args[j], if agree then Some(strict(shared)) else None)))
         elif agree then typed.push(Some(check_expr(c, value, Some(shared))))
         elif value.kind is CharLit(_) && char_literal_byte_only(c, bound_signatures, views, bindings, args, j) then typed.push(Some(check_expr(c, value, Some(Byte))))
@@ -24772,33 +24807,41 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                     if !holds_literal(value) then trials.push(j)
     var fitting: Buf[usize] = buf()
     var compared: Buf[Buf[&Type]] = buf()
+    // How far a number literal reaches for a type (`number_literal_fits`): to the built-in numbers where
+    // a candidate takes the call so, then to the types that take its kind of literal and no wider kind,
+    // then to every type that takes it. `BigDecimal(2)` keeps `apply(n: long)`, `BigDecimal(4.50)`
+    // reaches `apply(n: BigDecimal)` and reads the literal exactly, and an integer literal too large
+    // for a `long` reaches `apply(n: BigInt)` before `apply(n: BigDecimal)`.
+    var reach = 0
+    while reach < 2 && !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
+        reach += 1
     // A candidate with a repeated parameter is chosen only where no candidate without one fits.
     var fixed_fits = false
     for k in 0..<bound.len()
-        if !bound_signatures[k].variadic && fits_call(c, bound_signatures[k], bindings[k], args, typed, written) then fixed_fits = true
+        if !bound_signatures[k].variadic && fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach) then fixed_fits = true
     // A candidate that has a lambda take a tuple apart is chosen only where none takes it as written.
     var direct_fits = false
     var untupling: Buf[bool] = buf()
     for k in 0..<bound.len()
         val apart = untuples_lambda(c, bound_signatures[k], views[k], bindings[k], args)
         untupling.push(apart)
-        if !apart && fits_call(c, bound_signatures[k], bindings[k], args, typed, written) then direct_fits = true
+        if !apart && fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach) then direct_fits = true
     // Where no candidate takes them so, those arguments take their literals' types from each
     // candidate's parameter instead, as a bare literal does: `longs ++ [400]` is a `Vector[long]`.
-    if built.len() > 0 && !any_fits(c, bound_signatures, bindings, args, typed, written)
+    if built.len() > 0 && !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
         for j in built
             typed[j] = None
         fixed_fits = false
         direct_fits = false
         for k in 0..<bound.len()
-            val fit = fits_call(c, bound_signatures[k], bindings[k], args, typed, written)
+            val fit = fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach)
             if !bound_signatures[k].variadic && fit then fixed_fits = true
             if !untupling[k] && fit then direct_fits = true
     // A collection literal checked by itself took its elements' own types, `{"a": "x"}` a
     // `Map[string, string]`. Where no candidate takes it so, it is tried against each candidate's
     // parameter instead, as it would be checked against a single function's, so it becomes the
     // `Map[string, Param]` the one candidate it can be asks for.
-    if !any_fits(c, bound_signatures, bindings, args, typed, written)
+    if !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
         var retried = false
         for j in 0..<args.len()
             if typed[j] is Some(_) && collection_literal(argument_value(args[j]))
@@ -24809,12 +24852,12 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
             fixed_fits = false
             direct_fits = false
             for k in 0..<bound.len()
-                val fit = fits_call(c, bound_signatures[k], bindings[k], args, typed, written)
+                val fit = fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach)
                 if !bound_signatures[k].variadic && fit then fixed_fits = true
                 if !untupling[k] && fit then direct_fits = true
     var considered: Buf[bool] = buf()
     for k in 0..<bound.len()
-        considered.push(!(fixed_fits && bound_signatures[k].variadic) && !(direct_fits && untupling[k]) && fits_call(c, bound_signatures[k], bindings[k], args, typed, written))
+        considered.push(!(fixed_fits && bound_signatures[k].variadic) && !(direct_fits && untupling[k]) && fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach))
     // A lambda whose body never returns fits every candidate alike, so the first is chosen.
     var never_returns = false
     var opened: Buf[Option[&Type]] = buf()
@@ -24879,7 +24922,7 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         if direct_fits && untupling[k] then continue
         if only is Some(o) && o != k then continue
         if dropped[k] then continue
-        if !fits_call(c, bound_signatures[k], bindings[k], args, typed, written) then continue
+        if !fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach) then continue
         fitting.push(bound[k])
         var params: Buf[&Type] = buf()
         for j in 0..<args.len()
@@ -25033,7 +25076,7 @@ private most_specific_of(c: *Checker, owners: Buf[usize], counts: Buf[usize], co
 
 // Whether one candidate of an overloaded call accepts its arguments: those already typed, then the
 // literals and lambdas, by what their parameter types allow.
-private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type]) -> bool
+private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], reach: int) -> bool
     val saved = save_vars(c)
     var type_args: Buf[&Type] = buf()
     for i in 0..<s.type_params.len()
@@ -25067,14 +25110,58 @@ private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argumen
                         val q = strict(t.ty)
                         if !(if mentions_open(declared, &open) then constrain(c, declared, q, &open, true) else fits(c, q, p)) then ok = false
                     None -> ok = false
+            elif is_number_literal(value)
+                if !number_literal_fits(c, s, type_args, &open, value, p, reach) then ok = false
             else
-                val boxed = is_literal(value) && boxes_to(c, literal_own_type(value), p)
-                if !boxed && !open_argument_fits(value, p) then ok = false
+                if !open_argument_fits(value, p) then ok = false
                 elif !written_parameters_fit(c, value, p, &open) then ok = false
     while c.late_sendables.len() > sendables
         c.late_sendables.pop()
     restore_vars(c, saved)
     ok
+
+// Whether a number literal, possibly negated, can be given for a parameter of type `p` of candidate
+// `s`, whose type arguments are `type_args`, those in `open` still undecided. A literal takes a
+// built-in number it can be, `int`, `long`, `byte` or `real` and the traits they box to, and a type
+// argument still open whose bounds its own type, `int`, `long` or `real`, meets. At `reach` 1, where no
+// candidate takes the call so, it also becomes a type that takes it, as it does where that one type is
+// expected: an integer literal a type that takes integers but not decimals (`BigInt`), a decimal
+// literal a type that takes decimals (`BigDecimal`), and either an open type argument whatever its
+// bounds. At `reach` 2 an integer literal becomes a type that takes decimals too.
+private number_literal_fits(c: *Checker, s: Signature, type_args: Buf[&Type], open: *Buf[usize], value: &Expr, p: &Type, reach: int) -> bool
+    if *p is ErrorType then return true
+    val integer = is_literal(value)
+    val own: &Type = if integer then literal_own_type(value) else Real
+    if *p is Var(v)
+        if reach > 0 then return true
+        if integer && !literal_fits(value, own) then return false
+        return literal_meets_bounds(c, s, type_args, open, v, own)
+    if integer
+        if literal_fits(value, p) || boxes_to(c, own, p) then return true
+        return reach > 0 && takes_integers(c, p) && (reach > 1 || !takes_decimals(c, p))
+    if fits(c, Real, p) || boxes_to(c, Real, p) then return true
+    reach > 0 && takes_decimals(c, p)
+
+// Whether `own`, a literal's own type, meets each bound of the type parameter of candidate `s` whose
+// type argument is the inference variable `v`. A bound that still mentions an undecided type argument
+// is taken as met, being decided only with the others.
+private literal_meets_bounds(c: *Checker, s: Signature, type_args: Buf[&Type], open: *Buf[usize], v: usize, own: &Type) -> bool
+    for i in s.known.len()..<type_args.len()
+        if *type_args[i] is Var(w)
+            if w == v
+                for b in bounds_at(c, s.owner, s.type_params, i)
+                    val bound = substitute(b, s.owner, type_args)
+                    if sendable_trait_of(c, bound) is Some(_) || mentions_open(bound, open) then continue
+                    if !conforms_to_bound(c, own, bound) then return false
+    true
+
+// Whether some candidate takes decimals for argument `j`: a type that implements `FromDecimal`, which a
+// decimal literal passed there becomes where no candidate takes it as a `real`.
+private decimals_offered(c: *Checker, signatures: Buf[Signature], views: Buf[Buf[&Type]], bindings: Buf[Binding], args: Buf[Argument], j: usize) -> bool
+    for k in 0..<signatures.len()
+        if argument_type(c, signatures[k], views[k], bindings[k], args, j) is Some(t)
+            if takes_decimals(c, strict(t)) then return true
+    false
 
 // Whether a character literal given as argument `j` is a byte for choosing among the candidates: no
 // candidate takes a `char` there, nor a type parameter, which keeps the literal's own type, but one
@@ -25092,9 +25179,9 @@ private char_literal_byte_only(c: *Checker, signatures: Buf[Signature], views: B
     takes_byte
 
 /** Whether any of the candidates `signatures` fits the call as its arguments are `typed` so far. */
-private any_fits(c: *Checker, signatures: Buf[Signature], bindings: Buf[Binding], args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type]) -> bool
+private any_fits(c: *Checker, signatures: Buf[Signature], bindings: Buf[Binding], args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], reach: int) -> bool
     for k in 0..<signatures.len()
-        if fits_call(c, signatures[k], bindings[k], args, typed, written) then return true
+        if fits_call(c, signatures[k], bindings[k], args, typed, written, reach) then return true
     false
 
 /** Whether candidate `s` has a lambda among `args` take a tuple apart: a lambda whose parameters are

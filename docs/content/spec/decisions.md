@@ -16270,6 +16270,34 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-18 (branch `bigdecimal-literal-ctor`; [BigDecimal](/spec/types/#bigdecimal),
+  [overloading](/spec/declarations/#default-and-named-arguments)): **a number literal passed to an overloaded
+  function reaches a type that takes it only where no candidate takes it as a built-in number.**
+  `BigDecimal(4.50)` was refused naming the bound of the integer overload's type parameter. Decided:
+  - The route is general, in overload resolution, not keyed on `BigDecimal`: a number literal is
+    tried at three reaches, the first at which some candidate fits deciding the call. First the
+    built-in numbers (`int`, `long`, `byte`, `real`, the traits they box to) and type parameters whose
+    bounds the literal's own type meets; then also a type that takes the literal's kind and no wider
+    kind (an integer literal a `FromInteger` type that is not `FromDecimal`, a decimal literal a
+    `FromDecimal` type) and any type parameter; then an integer literal a `FromDecimal` type too. A
+    decimal literal is read by the chosen parameter wherever some candidate takes decimals. With
+    `BigDecimal.apply(n: BigDecimal)` and `BigInt.apply(n: BigInt)` in the library, `BigDecimal(4.50)`
+    is `4.50` at scale 2 as `val p: BigDecimal = 4.50` is, `BigDecimal(2)` keeps `apply(n: long)`,
+    `BigInt(123456789012345678901234567890)` reads the literal, and a too-large integer literal to
+    `BigDecimal(…)` reaches its `BigInt` overload before its `BigDecimal` one, which would tie.
+    `f(0.1)` beside `f(x: real)` and `f(x: BigDecimal)` keeps the `real`. Alternatives weighed: a
+    rule keyed on the constructor's name (one case of a general mismatch: any overloaded function
+    with a `BigDecimal` parameter refused the literal the same way); every candidate at one reach
+    (`f(x: real)` beside `f(x: BigDecimal)`, and `long` beside `BigInt`, became ambiguous).
+  - A type parameter whose bound the literal's own type fails no longer fits at the first reach, so a
+    concrete candidate that fits wins over it rather than tying or being refused for the bound.
+  - A `real` value passed to `BigDecimal(…)` or `BigInt(…)`, and a decimal literal passed to
+    `BigInt(…)`, are refused before overloads are tried, with a message naming the explicit
+    conversions (`BigDecimal.fromRealShortest(x)`, `BigDecimal.fromRealExact(x)`; for `BigInt`,
+    `BigDecimal.fromRealExact(x).toBigInt`). These diagnostics are keyed on the two core types, as the
+    operator diagnostics naming the conversions already are. `BigInt(4.0)` and `BigInt(1e3)` are
+    refused too: a decimal literal is never a `BigInt`, whole or not, as `val b: BigInt = 4.0` is not.
+
 - Settled on the user's delegation 2026-12-17 (branch `arg-error-param`;
   [functions](/spec/declarations/#functions)). Review with the user: whether an operator's operand
   should be named too ("the right operand of `+`"); it is left unnamed here.
