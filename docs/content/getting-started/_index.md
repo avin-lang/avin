@@ -9,8 +9,9 @@ executables, but the language it accepts is still a small part of the [specifica
 
 ## Install
 
-**Supported platforms.** Avin runs on macOS on Apple silicon today. Linux is planned: it depends on
-the Sysl toolchain's Linux builds. Windows is not currently planned.
+**Supported platforms.** Avin runs on macOS on Apple silicon today. Linux, FreeBSD and Windows
+(x86-64) are planned, each following the Sysl toolchain's builds for it; [other
+platforms](/compiler/other-platforms/) has the plan.
 
 On an Apple silicon Mac, with Homebrew:
 
