@@ -157,7 +157,20 @@ leavesInRange()
 
 `assert(condition)` and `assert(condition, message)` stop the program when the condition is false;
 `assertEq(actual, expected)` stops it when the two differ, showing both in their `Debug` form. Each
-reports the place of the assertion itself.
+reports the place of the assertion itself. `assertEq(actual, expected, message)` adds a message in
+parentheses after "assertion failed", which names the case a table-driven test failed on:
+
+```avin
+grade(score: int) -> string = if score >= 90 then "A" else "B"
+
+@test("grades each score")
+grades()
+  for (score, letter) in [(95, "A"), (70, "B")]
+    assertEq(grade(score), letter, s"score $score")
+```
+
+A failure reads `assertion failed (score 80): expected "A", found "B"`. The message is evaluated
+only when the assertion fails, and an empty one leaves the parentheses out.
 
 `avin test` builds the program's tests into one executable and runs each test in a process of its
 own, so a test that traps stops only itself. A test's process, and whatever it starts, ends with the

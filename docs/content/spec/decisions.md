@@ -16270,6 +16270,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-18 (branch `asserteq-message`; getting-started, assertions). **`assertEq` takes an
+  optional third parameter `message: -> string`.** A failure reads `assertion failed (score 80):
+  expected "B", found "C"` at the assertion's place; the two-argument report is unchanged. The
+  message is a by-name parameter (as `require`'s is), so it is evaluated once and only on failure;
+  the named form `message = …` works. **An empty message leaves the parentheses out**, so a message
+  built from nothing reads as the plain report. WHY: table-driven tests need to say which row
+  failed. ALTERNATIVES: printing `()` for an empty message (noise); a strict `message: string`
+  (evaluates the string on every passing row). `assert(condition, message)` keeps its own
+  `assertion failed: message` wording, and `assertEq` is the only comparison assertion in the
+  library, so there are no siblings to extend.
+
 - Settled on the user's delegation 2026-12-17 (branch `arg-error-param`;
   [functions](/spec/declarations/#functions)). Review with the user: whether an operator's operand
   should be named too ("the right operand of `+`"); it is left unnamed here.
