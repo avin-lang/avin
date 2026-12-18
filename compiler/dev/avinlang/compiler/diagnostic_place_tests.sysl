@@ -163,7 +163,7 @@ missing_member_read()
     val rendered = checked_diagnostics("main()\n    val xs = [3, 1, 2]\n        .map(_ * 2)\n        .frob\n    println(xs)\n")
     assert_one(rendered, shown("`Vector` has no member `frob`", 4, 10, "        .frob", "^^^^"))
     val one_line = checked_diagnostics("main()\n    println(\"é\".trim.frob)\n")
-    assert_one(one_line, shown("string has no field `frob`", 2, 22, "    println(\"é\".trim.frob)", "^^^^"))
+    assert_one(one_line, shown("`string` has no member `frob`", 2, 22, "    println(\"é\".trim.frob)", "^^^^"))
 
 @test("a private method called in a chain is shown at its name")
 private_member_in_chain()
@@ -556,3 +556,70 @@ did_you_mean_policy()
     assert(did_you_mean(None) == "")
     var none: Buf[Candidate] = buf()
     assert(suggestion("anything", none) is None)
+
+/** Candidates of the names `names`, as a member note weighs them. */
+private named_candidates(names: Buf[string]) -> Buf[Candidate]
+    var out: Buf[Candidate] = buf()
+    for n in names
+        out.push(Candidate(n, 1, ValueTarget("val ", n, ErrorType, FieldRole), None, false, None, false))
+    out
+
+@test("a member note offers the members having the name written as a whole word, ignoring case, at most three, in byte order")
+did_you_mean_word_policy()
+    // A word begins the name or at an upper-case letter or `_`, and ends it or before an upper-case
+    // letter, a `_` or a digit.
+    assert(has_word("PositiveInfinity", "infinity"))
+    assert(has_word("MaxValue", "max"))
+    assert(has_word("MaxValue", "value"))
+    assert(has_word("max_value", "value"))
+    assert(has_word("value2", "value"))
+    assert(has_word("charCount", "count"))
+    assert(!has_word("maximum", "max"))
+    assert(!has_word("Remax", "max"))
+    assert(!has_word("MaxValue", "axv"))
+    assert(!has_word("ab", "abc"))
+    assert(!has_word("abc", ""))
+    var names: Buf[string] = buf()
+    names.push("PositiveInfinity")
+    names.push("NegativeInfinity")
+    names.push("MaxValue")
+    val found = word_matches("infinity", named_candidates(names))
+    assert(found.len() == 2 && found[0] == "NegativeInfinity" && found[1] == "PositiveInfinity")
+    // Fewer than three bytes written offers nothing by words.
+    assert(word_matches("ma", named_candidates(names)).len() == 0)
+    // At most three, the first in byte order.
+    var many: Buf[string] = buf()
+    many.push("dCount")
+    many.push("cCount")
+    many.push("bCount")
+    many.push("aCount")
+    val first = word_matches("count", named_candidates(many))
+    assert(first.len() == 3 && first[0] == "aCount" && first[1] == "bCount" && first[2] == "cCount")
+    assert(did_you_mean_any(buf()) == "")
+    assert(did_you_mean_any(first) == "did you mean `aCount`, `bCount` or `cCount`?")
+    // A misspelling comes before a word: `maxValue` is a case away from `MaxValue`.
+    assert(member_note("maxValue", named_candidates(names)) == "did you mean `MaxValue`?")
+    assert(member_note("infinity", named_candidates(names)) == "did you mean `NegativeInfinity` or `PositiveInfinity`?")
+    assert(member_note("zzzz", named_candidates(names)) == "")
+
+@test("a member read on a type's name that the type lacks is said to be no member of it, at the member's name, with the nearest static member offered")
+did_you_mean_static_members()
+    val rendered = checked_diagnostics("main()\n  println(real.infinity)\n")
+    val want = "error: `real` has no member `infinity`\n --> test.avin:2:16\n  |\n2 |   println(real.infinity)\n  |                ^^^^^^^^\n  |\n  = note: did you mean `NegativeInfinity` or `PositiveInfinity`?\n"
+    if rendered != want then panic(s"expected exactly\n$want\ngot\n$rendered")
+    assert_one(checked_diagnostics("main() = println(int.maxValue)\n"), shown_noted("`int` has no member `maxValue`", 1, 22, "main() = println(int.maxValue)", "^^^^^^^^", "did you mean `MaxValue`?"))
+    assert_one(checked_diagnostics("main() = println(long.MaxVal)\n"), shown_noted("`long` has no member `MaxVal`", 1, 23, "main() = println(long.MaxVal)", "^^^^^^", "did you mean `MaxValue`?"))
+    assert_one(checked_diagnostics("main() = println(int.max)\n"), shown_noted("`max` is a method of a value of `int`, not of the type; read it on a value", 1, 22, "main() = println(int.max)", "^^^", "did you mean `MaxValue`?"))
+    assert_one(checked_diagnostics("main() = println(string.emtpy)\n"), shown_noted("`string` has no member `emtpy`", 1, 25, "main() = println(string.emtpy)", "^^^^^", "did you mean `empty`?"))
+    // A name near no static member gets no note.
+    assert_no_note("main() = println(byte.zzzz)\n", "`byte` has no member `zzzz`", 1, 23, "main() = println(byte.zzzz)", "^^^^")
+    assert_no_note("main() = println(real.posInfinity)\n", "`real` has no member `posInfinity`", 1, 23, "main() = println(real.posInfinity)", "^^^^^^^^^^^")
+    // A class's name: a member of its values is reported as one, and a name neither has gets no note.
+    val counter = "class Counter()\n  var total = 0\n  bump() = total += 1\n"
+    assert_no_note(counter + "main() = println(Counter.total)\n", "`total` is a field of a value of `Counter`, not of the type; read it on a value", 4, 26, "main() = println(Counter.total)", "^^^^^")
+    assert_no_note(counter + "main() = Counter.bump()\n", "`bump` is a method of a value of `Counter`, not of the type; call it on a value", 4, 18, "main() = Counter.bump()", "^^^^")
+    assert_no_note(counter + "main() = println(Counter.zork)\n", "`Counter` has no member `zork`", 4, 26, "main() = println(Counter.zork)", "^^^^")
+    // A value of a built-in type has members, not fields, and is offered the nearest.
+    assert_one(checked_diagnostics("main() = println(1.5.isInfinte)\n"), shown_noted("`real` has no member `isInfinte`", 1, 22, "main() = println(1.5.isInfinte)", "^^^^^^^^^", "did you mean `isInfinite`?"))
+    // A tuple's parts are still its fields.
+    assert(checked_diagnostics("main() = println((1, 2).first)\n").contains("error: (int, int) has no field `first`\n"))

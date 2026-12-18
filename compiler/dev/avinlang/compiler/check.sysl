@@ -3967,6 +3967,24 @@ private language_static(t: &Type, name: string) -> bool
     if name == "MaxValue" || name == "MinValue" then return true
     *t is Real && (name == "MinPositiveValue" || name == "PositiveInfinity" || name == "NegativeInfinity" || name == "NaN")
 
+/** The constants the language gives built-in type `t` (`language_static`), as a "did you mean" note
+ * offers them. */
+language_statics(t: &Type) -> Buf[string]
+    if !(*t is Int(_) || *t is Byte || *t is Char || *t is Real) then return buf()
+    limit_names(*t is Real)
+
+/** The names of the limits of a built-in numeric type or `char`, and with `real` those `real` adds. */
+limit_names(real: bool) -> Buf[string]
+    var out: Buf[string] = buf()
+    out.push("MaxValue")
+    out.push("MinValue")
+    if real
+        out.push("MinPositiveValue")
+        out.push("PositiveInfinity")
+        out.push("NegativeInfinity")
+        out.push("NaN")
+    out
+
 // A variant's fields are resolved with its type's parameters in scope. A variant is a name of its
 // module, named on its own (`Some(1)`, `None`) wherever it is used, and several data types of one
 // module may each have a variant of one name: a bare use of it is then decided by the type expected
@@ -5136,6 +5154,53 @@ private method_visible(c: *Checker, m: usize) -> bool
  * declares, where code of another module uses it. */
 private private_member_message(name: string, owner: string, module_name: string) -> string =
     s"`$name` of `$owner` is private to ${module_label(module_name)}"
+
+/** The note under an error about the private member `name` of a type, used from code that may not:
+ * the public members that read it, which the code may use instead. `owner` is the class declaring
+ * it, or `receiver` the data or built-in type an impl adds it to. A public member reads it where it
+ * takes no parameters and its whole body is the private member: `length -> int = count` reads the
+ * private field `count`, and `size() -> int = tally()` the private method `tally`. "" where no such
+ * member is public. */
+private public_reader_note(c: *Checker, owner: Option[usize], receiver: Option[&Type], name: string) -> string
+    if c.muted > 0 || c.derived_context is Some(_) then return ""
+    var found: Buf[string] = buf()
+    for m in 0..<c.symbols.len()
+        val s = c.symbols[m]
+        if !s.public || s.static_member || s.constructor || s.lambda || s.root is Some(_) || s.default_param is Some(_) then continue
+        if s.decl.params.len() > 0 || s.decl.clauses.len() > 0 || s.decl.name == name then continue
+        var ours = false
+        owner match
+            Some(k) ->
+                if s.owner_class is Some(j) then ours = j == k
+            None ->
+                if receiver is Some(t)
+                    if s.receiver is Some(r) then ours = same_receiver_owner(t, r)
+        if !ours || !method_visible(c, m) then continue
+        if s.decl.body is Some(body)
+            if reads_member(body, name) && !contains_label(found, s.decl.name) then found.push(s.decl.name)
+    if found.len() == 0 then return ""
+    var text = ""
+    for i in 0..<found.len()
+        if i > 0 then text = text + (if i + 1 == found.len() then " or " else ", ")
+        text = text + s"`${found[i]}`"
+    val verb = if found.len() == 1 then "reads" else "read"
+    s"use $text, which $verb it"
+
+/** Whether `body` is a read of the member `name` of its receiver and nothing more: `name`,
+ * `self.name`, `name()` or `self.name()`. */
+private reads_member(body: &Expr, name: string) -> bool = body.kind match
+    Name(n) -> n == name
+    Member(target, n) -> n == name && target.kind is Name("self")
+    Call(callee, args) -> args.len() == 0 && reads_member(callee, name) && !(callee.kind is Call(_, _))
+    Block(items, _) -> items.len() == 1 && reads_member(items[0], name)
+    _ -> false
+
+/** Whether receivers `a` and `b` are of one type: one data type, or one built-in type. */
+private same_receiver_owner(a: &Type, b: &Type) -> bool
+    if *a is Data(x, _, _)
+        if *b is Data(y, _, _) then return x == y
+        return false
+    same_type(a, b)
 
 /** Whether the code being checked is a method an impl adds to the data or built-in type of `t`, or
  * code of a data type's companion object, so it may call that type's private methods. */
@@ -17210,8 +17275,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
         // The rewritten use is judged as this one is, by the caller, so it is checked as used.
         if module_use(c, e) is Some(q) then check_form(c, q, expected, true)
         elif variant_use(c, e.span, target, name) is Some((found, explicit)) then qualified_variant_value(c, e, found, explicit, expected)
-        elif limit_constant(c, e.span, target, name) is Some(k) then k
-        elif static_value(c, e.span, target, name, expected) is Some(v) then v
+        elif static_read(c, e, target, name, expected) is Some(v) then v
         else member_expr(c, e, target, name, expected)
     Call(callee, args) ->
         if bare_placeholder(args) is Some(blank)
@@ -17807,8 +17871,8 @@ private member_method_value(c: *Checker, at: Span, object: &TExpr, m: usize, exp
     if !method_visible(c, m)
         val name = c.symbols[m].decl.name
         c.symbols[m].owner_class match
-            Some(k) -> c.note(unit_of(c), at, private_member_message(name, c.classes[k].name, c.symbols[m].module_name))
-            None -> c.note(unit_of(c), at, private_member_message(name, impls_owner(c, m), c.symbols[m].module_name))
+            Some(k) -> c.note_with(unit_of(c), at, private_member_message(name, c.classes[k].name, c.symbols[m].module_name), public_reader_note(c, Some(k), None, name))
+            None -> c.note_with(unit_of(c), at, private_member_message(name, impls_owner(c, m), c.symbols[m].module_name), public_reader_note(c, None, c.symbols[m].receiver, name))
         return TExpr(at, ErrorType, UnitConst)
     method_value(c, at, object, m, explicit, expected)
 
@@ -18143,7 +18207,7 @@ private limit_constant(c: *Checker, at: Span, target: &Expr, name: string) -> Op
     // own: the constant is folded at the width the instance is made at.
     if is_integer_param(c, t)
         if greatest || least then return Some(TExpr(at, t, IntLimit(greatest)))
-        c.note(unit_of(c), at, s"`${type_name(t)}` has no member `$name`")
+        c.note_with(unit_of(c), at, s"`${type_name(t)}` has no member `$name`", names_note(c, name, limit_names(false)))
         return Some(TExpr(at, ErrorType, UnitConst))
     if *t is TypeVar(_, _, _) && (greatest || least)
         c.note(unit_of(c), at, s"`${type_name(t)}` has no member `$name`: a type parameter has the integer limits where it is bounded by `Integer`, as in `[${type_name(t)}: Integer]`")
@@ -18168,8 +18232,18 @@ private limit_constant(c: *Checker, at: Span, target: &Expr, name: string) -> Op
             if name == "PositiveInfinity" then return Some(TExpr(at, t, RealConst(infinity)))
             if name == "NegativeInfinity" then return Some(TExpr(at, t, RealConst(-infinity)))
             if name == "NaN" then return Some(TExpr(at, t, RealConst(infinity - infinity)))
-    c.note(unit_of(c), at, s"`${type_name(t)}` has no member `$name`")
+    c.note_with(unit_of(c), at, s"`${type_name(t)}` has no member `$name`", static_member_note(c, t, name))
     Some(TExpr(at, ErrorType, UnitConst))
+
+/** `Type.name` read where `target` names a type: a limit of a built-in type (`limit_constant`) or a
+ * static member (`static_value`). A mistake in it is shown at the member's name, as in a read of a
+ * value's member. `None` where `target` names no type. */
+private static_read(c: *Checker, e: &Expr, target: &Expr, name: string, expected: Option[&Type]) -> Option[&TExpr]
+    c.shown.push((e.span, member_name_span(c, e, name)))
+    var read = limit_constant(c, e.span, target, name)
+    if read is None then read = static_value(c, e.span, target, name, expected)
+    c.shown.pop()
+    read
 
 private member_expr(c: *Checker, e: &Expr, target: &Expr, name: string, expected: Option[&Type]) -> &TExpr
     // `super.name` with no call reads a superclass's method declared without a parameter list.
@@ -18242,7 +18316,9 @@ private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: 
         Union(_) -> c.note(unit, e.span, union_no_member(ty, name))
         _ ->
             val hint = s"${string_length_hint(ty, name)}${tuple_part_hint(ty, name)}"
-            c.note_with(unit, e.span, s"${type_name(ty)} has no field `$name`$hint", if hint == "" then member_name_note(c, ty, name) else "")
+            // A tuple's parts are its fields; any other type's members are its methods.
+            val said = if *ty is Tuple(_) then s"${type_name(ty)} has no field `$name`" else s"`${type_name(ty)}` has no member `$name`"
+            c.note_with(unit, e.span, s"$said$hint", if hint == "" then member_name_note(c, ty, name) else "")
     TExpr(e.span, ErrorType, UnitConst)
 
 // A field of a refined type's one variant, read by name: every value of the instance is the
@@ -18363,7 +18439,8 @@ private class_member_value(c: *Checker, at: Span, object: &TExpr, k: usize, name
     val cls = c.classes[k]
     if class_field(c, k, name) is Some(i)
         if !field_visible(c, cls.fields[i])
-            c.note(unit_of(c), at, private_member_message(name, c.classes[cls.fields[i].owner].name, c.classes[cls.fields[i].owner].module_name))
+            val owner = cls.fields[i].owner
+            c.note_with(unit_of(c), at, private_member_message(name, c.classes[owner].name, c.classes[owner].module_name), public_reader_note(c, Some(owner), None, name))
             return TExpr(at, ErrorType, UnitConst)
         return field_read(c, at, at, object, k, i, is_self(c, object))
     if trait_field_named(c, k, name) is Some(m) then return trait_field_read(c, at, object, m, expected)
@@ -25818,9 +25895,15 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
         return Some(TExpr(at, ErrorType, UnitConst))
     if *t is ErrorType then return None
     var statics: Buf[usize] = buf()
-    for m in members_of_type(c, t, name)
+    val all = members_of_type(c, t, name)
+    for m in all
         if c.symbols[m].static_member then statics.push(m)
-    if statics.len() == 0 then return None
+    if statics.len() == 0
+        // The name of a data type whose variant of its own name has no fields is also that value,
+        // whose members are read as any value's.
+        if names_fieldless_value(c, target) is Some(_) then return None
+        no_static_member(c, at, t, name, instance_member_kind(c, t, name, all.len() > 0), false)
+        return Some(TExpr(at, ErrorType, UnitConst))
     if refuse_statics_of_two_traits(c, at, t, statics, name) then return Some(TExpr(at, ErrorType, UnitConst))
     val receiver = TExpr(target.span, t, TypeReceiver)
     if statics.len() == 1 then return Some(method_value(c, at, receiver, statics[0], None, expected))
@@ -25835,6 +25918,43 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
                     if fits then return Some(method_value(c, at, receiver, m, None, expected))
     c.note(unit_of(c), at, s"`${type_name(t)}.$name` has several overloads, and nothing here says which is meant; give it a function type, as in `val f: (int) -> int = ${type_name(t)}.$name`")
     Some(TExpr(at, ErrorType, UnitConst))
+
+/** Reports `name` read (or, with `call`, called) on type `t`, which has no static member of that
+ * name. Where a value of the type has a member of the name, `instance` says what it is, a method or a
+ * field, and the error says to use it on a value; otherwise it says the type has no such member,
+ * offering the static members the code can see whose names are nearest. */
+private no_static_member(c: *Checker, at: Span, t: &Type, name: string, instance: string, call: bool)
+    val unit = unit_of(c)
+    val shown = type_name(t)
+    if instance != ""
+        val how = if call then "call it on a value" else "read it on a value"
+        // The static member meant may be one with a name close to it: `int.max` for `int.MaxValue`.
+        c.note_with(unit, at, s"`$name` is a $instance of a value of `$shown`, not of the type; $how", static_member_note(c, t, name))
+        return
+    if scalar_builtin(t) && refuse_private_trait_method(c, at, t, name) then return
+    val said = if call then s"`$shown` has no static member `$name`" else s"`$shown` has no member `$name`"
+    c.note_with(unit, at, said, static_member_note(c, t, name))
+
+/** What a value of type `t` has named `name`: "method" where it has methods of the name (`methods`),
+ * "field" where it has a field, "" where neither. */
+private instance_member_kind(c: *Checker, t: &Type, name: string, methods: bool) -> string
+    if methods then return "method"
+    if has_instance_field(c, t, name) then return "field"
+    ""
+
+/** Whether a value of type `t` has a field `name`: a class's, or that of a data type's one variant. */
+private has_instance_field(c: *Checker, t: &Type, name: string) -> bool
+    *t match
+        Class(k, _, _) ->
+            for f in c.classes[k].fields
+                if f.name == name then return true
+        Data(id, _, _) ->
+            val d = c.data[id]
+            if d.variants.len() == 1
+                for field in d.variants[0].field_names
+                    if field == name then return true
+        _ -> ()
+    false
 
 /** `T.name` without a call, `ms` the static members of that name `T`'s bounds declare: a function value
  * of the one meant, an overload chosen by the function type expected as on a value. A trait `T` is
@@ -25889,9 +26009,7 @@ private static_call(c: *Checker, at: Span, name_span: Span, target: &Expr, ty: &
         if widening is Some(b)
             c.note(unit, name_span, s"`$name` is a static member of `${type_name(b)}`, which is not reached through the bound of `${type_name(t)}`: a type argument meeting `${type_name(b)}` may be the type at other type arguments, through its variance, and its static members are its own; bound `${type_name(t)}` by the trait declaring `$name`")
             reported = true
-        if !reported
-            if ms.len() > 0 then c.note(unit, name_span, s"`$name` is a method of a value of `${type_name(t)}`, not of the type; call it on a value")
-            elif !(scalar_builtin(t) && refuse_private_trait_method(c, name_span, t, name)) then c.note(unit, name_span, s"`${type_name(t)}` has no static member `$name`")
+        if !reported then no_static_member(c, name_span, t, name, instance_member_kind(c, t, name, ms.len() > 0), true)
         for a in args
             check_ignored(c, a.value)
         return TExpr(at, ErrorType, UnitConst)
@@ -26167,7 +26285,8 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
             if infix && !takes_one_argument(c, ms) then return infix_arity_error(c, at, name_span, target, name, ms, args)
             return call_method(c, at, name_span, object, name, ms, args, explicit, expected, false)
         if method_named(c, k, name) is Some(m)
-            c.note(unit, name_span, private_member_message(name, c.classes[c.symbols[m].owner_class.unwrap()].name, c.symbols[m].module_name))
+            val owner = c.symbols[m].owner_class.unwrap()
+            c.note_with(unit, name_span, private_member_message(name, c.classes[owner].name, c.symbols[m].module_name), public_reader_note(c, Some(owner), None, name))
             for a in args
                 check_ignored(c, a.value)
             return TExpr(at, ErrorType, UnitConst)
@@ -26195,7 +26314,8 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
     val ms = in_scope_on_context(c, zonk(c, object.ty), with_trait_methods(c, object.ty, name, visible_methods(c, all)))
     if all.len() > 0 || ms.len() > 0
         if ms.len() == 0
-            c.note(unit, name_span, private_member_message(name, type_name(c.symbols[all[0]].receiver.unwrap()), c.symbols[all[0]].module_name))
+            val receiver = c.symbols[all[0]].receiver.unwrap()
+            c.note_with(unit, name_span, private_member_message(name, type_name(receiver), c.symbols[all[0]].module_name), public_reader_note(c, None, Some(receiver), name))
             for a in args
                 check_ignored(c, a.value)
             return TExpr(at, ErrorType, UnitConst)

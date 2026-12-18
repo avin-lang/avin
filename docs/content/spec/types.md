@@ -601,8 +601,8 @@ A string has no `length` or `size`, since its length is counted in characters or
 asking for one names both; nor does `*` repeat it, and the error names `repeat`:
 
 ```text
-word.length    // string has no field `length`; a string counts its characters with `charCount` and its bytes with `byteLength`
-word.toUpperCase  // string has no field `toUpperCase`; a string maps its case with `toUpper` and `toLower`, as a `char` does
+word.length    // `string` has no member `length`; a string counts its characters with `charCount` and its bytes with `byteLength`
+word.toUpperCase  // `string` has no member `toUpperCase`; a string maps its case with `toUpper` and `toLower`, as a `char` does
 "-" * 3        // `*` needs two numbers of one type, not string and int; a string is repeated by `repeat`, as in `text.repeat(n)`
 ```
 
