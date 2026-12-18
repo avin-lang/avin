@@ -16270,7 +16270,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
-- Proposed 2026-12-18 (branch `interp-warning`; [strings](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of)).
+- Settled on the user's delegation 2026-12-18 (branch `interp-warning`; [strings](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of)).
   **A plain literal (`"…"`, `"""…"""`) holding what an `s` literal would read as a hole is a
   compiler warning** where **every name the hole reads is in scope**, once per literal at the first
   such hole: a `$` before the name of a value (local, parameter, field, module value; not a function
@@ -16299,7 +16299,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   deliberate); a `\$` escape for plain literals (a lexical change beyond this item). Review with the
   user: whether a plain literal should get a `\$` escape, or a way to silence the warning per literal
   other than `s"…$$…"`.
-- Proposed 2026-12-18 (branch `overload-uninferable`; [overloading](/spec/declarations/#default-and-named-arguments)).
+- Settled on the user's delegation 2026-12-18 (branch `overload-uninferable`; [overloading](/spec/declarations/#default-and-named-arguments)).
   **Where no overload is the most specific, the one a call fills without a default wins**, provided
   every other candidate accepts its parameter types over the arguments given: `sized(1)` calls
   `sized(n: int)` beside `sized(n: int, scale: int = 2)`. This reverses the chapter's earlier rule
@@ -16329,7 +16329,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   decides, and where both need defaults a genericity preference would hide a real ambiguity;
   (3) letting the expected result type choose (`val v: Option[int] = failure("x")`): overloads
   differ by parameter types only, so the result never chooses, and that call reports the mismatch
-  against `failure(text: string)`.
+  against `failure(text: string)`. Review with the user: it reverses a rule the chapter stated.
 - Settled on the user's delegation 2026-12-18 (branch `asserteq-message`; getting-started, assertions). **`assertEq` takes an
   optional third parameter `message: -> string`.** A failure reads `assertion failed (score 80):
   expected "B", found "C"` at the assertion's place; the two-argument report is unchanged. The
@@ -18022,7 +18022,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the end of the input, so the error would need a side channel). The runtime's result is still
   boxed where a binding's `Result` is matched at once; removing that is compiler work, not library
   work.
-- **Proposed** (branch `member-diagnostics`): **a member a type lacks is reported as no member of
+- Settled on the user's delegation 2026-12-18 (branch `member-diagnostics`): **a member a type lacks is reported as no member of
   the type, with the static members it most likely means offered.** `real.infinity` said
   `` `real` is not defined ``: a lowercase read on a type's name that named no static member fell
   through to reading the name as a value. It now says `` `real` has no member `infinity` `` at the
@@ -18043,7 +18043,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   which no edit distance catches. ALTERNATIVES: a larger edit bound for members (offers noise for
   short names); offering every member sharing a prefix (`int.m` would list a dozen); the word rule
   for every name, not just members (a scope is too large for the rule to stay quiet).
-- **Proposed** (branch `member-diagnostics`): **a private member used from another module names
+- Settled on the user's delegation 2026-12-18 (branch `member-diagnostics`): **a private member used from another module names
   the public member that reads it.** `` `count` of `Buffer` is private to module `avin` `` gains
   ``= note: use `length`, which reads it``. A public member *reads* the private one when it takes
   no parameters and its whole body is the private member: `name`, `self.name`, `name()` or
@@ -18057,7 +18057,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   its public alternative, as `@use(length)` (new surface every library must keep in step by hand,
   and avin has no such annotation today; worth adding only if a case appears that no getter
   expresses, such as a private member whose public counterpart computes more than it). **Review
-  with the user.** whether an annotation is wanted as well.
+  with the user:** whether an annotation is wanted as well.
+- Settled on the user's delegation 2026-12-18 (branch `test-report-wrap`): **`avin test` keeps why a test or hook failed
+  within 76 columns**, the width a diagnostic's notes are kept to, so a report fits a printed page.
+  The line under `FAIL` breaks at spaces, each line after the first starting under its first
+  character (eight columns in); a quoted value (`'…'` or `"…"` starting a word and ending at the
+  same quote ending one, so an apostrophe inside does not end it) and a backquoted span are never
+  broken, and a word wider than the room stands whole on a line of its own. A message that holds
+  newlines has each line wrapped on its own, all under the first. Columns are counted in
+  characters. It wraps always, whatever standard output is: a captured report (a book's, a CI
+  log's) is the case it is for. Under `--prefix` the lines are wrapped as without it and each is
+  prefixed. What a test printed (`> ` lines) is shown as printed, never wrapped. WHY: a book page
+  holds 76 columns and the report is captured verbatim. ALTERNATIVES: wrapping only on a terminal
+  (the captured report is the one that overruns); the terminal's width (a report would differ
+  between machines); reusing the parsing library's note wrapper (private there, and it knows no
+  quoted values).
 
 ## Open
 
