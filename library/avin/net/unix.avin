@@ -35,9 +35,6 @@ private class UnixSocket
 // The socket under a Unix listener. Its traps name the `UnixListener`.
 @sysl("sysl.net.UnixListener", named: "UnixListener")
 private class UnixListenSocket
-  // The descriptor, which is never used: calling it checks the socket belongs to the code running.
-  @sysl("fd")
-  held() -> Result[int, SyslError]
 
 // A Unix socket waits as a TCP one does: it is non-blocking, and a wait parks a lightweight thread on
 // the runtime's poller.
@@ -52,6 +49,14 @@ private unixNonBlocking(s: UnixSocket) -> Result[unit, SyslError]
 
 @sysl("avin.rt.socket_readable")
 private unixReadable(s: UnixSocket) -> bool
+
+// Checks a connection or listener belongs to the code running, and answers nothing, as
+// `socketOwned` does.
+@sysl("avin.rt.socket_owned")
+private unixOwned(s: UnixSocket)
+
+@sysl("avin.rt.unix_listener_owned")
+private unixListenerOwned(s: UnixListenSocket)
 
 @sysl("avin.rt.socket_send_some")
 private unixSendSome(s: UnixSocket, bytes: Array[byte], limitMs: int) -> Result[long, SyslError]
@@ -114,7 +119,7 @@ class UnixStream private (
   override read(max: int) -> Result[Array[byte], IoError]
     mine()
     if closed || halved then return Err(unusable("read from", peer))
-    buffered.read(max, received)
+    if buffered.serves(max) then Ok(buffered.take(max)) else received(max)
 
   // The next line, without its terminator, or `None` once the other end has finished sending and
   // every line has been read. A line ends at `\n`, a `\r` just before it being part of the
@@ -166,14 +171,18 @@ class UnixStream private (
   override write(bytes: Array[byte]) -> Result[unit, IoError]
     mine()
     if closed || halved then return Err(unusable("write to", peer))
-    afterWait(unixSendAll(conn, bytes, limitMs)).mapErr(failed("write to", peer))
+    unixSendAll(conn, bytes, limitMs) match
+      Ok(_) -> Ok(())
+      Err(e) -> Err(waitFailed(e, "write to", peer))
 
   // Sends what of `bytes` goes without waiting, after waiting for room for the first byte, and
   // answers how many were sent.
   override writeSome(bytes: Array[byte]) -> Result[int, IoError]
     mine()
     if closed || halved then return Err(unusable("write to", peer))
-    afterWait(unixSendSome(conn, bytes, limitMs)).map(n -> int(n)).mapErr(failed("write to", peer))
+    unixSendSome(conn, bytes, limitMs) match
+      Ok(n) -> Ok(int(n))
+      Err(e) -> Err(waitFailed(e, "write to", peer))
 
   // Sends `text` as UTF-8.
   override writeText(text: string) -> Result[unit, IoError] = write(utf8Of(text))
@@ -228,15 +237,16 @@ class UnixStream private (
 
   // Stops the program where the connection belongs to another thread, as a `TcpStream`'s does.
   private mine()
-    if closed || halved then _ = conn.close() else _ = conn.held()
+    if closed || halved then _ = conn.close() else unixOwned(conn)
 
   // What an operation on the connection answers once it is closed or split.
   private unusable(operation: string, subject: string) -> IoError =
     if halved then splitError(operation, subject) else closedError(operation, subject)
 
   // Up to `max` bytes from the connection itself.
-  private received(max: int) -> Result[Array[byte], IoError]
-    afterWait(unixReceive(conn, max, limitMs)).mapErr(failed("read from", peer))
+  private received(max: int) -> Result[Array[byte], IoError] = unixReceive(conn, max, limitMs) match
+    Ok(bytes) -> Ok(bytes)
+    Err(e) -> Err(waitFailed(e, "read from", peer))
 
 object UnixStream
   // A connection to the program listening at `path`. A path nothing exists at is `NotFound`, and a
@@ -304,7 +314,7 @@ class UnixListener private (
 
   // Stops the program where the listener belongs to another thread, as a connection's does.
   private mine()
-    if closed then _ = conn.close() else _ = conn.held()
+    if closed then _ = conn.close() else unixListenerOwned(conn)
 
 object UnixListener
   // Listens at `path`, which must name nothing yet: a path that already holds a file, a live

@@ -17886,6 +17886,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   grouping the fraction too (no reading of a decimal fraction groups it); grouping `%g`'s exponent
   mantissa (a single digit, nothing to group, and refusing `,` under `%g` would make the flag's
   validity depend on the value).
+- Proposed (branch `net-read-alloc`): **a connection's read and write allocate nothing beyond
+  what they answer**. A read of a TCP, Unix or TLS connection, or of a split half, branches on
+  `ReadAhead.serves(max)` and takes the bytes that have arrived with `take(max)`, rather than
+  passing its receiving method to `ReadAhead.read` (which stays, for readers outside `avin.net`);
+  a read or write of a socket branches on the runtime's result and builds the `IoError` on the
+  error arm alone, rather than mapping through an error function made per call; and the owner
+  check each operation starts with calls the runtime's `socket_owned` (`unix_listener_owned` for a
+  Unix listener), which does nothing and answers nothing, rather than the descriptor's `Result`.
+  Compiled code checks the owner of every handle a call passes, so the check and its trap text are
+  unchanged. A read of bytes that have arrived now allocates the array and two results (the
+  runtime's answer and the read's `Ok`), a `write` nothing, a `writeSome` two results; pinned by
+  `tests/run/net_read_allocation_bound`. WHY: a read is a server's hottest path (reads/s over
+  loopback in 64-byte reads rose about 10%). ALTERNATIVES: leaving the shape and waiting for the
+  compiler to remove the closures (it cannot see through a function value stored for a call);
+  having the runtime answer the array alone with errors reported apart (the empty array is already
+  the end of the input, so the error would need a side channel). The runtime's result is still
+  boxed where a binding's `Result` is matched at once; removing that is compiler work, not library
+  work.
 
 ## Open
 

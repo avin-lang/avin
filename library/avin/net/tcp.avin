@@ -100,9 +100,6 @@ private class ListenSocket
   bind(to: Address) -> Result[unit, SyslError]
   listen(backlog: int) -> Result[unit, SyslError]
   local() -> Result[Address, SyslError]
-  // The descriptor, which is never used: calling it checks the socket belongs to the code running.
-  @sysl("fd")
-  held() -> Result[int, SyslError]
 
 // Every socket is non-blocking, and an operation that would have to wait waits in the runtime: a
 // lightweight thread parks on the runtime's poller, freeing its worker, and any other thread waits on
@@ -118,6 +115,14 @@ private stopIfCancelled()
 private afterWait[T, E](r: Result[T, E]) -> Result[T, E]
   if r.isErr then stopIfCancelled()
   r
+
+// The error `operation` on `subject` failed with where the socket's error `e` ended a wait, once the
+// thread has passed the cancellation point `afterWait` passes. A read or write branches on its
+// outcome and calls this on the error alone, so the outcome is neither copied nor mapped through a
+// function made for each call.
+private waitFailed(e: SyslError, operation: string, subject: string) -> IoError
+  stopIfCancelled()
+  IoError(kindOf(e), operation, subject)
 
 // Connects `s` to `to`, failing as timed out after `limitMs` milliseconds where that is positive.
 @sysl("avin.rt.socket_connect")
@@ -139,6 +144,14 @@ private acceptReadyOn(s: ListenSocket) -> Result[Option[(Socket, Address)], Sysl
 
 @sysl("avin.rt.socket_send_some")
 private sendSome(s: Socket, bytes: Array[byte], limitMs: int) -> Result[long, SyslError]
+
+// Checks `s` belongs to the code running, as every call passing a socket does, and does nothing
+// else: unlike `held()`, it answers nothing, so the check allocates nothing.
+@sysl("avin.rt.socket_owned")
+private socketOwned(s: Socket)
+
+@sysl("avin.rt.socket_owned")
+private listenerOwned(s: ListenSocket)
 
 // Whether a read of `s` would answer without waiting, never waiting itself.
 @sysl("avin.rt.socket_readable")
@@ -207,14 +220,23 @@ class ReadAhead(private var ahead: Array[byte], private var at: int)
 
   // Up to `max` bytes, waiting for at least one; an empty array once the other end has finished
   // sending. `max` is at least one.
-  read(max: int, fill: (int) -> Result[Array[byte], IoError]) -> Result[Array[byte], IoError]
+  read(max: int, fill: (int) -> Result[Array[byte], IoError]) -> Result[Array[byte], IoError] =
+    if serves(max) then Ok(take(max)) else fill(max)
+
+  // Whether a read of `max` is answered from bytes that have arrived, so `take(max)` answers it;
+  // where not, the connection is asked for up to `max` itself. Stops the program for a `max` below
+  // one: a read takes at least one byte. A connection's read branches on this rather than passing
+  // the way it receives, so it makes no function for each read.
+  serves(max: int) -> bool
     if max < 1 then fail(s"a read of $max bytes: a read takes at least one")
-    if at < ahead.length
-      val end = if ahead.length - at > max then at + max else ahead.length
-      val taken = ahead.slice(at, end)
-      at = end
-      return Ok(taken)
-    fill(max)
+    at < ahead.length
+
+  // Up to `max` of the bytes that have arrived, where `serves(max)` has said some have.
+  take(max: int) -> Array[byte]
+    val end = if ahead.length - at > max then at + max else ahead.length
+    val taken = ahead.slice(at, end)
+    at = end
+    taken
 
   // The next line, without its terminator, or `None` once the other end has finished sending and
   // every line has been read. A line ends at `\n`, a `\r` just before it being part of the
@@ -284,7 +306,7 @@ class TcpStream private (
   override read(max: int) -> Result[Array[byte], IoError]
     mine()
     if closed || halved then return Err(unusable("read from", peer))
-    buffered.read(max, received)
+    if buffered.serves(max) then Ok(buffered.take(max)) else received(max)
 
   // The next line, without its terminator, or `None` once the other end has finished sending and
   // every line has been read. A line ends at `\n`, a `\r` just before it being part of the
@@ -337,14 +359,18 @@ class TcpStream private (
   override write(bytes: Array[byte]) -> Result[unit, IoError]
     mine()
     if closed || halved then return Err(unusable("write to", peer))
-    afterWait(sendAll(conn, bytes, limitMs)).mapErr(failed("write to", peer))
+    sendAll(conn, bytes, limitMs) match
+      Ok(_) -> Ok(())
+      Err(e) -> Err(waitFailed(e, "write to", peer))
 
   // Sends what of `bytes` goes without waiting, after waiting for room for the first byte, and
   // answers how many were sent.
   override writeSome(bytes: Array[byte]) -> Result[int, IoError]
     mine()
     if closed || halved then return Err(unusable("write to", peer))
-    afterWait(sendSome(conn, bytes, limitMs)).map(n -> int(n)).mapErr(failed("write to", peer))
+    sendSome(conn, bytes, limitMs) match
+      Ok(n) -> Ok(int(n))
+      Err(e) -> Err(waitFailed(e, "write to", peer))
 
   // Sends `text` as UTF-8.
   override writeText(text: string) -> Result[unit, IoError] = write(utf8Of(text))
@@ -454,12 +480,11 @@ class TcpStream private (
     conn.close()
     (r, w)
 
-  // Stops the program where the connection belongs to another thread. `held()` checks an open
+  // Stops the program where the connection belongs to another thread. `socketOwned` checks an open
   // socket's owner, and `close()` of a closed or split one, which holds no share of the socket,
-  // checks it and does nothing else; each is called for that check alone, so what it answers is
-  // dropped.
+  // checks it and does nothing else; each is called for that check alone.
   private mine()
-    if closed || halved then _ = conn.close() else _ = conn.held()
+    if closed || halved then _ = conn.close() else socketOwned(conn)
 
   // `Ok` where the connection is open and not split, checking first that it belongs to the code
   // running; else the error `operation` answers.
@@ -473,7 +498,9 @@ class TcpStream private (
 
   // Up to `max` bytes from the connection itself.
   private received(max: int) -> Result[Array[byte], IoError]
-    afterWait(receive(conn, max, limitMs)).mapErr(failed("read from", peer))
+    receive(conn, max, limitMs) match
+      Ok(bytes) -> Ok(bytes)
+      Err(e) -> Err(waitFailed(e, "read from", peer))
 
 // The text of a line's bytes, a `\r` at its end dropped.
 private lineText(line: Buffer[byte]) -> string
@@ -620,7 +647,7 @@ class TcpListener private (
 
   // Stops the program where the listener belongs to another thread, as a connection's does.
   private mine()
-    if closed then _ = conn.close() else _ = conn.held()
+    if closed then _ = conn.close() else listenerOwned(conn)
 
 object TcpListener
   // Listens on the first of the host's addresses, `127.0.0.1` for this machine alone and `0.0.0.0`

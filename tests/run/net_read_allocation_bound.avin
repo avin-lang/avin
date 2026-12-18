@@ -1,0 +1,154 @@
+// expect: exit 0
+// env: AVIN_GC_STRESS=0
+// A read of a connection whose bytes have arrived allocates the array it answers and two results,
+// nothing more: the runtime's answer and the read's own `Ok`. No function is made for the read, no
+// error function is made for an error it did not meet, and no result is made to check who owns the
+// socket. A write allocates nothing at all, and a `writeSome` the two results of the count it
+// answers. Over TCP, each half of a split TCP connection and a Unix socket, the thread's own
+// allocation is counted across one read and across a hundred, the bytes read taken out, and across
+// one write and a hundred: each read's cost beyond its bytes is at most an array's of them and two
+// results', the same for one read as for each of a hundred. What `net_read_allocation` checks of
+// the bytes read stays checked there.
+import avin.fs
+import avin.io
+import avin.io.{IoError, Reader}
+import avin.net.{ByteStream, TcpListener, TcpStream, UnixListener, UnixStream}
+import avin.threads.spawn
+
+@sysl("avin.rt.allocated_bytes")
+allocatedBytes() -> long
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// The bytes each read asks for, and how many reads the peer's answer to a command holds.
+val Size = 40
+val Reads = 101
+
+// The peer: answers each command byte other than zero with `Reads` reads' worth of bytes in one
+// write, takes a zero byte as nothing to answer, and ends at the end of the input.
+serve(s: ByteStream)
+  while true
+    val got = ok(s.read(1))
+    if got.length == 0 then break
+    if got(0) != byte(0) then ok(s.write(Array.fill(Size * Reads, got(0))))
+  _ = s.close()
+
+// What making an array of `Size` bytes allocates beyond the bytes.
+arrayCost() -> long
+  var kept = 0
+  val before = allocatedBytes()
+  for k in 0 ..< 100
+    kept += Array.fill(Size, byte(k)).length
+  (allocatedBytes() - before - long(kept)) / 100
+
+// An array of `Size` bytes in an `Ok`, as a read answers them.
+arrayInOk(k: int) -> Result[Array[byte], IoError] =
+  if k < 0 then Err(IoError(io.Other("never"), "make", "")) else Ok(Array.fill(Size, byte(k)))
+
+// What making an array of `Size` bytes and the `Ok` holding it allocates beyond the bytes.
+arrayInOkCost() -> long
+  var kept = 0
+  val before = allocatedBytes()
+  for k in 0 ..< 100
+    kept += ok(arrayInOk(k)).length
+  (allocatedBytes() - before - long(kept)) / 100
+
+// What each of `n` reads of `Size` bytes allocates beyond the bytes it answers.
+reads(r: Reader, n: int) -> long
+  var bytes: long = 0
+  val before = allocatedBytes()
+  for _ in 0 ..< n
+    bytes += long(ok(r.read(Size)).length)
+  (allocatedBytes() - before - bytes) / long(n)
+
+// Asks the peer for its answer and reads it all, measuring the reads once its first bytes are here.
+client(
+    name: string,
+    r: Reader,
+    write: (Array[byte]) -> Result[unit, IoError],
+    writeSome: (Array[byte]) -> Result[int, IoError],
+    closeWriting: () -> unit,
+)
+  val one = Array.fill(1, byte(7))
+  // The first exchange and the first write warm the connection.
+  ok(write(one))
+  var left = Size * Reads
+  while left > 0
+    left -= ok(r.read(Size)).length
+  ok(write(one))
+  if ok(r.read(Size)).length != Size then fail("the answer came in parts")
+  val array = arrayCost()
+  val inOk = arrayInOkCost()
+  val bound = inOk + (inOk - array)
+  val once = reads(r, 1)
+  val hundred = reads(r, 99)
+  println(name, "a read allocates its bytes and two results", once <= bound, hundred <= bound)
+  println(name, "one read costs what each of many does", once == hundred)
+  val nothing = Array.fill(1, byte(0))
+  println(name, "a write allocates nothing", writesCost(write, nothing))
+  val (some, someOnce) = writeSomesCost(writeSome, nothing)
+  val results = 2 * (inOk - array)
+  println(name, "a writeSome allocates two results", someOnce <= results, some == 100 * someOnce)
+  closeWriting()
+
+// What a hundred `writeSome`s of `bytes` allocate, and one, each sending all of it.
+writeSomesCost(writeSome: (Array[byte]) -> Result[int, IoError], bytes: Array[byte]) -> (long, long)
+  var sent = 0
+  val start = allocatedBytes()
+  for _ in 0 ..< 100
+    sent += ok(writeSome(bytes))
+  val hundred = allocatedBytes() - start
+  val again = allocatedBytes()
+  sent += ok(writeSome(bytes))
+  val one = allocatedBytes() - again
+  if sent != 101 * bytes.length then fail(s"sent $sent")
+  (hundred, one)
+
+// What a hundred writes of `bytes` allocate, and one write as well, to be sure the cost is not paid
+// once for many.
+writesCost(write: (Array[byte]) -> Result[unit, IoError], bytes: Array[byte]) -> (long, long)
+  val start = allocatedBytes()
+  for _ in 0 ..< 100
+    ok(write(bytes))
+  val hundred = allocatedBytes() - start
+  val again = allocatedBytes()
+  ok(write(bytes))
+  val one = allocatedBytes() - again
+  (hundred, one)
+
+tcp(splitting: bool)
+  val l = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = l.port()
+  val peer = spawn(() ->
+    serve(ok(l.accept()))
+    _ = l.close())
+  val c = ok(TcpStream.connect("127.0.0.1", port))
+  if splitting
+    val (r, w) = c.split()
+    client("tcp split", r, w.write, w.writeSome, () -> _ = w.close())
+    peer.join()
+    _ = r.close()
+  else
+    client("tcp", c, c.write, c.writeSome, () -> _ = c.shutdownOutput())
+    peer.join()
+    _ = c.close()
+
+unix()
+  val dir = ok(fs.createTempDir("avin-read-allocation-bound"))
+  val at = dir + "/s"
+  val l = ok(UnixListener.bind(at))
+  val peer = spawn(() ->
+    serve(ok(l.accept()))
+    _ = l.close())
+  val c = ok(UnixStream.connect(at))
+  client("unix", c, c.write, c.writeSome, () -> _ = c.shutdownOutput())
+  peer.join()
+  _ = c.close()
+  _ = fs.removeDirAll(dir)
+
+main()
+  tcp(false)
+  tcp(true)
+  unix()
