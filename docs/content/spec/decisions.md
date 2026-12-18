@@ -17991,6 +17991,42 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the end of the input, so the error would need a side channel). The runtime's result is still
   boxed where a binding's `Result` is matched at once; removing that is compiler work, not library
   work.
+- **Proposed** (branch `member-diagnostics`): **a member a type lacks is reported as no member of
+  the type, with the static members it most likely means offered.** `real.infinity` said
+  `` `real` is not defined ``: a lowercase read on a type's name that named no static member fell
+  through to reading the name as a value. It now says `` `real` has no member `infinity` `` at the
+  member's name, for every type a name can stand for (built-in, data, class, alias, opaque), read
+  or called; a member that only the type's values have says so (`` `total` is a field of a value
+  of `Counter`, not of the type; read it on a value ``), where a class's name read the member on
+  its constructor (`` (int) -> Counter has no field `count` ``). A value of a type other than a
+  tuple has *members*: `` int has no field `x` `` became `` `int` has no member `x` ``, the shape
+  every other type's error already had; a tuple's parts stay its fields. The "did you mean" note
+  of a member error gains one rule over the 2026-12-17 policy: where no misspelling explains the
+  name, the members having it as a whole word, ignoring case, are offered (a word begins the name
+  or at an upper-case letter or `_`, and ends it or before an upper-case letter, `_` or a digit;
+  at least three bytes written; at most three offered, alphabetically), so `real.infinity` is
+  offered `NegativeInfinity` and `PositiveInfinity`, and `int.max` `MaxValue`. A type's static
+  members as candidates include the language's limits (`MaxValue`, `MinValue`, and `real`'s
+  `MinPositiveValue`, the infinities and `NaN`). WHY: an error naming the receiver as undefined
+  sends the reader to the wrong place; a word of a longer name is how a member is half-remembered,
+  which no edit distance catches. ALTERNATIVES: a larger edit bound for members (offers noise for
+  short names); offering every member sharing a prefix (`int.m` would list a dozen); the word rule
+  for every name, not just members (a scope is too large for the rule to stay quiet).
+- **Proposed** (branch `member-diagnostics`): **a private member used from another module names
+  the public member that reads it.** `` `count` of `Buffer` is private to module `avin` `` gains
+  ``= note: use `length`, which reads it``. A public member *reads* the private one when it takes
+  no parameters and its whole body is the private member: `name`, `self.name`, `name()` or
+  `self.name()` (`override length -> int = count`). It is looked for among the class declaring the
+  member, or the impls of the data or built-in type an impl adds it to; several are all named in
+  declaration order. An assignment to a private field gets no note. WHY: the relation is in the
+  code already, exact, and costs a library author nothing: a getter written for a private field is
+  the answer to "what do I use instead". ALTERNATIVES: suggesting public members with a close name
+  or the same result type and no parameters (guesswork: `Buffer` has several parameterless `int`
+  members, and `count`/`length` are no near spelling); an annotation on the private member naming
+  its public alternative, as `@use(length)` (new surface every library must keep in step by hand,
+  and avin has no such annotation today; worth adding only if a case appears that no getter
+  expresses, such as a private member whose public counterpart computes more than it). **Review
+  with the user.** whether an annotation is wanted as well.
 
 ## Open
 
