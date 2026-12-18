@@ -8471,7 +8471,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the fill zeros too, added until the field is full (`0,001,234` for width 8: one wider than asked);
   `_` or a locale's
   separator (no locale exists; a comma is the common reading); allowing `,` under `%f` (a real's
-  grouping is a separate item, not asked for yet). Always a comma, never locale-dependent.
+  grouping is a separate item, not asked for yet). Always a comma, never locale-dependent. Extended
+  to `%f`, `%g` and `%G` by the 2026-12-17 entry under Proposed (branch `fmt-group-real`).
 - Settled on the user's delegation 2026-11-12 (built on branch `text-papercuts`): **`string.utf8` answers a new `Array[byte]`**, a
   parameterless member as `bytes` is, the array the caller's own on every call. Why: files, sockets
   and request bodies take an `Array[byte]`, and `s.bytes.toArray()` built a vector only to copy it.
@@ -17870,6 +17871,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - ALTERNATIVES: the literal's own type with an implicit conversion at the call (a conversion the
     language makes nowhere else); deciding by written order (`assertEq(30.00, total)` would still
     fail); reading a decimal literal at an integer type as truncated (rejected: silent loss).
+- Settled on the user's delegation 2026-12-17 (branch `fmt-group-real`): **the `,` format flag groups the digits before a number's point under `%f`**, on a `real`
+  and a `BigDecimal`, in threes from the point with commas (`${324960.05}%,.2f` is `324,960.05`),
+  and under `%g` and `%G` on a `real` only when they write the fixed form; the exponent form, `inf`
+  and `nan` are never grouped, and `%,e`/`%,E` stay the "has no effect" error. It extends the
+  2026-11-12 entry on `%,d`, whose note that a real's grouping was "a separate item" this closes.
+  The digits are grouped after rounding, so `${999.995}%,.2f` is `1,000.00`; the fraction is never
+  grouped. The choice made here: **the `0` flag's zeros are not grouped**, exactly as under `%,d`:
+  they come after the sign, before the grouped digits, and fill the width with the commas counting
+  in it (`${1234.5}%0,10.1f` is `0001,234.5`), so the field is never wider than asked unless the
+  number is. Under `0`, `inf` and `nan` pad with spaces, as they do without `,`. WHY: one rule for
+  every number a column holds, and a width that is a column's width. ALTERNATIVES: grouping the
+  fill zeros (`0,001,234.5`, which can overrun the width by a comma and differs from `%,d`);
+  grouping the fraction too (no reading of a decimal fraction groups it); grouping `%g`'s exponent
+  mantissa (a single digit, nothing to group, and refusing `,` under `%g` would make the flag's
+  validity depend on the value).
 
 ## Open
 
