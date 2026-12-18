@@ -24812,6 +24812,10 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     if bound.len() == 0
         c.note(unit, name_span, s"no overload of `$name` accepts these arguments; the overloads are ${joined_labels(labels)}")
         return Choice(None, typed)
+    // Where one candidate alone takes this many arguments by these names, the call is a call to it,
+    // typed and reported as a call to one function is: an overload that cannot take the call, as
+    // `assertEq`'s with a message cannot take two arguments, changes nothing about it.
+    if bound.len() == 1 then return Choice(Some(bound[0]), typed)
     for j in 0..<args.len()
         val value = argument_value(args[j])
         var delayed = false
@@ -24831,14 +24835,13 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         elif is_real_literal(value) && decimals_offered(c, bound_signatures, views, bindings, args, j) then typed.push(None)
         elif delayed then typed.push(Some(delayed_unchosen(c, args[j], if agree then Some(strict(shared)) else None)))
         elif agree then typed.push(Some(check_expr(c, value, Some(shared))))
-        // One that takes its type from what the others decide is tried against each candidate's
-        // parameter once they have, as it is checked in a call to one function.
-        elif follows_parameter(c, value) then typed.push(None)
+        // One that takes its type from what the others decide, a decimal literal among them, is tried
+        // against each candidate's parameter once they have, as it is checked in a call to one function.
+        elif follows_parameter(c, value) || is_real_literal(value) then typed.push(None)
         elif value.kind is CharLit(_) && char_literal_byte_only(c, bound_signatures, views, bindings, args, j) then typed.push(Some(check_expr(c, value, Some(Byte))))
         elif block_body
             typed.push(None)
             trials.push(j)
-        elif bound.len() < 2 && !holds_literal(value) then typed.push(Some(check_expr(c, value, None)))
         else
             // Checked by itself first; one that needs the parameter's type to be checked at all, a
             // generic function named as a value, is tried against each candidate below. One built
@@ -25033,16 +25036,19 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                     c.note(unit, name_span, s"this call to `$name` is ambiguous: ${joined_labels(fitting_labels)} each accept it, and none is more specific than the others")
                     Choice(None, typed)
 
-// Where no overload is the most specific, the one that takes each integer literal argument as the
-// literal's own type: `int`, or `long` for a literal too large for `int`. It must also be the most
-// specific one by the arguments that are not literals alone, so the literals break only the ties
-// they cause. None when there is no such overload, or more than one.
+// Where no overload is the most specific, the one that takes each argument of number literals alone as
+// its own type: `int`, `long` for an integer too large for `int`, or `real` with a decimal among them.
+// It must also be the most specific one by the arguments that are not literals alone, so the literals
+// break only the ties they cause. None when there is no such overload, or more than one.
 private literal_preferred(c: *Checker, owners: Buf[usize], counts: Buf[usize], compared: Buf[Buf[&Type]], args: Buf[Argument]) -> Option[usize]
     var own: Buf[Option[&Type]] = buf()
     var any_literal = false
     for a in args
         if is_literal(a.value)
             own.push(Some(literal_own_type(a.value)))
+            any_literal = true
+        elif number_expression(a.value)
+            own.push(Some(number_own_type(c, a.value)))
             any_literal = true
         else
             own.push(None)
@@ -25064,6 +25070,14 @@ private literal_preferred(c: *Checker, owners: Buf[usize], counts: Buf[usize], c
         if a != b
             if !accepts_conforming(c, rest[b], owners[b], counts[b], rest[a]) then return None
     Some(a)
+
+// The type an expression of number literals alone other than a bare integer literal has where nothing
+// else decides it: `real` with a decimal among them, otherwise `int`, or `long` where its value is too
+// large for an `int`.
+private number_own_type(c: *Checker, e: &Expr) -> &Type
+    if !literal_expression(e) then return Real
+    if muted_check(c, e, None) is Some(t) then return zonk(c, t.ty)
+    Int(64)
 
 // The type an integer literal, possibly negated, has where nothing else decides it.
 private literal_own_type(e: &Expr) -> &Type

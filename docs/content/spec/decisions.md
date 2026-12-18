@@ -16288,9 +16288,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   as a bare literal is, tried against each candidate's parameter once the other arguments have
   decided it (a decimal expression first), and checked for good against the chosen one's. Before,
   the chooser checked it by itself, as an `int` or an ambiguous name, so `assertEq(big(1),
-  1_000_000_000_000 + 1)` broke the moment `assertEq` gained its message overload. WHY: adding an
-  overload must not change how the existing calls type. ALTERNATIVES: keeping `assertEq` a single
-  function with a default message (hides a chooser bug every user overload set still meets).
+  1_000_000_000_000 + 1)` broke the moment `assertEq` gained its message overload. A bare decimal
+  literal is set aside the same way, so `both(price, 30.00)` takes `BigDecimal` from `price` among
+  candidates of one arity. Where they tie, an expression of literals chooses by its own type (`int`,
+  `long` too large for `int`, `real` with a decimal) as a bare literal does. **Where only one candidate
+  binds the arguments (their count and names), the call is a call to that one**, typed and reported
+  exactly as with no overloads: `assertEq(longs(), ["a"])` reports the mismatched argument, not "no
+  overload accepts". WHY: adding an overload must not change how the existing calls type or what
+  they report. ALTERNATIVES: keeping `assertEq` a single function with a default message (hides a
+  chooser bug every user overload set of one arity still meets).
 - Settled on the user's delegation 2026-12-18 (branch `bigdecimal-literal-ctor`; [BigDecimal](/spec/types/#bigdecimal),
   [overloading](/spec/declarations/#default-and-named-arguments)): **a number literal passed to an overloaded
   function reaches a type that takes it only where no candidate takes it as a built-in number.**
