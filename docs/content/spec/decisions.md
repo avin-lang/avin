@@ -17962,6 +17962,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the end of the input, so the error would need a side channel). The runtime's result is still
   boxed where a binding's `Result` is matched at once; removing that is compiler work, not library
   work.
+- Proposed 2026-12-18 (branch `test-report-wrap`): **`avin test` keeps why a test or hook failed
+  within 76 columns**, the width a diagnostic's notes are kept to, so a report fits a printed page.
+  The line under `FAIL` breaks at spaces, each line after the first starting under its first
+  character (eight columns in); a quoted value (`'…'` or `"…"` starting a word and ending at the
+  same quote ending one, so an apostrophe inside does not end it) and a backquoted span are never
+  broken, and a word wider than the room stands whole on a line of its own. A message that holds
+  newlines has each line wrapped on its own, all under the first. Columns are counted in
+  characters. It wraps always, whatever standard output is: a captured report (a book's, a CI
+  log's) is the case it is for. Under `--prefix` the lines are wrapped as without it and each is
+  prefixed. What a test printed (`> ` lines) is shown as printed, never wrapped. WHY: a book page
+  holds 76 columns and the report is captured verbatim. ALTERNATIVES: wrapping only on a terminal
+  (the captured report is the one that overruns); the terminal's width (a report would differ
+  between machines); reusing the parsing library's note wrapper (private there, and it knows no
+  quoted values).
 
 ## Open
 

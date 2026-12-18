@@ -227,8 +227,9 @@ clamp.avin
 ```
 
 Tests are grouped by the file they are written in, in the order they are declared. A failing test
-shows why it failed, then everything it printed, each line after `>`; a passing test's output is
-not shown. The exit status is 1 when any test failed. A second argument keeps only the tests whose
+shows why it failed, wrapped at spaces to fit 76 columns with no quoted value or backquoted span
+broken, then everything it printed, each line after `>` as it was printed; a passing test's output
+is not shown. The exit status is 1 when any test failed. A second argument keeps only the tests whose
 name or file contains it. A program built for its tests need not have `main`, and `avin run` and
 `avin build` never run its tests.
 
