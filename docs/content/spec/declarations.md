@@ -191,8 +191,8 @@ their parameter types differ. A call chooses among them by its arguments:
   single most specific one, is an error that lists the overloads, except that an integer literal
   breaks a tie in favour of its own type (below).
 - Overloads must differ in their parameter types; differing only in result type or parameter names
-  is an error. A default argument that makes two overloads accept the same call makes that call
-  ambiguous.
+  is an error. Where a default argument makes two overloads accept the same call, the one the call
+  fills without a default is chosen; where both need one, the call is ambiguous (below).
 - A function used as a value takes its overload from the expected function type.
 - Where candidates differ only in what a function argument returns, `flatMap` taking `(T) ->
   Iterable[U]` or `(T) -> Option[U]`, a lambda's body decides its result first. An argument that
@@ -259,10 +259,24 @@ Choosing an overload works as follows:
   specific than `which[T](x: T)`, because `which[T]` accepts an `int` and `which(int)` does not
   accept a `T`. Of `f[T](x: T)` and `f[T](x: Maybe[T])`, the second is the more specific. Written
   type arguments, as in `which[int](1)`, leave only the overloads with at least that many type
-  parameters.
+  parameters. A type parameter that a candidate's parameters and result never name is decided by
+  nothing at the call, so such a candidate is set aside where another accepts the arguments and the
+  call does not write that type argument: beside `tag[T](x: T)`, `tag[A](text: string)` takes
+  `tag[int]("t")` but not `tag("t")`. Alone, it is chosen and the call is an error asking for the
+  type argument, as a call to one function is.
 - **Defaults.** The most specific is compared over the parameters the call's arguments are given
   to, so `sized(n: int)` and `sized(n: int, scale: int = 2)` both accept `sized(1)` and neither is
-  more specific: the call is ambiguous. `sized(1, 3)` is not.
+  more specific. Where no candidate is the most specific, the one whose every parameter the call
+  gives a value, using no default, is chosen, provided each other candidate accepts its parameter
+  types: `sized(1)` calls `sized(n: int)`, and `sized(1, 3)` the other. So adding an overload with a
+  defaulted parameter leaves every call written for the old one calling it, and
+  `failure[A](text: string, options: Options = Options())` beside `failure(text: string)` takes
+  only the calls that write `[A]` or pass `options`. A `using` section and a repeated parameter that
+  takes no argument use no default. Specificity comes first: beside `greet(a: Animal)`,
+  `greet(d: Dog, times: int = 1)` takes `greet(dog)`. Where every candidate needs a default,
+  `sized(n: int, scale: int = 2)` beside `sized(n: int, label: string = "")`, or where the one that
+  needs none takes a type another does not accept, `wide(n: long)` beside `wide(r: real, k: int =
+  0)`, the call is ambiguous, unless an integer literal's own type decides it.
 - **By-name parameters.** Whether a parameter is by-name does not tell two overloads apart:
   `f(x: -> int)` and `f(x: int)` are the same parameter types. An argument that some candidate takes
   by name is delayed, as that candidate needs it; when the chosen overload takes it strictly, it is
