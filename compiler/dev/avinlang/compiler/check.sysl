@@ -924,6 +924,12 @@ struct Checker
     suggested: Buf[Candidate]
     /** The lines a message names as the reader numbers them: see `line_label`. */
     lines_shown: ShownLines
+    /** Whether a pattern's literal is being checked: it is matched as written and cannot
+     * interpolate, so no `$name` in its string is taken for a missing `s`. */
+    in_pattern: bool = false
+    /** The plain literals warned of as missing their `s`, by `"<unit>:<offset>"`, so a literal
+     * checked more than once is warned of once. */
+    stray_warned: Map[string, bool] = map()
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, "")
 
@@ -17192,7 +17198,9 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
     BoolLit(value) -> TExpr(e.span, Bool, BoolConst(value))
     CharLit(value) -> char_literal(c, e.span, value, expected)
     RealLit(value, spelling) -> real_literal(c, e.span, value, spelling, false, expected)
-    StringLit(value) -> TExpr(e.span, Str, StrConst(value))
+    StringLit(value) ->
+        warn_stray_hole(c, e.span)
+        TExpr(e.span, Str, StrConst(value))
     Interpolate(prefix, chunks, parts, holes) -> interpolate_expr(c, e, prefix, chunks, parts, holes, expected)
     UnitLit -> TExpr(e.span, Unit, UnitConst)
     CConstant(name) -> c_constant_expr(c, e, name, expected)
@@ -17375,6 +17383,49 @@ private adapted_function(c: *Checker, at: Span, name: string, id: usize, expecte
     if !adapts && widens_results(c, Function(symbol.params, result_of(c, id, at), is_sendable_function(want)), want) then adapts = true
     if !adapts then return None
     Some(calling_lambda(c, at, name, ps.len(), want))
+
+// A plain string literal holding what an `s` literal would read as a hole, every name of which is in
+// scope where the literal is, is almost always one whose `s` was left off: it is warned of, once, at
+// the first such hole. A hole naming nothing in scope (a shell's `$HOME`, a regular expression's
+// `${2,}`, a PHC hash's `$argon2i`) is text meant as written. The literal keeps its meaning either way.
+private warn_stray_hole(c: *Checker, at: Span)
+    // A literal checked while errors are muted, as an overloaded call's argument is against each
+    // candidate, is warned of all the same: the literal and the names in scope are the same whichever
+    // candidate is taken, and the trial's result may be the one kept.
+    if c.in_pattern || c.suggesting || c.derived_context is Some(_) then return
+    val unit = unit_of(c)
+    val key = s"$unit:${at.start}"
+    if c.stray_warned.get(key) is Some(_) then return
+    val src = c.units[unit].src
+    val text = src.text(at)
+    var from = 0usize
+    loop
+        val hole = stray_hole(text, from) match
+            Some(h) -> h
+            None -> return
+        from = hole.end
+        val place = Span(at.start + hole.start, at.start + hole.end)
+        val names = hole_names(src, place) match
+            Some(ns) -> ns
+            None -> continue
+        if names.len() == 0 then continue
+        var all = true
+        for n in names
+            if !named_in_scope(c, n) then all = false
+        if !all then continue
+        c.stray_warned.put(key, true)
+        val written = from_utf8_unchecked(src.text(place))
+        val shown = if written.len > 40 || written.contains("\n") then "${…}" else written
+        val form = if text.len >= 6 && text[1] == u8('"') && text[2] == u8('"') then "text block" else "string literal"
+        val doubled = "$" + shown
+        c.units[unit].report.add(warning(place, s"`$shown` in this $form is text: a literal without the `s` prefix does not interpolate")
+            .with_label("not interpolated")
+            .with_note(s"write the $form with an `s` before it to fill this in; for the text `$shown` as written, write it with the `s` and the dollar doubled, `$doubled`"))
+        return
+
+// Whether `name` is a value, member or function in scope where the checker is.
+private named_in_scope(c: *Checker, name: string) -> bool =
+    lookup_local(c, name).is_some() || param_index(c, name).is_some() || class_member(c, name).is_some() || global_named(c, name).is_some() || lookup_function(c, name).is_some()
 
 private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) -> &TExpr
     if name == "_"
@@ -30212,7 +30263,10 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
             val nested = check_pattern(c, inner, ty, no_bind)
             TPattern(p.span, ty, PNamed(declare_local(c, p.span, name, ty, c.binds_var), nested))
         Literal(value) ->
+            val was_pattern = c.in_pattern
+            c.in_pattern = true
             val t = pattern_constant(c, value, ty)
+            c.in_pattern = was_pattern
             if !settled(t.ty) then return TPattern(p.span, ErrorType, PWildcard)
             TPattern(p.span, ty, PLiteral(t))
         Range(lower, upper, inclusive) ->

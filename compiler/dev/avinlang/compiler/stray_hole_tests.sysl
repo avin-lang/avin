@@ -1,0 +1,161 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+
+private struct Said
+    status: int
+    said: string
+    noted: string
+
+private avin_said(args: []const string) -> Said
+    var said = ""
+    var noted = ""
+    val status = run_cli(args, Some(repository_toolchain()), s -> said = said + s + "\n", s -> noted = noted + s + "\n")
+    Said(status, said, noted)
+
+// The warnings of the program `text`, checked with the core library, rendered; it must check.
+private rendered_warnings(text: string) -> string
+    val report = check_for(repository_toolchain(), single_file(source_of("test.avin", text)), true, buf(), "")
+    if !report.clean() then panic(report.render())
+    report.warnings
+
+// The message of each warning the program `text` gives.
+private warnings_of(text: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    for line in rendered_warnings(text).split("\n")
+        if line.starts_with("warning: ") then out.push(line["warning: ".len..])
+    out
+
+// The one warning of the program `text`, or "" for none.
+private one_warning(text: string) -> string
+    val found = warnings_of(text)
+    if found.len() > 1 then panic("more than one warning")
+    if found.len() == 0 then "" else found[0]
+
+// The one warning of `literal` printed where `x`, `y`, `suffix`, `ñame`, `日本`, `_x1`, `f` and the
+// field `cents` are in scope, or "" for none.
+private literal_warning(literal: string) -> string =
+    one_warning("val g = 1\nf(n: int) -> int = n\nclass Box(cents: int)\n  show(x: int) -> string\n    val y = 2\n    val suffix = \"s\"\n    val ñame = 3\n    val 日本 = 4\n    val _x1 = 5\n    " + literal + "\n")
+
+private warning_for(hole: string) -> string = "`" + hole + "` in this string literal is text: a literal without the `s` prefix does not interpolate"
+
+@test("a plain string literal holding `$name` with the name in scope is warned of at the hole, with a label and a note saying how to fill it in or keep it")
+plain_literal_with_name_hole()
+    val text = "main()\n  val suffix = \"x\"\n  println(\"!$suffix\")\n"
+    assert_eq(warnings_of(text).len(), 1usize)
+    val shown = rendered_warnings(text)
+    assert(shown.starts_with("warning: " + warning_for("$suffix") + "\n"))
+    // At the hole: line 3, the column of the `$`, the caret under the seven bytes of `$suffix`.
+    assert(shown.contains("test.avin:3:13"))
+    assert(shown.contains("^^^^^^^ not interpolated"))
+    assert(shown.contains("= note: write the string literal with an `s` before it to fill this in"))
+    assert(shown.contains("`$$suffix`"))
+
+@test("every shape an `s` literal reads as a hole is warned of when its names are in scope: locals, parameters, fields, globals, functions, Unicode names")
+plain_hole_shapes_in_scope()
+    assert_eq(literal_warning("\"$x\""), warning_for("$x"))
+    assert_eq(literal_warning("\"${x}\""), warning_for("${x}"))
+    assert_eq(literal_warning("\"${x + y}\""), warning_for("${x + y}"))
+    assert_eq(literal_warning("\"$x.y\""), warning_for("$x"))
+    assert_eq(literal_warning("\"${suffix.len}\""), warning_for("${suffix.len}"))
+    assert_eq(literal_warning("\"$cents\""), warning_for("$cents"))
+    assert_eq(literal_warning("\"${cents / 100}\""), warning_for("${cents / 100}"))
+    assert_eq(literal_warning("\"$g\""), warning_for("$g"))
+    assert_eq(literal_warning("\"${f(x)}\""), warning_for("${f(x)}"))
+    assert_eq(literal_warning("\"$ñame\""), warning_for("$ñame"))
+    assert_eq(literal_warning("\"$日本 and more\""), warning_for("$日本"))
+    assert_eq(literal_warning("\"$_x1\""), warning_for("$_x1"))
+    assert_eq(literal_warning("\"$$$x\""), warning_for("$x"))
+    assert_eq(literal_warning("\"price $5 for $x\""), warning_for("$x"))
+    assert_eq(literal_warning("\"${x + y + x + y + x + y + x + y + x + y + x + y}\""), warning_for("${…}"))
+    // The first hole in scope is the one named, past any that are not.
+    assert_eq(literal_warning("\"$HOME then $y\""), warning_for("$y"))
+    assert_eq(literal_warning("\"$x and $y and ${suffix}\""), warning_for("$x"))
+
+@test("a dollar before a digit, a blank, a symbol, another dollar or the closing quote is no hole and is not warned of")
+plain_dollars_that_are_not_holes()
+    assert_eq(literal_warning("\"$5\""), "")
+    assert_eq(literal_warning("\"costs $5.99\""), "")
+    assert_eq(literal_warning("\"$\""), "")
+    assert_eq(literal_warning("\"x$\""), "")
+    assert_eq(literal_warning("\"$ x\""), "")
+    assert_eq(literal_warning("\"$$\""), "")
+    assert_eq(literal_warning("\"$$x\""), "")
+    assert_eq(literal_warning("\"$-x\""), "")
+    assert_eq(literal_warning("\"$(x)\""), "")
+    assert_eq(literal_warning("\"$.x\""), "")
+    assert_eq(literal_warning("\"\""), "")
+    assert_eq(literal_warning("\"\\\"$\""), "")
+
+@test("a hole naming anything not in scope, or braces holding no expression, is text meant as written and is not warned of")
+holes_out_of_scope_unwarned()
+    assert_eq(literal_warning("\"$HOME\""), "")
+    assert_eq(literal_warning("\"i=0; while [ $i -lt 5 ]\""), "")
+    assert_eq(literal_warning("\"$argon2i$m=65536\""), "")
+    assert_eq(literal_warning("\"${month}.${year}\""), "")
+    assert_eq(literal_warning("\"${x + absent}\""), "")
+    assert_eq(literal_warning("\"${2,}\""), "")
+    assert_eq(literal_warning("\"${1,3}\""), "")
+    assert_eq(literal_warning("\"${}\""), "")
+    assert_eq(literal_warning("\"${x\""), "")
+    assert_eq(literal_warning("\"${x)}\""), "")
+    assert_eq(literal_warning("\"${HOME-unset}\""), "")
+    // `_` alone is a name to an `s` literal but never a value in scope.
+    assert_eq(literal_warning("\"$_\""), "")
+
+@test("an interpolated, formatted, raw or custom-prefixed literal is not warned of, and neither is `$$` in one")
+prefixed_literals_unwarned()
+    assert_eq(literal_warning("s\"$x ${x} $$x\""), "")
+    assert_eq(literal_warning("f\"${x}%d\""), "")
+    assert_eq(literal_warning("raw\"$x\""), "")
+
+@test("a plain text block holding a hole in scope is warned of as a text block, and an `s` block is not")
+text_blocks()
+    assert_eq(one_warning("main()\n  val name = 1\n  println(\"\"\"\n    one\n    two $name\n    \"\"\")\n"), "`$name` in this text block is text: a literal without the `s` prefix does not interpolate")
+    assert_eq(one_warning("main()\n  val name = 1\n  println(\"\"\"\n    costs $5\n    $$name $other\n    \"\"\")\n"), "")
+    assert_eq(one_warning("main()\n  val name = 1\n  println(s\"\"\"\n    $name\n    \"\"\")\n"), "")
+
+@test("a string pattern is matched as written and is not warned of, in an arm or a clause; the arm's body is an expression and is")
+patterns_unwarned()
+    assert_eq(one_warning("f(x: string) -> int = x match\n  \"$x\" -> 1\n  \"${x}\" -> 2\n  _ -> 3\n"), "")
+    assert_eq(one_warning("f(x: string) -> int\nf(\"$x\") = 1\nf(\"a\" | \"${x}\") = 2\nf(_) = 3\n"), "")
+    assert_eq(one_warning("f(x: string) -> string = x match\n  \"$x\" -> \"$x!\"\n  _ -> \"\"\n"), warning_for("$x"))
+
+@test("a plain literal inside an `s` literal's hole is warned of, and the `s` literal is not")
+plain_literal_in_a_hole()
+    assert_eq(one_warning("f(t: string) -> string = t\nmain()\n  val z = 1\n  println(s\"${f(\"$z\")}\")\n"), warning_for("$z"))
+
+@test("a literal checked more than once, as an overloaded call's argument is, is warned of once")
+warned_once_per_literal()
+    assert_eq(warnings_of("g(a: string) -> int = 1\ng(a: int) -> int = 2\nmain()\n  val x = 1\n  println(g(\"$x\"))\n  println(g(\"$x\"))\n").len(), 2usize)
+
+@test("check, build and run print the warning to the error channel and still succeed; a program with an error fails for the error alone")
+warnings_do_not_fail()
+    val dir = make_temp_dir("avin-stray-hole").unwrap()
+    defer _ = remove_dir_all(dir)
+    val source = dir + "/main.avin"
+    write_text(source, "main()\n  val suffix = \"x\"\n  println(\"!$suffix $absent\")\n").unwrap()
+    val checked = avin_said(["avin", "check", source])
+    assert_eq(checked.status, 0)
+    assert_eq(checked.said, "checked " + source + "\n")
+    assert(checked.noted.contains("warning: `$suffix` in this string literal is text"))
+    assert(checked.noted.contains("main.avin:3:"))
+    val built = avin_said(["avin", "build", source, "-o", dir + "/out"])
+    assert_eq(built.status, 0)
+    assert(built.noted.contains("warning: `$suffix`"))
+    val ran = avin_said(["avin", "run", source])
+    assert_eq(ran.status, 0)
+    assert(ran.noted.contains("warning: `$suffix`"))
+    val broken = dir + "/broken.avin"
+    write_text(broken, "main()\n  val a = 1\n  println(\"$a\")\n  missing()\n").unwrap()
+    val failed = avin_said(["avin", "check", broken])
+    assert_eq(failed.status, 1)
+    assert(failed.noted.contains("`missing` is not defined"))
+    val clean = dir + "/clean.avin"
+    write_text(clean, "main() = println(\"$5 $HOME\")\n").unwrap()
+    val quiet = avin_said(["avin", "check", clean])
+    assert_eq(quiet.status, 0)
+    assert_eq(quiet.noted, "")

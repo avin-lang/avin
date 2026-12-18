@@ -16270,6 +16270,34 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-18 (branch `interp-warning`; [strings](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of)).
+  **A plain literal (`"…"`, `"""…"""`) holding what an `s` literal would read as a hole is a
+  compiler warning** where **every name the hole reads is in scope** (local, parameter, member,
+  module value or function), once per literal at the first such hole: a `$` before a name's start,
+  or `${…}` holding an expression (its names those it reads, not members after `.`). `$$` is
+  stepped over as in an `s` literal, so `"$$x"`, `"$5"`, `"$"`, `"$ "` and `"$."` are not warned of,
+  and neither are `"$HOME"`, `"${2,}"` or `"${}"`. The note says how to get either meaning: an `s`
+  prefix fills the hole in, and `s` with the dollar doubled keeps the text (a plain literal has no
+  escape for `$`). **In scope, not regardless**: the first build of the rule warned regardless of
+  scope and gave 52 warnings across the repository's own sources, every one deliberate text but one
+  (shell scripts' `$i`/`$HOME`, regular expressions' `${1,3}` and replacements' `${month}`, PHC
+  hashes' `$argon2i$`), against one real bug (`"M${cents}"` in
+  `tests/run/spec_strings_formatting_edges.avin`, now `s"M${cents}"`), which the in-scope rule
+  still catches, as it catches the yaml case. Not warned: any
+  prefixed literal (`s`, `f`, `raw`, a custom interpolator), and a string written as a `match`
+  pattern or clause parameter, which cannot interpolate. **This is the language's first warning**,
+  so it also settles how warnings travel: they never fail `check`, `build`, `run` or `test`; the
+  warnings of the program's own files (not a dependency's or the core library's) go to standard
+  error after a successful check and before the link; a failing compilation renders a file's
+  warnings beside its errors; the editor shows every unit's. WHY: `"!$suffix"` meaning
+  `s"!$suffix"` was silently literal in the yaml package and only a test caught it.
+  ALTERNATIVES: an error (refuses legitimate text such as shell snippets, with no escape for `$` in
+  a plain literal); warning regardless of scope (52 false alarms to 1 bug in this repository, and a
+  user would have to rewrite every shell command as `s"…$$i…"`; it would also catch a name not yet
+  declared, which the in-scope rule misses); warning for `$$` in a plain literal (the doubled dollar already reads as
+  deliberate); a `\$` escape for plain literals (a lexical change beyond this item). Review with the
+  user: whether a plain literal should get a `\$` escape, or a way to silence the warning per literal
+  other than `s"…$$…"`.
 - Settled on the user's delegation 2026-12-18 (branch `asserteq-message`; getting-started, assertions). **`assertEq` takes an
   optional third parameter `message: -> string`.** A failure reads `assertion failed (score 80):
   expected "B", found "C"` at the assertion's place; the two-argument report is unchanged. The

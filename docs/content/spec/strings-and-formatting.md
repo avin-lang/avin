@@ -221,6 +221,36 @@ val q = sql"select * from users where id = $id and name = $name"
 Here each hole must be a `SqlValue`, so `id` and `name` are passed as parameters of the query, never
 pasted into its text.
 
+### A hole in a plain literal is warned of
+
+A literal with no prefix, `"…"` or `"""…"""`, has no holes: a `$` in it is a dollar sign, and
+`"$name"` is the five characters as written. Where `name` is in scope that is almost always an `s`
+left off, so the compiler **warns** where a plain literal holds what an `s` literal of the same text
+would read as a hole (a `$` before the start of a name, or before `{`) and every name the hole reads
+is in scope there: a local, a parameter, a member, a module's value or a function. For `${…}`, the
+braces must hold an expression, and its names are those it reads, not a member after a `.`. The
+warning points at the first such hole, once per literal, and says how to have either meaning: an
+`s` before the literal fills the hole in, and `s` with the dollar doubled (`s"…$$name…"`) keeps the
+text.
+
+```text
+val suffix = "s"
+"!$suffix"         // warning: `$suffix` in this string literal is text
+"${suffix.len}"    // warning: `${suffix.len}` in this string literal is text
+"echo $HOME"       // no warning: no `HOME` is in scope, so this is a shell's text
+"a{2}${1,3}"       // no warning: `1,3` is no expression
+"costs $5"         // no warning: a digit begins no name
+"$$suffix"         // no warning: `$$` is stepped over as an `s` literal steps over it
+```
+
+A hole naming something not in scope is text meant as written: a shell command, a regular
+expression's `$` and its replacement's `${name}`, a password hash's `$argon2i$`. A string written as a `match` pattern
+or a clause's parameter is matched as written and cannot interpolate, so it is not warned of; a
+literal inside another literal's hole is an expression and is. A warning never fails a build:
+`avin check`, `build`, `run` and `test` print the warnings of the program's own files to standard
+error and go on (a dependency's and the core library's are their own); a program that fails to compile
+reports a file's warnings beside that file's errors. An editor shows them as warnings.
+
 ## Rendering
 
 A hole is rendered by its type's `Display` implementation, or by `Debug` for `%?`. The built-in
