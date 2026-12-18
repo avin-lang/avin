@@ -18072,6 +18072,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (the captured report is the one that overruns); the terminal's width (a report would differ
   between machines); reusing the parsing library's note wrapper (private there, and it knows no
   quoted values).
+- Proposed 2026-12-18 (branch `companion-apply`): **beside a private constructor, a companion
+  `apply` whose last parameter is repeated where the constructor's is a vector (or the other way
+  round) stays a candidate of `Name(…)` inside the class's module**
+  ([declarations](/spec/declarations/#a-companions-apply)). `class Bag private (val items:
+  Vector[int])` with `apply(xs: int*)`: in the module `Bag(1, 2)` and `Bag()` are the `apply`,
+  `Bag(xs)` the constructor (the candidate without the repeated parameter, as for any overloads),
+  and outside it every call is the `apply`. As a function value both take the vector, so there the
+  name is still the constructor in the module. A public constructor beside such an `apply` stays
+  refused, as `f(xs: int*)` beside `f(xs: Vector[int])` is. WHY: the rule that `Name(…)` is the
+  constructor inside the module exists because no call could choose between the two; with a
+  repeated parameter on one side the calls each accepts differ, and `Bag(1, 2)` was refused with
+  "`Bag` takes 1 argument, not 2" though only the `apply` could take it. ALTERNATIVES: keeping the
+  rule (the module must write `Bag.apply(1, 2)`); letting every same-types `apply` take part inside
+  the module (with identical parameter lists every call would be ambiguous).
 
 ## Open
 

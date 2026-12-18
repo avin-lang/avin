@@ -1746,6 +1746,24 @@ object Rational
 main()
   val half = Rational(2, 4) // in another module, the `apply`: 1/2
 ```
+- **A repeated parameter beside a vector.** A repeated parameter's type is its vector's, so
+  `apply(xs: int*)` takes the same parameter types as a constructor taking `Vector[int]`, and beside
+  a public one it is refused. Beside a private constructor the two still accept different calls, so
+  inside the module that `apply` stays a candidate of `Name(…)`: `Bag(1, 2)` and `Bag()` are the
+  `apply`, and `Bag(xs)` with a vector is the constructor, the candidate without the repeated
+  parameter, as for any overloads. The same holds the other way round, a repeated constructor beside
+  an `apply` taking the vector. As a function value both take the vector, so there the name is the
+  constructor in the module and the `apply` outside it.
+
+```text
+class Bag private (val items: Vector[int])
+
+object Bag
+  apply(xs: int*) -> Bag = Bag(xs) // the constructor: a vector fits it without a repeated parameter
+
+main()
+  val b = Bag(1, 2) // `apply`: the constructor takes one argument
+```
 - **No constructor of the name.** Where the name has no constructor in call position (a data type
   with no variant of its name, such as `List`, or an abstract class), `Name(…)` calls the
   companion's `apply` alone. The library gives `List`, `Set` and `Map` one taking their elements:
