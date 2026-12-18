@@ -18073,7 +18073,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   between machines); reusing the parsing library's note wrapper (private there, and it knows no
   quoted values).
 
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#preconditions-and-postconditions)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#preconditions-and-postconditions)):
   **a function's contract is a block of `require` and `ensure` clauses at the head of its indented
   body**, one per line, each `keyword condition` or `keyword condition, message`, the message built
   only on failure. `require`, `ensure` and `invariant` are keywords only where they begin a clause,
@@ -18086,19 +18086,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   need a marker where it starts); annotations (`@require(…)`, which read as metadata rather than
   code, and quote expressions in an argument list); allowing clauses anywhere in the body (a
   precondition checked after work is not one).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#the-prelude-require)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#the-prelude-require)):
   **the prelude's `require(condition, message)` written at the head of a body is the precondition
   clause**, with its inheritance and its rules; after a statement it stays an ordinary call; `avin
   fmt` rewrites the head-of-body call to the clause form. **Its trap message changes**: a clause with
   no message reports its condition's text (`requirement failed: n >= 0`) and every precondition
-  failure names a second place, the call that broke it (`…, called at main.avin:9:3`). Once settled,
-  [errors](/spec/errors/)'s paragraph on `require` is edited to match. WHY: two preconditions
+  failure names a second place, the call that broke it (`…, called at main.avin:9:3`).
+  [Errors](/spec/errors/)'s paragraph on `require` is edited in the branch that builds the clause, so
+  the page keeps describing the compiler that ships until then. WHY: two preconditions
   differing only in spelling, one inherited and one not, would be a trap for readers; the condition's
   text and the caller's place are free and say who broke what. ALTERNATIVES: keep the call
   separate from the clause (two near-identical forms with different meanings); retire the prelude
   function (loses the mid-body check, which has uses); keep `requirement failed` alone (says
   nothing the location does not). **Review with the user:** the changed message of an existing form.
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#result-and-old)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#result-and-old)):
   **`result` names the returned value only in `ensure`; `old(e)` is evaluated on entry after the
   preconditions, every call, and keeps the value, never a copy of an object**; `old` of a type whose
   values change in place (a class with a `var` field, `Buffer`, `Array`, the mutable collections) is
@@ -18108,20 +18109,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   cost, and no copy is defined for most classes); an error for `old` of a mutable value (`old(node)
   === node` is a legitimate identity claim); `result` as an ordinary name a parameter may shadow (a
   clause would silently read the parameter).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#when-the-clauses-run)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#when-the-clauses-run)):
   **postconditions are checked on every way out, `?`'s failure arm included, after the body's
   deferred statements have run**; a trap checks nothing further. WHY: the caller sees the state after
   the cleanup, so that is the state a guarantee speaks of; a `Result`'s failure arm is a return like
   any other. ALTERNATIVES: before the deferred statements (a guarantee about a closed file could not be
   stated); only on the success arm (a function could break its guarantee by failing).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#tail-calls)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#tail-calls)):
   **a function with an `ensure` clause does not loop its self tail calls, and `@tailrec` on it is an
   error naming the clause**; preconditions do not stop the loop. WHY: each call's postconditions are
   checked against its own parameters and `old` values, which a loop overwrites; the local-function
   shape keeps both the loop and the guarantee. ALTERNATIVES: loop and check the postconditions once
   against the first pass (changes what the clause means for every inner call); keep a stack of
   parameters (the loop would no longer run in constant space).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#what-a-contract-may-say)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#what-a-contract-may-say)):
   **a contract expression (clause, `where` predicate, invariant, operand of `old`) may not assign,
   declare a `var`, loop, `return`, `break`, `continue`, `yield`, `defer`, use `?`, start a thread,
   send or block**; it may call functions, whose effects then happen at each check. WHY: keeps every
@@ -18129,7 +18130,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   not have yet. ALTERNATIVES: requiring every callee be declared pure now (needs the purity forms a
   proof brings, and would refuse most clauses today); no restriction (a clause with a loop or an
   assignment could never be proved).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#inheritance)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#inheritance)):
   **preconditions are inherited unchanged and an implementation declares none; postconditions are
   inherited and an implementation may add to them; a member taking preconditions from two
   declarations is an error; invariants accumulate.** WHY: a call written against a supertype must
@@ -18138,7 +18139,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ones: sound, but which clause failed becomes hard to report, and checking needs every inherited
   clause evaluated); checking the preconditions of the static type of the call (a call through a
   subclass and through its superclass would check differently).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
   **`type Name = Base within lo .. hi where predicate`** declares a ranged or predicate type, either
   part optional but one present, `within` first; `..<` excludes `hi`; `within` narrows an integer
   type, `char`, `real` or another ranged type, with constant bounds; `where` narrows any type an
@@ -18147,7 +18148,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `self` is already the word for the value a member speaks of. ALTERNATIVES: a fresh name such as
   `value` or `it` in the predicate (a second word for the same thing); a declaration keyword of its
   own (`range type`), which does not combine with `where`.
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
   **a ranged or predicate type is a subtype of its base, laid out as it; an `int` becomes a
   `Percent` only by `Percent(n)` (traps), `Percent.from(n)` (an `Option`) or a literal checked at
   compile time.** WHY: the values are the base's, so passing one where the base is expected needs
@@ -18155,7 +18156,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   apart (every use of an `int` operation would need `.repr`; that is what `distinct type` is for);
   implicit checked narrowing at any expected type (a trap hidden in a plain assignment, against
   the language's rule that conversions are written).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#arithmetic-stays-in-range)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#arithmetic-stays-in-range)):
   **an operation on two values of one ranged type (or one and a literal) yields that type, checked
   after the base's own checks; with a base operand it is the base's, unchecked; a compound
   assignment to a ranged target checks the result whatever the operand's type; a predicate type has
@@ -18164,7 +18165,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (each sum would need a conversion back); every result the ranged type (`p + n` with a large `n`
   would trap where the programmer meant an `int`); predicate types keeping arithmetic (an `Even + 1`
   would trap by construction).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
   **`n is Percent` and the type pattern `p: Percent` test membership; a box remembers the static type;
   a `match` on a ranged type is checked for coverage over its interval, a pattern outside it is
   unreachable, and predicate types add nothing to coverage.** WHY: reified types mean a test of the
@@ -18172,14 +18173,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   makes `match` on a ranged value exhaustive without a dead `_` arm. ALTERNATIVES: refusing type tests
   for these types (loses the natural refinement `n match p: Percent -> …`); coverage over the base
   (forces a `_` arm no value reaches).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#generics-collections-and-unions)):
   **a ranged or predicate type conforms to its base's traits through the base's impls and takes no
   trait impl of its own (an impl adding methods is allowed); a trait member answering `Self` is
   checked on the way out; in a union it is absorbed by its base; a refined variant's result may not
   name one.** WHY: a value matched as its base must behave as its base, and a type with its own
   behaviour is a distinct type. ALTERNATIVES: allowing its own `Display` (a `Percent` would print
   differently through `Any` than through its static type).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#distinct-types)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#distinct-types)):
   **`distinct type Name = Base` is a type apart with the base's layout, a public `Name(r)` and
   `x.repr`, the base's traits, and for a number base the arithmetic among values of the type (a
   literal takes the type); it may carry `within` and `where`; it takes type parameters as an opaque
@@ -18191,18 +18192,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   dimension check is beyond this chapter, and `*` of two `Meters` yielding `Meters` is already a
   compromise). **Review with the user:** whether `*` and `/` between two values should be kept for
   distinct types at all.
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#distinct-and-opaque)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#distinct-and-opaque)):
   **an opaque type may carry `within` and `where`, checked by `Name(r)` in its module**; nothing else
   about opaque types changes. WHY: a module that hands out values of an opaque type is the one place a
   bad value can be made, and the check is free documentation of what it hands out. ALTERNATIVES:
   checks only through invariants (an opaque type is no data type, so it has none).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#on-data-types)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#on-data-types)):
   **a data type's invariant is checked whenever a value is made (constructor, `with`, `build`), and is
   written under the single-line form, under a variant, or among the variants for the whole type,
   where it reads only `self`**; a variant with no fields takes none. WHY: a data value never changes,
   so making it is the only moment it can be wrong. ALTERNATIVES: preconditions on variants
   (constructors are not functions with bodies, and a `with` would escape them).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#on-classes)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#on-classes)):
   **a class's invariant is checked when the most derived constructor finishes, when a public method
   called from outside the object returns, and after an assignment to a field from outside; "from
   outside" is a receiver other than `self`, as written; private methods are never boundaries; calls
@@ -18213,12 +18214,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (doubles the cost to catch only corruption through aliases, which the exit check of the call that
   caused it already catches in most programs). **Review with the user:** a callback into an object
   mid-update traps at the callback's return.
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#on-actors)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#on-actors)):
   **an actor's invariant is checked when it has started and after every message it handles, and holds
   in every state of a state machine**; a failure is a supervised trap. WHY: an actor's state changes
   only while it handles a message. ALTERNATIVES: invariants per state (worth adding once a program
   needs one).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#type-attributes)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#type-attributes)):
   **a prelude trait `Discrete` (`first`, `last`, `values`, `ordinal`, `successor`, `predecessor`,
   `name`, `valueOf`) gives a discrete type its attributes; `Enumerable` extends it, keeping its
   `values` a `Vector`; a ranged type over an integer type or `char` with at most 2^31 values conforms
@@ -18228,28 +18229,28 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   value. ALTERNATIVES: trapping at the ends (a loop over the values would need a guard before each
   step); wrapping round (right for days of the week, wrong for most ranges, and one
   line on top of the `Option`); `ordinal` as a `long` for wider ranges (breaks `Enumerable`'s settled `int`).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#a-violation)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#a-violation)):
   **every broken contract is a trap naming two places, the clause and where it was broken**: `guarantee
   failed: …, returning at …`, `invariant of T failed: …, after T.method at …`, `110 is out of range for
   Percent (0 .. 100)`, `7 is not an Even (self % 2 == 0)`; the value is shown only for a number, a
   `char` or a `bool`. WHY: the clause says what was broken and the second place says who broke it;
   showing strings or structures could print large or private data into a log. ALTERNATIVES: one place
   only (the clause alone never names the caller); showing every value by `Debug` (size and privacy).
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#display-and-derivation)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#display-and-derivation)):
   **`T.build(b)` checks constrained fields and invariants, and reports a failure through a new
   builder hook `invalid(v: VariantShape, reason: string) -> E`, answering `Err`.** WHY: a builder's
   input comes from outside, and a malformed document must be an error, not a trap. ALTERNATIVES:
   trapping (a decoder could be crashed by its input); leaving the check to each library (every decoder
   would reimplement it, and forget invariants). **Review with the user:** the hook is a breaking
   change to every builder, the JSON package's included.
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#cost)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#cost)):
   **there is no switch that turns contract checks off; the compiler removes a check only where it has
   shown it cannot fail.** WHY: a program must mean the same in every build, and a check removed in a
   release is a bug found in production. ALTERNATIVES: a `--no-contracts` build flag (two meanings per
   program; the measured cost of a check is a branch); per-clause opt-out annotations (the same, one
   clause at a time). **Review with the user:** whether any opt-out should exist for measured hot
   paths.
-- Proposed 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#bindings)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#bindings)):
   **a Sysl or C binding takes a contract as a clause-only block, checked around the call; a parameter
   of a ranged, predicate or distinct type crosses as its base, and such a result is checked as it
   crosses back.** WHY: a binding is where values from outside the language enter, so it is where a
