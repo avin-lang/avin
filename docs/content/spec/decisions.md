@@ -17809,6 +17809,37 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   real otherwise has); `e+23` (a sign the literal does not need); the bound at 21 (whole numbers up
   to 10^21 would still print up to five invented zeros). Packages that parse a real's text as
   positional digits (`json`'s `writeReal`, `sift`'s `realText`) must read the exponent form.
+- **Proposed** (branch `literal-generic-arg`; [generics](/spec/generics/#inference)): **a number
+  literal passed for a type parameter another argument decides is read at that type, decimal
+  literals included.** `assertEq(splitBill(100.00, 20, 4), 30.00)`, with `splitBill` yielding a
+  `BigDecimal`, was refused as "expected real, found BigDecimal; … write it, as in `[BigDecimal |
+  real]`", against [types](/spec/types/#decimals-meet-a-type-that-takes-them)' claim that a literal takes its type wherever one
+  is expected, an argument included. Now an expression of number literals alone (`30.00`, `-5`,
+  `1.5 * 2`) is checked after the arguments that are not literals, and takes the type they decided
+  for its type parameter where that type takes integers or decimals (`BigDecimal`, `BigInt`, a
+  program's own `FromInteger`/`FromDecimal` type), as a sized integer already did; a value built
+  around a decimal literal (`Some(0.5)`) takes the decided numbers as one built around an integer
+  literal did. Either side, any number of arguments, `assertEq` or a program's own generic.
+  - **Among literals alone, one with a decimal literal goes first in its tier**, so it decides a
+    `real` the integer literals take: `same(2, 1.5)` and `[2, 1.5]`-shaped calls stay `real`, as
+    they were when a decimal literal was checked with the plain arguments. Integer literals alone
+    keep the first-written rule.
+  - **A literal the decided type cannot take is reported as where the type is written**: `same(big,
+    1.5)` is "expected BigInt, found real", `same(b, 300)` "integer literal does not fit in byte",
+    with no union hint, since the literal is read at the decided type and no union was meant. A
+    literal beside a type that is not a number (`same("one", 1)`) and two non-literals that agree
+    on nothing keep the hint. A decimal literal inside a built value is reported where it sits:
+    `same(Some(x), Some(1.5))` with `x: long` is "expected long, found real" at the `1.5`, and
+    `pick("x", s -> s.toIntOption(), 1.5)` is "expected int, found real" at the literal (it was
+    the lambda's "yields Option[int], not Option[real]", the decimal literal having decided first).
+  - **Values that agree on one type do the same** (the same bug on a neighbouring path):
+    `[total, 0.5]`, `if c then total else 0.5` and a `match` arm `0.5` beside a `total` arm are
+    `BigDecimal`, either order, where all were "BigDecimal and real have none"; among literals alone
+    a decimal one still decides (`[2, 1.5]`, `if c then 2 else 1.5`). A lambda yielding a decimal
+    literal keeps its tier with the plain arguments, so `pick(s -> 1.5, 2)` stays `real`.
+  - ALTERNATIVES: the literal's own type with an implicit conversion at the call (a conversion the
+    language makes nowhere else); deciding by written order (`assertEq(30.00, total)` would still
+    fail); reading a decimal literal at an integer type as truncated (rejected: silent loss).
 
 ## Open
 

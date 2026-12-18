@@ -646,8 +646,15 @@ infer is.
   so `same(dogs, [Cat(2)])` is a `Vector[Animal]`; an invariant part of it, such as an `Array`'s
   element, is taken whole. An expression of literals alone (`1_000_000_000_000 + 2001`, `-(4 * 5)`,
   `if c then 0 else 6`) takes the type the other arguments decide, the values built around literals
-  among them. Of two arguments that both hold literals, the
-  first written decides for the second, so `same((1, x), (x, 2))` with `x: long` is an error. Two value types have no join, so
+  among them. A decimal literal does the same, and both kinds take a type the other arguments decide
+  that takes integers or decimals as they take a number type: with `total: BigDecimal`,
+  `assertEq(total, 30.00)`, `assertEq(30.00, total)` and `assertEq(total, 30)` read the literal as a
+  `BigDecimal`, `assertEq(BigInt(5), -5)` as a `BigInt` and `assertEq(Some(total), Some(0.5))` its
+  `0.5` as one; a literal the decided type cannot take is an error (`same(total.toBigInt, 1.5)`,
+  `same(n, 1.5)` with `n: int`, `same(b, 300)` with `b: byte`), reported as it is where that type is
+  written, with no union suggested. Of two arguments that both hold literals, one with
+  a decimal literal decides for the others (`same(2, 1.5)` is a `real`), and otherwise the first
+  written decides for the second, so `same((1, x), (x, 2))` with `x: long` is an error. Two value types have no join, so
   `pair(1, "one")` is an error naming both, unless `Any` is expected.
 - The lambdas and `match` functions of a call take their parameter types from what the other
   arguments decide, so they are checked after them, and in turn among themselves: each time, the
@@ -687,9 +694,11 @@ infer is.
   for `big: long`, and `[Some(long(1)), Some(2)]` a `Vector[Option[long]]`. A value built around a
   literal (`Some(2)`, `(2, "b")`, `[2]`) and an expression of literals alone (`2 * 3`, `-5`) do the
   same; a `match` arm does so where it is an expression of literals alone. A literal that does not
-  fit the type decided is an error (`[i8(1), 128]`), and literals with no other value beside them
-  take the first one's type, so `[1, 5000000000]` is an error, as the `int` decided by `1` cannot
-  hold the second. Values that agree on no type are reported in the order they are written.
+  fit the type decided is an error (`[i8(1), 128]`). A decimal literal does the same, so with
+  `total: BigDecimal`, `[total, 0.5]`, `[0.5, total]` and `if c then 0.5 else total` are
+  `BigDecimal`. Literals with no other value beside them take the type of the first one with a
+  decimal literal, and otherwise of the first one, so `[2, 1.5]` is a `Vector[real]` and
+  `[1, 5000000000]` is an error, as the `int` decided by `1` cannot hold the second. Values that agree on no type are reported in the order they are written.
 - An argument of type `Nothing` (a `break`, a `return`, `fail(…)`) decides no type argument, since
   the call is never made: the other arguments and the expected type decide them as they would
   alone, and one that only such an argument names is `Nothing`. So `identity(break 42)` and

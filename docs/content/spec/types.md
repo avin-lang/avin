@@ -305,7 +305,9 @@ trait FromDecimal: FromInteger
   integer literal is for `FromInteger`. It is `T.fromDecimal(text)`, the text the literal as written
   with its sign and any exponent and without its separators (`-1_000.5e-3` passes `"-1000.5e-3"`),
   so no digit is rounded through a `real`. A type parameter bounded by `FromDecimal` takes one the
-  same way.
+  same way. An argument passed for a type parameter another argument decides is expected to be of
+  that type, so `assertEq(total, 30.00)` with `total: BigDecimal` reads `30.00` as a `BigDecimal`,
+  whichever is written first ([inference](/spec/generics/#inference)).
 - **A `BigInt` operand beside one is converted to it**, as `T.fromBigInt(n)`, under the operators,
   the comparisons and `==`, on either side, as an integer operand is for `FromInteger`. A type that
   takes integers alone takes no `BigInt`.
