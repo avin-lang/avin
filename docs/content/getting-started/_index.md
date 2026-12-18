@@ -196,7 +196,10 @@ whose files hold no test fails the run as a filter that matches nothing does.
 The report is written as the tests finish, at most twice a second, so a log read while the run is
 alive is current. SIGTERM or SIGINT writes out the rest at once, lists every test and build still in
 progress with the time it has taken, and exits with 143 or 130. `--prefix` puts each file's path and
-a colon before every result line, for output that shares a log with other runs.
+a colon before every result line, for output that shares a log with other runs. `--no-times` leaves
+out every duration, on each result line and in the summary (`3 passed, 1 failed`), so the report is
+the same on every run and can be compared with a saved one; it combines with `--prefix`, a filter
+and a path.
 
 ```text
 running 2 tests
