@@ -24786,7 +24786,7 @@ private apply_call(c: *Checker, at: Span, name_span: Span, name: string, o: usiz
         labels.push(candidate_text(s.name, s.type_params, s.names, s.params, repeated_of(s)))
     val first_method = signatures.len()
     for m in ms
-        signatures.push(method_signature(c, receiver, m, ErrorType))
+        signatures.push(method_signature(c, receiver, m, declared_result(c, m)))
         labels.push(apply_text(c, o, m))
     if big_number_refusal(c, o, args) is Some(why)
         c.note(unit_of(c), name_span, why)
@@ -24907,8 +24907,12 @@ private struct Choice
 private choose_overload(c: *Checker, at: Span, name_span: Span, name: string, ids: Buf[usize], args: Buf[Argument], explicit: Option[Buf[&TypeExpr]]) -> Choice
     var signatures: Buf[Signature] = buf()
     for id in ids
-        signatures.push(function_signature(c, id, ErrorType))
+        signatures.push(function_signature(c, id, declared_result(c, id)))
     choose(c, at, name_span, name, ids, signatures, args, explicit)
+
+// The result type of function `id` where it is already known, its written one; `ErrorType` for one
+// still to be inferred from its body, which choosing an overload does not check.
+private declared_result(c: *Checker, id: usize) -> &Type = c.symbols[id].result.unwrap_or(ErrorType)
 
 // Chooses among the functions `ids`, called through `signatures`: a function's own, or a method's
 // past its receiver, with the type arguments its receiver decides already known.
@@ -24937,6 +24941,11 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     // Each bound candidate's parameter types with the known type arguments in place.
     var views: Buf[Buf[&Type]] = buf()
     var bindings: Buf[Binding] = buf()
+    // A candidate with a type parameter that the call does not write and that its parameters and
+    // result never name can be called only with it written, so it is no candidate where another one
+    // binds the arguments; alone, it is chosen and reports that the type argument must be written.
+    var undecided: Buf[bool] = buf()
+    var any_decided = false
     for i in 0..<signatures.len()
         val s = signatures[i]
         if s.type_params.len() - s.known.len() < written.len() then continue
@@ -24946,6 +24955,24 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
             bound_signatures.push(s)
             views.push(substitute_all(s.params, s.owner, s.known))
             bindings.push(binding)
+            val open = !type_params_decidable(s, written.len())
+            undecided.push(open)
+            if !open then any_decided = true
+    if any_decided && bound.len() > 1
+        var kept: Buf[usize] = buf()
+        var kept_signatures: Buf[Signature] = buf()
+        var kept_views: Buf[Buf[&Type]] = buf()
+        var kept_bindings: Buf[Binding] = buf()
+        for k in 0..<bound.len()
+            if undecided[k] then continue
+            kept.push(bound[k])
+            kept_signatures.push(bound_signatures[k])
+            kept_views.push(views[k])
+            kept_bindings.push(bindings[k])
+        bound = kept
+        bound_signatures = kept_signatures
+        views = kept_views
+        bindings = kept_bindings
     var typed: Buf[Option[&TExpr]] = buf()
     // Arguments that could not be checked before an overload is chosen, each tried against every
     // candidate in turn.
@@ -25000,6 +25027,8 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                     if !holds_literal(value) then trials.push(j)
     var fitting: Buf[usize] = buf()
     var compared: Buf[Buf[&Type]] = buf()
+    // Whether each fitting candidate takes the call without a default.
+    var exact: Buf[bool] = buf()
     // How far a number literal reaches for a type (`number_literal_fits`): to the built-in numbers where
     // a candidate takes the call so, then to the types that take its kind of literal and no wider kind,
     // then to every type that takes it. `BigDecimal(2)` keeps `apply(n: long)`, `BigDecimal(4.50)`
@@ -25117,6 +25146,7 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         if dropped[k] then continue
         if !fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach) then continue
         fitting.push(bound[k])
+        exact.push(fills_without_defaults(bound_signatures[k], bindings[k]))
         var params: Buf[&Type] = buf()
         for j in 0..<args.len()
             params.push(argument_type(c, bound_signatures[k], views[k], bindings[k], args, j).unwrap())
@@ -25156,7 +25186,9 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         owners.push(signatures[i].owner)
         counts.push(signatures[i].type_params.len())
         fitting_labels.push(labels[i])
-    most_specific_of(c, owners, counts, compared) match
+    var chosen = most_specific_of(c, owners, counts, compared)
+    if chosen is None then chosen = filled_without_defaults(c, owners, counts, compared, exact)
+    chosen match
         Some(k) -> Choice(Some(fitting[k]), typed)
         None ->
             literal_preferred(c, owners, counts, compared, args) match
@@ -25265,6 +25297,67 @@ private most_specific(c: *Checker, ids: Buf[usize], compared: Buf[Buf[&Type]]) -
     most_specific_of(c, owners, counts, compared) match
         Some(k) -> Some(ids[k])
         None -> None
+
+// Where no candidate is the most specific, the one the call's arguments fill without a default whose
+// parameter types, over the parameters given, every other candidate accepts: `sized(1)` calls
+// `sized(n: int)` beside `sized(n: int, scale: int = 2)`. Adding a parameter with a default in a new
+// overload so leaves every call written for the old one calling it. None when there is no such
+// candidate, or more than one.
+private filled_without_defaults(c: *Checker, owners: Buf[usize], counts: Buf[usize], compared: Buf[Buf[&Type]], exact: Buf[bool]) -> Option[usize]
+    var found: Option[usize] = None
+    for a in 0..<compared.len()
+        if !exact[a] then continue
+        var wins = true
+        for b in 0..<compared.len()
+            if a != b && wins
+                if !accepts_conforming(c, compared[b], owners[b], counts[b], compared[a]) then wins = false
+        if wins
+            if found is Some(_) then return None
+            found = Some(a)
+    found
+
+// Whether a call writing `written` type arguments could decide each of `s`'s other type parameters:
+// one that neither its parameters nor its result name is decided by nothing at the call. One that
+// another type parameter's bound may name can be decided through that bound, so a signature with
+// bounds on its type parameters is taken as deciding them all.
+private type_params_decidable(s: Signature, written: usize) -> bool
+    // A result still to be inferred may name any of them.
+    if *s.result is ErrorType then return true
+    for tp in s.type_params
+        if tp.bounds.len() > 0 then return true
+    for i in (s.known.len() + written)..<s.type_params.len()
+        if i < s.fixed.len()
+            if s.fixed[i] is Some(_) then continue
+        if !any_mentions_param(s.params, s.owner, i) && !mentions_param(s.result, s.owner, i) then return false
+    true
+
+// Whether type `t` names the `index`th type parameter of `owner` anywhere in it.
+private mentions_param(t: &Type, owner: usize, index: usize) -> bool = *t match
+    TypeVar(o, i, _) -> o == owner && i == index
+    Applied(head, args) -> mentions_param(head, owner, index) || any_mentions_param(args, owner, index)
+    Tuple(items) -> any_mentions_param(items, owner, index)
+    Union(members) -> any_mentions_param(members, owner, index)
+    Function(params, result, _) -> any_mentions_param(params, owner, index) || mentions_param(result, owner, index)
+    ByName(inner) -> mentions_param(inner, owner, index)
+    Contextual(inner) -> mentions_param(inner, owner, index)
+    Constructor(body, _) -> mentions_param(body, owner, index)
+    Data(_, _, args) -> any_mentions_param(args, owner, index)
+    Class(_, _, args) -> any_mentions_param(args, owner, index)
+    Opaque(_, _, args, _) -> any_mentions_param(args, owner, index)
+    _ -> false
+
+private any_mentions_param(items: Buf[&Type], owner: usize, index: usize) -> bool
+    for t in items
+        if mentions_param(t, owner, index) then return true
+    false
+
+// Whether a call's arguments give every parameter of `s` a value, so it uses no default. The `using`
+// section is filled from the givens and a repeated parameter may take no argument, so neither counts.
+private fills_without_defaults(s: Signature, binding: Binding) -> bool
+    val repeated = repeated_of(s)
+    for i in 0..<(s.params.len() - s.section)
+        if binding.slots[i] is None && repeated != Some(i) then return false
+    true
 
 // The position of the candidate more specific than each other one, where candidate `k` takes the
 // parameter types `compared[k]`, written in the `counts[k]` type parameters of `owners[k]`.
@@ -26662,7 +26755,7 @@ private pick_method(c: *Checker, at: Span, name_span: Span, receiver: &TExpr, na
     if ms.len() == 1 || *receiver.ty is Nothing then return Choice(Some(ms[0]), buf())
     var signatures: Buf[Signature] = buf()
     for m in ms
-        signatures.push(method_signature(c, receiver, m, ErrorType))
+        signatures.push(method_signature(c, receiver, m, declared_result(c, m)))
     choose(c, at, name_span, name, ms, signatures, args, explicit)
 
 // A call of a method of `name` on `receiver`, chosen among the overloads `ms` its type has.

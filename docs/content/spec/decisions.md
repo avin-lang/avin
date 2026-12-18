@@ -16299,6 +16299,37 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   deliberate); a `\$` escape for plain literals (a lexical change beyond this item). Review with the
   user: whether a plain literal should get a `\$` escape, or a way to silence the warning per literal
   other than `s"…$$…"`.
+- Proposed 2026-12-18 (branch `overload-uninferable`; [overloading](/spec/declarations/#default-and-named-arguments)).
+  **Where no overload is the most specific, the one a call fills without a default wins**, provided
+  every other candidate accepts its parameter types over the arguments given: `sized(1)` calls
+  `sized(n: int)` beside `sized(n: int, scale: int = 2)`. This reverses the chapter's earlier rule
+  that such a call is ambiguous. Found writing the yaml package: adding `failure[A](text: string,
+  options: LoadOptions = LoadOptions())` beside a test module's `failure(text: string)` made every
+  `failure("…")` ambiguous. WHY: adding an overload must not change what the existing calls mean
+  (the rule settled today for `assertEq`); a defaulted parameter is how an API grows, and refusing
+  every old call makes that growth a breaking change. Specificity stays first (`greet(d: Dog,
+  times: int = 1)` beats `greet(a: Animal)` for a `Dog`), and an integer literal's own type still
+  breaks the ties this rule leaves (`lit(n: long)` beside `lit(n: int, extra: int = 0)`: `lit(1)`
+  calls the second). Where every candidate needs a default, or the exact one takes a type another does
+  not accept (`wide(n: long)` beside `wide(r: real, k: int = 0)`), the call stays ambiguous. A
+  `using` section and a repeated parameter given no argument count as filled. **With it, a candidate
+  whose type parameter its parameters and result never name is set aside where another candidate
+  binds the arguments and the call does not write that type argument** (`tag[A](text: string)`
+  beside `tag[T](x: T)`: `tag("t")` calls the second): the [inference](/spec/generics/#inference)
+  chapter makes such a call an error ("a type argument nothing at the call names"), so the candidate
+  could never be called so. Alone, or beside candidates that are all so, it is still chosen and
+  reports the missing type argument. A signature with bounds on its type parameters is taken as
+  deciding them all, since a bound may name another parameter (a conservative cut). A type parameter
+  the result names (`failure[A](…) -> Option[A]`) stays decidable, by the expected type, a later use,
+  or `Nothing`, so that candidate is viable and the defaults rule separates it. **Weighed and not
+  adopted:** (1) dropping every generic candidate whose type parameter the arguments alone leave open:
+  the inference chapter makes those calls legal; (2) a general preference for a
+  non-generic candidate over a generic one that fits equally: two candidates of the same parameter
+  types are refused at declaration, so an equal fit arises only through defaults, which this rule
+  decides, and where both need defaults a genericity preference would hide a real ambiguity;
+  (3) letting the expected result type choose (`val v: Option[int] = failure("x")`): overloads
+  differ by parameter types only, so the result never chooses, and that call reports the mismatch
+  against `failure(text: string)`.
 - Settled on the user's delegation 2026-12-18 (branch `asserteq-message`; getting-started, assertions). **`assertEq` takes an
   optional third parameter `message: -> string`.** A failure reads `assertion failed (score 80):
   expected "B", found "C"` at the assertion's place; the two-argument report is unchanged. The
