@@ -243,7 +243,7 @@ nothing more in its own manifest than the package:
 
 ```hocon
 sysl-dependencies {
-  sqlite3 { git = "github.com/sysl-lang/sqlite3", version = "0.7.1" }
+  sqlite3 { git = "github.com/sysl-lang/sqlite3", version = "0.7.2" }
 }
 ```
 
