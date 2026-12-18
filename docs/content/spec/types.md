@@ -284,9 +284,9 @@ true
   and `toLongOption` and `toIntOption` answer `None`.
 - **Text.** A `BigDecimal` is written in plain digits, never with an exponent: `0.000001`,
   `1000000000000000000000`. Its `Debug` form is the same. Under `%f` the precision is its places,
-  rounded half to even, and with none it keeps its own; the flags `+`, space, `0` and `#` act as on a
-  `real`. Like every number it is refused under `%s`, and as one never written with an exponent it is
-  refused under `%e` and `%g`.
+  rounded half to even, and with none it keeps its own; the flags `+`, space, `0`, `#` and `,` act
+  as on a `real` (`${BigDecimal("1234567.5")}%,f` is `1,234,567.5`). Like every number it is
+  refused under `%s`, and as one never written with an exponent it is refused under `%e` and `%g`.
 - **Identities.** `BigDecimal.zero()` and `BigDecimal.one()`, at scale 0.
 
 ### Decimals meet a type that takes them

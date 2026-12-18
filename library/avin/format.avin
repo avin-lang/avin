@@ -39,9 +39,9 @@ trait Writer
 // the left, or on the right when `left`; and a `precision`, -1 for none, which a renderer that takes
 // one reads in its own terms. The rest is what an `f"…"` specifier writes: `zeroPad` for the `0`
 // flag, `plus` for `+`, `space` for a space, `alternate` for `#`, the `conversion` letter, `s`
-// when none is written, and `grouping` for `,`, which writes an integer's decimal digits in groups of
-// three separated by commas. A renderer reads the conversions its type takes and renders its own form
-// under any other.
+// when none is written, and `grouping` for `,`, which writes an integer's decimal digits, or the
+// digits before a number's point, in groups of three separated by commas. A renderer reads the
+// conversions its type takes and renders its own form under any other.
 data FormatSpec(
     width: int = 0,
     precision: int = -1,
@@ -337,18 +337,50 @@ impl Debug for real
 
 // A real under `f`, `e`, `g`, `E` or `G` is written as those conversions lay it out, its digits the
 // exact value's rounded half to even; under any other it is its shortest form, padded with spaces.
+// Under `,` the digits before the point are grouped in threes after rounding, under `%f` always and
+// under `%g` and `%G` when they write the fixed form; a form with an exponent, `nan` and `inf` are
+// written as they are without it.
 private writeReal(out: Writer, x: real, spec: FormatSpec)
   val c = spec.conversion
   if c != 'f' && c != 'e' && c != 'g' && c != 'E' && c != 'G'
     out.writeField(renderReal(x), spec)
     return
-  var flags = 0
+  var shown = 0
+  if spec.plus then shown = shown | 2
+  if spec.space then shown = shown | 4
+  if spec.alternate then shown = shown | 16
+  if spec.grouping
+    val bare = formatReal(x, c, shown, 0, spec.precision)
+    var sign = ""
+    if bare.byteLength > 0
+      val first = char(int(bare.byteAt(0)))
+      if first == '-' || first == '+' || first == ' ' then sign = bare.slice(0, 1)
+    val body = bare.sliceFrom(sign.byteLength)
+    if (body.byteLength > 0
+        && '0' <= body.byteAt(0) <= '9'
+        && !body.contains("e")
+        && !body.contains("E"))
+      out.writeField(zeroFilled(sign, groupedLead(body), spec), spec)
+      return
+  var flags = shown
   if spec.left then flags = flags | 1
-  if spec.plus then flags = flags | 2
-  if spec.space then flags = flags | 4
   if spec.zeroPad then flags = flags | 8
-  if spec.alternate then flags = flags | 16
   out.write(formatReal(x, c, flags, spec.width, spec.precision))
+
+// `body`, a number's text with no sign, with the digits it begins with, those before any point,
+// grouped as `grouped` groups them.
+private groupedLead(body: string) -> string
+  val n = body.byteLength
+  var end = 0
+  while end < n && '0' <= body.byteAt(end) <= '9'
+    end += 1
+  grouped(body.slice(0, end)) + body.sliceFrom(end)
+
+// A number's `sign` and the `body` of its digits, with zeros between them out to the width under the
+// `0` flag without `-`: the zeros are not grouped, and every comma in `body` counts in the width.
+private zeroFilled(sign: string, body: string, spec: FormatSpec) -> string
+  val pad = spec.width - sign.byteLength - body.byteLength
+  if spec.zeroPad && !spec.left && pad > 0 then sign + "0".repeat(pad) + body else sign + body
 
 impl Debug for char
   debug(out: Writer, spec: FormatSpec) = out.writeField(quoteChar(self), spec)

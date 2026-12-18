@@ -130,7 +130,17 @@ There is no `%%`.
   digits (`${5}%,.6d` is `000,005`). The zeros `0` fills a width with are not: they come before the
   grouped digits, and the commas and the sign count in the width, so the field is exactly as wide as
   asked unless the number is wider (`${1234}%0,8d` is `0001,234`, `${-1234}%0,8d` is `-001,234`).
-  Under any other conversion the flag has no effect, which is an error.
+- **Under `f`, `,` groups the digits before the point** the same way, on a `real` and on a
+  [`BigDecimal`](/spec/types/#bigdecimal): `${324960.05}%,.2f` is `324,960.05` and
+  `${1288.6}%,12.2f` is `    1,288.60`. The digits are grouped after rounding, so a carry makes its
+  group (`${999.995}%,.2f` is `1,000.00`); the digits after the point are never grouped. The other
+  flags combine with it as under `d`: the sign comes before the first group, a width and `-` pad
+  with spaces, and the zeros of `0` come after the sign, ungrouped, with the commas counting in the
+  width (`${1234.5}%0,10.1f` is `0001,234.5`). Under `g` and `G` the flag groups the fixed form and
+  leaves the form with an exponent as it is (`${123456.0}%,g` is `123,456`, `${1234567.0}%,g` is
+  `1.23457e+06`). `inf` and `nan` are never grouped, and pad with spaces under `0`. Under `e` and
+  `E`, which write one digit before the point, and under any conversion but `d`, `i`, `f`, `g` and
+  `G`, the flag has no effect, which is an error.
 - **The width** is the least number of columns of a terminal the field takes, as `displayWidth`
   counts them ([Display width](/spec/types/#display-width)), so a CJK ideograph fills two and a
   combining accent none and a column of wide text lines up: `${"日本"}%6s` is `  日本`. A value wider
@@ -299,8 +309,9 @@ writeDebugged[T: Debug](out: Writer, value: T, spec: FormatSpec)
   one that fills the field itself is not padded twice. `zeroPad`, `plus`, `space` and
   `alternate` are the flags `0`, `+`, space and `#`, `conversion` the letter of the specifier,
   `s` when none was written, and `grouping` the flag `,`, which the integers read under `d`, `i`
-  and `s`; a renderer reads the conversions its type takes and renders its own
-  form under any other. `withWidth` and `withPrecision` set a count as a specifier's hole does.
+  and `s`, and a `real` and a `BigDecimal` under `f` (and a `real` under `g` and `G`); a renderer
+  reads the conversions its type takes and renders its own form under any other. `withWidth` and
+  `withPrecision` set a count as a specifier's hole does.
   `writeField` writes a text in the field a spec describes, padded with spaces, which is how most
   `display` methods end.
 - `toString()` renders into a `StringWriter`, a writer building a string, and returns its `text`.
