@@ -17927,7 +17927,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   grouping the fraction too (no reading of a decimal fraction groups it); grouping `%g`'s exponent
   mantissa (a single digit, nothing to group, and refusing `,` under `%g` would make the flag's
   validity depend on the value).
-- Proposed (branch `net-read-alloc`): **a connection's read and write allocate nothing beyond
+- Settled on the user's delegation 2026-12-17 (branch `net-read-alloc`): **a connection's read and write allocate nothing beyond
   what they answer**. A read of a TCP, Unix or TLS connection, or of a split half, branches on
   `ReadAhead.serves(max)` and takes the bytes that have arrived with `take(max)`, rather than
   passing its receiving method to `ReadAhead.read` (which stays, for readers outside `avin.net`);
