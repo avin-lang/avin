@@ -37,6 +37,8 @@ with `--ff-only`.
 | 16 | **FreeBSD** | `x86_64-freebsd`, then `aarch64-freebsd`, by the eight items of the [FreeBSD plan](/compiler/freebsd/): the targets in machine conditions, the FreeBSD virtual machine, the compiler, runtime, corpus and platform tests on FreeBSD, FreeBSD CI in a virtual machine, and FreeBSD releases; it reuses macOS's BSD libc and kqueue and Linux's ELF toolchain and tarballs, so it comes before Windows |
 | 17 | **Windows** | `x86_64-windows`, Microsoft's C ABI, by the eighteen items of the [Windows plan](/compiler/windows/): the target, the link line, line endings, the compiler on Windows, lightweight threads over Windows fibers, the poller over an I/O completion port, time and zones, files and paths, processes and console events, sockets and TLS, C bindings, the corpus and platform tests, the editors, Windows CI, the zip with `scoop` and `winget`, and the install page |
 | 18 | **Other platforms** | The supported machines in one place, the Linux arm64 install path on small Arm machines, and WebAssembly's recommendation, as [other platforms](/compiler/other-platforms/) gives them |
+| 19 | **Contracts** | Checked at run time, with a design chapter first: preconditions and postconditions on a function's declaration (`require`, `ensure`, the returned value as `result`, `old(e)` for a value on entry); ranged and predicate types (`within lo..hi`, `where p`), whose arithmetic traps where a result leaves the range; distinct types made from another, and how they meet opaque types; invariants on classes and data types, checked after construction and every change; and type attributes on ranged types and enumerations (first, last, successor, predecessor, position, name, parsing a name, the range to loop over) |
+| 20 | **Verification** | Contracts proved rather than checked: `for all` and `for some` in a contract, loop `invariant` and `variant`, a recursive function's `variant`, pure functions, what a call may read and write, ghost values that cost nothing at run time, `avin prove` discharging the conditions through Why3 with integer overflow as one of them, and what is proved passed to the optimizer |
 
 Until stage 8, `println` in stage 1 was an `@intrinsic` over a runtime entry point, declared in Avin
 source like every other intrinsic; stage 8 replaced it with the library's `println` over `Display`.
@@ -64,6 +66,8 @@ source like every other intrinsic; stage 8 replaced it with the library's `print
 | 16 | Planned ([FreeBSD](/compiler/freebsd/), 2026-12-17): starts when stage 15 is done; items 2 to 8 wait for FreeBSD in Sysl's registry and a FreeBSD Sysl |
 | 17 | Planned ([Windows](/compiler/windows/), 2026-12-17): starts after stage 16; items 4 to 18, but 15, wait for Sysl's Windows library, toolchain and release |
 | 18 | Planned ([other platforms](/compiler/other-platforms/), 2026-12-17): the Linux arm64 install item waits for Linux item 11; WebAssembly is not a target yet |
+| 19 | Planned (2026-12-18): independent of stages 15 to 18; starts with its design chapter |
+| 20 | Planned (2026-12-18): starts when stage 19 is done; needs Why3 on the machine running `avin prove` |
 
 ### Dates and times: build plan
 
