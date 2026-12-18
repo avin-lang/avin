@@ -44,7 +44,7 @@ main()
   value. `end` and `self` have rules of their own.
 - **The words that begin a top-level declaration are keywords only there, before the name it
   declares**, and ordinary names everywhere else: `data`, `class`, `object`, `trait`, `impl`,
-  `import`, `module`, `type`, `opaque` (before `type`), `export` and `derive`, with `open` and
+  `import`, `module`, `type`, `opaque` and `distinct` (before `type`), `export` and `derive`, with `open` and
   `abstract` before `class`. A top-level line holds only declarations, so such a word followed by a
   name can mean nothing else, and none of them begins anything inside a block or a class body. So
   `val data = readFile(p)`, a field `class`, a method `object()`, a named argument `import = 1`, a
