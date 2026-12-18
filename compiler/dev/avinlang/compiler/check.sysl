@@ -11,6 +11,33 @@ struct SourceUnit
     file: SourceFile
     report: Report
 
+/** How a message numbers the lines it names. Lines `line` to `line + count - 1` of the file named
+ * `file` are what a reader typed, numbered from 1, as a REPL's input is: a message naming one of
+ * them names it as typed, and one naming any other line of that file says it is in an earlier
+ * input. Every other file's lines are named as they are. The typed lines are written `indent`
+ * columns in, and the first of them a further `first`: those columns are no part of what was typed. */
+struct ShownLines
+    file: string
+    line: usize
+    count: usize
+    indent: usize
+    first: usize
+
+/** Every file's lines named as they are. */
+whole_files() -> ShownLines = ShownLines("", 1, 0, 0, 0)
+
+/** Line `line` of the file named `file` as `shown` numbers it, `None` for a line no reader typed. */
+shown_line(shown: ShownLines, file: string, line: usize) -> Option[usize]
+    if file != shown.file then return Some(line)
+    if shown.line <= line < shown.line + shown.count then return Some(line - shown.line + 1)
+    None
+
+/** Column `col` of line `line` of the file named `file` as `shown` numbers it. */
+shown_column(shown: ShownLines, file: string, line: usize, col: usize) -> usize
+    if file != shown.file then return col
+    val skip = shown.indent + (if line == shown.line then shown.first else 0)
+    if col > skip then col - skip else 1
+
 /** A function's signature and where it was declared. */
 struct FunctionSymbol
     unit: usize
@@ -895,6 +922,8 @@ struct Checker
      * and what has been gathered: the candidates a completion would offer go here instead. */
     suggesting: bool
     suggested: Buf[Candidate]
+    /** The lines a message names as the reader numbers them: see `line_label`. */
+    lines_shown: ShownLines
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, "")
 
@@ -1365,9 +1394,10 @@ private export_problem(c: *Checker, own: string, e: Import) -> (string, Span)
  * the core library's public declarations, in that order: an inner name hides an outer one. With
  * `indexing`, the check also records where each name resolved to, in `Checked.references`. With
  * `completing`, a name written in the program as a stand-in for the one being typed, the check also
- * records what could be written there, in `Checked.completions`. */
-check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "") -> Checked
-    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map(), map(), false, buf())
+ * records what could be written there, in `Checked.completions`. `shown` says how a message numbers
+ * the lines it names. */
+check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "", shown: ShownLines = whole_files()) -> Checked
+    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map(), map(), false, buf(), shown)
     // The core library's impls for tuples are a file made for the program, after the program's own:
     // see `tuples.sysl`.
     val given = c.units.len()
@@ -15938,8 +15968,7 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
             val at = decl.clauses[u.index].span
             u.by match
                 Some(j) ->
-                    val line = c.units[unit].src.locate(decl.clauses[j].span.start).line
-                    c.note(unit, at, s"this clause is never reached: the clause on line $line already matches every argument it would${binds_hint(c, typed[j].patterns)}")
+                    c.note(unit, at, s"this clause is never reached: the clause ${on_line(c, unit, decl.clauses[j].span.start)} already matches every argument it would${binds_hint(c, typed[j].patterns)}")
                 None -> c.note(unit, at, "this clause is never reached: the clauses before it already match every argument it would")
     // A body after one with no guard is never tried.
     for clause in decl.clauses
@@ -19253,8 +19282,7 @@ private report_clashes_with_functions(c: *Checker, at: Span, before: usize, firs
         if name == "_" then continue
         for k in first..<c.body.functions.len()
             if c.symbols[c.body.functions[k]].name == name
-                val line = c.units[unit_of(c)].src.locate(c.symbols[c.body.functions[k]].decl.name_span.start).line
-                c.note(unit_of(c), at, s"`$name` is already declared as a local function in this block, on line $line")
+                c.note(unit_of(c), at, s"`$name` is already declared as a local function in this block, ${on_line(c, unit_of(c), c.symbols[c.body.functions[k]].decl.name_span.start)}")
                 break
 
 // A block's locals go out of scope at its end. A block that contains an expression which never
@@ -19554,7 +19582,7 @@ private check_givens(c: *Checker)
                         continue
                     for j in 0..<names.len()
                         if same_type(types[j], ty)
-                            c.note(cls.unit, f.span, s"`${f.name}` is a second given of type `${type_name(ty)}` in `${cls.name}`, beside `${names[j]}` (line ${c.units[cls.unit].src.locate(spans[j].start).line})")
+                            c.note(cls.unit, f.span, s"`${f.name}` is a second given of type `${type_name(ty)}` in `${cls.name}`, beside `${names[j]}` (${line_label(c, cls.unit, spans[j].start)})")
                             break
                     names.push(f.name)
                     types.push(ty)
@@ -19563,8 +19591,23 @@ private check_givens(c: *Checker)
 
 /** Where `span` of `unit` is, said from `from`: its line, and its file's name where that is another. */
 private place_of(c: *Checker, unit: usize, from: usize, span: Span) -> string
-    val line = c.units[unit].src.locate(span.start).line
-    if unit == from then s"line $line" else s"${c.units[unit].src.name}, line $line"
+    if unit == from then return line_label(c, unit, span.start)
+    s"${c.units[unit].src.name}, ${line_label(c, unit, span.start)}"
+
+/** The line of `unit` that offset `at` is on, as a message names it: `line 5`, numbered as the reader
+ * does (see `ShownLines`), or `an earlier input` for a line the reader did not just type. */
+line_label(c: *Checker, unit: usize, at: usize) -> string
+    val src = c.units[unit].src
+    shown_line(c.lines_shown, src.name, src.locate(at).line) match
+        Some(n) -> s"line $n"
+        None -> "an earlier input"
+
+/** Where offset `at` of `unit` is, after a noun: `on line 5`, or `in an earlier input`. */
+on_line(c: *Checker, unit: usize, at: usize) -> string
+    val src = c.units[unit].src
+    shown_line(c.lines_shown, src.name, src.locate(at).line) match
+        Some(n) -> s"on line $n"
+        None -> "in an earlier input"
 
 /** A contextual parameter's type, `written`: a type a given may have, naming no type parameter, of the
  * function or of an enclosing class, trait or impl, since every call resolves it the same way. */
@@ -19620,7 +19663,7 @@ private given_binding_expr(c: *Checker, e: &Expr, name: string, declared: Option
             if !local_in_block(c, g.local) then continue
             val other = c.body.locals[g.local]
             if same_type(zonk(c, other.ty), ty)
-                c.note(unit, e.span, s"`$name` is a second given of type `${type_name(ty)}` in this block, beside `${other.name}` (line ${c.units[unit].src.locate(g.span.start).line})")
+                c.note(unit, e.span, s"`$name` is a second given of type `${type_name(ty)}` in this block, beside `${other.name}` (${line_label(c, unit, g.span.start)})")
                 break
     val index = declare_local(c, e.span, name, ty, false)
     c.body.givens.push(GivenLocal(index, e.span, c.body.block_start))
@@ -28907,9 +28950,12 @@ private with_sites_named(c: *Checker, t: &Type, column: bool) -> &Type = *t matc
         val k = o - pattern_owner(0)
         if k >= c.sites.len() then return t
         val site = c.sites[k]
-        val at = c.units[site.unit].src.locate(site.span.start)
-        val place = if column then s"line ${at.line}, column ${at.col}" else s"line ${at.line}"
-        TypeVar(o, i, s"$name of `${site_variant_name(c, k)}` on $place")
+        val src = c.units[site.unit].src
+        val at = src.locate(site.span.start)
+        val place = shown_line(c.lines_shown, src.name, at.line) match
+            Some(n) -> if column then s"on line $n, column ${shown_column(c.lines_shown, src.name, at.line, at.col)}" else s"on line $n"
+            None -> "in an earlier input"
+        TypeVar(o, i, s"$name of `${site_variant_name(c, k)}` $place")
     Tuple(items) -> Tuple(all_sites_named(c, column, items))
     Function(params, result, sendable) -> Function(all_sites_named(c, column, params), with_sites_named(c, result, column), sendable)
     ByName(inner) -> ByName(with_sites_named(c, inner, column))
@@ -29817,19 +29863,18 @@ private report_unreached_clauses(c: *Checker, unit: usize, typed: Buf[TArm], ty:
                 else
                     var patterns: Buf[&TPattern] = buf()
                     patterns.push(earlier)
-                    val line = c.units[unit].src.locate(earlier.span.start).line
-                    c.note(unit, arm.pattern.span, s"this clause is never reached: the clause on line $line already matches every argument it would${binds_hint(c, patterns)}")
+                    c.note(unit, arm.pattern.span, s"this clause is never reached: the clause ${on_line(c, unit, earlier.span.start)} already matches every argument it would${binds_hint(c, patterns)}")
             None -> c.note(unit, arm.pattern.span, "this clause is never reached: the clauses before it already match every argument it would")
 
 // An earlier arm as an unreachable arm's message names it: its pattern, when that is short, and its
 // line. An `else` arm has no pattern of its own to show.
 private arm_named(c: *Checker, unit: usize, p: &TPattern) -> string
     val src = c.units[unit].src
-    val line = src.locate(p.span.start).line
+    val placed = on_line(c, unit, p.span.start)
     val text = from_utf8_unchecked(src.text(p.span))
-    if p.kind is PWildcard && text != "_" then return s"the `else` arm on line $line"
-    if text.len == 0 || text.len > 40 || text.contains("\n") then return s"the arm on line $line"
-    s"the arm `$text` on line $line"
+    if p.kind is PWildcard && text != "_" then return s"the `else` arm $placed"
+    if text.len == 0 || text.len > 40 || text.contains("\n") then return s"the arm $placed"
+    s"the arm `$text` $placed"
 
 // Where an arm that hides later ones binds a name spelled as a type or a variant is, says so: the
 // name was most likely meant as a variant that is not in scope, and binds whatever value comes.
