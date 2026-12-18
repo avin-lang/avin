@@ -974,7 +974,7 @@ private reject_all(tc: Toolchain, all: Buf[string]) -> Tally
         if compiled.diagnostics == "" then failures = failures + s"$path: compiled\n"
         // A binding's diagnostic is in the program's terms, never naming the shim's own functions.
         if compiled.diagnostics.contains("avin.shims.") || compiled.diagnostics.contains("'mirror_") then failures = failures + s"$path: a diagnostic names the shim's internals:\n${compiled.diagnostics}\n"
-        val flat = unwrapped_notes(compiled.diagnostics)
+        val flat = unwrapped(compiled.diagnostics)
         for message in want.errors
             if !flat.contains(message)
                 failures = failures + s"$path: no `$message` in:\n${compiled.diagnostics}\n"
@@ -1007,11 +1007,11 @@ private names_place(text: string) -> bool
             if digits[k] < u8('0') || digits[k] > u8('9') then return false
     true
 
-/** `rendered` with every note that the renderer wrapped joined back onto one line, so an expectation
- * states a note's text rather than its layout. A note's continuation line starts exactly under the
- * note's first word (the column after `= note: `), and the renderer broke the note at one space
- * there; any other line ends the note. */
-unwrapped_notes(rendered: string) -> string
+/** `rendered` with every headline and note that the renderer wrapped joined back onto one line, so
+ * an expectation states a message's text rather than its layout. A continuation line starts exactly
+ * under the text's first word (the column after `error: `, `warning: ` or `= note: `), and the
+ * renderer broke the text at one space there; any other line ends it. */
+unwrapped(rendered: string) -> string
     var b = str_builder()
     var under = 0usize
     var first = true
@@ -1022,7 +1022,10 @@ unwrapped_notes(rendered: string) -> string
             b.push(" ")
             b.push(text)
             continue
-        under = if text.starts_with("= note: ") then lead + "= note: ".bytes.len else 0
+        under = 0
+        if text.starts_with("= note: ") then under = lead + "= note: ".bytes.len
+        elif lead == 0 && text.starts_with("error: ") then under = "error: ".bytes.len
+        elif lead == 0 && text.starts_with("warning: ") then under = "warning: ".bytes.len
         if !first then b.push("\n")
         b.push(line)
         first = false
@@ -1179,21 +1182,21 @@ corpus_note_lines_are_not_errors()
 @test("a wrapped note is matched by its text on one line: the renderer's continuation lines join back with one space")
 corpus_wrapped_notes_join()
     val wrapped = "error: hidden\n --> a.avin:1:1\n  |\n1 | f()\n  | ^\n  |\n  = note: the prelude's `f` would take these\n          arguments, but yours hides it\n"
-    assert(unwrapped_notes(wrapped) == "error: hidden\n --> a.avin:1:1\n  |\n1 | f()\n  | ^\n  |\n  = note: the prelude's `f` would take these arguments, but yours hides it\n")
+    assert(unwrapped(wrapped) == "error: hidden\n --> a.avin:1:1\n  |\n1 | f()\n  | ^\n  |\n  = note: the prelude's `f` would take these arguments, but yours hides it\n")
     // A note that fits is left as it was, and so is everything that is no note.
     val plain = "error: x\n --> a.avin:1:1\n  |\n1 | f()\n  | ^\n  |\n  = note: short\nerror: y\n"
-    assert(unwrapped_notes(plain) == plain)
-    assert(unwrapped_notes("") == "")
+    assert(unwrapped(plain) == plain)
+    assert(unwrapped("") == "")
     // Only a line starting exactly under the note's text continues it: one further in, or one
     // further out (the next diagnostic's `-->`), does not; a blank line ends the note.
     val deeper = "  = note: a\n           b\n"
-    assert(unwrapped_notes(deeper) == deeper)
+    assert(unwrapped(deeper) == deeper)
     val next = "   = note: a\n   --> b.avin:2:1\n"
-    assert(unwrapped_notes(next) == next)
+    assert(unwrapped(next) == next)
     val blank = "  = note: a\n\n          b\n"
-    assert(unwrapped_notes(blank) == blank)
+    assert(unwrapped(blank) == blank)
     // Two notes in a row each join their own lines, under their own gutters.
-    assert(unwrapped_notes("  = note: a\n          b\n   = note: c\n           d\n") == "  = note: a b\n   = note: c d\n")
+    assert(unwrapped("  = note: a\n          b\n   = note: c\n           d\n") == "  = note: a b\n   = note: c d\n")
     // Through the harness: a long note's text, written on one `// error:` line, matches the wrapped
     // rendering, and a word the note does not hold still fails.
     val tc = repository_toolchain()
@@ -1206,6 +1209,31 @@ corpus_wrapped_notes_join()
     assert(matched.failures == "", matched.failures)
     write_text(dir + "/one.avin", s"// error: $note entirely\n" + program).unwrap()
     assert(reject_all(tc, cases_in(dir)).failed == 1)
+
+@test("a wrapped headline is matched by its text on one line: its continuation lines, under the text after `error: ` or `warning: `, join back with one space")
+corpus_wrapped_headlines_join()
+    val wrapped = "error: the clauses of `ticketPrice` do not cover every argument; add a\n       clause for the rest, such as `ticketPrice(_)`\n --> a.avin:1:1\n"
+    assert(unwrapped(wrapped) == "error: the clauses of `ticketPrice` do not cover every argument; add a clause for the rest, such as `ticketPrice(_)`\n --> a.avin:1:1\n")
+    val warned = "warning: one\n         two\n --> a.avin:1:1\n"
+    assert(unwrapped(warned) == "warning: one two\n --> a.avin:1:1\n")
+    // A headline of three lines joins whole; a line under `warning: `'s text does not continue an
+    // `error: ` headline, and an indented `error: ` is no headline.
+    assert(unwrapped("error: a\n       b\n       c\n") == "error: a b c\n")
+    val misaligned = "error: a\n         b\n"
+    assert(unwrapped(misaligned) == misaligned)
+    val indented = "  error: a\n       b\n"
+    assert(unwrapped(indented) == indented)
+    // A wrapped headline followed by a wrapped note: each joins under its own text.
+    assert(unwrapped("error: a\n       b\n --> a.avin:1:1\n  |\n  = note: c\n          d\n") == "error: a b\n --> a.avin:1:1\n  |\n  = note: c d\n")
+    // Through the harness: a long headline, written on one `// error:` line, matches the wrapped
+    // rendering, and counts as one error under `errors: exactly`.
+    val tc = repository_toolchain()
+    val dir = make_temp_dir("avin-corpus-wrapped-headline").unwrap()
+    defer _ = remove_dir_all(dir)
+    val program = "ticketPrice(age: int) -> int\nticketPrice(0) = 5\n\nmain() = println(ticketPrice(3))\n"
+    write_text(dir + "/one.avin", "// errors: exactly\n// error: the clauses of `ticketPrice` do not cover every argument; add a clause for the rest, such as `ticketPrice(_)`\n" + program).unwrap()
+    val matched = reject_all(tc, cases_in(dir))
+    assert(matched.failures == "", matched.failures)
 
 @test("a thread's body reaches a program's method that reads module state only where its code may call it, through generic code at its type arguments and through the classes a receiver may have")
 corpus_thread_reach()

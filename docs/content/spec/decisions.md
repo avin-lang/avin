@@ -17785,6 +17785,25 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   while a split code span could no longer be copied. ALTERNATIVES: no wrap (lines of 100 to 200
   columns under the hidden-function and derive errors); wrapping at the terminal's width (output
   that differs between a terminal, a pipe and a test).
+- Proposed 2026-12-18 (branch `error-wrap`, with `parsing` branch `error-wrap`; asked for by the
+  course, whose page holds 76 columns of code): **a diagnostic's headline wraps as its note does.**
+  An `error: ` or `warning: ` line longer than 76 columns breaks at spaces, never inside a
+  backtick-quoted code span, each continuation line indented under the text after `error: ` (7
+  columns) or `warning: ` (9); a word or span wider than the room stands whole on its own line,
+  and a headline that fits is copied byte for byte. It is the note's wrapper, `wrap_text` in
+  `parsing`'s `diag.sysl`, called with the headline's indent, so the two cannot drift apart.
+  `Diagnostic.headline()` gives the wrapped headline alone, for a report with no place to quote:
+  the REPL's "(in an earlier input, which this one breaks)" uses it. The test harnesses (the reject
+  corpus, the hidden-function tests) join a headline's continuation lines back before matching, as
+  they do a note's, so an expectation states a message's text, not its layout; `errors_in` still
+  counts each `error: ` line as one error. Messages are not shortened to dodge the wrap. Spec
+  chapters that quote a message on one line in a `text` fence quote its text, not its layout, and
+  are left so. WHY: the course's long headlines (the `if` that agrees on no type, uncovered clauses
+  and `match`es, an arm never reached, a call with `()` that takes no parameter list) ran to 98–133
+  columns. ALTERNATIVES: shortening every long message (loses the fix it names); wrapping at the
+  terminal's width (output that differs between a terminal, a pipe and a test); leaving the
+  headline whole because it is "read on its own in a list" (a list of 130-column lines fits no
+  page either).
 - Settled on the user's delegation 2026-12-17 (branch `option-handle`; asked for by forgeide's file
   dialogs, sdl3's `ask_open_file(callback, window: Option[&Window], …)`): **an `Option` of a Sysl
   handle goes into Sysl as a binding's parameter** (a handle's method's included), as an `Option`

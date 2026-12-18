@@ -35,11 +35,14 @@ private shown(message: string, line: usize, column: usize, text: string, carets:
     for i in 1..<column do under = under + " "
     s"error: $message\n$pad--> test.avin:$line:$column\n$pad |\n$number | $text\n$pad | $under$carets\n"
 
+// A block states where an error is and what its message says; the renderer wraps a headline or a
+// note wider than 76 columns (pinned by the tests of wrapping below), so a block is matched against
+// the rendering with each wrapped message joined back onto one line.
 private assert_one(rendered: string, block: string)
-    if errors_in(rendered) != 1 || !rendered.contains(block) then panic(s"expected exactly\n$block\ngot\n$rendered")
+    if errors_in(rendered) != 1 || !unwrapped(rendered).contains(block) then panic(s"expected exactly\n$block\ngot\n$rendered")
 
 private assert_has(rendered: string, count: usize, block: string)
-    if errors_in(rendered) != count || !rendered.contains(block) then panic(s"expected $count errors with\n$block\ngot\n$rendered")
+    if errors_in(rendered) != count || !unwrapped(rendered).contains(block) then panic(s"expected $count errors with\n$block\ngot\n$rendered")
 
 // ---- one parse mistake, one error ----
 
@@ -120,20 +123,20 @@ later_statements_still_reported()
     assert_has(rendered, 4, shown("write a map as `{\"a\": 1}`: a key and its value are joined by `:` inside braces, not by `->`", 2, 21, "    val m = Map(\"a\" -> 1)", "^^"))
     assert(rendered.contains(shown("expected a new line between block items", 3, 15, "    val a = 1 2 3", "^")))
     assert(rendered.contains(shown("expected `)`", 4, 12, "    show(1 2)", "^ found `2`")))
-    assert(rendered.contains(shown("`->` does not pair two values: write a pair as `(a, b)`, and a map as `{\"a\": 1}`", 5, 15, "    println(2 -> 3)", "^^")))
+    assert(unwrapped(rendered).contains(shown("`->` does not pair two values: write a pair as `(a, b)`, and a map as `{\"a\": 1}`", 5, 15, "    println(2 -> 3)", "^^")))
 
 @test("an argument list read on after its mistake reports a separate one later on the same line")
 same_line_after_argument_list()
     val rendered = parsed_diagnostics("main()\n    val n = f(1 -> 2) + g(3 -> 4)\n")
     assert_has(rendered, 2, shown("`->` does not pair two values: write a pair as `(a, b)`, and a map as `{\"a\": 1}`", 2, 17, "    val n = f(1 -> 2) + g(3 -> 4)", "^^"))
-    assert(rendered.contains(shown("`->` does not pair two values: write a pair as `(a, b)`, and a map as `{\"a\": 1}`", 2, 29, "    val n = f(1 -> 2) + g(3 -> 4)", "^^")))
+    assert(unwrapped(rendered).contains(shown("`->` does not pair two values: write a pair as `(a, b)`, and a map as `{\"a\": 1}`", 2, 29, "    val n = f(1 -> 2) + g(3 -> 4)", "^^")))
 
 @test("a mistake in a nested block, in a later declaration and in a class member are each reported")
 mistakes_in_nested_blocks_and_declarations()
     val src = "main()\n    if true\n        val y = 1 2\n    val m = Map(1 -> 2)\nclass C()\n    val a = 1 2\nf() -> int = g(1 2)\n"
     val rendered = parsed_diagnostics(src)
     assert_has(rendered, 4, shown("expected a new line between block items", 3, 19, "        val y = 1 2", "^"))
-    assert(rendered.contains(shown("write a map as `{\"a\": 1}`: a key and its value are joined by `:` inside braces, not by `->`", 4, 19, "    val m = Map(1 -> 2)", "^^")))
+    assert(unwrapped(rendered).contains(shown("write a map as `{\"a\": 1}`: a key and its value are joined by `:` inside braces, not by `->`", 4, 19, "    val m = Map(1 -> 2)", "^^")))
     assert(rendered.contains(shown("expected a new line between class members", 6, 15, "    val a = 1 2", "^")))
     assert(rendered.contains(shown("expected `)`", 7, 18, "f() -> int = g(1 2)", "^ found `2`")))
 
@@ -241,7 +244,7 @@ type_argument_bound_by_failed_argument()
 type_argument_disagreement_still_reported()
     val rendered = checked_diagnostics("same[T](a: T, b: T) -> bool = true\nmain()\n  println(same(Some(1), Some(\"a\")))\n")
     assert(errors_in(rendered) == 1)
-    assert(rendered.contains("expected Option[string] for `a`, the first argument of `same`, found Option[int]; a type argument is never inferred as a union"))
+    assert(unwrapped(rendered).contains("expected Option[string] for `a`, the first argument of `same`, found Option[int]; a type argument is never inferred as a union"))
 
 // ---- a call where a declaration belongs ----
 
@@ -346,6 +349,61 @@ long_note_is_wrapped()
     assert_eq(rendered, "error: `assertEq` takes 3 arguments, not 2\n --> test.avin:3:10\n  |\n3 | main() = assertEq(1, 1)\n  |          ^^^^^^^^^^^^^^\n  |\n  = note: the prelude's `assertEq[T](actual: T, expected: T)` would take\n          these arguments, but this module's own `assertEq` hides it: a\n          module's functions of a name hide the prelude's of that name,\n          whatever their parameter types; rename yours, or `import avin` and\n          call it as `avin.assertEq`\n")
     assert_fits(rendered, 76)
 
+/** That `rendered` is one error whose headline is `message`, wrapped to fit 76 columns: every
+ * continuation line sits under the text after `error: `, and no line holds half a code span. */
+private assert_headline_wrapped(rendered: string, message: string)
+    assert_fits(rendered, 76)
+    assert(rendered.starts_with("error: "), rendered)
+    assert(s"error: $message".bytes.len > 76, s"the message fits on one line: $message")
+    assert(unwrapped(rendered).starts_with(s"error: $message\n"), rendered)
+    val lines = rendered.split("\n")
+    var i = 0usize
+    loop
+        var ticks = 0
+        for c in lines[i].bytes
+            if c == u8('`') then ticks += 1
+        assert(ticks % 2 == 0, s"a code span is split on the headline's line ${i + 1}:\n$rendered")
+        i += 1
+        if !lines[i].starts_with("       ") then break
+    assert(i > 1, s"the headline was not wrapped:\n$rendered")
+    assert(lines[i].starts_with(" --> ") || lines[i].starts_with("  --> "), rendered)
+
+@test("an error's headline longer than 76 columns is wrapped at spaces, under the text after `error: `")
+long_headline_is_wrapped()
+    val rendered = checked_diagnostics("main()\n  val b = true\n  val x = if b then 1 else \"a\"\n  println(x)\n")
+    assert(rendered.starts_with("error: the branches of this `if` agree on no type: `int` and `string`; to\n       keep either, declare the type it yields, such as `int | string`\n --> test.avin:3:11\n"), rendered)
+    assert_fits(rendered, 76)
+
+@test("every headline the course met over the page's 76 columns is wrapped to fit, its code spans whole")
+course_headlines_are_wrapped()
+    assert_headline_wrapped(checked_diagnostics("main()\n  val b = true\n  val x = if b then 1 else \"a\"\n  println(x)\n"),
+        "the branches of this `if` agree on no type: `int` and `string`; to keep either, declare the type it yields, such as `int | string`")
+    assert_headline_wrapped(checked_diagnostics("ticketPrice(age: int) -> int\nticketPrice(0) = 5\n\nmain() = println(ticketPrice(3))\n"),
+        "the clauses of `ticketPrice` do not cover every argument; add a clause for the rest, such as `ticketPrice(_)`")
+    assert_headline_wrapped(checked_diagnostics("name(n: int) -> string = n match\n  1 -> \"one\"\n\nmain() = println(name(1))\n"),
+        "this `match` does not cover every int value, such as `0`; add an arm for it, or `_` for the rest")
+    assert_headline_wrapped(checked_diagnostics("pair(x: int, y: int) -> int = (x, y) match\n  (x, y) -> x\n  (1, 2) -> 0\n\nmain() = println(pair(1, 2))\n"),
+        "this arm is never reached: the arm `(x, y)` on line 2 already matches every value it would")
+    assert_headline_wrapped(checked_diagnostics("main()\n  val g = \"12\".toIntOption\n  println(1)\n"),
+        "`toIntOption` is called with `()`: write `.toIntOption()`, or a lambda calling it for a function value")
+    assert_headline_wrapped(checked_diagnostics("main() = println(\"ab\".toUpper())\n"),
+        "`toUpper` takes no parameter list, so it is called without parentheses: write `toUpper`, not `toUpper()`")
+
+@test("a headline of 76 columns or fewer is left on one line, byte for byte")
+short_headline_is_unchanged()
+    // `error: ` and the message make 74 columns.
+    val rendered = parsed_diagnostics("println(0)\n\nmain() = println(1)\n")
+    assert(rendered.starts_with("error: a call cannot stand at the top level, which holds only declarations\n --> test.avin:1:1\n"), rendered)
+    assert_fits(rendered, 76)
+
+@test("a code span in a headline is never split at a space it holds")
+headline_span_stays_whole()
+    // `int | string` holds spaces and stays whole; the line breaks only between words.
+    val rendered = checked_diagnostics("main()\n  val b = true\n  val x = if b then 1 else \"a\"\n  println(x)\n")
+    assert(rendered.contains("such as `int | string`\n"), rendered)
+    val clauses = checked_diagnostics("ticketPrice(age: int) -> int\nticketPrice(0) = 5\n\nmain() = println(ticketPrice(3))\n")
+    assert(clauses.starts_with("error: the clauses of `ticketPrice` do not cover every argument; add a\n       clause for the rest, such as `ticketPrice(_)`\n"), clauses)
+
 @test("each kind of literal left unclosed is named, at its opening")
 unterminated_literal_kinds()
     assert_eq(parsed_diagnostics("main()\n  val b = s\"total: $b\n"), shown_noted("unterminated interpolated string literal", 2, 11, "  val b = s\"total: $b", "^^", string_note()))
@@ -405,7 +463,7 @@ unterminated_string_at_top_level()
 
 @test("a character literal holding more than one character is one error over the whole literal")
 character_literal_too_long()
-    assert_eq(parsed_diagnostics("main()\n  val c = 'ab'\n  println(c)\n"), shown("a character literal holds one character; text of any length is a string, written between `\"`", 2, 11, "  val c = 'ab'", "^^^^"))
+    assert_eq(unwrapped(parsed_diagnostics("main()\n  val c = 'ab'\n  println(c)\n")), shown("a character literal holds one character; text of any length is a string, written between `\"`", 2, 11, "  val c = 'ab'", "^^^^"))
 
 @test("text blocks, strings with escaped quotes and holes over lines are unaffected")
 closed_literals_unaffected()
@@ -454,7 +512,7 @@ compound_plus_string()
 minus_and_times_number_and_string()
     assert_eq(checked_diagnostics("main()\n  println(5 - \" apples\")\n"), shown("`-` needs two numbers of one type, not int and string", 2, 11, "  println(5 - \" apples\")", "^^^^^^^^^^^^^"))
     assert_eq(checked_diagnostics("main()\n  println(\"apples\" - 5)\n"), shown("`-` needs two numbers of one type, not string and int", 2, 11, "  println(\"apples\" - 5)", "^^^^^^^^^^^^"))
-    assert_eq(checked_diagnostics("main()\n  println(5 * \" apples\")\n"), shown("`*` needs two numbers of one type, not int and string; a string is repeated by `repeat`, as in `text.repeat(n)`", 2, 11, "  println(5 * \" apples\")", "^^^^^^^^^^^^^"))
+    assert_eq(unwrapped(checked_diagnostics("main()\n  println(5 * \" apples\")\n")), shown("`*` needs two numbers of one type, not int and string; a string is repeated by `repeat`, as in `text.repeat(n)`", 2, 11, "  println(5 * \" apples\")", "^^^^^^^^^^^^^"))
 
 // ---- did you mean ----
 
