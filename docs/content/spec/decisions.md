@@ -16280,6 +16280,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (evaluates the string on every passing row). `assert(condition, message)` keeps its own
   `assertion failed: message` wording, and `assertEq` is the only comparison assertion in the
   library, so there are no siblings to extend.
+- Proposed 2026-12-18 (branch `train-0076`; [overloading](/spec/declarations/#default-and-named-arguments)).
+  **An overloaded call types an argument that takes its type from the others, an expression of
+  number literals alone (`1_000_000_000_000 + 1`, `-9223372036854775807 - 1`, `if c then 1 else 0`)
+  or a variant name two data types share (`MoveTo(1.0, 2.0)`), after the arguments that decide it,
+  exactly as a call to one function does.** Choosing among candidates, such an argument is set aside
+  as a bare literal is, tried against each candidate's parameter once the other arguments have
+  decided it (a decimal expression first), and checked for good against the chosen one's. Before,
+  the chooser checked it by itself, as an `int` or an ambiguous name, so `assertEq(big(1),
+  1_000_000_000_000 + 1)` broke the moment `assertEq` gained its message overload. WHY: adding an
+  overload must not change how the existing calls type. ALTERNATIVES: keeping `assertEq` a single
+  function with a default message (hides a chooser bug every user overload set still meets).
 - Settled on the user's delegation 2026-12-18 (branch `bigdecimal-literal-ctor`; [BigDecimal](/spec/types/#bigdecimal),
   [overloading](/spec/declarations/#default-and-named-arguments)): **a number literal passed to an overloaded
   function reaches a type that takes it only where no candidate takes it as a built-in number.**
