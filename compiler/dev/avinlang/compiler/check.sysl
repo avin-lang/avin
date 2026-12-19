@@ -940,6 +940,15 @@ struct Checker
     contract_olds: Buf[TOld] = buf()
     /** The function whose contract is being checked, which owns the locals of its `old`s. */
     contract_owner: usize = 0
+    /** The declarations each method overrides or implements, by symbol, whose contracts it takes
+     * (`inherit_defaults` records them). */
+    contract_bases: Map[usize, Buf[usize]] = map()
+    /** The parameter names an inherited clause is checked by: the declaring function's, which read
+     * the inheriting function's parameters at the same positions. */
+    contract_names: Option[Buf[string]] = None
+    /** The function whose declaration holds the clause being checked: the contract's owner, or the
+     * declaration an inherited clause was written in. */
+    contract_source: usize = 0
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, "")
 
@@ -6276,9 +6285,11 @@ private param_name(p: Param) -> string = p.pattern.kind match
     Name(n) -> n
     _ -> "_"
 
-// Method `m`, which overrides or implements `base`, takes `base`'s defaults. Overriding two methods
-// that bring different defaults leaves the arguments it may omit unclear, so it is an error.
+// Method `m`, which overrides or implements `base`, takes `base`'s defaults and its contract
+// (`check_contract`). Overriding two methods that bring different defaults leaves the arguments it
+// may omit unclear, so it is an error.
 private inherit_defaults(c: *Checker, m: usize, base: usize)
+    record_contract_base(c, m, base)
     val from = c.symbols[base].defaults
     val own = c.symbols[m].defaults
     if from.len() != own.len() then return
@@ -6298,6 +6309,60 @@ private inherit_defaults(c: *Checker, m: usize, base: usize)
     for d in from
         copied.push(d)
     c.symbols[m].defaults = copied
+
+/** Records that method `m` overrides or implements `base`, so it takes `base`'s contract. */
+private record_contract_base(c: *Checker, m: usize, base: usize)
+    if m == base then return
+    var bases: Buf[usize] = buf()
+    if c.contract_bases.get(m) is Some(known)
+        for b in known
+            if b == base then return
+            bases.push(b)
+    bases.push(base)
+    c.contract_bases.put(m, bases)
+
+/** The declarations method `m` overrides or implements, directly. */
+private contract_bases_of(c: *Checker, m: usize) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    if c.contract_bases.get(m) is Some(known)
+        for b in known
+            out.push(b)
+    out
+
+/** Whether function `f` writes a `require` clause of its own. */
+private writes_requires(c: *Checker, f: usize) -> bool
+    for clause in c.symbols[f].decl.contract
+        if !clause.guarantee then return true
+    false
+
+/** The declaration whose preconditions function `f` has, `f` itself or one it overrides or
+ * implements, at any depth: the first found that writes `require` clauses. */
+private precondition_source(c: *Checker, f: usize, depth: usize) -> Option[usize]
+    if writes_requires(c, f) then return Some(f)
+    if depth > 64 then return None
+    for b in contract_bases_of(c, f)
+        if precondition_source(c, b, depth + 1) is Some(s) then return Some(s)
+    None
+
+/** Every declaration whose `ensure` clauses function `f` inherits, the furthest first, each once. */
+private guarantee_sources(c: *Checker, f: usize, out: *Buf[usize], depth: usize)
+    if depth > 64 then return
+    for b in contract_bases_of(c, f)
+        guarantee_sources(c, b, out, depth + 1)
+        var seen = false
+        for s in out
+            if s == b then seen = true
+        if !seen then out.push(b)
+
+/** The type that declares member `f`, by name. */
+private owner_label(c: *Checker, f: usize) -> string = c.symbols[f].owner_class match
+    Some(k) -> c.classes[k].name
+    None -> c.symbols[f].decl.name
+
+/** A member as its declaring type names it: `Shape.scale`. */
+private member_label(c: *Checker, f: usize) -> string = c.symbols[f].owner_class match
+    Some(k) -> s"${c.classes[k].name}.${c.symbols[f].decl.name}"
+    None -> c.symbols[f].decl.name
 
 // A method a type inherits, from its superclass or as a trait's default body, that also implements
 // another trait's method keeps its own defaults, so a call omits the same arguments whichever type
@@ -16041,13 +16106,52 @@ const ContractOldOperand: u8 = 3
 // body's type when the result is inferred. Each condition is a `bool` contract expression over what
 // the body could read on entry; in a postcondition `result` is a local of the function, which each
 // way out stores the returned value in, and each `old(e)` a local holding `e` from entry.
+//
+// A method that overrides or implements other declarations takes their contracts: the preconditions
+// of the one declaration that has any, which it may not add to, then every postcondition they have,
+// the furthest first, and then its own. An inherited clause is checked where it was written, by the
+// names its declaration gave the parameters, against the inheriting method's parameters.
 private check_contract(c: *Checker, id: usize)
     val decl = c.symbols[id].decl
-    if decl.contract.len() == 0 then return
+    val bases = contract_bases_of(c, id)
+    if decl.contract.len() == 0 && bases.len() == 0 then return
     val unit = c.symbols[id].unit
+    // The clauses in the order they are checked: the declaration each was written in, and its index
+    // among that declaration's clauses.
+    var from: Buf[usize] = buf()
+    var at: Buf[usize] = buf()
+    if bases.len() > 0
+        var sources: Buf[usize] = buf()
+        for b in bases
+            if precondition_source(c, b, 0) is Some(s)
+                if !contains_id(sources, s) then sources.push(s)
+        if sources.len() > 1
+            c.note(unit, decl.name_span, s"`${decl.name}` takes preconditions from both `${owner_label(c, sources[0])}` and `${owner_label(c, sources[1])}`; a member takes them from one declaration at most")
+        elif sources.len() == 1
+            val s = sources[0]
+            for i in 0..<c.symbols[s].decl.contract.len()
+                if !c.symbols[s].decl.contract[i].guarantee
+                    from.push(s)
+                    at.push(i)
+        for clause in decl.contract
+            if !clause.guarantee
+                val named = if sources.len() > 0 then sources[0] else bases[0]
+                c.note(unit, clause.span, s"an override takes the preconditions of the member it overrides, `${member_label(c, named)}`, and declares none")
+        var guaranteeing: Buf[usize] = buf()
+        guarantee_sources(c, id, &guaranteeing, 0)
+        for s in guaranteeing
+            for i in 0..<c.symbols[s].decl.contract.len()
+                if c.symbols[s].decl.contract[i].guarantee
+                    from.push(s)
+                    at.push(i)
+    for i in 0..<decl.contract.len()
+        if decl.contract[i].guarantee || bases.len() == 0
+            from.push(id)
+            at.push(i)
+    if from.len() == 0 then return
     var guarantees = false
-    for clause in decl.contract
-        if clause.guarantee then guarantees = true
+    for k in 0..<from.len()
+        if c.symbols[from[k]].decl.contract[at[k]].guarantee then guarantees = true
     if guarantees
         for p in decl.params
             if p.pattern.kind is Name("result")
@@ -16061,9 +16165,25 @@ private check_contract(c: *Checker, id: usize)
     var result_local: Option[usize] = None
     var requires: Buf[TCondition] = buf()
     var ensures: Buf[TCondition] = buf()
-    for clause in decl.contract
+    val outer_names = c.contract_names
+    val outer_unit = c.unit_override
+    val outer_source = c.contract_source
+    for k in 0..<from.len()
+        val source = from[k]
+        val clause = c.symbols[source].decl.contract[at[k]]
+        val inherited = source != id
+        c.contract_source = source
+        val clause_unit = c.symbols[source].unit
+        // An inherited clause was checked, and its mistakes reported, where it was written; here it
+        // is only read again against this method's parameters.
+        val muted_before = c.muted_notes
+        if inherited
+            if c.symbols[source].param_names.len() != c.symbols[id].param_names.len() then continue
+            c.contract_names = Some(c.symbols[source].param_names)
+            c.unit_override = Some(clause_unit)
+            c.muted += 1
         val form = if clause.guarantee then "an `ensure` clause" else "a `require` clause"
-        refuse_effects(c, unit, clause.condition, form)
+        refuse_effects(c, clause_unit, clause.condition, form)
         if clause.guarantee && result_local is None
             val x = c.body.locals.len()
             c.body.locals.push(TLocal("result", c.symbols[id].result.unwrap_or(ErrorType), false, id))
@@ -16072,15 +16192,25 @@ private check_contract(c: *Checker, id: usize)
         c.contract_mode = if clause.guarantee then ContractEnsure else ContractRequire
         val condition = check_expr(c, clause.condition, Some(Bool))
         if !fits(c, condition.ty, Bool)
-            c.note(unit, clause.condition.span, s"expected bool for the condition of this `${if clause.guarantee then "ensure" else "require"}` clause, found ${type_name(condition.ty)}")
+            c.note(clause_unit, clause.condition.span, s"expected bool for the condition of this `${if clause.guarantee then "ensure" else "require"}` clause, found ${type_name(condition.ty)}")
         var message: Option[&TExpr] = None
         if clause.message is Some(m)
-            refuse_effects(c, unit, m, form)
+            refuse_effects(c, clause_unit, m, form)
             val typed = check_expr(c, m, Some(Str))
-            if !fits(c, typed.ty, Str) then c.note(unit, m.span, s"the message of a contract clause is a string, not ${type_name(typed.ty)}")
+            if !fits(c, typed.ty, Str) then c.note(clause_unit, m.span, s"the message of a contract clause is a string, not ${type_name(typed.ty)}")
             message = Some(typed)
-        val checked = TCondition(clause.span, unit, condition, message, clause.text)
+        if inherited
+            c.muted -= 1
+            c.contract_names = outer_names
+            c.unit_override = outer_unit
+            // What the clause reads, the method may not reach: a private member of another class, or
+            // a name its own module hides.
+            if c.muted_notes > muted_before
+                c.note(unit, decl.name_span, s"`${decl.name}` takes the clause `${clause.text}` of `${member_label(c, source)}`, which does not read the same from here; a clause a member is overridden under reads only what every implementation can reach")
+                continue
+        val checked = TCondition(clause.span, clause_unit, condition, message, clause.text, source)
         if clause.guarantee then ensures.push(checked) else requires.push(checked)
+    c.contract_source = outer_source
     c.body.visible.truncate(mark)
     c.contracts.put(id, TContract(requires, c.contract_olds, ensures, result_local))
     c.contract_mode = outer_mode
@@ -16097,11 +16227,12 @@ private old_expr(c: *Checker, at: Span, operand: &Expr) -> &TExpr
     c.contract_mode = ContractOldOperand
     val value = check_expr(c, operand, None)
     c.contract_mode = ContractEnsure
-    warn_mutable_old(c, unit, at, operand, value.ty)
+    // An inherited clause is read again muted, and was warned of where it was written.
+    if c.muted == 0 then warn_mutable_old(c, unit, at, operand, value.ty)
     val x = c.body.locals.len()
     // The local is the function's, which fills it on entry, even where the `old` is inside a lambda.
     c.body.locals.push(TLocal(s"old ${c.contract_olds.len()}", value.ty, false, c.contract_owner))
-    c.contract_olds.push(TOld(x, value))
+    c.contract_olds.push(TOld(x, value, unit, c.contract_source))
     // A lambda in the clause captures it.
     if c.contract_owner != c.current then c.body.uses.push(CaptureUse(c.current, x, false))
     TExpr(at, value.ty, Local(x))
@@ -17723,6 +17854,11 @@ private function_hides(c: *Checker, name: string, at: usize) -> bool
 param_index(c: *Checker, name: string) -> Option[usize]
     if local_function(c, name) is Some(_) then return None
     val symbol = c.symbols[c.body.root]
+    // An inherited contract clause names the parameters as the declaration it was written in does.
+    if c.contract_names is Some(names)
+        for i in 0..<names.len()
+            if names[i] == name then return Some(i)
+        return None
     if symbol.constructor
         // A superclass's arguments read the parameters themselves; an initializer's object is not
         // one of them.
