@@ -2,15 +2,20 @@ module dev.avinlang.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_unchecked
 
 /** A body is either one expression on the same line or an indented block. In a block, a line that
  * starts a local function declaration declares one. */
 parse_body(p: *Parser, discard: bool) -> &Expr
+    val owner = p.block_owner
+    p.block_owner = BlockOfOther
     if !p.accept_kind(Indent) then return expression(p, 0)
     // A block whose lines are a lambda's clauses is that lambda.
     if clause_block_ahead(p) then return clause_lambda(p)
     val start = p.toks.here()
     var items: Buf[&Expr] = buf()
+    // A function's contract is the run of clauses its block opens with.
+    var heading = owner == BlockOfFunction
     // A block starts a new line context: commas inside it make tuples again.
     val outer = p.in_list
     p.in_list = false
@@ -23,7 +28,21 @@ parse_body(p: *Parser, discard: bool) -> &Expr
         if p.accept_kind(Newline) then continue
         val position = p.toks.position
         val reported = p.report.len()
-        if p.at("@")
+        val keyword = contract_keyword_ahead(p)
+        val clauses_before = p.contract.len()
+        if keyword != ""
+            val clause = parse_contract_clause(p, keyword == "ensure")
+            if heading then p.contract.push(clause)
+            elif owner == BlockOfLambda && items.len() == 0 then p.report.add(error(clause.span, "a lambda takes no contract: declare a local function and pass it"))
+            elif keyword == "ensure" then p.report.add(error(clause.span, "an `ensure` clause stands at the head of the body, before any statement"))
+            else p.report.add(error(clause.span, "a `require` clause stands at the head of the body, before any statement; to check here, call `require(…)`"))
+        elif heading && p.at("require") && p.ahead(1) == "("
+            // The prelude's `require(…)` written at the head of a body is the precondition clause.
+            val item = line_statement(p)
+            require_call_clause(p, item) match
+                Some(clause) -> p.contract.push(clause)
+                None -> items.push(item)
+        elif p.at("@")
             // `@tailrec` is the one annotation a local function takes.
             val annotations = parse_annotations(p, false)
             for a in annotations
@@ -52,6 +71,7 @@ parse_body(p: *Parser, discard: bool) -> &Expr
             p.report.add(error(declaration.name_span, s"a local function declared without a parameter list is written with `def`, as in `def ${declaration.name} -> body`, and runs again at every read; for a value computed once, write `val ${declaration.name} = value`; or give it a parameter list, `${declaration.name}() -> body`"))
             items.push(Expr(declaration.span, Invalid))
         else items.push(line_statement(p))
+        if p.contract.len() == clauses_before then heading = false
         if p.at(",") && closes_bracket_ahead(p)
             // The line closes a bracket opened before the block, so the comma ends the line, the
             // block and the item it stands in; the block's Dedent comes before the closing bracket.
@@ -68,8 +88,79 @@ parse_body(p: *Parser, discard: bool) -> &Expr
     p.in_list = outer
     p.in_header = header
     p.open_lines = lines
-    if items.len() == 0 then p.report.add(error(start, "expected a nonempty block"))
+    // A block of only clauses is a bodiless declaration's contract, which its parser takes as such.
+    if items.len() == 0 && !(owner == BlockOfFunction && p.contract.len() > 0) then p.report.add(error(start, "expected a nonempty block"))
     Expr(start.to(p.ended()), Block(items, discard))
+
+/** A lambda's body, whose head takes no contract clause. */
+lambda_body(p: *Parser) -> &Expr
+    p.block_owner = BlockOfLambda
+    parse_body(p, false)
+
+/** What an indented block opens, which decides what its head may hold. */
+const BlockOfOther: u8 = 0
+const BlockOfFunction: u8 = 1
+const BlockOfLambda: u8 = 2
+
+/** `require` or `ensure` when the parser is at the start of a contract clause: the word, then on the
+ * same line after a space a token that begins an expression. Anywhere else the words are ordinary
+ * names, so a call `require(x)`, a field `ensure` or an assignment `require = 1` read as they always
+ * do. Off a function's head, a clause-shaped line is still read as one, to report where it stands. */
+contract_keyword_ahead(p: *Parser) -> string
+    val word = p.ahead(0)
+    if word != "require" && word != "ensure" then return ""
+    if !p.at_kind(Word) || p.toks.position + 1 >= p.toks.items.len() then return ""
+    val here = p.toks.items[p.toks.position]
+    val next = p.toks.items[p.toks.position + 1]
+    if next.span.start <= here.span.end then return ""
+    val text = p.spelling(next)
+    val begins = next.value match
+        Word -> !(text == "match" || text == "is" || text == "as" || text == "then" || text == "else" || text == "do" || text == "in" || text == "with")
+        Number -> true
+        RealNumber -> true
+        Quoted -> true
+        Interpolated -> true
+        CharQuoted -> true
+        _ -> text == "(" || text == "!" || text == "["
+    if begins then word else ""
+
+/** Reads one contract clause: the keyword, the condition, and the message after a comma. */
+parse_contract_clause(p: *Parser, guarantee: bool) -> ContractClause
+    val start = p.toks.here()
+    p.toks.advance()
+    // A comma ends the condition rather than making a tuple of it.
+    val outer = p.in_list
+    p.in_list = true
+    val condition = expression(p, 0)
+    var message: Option[&Expr] = None
+    if p.accept(",") then message = Some(expression(p, 0))
+    p.in_list = outer
+    ContractClause(start.to(p.ended()), guarantee, condition, message, condition_text(p, condition.span))
+
+/** The clause a head-of-body call of the prelude's `require` is: `require(c)` or `require(c, m)`,
+ * with positional arguments; any other call is left as the statement it is. */
+private require_call_clause(p: *Parser, item: &Expr) -> Option[ContractClause] = item.kind match
+    Call(callee, args) ->
+        if !(callee.kind is Name("require")) || args.len() < 1 || args.len() > 2 then return None
+        for a in args
+            if a.name is Some(_) then return None
+        val message: Option[&Expr] = if args.len() == 2 then Some(args[1].value) else None
+        Some(ContractClause(item.span, false, args[0].value, message, condition_text(p, args[0].value.span)))
+    _ -> None
+
+/** The source text at `span` with each run of white space made one space. */
+private condition_text(p: *Parser, span: Span) -> string
+    val bytes = p.src.text(span)
+    var out: Buf[u8] = buf()
+    var space = false
+    for b in bytes
+        if b == u8(' ') || b == u8('\n') || b == u8('\t') || b == u8('\r')
+            space = true
+            continue
+        if space && out.len() > 0 then out.push(u8(' '))
+        space = false
+        out.push(b)
+    from_utf8_unchecked(out.view())
 
 /** Whether the comma the parser is at stands on the line that ends its block at a closing bracket
  * opened before the block: `spawn(() ->` … `a + f(n), 67108864)`. The items after the comma are the

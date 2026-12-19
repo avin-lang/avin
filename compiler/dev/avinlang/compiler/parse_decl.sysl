@@ -1044,7 +1044,7 @@ private parse_declared_function(p: *Parser, annotations: Buf[Annotation], define
     if defined && p.at("(") && clause_shaped(p)
         p.report.add(error(start.to(p.ended()), s"`def` begins a function's signature, and its clauses are written without it, as in `$name(parameters) = body`"))
         skip_to_next_declaration(p)
-        return Function(annotations, start.to(p.ended()), name_span, name, type_params, buf(), None, None, buf(), false)
+        return Function(annotations, start.to(p.ended()), name_span, name, type_params, buf(), None, None, buf(), false, buf())
     if parameterless && type_params.len() > 0
         p.report.add(error(name_span, s"`$name` has no parameter list, so it takes no type parameters: a call `$name[T]` would read as indexing its result; give it a parameter list, as in `$name[T]() -> body`"))
     val params = if parameterless then buf() else parse_params(p, true)
@@ -1067,14 +1067,22 @@ private parse_declared_function(p: *Parser, annotations: Buf[Annotation], define
     val indented = p.at_kind(Indent)
     var clauses: Buf[Clause] = buf()
     var end = p.ended()
+    val outer_contract = p.contract
+    p.contract = buf()
+    var contract_only = false
     if equals || indented
         // An indented body after a header with neither `=` nor a result type is a procedure body:
-        // its last value is discarded and the function yields unit.
-        val b = result_body(p, parse_line_body(p, !equals && result is None), scoped)
-        body = Some(b)
-        end = b.span
+        // its last value is discarded and the function yields unit. Its head may hold the function's
+        // contract; a block of nothing but clauses is the contract of a declaration with no body.
+        if p.at_kind(Indent) then p.block_owner = BlockOfFunction
+        val raw = parse_line_body(p, !equals && result is None)
+        end = raw.span
+        if p.contract.len() > 0 && raw.kind is Block(items, _) && items.len() == 0 then contract_only = true
+        else body = Some(result_body(p, raw, scoped))
         optional_end(p, name, indented)
-    elif annotations.len() == 0 || only_tailrec(annotations)
+    val contract = p.contract
+    p.contract = outer_contract
+    if body is None && (contract_only || !(equals || indented)) && (annotations.len() == 0 || only_tailrec(annotations) || contract_only)
         // A clause is a line that starts with the function's name and an argument list. After a
         // clause with an indented body, the next line follows the end of that block directly.
         loop
@@ -1088,7 +1096,7 @@ private parse_declared_function(p: *Parser, annotations: Buf[Annotation], define
             val clause = parse_clause(p, scoped)
             end = clause.span
             clauses.push(clause)
-    Function(annotations, start.to(end), name_span, name, type_params, params, result, body, clauses, parameterless)
+    Function(annotations, start.to(end), name_span, name, type_params, params, result, body, clauses, parameterless, contract)
 
 // A declaration without a body that an annotation gives meaning to, such as an intrinsic, has no
 // clauses; `@tailrec` says something of a body, which clauses may be.
@@ -1692,6 +1700,11 @@ parse_class_member(p: *Parser) -> ClassMember
                 p.report.add(error(binding.span, "a field declaration names one field"))
                 return StatementMember(Expr(binding.span, Invalid))
     if hidden || overrides || static_member || symbol_method_ahead(p) || local_function_ahead(p) || signature_ahead(p) || parameterless_ahead(p) then return MethodMember(parse_function(p, buf()), !hidden, overrides, static_member)
+    if contract_keyword_ahead(p) == "ensure"
+        // A class body runs as its constructor, which has nothing to return from.
+        val clause = parse_contract_clause(p, true)
+        p.report.add(error(clause.span, "a class body takes no `ensure`: write an `invariant` for what construction guarantees"))
+        return StatementMember(Expr(clause.span, Invalid))
     StatementMember(line_statement(p))
 
 /** Whether a member declared with no parameter list begins here: a name, perhaps type parameters

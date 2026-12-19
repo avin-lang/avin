@@ -42,6 +42,12 @@ struct Parser
     /** The symbol methods of the program that declare their precedence or grouping, which their calls
      * are parsed by in place of the level their names give them. */
     declared: Buf[DeclaredLevel]
+    /** What the next indented block opens: `BlockOfFunction`, whose head may hold `require` and
+     * `ensure` clauses, `BlockOfLambda`, which takes none, or `BlockOfOther`. A block reads it once,
+     * as it opens. */
+    block_owner: u8
+    /** The contract clauses read at the head of the function body being parsed. */
+    contract: Buf[ContractClause]
 
     spelling(self, t: Spanned[Token]) -> string = from_utf8_unchecked(self.src.text(t.span))
 
@@ -154,7 +160,7 @@ parser_for(src: Source) -> Parser = declared_parser_for(src, buf())
 /** A parser that reads the calls of the symbol methods `declared` names at their declared levels. */
 declared_parser_for(src: Source, declared: Buf[DeclaredLevel]) -> Parser
     val lexed = lex(src)
-    Parser(src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), 0, declared)
+    Parser(src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), 0, declared, BlockOfOther, buf())
 
 /** A symbol method's declared precedence and grouping, from `@precedence` and `@groupsRight` on the
  * methods of that name: the level its calls bind at, as the token of that level, and whether they
@@ -450,7 +456,7 @@ private hole(p: *Parser, span: Span) -> &Expr
         p.report.add(error(span, "an interpolation hole needs an expression"))
         return Expr(span, Invalid)
     val lexed = lex_hole(p.src, span)
-    var inner = Parser(p.src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), p.selects, p.declared)
+    var inner = Parser(p.src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), p.selects, p.declared, BlockOfOther, buf())
     val e = expression(&inner, 0)
     for n in tuple_widths_seen(&inner.tuple_widths)
         saw_tuple(p, n)
@@ -474,7 +480,7 @@ hole_names(src: Source, hole: Span) -> Option[Buf[string]]
     if inner.start == inner.end then return None
     val lexed = lex_hole(src, inner)
     if lexed.report.has_errors() then return None
-    var p = Parser(src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), 0, buf())
+    var p = Parser(src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), 0, buf(), BlockOfOther, buf())
     _ = expression(&p, 0)
     if p.report.has_errors() || !p.toks.at_end() then return None
     var toks = lex_hole(src, inner).items
@@ -561,7 +567,7 @@ private word_prefix(t: Spanned[Token], text: string, p: *Parser) -> &Expr
         var params: Buf[LambdaParam] = buf()
         refuse_builtin_name(p, t.span, text, "a parameter")
         params.push(LambdaParam(t.span, text, None, false, None))
-        val body = parse_body(p, false)
+        val body = lambda_body(p)
         return Expr(t.span.to(body.span), Lambda(params, body))
     // `using tx -> body`: a lambda whose one parameter is a given in its body.
     if text == "using" && p.at_kind(Word) && !is_keyword(p.ahead(0)) && p.ahead(1) == "->" && p.lambda_boundary != Some(p.toks.position + 1)
@@ -570,7 +576,7 @@ private word_prefix(t: Spanned[Token], text: string, p: *Parser) -> &Expr
         var params: Buf[LambdaParam] = buf()
         refuse_builtin_name(p, name.span, p.spelling(name), "a parameter")
         params.push(LambdaParam(t.span.to(name.span), p.spelling(name), None, true, None))
-        val body = parse_body(p, false)
+        val body = lambda_body(p)
         return Expr(t.span.to(body.span), Lambda(params, body))
     if text == "true" then return Expr(t.span, BoolLit(true))
     if text == "false" then return Expr(t.span, BoolLit(false))
@@ -1271,7 +1277,7 @@ private trailing_block(p: *Parser, parenthesized: bool) -> Option[&Expr]
         var params: Buf[LambdaParam] = buf()
         refuse_builtin_name(p, name.span, p.spelling(name), "a parameter")
         params.push(LambdaParam(name.span, p.spelling(name), None, false, None))
-        val body = parse_body(p, false)
+        val body = lambda_body(p)
         return Some(Expr(name.span.to(body.span), Lambda(params, body)))
     // `call using tx ->` and an indented block: the trailing lambda's one parameter is a given.
     if p.at("using") && p.ahead(2) == "->" && arrow_ends_line(p, 2)
@@ -1285,7 +1291,7 @@ private trailing_block(p: *Parser, parenthesized: bool) -> Option[&Expr]
         var params: Buf[LambdaParam] = buf()
         refuse_builtin_name(p, name.span, p.spelling(name), "a parameter")
         params.push(LambdaParam(using_at.span.to(name.span), p.spelling(name), None, true, None))
-        val body = parse_body(p, false)
+        val body = lambda_body(p)
         return Some(Expr(using_at.span.to(body.span), Lambda(params, body)))
     if parenthesized && p.at("(")
         var depth = 0
@@ -1460,7 +1466,7 @@ private parse_lambda(p: *Parser, at: Span) -> &Expr
             if !p.accept(",") || p.at(")") then break
         p.expect(")")
     p.expect("->")
-    val body = parse_body(p, false)
+    val body = lambda_body(p)
     Expr(at.to(body.span), Lambda(params, body))
 
 /** Where a line of a lambda written as clauses has its head: `(patterns)` followed by `->`, by a
