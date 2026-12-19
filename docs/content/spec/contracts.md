@@ -305,15 +305,37 @@ out, whether it is called on a `Square` or a `Shape`.
 A **ranged type** narrows a number type or `char` to an interval, and a **predicate type** narrows any
 type to the values that satisfy a rule:
 
-```text
+```avin run
 type Percent = int within 0..100
 type Slot = i8 within 0..<8
 type Unit = real within 0.0..1.0
 type Lower = char within 'a'..'z'
 type Even = int where self rem 2 == 0
-type Name = string where not self.isEmpty and self.length <= 64
+type Name = string where not self.isEmpty and self.charCount <= 64
 type Teen = Percent within 13..19
 type Port = int within 1..65535 where self != 0
+
+main()
+  val p: Percent = 40
+  println(p)
+  println(Slot.contains(8))
+  println(Unit.from(0.5))
+  println(Lower.contains('Q'))
+  println(Even.from(7))
+  println(Name.contains(""))
+  println(Teen.admit(12))
+  println(Port.from(8080))
+```
+
+```text output
+40
+false
+Some(0.5)
+false
+None
+false
+Err(12 is out of range for Teen (13..19))
+Some(8080)
 ```
 
 - **`type Name = Base within lo..hi`** admits the values from `lo` to `hi`, both included;
@@ -360,10 +382,11 @@ not checked again. A single value is narrowed, never a collection or a function 
 - **A literal is checked where it is written.** `val p: Percent = 40` needs nothing at run time, and
   `val q: Percent = 140` is an error, as a literal too wide for its type is. A predicate type's
   literal is checked when the program runs, since its predicate is code.
-- **`Percent.from(n)`** answers `Some(p)` or `None`, and **`Percent.contains(n)`** a `bool`, so a
-  program meeting a value from outside asks without trapping. A value that may be out of range in a
-  correct program is asked about this way; a binding that traps is for a value the program's own logic
-  keeps in range.
+- **`Percent.from(n)`** answers `Some(p)` or `None`, **`Percent.contains(n)`** a `bool`, and
+  **`Percent.admit(n)`** `Ok(p)` or `Err` of the reason the trap would give (`"140 is out of range for
+  Percent (0..100)"`), so a program meeting a value from outside asks without trapping. A value that
+  may be out of range in a correct program is asked about this way; a binding that traps is for a
+  value the program's own logic keeps in range.
 - **Widening needs nothing, and may be written**: `int(p)` converts a `Percent` to its root and
   never checks, and the ascription `(p: int)` says the same where only the type is wanted, as in
   choosing an overload.
@@ -374,7 +397,7 @@ not checked again. A single value is narrowed, never a collection or a function 
 `Percent`s is an `int`, computed and checked as any `int` sum is. The range is checked only where the
 result enters a `Percent`, so ordinary arithmetic that passes through larger values never traps:
 
-```text
+```avin run
 type Percent = int within 0..100
 
 withTip(bill: int, tipPercent: Percent) -> int
@@ -383,10 +406,19 @@ withTip(bill: int, tipPercent: Percent) -> int
 raise(p: Percent, by: int) -> Percent = p + by
 
 main()
-  println(withTip(2000, 15)) // 2300
-  println(raise(40, 50)) // 90
-  println(raise(60, 50)) // avin: trap: 110 is out of range for Percent (0..100) at main.avin:6:41
+  println(withTip(2000, 15))
+  println(raise(40, 50))
+  println(Percent.admit(60 + 50))
 ```
+
+```text output
+2300
+90
+Err(110 is out of range for Percent (0..100))
+```
+
+`raise(60, 50)` would trap, as the `Err` above says: the sum `110` is an `int`, and it is checked only as
+it enters the `Percent` that `raise` answers.
 
 - The root's own checks still apply, so an `int` overflow is an overflow. A wrapping or saturating
   operator (`+%`, `+|`) wraps or saturates within the root.
@@ -410,12 +442,21 @@ A ranged or predicate type is a type at run time, as every type is, and a test o
 `n is Percent` asks whether `n` is admitted; a type pattern `p: Percent` matches an admitted value and
 binds it as a `Percent`, whatever static type the value matched had:
 
-```text
+```avin run
 type Percent = int within 0..100
 
 describe(n: int) -> string = n match
   p: Percent -> s"$p%"
   _ -> "out of range"
+
+main()
+  println(describe(40))
+  println(describe(140))
+```
+
+```text output
+40%
+out of range
 ```
 
 - A value boxed as an `Any` or a trait's value remembers its static type: an `Any` holding a
@@ -456,7 +497,10 @@ describe(n: int) -> string = n match
 - **It conforms to every trait its base conforms to, through the base's impls**, and takes no trait
   impl of its own, since a value tested as its base must behave as its base. A trait member that
   answers `Self` answers the base's value, which is checked against the narrower type on the way out:
-  `Month.default()` with `type Month = int within 1..12` traps, since `int`'s default is `0`. An
+  `Month.zero()` with `type Month = int within 1..12` traps, since `int`'s zero is `0`. A trait that
+  writes `Self` inside another type, as `static fromText(s: string) -> Option[Self]` does, would hand
+  out the base's values unchecked, so the type does not conform to it, nor to a trait requiring it;
+  such a static member called on the type itself answers the root's type. An
   `impl` that adds methods, with no trait, is allowed; it adds no [operator
   method](/spec/operators-and-control-flow/#operator-methods), since the operators are the root's.
 - In a union, a ranged or predicate type is absorbed by its base as any subtype is: `Percent | int`
@@ -790,11 +834,15 @@ Every broken contract is a trap, reported in the form every trap takes, `avin: t
   base would.
 - A derive template's walk sees a field's declared type: a `FieldType` names `Percent`, and a template
   bounded by a trait reaches the field through its base's impl.
-- **`T.build(b)` checks what it makes.** A field of a ranged, predicate or distinct type is checked as
-  the field is supplied, and the data type's invariants once the value is made. A builder's input
-  comes from outside, so a failure is never a trap: it is reported through the builder's hook
-  `invalid(v: VariantShape, reason: string) -> E`, with the reason the trap would have given, and
-  `build` answers `Err`. A JSON object with `"percent": 140` decodes to an error naming the field.
+- **`T.build(b)` checks what it makes.** A field of a ranged or predicate type is read through the
+  builder's `field` or `missing` hook at its root, and admitted as it is supplied; a distinct type
+  admits every value of its base. A builder's input comes from outside, so a failure is never a trap:
+  it is reported through the builder's hook `invalid(f: FieldShape, reason: string) -> E`, with the
+  reason the trap would have given, and `build` answers `Err`. A TOML table with `percent = 140`
+  decodes to an error naming the field, and so does the same value in MessagePack, CBOR or a SQLite
+  row: each of the core library's decoders has the hook. A builder with no `invalid` cannot build a
+  type with such a field, an error at the `derives` entry naming the field. A data type's invariants,
+  once the value is made, are reported through `invalid(v: VariantShape, reason: string) -> E`.
 
 ## Bindings
 
@@ -820,9 +868,14 @@ ababab
 
 `repeat("ab", -1)` stops the program at the clause, at that call, before anything crosses into Sysl.
 
-A parameter of a ranged, predicate or distinct type crosses as its base, already admitted. A result of
-one is checked as it crosses back, and traps as an out-of-range integer result does, naming the
-binding. The same holds of a [C binding](/spec/c-bindings/).
+A parameter of a ranged, predicate or distinct type crosses as its base, already admitted, and may
+be one inside a collection or a callback's result. A result of a ranged or predicate type is checked
+as it crosses back, and traps where the binding was called, as an out-of-range integer result does. It
+comes back only as the whole result: inside an `Option`, a `Vector` or a tuple, as a callback's
+parameter, or as a mirror's field it is refused, since a value inside another is not narrowed; bind
+the root and admit the value. The same holds of a [C binding](/spec/c-bindings/), where an `Array` of
+ranged or predicate values goes to C only through a `const` pointer, since what C writes through any
+other would come back unchecked.
 
 ## The core library
 
