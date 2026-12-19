@@ -16296,7 +16296,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   is dropped with no word form (`x = x rem y`); `&&=` and `||=` never existed. (3) On reals `rem`
   truncates (IEEE `fmod`) and `mod` floors, taking the divisor's sign, a NaN staying NaN; `div` is
   not defined on `real` or `BigDecimal`, whose `/` is exact or nearly so. (4) Traits: `Rem.remainder`
-  for `rem`, `Mod.modulo` for `mod`, both in `Numeric`; `FloorDiv.floorDivide` for `div`, in
+  for `rem`, `Mod.modulo` for `mod`, both in `Numeric`; `Quotient.quotient` for `div`, in
   `Integer` and implemented by `BigInt`. No trait stands behind `not`, a bool operator: a data type,
   class or trait declares its own `not()` operator method. (5) Bool keeps `^` as exclusive or, with
   no `xor` word. (6) A distinct bool keeps none of `not`, `and`, `or` from its base and may declare
@@ -16306,6 +16306,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   "remainder by zero", and `div` traps as `/` does ("division by zero", "integer overflow" for the
   least value by -1). ALTERNATIVES: soft keywords (keeping `rem` and `not` as names, at the cost of a
   grammar that reads `a not b` two ways); `mod=`/`rem=`; `xor`.
+- Settled on the user's delegation 2026-12-19 (built on branch `word-operators`): **the trait behind
+  `div` is `Quotient`, its method `quotient`**, named for the operation rather than for the
+  integers' rounding. WHY: Euclidean rings, the Gaussian integers and polynomials among them, write
+  `div` for a division with remainder that does not floor, and implement the same trait; on the
+  integers and `BigInt`, `div` still floors. ALTERNATIVE weighed: `FloorDiv.floorDivide`, which
+  names one rounding and so fits no other ring.
 - Settled on the user's delegation 2026-12-19 (built on branch `word-operators`): **one spelling per
   operation: the methods `floorDiv` and `floorMod` are removed from every integer type and `BigInt`;
   floored division and its remainder are `div` and `mod` only.** The library's own callers (the time
