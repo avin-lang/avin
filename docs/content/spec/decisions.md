@@ -18298,6 +18298,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   script packages it from the released commit in a scratch directory and fails the release if that
   fails. ALTERNATIVES: stamping Avin's version into the extension (a version stamp commit touching a
   second package, and an extension version that jumps with no extension change).
+- Proposed 2026-12-18 (branch `root-module`; [modules](/spec/declarations/#visibility-and-modules)):
+  **a file of a program's or a package's root directory takes no `module` header, whatever it
+  names, and makes no `export`; an `avin repl` input with either is refused; a program of one file
+  keeps its header, which names its module, and may export.** WHY: a module's name is its place
+  under the root, and the root module's place gives it no name, so no header can agree with it; and
+  nothing imports the root module (a package's root files are its own, never compiled into a
+  dependent), so an export there reaches no one. One file has no root directory, so its header is
+  the only thing naming its module, which is what lets a module's file be checked alone. The REPL
+  refused a header already but read an `export` line as an expression, with a confusing parse
+  error; it now says `an input exports nothing: the session is the root module, which no other
+  module imports`. ALTERNATIVES: a root header required to match the program's directory or package
+  name (a second name for the root module, and the directory can be renamed without touching the
+  code); allowing an export in a package's root as its library surface (the root files are the
+  package's program, not its library, and a dependent never compiles them); refusing a one-file
+  program's header (breaks checking one module file alone, and scripts that name their module).
 
 ## Open
 
