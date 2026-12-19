@@ -18298,6 +18298,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   script packages it from the released commit in a scratch directory and fails the release if that
   fails. ALTERNATIVES: stamping Avin's version into the extension (a version stamp commit touching a
   second package, and an extension version that jumps with no extension change).
+- Proposed 2026-12-18 (branch `tests-placement`; [declarations](/spec/declarations/#tests)):
+  **`@tests` is written once, in the file's header, before the first declaration (among the `module`
+  line, imports, exports and comments); anywhere else it is one error at the annotation, and a
+  second in the header is one error at the second.** The chapter said only "a file whose header says
+  `@tests`" without saying what the header is, and the parser took the mark from anywhere at the top
+  level, so a `@tests` written after a declaration silently changed what every earlier one meant.
+  WHY: a mark on the whole file belongs where a reader looks for the file's nature, at its top, and a
+  mark that can arrive late makes the file's first lines lie. ALTERNATIVES: accepting it anywhere at
+  the top level (the old behaviour); requiring it on the line right after `module` (refuses a header
+  with comments or imports before the mark, which nothing gains from).
 
 ## Open
 
