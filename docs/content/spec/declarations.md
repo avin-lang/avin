@@ -1998,6 +1998,13 @@ main() = println(s"${circleArea(Circle(2))}")
   module's name, which must agree with its directory. The root directory's own files are the **root
   module**, which has no name, holds `main` (`main()` or `main(args: Vector[string])`) and takes no header. A program of a single file is
   compiled alone; its header, if any, names its module.
+- **A file of the root directory takes no header and makes no export.** The root module's name is
+  its place, and it has none, so a `module` line there is an error whatever it names, the program's
+  own directory or package included. Nothing imports the root module, of a program or of a package,
+  whose root module is not compiled into the packages that depend on it, so an `export` there would
+  reach no one and is an error too. An `avin repl` session is the root module, so an input with a
+  header or an export is refused in the same way. A program of a single file has no root directory:
+  its header names its module, which holds `main` and may export as any module may.
 - **A module's files are one namespace.** Each sees every declaration of every other file of its
   module by its bare name, private ones included, and they may not declare one name twice, except
   as overloads of a function. A class's companion object may be in another file of the class's
