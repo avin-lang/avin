@@ -81,7 +81,8 @@ directly or through another, fetched or by path. Building, running, testing or c
 running, at its `avin` value, naming the package, what it needs and what is running:
 
 ```text
-error: `cairo` 0.2.0 needs Avin 0.0.19 or later, and this is Avin 0.0.18: upgrade Avin to 0.0.19 or later to build it
+error: `cairo` 0.2.0 needs Avin 0.0.19 or later, and this is Avin 0.0.18:
+       upgrade Avin to 0.0.19 or later to build it
  --> cairo/avin.hocon:4:10
   |
 4 |   avin = "0.0.19"
@@ -101,7 +102,8 @@ when the editor opens it, and on the manifest of the package a file being edited
   its line:
 
 ```text
-error: `1.0` is not a version: a version is three numbers, `major.minor.patch`, such as `0.1.0`
+error: `1.0` is not a version: a version is three numbers,
+       `major.minor.patch`, such as `0.1.0`
  --> shapes/avin.hocon:3:13
   |
 3 |   version = "1.0"
@@ -169,7 +171,9 @@ main()
   program, and in a REPL session started outside a package:
 
 ```text
-error: `avin.package` is the package's own name, version and description, as its avin.hocon gives them, and this program has no avin.hocon: it is in no package
+error: `avin.package` is the package's own name, version and description, as
+       its avin.hocon gives them, and this program has no avin.hocon: it is
+       in no package
  --> tool.avin:1:8
 ```
 
@@ -434,7 +438,9 @@ a module whose gate turns that dependency on may import its modules. An ungated 
 `shapes.server` is an error at the import, naming the feature it would need:
 
 ```text
-error: `shapes.server` exists only while the feature `server` is on, and `shapes` is always compiled: list `shapes` under a feature that enables `server`, or import it from a module that is
+error: `shapes.server` exists only while the feature `server` is on, and
+       `shapes` is always compiled: list `shapes` under a feature that
+       enables `server`, or import it from a module that is
  --> shapes/shapes/area.avin:3:8
 ```
 
@@ -599,7 +605,8 @@ build is for, so a misspelling cannot read as false and quietly leave something 
 build:
 
 ```text
-error: `lunix` is not something a condition can ask about the machine: the symbols are macos, linux, posix, aarch64 and x86_64
+error: `lunix` is not something a condition can ask about the machine: the
+       symbols are macos, linux, posix, aarch64 and x86_64
  --> probe/avin.hocon:9:68
 ```
 
@@ -709,7 +716,10 @@ A shared file calling `start` on a machine whose file does not supply it is an e
 the machine:
 
 ```text
-error: no function `start` is declared in `probe.watch` on `aarch64-macos`: `watch.linux.avin` supplies it on Linux, and no file read on this machine does -- add it to a file read there, or leave the machine out of `targets`
+error: no function `start` is declared in `probe.watch` on `aarch64-macos`:
+       `watch.linux.avin` supplies it on Linux, and no file read on this
+       machine does -- add it to a file read there, or leave the machine out
+       of `targets`
  --> probe/probe/watch/watch.avin:4:67
 ```
 
@@ -719,7 +729,9 @@ Linux. A diagnostic every check reports is told once, as it is; one that only so
 once, with the machines it is for:
 
 ```text
-error: `string` has no member `length`; a string counts its characters with `charCount` and its bytes with `byteLength` (on `x86_64-linux` and `aarch64-linux`)
+error: `string` has no member `length`; a string counts its characters with
+       `charCount` and its bytes with `byteLength` (on `x86_64-linux` and
+       `aarch64-linux`)
  --> probe/probe/watch/watch.linux.avin:3:41
 ```
 
@@ -739,7 +751,10 @@ and the file is read only there; the same import in `watch.avin` is an error at 
 the files and the machines where the module is missing:
 
 ```text
-error: `inotify`, a module of the package `inotify`, exists only on x86_64-linux and aarch64-linux, where `inotify.avin` is read, and `watch.avin` is read on aarch64-macos too: import it from a file read no more widely, or make `inotify` exist on aarch64-macos
+error: `inotify`, a module of the package `inotify`, exists only on
+       x86_64-linux and aarch64-linux, where `inotify.avin` is read, and
+       `watch.avin` is read on aarch64-macos too: import it from a file read
+       no more widely, or make `inotify` exist on aarch64-macos
  --> probe/probe/watch/watch.avin:3:8
 ```
 
@@ -950,7 +965,15 @@ source checkout. Its version is the compiler's. It is never a dependency: no man
   error at the import, listing the modules under the deepest prefix that exists:
 
 ```text
-error: the standard library has no module `avin.regx`; the modules under `avin` are `avin.actors`, `avin.c`, `avin.cache`, `avin.cbor`, `avin.cli`, `avin.collections`, `avin.compress`, `avin.crypto`, `avin.diff`, `avin.encoding`, `avin.fs`, `avin.html`, `avin.io`, `avin.log`, `avin.math`, `avin.metrics`, `avin.msgpack`, `avin.net`, `avin.package`, `avin.process`, `avin.random`, `avin.reactive`, `avin.regex`, `avin.resilience`, `avin.resources`, `avin.signal`, `avin.sqlite`, `avin.target`, `avin.testing`, `avin.threads`, `avin.time`, `avin.toml`, `avin.uuid`
+error: the standard library has no module `avin.regx`; the modules under
+       `avin` are `avin.actors`, `avin.c`, `avin.cache`, `avin.cbor`,
+       `avin.cli`, `avin.collections`, `avin.compress`, `avin.crypto`,
+       `avin.diff`, `avin.encoding`, `avin.fs`, `avin.html`, `avin.io`,
+       `avin.log`, `avin.math`, `avin.metrics`, `avin.msgpack`, `avin.net`,
+       `avin.package`, `avin.process`, `avin.random`, `avin.reactive`,
+       `avin.regex`, `avin.resilience`, `avin.resources`, `avin.signal`,
+       `avin.sqlite`, `avin.target`, `avin.testing`, `avin.threads`,
+       `avin.time`, `avin.toml`, `avin.uuid`
  --> app/main.avin:1:8
 ```
 
@@ -970,7 +993,8 @@ error: the standard library has no module `avin.regx`; the modules under `avin` 
   library has a module of that name and the program has no module or declaration of its own by it:
 
 ```text
-error: there is no module `fs`; the standard library's is `avin.fs`, imported as `import avin.fs`
+error: there is no module `fs`; the standard library's is `avin.fs`,
+       imported as `import avin.fs`
  --> script.avin:1:8
 ```
 

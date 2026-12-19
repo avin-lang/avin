@@ -17916,7 +17916,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   they do a note's, so an expectation states a message's text, not its layout; `errors_in` still
   counts each `error: ` line as one error. Messages are not shortened to dodge the wrap. Spec
   chapters that quote a message on one line in a `text` fence quote its text, not its layout, and
-  are left so. WHY: the course's long headlines (the `if` that agrees on no type, uncovered clauses
+  are left so; a fence that shows a whole rendering (its ` --> ` line under the headline) shows
+  its layout, and wraps its headline as the compiler does. WHY: the course's long headlines (the `if` that agrees on no type, uncovered clauses
   and `match`es, an arm never reached, a call with `()` that takes no parameter list) ran to 98–133
   columns. ALTERNATIVES: shortening every long message (loses the fix it names); wrapping at the
   terminal's width (output that differs between a terminal, a pipe and a test); leaving the
