@@ -740,9 +740,9 @@ Every broken contract is a trap, reported in the form every trap takes, `avin: t
   it is reported through the builder's hook `invalid(f: FieldShape, reason: string) -> E`, with the
   reason the trap would have given, and `build` answers `Err`. A TOML table with `percent = 140`
   decodes to an error naming the field, and so does the same value in MessagePack, CBOR or a SQLite
-  row: each of the core library's decoders has the hook. A builder with no `invalid` cannot build a type with such a
-  field, an error at the `derives` entry naming the field. A data type's invariants, once the value is
-  made, are reported through `invalid(v: VariantShape, reason: string) -> E`.
+  row: each of the core library's decoders has the hook. A builder with no `invalid` cannot build a
+  type with such a field, an error at the `derives` entry naming the field. A data type's invariants,
+  once the value is made, are reported through `invalid(v: VariantShape, reason: string) -> E`.
 
 ## Bindings
 
