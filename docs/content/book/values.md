@@ -86,7 +86,7 @@ main()
   println(2 + 3 * 4)
   println((2 + 3) * 4)
   println(17 / 5)
-  println(17 % 5)
+  println(17 rem 5)
   println(-17 / 5)
   println(17.0 / 5.0)
   println(0.1 + 0.2)
@@ -230,8 +230,8 @@ main()
   val age = 17
   val adult = age >= 18
   println(adult)
-  println(!adult && age > 12)
-  println(age == 17 || age == 71)
+  println(not adult and age > 12)
+  println(age == 17 or age == 71)
 ```
 
 ```text output

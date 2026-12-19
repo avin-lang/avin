@@ -7245,7 +7245,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   parser refuses it for every impl); making `impl` a full keyword (breaks a function of that name).
   Review with the user: whether an impl for one concrete tuple or function type is wanted enough to
   reserve `impl (`.
-- Settled on the user's delegation 2026-11-11 (built on branch `stdlib-predef`): **`require(condition, message)` takes the message by name**, so
+- **Replaced** by the `require-clause-only` entry (2026-12-19): no prelude function is named
+  `require`; a precondition clause's message is still built only when it fails.
+  Settled on the user's delegation 2026-11-11 (built on branch `stdlib-predef`): **`require(condition, message)` takes the message by name**, so
   it is built only when the requirement fails, while `assert(condition, message)` takes a plain
   string. Rationale: `require` sits at the top of ordinary functions, called on every call, and its
   message usually interpolates the arguments; building it every time would cost the common path.
@@ -16270,6 +16272,54 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Decided by the user 2026-12-19 (built on branch `word-operators`; [operators](/spec/operators-and-control-flow/)):
+  **the logical and remainder operators are words: `and`, `or`, `not`, `mod` and `rem`, and floored
+  division is `div`.** `&&`, `||`, prefix `!` and `%` are forgotten: no diagnostic names them and
+  `avin fmt` does not rewrite them; they are ordinary symbol-method names, free for a type to
+  declare and call infix at the level of their first character (`&&` at `&`, `||` at `|`, `%` at
+  `*`, `!` among the comparisons), with no prefix form. `!=` and `!==` stay. `rem` is the remainder
+  of the quotient cut toward zero, with the dividend's sign (what `%` was); `mod` the remainder of
+  the quotient rounded down, with the divisor's sign (`-7 rem 3 == -1`, `-7 mod 3 == 2`); `div` the
+  quotient rounded down, so `a == (a div b) * b + a mod b`. `mod`, `rem` and `div` bind as `*`;
+  `not` takes everything that binds more tightly than `and`, comparisons and `is` among it, so
+  `not a == b` is `not (a == b)`. Every integer type, and `BigInt`, has `a.divides(b)`,
+  `a.isMultipleOf(b)`, `a.isEven` and `a.isOdd`; `0.divides(0)` is true, `0.divides(n)` false, and
+  none traps. The `avin.hocon` condition language (`if = "linux and not aarch64"`) takes the same
+  words, so a manifest's conditions read as Avin's expressions do. WHY (user): the words read as
+  what they mean, and the symbols become free for programs' own methods.
+- Settled on the user's delegation 2026-12-19 (built on branch `word-operators`): **the word
+  operators' details.** (1) The six words are hard keywords: they name no function, parameter, local
+  or infix call; a type's operator method `not`, `mod`, `rem` or `div` is declared by its word and
+  reached through its operator or by a dot (`c.not()`). A survey of the library, the tests, every
+  avin-lang package and turbine found one library local (`rem`), one library method
+  (`BigDecimal.div`, renamed `divide(other, scale, rounding)`) and a handful of test names. (2) `%=`
+  is dropped with no word form (`x = x rem y`); `&&=` and `||=` never existed. (3) On reals `rem`
+  truncates (IEEE `fmod`) and `mod` floors, taking the divisor's sign, a NaN staying NaN; `div` is
+  not defined on `real` or `BigDecimal`, whose `/` is exact or nearly so. (4) Traits: `Rem.remainder`
+  for `rem`, `Mod.modulo` for `mod`, both in `Numeric`; `Quotient.quotient` for `div`, in
+  `Integer` and implemented by `BigInt`. No trait stands behind `not`, a bool operator: a data type,
+  class or trait declares its own `not()` operator method. (5) Bool keeps `^` as exclusive or, with
+  no `xor` word. (6) A distinct bool keeps none of `not`, `and`, `or` from its base and may declare
+  `not()`; a distinct number keeps `mod` and `rem` as `+` (two values of the type), and `div` as `/`
+  (a base divisor yields the type, two values the base). (7) Method names follow avin's
+  lowerCamelCase: `divides`, `isMultipleOf`, `isEven`, `isOdd`. (8) Trap texts: "modulo by zero",
+  "remainder by zero", and `div` traps as `/` does ("division by zero", "integer overflow" for the
+  least value by -1). ALTERNATIVES: soft keywords (keeping `rem` and `not` as names, at the cost of a
+  grammar that reads `a not b` two ways); `mod=`/`rem=`; `xor`.
+- Settled on the user's delegation 2026-12-19 (built on branch `word-operators`): **the trait behind
+  `div` is `Quotient`, its method `quotient`**, named for the operation rather than for the
+  integers' rounding. WHY: Euclidean rings, the Gaussian integers and polynomials among them, write
+  `div` for a division with remainder that does not floor, and implement the same trait; on the
+  integers and `BigInt`, `div` still floors. ALTERNATIVE weighed: `FloorDiv.floorDivide`, which
+  names one rounding and so fits no other ring.
+- Settled on the user's delegation 2026-12-19 (built on branch `word-operators`): **one spelling per
+  operation: the methods `floorDiv` and `floorMod` are removed from every integer type and `BigInt`;
+  floored division and its remainder are `div` and `mod` only.** The library's own callers (the time
+  calendar's private helpers, `Rational`'s `floor`, `ceil` and `round`, the JWK curve arithmetic) use
+  the operators; consumers (pg) convert their calls. WHY: two names for one operation split the
+  library and the docs, and a lambda (`n -> n mod 7`) names the operation as a function value as
+  shortly as a method reference would. ALTERNATIVE weighed: keeping both, as `self div other` and
+  `self mod other`.
 - Settled on the user's delegation 2026-12-19 (built on branch `distinct-impls`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type implements no trait its base has, whether it keeps the trait or leaves it out; an
   impl of any other trait is written in the distinct type's module, even where the trait's module is
@@ -18186,7 +18236,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   need a marker where it starts); annotations (`@require(…)`, which read as metadata rather than
   code, and quote expressions in an argument list); allowing clauses anywhere in the body (a
   precondition checked after work is not one).
-- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#the-prelude-require)):
+- **Replaced** in part by the `require-clause-only` entry below (2026-12-19): the prelude function
+  is gone and the head call is refused; the trap message stands.
+  Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#one-spelling)):
   **the prelude's `require(condition, message)` written at the head of a body is the precondition
   clause**, with its inheritance and its rules; after a statement it stays an ordinary call; `avin
   fmt` rewrites the head-of-body call to the clause form. **Its trap message changes**: a clause with
@@ -18509,7 +18561,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   with no source break. ALTERNATIVES: ranged parameter types in the library (`Vector.take(n:
   Natural)`; breaks every caller passing an `int`); no library contracts until proofs (the traps stay
   unnamed in the documentation).
-- Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#the-prelude-require)):
+- **Replaced** by the entry after it (2026-12-19, branch `require-clause-only`): the head call is
+  still read as the clause, but refused, and no prelude function is named `require`.
+  Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#one-spelling)):
   **a bare `require(…)` with one or two positional arguments at the head of a body is always the
   precondition clause**, even in a program that declares a function or method `require` of its own;
   that one is called there as `self.require(…)` or through its module. WHY: the parser decides
@@ -18520,9 +18574,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   programs, and the checker has to turn calls into clauses after parsing); no call form at all (every
   existing head `require(…)` changes meaning silently from clause to statement and loses its
   inheritance and caller report).
-  **To be replaced:** the user asked on 2026-12-19 whether the prelude function should go. The
-  next contracts piece removes the prelude `require` entirely: a precondition is only the clause,
-  and a check after a statement is `assert`.
+  The user asked on 2026-12-19 whether the prelude function should go; the next entry settles it.
+- Settled on the user's delegation 2026-12-19 (built on branch `require-clause-only`; [contracts](/spec/contracts/#one-spelling)):
+  **a precondition has one spelling, the clause `require condition`; the prelude has no `require`
+  function.** A check after a statement is `assert`. `require(c)` / `require(c, m)` with positional
+  arguments at the head of a function's body is **an error**, permanently, naming the clause to
+  write; the parser still reads it as that clause (so the function checks and its other errors are
+  found), records it, and `avin fmt` rewrites it to `require c` / `require c, m`, keeping
+  parentheses around a part that spans lines or a condition that begins with a sign. Any other call
+  of a `require` the program does not declare is refused with a message naming `assert`; a
+  `require` clause after a statement names `assert` too. `require` stays a contextual word: a
+  program's own function, method, field, parameter or local named `require` is legal, and at a
+  body's head a method of that name is called as `self.require(…)`. WHY: two spellings of one
+  precondition invite the question which one to write, and the function form after a statement
+  read as a precondition while being only an assertion, with no caller report and no inheritance;
+  an error with a mechanical fmt rewrite is a one-command migration for every consumer, while a
+  form accepted for ever is a second spelling for ever. ALTERNATIVES: keep the head call form
+  accepted permanently, fmt only normalizing it (two spellings stay, and every reader learns both);
+  accept it with a warning (a warning nobody is made to fix is a second spelling with noise); drop
+  the head reading entirely so `require(…)` there is an unknown call (the error could not say what
+  to write, and fmt could not rewrite it, since the checker would have to recognize it anyway).
 - Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#preconditions-and-postconditions)):
   **`require` clauses at the head of a class body are not read yet**: a class's constructor takes no
   preconditions in this piece, and a clause-shaped line there is parsed as it was before. WHY: the
@@ -18626,6 +18697,37 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the core library does not depend on `avin.math`. ALTERNATIVES: `impl Complex[real]` only (no other
   float type could reuse it); putting the trait in the core module. Once the `algebra` traits land,
   `Float` should require `Field`. `real` gains these as methods where `avin.math` is imported.
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-inherit`; [contracts](/spec/contracts/#inheritance)):
+  **an inherited clause is checked again in the inheriting method, as written in its own
+  declaration**: by the parameter names that declaration gave, in its module's scope, against the
+  inheriting method's parameters at the same positions. A clause that does not check there (it
+  reads what the inheriting method cannot reach) is an error at the inheriting method naming the
+  clause. Mistakes in the clause itself are reported once, where it is written. WHY: the inherited
+  clause then means exactly what the supertype says, an override may name its parameters as it
+  likes, and the typed clause is the method's own, so lowering, `old` and `result` need nothing new.
+  ALTERNATIVES: copy the supertype's typed clause and rename its locals (the clause's lambdas and
+  `old` locals belong to another function); check inherited clauses at the call site against the
+  static callee (a call through a function value would check nothing).
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-inherit`; [contracts](/spec/contracts/#inheritance)):
+  **an override declares no preconditions even where the member it overrides has none**, as the
+  chapter says, and the error names that member. WHY: a call written against the supertype assumed
+  no precondition, which any `require` on the override would break. ALTERNATIVES: allow
+  preconditions on an override of a member with none (a caller through the supertype would meet a
+  check it could not see).
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-inherit`; [contracts](/spec/contracts/#inheritance)):
+  **a method a type inherits unchanged keeps the contract of its own declaration**, even where it
+  also implements a trait member with clauses of its own (a superclass's `pop` that the subclass's
+  trait `Queue` requires, with no `override` written): the trait's clauses are not checked on it.
+  WHY: the method's code is one function shared by every type that inherits it, so it cannot check
+  clauses only some of those types owe. ALTERNATIVES: refuse such a type until it overrides the
+  method (safe, but it rejects programs that compile today); check the trait's clauses at calls
+  through the trait (a check at the call site that no other contract needs).
+  **Review with the user:** whether this case should be an error.
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-inherit`; [contracts](/spec/contracts/#bindings)):
+  **a binding's postcondition failure is reported returning at the binding's name**, the only
+  place a body that is the Sysl or C function has. WHY: a binding has no way out written in Avin.
+  ALTERNATIVES: report it at the call (the call kept the precondition's place; the guarantee is the
+  binding's own).
 
 ## Open
 

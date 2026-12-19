@@ -78,7 +78,7 @@ class Parser(text: string)
 
   // The next character that is not a space, or '\u{0}' at the end.
   peek() -> char
-    while pos < cs.length && cs(pos) == ' ' do pos += 1
+    while pos < cs.length and cs(pos) == ' ' do pos += 1
     if pos < cs.length then cs(pos) else '\u{0}'
 
   // What stands at the parser's place, for an error message.
@@ -92,7 +92,7 @@ class Parser(text: string)
   // expr := term (('+' | '-') term)*
   expr() -> Result[Expr, string]
     var left = term()?
-    while peek() == '+' || peek() == '-'
+    while peek() == '+' or peek() == '-'
       val op = cs(pos)
       pos += 1
       left = Bin(op, left, term()?)
@@ -101,7 +101,7 @@ class Parser(text: string)
   // term := factor (('*' | '/') factor)*
   term() -> Result[Expr, string]
     var left = factor()?
-    while peek() == '*' || peek() == '/'
+    while peek() == '*' or peek() == '/'
       val op = cs(pos)
       pos += 1
       left = Bin(op, left, factor()?)
@@ -118,9 +118,9 @@ class Parser(text: string)
       val inner = expr()?
       expect(')')?
       return Ok(inner)
-    if !('0' <= c <= '9') then return Err(s"expected a number, found ${found()}")
+    if not ('0' <= c <= '9') then return Err(s"expected a number, found ${found()}")
     var n: long = 0
-    while pos < cs.length && '0' <= cs(pos) <= '9'
+    while pos < cs.length and '0' <= cs(pos) <= '9'
       n = n * 10 + long(int(cs(pos)) - int('0'))
       pos += 1
     Ok(Num(n))
@@ -188,7 +188,7 @@ vector of the queens' columns, the first row first.
 ```text run
 // Whether a queen in the next row, at `col`, is safe from every queen placed.
 safe(placed: Vector[int], col: int) -> bool =
-  placed.zipWithIndex.forall((c, row) -> c != col && (c - col).abs != placed.length - row)
+  placed.zipWithIndex.forall((c, row) -> c != col and (c - col).abs != placed.length - row)
 
 // Every way to finish `placed` on an `n` by `n` board.
 solutions(n: int, placed: Vector[int] = []) -> Vector[Vector[int]] =
@@ -252,7 +252,7 @@ neighbours(c: Cell) -> Vector[Cell] =
     dr in -1..1
     dc in -1..1
     if (dr, dc) != (0, 0)
-  yield Cell((c.row + dr + size) % size, (c.col + dc + size) % size)
+  yield Cell((c.row + dr + size) rem size, (c.col + dc + size) rem size)
 
 // Three neighbours bring a cell to life; two keep a live one alive.
 lives(count: int, alive: bool) -> bool

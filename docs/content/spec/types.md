@@ -93,7 +93,9 @@ a result does not fit:
 | `pow(n)` | The number to the power `n`, an `int`; `x.pow(0)` is `1`, `0.pow(0)` included. Traps when the result does not fit and when `n` is negative |
 | `gcd(o)` | The greatest common divisor, never negative; `0.gcd(0)` is `0`. Traps only when it is `MinValue`'s magnitude, as in `MinValue.gcd(0)` |
 | `lcm(o)` | The least positive common multiple, `0` when either is `0`; traps when it does not fit |
-| `floorDiv(o)`, `floorMod(o)` | The quotient rounded towards negative infinity, and the remainder that takes the divisor's sign, so `a == a.floorDiv(d) * d + a.floorMod(d)`. They trap where `/` and `%` do: a zero divisor, and `MinValue.floorDiv(-1)` |
+| `divides(o)` | Whether the number divides `o`, leaving no remainder: `2.divides(n)` is whether `n` is even. `0.divides(0)` is `true` and `0.divides(n)` is `false` for any other `n`; it never traps, `MinValue` and `-1` included |
+| `isMultipleOf(o)` | Whether the number is a multiple of `o`, as `o.divides(self)` is: `0` is a multiple of every number, and no other number is a multiple of `0`; it never traps |
+| `isEven`, `isOdd` | Whether the number is a multiple of two, and whether it is not |
 | `bitCount` | The number of one bits of the two's-complement form at the width: `(-1).bitCount` is `32` for an `int` |
 | `leadingZeros`, `trailingZeros` | The zero bits above the highest one and below the lowest one, an `int`; the width for zero. `leadingZeros` is `0` for a negative number |
 | `isPowerOfTwo` | Whether the number is `1`, `2`, `4`, and so on; never for zero or a negative number |
@@ -140,10 +142,12 @@ println(BigInt.parse("12x"))            // None
 - **Arithmetic is exact.** `+`, `-`, `*` and unary `-` never trap, between two `BigInt`s or a
   `BigInt` and an integer on either side: `f * i`, `i * f`, `f - 1`, `f /= n`. The comparisons and
   `==` take an integer on either side too, chains included: `f == 0`, `0 < f < limit`. The bitwise,
-  shift, wrapping and saturating operators are the integers' alone. `/` rounds towards zero and `%`
-  takes the dividend's sign, as on the integer types; `floorDiv` and `floorMod` round towards
-  negative infinity, and `divRem(o)` gives `(self / o, self % o)` from one division. A zero divisor
-  traps with `division by zero` under every one of them.
+  shift, wrapping and saturating operators are the integers' alone. `/` rounds towards zero and `rem`
+  takes the dividend's sign, as on the integer types; `div` rounds towards negative infinity and
+  `mod` takes the divisor's sign, and `divRem(o)` gives `(self / o, self rem o)` from one division. A
+  zero divisor traps under every one of them.
+- **Divisibility.** `divides(o)`, `isMultipleOf(o)`, `isEven` and `isOdd` answer as on the integer
+  types, and never trap.
 - **Methods.** `isZero`; `sign`, `abs`, `pow(n)`, `gcd(o)`, `lcm(o)` and `toRadix(r)` as the integer
   types have them, except that nothing overflows: `pow` traps only for a negative `n`, and `gcd` and
   `lcm` never. `toLong` and `toInt` give the value as that type and trap when it does not fit, with
@@ -210,7 +214,7 @@ main()
   println(tenth + 0.2 == 0.3) // true
   val one: BigDecimal = 1
   println(one / 3) // 0.3333333333333333333333333333333333
-  println(one.div(3, scale = 4)) // 0.3333
+  println(one.divide(3, scale = 4)) // 0.3333
   println(one.exactDiv(8)) // Some(0.125)
   println(one.exactDiv(3)) // None
   val x: BigDecimal = 2.345
@@ -268,7 +272,7 @@ true
 - **Arithmetic.** `+`, `-`, `*` and unary `-` are exact: a sum has the larger scale and a product the
   sum of the scales. `/` gives the quotient to 34 significant digits, rounded half to even; where the
   exact quotient has no more digits than that, it is exact, with no zeros after it beyond the
-  dividend's scale less the divisor's (`1 / 4` is `0.25`, `6.00 / 2` is `3.00`). `a.div(b, scale =
+  dividend's scale less the divisor's (`1 / 4` is `0.25`, `6.00 / 2` is `3.00`). `a.divide(b, scale =
   n, rounding = r)` gives the quotient at `n` places and `a.divSignificant(b, n, rounding = r)` to `n`
   significant digits, `/` being `divSignificant(b, 34)`. `a.exactDiv(b)` answers the exact quotient,
   or `None` where it never ends; where `/` is exact the two agree. `%` is what is left once the

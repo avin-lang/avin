@@ -1820,11 +1820,11 @@ main()
         _ = log.with(f -> f.writeText(s"thread $t\n").isOk)
         ()))
   _ = log.with(f -> f.flush().isOk)
-  println(fs.readText(dir + "/app.log").ok.get.split("\n").filter(l -> !l.isEmpty).length)
+  println(fs.readText(dir + "/app.log").ok.get.split("\n").filter(l -> not l.isEmpty).length)
   val files = Channel[fs.File]()
   val writer = spawn(() ->
     val f = files.receive().get
-    f.writeText("received\n").isOk && f.close().isOk)
+    f.writeText("received\n").isOk and f.close().isOk)
   files.send(fs.create(dir + "/sent.txt").ok.get)
   println(writer.join())
   print(fs.readText(dir + "/sent.txt").ok.get)
@@ -3912,7 +3912,7 @@ main()
   val report = g.port(progress)
   val worker = spawn(() ->
     for p in 1..100 do _ = report.set(p))
-  while !done.get() do _ = g.awaitWrites(time.millis(10))
+  while not done.get() do _ = g.awaitWrites(time.millis(10))
   worker.join()
   println(progress.get())
 ```
@@ -6016,7 +6016,7 @@ class Uplink(body: BodyReader, up: Channel[Piece])
 
   // The next value of `from`, or `None` once it is closed or the client has sent nothing for too long.
   next[T](from: Channel[T]) -> Option[T]
-    while !over
+    while not over
       piece match
         Some(p) ->
           select
@@ -6043,7 +6043,7 @@ forward(client: Client, base: string, request: ServerRequest) -> Response
       heads.send(Ok((r.status, r.reason)))
       loop
         val piece = r.body.read(65536).map(b -> b.toVector)
-        if !down.send(piece, seconds(30)) || piece.forall(b -> b.isEmpty) then break)
+        if not down.send(piece, seconds(30)) or piece.forall(b -> b.isEmpty) then break)
     if done is Err(e) then _ = heads.trySend(Err(e)))
   val uplink = Uplink(body, up)
   uplink.next(heads) match
@@ -6060,7 +6060,7 @@ forward(client: Client, base: string, request: ServerRequest) -> Response
 passOn(uplink: Uplink, down: Channel[Piece], w: BodyWriter)
   loop
     uplink.next(down) match
-      Some(Ok(p)) -> if p.isEmpty || w.write(p.toArray()).isErr then return
+      Some(Ok(p)) -> if p.isEmpty or w.write(p.toArray()).isErr then return
       Some(Err(e)) ->
         w.abort(e.message)
         return
@@ -6344,7 +6344,7 @@ main() -> Result[unit, MailError]
   )
   val lines = m.render()?.split("\r\n")
   for line in lines
-    if line.startsWith("From:") || line.startsWith("To:") || line.startsWith("Subject:") then println(line)
+    if line.startsWith("From:") or line.startsWith("To:") or line.startsWith("Subject:") then println(line)
   println(decodeHeaderValue(lines.find(l -> l.startsWith("Subject:")).getOrElse("").drop(9)))
   println(s"recipients: ${m.recipients}, Bcc written: ${lines.exists(l -> l.startsWith("Bcc"))}")
   Ok(())

@@ -2,7 +2,7 @@ module dev.avinlang.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
-import sysl.text.{chars_of, from_utf8_unchecked, str_builder}
+import sysl.text.{StrBuilder, chars_of, from_utf8_unchecked, str_builder}
 
 // `avin fmt` and the language server's formatting: a file rewritten in the one house style.
 //
@@ -200,8 +200,13 @@ private fmt_units(program: Source) -> Buf[Span]
             if units.len() > 0 then units[units.len() - 1].end = t.span.end
     units
 
-private fmt_checked(doc: Source, keep_breaks: bool, width: usize) -> Result[string, string]
-    val parsed = parse(doc)
+private fmt_checked(given: Source, keep_breaks: bool, width: usize) -> Result[string, string]
+    var doc = given
+    var parsed = parse(doc)
+    if parsed.require_calls.len() > 0
+        // A precondition written as a call becomes the clause before anything else is looked at.
+        doc = source_of(given.name, fmt_require_clauses(given, &parsed.require_calls))
+        parsed = parse(doc)
     if parsed.report.has_errors() then return Err(parsed.report.render(parsed.source).trim_end())
     val before = fmt_shape(parsed.file, parsed.source)
     val text = fmt_layout(doc, parsed.source, true, width)?
@@ -210,6 +215,38 @@ private fmt_checked(doc: Source, keep_breaks: bool, width: usize) -> Result[stri
         val kept = fmt_layout(doc, parsed.source, false, width)?
         if fmt_same_program(doc.name, kept, before) then return Ok(kept)
     Err(s"${doc.name}: the formatter would change what the file means, so it is left as it is")
+
+// The text of `doc` with each precondition written as a call, `require(c)` or `require(c, m)`,
+// rewritten to the clause `require c` or `require c, m`. A part that spans lines, or a condition
+// whose first character begins no clause (`-n < 0`), is kept in parentheses so it reads as before.
+private fmt_require_clauses(doc: Source, calls: *Buf[ContractClause]) -> string
+    var out = str_builder()
+    var at = 0usize
+    for call in calls.view()
+        if call.span.start < at then continue
+        out.push(from_utf8_unchecked(doc.bytes[at..<call.span.start]))
+        out.push("require ")
+        val condition = from_utf8_unchecked(doc.text(call.condition.span))
+        fmt_clause_part(&out, condition, !fmt_begins_clause(condition))
+        if call.message is Some(m)
+            out.push(", ")
+            fmt_clause_part(&out, from_utf8_unchecked(doc.text(m.span)), false)
+        at = call.span.end
+    out.push(from_utf8_unchecked(doc.bytes[at..]))
+    out.finish()
+
+private fmt_clause_part(out: *StrBuilder, text: string, wrap: bool)
+    val parenthesized = wrap || text.contains("\n")
+    if parenthesized then out.push("(")
+    out.push(text)
+    if parenthesized then out.push(")")
+
+// Whether a clause's condition may start with `text`'s first character, as `contract_keyword_ahead`
+// reads the token after `require`.
+private fmt_begins_clause(text: string) -> bool
+    if text.bytes.len == 0 then return false
+    val b = text.bytes[0]
+    u8('a') <= b <= u8('z') || u8('A') <= b <= u8('Z') || u8('0') <= b <= u8('9') || b == u8('_') || b == u8('"') || b == u8('\'') || b == u8('(') || b == u8('!') || b == u8('[') || b == u8('`')
 
 // What a file says, without where: its syntax tree shown without positions, and its tokens.
 private fmt_shape(file: SourceFile, program: Source) -> string
