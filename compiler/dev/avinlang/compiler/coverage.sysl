@@ -16,9 +16,24 @@ import sysl.buf.{Buf, buf}
 private struct Row
     items: Buf[&TPattern]
 
+/** What coverage reads of the program's types: its data types, and by alias index what each alias
+ * that is a ranged or predicate type admits of its base. */
+struct CoverageTypes
+    data: Buf[DataSymbol]
+    narrowings: Buf[CoverageNarrowing]
+
+/** Whether an alias is a ranged or predicate type, and a ranged type's least and greatest value over
+ * an integer or `char` root, as decimal digits. A match on one covers its interval; a predicate adds
+ * nothing, so a match on a predicate type is checked as one on its base. */
+struct CoverageNarrowing
+    narrows: bool
+    bounded: bool
+    low: string
+    high: string
+
 /** Whether the clauses of a function cover every combination of arguments of the parameter
  * types; a clause counts when one of its bodies has no guard. */
-clauses_cover(clauses: Buf[TClause], params: Buf[&Type], data: Buf[DataSymbol]) -> bool
+clauses_cover(clauses: Buf[TClause], params: Buf[&Type], data: CoverageTypes) -> bool
     var rows: Buf[Row] = buf()
     for clause in clauses
         var always = false
@@ -29,7 +44,7 @@ clauses_cover(clauses: Buf[TClause], params: Buf[&Type], data: Buf[DataSymbol]) 
     covers(rows, params, data)
 
 /** The arguments, each written as a pattern, that the clauses of a function leave out, where some are. */
-missing_arguments(clauses: Buf[TClause], params: Buf[&Type], data: Buf[DataSymbol]) -> Option[Buf[string]]
+missing_arguments(clauses: Buf[TClause], params: Buf[&Type], data: CoverageTypes) -> Option[Buf[string]]
     var rows: Buf[Row] = buf()
     for clause in clauses
         var always = false
@@ -39,7 +54,7 @@ missing_arguments(clauses: Buf[TClause], params: Buf[&Type], data: Buf[DataSymbo
     witness(rows, params, data, false)
 
 /** Whether the unguarded arms of a match on a value of type `ty` cover every value. */
-match_covers(arms: Buf[TArm], ty: &Type, data: Buf[DataSymbol]) -> bool
+match_covers(arms: Buf[TArm], ty: &Type, data: CoverageTypes) -> bool
     var rows: Buf[Row] = buf()
     for arm in arms
         if arm.guard is Some(_) then continue
@@ -64,8 +79,10 @@ private enum Case
 // have a solution, each variant's parameters given types of their own (`coverage_owner`). The
 // solution holds of every value in the case, so it carries to the fields and to the other columns,
 // where it may leave other variants impossible: the equalities of a row travel along it.
-private cases_of(t: &Type, rest: Buf[&Type], data: Buf[DataSymbol]) -> Buf[Case]
+private cases_of(t: &Type, rest: Buf[&Type], data: CoverageTypes) -> Buf[Case]
     var out: Buf[Case] = buf()
+    // A predicate type adds nothing to coverage: its cases are its base's.
+    if narrowed_base(t, data) is Some(base) then return cases_of(base, rest, data)
     *t match
         Union(members) ->
             for m in members
@@ -74,7 +91,7 @@ private cases_of(t: &Type, rest: Buf[&Type], data: Buf[DataSymbol]) -> Buf[Case]
             out.push(BoolCase(true))
             out.push(BoolCase(false))
         Data(id, _, args) ->
-            val d = data[id]
+            val d = data.data[id]
             if !has_refined_variants(t, data)
                 for i in 0..<d.variants.len()
                     out.push(VariantCase(i, variant_fields(d, id, i, args), buf()))
@@ -209,21 +226,21 @@ private coverage_types_in(t: &Type) -> usize = *t match
     _ -> 0
 
 // Whether `t` is an instance of a data type with refined variants.
-private has_refined_variants(t: &Type, data: Buf[DataSymbol]) -> bool
+private has_refined_variants(t: &Type, data: CoverageTypes) -> bool
     val id = *t match
         Data(id, _, _) -> id
         _ -> return false
-    val d = data[id]
+    val d = data.data[id]
     for i in 0..<d.variants.len()
         if refines_type(d, i) then return true
     false
 
 // Whether a column of type `t` with `cases` holds no value: an instance of a data type at which none
 // of its variants is possible.
-private empty_column(t: &Type, cases: Buf[Case], data: Buf[DataSymbol]) -> bool
+private empty_column(t: &Type, cases: Buf[Case], data: CoverageTypes) -> bool
     if cases.len() > 0 then return false
     *t match
-        Data(id, _, _) -> data[id].variants.len() > 0
+        Data(id, _, _) -> data.data[id].variants.len() > 0
         _ -> false
 
 // A pattern that matches every value of its type: a wildcard, a binding, a type pattern naming a
@@ -285,10 +302,21 @@ private struct Interval
     high: string
 
 // The values of an ordered scalar type, as stretches in increasing order; empty for any other type.
-// A char is a Unicode scalar, so the surrogates are not among its values.
-private domain_of(t: &Type) -> Buf[Interval]
+// A char is a Unicode scalar, so the surrogates are not among its values. A ranged type's values are
+// its base's within its interval.
+private domain_of(t: &Type, data: CoverageTypes) -> Buf[Interval]
     var out: Buf[Interval] = buf()
     *t match
+        Opaque(id, _, _, repr) ->
+            if id >= data.narrowings.len() || !data.narrowings[id].narrows then return out
+            val n = data.narrowings[id]
+            val whole = domain_of(repr, data)
+            if !n.bounded then return whole
+            if whole.len() == 0 then out.push(Interval(n.low, n.high))
+            for i in whole
+                val low = if compare_signed(i.low, n.low) < 0 then n.low else i.low
+                val high = if compare_signed(i.high, n.high) > 0 then n.high else i.high
+                if compare_signed(low, high) <= 0 then out.push(Interval(low, high))
         Int(bits) ->
             val minimum = min_digits(bits)
             out.push(Interval(minimum, decrement(minimum[1..])))
@@ -322,7 +350,7 @@ private interval_of(p: &TPattern, least: string, greatest: string) -> Option[Int
 // Every boundary of every row's stretch and of the domain cuts the values into pieces that each row
 // either matches entirely or not at all; each piece inside the domain must be covered by the rows
 // that match it, on the remaining columns.
-private witness_ordered(rows: Buf[Row], domain: Buf[Interval], t: &Type, rest: Buf[&Type], data: Buf[DataSymbol], views: bool) -> Option[Buf[string]]
+private witness_ordered(rows: Buf[Row], domain: Buf[Interval], t: &Type, rest: Buf[&Type], data: CoverageTypes, views: bool) -> Option[Buf[string]]
     val least = domain[0].low
     val greatest = domain[domain.len() - 1].high
     var cuts: Buf[string] = buf()
@@ -348,9 +376,20 @@ private witness_ordered(rows: Buf[Row], domain: Buf[Interval], t: &Type, rest: B
                 matched = compare_signed(i.low, start) <= 0 && compare_signed(start, i.high) <= 0
             if matched then specialized.push(tail_of(row))
         if witness(specialized, rest, data, views) is Some(parts)
-            val example = if *t is Char then printable_in(start, predecessor(cuts[k + 1])) else example_in(start, predecessor(cuts[k + 1]))
-            return in_front(spell_value(t, example), Some(parts))
+            val scalar = unnarrowed(t, data)
+            val example = if *scalar is Char then printable_in(start, predecessor(cuts[k + 1])) else example_in(start, predecessor(cuts[k + 1]))
+            return in_front(spell_value(scalar, example), Some(parts))
     None
+
+/** `t` with every ranged or predicate type down its chain of bases replaced by the base. */
+private unnarrowed(t: &Type, data: CoverageTypes) -> &Type = narrowed_base(t, data) match
+    Some(base) -> unnarrowed(base, data)
+    None -> t
+
+/** The base of `t` where it is a ranged or predicate type. */
+private narrowed_base(t: &Type, data: CoverageTypes) -> Option[&Type] = *t match
+    Opaque(id, _, _, repr) -> if id < data.narrowings.len() && data.narrowings[id].narrows then Some(repr) else None
+    _ -> None
 
 // The value of a stretch of integers to name as an example: zero, or the one nearest it.
 private example_in(low: string, high: string) -> string
@@ -477,13 +516,13 @@ private tail_of(row: Row) -> Row
         items.push(row.items[i])
     Row(items)
 
-private covers(rows: Buf[Row], types: Buf[&Type], data: Buf[DataSymbol]) -> bool = witness(rows, types, data, false) is None
+private covers(rows: Buf[Row], types: Buf[&Type], data: CoverageTypes) -> bool = witness(rows, types, data, false) is None
 
 /** A value the unguarded arms of a match on a value of type `ty` leave out, written as a pattern,
  * such as `Rect(_, _)` or `-1`; `None` when they cover every value. With `views`, an extractor
  * pattern is taken to match every value, so a value found is one no arm can match, whatever its
  * extractors answer. */
-missing_case(arms: Buf[TArm], ty: &Type, data: Buf[DataSymbol], views: bool) -> Option[string]
+missing_case(arms: Buf[TArm], ty: &Type, data: CoverageTypes, views: bool) -> Option[string]
     var rows: Buf[Row] = buf()
     for arm in arms
         if arm.guard is Some(_) then continue
@@ -500,7 +539,7 @@ missing_case(arms: Buf[TArm], ty: &Type, data: Buf[DataSymbol], views: bool) -> 
 // when the rows cover every combination. It decides as `covers` describes: split the first column on
 // its cases, on the lengths of a sequence, or on the stretches of its ordered values, and look for a
 // gap in each.
-private witness(rows: Buf[Row], types: Buf[&Type], data: Buf[DataSymbol], views: bool) -> Option[Buf[string]]
+private witness(rows: Buf[Row], types: Buf[&Type], data: CoverageTypes, views: bool) -> Option[Buf[string]]
     if rows.len() == 0
         var all: Buf[string] = buf()
         for t in types
@@ -535,7 +574,7 @@ private witness(rows: Buf[Row], types: Buf[&Type], data: Buf[DataSymbol], views:
         elif row.items[0].kind is PSequence(_, _, _, _, _) then sequence = true
     if sequence then return witness_sequence(rows, rest, data, views)
     if defaults.len() < rows.len()
-        val domain = domain_of(types[0])
+        val domain = domain_of(types[0], data)
         if domain.len() > 0 then return witness_ordered(rows, domain, types[0], rest, data, views)
     val cases = cases_of(types[0], rest, data)
     if empty_column(types[0], cases, data) then return None
@@ -554,7 +593,7 @@ private witness(rows: Buf[Row], types: Buf[&Type], data: Buf[DataSymbol], views:
 // many elements gives its own, one with a rest gives its own and wildcards for the elements its rest
 // takes, and a pattern matching any sequence gives wildcards. A rest that constrains what it takes,
 // and any other pattern, matches no case.
-private witness_sequence(rows: Buf[Row], rest: Buf[&Type], data: Buf[DataSymbol], views: bool) -> Option[Buf[string]]
+private witness_sequence(rows: Buf[Row], rest: Buf[&Type], data: CoverageTypes, views: bool) -> Option[Buf[string]]
     var longest = 0usize
     var element: &Type = ErrorType
     for row in rows
@@ -618,7 +657,7 @@ private in_front(head: string, found: Option[Buf[string]]) -> Option[Buf[string]
 
 // Columns that start with a case's fields, as one column holding the case written as a pattern:
 // `Rect(_, _)`, `(1, _)`, `true`, and a list's cases as `[]` and `_ :: _`.
-private spell_case(t: &Type, case: Case, parts: Buf[string], data: Buf[DataSymbol]) -> Buf[string]
+private spell_case(t: &Type, case: Case, parts: Buf[string], data: CoverageTypes) -> Buf[string]
     var k = 0usize
     if case is VariantCase(_, fields, _) then k = fields.len()
     if case is MemberCase(_) then k = 1
@@ -632,7 +671,7 @@ private spell_case(t: &Type, case: Case, parts: Buf[string], data: Buf[DataSymbo
         MemberCase(member) -> if parts[0] == "_" then s"_: ${spell_member(member)}" else parts[0]
         VariantCase(index, _, _) -> *t match
             Data(id, _, _) ->
-                val d = data[id]
+                val d = data.data[id]
                 val name = d.variants[index].name
                 if d.module_name == "avin" && d.name == "List" && name == "Nil" then "[]"
                 elif d.module_name == "avin" && d.name == "List" && name == "Cons" && k == 2
@@ -658,7 +697,7 @@ struct MissingCase
 /** Every case of `ty` the unguarded arms leave out, one for each variant (or `true` and `false`) they
  * do not cover entirely, in declaration order; for a type without cases, the one value
  * `missing_case` finds. A case is `guarded` when an arm with a guard could have taken it. */
-missing_cases(arms: Buf[TArm], ty: &Type, data: Buf[DataSymbol]) -> Buf[MissingCase]
+missing_cases(arms: Buf[TArm], ty: &Type, data: CoverageTypes) -> Buf[MissingCase]
     var out: Buf[MissingCase] = buf()
     var rows: Buf[Row] = buf()
     var guarded: Buf[Row] = buf()
@@ -721,7 +760,7 @@ struct Unreached
     by: Option[usize]
 
 /** The arms of a match on a value of type `ty` that are never reached, in order. */
-unreached_arms(arms: Buf[TArm], ty: &Type, data: Buf[DataSymbol]) -> Buf[Unreached]
+unreached_arms(arms: Buf[TArm], ty: &Type, data: CoverageTypes) -> Buf[Unreached]
     var rows: Buf[Row] = buf()
     var always: Buf[bool] = buf()
     for arm in arms
@@ -735,7 +774,7 @@ unreached_arms(arms: Buf[TArm], ty: &Type, data: Buf[DataSymbol]) -> Buf[Unreach
 
 /** The clauses of a function over arguments of the parameter types that are never reached, in
  * order; a clause makes the ones after it unreachable only when one of its bodies has no guard. */
-unreached_clauses(clauses: Buf[TClause], params: Buf[&Type], data: Buf[DataSymbol]) -> Buf[Unreached]
+unreached_clauses(clauses: Buf[TClause], params: Buf[&Type], data: CoverageTypes) -> Buf[Unreached]
     var rows: Buf[Row] = buf()
     var always: Buf[bool] = buf()
     for clause in clauses
@@ -746,7 +785,7 @@ unreached_clauses(clauses: Buf[TClause], params: Buf[&Type], data: Buf[DataSymbo
         always.push(unguarded)
     unreached_rows(rows, always, params, data)
 
-private unreached_rows(rows: Buf[Row], always: Buf[bool], types: Buf[&Type], data: Buf[DataSymbol]) -> Buf[Unreached]
+private unreached_rows(rows: Buf[Row], always: Buf[bool], types: Buf[&Type], data: CoverageTypes) -> Buf[Unreached]
     var out: Buf[Unreached] = buf()
     // A pattern that failed to check matches anything here, so it would hide the arms after it.
     for row in rows
@@ -782,6 +821,7 @@ private erroneous(p: &TPattern) -> bool
             for item in items
                 if erroneous(item) then return true
         PView(_, _, inner) -> return erroneous(inner)
+        PAdmits(inner, _) -> return erroneous(inner)
         PUnion(parts) ->
             for part in parts
                 if erroneous(part) then return true
@@ -789,7 +829,7 @@ private erroneous(p: &TPattern) -> bool
     false
 
 // Whether some combination of values matches `q` and none of `rows`.
-private useful(rows: Buf[Row], q: Row, types: Buf[&Type], data: Buf[DataSymbol]) -> bool
+private useful(rows: Buf[Row], q: Row, types: Buf[&Type], data: CoverageTypes) -> bool
     if rows.len() == 0 then return true
     if types.len() == 0 then return false
     val head = q.items[0]
@@ -818,7 +858,7 @@ private useful(rows: Buf[Row], q: Row, types: Buf[&Type], data: Buf[DataSymbol])
                     if v.kind is StrConst(o)
                         if o == text then same.push(tail_of(row))
             return useful(same, tail_of(q), rest, data)
-    val domain = domain_of(t)
+    val domain = domain_of(t, data)
     if domain.len() > 0
         val least = domain[0].low
         val greatest = domain[domain.len() - 1].high
@@ -828,7 +868,7 @@ private useful(rows: Buf[Row], q: Row, types: Buf[&Type], data: Buf[DataSymbol])
         if ordered then return useful_ordered(expanded, q, domain, rest, data)
     val cases = cases_of(t, rest, data)
     if empty_column(t, cases, data) then return false
-    val anything = unconstrained(head, false) || head.kind is PType(_, _, _) || head.kind is PView(_, _, _)
+    val anything = unconstrained(head, false) || head.kind is PType(_, _, _) || head.kind is PView(_, _, _) || head.kind is PAdmits(_, _)
     // A pattern on a union is useful where it is for one of the members it applies to.
     if head.kind is PUnion(_)
         for case in cases
@@ -887,7 +927,7 @@ private case_fields(case: Case) -> Buf[&Type]
 
 // An ordered column: the values `q` matches are cut, with every row's, into pieces each row matches
 // entirely or not at all, and `q` is useful when it is on the remaining columns for some piece.
-private useful_ordered(rows: Buf[Row], q: Row, domain: Buf[Interval], rest: Buf[&Type], data: Buf[DataSymbol]) -> bool
+private useful_ordered(rows: Buf[Row], q: Row, domain: Buf[Interval], rest: Buf[&Type], data: CoverageTypes) -> bool
     val least = domain[0].low
     val greatest = domain[domain.len() - 1].high
     val wanted = interval_of(q.items[0], least, greatest) match
@@ -923,7 +963,7 @@ private useful_ordered(rows: Buf[Row], q: Row, domain: Buf[Interval], rest: Buf[
     false
 
 // A sequence column, split on its length as `witness_sequence` splits it.
-private useful_sequence(rows: Buf[Row], q: Row, rest: Buf[&Type], data: Buf[DataSymbol]) -> bool
+private useful_sequence(rows: Buf[Row], q: Row, rest: Buf[&Type], data: CoverageTypes) -> bool
     var longest = 0usize
     var element: &Type = ErrorType
     var all: Buf[Row] = buf()

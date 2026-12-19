@@ -1,0 +1,108 @@
+// `T.build(b)` checks what it makes: a field of a ranged or predicate type is read from the builder at
+// its root and admitted as it is supplied. A value the type refuses is never a trap: the builder's
+// `invalid` hook reports it, with the reason the trap would have given, and `build` answers `Err`. A
+// field never supplied is the builder's `missing` answer, admitted the same way; a default is the
+// program's own value. `Name.admit(x)` is the same check asked directly.
+type Percent = int within 0..100
+type Small = Percent within 0..9
+type Odd = int where self % 2 != 0
+type Name = string where !self.isEmpty
+
+trait FromText
+  static fromText(text: string) -> Option[Self]
+
+impl FromText for int
+  static fromText(text: string) -> Option[int] = text.toIntOption()
+
+impl FromText for string
+  static fromText(text: string) -> Option[string] = Some(text)
+
+trait FromPairs
+  static fromPairs(pairs: Vector[(string, string)]) -> Result[Self, string]
+
+derive FromPairs for T
+  static fromPairs(
+      pairs: Vector[(string, string)]
+  ) -> Result[T, string] = T.build(PairReader(pairs))
+
+class PairReader(pairs: Vector[(string, string)])
+  var at = 0
+  var current = ""
+
+impl ShapeBuilder[string] for PairReader
+  variant(t: TypeShape) -> Result[int, string] =
+    if t.variantCount == 1 then return Ok(0)
+    val (_, name) = pairs(0)
+    at = 1
+    t.variants.find(v -> v.name == name) match
+      Some(v) -> Ok(v.index)
+      None -> Err(s"unknown variant $name")
+  next(v: VariantShape) -> Result[Option[int], string] =
+    while at < pairs.length
+      val (key, text) = pairs(at)
+      at += 1
+      v.fields.find(f -> f.name == key) match
+        Some(f) ->
+          current = text
+          return Ok(Some(f.index))
+        None -> ()
+    Ok(None)
+  duplicate(f: FieldShape) -> string = s"duplicate field ${f.name}"
+
+impl PairReader
+  field[F: FromText](f: FieldShape) -> Result[F, string] = F.fromText(current) match
+    Some(v) -> Ok(v)
+    None -> Err(s"bad ${f.name}: $current")
+  // An absent field is what the text "0" reads as, which a narrower type may refuse.
+  missing[F: FromText](f: FieldShape) -> Result[F, string] = F.fromText("0") match
+    Some(v) -> Ok(v)
+    None -> Err(s"missing field ${f.name}")
+  invalid(f: FieldShape, reason: string) -> string = s"field ${f.name}: $reason"
+
+data Gauge(label: Name, level: Percent, step: Small = 3) derives FromPairs
+
+data Pick derives FromPairs
+  One(odd: Odd)
+  Two(low: Small, high: Percent)
+
+class Meter(val level: Percent) derives FromPairs
+
+show(r: Result[Gauge, string]) = r match
+  Ok(g) -> println(s"${g.label} ${g.level} ${g.step}")
+  Err(e) -> println(s"error: $e")
+
+main()
+  show(Gauge.fromPairs([("label", "fuel"), ("level", "40")]))
+  show(Gauge.fromPairs([("level", "100"), ("label", "oil"), ("step", "9")]))
+  show(Gauge.fromPairs([("label", "fuel"), ("level", "140")]))
+  show(Gauge.fromPairs([("label", "fuel"), ("level", "-1")]))
+  // `step` fails its own interval, not its enclosing one, and then the enclosing one.
+  show(Gauge.fromPairs([("label", "fuel"), ("level", "5"), ("step", "50")]))
+  show(Gauge.fromPairs([("label", "fuel"), ("level", "5"), ("step", "500")]))
+  show(Gauge.fromPairs([("label", ""), ("level", "5")]))
+  // An absent `label` is the string "0" and an absent `level` zero, both admitted.
+  show(Gauge.fromPairs([("level", "5")]))
+  show(Gauge.fromPairs([("label", "x")]))
+  println(Pick.fromPairs([("kind", "One"), ("odd", "7")]))
+  println(Pick.fromPairs([("kind", "One"), ("odd", "8")]))
+  println(Pick.fromPairs([("kind", "Two"), ("high", "100"), ("low", "9")]))
+  println(Pick.fromPairs([("kind", "Two"), ("high", "101"), ("low", "9")]))
+  // An absent `odd` is zero, which `Odd` refuses.
+  println(Pick.fromPairs([("kind", "One")]))
+  Meter.fromPairs([("level", "12")]) match
+    Ok(m) -> println(m.level)
+    Err(e) -> println(e)
+  Meter.fromPairs([("level", "1200")]) match
+    Ok(m) -> println(m.level)
+    Err(e) -> println(e)
+  println(Percent.admit(40))
+  println(Percent.admit(140))
+  println(Small.admit(9))
+  println(Small.admit(10))
+  println(Small.admit(-5))
+  println(Odd.admit(3))
+  println(Odd.admit(4))
+  println(Name.admit("ed"))
+  println(Name.admit(""))
+  val p: Result[Percent, string] = Percent.admit(77)
+  println(p.map(v -> v + 1))

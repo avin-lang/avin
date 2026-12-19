@@ -1,0 +1,101 @@
+// A derived decoder of each format builds a type with a ranged or predicate field: a value its type
+// admits is read, and one it refuses is the decoder's error, naming the field and why, never a trap.
+// The value round-trips through the type's encoder, which writes the field as its root.
+import avin.toml
+import avin.toml.{TomlDecoder, TomlEncoder}
+import avin.msgpack
+import avin.msgpack.{MsgpackDecoder, MsgpackEncoder}
+import avin.cbor
+import avin.cbor.{CborDecoder, CborEncoder}
+import avin.sqlite
+import avin.sqlite.{FromRow, SqliteError}
+
+type RfPercent = int within 0..100
+type RfEven = int where self % 2 == 0
+
+data RfGauge(
+    label: string,
+    percent: RfPercent,
+    step: RfEven = 2,
+) derives TomlEncoder, TomlDecoder, MsgpackEncoder, MsgpackDecoder, CborEncoder, CborDecoder, FromRow
+
+// The same shape with the fields at their roots, which writes what the narrower type refuses.
+data RfWire(label: string, percent: int, step: int) derives TomlEncoder, MsgpackEncoder, CborEncoder
+
+private tomlRead(text: string) -> string = toml.decode[RfGauge](text) match
+  Ok(g) -> s"${g.label} ${g.percent} ${g.step}"
+  Err(e) -> s"$e"
+
+@test(
+  "a TOML table decodes into a type with a ranged field, and a value it refuses is an error naming the field"
+)
+rangedToml()
+  assertEq(tomlRead("label = 'cpu'\npercent = 40\n"), "cpu 40 2")
+  assertEq(tomlRead("label = 'cpu'\npercent = 100\nstep = -4\n"), "cpu 100 -4")
+  assertEq(
+    tomlRead("label = 'cpu'\npercent = 140\n"),
+    "percent: 140 is out of range for RfPercent (0..100)",
+  )
+  assertEq(
+    tomlRead("label = 'cpu'\npercent = -1\n"),
+    "percent: -1 is out of range for RfPercent (0..100)",
+  )
+  assertEq(
+    tomlRead("label = 'cpu'\npercent = 0\nstep = 3\n"),
+    "step: 3 is not a RfEven (self % 2 == 0)",
+  )
+  // A value the root refuses is the root's own error, before the narrower type is asked.
+  assertEq(tomlRead("label = 'cpu'\npercent = 'high'\n").contains("percent"), true)
+  val g = RfGauge("disk", 99, 0)
+  assertEq(toml.decode[RfGauge](toml.encode(g).ok.get), Ok(g))
+
+@test(
+  "a MessagePack map decodes into a type with a ranged field, and a value it refuses is an error naming the field"
+)
+rangedMsgpack()
+  val good = msgpack.encode(RfWire("cpu", 40, 6))
+  assertEq(msgpack.decode[RfGauge](good), Ok(RfGauge("cpu", 40, 6)))
+  val high = msgpack.decode[RfGauge](msgpack.encode(RfWire("cpu", 140, 2))).mapErr(e -> s"$e")
+  assertEq(high.isErr, true)
+  assertEq(high.err.get.contains("140 is out of range for RfPercent (0..100)"), true)
+  assertEq(high.err.get.contains("percent"), true)
+  val odd = msgpack.decode[RfGauge](msgpack.encode(RfWire("cpu", 1, 7))).mapErr(e -> s"$e")
+  assertEq(odd.err.get.contains("7 is not a RfEven"), true)
+
+@test(
+  "a CBOR map decodes into a type with a ranged field, and a value it refuses is an error naming the field"
+)
+rangedCbor()
+  val good = cbor.encode(RfWire("cpu", 0, -2))
+  assertEq(cbor.decode[RfGauge](good), Ok(RfGauge("cpu", 0, -2)))
+  val high = cbor.decode[RfGauge](cbor.encode(RfWire("cpu", 101, 2))).mapErr(e -> s"$e")
+  assertEq(high.err.get.contains("101 is out of range for RfPercent (0..100)"), true)
+  assertEq(high.err.get.contains("percent"), true)
+  val odd = cbor.decode[RfGauge](cbor.encode(RfWire("cpu", 1, 1))).mapErr(e -> s"$e")
+  assertEq(odd.err.get.contains("1 is not a RfEven"), true)
+
+private rows(sql: string) -> string
+  val db = sqlite.open(":memory:") match
+    Ok(db) -> db
+    Err(e) -> fail(s"$e")
+  db.queryAs[RfGauge](sql) match
+    Ok(gs) -> gs.map(g -> s"${g.label} ${g.percent} ${g.step}").mkString(", ")
+    Err(e) -> e.message
+
+@test(
+  "a row reads as a type with a ranged field, and a column value it refuses is an error naming the column"
+)
+rangedRows()
+  assertEq(rows("select 'cpu' as label, 40 as percent"), "cpu 40 2")
+  assertEq(rows("select 'cpu' as label, 40 as percent, 8 as step"), "cpu 40 8")
+  assertEq(
+    rows("select 'cpu' as label, 140 as percent").contains(
+      "140 is out of range for RfPercent (0..100)"
+    ),
+    true,
+  )
+  assertEq(rows("select 'cpu' as label, 140 as percent").contains("percent"), true)
+  assertEq(
+    rows("select 'cpu' as label, 4 as percent, 5 as step").contains("5 is not a RfEven"),
+    true,
+  )
