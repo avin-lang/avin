@@ -16306,11 +16306,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   "remainder by zero", and `div` traps as `/` does ("division by zero", "integer overflow" for the
   least value by -1). ALTERNATIVES: soft keywords (keeping `rem` and `not` as names, at the cost of a
   grammar that reads `a not b` two ways); `mod=`/`rem=`; `xor`.
-- Proposed 2026-12-19 (branch `word-operators`): **the methods `floorDiv` and `floorMod` stay, as
-  `self div other` and `self mod other`, on every integer type and `BigInt`.** WHY: they name the
-  operation as a function value (`xs.map(n -> n.floorMod(7))` reads no better, but a method reference
-  needs a name) and one consumer (pg) calls `floorDiv`. ALTERNATIVE: remove them, one spelling per
-  operation. Review with the user.
+- Settled on the user's delegation 2026-12-19 (built on branch `word-operators`): **one spelling per
+  operation: the methods `floorDiv` and `floorMod` are removed from every integer type and `BigInt`;
+  floored division and its remainder are `div` and `mod` only.** The library's own callers (the time
+  calendar's private helpers, `Rational`'s `floor`, `ceil` and `round`, the JWK curve arithmetic) use
+  the operators; consumers (pg) convert their calls. WHY: two names for one operation split the
+  library and the docs, and a lambda (`n -> n mod 7`) names the operation as a function value as
+  shortly as a method reference would. ALTERNATIVE weighed: keeping both, as `self div other` and
+  `self mod other`.
 - Settled on the user's delegation 2026-12-19 (built on branch `distinct-impls`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type implements no trait its base has, whether it keeps the trait or leaves it out; an
   impl of any other trait is written in the distinct type's module, even where the trait's module is
