@@ -4548,7 +4548,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
     val skipped = symbol.params.len() - symbol.decl.params.len()
     val result_type = concrete(l, symbol.result.unwrap_or(Unit))
     val errno = c_binding_flag(symbol.decl, "errno")
-    val parts = c_result_parts(p, c_answered_type(symbol.decl, result_type, l.program.data), l.program.data) match
+    val parts = c_result_parts(p, representation(c_answered_type(symbol.decl, result_type, l.program.data)), l.program.data) match
         Ok(parts) -> parts
         Err(why) -> panic(why)
     val blocking = c_is_blocking(symbol.decl)
@@ -4621,7 +4621,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
             if q.mode is CInOut
                 val x = Value(l.param_values[in_at].unwrap())
                 given = Some(x)
-                given_type = concrete(l, symbol.params[in_at])
+                given_type = representation(concrete(l, symbol.params[in_at]))
                 args.push(x)
                 objects.push(None)
                 classes.push(0)
@@ -4661,7 +4661,9 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
             continue
         val i = in_at
         in_at += 1
-        val t = concrete(l, symbol.params[i])
+        // A distinct value crosses as its base, which it is laid out as; the checker admits no other
+        // opaque type here.
+        val t = representation(concrete(l, symbol.params[i]))
         val x = Value(l.param_values[i].unwrap())
         objects.push(None)
         classes.push(0)
@@ -9171,8 +9173,11 @@ private equals_values(l: *Lowering, t: &Type, a: Operand, b: Operand) -> Operand
     Function(_, _, _) -> compare(l, CmpEq, a, b)
     ByName(_) -> compare(l, CmpEq, a, b)
     Union(_) -> if is_scalar_union(t) then union_equals(l, t, a, b) else call_instance(l, generated(l, AnyEquals, AnyType), two(a, b), Some(MBool)).unwrap()
-    // An opaque type's values are equal as their representations are.
-    Opaque(_, _, _, repr) -> equals_values(l, repr, a, b)
+    // An opaque type's values are equal by its impl of `Eq`, or else as their representations are.
+    Opaque(_, _, _, repr) ->
+        if l.program.core.method_named("equals") is Some(eq)
+            if explicit_implementation(l, t, eq) is Some(i) then return call_instance(l, i, two(a, b), Some(MBool)).unwrap()
+        equals_values(l, repr, a, b)
     _ ->
         if is_abstract_or_trait(l, t) && seq_element(l, t) is Some(e) then call_instance(l, library_instance(l, "seqEquals", e), two(a, b), Some(MBool)).unwrap()
         elif decided_at_run_time(l, t) then call_instance(l, generated(l, AnyEquals, AnyType), two(a, b), Some(MBool)).unwrap()
@@ -9202,7 +9207,11 @@ private hash_value(l: *Lowering, t: &Type, a: Operand) -> Operand = *t match
     Function(_, _, _) -> runtime_call(l, "avin_rt_identity_hash", [MRef], MInt(64), [a])
     ByName(_) -> runtime_call(l, "avin_rt_identity_hash", [MRef], MInt(64), [a])
     Union(_) -> if is_scalar_union(t) then union_hash(l, t, a) else call_instance(l, generated(l, AnyHash, AnyType), one(a), Some(MInt(64))).unwrap()
-    Opaque(_, _, _, repr) -> hash_value(l, repr, a)
+    // An opaque type's values hash by its impl of `Hash`, or else as their representations do.
+    Opaque(_, _, _, repr) ->
+        if l.program.core.method_named("hash") is Some(h)
+            if explicit_implementation(l, t, h) is Some(i) then return call_instance(l, i, one(a), Some(MInt(64))).unwrap()
+        hash_value(l, repr, a)
     _ ->
         if is_abstract_or_trait(l, t) && seq_element(l, t) is Some(e) then call_instance(l, library_instance(l, "seqHash", e), one(a), Some(MInt(64))).unwrap()
         elif decided_at_run_time(l, t) then call_instance(l, generated(l, AnyHash, AnyType), one(a), Some(MInt(64))).unwrap()

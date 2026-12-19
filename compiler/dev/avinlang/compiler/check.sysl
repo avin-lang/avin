@@ -6030,9 +6030,8 @@ private opaque_defaults(c: *Checker, t: &Type, name: string) -> Buf[usize]
     if !(*t is Opaque(_, _, _, _)) then return out
     // A distinct type has the members of the traits it keeps from its base as the traits declare
     // them, so a member answering `Self` answers the distinct type; its table holds the base's.
-    if distinct_base(c, t) is Some(_)
-        val root = distinct_root(c, t)
-        val inherited = trait_ids(c, root)
+    if distinct_base(c, t) is Some(base)
+        val inherited = trait_ids(c, base)
         for k in trait_ids(c, t)
             if !contains_id(inherited, k) then continue
             for m in c.classes[k].methods
@@ -7144,8 +7143,17 @@ private place_traits(c: *Checker)
     // A ranged or predicate type's takes its root's, so those come last.
     for b in 0..<c.builtins.len()
         if distinct_base(c, c.builtins[b].ty) is None && narrow_base(c, c.builtins[b].ty) is None then build_builtin_table(c, b, builtin_conformed[b])
-    for b in 0..<c.builtins.len()
-        if distinct_base(c, c.builtins[b].ty) is Some(_) then build_distinct_table(c, b, builtin_conformed[b])
+    // A distinct type over another takes that one's, so they are built a level of distinct types at a
+    // time.
+    var level = 1usize
+    var deeper = true
+    while deeper
+        deeper = false
+        for b in 0..<c.builtins.len()
+            val depth = distinct_depth(c, c.builtins[b].ty)
+            if depth == level then build_distinct_table(c, b, builtin_conformed[b])
+            elif depth > level then deeper = true
+        level += 1
     for b in 0..<c.builtins.len()
         if narrow_base(c, c.builtins[b].ty) is Some(_) then build_narrow_table(c, b, builtin_conformed[b])
     for n in 0..<c.instances.len()
@@ -7171,8 +7179,10 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
         val methods = c.classes[t].methods
         for j in 0..<methods.len()
             if is_trait_override(c, methods[j]) then continue
-            // A built-in type has `==` and the hash already.
-            if is_universal(c, methods[j]) then continue
+            // A built-in type has `==` and the hash already; an opaque type has its representation's,
+            // unless its impls of `Eq` and `Hash` give it its own, which its table holds.
+            val universal = is_universal(c, methods[j])
+            if universal && !(*ty is Opaque(_, _, _, _)) then continue
             val name = c.symbols[methods[j]].decl.name
             var own: Option[usize] = None
             // A width's impls for every integer width implement the trait as the family sees it.
@@ -7204,6 +7214,7 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
                     Some(of) -> of == t || requires_trait(c, t, of, 0)
                     None -> false
                 if stated || own is None then own = Some(m)
+            if universal && own is None then continue
             // A static member's default body is compiled for the type, as for any other, since no
             // value is involved; at several type arguments the type gives each member itself.
             if own is None && c.symbols[methods[j]].static_member && !is_abstract_method(c.symbols[methods[j]])
@@ -7266,17 +7277,18 @@ private build_narrow_table(c: *Checker, b: usize, conformed: Buf[usize])
 
 // A distinct type's table: at the positions of each trait it has from its base, the base's methods,
 // which take its values as they are laid out; at those of a trait an impl of its own gives it, that
-// impl's.
+// impl's. A base that is a distinct type has its table built first, holding its root's methods and
+// its own impls'.
 private build_distinct_table(c: *Checker, b: usize, conformed: Buf[usize])
     if conformed.len() == 0 then return
-    val root = distinct_root(c, c.builtins[b].ty)
-    val inherited = trait_ids(c, root)
+    val base = distinct_base(c, c.builtins[b].ty).unwrap()
+    val inherited = trait_ids(c, base)
     var own: Buf[usize] = buf()
     for t in conformed
         if !contains_id(inherited, t) then own.push(t)
     build_builtin_table(c, b, own)
     var table = c.builtins[b].table
-    val source = root_table(c, root)
+    val source = root_table(c, base)
     for t in conformed
         if !contains_id(inherited, t) then continue
         for j in 0..<c.classes[t].methods.len()
@@ -7301,50 +7313,82 @@ private distinct_root(c: *Checker, t: &Type) -> &Type = distinct_base(c, t) matc
     Some(base) -> distinct_root(c, base)
     None -> t
 
-// Each distinct type conforms to the traits of its base, its root's, stated as the base's impls state
-// them and holding the base's methods. A trait whose members would do arithmetic the type refuses is
-// left out: `Mul` and `Div`, and what requires them, of a number, whose product of two values is no
-// value of the type; every arithmetic trait of any other base, which has no arithmetic.
+/** How many distinct types `t` is, one over another, down to its root: none for any other type. */
+private distinct_depth(c: *Checker, t: &Type) -> usize = distinct_base(c, t) match
+    Some(base) -> 1 + distinct_depth(c, base)
+    None -> 0
+
+// Each distinct type conforms to the traits of its base, stated as the base's impls state them and
+// holding the base's methods: its root's, and, of a base that is a distinct type, the ones that
+// type's own impls give it. A trait whose members would do arithmetic the type refuses is left out:
+// `Mul` and `Div`, and what requires them, of a number, whose product of two values is no value of
+// the type; every arithmetic trait of any other base, which has no arithmetic. A distinct type over
+// another is declared after it, so that it finds its base's conformances complete.
 private declare_distinct_conformances(c: *Checker)
     val given = c.builtins.len()
-    for id in 0..<c.aliases.len()
-        val a = c.aliases[id]
-        if !a.decl.distinct || *a.body is ErrorType then continue
-        val own = opaque_own_type(c, id)
-        val root = distinct_root(c, own)
-        val number = *root is Int(_) || *root is Real
-        // The traits of its base, each as the base conforms to it.
-        var base_traits: Buf[&Type] = buf()
-        for i in 0..<given
-            val b = c.builtins[i]
-            if builtin_covers(b.ty, root) then base_traits.push(family_view(b.ty, b.trait_type, root))
-        // An impl of a trait for it is of a trait its base does not have, written in its module: the
-        // base's it has from its base, or leaves out for its arithmetic.
-        var stated: Buf[&Type] = buf()
-        for i in 0..<given
-            val b = c.builtins[i]
-            if !same_type(b.ty, own) then continue
-            stated.push(b.trait_type)
-            // Every built-in value compares and hashes as the language does, with no impl to show it.
-            val language_own = *b.trait_type match
-                Class(k, _, _) -> is_class_named(c, k, qualified(CoreModule, "Eq")) || is_class_named(c, k, qualified(CoreModule, "Hash"))
-                _ -> false
-            if language_own || conforms_already(c, base_traits, b.trait_type)
-                val kept = language_own || kept_by_distinct(c, b.trait_type, number)
-                c.note(b.unit, b.span, distinct_impl_refusal(c, own, root, b.trait_type, kept))
-            elif c.units[b.unit].file.module_name != a.module_name
-                c.note(b.unit, b.span, s"`${type_name(own)}` is a distinct type of another module, `${a.module_name}`; an impl of a trait its base does not have belongs in the distinct type's module")
-        for t in base_traits
-            if !kept_by_distinct(c, t, number) || conforms_already(c, stated, t) then continue
-            c.builtins.push(BuiltinConformance(own, t, a.unit, a.decl.span, buf(), 0, buf()))
+    var level = 1usize
+    var deeper = true
+    while deeper
+        deeper = false
+        for id in 0..<c.aliases.len()
+            val a = c.aliases[id]
+            if !a.decl.distinct || *a.body is ErrorType then continue
+            val depth = distinct_depth(c, opaque_own_type(c, id))
+            if depth == level then declare_distinct_conformance(c, id, given)
+            elif depth > level then deeper = true
+        level += 1
 
-/** What an impl of trait `t` for distinct type `own`, of root `root`, which also conforms to `t`, is
- * told: a trait it keeps it has as its base has it; one it leaves out, it leaves out for good. */
-private distinct_impl_refusal(c: *Checker, own: &Type, root: &Type, t: &Type, kept: bool) -> string
+/** Declares distinct type `id`'s conformances to its base's traits, `given` being the number of
+ * built-in conformances its program's impls state, and refuses an impl of a trait its base has. */
+private declare_distinct_conformance(c: *Checker, id: usize, given: usize)
+    val a = c.aliases[id]
+    val own = opaque_own_type(c, id)
+    val base = distinct_base(c, own).unwrap()
+    val root = distinct_root(c, own)
+    val number = *root is Int(_) || *root is Real
+    // The traits of its root, each as the root conforms to it.
+    var root_traits: Buf[&Type] = buf()
+    for i in 0..<given
+        val b = c.builtins[i]
+        if builtin_covers(b.ty, root) then root_traits.push(family_view(b.ty, b.trait_type, root))
+    // The traits it keeps of its base: the root's but those it leaves out for its arithmetic, or every
+    // one a distinct base conforms to, declared already, which left those out in its turn.
+    var kept_traits: Buf[&Type] = buf()
+    if same_type(base, root)
+        for t in root_traits
+            if kept_by_distinct(c, t, number) then kept_traits.push(t)
+    else
+        for b in c.builtins
+            if same_type(b.ty, base) && !conforms_already(c, kept_traits, b.trait_type) then kept_traits.push(b.trait_type)
+    // An impl of a trait for it is of a trait neither its base nor its root has, written in its
+    // module: the base's it has from its base, and the root's it has or leaves out for its arithmetic.
+    var stated: Buf[&Type] = buf()
+    for i in 0..<given
+        val b = c.builtins[i]
+        if !same_type(b.ty, own) then continue
+        stated.push(b.trait_type)
+        // Every built-in value compares and hashes as the language does, with no impl to show it.
+        val language_own = *b.trait_type match
+            Class(k, _, _) -> is_class_named(c, k, qualified(CoreModule, "Eq")) || is_class_named(c, k, qualified(CoreModule, "Hash"))
+            _ -> false
+        val kept = language_own || conforms_already(c, kept_traits, b.trait_type)
+        if kept then c.note(b.unit, b.span, distinct_impl_refusal(c, own, base, b.trait_type, true))
+        elif conforms_already(c, root_traits, b.trait_type) then c.note(b.unit, b.span, distinct_impl_refusal(c, own, root, b.trait_type, false))
+        elif c.units[b.unit].file.module_name != a.module_name
+            c.note(b.unit, b.span, s"`${type_name(own)}` is a distinct type of another module, `${a.module_name}`; an impl of a trait its base does not have belongs in the distinct type's module")
+    for t in kept_traits
+        if conforms_already(c, stated, t) then continue
+        c.builtins.push(BuiltinConformance(own, t, a.unit, a.decl.span, buf(), 0, buf()))
+
+/** What an impl of trait `t` for distinct type `own` is told where `from`, its base or its root, also
+ * conforms to `t`: a trait it keeps it has as its base has it; one it leaves out, it leaves out for
+ * good. */
+private distinct_impl_refusal(c: *Checker, own: &Type, from: &Type, t: &Type, kept: bool) -> string
     val n = type_name(own)
     val trait_name = type_name(t)
-    if kept then return s"`$n` already conforms to `$trait_name`, as its base `${type_name(root)}` does; a distinct type keeps its base's implementation, and an impl of a trait for it is of one its base does not have"
-    s"`$n` leaves out `$trait_name` of its base `${type_name(root)}`, whose arithmetic its built-in table refuses; a distinct type implements no trait its base has"
+    if kept then return s"`$n` already conforms to `$trait_name`, as its base `${type_name(from)}` does; a distinct type keeps its base's implementation, and an impl of a trait for it is of one its base does not have"
+    val whose = if distinct_base(c, own) is Some(base) && same_type(base, from) then "its base" else "its root"
+    s"`$n` leaves out `$trait_name` of $whose `${type_name(from)}`, whose arithmetic its built-in table refuses; a distinct type implements no trait its base has"
 
 // Each ranged or predicate type conforms to the traits of its root, through the root's impls, since a
 // value tested as its root behaves as its root. A member answering `Self` answers the root's value,
@@ -13607,7 +13651,7 @@ private check_c_binding(c: *Checker, unit: usize, f: &Function, params: Buf[&Typ
             continue
         for i in 0..<params.len()
             val decl = f.params[i]
-            val t = params[i]
+            val t = c_crossing_type(c, params[i])
             val cp = p.params[positions[i + first]]
             if *t is ErrorType then continue
             if decl.by_name
@@ -13659,7 +13703,7 @@ private check_c_binding(c: *Checker, unit: usize, f: &Function, params: Buf[&Typ
             else
                 val form = c_text_form(t, c.data, c.classes)
                 problem = c_crossing_problem(c_text_position(ctype, ctext, form), t, form, false)
-            if problem != "" then c.note(unit, decl.ty.span, s"parameter ${i + 1} of the C binding `${f.name}` is `${type_name(t)}` in Avin and `${cp.text}` in C" + (if inout then ", `inout`" else "") + s": $problem")
+            if problem != "" then c.note(unit, decl.ty.span, s"parameter ${i + 1} of the C binding `${f.name}` is `${type_name(params[i])}` in Avin and `${cp.text}` in C" + (if inout then ", `inout`" else "") + s": $problem")
         var r = result.unwrap_or(Unit)
         val at = if f.result is Some(t) then t.span else f.name_span
         var made: Option[usize] = None
@@ -13672,7 +13716,7 @@ private check_c_binding(c: *Checker, unit: usize, f: &Function, params: Buf[&Typ
                 r = ErrorType
             else r = c_errno_ok(r, c.data).unwrap()
         if !(*r is ErrorType)
-            val parts = c_result_parts(p, r, c.data) match
+            val parts = c_result_parts(p, c_crossing_type(c, r), c.data) match
                 Ok(parts) -> Some(parts)
                 Err(why) ->
                     c.note(unit, at, s"the result of the C binding `${f.name}` is `${type_name(r)}`: $why")
@@ -13732,7 +13776,9 @@ private check_c_binding(c: *Checker, unit: usize, f: &Function, params: Buf[&Typ
                 else
                     var problem = c_crossing_problem(c_text_position(p.result, p.result_text, form), answered, form, true)
                     if problem != "" && c_is_void_pointer(p.result_text) then problem = c_void_result_problem()
-                    if problem != "" then c.note(unit, at, s"the result of the C binding `${f.name}` is `${type_name(answered)}` in Avin and `${p.result_text}` in C: $problem")
+                    // A distinct result is named as the binding declares it, not as the base it crosses as.
+                    val shown = if split.outs.len() == 0 && distinct_base(c, r) is Some(_) then r else answered
+                    if problem != "" then c.note(unit, at, s"the result of the C binding `${f.name}` is `${type_name(shown)}` in Avin and `${p.result_text}` in C: $problem")
                 // Each out value crosses as a result does, from the type its pointer points at.
                 var array_found = false
                 var found_arrays: Buf[string] = buf()
@@ -15470,6 +15516,12 @@ private inside_opaque(c: *Checker, id: usize) -> bool = !narrows(c.aliases[id].d
 private distinct_base(c: *Checker, t: &Type) -> Option[&Type] = *t match
     Opaque(id, _, _, repr) -> if c.aliases[id].decl.distinct then Some(repr) else None
     _ -> None
+
+/** The type a value of type `t` crosses a C binding as: a distinct type's root base, which its values
+ * are laid out as, and any other type itself. */
+private c_crossing_type(c: *Checker, t: &Type) -> &Type = distinct_base(c, t) match
+    Some(_) -> representation(t)
+    None -> t
 
 /** The built-in number a distinct type `t` is, through every distinct type it is over, where it is
  * one: the type of its scale factors and ratios, whose arithmetic it keeps. */
