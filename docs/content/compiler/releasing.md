@@ -21,7 +21,10 @@ each step timed into `release-out/<version>/release.log` with its output beside 
    `avin <version>` on the local branch, unless the tree carries that version already.
 2. **The compiler**, built at `-O2` by the `sysl` on `PATH`.
 3. **The prefix.** `bin/avin`; `share/avin/library` and `share/avin/runtime` as git tracks them;
-   `share/avin/editors`, the TextMate grammars of `.avin` and `.lavin`; and
+   `share/avin/editors`, the TextMate grammars of `.avin` and `.lavin` and the VS Code extension
+   `avin-<version>.vsix` (packaged from the released commit, in a scratch directory; a failed
+   packaging fails the release; install it with
+   `code --install-extension $(brew --prefix)/share/avin/editors/avin-<version>.vsix`); and
    `share/avin/lib/<target>/libavinrt-<target>-<key>.a`, the runtime's archive for the machine the
    release is built on. The archive is built by the staged compiler from the staged runtime, so its
    key, a hash of the compiler's version, the target and the runtime's sources, is the one an
@@ -33,7 +36,8 @@ each step timed into `release-out/<version>/release.log` with its output beside 
    `AVIN_CACHE`, runs `avin --version`; builds and runs a hello program with only `/usr/bin` and
    `/bin` on `PATH`, which must link the shipped archive; runs a program that reaches a Sysl binding,
    whose shims Sysl builds into the cache; makes a package with `avin new` and runs `avin test` on
-   it; and has `avin lsp` answer `initialize`.
+   it; has `avin lsp` answer `initialize`; and checks that the `.vsix` in the unpacked prefix is a
+   valid zip holding `extension/package.json`.
 6. **The formula**, `packaging/homebrew/avin.rb` with the version and sha256 filled in, written to
    `release-out/<version>/avin.rb`.
 

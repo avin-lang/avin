@@ -18256,6 +18256,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   crosses back.** WHY: a binding is where values from outside the language enter, so it is where a
   contract is most worth stating. ALTERNATIVES: no contracts on bindings (each would need an Avin
   wrapper to state one).
+- **Proposed** (branch `release-vsix`; user's decision 2026-12-18 that every release ships the VS Code
+  extension): **the release tarball carries `share/avin/editors/avin-<avin version>.vsix`, and the
+  extension's own version, in `editors/vscode/package.json`, stays independent of Avin's; only the
+  file is named by Avin's version.** WHY: the extension changes on its own schedule and the Marketplace
+  rules govern its number, while the file name tells a user which release it came with. The release
+  script packages it from the released commit in a scratch directory and fails the release if that
+  fails. ALTERNATIVES: stamping Avin's version into the extension (a version stamp commit touching a
+  second package, and an extension version that jumps with no extension change).
 
 ## Open
 
