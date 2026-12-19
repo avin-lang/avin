@@ -31,6 +31,8 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
         file.module_span = header.to(p.ended())
         if !p.toks.at_end() then p.expect_kind(Newline, "expected a new line after the module header")
     var stray = false
+    // The file's header, where `@tests` is written, runs to its first declaration.
+    var declared = false
     loop
         if p.toks.at_end() then break
         if p.accept_kind(Newline) then continue
@@ -56,13 +58,19 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
         if top_level_call_ahead(&p) is Some(call)
             if !stray then p.report.add(stray_statement(&p, file.items, call))
             stray = true
+            declared = true
             skip_to_next_declaration(&p)
             continue
         stray = false
-        val annotations = parse_annotations(&p)
+        val annotated = p.at("@")
+        val annotations = parse_annotations(&p, !declared)
         if annotations.len() == 1 && annotations[0].name == "tests"
+            if file.tests_only then p.report.add(error(annotations[0].span, "this file is already marked `@tests`: its header says so once"))
             file.tests_only = true
             continue
+        // A misplaced `@tests` was refused and left out; what follows it is read afresh.
+        if annotated && annotations.len() == 0 then continue
+        declared = true
         val hidden = p.accept("private")
         skip_top_level_modifiers(&p)
         if hidden && export_ahead(&p)
@@ -1487,6 +1495,11 @@ private parse_class_body(p: *Parser, name: string) -> Buf[ClassMember]
             if p.accept_kind(Newline) then continue
             val before = p.toks.position
             val reported = p.report.len()
+            // A member's annotations start with `@tests` only where it is misplaced: it is refused
+            // and left out, and what follows it is read afresh.
+            if p.at("@") && p.ahead(1) == "tests"
+                _ = parse_annotations(p, false)
+                continue
             members.push(parse_class_member(p))
             if p.toks.position == before then p.toks.advance()
             if !p.toks.at_end() && !p.at_kind(Newline) && !p.at_kind(Dedent) && !after_block(p)
@@ -1624,7 +1637,7 @@ parse_field_params(p: *Parser, by_name: string) -> Buf[ClassParam]
 parse_class_member(p: *Parser) -> ClassMember
     // Annotations are written on the lines before a method, as before a top-level function; the
     // checker decides which a method may have.
-    val annotations = if p.at("@") then parse_annotations(p) else buf()
+    val annotations = if p.at("@") then parse_annotations(p, false) else buf()
     val start = p.toks.here()
     skip_member_modifiers(p)
     val hidden = p.accept("private")
@@ -1879,11 +1892,18 @@ private last_segment(path: string) -> string
 
 // Annotations are recorded as written; which names exist and what their arguments mean is decided
 // by the resolver, which knows the declaration each one is attached to.
-parse_annotations(p: *Parser) -> Buf[Annotation]
+//
+// `@tests` marks a file rather than a declaration, and ends the run of annotations it is in. It is
+// answered alone, as the one annotation, only where `header` says the file's header is being read;
+// anywhere else, or after another annotation, it is refused where it is written and left out.
+parse_annotations(p: *Parser, header: bool) -> Buf[Annotation]
     var out: Buf[Annotation] = buf()
     while p.accept("@")
         val start = p.toks.here()
         val name = required_name(p)
+        val marks_file = name == "tests"
+        val misplaced = marks_file && (!header || out.len() > 0)
+        if misplaced then p.report.add(error(start.to(p.ended()), TestsMisplaced))
         var args: Buf[AnnotationArg] = buf()
         if p.accept("(")
             if p.at(")") then p.report.add(error(p.toks.here(), "omit the parentheses of an annotation with no arguments"))
@@ -1896,13 +1916,15 @@ parse_annotations(p: *Parser) -> Buf[Annotation]
                     args.push(AnnotationArg(key, expression(p, 0)))
                     if !p.accept(",") || p.at(")") then break
             p.expect(")")
-        out.push(Annotation(start.to(p.ended()), name, args))
-        // `@tests` marks the file, and may be the last thing in it.
-        if name == "tests" && p.toks.at_end() then break
+        if !misplaced then out.push(Annotation(start.to(p.ended()), name, args))
+        // `@tests` marks the file, and may be the last thing in it; one refused may end a body.
+        if marks_file && (p.toks.at_end() || (misplaced && p.at_kind(Dedent))) then break
         p.expect_kind(Newline, "expected a new line after an annotation")
-        if name == "tests" then break
+        if marks_file then break
     out
 end parse_annotations
+
+private const TestsMisplaced: string = "`@tests` marks the whole file, so it belongs in the file's header, before its first declaration"
 
 // Annotations written on the same line as what they annotate, as before a data field, a class
 // parameter or a variant: `@JsonKey("full_name") name: string`.

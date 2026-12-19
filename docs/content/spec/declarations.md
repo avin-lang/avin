@@ -2403,6 +2403,15 @@ the verdict the test already had.
 A file whose header says `@tests` holds what the tests need and the program does not: fixtures,
 helpers, types made for the tests, and tests themselves.
 
+`@tests` marks the whole file, so it is written once, in the file's header: before the first
+declaration, among the `module` line, the imports and exports and the comments. Written anywhere
+else (after a declaration, after another annotation, inside a class or a function), it is refused
+where it is written:
+
+```text
+`@tests` marks the whole file, so it belongs in the file's header, before its first declaration
+```
+
 ```text
 module shapes
 
