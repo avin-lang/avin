@@ -493,9 +493,9 @@ an [extension](/spec/declarations/#extensions): `"ls -l".run()` is `Command.pars
 
 **Combining is spelled with words where an operator cannot be.** `|` is free on any type but the
 integers and bytes, so a pipeline is `a | b`. Running is a method rather than a postfix `!` or `!!`,
-because no method is called postfix and `!` is the language's own; `&&` and `||` are the
-language's, so sequencing is `andThen`, `orElse` and `followedBy`, and redirection `toFile`,
-`appendTo` and `fromFile`, words that say what each does where `#&&` or `#>` would not.
+because no method is called postfix; sequencing is `andThen`, `orElse` and `followedBy`, and
+redirection `toFile`, `appendTo` and `fromFile`, words that say what each does where `&&` or `#>`
+would not.
 
 **Waiting is safe for the collector.** A thread waiting in `run`, `output` or `waitFor` holds
 nothing the collector waits on, as `await` does not.
@@ -813,7 +813,7 @@ import avin.signal
 
 serve() -> Result[unit, IoError]
   val stop = signal.watch(signal.Terminate)?
-  while !stop.take()
+  while not stop.take()
     serveOne()
   cleanUp()
   Ok(())
@@ -1278,7 +1278,7 @@ or standard input alike.
 ```text
 import avin.io.{IoError, Source}
 
-count(src: Source) -> int = src.lines().count(l -> !l.isEmpty)
+count(src: Source) -> int = src.lines().count(l -> not l.isEmpty)
 
 main() -> int
   Source.fromFile("notes.txt") match
@@ -1375,7 +1375,7 @@ evictOlderThan(dir: string, age: Duration) -> Result[long, IoError]
   for name in fs.listDir(dir)?
     val file = dir + "/" + name
     val m = fs.metadata(file)?
-    if m.isFile && time.now() - m.modified > age
+    if m.isFile and time.now() - m.modified > age
       fs.remove(file)?
       freed += m.size
   Ok(freed)
@@ -1616,7 +1616,7 @@ sourcesIn(dir: string) -> Result[Vector[string], IoError] =
   fs.find(dir, "**/*.avin", prune = e -> fs.fileName(e.path) == Some("build"))
 
 firstLarge(dir: string) -> Option[string] =
-  fs.walker(dir).flatMap(r -> r.toOption).find(e -> !e.isDir && fs.size(e.path).getOrElse(0) > 1000000).map(e -> e.path)
+  fs.walker(dir).flatMap(r -> r.toOption).find(e -> not e.isDir and fs.size(e.path).getOrElse(0) > 1000000).map(e -> e.path)
 ```
 
 **A pattern is matched component by component**, so doubled and trailing `/` do not matter, and an
@@ -2548,7 +2548,7 @@ hashes other systems wrote; Argon2id is the one to use.
 successful login, while the plaintext is at hand, a server hashes again whatever `needsRehash` names:
 
 ```text
-if verifyPassword(attempt, user.hash)? && needsRehash(user.hash)?
+if verifyPassword(attempt, user.hash)? and needsRehash(user.hash)?
   user.hash = hashPassword(attempt)
 ```
 
@@ -4862,7 +4862,7 @@ handler early:
 ```text
 half(r: ServerRequest) -> Result[Response, ToResponse]
   val n = r.paramAs[int]("n")?
-  if n % 2 != 0 then return Err(Response.text(422, "odd\n"))
+  if n rem 2 != 0 then return Err(Response.text(422, "odd\n"))
   Ok(Response.text(200, s"${n / 2}\n"))
 
 val handler: Handler = fromResult(half)
@@ -4992,7 +4992,7 @@ counted(inside: Atomic[int], next: Handler) -> Handler = request ->
   inside.add(1)
   defer inside.add(-1)
   request.onFailed((failure, response) ->
-    if !failure.streaming then inside.add(-1)
+    if not failure.streaming then inside.add(-1)
     response)
   next(request)
 ```

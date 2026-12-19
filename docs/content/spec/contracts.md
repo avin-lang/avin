@@ -310,8 +310,8 @@ type Percent = int within 0..100
 type Slot = i8 within 0..<8
 type Unit = real within 0.0..1.0
 type Lower = char within 'a'..'z'
-type Even = int where self % 2 == 0
-type Name = string where !self.isEmpty && self.length <= 64
+type Even = int where self rem 2 == 0
+type Name = string where not self.isEmpty and self.length <= 64
 type Teen = Percent within 13..19
 type Port = int within 1..65535 where self != 0
 ```
@@ -514,12 +514,12 @@ found Seconds``.
 
   | Operation | Yields |
   |---|---|
-  | `a + b`, `a - b`, `a % b`, `-a`, of two `Meters` | `Meters` |
+  | `a + b`, `a - b`, `a rem b`, `a mod b`, `-a`, of two `Meters` | `Meters` |
   | `a * k`, `k * a`, `a / k`, with `k` of the base | `Meters` |
   | `a / b` of two `Meters` | the base: a ratio, `real` |
   | `a * b` of two `Meters`, `k / a`, `a + k`, a `Meters` with a `Seconds` | an error |
 
-  A literal operand of `+`, `-`, `%` or a comparison takes the type (`run + 200.0`); of `*` or `/` it
+  A literal operand of `+`, `-`, `rem`, `mod` or a comparison takes the type (`run + 200.0`); of `*` or `/` it
   is the base, a scale factor (`run * 2.0`, `run / 4.0`). The wrapping and saturating forms follow
   their plain operator, an integer base's bitwise operators are kept among values of the type as `+`
   is, and a shift's count is an `int` as always. A compound assignment is the operation and an
@@ -555,7 +555,7 @@ found Seconds``.
   trait is another module's. A trait the base has is never implemented again, whether the type keeps
   it or leaves it out for its arithmetic: `impl Ord for Meters` and `impl Mul for Meters` are errors.
 - Its operator methods are the ones its table does not answer, in an impl of a trait too. The prefix
-  `-` and `+` of a number base and `~` of an integer base are the table's; `!`, and the others on any
+  `-` and `+` of a number base and `~` of an integer base are the table's; `not`, and the others on any
   other base, may be methods taking no argument. Every distinct type orders its own values as its base
   does, so an ordering method takes another type, `<(f: Feet) -> bool` on `Meters`, and a link of a
   [comparison chain](/spec/operators-and-control-flow/#comparison-chains) calls it. An integer base's
@@ -608,7 +608,7 @@ data Shape
   Circle(radius: real)
     invariant radius >= 0.0
   Rect(width: real, height: real)
-    invariant width >= 0.0 && height >= 0.0, "a rectangle has no negative side"
+    invariant width >= 0.0 and height >= 0.0, "a rectangle has no negative side"
   invariant self.area() < 1.0e12
 
 impl Shape
@@ -765,7 +765,7 @@ Every broken contract is a trap, reported in the form every trap takes, `avin: t
 | A postcondition | `` avin: trap: guarantee failed: result * 2 <= n at main.avin:3:10, returning at main.avin:5:3 `` |
 | An invariant | `` avin: trap: invariant of Account failed: ada is over the limit at bank.avin:2:13, after Account.lower at main.avin:14:3 `` |
 | A range | `` avin: trap: 110 is out of range for Percent (0..100) at main.avin:3:45 `` |
-| A predicate | `` avin: trap: 7 is not an Even (self % 2 == 0) at main.avin:6:12 `` |
+| A predicate | `` avin: trap: 7 is not an Even (self rem 2 == 0) at main.avin:6:12 `` |
 
 - **The first place is the clause; the second is where it was broken.** A precondition's second place
   is the call that broke it, since the caller owes it; a postcondition's is the return taken, so an

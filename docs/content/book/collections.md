@@ -105,7 +105,7 @@ main()
 
 `x -> x * x` is a **lambda**, a function written where it is used; [closures](/book/closures/) has
 more about them. A lambda that uses its parameter once can be written with `_` in its place:
-`_ % 2 == 1` is `x -> x % 2 == 1`.
+`_ rem 2 == 1` is `x -> x rem 2 == 1`.
 
 Many common folds have names of their own:
 

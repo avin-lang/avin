@@ -791,7 +791,7 @@ What is decided as the program is compiled is a `match` on either value whose ar
 alternatives of them, `_` or a name (the first arm that takes the machine's variant is the only one
 compiled, a guard before it keeping the whole `match`), an `is` test of either against a variant, and
 `==` or `!=` between either and a variant or the other; an `if` over such a test, alone or as the left
-of `&&` or `||` that decides the whole, compiles only the branch taken. The values themselves are
+of `and` or `or` that decides the whole, compiles only the branch taken. The values themselves are
 declared, each in `avin.target`'s file for the machines it is true of (`target.linux.avin`,
 `target.aarch64.avin`), as a package would declare them.
 

@@ -77,9 +77,12 @@ The [types](/spec/types/) chapter of the specification describes each built-in t
 
 ## Arithmetic
 
-The arithmetic operators are `+`, `-`, `*`, `/` and `%` (the remainder), with `*`, `/` and `%`
+The arithmetic operators are `+`, `-`, `*`, `/` and `rem` (the remainder), with `*`, `/` and `rem`
 binding tighter than `+` and `-`, and parentheses grouping as usual. Dividing two integers gives a
-whole number, rounding toward zero; dividing two `real`s gives a `real`.
+whole number, rounding toward zero; dividing two `real`s gives a `real`. `rem` keeps the sign of
+the number divided, so `-7 rem 3` is `-1`; `mod` keeps the sign of the divisor, so `-7 mod 3` is
+`2`, which is what counting round a clock wants, and `div` is the quotient that goes with it,
+rounded down: `-7 div 3` is `-3`.
 
 ```text run
 main()
@@ -222,8 +225,8 @@ None
 ## Truth values
 
 `bool` has two values, `true` and `false`. Comparisons yield one: `==` and `!=` for equal and not
-equal, and `<`, `<=`, `>`, `>=`. They combine with `&&` (and), `||` (or) and `!` (not); `&&` and `||`
-only evaluate their right side when it can change the answer.
+equal, and `<`, `<=`, `>`, `>=`. They combine with `and`, `or` and `not`; `and` and `or` only evaluate
+their right side when it can change the answer.
 
 ```text run
 main()
@@ -244,6 +247,6 @@ true
 
 1. Convert a temperature of 21.5 degrees Celsius to Fahrenheit (`c * 9 / 5 + 32`), printing both.
 2. Given a number of seconds, say `100000`, print it as days, hours, minutes and seconds using `/`
-   and `%`.
+   and `rem`.
 3. Compute 2 to the power 40 by repeated multiplication. Which type does it need, and what happens
    with the other one?

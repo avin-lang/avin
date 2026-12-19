@@ -12,7 +12,7 @@ evaluates it. There is no memoization; a body that needs the value twice binds i
 twice(value: -> int) = value + value
 
 unless(condition: bool, action: -> unit)
-  if !condition then action
+  if not condition then action
 ```
 
 The arrow is Sysl's `->`, as in every Avin function type.

@@ -438,7 +438,7 @@ endless(n: int) -> Chain = s"c$n" #:: endless(n + 1) // returns; each next() mak
 - A companion's `op:` with a strict second parameter is not called infix; it is an ordinary function
   of the object.
 
-There are no prefix or postfix symbol methods, beyond the [methods `-`, `!`, `~` and
+There are no prefix or postfix symbol methods, beyond the [methods `-`, `~` and
 `+`](#operator-methods) taking no argument that the prefix operators call. `++` and `--` keep their update meaning when no
 operand follows them on the line: `i++` and `++i` update `i`, and `xs ++ ys` calls `++`. An operand
 here is a name, a literal or an opening bracket on the same line, or an indented block on the next;
@@ -700,7 +700,7 @@ own method among the overloads, by its two operands, so `start < t <= limit` may
 `Instant < Instant` and then `Instant <= Duration`. A chain is allowed when every link yields
 `bool`; a link whose method yields anything else, as a query builder's `age < 30` yielding a
 condition, makes the chain an error that names the link, its method and the type it yields, and says
-to join the comparisons with `&&` or to parenthesize one. The same comparison alone yields whatever
+to join the comparisons with `and` or to parenthesize one. The same comparison alone yields whatever
 its method yields.
 
 ## Blocks
@@ -804,7 +804,7 @@ digits(n: int) -> string
     var s = ""
 
     do
-        s = s"${rest % 10}" + s
+        s = s"${rest rem 10}" + s
         rest /= 10
     while rest > 0
 
@@ -1001,10 +1001,10 @@ does not. The matched value is passed to the trait's method, and its answer deci
 
 ```text
 object Twice: Extractor[int, int]
-  override unapply(n: int) -> Option[int] = if n % 2 == 0 then Some(n / 2) else None
+  override unapply(n: int) -> Option[int] = if n rem 2 == 0 then Some(n / 2) else None
 
 object Even: BoolExtractor[int]
-  override unapply(n: int) -> bool = n % 2 == 0
+  override unapply(n: int) -> bool = n rem 2 == 0
 
 describe(n: int) -> string = n match
   Twice(Twice(q)) -> s"four times $q"
@@ -1091,17 +1091,18 @@ total(xs: List[int]) -> int
   sum
 ```
 
-- `if x is P` binds them in the `then` branch, `while x is P` in the body, and `a && b` in `b`.
+- `if x is P` binds them in the `then` branch, `while x is P` in the body, and `a and b` in `b`.
 - `x is not P` binds them where the test failed: the `else` of an `if`, the `else` of a `while`, and
-  the right operand of `||`.
-- `!` swaps the two: `!(x is P)` binds like `x is not P`.
-- A condition binds its operands' names where it holds, for `&&`, or where it fails, for `||`. Neither
-  side of `a is P(v) || b is Q(v)` holds wherever the whole does, so the `then` branch sees no `v`.
+  the right operand of `or`.
+- `not` swaps the two: `not (x is P)` binds like `x is not P`.
+- A condition binds its operands' names where it holds, for `and`, or where it fails, for `or`.
+  Neither side of `a is P(v) or b is Q(v)` holds wherever the whole does, so the `then` branch sees
+  no `v`.
 - After an `if` whose one branch never finishes (a `return`, `break`, `continue` or trap), the rest of
   the block sees the names bound for the other branch, as `w` and `h` above.
 
 Nowhere else: not in the other branch, not after an `if` both of whose branches finish, not in the
-test of `do … while`, and not after an `is` used as a value (`val big = o is Some(n) && n > 100`).
+test of `do … while`, and not after an `is` used as a value (`val big = o is Some(n) and n > 100`).
 Using a name outside its scope is an error that says so. A condition binds a name once; its names
 may shadow the enclosing block's, as an arm's may, except those the block keeps after an `if`.
 

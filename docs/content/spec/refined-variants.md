@@ -140,7 +140,7 @@ function's and class's and the variant's own, and it holds in the arm:
   argument's pattern contributing;
 - for [`is`](/spec/operators-and-control-flow/#is), exactly where the names the pattern binds are in
   scope: the `then` branch of `if e is IntLit(n)`, the rest of the block after
-  `if e is not IntLit(n) then return …`, the right operand of `&&`;
+  `if e is not IntLit(n) then return …`, the right operand of `and`;
 - for a destructuring binding, `val Refl = proof`, in the rest of the block, the binding's pattern
   covering every value of its type as it must;
 - in a [match function](/spec/operators-and-control-flow/#match-functions) and in an actor's or a

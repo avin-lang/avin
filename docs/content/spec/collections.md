@@ -214,7 +214,7 @@ words by their first letter. The map's own order is its keys' hashes.
 
 ```text
 val (small, large) = [5, 12, 3, 40].partition(x -> x < 10)    // [5, 3], [12, 40]
-(1..6).groupBy(x -> x % 3)                                     // {0: [3, 6], 1: [1, 4], 2: [2, 5]}
+(1..6).groupBy(x -> x rem 3)                                     // {0: [3, 6], 1: [1, 4], 2: [2, 5]}
 ["b", "a"].zipWithIndex                                      // [("b", 0), ("a", 1)]
 ```
 
@@ -715,7 +715,7 @@ println(queue.isEmpty) // true
 
 ### Bit sets
 
-`BitSet` is an immutable `SortedSet[int]` that holds its elements as bits: element `e` is bit `e % 64`
+`BitSet` is an immutable `SortedSet[int]` that holds its elements as bits: element `e` is bit `e rem 64`
 of word `e / 64`. Membership takes constant time, `union`, `intersect`, `diff`, `symmetricDiff` and
 `subsetOf` work a word, 64 elements, at a time, and it takes a word for each 64 of its greatest
 element, so it suits a dense run of small numbers rather than a few large ones. It has every
@@ -878,7 +878,7 @@ be endless, and may be defined by reference to itself:
 
 ```text
 sieve(s: LazyList[int]) -> LazyList[int] =
-  s.head #:: sieve(s.tail.filter(_ % s.head != 0))
+  s.head #:: sieve(s.tail.filter(_ rem s.head != 0))
 
 val primes = sieve(LazyList.from(2))
 
@@ -1477,7 +1477,7 @@ val pairs = for x in xs, y in ys if x < y yield (x, y)
 
 val grid = for
   row in 0..<height
-  if row % 2 == 0
+  if row rem 2 == 0
   col in 0..<width
   cell = row * width + col
 yield cell * cell
