@@ -39,9 +39,16 @@ main()
 - **The reserved words name no value, type or parameter**: `as`, `break`, `continue`, `def`,
   `defer`, `derives`, `do`, `elif`, `else`, `false`, `for`, `if`, `is`, `loop`, `match`,
   `override`, `private`, `return`, `static`, `super`, `then`, `true`, `val`, `var`, `while` and
-  `yield`. Each either follows a complete operand on its line (`x as T`, `Base(x) derives Eq`), or
+  `yield`. Each either follows a complete operand on its line (`x is T`, `Base(x) derives Eq`), or
   begins a statement, a binding or a member where a line could also be an expression, or is a
   value. `end` and `self` have rules of their own.
+- **`as` names something differently, and converts nothing**: it renames in an
+  [import](#visibility-and-modules) or an export (`import a.b.{c as d}`), and introduces the pattern of a
+  [`select`](/spec/threads/#select) arm (`ch.receive() as Some(v) -> …`). After any other value it is an
+  error, one at the `as`, which says how to write what was meant: a conversion is a call,
+  `long(n)`, and a value is given a type it already has by an
+  [ascription](/spec/types/#type-ascription), `(n: long)`. A downcast is a `match` with a type
+  pattern.
 - **The words that begin a top-level declaration are keywords only there, before the name it
   declares**, and ordinary names everywhere else: `data`, `class`, `object`, `trait`, `impl`,
   `import`, `module`, `type`, `opaque` and `distinct` (before `type`), `export` and `derive`, with `open` and

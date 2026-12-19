@@ -1213,6 +1213,8 @@ hold it. It is checked exactly as the value of `val x: T = value` is, and the ex
   `n` is an error that says to write `long(n)`, `(k: BigInt)` of an integer variable says
   `BigInt(k)`, a `real` is no `BigDecimal`, and a value of an unrelated type is refused. A literal
   that does not fit is refused as it is in a declaration: `(300: byte)`.
+- **There is no `as` operator.** `n as long` is an error at the `as` that names both spellings,
+  `long(n)` to convert and `(n: long)` to ascribe ([reserved words](/spec/declarations/#names)).
 
 It is written as an item of a parenthesized list, so the `:` never meets another meaning: a group,
 `(n: long)`; a tuple's part, `(1: long, "a")`; a call's argument, `f(None: Option[string], x)`, the

@@ -11,6 +11,9 @@ struct Parser
     /** The token position of the `->` that ends a match guard, so the guard does not read it as a
      * lambda arrow. */
     lambda_boundary: Option[usize]
+    /** The token position of the `as` that introduces a select arm's pattern, which ends the arm's
+     * operation; any other `as` after an operand is reported. */
+    as_pattern: Option[usize]
     /** Whether the parser is inside brackets whose commas separate items (call arguments, tuple and
      * collection literals): a `return` or `break` value stops at the comma there, instead of making a
      * tuple. An indented block starts a new line context and clears it. */
@@ -151,7 +154,7 @@ parser_for(src: Source) -> Parser = declared_parser_for(src, buf())
 /** A parser that reads the calls of the symbol methods `declared` names at their declared levels. */
 declared_parser_for(src: Source, declared: Buf[DeclaredLevel]) -> Parser
     val lexed = lex(src)
-    Parser(src, lexed.items, lexed.report, None, false, 0, buf(), false, 0, buf(), 0, declared)
+    Parser(src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), 0, declared)
 
 /** A symbol method's declared precedence and grouping, from `@precedence` and `@groupsRight` on the
  * methods of that name: the level its calls bind at, as the token of that level, and whether they
@@ -200,6 +203,8 @@ private as_infix(p: Parser, t: Spanned[Token], offset: usize) -> Spanned[Token]
     // `with` right before a brace is the update tail of a data value, binding as a postfix operator.
     if t.value == Word && p.spelling(t) == "with" && p.ahead(offset + 1) == "{" then return Spanned(Postfix, t.span)
     if t.value == Word && !is_keyword(p.spelling(t)) then return Spanned(InfixName, t.span)
+    // `as` after an operand is reported, except where it begins a select arm's pattern.
+    if t.value == Word && p.spelling(t) == "as" && p.as_pattern != Some(p.toks.position + offset) then return Spanned(AsKeyword, t.span)
     if t.value == SymbolOp then return Spanned(level_token(p.declared, p.spelling(t)), t.span)
     if t.value == Symbol && p.spelling(t) == "~" then return Spanned(level_token(p.declared, "~"), t.span)
     if t.value == Postfix && operand_follows(p, t, offset) then return Spanned(level_token(p.declared, p.spelling(t)), t.span)
@@ -217,6 +222,8 @@ private starts_continuation(p: Parser, offset: usize) -> bool
         AddOp | MultiplyOp | CompareOp | RangeOp | ConsOp | BitOrOp | BitXorOp | BitAndOp | AndOp | OrOp | SymbolOp -> true
         Symbol -> p.spelling(t) == "~"
         Postfix -> p.spelling(t) == "." || operand_follows(p, t, offset)
+        // An `as` continues the line above, to be reported there as one error, not as a name.
+        Word -> p.spelling(t) == "as" && p.as_pattern != Some(p.toks.position + offset)
         _ -> false
 
 // Whether the last token taken completes an operand, so that a continuation line may follow it: a
@@ -330,6 +337,7 @@ private binding(t: Spanned[Token]) -> u16
         SymbolMultiply -> 50
         SymbolTight -> 55
         Postfix -> 80
+        AsKeyword -> 80
         _ -> 0
 
 private const PrefixBinding: u16 = 60
@@ -442,7 +450,7 @@ private hole(p: *Parser, span: Span) -> &Expr
         p.report.add(error(span, "an interpolation hole needs an expression"))
         return Expr(span, Invalid)
     val lexed = lex_hole(p.src, span)
-    var inner = Parser(p.src, lexed.items, lexed.report, None, false, 0, buf(), false, 0, buf(), p.selects, p.declared)
+    var inner = Parser(p.src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), p.selects, p.declared)
     val e = expression(&inner, 0)
     for n in tuple_widths_seen(&inner.tuple_widths)
         saw_tuple(p, n)
@@ -466,7 +474,7 @@ hole_names(src: Source, hole: Span) -> Option[Buf[string]]
     if inner.start == inner.end then return None
     val lexed = lex_hole(src, inner)
     if lexed.report.has_errors() then return None
-    var p = Parser(src, lexed.items, lexed.report, None, false, 0, buf(), false, 0, buf(), 0, buf())
+    var p = Parser(src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), 0, buf())
     _ = expression(&p, 0)
     if p.report.has_errors() || !p.toks.at_end() then return None
     var toks = lex_hole(src, inner).items
@@ -738,6 +746,7 @@ private infix(left: &Expr, t: Spanned[Token], p: *Parser) -> &Expr
             val pattern = parse_pattern(p)
             Expr(left.span.to(pattern.span), Is(left, pattern, negated))
         MatchKeyword -> match_expression(p, left)
+        AsKeyword -> refused_as(left, t, p)
         InfixName -> infix_call(left, t, op, p)
         SymbolTight | SymbolMultiply | SymbolAdd | SymbolBitAnd | SymbolBitXor | SymbolBitOr | SymbolCons | SymbolCompare | SymbolAnd | SymbolOr -> symbol_call(left, t, op, p)
         Postfix -> postfix(left, t, op, p)
@@ -747,6 +756,23 @@ private infix(left: &Expr, t: Spanned[Token], p: *Parser) -> &Expr
             if op == "*" && (p.at(")") || p.at(",")) then return Expr(left.span.to(t.span), Splice(left))
             val right = expression(p, binding(t))
             Expr(left.span.to(right.span), Binary(binary_op(op), left, right, t.span))
+
+// `x as T` is no expression: `as` converts nothing and casts nothing. It is one error at the `as`,
+// naming the call that converts, `T(x)`, and the ascription that states a type the value already
+// has, `(x: T)`; the type is read so the line goes on parsing, and a chain `x as T as U` is reported
+// once, at its first `as`.
+private refused_as(left: &Expr, t: Spanned[Token], p: *Parser) -> &Expr
+    val ty = parse_type(p)
+    if !(left.kind is Invalid)
+        // A value that spans lines is a block, not a short example: it is quoted as `…`.
+        var value = from_utf8_unchecked(p.src.text(left.span))
+        for b in p.src.text(left.span)
+            if b == u8('\n')
+                value = "…"
+                break
+        val named = from_utf8_unchecked(p.src.text(ty.span))
+        p.report.add(error(t.span, s"`as` converts nothing and casts nothing: write `$named($value)` to convert, or `($value: $named)` to give the value a type it already has"))
+    Expr(left.span.to(ty.span), Invalid)
 
 /** What is said of an indented line inside brackets where the closing bracket `closer` is due: the
  * line is a block, and the line before it ends nothing that takes one. */

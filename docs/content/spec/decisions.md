@@ -18298,6 +18298,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   script packages it from the released commit in a scratch directory and fails the release if that
   fails. ALTERNATIVES: stamping Avin's version into the extension (a version stamp commit touching a
   second package, and an extension version that jumps with no extension change).
+- Proposed (branch `as-keyword`; [declarations](/spec/declarations/#names)): **`x as T` is no
+  expression: `as` converts nothing and casts nothing. After a value it is one parse error at the
+  `as`, naming the call that converts and the ascription that states a type, as `n as long` says
+  "write `long(n)` to convert, or `(n: long)` to give the value a type it already has"; a chain
+  `x as T as U` is reported once.** `as` stays reserved for renaming in imports and exports and for
+  a `select` arm's pattern; the reserved-words list no longer gives `x as T` as its example. WHY:
+  the language already has one way to convert (a call, `long(x)`), one to state a type
+  (ascription, `(x: T)`), and one to downcast (a `match` with a type pattern), each checked; an `as`
+  operator would be a fourth spelling that hides which of the three it is, and an unchecked cast is
+  ruled out by design. Before, `n as long` gave a bare "expected `)`" or "expected a new line
+  between block items" that pointed nowhere useful. ALTERNATIVES: `as` as a checked conversion
+  (a second spelling of `T(x)`); `as` as a synonym for ascription (a second spelling of `(x: T)`
+  without the parentheses that keep `:` unambiguous); `as` as a checked downcast trapping on a
+  mismatch (a failure path where a `match` makes the programmer say what happens); leaving the
+  generic parse error.
 
 ## Open
 
