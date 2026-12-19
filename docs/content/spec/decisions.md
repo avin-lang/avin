@@ -16270,7 +16270,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
-- Proposed 2026-12-19 (branch `distinct-impls`; [contracts](/spec/contracts/#distinct-types)):
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-impls`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type implements no trait its base has, whether it keeps the trait or leaves it out; an
   impl of any other trait is written in the distinct type's module, even where the trait's module is
   another.** WHY: a kept trait is the base's implementation, and a second one would make one
@@ -16280,7 +16280,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   opaque type's does. ALTERNATIVES: allowing an impl of a left-out trait (generic code multiplies two
   `Meters`); the opaque rule, the type's or the trait's module (a trait's module would give every
   distinct type of every program a conformance its own module never chose).
-- Proposed 2026-12-19 (branch `distinct-impls`; [operators](/spec/operators-and-control-flow/#operator-methods)):
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-impls`; [operators](/spec/operators-and-control-flow/#operator-methods)):
   **a distinct type's operator methods are the ones its table does not answer, judged by one rule for
   every operator, in an impl of a trait too.** Prefix: a number's `-` and `+` and an integer's `~` are
   the table's, so a method of one is an error; `!`, `~` of a non-integer and `-` or `+` of a
