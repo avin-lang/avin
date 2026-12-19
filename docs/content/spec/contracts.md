@@ -64,7 +64,8 @@ the clause and at the call that passed `-1`.
 - The message is a `string`, built only when the clause fails, so it may interpolate freely.
 - Clauses come in any order and any number; each is checked separately, so a failure names the one
   that failed. They are written at the body's indentation, one per line, and a long condition
-  continues on the next line as any expression does.
+  continues on the next line as any expression does, on a deeper line that starts with its
+  operator; its message follows the comma on the condition's last line.
 - A clause stands only at the head of a body. After a statement it is an error, since a check made
   after part of the work is not a precondition; a check needed there is a call of the prelude's
   [`require`](#the-prelude-require), which is an ordinary statement.
