@@ -7150,7 +7150,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   width implements them, but "no type implements it" then has an exception, and the arithmetic
   traits would grow by a dozen); leaving them to free functions (`math.abs(x)`, unlike
   `x.compare(y)`). Review with the user: whether generic code should reach these methods, which
-  means making them members of `Integer`.
+  means making them members of `Integer`. (Built as the 2026-12-19 entry under Proposed: a
+  parameter bounded by `Integer` has the integer methods, which stay outside the trait.)
 - Settled on the user's delegation 2026-11-11 (built on branch `stdlib-math`): **the bitwise and shift operators work on a type parameter
   bounded by `Integer`.** `x & y`, `|`, `^`, `<<` and `>>` on a `T: Integer` are the machine's
   operators at each instance's width, with both operands `T` (`x >> T(1)`); the checker had treated
@@ -18656,6 +18657,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   place a body that is the Sysl or C function has. WHY: a binding has no way out written in Avin.
   ALTERNATIVES: report it at the call (the call kept the precondition's place; the guarantee is the
   binding's own).
+- Proposed 2026-12-19 (branch `bound-methods`; [generics](/spec/generics/#bounds)): **a type
+  parameter bounded by `Integer` has the integer methods**, those the core library's impl for every
+  integer width adds (`x.abs`, `x.gcd(y)`, `x.divides(y)`, `x.pow(n)`), each instance calling its
+  own width's, as a call on that width does; it answers the review the 2026-11-11 entry asked for
+  without making them members of `Integer`. A method of a bound of the same name and parameter types
+  is found before one of these, as a type's own method is, and the integer methods are found before
+  one an impl adds to a trait (`impl Ord`), as they are on each width. They are found inside the
+  impl too, so `isMultipleOf` is `other.divides(self)`. A parameter with no `Integer` bound
+  (`Numeric` alone) is refused with a note that the integer methods need `Integer`. WHY: generic
+  integer code then reads as code on one width does, and every type such a parameter stands for has
+  the methods, so the call is sound with no change to the closed bound. Methods an impl adds to a
+  trait already reached a parameter that trait bounds, through a trait requiring it too, as the
+  declarations chapter says; that is now pinned by tests. ALTERNATIVES: making the methods members
+  of `Integer` (every width implements a dozen members, and the closed bound gains an exception);
+  allowing `impl[T: B] T` for other bounds (it adds nothing an `impl B` of methods on the trait does
+  not, and was refused on 2026-11-11 for its reach).
 
 ## Open
 

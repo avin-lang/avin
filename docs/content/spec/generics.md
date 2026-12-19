@@ -186,7 +186,10 @@ Some([1, 2, 3])
   operands of type `T` (`x >> T(1)`), as the machine's operators at each instance's width; a `T`
   with any other bound has them only as methods of those names. So do the wrapping operators `+%`,
   `-%`, `*%` and the saturating `+|`, `-|`, `*|` (and their compound forms), which a `T` with any other
-  bound lacks.
+  bound lacks. Such a `T` has the integer methods too, those the core library's impl for every width
+  adds (`x.abs`, `x.gcd(y)`, `x.divides(y)`, `x.pow(n)`), each instance calling its width's; a method
+  of a bound with the same name and parameter types is found first, and they are found before a
+  method an impl adds to a trait, as on each width.
 - **`Numeric` is the numbers' bound**: every integer width and `real` meet it, the integers
   because `Integer` requires it. It requires `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Ord`,
   `Display` and `Debug`, so `[T: Numeric]` has the five arithmetic operators, negation, the
