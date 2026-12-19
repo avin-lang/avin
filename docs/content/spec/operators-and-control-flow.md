@@ -1072,9 +1072,10 @@ this way tests its patterns and guards once each time it is called, lifted or gi
 `x is P` tests a value against any pattern a `match` arm takes and yields a `bool`; `x is not P` is
 its negation. `order.status is Shipped` asks only which variant it is, whatever fields `Shipped`
 has, and `x is int` which type it holds, since a built-in type's name is a
-[type pattern](#match) by itself. `not` is a keyword only there, directly after `is`, where it always negates: `x is
-not(y)` tests the pattern `(y)`. Everywhere else `not` is an ordinary name, so a function, method,
-parameter or local may be called `not` and `not(p)` calls it. The names `P` binds are in scope only
+[type pattern](#match) by itself. Directly after `is`, `not` always negates the test: `x is
+not(y)` tests the pattern `(y)`. Everywhere else it is the prefix [logical `not`](#operators), so
+`not(p)` negates `p`; like every reserved word, `not` names no value, type or parameter
+([reserved words](/spec/declarations/#names)). The names `P` binds are in scope only
 where the test is known to have matched:
 
 ```text

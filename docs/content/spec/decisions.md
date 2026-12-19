@@ -1194,7 +1194,8 @@ Settled by the user on 2026-11-04:
   reserved. `avin.time` spells its reading arithmetic with them. This amends the two rules above.
   See [methods named by symbols](/spec/operators-and-control-flow/#methods-named-by-symbols).
 
-- **`not` is a soft keyword: a keyword only directly after `is`** (user, 2026-11-04), so the parsing
+- (Superseded 2026-12-19 by the Proposed entry on word operators: `not` is a reserved word, the
+  prefix logical not.) **`not` is a soft keyword: a keyword only directly after `is`** (user, 2026-11-04), so the parsing
   library can name its negative lookahead `not(p)`. After `is` it is always the keyword, so `x is
   not(y)` negates the pattern `(y)`; everywhere else it is an ordinary name, and a function, method,
   parameter or local may be called `not`. See [is](/spec/operators-and-control-flow/#is).
@@ -18531,7 +18532,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#a-violation)):
   **every broken contract is a trap naming two places, the clause and where it was broken**: `guarantee
   failed: …, returning at …`, `invariant of T failed: …, after T.method at …`, `110 is out of range for
-  Percent (0 .. 100)`, `7 is not an Even (self % 2 == 0)`; the value is shown only for a number, a
+  Percent (0 .. 100)`, `7 is not an Even (self rem 2 == 0)`; the value is shown only for a number, a
   `char` or a `bool`. WHY: the clause says what was broken and the second place says who broke it;
   showing strings or structures could print large or private data into a log. ALTERNATIVES: one place
   only (the clause alone never names the caller); showing every value by `Debug` (size and privacy).

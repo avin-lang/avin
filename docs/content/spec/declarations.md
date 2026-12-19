@@ -36,10 +36,11 @@ main()
   how it was composed. Names in different scripts that merely look alike (Latin `a`, Cyrillic `а`)
   are different names.
 - A module's name is a path of names, so each directory of a program is named by the same rule.
-- **The reserved words name no value, type or parameter**: `as`, `break`, `continue`, `def`,
-  `defer`, `derives`, `do`, `elif`, `else`, `false`, `for`, `if`, `is`, `loop`, `match`,
-  `override`, `private`, `return`, `static`, `super`, `then`, `true`, `val`, `var`, `while` and
-  `yield`. Each either follows a complete operand on its line (`x is T`, `Base(x) derives Eq`), or
+- **The reserved words name no value, type or parameter**: `and`, `as`, `break`, `continue`, `def`,
+  `defer`, `derives`, `div`, `do`, `elif`, `else`, `false`, `for`, `if`, `is`, `loop`, `match`,
+  `mod`, `not`, `or`, `override`, `private`, `rem`, `return`, `static`, `super`, `then`, `true`,
+  `val`, `var`, `while` and `yield`. Each either follows a complete operand on its line (`x is T`,
+  `a mod b`, `Base(x) derives Eq`), or begins an operand (`not done`), or
   begins a statement, a binding or a member where a line could also be an expression, or is a
   value. `end` and `self` have rules of their own.
 - **`as` names something differently, and converts nothing**: it renames in an
