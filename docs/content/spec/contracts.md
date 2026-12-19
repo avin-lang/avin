@@ -54,8 +54,8 @@ half(n: int) -> int
   that failed. They are written at the body's indentation, one per line, and a long condition
   continues on the next line as any expression does.
 - A clause stands only at the head of a body. After a statement it is an error, since a check made
-  after part of the work is not a precondition; a check needed there is a call of the prelude's
-  [`require`](#the-prelude-require), which is an ordinary statement.
+  after part of the work is not a precondition; a check needed there is an
+  [`assert`](#one-spelling), which is an ordinary statement.
 - A function with a contract has an indented body: a one-line `name(params) = expression` has no
   head to hold clauses, so a contract turns it into the indented form.
 
@@ -158,14 +158,21 @@ trait Queue[T]
 A function defined by clauses checks its preconditions before the clauses are matched and its
 postconditions after whichever clause ran.
 
-### The prelude `require`
+### One spelling
 
-The prelude's [`require(condition, message)`](/spec/errors/) is a function, and stays one: called
-after a statement, it checks what it is given there. **Written at the head of a body, it is the
-precondition clause**, spelled as a call: `require(n >= 0)` and `require(n >= 0, "negative")` mean
-`require n >= 0` and `require n >= 0, "negative"`, with everything this chapter says of a clause,
-inheritance included, and `avin fmt` writes them in the clause form. There is one precondition in
-the language, not two that differ in where they were written.
+A precondition is written one way, as the clause. No function is named `require`, so a check made
+part way through a body is an [`assert`](/spec/errors/), which says it is a check at that point and
+not a promise about what the function is given.
+
+`require(n >= 0)` or `require(n >= 0, "negative")` written at the head of a body is refused with
+the clause to write, `require n >= 0` or `require n >= 0, "negative"`; the compiler still reads it
+as that clause, so the rest of the function is checked, and `avin fmt` rewrites it. A part that
+spans lines, or a condition that starts with a sign, keeps its parentheses: `require (-n < 0)`.
+Anywhere else a call of `require` that the program does not declare is refused, naming `assert`.
+
+`require` stays a contextual word: a program's own function, method, field, parameter or local
+named `require` is called and read as any other name. At the head of a body a bare `require(…)` is
+the clause, so a method of that name is called there as `self.require(…)`.
 
 ### Tail calls
 
@@ -817,7 +824,9 @@ and write, and values that exist only for the proof, extend this chapter without
 
 | Mistake | Diagnostic |
 |---|---|
-| A clause after a statement | `` a `require` clause stands at the head of the body, before any statement; to check here, call `require(…)` `` |
+| A clause after a statement | `` a `require` clause stands at the head of the body, before any statement; to check a condition here, call `assert(…)` `` |
+| `require(…)` at the head of a body | `` a precondition is the clause `require n > 0`, written without parentheses; `avin fmt` rewrites the call to it `` |
+| A call of `require` anywhere else | `` `require` is a precondition, the clause `require condition` at the head of a function's body; to check a condition at this point, call `assert(…)` `` |
 | `ensure` with no body to return from, in a class body | `` a class body takes no `ensure`: write an `invariant` for what construction guarantees `` |
 | `result` outside an `ensure` | `` `result` names the returned value only in an `ensure` clause `` |
 | A parameter named `result` beside an `ensure` | `` the parameter `result` would be hidden by the `ensure` clauses of `f`; rename it `` |

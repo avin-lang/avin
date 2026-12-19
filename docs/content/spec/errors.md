@@ -24,20 +24,22 @@ of any type is expected:
 val n: int = if ok then 1 else fail("no") // avin: trap: no at main.avin:2:36
 ```
 
-Beside it the prelude has two more that stop the program, each at its own call:
+Beside it the prelude has more that stop the program, each at its own call:
 
-- **`require(condition)`** and **`require(condition, message)`** check what a function was given:
-  where `condition` is false they trap with `requirement failed`, or `requirement failed: ` and the
-  message. The message is passed [by name](/spec/by-name/), so it is built only when the requirement
-  fails. `assert` (see [tests](/spec/declarations/#tests)) states what the program itself
-  guarantees; `require` states what its caller owes.
+- **`assert(condition)`** and **`assert(condition, message)`** (see
+  [tests](/spec/declarations/#tests)) state what the program itself guarantees at that point: where
+  `condition` is false they trap with `assertion failed`, or `assertion failed: ` and the message.
+  What a function's caller owes is not a call but the function's
+  [precondition](/spec/contracts/#preconditions-and-postconditions), the clause `require condition`
+  at the head of its body, which traps with `requirement failed` at the condition and at the call
+  that broke it.
 - **`todo()`** and **`todo(message)`** stand for code not yet written. They have type `Nothing`, as
   `fail` has, so a branch of any type may be one; reached, they trap with `not implemented`, or
   `not implemented: ` and the message.
 
 ```text
 half(n: int) -> int
-  require(n % 2 == 0, s"$n is even") // avin: trap: requirement failed: 3 is even at main.avin:2:3
+  require n % 2 == 0, s"$n is even" // avin: trap: requirement failed: 3 is even at main.avin:2:11, called at …
   n / 2
 
 area(s: Shape) -> real = s match

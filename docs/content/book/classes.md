@@ -12,7 +12,7 @@ identity and, where they need it, state that changes.
 ```text run
 class Account(val owner: string, var balance: int = 0)
   deposit(amount: int)
-    require(amount > 0, "a deposit is more than nothing")
+    require amount > 0, "a deposit is more than nothing"
     balance += amount
 
   withdraw(amount: int) -> bool
@@ -37,8 +37,8 @@ Ada has 70
 The class's parameters, `(val owner: string, var balance: int = 0)`, are what `Account(…)` is given
 to make an object. `val` makes a parameter a field others can read, and `var` one they can read and
 the class can change. The indented lines are the class's **methods**, functions that belong to each
-object and read its fields by name. `require` stops the program when a caller breaks a rule the
-method depends on, with the message given. The [class](/spec/declarations/#class) section of the
+object and read its fields by name. The `require` line is a [precondition](/spec/contracts/): a
+caller that breaks the rule the method depends on stops the program, with the message given. The [class](/spec/declarations/#class) section of the
 specification has the details.
 
 A method with no parameter list is read like a field, `t.fahrenheit`, and is written that way when it

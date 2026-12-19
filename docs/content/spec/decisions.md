@@ -7245,7 +7245,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   parser refuses it for every impl); making `impl` a full keyword (breaks a function of that name).
   Review with the user: whether an impl for one concrete tuple or function type is wanted enough to
   reserve `impl (`.
-- Settled on the user's delegation 2026-11-11 (built on branch `stdlib-predef`): **`require(condition, message)` takes the message by name**, so
+- **Replaced** by the `require-clause-only` entry (2026-12-19): no prelude function is named
+  `require`; a precondition clause's message is still built only when it fails.
+  Settled on the user's delegation 2026-11-11 (built on branch `stdlib-predef`): **`require(condition, message)` takes the message by name**, so
   it is built only when the requirement fails, while `assert(condition, message)` takes a plain
   string. Rationale: `require` sits at the top of ordinary functions, called on every call, and its
   message usually interpolates the arguments; building it every time would cost the common path.
@@ -18160,7 +18162,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   need a marker where it starts); annotations (`@require(…)`, which read as metadata rather than
   code, and quote expressions in an argument list); allowing clauses anywhere in the body (a
   precondition checked after work is not one).
-- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#the-prelude-require)):
+- **Replaced** in part by the `require-clause-only` entry below (2026-12-19): the prelude function
+  is gone and the head call is refused; the trap message stands.
+  Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#one-spelling)):
   **the prelude's `require(condition, message)` written at the head of a body is the precondition
   clause**, with its inheritance and its rules; after a statement it stays an ordinary call; `avin
   fmt` rewrites the head-of-body call to the clause form. **Its trap message changes**: a clause with
@@ -18483,7 +18487,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   with no source break. ALTERNATIVES: ranged parameter types in the library (`Vector.take(n:
   Natural)`; breaks every caller passing an `int`); no library contracts until proofs (the traps stay
   unnamed in the documentation).
-- Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#the-prelude-require)):
+- **Replaced** by the entry after it (2026-12-19, branch `require-clause-only`): the head call is
+  still read as the clause, but refused, and no prelude function is named `require`.
+  Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#one-spelling)):
   **a bare `require(…)` with one or two positional arguments at the head of a body is always the
   precondition clause**, even in a program that declares a function or method `require` of its own;
   that one is called there as `self.require(…)` or through its module. WHY: the parser decides
@@ -18494,9 +18500,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   programs, and the checker has to turn calls into clauses after parsing); no call form at all (every
   existing head `require(…)` changes meaning silently from clause to statement and loses its
   inheritance and caller report).
-  **To be replaced:** the user asked on 2026-12-19 whether the prelude function should go. The
-  next contracts piece removes the prelude `require` entirely: a precondition is only the clause,
-  and a check after a statement is `assert`.
+  The user asked on 2026-12-19 whether the prelude function should go; the next entry settles it.
+- Settled on the user's delegation 2026-12-19 (built on branch `require-clause-only`; [contracts](/spec/contracts/#one-spelling)):
+  **a precondition has one spelling, the clause `require condition`; the prelude has no `require`
+  function.** A check after a statement is `assert`. `require(c)` / `require(c, m)` with positional
+  arguments at the head of a function's body is **an error**, permanently, naming the clause to
+  write; the parser still reads it as that clause (so the function checks and its other errors are
+  found), records it, and `avin fmt` rewrites it to `require c` / `require c, m`, keeping
+  parentheses around a part that spans lines or a condition that begins with a sign. Any other call
+  of a `require` the program does not declare is refused with a message naming `assert`; a
+  `require` clause after a statement names `assert` too. `require` stays a contextual word: a
+  program's own function, method, field, parameter or local named `require` is legal, and at a
+  body's head a method of that name is called as `self.require(…)`. WHY: two spellings of one
+  precondition invite the question which one to write, and the function form after a statement
+  read as a precondition while being only an assertion, with no caller report and no inheritance;
+  an error with a mechanical fmt rewrite is a one-command migration for every consumer, while a
+  form accepted for ever is a second spelling for ever. ALTERNATIVES: keep the head call form
+  accepted permanently, fmt only normalizing it (two spellings stay, and every reader learns both);
+  accept it with a warning (a warning nobody is made to fix is a second spelling with noise); drop
+  the head reading entirely so `require(…)` there is an unknown call (the error could not say what
+  to write, and fmt could not rewrite it, since the checker would have to recognize it anyway).
 - Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#preconditions-and-postconditions)):
   **`require` clauses at the head of a class body are not read yet**: a class's constructor takes no
   preconditions in this piece, and a clause-shaped line there is parsed as it was before. WHY: the
