@@ -531,6 +531,9 @@ struct AliasSymbol
     state: u8
     /** A ranged type's interval, once its body is resolved. */
     interval: Option[Interval]
+    /** A predicate type's predicate as a private function of its declaring module, taking the
+     * value tested, `self`, as the base, and answering whether it is admitted. */
+    predicate: Option[usize]
 
 /** A ranged type's interval: its bounds as constants of its ordered root, an integer's or a `char`'s
  * by value (`high` already one less for `lo..<hi`) and a `real`'s as reals, and the interval as
@@ -1443,6 +1446,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     for u in 0..<c.units.len()
         declare_impls(&c, u)
     declare_distinct_conformances(&c)
+    declare_narrow_conformances(&c)
     for u in 0..<c.units.len()
         declare_variants(&c, u)
         declare_fields(&c, u)
@@ -2204,7 +2208,7 @@ private declare_aliases(c: *Checker, unit: usize)
                     if d.type_params[k].name == tp.name then c.note(unit, tp.span, s"the type parameter `${tp.name}` is declared more than once")
             if file.private_items[i] then c.private_names.put(key, true)
             c.alias_names.put(key, c.aliases.len())
-            c.aliases.push(AliasSymbol(unit, file.module_name, d, ErrorType, 0, None))
+            c.aliases.push(AliasSymbol(unit, file.module_name, d, ErrorType, 0, None, None))
 
 // Every alias's expansion, resolved once every alias is named, so one alias may name another
 // declared after it; naming itself, directly or through others, is reported where it does.
@@ -7099,10 +7103,13 @@ private place_traits(c: *Checker)
     for d in 0..<c.data.len()
         build_data_table(c, d, data_conformed[d])
     // A distinct type's table takes its base's methods, so its base's tables come first.
+    // A ranged or predicate type's takes its root's, so those come last.
     for b in 0..<c.builtins.len()
-        if distinct_base(c, c.builtins[b].ty) is None then build_builtin_table(c, b, builtin_conformed[b])
+        if distinct_base(c, c.builtins[b].ty) is None && narrow_base(c, c.builtins[b].ty) is None then build_builtin_table(c, b, builtin_conformed[b])
     for b in 0..<c.builtins.len()
         if distinct_base(c, c.builtins[b].ty) is Some(_) then build_distinct_table(c, b, builtin_conformed[b])
+    for b in 0..<c.builtins.len()
+        if narrow_base(c, c.builtins[b].ty) is Some(_) then build_narrow_table(c, b, builtin_conformed[b])
     for n in 0..<c.instances.len()
         build_instance_table(c, n, instance_conformed[n])
 
@@ -7205,6 +7212,20 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
                     c.note(c.builtins[at].unit, c.builtins[at].span, s"`$name_of` does not implement ${c.classes[t].name}'s $what")
     c.builtins[b].table = table
 
+// A ranged or predicate type's table: its root's methods, which take its values as they are laid out,
+// at the positions of every trait it conforms to, each of which it has from its root.
+private build_narrow_table(c: *Checker, b: usize, conformed: Buf[usize])
+    if conformed.len() == 0 then return
+    val source = root_table(c, narrow_root(c, c.builtins[b].ty))
+    var table: Buf[Option[usize]] = buf()
+    for t in conformed
+        for j in 0..<c.classes[t].methods.len()
+            val slot = c.classes[t].base + j
+            while table.len() <= slot
+                table.push(None)
+            if slot < source.len() then table[slot] = source[slot]
+    c.builtins[b].table = table
+
 // A distinct type's table: at the positions of each trait it has from its base, the base's methods,
 // which take its values as they are laid out; at those of a trait an impl of its own gives it, that
 // impl's.
@@ -7259,6 +7280,32 @@ private declare_distinct_conformances(c: *Checker)
             if !builtin_covers(b.ty, root) then continue
             if !kept_by_distinct(c, b.trait_type, number) then continue
             c.builtins.push(BuiltinConformance(own, family_view(b.ty, b.trait_type, root), a.unit, a.decl.span, buf(), 0, buf()))
+
+// Each ranged or predicate type conforms to the traits of its root, through the root's impls, since a
+// value tested as its root behaves as its root. A trait with a member answering `Self` is left out: its
+// answer would enter the narrower type unchecked.
+private declare_narrow_conformances(c: *Checker)
+    val given = c.builtins.len()
+    for id in 0..<c.aliases.len()
+        val a = c.aliases[id]
+        if !narrows(a.decl) || *a.body is ErrorType then continue
+        val own = opaque_own_type(c, id)
+        val root = narrow_root(c, own)
+        for i in 0..<given
+            val b = c.builtins[i]
+            if !builtin_covers(b.ty, root) then continue
+            if answers_self(c, b.trait_type) then continue
+            c.builtins.push(BuiltinConformance(own, family_view(b.ty, b.trait_type, root), a.unit, a.decl.span, buf(), 0, buf()))
+
+/** Whether core trait `t` has a member answering a value of the conforming type, which a ranged or
+ * predicate type would have to check on the way out. */
+private answers_self(c: *Checker, t: &Type) -> bool
+    val k = *t match
+        Class(k, _, _) -> k
+        _ -> return false
+    if c.classes[k].module_name != CoreModule then return false
+    val name = c.classes[k].name
+    name == "Add" || name == "Sub" || name == "Mul" || name == "Div" || name == "Rem" || name == "Neg" || name == "Numeric" || name == "Integer" || name == "FromInteger" || name == "FromDecimal" || name == "Semigroup" || name == "Monoid" || name == "Missable" || name == "Default" || name == "Enumerable"
 
 /** Whether a distinct type of a number (`number`) or of another base keeps its base's conformance to
  * trait `t`. */
@@ -15365,6 +15412,7 @@ private narrowing_declared(c: *Checker, id: usize, base: &Type) -> bool
     if opaque_repr_refused(base) is Some(why)
         c.note(a.unit, a.decl.body.span, s"a ranged or predicate type is laid out as its base, which may not be $why")
         return false
+    if a.decl.predicate is Some(rule) then c.aliases[id].predicate = Some(predicate_function(c, id, base, rule))
     val range = a.decl.within match
         Some(r) -> r
         None -> return true
@@ -15410,6 +15458,25 @@ private narrowing_declared(c: *Checker, id: usize, base: &Type) -> bool
         return false
     c.aliases[id].interval = Some(Interval(lo.0, high, lo.1, hi.1, !inclusive && real_root, real_root, written))
     true
+
+/** The predicate `rule` of predicate type `id` over `base` as a private function of the type's module,
+ * `(self: base) -> bool`, checked as any function is, so its names are the declaring module's. */
+private predicate_function(c: *Checker, id: usize, base: &Type, rule: &Expr) -> usize
+    val a = c.aliases[id]
+    // The declaration is named as the type, which tells it from any function the program declares.
+    val decl = Function(buf(), rule.span, a.decl.name_span, a.decl.name, buf(), buf(), None, Some(rule), buf(), false)
+    var params: Buf[&Type] = buf()
+    params.push(base)
+    var names: Buf[string] = buf()
+    names.push("self")
+    var defaults: Buf[Option[usize]] = buf()
+    defaults.push(None)
+    val f = c.symbols.len()
+    c.symbols.push(FunctionSymbol(a.unit, a.module_name, a.decl.name + ".where", decl, params, names, Some(Bool), None, None, buf(), buf(), buf(), false, false, false, defaults, None, f, buf(), None, false, false, "", None, false))
+    c.states.push(0)
+    c.bodies.push(None)
+    c.locals.push(buf())
+    f
 
 /** The least and greatest values of `root`, an integer type, `char` or `real`: as integers, and as
  * reals for a `real`. */
@@ -15474,12 +15541,14 @@ private narrowed(c: *Checker, value: &TExpr, want: &Type) -> &TExpr
     if !fits(c, t, root) then return value
     val rooted = widened(c, value)
     val interval = c.aliases[id].interval
-    // A number literal is checked where it is written.
+    // A number literal is checked against an interval where it is written; a predicate, being code,
+    // when the program runs.
     if is_literal_texpr(rooted) && interval is Some(v)
-        if literal_admitted(rooted, v) then return TExpr(value.span, want, Reveal(rooted))
-        val text = from_utf8_unchecked(c.units[unit_of(c)].src.text(value.span))
-        c.note(unit_of(c), value.span, s"`$text` is not a ${narrow_shown(c, id)}")
-        return TExpr(value.span, ErrorType, UnitConst)
+        if !literal_admitted(rooted, v)
+            val text = from_utf8_unchecked(c.units[unit_of(c)].src.text(value.span))
+            c.note(unit_of(c), value.span, s"`$text` is not a ${narrow_shown(c, id)}")
+            return TExpr(value.span, ErrorType, UnitConst)
+        if !predicated(c, id) then return TExpr(value.span, want, Reveal(rooted))
     val local = c.body.locals.len()
     c.body.locals.push(TLocal(s"narrowed value $local", root, false, c.current))
     var items: Buf[&TExpr] = buf()
@@ -15495,9 +15564,64 @@ private narrowed(c: *Checker, value: &TExpr, want: &Type) -> &TExpr
 private narrow_checks(c: *Checker, id: usize, held: &TExpr, at: Span, items: *Buf[&TExpr])
     val base = c.aliases[id].body
     if narrow_id(c, base) is Some(outer) then narrow_checks(c, outer, held, at, items)
-    val v = c.aliases[id].interval match
-        Some(v) -> v
-        None -> return
+    if interval_test(c, id, held, at) is Some(admitted)
+        if narrow_failure(c, id, to_root(c, held), at) is Some(failed) then items.push(TExpr(at, Unit, If(TExpr(at, Bool, Not(admitted)), failed, None)))
+    // The predicate is called only on a value the interval admitted.
+    if predicate_test(c, id, held, at) is Some(admitted)
+        if predicate_failure(c, id, held, at) is Some(failed) then items.push(TExpr(at, Unit, If(TExpr(at, Bool, Not(admitted)), failed, None)))
+
+/** Whether ranged or predicate type `id` admits `held`, a value of its root, as a `bool`: each
+ * enclosing type's interval and predicate, then its own, each tested only where the last held. */
+private admits(c: *Checker, id: usize, held: &TExpr, at: Span) -> &TExpr
+    var test: Option[&TExpr] = None
+    if narrow_id(c, c.aliases[id].body) is Some(outer) then test = Some(admits(c, outer, held, at))
+    if interval_test(c, id, held, at) is Some(t) then test = Some(and_then(test, t, at))
+    if predicate_test(c, id, held, at) is Some(t) then test = Some(and_then(test, t, at))
+    test.unwrap_or(TExpr(at, Bool, BoolConst(true)))
+
+/** `first && next`, `next` evaluated only where `first` holds; `next` alone with no `first`. */
+private and_then(first: Option[&TExpr], next: &TExpr, at: Span) -> &TExpr = first match
+    Some(f) -> TExpr(at, Bool, If(f, next, Some(TExpr(at, Bool, BoolConst(false)))))
+    None -> next
+
+/** The call of predicate type `id`'s predicate on `held`, a value of its root, where it has one. */
+private predicate_test(c: *Checker, id: usize, held: &TExpr, at: Span) -> Option[&TExpr]
+    val f = c.aliases[id].predicate?
+    var args: Buf[&TExpr] = buf()
+    args.push(TExpr(at, c.aliases[id].body, Reveal(held)))
+    Some(TExpr(at, Bool, Call(f, args, buf())))
+
+/** Whether entering ranged or predicate type `id` calls a predicate: its own or an enclosing type's. */
+private predicated(c: *Checker, id: usize) -> bool
+    if c.aliases[id].predicate is Some(_) then return true
+    narrow_id(c, c.aliases[id].body) match
+        Some(outer) -> predicated(c, outer)
+        None -> false
+
+// The trap of a value of predicate type `id`'s root, `held`, its predicate refused: a call of the core
+// library's `predicateFailure`, which shows the value where it is a number, a `char` or a `bool`, and
+// says "the value" otherwise.
+private predicate_failure(c: *Checker, id: usize, held: &TExpr, at: Span) -> Option[&TExpr]
+    val a = c.aliases[id]
+    val rule = from_utf8_unchecked(c.units[a.unit].src.text(a.decl.predicate.unwrap().span))
+    val what = s"${article(a.decl.name)} ${a.decl.name} ($rule)"
+    val ordered = to_root(c, held)
+    val root = zonk(c, ordered.ty)
+    var args: Buf[&TExpr] = buf()
+    if *root is Int(bits)
+        args.push(if bits != 64 then TExpr(at, Int(64), Convert(ordered, false)) else ordered)
+    elif *root is Real || *root is Char || *root is Bool
+        args.push(ordered)
+    args.push(TExpr(at, Str, StrConst(what)))
+    val text: &Type = Str
+    val first = if args.len() == 2 then zonk(c, args[0].ty) else text
+    val f = core_function_at(c, "predicateFailure", first)?
+    Some(TExpr(at, Nothing, Call(f, args, buf())))
+
+// Whether ranged type `id`'s interval holds `held`, a value of its root, as a `bool`: a bound that is
+// the root's own limit is not compared. `None` where nothing is compared.
+private interval_test(c: *Checker, id: usize, held: &TExpr, at: Span) -> Option[&TExpr]
+    val v = c.aliases[id].interval?
     val ordered = to_root(c, held)
     val root = zonk(c, ordered.ty)
     val (min, max, _, _) = root_limits(root)
@@ -15513,12 +15637,8 @@ private narrow_checks(c: *Checker, id: usize, held: &TExpr, at: Span, items: *Bu
         ops.push(if v.open then Less else LessEqual)
         methods.push(None)
         operands.push(bound_texpr(root, v.high, v.high_real, at))
-    if operands.len() == 1 then return
-    val admitted = TExpr(at, Bool, Compare(operands, ops, methods))
-    val failed = narrow_failure(c, id, ordered, at) match
-        Some(f) -> f
-        None -> return
-    items.push(TExpr(at, Unit, If(TExpr(at, Bool, Not(admitted)), failed, None)))
+    if operands.len() == 1 then return None
+    Some(TExpr(at, Bool, Compare(operands, ops, methods)))
 
 /** A bound of an interval over `root` as a constant of it. */
 private bound_texpr(root: &Type, value: i64, real_value: real, at: Span) -> &TExpr
@@ -15606,6 +15726,42 @@ private narrow_conversion(c: *Checker, at: Span, id: usize, args: Buf[Argument])
         return TExpr(at, ErrorType, UnitConst)
     val made = narrowed(c, value, want)
     TExpr(at, made.ty, made.kind)
+
+// `Name.contains(x)`, whether ranged or predicate type `Name` admits `x`, a value of its root, and
+// `Name.from(x)`, `Some` of it as a `Name` where it does and `None` where not: a program meeting a value
+// from outside asks without trapping.
+private narrow_query(c: *Checker, at: Span, id: usize, name: string, args: Buf[Argument], expected: Option[&Type]) -> &TExpr
+    val unit = unit_of(c)
+    val type_written = c.aliases[id].decl.name
+    val want = opaque_at(c, id, buf())
+    val root = narrow_root(c, want)
+    if args.len() != 1 || args[0].name is Some(_)
+        c.note(unit, at, s"`$type_written.$name(x)` takes one value, of `${type_name(root)}`")
+        for a in args
+            check_ignored(c, a.value)
+        return TExpr(at, ErrorType, UnitConst)
+    if *alias_body(c, id) is ErrorType
+        check_ignored(c, args[0].value)
+        return TExpr(at, ErrorType, UnitConst)
+    val given = check_expr(c, args[0].value, Some(root))
+    if !fits(c, zonk(c, given.ty), root)
+        if !(*zonk(c, given.ty) is ErrorType) then c.note(unit, args[0].value.span, mismatch(c, root, given.ty))
+        return TExpr(at, ErrorType, UnitConst)
+    val local = c.body.locals.len()
+    c.body.locals.push(TLocal(s"queried value $local", root, false, c.current))
+    var items: Buf[&TExpr] = buf()
+    items.push(TExpr(at, Unit, Let(local, widened(c, given))))
+    val held = TExpr(at, root, Local(local))
+    val test = admits(c, id, held, at)
+    if name == "contains"
+        items.push(test)
+        return TExpr(at, Bool, Block(items))
+    var some: Buf[Argument] = buf()
+    some.push(Argument(at, None, checked_slot(c, TExpr(at, want, Reveal(held))), false))
+    val answer = Expr(at, If(checked_slot(c, test), Expr(at, Call(Expr(at, Name(core_path("Some"))), some)), Some(Expr(at, Name(core_path("None"))))))
+    val made = check_expr(c, answer, Some(option_of(c, want)))
+    items.push(made)
+    TExpr(at, made.ty, Block(items))
 
 /** What code outside its module is told where it reaches for opaque type `id`'s representation. */
 private opaque_hidden(c: *Checker, id: usize) -> string
@@ -17116,6 +17272,8 @@ private described(c: *Checker, symbol: FunctionSymbol) -> string
     if comprehension_part(symbol) then return "this `for` with `yield`"
     if symbol.lambda then return "this lambda"
     if symbol.default_param is Some(p) then return s"the default of `$p`"
+    // A predicate type's predicate is the function `Name.where`, which the program never names.
+    if symbol.name == symbol.decl.name + ".where" then return s"the predicate of `${symbol.decl.name}`"
     s"`${symbol.name}`"
 
 /** Whether `symbol` is a function a `for` with `yield` makes of a guard or of what follows a
@@ -23552,6 +23710,8 @@ private specified(c: *Checker, value: &TExpr, p: Specifier) -> Option[&Expr]
     val unit = unit_of(c)
     val at = value.span
     val t = zonk(c, value.ty)
+    // A ranged or predicate value is formatted as its root.
+    if narrow_base(c, t) is Some(_) then return specified(c, widened(c, value), p)
     val letter = p.conversion
     if letter == ""
         c.note(unit, at, "this format specifier has no conversion: a `%` right after a hole begins one, such as `%d` or `%s`")
@@ -26593,6 +26753,9 @@ static_receiver(c: *Checker, target: &Expr, member: string) -> Option[&Type]
             c.note(unit, target.span, s"`$name` is a trait, which has no static members of its own: call one on a type implementing it, as in `T.$member()` with `T: $name`")
             return Some(ErrorType)
         names_type = true
+    // A ranged or predicate type's name receives its static members, `Percent.from(n)`.
+    if opaque_named(c, unit, name) is Some(id)
+        if narrows(c.aliases[id].decl) then names_type = true
     if constructor_receiver(c, unit, target.span, name, written, names_type) is Some(made) then return Some(made)
     if !names_type then return None
     Some(resolve_type(c, unit, TypeExpr(target.span, Named(name, written))))
@@ -27079,7 +27242,10 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
         if names_fieldless_value(c, target) is Some(id)
             if !has_static_member(c, id, name) then named_value = Some(check_expr(c, target, None))
         if named_value is None
-            if static_receiver(c, target, name) is Some(ty) then return static_call(c, at, name_span, target, ty, name, args, explicit, expected, false)
+            if static_receiver(c, target, name) is Some(ty)
+                if (name == "from" || name == "contains") && explicit is None
+                    if narrow_id(c, zonk(c, ty)) is Some(id) then return narrow_query(c, at, id, name, args, expected)
+                return static_call(c, at, name_span, target, ty, name, args, explicit, expected, false)
     var object = named_value match
         Some(v) -> v
         None -> refined_operand(c, check_expr(c, target, None))
@@ -29944,7 +30110,6 @@ private mismatch(c: *Checker, wanted: &Type, found: &Type) -> string = mismatch_
 private mismatch_for(c: *Checker, wanted: &Type, found: &Type, place: string) -> string
     if constructor_mismatch(c, zonk(c, wanted), zonk(c, found)) is Some(why) then return why
     val text = expected_found_for(c, wanted, found, place)
-    if narrowed_inside(c, zonk(c, wanted), zonk(c, found)) is Some(name) then return s"$text: a collection is not narrowed; write `v.map(n -> $name(n))`"
     val traits = shared_traits(c, wanted, zonk(c, found))
     if traits.len() < 2 then return text
     var names = ""
@@ -30002,7 +30167,9 @@ private expected_found(c: *Checker, wanted: &Type, found: &Type) -> string = exp
 
 private expected_found_for(c: *Checker, wanted: &Type, found: &Type, place: string) -> string
     val (w, f) = names_apart(c, wanted, found)
-    s"expected $w$place, found $f${sendable_hint(c, wanted, found)}"
+    val text = s"expected $w$place, found $f${sendable_hint(c, wanted, found)}"
+    if narrowed_inside(c, zonk(c, wanted), zonk(c, found)) is Some(name) then return s"$text: a collection is not narrowed; write `v.map(n -> $name(n))`"
+    text
 
 /** The ordinal word of a 1-based position from "first" to "tenth", and `None` past that. */
 private ordinal_word(n: usize) -> Option[string] = n match

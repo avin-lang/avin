@@ -254,7 +254,7 @@ type Slot = i8 within 0..<8
 type Unit = real within 0.0..1.0
 type Lower = char within 'a'..'z'
 type Even = int where self % 2 == 0
-type Name = string where !self.isEmpty && self.length <= 64
+type Name = string where !self.isEmpty && self.charCount <= 64
 type Teen = Percent within 13..19
 type Port = int within 1..65535 where self != 0
 ```
