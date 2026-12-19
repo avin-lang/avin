@@ -16270,6 +16270,32 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-19 (branch `distinct-impls`; [contracts](/spec/contracts/#distinct-types)):
+  **a distinct type implements no trait its base has, whether it keeps the trait or leaves it out; an
+  impl of any other trait is written in the distinct type's module, even where the trait's module is
+  another.** WHY: a kept trait is the base's implementation, and a second one would make one
+  conformance two answers; a left-out trait (`Mul` of a number, `Semigroup` of a string) is left out
+  because its members do arithmetic the table refuses, and an impl would let generic code do it all
+  the same. The module rule is the chapter's: the type's module decides what the type is, as an
+  opaque type's does. ALTERNATIVES: allowing an impl of a left-out trait (generic code multiplies two
+  `Meters`); the opaque rule, the type's or the trait's module (a trait's module would give every
+  distinct type of every program a conformance its own module never chose).
+- Proposed 2026-12-19 (branch `distinct-impls`; [operators](/spec/operators-and-control-flow/#operator-methods)):
+  **a distinct type's operator methods are the ones its table does not answer, judged by one rule for
+  every operator, in an impl of a trait too.** Prefix: a number's `-` and `+` and an integer's `~` are
+  the table's, so a method of one is an error; `!`, `~` of a non-integer and `-` or `+` of a
+  non-number may be methods. Ordering: every distinct type orders its own values as its base does, so
+  `<` taking the type is an error and `<` taking another type is a method a link of a chain calls.
+  Bitwise: an integer base's `&`, `|`, `^` between its own values and its shifts by an integer count
+  are the table's; a method takes another operand. A number literal beside a distinct number is the
+  table's operand where the table has the operator, and an impl's method's argument where it has not
+  (`run << 3` with a method `<<(n: int)` on a distinct `real`). WHY: the chapter's "for an operand its
+  built-in arithmetic does not take" and "the built-in arithmetic of a distinct type is never
+  replaced", read for every operator the table has. ALTERNATIVES: refusing every prefix method on a
+  distinct type (a distinct `string` or `bool` then has no way to give `!` or `-` a meaning, which a
+  data type has); allowing a method beside the table's operator (two meanings of one expression).
+  NOTE: a distinct `bool` keeps no `!` of its base today (the table covers numbers only), so `!` on one
+  is a method's or an error. Review with the user: whether a distinct `bool` keeps `!`, `&&` and `||`.
 - Settled on the user's delegation 2026-12-19 (built on branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type's base is a built-in value type (a number, `string`, `char`, `bool`, `byte`) or
   another distinct type of one; a data type, class, collection, tuple or union is refused, pointing at
