@@ -537,7 +537,7 @@ impl ShapeVisitor for FieldWriter
 
 impl FieldWriter
   field[F: JsonEncoder](f: FieldShape, value: F) -> FieldWriter =
-    if !f.has(JsonOmit)
+    if not f.has(JsonOmit)
       out.key(keyOf(f))
       value.encode(out)
     self
@@ -565,7 +565,7 @@ impl ShapeBuilder[JsonError] for FieldReader
 
   next(v: VariantShape) -> Result[Option[int], JsonError]
     while r.nextKey()? is Some(key)
-      if v.fields.find(f -> !f.has(JsonOmit) && keyOf(f) == key) is Some(f) then return Ok(Some(f.index))
+      if v.fields.find(f -> not f.has(JsonOmit) and keyOf(f) == key) is Some(f) then return Ok(Some(f.index))
       r.skipValue()?
     Ok(None)
 

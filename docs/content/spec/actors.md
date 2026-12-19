@@ -128,8 +128,8 @@ main() -> int
   `mailbox` [bounds](#bounded-mailboxes) the messages that may wait.
 - **`tell(message: M)`** puts the message in the actor's mailbox and returns at once; it never waits
   and never fails. A tell to a full [bounded mailbox](#bounded-mailboxes) is dropped as its overflow
-  policy says. `!` is a reserved spelling in Avin, so there is no operator for it, and `tell` is
-  written infix where that reads better (`counter tell Reset`).
+  policy says. There is no operator for it: `tell` is written infix where that reads better
+  (`counter tell Reset`).
 - **`ask[R: Sendable](make: ActorRef[R] -> M, timeout: Duration) -> Future[Result[R, AskError]]`**
   makes a reference that accepts one reply, builds the message around it with `make`, sends it, and
   gives back the future of the reply. The first message to the reply reference completes the future

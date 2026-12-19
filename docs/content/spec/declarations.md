@@ -457,7 +457,7 @@ pairs("p") // "(p, 1) (p, a) (p, 2.5)"
 
 A call is in **tail position** when its result is the function's result and nothing is left to do
 after it: the body itself, the last item of a block in tail position, a branch of an `if`, an arm of
-a `match` or a clause body in tail position, the right operand of `&&` or `||` in tail position, and
+a `match` or a clause body in tail position, the right operand of `and` or `or` in tail position, and
 the value of a `return`, wherever it is written. A call whose result is used is not: by an operator,
 a conversion, another call, a store, a pattern, a guard or a condition; nor is one inside a loop, a
 lambda, a by-name argument or a local function, which runs later or from somewhere else.
@@ -502,7 +502,7 @@ optimization level, with no annotation:
 
 ```text
 isEven(n: long) -> bool = if n == 0 then true else isOdd(n - 1)
-isOdd(n: long) -> bool = n != 0 && isEven(n - 1)
+isOdd(n: long) -> bool = n != 0 and isEven(n - 1)
 
 isEven(10000000) // true, in constant stack
 
@@ -1322,7 +1322,7 @@ impl string
   static fromUtf8Lossy(bytes: Array[byte]) -> string = …
 
 impl int
-  static parity(n: int) -> string = if n % 2 == 0 then "even" else "odd"
+  static parity(n: int) -> string = if n rem 2 == 0 then "even" else "odd"
 
 val text = string.fromUtf8Lossy(bytes)
 ```

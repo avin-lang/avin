@@ -175,7 +175,7 @@ The comments above `expr`, `term` and `factor` are the grammar: each line says w
 reads. Because `term` reads a whole product before `expr` sees a `+`, multiplication binds tighter
 than addition without any table of precedences.
 
-To take it further: add `%` and a `^` for powers that groups to the right, so `2 ^ 3 ^ 2` is
+To take it further: add `rem` and a `^` for powers that groups to the right, so `2 ^ 3 ^ 2` is
 `2 ^ 9`; or add variables, with an environment of type `Map[string, long]` passed to `eval`.
 
 ## The eight queens

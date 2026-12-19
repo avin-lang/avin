@@ -60,7 +60,8 @@ types is an error.
 
 **Arithmetic that overflows traps.** `+`, `-`, `*`, unary `-`, `++` and `--` trap when the
 mathematical result does not fit the width, and so does `/` for the one quotient that cannot fit
-(`MIN / -1`). `%` never overflows: `MIN % -1` is `0`. Division and remainder by zero trap. Code that
+(`MIN / -1`), and `div` for the same one. `rem` and `mod` never overflow: `MIN rem -1` and
+`MIN mod -1` are `0`. Division and remainder by zero trap. Code that
 wants other behaviour says so with an operator: `+%`, `-%` and `*%` wrap, and `+|`, `-|` and `*|`
 saturate at the bounds. `a.addOption(b)`, `a.subtractOption(b)` and `a.multiplyOption(b)`, on every
 integer type, answer `Some` of the result, or `None` where the operator would trap: for numbers from
@@ -119,7 +120,7 @@ by value.
 var f: BigInt = 1
 for i in 2..100 do f *= i
 println(f)                              // 100!, all 158 digits
-println(f % 1000 == 0)                  // true
+println(f rem 1000 == 0)                  // true
 println(f"${BigInt(2).pow(100)}%,d")     // 1,267,650,600,228,229,401,496,703,205,376
 val big: BigInt = 123456789012345678901234567890
 println(big * 2 + 1)                    // 246913578024691357802469135781
@@ -182,7 +183,7 @@ trait FromInteger
   integer that holds it (`i128`, `i192`, …). A type parameter bounded by `FromInteger` takes one the
   same way: `val x: T = 42` is `T.fromInteger(42)` in each instance.
 - **An integer operand beside one is converted to it.** In `a op b`, where `op` is `+`, `-`, `*`,
-  `/` or `%`, and in a comparison or `==`/`!=`, an operand whose type is an integer, or a type
+  `/`, `rem`, `mod` or `div`, and in a comparison or `==`/`!=`, an operand whose type is an integer, or a type
   parameter bounded by `Integer`, meets an operand of a type that takes integers as
   `T.fromInteger(n)`, on either side: `big * i`, `i * big`, `big < n`, `0 == big`. A chain converts
   each integer beside such an operand. The converted operand is evaluated once, where it stands. A
@@ -275,8 +276,9 @@ true
   dividend's scale less the divisor's (`1 / 4` is `0.25`, `6.00 / 2` is `3.00`). `a.divide(b, scale =
   n, rounding = r)` gives the quotient at `n` places and `a.divSignificant(b, n, rounding = r)` to `n`
   significant digits, `/` being `divSignificant(b, 34)`. `a.exactDiv(b)` answers the exact quotient,
-  or `None` where it never ends; where `/` is exact the two agree. `%` is what is left once the
-  quotient cut to a whole number is taken away, with the dividend's sign, and `divRem(b)` answers that
+  or `None` where it never ends; where `/` is exact the two agree. `rem` is what is left once the
+  quotient cut to a whole number is taken away, with the dividend's sign, `mod` what is left once
+  the quotient rounded down is, with the divisor's, and `divRem(b)` answers that
   whole quotient and the remainder from one division. `pow(n)` is exact. A zero divisor traps with
   `division by zero` under every one of them.
 - **Equality is by value.** `==`, the ordering and the hash look at the number, not its scale:
@@ -355,8 +357,8 @@ println(Rational(1, 3).toReal)          // 0.3333333333333333
   takes integers by [`FromInteger`](#integers-meet-a-type-that-takes-them): `val r: Rational = 5`,
   `r * 2`, `3 - r` and `r == 0` work, chains included.
 - **Arithmetic is exact.** `+`, `-`, `*`, `/` and unary `-` answer the exact fraction and never round;
-  only a zero divisor traps. `%` is the remainder of a division rounded towards zero, taking the
-  dividend's sign as on the integer types. Ordering compares by cross-multiplication.
+  only a zero divisor traps. `rem` is the remainder of a division rounded towards zero, taking the
+  dividend's sign, and `mod` that of one rounded down, taking the divisor's, as on the integer types. Ordering compares by cross-multiplication.
 - **Methods.** `numerator`, `denominator`, `isZero`, `isInteger`, `sign`, `abs`, `reciprocal`
   (trapping for zero), and `pow(n)` for any `int`, a negative `n` being the reciprocal's power,
   `x.pow(0)` being `1` (zero included) and `0.pow(-1)` trapping with `division by zero`.
@@ -824,7 +826,7 @@ body, when that line closes a bracket opened before the block
 ([continuation lines](/spec/operators-and-control-flow/#continuation-lines)).
 
 ```text
-divmod(a: int, b: int) -> (int, int) = a / b, a % b
+divmod(a: int, b: int) -> (int, int) = a / b, a rem b
 
 bounds(a: int, b: int) -> (int, int)
   if a > b then return b, a
@@ -1184,7 +1186,7 @@ it](/spec/operators-and-control-flow/#match-functions), written where a `Partial
 expected, makes one:
 
 ```text
-val half: PartialFunction[int, int] = match n if n % 2 == 0 -> n / 2
+val half: PartialFunction[int, int] = match n if n rem 2 == 0 -> n / 2
 half.isDefinedAt(3)           // false
 half.applyOrElse(3, n -> n)   // 3
 [2, 4].map(half)              // [1, 2]: a partial function passes where `int -> int` is expected
