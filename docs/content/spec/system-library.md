@@ -2107,7 +2107,8 @@ beside `real`'s own `isNaN`, `isInfinite` and `isFinite`. It builds its constant
 `T.fromReal(x)`, `T.pi()`, `T.infinity()` and `T.nan()`, and it is a `Numeric` and a `Field`, so
 `T.zero()`, `T.one()`, the operators, `/` and `reciprocal` come with it. Each method is the function of the same name, with the same special
 values. `real` implements it, and once `avin.math` is imported its methods are a `real`'s: `2.0.sqrt`.
-[`Complex`](/spec/types/#complex) bounds its elementary functions by it.
+[`Complex`](/spec/types/#complex) bounds its elementary functions by it, and
+[`Quaternion`](/spec/types/#quaternion) its elementary functions and rotations.
 
 ```text run
 import avin.math.Float
@@ -2124,6 +2125,34 @@ main()
 5
 0.75
 0.5
+```
+
+### `Complex` and `Quaternion`
+
+`avin.math` has two number types built over any other: `Complex[T]`, a real and an imaginary part,
+and `Quaternion[T]`, a scalar part and three vector parts, `w + x i + y j + z k`. Both are described
+in [types](/spec/types/#complex). `Complex` is a commutative ring, and a field over a field;
+`Quaternion` is a ring whose `*` does not commute, a division ring over a field (`/` divides on the
+right, `a * b.reciprocal`), and over a `T: Float` the quaternion of rotations in space:
+`Quaternion.fromAxisAngle`, `rotate` and `slerp`.
+
+```text run
+import avin.math.{Complex, Quaternion, Rational}
+
+main()
+  println(Complex(1, 2) * Complex(3, 4)) // -5+10i
+  println(Quaternion.i[int]() * Quaternion.j[int]()) // 0+0i+0j+1k
+  println(Quaternion.j[int]() * Quaternion.i[int]()) // 0+0i+0j-1k
+  println(Quaternion(Rational(1), Rational(1), Rational(0), Rational(0)).reciprocal) // 1/2-1/2i+0j+0k
+  println(Quaternion(0.0, 0.0, 3.0, 4.0).abs) // 5
+```
+
+```text output
+-5+10i
+0+0i+0j+1k
+0+0i+0j-1k
+1/2-1/2i+0j+0k
+5
 ```
 
 ### Algorithms over the algebraic structures
@@ -2164,8 +2193,8 @@ ababab
 Assertions a test makes beyond `assert` and `assertEq`: about source the compiler must refuse
 (`assertRefused`, in [declarations](/spec/declarations/)), and about the laws an algebraic structure
 promises, which the compiler cannot check. A type that implements `Semiring`, `Ring`,
-`CommutativeRing`, `EuclideanRing` or `Field` keeps its trait's laws; a test checks them on values
-its author chooses:
+`CommutativeRing`, `EuclideanRing`, `DivisionRing` or `Field` keeps its trait's laws; a test checks
+them on values its author chooses:
 
 | Function | Checks |
 | --- | --- |
@@ -2173,7 +2202,8 @@ its author chooses:
 | `checkRingLaws(samples)` | the semiring laws, `a + -a == T.zero()`, `-(-a) == a`, `a - b == a + -b` |
 | `checkCommutativeRingLaws(samples)` | the ring laws and `a * b == b * a` |
 | `checkEuclideanRingLaws(samples)` | the commutative ring laws, and for every divisor but zero `a == (a div b) * b + a mod b`, the remainder zero or of a smaller `euclideanNorm`, a product's norm no less than a factor's, and `normalized` an associate, once |
-| `checkFieldLaws(samples)` | the commutative ring laws, `T.zero() != T.one()`, `a * a.reciprocal == T.one()`, `a.reciprocal.reciprocal == a`, `a / b == a * b.reciprocal` |
+| `checkDivisionRingLaws(samples)` | the ring laws, `T.zero() != T.one()`, `a * a.reciprocal == T.one()` and `a.reciprocal * a == T.one()`, `a.reciprocal.reciprocal == a`, `a / b == a * b.reciprocal` and `(a / b) * b == a` |
+| `checkFieldLaws(samples)` | the division ring laws and `a * b == b * a` |
 
 Each runs every law on every pair and triple of the samples with `T.zero()` and `T.one()` added, so
 the work grows as the cube of their number and a handful of values does. The first law broken stops

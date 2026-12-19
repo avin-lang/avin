@@ -1205,14 +1205,17 @@ trait EuclideanRing: CommutativeRing, Quotient, Mod, Eq
   euclideanNorm -> BigInt
   normalized -> Self
 
-trait Field: CommutativeRing, Div
+trait DivisionRing: Ring, Div
   reciprocal -> Self
+
+trait Field: CommutativeRing, DivisionRing
 ```
 
 `Add` is the additive monoid, its identity `T.zero()`, and `Mul` the multiplicative one, its
 identity `T.one()`. The structures above them carry no members but the Euclidean ring's and the
-field's; implementing one is a promise that its operators keep its laws. The laws, which the
-compiler cannot check:
+division ring's; implementing one is a promise that its operators keep its laws. A field is a
+division ring that commutes, so its `reciprocal` is written in its `DivisionRing` impl and its
+`Field` impl is empty. The laws, which the compiler cannot check:
 
 | Trait | Laws, for all `a`, `b`, `c` |
 | --- | --- |
@@ -1222,7 +1225,8 @@ compiler cannot check:
 | `Ring` | `Semiring`'s; `a + -a == T.zero()`; `a - b == a + -b` |
 | `CommutativeRing` | `Ring`'s; `a * b == b * a` |
 | `EuclideanRing` | `CommutativeRing`'s; for `b` not zero, `a == (a div b) * b + a mod b`, and `a mod b` is zero or has a smaller `euclideanNorm` than `b`; `a.euclideanNorm <= (a * b).euclideanNorm` for `a`, `b` not zero; the norm is zero only for zero; `a.normalized` is an associate of `a` (each divides the other) and `a.normalized.normalized == a.normalized` |
-| `Field` | `CommutativeRing`'s; `T.zero() != T.one()`; for `a` not zero, `a * a.reciprocal == T.one()`; `a / b == a * b.reciprocal` |
+| `DivisionRing` | `Ring`'s; `T.zero() != T.one()`; for `a` not zero, `a * a.reciprocal == a.reciprocal * a == T.one()`; for `b` not zero, `a / b == a * b.reciprocal`, so `(a / b) * b == a`: `/` divides on the right, and where `*` does not commute the left quotient is `b.reciprocal * a` |
+| `Field` | `CommutativeRing`'s and `DivisionRing`'s |
 
 The core library's members:
 
@@ -1233,6 +1237,8 @@ The core library's members:
 | `Rational` | `Field` | exactly |
 | `real` | `Field` | within rounding: each result is the nearest `real`, so `(0.1 + 0.2) + 0.3` is not `0.1 + (0.2 + 0.3)`, and `0.0.reciprocal` is an infinity, not a trap |
 | `BigDecimal` | `CommutativeRing` | exactly; no field, for `/` rounds a quotient that never ends |
+| `Complex[T]` (`avin.math`) | `CommutativeRing`; `EuclideanRing` for `T: EuclideanRing`; `Field` for `T: Field` | as exactly as `T` ([types](/spec/types/#complex)) |
+| `Quaternion[T]` (`avin.math`) | `Ring`; `DivisionRing` for `T: Field` | as exactly as `T`; `*` does not commute, so no field ([types](/spec/types/#quaternion)) |
 | `bool` | none | `and` and `or` are not `*` and `+`, and the ring they would form, with `+` as exclusive or, would make `true + true` false |
 
 `Numeric`, every number, requires `CommutativeRing`, so a function bounded by `Numeric` has a ring's
@@ -1277,9 +1283,11 @@ impl Ring for Mod7
 
 impl CommutativeRing for Mod7
 
-impl Field for Mod7
+impl DivisionRing for Mod7
   // `a` to the fifth is its inverse modulo 7.
   reciprocal -> Mod7 = power(self, 5)
+
+impl Field for Mod7
 
 // A polynomial's value by Horner's rule, over any semiring.
 horner[T: Semiring](coefficients: Vector[T], x: T) -> T =
