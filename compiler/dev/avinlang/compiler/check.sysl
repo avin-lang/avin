@@ -1427,6 +1427,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     resolve_aliases(&c)
     for u in 0..<c.units.len()
         declare_impls(&c, u)
+    declare_distinct_conformances(&c)
     for u in 0..<c.units.len()
         declare_variants(&c, u)
         declare_fields(&c, u)
@@ -5758,7 +5759,10 @@ private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, o
     // trait's implementation either. A binary one an impl of no trait adds to a scalar built-in type
     // is judged by its operand's type once the signature is known.
     val maybe_scalar_left = trait_id is None && scalar_builtin(target) && f.params.len() == 1 && arithmetic_method_name(f.name)
-    if (arithmetic_method_name(f.name) || prefix_method_name(f.name, f.params.len())) && !(*target is Data(_, _, _)) && !maybe_scalar_left
+    // A distinct type takes a binary operator method for an operand its built-in table does not
+    // answer, judged once the signature is known.
+    val maybe_distinct = trait_id is None && distinct_base(c, target) is Some(_) && f.params.len() == 1 && arithmetic_method_name(f.name)
+    if (arithmetic_method_name(f.name) || prefix_method_name(f.name, f.params.len())) && !(*target is Data(_, _, _)) && !maybe_scalar_left && !maybe_distinct
         c.note(unit, f.name_span, builtin_operator_message(f.name, f.params.len(), target))
         return
     if trait_id is Some(_) || overrides then refuse_override_defaults(c, unit, f)
@@ -5845,8 +5849,14 @@ private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, o
     symbol.public = public
     symbol.receiver = Some(target)
     if maybe_scalar_left && !scalar_left_operator(c, f.name, symbol.params, target)
-        c.note(unit, f.name_span, scalar_left_message(f.name, target))
+        val operand = zonk(c, symbol.params[symbol.params.len() - 1])
+        val message = if distinct_base(c, operand) is Some(_) && same_type(distinct_root(c, operand), target) then s"`${f.name}` between ${type_name(target)} and ${type_name(operand)}, a distinct type of ${type_name(target)}, is the built-in table's; a method `${f.name}` added to ${type_name(target)} takes another type" else scalar_left_message(f.name, target)
+        c.note(unit, f.name_span, message)
         return
+    if maybe_distinct && symbol.params.len() == 2
+        if distinct_table_answers(c, f.name, target, zonk(c, symbol.params[1]))
+            c.note(unit, f.name_span, distinct_answered_message(c, f.name, target))
+            return
     symbol.static_member = static_member
     var method_defaults: Buf[Option[usize]] = buf()
     for _ in receiver_types
@@ -5963,6 +5973,15 @@ receiver_methods(c: *Checker, t: &Type, name: string) -> Buf[usize]
 private opaque_defaults(c: *Checker, t: &Type, name: string) -> Buf[usize]
     var out: Buf[usize] = buf()
     if !(*t is Opaque(_, _, _, _)) then return out
+    // A distinct type has the members of the traits it keeps from its base as the traits declare
+    // them, so a member answering `Self` answers the distinct type; its table holds the base's.
+    if distinct_base(c, t) is Some(_)
+        val root = distinct_root(c, t)
+        val inherited = trait_ids(c, root)
+        for k in trait_ids(c, t)
+            if !contains_id(inherited, k) then continue
+            for m in c.classes[k].methods
+                if c.symbols[m].decl.name == name && !contains_id(out, m) then out.push(m)
     for b in c.builtins
         if !builtin_covers(b.ty, t) then continue
         for entry in b.table
@@ -7066,8 +7085,11 @@ private place_traits(c: *Checker)
         if !is_trait(c, k) then ensure_table(c, k, conformed)
     for d in 0..<c.data.len()
         build_data_table(c, d, data_conformed[d])
+    // A distinct type's table takes its base's methods, so its base's tables come first.
     for b in 0..<c.builtins.len()
-        build_builtin_table(c, b, builtin_conformed[b])
+        if distinct_base(c, c.builtins[b].ty) is None then build_builtin_table(c, b, builtin_conformed[b])
+    for b in 0..<c.builtins.len()
+        if distinct_base(c, c.builtins[b].ty) is Some(_) then build_distinct_table(c, b, builtin_conformed[b])
     for n in 0..<c.instances.len()
         build_instance_table(c, n, instance_conformed[n])
 
@@ -7169,6 +7191,73 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
                     val what = if is_trait_field(c, methods[j]) then s"`val $name`$through, which a built-in type has no field to supply" else s"`$name`$through; a built-in type takes no default bodies, so its impl implements every method of the trait"
                     c.note(c.builtins[at].unit, c.builtins[at].span, s"`$name_of` does not implement ${c.classes[t].name}'s $what")
     c.builtins[b].table = table
+
+// A distinct type's table: at the positions of each trait it has from its base, the base's methods,
+// which take its values as they are laid out; at those of a trait an impl of its own gives it, that
+// impl's.
+private build_distinct_table(c: *Checker, b: usize, conformed: Buf[usize])
+    if conformed.len() == 0 then return
+    val root = distinct_root(c, c.builtins[b].ty)
+    val inherited = trait_ids(c, root)
+    var own: Buf[usize] = buf()
+    for t in conformed
+        if !contains_id(inherited, t) then own.push(t)
+    build_builtin_table(c, b, own)
+    var table = c.builtins[b].table
+    val source = root_table(c, root)
+    for t in conformed
+        if !contains_id(inherited, t) then continue
+        for j in 0..<c.classes[t].methods.len()
+            val slot = c.classes[t].base + j
+            while table.len() <= slot
+                table.push(None)
+            if slot < source.len() then table[slot] = source[slot]
+    c.builtins[b].table = table
+
+/** Built-in type `t`'s table, which the first of its conformances keeps; an integer width with no impl
+ * of its own has the integer family's. */
+private root_table(c: *Checker, t: &Type) -> Buf[Option[usize]]
+    for b in c.builtins
+        if same_type(b.ty, t) && b.table.len() > 0 then return b.table
+    for b in c.builtins
+        if builtin_covers(b.ty, t) && b.table.len() > 0 then return b.table
+    buf()
+
+/** The type a distinct type `t` is laid out as, through every distinct type it is over: its base where
+ * that is no distinct type. Any other type is its own. */
+private distinct_root(c: *Checker, t: &Type) -> &Type = distinct_base(c, t) match
+    Some(base) -> distinct_root(c, base)
+    None -> t
+
+// Each distinct type conforms to the traits of its base, its root's, stated as the base's impls state
+// them and holding the base's methods. A trait whose members would do arithmetic the type refuses is
+// left out: `Mul` and `Div`, and what requires them, of a number, whose product of two values is no
+// value of the type; every arithmetic trait of any other base, which has no arithmetic.
+private declare_distinct_conformances(c: *Checker)
+    val given = c.builtins.len()
+    for id in 0..<c.aliases.len()
+        val a = c.aliases[id]
+        if !a.decl.distinct || *a.body is ErrorType then continue
+        val own = opaque_own_type(c, id)
+        val root = distinct_root(c, own)
+        val number = *root is Int(_) || *root is Real
+        for i in 0..<given
+            val b = c.builtins[i]
+            if !builtin_covers(b.ty, root) then continue
+            if !kept_by_distinct(c, b.trait_type, number) then continue
+            c.builtins.push(BuiltinConformance(own, family_view(b.ty, b.trait_type, root), a.unit, a.decl.span, buf(), 0, buf()))
+
+/** Whether a distinct type of a number (`number`) or of another base keeps its base's conformance to
+ * trait `t`. */
+private kept_by_distinct(c: *Checker, t: &Type, number: bool) -> bool
+    val k = *t match
+        Class(k, _, _) -> k
+        _ -> return true
+    if c.classes[k].module_name != CoreModule then return true
+    val name = c.classes[k].name
+    if name == "Mul" || name == "Div" || name == "Numeric" || name == "Integer" then return false
+    if number then return true
+    !(name == "Add" || name == "Sub" || name == "Rem" || name == "Neg" || name == "Semigroup" || name == "Monoid")
 
 /** The trait `stated`, an instance of a trait, is of. */
 private stated_trait_id(stated: Option[&Type]) -> Option[usize] = stated match
@@ -15141,8 +15230,12 @@ private alias_body(c: *Checker, id: usize) -> &Type
     c.bound_context = outer_bound
     c.aliases[id].body = body
     c.aliases[id].state = 2
-    if a.decl.opaque && opaque_repr_refused(body) is Some(why)
+    if a.decl.opaque && !a.decl.distinct && opaque_repr_refused(body) is Some(why)
         c.note(a.unit, a.decl.body.span, s"an opaque type is laid out as its representation, which may not be $why")
+        c.aliases[id].body = ErrorType
+        return ErrorType
+    if a.decl.distinct && distinct_base_refused(c, body) is Some(why)
+        c.note(a.unit, a.decl.body.span, why)
         c.aliases[id].body = ErrorType
         return ErrorType
     // A parameter the body never names would make `A[int]` and `A[string]` one type. An opaque type
@@ -15169,6 +15262,15 @@ private opaque_repr_refused(body: &Type) -> Option[string] = *representation(bod
     TypeVar(_, _, name) -> Some(s"its type parameter `$name` alone, which could be `unit` or a union; give the parameter a place inside a type, as in `Vector[$name]`")
     _ -> None
 
+/** Why `body` cannot be a distinct type's base, where it cannot: a distinct type keeps its base's
+ * traits and lays its values out as the base's, which a built-in value type, or a distinct type of
+ * one, gives it. */
+private distinct_base_refused(c: *Checker, body: &Type) -> Option[string]
+    if *body is ErrorType then return None
+    val root = distinct_root(c, body)
+    if *root is Int(_) || *root is Real || *root is Str || *root is Char || *root is Bool || *root is Byte then return None
+    Some(s"a distinct type's base is a number, `string`, `char`, `bool`, `byte` or another distinct type, whose traits it keeps; `${type_name(body)}` is none of these, and a type apart over it is an `opaque type`")
+
 /** Opaque type `id` at the type arguments `args`, its representation with them in place. */
 private opaque_at(c: *Checker, id: usize, args: Buf[&Type]) -> &Type =
     Opaque(id, c.aliases[id].decl.name, args, substitute(alias_body(c, id), alias_owner(id), args))
@@ -15180,7 +15282,19 @@ private opaque_named(c: *Checker, unit: usize, name: string) -> Option[usize]
 
 /** Whether the code being checked is in the module that declares opaque type `id`, which alone sees
  * its representation. */
-private inside_opaque(c: *Checker, id: usize) -> bool = c.units[unit_of(c)].file.module_name == c.aliases[id].module_name
+private inside_opaque(c: *Checker, id: usize) -> bool = c.aliases[id].decl.distinct || c.units[unit_of(c)].file.module_name == c.aliases[id].module_name
+
+/** The base of `t` where it is a distinct type, its representation at its type arguments. */
+private distinct_base(c: *Checker, t: &Type) -> Option[&Type] = *t match
+    Opaque(id, _, _, repr) -> if c.aliases[id].decl.distinct then Some(repr) else None
+    _ -> None
+
+/** The built-in number a distinct type `t` is, through every distinct type it is over, where it is
+ * one: the type of its scale factors and ratios, whose arithmetic it keeps. */
+private distinct_number(c: *Checker, t: &Type) -> Option[&Type]
+    val base = distinct_base(c, zonk(c, t))?
+    if *base is Int(_) || *base is Real then return Some(base)
+    distinct_number(c, base)
 
 /** What code outside its module is told where it reaches for opaque type `id`'s representation. */
 private opaque_hidden(c: *Checker, id: usize) -> string
@@ -15232,6 +15346,7 @@ private alias_not_value(c: *Checker, unit: usize, name: string) -> Option[string
     val id = c.alias_names.get(resolve_name(c, unit, name)) match
         Some(id) -> id
         None -> return None
+    if c.aliases[id].decl.distinct then return Some(s"`$name` is a distinct type: `$name(r)` makes one of its base `r`, and `x.repr` is the base value inside one; it is not a value or a pattern")
     if c.aliases[id].decl.opaque
         if !inside_opaque(c, id) then return Some(opaque_hidden(c, id))
         return Some(s"`$name` is an opaque type: `$name(r)` makes one of its representation `r`, and `x.repr` is the representation of one; it is not a value or a pattern")
@@ -17266,11 +17381,11 @@ private c_constant_expr(c: *Checker, e: &Expr, name: string, expected: Option[&T
     TExpr(e.span, t, CConst(name))
 
 private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -> &TExpr = e.kind match
-    IntLit(spelling) -> integer_literal(c, e.span, spelling, false, expected)
+    IntLit(spelling) -> integer_literal(c, e.span, spelling, false, literal_hint(c, expected))
     Unary(op, operand) -> unary_expr(c, e, op, operand, expected)
     BoolLit(value) -> TExpr(e.span, Bool, BoolConst(value))
     CharLit(value) -> char_literal(c, e.span, value, expected)
-    RealLit(value, spelling) -> real_literal(c, e.span, value, spelling, false, expected)
+    RealLit(value, spelling) -> real_literal(c, e.span, value, spelling, false, literal_hint(c, expected))
     StringLit(value) ->
         warn_stray_hole(c, e.span, value)
         TExpr(e.span, Str, StrConst(value))
@@ -21947,9 +22062,21 @@ private unary_expr(c: *Checker, e: &Expr, op: UnaryOp, operand: &Expr, wanted: O
     val expected = operand_hint(c, wanted)
     if op is Not then return check_condition(c, e).expr
     if op is Negate && operand.kind is IntLit(spelling)
-        return integer_literal(c, e.span, spelling, true, expected)
-    if op is Negate && operand.kind is RealLit(value, spelling) then return real_literal(c, e.span, value, spelling, true, expected)
+        return integer_literal(c, e.span, spelling, true, literal_hint(c, expected))
+    if op is Negate && operand.kind is RealLit(value, spelling) then return real_literal(c, e.span, value, spelling, true, literal_hint(c, expected))
     val x = refined_operand(c, check_expr(c, operand, expected))
+    // A distinct number's prefix operators are its base's, and keep the type.
+    if distinct_number(c, x.ty) is Some(root) && !(op is Not)
+        val inner = to_root(c, x)
+        val result: &TExpr = op match
+            Negate -> TExpr(e.span, root, Negate(inner))
+            Complement ->
+                if !(*root is Int(_))
+                    c.note(unit_of(c), e.span, s"`~` needs an integer or a byte, not ${type_name(x.ty)}, a distinct type of ${type_name(root)}")
+                    return TExpr(e.span, ErrorType, UnitConst)
+                TExpr(e.span, root, Complement(inner))
+            _ -> inner
+        return from_root(c, result, zonk(c, x.ty))
     // On a data type, a class or a type parameter with a method `-`, `+` or `~` taking no argument,
     // `-a`, `+a` or `~a` calls it.
     val by_method = prefix_method_call(c, e.span, op, x, wanted)
@@ -21988,6 +22115,8 @@ private builtin_operator_message(name: string, arity: usize, target: &Type) -> s
 private scalar_left_operator(c: *Checker, name: string, params: Buf[&Type], target: &Type) -> bool
     if !scalar_builtin(target) || params.len() != 2 then return false
     if !(arithmetic_method_name(name) || bitwise_method_name(name)) then return false
+    // A distinct type of the target already meets it under the built-in table.
+    if same_type(distinct_root(c, zonk(c, params[1])), target) then return false
     program_operand_type(zonk(c, params[1]))
 
 /** Whether `t` is a type a program declares rather than one the language builds in: a data type, a
@@ -22089,6 +22218,9 @@ private binary_expr(c: *Checker, e: &Expr, op: BinaryOp, left: &Expr, right: &Ex
         val l = check_expr(c, left, Some(r.ty))
         // A literal that became a value of a type with a method of the operator's name calls it.
         if operator_method(c, op, l.ty) then return operator_method_call(c, e.span, op_span, left, l, binary_spelling(op), checked_slot(c, r), expected)
+        // A literal beside a distinct number of its type is the table's: `2.0 * run`.
+        if distinct_number(c, r.ty) is Some(root)
+            if same_type(root, zonk(c, l.ty)) then return operate(c, e.span, op_span, op, binary_spelling(op), l, r)
         // So does a literal beside a value of a type of the program that its type has such a method
         // for: `2.0 * v`.
         if scalar_left_type(c, binary_spelling(op), left, l.ty, r.ty) is Some(as_type)
@@ -22096,6 +22228,12 @@ private binary_expr(c: *Checker, e: &Expr, op: BinaryOp, left: &Expr, right: &Ex
             return operator_method_call(c, e.span, op_span, left, receiver, binary_spelling(op), checked_slot(c, r), expected)
         return operate(c, e.span, op_span, op, binary_spelling(op), l, r)
     val l = refined_operand(c, check_expr(c, left, operand_expected))
+    // A distinct number's arithmetic is the table's for its own values, its base and literals, and its
+    // impls' operator methods for any other operand.
+    if distinct_base(c, zonk(c, l.ty)) is Some(_)
+        val r = refined_operand(c, check_expr(c, right, Some(zonk(c, l.ty))))
+        if distinct_operator_method(c, binary_spelling(op), l.ty, r) then return operator_method_call(c, e.span, op_span, left, l, binary_spelling(op), checked_slot(c, r), expected)
+        return operate(c, e.span, op_span, op, binary_spelling(op), l, r)
     if operator_method(c, op, l.ty)
         // An integer argument of a method on a type that takes integers is converted to that type,
         // as an operand of the core trait's operator is, unless an overload takes an integer itself.
@@ -22112,6 +22250,9 @@ private binary_expr(c: *Checker, e: &Expr, op: BinaryOp, left: &Expr, right: &Ex
                 return operator_method_call(c, e.span, op_span, left, l, binary_spelling(op), checked_slot(c, arg), expected)
         return operator_method_call(c, e.span, op_span, left, l, binary_spelling(op), right, expected)
     val r = refined_operand(c, check_expr(c, right, Some(l.ty)))
+    // A distinct number's base beside it is the table's: `2.0 * run`, `k / run`.
+    if distinct_number(c, r.ty) is Some(root)
+        if same_type(root, zonk(c, l.ty)) then return operate(c, e.span, op_span, op, binary_spelling(op), l, r)
     // A built-in value beside a value of a type of the program calls the method its type has for it,
     // where an impl adds one: `k * v`.
     if scalar_left_type(c, binary_spelling(op), left, l.ty, r.ty) is Some(_) then return operator_method_call(c, e.span, op_span, left, l, binary_spelling(op), checked_slot(c, r), expected)
@@ -22163,6 +22304,171 @@ private mixed_string_note(string_first: bool) -> string
     val example = if string_first then "s\"apples $n\"" else "s\"$n apples\""
     s"to put a value in a string, interpolate it: `$example`"
 
+/** Where `expected` is a distinct number, the number it is laid out as, which a literal checked against
+ * it takes: an operand beside a distinct value converts to it afterwards, and anywhere else the
+ * literal stays a number of the base, which no distinct type takes implicitly. */
+private literal_hint(c: *Checker, expected: Option[&Type]) -> Option[&Type] = expected match
+    Some(t) -> distinct_number(c, t) match
+        Some(root) -> Some(root)
+        None -> expected
+    None -> None
+
+/** Whether `x` is a number literal, as checked: an integer or real constant, or one negated. */
+private is_literal_texpr(x: &TExpr) -> bool = x.kind match
+    IntConst(_) -> true
+    RealConst(_) -> true
+    Negate(inner) -> inner.kind is IntConst(_) || inner.kind is RealConst(_)
+    _ -> false
+
+/** `x` taken as its base, through every distinct type it is of, down to the type it is laid out as. */
+private to_root(c: *Checker, x: &TExpr) -> &TExpr
+    var out = x
+    loop
+        val base = distinct_base(c, zonk(c, out.ty)) match
+            Some(b) -> b
+            None -> break
+        out = TExpr(x.span, base, Reveal(out))
+    out
+
+/** `x`, a value of the type distinct type `t` is laid out as, as a value of `t`. */
+private from_root(c: *Checker, x: &TExpr, t: &Type) -> &TExpr
+    if *x.ty is ErrorType || *x.ty is Nothing then return x
+    var chain: Buf[&Type] = buf()
+    var at = t
+    loop
+        val base = distinct_base(c, at) match
+            Some(b) -> b
+            None -> break
+        chain.push(at)
+        at = base
+    var out = x
+    var i = chain.len()
+    while i > 0
+        i -= 1
+        out = TExpr(x.span, chain[i], Reveal(out))
+    out
+
+/** `x` as a value of distinct number `other` where it is a number literal of the type `other` is laid
+ * out as; otherwise `x`. */
+private literal_as_distinct(c: *Checker, x: &TExpr, other: &Type) -> &TExpr
+    if !is_literal_texpr(x) then return x
+    val t = zonk(c, other)
+    val root = distinct_number(c, t) match
+        Some(r) -> r
+        None -> return x
+    if same_type(zonk(c, x.ty), root) then from_root(c, x, t) else x
+
+/** Whether `a op b`, with `a` of distinct number `t`, calls an operator method an impl adds to `t`:
+ * `b` is no value of `t`, of its base or a literal, which the built-in table answers. */
+private distinct_operator_method(c: *Checker, name: string, t: &Type, b: &TExpr) -> bool
+    val own = zonk(c, t)
+    val other = zonk(c, b.ty)
+    if !settled(other) || distinct_table_answers(c, name, own, other) then return false
+    if is_literal_texpr(b) && distinct_number(c, own) is Some(_) then return false
+    methods_of(c, own, name).len() > 0
+
+/** Whether the built-in table of distinct type `t` answers operator `name` with an operand of type
+ * `other`: `+`, `-` and `%` take a value of `t`; `*` a factor of the base; `/` either. A distinct type
+ * of no number has no table. */
+private distinct_table_answers(c: *Checker, name: string, t: &Type, other: &Type) -> bool
+    val root = distinct_number(c, t) match
+        Some(r) -> r
+        None -> return false
+    if name == "*" then return same_type(other, root)
+    if name == "/" then return same_type(other, t) || same_type(other, root)
+    same_type(other, t)
+
+/** What an operator method `name` on distinct type `t` is told where the built-in table answers its
+ * operand already. */
+private distinct_answered_message(c: *Checker, name: string, t: &Type) -> string
+    val n = type_name(t)
+    val base = type_name(distinct_number(c, t).unwrap())
+    if name == "*" then return s"$n already multiplies by $base; an operator method `*` takes another type"
+    if name == "/" then return s"$n already divides by $n and by $base; an operator method `/` takes another type"
+    val verb = if name == "+" then "adds" elif name == "-" then "subtracts" else "takes the remainder of"
+    s"$n already $verb $n; an operator method `$name` takes another type"
+
+// The arithmetic of a distinct number, `left op right` with one side or both of distinct number type:
+// what keeps the quantity, on the values of the type laid out as its base, so a trap of the base is
+// its trap. `+`, `-`, `%`, their wrapping and saturating forms and an integer's bitwise operators take
+// two values of the type, or one and a literal; `*` takes a value and a base factor or literal on
+// either side, `/` one on its right, both yielding the type; `/` of two values yields the base, a
+// ratio; a shift's count is an integer, as always. A compound assignment is the operation and an
+// assignment, so its result must be its target's type.
+private distinct_operation(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: string, left: &TExpr, right: &TExpr) -> &TExpr
+    val unit = unit_of(c)
+    val lt = zonk(c, left.ty)
+    val rt = zonk(c, right.ty)
+    val sym = binary_spelling(op)
+    val compound = compound_spelling(spelling)
+    val scaling = op is Multiply || op is MultiplyWrapping || op is MultiplySaturating
+    val dividing = op is Divide
+    val shift = shift_operator(op)
+    val failed = TExpr(at, ErrorType, UnitConst)
+    // The distinct type the operation is of, and the number it is laid out as.
+    val own = if distinct_number(c, lt) is Some(_) then lt else rt
+    val root = distinct_number(c, own).unwrap()
+    val name = type_name(own)
+    val base_name = type_name(root)
+    val ln = distinct_number(c, lt) is Some(_)
+    val rn = distinct_number(c, rt) is Some(_)
+    var result: &TExpr = failed
+    if ln && rn
+        if !same_type(lt, rt)
+            c.note(unit, at, s"`$sym` needs two ${type_name(lt)}, not ${type_name(lt)} and ${type_name(rt)}")
+            return failed
+        if scaling
+            c.note(unit, at, s"`$sym` of two $name would not be a $name; scale by a $base_name (`m * 2.0`), or declare the product's type with an operator method `*` on $name")
+            return failed
+        if shift
+            c.note(unit, at, s"a shift's count is an integer, not $name")
+            return failed
+        val base = operate(c, at, op_at, op, spelling, to_root(c, left), to_root(c, right))
+        if *base.ty is ErrorType then return base
+        // Two values' ratio is a number of the base.
+        result = if dividing then base else from_root(c, base, own)
+    elif ln
+        val literal = is_literal_texpr(right)
+        if shift
+            val base = operate(c, at, op_at, op, spelling, to_root(c, left), right)
+            if *base.ty is ErrorType then return base
+            result = from_root(c, base, own)
+        elif !same_type(rt, root)
+            if settled(rt)
+                val text = if scaling then s"`$sym` scales $name by a $base_name, not by ${type_name(rt)}" elif dividing then s"`$sym` divides $name by $name or by a $base_name, not by ${type_name(rt)}" else s"`$sym` needs two $name, not $name and ${type_name(rt)}"
+                c.note(unit, at, text)
+            return failed
+        elif !(scaling || dividing) && !literal
+            c.note(unit, at, s"`$sym` needs two $name, not $name and $base_name; write `$name(x)`, or `m.repr` for the $base_name")
+            return failed
+        else
+            val base = operate(c, at, op_at, op, spelling, to_root(c, left), right)
+            if *base.ty is ErrorType then return base
+            result = from_root(c, base, own)
+    else
+        val literal = is_literal_texpr(left)
+        if !same_type(lt, root)
+            if settled(lt) then c.note(unit, at, s"`$sym` needs two $name, not ${type_name(lt)} and $name")
+            return failed
+        if dividing
+            c.note(unit, at, s"`$base_name / $name` is no $name; write `k / m.repr` for the $base_name")
+            return failed
+        if shift
+            c.note(unit, at, s"`$sym` shifts an integer by a count; a $name is shifted, as in `m << 2`")
+            return failed
+        if !scaling && !literal
+            c.note(unit, at, s"`$sym` needs two $name, not $base_name and $name; write `$name(x)`, or `m.repr` for the $base_name")
+            return failed
+        val base = operate(c, at, op_at, op, spelling, left, to_root(c, right))
+        if *base.ty is ErrorType then return base
+        result = from_root(c, base, own)
+    // A compound assignment stores its result in its target, which keeps its type.
+    if compound && !same_type(zonk(c, result.ty), lt)
+        val what = if ln && rn && dividing then s"a $base_name, a ratio, which is no $name" else s"a ${type_name(result.ty)}, which is no ${type_name(lt)}"
+        c.note(unit, at, s"`$spelling` would store $what")
+        return failed
+    result
+
 // Arithmetic, bitwise and shift operators take two operands of one type and yield that type.
 // Integers have them all; reals have arithmetic; bytes have bitwise operators and shifts. `at` is
 // the whole operation, which diagnostics point at; `op_at` is its operator, where a trap is reported.
@@ -22173,6 +22479,7 @@ private operate(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: stri
         // An operand that never finishes means the operation never finishes.
         val ty: &Type = if *l.ty is ErrorType || *r.ty is ErrorType then ErrorType else Nothing
         return TExpr(at, ty, Arith(op, l, r, op_at))
+    if distinct_number(c, l.ty) is Some(_) || distinct_number(c, r.ty) is Some(_) then return distinct_operation(c, at, op_at, op, spelling, l, r)
     // An integer meets a type that takes integers, `BigInt` among them, as a value of that type:
     // `big * i` and `i * big`. A compound assignment's target keeps its type, so only its value is
     // converted.
@@ -22478,6 +22785,10 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
         // and between an `Option[Nothing]` and another option, as the other.
         typed[0] = none_as(c, typed[0], typed[1].ty)
         typed[1] = none_as(c, typed[1], typed[0].ty)
+    // A number literal beside a value of a distinct number is a value of that type: `run < 200.0`.
+    for i in 0..<ops.len()
+        typed[i + 1] = literal_as_distinct(c, typed[i + 1], typed[i].ty)
+        typed[i] = literal_as_distinct(c, typed[i], typed[i + 1].ty)
     // `==` between a union and a value of one of its members, or of a narrower union, injects the
     // value first, so both are compared as values of the union.
     for i in 0..<ops.len()
@@ -22820,11 +23131,13 @@ private formatted_text(c: *Checker, e: &Expr, specifiers: bool, chunks: Buf[stri
                 elif implements_display(c, value)
                     items.push(rendered(c, at, held, writer.ty, value, "display", Expr(at, Call(Expr(at, Name(core_path("FormatSpec"))), buf()))))
                 else ok = false
-            Some(p) -> specified(c, value, p) match
+            // A distinct value is formatted as its base, which it displays as.
+            Some(p) -> specified(c, to_root(c, value), p) match
                 Some(layout) ->
-                    if (p.conversion == "s" || p.conversion == "?") && (p.precision != "" || p.precision_hole is Some(_) || (!fills_its_own_field(c, value) && (p.width != "" || p.width_hole is Some(_))))
-                        items.push(cut_to_precision(c, at, held, writer.ty, value, if p.conversion == "?" then "writeDebugged" else "writeDisplayed", layout))
-                    else items.push(rendered(c, at, held, writer.ty, value, if p.conversion == "?" then "debug" else "display", layout))
+                    val base = to_root(c, value)
+                    if (p.conversion == "s" || p.conversion == "?") && (p.precision != "" || p.precision_hole is Some(_) || (!fills_its_own_field(c, base) && (p.width != "" || p.width_hole is Some(_))))
+                        items.push(cut_to_precision(c, at, held, writer.ty, base, if p.conversion == "?" then "writeDebugged" else "writeDisplayed", layout))
+                    else items.push(rendered(c, at, held, writer.ty, base, if p.conversion == "?" then "debug" else "display", layout))
                 None -> ok = false
     if text != "" then items.push(writer_call(c, at, held, writer.ty, "write", Expr(at, StringLit(text)), None))
     if !ok then return TExpr(at, ErrorType, UnitConst)
@@ -27036,6 +27349,11 @@ private method_call_kind(c: *Checker, receiver_type: &Type, m: usize, args: Buf[
     // or identity.
     if is_universal(c, m) then return BoundCall(m, Some(trait_slot(c, m)), args, type_args)
     if bounded_receiver(zonk(c, receiver_type)) then return BoundCall(m, bound_slot(c, m), args, type_args)
+    // A member of a trait a distinct type keeps from its base is its base's method, at the trait's
+    // position in its table.
+    if distinct_base(c, zonk(c, receiver_type)) is Some(_) && is_abstract_method(c.symbols[m])
+        if c.symbols[m].owner_class is Some(k)
+            if is_trait(c, k) then return BoundCall(m, bound_slot(c, m), args, type_args)
     dispatch_slot(c, receiver_type, m) match
         Some(s) -> Dispatch(m, s, args, type_args)
         None -> Call(m, args, type_args)

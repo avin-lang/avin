@@ -121,10 +121,13 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
             file.items.push(FunctionItem(actor.function))
             file.actors.push(actor.site)
         elif type_alias_ahead(&p)
-            file.items.push(AliasItem(parse_alias(&p, start, annotations, false)))
+            file.items.push(AliasItem(parse_alias(&p, start, annotations, false, false)))
         elif opaque_type_ahead(&p)
             p.toks.advance()
-            file.items.push(AliasItem(parse_alias(&p, start, annotations, true)))
+            file.items.push(AliasItem(parse_alias(&p, start, annotations, true, false)))
+        elif distinct_type_ahead(&p)
+            p.toks.advance()
+            file.items.push(AliasItem(parse_alias(&p, start, annotations, true, true)))
         elif impl_ahead(&p)
             file.items.push(ImplItem(parse_impl(&p, start, annotations)))
         elif p.at("derive") && p.ahead(1) != "(" && p.ahead(1) != "[" && p.ahead(1) != "="
@@ -390,11 +393,23 @@ opaque_type_ahead(p: *Parser) -> bool
         None -> return false
     next.value == Word
 
+/** Whether `distinct type Name` begins a distinct type here: `distinct` declares something only
+ * before `type` and a name, and elsewhere is an ordinary name. */
+distinct_type_ahead(p: *Parser) -> bool
+    if !p.at("distinct") || p.ahead(1) != "type" then return false
+    val next = p.toks.peek_at(2) match
+        Some(t) -> t
+        None -> return false
+    next.value == Word
+
 /** `type Name[T] = Body`: a type alias, another name for its body; or, with `opaque` (already read)
- * before it, an opaque type, a new type laid out as its body. Neither takes annotations. */
-private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaque: bool) -> &AliasDecl
+ * before it, an opaque type, a new type laid out as its body; or, with `distinct` before it, a
+ * distinct type, an opaque type whose representation every module sees and which keeps its base's
+ * traits and the arithmetic that keeps its quantity. None takes annotations. */
+private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaque: bool, distinct: bool) -> &AliasDecl
+    val kind = if distinct then "a distinct type" else "an opaque type"
     for a in annotations
-        if opaque then p.report.add(error(a.span, "an opaque type takes no annotations"))
+        if opaque then p.report.add(error(a.span, s"$kind takes no annotations"))
         else p.report.add(error(a.span, "a type alias takes no annotations: it is another name for its type"))
     p.expect("type")
     val name_start = p.toks.here()
@@ -405,17 +420,26 @@ private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaqu
         val at = p.toks.here()
         p.toks.advance()
         val parent = parse_type(p)
-        p.report.add(error(at.to(parent.span), "an opaque type has no supertype: it is a type of its own, and an `impl` makes it conform to a trait"))
+        val why = if distinct then "it is a type of its own with its base's traits, and an `impl` adds methods to it" else "it is a type of its own, and an `impl` makes it conform to a trait"
+        p.report.add(error(at.to(parent.span), s"$kind has no supertype: $why"))
     p.expect("=")
     val body = parse_type(p)
+    if distinct && (p.at("within") || p.at("where"))
+        val at = p.toks.here()
+        var last = at
+        while !p.at_line_end() && !p.toks.at_end()
+            last = p.toks.here()
+            p.toks.advance()
+        p.report.add(error(at.to(last), "a distinct type narrows through a ranged type over it: `distinct type Celsius = real` and `type BodyTemp = Celsius within 30.0..45.0`"))
     if opaque && p.at("derives")
         val at = p.toks.here()
         var last = at
         while !p.at_line_end() && !p.toks.at_end()
             last = p.toks.here()
             p.toks.advance()
-        p.report.add(error(at.to(last), "an opaque type derives nothing: an `impl` gives it a trait, written in its module against its representation"))
-    AliasDecl(start.to(p.ended()), name_span, name, type_params, body, opaque)
+        val why = if distinct then "what it has, it has from its base, and an `impl` adds methods to it" else "an `impl` gives it a trait, written in its module against its representation"
+        p.report.add(error(at.to(last), s"$kind derives nothing: $why"))
+    AliasDecl(start.to(p.ended()), name_span, name, type_params, body, opaque, distinct)
 
 /** Reports `lazy var`: a lazy value is computed once and never assigned. */
 reject_lazy_var(p: *Parser, at: Span, mutable: bool)
