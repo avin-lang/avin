@@ -8011,8 +8011,10 @@ private step(l: *Lowering, e: &TExpr, local: usize, increment: bool, postfix: bo
     Some(if postfix then old else updated)
 
 // Avin's integer operators on machine operations. `+`, `-` and `*` trap on overflow; `/` traps on
-// a zero divisor and on the one quotient that does not fit; `rem` and `mod` trap on a zero divisor
-// and are 0 for a divisor of -1, `rem` taking the dividend's sign and `mod` the divisor's; a shift count at least the width, or negative, shifts every bit out: `<<`
+// a zero divisor and on the one quotient that does not fit, as `div` does, which rounds the quotient
+// down where `/` cuts it toward zero; `rem` and `mod` trap on a zero divisor and are 0 for a divisor
+// of -1, `rem` taking the dividend's sign and `mod` the divisor's; a shift count at least the width,
+// or negative, shifts every bit out: `<<`
 // and `>>>` leave 0, and `>>` leaves the sign in every bit.
 private arith(l: *Lowering, bits: u32, op: BinaryOp, a: Operand, b: Operand, at: Span) -> Operand
     val t = MInt(bits)
@@ -8048,6 +8050,18 @@ private arith(l: *Lowering, bits: u32, op: BinaryOp, a: Operand, b: Operand, at:
             val nonzero = compare(l, CmpNe, r, ConstInt(bits, 0))
             val apart = compare(l, CmpLt, binary(l, t, OpXor, r, b), ConstInt(bits, 0))
             select(l, t, binary(l, MBool, OpAnd, nonzero, apart), binary(l, t, OpAdd, r, b), r)
+        FloorDivide ->
+            trap_if(l, compare(l, CmpEq, b, ConstInt(bits, 0)), "division by zero", at)
+            val minimum = compare(l, CmpEq, a, const_int(bits, min_digits(bits)))
+            val minus_one = compare(l, CmpEq, b, ConstInt(bits, -1))
+            trap_if(l, binary(l, MBool, OpAnd, minimum, minus_one), "integer overflow", at)
+            val q = binary(l, t, OpDiv, a, b)
+            // A truncated quotient that left a remainder of the other sign than the divisor's is one
+            // above the floored one; it is then at most 0, so taking 1 cannot overflow.
+            val r = binary(l, t, OpRem, a, b)
+            val nonzero = compare(l, CmpNe, r, ConstInt(bits, 0))
+            val apart = compare(l, CmpLt, binary(l, t, OpXor, r, b), ConstInt(bits, 0))
+            select(l, t, binary(l, MBool, OpAnd, nonzero, apart), binary(l, t, OpSub, q, ConstInt(bits, 1)), q)
         ShiftLeft ->
             val out = compare(l, CmpUge, b, ConstInt(bits, long(bits)))
             select(l, t, out, ConstInt(bits, 0), binary(l, t, OpShl, a, b))
@@ -9034,6 +9048,7 @@ private method_binary_op(name: string) -> Option[BinaryOp]
     if name == "divide" then return Some(Divide)
     if name == "remainder" then return Some(Remainder)
     if name == "modulo" then return Some(Modulo)
+    if name == "floorDivide" then return Some(FloorDivide)
     None
 
 /** The position of the core trait method `m` in the method table of every type conforming to its

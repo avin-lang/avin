@@ -16272,6 +16272,45 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Decided by the user 2026-12-19 (built on branch `word-operators`; [operators](/spec/operators-and-control-flow/)):
+  **the logical and remainder operators are words: `and`, `or`, `not`, `mod` and `rem`, and floored
+  division is `div`.** `&&`, `||`, prefix `!` and `%` are forgotten: no diagnostic names them and
+  `avin fmt` does not rewrite them; they are ordinary symbol-method names, free for a type to
+  declare and call infix at the level of their first character (`&&` at `&`, `||` at `|`, `%` at
+  `*`, `!` among the comparisons), with no prefix form. `!=` and `!==` stay. `rem` is the remainder
+  of the quotient cut toward zero, with the dividend's sign (what `%` was); `mod` the remainder of
+  the quotient rounded down, with the divisor's sign (`-7 rem 3 == -1`, `-7 mod 3 == 2`); `div` the
+  quotient rounded down, so `a == (a div b) * b + a mod b`. `mod`, `rem` and `div` bind as `*`;
+  `not` takes everything that binds more tightly than `and`, comparisons and `is` among it, so
+  `not a == b` is `not (a == b)`. Every integer type, and `BigInt`, has `a.divides(b)`,
+  `a.isMultipleOf(b)`, `a.isEven` and `a.isOdd`; `0.divides(0)` is true, `0.divides(n)` false, and
+  none traps. The `avin.hocon` condition language (`if = "linux and not aarch64"`) takes the same
+  words, so a manifest's conditions read as Avin's expressions do. WHY (user): the words read as
+  what they mean, and the symbols become free for programs' own methods.
+- Settled on the user's delegation 2026-12-19 (built on branch `word-operators`): **the word
+  operators' details.** (1) The six words are hard keywords: they name no function, parameter, local
+  or infix call; a type's operator method `not`, `mod`, `rem` or `div` is declared by its word and
+  reached through its operator or by a dot (`c.not()`). A survey of the library, the tests, every
+  avin-lang package and turbine found one library local (`rem`), one library method
+  (`BigDecimal.div`, renamed `divide(other, scale, rounding)`) and a handful of test names. (2) `%=`
+  is dropped with no word form (`x = x rem y`); `&&=` and `||=` never existed. (3) On reals `rem`
+  truncates (IEEE `fmod`) and `mod` floors, taking the divisor's sign, a NaN staying NaN; `div` is
+  not defined on `real` or `BigDecimal`, whose `/` is exact or nearly so. (4) Traits: `Rem.remainder`
+  for `rem`, `Mod.modulo` for `mod`, both in `Numeric`; `FloorDiv.floorDivide` for `div`, in
+  `Integer` and implemented by `BigInt`. No trait stands behind `not`, a bool operator: a data type,
+  class or trait declares its own `not()` operator method. (5) Bool keeps `^` as exclusive or, with
+  no `xor` word. (6) A distinct bool keeps none of `not`, `and`, `or` from its base and may declare
+  `not()`; a distinct number keeps `mod` and `rem` as `+` (two values of the type), and `div` as `/`
+  (a base divisor yields the type, two values the base). (7) Method names follow avin's
+  lowerCamelCase: `divides`, `isMultipleOf`, `isEven`, `isOdd`. (8) Trap texts: "modulo by zero",
+  "remainder by zero", and `div` traps as `/` does ("division by zero", "integer overflow" for the
+  least value by -1). ALTERNATIVES: soft keywords (keeping `rem` and `not` as names, at the cost of a
+  grammar that reads `a not b` two ways); `mod=`/`rem=`; `xor`.
+- Proposed 2026-12-19 (branch `word-operators`): **the methods `floorDiv` and `floorMod` stay, as
+  `self div other` and `self mod other`, on every integer type and `BigInt`.** WHY: they name the
+  operation as a function value (`xs.map(n -> n.floorMod(7))` reads no better, but a method reference
+  needs a name) and one consumer (pg) calls `floorDiv`. ALTERNATIVE: remove them, one spelling per
+  operation. Review with the user.
 - Settled on the user's delegation 2026-12-19 (built on branch `distinct-impls`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type implements no trait its base has, whether it keeps the trait or leaves it out; an
   impl of any other trait is written in the distinct type's module, even where the trait's module is
