@@ -36,7 +36,7 @@ actor Counter(start: int) receives CounterMsg
 ```
 
 - **`actor Name(params) receives M`** declares an actor whose messages are of type `M`, usually a
-  `data` type whose variants are the messages. An actor may be generic, `actor Cache[K: Hash +
+  `data` type whose variants are the messages. An actor may be generic, `actor Cache[K: Hash &
   Sendable, V: Sendable](limit: int) receives CacheMsg[K, V]`, and its parameters follow the rules
   for a class's, with defaults and named arguments.
 - **The body is the actor's start.** Its fields and statements run once, on the actor's own
