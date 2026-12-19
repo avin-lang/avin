@@ -1976,7 +1976,7 @@ class Face
     val pixels = Buffer[byte]()
     bitmapRaw() match
       Some(bits) ->
-        for r in 0 ..< rows
+        for r in 0..<rows
           val row = if pitch > 0 then r else rows - 1 - r
           pixels.appendAll(bits.slice(row * stride, row * stride + width))
       None -> ()

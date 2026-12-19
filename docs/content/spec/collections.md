@@ -358,7 +358,7 @@ array of the type the call asks for.
 | `padTo(total, x)` | `Vector[T]` | List, ArraySeq; a vector's is a vector | O(max(n, total)) |
 | `distinct`, `distinctBy(key)` | `Vector[T]`, the first of each | List, ArraySeq; a vector's is a vector | O(n) expected, a hash set |
 | `intersect(other)`, `diff(other)` | `Vector[T]`, as multisets | List, ArraySeq; a vector's is a vector | O(n + m) expected, a hash map |
-| `indices` | `Range`, `0 ..< length` | | O(1) after `length` |
+| `indices` | `Range`, `0..<length` | | O(1) after `length` |
 | `zip(other)` | `Vector[(T, U)]`, as long as the shorter | | O(min(n, m)) |
 | `zipAll(other, thisElement, thatElement)` | `Vector[(T, U)]`, as long as the longer | | O(max(n, m)) |
 | `scanLeft(initial, f)` | `Vector[B]`: `initial` and each partial fold, n + 1 | | O(n) |
@@ -372,7 +372,7 @@ array of the type the call asks for.
 | `indexOfSlice(slice, from = 0)` | `int`, the first index at or after `from` where `slice` occurs; -1 when none; an empty `slice` occurs at `from` while `from <= n` | | O(n · m) |
 | `lastIndexOfSlice(slice)`, `lastIndexOfSlice(slice, end)` | `int`, the last index at or before `end` where `slice` occurs; -1 when none | | O(n · m) |
 | `containsSlice(slice)` | `bool`; the empty slice is in every sequence | | O(n · m) |
-| `patch(from, other, replaced)` | `Vector[W]` (`W >: T`): `replaced` elements from `from` taken out and `other` put in; `from` held to `0 .. n`, `replaced` below 0 is 0 and past the end takes the rest | | O(n + m) |
+| `patch(from, other, replaced)` | `Vector[W]` (`W >: T`): `replaced` elements from `from` taken out and `other` put in; `from` held to `0..n`, `replaced` below 0 is 0 and past the end takes the rest | | O(n + m) |
 | `segmentLength(p, from = 0)` | `int`, the run of elements satisfying `p` from `from` (below 0 is 0) | | O(run) |
 | `findLast(p)` | `Option[T]`, by `reverseIterator()` | | O(n) |
 | `scanRight(initial, f)` | `Vector[B]`: `f(x0, f(x1, … initial))` first, `initial` last, n + 1 | | O(n) |
@@ -392,7 +392,7 @@ as `unzip` answers two.
 `==` says so, so `[1, 1, 2].combinations(2)` is `[1, 1]` and `[1, 2]`, and `[1, 1, 2].permutations()`
 is `[1, 1, 2]`, `[1, 2, 1]` and `[2, 1, 1]`; the elements need no `Hash` or `Ord`. They come as a
 dictionary lists words, the elements ranked by their first appearance in the receiver, and each
-vector is made when the iterator is stepped, so the first few of `(1 .. 20).permutations()` cost
+vector is made when the iterator is stepped, so the first few of `(1..20).permutations()` cost
 nothing for the other twenty factorial. The iterator holds the classes of the elements as they were
 when it was made, so a buffer that changes afterwards does not change it. A count is the multiset
 formula: `[a, a, b, b, c].permutations()` has 5! / (2! · 2!) = 30.
@@ -404,8 +404,8 @@ their `Option` forms read by index, `contains`, `foldRight`, `reverseIterator()`
 ```text
 [1, 2, 3, 4, 5].sliding(3, 2).toVector     // [[1, 2, 3], [3, 4, 5]]
 [1, 2, 3, 4, 5].grouped(2).toVector        // [[1, 2], [3, 4], [5]]
-(1 .. 4).scanLeft(0, (s, x) -> s + x)        // [0, 1, 3, 6, 10]
-(1 .. 3).scanRight(0, (x, s) -> x + s)       // [6, 5, 3, 0]
+(1..4).scanLeft(0, (s, x) -> s + x)        // [0, 1, 3, 6, 10]
+(1..3).scanRight(0, (x, s) -> x + s)       // [6, 5, 3, 0]
 [1, 2, 3, 1, 2].indexOfSlice([2, 3])         // 1
 [1, 2, 3].patch(1, [9, 9, 9], 1)             // [1, 9, 9, 9, 3]
 [1, 2, 3].tails().toVector                 // [[1, 2, 3], [2, 3], [3], []]
@@ -440,7 +440,7 @@ order needs neither a second mutable list type nor a `reverse` at the end:
 ```text
 squares(n: int) -> List[int]
   val b = List.newBuilder[int]()
-  for i in 1 .. n do b.addOne(i * i)
+  for i in 1..n do b.addOne(i * i)
   b.result()
 ```
 
@@ -772,7 +772,7 @@ conversion, and a lambda of the same type may stand beside it:
 
 ```text
 val words = ["zero", "one", "two"]
-(0 ..< 2).map(words)                 // [zero, one]
+(0..<2).map(words)                 // [zero, one]
 val allowed = Set[string]().incl("one")
 words.filter(allowed)                // [one]
 val table = Map[string, int]().updated("one", 1)
@@ -783,7 +783,7 @@ val fs: Vector[(int) -> string] = [words, i -> s"#$i"]
 Variance holds through the function type: a `Vector[Dog]` is an `(int) -> Animal`, since `Seq` is
 covariant in its element and a function in its result, and a `Map[string, Dog]` is a
 `(string) -> Animal`. A set's element type and a map's key type are its own, so a `Set[int]` is no
-`(string) -> bool`. A `Range` is a `Seq[int]`, so it is an `(int) -> int`: `(0 ..< 100 by 5)(3)` is
+`(string) -> bool`. A `Range` is a `Seq[int]`, so it is an `(int) -> int`: `(0..<100 by 5)(3)` is
 `15`.
 
 ## Array
@@ -817,7 +817,7 @@ equal element once. A map is never made this way: it is written `{"k": 7}`, and 
 refused.
 
 `List`, `Vector` and `ArraySeq` have the same two companions, with the same shapes:
-`Vector.tabulate(n, f)` calls `f` with `0 ..< n` in order, and `Vector.fill(n, element)` takes
+`Vector.tabulate(n, f)` calls `f` with `0..<n` in order, and `Vector.fill(n, element)` takes
 `element` by name and evaluates it once for each position, so `List.fill(3, Counter(0))` holds three
 distinct objects (an `Array`'s `fill` shares one value). A length that is not positive gives an empty
 collection.
@@ -1065,7 +1065,7 @@ with nothing else to say what it holds takes its type from a later use, as `None
 otherwise an error asking for an annotation: `if c then {} else {}` and `[{}, {}]` are. A literal compared with `==`, `!=` or an ordering takes the other
 operand's type as its expected type, so `xs == [1, 2]` compares a `List` with a `List` when `xs` is
 one. That type is only suggested to it: where it is one no literal builds, such as a `Range`, the
-literal is its default, so `(1 .. 3) == [1, 2, 3]`
+literal is its default, so `(1..3) == [1, 2, 3]`
 compares the range with a `Vector`, as any two sequences compare. Only a type demanded of the
 literal, by a declaration, a parameter, a result or an ascription, is an error there:
 `val r: Range = [1, 2]` is one.
@@ -1079,7 +1079,7 @@ Literals always build the library's types, even when a user type named `Vector` 
 `b ++= xs` appends each in turn, `prepend(x)` and `prependAll(xs)` put elements in front,
 `insert(i, x)`, `insertAll(i, xs)` and `remove(i)` work at any index, `sizeHint(n)` makes room for
 `n` elements at once, and `clear()` empties it. A buffer given itself to add or insert, `b ++= b`,
-places the elements it held when the call began, once. `b(i)` and `b(i) = v` read and replace an element, and an index outside `0 ..< length` traps
+places the elements it held when the call began, once. `b(i)` and `b(i) = v` read and replace an element, and an index outside `0..<length` traps
 at the caller's line. Its elements live in an array with spare capacity, which never holds a value
 that is read before one is written, so a buffer needs no value to fill it with.
 
@@ -1090,7 +1090,7 @@ type), `patchInPlace(from, other, replaced)` replaces the `replaced` elements fr
 of `other` (read before any change, so `b.patchInPlace(i, b, n)` is well defined), and
 `reverseInPlace()` reverses. A buffer of `Eq` elements has `subtractOne(x)`, which takes out the first
 element equal to `x` and answers whether there was one. A range or count outside the buffer traps at
-the call (`n = 0` is always fine at `0 ..< length` and at `length`). A predicate or function given
+the call (`n = 0` is always fine at `0..<length` and at `length`). A predicate or function given
 to `filterInPlace` or `mapInPlace` must not change the buffer: the call traps once it returns to a
 buffer whose length changed.
 
@@ -1203,7 +1203,7 @@ constant time, and `removeHead()` and `removeLast()` take one off and return it,
 deque. So a deque is a queue, `append` with `removeHead`, and a stack, `append` with `removeLast`.
 `prependAll(xs)` and `appendAll(xs)` (or `addAll(xs)`) put several at an end in their order, and
 `insert(i, x)` and `insertAll(i, xs)` at an index, moving the rest along. `d(i)` and `d(i) = v` read
-and replace the element `i` places from the front, an index outside `0 ..< length` trapping, and
+and replace the element `i` places from the front, an index outside `0..<length` trapping, and
 `clear()` empties it; a deque given itself to add places the elements it held when the call began,
 once. Its elements live in an array as a ring that wraps
 around from the array's end to its start, doubling as a buffer's does when full. A deque compares and
@@ -1354,6 +1354,16 @@ them.
 +1, so a descending range is empty; `by` sets another step. Iteration stops without stepping past the
 type's maximum. Range **patterns** in `match` arms are a separate feature: a test, not a value.
 
+Spaces around `..` and `..<` are allowed and change nothing: `1 .. 10` is the same range as `1..10`,
+in an expression, a `for` and a pattern alike. The usual style, and what `avin fmt` writes, puts no
+space on either side when both operands are simple: a name, a literal (a negative one too), a call,
+a member, an index or a parenthesized expression (`0..<n`, `-1..1`, `f(x)..xs.length`,
+`(a + 1)..b`). Where either operand is an infix expression, a space goes on both sides, so the
+operator still shows where the operands meet: `0 ..< n - 1`, `i + 1 ..< n`. `by`, a comparison
+and an alternative's `|` bind looser than the range and leave it unspaced (`0..n by 2`,
+`'a'..'z' | 'A'..'Z'`). A sign written after `..<` would run into it as one operator, so `0 ..< -1`
+is spaced; after `..` it is not (`0..-1`).
+
 `a..b by s` is the infix call `(a..b).by(s)`: a negative step counts down, so `10..0 by -2` is 10, 8,
 …, 0, and a step of zero traps. A range is empty when its start already lies past its limit in the
 step's direction, and `r.isEmpty` says so. Iteration never steps past the largest or smallest
@@ -1361,13 +1371,13 @@ value of the type: `for i in 2147483640..2147483647 by 5` yields 2147483640 and 
 
 A `Range` of `int`s is a `Seq[int]`, and answers its own sequence questions from its bounds in
 constant time: `length` (trapping for a range of more values than the largest `int`, such as
-`int.MinValue .. int.MaxValue`), `r(i)`, which is `start + i * step` and traps outside `0 ..< length`, and
+`int.MinValue..int.MaxValue`), `r(i)`, which is `start + i * step` and traps outside `0..<length`, and
 `contains(x)`, which is whether `x` lies between the first and last values a whole number of steps
-from the first, so `(1 ..< 10 by 3).contains(7)` is true and `.contains(8)` false. `lift(i)`, `head`,
+from the first, so `(1..<10 by 3).contains(7)` is true and `.contains(8)` false. `lift(i)`, `head`,
 `last` and their `Option` forms are answered from the bounds too, so they work on a range too long
 for `length`. Everything else
 it has as [every sequence](#methods-every-seq-has) does, and what those make of it, `map` and
-`filter` as much as `take` and `reverse`, is a `Vector`: `(1 .. 5).map(x -> x * x)` is
+`filter` as much as `take` and `reverse`, is a `Vector`: `(1..5).map(x -> x * x)` is
 `[1, 4, 9, 16, 25]`.
 
 A range displays as it is written, its bounds as given and `by` and the step where the step is not
@@ -1389,7 +1399,7 @@ holds, as it does for `Range`; a range of `long`s past that still answers `head`
 
 ```text
 val big: long = 5000000000
-val r = 0 .. big by 1000000000
+val r = 0..big by 1000000000
 r.length      // 6
 r.last        // 5000000000
 r.contains(3000000000)   // true
@@ -1417,7 +1427,7 @@ but are not `Iterable`s (`toList` makes one of an option's value). Any other sou
 `int`, is an error that names its type.
 
 ```text
-for i in 0 ..< n do total += i
+for i in 0..<n do total += i
 for (name, age) in people
   if age < 18 then continue
   println(name)
@@ -1433,9 +1443,9 @@ nested form; `return` leaves the function from any depth. Each generator is coun
 iterated as a loop of its own is, so a loop over ranges and arrays allocates nothing.
 
 ```text
-for i in 0 ..< n, j in i + 1 ..< n if a(i) > a(j) do swaps += 1
+for i in 0..<n, j in i + 1 ..< n if a(i) > a(j) do swaps += 1
 // runs as
-for i in 0 ..< n
+for i in 0..<n
   for j in i + 1 ..< n
     if a(i) > a(j) then swaps += 1
 
@@ -1460,7 +1470,7 @@ its value on the rest of that line or in a block indented under `yield`; nothing
 
 ```text
 others(c: int) -> Vector[int] =
-  for d in 0 ..< 3 if d != c
+  for d in 0..<3 if d != c
     yield d
 ```
 
@@ -1468,9 +1478,9 @@ others(c: int) -> Vector[int] =
 val pairs = for x in xs, y in ys if x < y yield (x, y)
 
 val grid = for
-  row in 0 ..< height
+  row in 0..<height
   if row % 2 == 0
-  col in 0 ..< width
+  col in 0..<width
   cell = row * width + col
 yield cell * cell
 

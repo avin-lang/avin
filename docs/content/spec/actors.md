@@ -201,7 +201,7 @@ main()
   val resume = Promise[unit]()
   gauge.tell(Pause(started, resume.future))
   started.future.await()
-  for n in 1 .. 5 do gauge tell Value(n)
+  for n in 1..5 do gauge tell Value(n)
   println(gauge.offer(Value(6)))
   println(gauge.dropped())
   resume.complete(())
@@ -333,7 +333,7 @@ connection, and a large buffer filled by one actor goes to the next.
   ```text
   val chunk = isolate
     val b = Buffer[byte]()
-    for i in 0 ..< size do b.append(byte.wrap(i))
+    for i in 0..<size do b.append(byte.wrap(i))
     b
   worker tell Fill(chunk)
   ```
@@ -588,7 +588,7 @@ actor Squarer receives Job
 
 main()
   val pool = Router.pool(3, Squarer(), RoundRobin)
-  for n in 1 .. 4
+  for n in 1..4
     println(pool.ask(r -> Square(n, r), timeout = time.seconds(5)).await())
 ```
 

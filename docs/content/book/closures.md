@@ -234,7 +234,7 @@ times to a starting value, whatever the type of that value:
 ```text run
 iterate[T](n: int, f: (T) -> T, start: T) -> T
   var value = start
-  for _ in 1 .. n do value = f(value)
+  for _ in 1..n do value = f(value)
   value
 
 main()

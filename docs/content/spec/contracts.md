@@ -11,7 +11,7 @@ says what stays true of its fields. When a rule is broken the program stops at t
 it, naming the rule, rather than later, where the wrong value happens to matter.
 
 ```text
-type Percent = int within 0 .. 100
+type Percent = int within 0..100
 
 data Span(lo: int, hi: int)
   invariant lo <= hi
@@ -249,18 +249,18 @@ A **ranged type** narrows a number type or `char` to an interval, and a **predic
 type to the values that satisfy a rule:
 
 ```text
-type Percent = int within 0 .. 100
-type Slot = i8 within 0 ..< 8
-type Unit = real within 0.0 .. 1.0
-type Lower = char within 'a' .. 'z'
+type Percent = int within 0..100
+type Slot = i8 within 0..<8
+type Unit = real within 0.0..1.0
+type Lower = char within 'a'..'z'
 type Even = int where self % 2 == 0
 type Name = string where !self.isEmpty && self.length <= 64
-type Teen = Percent within 13 .. 19
-type Port = int within 1 .. 65535 where self != 0
+type Teen = Percent within 13..19
+type Port = int within 1..65535 where self != 0
 ```
 
-- **`type Name = Base within lo .. hi`** admits the values from `lo` to `hi`, both included;
-  `within lo ..< hi` leaves `hi` out. The base is an integer type, `char`, `real`, or another ranged
+- **`type Name = Base within lo..hi`** admits the values from `lo` to `hi`, both included;
+  `within lo..<hi` leaves `hi` out. The base is an integer type, `char`, `real`, or another ranged
   type, whose interval the new one must lie inside. `lo` and `hi` are constants of the base: literals,
   negation and arithmetic of literals, and the base's `MinValue` and `MaxValue`. An empty interval is
   an error. `NaN` lies in no interval.
@@ -294,13 +294,13 @@ and passes wherever an `int` is expected with no conversion. The other way is a 
 type, and traps where the result leaves its range**:
 
 ```text
-type Percent = int within 0 .. 100
+type Percent = int within 0..100
 
 raise(p: Percent, by: Percent) -> Percent = p + by
 
 main()
   println(raise(40, 50)) // 90
-  println(raise(60, 50)) // avin: trap: 110 is out of range for Percent (0 .. 100) at main.avin:3:45
+  println(raise(60, 50)) // avin: trap: 110 is out of range for Percent (0..100) at main.avin:3:45
 ```
 
 - The operation is the base's first, with the base's own checks, so an `int` overflow is still an
@@ -323,7 +323,7 @@ A ranged or predicate type is a type at run time, as every type is, and a test o
 binds it as a `Percent`, whatever static type the value matched had:
 
 ```text
-type Percent = int within 0 .. 100
+type Percent = int within 0..100
 
 describe(n: int) -> string = n match
   p: Percent -> s"$p%"
@@ -334,26 +334,26 @@ describe(n: int) -> string = n match
   `Percent` is matched by `p: Percent` and by `n: int`, and an `Any` holding an `int` is matched by
   `p: Percent` exactly when the `int` is admitted.
 - **A `match` on a ranged type covers its interval, not its base's.** Literal, range and comparison
-  patterns are checked for coverage against `lo .. hi`, so these arms are complete, and a missing
+  patterns are checked for coverage against `lo..hi`, so these arms are complete, and a missing
   value is named as any missing case is:
 
   ```text
-  type Grade = int within 0 .. 100
+  type Grade = int within 0..100
 
   letter(g: Grade) -> char = g match
-    90 .. 100 -> 'A'
-    80 ..< 90 -> 'B'
+    90..100 -> 'A'
+    80..<90 -> 'B'
     g >= 60 -> 'C'
     _ -> 'F'
 
   pass(g: Grade) -> bool = g match
     g >= 60 -> true
-    0 .. 50 -> false
+    0..50 -> false
   // error: this `match` does not cover every Grade value, such as `51`
   ```
 
 - A pattern no admitted value matches is unreachable, and an error: `150 -> …` on a `Grade` says
-  `` this pattern never matches: `150` is not a Grade (0 .. 100) ``.
+  `` this pattern never matches: `150` is not a Grade (0..100) ``.
 - A predicate type adds nothing to coverage: a `match` on an `Even` is checked as one on an `int`,
   since what a predicate admits is not known to the checker.
 
@@ -367,7 +367,7 @@ describe(n: int) -> string = n match
 - **It conforms to every trait its base conforms to, through the base's impls**, and takes no trait
   impl of its own, since a value tested as its base must behave as its base. A trait member that
   answers `Self` answers the base's value, which is checked against the narrower type on the way out:
-  `Month.default()` with `type Month = int within 1 .. 12` traps, since `int`'s default is `0`. An
+  `Month.default()` with `type Month = int within 1..12` traps, since `int`'s default is `0`. An
   `impl` that adds methods, with no trait, is allowed.
 - In a union, a ranged or predicate type is absorbed by its base as any subtype is: `Percent | int`
   is `int`, an error naming the type to write; `Percent | string` keeps both.
@@ -383,7 +383,7 @@ which never mixes with the base or with another distinct type of it:
 ```text
 distinct type Meters = real
 distinct type Seconds = real
-distinct type Celsius = real within -273.15 .. 1.0e7
+distinct type Celsius = real within -273.15..1.0e7
 distinct type OrderId = long
 
 speed(d: Meters, t: Seconds) -> real = d.repr / t.repr
@@ -432,7 +432,7 @@ module sees. The two differ in what they share:
 | `within` and `where` | allowed | allowed |
 
 An opaque type may carry `within` and `where` too, and then **`Name(r)` checks them** in the module
-that declares it: `opaque type Port = int within 1 .. 65535` makes `Port(0)` trap there, so a module
+that declares it: `opaque type Port = int within 1..65535` makes `Port(0)` trap there, so a module
 that hands out `Port`s cannot hand out a bad one by mistake. Nothing else about an opaque type
 changes.
 
@@ -579,7 +579,7 @@ type conforms to `Discrete` without a `derives` clause, since everything it answ
 interval; its `values` is computed by index and holds no element in memory.
 
 ```text
-type Weekday = int within 1 .. 7
+type Weekday = int within 1..7
 
 data Suit derives Enumerable
   Clubs
@@ -612,7 +612,7 @@ Every broken contract is a trap, reported in the form every trap takes, `avin: t
 | …with a message | `` avin: trap: requirement failed: half of a negative number, -3 at main.avin:2:11, called at main.avin:9:3 `` |
 | A postcondition | `` avin: trap: guarantee failed: result * 2 <= n at main.avin:3:10, returning at main.avin:5:3 `` |
 | An invariant | `` avin: trap: invariant of Account failed: ada is over the limit at bank.avin:2:13, after Account.lower at main.avin:14:3 `` |
-| A range | `` avin: trap: 110 is out of range for Percent (0 .. 100) at main.avin:3:45 `` |
+| A range | `` avin: trap: 110 is out of range for Percent (0..100) at main.avin:3:45 `` |
 | A predicate | `` avin: trap: 7 is not an Even (self % 2 == 0) at main.avin:6:12 `` |
 
 - **The first place is the clause; the second is where it was broken.** A precondition's second place
@@ -717,13 +717,13 @@ and write, and values that exist only for the proof, extend this chapter without
 | A precondition on an override | `` an override takes the preconditions of the member it overrides, `Shape.scale`, and declares none `` |
 | Preconditions from two declarations | `` `push` takes preconditions from both `Stack` and `Queue`; a member takes them from one declaration at most `` |
 | `@tailrec` beside `ensure` | `` `sumTo` cannot be `@tailrec`: its `ensure` clause on line 3 is checked after each call returns; move the loop into a local function `` |
-| A literal out of range | `` `140` is not a Percent (0 .. 100) `` |
-| A base value where the narrower type is expected | `` expected Percent, found int: write `Percent(n)`, which traps outside 0 .. 100, or `Percent.from(n)`, which answers an Option `` |
-| An empty interval | `` `within 10 .. 1` admits no value `` |
-| An interval outside its base's | `` `Teen` must lie within Percent (0 .. 100), and `within 13 .. 190` does not `` |
+| A literal out of range | `` `140` is not a Percent (0..100) `` |
+| A base value where the narrower type is expected | `` expected Percent, found int: write `Percent(n)`, which traps outside 0..100, or `Percent.from(n)`, which answers an Option `` |
+| An empty interval | `` `within 10..1` admits no value `` |
+| An interval outside its base's | `` `Teen` must lie within Percent (0..100), and `within 13..190` does not `` |
 | A bound that is not a constant | `` a bound of `within` is a constant of `int`: a literal, its negation or arithmetic, or `int.MinValue` and `int.MaxValue` `` |
 | `within` on a base with no order of its own | `` `within` narrows an integer type, `char` or `real`; narrow a `string` with `where` `` |
-| A pattern outside the interval | `` this pattern never matches: `150` is not a Grade (0 .. 100) `` |
+| A pattern outside the interval | `` this pattern never matches: `150` is not a Grade (0..100) `` |
 | A missing case | the usual message, naming an admitted value: `` this `match` does not cover every Grade value, such as `51` `` |
 | A trait impl for a ranged or predicate type | `` `Percent` is an `int` and has `int`'s traits; a type with traits of its own is a `distinct type` `` |
 | A distinct type mixed with its base | `` `+` needs two Meters, not Meters and real; write `Meters(x)`, or `m.repr` for the real `` |

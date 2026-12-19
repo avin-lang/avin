@@ -89,7 +89,7 @@ log(on: bool, message: -> string) = if on then println(message)
 later(value: -> int) -> () -> int = () -> value + 1
 
 main()
-  for i in 0 ..< 1000
+  for i in 0..<1000
     log(false, s"step $i")   // allocates nothing
   val f = later(41)          // the parameter is copied to the heap when the lambda is made
   println(f())

@@ -18298,6 +18298,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   script packages it from the released commit in a scratch directory and fails the release if that
   fails. ALTERNATIVES: stamping Avin's version into the extension (a version stamp commit touching a
   second package, and an extension version that jumps with no extension change).
+- Proposed 2026-12-18 (branch `range-spacing`, on the user's ruling of 2026-12-18: *"Normally we
+  don't put spaces around .. but it should be allowed"*): **spaces around `..` and `..<` are
+  allowed and change nothing (`1 .. 10` is `1..10`); the usual style, and what `avin fmt` writes,
+  is no space on either side when both operands are simple (a name, a literal, a negative literal,
+  a call, a member, an index, a parenthesized expression), and a space on both sides when either
+  operand is an infix expression (`0 ..< n - 1`, `i + 1 ..< n`), or when a sign after `..<` would
+  join it (`0 ..< -1`)** ([collections](/spec/collections/#ranges)). `by`, comparisons and a
+  pattern's `|` bind looser than the range and end its operand. WHY: the unspaced form is the
+  ruling's normal style and matches how a range displays (`1..5`); spacing an infix operand keeps
+  `0..<n-1` from reading as `(0..<n) - 1`. The source tree, the spec and the book follow the rule
+  in every file `avin fmt` already left unchanged. ALTERNATIVES: always unspaced, even around an
+  infix operand (`0..<n - 1`), the simplest reading of the ruling; always spaced, what `avin fmt`
+  wrote before. **Review with the user:** whether the infix exception stays.
 
 ## Open
 

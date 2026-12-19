@@ -15,8 +15,8 @@ of its own and wait for it to finish. A thread runs a closure and is joined for 
 import avin.threads.spawn
 
 main() -> int
-  val worker = spawn(() -> sum(1 .. 1000000))
-  val mine = sum(1000001 .. 2000000)
+  val worker = spawn(() -> sum(1..1000000))
+  val mine = sum(1000001..2000000)
   worker.join() + mine
 ```
 
@@ -55,9 +55,9 @@ main() -> int
 import avin.threads.{Atomic, scope}
 
 main() -> int
-  val parts = (0 ..< 4).map(_ -> Atomic(0)).toVector
+  val parts = (0..<4).map(_ -> Atomic(0)).toVector
   scope(s ->
-    for i in 0 ..< 4
+    for i in 0..<4
       s.spawn(() -> parts(i).store((i + 1) * 10)))
   parts.map(p -> p.load()).sum
 ```
@@ -585,10 +585,10 @@ main() -> int
   val jobs = Channel[int](16)
   val results = Channel[int]()
   scope(s ->
-    for w in 0 ..< 4
+    for w in 0..<4
       s.spawn(() ->
         for n in jobs do results.send(n * n))
-    for n in 1 .. 100 do jobs.send(n)
+    for n in 1..100 do jobs.send(n)
     jobs.close())
   results.close()
   var total = 0
@@ -776,7 +776,7 @@ main()
   val db = Pool[Conn, string](() -> Ok(Conn(made.add(1))), maxSize = 2)
   val total = Atomic(0)
   scope(s ->
-    for n in 1 .. 10 do s.spawn(() -> _ = db.use(c -> total.add(n))))
+    for n in 1..10 do s.spawn(() -> _ = db.use(c -> total.add(n))))
   println(s"total ${total.load()}, made at most 2: ${made.load() <= 2}")
   val st = db.stats()
   println(s"lent ${st.lent}, all idle: ${st.idle == st.size}")
@@ -993,7 +993,7 @@ relay(pairs: Vector[(TcpStream, TcpStream)]) -> Result[unit, IoError]
   val sel = Selector[int]()
   while legs.exists(l -> l.open || l.pending.length > 0)
     sel.clear()
-    for i in 0 ..< legs.length
+    for i in 0..<legs.length
       val leg = legs(i)
       if leg.pending.length > 0 then sel.writable(leg.to, i)
       elif leg.open then sel.readable(leg.from, i)
@@ -1262,9 +1262,9 @@ import avin.threads.{blocking, Channel, Future}
 
 main() -> int
   val jobs = Channel[int]()
-  val workers = (0 ..< 64).map(i -> Future(blocking(jobs.receive().getOrElse(0)))).toVector
+  val workers = (0..<64).map(i -> Future(blocking(jobs.receive().getOrElse(0)))).toVector
   Future
-    for n in 1 .. 64 do jobs.send(n)
+    for n in 1..64 do jobs.send(n)
   println(Future.all(workers).await().sum)
   0
 ```
@@ -1298,7 +1298,7 @@ import avin.threads.{Executor, Future}
 
 main() -> int
   val io = Executor.fixed(4)
-  val sizes = (1 .. 100).map(n -> io.future(n * n)).toVector
+  val sizes = (1..100).map(n -> io.future(n * n)).toVector
   val total = Future.all(sizes).await().sum
   io.shutdown()
   println(total)
