@@ -116,7 +116,10 @@ class SortedPair[T: Ordered](first: T, second: T)
   counts only if it is missed for good: where some module other than the impl's own and the core
   library could still write the impl meeting it (one able to name the bound and the type without
   importing a module that imports it), the two impls overlap. The error names both impls, and the
-  module where one could arise.
+  module where one could arise. `Integer` is closed, so a type that is not an integer misses it for
+  good: `impl[T: Integer] FromInteger for Complex[T]` stands beside `impl FromInteger for
+  Complex[Rational]` and `impl FromInteger for Complex[BigInt]`, while `Complex[int]` meets the bound
+  and an instance impl for it overlaps.
 
 ```avin run
 trait FromPg
