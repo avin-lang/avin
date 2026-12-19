@@ -33,7 +33,7 @@ program asks for, and keeps every prime it has found.
 
 ```text run
 sieve(s: LazyList[int]) -> LazyList[int] =
-  s.head #:: sieve(s.tail.filter(_ % s.head != 0))
+  s.head #:: sieve(s.tail.filter(_ rem s.head != 0))
 
 main()
   val primes = sieve(LazyList.from(2))
