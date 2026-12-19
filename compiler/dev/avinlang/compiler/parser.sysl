@@ -209,6 +209,7 @@ private as_infix(p: Parser, t: Spanned[Token], offset: usize) -> Spanned[Token]
     // `with` right before a brace is the update tail of a data value, binding as a postfix operator.
     if t.value == Word && p.spelling(t) == "with" && p.ahead(offset + 1) == "{" then return Spanned(Postfix, t.span)
     if t.value == Word && !is_keyword(p.spelling(t)) then return Spanned(InfixName, t.span)
+    if t.value == Word && word_operator_token(p.spelling(t)) is Some(op) then return Spanned(op, t.span)
     // `as` after an operand is reported, except where it begins a select arm's pattern.
     if t.value == Word && p.spelling(t) == "as" && p.as_pattern != Some(p.toks.position + offset) then return Spanned(AsKeyword, t.span)
     if t.value == SymbolOp then return Spanned(level_token(p.declared, p.spelling(t)), t.span)
@@ -219,7 +220,8 @@ private as_infix(p: Parser, t: Spanned[Token], offset: usize) -> Spanned[Token]
 // Whether the token `offset` places ahead can start a continuation line: an operator that can stand
 // between two operands (every operator of the language's binary families, a method named by a
 // symbol, `~`, and `++` or `--` with an operand after it), or the `.` of a member, which goes on with
-// the operand the line above ended on. `!`, `=` and the compound assignments, `?` and brackets cannot.
+// the operand the line above ended on, and the word operators `and`, `or`, `mod` and `rem`. `not`,
+// `=` and the compound assignments, `?` and brackets cannot.
 private starts_continuation(p: Parser, offset: usize) -> bool
     val t = p.toks.peek_at(offset) match
         Some(t) -> t
@@ -229,8 +231,18 @@ private starts_continuation(p: Parser, offset: usize) -> bool
         Symbol -> p.spelling(t) == "~"
         Postfix -> p.spelling(t) == "." || operand_follows(p, t, offset)
         // An `as` continues the line above, to be reported there as one error, not as a name.
-        Word -> p.spelling(t) == "as" && p.as_pattern != Some(p.toks.position + offset)
+        Word ->
+            val w = p.spelling(t)
+            word_operator_token(w) is Some(_) || (w == "as" && p.as_pattern != Some(p.toks.position + offset))
         _ -> false
+
+/** The operator family of a word operator between two operands: `and`, `or`, and `mod` and `rem`,
+ * which bind as multiplication does. */
+word_operator_token(word: string) -> Option[Token] =
+    if word == "and" then Some(AndOp)
+    elif word == "or" then Some(OrOp)
+    elif word == "mod" || word == "rem" then Some(MultiplyOp)
+    else None
 
 // Whether the last token taken completes an operand, so that a continuation line may follow it: a
 // name, a literal, a closing bracket, a postfix operator, or the end of a block inside a continuation.
@@ -348,6 +360,10 @@ private binding(t: Spanned[Token]) -> u16
 
 private const PrefixBinding: u16 = 60
 
+// `not` takes everything that binds more tightly than `and`, comparisons and `is` among it, so
+// `not a == b` is `not (a == b)` and `not a and b` is `(not a) and b`.
+private const NotBinding: u16 = 20
+
 // A method called infix by its name binds more loosely than ranges and every arithmetic operator,
 // and more tightly than comparisons.
 private const InfixBinding: u16 = 32
@@ -383,11 +399,10 @@ private call_level(declared: Buf[DeclaredLevel], name: string) -> u16 =
     if is_operator_spelling(name) then binding(Spanned(level_token(declared, name), Span(0, 0))) else InfixBinding
 
 // The reserved words, which keep their meaning wherever they stand and so never name a method called
-// infix. `not` is not among them: it is a keyword only directly after `is`, and an ordinary name
-// everywhere else. Nor are the words of `is_declaration_word`, which are keywords only where they
-// begin a declaration.
+// infix. The word operators `and`, `or`, `not`, `mod` and `rem` are among them. The words of
+// `is_declaration_word` are not: they are keywords only where they begin a declaration.
 is_keyword(word: string) -> bool
-    for k in ["as", "break", "continue", "def", "defer", "derives", "do", "elif", "else", "end", "false", "for", "if", "is", "loop", "match", "override", "private", "return", "self", "static", "super", "then", "true", "val", "var", "while", "yield"]
+    for k in ["and", "as", "break", "continue", "def", "defer", "derives", "do", "elif", "else", "end", "false", "for", "if", "is", "loop", "match", "mod", "not", "or", "override", "private", "rem", "return", "self", "static", "super", "then", "true", "val", "var", "while", "yield"]
         if word == k then return true
     false
 
@@ -563,6 +578,9 @@ private prefix(t: Spanned[Token], p: *Parser) -> &Expr
             Expr(t.span, Invalid)
 
 private word_prefix(t: Spanned[Token], text: string, p: *Parser) -> &Expr
+    if text == "not"
+        val operand = expression(p, NotBinding)
+        return Expr(t.span.to(operand.span), Unary(Not, operand))
     if p.lambda_boundary != Some(p.toks.position) && p.accept("->")
         var params: Buf[LambdaParam] = buf()
         refuse_builtin_name(p, t.span, text, "a parameter")
@@ -1731,7 +1749,6 @@ match_guard_boundary(p: *Parser) -> Option[usize]
 private unary_op(text: string) -> Option[UnaryOp]
     if text == "-" then Some(Negate)
     elif text == "+" then Some(Plus)
-    elif text == "!" then Some(Not)
     elif text == "~" then Some(Complement)
     else None
 
@@ -1740,7 +1757,8 @@ private binary_op(text: string) -> BinaryOp
     elif text == "-" then Subtract
     elif text == "*" then Multiply
     elif text == "/" then Divide
-    elif text == "%" then Remainder
+    elif text == "mod" then Modulo
+    elif text == "rem" then Remainder
     elif text == "<<" then ShiftLeft
     elif text == ">>" then ShiftRight
     elif text == ">>>" then ShiftRightLogical
@@ -1753,7 +1771,7 @@ private binary_op(text: string) -> BinaryOp
     elif text == "&" then BitAnd
     elif text == "|" then BitOr
     elif text == "^" then BitXor
-    elif text == "&&" then And
+    elif text == "and" then And
     else Or
 
 private compare_op(text: string) -> CompareOp
@@ -1771,20 +1789,26 @@ private compare_op(text: string) -> CompareOp
 bitwise_method_name(name: string) -> bool = name == "&" || name == "^" || name == "|" || name == "~" || name == "<<" || name == ">>" || name == ">>>"
 
 /** Whether `name` is one of the arithmetic or ordering operators that a method of a data type, a
- * class or a trait may be named: `+`, `-`, `*`, `/`, `%`, `<`, `<=`, `>` and `>=`. */
+ * class or a trait may be named: `+`, `-`, `*`, `/`, `mod`, `rem`, `<`, `<=`, `>` and `>=`. */
 arithmetic_method_name(name: string) -> bool
-    for op in ["+", "-", "*", "/", "%", "<", "<=", ">", ">="]
+    for op in ["+", "-", "*", "/", "mod", "rem", "<", "<=", ">", ">="]
         if name == op then return true
     false
 
-/** Whether a method named `name` taking `arity` arguments is one a prefix operator calls: `!`, which
+/** Whether `name` is a word operator a method may be named, as an operator method: `not`, `mod` and
+ * `rem`. Such a method is declared by its word, as a method named by a symbol is, and called only
+ * through its operator. */
+operator_method_word(name: string) -> bool = name == "not" || name == "mod" || name == "rem"
+
+/** Whether a method named `name` taking `arity` arguments is one a prefix operator calls: `not`, which
  * takes none, and `~`, `+` and `-` taking none. Like the arithmetic, only a data type, a class or a
  * trait has one. */
-prefix_method_name(name: string, arity: usize) -> bool = name == "!" || (arity == 0 && (name == "~" || name == "+" || name == "-"))
+prefix_method_name(name: string, arity: usize) -> bool = name == "not" || (arity == 0 && (name == "~" || name == "+" || name == "-"))
 
-/** The operators of the language that have compound assignment forms, `+=` and `+:=`. */
+/** The operators of the language that have compound assignment forms, `+=` and `+:=`. The word
+ * operators have none. */
 compound_operator(text: string) -> bool
-    for op in ["+", "-", "*", "/", "%", "<<", ">>", ">>>", "+%", "-%", "*%", "+|", "-|", "*|", "&", "|", "^"]
+    for op in ["+", "-", "*", "/", "<<", ">>", ">>>", "+%", "-%", "*%", "+|", "-|", "*|", "&", "|", "^"]
         if text == op then return true
     false
 

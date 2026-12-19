@@ -7953,8 +7953,8 @@ private step(l: *Lowering, e: &TExpr, local: usize, increment: bool, postfix: bo
     Some(if postfix then old else updated)
 
 // Avin's integer operators on machine operations. `+`, `-` and `*` trap on overflow; `/` traps on
-// a zero divisor and on the one quotient that does not fit; `%` traps on a zero divisor and is 0
-// for a divisor of -1; a shift count at least the width, or negative, shifts every bit out: `<<`
+// a zero divisor and on the one quotient that does not fit; `rem` and `mod` trap on a zero divisor
+// and are 0 for a divisor of -1, `rem` taking the dividend's sign and `mod` the divisor's; a shift count at least the width, or negative, shifts every bit out: `<<`
 // and `>>>` leave 0, and `>>` leaves the sign in every bit.
 private arith(l: *Lowering, bits: u32, op: BinaryOp, a: Operand, b: Operand, at: Span) -> Operand
     val t = MInt(bits)
@@ -7981,6 +7981,15 @@ private arith(l: *Lowering, bits: u32, op: BinaryOp, a: Operand, b: Operand, at:
             trap_if(l, compare(l, CmpEq, b, ConstInt(bits, 0)), "remainder by zero", at)
             val minus_one = compare(l, CmpEq, b, ConstInt(bits, -1))
             binary(l, t, OpRem, a, select(l, t, minus_one, ConstInt(bits, 1), b))
+        Modulo ->
+            trap_if(l, compare(l, CmpEq, b, ConstInt(bits, 0)), "modulo by zero", at)
+            val minus_one = compare(l, CmpEq, b, ConstInt(bits, -1))
+            val r = binary(l, t, OpRem, a, select(l, t, minus_one, ConstInt(bits, 1), b))
+            // A remainder of the other sign than the divisor's is one divisor short of the floored one;
+            // the sum cannot overflow, its two terms having opposite signs.
+            val nonzero = compare(l, CmpNe, r, ConstInt(bits, 0))
+            val apart = compare(l, CmpLt, binary(l, t, OpXor, r, b), ConstInt(bits, 0))
+            select(l, t, binary(l, MBool, OpAnd, nonzero, apart), binary(l, t, OpAdd, r, b), r)
         ShiftLeft ->
             val out = compare(l, CmpUge, b, ConstInt(bits, long(bits)))
             select(l, t, out, ConstInt(bits, 0), binary(l, t, OpShl, a, b))
@@ -8013,7 +8022,14 @@ private real_arith(l: *Lowering, op: BinaryOp, a: Operand, b: Operand) -> Operan
         Multiply -> OpFMul
         Divide -> OpFDiv
         _ -> OpFRem
-    binary(l, MReal, machine, a, b)
+    val r = binary(l, MReal, machine, a, b)
+    if !(op is Modulo) then return r
+    // `mod` moves a remainder of the other sign than the divisor's by one divisor; a NaN stays one,
+    // its comparisons being false.
+    val zero = ConstReal(0.0)
+    val below = binary(l, MBool, OpAnd, compare(l, FLt, r, zero), compare(l, FGt, b, zero))
+    val above = binary(l, MBool, OpAnd, compare(l, FGt, r, zero), compare(l, FLt, b, zero))
+    select(l, MReal, binary(l, MBool, OpOr, below, above), binary(l, MReal, OpFAdd, r, b), r)
 
 // A byte's bits are unsigned, so `>>` shifts zeros in, as `>>>` does.
 private byte_arith(l: *Lowering, op: BinaryOp, a: Operand, b: Operand) -> Operand
@@ -8959,6 +8975,7 @@ private method_binary_op(name: string) -> Option[BinaryOp]
     if name == "multiply" then return Some(Multiply)
     if name == "divide" then return Some(Divide)
     if name == "remainder" then return Some(Remainder)
+    if name == "modulo" then return Some(Modulo)
     None
 
 /** The position of the core trait method `m` in the method table of every type conforming to its
