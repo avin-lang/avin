@@ -37,13 +37,25 @@ A function's contract is a block of **clauses at the head of its body**, before 
 statement. `require` states what the function needs on entry, `ensure` what it guarantees when it
 returns:
 
-```text
+```avin run
 half(n: int) -> int
   require n >= 0, s"half of a negative number, $n"
   ensure result * 2 <= n
   ensure n <= result * 2 + 1
   n / 2
+
+main()
+  println(half(7))
+  println(half(0))
 ```
+
+```text output
+3
+0
+```
+
+`half(-1)` stops the program with ``requirement failed: half of a negative number, -1``, reported at
+the clause and at the call that passed `-1`.
 
 - **`require condition`** and **`require condition, message`** state a precondition. `condition` is
   a `bool` expression over the parameters, `self` and anything else in scope.
@@ -52,7 +64,8 @@ half(n: int) -> int
 - The message is a `string`, built only when the clause fails, so it may interpolate freely.
 - Clauses come in any order and any number; each is checked separately, so a failure names the one
   that failed. They are written at the body's indentation, one per line, and a long condition
-  continues on the next line as any expression does.
+  continues on the next line as any expression does, on a deeper line that starts with its
+  operator; its message follows the comma on the condition's last line.
 - A clause stands only at the head of a body. After a statement it is an error, since a check made
   after part of the work is not a precondition; a check needed there is an
   [`assert`](#one-spelling), which is an ordinary statement.
@@ -139,12 +152,12 @@ A declaration with no body takes its contract as an indented block that holds **
 block is not a body, so the declaration keeps its meaning: a function defined by clauses, an
 abstract method or trait member, and a [Sysl binding](#bindings) each carry a contract this way:
 
-```text
+```avin run
 factorial(n: int) -> long
   require 0 <= n <= 20, "the factorial overflows a long past 20"
   ensure result >= 1
 factorial(0) = 1
-factorial(n) = n * factorial(n - 1)
+factorial(n) = long(n) * factorial(n - 1)
 
 trait Queue[T]
   def size -> int
@@ -153,10 +166,35 @@ trait Queue[T]
   pop() -> T
     require size > 0, "pop from an empty queue"
     ensure size == old(size) - 1
+
+class Stack(private var items: List[string]): Queue[string]
+  override def size -> int = items.length
+  override push(x: string)
+    items = x :: items
+  override pop() -> string
+    val top = items.head
+    items = items.tail
+    top
+
+main()
+  println(factorial(20))
+  val q: Queue[string] = Stack(List.empty())
+  q.push("a")
+  q.push("b")
+  println(q.pop())
+  println(q.size)
+```
+
+```text output
+2432902008176640000
+b
+1
 ```
 
 A function defined by clauses checks its preconditions before the clauses are matched and its
-postconditions after whichever clause ran.
+postconditions after whichever clause ran. `Stack` writes no clause of its own: its `push` and `pop`
+take the trait's ([inheritance](#inheritance)), so a `pop` from an empty `Stack` stops the program
+with ``requirement failed: pop from an empty queue``.
 
 ### One spelling
 
@@ -184,14 +222,26 @@ is an error naming the clause. Preconditions do not stop a loop, since they are 
 of every pass. The usual shape keeps the loop in a local function and the guarantee on the function
 that calls it:
 
-```text
+```avin run
 sumTo(n: long) -> long
   require n >= 0
   ensure result == n * (n + 1) / 2
   @tailrec
   go(i: long, acc: long) -> long = if i == 0 then acc else go(i - 1, acc + i)
   go(n, 0)
+
+main()
+  println(sumTo(100))
+  println(sumTo(1000000))
 ```
+
+```text output
+5050
+500000500000
+```
+
+A method takes its postconditions from what it overrides too ([inheritance](#inheritance)), so
+`@tailrec` on an override of a member with an `ensure` clause is refused the same way.
 
 ### Local functions and lambdas
 
@@ -749,12 +799,23 @@ A [Sysl binding](/spec/sysl-bindings/) takes a contract as any bodiless declarat
 clauses are checked around the call into Sysl: the preconditions before it, the postconditions after
 the result has crossed back:
 
-```text
+```avin run
 @sysl("sysl.text.repeat")
 repeat(s: string, times: int) -> string
   require times >= 0
   ensure result.byteLength == s.byteLength * times
+
+main()
+  println(repeat("ab", 3))
+  println(repeat("é", 2))
 ```
+
+```text output
+ababab
+éé
+```
+
+`repeat("ab", -1)` stops the program at the clause, at that call, before anything crosses into Sysl.
 
 A parameter of a ranged, predicate or distinct type crosses as its base, already admitted. A result of
 one is checked as it crosses back, and traps as an out-of-range integer result does, naming the
