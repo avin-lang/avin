@@ -16398,6 +16398,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   conversion written there would. WHY: a value inside another is never narrowed, by the chapter's own
   rule. ALTERNATIVES: checking each element as it comes back (a second meaning of crossing, and a
   walk over a collection the binding answered).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#bindings)):
+  **in a C binding, a callback's answer and the elements of an `Array` parameter of a distinct,
+  ranged or predicate type cross as the root; an `Array` of ranged or predicate values is passed only
+  through a `const` pointer; an `inout` parameter of a ranged or predicate type is allowed**, going in
+  as the root and coming back as part of the result, which the result rule checks or refuses. WHY: a
+  value going into C needs no check, and its representation is the root's; a `const` pointer keeps C
+  from writing an unchecked value into the caller's array. ALTERNATIVES: refusing these shapes (the
+  binding then takes the root and the caller converts every element).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#in-the-documentation)):
+  **the `avin doc` page and the editor hover of a ranged or predicate type show its header as
+  `type Name = Base within <as written> where <as written>`**, the bounds and predicate taken from
+  the source text, and the type is shown as `type` (no longer `opaque type`). WHY: the reader sees the
+  constraint the way it was written. ALTERNATIVES: printing the bounds from the checked tree
+  (normalized spelling, folded constants).
 - Settled on the user's delegation 2026-12-19 (built on branch `distinct-impls`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type implements no trait its base has, whether it keeps the trait or leaves it out; an
   impl of any other trait is written in the distinct type's module, even where the trait's module is

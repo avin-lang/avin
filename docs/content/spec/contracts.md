@@ -248,7 +248,7 @@ out, whether it is called on a `Square` or a `Shape`.
 A **ranged type** narrows a number type or `char` to an interval, and a **predicate type** narrows any
 type to the values that satisfy a rule:
 
-```text
+```avin run
 type Percent = int within 0..100
 type Slot = i8 within 0..<8
 type Unit = real within 0.0..1.0
@@ -257,6 +257,28 @@ type Even = int where self % 2 == 0
 type Name = string where !self.isEmpty && self.charCount <= 64
 type Teen = Percent within 13..19
 type Port = int within 1..65535 where self != 0
+
+main()
+  val p: Percent = 40
+  println(p)
+  println(Slot.contains(8))
+  println(Unit.from(0.5))
+  println(Lower.contains('Q'))
+  println(Even.from(7))
+  println(Name.contains(""))
+  println(Teen.admit(12))
+  println(Port.from(8080))
+```
+
+```text output
+40
+false
+Some(0.5)
+false
+None
+false
+Err(12 is out of range for Teen (13..19))
+Some(8080)
 ```
 
 - **`type Name = Base within lo..hi`** admits the values from `lo` to `hi`, both included;
@@ -318,7 +340,7 @@ not checked again. A single value is narrowed, never a collection or a function 
 `Percent`s is an `int`, computed and checked as any `int` sum is. The range is checked only where the
 result enters a `Percent`, so ordinary arithmetic that passes through larger values never traps:
 
-```text
+```avin run
 type Percent = int within 0..100
 
 withTip(bill: int, tipPercent: Percent) -> int
@@ -327,10 +349,19 @@ withTip(bill: int, tipPercent: Percent) -> int
 raise(p: Percent, by: int) -> Percent = p + by
 
 main()
-  println(withTip(2000, 15)) // 2300
-  println(raise(40, 50)) // 90
-  println(raise(60, 50)) // avin: trap: 110 is out of range for Percent (0..100) at main.avin:6:41
+  println(withTip(2000, 15))
+  println(raise(40, 50))
+  println(Percent.admit(60 + 50))
 ```
+
+```text output
+2300
+90
+Err(110 is out of range for Percent (0..100))
+```
+
+`raise(60, 50)` would trap, as the `Err` above says: the sum `110` is an `int`, and it is checked only as
+it enters the `Percent` that `raise` answers.
 
 - The root's own checks still apply, so an `int` overflow is an overflow. A wrapping or saturating
   operator (`+%`, `+|`) wraps or saturates within the root.
@@ -354,12 +385,21 @@ A ranged or predicate type is a type at run time, as every type is, and a test o
 `n is Percent` asks whether `n` is admitted; a type pattern `p: Percent` matches an admitted value and
 binds it as a `Percent`, whatever static type the value matched had:
 
-```text
+```avin run
 type Percent = int within 0..100
 
 describe(n: int) -> string = n match
   p: Percent -> s"$p%"
   _ -> "out of range"
+
+main()
+  println(describe(40))
+  println(describe(140))
+```
+
+```text output
+40%
+out of range
 ```
 
 - A value boxed as an `Any` or a trait's value remembers its static type: an `Any` holding a
