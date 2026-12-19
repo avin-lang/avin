@@ -16359,6 +16359,45 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   which converts another number to the root first. WHY: they never trap, and converting a `long` that
   does not fit an `int` would. ALTERNATIVES: converting first and answering `None`/`false` for a value
   that does not fit the root (a second meaning for the conversion).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
+  **`T.admit(x)` answers `Result[T, string]`: `Ok` of the value, or `Err` of the reason the first
+  check it fails would trap with** (an enclosing type's interval before its own, an interval before a
+  predicate), taking a value of the root as `from` does. WHY: a program validating input wants to say
+  why a value was refused, in the words the trap uses, and a derived `build` needs exactly this.
+  ALTERNATIVES: only `from` (the reason is lost); a hidden form only `build` could use (the same check
+  twice, one of them out of reach). Review with the user: it adds a third query beside `from` and
+  `contains`.
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#display-and-derivation)):
+  **a derived `build` reads a field of a ranged or predicate type at its root, through the builder's
+  `field` or `missing` hook, and admits it; a value refused returns `Err(b.invalid(f, reason))`, the
+  hook being `invalid(f: FieldShape, reason: string) -> E`, found by name as `field` is.** A builder
+  without the hook cannot build a type with such a field, an error at the `derives` entry naming
+  each field. A default is the program's own value and is converted as the constructor would. WHY:
+  the hook takes the field's shape, so a decoder names the field (`"percent": 140`); the chapter's
+  `VariantShape` form is left for data-type invariants, which are not built yet, as an overload of the
+  same name. Reading at the root means the hook's bound is held to the root, which conforms to every
+  trait the builder may need. ALTERNATIVES: adding `invalid` to `ShapeBuilder` (every builder written
+  so far would stop compiling); trapping (a builder's input comes from outside).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+  **a ranged or predicate type does not conform, through its root, to a trait that writes `Self` inside
+  another type** (a result such as `Option[Self]` or `Result[Self, E]`, a parameter such as
+  `(Self) -> unit`), nor to one requiring such a trait; `Self` written whole is checked on the way out.
+  A static member called on the type itself answers the root's type (`Odd.fromText(s)` is an
+  `Option[int]`). WHY: the root's impl would hand out its values as the narrower type unchecked:
+  `parse[Percent]("140")` answered `Some(140)` as an `Option[Percent]`, so a test of the type lied.
+  ALTERNATIVES: checking `Option[Self]` and `Result[Self, E]` answers by mapping them through the entry
+  (sound for those two, more lowering, and every other shape still needs this rule). Review with the
+  user: it takes decoders such as `FromText` away from these types, which a derived `build` no longer
+  needs.
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#bindings)):
+  **a ranged or predicate type crosses into Sysl anywhere its root may, and out of Sysl only as a
+  binding's whole result, checked as it comes back and trapping where the binding was called; inside
+  an `Option`, a `Vector` or a tuple of a result, as a callback's parameter, or as a mirror's field it
+  is refused**, the error saying to bind the root and admit the value. A type's entry, which checks a
+  value on the way out of generic code and of a binding, traps at the place that called it, as a
+  conversion written there would. WHY: a value inside another is never narrowed, by the chapter's own
+  rule. ALTERNATIVES: checking each element as it comes back (a second meaning of crossing, and a
+  walk over a collection the binding answered).
 - Settled on the user's delegation 2026-12-19 (built on branch `distinct-impls`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type implements no trait its base has, whether it keeps the trait or leaves it out; an
   impl of any other trait is written in the distinct type's module, even where the trait's module is

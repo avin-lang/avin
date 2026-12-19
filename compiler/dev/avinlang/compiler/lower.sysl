@@ -2061,6 +2061,10 @@ private words_key(function: usize, type_args: Buf[&Type]) -> string = "words " +
 private library_instance(l: *Lowering, index: usize) -> bool
     val inst = l.instances[index]
     if inst.generated != Written || in_core_library(l.program, inst.function) then return true
+    // A ranged or predicate type's entry traps at the place that handed it the value, as a
+    // conversion written there would.
+    for entry in l.program.narrow_entries
+        if entry == Some(inst.function) then return true
     l.program.init match
         Some(init) -> init == inst.function
         None -> false
@@ -6713,7 +6717,11 @@ private check_loan(l: *Lowering, h: Operand, k: usize, at: Span)
 private bound_instance(l: *Lowering, index: usize) -> bool
     val inst = l.instances[index]
     if inst.generated != Written then return false
-    val symbol = l.program.symbols[inst.function]
+    bound_symbol(l, l.program.symbols[inst.function])
+
+/** Whether `symbol` is bound to Sysl or C: a binding, a handle's or a mirror's member, a C prototype,
+ * a C field, or a C close. */
+private bound_symbol(l: *Lowering, symbol: FunctionSymbol) -> bool =
     binding_target(symbol.decl) is Some(_) || handle_of(l, symbol) is Some(_) || mirror_of(l, symbol) is Some(_) || c_prototype_text(symbol.decl) is Some(_) || c_field_of(symbol.decl) is Some(_) || c_close_class(l, symbol) is Some(_)
 
 /** The Sysl handle class whose method `symbol` is, where it is one without a body: a method bound to
@@ -7656,7 +7664,8 @@ private lower_at(l: *Lowering, e: &TExpr, tail: bool) -> Option[Operand]
 // A call of a trait member answering `Self`, `e`, at a ranged or predicate type, or arithmetic on
 // values of one, which a generic instance at the type has: the member and the operators are its
 // root's, which answer a value of the root, so the operation is done at the root and its answer goes
-// through the type's entry, which checks it on the way out. `None` for any other expression.
+// through the type's entry, which checks it on the way out. A call of a Sysl or C binding answering
+// the type is checked the same way, as its result crosses back. `None` for any other expression.
 private narrow_answer(l: *Lowering, e: &TExpr) -> Option[&TExpr]
     val function = e.kind match
         Call(f, _, _) -> Some(f)
@@ -7667,7 +7676,9 @@ private narrow_answer(l: *Lowering, e: &TExpr) -> Option[&TExpr]
         _ -> return None
     if function is Some(f)
         val callee = l.program.symbols[f]
-        if !is_trait_method(l, callee) || !is_self_type(callee.result.unwrap_or(Unit)) then return None
+        val answers_self = is_trait_method(l, callee) && is_self_type(callee.result.unwrap_or(Unit))
+        // A binding's result comes back from Sysl or C as the root's value.
+        if !answers_self && !bound_symbol(l, callee) then return None
     val id = *concrete(l, e.ty) match
         Opaque(id, _, _, _) -> id
         _ -> return None

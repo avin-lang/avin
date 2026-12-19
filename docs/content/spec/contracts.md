@@ -303,10 +303,11 @@ not checked again. A single value is narrowed, never a collection or a function 
 - **A literal is checked where it is written.** `val p: Percent = 40` needs nothing at run time, and
   `val q: Percent = 140` is an error, as a literal too wide for its type is. A predicate type's
   literal is checked when the program runs, since its predicate is code.
-- **`Percent.from(n)`** answers `Some(p)` or `None`, and **`Percent.contains(n)`** a `bool`, so a
-  program meeting a value from outside asks without trapping. A value that may be out of range in a
-  correct program is asked about this way; a binding that traps is for a value the program's own logic
-  keeps in range.
+- **`Percent.from(n)`** answers `Some(p)` or `None`, **`Percent.contains(n)`** a `bool`, and
+  **`Percent.admit(n)`** `Ok(p)` or `Err` of the reason the trap would give (`"140 is out of range for
+  Percent (0..100)"`), so a program meeting a value from outside asks without trapping. A value that
+  may be out of range in a correct program is asked about this way; a binding that traps is for a
+  value the program's own logic keeps in range.
 - **Widening needs nothing, and may be written**: `int(p)` converts a `Percent` to its root and
   never checks, and the ascription `(p: int)` says the same where only the type is wanted, as in
   choosing an overload.
@@ -399,7 +400,10 @@ describe(n: int) -> string = n match
 - **It conforms to every trait its base conforms to, through the base's impls**, and takes no trait
   impl of its own, since a value tested as its base must behave as its base. A trait member that
   answers `Self` answers the base's value, which is checked against the narrower type on the way out:
-  `Month.zero()` with `type Month = int within 1..12` traps, since `int`'s zero is `0`. An
+  `Month.zero()` with `type Month = int within 1..12` traps, since `int`'s zero is `0`. A trait that
+  writes `Self` inside another type, as `static fromText(s: string) -> Option[Self]` does, would hand
+  out the base's values unchecked, so the type does not conform to it, nor to a trait requiring it;
+  such a static member called on the type itself answers the root's type. An
   `impl` that adds methods, with no trait, is allowed; it adds no [operator
   method](/spec/operators-and-control-flow/#operator-methods), since the operators are the root's.
 - In a union, a ranged or predicate type is absorbed by its base as any subtype is: `Percent | int`
@@ -730,11 +734,14 @@ Every broken contract is a trap, reported in the form every trap takes, `avin: t
   base would.
 - A derive template's walk sees a field's declared type: a `FieldType` names `Percent`, and a template
   bounded by a trait reaches the field through its base's impl.
-- **`T.build(b)` checks what it makes.** A field of a ranged, predicate or distinct type is checked as
-  the field is supplied, and the data type's invariants once the value is made. A builder's input
-  comes from outside, so a failure is never a trap: it is reported through the builder's hook
-  `invalid(v: VariantShape, reason: string) -> E`, with the reason the trap would have given, and
-  `build` answers `Err`. A JSON object with `"percent": 140` decodes to an error naming the field.
+- **`T.build(b)` checks what it makes.** A field of a ranged or predicate type is read through the
+  builder's `field` or `missing` hook at its root, and admitted as it is supplied; a distinct type
+  admits every value of its base. A builder's input comes from outside, so a failure is never a trap:
+  it is reported through the builder's hook `invalid(f: FieldShape, reason: string) -> E`, with the
+  reason the trap would have given, and `build` answers `Err`. A JSON object with `"percent": 140`
+  decodes to an error naming the field. A builder with no `invalid` cannot build a type with such a
+  field, an error at the `derives` entry naming the field. A data type's invariants, once the value is
+  made, are reported through `invalid(v: VariantShape, reason: string) -> E`.
 
 ## Bindings
 
@@ -749,9 +756,12 @@ repeat(s: string, times: int) -> string
   ensure result.byteLength == s.byteLength * times
 ```
 
-A parameter of a ranged, predicate or distinct type crosses as its base, already admitted. A result of
-one is checked as it crosses back, and traps as an out-of-range integer result does, naming the
-binding. The same holds of a [C binding](/spec/c-bindings/).
+A parameter of a ranged, predicate or distinct type crosses as its base, already admitted, and may
+be one inside a collection or a callback's result. A result of a ranged or predicate type is checked
+as it crosses back, and traps where the binding was called, as an out-of-range integer result does. It
+comes back only as the whole result: inside an `Option`, a `Vector` or a tuple, as a callback's
+parameter, or as a mirror's field it is refused, since a value inside another is not narrowed; bind
+the root and admit the value. The same holds of a [C binding](/spec/c-bindings/).
 
 ## The core library
 

@@ -7359,7 +7359,34 @@ private declare_narrow_conformances(c: *Checker)
         for i in 0..<given
             val b = c.builtins[i]
             if !builtin_covers(b.ty, root) then continue
+            if *b.trait_type is Class(k, _, _)
+                if self_inside(c, k, 0) then continue
             c.builtins.push(BuiltinConformance(own, family_view(b.ty, b.trait_type, root), a.unit, a.decl.span, buf(), 0, buf()))
+
+/** Whether trait `k`, or a trait it requires, writes `Self` inside another type: a result such as
+ * `Option[Self]`, or a parameter such as `(Self) -> unit`. A ranged or predicate type does not conform
+ * to such a trait through its root, whose impl would hand out or pass on values of the root as values
+ * of the narrower type with no check; `Self` written whole is checked on the way out. */
+private self_inside(c: *Checker, k: usize, depth: usize) -> bool
+    if depth > c.classes.len() then return false
+    for m in c.classes[k].decl.members
+        m match
+            MethodMember(f, _, _, _) ->
+                for p in f.params
+                    if !is_whole_self(p.ty) && names_self(p.ty) then return true
+                if f.result is Some(r)
+                    if !is_whole_self(r) && names_self(r) then return true
+            AbstractFieldMember(f) -> if !is_whole_self(f.declared) && names_self(f.declared) then return true
+            _ -> ()
+    for parent in c.classes[k].decl.parents
+        if parent_trait(c, c.classes[k].unit, parent) is Some(t)
+            if self_inside(c, t, depth + 1) then return true
+    false
+
+/** Whether `t` is `Self` itself, with no type arguments. */
+private is_whole_self(t: &TypeExpr) -> bool = t.kind match
+    Named(path, args) -> path == "Self" && args.len() == 0
+    _ -> false
 
 /** Whether a distinct type of a number (`number`) or of another base keeps its base's conformance to
  * trait `t`. */
@@ -14249,9 +14276,10 @@ private check_crossings(c: *Checker, unit: usize, f: &Function, params: Buf[&Typ
     if result is Some(r)
         if has_union(r)
             c.note(unit, if f.result is Some(t) then t.span else f.name_span, union_crossing_message(r))
-        elif !crosses_out_of_sysl(c, r)
+        elif !crosses_out_of_sysl(c, narrow_root(c, zonk(c, r)))
             val at = if f.result is Some(t) then t.span else f.name_span
-            if holds_handle(c, r) then c.note(unit, at, s"`${type_name(r)}` cannot cross out of Sysl: a Sysl handle is a binding's result, held in its `Array`, `Vector`, `Option` or `Result`, or a part of a tuple that is one of these")
+            if holds_narrow(c, r) then c.note(unit, at, s"`${type_name(r)}` cannot cross out of Sysl: ${NarrowCrossing}")
+            elif holds_handle(c, r) then c.note(unit, at, s"`${type_name(r)}` cannot cross out of Sysl: a Sysl handle is a binding's result, held in its `Array`, `Vector`, `Option` or `Result`, or a part of a tuple that is one of these")
             else c.note(unit, at, s"`${type_name(r)}` cannot cross to Sysl; ${boundary_types(c, r)}")
 
 // A binding's parameter taking a function, which the shim hands Sysl as a closure: Sysl calls it with
@@ -14260,11 +14288,36 @@ private check_crossings(c: *Checker, unit: usize, f: &Function, params: Buf[&Typ
 private check_callback_crossing(c: *Checker, unit: usize, p: Param, ps: Buf[&Type], r: &Type)
     for q in ps
         if *q is Function(_, _, _) then c.note(unit, p.ty.span, s"`${type_name(q)}` cannot be a callback's parameter: a function crosses to Sysl only as a binding's own parameter")
+        elif holds_narrow(c, q) then c.note(unit, p.ty.span, s"`${type_name(q)}` cannot be a callback's parameter, which Sysl gives it: ${NarrowCrossing}")
         elif !crosses_out_of_sysl(c, q) then c.note(unit, p.ty.span, s"`${type_name(q)}` cannot be a callback's parameter, which Sysl gives it; ${boundary_types(c, q)}")
     if *r is Function(_, _, _) then c.note(unit, p.ty.span, s"`${type_name(r)}` cannot be a callback's result: a function crosses to Sysl only as a binding's own parameter")
     elif is_handle(c, r) then ()
     elif holds_handle(c, r) then c.note(unit, p.ty.span, s"`${type_name(r)}` cannot be a callback's result: a Sysl handle goes back into Sysl only by itself")
     elif !crosses_to_sysl(c, r) then c.note(unit, p.ty.span, s"`${type_name(r)}` cannot be a callback's result, which goes into Sysl; ${boundary_types(c, r)}")
+
+/** What a ranged or predicate type coming out of Sysl or C anywhere but as a whole result is told. */
+const NarrowCrossing: string = "a ranged or predicate type comes back from Sysl or C only as a binding's whole result, which is checked as it crosses back; a value inside another, or one Sysl or C gives a callback, is not narrowed, so bind the root and admit the value"
+
+/** Whether `t` is or holds a ranged or predicate type. */
+private holds_narrow(c: *Checker, t: &Type) -> bool = *t match
+    Opaque(_, _, args, _) ->
+        if narrow_id(c, t) is Some(_) then return true
+        for a in args
+            if holds_narrow(c, a) then return true
+        false
+    Data(_, _, args) ->
+        for a in args
+            if holds_narrow(c, a) then return true
+        false
+    Class(_, _, args) ->
+        for a in args
+            if holds_narrow(c, a) then return true
+        false
+    Tuple(items) ->
+        for item in items
+            if holds_narrow(c, item) then return true
+        false
+    _ -> false
 
 /** Whether a binding's parameter is marked `@threaded`: Sysl may call the function it is given from
  * any thread. */
@@ -14333,9 +14386,12 @@ private crosses(c: *Checker, t: &Type, handles: bool) -> bool = *t match
             if !crosses(c, item, handles) then return false
         true
     // A distinct type crosses as its base, which its values are laid out as.
+    // A ranged or predicate type crosses into Sysl as its root, its values already admitted; out of
+    // Sysl it is only a whole result (see `check_crossings`), checked as it comes back, since a value
+    // inside another is not narrowed.
     Opaque(_, _, _, _) -> distinct_base(c, t) match
         Some(base) -> crosses(c, base, handles)
-        None -> false
+        None -> !handles && narrow_id(c, t) is Some(_) && crosses(c, narrow_root(c, t), handles)
     // A type parameter crosses as the type it is instantiated at, which its bound holds to one.
     TypeVar(_, _, _) -> c.core.trait_named("Boundary") match
         Some(k) -> on_boundary(conformances(c), t, k)
@@ -15066,6 +15122,8 @@ private check_mirror(c: *Checker, id: usize)
             if has_union(t) then c.note(d.unit, at, union_crossing_message(t))
             elif holds_handle(c, t)
                 c.note(d.unit, at, s"`${type_name(t)}` cannot be a Sysl mirror's field: a Sysl handle is one only by itself")
+            elif holds_narrow(c, t)
+                c.note(d.unit, at, s"`${type_name(t)}` cannot be a Sysl mirror's field: ${NarrowCrossing}")
             elif !crosses_to_sysl(c, t)
                 c.note(d.unit, at, s"`${type_name(t)}` cannot cross to Sysl, so a Sysl mirror's field cannot be one; ${BoundaryTypes}")
             else
@@ -15743,10 +15801,10 @@ private narrow_checks(c: *Checker, id: usize, held: &TExpr, at: Span, items: *Bu
     val base = c.aliases[id].body
     if narrow_id(c, base) is Some(outer) then narrow_checks(c, outer, held, at, items)
     if interval_test(c, id, held, at) is Some(admitted)
-        if narrow_failure(c, id, to_root(c, held), at) is Some(failed) then items.push(TExpr(at, Unit, If(TExpr(at, Bool, Not(admitted)), failed, None)))
+        if narrow_failure(c, id, to_root(c, held), at, false) is Some(failed) then items.push(TExpr(at, Unit, If(TExpr(at, Bool, Not(admitted)), failed, None)))
     // The predicate is called only on a value the interval admitted.
     if predicate_test(c, id, held, at) is Some(admitted)
-        if predicate_failure(c, id, held, at) is Some(failed) then items.push(TExpr(at, Unit, If(TExpr(at, Bool, Not(admitted)), failed, None)))
+        if predicate_failure(c, id, held, at, false) is Some(failed) then items.push(TExpr(at, Unit, If(TExpr(at, Bool, Not(admitted)), failed, None)))
 
 /** Whether ranged or predicate type `id` admits `held`, a value of its root, as a `bool`: each
  * enclosing type's interval and predicate, then its own, each tested only where the last held. */
@@ -15778,8 +15836,9 @@ private predicated(c: *Checker, id: usize) -> bool
 
 // The trap of a value of predicate type `id`'s root, `held`, its predicate refused: a call of the core
 // library's `predicateFailure`, which shows the value where it is a number, a `char` or a `bool`, and
-// says "the value" otherwise.
-private predicate_failure(c: *Checker, id: usize, held: &TExpr, at: Span) -> Option[&TExpr]
+// says "the value" otherwise. With `reason`, the call of `predicateReason`, the trap's message as a
+// `string`, instead.
+private predicate_failure(c: *Checker, id: usize, held: &TExpr, at: Span, reason: bool) -> Option[&TExpr]
     val a = c.aliases[id]
     val rule = from_utf8_unchecked(c.units[a.unit].src.text(a.decl.predicate.unwrap().span))
     val what = s"${article(a.decl.name)} ${a.decl.name} ($rule)"
@@ -15793,8 +15852,8 @@ private predicate_failure(c: *Checker, id: usize, held: &TExpr, at: Span) -> Opt
     args.push(TExpr(at, Str, StrConst(what)))
     val text: &Type = Str
     val first = if args.len() == 2 then zonk(c, args[0].ty) else text
-    val f = core_function_at(c, "predicateFailure", first)?
-    Some(TExpr(at, Nothing, Call(f, args, buf())))
+    val f = core_function_at(c, if reason then "predicateReason" else "predicateFailure", first)?
+    Some(TExpr(at, if reason then text else Nothing, Call(f, args, buf())))
 
 // Whether ranged type `id`'s interval holds `held`, a value of its root, as a `bool`: a bound that is
 // the root's own limit is not compared. `None` where nothing is compared.
@@ -15828,17 +15887,30 @@ private bound_texpr(root: &Type, value: i64, real_value: real, at: Span) -> &TEx
     TExpr(at, root, IntConst(value.to_string()))
 
 // The trap of a value of ranged type `id`'s ordered root, `held`, out of its range: a call of the core
-// library's `rangeFailure` for the root, which reports the program's place, `at`.
-private narrow_failure(c: *Checker, id: usize, held: &TExpr, at: Span) -> Option[&TExpr]
+// library's `rangeFailure` for the root, which reports the program's place, `at`. With `reason`, the
+// call of `rangeReason`, the trap's message as a `string`, instead.
+private narrow_failure(c: *Checker, id: usize, held: &TExpr, at: Span, reason: bool) -> Option[&TExpr]
     val root = zonk(c, held.ty)
     var arg = held
     if *root is Int(bits)
         if bits != 64 then arg = TExpr(at, Int(64), Convert(held, false))
-    val f = core_function_at(c, "rangeFailure", zonk(c, arg.ty))?
+    val f = core_function_at(c, if reason then "rangeReason" else "rangeFailure", zonk(c, arg.ty))?
     var args: Buf[&TExpr] = buf()
     args.push(arg)
     args.push(TExpr(at, Str, StrConst(narrow_shown(c, id))))
-    Some(TExpr(at, Nothing, Call(f, args, buf())))
+    val answer: &Type = if reason then Str else Nothing
+    Some(TExpr(at, answer, Call(f, args, buf())))
+
+/** Each check entering ranged or predicate type `id` makes of `held`, a value of its root, as the
+ * test that admits it and the reason the check's trap gives, pushed on `checks` in the order
+ * `narrow_checks` makes them. */
+private narrow_reasons(c: *Checker, id: usize, held: &TExpr, at: Span, checks: *Buf[(&TExpr, &TExpr)])
+    val base = c.aliases[id].body
+    if narrow_id(c, base) is Some(outer) then narrow_reasons(c, outer, held, at, checks)
+    if interval_test(c, id, held, at) is Some(admitted)
+        if narrow_failure(c, id, to_root(c, held), at, true) is Some(why) then checks.push((admitted, why))
+    if predicate_test(c, id, held, at) is Some(admitted)
+        if predicate_failure(c, id, held, at, true) is Some(why) then checks.push((admitted, why))
 
 /** The core library's function `name` whose first parameter is of type `first`. */
 private core_function_at(c: *Checker, name: string, first: &Type) -> Option[usize]
@@ -15906,8 +15978,9 @@ private narrow_conversion(c: *Checker, at: Span, id: usize, args: Buf[Argument])
     TExpr(at, made.ty, made.kind)
 
 // `Name.contains(x)`, whether ranged or predicate type `Name` admits `x`, a value of its root, and
-// `Name.from(x)`, `Some` of it as a `Name` where it does and `None` where not: a program meeting a value
-// from outside asks without trapping.
+// `Name.from(x)`, `Some` of it as a `Name` where it does and `None` where not, and `Name.admit(x)`, `Ok`
+// of it as a `Name` or `Err` of the reason its trap would give: a program meeting a value from outside
+// asks without trapping.
 private narrow_query(c: *Checker, at: Span, id: usize, name: string, args: Buf[Argument], expected: Option[&Type]) -> &TExpr
     val unit = unit_of(c)
     val type_written = c.aliases[id].decl.name
@@ -15925,6 +15998,12 @@ private narrow_query(c: *Checker, at: Span, id: usize, name: string, args: Buf[A
     if !fits(c, zonk(c, given.ty), root)
         if !(*zonk(c, given.ty) is ErrorType) then c.note(unit, args[0].value.span, mismatch(c, root, given.ty))
         return TExpr(at, ErrorType, UnitConst)
+    narrow_answer_query(c, at, id, name, given)
+
+/** Query `name` of ranged or predicate type `id` on `given`, a checked value of its root. */
+private narrow_answer_query(c: *Checker, at: Span, id: usize, name: string, given: &TExpr) -> &TExpr
+    val want = opaque_at(c, id, buf())
+    val root = narrow_root(c, want)
     val local = c.body.locals.len()
     c.body.locals.push(TLocal(s"queried value $local", root, false, c.current))
     var items: Buf[&TExpr] = buf()
@@ -15934,6 +16013,23 @@ private narrow_query(c: *Checker, at: Span, id: usize, name: string, args: Buf[A
     if name == "contains"
         items.push(test)
         return TExpr(at, Bool, Block(items))
+    if name == "admit"
+        // `Ok` of the value as a `Name`, or `Err` of the reason the first check it fails would trap with.
+        var ok: Buf[Argument] = buf()
+        ok.push(Argument(at, None, checked_slot(c, TExpr(at, want, Reveal(held))), false))
+        var answer = Expr(at, Call(Expr(at, Name(core_path("Ok"))), ok))
+        var checks: Buf[(&TExpr, &TExpr)] = buf()
+        narrow_reasons(c, id, held, at, &checks)
+        var k = checks.len()
+        while k > 0
+            k -= 1
+            var err: Buf[Argument] = buf()
+            err.push(Argument(at, None, checked_slot(c, checks[k].1), false))
+            val refused = checked_slot(c, TExpr(at, Bool, Not(checks[k].0)))
+            answer = Expr(at, If(refused, Expr(at, Call(Expr(at, Name(core_path("Err"))), err)), Some(answer)))
+        val made = check_expr(c, answer, Some(result_of(c, want, Str)))
+        items.push(made)
+        return TExpr(at, made.ty, Block(items))
     var some: Buf[Argument] = buf()
     some.push(Argument(at, None, checked_slot(c, TExpr(at, want, Reveal(held))), false))
     val answer = Expr(at, If(checked_slot(c, test), Expr(at, Call(Expr(at, Name(core_path("Some"))), some)), Some(Expr(at, Name(core_path("None"))))))
@@ -18242,6 +18338,12 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
     Ascribe(value, ty) -> ascribe_expr(c, e, value, ty)
     Checked(slot) -> c.checked_slots[slot]
     FieldTypeOf(owner, variant, field) -> field_type_value(c, e.span, owner, variant, field, expected)
+    Admit(value, ty) ->
+        val want = resolve_type(c, unit_of(c), ty)
+        val given = check_expr(c, value, Some(narrow_root(c, want)))
+        narrow_id(c, want) match
+            Some(id) -> narrow_answer_query(c, e.span, id, "admit", given)
+            None -> TExpr(e.span, ErrorType, UnitConst)
     Member(target, name) ->
         // The rewritten use is judged as this one is, by the caller, so it is checked as used.
         if module_use(c, e) is Some(q) then check_form(c, q, expected, true)
@@ -27667,7 +27769,7 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
             if !has_static_member(c, id, name) then named_value = Some(check_expr(c, target, None))
         if named_value is None
             if static_receiver(c, target, name) is Some(ty)
-                if (name == "from" || name == "contains") && explicit is None
+                if (name == "from" || name == "contains" || name == "admit") && explicit is None
                     if narrow_id(c, zonk(c, ty)) is Some(id) then return narrow_query(c, at, id, name, args, expected)
                 return static_call(c, at, name_span, target, ty, name, args, explicit, expected, false)
     var object = named_value match
@@ -33934,19 +34036,22 @@ private shape_hook(c: *Checker, x: usize, t: &Type, name: string, role: string, 
     None
 
 // Holds each field of the deriving type to the bounds of the hook's type parameter, reporting each
-// that falls short at the `derives` entry, by name. Whether every field meets them is the result.
-private fields_meet_hook(c: *Checker, x: usize, variants: Buf[ShapeVariant], hook: usize) -> bool
+// that falls short at the `derives` entry, by name. Whether every field meets them is the result. With
+// `rooted`, as `build` reads them, a field of a ranged or predicate type is held to them at its root.
+private fields_meet_hook(c: *Checker, x: usize, variants: Buf[ShapeVariant], hook: usize, rooted: bool) -> bool
     val s = c.symbols[hook]
     val bounds = bounds_at(c, s.type_owner, s.type_params, s.type_params.len() - 1)
     val site = c.derived[x].site
     var ok = true
     for v in variants
         for f in v.fields
+            val read = if rooted then built_as(c, f.ty) else f.ty
             for b in bounds
-                if conforms_to_bound(c, f.ty, b) then continue
+                if conforms_to_bound(c, read, b) then continue
                 ok = false
                 val named = if variants.len() == 1 then f.name else s"${v.name}.${f.name}"
-                val shown = type_name(zonk(c, f.ty))
+                val declared = type_name(zonk(c, f.ty))
+                val shown = if same_type(read, f.ty) then declared else s"$declared`, built as its root `${type_name(zonk(c, read))}"
                 val hint = if *f.ty is TypeVar(_, _, _) then s"; bound the parameter, as in `[$shown: ${type_name(b)}]`" else union_reason(c, f.ty, b)
                 derived_note(c, x, s"`${site.type_name}` cannot derive `${site.trait_text}`: field `$named` has type `$shown`, which does not implement `${type_name(b)}`$hint")
     ok
@@ -33957,7 +34062,7 @@ private fields_meet_hook(c: *Checker, x: usize, variants: Buf[ShapeVariant], hoo
 // for that variant.
 private walk_code(c: *Checker, x: usize, at: Span, target: &Type, variants: Buf[ShapeVariant], value: &Expr, visitor: &Expr, visitor_type: &Type) -> Option[&Expr]
     val hook = shape_hook(c, x, zonk(c, visitor_type), "field", "visitor", "field[F: Bound](f: FieldShape, value: F)")?
-    if !fields_meet_hook(c, x, variants, hook) then return None
+    if !fields_meet_hook(c, x, variants, hook, false) then return None
     val site = c.derived[x].site
     val subject = local(at, "__shape_value")
     var items: Buf[&Expr] = buf()
@@ -33983,7 +34088,7 @@ private walk_code(c: *Checker, x: usize, at: Span, target: &Type, variants: Buf[
 // of different variants look theirs up.
 private walk_pair_code(c: *Checker, x: usize, at: Span, target: &Type, variants: Buf[ShapeVariant], a: &Expr, b: &Expr, visitor: &Expr, visitor_type: &Type) -> Option[&Expr]
     val hook = shape_hook(c, x, zonk(c, visitor_type), "field", "visitor", "field[F: Bound](f: FieldShape, a: F, b: F)")?
-    if !fields_meet_hook(c, x, variants, hook) then return None
+    if !fields_meet_hook(c, x, variants, hook, false) then return None
     val site = c.derived[x].site
     val first = local(at, "__shape_a")
     val second = local(at, "__shape_b")
@@ -34019,7 +34124,7 @@ private walk_pair_code(c: *Checker, x: usize, at: Span, target: &Type, variants:
 // the one before returned.
 private walk_shape_code(c: *Checker, x: usize, at: Span, variants: Buf[ShapeVariant], visitor: &Expr, visitor_type: &Type) -> Option[&Expr]
     val hook = shape_hook(c, x, zonk(c, visitor_type), "field", "visitor", "field[F: Bound](f: FieldShape)")?
-    if !fields_meet_hook(c, x, variants, hook) then return None
+    if !fields_meet_hook(c, x, variants, hook, false) then return None
     val site = c.derived[x].site
     var chain = visitor
     for i in 0..<variants.len()
@@ -34115,8 +34220,9 @@ private build_code(c: *Checker, x: usize, at: Span, target: &Type, variants: Buf
             return None
     val field_hook = shape_hook(c, x, b, "field", "builder", "field[F: Bound](f: FieldShape) -> Result[F, E]")?
     val missing_hook = shape_hook(c, x, b, "missing", "builder", "missing[F: Bound](f: FieldShape) -> Result[F, E]")?
-    if !fields_meet_hook(c, x, variants, field_hook) then return None
-    if !fields_meet_hook(c, x, variants, missing_hook) then return None
+    if !fields_meet_hook(c, x, variants, field_hook, true) then return None
+    if !fields_meet_hook(c, x, variants, missing_hook, true) then return None
+    if !narrowed_fields_reported(c, x, variants, b) then return None
     val result_id = c.types.get(qualified(CoreModule, "Result")) match
         Some(id) -> id
         None -> return None
@@ -34153,7 +34259,37 @@ private builder_error(c: *Checker, b: &Type) -> Option[&Type]
         Class(_, _, args) -> if args.len() == 1 then Some(args[0]) else None
         _ -> None
 
-// One variant's fields read from the builder, then the value made of them.
+/** The type `build` reads a field of type `t` at: the root of a ranged or predicate type, which it
+ * then admits, and any other type as it is. */
+private built_as(c: *Checker, t: &Type) -> &Type
+    val z = zonk(c, t)
+    if narrow_id(c, z) is Some(_) then narrow_root(c, z) else z
+
+// Whether builder type `b` can report what `build` refuses: a field of a ranged or predicate type needs
+// the builder's hook `invalid(f: FieldShape, reason: string) -> E`, and each such field is named at
+// the `derives` entry where it has none.
+private narrowed_fields_reported(c: *Checker, x: usize, variants: Buf[ShapeVariant], b: &Type) -> bool
+    val methods = *b match
+        Data(_, _, _) -> receiver_methods(c, b, "invalid")
+        Class(k, _, _) -> methods_named(c, k, "invalid")
+        _ -> buf()
+    var found = false
+    for m in methods
+        if !c.symbols[m].static_member then found = true
+    if found then return true
+    val site = c.derived[x].site
+    var ok = true
+    for v in variants
+        for f in v.fields
+            if narrow_id(c, zonk(c, f.ty)) is None then continue
+            ok = false
+            val named = if variants.len() == 1 then f.name else s"${v.name}.${f.name}"
+            derived_note(c, x, s"`${site.type_name}` cannot derive `${site.trait_text}`: field `$named` has type `${type_name(zonk(c, f.ty))}`, which `build` checks, and the builder `${type_name(b)}` declares no method `invalid(f: FieldShape, reason: string) -> E` to report a value it refuses")
+    ok
+
+// One variant's fields read from the builder, then the value made of them. A field of a ranged or
+// predicate type is read at its root and admitted; one it refuses is the builder's `invalid`, with the
+// reason the entry's trap would give.
 private variant_build(c: *Checker, at: Span, site: DeriveSite, v: ShapeVariant, i: usize, error_type: &Type) -> &Expr
     val builder_local = local(at, "__shape_builder")
     var items: Buf[&Expr] = buf()
@@ -34166,7 +34302,7 @@ private variant_build(c: *Checker, at: Span, site: DeriveSite, v: ShapeVariant, 
         val shape = shape_name_expr(at, site.type_name, Some(i), Some(j))
         val slot = local(at, s"__shape_slot$j")
         val twice = Expr(at, Return(Some(plain_call(at, "Err", one(method_call(at, builder_local, "duplicate", one(shape), None))))))
-        val read = Expr(at, Propagate(method_call(at, builder_local, "field", one(shape), Some(resolved(c, at, f.ty)))))
+        val read = built_field(c, at, "field", f.ty, shape)
         val store = Expr(at, Assign(slot, None, plain_call(at, "Some", one(read)), false, at))
         var some_args: Buf[&Pattern] = buf()
         some_args.push(Pattern(at, Wildcard))
@@ -34185,7 +34321,7 @@ private variant_build(c: *Checker, at: Span, site: DeriveSite, v: ShapeVariant, 
     for j in 0..<v.fields.len()
         val f = v.fields[j]
         val shape = shape_name_expr(at, site.type_name, Some(i), Some(j))
-        var absent: &Expr = Expr(at, Propagate(method_call(at, builder_local, "missing", one(shape), Some(resolved(c, at, f.ty)))))
+        var absent: &Expr = built_field(c, at, "missing", f.ty, shape)
         if f.default is Some(d) then absent = d
         var given_args: Buf[&Pattern] = buf()
         given_args.push(Pattern(at, Name("__shape_given")))
@@ -34199,6 +34335,34 @@ private variant_build(c: *Checker, at: Span, site: DeriveSite, v: ShapeVariant, 
     val value = if v.fields.len() == 0 && site.data then Expr(at, Name(v.name)) else Expr(at, Call(Expr(at, Name(v.name)), made))
     items.push(plain_call(at, "Ok", one(value)))
     block_of(at, items)
+
+// The builder's hook `hook`, `field` or `missing`, asked for a field of type `t` with shape `shape`;
+// its error returns from the build. A ranged or predicate type is asked for at its root and the value
+// admitted, and one refused returns the builder's `invalid(shape, reason)`.
+private built_field(c: *Checker, at: Span, hook: string, t: &Type, shape: &Expr) -> &Expr
+    val builder_local = local(at, "__shape_builder")
+    val read = Expr(at, Propagate(method_call(at, builder_local, hook, one(shape), Some(resolved(c, at, built_as(c, t))))))
+    if narrow_id(c, zonk(c, t)) is None then return read
+    var ok_args: Buf[&Pattern] = buf()
+    ok_args.push(Pattern(at, Name("__shape_admitted")))
+    var err_args: Buf[&Pattern] = buf()
+    err_args.push(Pattern(at, Name("__shape_reason")))
+    var invalid_args: Buf[Argument] = buf()
+    invalid_args.push(Argument(at, None, shape, false))
+    invalid_args.push(Argument(at, None, local(at, "__shape_reason"), false))
+    val refused = Expr(at, Call(Expr(at, Member(builder_local, "invalid")), invalid_args))
+    var arms: Buf[Arm] = buf()
+    arms.push(Arm(Pattern(at, Constructor("Ok", ok_args, true)), None, local(at, "__shape_admitted")))
+    arms.push(Arm(Pattern(at, Constructor("Err", err_args, true)), None, Expr(at, Return(Some(plain_call(at, "Err", one(refused)))))))
+    Expr(at, Match(Expr(at, Admit(read, resolved(c, at, zonk(c, t)))), arms))
+
+/** `Result[t, e]`, the core library's. */
+private result_of(c: *Checker, t: &Type, e: &Type) -> &Type
+    val id = c.types.get(qualified(CoreModule, "Result")).unwrap()
+    var args: Buf[&Type] = buf()
+    args.push(t)
+    args.push(e)
+    Data(id, "Result", args)
 
 /** `Option[t]`, the core library's. */
 private option_of(c: *Checker, t: &Type) -> &Type
