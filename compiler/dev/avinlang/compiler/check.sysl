@@ -13676,7 +13676,10 @@ private check_c_binding(c: *Checker, unit: usize, f: &Function, params: Buf[&Typ
             if *t is Function(_, _, _)
                 c.note(unit, decl.ty.span, s"parameter ${i + 1} of the C binding `${f.name}` is a function in Avin and `${cp.text}` in C: a function crosses to C only for a parameter of function-pointer type, as in `void (*listener)(userdata void *data, int value)`")
                 continue
-            if c_memory_form(t, c.data, c.classes) is Some(m) then problem = c_block_problem(m, cp)
+            if c_opaque_element(c, t) is Some(e) then problem = c_opaque_element_problem(c, e)
+            elif c_array_element(c, t) is Some(e) && holds_narrow(c, e) && !(" " + cp.text + " ").contains(" const ")
+                problem = s"C may write the elements of an array it is given through a pointer that is not `const`, and what it writes is not checked against `${type_name(e)}`: pass an array of the root, or declare the pointer `const`"
+            elif c_memory_form(t, c.data, c.classes) is Some(m) then problem = c_block_problem(m, cp)
             elif c_is_array_param(p, positions[i + first])
                 problem = array match
                     Some(form) -> c_array_problem(cp, form, c.data)
@@ -13707,6 +13710,11 @@ private check_c_binding(c: *Checker, unit: usize, f: &Function, params: Buf[&Typ
         var r = result.unwrap_or(Unit)
         val at = if f.result is Some(t) then t.span else f.name_span
         var made: Option[usize] = None
+        // A ranged or predicate value comes back from C only as the whole result, which the call
+        // checks through the type's entry.
+        if holds_narrow(c, r) && narrow_id(c, r) is None
+            c.note(unit, at, s"the result of the C binding `${f.name}` is `${type_name(r)}` in Avin and `${p.result_text}` in C: ${NarrowCrossing}")
+            r = ErrorType
         // A binding marked `errno` answers a `Result`: `Err` of `errno` where C answers -1, and `Ok` of
         // what the C result and the out values make otherwise, which is checked as any result is.
         if errno && !(*r is ErrorType)
@@ -13776,8 +13784,9 @@ private check_c_binding(c: *Checker, unit: usize, f: &Function, params: Buf[&Typ
                 else
                     var problem = c_crossing_problem(c_text_position(p.result, p.result_text, form), answered, form, true)
                     if problem != "" && c_is_void_pointer(p.result_text) then problem = c_void_result_problem()
-                    // A distinct result is named as the binding declares it, not as the base it crosses as.
-                    val shown = if split.outs.len() == 0 && distinct_base(c, r) is Some(_) then r else answered
+                    // A distinct, ranged or predicate result is named as the binding declares it, not
+                    // as the type it crosses as.
+                    val shown = if split.outs.len() == 0 && (distinct_base(c, r) is Some(_) || narrow_id(c, r) is Some(_)) then r else answered
                     if problem != "" then c.note(unit, at, s"the result of the C binding `${f.name}` is `${type_name(shown)}` in Avin and `${p.result_text}` in C: $problem")
                 // Each out value crosses as a result does, from the type its pointer points at.
                 var array_found = false
@@ -14061,6 +14070,7 @@ private c_view_problem(c: *Checker, t: &Type, text: string, writable: bool) -> s
 
 private c_array_out_problem(c: *Checker, q: CParam, t: &Type) -> string
     if q.mode is CInOut then return s"C answers the array `${q.name}`, so it is `out`, not `inout`"
+    if c_opaque_element(c, t) is Some(e) then return c_opaque_element_problem(c, e)
     val element_text = c_array_out_element(q)
     val filled = c_array_out_filled(q)
     val form = c_array_form(t, c.data, c.classes) match
@@ -14267,7 +14277,8 @@ private c_callback_problem(c: *Checker, q: CParam, t: &Type) -> string
         if *a is ErrorType then continue
         var problem = ""
         val lent = c_length_param(f, cq.name) is Some(_)
-        if lent
+        if holds_narrow(c, a) then problem = NarrowCrossing
+        elif lent
             // Memory C lends the function, its length beside it, is a view closed when it returns; the
             // prototype's reading has found it a pointer.
             val writable = !(" " + cq.text + " ").contains(" const ")
@@ -14296,13 +14307,15 @@ private c_callback_problem(c: *Checker, q: CParam, t: &Type) -> string
         if !(*r is Unit) then return s"C's function answers nothing, so the Avin function answers `unit`, not `${type_name(r)}`"
         return ""
     if *r is Unit then return s"C's function answers `${f.result_text}`, so the Avin function answers a value of its own"
+    // A distinct, ranged or predicate answer goes into C as the type it crosses as.
+    val a = c_crossing_type(c, r)
     var problem = ""
-    if c_text_form(r, c.data, c.classes) is TextString(_) then problem = "a string a callback answered would have to outlive the call, which nothing frees, so a callback answers a scalar or an enum mirror"
-    elif c_handle_form(r, c.data, c.classes) is Some(_) then problem = "a callback answers a scalar or an enum mirror, and no handle"
-    elif c_memory_form(r, c.data, c.classes) is Some(_) then problem = "a callback answers a scalar or an enum mirror, and no view or block: memory goes back to C only as a binding's `ByteBlock` parameter"
-    elif c_status_error(r, c.data) is Some(_) then problem = "a callback answers a scalar or an enum mirror, and no status"
-    elif c_mirror_of(r, c.data) is Some(d) then problem = c_mirror_problem(c.data[d].decl, c.data[d].name, f.result_text)
-    else problem = c_crossing_problem(f.result, r, NoText, false)
+    if c_text_form(a, c.data, c.classes) is TextString(_) then problem = "a string a callback answered would have to outlive the call, which nothing frees, so a callback answers a scalar or an enum mirror"
+    elif c_handle_form(a, c.data, c.classes) is Some(_) then problem = "a callback answers a scalar or an enum mirror, and no handle"
+    elif c_memory_form(a, c.data, c.classes) is Some(_) then problem = "a callback answers a scalar or an enum mirror, and no view or block: memory goes back to C only as a binding's `ByteBlock` parameter"
+    elif c_status_error(a, c.data) is Some(_) then problem = "a callback answers a scalar or an enum mirror, and no status"
+    elif c_mirror_of(a, c.data) is Some(d) then problem = c_mirror_problem(c.data[d].decl, c.data[d].name, f.result_text)
+    else problem = c_crossing_problem(f.result, a, NoText, false)
     if problem != "" then return s"it answers `${type_name(r)}` in Avin and `${f.result_text}` in C: $problem"
     ""
 
@@ -15518,10 +15531,32 @@ private distinct_base(c: *Checker, t: &Type) -> Option[&Type] = *t match
     _ -> None
 
 /** The type a value of type `t` crosses a C binding as: a distinct type's root base, which its values
- * are laid out as, and any other type itself. */
-private c_crossing_type(c: *Checker, t: &Type) -> &Type = distinct_base(c, t) match
-    Some(_) -> representation(t)
-    None -> t
+ * are laid out as; a ranged or predicate type's root, as that crosses; and any other type itself. */
+private c_crossing_type(c: *Checker, t: &Type) -> &Type
+    if narrow_id(c, t) is Some(_) then return c_crossing_type(c, narrow_root(c, t))
+    distinct_base(c, t) match
+        Some(_) -> representation(t)
+        None -> t
+
+/** The opaque element type, as written, of an array `t` crossing C (or an `Option` of one), where it
+ * crosses as no other type: an opaque type that is neither distinct nor narrows one that crosses. */
+private c_opaque_element(c: *Checker, t: &Type) -> Option[&Type]
+    val element = c_array_element(c, t)?
+    if *c_crossing_type(c, element) is Opaque(_, _, _, _) then Some(element) else None
+
+/** The element type, as written, of an array `t` crossing C, or of the array in an `Option` `t`. */
+private c_array_element(c: *Checker, t: &Type) -> Option[&Type]
+    var inner = t
+    *t match
+        Data(d, _, args) -> if c.data[d].module_name == "avin" && c.data[d].name == "Option" && args.len() == 1 then inner = args[0]
+        _ -> ()
+    *inner match
+        Class(k, _, args) -> if c.classes[k].module_name == "avin" && c.classes[k].name == "Array" && args.len() == 1 then Some(args[0]) else None
+        _ -> None
+
+/** What an array of the opaque element type `e` crossing C is told. */
+private c_opaque_element_problem(c: *Checker, e: &Type) -> string =
+    s"an array crosses C as its elements' root, and `${type_name(e)}` is opaque: an opaque type crosses no C binding, its representation being its module's own"
 
 /** The built-in number a distinct type `t` is, through every distinct type it is over, where it is
  * one: the type of its scale factors and ratios, whose arithmetic it keeps. */

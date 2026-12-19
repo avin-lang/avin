@@ -761,7 +761,9 @@ be one inside a collection or a callback's result. A result of a ranged or predi
 as it crosses back, and traps where the binding was called, as an out-of-range integer result does. It
 comes back only as the whole result: inside an `Option`, a `Vector` or a tuple, as a callback's
 parameter, or as a mirror's field it is refused, since a value inside another is not narrowed; bind
-the root and admit the value. The same holds of a [C binding](/spec/c-bindings/).
+the root and admit the value. The same holds of a [C binding](/spec/c-bindings/), where an `Array` of
+ranged or predicate values goes to C only through a `const` pointer, since what C writes through any
+other would come back unchecked.
 
 ## The core library
 
