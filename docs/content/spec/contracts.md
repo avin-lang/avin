@@ -1,0 +1,731 @@
+---
+title: Contracts
+summary: What a function requires and guarantees, types that narrow their base to a range or a rule, distinct types, invariants on classes and data types, and the attributes of ranged types and enumerations, all checked where they apply.
+weight: 17
+---
+
+A contract is a rule written **once, where the thing it governs is declared**, which the compiler
+then checks everywhere the rule applies. A function says what it needs of its arguments and what it
+promises about its result; a type says which values of its base it admits; a class or a data type
+says what stays true of its fields. When a rule is broken the program stops at the place that broke
+it, naming the rule, rather than later, where the wrong value happens to matter.
+
+```text
+type Percent = int within 0 .. 100
+
+data Span(lo: int, hi: int)
+  invariant lo <= hi
+
+scale(s: Span, p: Percent) -> Span
+  require s.hi - s.lo < 1000000, "the span is too wide to scale"
+  ensure result.lo == s.lo
+  Span(s.lo, s.lo + (s.hi - s.lo) * p / 100)
+```
+
+A broken contract is a bug, so it is a [trap](/spec/errors/), never a value: the caller that passed
+a negative width, the method that left a field out of step, the sum that left its range. A failure a
+correct program can meet, input that may be malformed or a value read from outside, is still a
+`Result` or an `Option`; each form below says how to ask without trapping.
+
+Every clause has **one meaning**, the same whether a run checks it or a proof shows that it holds
+([checking and proving](#checking-and-proving)). Contracts are checked in every build, at every
+optimization level.
+
+## Preconditions and postconditions
+
+A function's contract is a block of **clauses at the head of its body**, before its first
+statement. `require` states what the function needs on entry, `ensure` what it guarantees when it
+returns:
+
+```text
+half(n: int) -> int
+  require n >= 0, s"half of a negative number, $n"
+  ensure result * 2 <= n
+  ensure n <= result * 2 + 1
+  n / 2
+```
+
+- **`require condition`** and **`require condition, message`** state a precondition. `condition` is
+  a `bool` expression over the parameters, `self` and anything else in scope.
+- **`ensure condition`** and **`ensure condition, message`** state a postcondition. In it, `result`
+  is the value the function returns and `old(e)` is the value `e` had on entry.
+- The message is a `string`, built only when the clause fails, so it may interpolate freely.
+- Clauses come in any order and any number; each is checked separately, so a failure names the one
+  that failed. They are written at the body's indentation, one per line, and a long condition
+  continues on the next line as any expression does.
+- A clause stands only at the head of a body. After a statement it is an error, since a check made
+  after part of the work is not a precondition; a check needed there is a call of the prelude's
+  [`require`](#the-prelude-require), which is an ordinary statement.
+- A function with a contract has an indented body: a one-line `name(params) = expression` has no
+  head to hold clauses, so a contract turns it into the indented form.
+
+`require`, `ensure` and `invariant` are keywords only where they begin a clause, at the start of a
+line in the places this chapter gives, followed by a space and the condition. Everywhere else they
+are ordinary names: a field `ensure`, a method `require(x)` and a local `invariant` stay legal.
+
+### `result` and `old`
+
+`result` names the returned value in an `ensure` and nowhere else. In a function returning `unit`
+it is `()`, and the postconditions speak of state instead. A parameter of a function with an
+`ensure` clause may not be called `result`, which the clause would hide; a field called `result` is
+reached as `self.result`.
+
+`old(e)` evaluates `e` **on entry**, after the preconditions hold and before the body runs, and
+keeps the value for the postconditions:
+
+```text
+class Counter(private var n: int)
+  invariant n >= 0
+
+  bump()
+    ensure n == old(n) + 1
+    n += 1
+
+  reset() -> int
+    ensure n == 0
+    ensure result == old(n)
+    val before = n
+    n = 0
+    before
+
+  def count -> int = n
+```
+
+- `e` reads what the clause could read on entry: the parameters, `self`, fields and module values.
+  It may not hold `result` or another `old`.
+- **`old` keeps a value, never a copy of an object.** `old(items)` of a `Buffer` is the same buffer,
+  so a postcondition comparing it with `items` compares the buffer with itself. A clause states what
+  it needs as a value: `old(items.length)`, `old(items.toVector)`. Where `e` is of a type whose
+  values change in place (a class with a `var` field, a `Buffer`, an `Array` and the other mutable
+  collections), the compiler warns and names the measure to take instead.
+- Every `old` of a function is evaluated on every call, whichever return is taken later, in the
+  order the clauses are written.
+- `old` is a keyword only directly before `(` inside an `ensure`; elsewhere it is an ordinary name,
+  and inside an `ensure` a function named `old` is reached through its module.
+
+### When the clauses run
+
+1. The arguments are evaluated, defaults included, and bound to the parameters.
+2. The preconditions are checked, top to bottom. The first that fails traps.
+3. Each `old(e)` is evaluated.
+4. The body runs.
+5. On every way out of the body, falling off its end, a `return`, and `?` taking its failure arm,
+   the body's [deferred statements](/spec/operators-and-control-flow/#defer) run first, and then the
+   postconditions are checked, top to bottom, against the value about to be returned. The caller
+   sees the state the clauses saw.
+
+A trap inside the body, a clause's own trap included, ends the call as any trap does: no deferred
+statement runs and no postcondition is checked.
+
+**A function returning a `Result` guarantees something about each arm.** `result` is the whole
+`Result`, and the failure arm leaves through the clauses as the success arm does:
+
+```text
+readPercent(text: string) -> Result[Percent, string]
+  ensure result match
+    Ok(p) -> p.name == text.trim
+    Err(_) -> true
+  val n = text.trim.toIntOption().okOr("not a number")?
+  Percent.from(n).okOr("not between 0 and 100")
+```
+
+A precondition is the caller's obligation, so it is never a way to report bad input: input from
+outside is checked into a `Result`, and the function that receives the checked value states its
+precondition or takes a [ranged type](#ranged-and-predicate-types) that carries it.
+
+### Declarations without a body
+
+A declaration with no body takes its contract as an indented block that holds **only clauses**. That
+block is not a body, so the declaration keeps its meaning: a function defined by clauses, an
+abstract method or trait member, and a [Sysl binding](#bindings) each carry a contract this way:
+
+```text
+factorial(n: int) -> long
+  require 0 <= n <= 20, "the factorial overflows a long past 20"
+  ensure result >= 1
+factorial(0) = 1
+factorial(n) = n * factorial(n - 1)
+
+trait Queue[T]
+  def size -> int
+  push(x: T)
+    ensure size == old(size) + 1
+  pop() -> T
+    require size > 0, "pop from an empty queue"
+    ensure size == old(size) - 1
+```
+
+A function defined by clauses checks its preconditions before the clauses are matched and its
+postconditions after whichever clause ran.
+
+### The prelude `require`
+
+The prelude's [`require(condition, message)`](/spec/errors/) is a function, and stays one: called
+after a statement, it checks what it is given there. **Written at the head of a body, it is the
+precondition clause**, spelled as a call: `require(n >= 0)` and `require(n >= 0, "negative")` mean
+`require n >= 0` and `require n >= 0, "negative"`, with everything this chapter says of a clause,
+inheritance included, and `avin fmt` writes them in the clause form. There is one precondition in
+the language, not two that differ in where they were written.
+
+### Tail calls
+
+A call is in [tail position](/spec/declarations/#tail-calls) only when nothing is left to do after
+it, and the postconditions of the calling function are something left to do. So **a function with
+an `ensure` clause does not loop its self calls**: each call checks its own postconditions with its
+own parameters and its own `old` values, which a loop would overwrite. `@tailrec` on such a function
+is an error naming the clause. Preconditions do not stop a loop, since they are checked at the start
+of every pass. The usual shape keeps the loop in a local function and the guarantee on the function
+that calls it:
+
+```text
+sumTo(n: long) -> long
+  require n >= 0
+  ensure result == n * (n + 1) / 2
+  @tailrec
+  go(i: long, acc: long) -> long = if i == 0 then acc else go(i - 1, acc + i)
+  go(n, 0)
+```
+
+### Local functions and lambdas
+
+A local function takes a contract as a top-level one does. A lambda takes none: a function value
+with a contract is a local function named and passed.
+
+## What a contract may say
+
+A clause, a type's `where` predicate, an invariant and the operand of `old` are **contract
+expressions**. A contract expression states a fact; it does not do work, so it may not:
+
+- assign (`=`, `+=` and the other compound assignments) or declare a `var`;
+- hold a statement loop (`while`, `for`, `loop`, `do … while`), `return`, `break`, `continue`,
+  `yield`, `defer` or `?`;
+- start a thread, send a message or block (`spawn`, `tell`, `ask`, a channel's operations).
+
+It may read anything in scope, call functions and methods, build values, use `if` and `match` as
+expressions, and pass lambdas (`items.forall(x -> x >= 0)`). A call it makes should depend only on
+its arguments and change nothing; a clause that calls a function with an effect has that effect
+each time the clause is checked, in the order the checks run, and a proof
+([checking and proving](#checking-and-proving)) will not rest on it. A contract expression that traps
+(an index out of range, an overflow) stops the program there, as any expression does.
+
+## Inheritance
+
+A method's contract is part of its type, so a call through a superclass or a trait means what the
+superclass or trait says, whichever implementation runs.
+
+- **Preconditions are inherited and never changed.** An override, a class's method implementing a
+  trait member, and an `impl`'s method take the preconditions of the declaration they implement, and
+  declare none of their own: a stronger one would refuse a call the supertype allows, and the caller
+  wrote its call against the supertype.
+- **Postconditions are inherited and may be added to.** An implementation's own `ensure` clauses are
+  checked after the inherited ones; it may promise more, never less.
+- **A member that implements two declarations takes preconditions from at most one.** Where two
+  traits, or a superclass and a trait, each give the member preconditions, the member is an error
+  naming both: a call through either type would meet the other's.
+- **Invariants accumulate.** A subclass has its superclass's invariants and its own; an
+  implementation of a trait has the trait's.
+
+```text
+abstract class Shape
+  scale(by: real) -> Shape
+    require by > 0.0
+    ensure result.area() >= 0.0
+  area() -> real
+
+class Square(side: real): Shape
+  invariant side >= 0.0
+  override scale(by: real) -> Square
+    ensure result.side == side * by
+    Square(side * by)
+  override area() -> real = side * side
+```
+
+`Square.scale` is checked against `by > 0.0` on entry, and against both postconditions on the way
+out, whether it is called on a `Square` or a `Shape`.
+
+## Ranged and predicate types
+
+A **ranged type** narrows a number type or `char` to an interval, and a **predicate type** narrows any
+type to the values that satisfy a rule:
+
+```text
+type Percent = int within 0 .. 100
+type Slot = i8 within 0 ..< 8
+type Unit = real within 0.0 .. 1.0
+type Lower = char within 'a' .. 'z'
+type Even = int where self % 2 == 0
+type Name = string where !self.isEmpty && self.length <= 64
+type Teen = Percent within 13 .. 19
+type Port = int within 1 .. 65535 where self != 0
+```
+
+- **`type Name = Base within lo .. hi`** admits the values from `lo` to `hi`, both included;
+  `within lo ..< hi` leaves `hi` out. The base is an integer type, `char`, `real`, or another ranged
+  type, whose interval the new one must lie inside. `lo` and `hi` are constants of the base: literals,
+  negation and arithmetic of literals, and the base's `MinValue` and `MaxValue`. An empty interval is
+  an error. `NaN` lies in no interval.
+- **`type Name = Base where predicate`** admits the values for which `predicate`, a contract
+  expression of type `bool`, is true. In it, `self` is the value tested. The base is any type an
+  opaque type's representation may be.
+- Both may be written, `within` first. A value is admitted when it is in the interval and then
+  satisfies the predicate, which is not evaluated for a value outside the interval.
+- A ranged or predicate type takes no type parameters, no annotations and no `derives` clause, and
+  its name follows the rules for a [type alias](/spec/declarations/#type)'s.
+
+### A narrower type of the same values
+
+A ranged or predicate type is a **subtype of its base**: a `Percent` is an `int`, laid out as one,
+and passes wherever an `int` is expected with no conversion. The other way is a check:
+
+- **`Percent(n)`** converts an `int`, trapping where `n` is not admitted, as `i8(300)` traps. A
+  conversion from another type converts to the base first: `Percent(x)` of a `long` is
+  `Percent(int(x))`, each step checked.
+- **A literal is checked where it is written.** `val p: Percent = 40` needs nothing at run time, and
+  `val q: Percent = 140` is an error, as a literal too wide for its type is. A predicate type's
+  literal is checked when the program runs, since its predicate is code.
+- **`Percent.from(n)`** answers `Some(p)` or `None`, and **`Percent.contains(n)`** a `bool`, so a
+  program meeting a value from outside asks without trapping.
+- A value of the base is never taken as the narrower type silently: `val p: Percent = n` with `n` an
+  `int` is an error naming `Percent(n)` and `Percent.from(n)`.
+
+### Arithmetic stays in range
+
+**An operation whose operands are both of one ranged type, or one of them and a literal, yields that
+type, and traps where the result leaves its range**:
+
+```text
+type Percent = int within 0 .. 100
+
+raise(p: Percent, by: Percent) -> Percent = p + by
+
+main()
+  println(raise(40, 50)) // 90
+  println(raise(60, 50)) // avin: trap: 110 is out of range for Percent (0 .. 100) at main.avin:3:45
+```
+
+- The operation is the base's first, with the base's own checks, so an `int` overflow is still an
+  overflow; the range is checked on the base's result. A wrapping or saturating operator (`+%`, `+|`)
+  wraps or saturates within the base and is then checked against the range like any other.
+- An operand of the base type makes the operation the base's: `p + n` with `n` an `int` is an `int`,
+  unchecked, and storing it in a `Percent` needs `Percent(p + n)`.
+- **A compound assignment keeps its target's type**, so `p += n` with `p` a `Percent` var computes
+  `p + n` in the base and checks the sum, whatever type `n` has. It never converts `n` alone, which a
+  negative step would fail.
+- A predicate type has no arithmetic of its own: `e + 2` of an `Even` is an `int`, since nothing
+  about the predicate says the sum satisfies it. Comparison, equality and hashing are the base's for
+  both kinds.
+- A ranged `real` checks every result, `NaN` included, which no range admits.
+
+### Types, patterns and coverage
+
+A ranged or predicate type is a type at run time, as every type is, and a test of it never lies.
+`n is Percent` asks whether `n` is admitted; a type pattern `p: Percent` matches an admitted value and
+binds it as a `Percent`, whatever static type the value matched had:
+
+```text
+type Percent = int within 0 .. 100
+
+describe(n: int) -> string = n match
+  p: Percent -> s"$p%"
+  _ -> "out of range"
+```
+
+- A value boxed as an `Any` or a trait's value remembers its static type: an `Any` holding a
+  `Percent` is matched by `p: Percent` and by `n: int`, and an `Any` holding an `int` is matched by
+  `p: Percent` exactly when the `int` is admitted.
+- **A `match` on a ranged type covers its interval, not its base's.** Literal, range and comparison
+  patterns are checked for coverage against `lo .. hi`, so these arms are complete, and a missing
+  value is named as any missing case is:
+
+  ```text
+  type Grade = int within 0 .. 100
+
+  letter(g: Grade) -> char = g match
+    90 .. 100 -> 'A'
+    80 ..< 90 -> 'B'
+    g >= 60 -> 'C'
+    _ -> 'F'
+
+  pass(g: Grade) -> bool = g match
+    g >= 60 -> true
+    0 .. 50 -> false
+  // error: this `match` does not cover every Grade value, such as `51`
+  ```
+
+- A pattern no admitted value matches is unreachable, and an error: `150 -> …` on a `Grade` says
+  `` this pattern never matches: `150` is not a Grade (0 .. 100) ``.
+- A predicate type adds nothing to coverage: a `match` on an `Even` is checked as one on an `int`,
+  since what a predicate admits is not known to the checker.
+
+### Generics, collections and unions
+
+- A ranged or predicate type is a type argument like any other: a `Vector[Percent]` holds `Percent`s,
+  laid out as `int`s, and a `Vector[Percent]` is a `Vector[int]` where `Vector`'s parameter is
+  covariant. Adding an `int` to a `Buffer[Percent]` needs `Percent(n)`, as storing it anywhere does.
+- A generic function is compiled for each instance, so at `T` = `Percent` its arithmetic on `T` is
+  `Percent`'s and is checked.
+- **It conforms to every trait its base conforms to, through the base's impls**, and takes no trait
+  impl of its own, since a value tested as its base must behave as its base. A trait member that
+  answers `Self` answers the base's value, which is checked against the narrower type on the way out:
+  `Month.default()` with `type Month = int within 1 .. 12` traps, since `int`'s default is `0`. An
+  `impl` that adds methods, with no trait, is allowed.
+- In a union, a ranged or predicate type is absorbed by its base as any subtype is: `Percent | int`
+  is `int`, an error naming the type to write; `Percent | string` keeps both.
+- A [refined variant](/spec/refined-variants/)'s result does not name a ranged or predicate type
+  (`Small -> Expr[Percent]` is refused): what such a type admits is a property of a value, which a
+  match arm cannot learn from a variant. Its fields may be of one.
+
+## Distinct types
+
+**`distinct type Name = Base`** makes a new type with the base's layout and the base's behaviour,
+which never mixes with the base or with another distinct type of it:
+
+```text
+distinct type Meters = real
+distinct type Seconds = real
+distinct type Celsius = real within -273.15 .. 1.0e7
+distinct type OrderId = long
+
+speed(d: Meters, t: Seconds) -> real = d.repr / t.repr
+
+main()
+  val run = Meters(4200.0) + Meters(800.0)
+  println(run) // 5000.0
+  println(speed(run, Seconds(1500.0))) // 3.3333333333333335
+  println(speed(Seconds(1500.0), run))
+  // error: expected Meters for `d`, the first argument of `speed`, found Seconds
+```
+
+- **It is a type apart.** A `Meters` is not a `real` and a `real` is not a `Meters`; neither converts
+  implicitly, in either direction, anywhere.
+- **Its representation is public.** `Meters(r)` makes one from a `real`, and `m.repr` is the `real`
+  inside, in every module.
+- **It keeps its base's traits**: equality, hashing, ordering, `Display` and `Debug` are the base's, so
+  a `Meters` prints as its number and is a key of a `Map`. A trait member answering `Self` answers a
+  `Meters`.
+- **A number base keeps its arithmetic among values of the type**: `Meters + Meters` is a `Meters`, and
+  a literal takes the type (`run * 2.0`). An operand of another type is an error naming `.repr` and
+  the conversion: a scale factor read at run time is applied as `Meters(m.repr * factor)`.
+- **It may carry `within` and `where`**, checked by `Meters(r)` and by every result of its arithmetic,
+  as a ranged type's are.
+- Its other methods are the ones its impls give it. An impl adding methods may be written in any
+  module; an impl of a trait the base does not have is written in the type's module.
+- It takes type parameters as an opaque type does, which tell values apart by type alone
+  (`distinct type Id[T] = long`), and no `derives` clause: what it has, it has from its base.
+- A value boxed as an `Any` names the distinct type, never the base, so a type pattern for the base
+  does not match it.
+- `distinct` declares a distinct type only before `type` and a name; anywhere else it is an ordinary
+  name.
+
+### Distinct and opaque
+
+An [opaque type](/spec/declarations/#opaque-types) is the distinct type whose representation only its
+module sees. The two differ in what they share:
+
+| | `distinct type` | `opaque type` |
+|---|---|---|
+| Layout | the base's | the representation's |
+| Mixes with the base | never | never |
+| `Name(r)` and `x.repr` | in every module | in the declaring module only |
+| The base's traits | kept | none; its impls give it its traits |
+| The base's arithmetic | kept, among values of the type | none |
+| `within` and `where` | allowed | allowed |
+
+An opaque type may carry `within` and `where` too, and then **`Name(r)` checks them** in the module
+that declares it: `opaque type Port = int within 1 .. 65535` makes `Port(0)` trap there, so a module
+that hands out `Port`s cannot hand out a bad one by mistake. Nothing else about an opaque type
+changes.
+
+## Invariants
+
+An **invariant** states what is true of every value of a type whenever code outside the type can see
+it. It is written as `invariant condition` or `invariant condition, message` among the members of a
+data type, a class or an actor, and reads the fields by their bare names and the value as `self`.
+
+### On data types
+
+A data value never changes, so its invariant is checked **each time a value is made**: by its
+constructor, by [`with`](/spec/declarations/#changing-fields-with), and by a derive template's
+[`build`](#display-and-derivation). An invariant is written under the single-line form, under the
+variant it governs, or among the variants for the whole type:
+
+```text
+data Span(lo: int, hi: int)
+  invariant lo <= hi
+
+data Shape
+  Circle(radius: real)
+    invariant radius >= 0.0
+  Rect(width: real, height: real)
+    invariant width >= 0.0 && height >= 0.0, "a rectangle has no negative side"
+  invariant self.area() < 1.0e12
+
+impl Shape
+  area() -> real = self match
+    Circle(r) -> r * r * 3.14159
+    Rect(w, h) -> w * h
+```
+
+- Under the single-line form the indented block holds only invariants; it declares no variant.
+- A variant's invariant reads that variant's fields. One written among the variants holds for every
+  variant and reads only `self`.
+- A variant with no fields takes no invariant, which would always hold or never.
+- Matching never makes a value, so a pattern checks nothing.
+
+### On classes
+
+A class's invariant holds **whenever no method of the object is running on it**:
+
+```text
+class Account(owner: string, private var balance: long, private var limit: long)
+  invariant balance >= -limit, s"$owner is over the limit"
+
+  withdraw(amount: long)
+    require amount > 0
+    balance -= amount
+
+  lower(by: long)
+    limit -= by
+```
+
+It is checked:
+
+1. **when construction finishes**, at the end of the most derived class's body, with every
+   inherited invariant, so a superclass's invariant may read a field only a subclass's body sets;
+2. **when a call of a public method made from outside the object returns**, on every way out,
+   after the method's own postconditions;
+3. **after an assignment to a field made from outside the object**, `acct.limit = 0` from any code
+   of the module.
+
+A call is **from outside** unless its receiver is `self`, written or implicit, in a method or the
+body of the same class. So a method may pass through states that break the invariant, and call its
+own methods, public ones included, while it does: nothing is checked until the outermost call returns.
+A private method is never a boundary: it runs only on behalf of the module, which may be in the middle
+of an update.
+
+The boundary is the receiver as written, not the object at run time. A method that calls a public
+method of another object, which calls back into the first object through a reference, has made a call
+from outside: that call's return checks the invariant, and traps if the first object is part-way
+through an update. A callback that sees a half-done update is a bug the trap names.
+
+Calls made while an invariant is being checked are not checked themselves, so an invariant may call
+the object's own methods: `invariant items.length <= capacity()`.
+
+### On actors
+
+An actor's invariant is checked when the actor has started and **after every message it handles**,
+which is the only way its state changes. A failure is a trap in the actor and is
+[supervised](/spec/actors/#supervision) as any trap is:
+
+```text
+actor Counter(start: int) receives CounterMsg
+  var count = start
+  invariant count >= 0
+
+  receive
+    Increment(by) -> count += by
+    Get(replyTo) -> replyTo.tell(count)
+    Reset -> count = 0
+```
+
+```text
+avin: trap in Counter#3: invariant of Counter failed: count >= 0 at counter.avin:3:3, after Increment
+```
+
+A state machine's invariants hold in every state.
+
+### Threads and memory
+
+A check runs on the thread that makes the call it follows and takes no lock: the
+[memory model](/spec/threads/#the-memory-model) decides what it reads, as it decides what the method
+read. An object shared under a `Mutex` has its invariant checked inside the lock when the call is made
+inside it, which is where a shared object's calls belong. A value `old` keeps is reachable until the
+call returns, so the collector keeps it, and a clause allocates only what its own expression does.
+
+## Type attributes
+
+A **discrete** type is one whose values can be counted from the first to the last: an enumeration,
+and a ranged type over an integer type or `char` with at most 2^31 values, distinct or not. Every
+discrete type conforms to the prelude trait `Discrete`:
+
+```text
+trait Discrete
+  static first() -> Self
+  static last() -> Self
+  static values() -> Seq[Self]
+  ordinal() -> int
+  successor() -> Option[Self]
+  predecessor() -> Option[Self]
+  name() -> string
+  static valueOf(name: string) -> Option[Self]
+```
+
+- **`T.first`** and **`T.last`** are the least and greatest values: an enumeration's first and last
+  variant, a ranged type's `lo` and `hi` (the last below `hi` for `..<`).
+- **`T.values`** is every value from `T.first` to `T.last`, in order, as a sequence typed `T`, so
+  `for p in Percent.values` loops over the range with no check in the loop.
+- **`x.ordinal`** is the position from 0: a variant's place in its declaration, a ranged value's
+  distance from `T.first`.
+- **`x.successor()`** and **`x.predecessor()`** are the next and previous values, `None` past either
+  end, since a loop meets the end as a matter of course.
+- **`x.name`** is an enumeration variant's name as declared, and a ranged value's decimal text, or for
+  `char` the character itself. **`T.valueOf(text)`** reads it back, answering `None` for text that
+  names no value, a number outside the range included; it never traps.
+
+`Enumerable`, which an enumeration [derives](/spec/derivation/#enumerations), extends `Discrete`; its
+`values` stays a `Vector[Self]`, a `Seq[Self]` that narrows the result, and its derive
+template gives `first`, `last`, `successor` and `predecessor` beside what it gave before. A ranged
+type conforms to `Discrete` without a `derives` clause, since everything it answers follows from its
+interval; its `values` is computed by index and holds no element in memory.
+
+```text
+type Weekday = int within 1 .. 7
+
+data Suit derives Enumerable
+  Clubs
+  Diamonds
+  Hearts
+  Spades
+
+main()
+  for d in Weekday.values
+    print(s"${d.ordinal}:$d ") // 0:1 1:2 2:3 3:4 4:5 5:6 6:7
+  println()
+  println(Suit.first) // Clubs
+  println(Hearts.successor()) // Some(Spades)
+  println(Spades.successor()) // None
+  println(Weekday.valueOf("8")) // None
+  println(Weekday.last.predecessor()) // Some(6)
+```
+
+A `real` ranged type has `first` and `last` and is not discrete. A predicate type has no attributes:
+what it admits is known only by testing.
+
+## A violation
+
+Every broken contract is a trap, reported in the form every trap takes, `avin: trap: <reason> at
+<file>:<line>:<column>`, with the condition's text when the clause gives no message:
+
+| Broken | Reported |
+|---|---|
+| A precondition | `` avin: trap: requirement failed: n >= 0 at main.avin:2:11, called at main.avin:9:3 `` |
+| …with a message | `` avin: trap: requirement failed: half of a negative number, -3 at main.avin:2:11, called at main.avin:9:3 `` |
+| A postcondition | `` avin: trap: guarantee failed: result * 2 <= n at main.avin:3:10, returning at main.avin:5:3 `` |
+| An invariant | `` avin: trap: invariant of Account failed: ada is over the limit at bank.avin:2:13, after Account.lower at main.avin:14:3 `` |
+| A range | `` avin: trap: 110 is out of range for Percent (0 .. 100) at main.avin:3:45 `` |
+| A predicate | `` avin: trap: 7 is not an Even (self % 2 == 0) at main.avin:6:12 `` |
+
+- **The first place is the clause; the second is where it was broken.** A precondition's second place
+  is the call that broke it, since the caller owes it; a postcondition's is the return taken, so an
+  early `return` is told from falling off the end; an invariant's is the call or assignment that left
+  the object, with the method's name.
+- A precondition of a core library function reports the program's call, as every trap in the library
+  [does](/spec/errors/).
+- A range or predicate trap shows the value when it is a number, a `char` or a `bool`, and says
+  `the value` otherwise, so a trap never prints a string or a structure that may be large or private.
+- A trap runs no deferred statement and no postcondition, and is never a `Result`; it reaches the
+  thread's or actor's supervision as every trap does. A test expects one with
+  `@test(should_trap: "requirement failed")`.
+
+## Display and derivation
+
+- A ranged or predicate value displays as its base, and so does a distinct one: a `Percent` prints
+  `40`, a `Meters` `4200.0`. A derived `Display` or `Debug` of a data type shows such a field as its
+  base would.
+- A derive template's walk sees a field's declared type: a `FieldType` names `Percent`, and a template
+  bounded by a trait reaches the field through its base's impl.
+- **`T.build(b)` checks what it makes.** A field of a ranged, predicate or distinct type is checked as
+  the field is supplied, and the data type's invariants once the value is made. A builder's input
+  comes from outside, so a failure is never a trap: it is reported through the builder's hook
+  `invalid(v: VariantShape, reason: string) -> E`, with the reason the trap would have given, and
+  `build` answers `Err`. A JSON object with `"percent": 140` decodes to an error naming the field.
+
+## Bindings
+
+A [Sysl binding](/spec/sysl-bindings/) takes a contract as any bodiless declaration does, and its
+clauses are checked around the call into Sysl: the preconditions before it, the postconditions after
+the result has crossed back:
+
+```text
+@sysl("sysl.text.repeat")
+repeat(s: string, times: int) -> string
+  require times >= 0
+  ensure result.byteLength == s.byteLength * times
+```
+
+A parameter of a ranged, predicate or distinct type crosses as its base, already admitted. A result of
+one is checked as it crosses back, and traps as an out-of-range integer result does, naming the
+binding. The same holds of a [C binding](/spec/c-bindings/).
+
+## Cost
+
+A contract costs what it says, where it says it, and nothing elsewhere:
+
+| Form | Cost |
+|---|---|
+| `require` | the condition and one branch, per clause, on entry |
+| `ensure` | the condition and one branch, per clause, on every way out |
+| `old(e)` | evaluating `e` on entry, and a slot that holds it until the return |
+| A class invariant | a call of the type's check after each call from outside, and after each assignment from outside |
+| A data invariant | a call of the check each time a value is made |
+| An actor invariant | a call of the check after each message |
+| `within` | one or two comparisons where a value enters the type: a conversion, an arithmetic result, a value crossing back from a binding; one where a bound is the base's own limit |
+| `where` | a call of the predicate at the same places |
+| A ranged, predicate or distinct value at rest | nothing: it is laid out as its base, in a field, a collection or a register |
+
+**No check is ever removed silently.** The compiler leaves a check out only where it has shown that
+the check cannot fail: a literal in range, `p + 0`, a value of `T.values` in a loop, a `Percent` passed
+to a `Percent` parameter, a precondition implied by a test the caller just made. Removing such a check
+changes nothing a program can observe. There is no switch that turns checking off: a program means
+the same in every build, at `-O0` and `-O2`, in a test and in a release.
+
+## Checking and proving
+
+The clauses of this chapter are also **what a proof proves**. Proving a program shows, before it
+runs, that a clause holds on every run, and it reads the same clauses with the same meaning, so
+nothing on this page changes when a program starts being proved:
+
+- a `require` is what each call must establish, and what the function's body may assume;
+- an `ensure` is what the body must establish on every way out, and what a caller may assume after
+  the call;
+- an invariant is what each constructor and each boundary call must re-establish, and what every
+  method may assume on entry;
+- a `within` or `where` is what each conversion, each arithmetic result and each binding's result
+  must establish, and what every reader of the type may assume, so a proof sees that `p * 2` of a
+  `Percent` below 50 cannot leave its range;
+- the coverage of a `match` on a ranged type is already decided by the checker, and a proof uses it.
+
+A check a proof has discharged cannot fail, so the optimizer may leave it out, as it leaves out any
+check it has shown cannot fail. A clause is a proof's material only if its meaning is its value:
+that is why a [contract expression](#what-a-contract-may-say) neither assigns nor loops nor waits, and
+why a call it makes should change nothing. The forms a proof adds, quantifiers in a clause, loop
+invariants and variants, a recursive function's variant, functions declared pure, what a call may read
+and write, and values that exist only for the proof, extend this chapter without changing it.
+
+## Diagnostics
+
+| Mistake | Diagnostic |
+|---|---|
+| A clause after a statement | `` a `require` clause stands at the head of the body, before any statement; to check here, call `require(…)` `` |
+| `ensure` with no body to return from, in a class body | `` a class body takes no `ensure`: write an `invariant` for what construction guarantees `` |
+| `result` outside an `ensure` | `` `result` names the returned value only in an `ensure` clause `` |
+| A parameter named `result` beside an `ensure` | `` the parameter `result` would be hidden by the `ensure` clauses of `f`; rename it `` |
+| `old` holding `result` or `old` | `` `old(…)` is evaluated on entry, before `result` exists `` |
+| `old` of a mutable value | warning: `` `old(items)` keeps the same Buffer, not its contents; keep a value instead, such as `old(items.length)` or `old(items.toVector)` `` |
+| A statement in a contract expression | `` a contract states a fact and changes nothing: an assignment cannot stand in a `require` clause `` (and so on for each form refused) |
+| A condition that is not a `bool` | `` expected bool for the condition of this `ensure` clause, found int `` |
+| A precondition on an override | `` an override takes the preconditions of the member it overrides, `Shape.scale`, and declares none `` |
+| Preconditions from two declarations | `` `push` takes preconditions from both `Stack` and `Queue`; a member takes them from one declaration at most `` |
+| `@tailrec` beside `ensure` | `` `sumTo` cannot be `@tailrec`: its `ensure` clause on line 3 is checked after each call returns; move the loop into a local function `` |
+| A literal out of range | `` `140` is not a Percent (0 .. 100) `` |
+| A base value where the narrower type is expected | `` expected Percent, found int: write `Percent(n)`, which traps outside 0 .. 100, or `Percent.from(n)`, which answers an Option `` |
+| An empty interval | `` `within 10 .. 1` admits no value `` |
+| An interval outside its base's | `` `Teen` must lie within Percent (0 .. 100), and `within 13 .. 190` does not `` |
+| A bound that is not a constant | `` a bound of `within` is a constant of `int`: a literal, its negation or arithmetic, or `int.MinValue` and `int.MaxValue` `` |
+| `within` on a base with no order of its own | `` `within` narrows an integer type, `char` or `real`; narrow a `string` with `where` `` |
+| A pattern outside the interval | `` this pattern never matches: `150` is not a Grade (0 .. 100) `` |
+| A missing case | the usual message, naming an admitted value: `` this `match` does not cover every Grade value, such as `51` `` |
+| A trait impl for a ranged or predicate type | `` `Percent` is an `int` and has `int`'s traits; a type with traits of its own is a `distinct type` `` |
+| A distinct type mixed with its base | `` `+` needs two Meters, not Meters and real; write `Meters(x)`, or `m.repr` for the real `` |
+| An invariant on a variant with no fields | `` `Empty` has no fields, so an invariant on it says nothing `` |
+| A lambda with a contract | `` a lambda takes no contract: declare a local function and pass it `` |

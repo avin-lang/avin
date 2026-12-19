@@ -45,6 +45,7 @@ values. The [design choices chapter](/spec/design/) lists each choice and what i
 | [Threads](/spec/threads/) | Starting and joining, sharing, synchronization, the memory model |
 | [Actors and state machines](/spec/actors/) | `actor` and `machine` declarations, typed messages and `Sendable`, `tell` and `ask`, supervision, lifecycle, scheduling, states and transitions |
 | [Errors](/spec/errors/) | `Result`, `Option`, `?`, traps |
+| [Contracts](/spec/contracts/) | `require` and `ensure` with `result` and `old`, ranged and predicate types (`within`, `where`), `distinct type`, invariants on data types, classes and actors, the `Discrete` attributes, what a violation reports and what checking costs |
 | [Collections](/spec/collections/) | The Iterable hierarchy, arrays, literals, ranges, `for` |
 | [Sysl bindings](/spec/sysl-bindings/) | Calling Sysl from Avin |
 | [C bindings](/spec/c-bindings/) | Calling C libraries directly: prototypes checked against headers, handles, buffers, callbacks |
