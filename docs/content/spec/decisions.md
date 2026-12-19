@@ -16270,6 +16270,46 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-19 (branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
+  **a distinct type's base is a built-in value type (a number, `string`, `char`, `bool`, `byte`) or
+  another distinct type of one; a data type, class, collection, tuple or union is refused, pointing at
+  `opaque type`.** WHY: "keeps its base's traits" is then the built-in types' impls, which a distinct
+  value laid out as its base can call as they are; every example and use the chapter names is a
+  number or an identifier. ALTERNATIVES: any base (a distinct `Vector[int]` would need its object's
+  method table shared under a second type, boxing rules for a reference that names another type, and
+  the arithmetic question has no answer there); opaque types already give a type apart over those.
+- Proposed 2026-12-19 (branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
+  **a distinct type keeps every trait of its base except those whose members would do arithmetic its
+  table refuses: `Mul`, `Div`, `Numeric` and `Integer` of a number (`multiply(Self) -> Self` is
+  `Meters * Meters`), and `Add`, `Sub`, `Rem`, `Neg`, `Semigroup`, `Monoid` of any other base.** WHY:
+  generic code must not do what the operators refuse; `Add`, `Sub`, `Rem` and `Neg` agree with the
+  table, so `total[T: Add]` sums `Meters`. ALTERNATIVES: every base trait (generic code multiplies
+  two `Meters`); only the five the chapter lists (loses codecs, `Add` and the library's other traits
+  for no reason).
+- Proposed 2026-12-19 (branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
+  **a distinct type over another distinct type keeps the arithmetic of the number at the root, which
+  is its scale factor and its ratio's type.** WHY: a `Meters` as the factor of a `Km` names no
+  operation a unit admits. ALTERNATIVES: the immediate base as the factor; refusing a distinct type
+  over a distinct type.
+- Proposed 2026-12-19 (branch `distinct-types`; [operators](/spec/operators-and-control-flow/#operator-methods)):
+  **the built-in table of a distinct number "answers" `+`, `-` and `%` for an operand of the type,
+  `*` for the base, and `/` for the type and the base; an operator method for exactly those operands
+  is an error, and any other operand, the type itself under `*` included, takes one** (`*(other:
+  Meters) -> SquareMeters`, which the `Meters * Meters` diagnostic suggests). A distinct type of no
+  number has no table, so every binary operator method is open to it. A prefix operator method on a
+  distinct type stays refused. WHY: the table's refusals are the gaps a program fills with derived
+  units; its answers never change. ALTERNATIVES: counting refused mixes as answered (then the
+  diagnostic's own advice for `*` would be an error).
+- Proposed 2026-12-19 (branch `distinct-types`; [strings](/spec/strings-and-formatting/)):
+  **a format specifier applies to a distinct value as to its base** (`f"${run}%.2f"`). WHY: it displays
+  as its base. ALTERNATIVES: `%s` only (a number written through `Display` alone).
+- Proposed 2026-12-19 (branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
+  **a distinct type's name is a type's alone, as an opaque type's is: `Meters(r)` makes one, but
+  `Meters.zero()` and a pattern `Meters(r)` are refused**; a static trait member is reached through a
+  bound (`T.zero()`). WHY: one rule for both kinds of type apart. ALTERNATIVES: the name as a value
+  for static members and a pattern taking the base apart (both need the name in value and pattern
+  position, which opaque types refuse; worth doing for both together).
+
 - Settled on the user's delegation 2026-12-18 (branch `interp-warning`; [strings](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of)).
   **A plain literal (`"…"`, `"""…"""`) holding what an `s` literal would read as a hole is a
   compiler warning** where **every name the hole reads is in scope**, once per literal at the first

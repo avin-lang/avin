@@ -413,7 +413,7 @@ describe(n: int) -> string = n match
 **`distinct type Name = Base`** makes a new type with the base's layout and the base's behaviour,
 which never mixes with the base or with another distinct type of it:
 
-```text
+```avin run
 distinct type Meters = real
 distinct type Seconds = real
 distinct type OrderId = long
@@ -422,21 +422,36 @@ speed(d: Meters, t: Seconds) -> real = d.repr / t.repr
 
 main()
   val run = Meters(4200.0) + Meters(800.0)
-  println(run) // 5000.0
-  println(run * 2.0) // 10000.0
-  println(run / Meters(2000.0)) // 2.5
-  println(speed(run, Seconds(1500.0))) // 3.3333333333333335
-  println(speed(Seconds(1500.0), run))
-  // error: expected Meters for `d`, the first argument of `speed`, found Seconds
+  println(run)
+  println(run * 2.0)
+  println(run / Meters(2000.0))
+  println(speed(run, Seconds(1500.0)))
+  println(OrderId(41) + 1)
 ```
+
+```text output
+5000
+10000
+2.5
+3.3333333333333335
+42
+```
+
+`speed(Seconds(1500.0), run)` is refused: ``expected Meters for `d`, the first argument of `speed`,
+found Seconds``.
 
 - **It is a type apart.** A `Meters` is not a `real` and a `real` is not a `Meters`; neither converts
   implicitly, in either direction, anywhere.
 - **Its representation is public.** `Meters(r)` makes one from a `real`, and `m.repr` is the `real`
   inside, in every module.
+- **Its base is a built-in value type**: a number, `string`, `char`, `bool` or `byte`, or another
+  distinct type of one, whose number is then its scale factor. A type apart over a data type, a class
+  or a collection is an [opaque type](/spec/declarations/#opaque-types).
 - **It keeps its base's traits**: equality, hashing, ordering, `Display` and `Debug` are the base's, so
   a `Meters` prints as its number and is a key of a `Map`. A trait member answering `Self` answers a
-  `Meters`.
+  `Meters`, so generic code bounded by `Add` totals `Meters`. The traits whose members would do
+  arithmetic the table below refuses are not kept: `Mul`, `Div` and `Numeric` of a number, and every
+  arithmetic trait (`Add`, `Sub`, `Rem`, `Neg`, `Semigroup`, `Monoid`) of any other base.
 - **A number base keeps the arithmetic that keeps the quantity**, and nothing that would change it
   silently:
 
@@ -456,7 +471,7 @@ main()
   declare [operator methods](/spec/operators-and-control-flow/#operator-methods) whose operand is of
   any other type the program declares, another distinct type included, yielding what the impl says:
 
-  ```text
+  ```avin
   distinct type MetersPerSecond = real
 
   impl Meters
@@ -702,7 +717,8 @@ Every broken contract is a trap, reported in the form every trap takes, `avin: t
 ## Display and derivation
 
 - A ranged or predicate value displays as its base, and so does a distinct one: a `Percent` prints
-  `40`, a `Meters` `4200.0`. A derived `Display` or `Debug` of a data type shows such a field as its
+  `40`, a `Meters` `4200`, and a format specifier applies to it as to its base (`f"${run}%.2f"` is
+  `4200.00`). A derived `Display` or `Debug` of a data type shows such a field as its
   base would.
 - A derive template's walk sees a field's declared type: a `FieldType` names `Percent`, and a template
   bounded by a trait reaches the field through its base's impl.
