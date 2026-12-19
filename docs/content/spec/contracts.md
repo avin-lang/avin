@@ -399,7 +399,7 @@ describe(n: int) -> string = n match
 - **It conforms to every trait its base conforms to, through the base's impls**, and takes no trait
   impl of its own, since a value tested as its base must behave as its base. A trait member that
   answers `Self` answers the base's value, which is checked against the narrower type on the way out:
-  `Month.default()` with `type Month = int within 1..12` traps, since `int`'s default is `0`. An
+  `Month.zero()` with `type Month = int within 1..12` traps, since `int`'s zero is `0`. An
   `impl` that adds methods, with no trait, is allowed; it adds no [operator
   method](/spec/operators-and-control-flow/#operator-methods), since the operators are the root's.
 - In a union, a ranged or predicate type is absorbed by its base as any subtype is: `Percent | int`

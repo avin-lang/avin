@@ -16307,12 +16307,47 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   WHY: the chapter says the predicate is code. ALTERNATIVES: evaluating the predicate at compile time
   (needs an evaluator).
 - Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
-  **a ranged or predicate type conforms to its root's traits through the root's method table, except
-  the traits with a member answering `Self` (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Numeric`,
-  `Integer`, `FromInteger`, `FromDecimal`, `Semigroup`, `Monoid`, `Missable`, `Default`,
-  `Enumerable`), until such a member's answer is checked on the way out.** WHY: an unchecked `Self`
-  answer would put an inadmissible value in the type. ALTERNATIVES: every trait with the check made
-  in a per-type wrapper method (what the chapter asks; still to build).
+  **a ranged or predicate type conforms to every trait of its root through the root's method table;
+  a member answering `Self` answers the root's value, which goes through the type's entry, a private
+  function `Name.entry(self: root) -> Name` of the declaring module whose body is `Name(self)`.**
+  Lowering sends through it every call of a trait member answering `Self`, and every arithmetic
+  operation, whose type in a generic instance is the ranged type; the checker sends `Name.member()`,
+  a static member reached from the root (`Month.zero()`), through the same conversion at the call. A
+  trap from the entry names the type's declaration as its place, a trap at the call names the call.
+  WHY: one function per type, written as the program would write it, checks every way out with no
+  copy of the root's impls. ALTERNATIVES: a wrapper method per type and trait member (a second table
+  per type, the same check in each); leaving the traits out (what the branch did first; `sum[T: Add]`
+  at `Percent` was refused). Only a member whose result is `Self` itself is checked: `Option[Self]`
+  and `Vector[Self]` answers (`Missable.whenMissing`, `Enumerable.values`) are no root's members today.
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+  **a static member called on a ranged or predicate type is its root's where an impl of the type gives
+  it none of the name; an answer of the root's type enters the type and is checked at the call**, so
+  `Percent.zero()` is a `Percent` and `Month.zero()` traps. The chapter's example said
+  `Month.default()`, and the core library has no `Default` trait, so the example is now `Month.zero()`
+  (`Add`'s). WHY: it is the trait-member rule written where the receiver is a type. ALTERNATIVES:
+  answering the root (`Month.zero()` an `int`; a call on the type answering another type).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+  **in a union, a distinct, ranged or predicate type is a member as written, not an alias's
+  expansion**: `Percent | int` and `Small | Percent` are refused naming the type to write, and the
+  absorption test lets a ranged type convert to every type down its chain. WHY: the chapter's rule;
+  the check had skipped every alias name, these included. ALTERNATIVES: none weighed.
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
+  **a type pattern for a ranged or predicate type is a test of its root followed by the admission
+  test, binding the value as the type (`PAdmits`)**; an `Any` boxes the root, so an `Any` holding a
+  `Percent` and one holding an admitted `int` are told apart by nothing. WHY: observationally the
+  chapter's rule, with no second box descriptor per type. ALTERNATIVES: a descriptor per ranged type
+  (every box of a `Percent` would carry it, and `n: int` would need a second test).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
+  **a comparison pattern on a ranged scrutinee binds its name as the ranged type**, and a pattern no
+  admitted value matches is refused as `` this pattern never matches: `150` is not a Grade (0..100) ``
+  for a literal and `` … no Grade (0..100) value matches `101..200` `` for a range or a comparison.
+  WHY: the bound value was already admitted; the wording names the interval the pattern misses.
+  ALTERNATIVES: binding the root (losing the type for nothing).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+  **a member is looked up down a receiver's chain of bases: the first type an `impl` gives the member
+  to answers it**, so a `Small` reaches a method `impl Percent` adds, and `int`'s own after both.
+  WHY: a `Small` is a `Percent`. ALTERNATIVES: the root's members only (an `impl` with no trait would
+  add nothing reachable).
 - Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
   **an interval written after the predicate (`where self > 0 within 0..1`, where `0 within 0..1` would
   be an infix call) is refused by the parser, naming the order; an opaque type with `within` or

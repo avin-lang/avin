@@ -534,6 +534,11 @@ struct AliasSymbol
     /** A predicate type's predicate as a private function of its declaring module, taking the
      * value tested, `self`, as the base, and answering whether it is admitted. */
     predicate: Option[usize]
+    /** A ranged or predicate type's entry, `Name.entry`: a private function of its declaring module
+     * taking a value of its root, `self`, and answering it as the type, checked as it enters. A trait
+     * member the type has from its root and answering `Self` answers the root's value, which goes
+     * through it on the way out. */
+    entry: Option[usize]
 
 /** A ranged type's interval: its bounds as constants of its ordered root, an integer's or a `char`'s
  * by value (`high` already one less for `lo..<hi`) and a `real`'s as reals, and the interval as
@@ -1630,12 +1635,14 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     val views = solved_views(c.vars, c.views)
     val type_tests = solved_views(c.vars, c.type_tests)
     var opaques: Buf[string] = buf()
+    var narrow_entries: Buf[Option[usize]] = buf()
     for a in c.aliases
         opaques.push(qualified(a.module_name, a.decl.name))
+        narrow_entries.push(a.entry)
     var sites: Buf[RefineSite] = buf()
     for s in c.sites
         sites.push(RefineSite(s.matched, s.data, s.variant))
-    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, entry_answer, init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.static_impl_trait)), references, overrides, completions)
+    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, entry_answer, init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.static_impl_trait, narrow_entries)), references, overrides, completions)
 
 /** Each view with its unknowns solved, each distinct one once. */
 private solved_views(vars: Buf[Option[&Type]], views: Buf[TypeView]) -> Buf[TypeView]
@@ -2208,7 +2215,7 @@ private declare_aliases(c: *Checker, unit: usize)
                     if d.type_params[k].name == tp.name then c.note(unit, tp.span, s"the type parameter `${tp.name}` is declared more than once")
             if file.private_items[i] then c.private_names.put(key, true)
             c.alias_names.put(key, c.aliases.len())
-            c.aliases.push(AliasSymbol(unit, file.module_name, d, ErrorType, 0, None, None))
+            c.aliases.push(AliasSymbol(unit, file.module_name, d, ErrorType, 0, None, None, None))
 
 // Every alias's expansion, resolved once every alias is named, so one alias may name another
 // declared after it; naming itself, directly or through others, is reported where it does.
@@ -7298,8 +7305,8 @@ private declare_distinct_conformances(c: *Checker)
             c.builtins.push(BuiltinConformance(own, family_view(b.ty, b.trait_type, root), a.unit, a.decl.span, buf(), 0, buf()))
 
 // Each ranged or predicate type conforms to the traits of its root, through the root's impls, since a
-// value tested as its root behaves as its root. A trait with a member answering `Self` is left out: its
-// answer would enter the narrower type unchecked.
+// value tested as its root behaves as its root. A member answering `Self` answers the root's value,
+// which lowering checks on the way out through the type's entry.
 private declare_narrow_conformances(c: *Checker)
     val given = c.builtins.len()
     for id in 0..<c.aliases.len()
@@ -7310,18 +7317,7 @@ private declare_narrow_conformances(c: *Checker)
         for i in 0..<given
             val b = c.builtins[i]
             if !builtin_covers(b.ty, root) then continue
-            if answers_self(c, b.trait_type) then continue
             c.builtins.push(BuiltinConformance(own, family_view(b.ty, b.trait_type, root), a.unit, a.decl.span, buf(), 0, buf()))
-
-/** Whether core trait `t` has a member answering a value of the conforming type, which a ranged or
- * predicate type would have to check on the way out. */
-private answers_self(c: *Checker, t: &Type) -> bool
-    val k = *t match
-        Class(k, _, _) -> k
-        _ -> return false
-    if c.classes[k].module_name != CoreModule then return false
-    val name = c.classes[k].name
-    name == "Add" || name == "Sub" || name == "Mul" || name == "Div" || name == "Rem" || name == "Neg" || name == "Numeric" || name == "Integer" || name == "FromInteger" || name == "FromDecimal" || name == "Semigroup" || name == "Monoid" || name == "Missable" || name == "Default" || name == "Enumerable"
 
 /** Whether a distinct type of a number (`number`) or of another base keeps its base's conformance to
  * trait `t`. */
@@ -15421,7 +15417,7 @@ private narrow_shown(c: *Checker, id: usize) -> string
         None -> a.decl.name
 
 /** Why ranged or predicate type `id`, `t`, takes no operator method: its operators are its root's. */
-private narrow_operator_refusal(c: *Checker, id: usize, t: &Type) -> string = s"`${c.aliases[id].decl.name}`'s operators are ${type_name(narrow_root(c, t))}'s; an operator method belongs on a `distinct type`"
+private narrow_operator_refusal(c: *Checker, id: usize, t: &Type) -> string = s"`${c.aliases[id].decl.name}`'s operators are `${type_name(narrow_root(c, t))}`'s; an operator method belongs on a `distinct type`"
 
 /** What coverage reads of the program's types: the data types, and what each ranged or predicate
  * type admits of its base. */
@@ -15520,7 +15516,9 @@ private narrowing_declared(c: *Checker, id: usize, base: &Type) -> bool
     if a.decl.predicate is Some(rule) then c.aliases[id].predicate = Some(predicate_function(c, id, base, rule))
     val range = a.decl.within match
         Some(r) -> r
-        None -> return true
+        None ->
+            c.aliases[id].entry = Some(entry_function(c, id, base))
+            return true
     val (lower, upper, inclusive) = range.kind match
         Range(lo, hi, inc) -> (lo, hi, inc)
         _ -> return false
@@ -15562,6 +15560,7 @@ private narrowing_declared(c: *Checker, id: usize, base: &Type) -> bool
         c.note(a.unit, range.span, s"`$name` must lie within $enclosing, and `within $written` does not")
         return false
     c.aliases[id].interval = Some(Interval(lo.0, high, lo.1, hi.1, !inclusive && real_root, real_root, written))
+    c.aliases[id].entry = Some(entry_function(c, id, base))
     true
 
 /** The predicate `rule` of predicate type `id` over `base` as a private function of the type's module,
@@ -15578,6 +15577,28 @@ private predicate_function(c: *Checker, id: usize, base: &Type, rule: &Expr) -> 
     defaults.push(None)
     val f = c.symbols.len()
     c.symbols.push(FunctionSymbol(a.unit, a.module_name, a.decl.name + ".where", decl, params, names, Some(Bool), None, None, buf(), buf(), buf(), false, false, false, defaults, None, f, buf(), None, false, false, "", None, false))
+    c.states.push(0)
+    c.bodies.push(None)
+    c.locals.push(buf())
+    f
+
+/** Ranged or predicate type `id`'s entry over `base`, `Name.entry(self: root) -> Name`, a private
+ * function of the type's module whose body is the conversion `Name(self)`. */
+private entry_function(c: *Checker, id: usize, base: &Type) -> usize
+    val a = c.aliases[id]
+    val at = a.decl.name_span
+    var args: Buf[Argument] = buf()
+    args.push(Argument(at, None, Expr(at, Name("self")), false))
+    val body = Expr(at, Call(Expr(at, Name(a.decl.name)), args))
+    val decl = Function(buf(), at, at, a.decl.name, buf(), buf(), None, Some(body), buf(), false)
+    var params: Buf[&Type] = buf()
+    params.push(narrow_root(c, base))
+    var names: Buf[string] = buf()
+    names.push("self")
+    var defaults: Buf[Option[usize]] = buf()
+    defaults.push(None)
+    val f = c.symbols.len()
+    c.symbols.push(FunctionSymbol(a.unit, a.module_name, a.decl.name + ".entry", decl, params, names, Some(opaque_at(c, id, buf())), None, None, buf(), buf(), buf(), false, false, false, defaults, None, f, buf(), None, false, false, "", None, false))
     c.states.push(0)
     c.bodies.push(None)
     c.locals.push(buf())
@@ -16502,17 +16523,24 @@ private collect_union(c: *Checker, unit: usize, members: Buf[&TypeExpr], written
             written.push(ty)
             spans.push(m.span)
 
-// Whether a written type is a name of a type alias.
+// Whether a written type is a name of a type alias, which names its expansion: a distinct, ranged or
+// predicate type is a type of its own, and is not one.
 private names_alias(c: *Checker, unit: usize, t: &TypeExpr) -> bool = t.kind match
-    Named(path, _) -> c.alias_names.get(resolve_name(c, unit, path)) is Some(_)
+    Named(path, _) -> c.alias_names.get(resolve_name(c, unit, path)) match
+        Some(id) -> !c.aliases[id].decl.distinct && !narrows(c.aliases[id].decl)
+        None -> false
     _ -> false
 
 /** Whether a value of member `m` converts to member `other` of the same union, so that a union
- * holding both is `other`: by subtyping, or by boxing into a trait `m` conforms to. */
+ * holding both is `other`: by subtyping, by boxing into a trait `m` conforms to, or as a ranged or
+ * predicate type converts to every type its base converts to. */
 private member_converts(c: *Checker, m: &Type, other: &Type) -> bool
     if *m is Var(_) || *other is Var(_) || *m is ErrorType || *other is ErrorType then return false
     if *other is AnyType then return true
-    fits(c, m, other) || boxes_to(c, m, other)
+    if fits(c, m, other) || boxes_to(c, m, other) then return true
+    narrow_base(c, m) match
+        Some(b) -> member_converts(c, b, other)
+        None -> false
 
 /** `t` with every member that converts to another member absorbed into it. */
 private absorb_members(c: *Checker, t: &Type) -> &Type
@@ -27063,6 +27091,16 @@ private static_call(c: *Checker, at: Span, name_span: Span, target: &Expr, ty: &
         if derived_alias(c, n) && is_shaped_member(name) then return shaped_call(c, at, name_span, name, args, expected)
     val unit = unit_of(c)
     val t = zonk(c, ty)
+    // A ranged or predicate type's static members are its root's, where an impl of its own gives it
+    // none of the name: an answer of the root's type is the root's value, which enters the type and is
+    // checked on the way out, so `Month.zero()` with `Month` within 1..12 traps.
+    if narrow_id(c, t) is Some(_)
+        if !has_static(c, members_of_type(c, t, name))
+            val root = narrow_root(c, t)
+            if has_static(c, members_of_type(c, root, name))
+                val made = static_call(c, at, name_span, target, root, name, args, explicit, None, bare)
+                if same_type(zonk(c, made.ty), root) then return narrowed(c, made, t)
+                return made
     var ms: Buf[usize] = buf()
     var reported = *t is ErrorType
     *t match
@@ -27113,6 +27151,12 @@ private static_call(c: *Checker, at: Span, name_span: Span, target: &Expr, ty: &
             check_ignored(c, a.value)
         return TExpr(at, ErrorType, UnitConst)
     call_method(c, at, name_span, TExpr(target.span, t, TypeReceiver), name, statics, args, explicit, expected, false)
+
+/** Whether any of `ms` is a static member. */
+private has_static(c: *Checker, ms: Buf[usize]) -> bool
+    for m in ms
+        if c.symbols[m].static_member then return true
+    false
 
 /** Reports a call of static member `name` on type `t` itself where impls of two traits each give `t`
  * one with the same parameter types: the call names neither trait, so neither is the one meant. A

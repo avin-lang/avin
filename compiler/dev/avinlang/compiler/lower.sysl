@@ -7525,10 +7525,36 @@ private lower_at(l: *Lowering, e: &TExpr, tail: bool) -> Option[Operand]
     val outer = l.here
     l.here = e.span
     if l.locating then mark(l, e.span)
-    val value = lower_kind(l, e, tail)
+    val value = narrow_answer(l, e) match
+        Some(checked) -> lower_kind(l, checked, tail)
+        None -> lower_kind(l, e, tail)
     l.here = outer
     if l.locating then mark(l, outer)
     value
+
+// A call of a trait member answering `Self`, `e`, at a ranged or predicate type, or arithmetic on
+// values of one, which a generic instance at the type has: the member and the operators are its
+// root's, which answer a value of the root, so the operation is done at the root and its answer goes
+// through the type's entry, which checks it on the way out. `None` for any other expression.
+private narrow_answer(l: *Lowering, e: &TExpr) -> Option[&TExpr]
+    val function = e.kind match
+        Call(f, _, _) -> Some(f)
+        Dispatch(f, _, _, _) -> Some(f)
+        BoundCall(f, _, _, _) -> Some(f)
+        Arith(_, _, _, _) -> None
+        Negate(_) -> None
+        _ -> return None
+    if function is Some(f)
+        val callee = l.program.symbols[f]
+        if !is_trait_method(l, callee) || !is_self_type(callee.result.unwrap_or(Unit)) then return None
+    val id = *concrete(l, e.ty) match
+        Opaque(id, _, _, _) -> id
+        _ -> return None
+    if id >= l.program.narrow_entries.len() then return None
+    val entry = l.program.narrow_entries[id]?
+    var args: Buf[&TExpr] = buf()
+    args.push(TExpr(e.span, l.program.symbols[entry].params[0], e.kind))
+    Some(TExpr(e.span, e.ty, Call(entry, args, buf())))
 
 /** Places the code lowering makes from here on at `span`, in a function built with debug
  * information; a span of code the compiler wrote, which is empty, leaves the place as it was. */
