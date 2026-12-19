@@ -27,7 +27,8 @@
 #      against its own before it compiles anything; commit it
 #   3. build the compiler with the `sysl` on PATH, at `-O2` unless `-O<level>` says otherwise
 #   4. stage the prefix: `bin/avin`; `share/avin/library` and `share/avin/runtime`, the sources the
-#      compiler reads; `share/avin/editors`, the TextMate grammars of `.avin` and `.lavin`; and
+#      compiler reads; `share/avin/editors`, the TextMate grammars of `.avin` and `.lavin` and the
+#      VS Code extension `avin-<version>.vsix` (packaged by step 03c); and
 #      `share/avin/lib/<target>/libavinrt-<target>-<key>.a`, the runtime's archive for the machine
 #      the release is built on, built here by the staged compiler
 #      from the staged runtime so that the key is the one an installed compiler computes
@@ -222,6 +223,23 @@ grammar_tests() {
 
 step 03b-grammar grammar_tests
 
+# The VS Code extension, packaged as `avin-<version>.vsix` from the tracked files of the commit being
+# released, in a directory of its own so the checkout gains no `node_modules`. The extension keeps
+# its own version inside the package; only the file is named by Avin's.
+vsix=$out/avin-$version.vsix
+
+package_vsix() {
+    local src=$out/vsix-src
+    rm -rf $src $vsix
+    mkdir -p $src || return 1
+    git -C $repo archive HEAD editors/vscode | tar -x -C $src || return 1
+    (cd $src/editors/vscode && npm ci && npm run package -- --out $vsix) || return 1
+    [[ -f $vsix ]] || { print "packaging wrote no $vsix"; return 1 }
+    unzip -l $vsix
+}
+
+step 03c-vsix package_vsix
+
 # --- 4. the prefix -------------------------------------------------------------------------------
 
 stage=$out/stage
@@ -240,6 +258,7 @@ stage_prefix() {
     done
     cp $repo/editors/vscode/syntaxes/avin.tmLanguage.json $repo/editors/vscode/syntaxes/lavin.tmLanguage.json \
         $stage/share/avin/editors/ || return 1
+    cp $vsix $stage/share/avin/editors/ || return 1
 
     # The runtime's archive, built by the staged compiler from the staged runtime into a cache of its
     # own: the one archive that build makes is the one an installed compiler looks for.
@@ -367,6 +386,16 @@ step 06c-hello hello
 step 06d-bindings bindings
 step 06e-package new_package
 step 06f-lsp lsp
+
+# The extension rode in the tarball: a valid zip holding the extension's manifest.
+vsix_check() {
+    local file=$prefix/share/avin/editors/avin-$version.vsix
+    [[ -f $file ]] || { print "the tarball holds no $file"; return 1 }
+    unzip -tq $file || return 1
+    unzip -p $file extension/package.json | grep -q '"name"' || { print "$file has no extension/package.json"; return 1 }
+}
+
+step 06g-vsix vsix_check
 
 package_summary=$(grep -E '^[0-9]+ passed' $out/package-test.out | tail -1)
 

@@ -30,7 +30,9 @@ Microsoft or the Visual Studio Code project.*
 
 ## Install
 
-The extension is not published to the Marketplace. Build the `.vsix` (see *Development*), then:
+The extension is not published to the Marketplace. Every Avin release carries it as
+`share/avin/editors/avin-<avin version>.vsix` (with Homebrew, under `$(brew --prefix)/share/avin/editors/`),
+or build the `.vsix` yourself (see *Development*), then:
 
 ```
 code --install-extension avin-0.1.1.vsix

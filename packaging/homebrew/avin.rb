@@ -65,6 +65,7 @@ class Avin < Formula
     assert_predicate pkgshare/"library/avin/prelude.avin", :file?
     assert_predicate pkgshare/"runtime", :directory?
     assert_predicate pkgshare/"editors/avin.tmLanguage.json", :file?
+    assert_predicate pkgshare/"editors/avin-#{version}.vsix", :file?
 
     (testpath/"hello.avin").write <<~AVIN
       main()
