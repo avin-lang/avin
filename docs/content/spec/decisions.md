@@ -18577,7 +18577,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   calls are then ordinary calls. WHY: one copy of the checks however many returns there are, and the
   place reported tells an early `return` from the end. ALTERNATIVES: a copy of the checks at each
   way out (code grows with each `return` and `?`).
-- Proposed 2026-12-19 (branch `contracts-inherit`; [contracts](/spec/contracts/#inheritance)):
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-inherit`; [contracts](/spec/contracts/#inheritance)):
   **an inherited clause is checked again in the inheriting method, as written in its own
   declaration**: by the parameter names that declaration gave, in its module's scope, against the
   inheriting method's parameters at the same positions. A clause that does not check there (it
@@ -18588,13 +18588,13 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVES: copy the supertype's typed clause and rename its locals (the clause's lambdas and
   `old` locals belong to another function); check inherited clauses at the call site against the
   static callee (a call through a function value would check nothing).
-- Proposed 2026-12-19 (branch `contracts-inherit`; [contracts](/spec/contracts/#inheritance)):
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-inherit`; [contracts](/spec/contracts/#inheritance)):
   **an override declares no preconditions even where the member it overrides has none**, as the
   chapter says, and the error names that member. WHY: a call written against the supertype assumed
   no precondition, which any `require` on the override would break. ALTERNATIVES: allow
   preconditions on an override of a member with none (a caller through the supertype would meet a
   check it could not see).
-- Proposed 2026-12-19 (branch `contracts-inherit`; [contracts](/spec/contracts/#inheritance)):
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-inherit`; [contracts](/spec/contracts/#inheritance)):
   **a method a type inherits unchanged keeps the contract of its own declaration**, even where it
   also implements a trait member with clauses of its own (a superclass's `pop` that the subclass's
   trait `Queue` requires, with no `override` written): the trait's clauses are not checked on it.
@@ -18603,7 +18603,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   method (safe, but it rejects programs that compile today); check the trait's clauses at calls
   through the trait (a check at the call site that no other contract needs).
   **Review with the user:** whether this case should be an error.
-- Proposed 2026-12-19 (branch `contracts-inherit`; [contracts](/spec/contracts/#bindings)):
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-inherit`; [contracts](/spec/contracts/#bindings)):
   **a binding's postcondition failure is reported returning at the binding's name**, the only
   place a body that is the Sysl or C function has. WHY: a binding has no way out written in Avin.
   ALTERNATIVES: report it at the call (the call kept the precondition's place; the guarantee is the
