@@ -1355,14 +1355,12 @@ them.
 type's maximum. Range **patterns** in `match` arms are a separate feature: a test, not a value.
 
 Spaces around `..` and `..<` are allowed and change nothing: `1 .. 10` is the same range as `1..10`,
-in an expression, a `for` and a pattern alike. The usual style, and what `avin fmt` writes, puts no
-space on either side when both operands are simple: a name, a literal (a negative one too), a call,
-a member, an index or a parenthesized expression (`0..<n`, `-1..1`, `f(x)..xs.length`,
-`(a + 1)..b`). Where either operand is an infix expression, a space goes on both sides, so the
-operator still shows where the operands meet: `0 ..< n - 1`, `i + 1 ..< n`. `by`, a comparison
-and an alternative's `|` bind looser than the range and leave it unspaced (`0..n by 2`,
-`'a'..'z' | 'A'..'Z'`). A sign written after `..<` would run into it as one operator, so `0 ..< -1`
-is spaced; after `..` it is not (`0..-1`).
+in an expression, a `for` and a pattern alike. `avin fmt` always writes ranges unspaced; spaces are allowed and mean the
+same. The operands may be any expression (`0..<n`, `-1..1`, `f(x)..xs.length`, `(a + 1)..b`,
+`0..<n - 1`, `i + 1..<n`): the range binds tighter than `by`, a comparison and an alternative's `|`
+(`0..n by 2`, `'a'..'z' | 'A'..'Z'`) and looser than arithmetic. A sign written after `..<` would
+run into it as one operator, so `fmt` keeps that one spaced (`0 ..< -1`); after `..` it is not
+(`0..-1`).
 
 `a..b by s` is the infix call `(a..b).by(s)`: a negative step counts down, so `10..0 by -2` is 10, 8,
 …, 0, and a step of zero traps. A range is empty when its start already lies past its limit in the
@@ -1443,10 +1441,10 @@ nested form; `return` leaves the function from any depth. Each generator is coun
 iterated as a loop of its own is, so a loop over ranges and arrays allocates nothing.
 
 ```text
-for i in 0..<n, j in i + 1 ..< n if a(i) > a(j) do swaps += 1
+for i in 0..<n, j in i + 1..<n if a(i) > a(j) do swaps += 1
 // runs as
 for i in 0..<n
-  for j in i + 1 ..< n
+  for j in i + 1..<n
     if a(i) > a(j) then swaps += 1
 
 for x in xs if x > 0, y = f(x), z in g(y)
