@@ -16359,7 +16359,33 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   which converts another number to the root first. WHY: they never trap, and converting a `long` that
   does not fit an `int` would. ALTERNATIVES: converting first and answering `None`/`false` for a value
   that does not fit the root (a second meaning for the conversion).
-- Proposed 2026-12-19 (branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-impls`; [contracts](/spec/contracts/#distinct-types)):
+  **a distinct type implements no trait its base has, whether it keeps the trait or leaves it out; an
+  impl of any other trait is written in the distinct type's module, even where the trait's module is
+  another.** WHY: a kept trait is the base's implementation, and a second one would make one
+  conformance two answers; a left-out trait (`Mul` of a number, `Semigroup` of a string) is left out
+  because its members do arithmetic the table refuses, and an impl would let generic code do it all
+  the same. The module rule is the chapter's: the type's module decides what the type is, as an
+  opaque type's does. ALTERNATIVES: allowing an impl of a left-out trait (generic code multiplies two
+  `Meters`); the opaque rule, the type's or the trait's module (a trait's module would give every
+  distinct type of every program a conformance its own module never chose).
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-impls`; [operators](/spec/operators-and-control-flow/#operator-methods)):
+  **a distinct type's operator methods are the ones its table does not answer, judged by one rule for
+  every operator, in an impl of a trait too.** Prefix: a number's `-` and `+` and an integer's `~` are
+  the table's, so a method of one is an error; `!`, `~` of a non-integer and `-` or `+` of a
+  non-number may be methods. Ordering: every distinct type orders its own values as its base does, so
+  `<` taking the type is an error and `<` taking another type is a method a link of a chain calls.
+  Bitwise: an integer base's `&`, `|`, `^` between its own values and its shifts by an integer count
+  are the table's; a method takes another operand. A number literal beside a distinct number is the
+  table's operand where the table has the operator, and an impl's method's argument where it has not
+  (`run << 3` with a method `<<(n: int)` on a distinct `real`). WHY: the chapter's "for an operand its
+  built-in arithmetic does not take" and "the built-in arithmetic of a distinct type is never
+  replaced", read for every operator the table has. ALTERNATIVES: refusing every prefix method on a
+  distinct type (a distinct `string` or `bool` then has no way to give `!` or `-` a meaning, which a
+  data type has); allowing a method beside the table's operator (two meanings of one expression).
+  NOTE: a distinct `bool` keeps no `!` of its base today (the table covers numbers only), so `!` on one
+  is a method's or an error. Review with the user: whether a distinct `bool` keeps `!`, `&&` and `||`.
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type's base is a built-in value type (a number, `string`, `char`, `bool`, `byte`) or
   another distinct type of one; a data type, class, collection, tuple or union is refused, pointing at
   `opaque type`.** WHY: "keeps its base's traits" is then the built-in types' impls, which a distinct
@@ -16367,7 +16393,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   number or an identifier. ALTERNATIVES: any base (a distinct `Vector[int]` would need its object's
   method table shared under a second type, boxing rules for a reference that names another type, and
   the arithmetic question has no answer there); opaque types already give a type apart over those.
-- Proposed 2026-12-19 (branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type keeps every trait of its base except those whose members would do arithmetic its
   table refuses: `Mul`, `Div`, `Numeric` and `Integer` of a number (`multiply(Self) -> Self` is
   `Meters * Meters`), and `Add`, `Sub`, `Rem`, `Neg`, `Semigroup`, `Monoid` of any other base.** WHY:
@@ -16375,12 +16401,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   table, so `total[T: Add]` sums `Meters`. ALTERNATIVES: every base trait (generic code multiplies
   two `Meters`); only the five the chapter lists (loses codecs, `Add` and the library's other traits
   for no reason).
-- Proposed 2026-12-19 (branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type over another distinct type keeps the arithmetic of the number at the root, which
   is its scale factor and its ratio's type.** WHY: a `Meters` as the factor of a `Km` names no
   operation a unit admits. ALTERNATIVES: the immediate base as the factor; refusing a distinct type
   over a distinct type.
-- Proposed 2026-12-19 (branch `distinct-types`; [operators](/spec/operators-and-control-flow/#operator-methods)):
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-types`; [operators](/spec/operators-and-control-flow/#operator-methods)):
   **the built-in table of a distinct number "answers" `+`, `-` and `%` for an operand of the type,
   `*` for the base, and `/` for the type and the base; an operator method for exactly those operands
   is an error, and any other operand, the type itself under `*` included, takes one** (`*(other:
@@ -16389,10 +16415,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   distinct type stays refused. WHY: the table's refusals are the gaps a program fills with derived
   units; its answers never change. ALTERNATIVES: counting refused mixes as answered (then the
   diagnostic's own advice for `*` would be an error).
-- Proposed 2026-12-19 (branch `distinct-types`; [strings](/spec/strings-and-formatting/)):
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-types`; [strings](/spec/strings-and-formatting/)):
   **a format specifier applies to a distinct value as to its base** (`f"${run}%.2f"`). WHY: it displays
   as its base. ALTERNATIVES: `%s` only (a number written through `Display` alone).
-- Proposed 2026-12-19 (branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type's name is a type's alone, as an opaque type's is: `Meters(r)` makes one, but
   `Meters.zero()` and a pattern `Meters(r)` are refused**; a static trait member is reached through a
   bound (`T.zero()`). WHY: one rule for both kinds of type apart. ALTERNATIVES: the name as a value
@@ -18572,6 +18598,51 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   with no source break. ALTERNATIVES: ranged parameter types in the library (`Vector.take(n:
   Natural)`; breaks every caller passing an `int`); no library contracts until proofs (the traps stay
   unnamed in the documentation).
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#the-prelude-require)):
+  **a bare `require(…)` with one or two positional arguments at the head of a body is always the
+  precondition clause**, even in a program that declares a function or method `require` of its own;
+  that one is called there as `self.require(…)` or through its module. WHY: the parser decides
+  without resolving names, so a head line means the same in every program and `avin fmt` can rewrite
+  it to the clause form; a program's own `require` called at a body's head is rare, and the spelled
+  receiver says which is meant. ALTERNATIVES: resolve the name first and treat the call as a clause
+  only when it is the prelude's (the head of a body then means different things in different
+  programs, and the checker has to turn calls into clauses after parsing); no call form at all (every
+  existing head `require(…)` changes meaning silently from clause to statement and loses its
+  inheritance and caller report).
+  **To be replaced:** the user asked on 2026-12-19 whether the prelude function should go. The
+  next contracts piece removes the prelude `require` entirely: a precondition is only the clause,
+  and a check after a statement is `assert`.
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#preconditions-and-postconditions)):
+  **`require` clauses at the head of a class body are not read yet**: a class's constructor takes no
+  preconditions in this piece, and a clause-shaped line there is parsed as it was before. WHY: the
+  chapter places clauses at the head of a function's body, and a class body is a constructor whose
+  parameters are its fields; what a construction requires is what an invariant states, which the
+  invariants piece builds. ALTERNATIVES: read `require` at a class body's head as the constructor's
+  precondition (a second way to say what an invariant says, checked only on construction).
+  **Review with the user:** whether a class body's head takes preconditions at all.
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#what-a-contract-may-say)):
+  **a contract expression's effects are recognised by form, and a thread or message effect by the
+  name it is called by** (`spawn`, `.tell`, `.ask`, `.send`, `.receive`), not by the symbol it
+  resolves to. WHY: the check runs on the written expression, before names are resolved, so it costs
+  nothing and reports where the effect is written; the names are the core library's own spellings.
+  ALTERNATIVES: resolve each call and refuse the core library's effect functions by symbol (exact,
+  but a program's own method named `send` would then pass while the library's is refused, and the
+  check moves after resolution); an effect system (no such system exists in the language).
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#a-violation)):
+  **a failed precondition's second place is the call's place, which the caller stores where the
+  context keeps its caller site and the function reads on entry**; a self call that loops stores its
+  own place for the next pass. A function with preconditions is the only program function whose
+  direct callers store it. WHY: it needs no hidden parameter, so a function value and a method table
+  call it as before, and a call through a function value or into the library already stores the
+  place. ALTERNATIVES: a hidden parameter carrying the place (changes every signature and every
+  closure entry); reading the return address (not portable, and no file or line without debug
+  information). A function the core library calls back reports the program's call into the library.
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#when-the-clauses-run)):
+  **every way out of a function with postconditions stores the value and the place of the way out
+  in two slots and jumps to one block that checks the clauses and returns**; the function's tail
+  calls are then ordinary calls. WHY: one copy of the checks however many returns there are, and the
+  place reported tells an early `return` from the end. ALTERNATIVES: a copy of the checks at each
+  way out (code grows with each `return` and `?`).
 
 ## Open
 

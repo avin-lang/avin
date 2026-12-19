@@ -953,6 +953,16 @@ struct Checker
     /** The plain literals warned of as missing their `s`, by `"<unit>:<offset>"`, so a literal
      * checked more than once is warned of once. */
     stray_warned: Map[string, bool] = map()
+    /** Each function's checked contract, by symbol, for the functions that have one. */
+    contracts: Map[usize, TContract] = map()
+    /** What contract expression is being checked: `ContractNone`, a `require` clause, an `ensure`
+     * clause, or the operand of an `old`, which decides what `result` and `old` mean. */
+    contract_mode: u8 = 0
+    /** The operands of the `old`s of the function whose `ensure` clauses are being checked, in
+     * order: each is evaluated on entry into a slot `ContractOld` reads. */
+    contract_olds: Buf[TOld] = buf()
+    /** The function whose contract is being checked, which owns the locals of its `old`s. */
+    contract_owner: usize = 0
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, "")
 
@@ -1628,7 +1638,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     if failed then return Checked(c.units, None, references, overrides, completions)
     var functions: Buf[TFunction] = buf()
     for i in 0..<c.symbols.len()
-        functions.push(TFunction(i, c.bodies[i], c.locals[i]))
+        functions.push(TFunction(i, c.bodies[i], c.locals[i], c.contracts.get(i).unwrap_or(no_contract())))
     var sources: Buf[Source] = buf()
     for u in c.units
         sources.push(u.src)
@@ -4314,7 +4324,7 @@ private field_defaults(c: *Checker, unit: usize, id: usize, v: Variant, type_par
             param_names.push(names[k])
             decls.push(v.fields[k])
         val name = s"${v.name}/${names[i]}"
-        val decl = Function(buf(), value.span, v.fields[i].span, name, type_params, decls, None, Some(value), buf(), false)
+        val decl = Function(buf(), value.span, v.fields[i].span, name, type_params, decls, None, Some(value), buf(), false, buf())
         c.symbols.push(FunctionSymbol(unit, d.module_name, name, decl, params, param_names, Some(fields[i]), None, None, buf(), buf(), buf(), false, false, false, buf(), Some(names[i]), data_owner(id), type_params, None, false, true, "", None, false))
         c.states.push(0)
         c.bodies.push(None)
@@ -5354,7 +5364,7 @@ private declare_methods(c: *Checker, unit: usize)
             params.push(d.params[i].param)
             types.push(k.fields[k.inherited + i].ty.unwrap_or(ErrorType))
             names.push(k.fields[k.inherited + i].name)
-        val decl = Function(buf(), d.span, d.name_span, d.name, d.type_params, params, None, None, buf(), false)
+        val decl = Function(buf(), d.span, d.name_span, d.name, d.type_params, params, None, None, buf(), false, buf())
         val constructor = c.symbols.len()
         var no_defaults: Buf[Option[usize]] = buf()
         for _ in d.params
@@ -5405,7 +5415,7 @@ private declare_methods(c: *Checker, unit: usize)
                 // A trait's `val` is an abstract method of no parameters, read with field syntax.
                 AbstractFieldMember(f) ->
                     if is_trait(c, id) && !f.mutable && f.public
-                        val getter = Function(buf(), f.span, f.name_span, f.name, buf(), buf(), Some(f.declared), None, buf(), false)
+                        val getter = Function(buf(), f.span, f.name_span, f.name, buf(), buf(), Some(f.declared), None, buf(), false, buf())
                         declared.push(MethodDecl(getter, true, false, unit, module_name, d.type_params, false, true, false, 0, 0))
                         made_from.push(None)
                 _ -> ()
@@ -5425,13 +5435,13 @@ private declare_methods(c: *Checker, unit: usize)
             // A `@sysl` trait's `close()` does nothing on an object that is not a handle; each handle
             // conforming to it gives its own Sysl value back.
             if !named && is_sysl_trait(d)
-                val nothing = Function(buf(), d.name_span, d.name_span, "close", buf(), buf(), None, Some(Expr(d.name_span, UnitLit)), buf(), false)
+                val nothing = Function(buf(), d.name_span, d.name_span, "close", buf(), buf(), None, Some(Expr(d.name_span, UnitLit)), buf(), false, buf())
                 declared.push(MethodDecl(nothing, true, false, unit, module_name, d.type_params, false, false, false, 0, 0))
                 made_from.push(None)
             elif !named
                 var marks: Buf[Annotation] = buf()
                 marks.push(Annotation(d.name_span, HandleRelease, buf()))
-                val release = Function(marks, d.name_span, d.name_span, "close", buf(), buf(), None, None, buf(), false)
+                val release = Function(marks, d.name_span, d.name_span, "close", buf(), buf(), None, None, buf(), false, buf())
                 declared.push(MethodDecl(release, true, sysl_traits_of(c, id).len() > 0, unit, module_name, d.type_params, false, false, false, 0, 0))
                 made_from.push(None)
             // A handle conforming to a `@sysl` trait has each of the trait's members without a body
@@ -5456,7 +5466,7 @@ private declare_methods(c: *Checker, unit: usize)
                             var q = p
                             q.default = None
                             params.push(q)
-                        val member = Function(f.annotations, f.span, f.name_span, f.name, f.type_params, params, f.result, f.body, f.clauses, f.parameterless)
+                        val member = Function(f.annotations, f.span, f.name_span, f.name, f.type_params, params, f.result, f.body, f.clauses, f.parameterless, f.contract)
                         declared.push(MethodDecl(member, true, true, c.classes[t].unit, c.classes[t].module_name, d.type_params, false, false, false, 0, 0))
                         made_from.push(None)
             copies_to = declared.len()
@@ -5466,17 +5476,17 @@ private declare_methods(c: *Checker, unit: usize)
         for j in 0..<k.state.len()
             val f = k.state[j].decl
             val declared_type = f.declared.unwrap()
-            val getter = Function(buf(), f.span, f.span, f.name, buf(), buf(), Some(declared_type), None, buf(), false)
+            val getter = Function(buf(), f.span, f.span, f.name, buf(), buf(), Some(declared_type), None, buf(), false, buf())
             declared.push(MethodDecl(getter, true, false, unit, module_name, d.type_params, false, true, false, 3, j))
             made_from.push(None)
             if f.mutable
                 var value_params: Buf[Param] = buf()
                 value_params.push(Param(f.span, Pattern(f.span, Name("value")), declared_type, None, false, false, buf(), false))
                 val unit_type = TypeExpr(f.span, Named("unit", buf()))
-                val setter = Function(buf(), f.span, f.span, f.name + "=", buf(), value_params, Some(unit_type), None, buf(), false)
+                val setter = Function(buf(), f.span, f.span, f.name + "=", buf(), value_params, Some(unit_type), None, buf(), false, buf())
                 declared.push(MethodDecl(setter, true, false, unit, module_name, d.type_params, false, false, false, 1, j))
                 made_from.push(None)
-            val init = Function(buf(), f.span, f.span, s"<value of ${f.name}>", buf(), buf(), Some(declared_type), Some(f.value), buf(), false)
+            val init = Function(buf(), f.span, f.span, s"<value of ${f.name}>", buf(), buf(), Some(declared_type), Some(f.value), buf(), false, buf())
             declared.push(MethodDecl(init, true, false, unit, module_name, d.type_params, false, false, false, 2, j))
             made_from.push(None)
         for block_index in 0..<c.impls.len()
@@ -5545,7 +5555,7 @@ private declare_methods(c: *Checker, unit: usize)
             if is_trait(c, id) then c.self_trait = Some(id)
             // A bound method's `@sysl` names a Sysl method, which the handle's declaration has
             // checked, rather than a function, so its signature is read without it.
-            val written: &Function = if bound_method || (c_method && is_handle_release(f)) then Function(buf(), f.span, f.name_span, f.name, f.type_params, f.params, f.result, f.body, f.clauses, f.parameterless) else f
+            val written: &Function = if bound_method || (c_method && is_handle_release(f)) then Function(buf(), f.span, f.name_span, f.name, f.type_params, f.params, f.result, f.body, f.clauses, f.parameterless, buf()) else f
             // A `@sysl` trait's member a handle has from the trait is checked once, at the trait.
             val copied = copies_from <= entry_index && entry_index < copies_to
             if copied then c.muted += 1
@@ -5690,7 +5700,7 @@ private declare_type_value(c: *Checker, i: usize, v: FieldDecl)
     // a built-in type's impl has none of its own, so they are the function's.
     val shared = *target is Data(_, _, _) || *target is Class(_, _, _) || *target is Opaque(_, _, _, _) || is_integer_family(target) || is_tuple_family(target) || is_template_type(target)
     val owner = if shared then block.owner else id
-    val f = Function(buf(), v.span, v.span, v.name, buf(), buf(), v.declared, Some(v.value), buf(), false)
+    val f = Function(buf(), v.span, v.span, v.name, buf(), buf(), v.declared, Some(v.value), buf(), false, buf())
     var symbol = signature(c, unit, methods_module(c, block), f, owner, block.decl.type_params, false, Some(target))
     symbol.decl = f
     // The receiver comes first, as a static member's does, and is given no value.
@@ -5799,11 +5809,16 @@ private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, o
     // is judged by its operand's type once the signature is known.
     val maybe_scalar_left = trait_id is None && scalar_builtin(target) && f.params.len() == 1 && arithmetic_method_name(f.name)
     // A distinct type takes a binary operator method for an operand its built-in table does not
-    // answer, judged once the signature is known.
-    val maybe_distinct = trait_id is None && distinct_base(c, target) is Some(_) && f.params.len() == 1 && arithmetic_method_name(f.name)
+    // answer, judged once the signature is known, and a prefix operator method its table does not
+    // answer, in an impl of a trait too.
     if narrow_id(c, target) is Some(id) && (arithmetic_method_name(f.name) || prefix_method_name(f.name, f.params.len()) || bitwise_method_name(f.name))
         c.note(unit, f.name_span, narrow_operator_refusal(c, id, target))
         return
+    val maybe_distinct_prefix = distinct_base(c, target) is Some(_) && f.params.len() == 0 && prefix_method_name(f.name, 0)
+    if maybe_distinct_prefix && distinct_prefix_answers(c, f.name, target)
+        c.note(unit, f.name_span, distinct_answered_message(c, f.name, target, true))
+        return
+    val maybe_distinct = maybe_distinct_prefix || (distinct_base(c, target) is Some(_) && f.params.len() == 1 && (arithmetic_method_name(f.name) || bitwise_method_name(f.name)))
     if (arithmetic_method_name(f.name) || prefix_method_name(f.name, f.params.len())) && !(*target is Data(_, _, _)) && !maybe_scalar_left && !maybe_distinct
         c.note(unit, f.name_span, builtin_operator_message(f.name, f.params.len(), target))
         return
@@ -5872,7 +5887,7 @@ private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, o
         type_params.push(tp)
     // A bound method's `@sysl` names a Sysl method, which has been checked above, rather than a
     // function, so its signature is read without it; its parameters and result cross to Sysl.
-    val written: &Function = if bound || (mirror && has_annotation(f, "sysl")) then Function(buf(), f.span, f.name_span, f.name, f.type_params, f.params, f.result, f.body, f.clauses, f.parameterless) else f
+    val written: &Function = if bound || (mirror && has_annotation(f, "sysl")) then Function(buf(), f.span, f.name_span, f.name, f.type_params, f.params, f.result, f.body, f.clauses, f.parameterless, buf()) else f
     var symbol = signature(c, unit, methods_module(c, block), written, owner, type_params, bound, Some(target))
     symbol.decl = f
     if bound then check_crossings_once_bounded(c, unit, f, symbol.params, 0, symbol.result, if type_params.len() > 0 then Some(GenericScope(owner, type_params)) else None)
@@ -5895,7 +5910,7 @@ private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, o
         return
     if maybe_distinct && symbol.params.len() == 2
         if distinct_table_answers(c, f.name, target, zonk(c, symbol.params[1]))
-            c.note(unit, f.name_span, distinct_answered_message(c, f.name, target))
+            c.note(unit, f.name_span, distinct_answered_message(c, f.name, target, false))
             return
     symbol.static_member = static_member
     var method_defaults: Buf[Option[usize]] = buf()
@@ -6409,9 +6424,9 @@ private sysl_constant_init(v: FieldDecl) -> &Function
         // A constant with no type was reported where it is declared, and is not checked again.
         val result = v.declared match
             Some(t) -> Some(t)
-            None -> return Function(buf(), v.span, v.span, v.name, buf(), buf(), None, Some(Expr(v.value.span, Invalid)), buf(), false)
-        return Function(annotations, v.span, v.value.span, v.name, buf(), buf(), result, None, buf(), false)
-    Function(buf(), v.span, v.span, v.name, buf(), buf(), v.declared, Some(v.value), buf(), false)
+            None -> return Function(buf(), v.span, v.span, v.name, buf(), buf(), None, Some(Expr(v.value.span, Invalid)), buf(), false, buf())
+        return Function(annotations, v.span, v.value.span, v.name, buf(), buf(), result, None, buf(), false, buf())
+    Function(buf(), v.span, v.span, v.name, buf(), buf(), v.declared, Some(v.value), buf(), false, buf())
 
 /** The annotation that marks the binding a `@sysl` module-level value is initialized by, which no
  * program can write. */
@@ -7298,11 +7313,38 @@ private declare_distinct_conformances(c: *Checker)
         val own = opaque_own_type(c, id)
         val root = distinct_root(c, own)
         val number = *root is Int(_) || *root is Real
+        // The traits of its base, each as the base conforms to it.
+        var base_traits: Buf[&Type] = buf()
         for i in 0..<given
             val b = c.builtins[i]
-            if !builtin_covers(b.ty, root) then continue
-            if !kept_by_distinct(c, b.trait_type, number) then continue
-            c.builtins.push(BuiltinConformance(own, family_view(b.ty, b.trait_type, root), a.unit, a.decl.span, buf(), 0, buf()))
+            if builtin_covers(b.ty, root) then base_traits.push(family_view(b.ty, b.trait_type, root))
+        // An impl of a trait for it is of a trait its base does not have, written in its module: the
+        // base's it has from its base, or leaves out for its arithmetic.
+        var stated: Buf[&Type] = buf()
+        for i in 0..<given
+            val b = c.builtins[i]
+            if !same_type(b.ty, own) then continue
+            stated.push(b.trait_type)
+            // Every built-in value compares and hashes as the language does, with no impl to show it.
+            val language_own = *b.trait_type match
+                Class(k, _, _) -> is_class_named(c, k, qualified(CoreModule, "Eq")) || is_class_named(c, k, qualified(CoreModule, "Hash"))
+                _ -> false
+            if language_own || conforms_already(c, base_traits, b.trait_type)
+                val kept = language_own || kept_by_distinct(c, b.trait_type, number)
+                c.note(b.unit, b.span, distinct_impl_refusal(c, own, root, b.trait_type, kept))
+            elif c.units[b.unit].file.module_name != a.module_name
+                c.note(b.unit, b.span, s"`${type_name(own)}` is a distinct type of another module, `${a.module_name}`; an impl of a trait its base does not have belongs in the distinct type's module")
+        for t in base_traits
+            if !kept_by_distinct(c, t, number) || conforms_already(c, stated, t) then continue
+            c.builtins.push(BuiltinConformance(own, t, a.unit, a.decl.span, buf(), 0, buf()))
+
+/** What an impl of trait `t` for distinct type `own`, of root `root`, which also conforms to `t`, is
+ * told: a trait it keeps it has as its base has it; one it leaves out, it leaves out for good. */
+private distinct_impl_refusal(c: *Checker, own: &Type, root: &Type, t: &Type, kept: bool) -> string
+    val n = type_name(own)
+    val trait_name = type_name(t)
+    if kept then return s"`$n` already conforms to `$trait_name`, as its base `${type_name(root)}` does; a distinct type keeps its base's implementation, and an impl of a trait for it is of one its base does not have"
+    s"`$n` leaves out `$trait_name` of its base `${type_name(root)}`, whose arithmetic its built-in table refuses; a distinct type implements no trait its base has"
 
 // Each ranged or predicate type conforms to the traits of its root, through the root's impls, since a
 // value tested as its root behaves as its root. A member answering `Self` answers the root's value,
@@ -8135,7 +8177,7 @@ private field_getter(c: *Checker, unit: usize, module_name: string, type_name_of
     for g in c.field_getters
         if c.symbols[g].type_owner == type_owner && c.symbols[g].decl.name == name then return g
     val read = Expr(at, Member(Expr(at, Name("self")), name))
-    val decl = Function(buf(), at, at, name, buf(), buf(), None, Some(read), buf(), false)
+    val decl = Function(buf(), at, at, name, buf(), buf(), None, Some(read), buf(), false, buf())
     var params: Buf[&Type] = buf()
     params.push(self_type)
     var names: Buf[string] = buf()
@@ -8169,7 +8211,7 @@ private supplied_setter(c: *Checker, id: usize, tm: usize, sup_table: Buf[Option
             val self_type = own_class_type(k, id)
             val at = k.fields[i].span
             val store = Expr(at, Assign(Expr(at, Member(Expr(at, Name("self")), name)), None, Expr(at, Name("value")), false, at))
-            val decl = Function(buf(), at, at, written, buf(), buf(), None, Some(store), buf(), false)
+            val decl = Function(buf(), at, at, written, buf(), buf(), None, Some(store), buf(), false, buf())
             var params: Buf[&Type] = buf()
             params.push(self_type)
             params.push(k.fields[i].ty.unwrap_or(ErrorType))
@@ -9187,7 +9229,7 @@ private declare_defaults(c: *Checker, id: usize)
             if k >= first then decls.push(f.decl.params[k - first])
         val result = if shared then f.params[i] else substitute(f.params[i], id, own)
         val name = s"${f.name}/${f.param_names[i]}"
-        val decl = Function(buf(), value.span, p.span, name, f.decl.type_params, decls, None, Some(value), buf(), false)
+        val decl = Function(buf(), value.span, p.span, name, f.decl.type_params, decls, None, Some(value), buf(), false, buf())
         val type_owner = if shared then f.type_owner else did
         val type_params = if shared then f.type_params else f.decl.type_params
         val owner_class = if f.constructor then None else f.owner_class
@@ -14290,6 +14332,10 @@ private crosses(c: *Checker, t: &Type, handles: bool) -> bool = *t match
         for item in items
             if !crosses(c, item, handles) then return false
         true
+    // A distinct type crosses as its base, which its values are laid out as.
+    Opaque(_, _, _, _) -> distinct_base(c, t) match
+        Some(base) -> crosses(c, base, handles)
+        None -> false
     // A type parameter crosses as the type it is instantiated at, which its bound holds to one.
     TypeVar(_, _, _) -> c.core.trait_named("Boundary") match
         Some(k) -> on_boundary(conformances(c), t, k)
@@ -15513,7 +15559,13 @@ private narrowing_declared(c: *Checker, id: usize, base: &Type) -> bool
     if opaque_repr_refused(base) is Some(why)
         c.note(a.unit, a.decl.body.span, s"a ranged or predicate type is laid out as its base, which may not be $why")
         return false
-    if a.decl.predicate is Some(rule) then c.aliases[id].predicate = Some(predicate_function(c, id, base, rule))
+    if a.decl.predicate is Some(rule)
+        // The predicate is a contract expression: it states a fact and changes nothing. One that
+        // would refuses the type, and is checked no further.
+        val before = c.units[a.unit].report.len()
+        refuse_effects(c, a.unit, rule, "a `where` predicate")
+        if c.units[a.unit].report.len() > before then return false
+        c.aliases[id].predicate = Some(predicate_function(c, id, base, rule))
     val range = a.decl.within match
         Some(r) -> r
         None ->
@@ -15568,7 +15620,7 @@ private narrowing_declared(c: *Checker, id: usize, base: &Type) -> bool
 private predicate_function(c: *Checker, id: usize, base: &Type, rule: &Expr) -> usize
     val a = c.aliases[id]
     // The declaration is named as the type, which tells it from any function the program declares.
-    val decl = Function(buf(), rule.span, a.decl.name_span, a.decl.name, buf(), buf(), None, Some(rule), buf(), false)
+    val decl = Function(buf(), rule.span, a.decl.name_span, a.decl.name, buf(), buf(), None, Some(rule), buf(), false, buf())
     var params: Buf[&Type] = buf()
     params.push(base)
     var names: Buf[string] = buf()
@@ -15590,7 +15642,7 @@ private entry_function(c: *Checker, id: usize, base: &Type) -> usize
     var args: Buf[Argument] = buf()
     args.push(Argument(at, None, Expr(at, Name("self")), false))
     val body = Expr(at, Call(Expr(at, Name(a.decl.name)), args))
-    val decl = Function(buf(), at, at, a.decl.name, buf(), buf(), None, Some(body), buf(), false)
+    val decl = Function(buf(), at, at, a.decl.name, buf(), buf(), None, Some(body), buf(), false, buf())
     var params: Buf[&Type] = buf()
     params.push(narrow_root(c, base))
     var names: Buf[string] = buf()
@@ -16580,7 +16632,7 @@ private check_function(c: *Checker, id: usize)
     if c.states[id] != 0 then return
     c.states[id] = 1
     val symbol = c.symbols[id]
-    if symbol.decl.body is Some(_) || symbol.decl.clauses.len() > 0 || symbol.constructor
+    if symbol.decl.body is Some(_) || symbol.decl.clauses.len() > 0 || symbol.constructor || symbol.decl.contract.len() > 0
         val previous = c.current
         val outer = c.body
         c.current = id
@@ -16606,6 +16658,7 @@ private check_function(c: *Checker, id: usize)
         if forwarding is Some(_) then c.muted += 1
         if symbol.constructor then check_constructor(c, id, None)
         else check_definition(c, id, subjects)
+        check_contract(c, id)
         if forwarding is Some(w)
             c.muted -= 1
             if c.muted_notes > muted_before then report_forwarder_mismatch(c, w)
@@ -16622,6 +16675,183 @@ private check_function(c: *Checker, id: usize)
         c.current = previous
         c.body = outer
     c.states[id] = 2
+
+/** What contract expression is being checked (`Checker.contract_mode`). */
+const ContractNone: u8 = 0
+const ContractRequire: u8 = 1
+const ContractEnsure: u8 = 2
+const ContractOldOperand: u8 = 3
+
+// Checks the `require` and `ensure` clauses of function `id`, after its body, so `result` has the
+// body's type when the result is inferred. Each condition is a `bool` contract expression over what
+// the body could read on entry; in a postcondition `result` is a local of the function, which each
+// way out stores the returned value in, and each `old(e)` a local holding `e` from entry.
+private check_contract(c: *Checker, id: usize)
+    val decl = c.symbols[id].decl
+    if decl.contract.len() == 0 then return
+    val unit = c.symbols[id].unit
+    var guarantees = false
+    for clause in decl.contract
+        if clause.guarantee then guarantees = true
+    if guarantees
+        for p in decl.params
+            if p.pattern.kind is Name("result")
+                c.note(unit, p.span, s"the parameter `result` would be hidden by the `ensure` clauses of `${decl.name}`; rename it")
+    val outer_mode = c.contract_mode
+    val outer_olds = c.contract_olds
+    val outer_owner = c.contract_owner
+    c.contract_olds = buf()
+    c.contract_owner = id
+    val mark = c.body.visible.len()
+    var result_local: Option[usize] = None
+    var requires: Buf[TCondition] = buf()
+    var ensures: Buf[TCondition] = buf()
+    for clause in decl.contract
+        val form = if clause.guarantee then "an `ensure` clause" else "a `require` clause"
+        refuse_effects(c, unit, clause.condition, form)
+        if clause.guarantee && result_local is None
+            val x = c.body.locals.len()
+            c.body.locals.push(TLocal("result", c.symbols[id].result.unwrap_or(ErrorType), false, id))
+            c.body.visible.push(x)
+            result_local = Some(x)
+        c.contract_mode = if clause.guarantee then ContractEnsure else ContractRequire
+        val condition = check_expr(c, clause.condition, Some(Bool))
+        if !fits(c, condition.ty, Bool)
+            c.note(unit, clause.condition.span, s"expected bool for the condition of this `${if clause.guarantee then "ensure" else "require"}` clause, found ${type_name(condition.ty)}")
+        var message: Option[&TExpr] = None
+        if clause.message is Some(m)
+            refuse_effects(c, unit, m, form)
+            val typed = check_expr(c, m, Some(Str))
+            if !fits(c, typed.ty, Str) then c.note(unit, m.span, s"the message of a contract clause is a string, not ${type_name(typed.ty)}")
+            message = Some(typed)
+        val checked = TCondition(clause.span, unit, condition, message, clause.text)
+        if clause.guarantee then ensures.push(checked) else requires.push(checked)
+    c.body.visible.truncate(mark)
+    c.contracts.put(id, TContract(requires, c.contract_olds, ensures, result_local))
+    c.contract_mode = outer_mode
+    c.contract_olds = outer_olds
+    c.contract_owner = outer_owner
+
+// `old(e)` in a postcondition: `e` is checked as it reads on entry, with no `result` and no other
+// `old`, and kept in a local of the function the entry fills.
+private old_expr(c: *Checker, at: Span, operand: &Expr) -> &TExpr
+    val unit = unit_of(c)
+    if c.contract_mode == ContractOldOperand
+        c.note(unit, at, "`old(…)` holds no other `old`: its operand is already read on entry")
+        return TExpr(at, ErrorType, UnitConst)
+    c.contract_mode = ContractOldOperand
+    val value = check_expr(c, operand, None)
+    c.contract_mode = ContractEnsure
+    warn_mutable_old(c, unit, at, operand, value.ty)
+    val x = c.body.locals.len()
+    // The local is the function's, which fills it on entry, even where the `old` is inside a lambda.
+    c.body.locals.push(TLocal(s"old ${c.contract_olds.len()}", value.ty, false, c.contract_owner))
+    c.contract_olds.push(TOld(x, value))
+    // A lambda in the clause captures it.
+    if c.contract_owner != c.current then c.body.uses.push(CaptureUse(c.current, x, false))
+    TExpr(at, value.ty, Local(x))
+
+// `old` keeps a value, never a copy: of a type whose values change in place it keeps the same object,
+// which the postcondition then compares with itself, so the compiler names a value to keep instead.
+private warn_mutable_old(c: *Checker, unit: usize, at: Span, operand: &Expr, t: &Type)
+    val shown = from_utf8_unchecked(c.units[unit].src.text(operand.span))
+    *zonk(c, t) match
+        Class(k, _, _) ->
+            val cls = c.classes[k]
+            val core = cls.module_name == CoreModule || cls.module_name.starts_with(CoreModule + ".")
+            val collection = core && (cls.name == "Buffer" || cls.name == "Array" || cls.name == "Deque" || cls.name == "Map" || cls.name == "Set")
+            if collection
+                c.units[unit].report.add(warning(at, s"`old($shown)` keeps the same ${cls.name}, not its contents; keep a value instead, such as `old($shown.length)` or `old($shown.toVector)`"))
+                return
+            for f in cls.fields
+                if f.mutable
+                    c.units[unit].report.add(warning(at, s"`old($shown)` keeps the same ${cls.name}, not its contents; keep a value instead, such as `old($shown.${f.name})`"))
+                    return
+        _ -> ()
+
+// A contract expression states a fact and changes nothing: it may not assign, declare a `var`, loop,
+// leave by a jump, defer, propagate a failure, start a thread or send a message.
+private refuse_effects(c: *Checker, unit: usize, e: &Expr, form: string)
+    val refused: Option[string] = e.kind match
+        Assign(_, _, _, _, _) -> Some("an assignment")
+        MultiAssign(_, _, _, _) -> Some("an assignment")
+        SymbolAssign(_, _, _, _) -> Some("an assignment")
+        Update(_, _, _, _) -> Some("an assignment")
+        Binding(_, _, _, true) -> Some("a `var`")
+        Destructure(_, _, _, true) -> Some("a `var`")
+        While(_, _, _) -> Some("a `while` loop")
+        Loop(_) -> Some("a `loop`")
+        DoWhile(_, _, _) -> Some("a `do … while` loop")
+        For(_, _, _) -> Some("a `for` loop")
+        ForYield(_, _) -> Some("a `yield`")
+        Return(_) -> Some("a `return`")
+        Break(_) -> Some("a `break`")
+        Continue -> Some("a `continue`")
+        Defer(_) -> Some("a `defer`")
+        Propagate(_) -> Some("a `?`")
+        Call(callee, _) -> callee.kind match
+            Name("spawn") -> Some("a `spawn`")
+            Member(_, "tell") -> Some("a `tell`")
+            Member(_, "ask") -> Some("an `ask`")
+            Member(_, "send") -> Some("a channel's `send`")
+            Member(_, "receive") -> Some("a channel's `receive`")
+            _ -> None
+        _ -> None
+    if refused is Some(what)
+        c.note(unit, e.span, s"a contract states a fact and changes nothing: $what cannot stand in $form")
+        return
+    for child in contract_parts(e)
+        refuse_effects(c, unit, child, form)
+
+/** The expressions written inside `e` that a contract expression's rules reach into. */
+private contract_parts(e: &Expr) -> Buf[&Expr]
+    var out: Buf[&Expr] = buf()
+    e.kind match
+        Interpolate(_, _, _, holes) -> out = holes
+        Tuple(items) -> out = items
+        ListLit(items) -> out = items
+        SetLit(items) -> out = items
+        Block(items, _) -> out = items
+        Binding(_, _, value, _) -> out.push(value)
+        Destructure(_, _, value, _) -> out.push(value)
+        Lambda(_, body) -> out.push(body)
+        If(condition, yes, no) ->
+            out.push(condition)
+            out.push(yes)
+            if no is Some(n) then out.push(n)
+        Match(subject, arms) ->
+            out.push(subject)
+            for a in arms
+                if a.guard is Some(g) then out.push(g)
+                out.push(a.body)
+        MatchFunction(arms) ->
+            for a in arms
+                if a.guard is Some(g) then out.push(g)
+                out.push(a.body)
+        Unary(_, operand) -> out.push(operand)
+        Binary(_, left, right, _) ->
+            out.push(left)
+            out.push(right)
+        Compare(operands, _) -> out = operands
+        Range(lower, upper, _) ->
+            out.push(lower)
+            out.push(upper)
+        Cons(head, tail, _) ->
+            out.push(head)
+            out.push(tail)
+        Is(value, _, _) -> out.push(value)
+        Propagate(value) -> out.push(value)
+        Call(callee, args) ->
+            out.push(callee)
+            for a in args
+                out.push(a.value)
+        Member(target, _) -> out.push(target)
+        InfixCall(target, _, _, arg) ->
+            out.push(target)
+            out.push(arg)
+        TupleIndex(target, _) -> out.push(target)
+        _ -> ()
+    out
 
 // Checks class `k`'s body as far as its field `index`, in the middle of checking some other
 // function: the body is its initializer's, with that function's state set aside meanwhile.
@@ -17386,6 +17616,7 @@ private check_local_symbol(c: *Checker, id: usize)
     for i in 0..<param_locals.len()
         subjects.push(TExpr(decl.name_span, symbol.params[i], Local(param_locals[i])))
     check_definition(c, id, subjects)
+    check_contract(c, id)
     c.generic = outer_generic
     c.body.visible.truncate(mark)
     c.body.block_start = outer_start
@@ -18018,7 +18249,8 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
         elif static_read(c, e, target, name, expected) is Some(v) then v
         else member_expr(c, e, target, name, expected)
     Call(callee, args) ->
-        if bare_placeholder(args) is Some(blank)
+        if c.contract_mode >= ContractEnsure && callee.kind is Name("old") && args.len() == 1 && args[0].name is None then old_expr(c, e.span, args[0].value)
+        elif bare_placeholder(args) is Some(blank)
             c.note(unit_of(c), blank, "`_` alone as an argument makes the call around it a lambda, which stands only as another call's argument, a declared `val`'s value or the body of a function with a declared result, or a branch of one of these; write the lambda out, as in `x -> body`")
             TExpr(e.span, ErrorType, UnitConst)
         else call_expr(c, e.span, callee, args, expected)
@@ -18240,6 +18472,9 @@ private named_in_scope(c: *Checker, name: string, functions: bool) -> bool
     functions && lookup_function(c, name).is_some()
 
 private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) -> &TExpr
+    if name == "result" && c.contract_mode == ContractOldOperand
+        c.note(unit_of(c), at, "`old(…)` is evaluated on entry, before `result` exists")
+        return TExpr(at, ErrorType, UnitConst)
     if name == "_"
         c.note(unit_of(c), at, "`_` is not a value here: it stands for a lambda's parameter only within a call's argument, as in `xs.map(_ + 1)`, a declared `val`'s value or the body of a function with a declared result, or a branch of one of these, and elsewhere for a binding that is never read")
         return TExpr(at, ErrorType, UnitConst)
@@ -18299,6 +18534,7 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
     elif tested_named(c, name) then c.note(symbol.unit, at, s"`$name` is bound by an `is` test, and is in scope only where that test is known to hold")
     elif alias_not_value(c, unit_of(c), name) is Some(message) then c.note(symbol.unit, at, message)
     elif outside_repr(c, name) is Some(id) then c.note(symbol.unit, at, opaque_hidden(c, id))
+    elif name == "result" then c.note(symbol.unit, at, "`result` names the returned value only in an `ensure` clause")
     else c.note_with(symbol.unit, at, s"`$name` is not defined", value_name_note(c, name))
     TExpr(at, ErrorType, UnitConst)
 
@@ -18806,7 +19042,7 @@ private value_closure(c: *Checker, at: Span, ty: &Type, names: Buf[string]) -> V
             params.push(uncontextual(p))
         result = r
     val enclosing = c.symbols[c.current]
-    val decl = Function(buf(), at, at, "lambda", buf(), buf(), None, None, buf(), false)
+    val decl = Function(buf(), at, at, "lambda", buf(), buf(), None, None, buf(), false, buf())
     val id = c.symbols.len()
     c.symbols.push(FunctionSymbol(enclosing.unit, enclosing.module_name, "lambda", decl, params, names, Some(result), None, Some(c.body.root), buf(), buf(), buf(), true, false, true, buf(), None, id, buf(), None, false, true, "", None, false))
     c.states.push(2)
@@ -19944,7 +20180,7 @@ private forwarder(c: *Checker, f: usize, k: usize, tm: usize, several: bool) -> 
     val result: Option[&Type] = base.result match
         Some(r) -> Some(seen_from(c, self_type, tm, r))
         None -> None
-    val decl = Function(buf(), at, at, item.binding, buf(), buf(), None, Some(body), buf(), base.decl.parameterless)
+    val decl = Function(buf(), at, at, item.binding, buf(), buf(), None, Some(body), buf(), base.decl.parameterless, buf())
     val id = c.symbols.len()
     c.symbols.push(FunctionSymbol(cls.unit, cls.module_name, cls.name + "." + item.binding, decl, params, names, result, None, None, buf(), buf(), buf(), false, false, false, defaults, None, class_owner(k), cls.decl.type_params, Some(k), false, true, if several then overload + ")" else "", None, false))
     c.states.push(0)
@@ -21837,7 +22073,7 @@ private initializer(c: *Checker, all: Buf[usize], testing: bool) -> Option[usize
     val module_name = c.units[unit].file.module_name
     val at = Span(0, 0)
     val id = c.symbols.len()
-    val decl = Function(buf(), at, at, "<init>", buf(), buf(), None, None, buf(), false)
+    val decl = Function(buf(), at, at, "<init>", buf(), buf(), None, None, buf(), false, buf())
     c.symbols.push(FunctionSymbol(unit, module_name, "<init>", decl, buf(), buf(), Some(Unit), None, None, buf(), buf(), buf(), false, false, false, buf(), None, id, buf(), None, false, true, "", None, false))
     var items: Buf[&TExpr] = buf()
     for g in order
@@ -22676,6 +22912,11 @@ private unary_expr(c: *Checker, e: &Expr, op: UnaryOp, operand: &Expr, wanted: O
         return integer_literal(c, e.span, spelling, true, literal_hint(c, expected))
     if op is Negate && operand.kind is RealLit(value, spelling) then return real_literal(c, e.span, value, spelling, true, literal_hint(c, expected))
     val x = refined_operand(c, check_expr(c, operand, expected))
+    // On a data type, a class, a type parameter or a distinct type with a method `-`, `+` or `~`
+    // taking no argument, `-a`, `+a` or `~a` calls it; a distinct type has one only where its table
+    // has no such operator.
+    val by_method = prefix_method_call(c, e.span, op, x, wanted)
+    if by_method is Some(call) then return call
     // A distinct number's prefix operators are its base's, and keep the type.
     if distinct_number(c, x.ty) is Some(root) && !(op is Not)
         val inner = to_root(c, x)
@@ -22688,10 +22929,6 @@ private unary_expr(c: *Checker, e: &Expr, op: UnaryOp, operand: &Expr, wanted: O
                 TExpr(e.span, root, Complement(inner))
             _ -> inner
         return from_root(c, result, zonk(c, x.ty))
-    // On a data type, a class or a type parameter with a method `-`, `+` or `~` taking no argument,
-    // `-a`, `+a` or `~a` calls it.
-    val by_method = prefix_method_call(c, e.span, op, x, wanted)
-    if by_method is Some(call) then return call
     // Otherwise `-` is `Neg`'s `negate` there.
     if op is Negate && has_operator_traits(zonk(c, x.ty))
         if !operator_conforms(c, e.span, "-", zonk(c, x.ty), "Neg") then return TExpr(e.span, ErrorType, UnitConst)
@@ -22811,12 +23048,12 @@ private scalar_left_method(c: *Checker, name: string, l: &Type, r: &Type) -> boo
             if same_head(zonk(c, s.params[1]), y) then return true
     false
 
-// A prefix operator on a data type, a class or a type parameter with a method of its name taking no
-// argument is a call of that method, whatever it yields: `-a` is `a.-()`, `!a` is `a.!()`. Where the
-// type has none, `None`, and the operator keeps its own meaning.
+// A prefix operator on a data type, a class, a type parameter or a distinct type with a method of its
+// name taking no argument is a call of that method, whatever it yields: `-a` is `a.-()`, `!a` is
+// `a.!()`. Where the type has none, `None`, and the operator keeps its own meaning.
 private prefix_method_call(c: *Checker, at: Span, op: UnaryOp, x: &TExpr, wanted: Option[&Type]) -> Option[&TExpr]
     val known = zonk(c, x.ty)
-    if !has_operator_traits(known) || !settled(known) then return None
+    if !(has_operator_traits(known) || distinct_base(c, known) is Some(_)) || !settled(known) then return None
     val name = unary_spelling(op)
     val ms = methods_of(c, known, name)
     if !takes_no_argument(c, ms) then return None
@@ -22852,7 +23089,10 @@ private binary_expr(c: *Checker, e: &Expr, op: BinaryOp, left: &Expr, right: &Ex
     // A distinct number's arithmetic is the table's for its own values, its base and literals, and its
     // impls' operator methods for any other operand.
     if distinct_base(c, zonk(c, l.ty)) is Some(_)
-        val r = refined_operand(c, check_expr(c, right, Some(zonk(c, l.ty))))
+        // A literal operand of an operator the table has not is an impl's method's argument, typed
+        // as the literal is anywhere: `run << 3` with a method `<<(n: int)` on a distinct real.
+        val hint = if is_literal(right) && !distinct_table_has(c, binary_spelling(op), l.ty) then None else Some(zonk(c, l.ty))
+        val r = refined_operand(c, check_expr(c, right, hint))
         if distinct_operator_method(c, binary_spelling(op), l.ty, r) then return operator_method_call(c, e.span, op_span, left, l, binary_spelling(op), checked_slot(c, r), expected)
         return operate(c, e.span, op_span, op, binary_spelling(op), l, r)
     if operator_method(c, op, l.ty)
@@ -22985,25 +23225,58 @@ private distinct_operator_method(c: *Checker, name: string, t: &Type, b: &TExpr)
     val own = zonk(c, t)
     val other = zonk(c, b.ty)
     if !settled(other) || distinct_table_answers(c, name, own, other) then return false
-    if is_literal_texpr(b) && distinct_number(c, own) is Some(_) then return false
+    if is_literal_texpr(b) && distinct_table_has(c, name, own) then return false
     methods_of(c, own, name).len() > 0
 
-/** Whether the built-in table of distinct type `t` answers operator `name` with an operand of type
- * `other`: `+`, `-` and `%` take a value of `t`; `*` a factor of the base; `/` either. A distinct type
- * of no number has no table. */
-private distinct_table_answers(c: *Checker, name: string, t: &Type, other: &Type) -> bool
+/** Whether the built-in table of distinct number `t` has operator `name`, so a number literal beside a
+ * value of `t` is its operand: its orderings and arithmetic, and an integer's bitwise operators and
+ * shifts. A literal beside a distinct type of no number is never one of its values. */
+private distinct_table_has(c: *Checker, name: string, t: &Type) -> bool
     val root = distinct_number(c, t) match
         Some(r) -> r
         None -> return false
+    if ordering_method_name(name) then return true
+    if name == "~" then return false
+    if bitwise_method_name(name) then return *root is Int(_)
+    arithmetic_method_name(name)
+
+/** Whether the built-in table of distinct type `t` answers operator `name` with an operand of type
+ * `other`. Every distinct type orders its own values as its base does. A distinct number's `+`, `-`
+ * and `%` take a value of `t`; `*` a factor of the base; `/` either; an integer base's `&`, `|` and
+ * `^` a value of `t`, and its shifts an integer count. A distinct type of no number has no other. */
+private distinct_table_answers(c: *Checker, name: string, t: &Type, other: &Type) -> bool
+    if ordering_method_name(name) then return same_type(other, t)
+    val root = distinct_number(c, t) match
+        Some(r) -> r
+        None -> return false
+    if name == "<<" || name == ">>" || name == ">>>" then return *root is Int(_) && *other is Int(_)
+    if name == "&" || name == "|" || name == "^" then return *root is Int(_) && same_type(other, t)
+    if name == "~" then return false
     if name == "*" then return same_type(other, root)
     if name == "/" then return same_type(other, t) || same_type(other, root)
     same_type(other, t)
 
+/** Whether the built-in table of distinct type `t` answers prefix operator `name`: a number's `-` and
+ * `+`, an integer's `~`. `!` it never answers. */
+private distinct_prefix_answers(c: *Checker, name: string, t: &Type) -> bool
+    val root = distinct_number(c, t) match
+        Some(r) -> r
+        None -> return false
+    if name == "~" then return *root is Int(_)
+    name == "-" || name == "+"
+
+/** Whether `name` is one of the orderings `<`, `<=`, `>` and `>=`. */
+private ordering_method_name(name: string) -> bool = name == "<" || name == "<=" || name == ">" || name == ">="
+
 /** What an operator method `name` on distinct type `t` is told where the built-in table answers its
- * operand already. */
-private distinct_answered_message(c: *Checker, name: string, t: &Type) -> string
+ * operand already, or, `prefix`, the prefix operator itself. */
+private distinct_answered_message(c: *Checker, name: string, t: &Type, prefix: bool) -> string
     val n = type_name(t)
+    if prefix then return s"$n already has the prefix `$name` of its base, yielding $n; a prefix operator method on a distinct type is one its base does not have"
+    if ordering_method_name(name) then return s"$n already orders its values as its base does; an operator method `$name` takes another type"
     val base = type_name(distinct_number(c, t).unwrap())
+    if name == "<<" || name == ">>" || name == ">>>" then return s"$n already shifts by an integer count; an operator method `$name` takes another type"
+    if name == "&" || name == "|" || name == "^" then return s"$n already combines $n bit by bit, as its base does; an operator method `$name` takes another type"
     if name == "*" then return s"$n already multiplies by $base; an operator method `*` takes another type"
     if name == "/" then return s"$n already divides by $n and by $base; an operator method `/` takes another type"
     val verb = if name == "+" then "adds" elif name == "-" then "subtracts" else "takes the remainder of"
@@ -23432,7 +23705,9 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
         if ordering_op(ops[i])
             if scalar_left_type(c, compare_spelling(ops[i]), operands[i], typed[i].ty, typed[i + 1].ty) is Some(as_type)
                 if !same_type(as_type, zonk(c, typed[i].ty)) then typed[i] = check_expr(c, operands[i], Some(as_type))
-        if ordering_op(ops[i]) && (ordering_method(c, ops[i], settle_operand(c, typed[i], typed[i + 1]).ty) || scalar_left_method(c, compare_spelling(ops[i]), typed[i].ty, typed[i + 1].ty))
+        // A distinct type's link calls its method where its table does not order the operand.
+        val distinct_link = ordering_op(ops[i]) && distinct_base(c, zonk(c, typed[i].ty)) is Some(_) && distinct_operator_method(c, compare_spelling(ops[i]), typed[i].ty, typed[i + 1])
+        if ordering_op(ops[i]) && (distinct_link || ordering_method(c, ops[i], settle_operand(c, typed[i], typed[i + 1]).ty) || scalar_left_method(c, compare_spelling(ops[i]), typed[i].ty, typed[i + 1].ty))
             val left = settle_operand(c, typed[i], typed[i + 1])
             if ops.len() == 1 then return operator_method_call(c, e.span, e.span, checked_slot(c, left), left, compare_spelling(ops[0]), checked_slot(c, typed[1]), None)
             methods[i] = Some(link_method(c, ops[i], left, typed[i + 1]))
@@ -29880,7 +30155,7 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
         elif question_shape(c, known) && exits_lambda(body) then result = Some(known)
         elif !(*known is Var(_)) then hint = Some(known)
     val enclosing = c.symbols[c.current]
-    val decl = Function(buf(), e.span, e.span, "lambda", buf(), buf(), None, Some(body), buf(), false)
+    val decl = Function(buf(), e.span, e.span, "lambda", buf(), buf(), None, Some(body), buf(), false, buf())
     val id = c.symbols.len()
     c.symbols.push(FunctionSymbol(enclosing.unit, enclosing.module_name, "lambda", decl, types, names, result, None, Some(c.body.root), buf(), buf(), buf(), true, delayed, true, buf(), None, id, buf(), None, false, true, "", None, false))
     c.states.push(1)
@@ -33863,7 +34138,7 @@ private build_code(c: *Checker, x: usize, at: Span, target: &Type, variants: Buf
             arms.push(Arm(Pattern(at, Literal(Expr(at, IntLit(s"$i")))), None, variant_build(c, at, site, variants[i], i, error_type)))
         arms.push(Arm(Pattern(at, Wildcard), None, plain_call(at, "fail", one(Expr(at, StringLit(s"a builder chose a variant `${site.type_name}` does not have"))))))
         dispatch = Expr(at, Match(chosen, arms))
-    val function = Function(buf(), at, at, "__shape_build", buf(), buf(), Some(resolved(c, at, result_type)), Some(dispatch), buf(), false)
+    val function = Function(buf(), at, at, "__shape_build", buf(), buf(), Some(resolved(c, at, result_type)), Some(dispatch), buf(), false, buf())
     var items: Buf[&Expr] = buf()
     items.push(bind(at, "__shape_builder", builder))
     items.push(Expr(at, LocalFunction(function)))

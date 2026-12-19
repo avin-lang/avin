@@ -1,0 +1,151 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+// Preconditions and postconditions: how the clauses at the head of a body are read, what the
+// checker refuses and warns of in them, and how they are compiled. A function with preconditions
+// checks them on entry and on each pass of a self loop, reporting the call that owed them, which its
+// caller stores as the context's caller site; a function with postconditions leaves through one
+// block that checks them, and so neither loops on itself nor returns a call's value as it comes.
+
+/** The program `text`'s declarations, shown, one to a line; it must parse. */
+private shown(text: string) -> string
+    val src = source_of("test.avin", text)
+    val parsed = parse(src)
+    if parsed.report.has_errors() then panic(parsed.report.render(src))
+    var out = ""
+    for item in parsed.file.items
+        if item is FunctionItem(f) then out = out + show_function(f) + "\n"
+    out
+
+/** The parse errors of `text`, rendered. */
+private parse_errors(text: string) -> string
+    val src = source_of("test.avin", text)
+    unwrapped(parse(src).report.render(src))
+
+/** The warnings of the program `text`, checked with the core library, rendered; it must check. */
+private contract_warnings(text: string) -> string
+    val report = check_for(repository_toolchain(), single_file(source_of("test.avin", text)), false, buf(), "")
+    if !report.clean() then panic(report.render())
+    unwrapped(report.warnings)
+
+private contract_ir(text: string) -> string = lower_source(repository_toolchain(), source_of("probe.avin", text)) match
+    Ok(p) -> emit_llvm(p)
+    Err(d) -> panic(d)
+
+/** The LLVM text of the program's function `name` in `ir`. */
+private contract_function(ir: string, name: string) -> string
+    val head = "@\"<program>." + name + "\"("
+    var out = ""
+    var inside = false
+    for line in ir.split("\n")
+        if line.starts_with("define ") && line.contains(head) then inside = true
+        if inside
+            out = out + line + "\n"
+            if line == "}" then return out
+    out
+
+/** How many lines of `text` hold `needle`. */
+private lines_with(text: string, needle: string) -> usize
+    var n: usize = 0
+    for line in text.split("\n")
+        if line.contains(needle) then n += 1
+    n
+
+@test("clauses at the head of a body are the function's contract, in order, with their messages")
+head_clauses_parse()
+    val out = shown("half(n: int) -> int\n  require n >= 0, \"negative\"\n  ensure result * 2 <= n\n  ensure n <= result * 2 + 1\n  n / 2\n")
+    assert(out.contains("(require "), out)
+    assert(out.contains("(ensure "), out)
+    assert(out.index_of("(require ").unwrap() < out.index_of("(ensure ").unwrap(), out)
+    assert_eq(lines_with(out, "\"negative\""), 1usize)
+    // Two `ensure` clauses, both kept.
+    assert(out.replace_all("(ensure ", "#").split("#").len == 3, out)
+
+@test("the prelude's `require(…)` at the head of a body is the clause; after a statement it stays a call")
+prelude_require_at_head()
+    val head = shown("f(n: int) -> int\n  require(n > 0, \"positive\")\n  n\n")
+    assert(head.contains("(require "), head)
+    val later = shown("f(n: int) -> int\n  val m = n\n  require(m > 0)\n  m\n")
+    assert(!later.contains("(require "), later)
+    // A named argument or a third one is an ordinary call.
+    val named = shown("f(n: int) -> int\n  require(condition = n > 0)\n  n\n")
+    assert(!named.contains("(require "), named)
+
+@test("`require` and `ensure` are names wherever they do not begin a clause")
+contract_words_are_names()
+    val out = shown("f(require: int, ensure: int) -> int\n  require + ensure\n\ng(x: int) -> int\n  val ensure = x\n  require(ensure)\n")
+    assert(!out.contains("(ensure "), out)
+    // `require + ensure` is an expression, not a clause: the word after the space is no expression's start.
+    assert(out.contains("(def f(") && !out.split("\n")[0].contains("(require "), out)
+
+@test("a block of only clauses is a bodiless declaration's contract: functions defined by clauses and trait members")
+bodiless_contracts_parse()
+    val out = shown("factorial(n: int) -> long\n  require 0 <= n <= 20, \"overflows\"\n  ensure result >= 1\nfactorial(0) = 1\nfactorial(n) = long(n) * factorial(n - 1)\n")
+    assert(out.contains("(require "), out)
+    assert(out.contains("(clause "), out)
+    assert_eq(parse_errors("trait Queue[T]\n  def size -> int\n  pop() -> T\n    require size > 0, \"pop from an empty queue\"\n    ensure size == old(size) - 1\n"), "")
+
+@test("a long condition continues on the next line, and its text is kept with single spaces")
+long_condition_continues()
+    val out = shown("f(n: int) -> int\n  require n > 0\n    && n < 10\n  n\n")
+    assert(out.contains("(require "), out)
+    assert_eq(parse_errors("f(n: int) -> int\n  require n > 0\n    && n < 10\n  n\n"), "")
+
+@test("a clause after a statement, in a lambda, or an `ensure` in a class body is refused where it stands")
+misplaced_clauses()
+    assert(parse_errors("f(n: int) -> int\n  val m = n\n  ensure result > 0\n  m\n").contains("an `ensure` clause stands at the head of the body, before any statement"))
+    assert(parse_errors("f(n: int) -> int\n  val m = n\n  require m > 0\n  m\n").contains("a `require` clause stands at the head of the body, before any statement; to check here, call `require(…)`"))
+    assert(parse_errors("f() -> (int) -> int = (x: int) ->\n  require x > 0\n  x\n").contains("a lambda takes no contract: declare a local function and pass it"))
+    assert(parse_errors("class Box(n: int)\n  ensure n > 0\n").contains("a class body takes no `ensure`"))
+
+@test("`old` of a mutable collection or of an object with a `var` field is warned of, naming a value to keep")
+mutable_old_warned()
+    val buffer = contract_warnings("add(items: Buffer[int], x: int)\n  ensure items.length == old(items).length + 1\n  items.append(x)\n\nmain()\n  add(Buffer[int](), 1)\n")
+    assert(buffer.contains("`old(items)` keeps the same Buffer, not its contents; keep a value instead, such as `old(items.length)` or `old(items.toVector)`"), buffer)
+    val object = contract_warnings("class Box(var n: int)\nbump(b: Box)\n  ensure b.n == old(b).n + 1\n  b.n += 1\n\nmain()\n  bump(Box(1))\n")
+    assert(object.contains("`old(b)` keeps the same Box, not its contents; keep a value instead, such as `old(b.n)`"), object)
+    // A value of the object is no warning, nor is an immutable one.
+    assert_eq(contract_warnings("class Box(var n: int)\nbump(b: Box)\n  ensure b.n == old(b.n) + 1\n  b.n += 1\n\nmain()\n  bump(Box(1))\n"), "")
+    assert_eq(contract_warnings("data P(x: int)\nsame(p: P) -> P\n  ensure result == old(p)\n  p\n\nmain()\n  println(same(P(1)))\n"), "")
+
+const Looping: string = "countDown(n: long, acc: long) -> long\n  require n >= 0\n  if n == 0 then acc else countDown(n - 1, acc + n)\n\nsumDown(n: long, acc: long) -> long\n  ensure result >= acc\n  if n == 0 then acc else sumDown(n - 1, acc + n)\n\nplainDown(n: long, acc: long) -> long = if n == 0 then acc else plainDown(n - 1, acc + n)\n\nmain()\n  println(countDown(10, 0), sumDown(10, 0), plainDown(10, 0))\n"
+
+@test("a precondition leaves a self call in tail position a loop; a postcondition makes each self call a call that checks its own")
+self_calls_under_clauses()
+    val ir = contract_ir(Looping)
+    val count = contract_function(ir, "countDown")
+    assert(count != "", "countDown is emitted")
+    // The program's functions use the `tailcc` convention; a self call that became a loop is no call.
+    assert_eq(lines_with(count, "call tailcc i64 @\"<program>.countDown\"("), 0usize)
+    assert(count.contains("@avin_rt_requirement_trap("), count)
+    val sum = contract_function(ir, "sumDown")
+    assert_eq(lines_with(sum, "call tailcc i64 @\"<program>.sumDown\"("), 1usize)
+    assert(sum.contains("@avin_rt_guarantee_trap("), sum)
+    // The postcondition is checked after the call returns, so the call is no tail call.
+    assert(!sum.contains("tail call tailcc"), sum)
+    assert(!sum.contains("musttail"), sum)
+    val plain = contract_function(ir, "plainDown")
+    assert_eq(lines_with(plain, "call tailcc i64 @\"<program>.plainDown\"("), 0usize)
+    assert(!plain.contains("@avin_rt_requirement_trap(") && !plain.contains("@avin_rt_guarantee_trap("), plain)
+
+const Callers: string = "checked(n: int) -> int\n  require n > 0\n  n\n\nguaranteed(n: int) -> int\n  ensure result == n\n  n\n\nplain(n: int) -> int = n\n\nuseChecked(n: int) -> int = checked(n) + 1\n\nuseGuaranteed(n: int) -> int = guaranteed(n) + 1\n\nusePlain(n: int) -> int = plain(n) + 1\n\nmain()\n  println(useChecked(1), useGuaranteed(2), usePlain(3))\n"
+
+@test("a call of a function with preconditions stores its place as the caller site, which the function reads on entry; no other call between the program's functions does")
+caller_site_for_preconditions()
+    val ir = contract_ir(Callers)
+    assert(contract_function(ir, "useChecked").contains("%caller.site"), contract_function(ir, "useChecked"))
+    assert(!contract_function(ir, "useGuaranteed").contains("%caller.site"), contract_function(ir, "useGuaranteed"))
+    assert(!contract_function(ir, "usePlain").contains("%caller.site"), contract_function(ir, "usePlain"))
+    assert(contract_function(ir, "checked").contains("%caller.site"), contract_function(ir, "checked"))
+    // A function with only postconditions owes no caller its place.
+    assert(!contract_function(ir, "guaranteed").contains("%caller.site"), contract_function(ir, "guaranteed"))
+
+@test("every way out of a function with postconditions reaches the one block that checks them")
+one_check_for_every_exit()
+    val ir = contract_ir("classify(n: int) -> int\n  ensure result >= 0\n  if n < 0 then return 0\n  if n == 0 then return 1\n  n + 1\n\nmain()\n  println(classify(-1), classify(0), classify(4))\n")
+    val f = contract_function(ir, "classify")
+    assert_eq(lines_with(f, "@avin_rt_guarantee_trap("), 1usize)
+    assert_eq(lines_with(f, "  ret i32 "), 1usize)

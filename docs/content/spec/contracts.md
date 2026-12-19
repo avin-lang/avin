@@ -494,7 +494,15 @@ found Seconds``.
 
   A distinct type's base is not itself a ranged or predicate type, for the same reason.
 - Its other methods are the ones its impls give it. An impl adding methods may be written in any
-  module; an impl of a trait the base does not have is written in the type's module.
+  module; an impl of a trait the base does not have is written in the type's module, even when the
+  trait is another module's. A trait the base has is never implemented again, whether the type keeps
+  it or leaves it out for its arithmetic: `impl Ord for Meters` and `impl Mul for Meters` are errors.
+- Its operator methods are the ones its table does not answer, in an impl of a trait too. The prefix
+  `-` and `+` of a number base and `~` of an integer base are the table's; `!`, and the others on any
+  other base, may be methods taking no argument. Every distinct type orders its own values as its base
+  does, so an ordering method takes another type, `<(f: Feet) -> bool` on `Meters`, and a link of a
+  [comparison chain](/spec/operators-and-control-flow/#comparison-chains) calls it. An integer base's
+  `&`, `|` and `^` between its values and its shifts by an integer count are the table's too.
 - It takes type parameters as an opaque type does, which tell values apart by type alone
   (`distinct type Id[T] = long`), and no `derives` clause: what it has, it has from its base.
 - A value boxed as an `Any` names the distinct type, never the base, so a type pattern for the base
