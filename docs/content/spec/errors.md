@@ -24,25 +24,28 @@ of any type is expected:
 val n: int = if ok then 1 else fail("no") // avin: trap: no at main.avin:2:36
 ```
 
-Beside it the prelude has two more that stop the program, each at its own call:
+What a function needs of its arguments is a [`require` clause](/spec/contracts/) at the head of its
+body, and what it promises an `ensure` clause. A broken one is the caller's bug or the function's,
+so it traps: `requirement failed` or `guarantee failed`, then the clause's message, which is built
+only when the clause fails, or the condition as written. A failed precondition is reported at the
+clause and at the call that broke it, a failed postcondition at the clause and at the way out it was
+broken on. `assert` (see [tests](/spec/declarations/#tests)) states what the program itself
+guarantees as it goes; a contract states what a caller owes and what it is owed.
 
-- **`require(condition)`** and **`require(condition, message)`** check what a function was given:
-  where `condition` is false they trap with `requirement failed`, or `requirement failed: ` and the
-  message. The message is passed [by name](/spec/by-name/), so it is built only when the requirement
-  fails. `assert` (see [tests](/spec/declarations/#tests)) states what the program itself
-  guarantees; `require` states what its caller owes.
-- **`todo()`** and **`todo(message)`** stand for code not yet written. They have type `Nothing`, as
-  `fail` has, so a branch of any type may be one; reached, they trap with `not implemented`, or
-  `not implemented: ` and the message.
+**`todo()`** and **`todo(message)`** stand for code not yet written. They have type `Nothing`, as
+`fail` has, so a branch of any type may be one; reached, they trap with `not implemented`, or
+`not implemented: ` and the message.
 
 ```text
 half(n: int) -> int
-  require(n % 2 == 0, s"$n is even") // avin: trap: requirement failed: 3 is even at main.avin:2:3
+  require n % 2 == 0, s"$n is even"
   n / 2
+
+half(3) // avin: trap: requirement failed: 3 is even at main.avin:2:11, called at main.avin:5:1
 
 area(s: Shape) -> real = s match
   Circle(r) -> r * r * 3.14159
-  Polygon(_) -> todo("polygons") // avin: trap: not implemented: polygons at main.avin:7:17
+  Polygon(_) -> todo("polygons") // avin: trap: not implemented: polygons at main.avin:9:17
 ```
 
 **The location is in the program's own code.** A trap reached inside the core library, whether the

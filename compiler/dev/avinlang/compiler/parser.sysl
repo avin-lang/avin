@@ -48,6 +48,13 @@ struct Parser
     block_owner: u8
     /** The contract clauses read at the head of the function body being parsed. */
     contract: Buf[ContractClause]
+    /** The preconditions written as calls, `require(c)` or `require(c, m)`, at the head of a body,
+     * each spanning the whole call: refused, and rewritten to the clause by `avin fmt`. */
+    require_calls: Buf[ContractClause]
+    /** The token position where the contract clause condition being read begins. A comma on one of
+     * that condition's continuation lines ends the condition and leaves the lines open, so the
+     * clause's message follows it on the same line. */
+    clause_condition: Option[usize]
 
     spelling(self, t: Spanned[Token]) -> string = from_utf8_unchecked(self.src.text(t.span))
 
@@ -160,7 +167,7 @@ parser_for(src: Source) -> Parser = declared_parser_for(src, buf())
 /** A parser that reads the calls of the symbol methods `declared` names at their declared levels. */
 declared_parser_for(src: Source, declared: Buf[DeclaredLevel]) -> Parser
     val lexed = lex(src)
-    Parser(src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), 0, declared, BlockOfOther, buf())
+    Parser(src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), 0, declared, BlockOfOther, buf(), buf(), None)
 
 /** A symbol method's declared precedence and grouping, from `@precedence` and `@groupsRight` on the
  * methods of that name: the level its calls bind at, as the token of that level, and whether they
@@ -220,7 +227,7 @@ private as_infix(p: Parser, t: Spanned[Token], offset: usize) -> Spanned[Token]
 // Whether the token `offset` places ahead can start a continuation line: an operator that can stand
 // between two operands (every operator of the language's binary families, a method named by a
 // symbol, `~`, and `++` or `--` with an operand after it), or the `.` of a member, which goes on with
-// the operand the line above ended on, and the word operators `and`, `or`, `mod` and `rem`. `not`,
+// the operand the line above ended on, and the word operators `and`, `or`, `mod`, `rem` and `div`. `not`,
 // `=` and the compound assignments, `?` and brackets cannot.
 private starts_continuation(p: Parser, offset: usize) -> bool
     val t = p.toks.peek_at(offset) match
@@ -236,12 +243,12 @@ private starts_continuation(p: Parser, offset: usize) -> bool
             word_operator_token(w) is Some(_) || (w == "as" && p.as_pattern != Some(p.toks.position + offset))
         _ -> false
 
-/** The operator family of a word operator between two operands: `and`, `or`, and `mod` and `rem`,
- * which bind as multiplication does. */
+/** The operator family of a word operator between two operands: `and`, `or`, and `mod`, `rem` and
+ * `div`, which bind as multiplication does. */
 word_operator_token(word: string) -> Option[Token] =
     if word == "and" then Some(AndOp)
     elif word == "or" then Some(OrOp)
-    elif word == "mod" || word == "rem" then Some(MultiplyOp)
+    elif word == "mod" || word == "rem" || word == "div" then Some(MultiplyOp)
     else None
 
 // Whether the last token taken completes an operand, so that a continuation line may follow it: a
@@ -252,7 +259,6 @@ private operand_ended(p: *Parser) -> bool
     last.value match
         Word ->
             val w = p.spelling(last)
-            if w == "not" && p.toks.position >= 2 && p.toks.items[p.toks.position - 2].value == IsKeyword then return false
             !is_keyword(w) || w == "self" || w == "true" || w == "false"
         Number | RealNumber | Quoted | Interpolated | CharQuoted | Unclosed | Postfix -> true
         Dedent -> p.open_lines > 0
@@ -264,7 +270,7 @@ private operand_ended(p: *Parser) -> bool
  * the lines that follow are back at the depth the expression began on. A line inside the
  * continuation that does not start with an operator is reported, and skipped with any block nested
  * under it. */
-private leave_lines(p: *Parser, base: usize)
+leave_lines(p: *Parser, base: usize)
     if p.open_lines <= base then return
     if p.look() is Some(t) && binding(t) > 0 then return
     var reported = false
@@ -317,9 +323,15 @@ parse_declared_expression(src: Source, declared: Buf[DeclaredLevel]) -> ParsedEx
 
 expression(p: *Parser, minimum: u16) -> &Expr
     val base = p.open_lines
+    val start = p.toks.position
     pratt(p, minimum, prefix, infix, binding) match
         Some(e) ->
-            leave_lines(p, base)
+            // A clause's condition ended by the comma before its message keeps its lines open for the
+            // message; the clause leaves them after it.
+            val held = p.clause_condition match
+                Some(s) -> s == start && p.at(",")
+                None -> false
+            if !held then leave_lines(p, base)
             e
         None ->
             val at = p.toks.here()
@@ -399,10 +411,10 @@ private call_level(declared: Buf[DeclaredLevel], name: string) -> u16 =
     if is_operator_spelling(name) then binding(Spanned(level_token(declared, name), Span(0, 0))) else InfixBinding
 
 // The reserved words, which keep their meaning wherever they stand and so never name a method called
-// infix. The word operators `and`, `or`, `not`, `mod` and `rem` are among them. The words of
+// infix. The word operators `and`, `or`, `not`, `mod`, `rem` and `div` are among them. The words of
 // `is_declaration_word` are not: they are keywords only where they begin a declaration.
 is_keyword(word: string) -> bool
-    for k in ["and", "as", "break", "continue", "def", "defer", "derives", "do", "elif", "else", "end", "false", "for", "if", "is", "loop", "match", "mod", "not", "or", "override", "private", "rem", "return", "self", "static", "super", "then", "true", "val", "var", "while", "yield"]
+    for k in ["and", "as", "break", "continue", "def", "defer", "derives", "div", "do", "elif", "else", "end", "false", "for", "if", "is", "loop", "match", "mod", "not", "or", "override", "private", "rem", "return", "self", "static", "super", "then", "true", "val", "var", "while", "yield"]
         if word == k then return true
     false
 
@@ -471,11 +483,13 @@ private hole(p: *Parser, span: Span) -> &Expr
         p.report.add(error(span, "an interpolation hole needs an expression"))
         return Expr(span, Invalid)
     val lexed = lex_hole(p.src, span)
-    var inner = Parser(p.src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), p.selects, p.declared, BlockOfOther, buf())
+    var inner = Parser(p.src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), p.selects, p.declared, BlockOfOther, buf(), buf(), None)
     val e = expression(&inner, 0)
     for n in tuple_widths_seen(&inner.tuple_widths)
         saw_tuple(p, n)
     p.selects = inner.selects
+    for c in inner.require_calls
+        p.require_calls.push(c)
     if !inner.toks.at_end() then inner.report.add(error(inner.toks.here(), "unexpected input after the expression in this hole"))
     p.report.absorb(inner.report)
     e
@@ -495,7 +509,7 @@ hole_names(src: Source, hole: Span) -> Option[Buf[string]]
     if inner.start == inner.end then return None
     val lexed = lex_hole(src, inner)
     if lexed.report.has_errors() then return None
-    var p = Parser(src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), 0, buf(), BlockOfOther, buf())
+    var p = Parser(src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), 0, buf(), BlockOfOther, buf(), buf(), None)
     _ = expression(&p, 0)
     if p.report.has_errors() || !p.toks.at_end() then return None
     var toks = lex_hole(src, inner).items
@@ -550,7 +564,11 @@ private prefix(t: Spanned[Token], p: *Parser) -> &Expr
         MatchKeyword -> match_function(p, t.span)
         Word -> word_prefix(t, text, p)
         SymbolOp ->
-            p.report.add(error(t.span, s"`$text` is a method's name, called between its two operands; a symbol method has no prefix form, and a prefix operator written right before another needs a space between them"))
+            // Only a name starting with a prefix operator can be two prefixes written together.
+            val first = text.bytes[0]
+            val joined = first == u8('-') || first == u8('+') || first == u8('~')
+            val tail = if joined then ", and a prefix operator written right before another needs a space between them" else ""
+            p.report.add(error(t.span, s"`$text` is a method's name, called between its two operands; a symbol method has no prefix form$tail"))
             val operand = expression(p, PrefixBinding)
             Expr(t.span.to(operand.span), Invalid)
         _ ->
@@ -1758,6 +1776,7 @@ private binary_op(text: string) -> BinaryOp
     elif text == "*" then Multiply
     elif text == "/" then Divide
     elif text == "mod" then Modulo
+    elif text == "div" then FloorDivide
     elif text == "rem" then Remainder
     elif text == "<<" then ShiftLeft
     elif text == ">>" then ShiftRight
@@ -1789,16 +1808,16 @@ private compare_op(text: string) -> CompareOp
 bitwise_method_name(name: string) -> bool = name == "&" || name == "^" || name == "|" || name == "~" || name == "<<" || name == ">>" || name == ">>>"
 
 /** Whether `name` is one of the arithmetic or ordering operators that a method of a data type, a
- * class or a trait may be named: `+`, `-`, `*`, `/`, `mod`, `rem`, `<`, `<=`, `>` and `>=`. */
+ * class or a trait may be named: `+`, `-`, `*`, `/`, `mod`, `rem`, `div`, `<`, `<=`, `>` and `>=`. */
 arithmetic_method_name(name: string) -> bool
-    for op in ["+", "-", "*", "/", "mod", "rem", "<", "<=", ">", ">="]
+    for op in ["+", "-", "*", "/", "mod", "rem", "div", "<", "<=", ">", ">="]
         if name == op then return true
     false
 
-/** Whether `name` is a word operator a method may be named, as an operator method: `not`, `mod` and
- * `rem`. Such a method is declared by its word, as a method named by a symbol is, and called only
- * through its operator. */
-operator_method_word(name: string) -> bool = name == "not" || name == "mod" || name == "rem"
+/** Whether `name` is a word operator a method may be named, as an operator method: `not`, `mod`,
+ * `rem` and `div`. Such a method is declared by its word, as a method named by a symbol is, and
+ * called only through its operator. */
+operator_method_word(name: string) -> bool = name == "not" || name == "mod" || name == "rem" || name == "div"
 
 /** Whether a method named `name` taking `arity` arguments is one a prefix operator calls: `not`, which
  * takes none, and `~`, `+` and `-` taking none. Like the arithmetic, only a data type, a class or a
