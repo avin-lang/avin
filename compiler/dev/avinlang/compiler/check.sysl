@@ -2832,6 +2832,8 @@ private could_add_impl(c: *Checker, here: string, bound: &Type, arg: &Type) -> O
     val b = *bound match
         Class(b, _, _) -> b
         _ -> return None
+    // `Integer` is closed: no module can make another type meet it.
+    if is_class_named(c, b, qualified(CoreModule, "Integer")) then return None
     var involved: Buf[string] = buf()
     involved.push(c.classes[b].module_name)
     collect_type_modules(c, bound, &involved)
@@ -6286,6 +6288,8 @@ private refuse_trait_clash(c: *Checker, at: Span, t: &Type, name: string, ms: Bu
         if !a.on_trait && !a.extension && !adds_to_function(a) && !adds_to_constructor(a) && added_args(c, t, a) is Some(_)
             for o in ms
                 if trait_method_of(c, o) is Some(_) then continue
+                // A method of an impl with bounds of its own that this receiver misses is not its.
+                if unmet_conformance(c, t, o) is Some(_) then continue
                 if same_params_seen(c, t, o, ms[i])
                     c.note(unit_of(c), at, s"`$name` is ambiguous on ${type_name(zonk(c, t))}: `${head_name(a.target)}` has it, and an impl adding to `${type_name(a.target)}` adds it with the same parameter types")
                     return true
@@ -19135,8 +19139,10 @@ private rendering_methods(c: *Checker, t: &Type, name: string) -> Buf[usize]
 // that the code being checked may call. An overloaded name takes its overload from the expected
 // function type, as a function's does: of the overloads whose parameters accept that type's, the
 // most specific.
-private overloaded_method_value(c: *Checker, at: Span, receiver: &TExpr, name: string, ms: Buf[usize], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type]) -> &TExpr
-    if ms.len() == 1 || *receiver.ty is Nothing then return method_value(c, at, receiver, ms[0], explicit, expected)
+private overloaded_method_value(c: *Checker, at: Span, receiver: &TExpr, name: string, every: Buf[usize], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type]) -> &TExpr
+    if every.len() == 1 || *receiver.ty is Nothing then return method_value(c, at, receiver, every[0], explicit, expected)
+    val ms = held_methods(c, receiver.ty, every)
+    if ms.len() == 1 then return method_value(c, at, receiver, ms[0], explicit, expected)
     // Two traits' added methods of one parameter list leave the read ambiguous, with a parameter list
     // or without one.
     if refuse_trait_clash(c, at, receiver.ty, name, ms) then return TExpr(at, ErrorType, UnitConst)
@@ -28385,13 +28391,28 @@ private super_call(c: *Checker, at: Span, name_span: Span, super_span: Span, nam
 // arguments as checked while choosing. One method is chosen without looking at the arguments.
 private pick_method(c: *Checker, at: Span, name_span: Span, receiver: &TExpr, name: string, ms: Buf[usize], args: Buf[Argument], explicit: Option[Buf[&TypeExpr]]) -> Choice
     if ms.len() == 1 || *receiver.ty is Nothing then return Choice(Some(ms[0]), buf())
+    val candidates = held_methods(c, receiver.ty, ms)
+    if candidates.len() == 1 then return Choice(Some(candidates[0]), buf())
     var signatures: Buf[Signature] = buf()
-    for m in ms
+    for m in candidates
         signatures.push(method_signature(c, receiver, m, declared_result(c, m)))
-    choose(c, at, name_span, name, ms, signatures, args, explicit)
+    choose(c, at, name_span, name, candidates, signatures, args, explicit)
+
+// The methods of `ms` a receiver of type `t` has: one an impl with bounds of its own adds is not the
+// receiver's where its type arguments miss those bounds, so `pow(x: T)` of an `impl[T: Float]` does
+// not compete with `pow(n: int)` on a value whose `T` is `int`, and `gcd` of an `impl[T: Integer]`
+// does not clash with the `gcd` an `impl` for the `BigInt` instance adds. Where every one misses, all
+// stay, and the one chosen reports why.
+private held_methods(c: *Checker, t: &Type, ms: Buf[usize]) -> Buf[usize]
+    if ms.len() < 2 then return ms
+    var held: Buf[usize] = buf()
+    for m in ms
+        if unmet_conformance(c, t, m) is None then held.push(m)
+    if held.len() == 0 then ms else held
 
 // A call of a method of `name` on `receiver`, chosen among the overloads `ms` its type has.
-private call_method(c: *Checker, at: Span, name_span: Span, receiver: &TExpr, name: string, ms: Buf[usize], args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], direct: bool) -> &TExpr
+private call_method(c: *Checker, at: Span, name_span: Span, receiver: &TExpr, name: string, every: Buf[usize], args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], direct: bool) -> &TExpr
+    val ms = if *receiver.ty is Nothing then every else held_methods(c, receiver.ty, every)
     if refuse_trait_clash(c, name_span, receiver.ty, name, ms)
         for a in args
             check_ignored(c, a.value)
@@ -28450,7 +28471,15 @@ private with_self(c: *Checker, m: usize, receiver_type: &Type, t: &Type) -> &Typ
 // a conformance that does not hold at its type arguments: a method of an impl with bounds of its own
 // the arguments miss, or a trait's method the type reaches only through such an impl. A method a
 // class's subclass inherits is decided at the type arguments the subclass gives that class.
-private refuse_unmet_conformance(c: *Checker, at: Span, receiver_type: &Type, m: usize) -> bool
+private refuse_unmet_conformance(c: *Checker, at: Span, receiver_type: &Type, m: usize) -> bool = unmet_conformance(c, receiver_type, m) match
+    Some(why) ->
+        c.note(unit_of(c), at, why)
+        true
+    None -> false
+
+// Why method `m` is not one a receiver of type `receiver_type` has, as `refuse_unmet_conformance`
+// reports it; `None` where the receiver has it.
+private unmet_conformance(c: *Checker, receiver_type: &Type, m: usize) -> Option[string]
     val t = zonk(c, receiver_type)
     val symbol = c.symbols[m]
     // A method an impl with bounds of its own adds to a trait needs the trait's arguments, as the
@@ -28458,8 +28487,7 @@ private refuse_unmet_conformance(c: *Checker, at: Span, receiver_type: &Type, m:
     if trait_method_of(c, m) is Some(tm)
         // One an impl adds to a type built from its parameters needs the receiver to match it.
         if added_args(c, t, tm) is None
-            c.note(unit_of(c), at, s"`${symbol.decl.name}` is for ${added_target_phrase(c, tm)}; this is `${type_name(t)}`${unmatched_constructor_reason(c, t, tm)}")
-            return true
+            return Some(s"`${symbol.decl.name}` is for ${added_target_phrase(c, tm)}; this is `${type_name(t)}`${unmatched_constructor_reason(c, t, tm)}")
         val known = receiver_type_args(c, t, m)
         val f = conformances(c)
         for i in 0..<tm.impl_params
@@ -28467,16 +28495,15 @@ private refuse_unmet_conformance(c: *Checker, at: Span, receiver_type: &Type, m:
             if symbol.type_params[i].holes.len() > 0 then continue
             for b in bounds_at(c, symbol.type_owner, symbol.type_params, i)
                 if !meets_bound(f, zonk(c, known[i]), zonk(c, substitute(b, symbol.type_owner, known)))
-                    c.note(unit_of(c), at, s"`${symbol.decl.name}` needs `${symbol.type_params[i].name}: ${type_name(b)}`, which ${type_name(t)} does not meet${union_reason(c, known[i], substitute(b, symbol.type_owner, known))}${inherited_self_reason(c, zonk(c, known[i]), zonk(c, substitute(b, symbol.type_owner, known)))}")
-                    return true
-        return false
+                    return Some(s"`${symbol.decl.name}` needs `${symbol.type_params[i].name}: ${type_name(b)}`, which ${type_name(t)} does not meet${union_reason(c, known[i], substitute(b, symbol.type_owner, known))}${inherited_self_reason(c, zonk(c, known[i]), zonk(c, substitute(b, symbol.type_owner, known)))}")
+        return None
     var declaring = t
     if symbol.owner_class is Some(k)
         if !is_trait(c, k) then declaring = ancestor_type(c.classes, c.data, t, k).unwrap_or(t)
     val owner = *declaring match
         Class(k, _, _) -> class_owner(k)
         Data(d, _, _) -> data_owner(d)
-        _ -> return false
+        _ -> return None
     val args = *declaring match
         Class(_, _, a) -> a
         Data(_, _, a) -> a
@@ -28487,8 +28514,7 @@ private refuse_unmet_conformance(c: *Checker, at: Span, receiver_type: &Type, m:
         if symbol.type_params.len() < x.params.len() || symbol.type_params[0].site != x.params[0].site then continue
         if unmet_condition(f, x.owner, x.conditions, args) is Some((i, b))
             val why = if i < args.len() then union_reason(c, args[i], b) else ""
-            c.note(unit_of(c), at, s"`${symbol.decl.name}` needs `${x.params[i].name}: ${type_name(b)}`, which ${type_name(t)} does not meet$why")
-            return true
+            return Some(s"`${symbol.decl.name}` needs `${x.params[i].name}: ${type_name(b)}`, which ${type_name(t)} does not meet$why")
     var missing: Option[usize] = None
     for x in c.conditional
         if x.owner != owner || x.params.len() == 0 || symbol.unit != x.unit then continue
@@ -28499,9 +28525,8 @@ private refuse_unmet_conformance(c: *Checker, at: Span, receiver_type: &Type, m:
             if is_trait(c, k) && ancestor_type(c.classes, c.data, t, k) is Some(_) && holding_ancestor(f, t, k) is None then missing = Some(k)
     val k = missing match
         Some(k) -> k
-        None -> return false
-    c.note(unit_of(c), at, s"`${symbol.decl.name}` is a method of `${c.classes[k].name}`, which ${type_name(t)} does not implement")
-    true
+        None -> return None
+    Some(s"`${symbol.decl.name}` is a method of `${c.classes[k].name}`, which ${type_name(t)} does not implement")
 
 // A local or a parameter converted where it is the receiver, as a union with a scalar member is to
 // the trait its method is found on, is read where the call is made like the variable itself, so

@@ -1479,6 +1479,15 @@ which belongs to no value, reaches it as it reaches any type.
   own with the name and parameter types of one an impl adds to a type built from its parameters.
   Impls whose types no receiver matches both, as `Box[List[T]]` and `Box[Option[T]]`, may add
   methods of one name and parameter types, and the receiver says which is called.
+- **A method of an impl with bounds of its own is the receiver's only where its type arguments meet
+  them.** Among overloads of one name, one whose impl's bounds the receiver misses is no candidate,
+  as a call or as a value: with `pow(n: int)` on every `Complex[T]` and `pow(x: T)` from
+  `impl[T: Float] Complex[T]`, `Complex(1, 2).pow(3)` calls the first, which on a `Complex[int]` is the
+  only `pow`, and `Complex(1.0, 2.0).pow(0.5)` the second. Nor does such a method clash with the
+  method of the same name and parameter types an impl for one instance adds where that instance
+  misses the bounds: `impl[T: Integer] Complex[T]` and `impl Complex[BigInt]` may both add `gcd`.
+  Where every overload's bounds are missed, the call reports the bound the one it would take misses
+  ("`gcd` needs `T: Integer`, which Complex[real] does not meet").
 - **An impl may bound the type's parameters further** (`impl[T: Display] List[T]`,
   `impl[T: Ord] Ord for Box[T]`), and then holds only for the type arguments that meet the bounds:
   the trait's conformance, or the methods it adds. Calling one of those methods on an instance that

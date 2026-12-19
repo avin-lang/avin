@@ -18769,6 +18769,82 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   calls are then ordinary calls. WHY: one copy of the checks however many returns there are, and the
   place reported tells an early `return` from the end. ALTERNATIVES: a copy of the checks at each
   way out (code grows with each `return` and `?`).
+- Proposed 2026-12-19 (branch `complex-numbers`; [declarations](/spec/declarations/#impl)):
+  **a method of an impl with bounds of its own is no overload candidate where the receiver's type
+  arguments miss those bounds**, as a call or as a value, and does not clash with the same method an
+  impl for one instance adds where that instance misses them. Where every overload misses, they all
+  stay and the chosen one reports the missed bound. WHY: the bounds already decide whether the
+  receiver has the method; letting a method it does not have make a call ambiguous
+  (`Complex(1, 2).pow(3)` between `pow(n: int)` and the `T: Float` impl's `pow(x: T)` at `T = int`)
+  contradicts that. ALTERNATIVES: different names for each bound's overload (`powReal`), which the
+  bounds make unnecessary; keeping the ambiguity error (every bounded overload family would need
+  distinct parameter types at every instance).
+- Proposed 2026-12-19 (branch `complex-numbers`; [generics](/spec/generics/#bounds)):
+  **`Integer`, being closed, is missed for good by every type that is not an integer**, so an
+  instance impl for `Complex[Rational]` stands beside `impl[T: Integer] … for Complex[T]` (before,
+  the overlap check said module `avin.math` "could still make" `Rational` an `Integer`, which the
+  closed family forbids). A checker bug against the generics chapter's own rule, fixed.
+- Proposed 2026-12-19 (branch `complex-numbers`; [types](/spec/types/#complex)):
+  **`Complex[T]` is one generic class in `avin.math` over `T: Numeric`**, each capability under the
+  narrowest bound: the ring operations for every number (`Complex[T]` is a `CommutativeRing`),
+  Euclidean `div`/`mod`/`divMod`/`gcd`/`isUnit`/`divides`/`isMultipleOf`/`euclideanNorm`/`normalized`
+  for `T: EuclideanRing` (`Complex[T]` is then a `EuclideanRing`), `/` and `reciprocal` for
+  `T: Field` (`Complex[T]` is then a `Field`), the elementary functions for `T: Float`. The class bound `T: Numeric` makes
+  `Complex[string]` an error at its construction. WHY: the user asked for one type over every
+  built-in number, so the Gaussian integers are `Complex[int]` and `Complex[BigInt]`; bounded impls
+  give each instance exactly its operations. ALTERNATIVES: separate `Complex` and `GaussianInteger`
+  types (two APIs for one structure); only `Complex[real]` (no exact or integer complex numbers);
+  bounds on the concrete number families (`Integer`, `real`/`Rational`) rather than the algebraic
+  structures (a user's own Euclidean ring or field would get no complex numbers).
+- Proposed 2026-12-19 (branch `complex-numbers`; [types](/spec/types/#complex)):
+  **Gaussian division rounds each part of `a * conj(b) / norm(b)` to the nearest whole number, a tie
+  going down** (`a div b`, `Quotient`); `div` and `divMod` trap with `division by zero` and `mod`
+  with `modulo by zero`, as an integer's `div` and `mod` do; `gcd` and `normalized` answer the
+  associate with a positive real part and a non-negative imaginary part. WHY: nearest rounding bounds
+  the remainder's norm by half the divisor's, which is what makes the division Euclidean and
+  Euclid's algorithm terminate; ties down agree with the integers' `div` (`7 div 2` is `3`, `-7 div
+  2` is `-4`) so `Complex(a, 0) div Complex(b, 0)` matches `a div b` at every tie (elsewhere the
+  nearest whole number differs from the integers' floor: `Complex(-4, 0) div Complex(3, 0)` is
+  `-1+0i` where `-4 div 3` is `-2`), and one normal
+  form makes `gcd` one answer. The remainder is compared with
+  `n - r` rather than doubled, so nothing overflows beyond the product `a * conj(b)` itself.
+  ALTERNATIVES: floor rounding (remainder norm up to twice as large, not always below the divisor's);
+  ties away from zero.
+- Proposed 2026-12-19 (branch `complex-numbers`; [types](/spec/types/#complex)):
+  **a `Complex` displays as `3+4i` / `3-4i`**, the imaginary part with its own sign and each part as
+  its type writes it (`1.5-0i`, `NaN+infi`, `1/2-2/3i`), with `Debug` the same. WHY: the usual
+  mathematical form, and a negative zero imaginary part stays visible, which tells the sides of a
+  branch cut apart. ALTERNATIVES: `(3, 4)` or `Complex(3, 4)` (not how the number is written);
+  parenthesizing fraction parts (`1/2-(2/3)i`), clearer for `Rational` but unlike every other part.
+- Proposed 2026-12-19 (branch `complex-numbers`; [types](/spec/types/#complex)):
+  **literals reach `Complex` by `FromInteger` impls for integer parts of any width (`T(n)`, trapping
+  where `n` does not fit), `real`, `BigInt`, `Rational` and `BigDecimal`**, not by a new static on
+  `Numeric`. WHY: no change to `Numeric`, which every program's number type implements, and an
+  implicit integer-to-`real` conversion stays impossible. ALTERNATIVES: a `Numeric.fromInteger`-like
+  static (a new requirement on every `Numeric`, and `real` gaining an integer conversion through it).
+- Proposed 2026-12-19 (branch `complex-numbers`; [types](/spec/types/#complex)):
+  **complex division is Smith's method for every field part type**, a zero divisor dividing each
+  part by zero; the elementary functions follow the IEEE 754 complex annex in its current revision
+  (`tanh(0 + inf i)` is `0+NaNi`), signs it leaves open as the library writes them (`exp(-inf + inf
+  i)` is `0+0i`, `cosh(0 + inf i)` is `NaN+0i`). Not recovered: a quotient whose parts both come out
+  NaN (`(1+1i) / (inf+inf i)` is NaN rather than zero), and overflow of `exp(re)` in `exp` and the
+  hyperbolic functions where a part of the result would be finite. WHY: Smith's method is exact over
+  `Rational` and avoids spurious overflow over `real` with one generic body; the annex's recovery
+  needs float classification the field bound does not give. ALTERNATIVES: the textbook formula
+  (overflows at `1e300`); a separate float division with the annex's recovery (two impls of `Div`
+  for one instance would overlap). `pow(x)` with a positive real base and real exponent uses `T`'s
+  own `pow`, so `Complex(4.0, 0.0).pow(0.5)` is exactly `2+0i`; a zero exponent gives one, `0.pow(0)`
+  included. `pow(n: int)` takes only whole `n >= 0` and traps with `negative exponent` below.
+- Proposed 2026-12-19 (branch `complex-numbers`; [system library](/spec/system-library/#float)):
+  **`avin.math.Float`, a trait for the floating-point numbers, `Float: Numeric, Field`, with the elementary
+  functions as methods** (`sqrt`, `exp`, `expm1`, `log`, `log1p`, `sin`, `cos`, `tan`, `atan`,
+  `atan2`, `sinh`, `cosh`, `tanh`, `hypot`, `pow`, `abs`, `copySign`, `signBit`, and `real`'s own
+  `isNaN`/`isInfinite`/`isFinite`) and the statics `fromReal`, `pi`, `infinity`, `nan`; `real`
+  implements it. WHY: generic code over float parts (`Complex[T: Float]`, and the quaternions next)
+  needs the functions as methods of `T`; it lives in `avin.math` beside the functions it names, so
+  the core library does not depend on `avin.math`. ALTERNATIVES: `impl Complex[real]` only (no other
+  float type could reuse it); putting the trait in the core module. `Float` requires `Field`, so
+  every `T: Float` reaches the field operations and `Complex[T: Float]` is a field. `real` gains these as methods where `avin.math` is imported.
 - Settled on the user's delegation 2026-12-19 (built on branch `contracts-inherit`; [contracts](/spec/contracts/#inheritance)):
   **an inherited clause is checked again in the inheriting method, as written in its own
   declaration**: by the parameter names that declaration gave, in its module's scope, against the

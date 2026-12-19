@@ -374,7 +374,100 @@ println(Rational(1, 3).toReal)          // 0.3333333333333333
   however large the parts are, and an infinity of the value's sign beyond the greatest finite `real`.
   A value too small for a normal `real` is rounded twice and may be one unit in the last place off.
 
-## byte
+## Complex
+
+`Complex[T]`, a class of the `avin.math` module (`import avin.math.Complex`), is a complex number
+`re + im i` whose two parts are any number type, `T: Numeric`. `Complex[real]` is the usual
+floating-point complex number, `Complex[Rational]` the exact one, and `Complex[int]`, `Complex[long]`,
+any other width and `Complex[BigInt]` are the Gaussian integers. It is immutable, compared and hashed
+by its parts, and what it can do follows from its `T`, each capability under the narrowest bound
+that gives it:
+
+```text run
+import avin.math.Complex
+import avin.math.Rational
+
+main()
+  val z = Complex(3, 4)
+  println(z * z.conj) // 25+0i
+  println(z.norm) // 25
+  println(Complex(27, 23).divMod(Complex(8, 1))) // (4+2i, -3+3i)
+  println(Complex(4, 2).gcd(Complex(6, 0))) // 2+0i
+  val q = Complex(Rational(1, 2), Rational(1, 3))
+  println(q / Complex(Rational(0), Rational(1))) // 1/3-1/2i
+  val w = Complex(-4.0, 0.0)
+  println(w.sqrt) // 0+2i
+  println(Complex(-4.0, -0.0).sqrt) // 0-2i
+  println(Complex(1.0, 1.0).abs) // 1.4142135623730951
+  println(Complex.i[real]().pow(Complex.i[real]())) // 0.20787957635076193+0i
+  val n: Complex[int] = 5
+  println(n * 2 + Complex.i[int]()) // 10+1i
+```
+
+```text output
+25+0i
+25
+(4+2i, -3+3i)
+2+0i
+1/3-1/2i
+0+2i
+0-2i
+1.4142135623730951
+0.20787957635076193+0i
+10+1i
+```
+
+- **Every number type.** `Complex(re, im)`, `Complex(re)` with a zero imaginary part, and the
+  imaginary unit `Complex.i[T]()`. `+`, `-`, `*` and unary `-` through `Add`, `Sub`, `Mul` and `Neg`,
+  with `Complex[T].zero()` and `Complex[T].one()`, so `sum`, `product` and code generic over those
+  traits take it. `conj`, `norm` (`re * re + im * im`, in `T`), `isZero`, `isReal`, `scale(k)` (each
+  part times a `T`) and `pow(n)` for a whole `n` at least zero, `z.pow(0)` being one; a negative `n`
+  traps with `negative exponent`. The arithmetic is `T`'s: over a fixed-width integer a part past the
+  width's bounds traps, as that width's own arithmetic does.
+- **Literals.** An integer literal is a `Complex` where one with integer, `real`, `BigInt`,
+  `Rational` or `BigDecimal` parts is expected, `val z: Complex[int] = 5`, and an integer meets one
+  under an operator or a comparison on either side (`FromInteger`): `z * 2`, `1 - z`, `z == 0`. An
+  integer that does not fit a fixed width traps where it meets the `Complex`.
+- **The ring structure.** Every `Complex[T]` is a `CommutativeRing`
+  ([algebraic structures](/spec/generics/#algebraic-structures)); over a `T` that is a `EuclideanRing` it is a
+  `EuclideanRing`, and over a `T` that is a `Field` it is a `Field`, so code generic over those traits
+  takes it.
+- **The Gaussian integers**, `T: EuclideanRing`: an integer of any width or `BigInt`. `a div b`
+  (`Quotient`) is the Euclidean quotient: `a * conj(b) / norm(b)` rounded part by part to the nearest
+  whole number, a tie going down, so at a tie it agrees with an integer's `div`
+  (`Complex(-7, 0) div Complex(2, 0)` is `-4+0i`, as `-7 div 2` is `-4`) and elsewhere it is the
+  nearest rather than the floor (`Complex(-4, 0) div Complex(3, 0)` is `-1+0i`). `a mod b` (`Mod`) is the remainder
+  `r = a - (a div b) * b`, so `a == (a div b) * b + a mod b` and `r.norm` is at most half of
+  `b.norm`; `a.divMod(b)` gives both. A zero divisor traps, with `division by zero` from `div` and
+  `divMod` and `modulo by zero` from `mod`, as an integer's do. `gcd` is a greatest common divisor by
+  Euclid's algorithm, given as its associate with a positive real part and a non-negative imaginary
+  part (`gcd(0, 0)` is `0`); `normalized` is that associate of any value and `euclideanNorm` is
+  `norm` as a `BigInt`; `isUnit` is whether the norm is one (`1`, `-1`, `i`, `-i`); `a.divides(b)` is
+  whether `b` is a multiple of `a`, zero dividing only zero, and `b.isMultipleOf(a)` is the same
+  question asked the other way.
+- **Exact division**, `T: Field` (`real` and `Rational`): `/` (`Div`) and `reciprocal`, by Smith's method,
+  which divides by the larger part of the divisor first, so no intermediate product overflows or
+  underflows where the quotient does not, and which is exact over `Rational`. A zero divisor divides
+  each part by zero: over `Rational` that traps with `division by zero`, over `real` it gives
+  infinities and NaNs, `(1+1i) / 0` being `inf+infi`.
+- **The elementary functions**, `T: Float` ([`Float`](/spec/system-library/#float)): `abs` (the
+  magnitude, by `hypot`), `arg` (in `[-pi, pi]`), `toPolar`, `Complex.fromPolar(r, theta)`, `exp`,
+  `log`, `sqrt`, `pow(w)` with a complex exponent and `pow(x)` with a real one, `sin`, `cos`, `tan`,
+  `sinh`, `cosh` and `tanh`. Each is on its principal branch; `log`, `sqrt` and `pow` are cut along
+  the negative real axis, and the sign of a zero imaginary part chooses the side:
+  `Complex(-1.0, 0.0).log` is `0+pi i` and `Complex(-1.0, -0.0).log` is `0-pi i`. At the infinities,
+  the NaNs and the signed zeros each gives the values of the IEEE 754 annex for complex arithmetic in
+  its current revision (`tanh(0 + inf i)` is `0+NaNi`), the signs it leaves open chosen as written in
+  the library: `exp(-inf + inf i)` is `0+0i`. `pow` computes `exp(w * log(z))`, except that a zero
+  exponent gives one (`0.pow(0)` included), zero raised to a power with a positive real part gives
+  zero, and a positive real value raised to a real power is that part's `pow`, so `Complex(4.0,
+  0.0).pow(0.5)` is exactly `2+0i`. Two results are not those of the annex: a quotient whose two
+  parts both come out NaN is not recovered to an infinity or a zero, so `(1+1i) / (inf+inf i)` is
+  NaN rather than zero; and `exp` and the hyperbolic functions overflow where `exp(re)` does, even
+  where a part of the result would be finite.
+- **Text.** A value displays as its real part, then its imaginary part with its sign, then `i`:
+  `3+4i`, `3-4i`, `0+1i`, `1.5-0i`, `NaN+infi`, `1/2-2/3i`, each part as its type writes it; a
+  width and alignment apply to the whole text. The `Debug` form is the same.
 
 `byte` is an octet with a value from 0 to 255. It is the element of binary data — file contents,
 network buffers, encoded text — rather than a small number, so it has equality, ordering, the

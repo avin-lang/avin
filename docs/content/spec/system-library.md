@@ -2098,6 +2098,34 @@ NaN, a pole gives the infinity its limit approaches, and the infinities go where
 (`sqrt` of positive infinity is positive infinity, `exp` of negative infinity is `0.0`). The limits
 of `real` itself, its infinities and NaN, are on the type: `real.PositiveInfinity`, `real.NaN`.
 
+### `Float`
+
+`Float` is the trait of the binary floating-point numbers, so code generic over one reaches the
+functions above as methods: `x.sqrt`, `y.atan2(x)`, `x.hypot(y)`, `x.pow(y)`, `exp`, `expm1`, `log`,
+`log1p`, `sin`, `cos`, `tan`, `atan`, `sinh`, `cosh`, `tanh`, `abs`, `copySign(s)` and `signBit`,
+beside `real`'s own `isNaN`, `isInfinite` and `isFinite`. It builds its constants with
+`T.fromReal(x)`, `T.pi()`, `T.infinity()` and `T.nan()`, and it is a `Numeric` and a `Field`, so
+`T.zero()`, `T.one()`, the operators, `/` and `reciprocal` come with it. Each method is the function of the same name, with the same special
+values. `real` implements it, and once `avin.math` is imported its methods are a `real`'s: `2.0.sqrt`.
+[`Complex`](/spec/types/#complex) bounds its elementary functions by it.
+
+```text run
+import avin.math.Float
+
+hypotenuse[T: Float](x: T, y: T) -> T = (x * x + y * y).sqrt
+
+main()
+  println(hypotenuse(3.0, 4.0)) // 5
+  println(1.0.atan2(-1.0) / real.pi()) // 0.75
+  println(real.fromReal(0.5).exp.log) // 0.5
+```
+
+```text output
+5
+0.75
+0.5
+```
+
 ### Algorithms over the algebraic structures
 
 `avin.math` also has the algorithms every [algebraic structure](/spec/generics/#algebraic-structures)
