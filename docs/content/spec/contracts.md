@@ -552,7 +552,10 @@ found Seconds``.
   a `Meters` prints as its number and is a key of a `Map`. A trait member answering `Self` answers a
   `Meters`, so generic code bounded by `Add` totals `Meters`. The traits whose members would do
   arithmetic the table below refuses are not kept: `Mul`, `Div` and `Numeric` of a number, and every
-  arithmetic trait (`Add`, `Sub`, `Rem`, `Neg`, `Semigroup`, `Monoid`) of any other base.
+  arithmetic trait (`Add`, `Sub`, `Rem`, `Neg`, `Semigroup`, `Monoid`) of any other base; nor is a
+  trait that requires one of those, so no distinct type is a `Semiring` or any structure above it
+  ([algebraic structures](/spec/generics/#algebraic-structures)), and a distinct type of a base with
+  no arithmetic is no `Group`.
 - **A number base keeps the arithmetic that keeps the quantity**, and nothing that would change it
   silently:
 
