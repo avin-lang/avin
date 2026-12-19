@@ -6444,6 +6444,9 @@ private struct MadeBy
     owner: usize
     count: usize
     what: string
+    /** Whether its last parameter is repeated: a class's constructor may end with one, a variant
+     * never does. */
+    variadic: bool
 
 /** For companion `o`, the constructor its name has in call position: its class's, unless that is
  * abstract or an array, or its data type's variant of its name, where that has fields. */
@@ -6452,7 +6455,7 @@ private made_by(c: *Checker, o: usize) -> Option[MadeBy]
     if k.companion is Some(cls)
         if is_array_class(c.classes[cls]) || is_abstract_class(c, cls) then return None
         val ctor = c.symbols[c.classes[cls].constructor]
-        return Some(MadeBy(ctor.params, ctor.type_owner, ctor.type_params.len(), s"`${k.name}`'s constructor"))
+        return Some(MadeBy(ctor.params, ctor.type_owner, ctor.type_params.len(), s"`${k.name}`'s constructor", declares_variadic(ctor.decl)))
     val d = k.companion_data match
         Some(d) -> d
         None -> return None
@@ -6463,7 +6466,7 @@ private made_by(c: *Checker, o: usize) -> Option[MadeBy]
         Some(v) -> v
         None -> return None
     if c.data[d].variants[v.index].fields.len() == 0 then return None
-    Some(MadeBy(c.data[d].variants[v.index].fields, data_owner(d), c.data[d].decl.type_params.len(), s"the variant `${k.name}`"))
+    Some(MadeBy(c.data[d].variants[v.index].fields, data_owner(d), c.data[d].decl.type_params.len(), s"the variant `${k.name}`", false))
 
 /** Whether `apply` method `m` takes the same parameter types as the constructor `made`, so that no
  * call could choose between them. */
@@ -6478,11 +6481,16 @@ private clashes(c: *Checker, made: MadeBy, m: usize) -> bool
     accepts(c, own, f.type_owner, f.type_params.len(), made.params) && accepts(c, made.params, made.owner, made.count, own)
 
 /** The `apply` methods of object `o` a call by its name may choose: those the code being checked may
- * call, less any taking its constructor's parameter types. Such an `apply` is refused beside a
- * public constructor; beside a private one it is left to `Name.apply(…)` inside the class's module,
- * where `Name(…)` is the constructor, and is the one `Name(…)` calls outside it, where the
- * constructor is not callable. */
-private object_applies(c: *Checker, o: usize) -> Buf[usize]
+ * call, less any taking its constructor's parameter types the same way. Such an `apply` is refused
+ * beside a public constructor; beside a private one it is left to `Name.apply(…)` inside the class's
+ * module, where `Name(…)` is the constructor, and is the one `Name(…)` calls outside it, where the
+ * constructor is not callable. One whose last parameter is repeated where the constructor's is a
+ * vector, or the other way round, stays a candidate inside the module: the calls each accepts
+ * differ, and where both accept one the candidate without the repeated parameter is chosen, as for
+ * any overloads, so `Bag(1, 2)` is `apply(xs: int*)` and `Bag(xs)` the constructor taking a vector.
+ * Where the name is not `called` but used as a function value, both take the vector the same way, so
+ * there it is left out and the name is the constructor. */
+private object_applies(c: *Checker, o: usize, called: bool) -> Buf[usize]
     val ms = methods_named(c, o, "apply")
     if c.classes[o].companion is Some(cls) && constructor_hidden(c, cls) then return ms
     val made = made_by(c, o) match
@@ -6490,7 +6498,7 @@ private object_applies(c: *Checker, o: usize) -> Buf[usize]
         None -> return ms
     var out: Buf[usize] = buf()
     for m in ms
-        if !clashes(c, made, m) then out.push(m)
+        if !clashes(c, made, m) || called && declares_variadic(c.symbols[m].decl) != made.variadic then out.push(m)
     out
 
 /** The name a top-level declaration introduces: "" for an impl, which introduces none. */
@@ -17546,7 +17554,7 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
         if expected is Some(t)
             if *zonk(c, t) is Function(ps, _, _)
                 val ids = lookup_functions(c, name)
-                if applying_object(c, name, ids) is Some(o)
+                if applying_object(c, name, ids, false) is Some(o)
                     var found: Buf[&Type] = buf()
                     function_ancestors(c.classes, c.data, own_class_type(c.classes[o], o), &found, 0)
                     if found.len() == 0 then return apply_value(c, at, name, o, ids, ps, expected)
@@ -24506,7 +24514,7 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
     val ids = lookup_functions(c, name)
     // The parentheses after a function declared without a parameter list call what it yields.
     if parameterless_function(c, name) is Some(f) then return parameterless_function_called(c, at, named.span, f, args, explicit)
-    if applying_object(c, name, ids) is Some(o) then return apply_call(c, at, named.span, name, o, ids, args, explicit, expected)
+    if applying_object(c, name, ids, true) is Some(o) then return apply_call(c, at, named.span, name, o, ids, args, explicit, expected)
     var global = if explicit is None && ids.len() == 0 then global_named(c, name) else None
     if global is Some(g)
         if c.globals[g].object is Some(k)
@@ -24710,7 +24718,7 @@ private companion_leaves_constructor(c: *Checker, g: usize, ids: Buf[usize]) -> 
         Some(o) -> o
         None -> return false
     if c.classes[o].companion is None then return false
-    if object_applies(c, o).len() > 0 then return false
+    if object_applies(c, o, false).len() > 0 then return false
     if ids.len() == 0 then return false
     for id in ids
         if !c.symbols[id].constructor then return false
@@ -24720,8 +24728,8 @@ private companion_leaves_constructor(c: *Checker, g: usize, ids: Buf[usize]) -> 
 
 // The object a call by `name` reaches through its `apply` methods: the object of that name, where it
 // declares `apply` and the name is not a function's, only, if anything, its companion class's
-// constructor.
-private applying_object(c: *Checker, name: string, ids: Buf[usize]) -> Option[usize]
+// constructor. `called` says whether the name is called or used as a function value (`object_applies`).
+private applying_object(c: *Checker, name: string, ids: Buf[usize], called: bool) -> Option[usize]
     for id in ids
         if !c.symbols[id].constructor then return None
     val g = global_named(c, name) match
@@ -24730,7 +24738,7 @@ private applying_object(c: *Checker, name: string, ids: Buf[usize]) -> Option[us
     val o = c.globals[g].object match
         Some(o) -> o
         None -> return None
-    if object_applies(c, o).len() == 0 then return None
+    if object_applies(c, o, called).len() == 0 then return None
     Some(o)
 
 /** The constructors of `ids` a call can choose: a class that is abstract, a trait, an array or one
@@ -24774,7 +24782,7 @@ private apply_call(c: *Checker, at: Span, name_span: Span, name: string, o: usiz
     val receiver = global_read(c, name_span, c.classes[o].global.unwrap())
     val constructors = callable_constructors(c, ids)
     val variant = companion_variant(c, o, name)
-    val ms = object_applies(c, o)
+    val ms = object_applies(c, o, true)
     var signatures: Buf[Signature] = buf()
     var labels: Buf[string] = buf()
     for id in constructors
@@ -24840,7 +24848,7 @@ private apply_value(c: *Checker, at: Span, name: string, o: usize, ids: Buf[usiz
     val unit = unit_of(c)
     val receiver = global_read(c, at, c.classes[o].global.unwrap())
     val constructors = callable_constructors(c, ids)
-    val ms = object_applies(c, o)
+    val ms = object_applies(c, o, false)
     // A data type's variant of the object's name is its constructor, as a class's is.
     var variants: Buf[VariantRef] = buf()
     if companion_variant(c, o, name) is Some(v) then variants.push(v)
