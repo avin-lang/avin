@@ -16270,7 +16270,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
-- Proposed 2026-12-19 (branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type's base is a built-in value type (a number, `string`, `char`, `bool`, `byte`) or
   another distinct type of one; a data type, class, collection, tuple or union is refused, pointing at
   `opaque type`.** WHY: "keeps its base's traits" is then the built-in types' impls, which a distinct
@@ -16278,7 +16278,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   number or an identifier. ALTERNATIVES: any base (a distinct `Vector[int]` would need its object's
   method table shared under a second type, boxing rules for a reference that names another type, and
   the arithmetic question has no answer there); opaque types already give a type apart over those.
-- Proposed 2026-12-19 (branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type keeps every trait of its base except those whose members would do arithmetic its
   table refuses: `Mul`, `Div`, `Numeric` and `Integer` of a number (`multiply(Self) -> Self` is
   `Meters * Meters`), and `Add`, `Sub`, `Rem`, `Neg`, `Semigroup`, `Monoid` of any other base.** WHY:
@@ -16286,12 +16286,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   table, so `total[T: Add]` sums `Meters`. ALTERNATIVES: every base trait (generic code multiplies
   two `Meters`); only the five the chapter lists (loses codecs, `Add` and the library's other traits
   for no reason).
-- Proposed 2026-12-19 (branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type over another distinct type keeps the arithmetic of the number at the root, which
   is its scale factor and its ratio's type.** WHY: a `Meters` as the factor of a `Km` names no
   operation a unit admits. ALTERNATIVES: the immediate base as the factor; refusing a distinct type
   over a distinct type.
-- Proposed 2026-12-19 (branch `distinct-types`; [operators](/spec/operators-and-control-flow/#operator-methods)):
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-types`; [operators](/spec/operators-and-control-flow/#operator-methods)):
   **the built-in table of a distinct number "answers" `+`, `-` and `%` for an operand of the type,
   `*` for the base, and `/` for the type and the base; an operator method for exactly those operands
   is an error, and any other operand, the type itself under `*` included, takes one** (`*(other:
@@ -16300,10 +16300,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   distinct type stays refused. WHY: the table's refusals are the gaps a program fills with derived
   units; its answers never change. ALTERNATIVES: counting refused mixes as answered (then the
   diagnostic's own advice for `*` would be an error).
-- Proposed 2026-12-19 (branch `distinct-types`; [strings](/spec/strings-and-formatting/)):
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-types`; [strings](/spec/strings-and-formatting/)):
   **a format specifier applies to a distinct value as to its base** (`f"${run}%.2f"`). WHY: it displays
   as its base. ALTERNATIVES: `%s` only (a number written through `Display` alone).
-- Proposed 2026-12-19 (branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
+- Settled on the user's delegation 2026-12-19 (built on branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type's name is a type's alone, as an opaque type's is: `Meters(r)` makes one, but
   `Meters.zero()` and a pattern `Meters(r)` are refused**; a static trait member is reached through a
   bound (`T.zero()`). WHY: one rule for both kinds of type apart. ALTERNATIVES: the name as a value
@@ -18483,7 +18483,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   with no source break. ALTERNATIVES: ranged parameter types in the library (`Vector.take(n:
   Natural)`; breaks every caller passing an `int`); no library contracts until proofs (the traps stay
   unnamed in the documentation).
-- Proposed 2026-12-19 (branch `contracts-pre-post`; [contracts](/spec/contracts/#the-prelude-require)):
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#the-prelude-require)):
   **a bare `require(…)` with one or two positional arguments at the head of a body is always the
   precondition clause**, even in a program that declares a function or method `require` of its own;
   that one is called there as `self.require(…)` or through its module. WHY: the parser decides
@@ -18494,7 +18494,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   programs, and the checker has to turn calls into clauses after parsing); no call form at all (every
   existing head `require(…)` changes meaning silently from clause to statement and loses its
   inheritance and caller report).
-- Proposed 2026-12-19 (branch `contracts-pre-post`; [contracts](/spec/contracts/#preconditions-and-postconditions)):
+  **To be replaced:** the user asked on 2026-12-19 whether the prelude function should go. The
+  next contracts piece removes the prelude `require` entirely: a precondition is only the clause,
+  and a check after a statement is `assert`.
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#preconditions-and-postconditions)):
   **`require` clauses at the head of a class body are not read yet**: a class's constructor takes no
   preconditions in this piece, and a clause-shaped line there is parsed as it was before. WHY: the
   chapter places clauses at the head of a function's body, and a class body is a constructor whose
@@ -18502,7 +18505,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   invariants piece builds. ALTERNATIVES: read `require` at a class body's head as the constructor's
   precondition (a second way to say what an invariant says, checked only on construction).
   **Review with the user:** whether a class body's head takes preconditions at all.
-- Proposed 2026-12-19 (branch `contracts-pre-post`; [contracts](/spec/contracts/#what-a-contract-may-say)):
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#what-a-contract-may-say)):
   **a contract expression's effects are recognised by form, and a thread or message effect by the
   name it is called by** (`spawn`, `.tell`, `.ask`, `.send`, `.receive`), not by the symbol it
   resolves to. WHY: the check runs on the written expression, before names are resolved, so it costs
@@ -18510,7 +18513,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVES: resolve each call and refuse the core library's effect functions by symbol (exact,
   but a program's own method named `send` would then pass while the library's is refused, and the
   check moves after resolution); an effect system (no such system exists in the language).
-- Proposed 2026-12-19 (branch `contracts-pre-post`; [contracts](/spec/contracts/#a-violation)):
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#a-violation)):
   **a failed precondition's second place is the call's place, which the caller stores where the
   context keeps its caller site and the function reads on entry**; a self call that loops stores its
   own place for the next pass. A function with preconditions is the only program function whose
@@ -18519,7 +18522,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   place. ALTERNATIVES: a hidden parameter carrying the place (changes every signature and every
   closure entry); reading the return address (not portable, and no file or line without debug
   information). A function the core library calls back reports the program's call into the library.
-- Proposed 2026-12-19 (branch `contracts-pre-post`; [contracts](/spec/contracts/#when-the-clauses-run)):
+- Settled on the user's delegation 2026-12-19 (built on branch `contracts-pre-post`; [contracts](/spec/contracts/#when-the-clauses-run)):
   **every way out of a function with postconditions stores the value and the place of the way out
   in two slots and jumps to one block that checks the clauses and returns**; the function's tail
   calls are then ordinary calls. WHY: one copy of the checks however many returns there are, and the
