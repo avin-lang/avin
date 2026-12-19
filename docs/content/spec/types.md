@@ -115,7 +115,7 @@ by value.
 
 ```text
 var f: BigInt = 1
-for i in 2 .. 100 do f *= i
+for i in 2..100 do f *= i
 println(f)                              // 100!, all 158 digits
 println(f % 1000 == 0)                  // true
 println(f"${BigInt(2).pow(100)}%,d")     // 1,267,650,600,228,229,401,496,703,205,376
@@ -388,7 +388,7 @@ digitValue(_) = -1
 
 kind(b: byte) -> string = b match
   '"' -> "quote"
-  'a' .. 'z' | 'A' .. 'Z' -> "letter"
+  'a'..'z' | 'A'..'Z' -> "letter"
   ' ' | '\t' | '\n' -> "space"
   _ -> "other"
 

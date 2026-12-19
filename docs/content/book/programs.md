@@ -193,13 +193,13 @@ safe(placed: Vector[int], col: int) -> bool =
 // Every way to finish `placed` on an `n` by `n` board.
 solutions(n: int, placed: Vector[int] = []) -> Vector[Vector[int]] =
   if placed.length == n then [placed]
-  else (0 ..< n).filter(col -> safe(placed, col)).flatMap(col -> solutions(n, placed :+ col))
+  else (0..<n).filter(col -> safe(placed, col)).flatMap(col -> solutions(n, placed :+ col))
 
 draw(placement: Vector[int]) -> string =
-  placement.map(col -> (0 ..< placement.length).map(c -> if c == col then "Q" else ".").mkString(" ")).mkString("\n")
+  placement.map(col -> (0..<placement.length).map(c -> if c == col then "Q" else ".").mkString(" ")).mkString("\n")
 
 main()
-  for n in 1 .. 8
+  for n in 1..8
     println(s"a board of $n by $n: ${solutions(n).length}")
   println(draw(solutions(8)(0)))
 ```
@@ -249,8 +249,8 @@ val size = 6
 // The eight cells around `c`, on a board whose edges wrap around.
 neighbours(c: Cell) -> Vector[Cell] =
   for
-    dr in -1 .. 1
-    dc in -1 .. 1
+    dr in -1..1
+    dc in -1..1
     if (dr, dc) != (0, 0)
   yield Cell((c.row + dr + size) % size, (c.col + dc + size) % size)
 
@@ -265,16 +265,16 @@ step(live: Set[Cell]) -> Set[Cell]
   (for (cell, n) in counts if lives(n, live(cell)) yield cell).toSet
 
 draw(live: Set[Cell]) -> string =
-  (0 ..< size).map(r -> (0 ..< size).map(c -> if live(Cell(r, c)) then '#' else '.').mkString("")).mkString("\n")
+  (0..<size).map(r -> (0..<size).map(c -> if live(Cell(r, c)) then '#' else '.').mkString("")).mkString("\n")
 
 main()
   val glider: Set[Cell] = {Cell(0, 1), Cell(1, 2), Cell(2, 0), Cell(2, 1), Cell(2, 2)}
   var board = glider
-  for g in 0 ..< 3
+  for g in 0..<3
     println(s"generation $g")
     println(draw(board))
     board = step(board)
-  for _ in 3 ..< 24 do board = step(board)
+  for _ in 3..<24 do board = step(board)
   println(s"after 24 generations, the glider is home: ${board == glider}")
 ```
 

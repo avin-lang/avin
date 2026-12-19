@@ -153,7 +153,7 @@ A few numbers first, to see the pairs at work:
 Then the real test. Every number from 1 to 3999 must read back as itself, which checks
 each half against the other:
 
-      val wrong = (1 .. 3999).filter(n -> fromRoman(toRoman(n)) != n)
+      val wrong = (1..3999).filter(n -> fromRoman(toRoman(n)) != n)
       println(s"round trips that fail: ${wrong.length}")
 ```
 

@@ -1815,7 +1815,7 @@ main()
   val dir = fs.createTempDir("files").ok.get
   val log = Mutex(fs.append(dir + "/app.log").ok.get)
   scope(s ->
-    for t in 0 ..< 4
+    for t in 0..<4
       s.spawn(() ->
         _ = log.with(f -> f.writeText(s"thread $t\n").isOk)
         ()))
@@ -1990,7 +1990,7 @@ true
 | Method | Meaning |
 | --- | --- |
 | `length -> long`, `isEmpty` | How many bytes are mapped: the file's length when it was mapped. The mapping does not follow the file as it grows; `setLength` it first and map it again. |
-| `m(i) -> byte` | The byte at offset `i`, a `long` or an `int`. An offset outside `0 ..< length` traps. |
+| `m(i) -> byte` | The byte at offset `i`, a `long` or an `int`. An offset outside `0..<length` traps. |
 | `m(i) = b` | Writes the byte at offset `i` (writable only), with the same check. |
 | `slice(from, until) -> Array[byte]`, `toArray()` | A **new** array of the bytes from `from` up to `until`, or of them all. Offsets out of order or outside the mapping trap, and so does a range longer than an array holds. |
 | `writeAt(offset, bytes)` | Writes every byte of `bytes` from `offset` on (writable only); a range running past the end traps before any byte is written. |
@@ -3546,7 +3546,7 @@ main()
     if calls < 3 then Err(s"busy $calls") else Ok(s"done after $calls")))
 
   val breaker = CircuitBreaker(failureThreshold = 2, openFor = seconds(30))
-  for _ in 0 ..< 3
+  for _ in 0..<3
     val reply = breaker.call(() -> Err[int, string]("refused")) match
       Ok(n) -> s"answered $n"
       Err(BreakerOpen(_)) -> "open: not called"
@@ -3883,7 +3883,7 @@ main()
   _ = g.effect(get -> if get(done) then println("finished"))
   val report = g.port(progress)
   val worker = spawn(() ->
-    for p in 1 .. 100 do _ = report.set(p))
+    for p in 1..100 do _ = report.set(p))
   while !done.get() do _ = g.awaitWrites(time.millis(10))
   worker.join()
   println(progress.get())
@@ -5839,7 +5839,7 @@ main()
   val server = http.serve("127.0.0.1", 0, r -> Response.text(200, "hello, world")).ok.get
   val base = s"http://127.0.0.1:${server.port()}"
   val client = Client()
-  for _ in 1 .. 3
+  for _ in 1..3
     println(client.get(s"$base/").ok.get.text)
   val length = client.stream(Request("GET", s"$base/"), r -> r.body.readAll().ok.get.length).ok.get
   println(s"$length bytes, streamed")

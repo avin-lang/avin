@@ -18323,6 +18323,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   mark that can arrive late makes the file's first lines lie. ALTERNATIVES: accepting it anywhere at
   the top level (the old behaviour); requiring it on the line right after `module` (refuses a header
   with comments or imports before the mark, which nothing gains from).
+- Settled 2026-12-19 on the user's rulings (built on branch `range-spacing`; 2026-12-18: *"Normally we
+  don't put spaces around .. but it should be allowed"*): **spaces around `..` and `..<` are
+  allowed and change nothing (`1 .. 10` is `1..10`); `avin fmt` always writes ranges unspaced,
+  whatever the operands (`0..<n`, `0..<n - 1`, `i + 1..<n`), except that a sign after `..<` would
+  join it, so `0 ..< -1` stays spaced** ([collections](/spec/collections/#ranges)). `by`,
+  comparisons and a pattern's `|` bind looser than the range and end its operand. The user ruled
+  on 2026-12-19 that ranges are always unspaced: there is no exception for an infix operand. WHY:
+  the unspaced form is the ruling's normal style and matches how a range displays (`1..5`). The
+  source tree, the spec and the book follow the rule in every file `avin fmt` already left
+  unchanged. ALTERNATIVES: spacing both sides around an infix operand (`0 ..< n - 1`), which an
+  earlier draft of this entry had; always spaced, what `avin fmt` wrote before.
 
 ## Open
 

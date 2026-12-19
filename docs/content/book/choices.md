@@ -105,15 +105,15 @@ not a day
 must have an arm for every possible value, and the compiler checks it. Without the `_` arm here, the
 program would not compile, since `dayName(9)` would have no answer.
 
-A pattern can be a range, `90 .. 100` with both ends included or `80 ..< 90` with the top left out,
+A pattern can be a range, `90..100` with both ends included or `80..<90` with the top left out,
 or a comparison that names the value, `n < 0`. Arms like these that between them reach every integer
 need no `_` at all:
 
 ```text run
 grade(score: int) -> char = score match
-  90 .. 100 -> 'A'
-  80 ..< 90 -> 'B'
-  70 ..< 80 -> 'C'
+  90..100 -> 'A'
+  80..<90 -> 'B'
+  70..<80 -> 'C'
   _ -> 'F'
 
 size(n: int) -> string = n match
@@ -171,7 +171,7 @@ fizzBuzz(n: int) -> string = (n % 3, n % 5) match
   _ -> n.toString()
 
 main()
-  println((1 .. 15).map(fizzBuzz).mkString(" "))
+  println((1..15).map(fizzBuzz).mkString(" "))
 ```
 
 ```text output
@@ -210,14 +210,14 @@ pattern.
 
 ## Loops
 
-`for x in …` runs its body once for each value. `1 .. 5` is the numbers 1 to 5, both included, and
-`0 ..< 5` leaves the top out; a string's `chars` are its characters. A one-line body follows `do`.
+`for x in …` runs its body once for each value. `1..5` is the numbers 1 to 5, both included, and
+`0..<5` leaves the top out; a string's `chars` are its characters. A one-line body follows `do`.
 
 ```text run
 main()
-  for i in 1 .. 3 do println(s"$i squared is ${i * i}")
+  for i in 1..3 do println(s"$i squared is ${i * i}")
   var total = 0
-  for i in 0 ..< 100
+  for i in 0..<100
     if i % 3 == 0 || i % 5 == 0 then total += i
   println(total)
 ```
@@ -253,7 +253,7 @@ main()
 
 ```text run
 main()
-  for n in 1 .. 20
+  for n in 1..20
     if n % 2 == 0 then continue
     if n > 9 then break
     print(s"$n ")

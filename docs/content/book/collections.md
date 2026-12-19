@@ -136,17 +136,17 @@ every method.
 
 ## Ranges and comprehensions
 
-`1 .. 5` is a **range**, the numbers 1 to 5, and `0 ..< 5` the numbers 0 to 4. `by` sets a step. A
+`1..5` is a **range**, the numbers 1 to 5, and `0..<5` the numbers 0 to 4. `by` sets a step. A
 range is a collection like any other, so it has `map`, `filter` and the rest, and it holds no
 elements in memory: it is only its ends and its step.
 
 ```text run
 main()
-  println((1 .. 5).toVector)
-  println((0 ..< 20 by 5).toVector)
-  println((10 .. 1 by -3).toVector)
-  println((1 .. 100).sum)
-  println((1 .. 10).filter(n -> 10 % n == 0).toVector)
+  println((1..5).toVector)
+  println((0..<20 by 5).toVector)
+  println((10..1 by -3).toVector)
+  println((1..100).sum)
+  println((1..10).filter(n -> 10 % n == 0).toVector)
 ```
 
 ```text output
@@ -163,17 +163,17 @@ several generators nest, the last one changing fastest:
 
 ```text run
 main()
-  val evensSquared = for n in 1 .. 10 if n % 2 == 0 yield n * n
+  val evensSquared = for n in 1..10 if n % 2 == 0 yield n * n
   println(evensSquared)
   val pairs = for
-    a in 1 .. 3
-    b in a .. 3
+    a in 1..3
+    b in a..3
   yield (a, b)
   println(pairs)
   val triples = for
-    c in 1 .. 20
-    b in 1 .. c
-    a in 1 .. b
+    c in 1..20
+    b in 1..c
+    a in 1..b
     if a * a + b * b == c * c
   yield (a, b, c)
   println(triples)
@@ -267,7 +267,7 @@ whether 7 is in it.
 ```text run
 main()
   val primes = {2, 3, 5, 7, 11, 13}
-  val odds = (1 .. 13 by 2).toSet
+  val odds = (1..13 by 2).toSet
   println(primes(7))
   println(primes(9))
   println((primes intersect odds).toVector.sorted)

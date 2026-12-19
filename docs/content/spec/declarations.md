@@ -319,7 +319,7 @@ total() // 0
 total(1, 2, 3) // 6
 val xs = [4, 5]
 total(xs*) // 9
-total((1 .. 10)*) // 55
+total((1..10)*) // 55
 max(0, xs*) // 5
 ```
 

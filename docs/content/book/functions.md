@@ -124,7 +124,7 @@ gcd(a, 0) = a
 gcd(a, b) = gcd(b, a % b)
 
 main()
-  println((0 ..< 12).map(fib))
+  println((0..<12).map(fib))
   println(gcd(1071, 462))
 ```
 
@@ -135,7 +135,7 @@ main()
 
 `fib(n < 2)` is a **comparison pattern**: it matches any `n` less than 2 and names it `n`. `gcd(a, 0)`
 matches when the second argument is zero. The clauses together must cover every possible argument,
-and the compiler checks that they do. `(0 ..< 12).map(fib)` calls `fib` on each number from 0 up to
+and the compiler checks that they do. `(0..<12).map(fib)` calls `fib` on each number from 0 up to
 12, not including 12; [Collections](/book/collections/) has more. The specification describes clauses
 under [functions](/spec/declarations/#clauses).
 
