@@ -1,0 +1,68 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// The methods a type parameter has beyond its bounds' own: those the core library's impl adds to every
+// integer width, where `Integer` bounds it, and those impls add to a trait bounding it or required by
+// one. Two traits' added methods of one name and parameter types leave a use ambiguous.
+
+private bm_checked(text: string) -> Result[MirProgram, string] = lower_source(repository_toolchain(), source_of("probe.avin", text))
+
+private bm_accepted(text: string)
+    bm_checked(text) match
+        Ok(_) -> ()
+        Err(message) -> panic(message)
+
+private bm_refused(text: string, expected: string)
+    bm_checked(text) match
+        Ok(_) -> panic("compiled, but should have been refused with: " + expected)
+        Err(message) -> if !unwrapped(message).contains(expected) then panic("expected `" + expected + "` in:\n" + message)
+
+private bm_traits() -> string =
+    "trait Left\n  left -> int\n\ntrait Right\n  right -> int\n\nimpl Left\n  twin -> int = left\n  lefty(n: int) -> int = left + n\n\nimpl Right\n  twin -> int = right\n\ntrait Lower: Left\n  low -> int\n\n"
+
+@test("the reported program: an `Integer` parameter has `abs`")
+bound_methods_reported_program()
+    bm_accepted("twice[T: Integer](x: T) -> T = x.abs\n\nmain()\n  println(twice(-3))\n")
+
+@test("an `Integer` parameter has the integer methods with arguments, as values and inside lambdas")
+bound_methods_integer_shapes()
+    bm_accepted("f[T: Integer](a: T, b: T) -> string = s\"${a.gcd(b)} ${a.pow(3)} ${a.toRadix(2)} ${a.divides(b)}\"\n\ng[T: Integer](a: T) -> T\n  val h = a.gcd\n  h(a)\n\nk[T: Integer](xs: Vector[T]) -> Vector[T] = xs.map(x -> x.abs)\n\nmain()\n  println(f(4, 6))\n  println(g(i8(3)))\n  println(k([long(-1)]))\n")
+
+@test("an `Integer` parameter has the integer methods with a second bound, and from another generic")
+bound_methods_integer_with_more()
+    bm_accepted(bm_traits() + "impl[N: Integer] Left for N\n  override left -> int = 1\n\nf[T: Integer & Left](x: T) -> int = x.abs.toInt + x.left + x.twin + x.lefty(2)\n\ng[T: Integer & Left](x: T) -> int = f(x) + f(x.abs)\n\nclass Holder[T: Integer](val x: T)\n  sign -> int = x.sign\n\nmain()\n  println(g(-3))\n  println(Holder(i16(-2)).sign)\n")
+
+@test("inside the impl for every integer width, its parameter has the impl's methods")
+bound_methods_inside_family_impl()
+    bm_accepted("main()\n  println(6.isMultipleOf(3))\n  println(i8(0).isMultipleOf(i8(0)))\n")
+
+@test("a method added to a trait reaches a parameter bounded by a trait requiring it")
+bound_methods_supertrait_chain()
+    bm_accepted(bm_traits() + "trait Lowest: Lower\n  lowest -> int\n\nf[T: Lowest](x: T) -> int = x.lefty(x.low) + x.lowest\n\nmain() = ()\n")
+
+@test("a parameter bounded by `Numeric` alone has no integer method, and is told the bound it needs")
+bound_methods_numeric_refused()
+    bm_refused("f[T: Numeric](x: T) -> bool = x.isEven\n\nmain() = ()\n", "`isEven` is not a member of `Numeric`, the bound of `T`; `isEven` is a method of every integer width, which a type parameter has where it is bounded by `Integer`, as in `[T: Integer]`")
+
+@test("a parameter with no bound has no integer method")
+bound_methods_unbounded_refused()
+    bm_refused("f[T](x: T) -> T = x.abs\n\nmain() = ()\n", "`T` has no bound, so it has no member `abs`; `abs` is a method of every integer width")
+
+@test("a member of a trait the integer family implements is not named as an integer method")
+bound_methods_trait_member_not_integer_method()
+    bm_refused("f[T](a: T) -> int = a.compare(a)\n\nmain() = ()\n", "`T` has no bound, so it has no member `compare`; a bound, as in `[T: Trait]`, gives it the methods of the trait")
+
+@test("a method added to a trait not bounding the parameter is refused")
+bound_methods_other_trait_refused()
+    bm_refused(bm_traits() + "f[T: Right](x: T) -> int = x.lefty(1)\n\nmain() = ()\n", "`lefty` is not a member of `Right`, the bound of `T`")
+
+@test("two traits' added methods of one name are ambiguous through a bound by both, read or called")
+bound_methods_ambiguous()
+    bm_refused(bm_traits() + "f[T: Left & Right](x: T) -> int = x.twin\n\nmain() = ()\n", "`twin` is ambiguous on T: impls of `Left` and of `Right` each add it with the same parameter types")
+    bm_refused(bm_traits() + "class Both: Left, Right\n  override left -> int = 1\n  override right -> int = 2\n\nf(b: Both) -> int = b.twin\n\nmain() = ()\n", "`twin` is ambiguous on Both: impls of `Left` and of `Right` each add it with the same parameter types")
+
+@test("an integer method with a wrong argument is refused at the argument")
+bound_methods_wrong_argument()
+    bm_refused("f[T: Integer](x: T) -> T = x.gcd(1.5)\n\nmain() = ()\n", "the first argument of `T.gcd`")

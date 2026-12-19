@@ -19117,6 +19117,9 @@ private rendering_methods(c: *Checker, t: &Type, name: string) -> Buf[usize]
 // most specific.
 private overloaded_method_value(c: *Checker, at: Span, receiver: &TExpr, name: string, ms: Buf[usize], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type]) -> &TExpr
     if ms.len() == 1 || *receiver.ty is Nothing then return method_value(c, at, receiver, ms[0], explicit, expected)
+    // Two traits' added methods of one parameter list leave the read ambiguous, with a parameter list
+    // or without one.
+    if refuse_trait_clash(c, at, receiver.ty, name, ms) then return TExpr(at, ErrorType, UnitConst)
     // Methods declared without a parameter list are named to be called, so no expected function type
     // chooses among them: an impl's for each receiver it is for, so here none is, and the first says
     // which receiver it needs.
@@ -19124,7 +19127,6 @@ private overloaded_method_value(c: *Checker, at: Span, receiver: &TExpr, name: s
     for m in ms
         if !is_parameterless(c, m) then all_parameterless = false
     if all_parameterless then return method_value(c, at, receiver, ms[0], explicit, expected)
-    if refuse_trait_clash(c, at, receiver.ty, name, ms) then return TExpr(at, ErrorType, UnitConst)
     val unit = unit_of(c)
     var wanted: Option[Buf[&Type]] = None
     if expected is Some(t)
@@ -19205,7 +19207,30 @@ bound_methods(c: *Checker, t: &Type, name: string) -> Buf[usize]
             for m in methods_named(c, k, name)
                 if widening && c.symbols[m].static_member then continue
                 if !contains_id(out, m) then out.push(m)
-    unreplaced(c, out)
+    val found = unreplaced(c, out)
+    // Every type a parameter bounded by `Integer` stands for is an integer width, so the parameter
+    // has the methods the core library's impl for the integer family adds, as each width does. A
+    // bound's own method of the same parameter types is found first, as a type's own method is; the
+    // members of a trait the family implements are the bound's already.
+    if is_integer_param(c, t)
+        val bound_count = found.len()
+        for m in family_methods_named(c, name)
+            if c.symbols[m].static_member || contains_id(found, m) then continue
+            var hidden = false
+            for i in 0..<bound_count
+                if same_params_seen(c, t, found[i], m) then hidden = true
+            if !hidden then found.push(m)
+    found
+
+/** The methods named `name` that an impl of no trait adds to every integer width, which the code
+ * being checked may call. */
+private family_methods_named(c: *Checker, name: string) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    for i in 0..<c.builtin_methods.len()
+        val m = c.builtin_methods[i]
+        if c.symbols[m].decl.name != name || c.builtin_method_traits[i] is Some(_) then continue
+        if is_integer_family(c.symbols[m].receiver.unwrap()) && method_visible(c, m) then out.push(m)
+    out
 
 /** A bound of type parameter `t` that has a static member `name` which `bound_methods` leaves out,
  * since the bound is a widening one. */
@@ -19770,6 +19795,7 @@ private bound_member_value(c: *Checker, at: Span, value: &TExpr, ty: &Type, name
     if bound_class_field(c, ty, name) is Some(b)
         if *b is Class(k, _, _) then return class_member_value(c, at, TExpr(value.span, b, value.kind), k, name, expected)
     val ms = with_trait_methods(c, ty, name, bound_methods(c, ty, name))
+    if ms.len() > 1 then return overloaded_method_value(c, at, value, name, ms, None, expected)
     if ms.len() > 0 then return member_method_value(c, at, value, ms[0], None, expected)
     no_bound_member(c, at, ty, name)
     TExpr(at, ErrorType, UnitConst)
@@ -19791,8 +19817,12 @@ private bound_class_field(c: *Checker, ty: &Type, name: string) -> Option[&Type]
 // Reports that type parameter `ty` has no member `name`: only its bounds give it any.
 private no_bound_member(c: *Checker, at: Span, ty: &Type, name: string)
     val t = type_name(ty)
-    if bounds_of(c, ty).len() == 0 then c.note(unit_of(c), at, s"`$t` has no bound, so it has no member `$name`; a bound, as in `[$t: Trait]`, gives it the methods of the trait")
-    else c.note(unit_of(c), at, s"`$name` is not a member of `${bound_names(c, ty)}`, the bound of `$t`")
+    // A method every integer width has is the parameter's only where `Integer` bounds it.
+    val integer_note = if family_methods_named(c, name).len() > 0 then s"; `$name` is a method of every integer width, which a type parameter has where it is bounded by `Integer`, as in `[$t: Integer]`" else ""
+    if bounds_of(c, ty).len() == 0
+        if integer_note != "" then c.note(unit_of(c), at, s"`$t` has no bound, so it has no member `$name`$integer_note")
+        else c.note(unit_of(c), at, s"`$t` has no bound, so it has no member `$name`; a bound, as in `[$t: Trait]`, gives it the methods of the trait")
+    else c.note(unit_of(c), at, s"`$name` is not a member of `${bound_names(c, ty)}`, the bound of `$t`$integer_note")
 
 // `object.name` on an object of class `k`: a field, which outside the class must be public.
 private class_member_value(c: *Checker, at: Span, object: &TExpr, k: usize, name: string, expected: Option[&Type]) -> &TExpr
