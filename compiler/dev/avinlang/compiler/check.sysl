@@ -2537,6 +2537,11 @@ private resolve_impl(c: *Checker, unit: usize, module_name: string, written_decl
     if d.trait_name is Some(_) && trait_type is None then return invalid
     if trait_type is Some(t)
         if refuse_impl_trait(c, unit, written_trait_span(d), t) then return invalid
+        // A value of a ranged or predicate type tested as its root must behave as its root.
+        if narrow_id(c, target) is Some(id)
+            val root = type_name(narrow_root(c, target))
+            c.note(unit, d.target.span, s"`${c.aliases[id].decl.name}` is ${article(root)} `$root` and has `$root`'s traits; a type with traits of its own is a `distinct type`")
+            return invalid
     // A conformance is one answer everywhere, so it is stated where the type or the trait is.
     if trait_type is Some(t) && module_name != home && module_name != trait_home
         c.note(unit, d.target.span, s"neither `$path` nor `${type_name(t)}` is declared in this module; an impl belongs in the module of its type or of its trait")
@@ -3079,6 +3084,11 @@ private declare_trait_method(c: *Checker, i: usize, f: &Function, public: bool, 
     // program declares, `impl real` adding `*(v: Vec)` for `k * v`; between two built-in values the
     // operator stays the machine's.
     val scalar_left = !block.on_trait && block.instance is None && scalar_left_operator(c, f.name, symbol.params, target)
+    // A ranged or predicate type's operators are its root's, which a value tested as the root must
+    // keep.
+    if narrow_id(c, target) is Some(id) && (arithmetic_method_name(f.name) || prefix_method_name(f.name, f.params.len()) || bitwise_method_name(f.name))
+        c.note(unit, f.name_span, narrow_operator_refusal(c, id, target))
+        return
     // The bitwise and shift operators of the integers and bytes are the machine's, which no method
     // replaces.
     if bitwise_method_name(f.name) && (*target is Int(_) || *target is Byte) && !scalar_left
@@ -4243,7 +4253,10 @@ private result_part_ok(c: *Checker, unit: usize, at: Span, v: Variant, owner: us
         true
     // An opaque type is kept out of a refined result for now: whether a refinement learning it
     // should see its representation, in its module, is not decided.
-    Opaque(_, _, _, _) ->
+    Opaque(id, _, _, _) ->
+        if narrows(c.aliases[id].decl)
+            c.note(unit, at, s"`${type_name(t)}` in the result of `${v.name}` is a ranged or predicate type, which a refined variant's result does not name: what it admits is a property of a value, which a match arm cannot learn from a variant; a field may be of one")
+            return false
         c.note(unit, at, s"`${type_name(t)}` in the result of `${v.name}` is an opaque type, which a refined variant's result does not name: its arguments are built of built-in types, data types, classes, tuples and function types; a field may be of an opaque type")
         false
     _ ->
@@ -5781,6 +5794,9 @@ private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, o
     // A distinct type takes a binary operator method for an operand its built-in table does not
     // answer, judged once the signature is known.
     val maybe_distinct = trait_id is None && distinct_base(c, target) is Some(_) && f.params.len() == 1 && arithmetic_method_name(f.name)
+    if narrow_id(c, target) is Some(id) && (arithmetic_method_name(f.name) || prefix_method_name(f.name, f.params.len()) || bitwise_method_name(f.name))
+        c.note(unit, f.name_span, narrow_operator_refusal(c, id, target))
+        return
     if (arithmetic_method_name(f.name) || prefix_method_name(f.name, f.params.len())) && !(*target is Data(_, _, _)) && !maybe_scalar_left && !maybe_distinct
         c.note(unit, f.name_span, builtin_operator_message(f.name, f.params.len(), target))
         return
@@ -15404,6 +15420,95 @@ private narrow_shown(c: *Checker, id: usize) -> string
         Some(v) -> s"${a.decl.name} (${v.shown})"
         None -> a.decl.name
 
+/** Why ranged or predicate type `id`, `t`, takes no operator method: its operators are its root's. */
+private narrow_operator_refusal(c: *Checker, id: usize, t: &Type) -> string = s"`${c.aliases[id].decl.name}`'s operators are ${type_name(narrow_root(c, t))}'s; an operator method belongs on a `distinct type`"
+
+/** What coverage reads of the program's types: the data types, and what each ranged or predicate
+ * type admits of its base. */
+private coverage_types(c: *Checker) -> CoverageTypes
+    var narrowings: Buf[CoverageNarrowing] = buf()
+    for a in c.aliases
+        val narrowing = narrows(a.decl)
+        a.interval match
+            Some(v) -> narrowings.push(CoverageNarrowing(narrowing, !v.real_root, v.low.to_string(), v.high.to_string()))
+            None -> narrowings.push(CoverageNarrowing(narrowing, false, "", ""))
+    CoverageTypes(c.data, narrowings)
+
+// A type pattern for ranged or predicate type `id`, `target`, on a value of a type it does not
+// already admit: the value is tested for the type's root as any type pattern tests, bound, and then
+// asked whether it is admitted. `local` is the pattern's binder, where it has one.
+private admits_pattern(c: *Checker, p: &Pattern, ty: &Type, target: &Type, id: usize, local: Option[usize]) -> &TPattern
+    val seen = zonk(c, ty)
+    val root = narrow_root(c, target)
+    if !may_match(c, seen, root)
+        if *seen is Union(_) then c.note(unit_of(c), p.span, s"`${type_name(target)}` is no member of `${type_name(seen)}`, so this pattern can never match")
+        else c.note(unit_of(c), p.span, s"a value of type ${type_name(seen)} is never ${type_article(target)}, so this type pattern never matches")
+        return TPattern(p.span, ErrorType, PWildcard)
+    val holder = local match
+        Some(x) -> x
+        None -> hidden_local(c, target)
+    var inner = TPattern(p.span, ty, PBind(holder))
+    if !fits(c, seen, root)
+        c.type_tests.push(TypeView(ty, root))
+        inner = TPattern(p.span, ty, PType(root, Some(holder), true))
+    val held = widened(c, TExpr(p.span, target, Local(holder)))
+    TPattern(p.span, ty, PAdmits(inner, admits(c, id, held, p.span)))
+
+/** Whether `p` compares the value it matches with constants: a literal, a range, a comparison or
+ * `n + k`. */
+private compares_constants(p: &Pattern) -> bool = p.kind match
+    Literal(_) -> true
+    Range(_, _, _) -> true
+    Bounded(_, _, _) -> true
+    Successor(_, _) -> true
+    _ -> false
+
+// A literal, range, comparison or `n + k` pattern on a value of ranged or predicate type `id`, `t`,
+// compares it as its root, and a comparison binds it as `t`. A pattern no value of the interval
+// matches is an error, since no admitted value reaches it.
+private narrowed_constant_pattern(c: *Checker, p: &Pattern, t: &Type, id: usize, no_bind: string) -> &TPattern
+    val root = narrow_root(c, t)
+    val typed = check_pattern_kind(c, p, root, no_bind)
+    if *typed.ty is ErrorType then return typed
+    if typed.kind is PBounds(Some(x), _, _) then c.body.locals[x].ty = t
+    val v = c.aliases[id].interval match
+        Some(v) -> v
+        None -> return typed
+    val ordered = ordered_root(c, root)
+    var low: Option[(i64, real)] = None
+    var high: Option[(i64, real)] = None
+    var below_high = false
+    var above_low = false
+    p.kind match
+        Literal(value) ->
+            low = interval_constant(value, ordered)
+            high = low
+        Range(lower, upper, inclusive) ->
+            low = interval_constant(lower, ordered)
+            high = interval_constant(upper, ordered)
+            below_high = !inclusive
+        Bounded(_, lower, upper) ->
+            if lower is Some(b)
+                low = interval_constant(b.value, ordered)
+                above_low = !b.inclusive
+            if upper is Some(b)
+                high = interval_constant(b.value, ordered)
+                below_high = !b.inclusive
+        Successor(_, amount) -> low = interval_constant(amount, ordered)
+        _ -> ()
+    var outside = false
+    if low is Some(l)
+        outside = if v.real_root then l.1 > v.high_real || (v.open || above_low) && l.1 >= v.high_real else l.0 > v.high || above_low && l.0 >= v.high
+    if high is Some(h)
+        val under = if v.real_root then h.1 < v.low_real || below_high && h.1 <= v.low_real else h.0 < v.low || below_high && h.0 <= v.low
+        outside = outside || under
+    if !outside then return typed
+    val written = from_utf8_unchecked(c.units[unit_of(c)].src.text(p.span))
+    val name = c.aliases[id].decl.name
+    if p.kind is Literal(_) then c.note(unit_of(c), p.span, s"this pattern never matches: `$written` is not ${article(name)} ${narrow_shown(c, id)}")
+    else c.note(unit_of(c), p.span, s"this pattern never matches: no ${narrow_shown(c, id)} value matches `$written`")
+    TPattern(p.span, ErrorType, PWildcard)
+
 // Checks the declaration of ranged or predicate type `id` over `base`, and keeps its interval;
 // false where it is refused, which has been reported.
 private narrowing_declared(c: *Checker, id: usize, base: &Type) -> bool
@@ -16610,7 +16715,7 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
     var seen_params: Buf[&Type] = buf()
     for t in params
         seen_params.push(refined_type(c, t))
-    if settled_params && typed.len() == decl.clauses.len() && !clauses_cover(typed, seen_params, c.data)
+    if settled_params && typed.len() == decl.clauses.len() && !clauses_cover(typed, seen_params, coverage_types(c))
         var blanks = ""
         for i in 0..<params.len()
             blanks = blanks + (if i == 0 then "_" else ", _")
@@ -16619,14 +16724,14 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
         for t in params
             if *zonk(c, t) is Union(_) then unions = true
         if unions
-            if missing_arguments(typed, seen_params, c.data) is Some(parts)
+            if missing_arguments(typed, seen_params, coverage_types(c)) is Some(parts)
                 if parts.len() == params.len()
                     blanks = ""
                     for i in 0..<parts.len()
                         blanks = blanks + (if i == 0 then parts[i] else ", " + parts[i])
         c.note(unit, decl.name_span, s"the clauses of `${decl.name}` do not cover every argument; add a clause for the rest, such as `${decl.name}($blanks)`")
     if settled_params && typed.len() == decl.clauses.len() && !pattern_errors
-        for u in unreached_clauses(typed, seen_params, c.data)
+        for u in unreached_clauses(typed, seen_params, coverage_types(c))
             val at = decl.clauses[u.index].span
             u.by match
                 Some(j) ->
@@ -18928,7 +19033,7 @@ private member_expr(c: *Checker, e: &Expr, target: &Expr, name: string, expected
 private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: Option[&Type]) -> &TExpr
     val unit = unit_of(c)
     // A member is found on the type the value is under the equalities in scope.
-    val value = refined_operand(c, given)
+    val value = member_operand(c, given, name)
     val ty = zonk(c, value.ty)
     // A member of a union is read through the members' join or a trait the union conforms to, as
     // for a call.
@@ -22341,7 +22446,7 @@ private destructured(c: *Checker, e: &Expr, pattern: &Pattern, ty: &Type, typed:
     if settled(ty) && settled(shape.ty)
         var arms: Buf[TArm] = buf()
         arms.push(TArm(shape, None, TExpr(e.span, Unit, UnitConst)))
-        if !match_covers(arms, refined_type(c, ty), c.data)
+        if !match_covers(arms, refined_type(c, ty), coverage_types(c))
             c.note(unit, pattern.span, s"a binding's pattern must match every ${type_name(ty)} value; take the value apart with `match`")
     TExpr(e.span, if *typed.ty is Nothing then Nothing else Unit, LetPattern(shape, typed))
 
@@ -27248,7 +27353,7 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
                 return static_call(c, at, name_span, target, ty, name, args, explicit, expected, false)
     var object = named_value match
         Some(v) -> v
-        None -> refined_operand(c, check_expr(c, target, None))
+        None -> member_operand(c, check_expr(c, target, None), name)
     // A union's member is called through the members' join or a trait the union conforms to: a
     // union of references seen as that type with no conversion, as an `Any` holding its member, and
     // one with a scalar member converted to it; a name more than one of those has is not chosen
@@ -31024,31 +31129,32 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
         // Coverage counts the variants possible at the type matched as the equalities in scope see it.
         val seen = refined_type(c, s.ty)
         val empty = !pattern_errors && empty_instance_matched(c, unit, s.span, seen)
+        val known = coverage_types(c)
         if machine_site(c, unit, e.span) is Some(site)
-            val missing = missing_cases(typed, seen, c.data)
+            val missing = missing_cases(typed, seen, known)
             if missing.len() > 0
                 c.note(unit, e.span, s"state `${site.state}` of `${site.machine}` does not handle ${case_list(missing)}")
         elif actor_receiving(c, unit, e.span) is Some(site)
-            val missing = missing_cases(typed, seen, c.data)
+            val missing = missing_cases(typed, seen, known)
             if missing.len() > 0
                 c.note(unit, e.span, s"actor `${site.name}` does not handle ${case_list(missing)}; a message it ignores is handled by an arm that does nothing, as `_ -> ()`")
-        elif !empty && pattern_params_subject(subject) && missing_case(typed, seen, c.data, false) is Some(_)
+        elif !empty && pattern_params_subject(subject) && missing_case(typed, seen, known, false) is Some(_)
             // A lambda's parameters written as patterns are its one arm, and a lambda written as
             // clauses has an arm for each guarded body of each clause, so the diagnostic names the
             // value they miss and adds no arm.
             val shown = if *seen is Union(_) then s"`${type_name(seen)}`" else type_name(seen)
             val what = if lambda_clauses(arms) then "clauses do" elif subject.kind is Tuple(_) then "patterns do" else "pattern does"
             val missed = s"this lambda's $what not cover every $shown value"
-            missing_case(typed, seen, c.data, true) match
+            missing_case(typed, seen, known, true) match
                 Some(case) ->
                     if case == "_" then c.note(unit, e.span, missed)
                     else c.note(unit, e.span, s"$missed, such as `$case`")
                 None -> c.note(unit, e.span, s"$missed, since an extractor may answer that it does not match")
-        elif !empty && missing_case(typed, seen, c.data, false) is Some(_)
+        elif !empty && missing_case(typed, seen, known, false) is Some(_)
             val subject = s"this `match` does not cover every ${type_name(seen)} value"
             // A value is named only when no arm can match it whatever the extractors answer, and
             // when there is more to say of it than `_`.
-            missing_case(typed, seen, c.data, true) match
+            missing_case(typed, seen, known, true) match
                 Some(case) ->
                     if *seen is Union(_) then c.note(unit, e.span, s"this `match` does not cover every `${type_name(seen)}` value, such as `$case`")
                     elif case == "_" then c.note(unit, e.span, s"$subject; add an arm for the rest, such as `_`")
@@ -31109,7 +31215,7 @@ private first_state(c: *Checker, unit: usize, site: MachineSite) -> bool
 // An arm no value can reach is an error: the arms before it without a guard already match every
 // value it would. The message names the earlier arm that alone does so, when one does.
 private report_unreached_arms(c: *Checker, unit: usize, typed: Buf[TArm], ty: &Type)
-    for u in unreached_arms(typed, ty, c.data)
+    for u in unreached_arms(typed, ty, coverage_types(c))
         val at = typed[u.index].pattern.span
         u.by match
             Some(j) ->
@@ -31123,7 +31229,7 @@ private report_unreached_arms(c: *Checker, unit: usize, typed: Buf[TArm], ty: &T
 // function's clauses are. A clause's guarded bodies are arms sharing its patterns, so an arm whose
 // patterns are those of the arm that hides it is a body after an unguarded one in the same clause.
 private report_unreached_clauses(c: *Checker, unit: usize, typed: Buf[TArm], ty: &Type)
-    for u in unreached_arms(typed, ty, c.data)
+    for u in unreached_arms(typed, ty, coverage_types(c))
         val arm = typed[u.index]
         u.by match
             Some(j) ->
@@ -31323,6 +31429,8 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
     if type_name_pattern(c, p) is Some(typed) then return check_pattern_kind(c, typed, ty, no_bind)
     if *zonk(c, ty) is Union(members)
         if applies_to_members(c, p) then return union_pattern(c, p, zonk(c, ty), members, no_bind)
+    if narrow_id(c, zonk(c, ty)) is Some(id)
+        if compares_constants(p) then return narrowed_constant_pattern(c, p, zonk(c, ty), id, no_bind)
     p.kind match
         Wildcard -> TPattern(p.span, ty, PWildcard)
         InvalidPattern -> TPattern(p.span, ErrorType, PWildcard)
@@ -31456,6 +31564,8 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
             val target = resolve_type(c, unit, written)
             val local = binder_local(c, binder, target, no_bind)
             if *target is ErrorType || !settled(zonk(c, ty)) then return TPattern(p.span, ErrorType, PWildcard)
+            if narrow_id(c, target) is Some(id)
+                if !admitted_by(c, zonk(c, ty), id) then return admits_pattern(c, p, ty, target, id, local)
             if !may_match(c, ty, target)
                 if *zonk(c, ty) is Union(_) then c.note(unit, p.span, s"`${type_name(target)}` is no member of `${type_name(zonk(c, ty))}`, so this pattern can never match")
                 else c.note(unit, p.span, s"a value of type ${type_name(zonk(c, ty))} is never ${type_article(target)}, so this type pattern never matches")
@@ -32218,6 +32328,18 @@ private site_in_scope(c: *Checker, k: usize) -> bool
 private refining(c: *Checker) -> bool
     if c.body.equalities.len() == 0 then return false
     active_equalities(c).len() > 0
+
+/** `given` as the receiver of member `name`: a value of a ranged or predicate type is seen as the
+ * first type down its chain of bases that an `impl` adds a method `name` to, and as its root where
+ * none does (`refined_operand`). */
+private member_operand(c: *Checker, given: &TExpr, name: string) -> &TExpr
+    var value = given
+    var t = zonk(c, given.ty)
+    while narrow_base(c, t) is Some(base)
+        if visible_methods(c, receiver_methods(c, t, name)).len() > 0 then return value
+        value = TExpr(given.span, base, Reveal(given))
+        t = zonk(c, base)
+    refined_operand(c, value)
 
 /** `typed` seen at its type under the equalities in scope, where they change it: a `T` that is an
  * `int` in the arm takes `int`'s operators and methods there. */
