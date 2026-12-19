@@ -1198,7 +1198,7 @@ trait Semiring: Add, Mul
 trait Ring: Semiring, Sub, Neg
 trait CommutativeRing: Ring
 
-trait EuclideanRing: CommutativeRing, FloorDiv, Mod, Eq
+trait EuclideanRing: CommutativeRing, Quotient, Mod, Eq
   euclideanNorm -> BigInt
   normalized -> Self
 

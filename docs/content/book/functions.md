@@ -121,7 +121,7 @@ fib(n) = fib(n - 1) + fib(n - 2)
 
 gcd(a: int, b: int) -> int
 gcd(a, 0) = a
-gcd(a, b) = gcd(b, a % b)
+gcd(a, b) = gcd(b, a rem b)
 
 main()
   println((0..<12).map(fib))
@@ -150,7 +150,7 @@ call to itself is not a tail call is an error ([tail calls](/spec/declarations/#
 ```text run
 sumDigits(n: int) -> int
   @tailrec
-  go(rest: int, total: int) -> int = if rest == 0 then total else go(rest / 10, total + rest % 10)
+  go(rest: int, total: int) -> int = if rest == 0 then total else go(rest / 10, total + rest rem 10)
   go(n, 0)
 
 main()

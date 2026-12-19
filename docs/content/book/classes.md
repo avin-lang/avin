@@ -151,7 +151,7 @@ trait Describe
   describe() -> string
 
 impl Describe for int
-  describe() -> string = if self % 2 == 0 then s"the even number $self" else s"the odd number $self"
+  describe() -> string = if self rem 2 == 0 then s"the even number $self" else s"the odd number $self"
 
 impl Describe for string
   describe() -> string = s"the text \"$self\", ${self.charCount} characters long"
@@ -181,7 +181,7 @@ class Money(cents: long)
   plus(other: Money) -> Money = Money(cents + other.cents)
 
 impl Display for Money
-  display(out: Writer, spec: FormatSpec) = out.write(f"$$${cents / 100}.${cents % 100}%02d")
+  display(out: Writer, spec: FormatSpec) = out.write(f"$$${cents / 100}.${cents rem 100}%02d")
 
 main()
   val price = Money(1999)

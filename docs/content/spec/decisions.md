@@ -16296,7 +16296,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   is dropped with no word form (`x = x rem y`); `&&=` and `||=` never existed. (3) On reals `rem`
   truncates (IEEE `fmod`) and `mod` floors, taking the divisor's sign, a NaN staying NaN; `div` is
   not defined on `real` or `BigDecimal`, whose `/` is exact or nearly so. (4) Traits: `Rem.remainder`
-  for `rem`, `Mod.modulo` for `mod`, both in `Numeric`; `FloorDiv.floorDivide` for `div`, in
+  for `rem`, `Mod.modulo` for `mod`, both in `Numeric`; `Quotient.quotient` for `div`, in
   `Integer` and implemented by `BigInt`. No trait stands behind `not`, a bool operator: a data type,
   class or trait declares its own `not()` operator method. (5) Bool keeps `^` as exclusive or, with
   no `xor` word. (6) A distinct bool keeps none of `not`, `and`, `or` from its base and may declare
@@ -16306,11 +16306,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   "remainder by zero", and `div` traps as `/` does ("division by zero", "integer overflow" for the
   least value by -1). ALTERNATIVES: soft keywords (keeping `rem` and `not` as names, at the cost of a
   grammar that reads `a not b` two ways); `mod=`/`rem=`; `xor`.
-- Proposed 2026-12-19 (branch `word-operators`): **the methods `floorDiv` and `floorMod` stay, as
-  `self div other` and `self mod other`, on every integer type and `BigInt`.** WHY: they name the
-  operation as a function value (`xs.map(n -> n.floorMod(7))` reads no better, but a method reference
-  needs a name) and one consumer (pg) calls `floorDiv`. ALTERNATIVE: remove them, one spelling per
-  operation. Review with the user.
+- Settled on the user's delegation 2026-12-19 (built on branch `word-operators`): **the trait behind
+  `div` is `Quotient`, its method `quotient`**, named for the operation rather than for the
+  integers' rounding. WHY: Euclidean rings, the Gaussian integers and polynomials among them, write
+  `div` for a division with remainder that does not floor, and implement the same trait; on the
+  integers and `BigInt`, `div` still floors. ALTERNATIVE weighed: `FloorDiv.floorDivide`, which
+  names one rounding and so fits no other ring.
+- Settled on the user's delegation 2026-12-19 (built on branch `word-operators`): **one spelling per
+  operation: the methods `floorDiv` and `floorMod` are removed from every integer type and `BigInt`;
+  floored division and its remainder are `div` and `mod` only.** The library's own callers (the time
+  calendar's private helpers, `Rational`'s `floor`, `ceil` and `round`, the JWK curve arithmetic) use
+  the operators; consumers (pg) convert their calls. WHY: two names for one operation split the
+  library and the docs, and a lambda (`n -> n mod 7`) names the operation as a function value as
+  shortly as a method reference would. ALTERNATIVE weighed: keeping both, as `self div other` and
+  `self mod other`.
 - Settled on the user's delegation 2026-12-19 (built on branch `distinct-impls`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type implements no trait its base has, whether it keeps the trait or leaves it out; an
   impl of any other trait is written in the distinct type's module, even where the trait's module is
@@ -18649,7 +18658,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   binding's own).
 - Proposed 2026-12-19 (branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
   **the algebraic structures are traits built on the operator traits: `Semiring: Add, Mul`, `Ring:
-  Semiring, Sub, Neg`, `CommutativeRing: Ring`, `EuclideanRing: CommutativeRing, FloorDiv, Mod,
+  Semiring, Sub, Neg`, `CommutativeRing: Ring`, `EuclideanRing: CommutativeRing, Quotient, Mod,
   Eq`, `Field: CommutativeRing, Div`**, in module `avin`. `Add` and `Mul`, which already name their
   identities `zero()` and `one()`, are the additive and the multiplicative monoid, so no separate
   additive or multiplicative semigroup, monoid or group traits exist. WHY: a function bounded by a
@@ -18718,11 +18727,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   arithmetic leaves out `Group` with `Monoid`. WHY: a conformance without its parent's would be
   unsound; the rule follows the trait's parents rather than a list of names that each new trait
   would have to join. ALTERNATIVES: name each structure in the list.
-- Proposed 2026-12-19 (branch `algebra`): **the trait `div` calls is named `FloorDiv`, though a
-  Euclidean ring's `div` is its Euclidean quotient, which on the integers rounds down and on another
-  ring (Gaussian integers, polynomials) need not.** **Review with the user:** whether `FloorDiv`
-  should be renamed (`EuclideanDiv`, or `Quotient` with `quotient`), so a Euclidean ring whose `div`
-  does not floor does not implement a trait named for flooring.
+- Proposed 2026-12-19 (branch `algebra`): **`EuclideanRing` requires `Quotient`, the trait `div`
+  calls, and its `quotient` is the ring's Euclidean quotient**, which on the integers rounds down and
+  on another ring (Gaussian integers, polynomials) need not. Resolved by the word operators' rename of
+  `FloorDiv.floorDivide` to `Quotient.quotient` (branch `word-operators`): the trait no longer names
+  flooring, so a Euclidean ring whose `div` does not floor implements it without contradiction.
+  ALTERNATIVES: a separate `EuclideanDiv` trait (a second spelling of `div`).
 
 ## Open
 
