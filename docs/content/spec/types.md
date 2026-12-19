@@ -79,7 +79,9 @@ alike, and meets a bound such as `Ord` or `Display` as `int` does; a parameter b
 has every integer operation and conversion, and a module implements a trait of its own for the whole
 family with one impl, `impl[N: Integer] Enc for N` ([Bounds](generics.md#bounds)). The integers and `real`
 together are the numbers, the members of the core trait `Numeric`, which `Integer` requires: a
-parameter bounded by it has the arithmetic, the ordering and `toReal`. A value that fits in a
+parameter bounded by it has the arithmetic, the ordering and `toReal`. Every number is a
+commutative ring, which `Numeric` requires; the integers are Euclidean rings and `real` a field
+([Algebraic structures](generics.md#algebraic-structures)). A value that fits in a
 `long` renders through it, at no cost for widths up to 64 bits; a wider one renders in chunks of
 eighteen digits.
 
@@ -114,7 +116,7 @@ The methods above are not members of `Integer`, so generic code cannot call them
 its value needs, so its arithmetic never overflows. It is not a member of `Integer`, whose widths are
 fixed, but it is a number, an ordered value and a key: it implements `Numeric` (the five operators,
 unary `-`, `Ord`, `Display`, `Debug`, `BigInt.zero()`, `BigInt.one()` and `toReal`), `Eq` and `Hash`
-by value.
+by value, and it is a Euclidean ring, as the integers are.
 
 ```text
 var f: BigInt = 1

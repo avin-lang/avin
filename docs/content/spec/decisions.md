@@ -18734,7 +18734,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   binding's own).
 - Proposed 2026-12-19 (branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
   **the algebraic structures are traits built on the operator traits: `Semiring: Add, Mul`, `Ring:
-  Semiring, Sub, Neg`, `CommutativeRing: Ring`, `EuclideanRing: CommutativeRing, FloorDiv, Mod,
+  Semiring, Sub, Neg`, `CommutativeRing: Ring`, `EuclideanRing: CommutativeRing, Quotient, Mod,
   Eq`, `Field: CommutativeRing, Div`**, in module `avin`. `Add` and `Mul`, which already name their
   identities `zero()` and `one()`, are the additive and the multiplicative monoid, so no separate
   additive or multiplicative semigroup, monoid or group traits exist. WHY: a function bounded by a
@@ -18803,11 +18803,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   arithmetic leaves out `Group` with `Monoid`. WHY: a conformance without its parent's would be
   unsound; the rule follows the trait's parents rather than a list of names that each new trait
   would have to join. ALTERNATIVES: name each structure in the list.
-- Proposed 2026-12-19 (branch `algebra`): **the trait `div` calls is named `FloorDiv`, though a
-  Euclidean ring's `div` is its Euclidean quotient, which on the integers rounds down and on another
-  ring (Gaussian integers, polynomials) need not.** **Review with the user:** whether `FloorDiv`
-  should be renamed (`EuclideanDiv`, or `Quotient` with `quotient`), so a Euclidean ring whose `div`
-  does not floor does not implement a trait named for flooring.
+- Proposed 2026-12-19 (branch `algebra`): **`EuclideanRing` requires `Quotient`, the trait `div`
+  calls, and its `quotient` is the ring's Euclidean quotient**, which on the integers rounds down and
+  on another ring (Gaussian integers, polynomials) need not. Resolved by the word operators' rename of
+  `FloorDiv.floorDivide` to `Quotient.quotient` (branch `word-operators`): the trait no longer names
+  flooring, so a Euclidean ring whose `div` does not floor implements it without contradiction.
+  ALTERNATIVES: a separate `EuclideanDiv` trait (a second spelling of `div`).
 
 ## Open
 
