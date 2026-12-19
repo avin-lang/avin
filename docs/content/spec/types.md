@@ -469,6 +469,100 @@ main()
   `3+4i`, `3-4i`, `0+1i`, `1.5-0i`, `NaN+infi`, `1/2-2/3i`, each part as its type writes it; a
   width and alignment apply to the whole text. The `Debug` form is the same.
 
+## Quaternion
+
+`Quaternion[T]`, a class of the `avin.math` module (`import avin.math.Quaternion`), is a quaternion
+`w + x i + y j + z k` whose four parts are any number type, `T: Numeric`, with `i * i == j * j == k *
+k == i * j * k == -1`. `w` is the scalar part and `x`, `y`, `z` the vector part. `Quaternion[real]` is
+the floating-point quaternion that describes rotations in space, and `Quaternion[Rational]` the exact
+one. It is immutable, compared and hashed by its parts, and its multiplication does not commute:
+`i * j` is `k` but `j * i` is `-k`. What it can do follows from its `T`, each capability under the
+narrowest bound that gives it:
+
+```text run
+import avin.math.{Quaternion, Rational}
+
+main()
+  val i = Quaternion.i[int]()
+  val j = Quaternion.j[int]()
+  println(i * j) // 0+0i+0j+1k
+  println(j * i) // 0+0i+0j-1k
+  val q = Quaternion(1, 2, 3, 4)
+  println(q * q.conj) // 30+0i+0j+0k
+  val a = Quaternion(Rational(1), Rational(2), Rational(3), Rational(4))
+  val b = Quaternion(Rational(2), Rational(-1), Rational(0), Rational(3))
+  println(a / b) // 6/7-2/7i+8/7j+1/7k
+  println(a / b * b == a) // true
+  println(b * (a / b) == a) // false
+  println(Quaternion(-4.0).sqrt) // 0+2i+0j+0k
+  val turn = Quaternion.fromAxisAngle((0.0, 0.0, 1.0), real.pi() / 2.0)
+  println(turn.rotate((1.0, 0.0, 0.0)))
+  val half = Quaternion.fromAxisAngle((0.0, 0.0, 1.0), real.pi())
+  println(Quaternion(1.0).slerp(half, 0.5))
+  val n: Quaternion[int] = 5
+  println(n * 2 + Quaternion.k[int]()) // 10+0i+0j+1k
+```
+
+```text output
+0+0i+0j+1k
+0+0i+0j-1k
+30+0i+0j+0k
+6/7-2/7i+8/7j+1/7k
+true
+false
+0+2i+0j+0k
+(2.220446049250313e-16, 1, 0)
+0.7071067811865475+0i+0j+0.7071067811865475k
+10+0i+0j+1k
+```
+
+- **Every number type.** `Quaternion(w, x, y, z)`, `Quaternion(w)` with a zero vector part, and the
+  units `Quaternion.i[T]()`, `j[T]()` and `k[T]()`. `+`, `-`, `*` (the Hamilton product) and unary
+  `-` through `Add`, `Sub`, `Mul` and `Neg`, with `Quaternion[T].zero()` and `Quaternion[T].one()`.
+  `conj` (`w - x i - y j - z k`), `norm` (`w * w + x * x + y * y + z * z`, in `T`, the square of the
+  magnitude, with `q * q.conj == q.conj * q == q.norm` and the norm of a product the product of the
+  norms), `dot` (the sum of the products of the parts), `scalar` (`w`), `vector` (the tuple `(x, y,
+  z)`), `isZero`, `isReal` (whether the vector part is zero), `scale(k)` and `pow(n)` for a whole `n`
+  at least zero; a negative `n` traps with `negative exponent`. The arithmetic is `T`'s, trapping
+  where a fixed width's would.
+- **Literals.** An integer literal is a `Quaternion` where one with integer, `real`, `BigInt`,
+  `Rational` or `BigDecimal` parts is expected, and an integer meets one under an operator or a
+  comparison on either side (`FromInteger`), as with `Complex`.
+- **The ring structure.** Every `Quaternion[T]` is a `Ring`, and over a `T` that is a `Field` a
+  `DivisionRing` ([algebraic structures](/spec/generics/#algebraic-structures)). It is no
+  `CommutativeRing`, so no `Field`, and it has no Euclidean division: no `div` or `mod`, at any `T`.
+- **Division**, `T: Field` (`real` and `Rational`): `reciprocal` is `conj / norm`, the inverse on
+  both sides, and `/` (`Div`) divides on the right, `a / b == a * b.reciprocal`, so `(a / b) * b ==
+  a`; the left quotient, with `b * (b.reciprocal * a) == a`, is written `b.reciprocal * a`. The
+  parts are scaled by the largest of them first, so the norm does not overflow or underflow where
+  the reciprocal would not. A zero divisor divides each part of the dividend by zero: over
+  `Rational` that traps with `division by zero`, over `real` it gives infinities and NaNs, and the
+  reciprocal of zero is `inf+NaNi+NaNj+NaNk` there, as `1 / 0` is.
+- **Floating-point parts**, `T: Float`: `abs` (the magnitude, by `hypot`), `normalize` (the value
+  over its magnitude; zero gives NaNs), `exp`, `log`, `sqrt` and `pow(p)` with a real exponent.
+  Each is the complex function of the same name taken in the plane of the value's axis: with `r` the
+  length of the vector part and `u` its direction, `f(w + r u)` is `a + b u` where
+  `Complex(w, r).f` is `a + bi`. So a value whose `y` and `z` are zero gets exactly `Complex`'s
+  result in `w` and `x`, its principal branch and its special values included, and a real value takes
+  `i` as its axis, the signs of its zero parts kept: `Quaternion(-4.0, -0.0, 0.0, 0.0).sqrt` is
+  `0-2i+0j+0k`. An infinite vector part points along its infinite parts, and a part off the axis
+  stays a zero even where the result along the axis is infinite or NaN: `Quaternion(1.0, 0.0, inf,
+  0.0).sqrt` is `inf+0i+infj+0k`. A NaN part makes the whole vector part NaN.
+- **Rotations**, `T: Float`. `Quaternion.fromAxisAngle(axis, angle)` is the unit quaternion of the
+  rotation by `angle` radians about the tuple `axis`, counterclockwise looking down the axis towards
+  the origin, the axis scaled to length one first (a zero axis gives a NaN vector part).
+  `q.rotate(v)` turns the tuple `v` by `q v q.reciprocal`, so any value but zero rotates as its
+  normalized value does, and `(p * q).rotate(v) == p.rotate(q.rotate(v))` within rounding.
+  `a.slerp(b, t)` is the spherical linear interpolation, the rotation `t` of the way along the
+  shorter arc from `a` to `b` at constant angular speed: both are normalized first, `b` is negated
+  where `-b` is the nearer (it is the same rotation), `t == 0.0` gives `a.normalize` exactly, and a
+  `t` outside `[0, 1]` goes on along the same arc.
+- **Text.** A value displays as its scalar part, then each vector part with its sign and its unit:
+  `1+2i+3j+4k`, `1-2i+3j-4k`, `NaN+infi-infj+0k`, each part as its type writes it; a width and
+  alignment apply to the whole text. The `Debug` form is the same.
+
+## byte
+
 `byte` is an octet with a value from 0 to 255. It is the element of binary data — file contents,
 network buffers, encoded text — rather than a small number, so it has equality, ordering, the
 bitwise operators `&`, `|`, `^` and `~`, and shifts, but no arithmetic. `int(b)` gives its value

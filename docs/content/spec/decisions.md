@@ -18972,6 +18972,57 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `FloorDiv.floorDivide` to `Quotient.quotient` (branch `word-operators`): the trait no longer names
   flooring, so a Euclidean ring whose `div` does not floor implements it without contradiction.
   ALTERNATIVES: a separate `EuclideanDiv` trait (a second spelling of `div`).
+- Proposed 2026-12-19 (branch `quaternion`; [generics](/spec/generics/#algebraic-structures)):
+  **`DivisionRing: Ring, Div` declares `reciprocal`, and `Field: CommutativeRing, DivisionRing`
+  declares nothing of its own**, so a field writes its `reciprocal` in a `DivisionRing` impl and
+  has an empty `Field` impl; `real`, `Rational`, `Complex[T: Field]` and the test suite's fields
+  moved their `reciprocal` there. `/` in a division ring divides on the right, `a / b == a * b.reciprocal`,
+  so `(a / b) * b == a`; the left quotient is written `b.reciprocal * a`. WHY: the quaternions
+  have every nonzero inverse but do not commute, and generic code over a division (`a / b`,
+  `b.reciprocal`) should take them; one `reciprocal` under both traits keeps a field's code as it
+  was. ALTERNATIVES: a separate `reciprocal` on each trait (two members of one meaning); `/` as the
+  left division (no convention favours it, and `a * b.reciprocal` reads as written); no division
+  ring, quaternion division by methods only (generic code could not divide them).
+- Proposed 2026-12-19 (branch `quaternion`; [system library](/spec/system-library/#avintesting)):
+  **`checkDivisionRingLaws`, with an equality overload, checks the ring laws, `0 != 1`, the
+  reciprocal on both sides, `a.reciprocal.reciprocal == a`, `a / b == a * b.reciprocal` and
+  `(a / b) * b == a`; `checkFieldLaws` is it plus commutativity.** WHY: the field check checked
+  only the right inverse, which a field's commutativity made enough; a division ring needs both
+  sides checked. ALTERNATIVES: leave `checkFieldLaws` alone and duplicate its body (the checks would
+  drift apart).
+- Proposed 2026-12-19 (branch `quaternion`; [types](/spec/types/#quaternion)):
+  **`avin.math.Quaternion[T: Numeric](w, x, y, z)` over every number type, shaped as `Complex`**:
+  `Add`, `Sub`, `Mul` (the Hamilton product), `Neg`, `Eq`, `Hash`, `Display`, `Debug`, the five
+  `FromInteger` impls, `Semiring` and `Ring` but no `CommutativeRing`; over `T: Field` `Div` and
+  `DivisionRing`, `reciprocal` being `conj / norm` with the parts scaled by the largest first; no
+  Euclidean division at any `T` (the Lipschitz and Hurwitz integers are no Euclidean ring in the
+  sense of `EuclideanRing`, which commutes). `norm` is the sum of the squares, as `Complex`'s is,
+  for every `T`; `scalar` is `w` and `vector` the tuple `(x, y, z)`; the units are
+  `Quaternion.i/j/k[T]()`. WHY: settled by the director on the user's delegation for the design; the
+  names and the tuple are this branch's choices: a tuple is the vector `rotate` takes and gives, and
+  a pure quaternion is `Quaternion(0, x, y, z)` when wanted. ALTERNATIVES: `vector` as a pure
+  quaternion; `normSquared` (would differ from `Complex.norm`).
+- Proposed 2026-12-19 (branch `quaternion`; [types](/spec/types/#quaternion)):
+  **a floating-point quaternion's `exp`, `log`, `sqrt` and `pow(p)` are `Complex`'s taken in the
+  plane of its axis**: `w + r u` maps to `Complex(w, r)`, and the result's imaginary part goes back
+  along `u`. A real value takes `i` as its axis, keeping its zero parts' signs, so on the plane of
+  `i` the results are `Complex`'s exactly, special values included; an infinite vector part points
+  along its infinite parts; a part off the axis stays a signed zero even where the result along the
+  axis is infinite or NaN. `pow` takes a real exponent only. WHY: one implementation of the branch
+  cuts and the IEEE special values, already tested, and a quaternion function that agrees with the
+  complex one where the two meet. ALTERNATIVES: a quaternion exponent (`exp(p * log q)` and `exp(log
+  q * p)` differ, so there is no one meaning); separate formulas per function (a second set of
+  special values to keep in step).
+- Proposed 2026-12-19 (branch `quaternion`; [types](/spec/types/#quaternion)):
+  **rotations: `Quaternion.fromAxisAngle(axis: (T, T, T), angle: T)` scales the axis to length one,
+  a zero axis giving a NaN vector part; `q.rotate(v)` is `q v q.reciprocal`, so any nonzero value
+  rotates as its normalized value; `a.slerp(b, t)` normalizes both, takes the shorter arc (negating
+  `b` when the dot product is negative), computes the angle as `2 atan2(|a - b|, |a + b|)`, and gives
+  `a` when the angle is zero.** WHY: an axis or a quaternion a program built from rounded values is
+  rarely exactly a unit, and the chord form of the angle is accurate near zero and near a half turn,
+  where `acos` of the dot product is not; with it no small-angle switch to linear interpolation is
+  needed. ALTERNATIVES: require unit inputs (wrong answers from slightly-off ones); `rotate` by
+  `conj` (wrong for a non-unit value); a linear-interpolation fallback below a threshold.
 
 ## Open
 
