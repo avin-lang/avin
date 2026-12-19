@@ -354,6 +354,9 @@ private struct Lowering
      * call that entered it, which a failed clause reports: the caller's site on entry, and each
      * self call's site where the function loops on itself. */
     contract_caller: Option[Place] = None
+    /** While an inherited contract clause is lowered, the function whose declaration it was written
+     * in, which its places, and so its trap sites, belong to (`trap_site`). */
+    site_owner: Option[usize] = None
     /** The place of the way out being lowered: a `return`, a `?` or the body's last expression. */
     exit_span: Span = Span(0, 0)
 
@@ -4055,11 +4058,21 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
             finish(l, returning(l, result))
             if guaranteed then check_guarantees(l, f.contract)
         None ->
-            if binding_target(symbol.decl) is Some(_) || handle_of(l, symbol) is Some(_) || mirror_of(l, symbol) is Some(_) then binding_body(l, symbol, shim_symbol(function_symbol(l, f.symbol, inst.type_args)))
+            // A Sysl or C binding with a contract checks its preconditions before the call across and
+            // its postconditions once the result has crossed back (`leave_binding`).
+            val sysl_bound = binding_target(symbol.decl) is Some(_) || handle_of(l, symbol) is Some(_) || mirror_of(l, symbol) is Some(_)
+            val c_bound = c_prototype_of(symbol.decl) is Some(_) && c_close_class(l, symbol) is None && c_field_of(symbol.decl) is None
+            val guarded = (sysl_bound || c_bound) && has_contract(f.contract)
+            if guarded
+                take_caller_site(l, f.contract)
+                enter_contract(l, f.contract)
+                l.exit_span = symbol.decl.name_span
+            if sysl_bound then binding_body(l, symbol, shim_symbol(function_symbol(l, f.symbol, inst.type_args)))
             elif c_close_class(l, symbol) is Some(k) then c_close_body(l, symbol, k)
             elif c_field_of(symbol.decl) is Some(field) then c_field_body(l, symbol, f.symbol, field)
             elif c_prototype_of(symbol.decl) is Some(p) then c_binding_body(l, symbol, f.symbol, p)
             else intrinsic_body(l, symbol)
+            if guarded && f.contract.ensures.len() > 0 then check_guarantees(l, f.contract)
     MirFunction(name, signature, l.values, l.slots, l.blocks)
 
 // A function that calls itself in tail position, at its own type arguments, is compiled as a loop:
@@ -4301,7 +4314,10 @@ private enter_contract(l: *Lowering, contract: TContract)
     for clause in contract.requires
         contract_check(l, clause, false)
     for old in contract.olds
-        bind_local(l, old.local, lower_expr(l, old.value))
+        val outer = enter_declaration(l, old.unit, old.declared_in)
+        val value = lower_expr(l, old.value)
+        leave_declaration(l, outer)
+        bind_local(l, old.local, value)
     if contract.ensures.len() == 0 then return
     val symbol = l.program.symbols[l.program.functions[l.instances[l.function_index].function].symbol]
     l.contract_value = if l.returns_value then new_slot(l, symbol.result.unwrap_or(Unit)) else None
@@ -4325,6 +4341,30 @@ private check_guarantees(l: *Lowering, contract: TContract)
 // text, at the condition, with the call that owed a precondition or the way out a postcondition was
 // broken at. The message is built only on the failing path.
 private contract_check(l: *Lowering, clause: TCondition, guarantee: bool)
+    val outer = enter_declaration(l, clause.unit, clause.declared_in)
+    check_clause(l, clause, guarantee)
+    leave_declaration(l, outer)
+
+/** Where the function being lowered and the inherited contract clause or `old` about to be lowered,
+ * written in function `declared_in` of `unit`, are declared apart, the clause's places are taken in
+ * that declaration until `leave_declaration`: answers what to go back to. */
+private enter_declaration(l: *Lowering, unit: usize, declared_in: usize) -> ContractPlace
+    val outer = ContractPlace(l.unit, l.site_owner)
+    if declared_in != l.instances[l.function_index].function
+        l.unit = unit
+        l.site_owner = Some(declared_in)
+    outer
+
+private leave_declaration(l: *Lowering, outer: ContractPlace)
+    l.unit = outer.unit
+    l.site_owner = outer.owner
+
+/** The unit and the declaration whose places a function's code is lowered at (`enter_declaration`). */
+struct ContractPlace
+    unit: usize
+    owner: Option[usize]
+
+private check_clause(l: *Lowering, clause: TCondition, guarantee: bool)
     val holds = lower_expr(l, clause.condition) match
         Some(c) -> c
         None -> return
@@ -4486,9 +4526,13 @@ private binding_body(l: *Lowering, symbol: FunctionSymbol, shim: string)
         Some(t) -> Some(fresh(l, t))
         None -> None
     l.insts.push(Call(dest, Runtime(shim, l.signatures.plain(params, result)), args))
-    finish(l, Return(dest match
+    finish(l, leave_binding(l, dest match
         Some(d) -> Some(Value(d))
         None -> None))
+
+/** How a binding's body returns what crossed back: through the block that checks the binding's
+ * postconditions where it has any, or directly. */
+private leave_binding(l: *Lowering, value: Option[Operand]) -> Terminator = if l.contract_post is Some(_) then returning(l, value) else Return(value)
 
 // A C binding's body converts each argument to its C type at the width the C unit measured, calls
 // the C function directly, and converts what it answers. An integer the other side cannot hold stops
@@ -4773,7 +4817,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         c_leave_shares(l, shares)
         val value = load(l, slot).unwrap()
         l.library = outer
-        finish(l, Return(Some(value)))
+        finish(l, leave_binding(l, Some(value)))
         return
     // A handle answered in a `Result`: `Ok` of the handle, or, where the `attach:` that ties what the
     // call keeps to the C object answers non-zero, `Err` of that answer, the handle given back.
@@ -4807,7 +4851,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         c_leave_shares(l, shares)
         val value = load(l, slot).unwrap()
         l.library = outer
-        finish(l, Return(Some(value)))
+        finish(l, leave_binding(l, Some(value)))
         return
     // A status: `Ok` of the out values, read only when it is zero, and `Err` of the code otherwise.
     if c_status_error(answered, l.program.data) is Some(e)
@@ -4841,7 +4885,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         c_leave_shares(l, shares)
         val value = load(l, slot).unwrap()
         l.library = outer
-        finish(l, Return(Some(value)))
+        finish(l, leave_binding(l, Some(value)))
         return
     val free = c_free_text(symbol.decl)
     val result_form = c_text_form(answered, l.program.data, l.program.classes)
@@ -4909,7 +4953,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         values.push(v)
     val value = if outs.len() == 0 then first else c_assemble(l, result_type, values)
     l.library = outer
-    finish(l, Return(value))
+    finish(l, leave_binding(l, value))
 
 /** An array passed to a binding: the array, perhaps null for `None`; the pointer C is passed, to its
  * elements or, for a `blocking` call, to a copy of them off the heap, null for `None`; its length, an
@@ -5989,7 +6033,7 @@ private c_field_body(l: *Lowering, symbol: FunctionSymbol, n: usize, field: CFie
         val value = c_view_answer(l, call, result_type, m, Value(answer), Value(length), who, at)
         c_leave_shares(l, shares)
         l.library = outer
-        finish(l, Return(Some(value)))
+        finish(l, leave_binding(l, Some(value)))
         return
     // A struct mirror is read whole: the glue copies the field into memory of its own, read into a
     // new value of the mirror, then freed.
@@ -6004,7 +6048,7 @@ private c_field_body(l: *Lowering, symbol: FunctionSymbol, n: usize, field: CFie
         c_free_struct_memory(l, memory)
         c_leave_shares(l, shares)
         l.library = outer
-        finish(l, Return(Some(value)))
+        finish(l, leave_binding(l, Some(value)))
         return
     val form = c_text_form(result_type, l.program.data, l.program.classes)
     if !(form is NoText)
@@ -6022,7 +6066,7 @@ private c_field_body(l: *Lowering, symbol: FunctionSymbol, n: usize, field: CFie
         val value = c_handle_answer(l, symbol, call, Value(answer), result_type, h, at)
         c_leave_shares(l, shares)
         l.library = outer
-        finish(l, Return(Some(value)))
+        finish(l, leave_binding(l, Some(value)))
         return
     // An enum mirror is read as the integer its field is, a value no variant holds stopping the program.
     val mirror = c_mirror_of(result_type, l.program.data)
@@ -7474,6 +7518,20 @@ private load(l: *Lowering, place: Option[Place]) -> Option[Operand] = place matc
  * asked for, so every instance of a generic function shares its sites. A site names its file
  * without the directories it was compiled from, so a report reads the same wherever it was built. */
 private trap_site(l: *Lowering, reason: string, at: Span) -> usize
+    // A place in an inherited contract clause is kept counted from the start of the declaration the
+    // clause was written in, which is named, so the site is made again where that declaration is now.
+    if l.site_owner is Some(owner)
+        if begin_request(l, "Y")
+            record_function(l, owner)
+            l.requests.text(reason)
+            val base = l.program.symbols[owner].decl.span
+            val inside = base.start <= at.start && at.end <= base.end
+            l.requests.flag(inside)
+            l.requests.num(if inside then at.start - base.start else at.start)
+            l.requests.num(if inside then at.end - base.start else at.end)
+        val made = trap_site_made(l, reason, at)
+        l.depth -= 1
+        return made
     if begin_request(l, "A")
         l.requests.text(reason)
         // A place inside the declaration the instance belongs to is kept counted from its start, so
@@ -9913,6 +9971,19 @@ private replay_requests(l: *Lowering, r: *EntryReader, apply: bool) -> Option[un
             if apply
                 val base = if inside then instance_declaration(l, l.function_index).start else 0
                 _ = trap_site(l, reason, Span(base + start, base + end))
+        elif tag == "Y"
+            val owner = function_named(l, r.text())?
+            val reason = r.text()
+            val inside = r.flag()
+            val start = r.num()
+            val end = r.num()
+            if apply
+                val base = if inside then l.program.symbols[owner].decl.span.start else 0
+                val outer = ContractPlace(l.unit, l.site_owner)
+                l.unit = l.program.symbols[owner].unit
+                l.site_owner = Some(owner)
+                _ = trap_site(l, reason, Span(base + start, base + end))
+                leave_declaration(l, outer)
         elif tag == "N"
             val text = r.text()
             if apply then _ = intern(l, text)

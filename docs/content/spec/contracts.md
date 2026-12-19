@@ -37,13 +37,25 @@ A function's contract is a block of **clauses at the head of its body**, before 
 statement. `require` states what the function needs on entry, `ensure` what it guarantees when it
 returns:
 
-```text
+```avin run
 half(n: int) -> int
   require n >= 0, s"half of a negative number, $n"
   ensure result * 2 <= n
   ensure n <= result * 2 + 1
   n / 2
+
+main()
+  println(half(7))
+  println(half(0))
 ```
+
+```text output
+3
+0
+```
+
+`half(-1)` stops the program with ``requirement failed: half of a negative number, -1``, reported at
+the clause and at the call that passed `-1`.
 
 - **`require condition`** and **`require condition, message`** state a precondition. `condition` is
   a `bool` expression over the parameters, `self` and anything else in scope.
@@ -52,10 +64,11 @@ half(n: int) -> int
 - The message is a `string`, built only when the clause fails, so it may interpolate freely.
 - Clauses come in any order and any number; each is checked separately, so a failure names the one
   that failed. They are written at the body's indentation, one per line, and a long condition
-  continues on the next line as any expression does.
+  continues on the next line as any expression does, on a deeper line that starts with its
+  operator; its message follows the comma on the condition's last line.
 - A clause stands only at the head of a body. After a statement it is an error, since a check made
-  after part of the work is not a precondition; a check needed there is a call of the prelude's
-  [`require`](#the-prelude-require), which is an ordinary statement.
+  after part of the work is not a precondition; a check needed there is an
+  [`assert`](#one-spelling), which is an ordinary statement.
 - A function with a contract has an indented body: a one-line `name(params) = expression` has no
   head to hold clauses, so a contract turns it into the indented form.
 
@@ -139,12 +152,12 @@ A declaration with no body takes its contract as an indented block that holds **
 block is not a body, so the declaration keeps its meaning: a function defined by clauses, an
 abstract method or trait member, and a [Sysl binding](#bindings) each carry a contract this way:
 
-```text
+```avin run
 factorial(n: int) -> long
   require 0 <= n <= 20, "the factorial overflows a long past 20"
   ensure result >= 1
 factorial(0) = 1
-factorial(n) = n * factorial(n - 1)
+factorial(n) = long(n) * factorial(n - 1)
 
 trait Queue[T]
   def size -> int
@@ -153,19 +166,51 @@ trait Queue[T]
   pop() -> T
     require size > 0, "pop from an empty queue"
     ensure size == old(size) - 1
+
+class Stack(private var items: List[string]): Queue[string]
+  override def size -> int = items.length
+  override push(x: string)
+    items = x :: items
+  override pop() -> string
+    val top = items.head
+    items = items.tail
+    top
+
+main()
+  println(factorial(20))
+  val q: Queue[string] = Stack(List.empty())
+  q.push("a")
+  q.push("b")
+  println(q.pop())
+  println(q.size)
+```
+
+```text output
+2432902008176640000
+b
+1
 ```
 
 A function defined by clauses checks its preconditions before the clauses are matched and its
-postconditions after whichever clause ran.
+postconditions after whichever clause ran. `Stack` writes no clause of its own: its `push` and `pop`
+take the trait's ([inheritance](#inheritance)), so a `pop` from an empty `Stack` stops the program
+with ``requirement failed: pop from an empty queue``.
 
-### The prelude `require`
+### One spelling
 
-The prelude's [`require(condition, message)`](/spec/errors/) is a function, and stays one: called
-after a statement, it checks what it is given there. **Written at the head of a body, it is the
-precondition clause**, spelled as a call: `require(n >= 0)` and `require(n >= 0, "negative")` mean
-`require n >= 0` and `require n >= 0, "negative"`, with everything this chapter says of a clause,
-inheritance included, and `avin fmt` writes them in the clause form. There is one precondition in
-the language, not two that differ in where they were written.
+A precondition is written one way, as the clause. No function is named `require`, so a check made
+part way through a body is an [`assert`](/spec/errors/), which says it is a check at that point and
+not a promise about what the function is given.
+
+`require(n >= 0)` or `require(n >= 0, "negative")` written at the head of a body is refused with
+the clause to write, `require n >= 0` or `require n >= 0, "negative"`; the compiler still reads it
+as that clause, so the rest of the function is checked, and `avin fmt` rewrites it. A part that
+spans lines, or a condition that starts with a sign, keeps its parentheses: `require (-n < 0)`.
+Anywhere else a call of `require` that the program does not declare is refused, naming `assert`.
+
+`require` stays a contextual word: a program's own function, method, field, parameter or local
+named `require` is called and read as any other name. At the head of a body a bare `require(…)` is
+the clause, so a method of that name is called there as `self.require(…)`.
 
 ### Tail calls
 
@@ -177,14 +222,26 @@ is an error naming the clause. Preconditions do not stop a loop, since they are 
 of every pass. The usual shape keeps the loop in a local function and the guarantee on the function
 that calls it:
 
-```text
+```avin run
 sumTo(n: long) -> long
   require n >= 0
   ensure result == n * (n + 1) / 2
   @tailrec
   go(i: long, acc: long) -> long = if i == 0 then acc else go(i - 1, acc + i)
   go(n, 0)
+
+main()
+  println(sumTo(100))
+  println(sumTo(1000000))
 ```
+
+```text output
+5050
+500000500000
+```
+
+A method takes its postconditions from what it overrides too ([inheritance](#inheritance)), so
+`@tailrec` on an override of a member with an `ensure` clause is refused the same way.
 
 ### Local functions and lambdas
 
@@ -790,12 +847,23 @@ A [Sysl binding](/spec/sysl-bindings/) takes a contract as any bodiless declarat
 clauses are checked around the call into Sysl: the preconditions before it, the postconditions after
 the result has crossed back:
 
-```text
+```avin run
 @sysl("sysl.text.repeat")
 repeat(s: string, times: int) -> string
   require times >= 0
   ensure result.byteLength == s.byteLength * times
+
+main()
+  println(repeat("ab", 3))
+  println(repeat("é", 2))
 ```
+
+```text output
+ababab
+éé
+```
+
+`repeat("ab", -1)` stops the program at the clause, at that call, before anything crosses into Sysl.
 
 A parameter of a ranged, predicate or distinct type crosses as its base, already admitted, and may
 be one inside a collection or a callback's result. A result of a ranged or predicate type is checked
@@ -878,7 +946,9 @@ and write, and values that exist only for the proof, extend this chapter without
 
 | Mistake | Diagnostic |
 |---|---|
-| A clause after a statement | `` a `require` clause stands at the head of the body, before any statement; to check here, call `require(…)` `` |
+| A clause after a statement | `` a `require` clause stands at the head of the body, before any statement; to check a condition here, call `assert(…)` `` |
+| `require(…)` at the head of a body | `` a precondition is the clause `require n > 0`, written without parentheses; `avin fmt` rewrites the call to it `` |
+| A call of `require` anywhere else | `` `require` is a precondition, the clause `require condition` at the head of a function's body; to check a condition at this point, call `assert(…)` `` |
 | `ensure` with no body to return from, in a class body | `` a class body takes no `ensure`: write an `invariant` for what construction guarantees `` |
 | `result` outside an `ensure` | `` `result` names the returned value only in an `ensure` clause `` |
 | A parameter named `result` beside an `ensure` | `` the parameter `result` would be hidden by the `ensure` clauses of `f`; rename it `` |

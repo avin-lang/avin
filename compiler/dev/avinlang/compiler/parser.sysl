@@ -51,6 +51,13 @@ struct Parser
     block_owner: u8
     /** The contract clauses read at the head of the function body being parsed. */
     contract: Buf[ContractClause]
+    /** The preconditions written as calls, `require(c)` or `require(c, m)`, at the head of a body,
+     * each spanning the whole call: refused, and rewritten to the clause by `avin fmt`. */
+    require_calls: Buf[ContractClause]
+    /** The token position where the contract clause condition being read begins. A comma on one of
+     * that condition's continuation lines ends the condition and leaves the lines open, so the
+     * clause's message follows it on the same line. */
+    clause_condition: Option[usize]
 
     spelling(self, t: Spanned[Token]) -> string = from_utf8_unchecked(self.src.text(t.span))
 
@@ -163,7 +170,7 @@ parser_for(src: Source) -> Parser = declared_parser_for(src, buf())
 /** A parser that reads the calls of the symbol methods `declared` names at their declared levels. */
 declared_parser_for(src: Source, declared: Buf[DeclaredLevel]) -> Parser
     val lexed = lex(src)
-    Parser(src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), 0, declared, false, BlockOfOther, buf())
+    Parser(src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), 0, declared, false, BlockOfOther, buf(), buf(), None)
 
 /** A symbol method's declared precedence and grouping, from `@precedence` and `@groupsRight` on the
  * methods of that name: the level its calls bind at, as the token of that level, and whether they
@@ -256,7 +263,7 @@ private operand_ended(p: *Parser) -> bool
  * the lines that follow are back at the depth the expression began on. A line inside the
  * continuation that does not start with an operator is reported, and skipped with any block nested
  * under it. */
-private leave_lines(p: *Parser, base: usize)
+leave_lines(p: *Parser, base: usize)
     if p.open_lines <= base then return
     if p.look() is Some(t) && binding(t) > 0 then return
     var reported = false
@@ -309,9 +316,15 @@ parse_declared_expression(src: Source, declared: Buf[DeclaredLevel]) -> ParsedEx
 
 expression(p: *Parser, minimum: u16) -> &Expr
     val base = p.open_lines
+    val start = p.toks.position
     pratt(p, minimum, prefix, infix, binding) match
         Some(e) ->
-            leave_lines(p, base)
+            // A clause's condition ended by the comma before its message keeps its lines open for the
+            // message; the clause leaves them after it.
+            val held = p.clause_condition match
+                Some(s) -> s == start && p.at(",")
+                None -> false
+            if !held then leave_lines(p, base)
             e
         None ->
             val at = p.toks.here()
@@ -460,11 +473,13 @@ private hole(p: *Parser, span: Span) -> &Expr
         p.report.add(error(span, "an interpolation hole needs an expression"))
         return Expr(span, Invalid)
     val lexed = lex_hole(p.src, span)
-    var inner = Parser(p.src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), p.selects, p.declared, false, BlockOfOther, buf())
+    var inner = Parser(p.src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), p.selects, p.declared, false, BlockOfOther, buf(), buf(), None)
     val e = expression(&inner, 0)
     for n in tuple_widths_seen(&inner.tuple_widths)
         saw_tuple(p, n)
     p.selects = inner.selects
+    for c in inner.require_calls
+        p.require_calls.push(c)
     if !inner.toks.at_end() then inner.report.add(error(inner.toks.here(), "unexpected input after the expression in this hole"))
     p.report.absorb(inner.report)
     e
@@ -484,7 +499,7 @@ hole_names(src: Source, hole: Span) -> Option[Buf[string]]
     if inner.start == inner.end then return None
     val lexed = lex_hole(src, inner)
     if lexed.report.has_errors() then return None
-    var p = Parser(src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), 0, buf(), false, BlockOfOther, buf())
+    var p = Parser(src, lexed.items, lexed.report, None, None, false, 0, buf(), false, 0, buf(), 0, buf(), false, BlockOfOther, buf(), buf(), None)
     _ = expression(&p, 0)
     if p.report.has_errors() || !p.toks.at_end() then return None
     var toks = lex_hole(src, inner).items
