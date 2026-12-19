@@ -18647,6 +18647,82 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   place a body that is the Sysl or C function has. WHY: a binding has no way out written in Avin.
   ALTERNATIVES: report it at the call (the call kept the precondition's place; the guarantee is the
   binding's own).
+- Proposed 2026-12-19 (branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
+  **the algebraic structures are traits built on the operator traits: `Semiring: Add, Mul`, `Ring:
+  Semiring, Sub, Neg`, `CommutativeRing: Ring`, `EuclideanRing: CommutativeRing, FloorDiv, Mod,
+  Eq`, `Field: CommutativeRing, Div`**, in module `avin`. `Add` and `Mul`, which already name their
+  identities `zero()` and `one()`, are the additive and the multiplicative monoid, so no separate
+  additive or multiplicative semigroup, monoid or group traits exist. WHY: a function bounded by a
+  structure writes `+`, `*`, `div`, `mod` and `/` as operators, and every existing impl of the
+  operator traits carries over; one set of names for each operation. ALTERNATIVES: a parallel
+  hierarchy with its own method names (`plus`, `times`), which operators would not reach; separate
+  `AdditiveMonoid`/`AdditiveGroup`/`MultiplicativeMonoid` traits (they would restate `Add` and `Mul`
+  under new names, and a type would need two impls for one operation).
+- Proposed 2026-12-19 (branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
+  **`Numeric` requires `CommutativeRing`** (with `Div`, `Rem`, `Mod`, `Ord`, `Display`, `Debug`)
+  in place of listing `Add`, `Sub`, `Mul` and `Neg`. WHY: every number is a commutative ring, and a
+  bound of `Numeric` then has the ring's laws as well as its operators; a program's own `Numeric`
+  type states the structure it keeps. ALTERNATIVES: leave `Numeric` as it was, beside the hierarchy
+  (two unrelated descriptions of the same types). BREAKS: a program's own `impl Numeric` now also
+  needs `impl Semiring`, `impl Ring` and `impl CommutativeRing`, one empty line each.
+- Proposed 2026-12-19 (branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
+  **a Euclidean ring's Euclidean function is `euclideanNorm -> BigInt`, and it has
+  `normalized -> Self`, its canonical associate**; `div` and `mod` are its quotient and remainder.
+  WHY: the norm states the remainder law in a type every Euclidean ring can answer in (a
+  polynomial's degree, a Gaussian integer's norm, an integer's magnitude, the least value's
+  included); `normalized` makes `gcd` one answer rather than one up to a unit (on the integers it is
+  `abs`, so `gcd(12, -18)` is 6). ALTERNATIVES: no norm (the remainder law unstated and untestable);
+  a norm of type `Self` or `long` (no common type for polynomials, and `long` cannot hold every
+  `BigInt`'s); a `gcd` that answers up to a unit.
+- Proposed 2026-12-19 (branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
+  **`Field.reciprocal` has no default body**; each field writes it. WHY: the natural default,
+  `Self.one() / self`, calls a static member through `Self` in a default body, which the language
+  refuses (a default body is shared by every implementing type), and a built-in type such as
+  `real` takes no default bodies anyway. ALTERNATIVES: change default bodies to be compiled per
+  type (a large compiler change for one line saved per field). `Rational`'s own `reciprocal` method
+  became its `Field` impl's.
+- Proposed 2026-12-19 (branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
+  **the core impls: every integer width and `BigInt` are `EuclideanRing`s, `Rational` and `real`
+  `Field`s, `BigDecimal` a `CommutativeRing`, and `bool` nothing.** The integer widths' laws hold
+  wherever nothing overflows; `real`'s within rounding, documented as approximate; `i1`, which has
+  no 1, traps for `i1.one()` as it did. WHY: each impl promises only what the type's arithmetic
+  keeps. `BigDecimal`'s `/` rounds a quotient that never ends, so it is no field. `bool`'s ring
+  would make `+` exclusive or and `*` `and`, so `true + true` would be `false` and `+` would appear
+  on `bool` where it is an error today. ALTERNATIVES: `BigDecimal` a field (false: `(1 / 3) * 3 !=
+  1`); `real` left out (generic numeric code over fields would exclude the commonest number);
+  `bool` a Boolean ring.
+- Proposed 2026-12-19 (branch `algebra`; [generics](/spec/generics/#semigroup-and-monoid)):
+  **`Group: Monoid` with `inverse()`**, implemented for `unit`, `Sum[A: Add & Neg]` and pairs of
+  groups, the operation-neutral group beside `Semigroup` and `Monoid`. WHY: it completes the
+  `combine` family the hierarchy was asked to include, with no second spelling of `+`.
+  ALTERNATIVES: no group trait; a group trait per operation.
+- Proposed 2026-12-19 (branch `algebra`; [system library](/spec/system-library/#avinmath)):
+  **the generic algorithms are functions of `avin.math`: `gcd`, `lcm`, `extendedGcd` over
+  `EuclideanRing`, `power` over `Mul` and `combineN` over `Monoid`**, and `sum`/`product` stay the
+  collections' methods. WHY: as top-level functions of `avin` they would be in every program's
+  scope and meet the integers' own `gcd` and `lcm` methods; `power` and not `pow` because
+  `avin.math.pow(x: real, y: real)` exists and `real` is a `Mul`, so `pow(2.0, 3)` would be
+  ambiguous. ALTERNATIVES: methods of the traits (a call on an integer would be ambiguous with its
+  own `gcd`); top-level `avin` functions.
+- Proposed 2026-12-19 (branch `algebra`; [system library](/spec/system-library/#avintesting)):
+  **`avin.testing` checks the laws: `checkSemiringLaws`, `checkRingLaws`,
+  `checkCommutativeRingLaws`, `checkEuclideanRingLaws`, `checkFieldLaws`, each over every pair and
+  triple of the samples with zero and one added, and each but the Euclidean one with an overload
+  taking the equality to compare by; `relativelyClose(tolerance)` is that equality for `real`.**
+  The first law broken stops the test with the law and the values. WHY: the laws are promises the
+  compiler cannot check, and a type's author can test them in one line. ALTERNATIVES: a random
+  property-testing engine (no generator library exists); checks in the test suite only.
+- Proposed 2026-12-19 (branch `algebra`; [contracts](/spec/contracts/)):
+  **a distinct type leaves out every core trait that requires one it leaves out**, so a distinct
+  number, which leaves out `Mul`, leaves out every structure, and a distinct type of a base with no
+  arithmetic leaves out `Group` with `Monoid`. WHY: a conformance without its parent's would be
+  unsound; the rule follows the trait's parents rather than a list of names that each new trait
+  would have to join. ALTERNATIVES: name each structure in the list.
+- Proposed 2026-12-19 (branch `algebra`): **the trait `div` calls is named `FloorDiv`, though a
+  Euclidean ring's `div` is its Euclidean quotient, which on the integers rounds down and on another
+  ring (Gaussian integers, polynomials) need not.** **Review with the user:** whether `FloorDiv`
+  should be renamed (`EuclideanDiv`, or `Quotient` with `quotient`), so a Euclidean ring whose `div`
+  does not floor does not implement a trait named for flooring.
 
 ## Open
 
