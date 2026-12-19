@@ -2104,8 +2104,8 @@ of `real` itself, its infinities and NaN, are on the type: `real.PositiveInfinit
 functions above as methods: `x.sqrt`, `y.atan2(x)`, `x.hypot(y)`, `x.pow(y)`, `exp`, `expm1`, `log`,
 `log1p`, `sin`, `cos`, `tan`, `atan`, `sinh`, `cosh`, `tanh`, `abs`, `copySign(s)` and `signBit`,
 beside `real`'s own `isNaN`, `isInfinite` and `isFinite`. It builds its constants with
-`T.fromReal(x)`, `T.pi()`, `T.infinity()` and `T.nan()`, and it is a `Numeric`, so `T.zero()`, `T.one()`
-and the operators come with it. Each method is the function of the same name, with the same special
+`T.fromReal(x)`, `T.pi()`, `T.infinity()` and `T.nan()`, and it is a `Numeric` and a `Field`, so
+`T.zero()`, `T.one()`, the operators, `/` and `reciprocal` come with it. Each method is the function of the same name, with the same special
 values. `real` implements it, and once `avin.math` is imported its methods are a `real`'s: `2.0.sqrt`.
 [`Complex`](/spec/types/#complex) bounds its elementary functions by it.
 

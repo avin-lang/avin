@@ -426,16 +426,24 @@ main()
   `Rational` or `BigDecimal` parts is expected, `val z: Complex[int] = 5`, and an integer meets one
   under an operator or a comparison on either side (`FromInteger`): `z * 2`, `1 - z`, `z == 0`. An
   integer that does not fit a fixed width traps where it meets the `Complex`.
-- **The Gaussian integers**, `T` an integer of any width or `BigInt`. `a.divMod(b)` is the Euclidean
-  division: the quotient `a * conj(b) / norm(b)` rounded part by part to the nearest whole number, a
-  tie going towards zero, and the remainder `r = a - q * b`, so `a == q * b + r` and `r.norm` is at
-  most half of `b.norm`. `a mod b` is that remainder (`Mod`). A zero divisor traps, with `division by
-  zero` from `divMod` and `modulo by zero` from `mod`, as an integer's do. `gcd` is a greatest common
-  divisor by Euclid's algorithm, given as its associate with a positive real part and a non-negative
-  imaginary part (`gcd(0, 0)` is `0`); `isUnit` is whether the norm is one (`1`, `-1`, `i`, `-i`);
-  `a.divides(b)` is whether `b` is a multiple of `a`, zero dividing only zero, and
-  `b.isMultipleOf(a)` is the same question asked the other way.
-- **Exact division**, over `real` and `Rational`: `/` (`Div`) and `reciprocal`, by Smith's method,
+- **The ring structure.** Every `Complex[T]` is a `CommutativeRing`
+  ([algebraic structures](/spec/generics/#algebraic-structures)); over a `T` that is a `EuclideanRing` it is a
+  `EuclideanRing`, and over a `T` that is a `Field` it is a `Field`, so code generic over those traits
+  takes it.
+- **The Gaussian integers**, `T: EuclideanRing`: an integer of any width or `BigInt`. `a div b`
+  (`Quotient`) is the Euclidean quotient: `a * conj(b) / norm(b)` rounded part by part to the nearest
+  whole number, a tie going down, so at a tie it agrees with an integer's `div`
+  (`Complex(-7, 0) div Complex(2, 0)` is `-4+0i`, as `-7 div 2` is `-4`) and elsewhere it is the
+  nearest rather than the floor (`Complex(-4, 0) div Complex(3, 0)` is `-1+0i`). `a mod b` (`Mod`) is the remainder
+  `r = a - (a div b) * b`, so `a == (a div b) * b + a mod b` and `r.norm` is at most half of
+  `b.norm`; `a.divMod(b)` gives both. A zero divisor traps, with `division by zero` from `div` and
+  `divMod` and `modulo by zero` from `mod`, as an integer's do. `gcd` is a greatest common divisor by
+  Euclid's algorithm, given as its associate with a positive real part and a non-negative imaginary
+  part (`gcd(0, 0)` is `0`); `normalized` is that associate of any value and `euclideanNorm` is
+  `norm` as a `BigInt`; `isUnit` is whether the norm is one (`1`, `-1`, `i`, `-i`); `a.divides(b)` is
+  whether `b` is a multiple of `a`, zero dividing only zero, and `b.isMultipleOf(a)` is the same
+  question asked the other way.
+- **Exact division**, `T: Field` (`real` and `Rational`): `/` (`Div`) and `reciprocal`, by Smith's method,
   which divides by the larger part of the divisor first, so no intermediate product overflows or
   underflows where the quotient does not, and which is exact over `Rational`. A zero divisor divides
   each part by zero: over `Rational` that traps with `division by zero`, over `real` it gives

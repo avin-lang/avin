@@ -18642,23 +18642,27 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   closed family forbids). A checker bug against the generics chapter's own rule, fixed.
 - Proposed 2026-12-19 (branch `complex-numbers`; [types](/spec/types/#complex)):
   **`Complex[T]` is one generic class in `avin.math` over `T: Numeric`**, each capability under the
-  narrowest bound: the ring operations for every number, Euclidean `divMod`/`mod`/`gcd`/`isUnit`/
-  `divides`/`isMultipleOf` for the integers and `BigInt`, `/` and `reciprocal` for `real` and
-  `Rational`, the elementary functions for `T: Float`. The class bound `T: Numeric` makes
+  narrowest bound: the ring operations for every number (`Complex[T]` is a `CommutativeRing`),
+  Euclidean `div`/`mod`/`divMod`/`gcd`/`isUnit`/`divides`/`isMultipleOf`/`euclideanNorm`/`normalized`
+  for `T: EuclideanRing` (`Complex[T]` is then a `EuclideanRing`), `/` and `reciprocal` for
+  `T: Field` (`Complex[T]` is then a `Field`), the elementary functions for `T: Float`. The class bound `T: Numeric` makes
   `Complex[string]` an error at its construction. WHY: the user asked for one type over every
   built-in number, so the Gaussian integers are `Complex[int]` and `Complex[BigInt]`; bounded impls
   give each instance exactly its operations. ALTERNATIVES: separate `Complex` and `GaussianInteger`
-  types (two APIs for one structure); only `Complex[real]` (no exact or integer complex numbers).
-  The integer, field and `Div` bounds are interim: when the `algebra` traits land, the Gaussian
-  methods move to `EuclideanRing`, `/` to `Field`, and `Complex[T]` itself implements `Ring`,
-  `Field` and `EuclideanRing` as `T` does.
+  types (two APIs for one structure); only `Complex[real]` (no exact or integer complex numbers);
+  bounds on the concrete number families (`Integer`, `real`/`Rational`) rather than the algebraic
+  structures (a user's own Euclidean ring or field would get no complex numbers).
 - Proposed 2026-12-19 (branch `complex-numbers`; [types](/spec/types/#complex)):
   **Gaussian division rounds each part of `a * conj(b) / norm(b)` to the nearest whole number, a tie
-  going towards zero**; `divMod` traps with `division by zero` and `mod` with `modulo by zero`, as
-  integer `/` and `mod` do; `gcd` answers the associate with a positive real part and a non-negative
-  imaginary part. WHY: nearest rounding bounds the remainder's norm by half the divisor's, which is
-  what makes the division Euclidean and Euclid's algorithm terminate; ties towards zero keep `7 div 2`
-  as the integers' `3`, and one normal form makes `gcd` one answer. The remainder is compared with
+  going down** (`a div b`, `Quotient`); `div` and `divMod` trap with `division by zero` and `mod`
+  with `modulo by zero`, as an integer's `div` and `mod` do; `gcd` and `normalized` answer the
+  associate with a positive real part and a non-negative imaginary part. WHY: nearest rounding bounds
+  the remainder's norm by half the divisor's, which is what makes the division Euclidean and
+  Euclid's algorithm terminate; ties down agree with the integers' `div` (`7 div 2` is `3`, `-7 div
+  2` is `-4`) so `Complex(a, 0) div Complex(b, 0)` matches `a div b` at every tie (elsewhere the
+  nearest whole number differs from the integers' floor: `Complex(-4, 0) div Complex(3, 0)` is
+  `-1+0i` where `-4 div 3` is `-2`), and one normal
+  form makes `gcd` one answer. The remainder is compared with
   `n - r` rather than doubled, so nothing overflows beyond the product `a * conj(b)` itself.
   ALTERNATIVES: floor rounding (remainder norm up to twice as large, not always below the divisor's);
   ties away from zero.
@@ -18688,15 +18692,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   own `pow`, so `Complex(4.0, 0.0).pow(0.5)` is exactly `2+0i`; a zero exponent gives one, `0.pow(0)`
   included. `pow(n: int)` takes only whole `n >= 0` and traps with `negative exponent` below.
 - Proposed 2026-12-19 (branch `complex-numbers`; [system library](/spec/system-library/#float)):
-  **`avin.math.Float`, a trait for the floating-point numbers, `Float: Numeric`, with the elementary
+  **`avin.math.Float`, a trait for the floating-point numbers, `Float: Numeric, Field`, with the elementary
   functions as methods** (`sqrt`, `exp`, `expm1`, `log`, `log1p`, `sin`, `cos`, `tan`, `atan`,
   `atan2`, `sinh`, `cosh`, `tanh`, `hypot`, `pow`, `abs`, `copySign`, `signBit`, and `real`'s own
   `isNaN`/`isInfinite`/`isFinite`) and the statics `fromReal`, `pi`, `infinity`, `nan`; `real`
   implements it. WHY: generic code over float parts (`Complex[T: Float]`, and the quaternions next)
   needs the functions as methods of `T`; it lives in `avin.math` beside the functions it names, so
   the core library does not depend on `avin.math`. ALTERNATIVES: `impl Complex[real]` only (no other
-  float type could reuse it); putting the trait in the core module. Once the `algebra` traits land,
-  `Float` should require `Field`. `real` gains these as methods where `avin.math` is imported.
+  float type could reuse it); putting the trait in the core module. `Float` requires `Field`, so
+  every `T: Float` reaches the field operations and `Complex[T: Float]` is a field. `real` gains these as methods where `avin.math` is imported.
 - Settled on the user's delegation 2026-12-19 (built on branch `contracts-inherit`; [contracts](/spec/contracts/#inheritance)):
   **an inherited clause is checked again in the inheriting method, as written in its own
   declaration**: by the parameter names that declaration gave, in its module's scope, against the
