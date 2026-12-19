@@ -16270,6 +16270,60 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
+  **a ranged or predicate type is an opaque type whose alias narrows: one representation for both,
+  with the widening (`viewed`, operands, member lookup) and the entry check (`narrowed`) hooked where
+  an expected type meets a value.** WHY: the layout, the type identity and the refusal of a
+  representation an opaque type may not have are already an opaque type's; only the direction of
+  conversion differs. ALTERNATIVES: a new kind of `Type` (every match on `Type` across the checker,
+  lowering and codegen would need an arm that says "as its base").
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#a-violation)):
+  **the traps are private core library functions, `rangeFailure` and `predicateFailure`, overloaded
+  on the root (`long`, `real`, `char`, `bool`, and none for a value never shown), which the checker
+  calls with the program's place.** WHY: every trap in the library already reports the program's
+  place and has the trap's text in one place an editor can read; an integer root widened to `long`
+  keeps the overloads to one per kind of value. ALTERNATIVES: a runtime intrinsic per trap (text in
+  the runtime, far from the chapter); one function taking a string (every value formatted at the
+  entry, paid on the path that does not trap).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
+  **a bound of `within` is folded by the checker from literals, `+ - * / %`, unary minus and the
+  root's `MinValue`/`MaxValue`; a named constant is refused.** WHY: the interval must be known to
+  check literals, coverage and nesting at compile time, and a `val` at module level is computed when
+  the program starts. ALTERNATIVES: any constant expression with module-level `val`s folded (needs a
+  constant evaluator the language does not have yet; widen later without breaking a program).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#display-and-derivation)):
+  **a ranged or predicate value boxed as an `Any` or a trait's value is boxed as its root**, so
+  `println(p)` shows the base. WHY: it displays as its base, and the root's box already has every
+  trait the type has. ALTERNATIVES: a box of its own remembering the narrower type (needed for `p:
+  Percent` matching an `Any` holding a `Percent` by type rather than by test; still to build).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
+  **the predicate is a private function of the declaring module, `(self: Base) -> bool`, checked as
+  a function body is and called at every entry after the interval.** WHY: its names resolve where it
+  is written, it is compiled once, and a caller in another module needs nothing it cannot see.
+  ALTERNATIVES: inlining the predicate at each entry (its names would resolve at the use).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
+  **a literal entering a type with a predicate is checked against the interval at compile time and
+  then against the predicate when the program runs**, every enclosing type's predicate included.
+  WHY: the chapter says the predicate is code. ALTERNATIVES: evaluating the predicate at compile time
+  (needs an evaluator).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+  **a ranged or predicate type conforms to its root's traits through the root's method table, except
+  the traits with a member answering `Self` (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Numeric`,
+  `Integer`, `FromInteger`, `FromDecimal`, `Semigroup`, `Monoid`, `Missable`, `Default`,
+  `Enumerable`), until such a member's answer is checked on the way out.** WHY: an unchecked `Self`
+  answer would put an inadmissible value in the type. ALTERNATIVES: every trait with the check made
+  in a per-type wrapper method (what the chapter asks; still to build).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
+  **an interval written after the predicate (`where self > 0 within 0..1`, where `0 within 0..1` would
+  be an infix call) is refused by the parser, naming the order; an opaque type with `within` or
+  `where` is refused too.** WHY: both read as a ranged type the writer meant. ALTERNATIVES: accepting
+  either order (two spellings of one type); leaving the infix call to the checker ("`int` has no
+  method `within`", which says nothing about the mistake).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
+  **`T.from(x)` and `T.contains(x)` take a value of the root and no other number**, unlike `T(x)`,
+  which converts another number to the root first. WHY: they never trap, and converting a `long` that
+  does not fit an `int` would. ALTERNATIVES: converting first and answering `None`/`false` for a value
+  that does not fit the root (a second meaning for the conversion).
 - Proposed 2026-12-19 (branch `distinct-types`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type's base is a built-in value type (a number, `string`, `char`, `bool`, `byte`) or
   another distinct type of one; a data type, class, collection, tuple or union is refused, pointing at
