@@ -5779,8 +5779,13 @@ private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, o
     // is judged by its operand's type once the signature is known.
     val maybe_scalar_left = trait_id is None && scalar_builtin(target) && f.params.len() == 1 && arithmetic_method_name(f.name)
     // A distinct type takes a binary operator method for an operand its built-in table does not
-    // answer, judged once the signature is known.
-    val maybe_distinct = trait_id is None && distinct_base(c, target) is Some(_) && f.params.len() == 1 && arithmetic_method_name(f.name)
+    // answer, judged once the signature is known, and a prefix operator method its table does not
+    // answer, in an impl of a trait too.
+    val maybe_distinct_prefix = distinct_base(c, target) is Some(_) && f.params.len() == 0 && prefix_method_name(f.name, 0)
+    if maybe_distinct_prefix && distinct_prefix_answers(c, f.name, target)
+        c.note(unit, f.name_span, distinct_answered_message(c, f.name, target, true))
+        return
+    val maybe_distinct = maybe_distinct_prefix || (distinct_base(c, target) is Some(_) && f.params.len() == 1 && (arithmetic_method_name(f.name) || bitwise_method_name(f.name)))
     if (arithmetic_method_name(f.name) || prefix_method_name(f.name, f.params.len())) && !(*target is Data(_, _, _)) && !maybe_scalar_left && !maybe_distinct
         c.note(unit, f.name_span, builtin_operator_message(f.name, f.params.len(), target))
         return
@@ -5872,7 +5877,7 @@ private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, o
         return
     if maybe_distinct && symbol.params.len() == 2
         if distinct_table_answers(c, f.name, target, zonk(c, symbol.params[1]))
-            c.note(unit, f.name_span, distinct_answered_message(c, f.name, target))
+            c.note(unit, f.name_span, distinct_answered_message(c, f.name, target, false))
             return
     symbol.static_member = static_member
     var method_defaults: Buf[Option[usize]] = buf()
@@ -7314,11 +7319,38 @@ private declare_distinct_conformances(c: *Checker)
         val own = opaque_own_type(c, id)
         val root = distinct_root(c, own)
         val number = *root is Int(_) || *root is Real
+        // The traits of its base, each as the base conforms to it.
+        var base_traits: Buf[&Type] = buf()
         for i in 0..<given
             val b = c.builtins[i]
-            if !builtin_covers(b.ty, root) then continue
-            if !kept_by_distinct(c, b.trait_type, number) then continue
-            c.builtins.push(BuiltinConformance(own, family_view(b.ty, b.trait_type, root), a.unit, a.decl.span, buf(), 0, buf()))
+            if builtin_covers(b.ty, root) then base_traits.push(family_view(b.ty, b.trait_type, root))
+        // An impl of a trait for it is of a trait its base does not have, written in its module: the
+        // base's it has from its base, or leaves out for its arithmetic.
+        var stated: Buf[&Type] = buf()
+        for i in 0..<given
+            val b = c.builtins[i]
+            if !same_type(b.ty, own) then continue
+            stated.push(b.trait_type)
+            // Every built-in value compares and hashes as the language does, with no impl to show it.
+            val language_own = *b.trait_type match
+                Class(k, _, _) -> is_class_named(c, k, qualified(CoreModule, "Eq")) || is_class_named(c, k, qualified(CoreModule, "Hash"))
+                _ -> false
+            if language_own || conforms_already(c, base_traits, b.trait_type)
+                val kept = language_own || kept_by_distinct(c, b.trait_type, number)
+                c.note(b.unit, b.span, distinct_impl_refusal(c, own, root, b.trait_type, kept))
+            elif c.units[b.unit].file.module_name != a.module_name
+                c.note(b.unit, b.span, s"`${type_name(own)}` is a distinct type of another module, `${a.module_name}`; an impl of a trait its base does not have belongs in the distinct type's module")
+        for t in base_traits
+            if !kept_by_distinct(c, t, number) || conforms_already(c, stated, t) then continue
+            c.builtins.push(BuiltinConformance(own, t, a.unit, a.decl.span, buf(), 0, buf()))
+
+/** What an impl of trait `t` for distinct type `own`, of root `root`, which also conforms to `t`, is
+ * told: a trait it keeps it has as its base has it; one it leaves out, it leaves out for good. */
+private distinct_impl_refusal(c: *Checker, own: &Type, root: &Type, t: &Type, kept: bool) -> string
+    val n = type_name(own)
+    val trait_name = type_name(t)
+    if kept then return s"`$n` already conforms to `$trait_name`, as its base `${type_name(root)}` does; a distinct type keeps its base's implementation, and an impl of a trait for it is of one its base does not have"
+    s"`$n` leaves out `$trait_name` of its base `${type_name(root)}`, whose arithmetic its built-in table refuses; a distinct type implements no trait its base has"
 
 /** Whether a distinct type of a number (`number`) or of another base keeps its base's conformance to
  * trait `t`. */
@@ -14291,6 +14323,10 @@ private crosses(c: *Checker, t: &Type, handles: bool) -> bool = *t match
         for item in items
             if !crosses(c, item, handles) then return false
         true
+    // A distinct type crosses as its base, which its values are laid out as.
+    Opaque(_, _, _, _) -> distinct_base(c, t) match
+        Some(base) -> crosses(c, base, handles)
+        None -> false
     // A type parameter crosses as the type it is instantiated at, which its bound holds to one.
     TypeVar(_, _, _) -> c.core.trait_named("Boundary") match
         Some(k) -> on_boundary(conformances(c), t, k)
@@ -22393,6 +22429,11 @@ private unary_expr(c: *Checker, e: &Expr, op: UnaryOp, operand: &Expr, wanted: O
         return integer_literal(c, e.span, spelling, true, literal_hint(c, expected))
     if op is Negate && operand.kind is RealLit(value, spelling) then return real_literal(c, e.span, value, spelling, true, literal_hint(c, expected))
     val x = refined_operand(c, check_expr(c, operand, expected))
+    // On a data type, a class, a type parameter or a distinct type with a method `-`, `+` or `~`
+    // taking no argument, `-a`, `+a` or `~a` calls it; a distinct type has one only where its table
+    // has no such operator.
+    val by_method = prefix_method_call(c, e.span, op, x, wanted)
+    if by_method is Some(call) then return call
     // A distinct number's prefix operators are its base's, and keep the type.
     if distinct_number(c, x.ty) is Some(root) && !(op is Not)
         val inner = to_root(c, x)
@@ -22405,10 +22446,6 @@ private unary_expr(c: *Checker, e: &Expr, op: UnaryOp, operand: &Expr, wanted: O
                 TExpr(e.span, root, Complement(inner))
             _ -> inner
         return from_root(c, result, zonk(c, x.ty))
-    // On a data type, a class or a type parameter with a method `-`, `+` or `~` taking no argument,
-    // `-a`, `+a` or `~a` calls it.
-    val by_method = prefix_method_call(c, e.span, op, x, wanted)
-    if by_method is Some(call) then return call
     // Otherwise `-` is `Neg`'s `negate` there.
     if op is Negate && has_operator_traits(zonk(c, x.ty))
         if !operator_conforms(c, e.span, "-", zonk(c, x.ty), "Neg") then return TExpr(e.span, ErrorType, UnitConst)
@@ -22528,12 +22565,12 @@ private scalar_left_method(c: *Checker, name: string, l: &Type, r: &Type) -> boo
             if same_head(zonk(c, s.params[1]), y) then return true
     false
 
-// A prefix operator on a data type, a class or a type parameter with a method of its name taking no
-// argument is a call of that method, whatever it yields: `-a` is `a.-()`, `!a` is `a.!()`. Where the
-// type has none, `None`, and the operator keeps its own meaning.
+// A prefix operator on a data type, a class, a type parameter or a distinct type with a method of its
+// name taking no argument is a call of that method, whatever it yields: `-a` is `a.-()`, `!a` is
+// `a.!()`. Where the type has none, `None`, and the operator keeps its own meaning.
 private prefix_method_call(c: *Checker, at: Span, op: UnaryOp, x: &TExpr, wanted: Option[&Type]) -> Option[&TExpr]
     val known = zonk(c, x.ty)
-    if !has_operator_traits(known) || !settled(known) then return None
+    if !(has_operator_traits(known) || distinct_base(c, known) is Some(_)) || !settled(known) then return None
     val name = unary_spelling(op)
     val ms = methods_of(c, known, name)
     if !takes_no_argument(c, ms) then return None
@@ -22569,7 +22606,10 @@ private binary_expr(c: *Checker, e: &Expr, op: BinaryOp, left: &Expr, right: &Ex
     // A distinct number's arithmetic is the table's for its own values, its base and literals, and its
     // impls' operator methods for any other operand.
     if distinct_base(c, zonk(c, l.ty)) is Some(_)
-        val r = refined_operand(c, check_expr(c, right, Some(zonk(c, l.ty))))
+        // A literal operand of an operator the table has not is an impl's method's argument, typed
+        // as the literal is anywhere: `run << 3` with a method `<<(n: int)` on a distinct real.
+        val hint = if is_literal(right) && !distinct_table_has(c, binary_spelling(op), l.ty) then None else Some(zonk(c, l.ty))
+        val r = refined_operand(c, check_expr(c, right, hint))
         if distinct_operator_method(c, binary_spelling(op), l.ty, r) then return operator_method_call(c, e.span, op_span, left, l, binary_spelling(op), checked_slot(c, r), expected)
         return operate(c, e.span, op_span, op, binary_spelling(op), l, r)
     if operator_method(c, op, l.ty)
@@ -22702,25 +22742,58 @@ private distinct_operator_method(c: *Checker, name: string, t: &Type, b: &TExpr)
     val own = zonk(c, t)
     val other = zonk(c, b.ty)
     if !settled(other) || distinct_table_answers(c, name, own, other) then return false
-    if is_literal_texpr(b) && distinct_number(c, own) is Some(_) then return false
+    if is_literal_texpr(b) && distinct_table_has(c, name, own) then return false
     methods_of(c, own, name).len() > 0
 
-/** Whether the built-in table of distinct type `t` answers operator `name` with an operand of type
- * `other`: `+`, `-` and `%` take a value of `t`; `*` a factor of the base; `/` either. A distinct type
- * of no number has no table. */
-private distinct_table_answers(c: *Checker, name: string, t: &Type, other: &Type) -> bool
+/** Whether the built-in table of distinct number `t` has operator `name`, so a number literal beside a
+ * value of `t` is its operand: its orderings and arithmetic, and an integer's bitwise operators and
+ * shifts. A literal beside a distinct type of no number is never one of its values. */
+private distinct_table_has(c: *Checker, name: string, t: &Type) -> bool
     val root = distinct_number(c, t) match
         Some(r) -> r
         None -> return false
+    if ordering_method_name(name) then return true
+    if name == "~" then return false
+    if bitwise_method_name(name) then return *root is Int(_)
+    arithmetic_method_name(name)
+
+/** Whether the built-in table of distinct type `t` answers operator `name` with an operand of type
+ * `other`. Every distinct type orders its own values as its base does. A distinct number's `+`, `-`
+ * and `%` take a value of `t`; `*` a factor of the base; `/` either; an integer base's `&`, `|` and
+ * `^` a value of `t`, and its shifts an integer count. A distinct type of no number has no other. */
+private distinct_table_answers(c: *Checker, name: string, t: &Type, other: &Type) -> bool
+    if ordering_method_name(name) then return same_type(other, t)
+    val root = distinct_number(c, t) match
+        Some(r) -> r
+        None -> return false
+    if name == "<<" || name == ">>" || name == ">>>" then return *root is Int(_) && *other is Int(_)
+    if name == "&" || name == "|" || name == "^" then return *root is Int(_) && same_type(other, t)
+    if name == "~" then return false
     if name == "*" then return same_type(other, root)
     if name == "/" then return same_type(other, t) || same_type(other, root)
     same_type(other, t)
 
+/** Whether the built-in table of distinct type `t` answers prefix operator `name`: a number's `-` and
+ * `+`, an integer's `~`. `!` it never answers. */
+private distinct_prefix_answers(c: *Checker, name: string, t: &Type) -> bool
+    val root = distinct_number(c, t) match
+        Some(r) -> r
+        None -> return false
+    if name == "~" then return *root is Int(_)
+    name == "-" || name == "+"
+
+/** Whether `name` is one of the orderings `<`, `<=`, `>` and `>=`. */
+private ordering_method_name(name: string) -> bool = name == "<" || name == "<=" || name == ">" || name == ">="
+
 /** What an operator method `name` on distinct type `t` is told where the built-in table answers its
- * operand already. */
-private distinct_answered_message(c: *Checker, name: string, t: &Type) -> string
+ * operand already, or, `prefix`, the prefix operator itself. */
+private distinct_answered_message(c: *Checker, name: string, t: &Type, prefix: bool) -> string
     val n = type_name(t)
+    if prefix then return s"$n already has the prefix `$name` of its base, yielding $n; a prefix operator method on a distinct type is one its base does not have"
+    if ordering_method_name(name) then return s"$n already orders its values as its base does; an operator method `$name` takes another type"
     val base = type_name(distinct_number(c, t).unwrap())
+    if name == "<<" || name == ">>" || name == ">>>" then return s"$n already shifts by an integer count; an operator method `$name` takes another type"
+    if name == "&" || name == "|" || name == "^" then return s"$n already combines $n bit by bit, as its base does; an operator method `$name` takes another type"
     if name == "*" then return s"$n already multiplies by $base; an operator method `*` takes another type"
     if name == "/" then return s"$n already divides by $n and by $base; an operator method `/` takes another type"
     val verb = if name == "+" then "adds" elif name == "-" then "subtracts" else "takes the remainder of"
@@ -23148,7 +23221,9 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
         if ordering_op(ops[i])
             if scalar_left_type(c, compare_spelling(ops[i]), operands[i], typed[i].ty, typed[i + 1].ty) is Some(as_type)
                 if !same_type(as_type, zonk(c, typed[i].ty)) then typed[i] = check_expr(c, operands[i], Some(as_type))
-        if ordering_op(ops[i]) && (ordering_method(c, ops[i], settle_operand(c, typed[i], typed[i + 1]).ty) || scalar_left_method(c, compare_spelling(ops[i]), typed[i].ty, typed[i + 1].ty))
+        // A distinct type's link calls its method where its table does not order the operand.
+        val distinct_link = ordering_op(ops[i]) && distinct_base(c, zonk(c, typed[i].ty)) is Some(_) && distinct_operator_method(c, compare_spelling(ops[i]), typed[i].ty, typed[i + 1])
+        if ordering_op(ops[i]) && (distinct_link || ordering_method(c, ops[i], settle_operand(c, typed[i], typed[i + 1]).ty) || scalar_left_method(c, compare_spelling(ops[i]), typed[i].ty, typed[i + 1].ty))
             val left = settle_operand(c, typed[i], typed[i + 1])
             if ops.len() == 1 then return operator_method_call(c, e.span, e.span, checked_slot(c, left), left, compare_spelling(ops[0]), checked_slot(c, typed[1]), None)
             methods[i] = Some(link_method(c, ops[i], left, typed[i + 1]))

@@ -181,7 +181,7 @@ val rw = Flags(1) | Flags(2)
 
 The arithmetic operators `+` `-` `*` `/` `%` and the orderings `<` `<=` `>` `>=` are free method
 names on a data type, a class or a trait, and on a [distinct type](/spec/contracts/#distinct-types)
-for an operand its built-in arithmetic does not take, with any operand and result types, and overloaded by the
+for an operand its built-in arithmetic and ordering do not take, with any operand and result types, and overloaded by the
 operand's type like any method. `a + b` calls `a`'s method `+` where `a`'s type, or a type
 parameter's bound, has one taking one argument, at the built-in `+`'s own precedence, so
 `a + b * k` is `a + (b * k)` whichever of them are methods:
@@ -234,7 +234,9 @@ written apart: `! !x`, `- ~x`. In an `if`, a `while` or an operand of `&&` and `
 condition only where it is a `bool`: `if !stack` reads where the method `!` yields `bool`, and is an
 error where it yields a `Cond`. A prefix `!`, `~` or `+` on a type with no method of its name keeps
 its own meaning, so it is an error on a data type or a class: `!` needs a `bool`, `~` an integer or a
-byte, and `+` a number. No core trait stands behind them, as `Neg` stands behind `-`.
+byte, and `+` a number. No core trait stands behind them, as `Neg` stands behind `-`. A distinct
+type has a prefix method only where its table has no prefix operator of the name: a distinct `string`
+may have a method `-`, a distinct `int` none, since `-a` is its base's.
 
 Where a type has no method of an operator's
 name, the operator is its core trait's, `Add`'s `add` for `+`, as it always is in generic code: a
