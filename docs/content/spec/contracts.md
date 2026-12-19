@@ -23,9 +23,9 @@ scale(s: Span, p: Percent) -> Span
 ```
 
 A broken contract is a bug, so it is a [trap](/spec/errors/), never a value: the caller that passed
-a negative width, the method that left a field out of step, the sum that left its range. A failure a
-correct program can meet, input that may be malformed or a value read from outside, is still a
-`Result` or an `Option`; each form below says how to ask without trapping.
+a negative width, the method that left a field out of step, the sum stored where its range does not
+admit it. A failure a correct program can meet, input that may be malformed or a value read from
+outside, is still a `Result` or an `Option`; each form below says how to ask without trapping.
 
 Every clause has **one meaning**, the same whether a run checks it or a proof shows that it holds
 ([checking and proving](#checking-and-proving)). Contracts are checked in every build, at every
@@ -260,8 +260,9 @@ type Port = int within 1..65535 where self != 0
 ```
 
 - **`type Name = Base within lo..hi`** admits the values from `lo` to `hi`, both included;
-  `within lo..<hi` leaves `hi` out. The base is an integer type, `char`, `real`, or another ranged
-  type, whose interval the new one must lie inside. `lo` and `hi` are constants of the base: literals,
+  `within lo..<hi` leaves `hi` out. The base is an integer type, `char`, `real`, a
+  [distinct type](#distinct-types) of one of these, or another ranged type, whose interval the new
+  one must lie inside. `lo` and `hi` are constants of the base: literals,
   negation and arithmetic of literals, and the base's `MinValue` and `MaxValue`. An empty interval is
   an error. `NaN` lies in no interval.
 - **`type Name = Base where predicate`** admits the values for which `predicate`, a contract
@@ -271,50 +272,80 @@ type Port = int within 1..65535 where self != 0
   satisfies the predicate, which is not evaluated for a value outside the interval.
 - A ranged or predicate type takes no type parameters, no annotations and no `derives` clause, and
   its name follows the rules for a [type alias](/spec/declarations/#type)'s.
+- **`within` and `where` are keywords only in a `type` declaration, after its base**, where they
+  begin the interval and the predicate. Everywhere else they are ordinary names, so a function
+  `within(timeout)`, a field `where` and a named argument `within = 3` stay legal.
+
+The **root** of a ranged or predicate type is the first type down its chain of bases that is
+neither: `int` for `Percent` and for `Teen`, `string` for `Name`. Its operations are the root's.
 
 ### A narrower type of the same values
 
 A ranged or predicate type is a **subtype of its base**: a `Percent` is an `int`, laid out as one,
-and passes wherever an `int` is expected with no conversion. The other way is a check:
+and passes wherever an `int` is expected with no conversion and no check. The other way is a check,
+made **where a value enters the narrower type**:
 
-- **`Percent(n)`** converts an `int`, trapping where `n` is not admitted, as `i8(300)` traps. A
-  conversion from another type converts to the base first: `Percent(x)` of a `long` is
+- **A binding with the type**: `val p: Percent = n`, and every assignment to a `var` of it.
+- **An argument** passed to a parameter of the type, a type argument's included: `add(n)` on a
+  `Buffer[Percent]` checks `n`.
+- **A return** from a function whose result is the type, and the value of a lambda expected to
+  yield it.
+- **An assignment to a field** of the type, and a constructor's argument for one.
+- **A conversion**, `Percent(n)`, which says the check is meant where no expected type would. A
+  conversion from another type converts to the root first: `Percent(x)` of a `long` is
   `Percent(int(x))`, each step checked.
+
+At each, a value not admitted traps, as `i8(300)` traps. Entering a narrower type from a wider ranged
+one is the same check (`Percent` to `Teen`); a value already of the type, or of a narrower one, is
+not checked again. A single value is narrowed, never a collection or a function holding them: a
+`Vector[int]` is not a `Vector[Percent]`, and the error names `v.map(n -> Percent(n))`.
+
 - **A literal is checked where it is written.** `val p: Percent = 40` needs nothing at run time, and
   `val q: Percent = 140` is an error, as a literal too wide for its type is. A predicate type's
   literal is checked when the program runs, since its predicate is code.
 - **`Percent.from(n)`** answers `Some(p)` or `None`, and **`Percent.contains(n)`** a `bool`, so a
-  program meeting a value from outside asks without trapping.
-- A value of the base is never taken as the narrower type silently: `val p: Percent = n` with `n` an
-  `int` is an error naming `Percent(n)` and `Percent.from(n)`.
+  program meeting a value from outside asks without trapping. A value that may be out of range in a
+  correct program is asked about this way; a binding that traps is for a value the program's own logic
+  keeps in range.
+- **Widening needs nothing, and may be written**: `int(p)` converts a `Percent` to its root and
+  never checks, and the ascription `(p: int)` says the same where only the type is wanted, as in
+  choosing an overload.
 
-### Arithmetic stays in range
+### Arithmetic yields the root
 
-**An operation whose operands are both of one ranged type, or one of them and a literal, yields that
-type, and traps where the result leaves its range**:
+**An operation on a ranged or predicate value is its root's, and yields the root**: `p + q` of two
+`Percent`s is an `int`, computed and checked as any `int` sum is. The range is checked only where the
+result enters a `Percent`, so ordinary arithmetic that passes through larger values never traps:
 
 ```text
 type Percent = int within 0..100
 
-raise(p: Percent, by: Percent) -> Percent = p + by
+withTip(bill: int, tipPercent: Percent) -> int
+  bill * (100 + tipPercent) / 100
+
+raise(p: Percent, by: int) -> Percent = p + by
 
 main()
+  println(withTip(2000, 15)) // 2300
   println(raise(40, 50)) // 90
-  println(raise(60, 50)) // avin: trap: 110 is out of range for Percent (0..100) at main.avin:3:45
+  println(raise(60, 50)) // avin: trap: 110 is out of range for Percent (0..100) at main.avin:6:41
 ```
 
-- The operation is the base's first, with the base's own checks, so an `int` overflow is still an
-  overflow; the range is checked on the base's result. A wrapping or saturating operator (`+%`, `+|`)
-  wraps or saturates within the base and is then checked against the range like any other.
-- An operand of the base type makes the operation the base's: `p + n` with `n` an `int` is an `int`,
-  unchecked, and storing it in a `Percent` needs `Percent(p + n)`.
-- **A compound assignment keeps its target's type**, so `p += n` with `p` a `Percent` var computes
-  `p + n` in the base and checks the sum, whatever type `n` has. It never converts `n` alone, which a
-  negative step would fail.
-- A predicate type has no arithmetic of its own: `e + 2` of an `Even` is an `int`, since nothing
-  about the predicate says the sum satisfies it. Comparison, equality and hashing are the base's for
-  both kinds.
-- A ranged `real` checks every result, `NaN` included, which no range admits.
+- The root's own checks still apply, so an `int` overflow is an overflow. A wrapping or saturating
+  operator (`+%`, `+|`) wraps or saturates within the root.
+- Operands of different ranged types, or one and a value of the root, meet in the root: `p + t` of a
+  `Percent` and a `Teen` is an `int`, and so is `p + n`. Operands whose roots differ are mixed as the
+  roots are.
+- **A compound assignment is an assignment**: `p += n` with `p` a `Percent` var is `p = p + n`, the sum
+  computed in the root and checked as it enters `p`, whatever type `n` has. It never converts `n` alone,
+  which a negative step would fail. The same holds of a field, `item.discount -= 5`.
+- A predicate type is the same: `e + 2` of an `Even` is an `int`, and `val f: Even = e + 2` checks the
+  predicate.
+- Comparison, equality and hashing are the root's.
+- In generic code an operation's type is the type parameter's, so at `T` = `Percent` the sum of two
+  `T`s enters `Percent` and is checked, as a [trait member answering
+  `Self`](#generics-collections-and-unions) is.
+- A ranged `real` admits no `NaN`, so a `NaN` entering one traps.
 
 ### Types, patterns and coverage
 
@@ -361,14 +392,16 @@ describe(n: int) -> string = n match
 
 - A ranged or predicate type is a type argument like any other: a `Vector[Percent]` holds `Percent`s,
   laid out as `int`s, and a `Vector[Percent]` is a `Vector[int]` where `Vector`'s parameter is
-  covariant. Adding an `int` to a `Buffer[Percent]` needs `Percent(n)`, as storing it anywhere does.
-- A generic function is compiled for each instance, so at `T` = `Percent` its arithmetic on `T` is
-  `Percent`'s and is checked.
+  covariant. Adding an `int` to a `Buffer[Percent]` checks it, as passing it to any `Percent`
+  parameter does.
+- A generic function is compiled for each instance, so at `T` = `Percent` a value its arithmetic
+  gives back as a `T` enters `Percent` and is checked.
 - **It conforms to every trait its base conforms to, through the base's impls**, and takes no trait
   impl of its own, since a value tested as its base must behave as its base. A trait member that
   answers `Self` answers the base's value, which is checked against the narrower type on the way out:
   `Month.default()` with `type Month = int within 1..12` traps, since `int`'s default is `0`. An
-  `impl` that adds methods, with no trait, is allowed.
+  `impl` that adds methods, with no trait, is allowed; it adds no [operator
+  method](/spec/operators-and-control-flow/#operator-methods), since the operators are the root's.
 - In a union, a ranged or predicate type is absorbed by its base as any subtype is: `Percent | int`
   is `int`, an error naming the type to write; `Percent | string` keeps both.
 - A [refined variant](/spec/refined-variants/)'s result does not name a ranged or predicate type
@@ -383,7 +416,6 @@ which never mixes with the base or with another distinct type of it:
 ```text
 distinct type Meters = real
 distinct type Seconds = real
-distinct type Celsius = real within -273.15..1.0e7
 distinct type OrderId = long
 
 speed(d: Meters, t: Seconds) -> real = d.repr / t.repr
@@ -391,6 +423,8 @@ speed(d: Meters, t: Seconds) -> real = d.repr / t.repr
 main()
   val run = Meters(4200.0) + Meters(800.0)
   println(run) // 5000.0
+  println(run * 2.0) // 10000.0
+  println(run / Meters(2000.0)) // 2.5
   println(speed(run, Seconds(1500.0))) // 3.3333333333333335
   println(speed(Seconds(1500.0), run))
   // error: expected Meters for `d`, the first argument of `speed`, found Seconds
@@ -403,11 +437,47 @@ main()
 - **It keeps its base's traits**: equality, hashing, ordering, `Display` and `Debug` are the base's, so
   a `Meters` prints as its number and is a key of a `Map`. A trait member answering `Self` answers a
   `Meters`.
-- **A number base keeps its arithmetic among values of the type**: `Meters + Meters` is a `Meters`, and
-  a literal takes the type (`run * 2.0`). An operand of another type is an error naming `.repr` and
-  the conversion: a scale factor read at run time is applied as `Meters(m.repr * factor)`.
-- **It may carry `within` and `where`**, checked by `Meters(r)` and by every result of its arithmetic,
-  as a ranged type's are.
+- **A number base keeps the arithmetic that keeps the quantity**, and nothing that would change it
+  silently:
+
+  | Operation | Yields |
+  |---|---|
+  | `a + b`, `a - b`, `a % b`, `-a`, of two `Meters` | `Meters` |
+  | `a * k`, `k * a`, `a / k`, with `k` of the base | `Meters` |
+  | `a / b` of two `Meters` | the base: a ratio, `real` |
+  | `a * b` of two `Meters`, `k / a`, `a + k`, a `Meters` with a `Seconds` | an error |
+
+  A literal operand of `+`, `-`, `%` or a comparison takes the type (`run + 200.0`); of `*` or `/` it
+  is the base, a scale factor (`run * 2.0`, `run / 4.0`). The wrapping and saturating forms follow
+  their plain operator, an integer base's bitwise operators are kept among values of the type as `+`
+  is, and a shift's count is an `int` as always. A compound assignment is the operation and an
+  assignment, so `run *= 1.5` is legal and `run /= other` is an error, since a ratio is no `Meters`.
+- **An impl may add the arithmetic between units.** An impl adding methods to a distinct type may
+  declare [operator methods](/spec/operators-and-control-flow/#operator-methods) whose operand is of
+  any other type the program declares, another distinct type included, yielding what the impl says:
+
+  ```text
+  distinct type MetersPerSecond = real
+
+  impl Meters
+    /(t: Seconds) -> MetersPerSecond = MetersPerSecond(repr / t.repr)
+  ```
+
+  A method of an operator the table already answers for its operand, `/` taking a `Meters` or a
+  `real`, is an error: the built-in arithmetic of a distinct type is never replaced.
+- **It carries no `within` or `where` of its own.** A range or a rule on a distinct quantity is a
+  [ranged or predicate type](#ranged-and-predicate-types) over it, so arithmetic still yields the
+  distinct type with nothing to trap in between, and the range is checked where a value enters the
+  narrower one:
+
+  ```text
+  distinct type Celsius = real
+  type BodyTemp = Celsius within 30.0..45.0
+
+  record(t: BodyTemp) -> BodyTemp = t + 0.5
+  ```
+
+  A distinct type's base is not itself a ranged or predicate type, for the same reason.
 - Its other methods are the ones its impls give it. An impl adding methods may be written in any
   module; an impl of a trait the base does not have is written in the type's module.
 - It takes type parameters as an opaque type does, which tell values apart by type alone
@@ -428,10 +498,11 @@ module sees. The two differ in what they share:
 | Mixes with the base | never | never |
 | `Name(r)` and `x.repr` | in every module | in the declaring module only |
 | The base's traits | kept | none; its impls give it its traits |
-| The base's arithmetic | kept, among values of the type | none |
-| `within` and `where` | allowed | allowed |
+| The base's arithmetic | what keeps the quantity | none |
+| `within` and `where` | on a ranged or predicate type over it | allowed |
 
-An opaque type may carry `within` and `where` too, and then **`Name(r)` checks them** in the module
+An opaque type may carry `within` and `where`, having no arithmetic to pass through larger values,
+and then **`Name(r)` checks them** in the module
 that declares it: `opaque type Port = int within 1..65535` makes `Port(0)` trap there, so a module
 that hands out `Port`s cannot hand out a bad one by mistake. Nothing else about an opaque type
 changes.
@@ -545,7 +616,8 @@ call returns, so the collector keeps it, and a clause allocates only what its ow
 ## Type attributes
 
 A **discrete** type is one whose values can be counted from the first to the last: an enumeration,
-and a ranged type over an integer type or `char` with at most 2^31 values, distinct or not. Every
+and a ranged type over an integer type or `char`, or over a distinct type of one, with at most 2^31
+values. Every
 discrete type conforms to the prelude trait `Discrete`:
 
 ```text
@@ -657,6 +729,29 @@ A parameter of a ranged, predicate or distinct type crosses as its base, already
 one is checked as it crosses back, and traps as an out-of-range integer result does, naming the
 binding. The same holds of a [C binding](/spec/c-bindings/).
 
+## The core library
+
+The core library states as contracts what it already promises, and promises nothing new by them:
+
+- **A `require` is written where a function already traps on a bad argument**: an index outside a
+  collection, a negative count or size, a slice whose ends are out of order, a divisor of zero in a
+  library function. The trap was already the caller's bug; the clause names it, reports it at the
+  caller as a requirement failed, and shows it in the documentation.
+- **A failure a correct program can meet stays a `Result` or an `Option`**, never a clause: parsing,
+  reading, looking a key up, decoding.
+- **An `ensure` is written only where it is cheap and is what callers rely on**, such as the length of
+  a result that the function's documentation already states; none walks a collection to check itself.
+- **No signature changes to a ranged or distinct type** for this: a parameter that is an `int` stays an
+  `int`, with a `require`, so no program's source stops compiling.
+
+## In the documentation
+
+A contract is part of a declaration's meaning, so [`avin doc`](/getting-started/#api-documentation) and
+an editor's hover show it as written: a function's `require` and `ensure` clauses under its header,
+each with its message; a ranged or predicate type's `within` and `where`; a distinct type's base; and
+the invariants of a data type, class or actor. A private helper a clause calls is named but not
+documented, as anything private is not.
+
 ## Cost
 
 A contract costs what it says, where it says it, and nothing elsewhere:
@@ -669,12 +764,12 @@ A contract costs what it says, where it says it, and nothing elsewhere:
 | A class invariant | a call of the type's check after each call from outside, and after each assignment from outside |
 | A data invariant | a call of the check each time a value is made |
 | An actor invariant | a call of the check after each message |
-| `within` | one or two comparisons where a value enters the type: a conversion, an arithmetic result, a value crossing back from a binding; one where a bound is the base's own limit |
+| `within` | one or two comparisons where a value enters the type: a binding, an argument, a return, a field, a conversion, a value crossing back from a binding; one where a bound is the base's own limit; none in arithmetic, which is the root's |
 | `where` | a call of the predicate at the same places |
 | A ranged, predicate or distinct value at rest | nothing: it is laid out as its base, in a field, a collection or a register |
 
 **No check is ever removed silently.** The compiler leaves a check out only where it has shown that
-the check cannot fail: a literal in range, `p + 0`, a value of `T.values` in a loop, a `Percent` passed
+the check cannot fail: a literal in range, `p + 0` stored back in a `Percent`, a value of `T.values` in a loop, a `Percent` passed
 to a `Percent` parameter, a precondition implied by a test the caller just made. Removing such a check
 changes nothing a program can observe. There is no switch that turns checking off: a program means
 the same in every build, at `-O0` and `-O2`, in a test and in a release.
@@ -690,9 +785,9 @@ nothing on this page changes when a program starts being proved:
   the call;
 - an invariant is what each constructor and each boundary call must re-establish, and what every
   method may assume on entry;
-- a `within` or `where` is what each conversion, each arithmetic result and each binding's result
-  must establish, and what every reader of the type may assume, so a proof sees that `p * 2` of a
-  `Percent` below 50 cannot leave its range;
+- a `within` or `where` is what each entry into the type must establish (a binding, an argument, a
+  return, a field, a conversion, a binding's result) and what every reader of the type may assume,
+  so a proof sees that `p * 2` of a `Percent` below 50 can be stored back in a `Percent`;
 - the coverage of a `match` on a ranged type is already decided by the checker, and a proof uses it.
 
 A check a proof has discharged cannot fail, so the optimizer may leave it out, as it leaves out any
@@ -718,14 +813,19 @@ and write, and values that exist only for the proof, extend this chapter without
 | Preconditions from two declarations | `` `push` takes preconditions from both `Stack` and `Queue`; a member takes them from one declaration at most `` |
 | `@tailrec` beside `ensure` | `` `sumTo` cannot be `@tailrec`: its `ensure` clause on line 3 is checked after each call returns; move the loop into a local function `` |
 | A literal out of range | `` `140` is not a Percent (0..100) `` |
-| A base value where the narrower type is expected | `` expected Percent, found int: write `Percent(n)`, which traps outside 0..100, or `Percent.from(n)`, which answers an Option `` |
+| A collection of the base where one of the narrower type is expected | `` expected Vector[Percent], found Vector[int]: a collection is not narrowed; write `v.map(n -> Percent(n))` `` |
 | An empty interval | `` `within 10..1` admits no value `` |
 | An interval outside its base's | `` `Teen` must lie within Percent (0..100), and `within 13..190` does not `` |
 | A bound that is not a constant | `` a bound of `within` is a constant of `int`: a literal, its negation or arithmetic, or `int.MinValue` and `int.MaxValue` `` |
-| `within` on a base with no order of its own | `` `within` narrows an integer type, `char` or `real`; narrow a `string` with `where` `` |
+| `within` on a base with no order of its own | `` `within` narrows an integer type, `char`, `real` or a distinct type of one; narrow a `string` with `where` `` |
 | A pattern outside the interval | `` this pattern never matches: `150` is not a Grade (0..100) `` |
 | A missing case | the usual message, naming an admitted value: `` this `match` does not cover every Grade value, such as `51` `` |
 | A trait impl for a ranged or predicate type | `` `Percent` is an `int` and has `int`'s traits; a type with traits of its own is a `distinct type` `` |
 | A distinct type mixed with its base | `` `+` needs two Meters, not Meters and real; write `Meters(x)`, or `m.repr` for the real `` |
+| Two values of a distinct type multiplied | `` `*` of two Meters would not be a Meters; scale by a real (`m * 2.0`), or declare the product's type with an operator method `*` on Meters `` |
+| A distinct type divided into its base | `` `real / Meters` is no Meters; write `k / m.repr` for the real `` |
+| An operator method a distinct type already has | `` Meters already divides by Meters and by real; an operator method `/` takes another type `` |
+| An operator method on a ranged or predicate type | `` `Percent`'s operators are int's; an operator method belongs on a `distinct type` `` |
+| `within` or `where` on a distinct type | `` a distinct type narrows through a ranged type over it: `distinct type Celsius = real` and `type BodyTemp = Celsius within 30.0..45.0` `` |
 | An invariant on a variant with no fields | `` `Empty` has no fields, so an invariant on it says nothing `` |
 | A lambda with a contract | `` a lambda takes no contract: declare a local function and pass it `` |

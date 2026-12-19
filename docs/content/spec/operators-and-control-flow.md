@@ -180,7 +180,8 @@ val rw = Flags(1) | Flags(2)
 #### Operator methods
 
 The arithmetic operators `+` `-` `*` `/` `%` and the orderings `<` `<=` `>` `>=` are free method
-names on a data type, a class or a trait, with any operand and result types, and overloaded by the
+names on a data type, a class or a trait, and on a [distinct type](/spec/contracts/#distinct-types)
+for an operand its built-in arithmetic does not take, with any operand and result types, and overloaded by the
 operand's type like any method. `a + b` calls `a`'s method `+` where `a`'s type, or a type
 parameter's bound, has one taking one argument, at the built-in `+`'s own precedence, so
 `a + b * k` is `a + (b * k)` whichever of them are methods:
@@ -253,7 +254,8 @@ there: `!` on a `bool` is always its negation. `==` and `!=` stay `Eq`'s.
 One exception puts a built-in value on an operator's left. An impl adding methods to `int`,
 `long`, `real`, `byte`, `char`, `string` or `bool`, in the type's module or as an extension, may add
 a binary operator method, an arithmetic, ordering, bitwise or shift one, whose one parameter is of a
-type the program declares: a data type, a class, a trait or an opaque type, of any type arguments.
+type the program declares: a data type, a class, a trait, an opaque type or a distinct type of
+another base (a distinct type's own base already multiplies it), of any type arguments.
 Its operand is never built-in, so an operator between two built-in values still never reaches a
 method. `k * v` with `k` a `real` calls `real`'s method `*` taking `v`'s type, chosen statically by
 that type like any overload; where the left type has no method of the name the operator keeps its

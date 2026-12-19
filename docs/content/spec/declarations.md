@@ -62,7 +62,8 @@ main()
   forms](/spec/actors/#keywords), as
   `select` is only where it ends its line to open a [select block](/spec/threads/#select), and
   `given` and `using` are keywords only where they [begin their
-  forms](/spec/contextual-parameters/).
+  forms](/spec/contextual-parameters/), and `within` and `where` only after the base in a
+  [ranged or predicate type](/spec/contracts/#ranged-and-predicate-types)'s declaration.
 - **Capitalized** means the first character is an uppercase or titlecase letter (Unicode `Lu` or
   `Lt`): `Ärger`, `Δelta` and `ǅemal` are capitalized. A letter with no case, as in Chinese,
   Japanese or Arabic, is not, so such a name is written where a lowercase one is. Types and

@@ -18189,7 +18189,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   nothing, while narrowing is a check written where it happens, as `i8(300)` is. ALTERNATIVES: a type
   apart (every use of an `int` operation would need `.repr`; that is what `distinct type` is for);
   implicit checked narrowing at any expected type (a trap hidden in a plain assignment, against
-  the language's rule that conversions are written).
+  the language's rule that conversions are written). **Replacement proposed 2026-12-19** (branch
+  `ranged-arith`): the narrowing part, by checked entry at bindings, arguments, returns and fields;
+  see [Proposed](#proposed).
 - Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#arithmetic-stays-in-range)):
   **an operation on two values of one ranged type (or one and a literal) yields that type, checked
   after the base's own checks; with a base operand it is the base's, unchecked; a compound
@@ -18198,7 +18200,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   and `p += delta` must not convert a negative `delta` alone. ALTERNATIVES: every result the base's
   (each sum would need a conversion back); every result the ranged type (`p + n` with a large `n`
   would trap where the programmer meant an `int`); predicate types keeping arithmetic (an `Even + 1`
-  would trap by construction).
+  would trap by construction). **Replacement proposed 2026-12-19** (branch `ranged-arith`): every
+  result the root's, checked where it enters the type; see [Proposed](#proposed).
 - Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
   **`n is Percent` and the type pattern `p: Percent` test membership; a box remembers the static type;
   a `match` on a ranged type is checked for coverage over its interval, a pattern outside it is
@@ -18225,7 +18228,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   alone sees the representation); arithmetic with a base operand for scaling (`Meters * real`; a
   dimension check is beyond this chapter, and `*` of two `Meters` yielding `Meters` is already a
   compromise). **Review with the user:** whether `*` and `/` between two values should be kept for
-  distinct types at all.
+  distinct types at all. **Replacement proposed 2026-12-19** (branch `ranged-arith`) for the
+  arithmetic and for `within`/`where` on a distinct type; see [Proposed](#proposed).
 - Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#distinct-and-opaque)):
   **an opaque type may carry `within` and `where`, checked by `Name(r)` in its module**; nothing else
   about opaque types changes. WHY: a module that hands out values of an opaque type is the one place a
@@ -18349,6 +18353,95 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   code); allowing an export in a package's root as its library surface (the root files are the
   package's program, not its library, and a dependent never compiles them); refusing a one-file
   program's header (breaks checking one module file alone, and scripts that name their module).
+
+- Proposed 2026-12-19 (branch `ranged-arith`; [contracts](/spec/contracts/#arithmetic-yields-the-root)):
+  **arithmetic on a ranged or predicate value is its root's and yields the root** (`int` for
+  `Percent` and for `Teen = Percent within 13..19`; a distinct type for a range over one), with the
+  root's own checks only. *Replaces* the settled "an operation on two values of one ranged type
+  yields that type" (2026-12-18). WHY: under the old rule `100 + tipPercent` of a `Percent` was a
+  `Percent` and trapped above 100, a trap in ordinary code whose intermediate values are meant to be
+  larger; a range is a fact about where a value is kept, not about every value computed from it.
+  The rule makes `Percent` and `Even` behave alike (the predicate type already had no arithmetic of
+  its own), and a sum stored back is still checked, so nothing that was caught goes uncaught.
+  ALTERNATIVES: keeping the ranged result (the trap above); the ranged result only when both
+  operands are of the type and no literal (`p + 1` still traps at 100, and `(p + q) / 2` traps on
+  the way to an in-range average); a wider anonymous type per ranged type for intermediates (a
+  second name for the root with no added meaning).
+- Proposed 2026-12-19 (branch `ranged-arith`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
+  **a value of the root (or of a wider ranged type) enters a ranged or predicate type with a check,
+  and with no conversion written, at a binding with the type, an assignment to a `var` or a field of
+  it (compound assignment included), an argument to a parameter of it (a type argument's included),
+  a return from a function yielding it, and a conversion `Percent(n)`**; a single value only, never a
+  collection or function holding them. Widening is implicit and unchecked. *Replaces* the narrowing
+  half of the settled "an `int` becomes a `Percent` only by `Percent(n)`, `Percent.from(n)` or a
+  literal" (2026-12-18). WHY: with arithmetic yielding the root, every stored result would otherwise
+  need `Percent(…)` written around it, which buries the type's point in conversions; the places a
+  value enters a declared type are exactly where a reader looks for its range, and `p += 5` must
+  check. ALTERNATIVES: explicit `Percent(…)` at every entry (the settled rule; noisy once arithmetic
+  yields the root); checking at every expression whose expected type is narrower, collections
+  included (an element walk hidden in an assignment). **Review with the user:** this reverses the
+  settled rule's reason that a narrowing conversion is always written; the trap now sits at a
+  declared type rather than a written call.
+- Proposed 2026-12-19 (branch `ranged-arith`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
+  **a ranged value is widened explicitly by converting to its root, `int(p)`, which never checks, or
+  by the ascription `(p: int)`.** WHY: both forms already exist for numbers, and a course needs one
+  plain spelling; no new member (`p.base`) is needed for a value that already is an `int`.
+  ALTERNATIVES: a `.repr` on ranged types as on distinct ones (suggests a wrapper that is not
+  there).
+- Proposed 2026-12-19 (branch `ranged-arith`; [contracts](/spec/contracts/#distinct-types)):
+  **a distinct type of a number base keeps the arithmetic that keeps its quantity: `+`, `-`, `%`
+  and negation among values of the type; `*` and `/` by the base on either side of `*` and the right
+  of `/`, yielding the type; `/` of two values yielding the base (a ratio); `*` of two values, the
+  base divided by the type, and any mix with the base under `+`/`-`/`%` refused.** A literal takes
+  the type under `+`, `-`, `%` and comparison, and is the base (a scale factor) under `*` and `/`.
+  *Replaces* the settled `Meters * Meters -> Meters` and the refusal of `m * factor`, and settles
+  that decision's Review-with-user question (`*` and `/` between two values: `/` kept as a ratio,
+  `*` dropped). WHY: scaling a quantity and taking the ratio of two are the operations a unit
+  admits, and a product of two `Meters` is not a `Meters`; the old rule kept the one dimensionally
+  wrong operation and refused the common right one (a factor read at run time needed
+  `Meters(m.repr * factor)`). ALTERNATIVES: the settled rule; every result the base's (loses the
+  type through every sum); a full unit system with derived dimensions (beyond a type declaration;
+  operator methods give the cases a program needs). **Review with the user:** it changes a settled
+  rule's surface.
+- Proposed 2026-12-19 (branch `ranged-arith`; [contracts](/spec/contracts/#distinct-types),
+  [operators](/spec/operators-and-control-flow/#operator-methods)): **an impl adding methods to a
+  distinct type may declare operator methods taking any other declared type, another distinct type
+  included (`impl Meters` with `/(t: Seconds) -> MetersPerSecond`), and an impl on a built-in type
+  may take a distinct type of another base; an operator the built-in table already answers for that
+  operand is an error; a ranged or predicate type takes no operator method.** WHY: derived units
+  are written where they are meant, with no unit system in the language; the built-in arithmetic
+  stays the same everywhere. ALTERNATIVES: no operator methods on distinct types (every derived unit
+  through `.repr`); allowing them on ranged types (a `Percent` would add differently from the `int`
+  it is).
+- Proposed 2026-12-19 (branch `ranged-arith`; [contracts](/spec/contracts/#distinct-types)):
+  **a distinct type carries no `within` or `where`; a range or rule on one is a ranged or predicate
+  type over it (`distinct type Celsius = real`, `type BodyTemp = Celsius within 30.0..45.0`), and a
+  distinct type's base is not a ranged or predicate type.** *Replaces* the settled "it may carry
+  `within` and `where`, checked by every result of its arithmetic". WHY: a distinct type's arithmetic
+  yields the distinct type, so a range on it would trap mid-expression exactly as the old ranged rule
+  did, unless a second, unnamed unconstrained type were invented; composing the two declarations
+  gives that type a name the program chose. Opaque types keep `within`, having no arithmetic.
+  ALTERNATIVES: keeping it and checking each result (the trap problem); keeping it and checking only
+  on entry (a value of the type that is not admitted could exist between an operation and its
+  store). **Review with the user:** one declaration becomes two.
+- Proposed 2026-12-19 (branch `ranged-arith`; [contracts](/spec/contracts/#ranged-and-predicate-types),
+  [declarations](/spec/declarations/)): **`within` and `where` are keywords only after the base in a
+  `type` declaration**, ordinary names everywhere else. WHY: as with `distinct`, `given` and `with`,
+  the position says it, and `within(timeout)` is already a library method name. ALTERNATIVES:
+  reserved words (break existing names for no gain in reading).
+- Proposed 2026-12-19 (branch `ranged-arith`; [contracts](/spec/contracts/#in-the-documentation)):
+  **`avin doc` and hover show contracts as written**: `require`/`ensure` with their messages, a
+  ranged or predicate type's `within` and `where`, a distinct type's base, and invariants. WHY: a
+  contract is part of what a declaration means to its caller. ALTERNATIVES: preconditions only
+  (a postcondition is what a caller may rely on, so it belongs too).
+- Proposed 2026-12-19 (branch `ranged-arith`; [contracts](/spec/contracts/#the-core-library)):
+  **in stage 19 the core library writes a `require` exactly where a function already traps on a bad
+  argument, keeps every failure a correct program can meet as a `Result` or `Option`, writes an
+  `ensure` only where cheap and already documented, and changes no signature to a ranged or distinct
+  type.** WHY: contracts then name existing behaviour, report it at the caller and document it,
+  with no source break. ALTERNATIVES: ranged parameter types in the library (`Vector.take(n:
+  Natural)`; breaks every caller passing an `int`); no library contracts until proofs (the traps stay
+  unnamed in the documentation).
 
 ## Open
 
