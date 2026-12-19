@@ -344,6 +344,18 @@ private struct Lowering
      * of each such value that is a union holding references, by its value's index. */
     type_slots: Map[string, TypeSlot]
     type_references: Map[usize, usize]
+    /** Where the instance being lowered has `ensure` clauses: the block every way out jumps to,
+     * which checks them, the slot the value being returned waits in there, and the slot holding the
+     * trap site of the way out taken, which a failed clause reports. */
+    contract_post: Option[usize] = None
+    contract_value: Option[Place] = None
+    contract_exit: Option[Place] = None
+    /** Where the instance being lowered has `require` clauses, the slot holding the trap site of the
+     * call that entered it, which a failed clause reports: the caller's site on entry, and each
+     * self call's site where the function loops on itself. */
+    contract_caller: Option[Place] = None
+    /** The place of the way out being lowered: a `return`, a `?` or the body's last expression. */
+    exit_span: Span = Span(0, 0)
 
 /** One pack of a variant with hidden type parameters at one instance of its type: the hidden types,
  * the layout of its fields at them, and its descriptor's index in `layout_made`'s order. */
@@ -4016,16 +4028,27 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
                 l.param_values.push(None)
             for x in symbol.captured_params
                 if machine(l, l.program.symbols[root].params[x]) is Some(t) then l.param_values[x] = Some(fresh(l, t))
+    l.contract_post = None
+    l.contract_value = None
+    l.contract_exit = None
+    l.contract_caller = None
     f.body match
         Some(body) ->
-            if loops_on_itself(l, symbol, body) then start_loop(l, symbol)
+            // A function with postconditions has something left to do after every call it makes,
+            // so it neither loops on itself nor returns a call's value as the call makes it.
+            val guaranteed = f.contract.ensures.len() > 0
+            take_caller_site(l, f.contract)
+            if !guaranteed && loops_on_itself(l, symbol, body) then start_loop(l, symbol)
             if l.locating then declare_variables(l, symbol, f.symbol, f.locals)
-            l.tail_calls = !is_class_constructor(l.program, f.symbol)
+            enter_contract(l, f.contract)
+            l.tail_calls = !guaranteed && !is_class_constructor(l.program, f.symbol)
             val result = lower_at(l, body, true)
             l.tail_calls = false
             // A class's object is made by its constructor and complete when the constructor is.
             if is_class_constructor(l.program, f.symbol) then l.insts.push(Publish)
+            l.exit_span = last_part(body).span
             finish(l, returning(l, result))
+            if guaranteed then check_guarantees(l, f.contract)
         None ->
             if binding_target(symbol.decl) is Some(_) || handle_of(l, symbol) is Some(_) || mirror_of(l, symbol) is Some(_) then binding_body(l, symbol, shim_symbol(function_symbol(l, f.symbol, inst.type_args)))
             elif c_close_class(l, symbol) is Some(k) then c_close_body(l, symbol, k)
@@ -4182,6 +4205,8 @@ private tail_call(l: *Lowering, function: usize, args: Buf[&TExpr]) -> Option[Op
     for i in 0..<operands.len()
         if symbol.root is Some(_) then bind_local(l, symbol.param_locals[i], operands[i])
         elif i < l.param_slots.len() then store(l, l.param_slots[i], operands[i])
+    // The next pass's preconditions are owed by this call.
+    store(l, l.contract_caller, Some(TrapSiteAddress(trap_site(l, "", l.here))))
     leave(l, Jump(l.tail_head.unwrap()))
     None
 
@@ -4227,6 +4252,14 @@ private lower_entry(l: *Lowering, inst: Instance) -> MirFunction
 // The terminator that returns a body's value. A function that yields a value but whose body has
 // none at this point is in code that cannot be reached.
 private returning(l: *Lowering, value: Option[Operand]) -> Terminator
+    if l.contract_post is Some(post)
+        // A function with postconditions leaves through the block that checks them, with the value
+        // and the place of the way out taken.
+        if l.returns_value
+            if value is None then return Unreachable
+            store(l, l.contract_value, value)
+        store(l, l.contract_exit, Some(TrapSiteAddress(trap_site(l, "", l.exit_span))))
+        return Jump(post)
     if !l.returns_value then return Return(None)
     val v = value match
         Some(v) -> v
@@ -4240,6 +4273,83 @@ private returning(l: *Lowering, value: Option[Operand]) -> Terminator
             Some(known) -> known
             None -> load_field(l, v, field))
     return_words(l, words)
+
+/** The expression whose value a block yields: its last, or the expression itself. */
+private last_part(e: &TExpr) -> &TExpr = e.kind match
+    Block(items) -> if items.len() > 0 then last_part(items[items.len() - 1]) else e
+    _ -> e
+
+// A function with preconditions keeps the site of the call that entered it, which its caller stored
+// as the context's caller site (`push_call`), before anything it does can store another: a failed
+// precondition is reported at that call, which owes it. In the core library a failed check is
+// reported at the program's call into the library, which the context keeps, so nothing is taken.
+private take_caller_site(l: *Lowering, contract: TContract)
+    if contract.requires.len() == 0 || l.library then return
+    l.contract_caller = machine_slot(l, MPtr)
+    val site = fresh(l, MPtr)
+    l.insts.push(Load(site, CallerSite))
+    store(l, l.contract_caller, Some(Value(site)))
+
+// Checks the preconditions, top to bottom, and evaluates each `old` into its local; where there are
+// postconditions, makes the block every way out jumps to, which checks them.
+private enter_contract(l: *Lowering, contract: TContract)
+    for clause in contract.requires
+        contract_check(l, clause, false)
+    for old in contract.olds
+        bind_local(l, old.local, lower_expr(l, old.value))
+    if contract.ensures.len() == 0 then return
+    val symbol = l.program.symbols[l.program.functions[l.instances[l.function_index].function].symbol]
+    l.contract_value = if l.returns_value then new_slot(l, symbol.result.unwrap_or(Unit)) else None
+    l.contract_exit = machine_slot(l, MPtr)
+    l.contract_post = Some(new_block(l))
+
+// The block every way out of a function with postconditions jumps to, after the way out has run its
+// deferred statements: `result` takes the value being returned, each postcondition is checked, top to
+// bottom, and the value is returned.
+private check_guarantees(l: *Lowering, contract: TContract)
+    l.current = l.contract_post.unwrap()
+    l.contract_post = None
+    l.dead = false
+    val value = load(l, l.contract_value)
+    if contract.result_local is Some(x) then bind_local(l, x, value)
+    for clause in contract.ensures
+        contract_check(l, clause, true)
+    finish(l, returning(l, if l.returns_value then value else None))
+
+// One clause: its condition, and where it is false, a trap reporting the clause's message, or its
+// text, at the condition, with the call that owed a precondition or the way out a postcondition was
+// broken at. The message is built only on the failing path.
+private contract_check(l: *Lowering, clause: TCondition, guarantee: bool)
+    val holds = lower_expr(l, clause.condition) match
+        Some(c) -> c
+        None -> return
+    val failing = new_block(l)
+    val next = new_block(l)
+    finish_into(l, Branch(holds, next, failing), failing)
+    val prefix = if guarantee then "guarantee failed: " else "requirement failed: "
+    val reason = clause.message match
+        Some(m) ->
+            val text = lower_expr(l, m) match
+                Some(t) -> t
+                None ->
+                    finish_into(l, Unreachable, next)
+                    return
+            runtime_call(l, "avin_rt_string_concat", [MRef, MRef], MRef, [string_constant(l, prefix), text])
+        None -> string_constant(l, prefix + clause.text)
+    val site = trap_site(l, "", clause.condition.span)
+    var types: Buf[MirType] = buf()
+    var values: Buf[Operand] = buf()
+    types.push(MPtr)
+    types.push(MRef)
+    values.push(TrapSiteAddress(site))
+    values.push(reason)
+    var entry = "avin_rt_caller_trap_message"
+    if !l.library
+        entry = if guarantee then "avin_rt_guarantee_trap" else "avin_rt_requirement_trap"
+        types.push(MPtr)
+        values.push(load(l, if guarantee then l.contract_exit else l.contract_caller).unwrap_or(NullAddress))
+    l.insts.push(Call(None, Runtime(entry, l.signatures.plain(types, None)), values))
+    finish_into(l, Unreachable, next)
 
 /** Returns a result of several words: the first as the return's value, each later one by its
  * `ReturnWord`, which come last in the block. */
@@ -7475,8 +7585,17 @@ private push_call(l: *Lowering, dest: Option[usize], callee: Callee, args: Buf[O
         l.insts.push(Call(dest, callee, args))
         l.insts.push(Store(CallerSite, Value(saved)))
         return
-    if !(target is Some(false)) then l.insts.push(Store(CallerSite, TrapSiteAddress(trap_site(l, "", l.here))))
+    // A function with preconditions reports a failed one at the call that owed it, which it reads
+    // from the same place on entry (`take_caller_site`).
+    if !(target is Some(false)) || owes_preconditions(l, callee) then l.insts.push(Store(CallerSite, TrapSiteAddress(trap_site(l, "", l.here))))
     l.insts.push(Call(dest, callee, args))
+
+/** Whether `callee` is an instance of a function of the program with `require` clauses. */
+private owes_preconditions(l: *Lowering, callee: Callee) -> bool = callee match
+    Direct(index) ->
+        val inst = l.instances[index]
+        inst.generated == Written && !inst.entry && l.program.functions[inst.function].contract.requires.len() > 0
+    _ -> false
 
 /** Continues only when `flag` is false; otherwise the program traps for `reason` at `at`. The
  * checks of one operation for one reason branch to one block, which is cold and ends the program. */
@@ -7796,6 +7915,7 @@ private lower_kind(l: *Lowering, e: &TExpr, tail: bool) -> Option[Operand] = e.k
                 v = load(l, slot)
             elif deferring && !dead then run_defers(l, 0)
         elif deferring then run_defers(l, 0)
+        l.exit_span = e.span
         leave(l, if dead then Unreachable else returning(l, v))
         None
 

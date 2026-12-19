@@ -18443,6 +18443,48 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   with no source break. ALTERNATIVES: ranged parameter types in the library (`Vector.take(n:
   Natural)`; breaks every caller passing an `int`); no library contracts until proofs (the traps stay
   unnamed in the documentation).
+- Proposed 2026-12-19 (branch `contracts-pre-post`; [contracts](/spec/contracts/#the-prelude-require)):
+  **a bare `require(…)` with one or two positional arguments at the head of a body is always the
+  precondition clause**, even in a program that declares a function or method `require` of its own;
+  that one is called there as `self.require(…)` or through its module. WHY: the parser decides
+  without resolving names, so a head line means the same in every program and `avin fmt` can rewrite
+  it to the clause form; a program's own `require` called at a body's head is rare, and the spelled
+  receiver says which is meant. ALTERNATIVES: resolve the name first and treat the call as a clause
+  only when it is the prelude's (the head of a body then means different things in different
+  programs, and the checker has to turn calls into clauses after parsing); no call form at all (every
+  existing head `require(…)` changes meaning silently from clause to statement and loses its
+  inheritance and caller report).
+- Proposed 2026-12-19 (branch `contracts-pre-post`; [contracts](/spec/contracts/#preconditions-and-postconditions)):
+  **`require` clauses at the head of a class body are not read yet**: a class's constructor takes no
+  preconditions in this piece, and a clause-shaped line there is parsed as it was before. WHY: the
+  chapter places clauses at the head of a function's body, and a class body is a constructor whose
+  parameters are its fields; what a construction requires is what an invariant states, which the
+  invariants piece builds. ALTERNATIVES: read `require` at a class body's head as the constructor's
+  precondition (a second way to say what an invariant says, checked only on construction).
+  **Review with the user:** whether a class body's head takes preconditions at all.
+- Proposed 2026-12-19 (branch `contracts-pre-post`; [contracts](/spec/contracts/#what-a-contract-may-say)):
+  **a contract expression's effects are recognised by form, and a thread or message effect by the
+  name it is called by** (`spawn`, `.tell`, `.ask`, `.send`, `.receive`), not by the symbol it
+  resolves to. WHY: the check runs on the written expression, before names are resolved, so it costs
+  nothing and reports where the effect is written; the names are the core library's own spellings.
+  ALTERNATIVES: resolve each call and refuse the core library's effect functions by symbol (exact,
+  but a program's own method named `send` would then pass while the library's is refused, and the
+  check moves after resolution); an effect system (no such system exists in the language).
+- Proposed 2026-12-19 (branch `contracts-pre-post`; [contracts](/spec/contracts/#a-violation)):
+  **a failed precondition's second place is the call's place, which the caller stores where the
+  context keeps its caller site and the function reads on entry**; a self call that loops stores its
+  own place for the next pass. A function with preconditions is the only program function whose
+  direct callers store it. WHY: it needs no hidden parameter, so a function value and a method table
+  call it as before, and a call through a function value or into the library already stores the
+  place. ALTERNATIVES: a hidden parameter carrying the place (changes every signature and every
+  closure entry); reading the return address (not portable, and no file or line without debug
+  information). A function the core library calls back reports the program's call into the library.
+- Proposed 2026-12-19 (branch `contracts-pre-post`; [contracts](/spec/contracts/#when-the-clauses-run)):
+  **every way out of a function with postconditions stores the value and the place of the way out
+  in two slots and jumps to one block that checks the clauses and returns**; the function's tail
+  calls are then ordinary calls. WHY: one copy of the checks however many returns there are, and the
+  place reported tells an early `return` from the end. ALTERNATIVES: a copy of the checks at each
+  way out (code grows with each `return` and `?`).
 
 ## Open
 

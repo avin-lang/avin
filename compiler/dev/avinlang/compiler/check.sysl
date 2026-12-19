@@ -938,6 +938,8 @@ struct Checker
     /** The operands of the `old`s of the function whose `ensure` clauses are being checked, in
      * order: each is evaluated on entry into a slot `ContractOld` reads. */
     contract_olds: Buf[TOld] = buf()
+    /** The function whose contract is being checked, which owns the locals of its `old`s. */
+    contract_owner: usize = 0
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, "")
 
@@ -15939,7 +15941,9 @@ private check_contract(c: *Checker, id: usize)
                 c.note(unit, p.span, s"the parameter `result` would be hidden by the `ensure` clauses of `${decl.name}`; rename it")
     val outer_mode = c.contract_mode
     val outer_olds = c.contract_olds
+    val outer_owner = c.contract_owner
     c.contract_olds = buf()
+    c.contract_owner = id
     val mark = c.body.visible.len()
     var result_local: Option[usize] = None
     var requires: Buf[TCondition] = buf()
@@ -15968,21 +15972,25 @@ private check_contract(c: *Checker, id: usize)
     c.contracts.put(id, TContract(requires, c.contract_olds, ensures, result_local))
     c.contract_mode = outer_mode
     c.contract_olds = outer_olds
+    c.contract_owner = outer_owner
 
 // `old(e)` in a postcondition: `e` is checked as it reads on entry, with no `result` and no other
 // `old`, and kept in a local of the function the entry fills.
 private old_expr(c: *Checker, at: Span, operand: &Expr) -> &TExpr
     val unit = unit_of(c)
     if c.contract_mode == ContractOldOperand
-        c.note(unit, at, "`old(…)` is evaluated on entry, before `result` exists")
+        c.note(unit, at, "`old(…)` holds no other `old`: its operand is already read on entry")
         return TExpr(at, ErrorType, UnitConst)
     c.contract_mode = ContractOldOperand
     val value = check_expr(c, operand, None)
     c.contract_mode = ContractEnsure
     warn_mutable_old(c, unit, at, operand, value.ty)
     val x = c.body.locals.len()
-    c.body.locals.push(TLocal(s"old ${c.contract_olds.len()}", value.ty, false, c.body.root))
+    // The local is the function's, which fills it on entry, even where the `old` is inside a lambda.
+    c.body.locals.push(TLocal(s"old ${c.contract_olds.len()}", value.ty, false, c.contract_owner))
     c.contract_olds.push(TOld(x, value))
+    // A lambda in the clause captures it.
+    if c.contract_owner != c.current then c.body.uses.push(CaptureUse(c.current, x, false))
     TExpr(at, value.ty, Local(x))
 
 // `old` keeps a value, never a copy: of a type whose values change in place it keeps the same object,
@@ -16850,6 +16858,7 @@ private check_local_symbol(c: *Checker, id: usize)
     for i in 0..<param_locals.len()
         subjects.push(TExpr(decl.name_span, symbol.params[i], Local(param_locals[i])))
     check_definition(c, id, subjects)
+    check_contract(c, id)
     c.generic = outer_generic
     c.body.visible.truncate(mark)
     c.body.block_start = outer_start
