@@ -2126,6 +2126,73 @@ main()
 0.5
 ```
 
+### Algorithms over the algebraic structures
+
+`avin.math` also has the algorithms every [algebraic structure](/spec/generics/#algebraic-structures)
+of a kind shares, written once over its trait and run at every type that implements it: the
+integer widths, `BigInt`, `Rational`, `real`, and a program's own.
+
+| Function | Meaning |
+| --- | --- |
+| `gcd[T: EuclideanRing](a, b)` | The greatest common divisor by Euclid's algorithm, normalized: on the integers never negative. `gcd(a, 0)` is `a.normalized`, and `gcd(0, 0)` zero. |
+| `lcm[T: EuclideanRing](a, b)` | The least common multiple, normalized; zero when either is zero. |
+| `extendedGcd[T: EuclideanRing](a, b)` | `(g, x, y)`, `g` the `gcd` and `a * x + b * y == g`: `extendedGcd(240, 46)` is `(2, -9, 47)`. |
+| `power[T: Mul](base, n)` | `base` multiplied by itself `n` times by repeated squaring, `T.one()` for `n` of zero; a negative `n` traps. |
+| `combineN[T: Monoid](value, n)` | `value` combined with itself `n` times by repeated squaring, `T.empty()` for none; a negative `n` traps. |
+
+```text run
+import avin.math.{Rational, gcd, lcm, extendedGcd, power, combineN}
+
+main()
+  println(gcd(12, -18), lcm(4, -6))
+  println(gcd(BigInt(2).pow(80), BigInt(10).pow(10)))
+  println(extendedGcd(240, 46))
+  println(power(Rational(-1, 2), 5), power(long(3), 30))
+  println(combineN("ab", 3))
+```
+
+```text output
+6, 12
+1024
+(2, -9, 47)
+-1/32, 205891132094649
+ababab
+```
+
+## `avin.testing`
+
+Assertions a test makes beyond `assert` and `assertEq`: about source the compiler must refuse
+(`assertRefused`, in [declarations](/spec/declarations/)), and about the laws an algebraic structure
+promises, which the compiler cannot check. A type that implements `Semiring`, `Ring`,
+`CommutativeRing`, `EuclideanRing` or `Field` keeps its trait's laws; a test checks them on values
+its author chooses:
+
+| Function | Checks |
+| --- | --- |
+| `checkSemiringLaws(samples)` | `+` and `*` associative, `+` commutative, `T.zero()` and `T.one()` identities, both distributive laws, zero annihilating |
+| `checkRingLaws(samples)` | the semiring laws, `a + -a == T.zero()`, `-(-a) == a`, `a - b == a + -b` |
+| `checkCommutativeRingLaws(samples)` | the ring laws and `a * b == b * a` |
+| `checkEuclideanRingLaws(samples)` | the commutative ring laws, and for every divisor but zero `a == (a div b) * b + a mod b`, the remainder zero or of a smaller `euclideanNorm`, a product's norm no less than a factor's, and `normalized` an associate, once |
+| `checkFieldLaws(samples)` | the commutative ring laws, `T.zero() != T.one()`, `a * a.reciprocal == T.one()`, `a.reciprocal.reciprocal == a`, `a / b == a * b.reciprocal` |
+
+Each runs every law on every pair and triple of the samples with `T.zero()` and `T.one()` added, so
+the work grows as the cube of their number and a handful of values does. The first law broken stops
+the test, naming the law and the values: `the law a * a.reciprocal == 1 fails for BadInverse(2.0)`.
+Every check but the Euclidean one has an overload taking the equality to compare by, for a type
+whose laws hold only approximately; `relativelyClose(tolerance)` is one for `real`, true when two
+values differ by at most `tolerance` times the greater of 1 and their magnitudes:
+
+```text
+import avin.math.Rational
+import avin.testing.{checkEuclideanRingLaws, checkFieldLaws, relativelyClose}
+
+@test("the numbers keep their laws")
+laws()
+  checkEuclideanRingLaws([-7, -1, 2, 12])
+  checkFieldLaws([Rational(1, 2), Rational(-3, 4)])
+  checkFieldLaws([0.1, -2.5, 1e10], relativelyClose(1e-9))
+```
+
 ## `avin.random`
 
 Pseudo-random numbers: a generator a program seeds to replay a run, or lets the platform

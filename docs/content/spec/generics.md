@@ -1178,6 +1178,141 @@ No type derives them. A derived `combine` would combine two values field by fiel
 and a [derive template](/spec/derivation/) walks one value or two but builds only from what a
 builder reads, with no way to hand the builder the fields a walk combined.
 
+A **group** is a monoid whose every value has an inverse, which combines with it into the identity
+on either side:
+
+```text
+trait Group: Monoid
+  inverse() -> Self
+```
+
+`unit` is one, `Sum[A]` is one for every `A: Add & Neg` (`Sum(5).inverse()` is `Sum(-5)`), and so is
+a pair of groups. `avin.math`'s `combineN(value, n)` combines a monoid value with itself `n` times by
+repeated squaring, `combineN("ab", 3)` being `"ababab"`.
+
+## Algebraic structures
+
+The arithmetic operators are trait methods ([operators](/spec/operators-and-control-flow/)), and
+the core library names the structures they form in module `avin`, each one trait built on the
+operator traits, so that a function bounded by a structure writes its operators as operators:
+
+```text
+trait Semiring: Add, Mul
+trait Ring: Semiring, Sub, Neg
+trait CommutativeRing: Ring
+
+trait EuclideanRing: CommutativeRing, Quotient, Mod, Eq
+  euclideanNorm -> BigInt
+  normalized -> Self
+
+trait Field: CommutativeRing, Div
+  reciprocal -> Self
+```
+
+`Add` is the additive monoid, its identity `T.zero()`, and `Mul` the multiplicative one, its
+identity `T.one()`. The structures above them carry no members but the Euclidean ring's and the
+field's; implementing one is a promise that its operators keep its laws. The laws, which the
+compiler cannot check:
+
+| Trait | Laws, for all `a`, `b`, `c` |
+| --- | --- |
+| `Add` | `(a + b) + c == a + (b + c)`; `a + T.zero() == T.zero() + a == a` |
+| `Mul` | `(a * b) * c == a * (b * c)`; `a * T.one() == T.one() * a == a` |
+| `Semiring` | `Add`'s and `Mul`'s; `a + b == b + a`; `a * (b + c) == a * b + a * c` and `(a + b) * c == a * c + b * c`; `a * T.zero() == T.zero() * a == T.zero()` |
+| `Ring` | `Semiring`'s; `a + -a == T.zero()`; `a - b == a + -b` |
+| `CommutativeRing` | `Ring`'s; `a * b == b * a` |
+| `EuclideanRing` | `CommutativeRing`'s; for `b` not zero, `a == (a div b) * b + a mod b`, and `a mod b` is zero or has a smaller `euclideanNorm` than `b`; `a.euclideanNorm <= (a * b).euclideanNorm` for `a`, `b` not zero; the norm is zero only for zero; `a.normalized` is an associate of `a` (each divides the other) and `a.normalized.normalized == a.normalized` |
+| `Field` | `CommutativeRing`'s; `T.zero() != T.one()`; for `a` not zero, `a * a.reciprocal == T.one()`; `a / b == a * b.reciprocal` |
+
+The core library's members:
+
+| Type | Structure | Notes |
+| --- | --- | --- |
+| every integer width | `EuclideanRing` | the laws hold wherever nothing overflows, an overflow trapping; `div` rounds the quotient down and `mod` takes the divisor's sign; the norm is the magnitude as a `BigInt` and `normalized` is `abs`; `i1`, which holds no 1, traps for `i1.one()` |
+| `BigInt` | `EuclideanRing` | exactly |
+| `Rational` | `Field` | exactly |
+| `real` | `Field` | within rounding: each result is the nearest `real`, so `(0.1 + 0.2) + 0.3` is not `0.1 + (0.2 + 0.3)`, and `0.0.reciprocal` is an infinity, not a trap |
+| `BigDecimal` | `CommutativeRing` | exactly; no field, for `/` rounds a quotient that never ends |
+| `bool` | none | `and` and `or` are not `*` and `+`, and the ring they would form, with `+` as exclusive or, would make `true + true` false |
+
+`Numeric`, every number, requires `CommutativeRing`, so a function bounded by `Numeric` has a ring's
+laws to lean on as well as its operators. A distinct type of a number keeps `Add` and leaves out
+`Mul` ([contracts](/spec/contracts/)), and with it every structure, all of which require `Mul`.
+
+Generic code needs only its bound. A Euclidean ring has a greatest common divisor, which Euclid's
+algorithm finds by `mod` alone; `avin.math` has it as `gcd`, `lcm` and `extendedGcd` for every
+Euclidean ring, `power` for every multiplicative monoid, and every collection of a semiring's
+values has `sum` and `product`, an empty one `T.zero()` and `T.one()`. A program's own type joins a
+structure with an impl of it beside the operator traits, and `avin.testing`'s checkers test its
+laws on sample values ([testing](/spec/system-library/#avintesting)):
+
+```text run
+import avin.math.{Rational, gcd, extendedGcd, power}
+
+// The integers modulo 7, a field.
+data Mod7(value: int)
+
+mod7(n: int) -> Mod7 = Mod7(n mod 7)
+
+impl Add for Mod7
+  add(other: Mod7) -> Mod7 = mod7(value + other.value)
+  static zero() -> Mod7 = Mod7(0)
+
+impl Sub for Mod7
+  subtract(other: Mod7) -> Mod7 = mod7(value - other.value)
+
+impl Neg for Mod7
+  negate() -> Mod7 = mod7(-value)
+
+impl Mul for Mod7
+  multiply(other: Mod7) -> Mod7 = mod7(value * other.value)
+  static one() -> Mod7 = Mod7(1)
+
+impl Div for Mod7
+  divide(other: Mod7) -> Mod7 = self * other.reciprocal
+
+impl Semiring for Mod7
+
+impl Ring for Mod7
+
+impl CommutativeRing for Mod7
+
+impl Field for Mod7
+  // `a` to the fifth is its inverse modulo 7.
+  reciprocal -> Mod7 = power(self, 5)
+
+// A polynomial's value by Horner's rule, over any semiring.
+horner[T: Semiring](coefficients: Vector[T], x: T) -> T =
+  coefficients.reverse.foldLeft(T.zero(), (acc, c) -> acc * x + c)
+
+// The mean of two values of any field.
+midpoint[T: Field](a: T, b: T) -> T = (a + b) / (T.one() + T.one())
+
+main()
+  println(horner([1, 2, 3], 10))
+  println(horner([Rational(1, 2), Rational(1)], Rational(1, 3)))
+  println(midpoint(Rational(1, 3), Rational(1, 2)))
+  println(midpoint(1.0, 2.0))
+  println(midpoint(mod7(3), mod7(6)))
+  println(gcd(-12, 18), gcd(BigInt(2).pow(70), BigInt(6)))
+  println(extendedGcd(240, 46))
+  println(power(Rational(2, 3), 3), power(mod7(3), 6))
+```
+
+```text output
+321
+5/6
+5/12
+1.5
+Mod7(1)
+6, 2
+(2, -9, 47)
+8/27, Mod7(1)
+```
+
+A bound names the structure it needs and no more: `/` on a `T: Ring` is an error, as is `div` on a
+`T: Field`, whose division leaves no remainder to speak of.
+
 ## Functor, Applicative, Monad, Traverse
 
 The core library declares the standard constructor traits, in module `avin`, and `Foldable`, a
