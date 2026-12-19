@@ -17903,7 +17903,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   while a split code span could no longer be copied. ALTERNATIVES: no wrap (lines of 100 to 200
   columns under the hidden-function and derive errors); wrapping at the terminal's width (output
   that differs between a terminal, a pipe and a test).
-- Proposed 2026-12-18 (branch `error-wrap`, with `parsing` branch `error-wrap`; asked for by the
+- Settled on the user's delegation 2026-12-18 (built on branch `error-wrap`, with `parsing` branch `error-wrap`; asked for by the
   course, whose page holds 76 columns of code): **a diagnostic's headline wraps as its note does.**
   An `error: ` or `warning: ` line longer than 76 columns breaks at spaces, never inside a
   backtick-quoted code span, each continuation line indented under the text after `error: ` (7
@@ -18092,7 +18092,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (the captured report is the one that overruns); the terminal's width (a report would differ
   between machines); reusing the parsing library's note wrapper (private there, and it knows no
   quoted values).
-- Proposed 2026-12-18 (branch `companion-apply`): **beside a private constructor, a companion
+- Settled on the user's delegation 2026-12-18 (built on branch `companion-apply`): **beside a private constructor, a companion
   `apply` whose last parameter is repeated where the constructor's is a vector (or the other way
   round) stays a candidate of `Name(…)` inside the class's module**
   ([declarations](/spec/declarations/#a-companions-apply)). `class Bag private (val items:
