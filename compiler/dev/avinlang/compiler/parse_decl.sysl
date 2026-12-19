@@ -405,6 +405,15 @@ distinct_type_ahead(p: *Parser) -> bool
         None -> return false
     next.value == Word
 
+/** Where a predicate ends in `within lo..hi` read as an infix call, as `where self > 0 within 0..1`
+ * reads: an interval written after the predicate rather than before it. */
+private trailing_within(e: &Expr) -> Option[Span] = e.kind match
+    InfixCall(_, name, name_span, arg) ->
+        if name == "within" && arg.kind is Range(_, _, _) then Some(name_span.to(arg.span)) else trailing_within(arg)
+    Binary(_, _, right, _) -> trailing_within(right)
+    Compare(operands, _) -> trailing_within(operands[operands.len() - 1])
+    _ -> None
+
 /** `type Name[T] = Body`: a type alias, another name for its body; or, with `opaque` (already read)
  * before it, an opaque type, a new type laid out as its body; or, with `distinct` before it, a
  * distinct type, an opaque type whose representation every module sees and which keeps its base's
@@ -434,6 +443,44 @@ private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaqu
             last = p.toks.here()
             p.toks.advance()
         p.report.add(error(at.to(last), "a distinct type narrows through a ranged type over it: `distinct type Celsius = real` and `type BodyTemp = Celsius within 30.0..45.0`"))
+    elif opaque && (p.at("within") || p.at("where"))
+        val at = p.toks.here()
+        var last = at
+        while !p.at_line_end() && !p.toks.at_end()
+            last = p.toks.here()
+            p.toks.advance()
+        p.report.add(error(at.to(last), "an opaque type is not narrowed: a ranged or predicate type is a plain `type`, a subtype of its base, as in `type Percent = int within 0..100`"))
+    // `within` and `where` are keywords only here, after a plain `type`'s body.
+    var within: Option[&Expr] = None
+    var predicate: Option[&Expr] = None
+    if !opaque && p.at("within")
+        val at = p.toks.here()
+        p.toks.advance()
+        p.in_interval = true
+        val interval = expression(p, 0)
+        p.in_interval = false
+        if interval.kind is Range(_, _, _) then within = Some(interval)
+        else p.report.add(error(at.to(interval.span), "`within` takes an interval, `lo..hi` or `lo..<hi`"))
+    if !opaque && p.at("where")
+        p.toks.advance()
+        val rule = expression(p, 0)
+        predicate = Some(rule)
+        if trailing_within(rule) is Some(at)
+            p.report.add(error(at, "`within` comes before `where`: the interval is checked first, as in `type Port = int within 1..65535 where self != 0`"))
+    val narrowing = within is Some(_) || predicate is Some(_)
+    if narrowing && type_params.len() > 0
+        p.report.add(error(type_params[0].span.to(type_params[type_params.len() - 1].span), "a ranged or predicate type takes no type parameters: it narrows one type, its base"))
+    if narrowing && p.at("derives")
+        val at = p.toks.here()
+        var last = at
+        while !p.at_line_end() && !p.toks.at_end()
+            last = p.toks.here()
+            p.toks.advance()
+        p.report.add(error(at.to(last), "a ranged or predicate type derives nothing: it has its base's traits"))
+    if narrowing
+        for a in annotations
+            p.report.add(error(a.span, "a ranged or predicate type takes no annotations"))
+        return AliasDecl(start.to(p.ended()), name_span, name, type_params, body, true, false, within, predicate)
     if opaque && p.at("derives")
         val at = p.toks.here()
         var last = at
@@ -442,7 +489,7 @@ private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaqu
             p.toks.advance()
         val why = if distinct then "what it has, it has from its base, and an `impl` adds methods to it" else "an `impl` gives it a trait, written in its module against its representation"
         p.report.add(error(at.to(last), s"$kind derives nothing: $why"))
-    AliasDecl(start.to(p.ended()), name_span, name, type_params, body, opaque, distinct)
+    AliasDecl(start.to(p.ended()), name_span, name, type_params, body, opaque, distinct, None, None)
 
 /** Reports `lazy var`: a lazy value is computed once and never assigned. */
 reject_lazy_var(p: *Parser, at: Span, mutable: bool)

@@ -16272,6 +16272,148 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
+  **a ranged or predicate type is an opaque type whose alias narrows: one representation for both,
+  with the widening (`viewed`, operands, member lookup) and the entry check (`narrowed`) hooked where
+  an expected type meets a value.** WHY: the layout, the type identity and the refusal of a
+  representation an opaque type may not have are already an opaque type's; only the direction of
+  conversion differs. ALTERNATIVES: a new kind of `Type` (every match on `Type` across the checker,
+  lowering and codegen would need an arm that says "as its base").
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#a-violation)):
+  **the traps are private core library functions, `rangeFailure` and `predicateFailure`, overloaded
+  on the root (`long`, `real`, `char`, `bool`, and none for a value never shown), which the checker
+  calls with the program's place.** WHY: every trap in the library already reports the program's
+  place and has the trap's text in one place an editor can read; an integer root widened to `long`
+  keeps the overloads to one per kind of value. ALTERNATIVES: a runtime intrinsic per trap (text in
+  the runtime, far from the chapter); one function taking a string (every value formatted at the
+  entry, paid on the path that does not trap).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
+  **a bound of `within` is folded by the checker from literals, `+ - * / %`, unary minus and the
+  root's `MinValue`/`MaxValue`; a named constant is refused.** WHY: the interval must be known to
+  check literals, coverage and nesting at compile time, and a `val` at module level is computed when
+  the program starts. ALTERNATIVES: any constant expression with module-level `val`s folded (needs a
+  constant evaluator the language does not have yet; widen later without breaking a program).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#display-and-derivation)):
+  **a ranged or predicate value boxed as an `Any` or a trait's value is boxed as its root**, so
+  `println(p)` shows the base. WHY: it displays as its base, and the root's box already has every
+  trait the type has. ALTERNATIVES: a box of its own remembering the narrower type (needed for `p:
+  Percent` matching an `Any` holding a `Percent` by type rather than by test; still to build).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
+  **the predicate is a private function of the declaring module, `(self: Base) -> bool`, checked as
+  a function body is and called at every entry after the interval.** WHY: its names resolve where it
+  is written, it is compiled once, and a caller in another module needs nothing it cannot see.
+  ALTERNATIVES: inlining the predicate at each entry (its names would resolve at the use).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
+  **a literal entering a type with a predicate is checked against the interval at compile time and
+  then against the predicate when the program runs**, every enclosing type's predicate included.
+  WHY: the chapter says the predicate is code. ALTERNATIVES: evaluating the predicate at compile time
+  (needs an evaluator).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+  **a ranged or predicate type conforms to every trait of its root through the root's method table;
+  a member answering `Self` answers the root's value, which goes through the type's entry, a private
+  function `Name.entry(self: root) -> Name` of the declaring module whose body is `Name(self)`.**
+  Lowering sends through it every call of a trait member answering `Self`, and every arithmetic
+  operation, whose type in a generic instance is the ranged type; the checker sends `Name.member()`,
+  a static member reached from the root (`Month.zero()`), through the same conversion at the call. A
+  trap from the entry names the type's declaration as its place, a trap at the call names the call.
+  WHY: one function per type, written as the program would write it, checks every way out with no
+  copy of the root's impls. ALTERNATIVES: a wrapper method per type and trait member (a second table
+  per type, the same check in each); leaving the traits out (what the branch did first; `sum[T: Add]`
+  at `Percent` was refused). Only a member whose result is `Self` itself is checked: `Option[Self]`
+  and `Vector[Self]` answers (`Missable.whenMissing`, `Enumerable.values`) are no root's members today.
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+  **a static member called on a ranged or predicate type is its root's where an impl of the type gives
+  it none of the name; an answer of the root's type enters the type and is checked at the call**, so
+  `Percent.zero()` is a `Percent` and `Month.zero()` traps. The chapter's example said
+  `Month.default()`, and the core library has no `Default` trait, so the example is now `Month.zero()`
+  (`Add`'s). WHY: it is the trait-member rule written where the receiver is a type. ALTERNATIVES:
+  answering the root (`Month.zero()` an `int`; a call on the type answering another type).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+  **in a union, a distinct, ranged or predicate type is a member as written, not an alias's
+  expansion**: `Percent | int` and `Small | Percent` are refused naming the type to write, and the
+  absorption test lets a ranged type convert to every type down its chain. WHY: the chapter's rule;
+  the check had skipped every alias name, these included. ALTERNATIVES: none weighed.
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
+  **a type pattern for a ranged or predicate type is a test of its root followed by the admission
+  test, binding the value as the type (`PAdmits`)**; an `Any` boxes the root, so an `Any` holding a
+  `Percent` and one holding an admitted `int` are told apart by nothing. WHY: observationally the
+  chapter's rule, with no second box descriptor per type. ALTERNATIVES: a descriptor per ranged type
+  (every box of a `Percent` would carry it, and `n: int` would need a second test).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
+  **a comparison pattern on a ranged scrutinee binds its name as the ranged type**, and a pattern no
+  admitted value matches is refused as `` this pattern never matches: `150` is not a Grade (0..100) ``
+  for a literal and `` … no Grade (0..100) value matches `101..200` `` for a range or a comparison.
+  WHY: the bound value was already admitted; the wording names the interval the pattern misses.
+  ALTERNATIVES: binding the root (losing the type for nothing).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+  **a member is looked up down a receiver's chain of bases: the first type an `impl` gives the member
+  to answers it**, so a `Small` reaches a method `impl Percent` adds, and `int`'s own after both.
+  WHY: a `Small` is a `Percent`. ALTERNATIVES: the root's members only (an `impl` with no trait would
+  add nothing reachable).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
+  **an interval written after the predicate (`where self > 0 within 0..1`, where `0 within 0..1` would
+  be an infix call) is refused by the parser, naming the order; an opaque type with `within` or
+  `where` is refused too.** WHY: both read as a ranged type the writer meant. ALTERNATIVES: accepting
+  either order (two spellings of one type); leaving the infix call to the checker ("`int` has no
+  method `within`", which says nothing about the mistake).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
+  **`T.from(x)` and `T.contains(x)` take a value of the root and no other number**, unlike `T(x)`,
+  which converts another number to the root first. WHY: they never trap, and converting a `long` that
+  does not fit an `int` would. ALTERNATIVES: converting first and answering `None`/`false` for a value
+  that does not fit the root (a second meaning for the conversion).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
+  **`T.admit(x)` answers `Result[T, string]`: `Ok` of the value, or `Err` of the reason the first
+  check it fails would trap with** (an enclosing type's interval before its own, an interval before a
+  predicate), taking a value of the root as `from` does. WHY: a program validating input wants to say
+  why a value was refused, in the words the trap uses, and a derived `build` needs exactly this.
+  ALTERNATIVES: only `from` (the reason is lost); a hidden form only `build` could use (the same check
+  twice, one of them out of reach). Review with the user: it adds a third query beside `from` and
+  `contains`.
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#display-and-derivation)):
+  **a derived `build` reads a field of a ranged or predicate type at its root, through the builder's
+  `field` or `missing` hook, and admits it; a value refused returns `Err(b.invalid(f, reason))`, the
+  hook being `invalid(f: FieldShape, reason: string) -> E`, found by name as `field` is.** A builder
+  without the hook cannot build a type with such a field, an error at the `derives` entry naming
+  each field. A default is the program's own value and is converted as the constructor would. WHY:
+  the hook takes the field's shape, so a decoder names the field (`"percent": 140`); the chapter's
+  `VariantShape` form is left for data-type invariants, which are not built yet, as an overload of the
+  same name. Reading at the root means the hook's bound is held to the root, which conforms to every
+  trait the builder may need. ALTERNATIVES: adding `invalid` to `ShapeBuilder` (every builder written
+  so far would stop compiling); trapping (a builder's input comes from outside).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+  **a ranged or predicate type does not conform, through its root, to a trait that writes `Self` inside
+  another type** (a result such as `Option[Self]` or `Result[Self, E]`, a parameter such as
+  `(Self) -> unit`), nor to one requiring such a trait; `Self` written whole is checked on the way out.
+  A static member called on the type itself answers the root's type (`Odd.fromText(s)` is an
+  `Option[int]`). WHY: the root's impl would hand out its values as the narrower type unchecked:
+  `parse[Percent]("140")` answered `Some(140)` as an `Option[Percent]`, so a test of the type lied.
+  ALTERNATIVES: checking `Option[Self]` and `Result[Self, E]` answers by mapping them through the entry
+  (sound for those two, more lowering, and every other shape still needs this rule). Review with the
+  user: it takes decoders such as `FromText` away from these types, which a derived `build` no longer
+  needs.
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#bindings)):
+  **a ranged or predicate type crosses into Sysl anywhere its root may, and out of Sysl only as a
+  binding's whole result, checked as it comes back and trapping where the binding was called; inside
+  an `Option`, a `Vector` or a tuple of a result, as a callback's parameter, or as a mirror's field it
+  is refused**, the error saying to bind the root and admit the value. A type's entry, which checks a
+  value on the way out of generic code and of a binding, traps at the place that called it, as a
+  conversion written there would. WHY: a value inside another is never narrowed, by the chapter's own
+  rule. ALTERNATIVES: checking each element as it comes back (a second meaning of crossing, and a
+  walk over a collection the binding answered).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#bindings)):
+  **in a C binding, a callback's answer and the elements of an `Array` parameter of a distinct,
+  ranged or predicate type cross as the root; an `Array` of ranged or predicate values is passed only
+  through a `const` pointer; an `inout` parameter of a ranged or predicate type is allowed**, going in
+  as the root and coming back as part of the result, which the result rule checks or refuses. WHY: a
+  value going into C needs no check, and its representation is the root's; a `const` pointer keeps C
+  from writing an unchecked value into the caller's array. ALTERNATIVES: refusing these shapes (the
+  binding then takes the root and the caller converts every element).
+- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#in-the-documentation)):
+  **the `avin doc` page and the editor hover of a ranged or predicate type show its header as
+  `type Name = Base within <as written> where <as written>`**, the bounds and predicate taken from
+  the source text, and the type is shown as `type` (no longer `opaque type`). WHY: the reader sees the
+  constraint the way it was written. ALTERNATIVES: printing the bounds from the checked tree
+  (normalized spelling, folded constants).
 - Settled on the user's delegation 2026-12-19 (built on branch `distinct-impls`; [contracts](/spec/contracts/#distinct-types)):
   **a distinct type implements no trait its base has, whether it keeps the trait or leaves it out; an
   impl of any other trait is written in the distinct type's module, even where the trait's module is

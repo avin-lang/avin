@@ -2064,6 +2064,10 @@ private words_key(function: usize, type_args: Buf[&Type]) -> string = "words " +
 private library_instance(l: *Lowering, index: usize) -> bool
     val inst = l.instances[index]
     if inst.generated != Written || in_core_library(l.program, inst.function) then return true
+    // A ranged or predicate type's entry traps at the place that handed it the value, as a
+    // conversion written there would.
+    for entry in l.program.narrow_entries
+        if entry == Some(inst.function) then return true
     l.program.init match
         Some(init) -> init == inst.function
         None -> false
@@ -4588,7 +4592,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
     val skipped = symbol.params.len() - symbol.decl.params.len()
     val result_type = concrete(l, symbol.result.unwrap_or(Unit))
     val errno = c_binding_flag(symbol.decl, "errno")
-    val parts = c_result_parts(p, c_answered_type(symbol.decl, result_type, l.program.data), l.program.data) match
+    val parts = c_result_parts(p, representation(c_answered_type(symbol.decl, result_type, l.program.data)), l.program.data) match
         Ok(parts) -> parts
         Err(why) -> panic(why)
     val blocking = c_is_blocking(symbol.decl)
@@ -4661,7 +4665,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
             if q.mode is CInOut
                 val x = Value(l.param_values[in_at].unwrap())
                 given = Some(x)
-                given_type = concrete(l, symbol.params[in_at])
+                given_type = representation(concrete(l, symbol.params[in_at]))
                 args.push(x)
                 objects.push(None)
                 classes.push(0)
@@ -4701,7 +4705,9 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
             continue
         val i = in_at
         in_at += 1
-        val t = concrete(l, symbol.params[i])
+        // A distinct value crosses as its base, which it is laid out as; the checker admits no other
+        // opaque type here.
+        val t = representation(concrete(l, symbol.params[i]))
         val x = Value(l.param_values[i].unwrap())
         objects.push(None)
         classes.push(0)
@@ -6476,9 +6482,11 @@ private c_callback_body(l: *Lowering, k: usize) -> MirFunction
             result = Some(s)
             answered = Some(c_mirror_argument(l, Value(dest.unwrap()), d, s))
         else
-            val s = c_scalar_of(plan.f.result, r, l.program.c_measures)
+            // A distinct, ranged or predicate answer goes into C as the value it is laid out as.
+            val laid = representation(r)
+            val s = c_scalar_of(plan.f.result, laid, l.program.c_measures)
             result = Some(s)
-            answered = Some(c_argument(l, Value(dest.unwrap()), r, s, s"${c_integer_name(plan.f.result, s)}, what the function given to `${plan.name}` answered", at))
+            answered = Some(c_argument(l, Value(dest.unwrap()), laid, s, s"${c_integer_name(plan.f.result, s)}, what the function given to `${plan.name}` answered", at))
     finish(l, Return(answered))
     // The trampoline takes every parameter C passes, the `userdata` among them.
     var userdata = 0usize
@@ -6757,7 +6765,11 @@ private check_loan(l: *Lowering, h: Operand, k: usize, at: Span)
 private bound_instance(l: *Lowering, index: usize) -> bool
     val inst = l.instances[index]
     if inst.generated != Written then return false
-    val symbol = l.program.symbols[inst.function]
+    bound_symbol(l, l.program.symbols[inst.function])
+
+/** Whether `symbol` is bound to Sysl or C: a binding, a handle's or a mirror's member, a C prototype,
+ * a C field, or a C close. */
+private bound_symbol(l: *Lowering, symbol: FunctionSymbol) -> bool =
     binding_target(symbol.decl) is Some(_) || handle_of(l, symbol) is Some(_) || mirror_of(l, symbol) is Some(_) || c_prototype_text(symbol.decl) is Some(_) || c_field_of(symbol.decl) is Some(_) || c_close_class(l, symbol) is Some(_)
 
 /** The Sysl handle class whose method `symbol` is, where it is one without a body: a method bound to
@@ -7704,10 +7716,39 @@ private lower_at(l: *Lowering, e: &TExpr, tail: bool) -> Option[Operand]
     val outer = l.here
     l.here = e.span
     if l.locating then mark(l, e.span)
-    val value = lower_kind(l, e, tail)
+    val value = narrow_answer(l, e) match
+        Some(checked) -> lower_kind(l, checked, tail)
+        None -> lower_kind(l, e, tail)
     l.here = outer
     if l.locating then mark(l, outer)
     value
+
+// A call of a trait member answering `Self`, `e`, at a ranged or predicate type, or arithmetic on
+// values of one, which a generic instance at the type has: the member and the operators are its
+// root's, which answer a value of the root, so the operation is done at the root and its answer goes
+// through the type's entry, which checks it on the way out. A call of a Sysl or C binding answering
+// the type is checked the same way, as its result crosses back. `None` for any other expression.
+private narrow_answer(l: *Lowering, e: &TExpr) -> Option[&TExpr]
+    val function = e.kind match
+        Call(f, _, _) -> Some(f)
+        Dispatch(f, _, _, _) -> Some(f)
+        BoundCall(f, _, _, _) -> Some(f)
+        Arith(_, _, _, _) -> None
+        Negate(_) -> None
+        _ -> return None
+    if function is Some(f)
+        val callee = l.program.symbols[f]
+        val answers_self = is_trait_method(l, callee) && is_self_type(callee.result.unwrap_or(Unit))
+        // A binding's result comes back from Sysl or C as the root's value.
+        if !answers_self && !bound_symbol(l, callee) then return None
+    val id = *concrete(l, e.ty) match
+        Opaque(id, _, _, _) -> id
+        _ -> return None
+    if id >= l.program.narrow_entries.len() then return None
+    val entry = l.program.narrow_entries[id]?
+    var args: Buf[&TExpr] = buf()
+    args.push(TExpr(e.span, l.program.symbols[entry].params[0], e.kind))
+    Some(TExpr(e.span, e.ty, Call(entry, args, buf())))
 
 /** Places the code lowering makes from here on at `span`, in a function built with debug
  * information; a span of code the compiler wrote, which is empty, leaves the place as it was. */
@@ -8838,6 +8879,9 @@ private test_pattern(l: *Lowering, p: &TPattern, value: Option[Operand], fail: u
         PView(local, view, inner) ->
             bind_local(l, local, value)
             test_pattern(l, inner, lower_expr(l, view), fail)
+        PAdmits(inner, test) ->
+            test_pattern(l, inner, value, fail)
+            if lower_expr(l, test) is Some(ok) then continue_if(l, ok, fail)
         PUnion(parts) -> test_union(l, p, parts, value, fail)
         PVariant(variant, fields, _) ->
             if value is Some(v)
@@ -9189,8 +9233,11 @@ private equals_values(l: *Lowering, t: &Type, a: Operand, b: Operand) -> Operand
     Function(_, _, _) -> compare(l, CmpEq, a, b)
     ByName(_) -> compare(l, CmpEq, a, b)
     Union(_) -> if is_scalar_union(t) then union_equals(l, t, a, b) else call_instance(l, generated(l, AnyEquals, AnyType), two(a, b), Some(MBool)).unwrap()
-    // An opaque type's values are equal as their representations are.
-    Opaque(_, _, _, repr) -> equals_values(l, repr, a, b)
+    // An opaque type's values are equal by its impl of `Eq`, or else as their representations are.
+    Opaque(_, _, _, repr) ->
+        if l.program.core.method_named("equals") is Some(eq)
+            if explicit_implementation(l, t, eq) is Some(i) then return call_instance(l, i, two(a, b), Some(MBool)).unwrap()
+        equals_values(l, repr, a, b)
     _ ->
         if is_abstract_or_trait(l, t) && seq_element(l, t) is Some(e) then call_instance(l, library_instance(l, "seqEquals", e), two(a, b), Some(MBool)).unwrap()
         elif decided_at_run_time(l, t) then call_instance(l, generated(l, AnyEquals, AnyType), two(a, b), Some(MBool)).unwrap()
@@ -9220,7 +9267,11 @@ private hash_value(l: *Lowering, t: &Type, a: Operand) -> Operand = *t match
     Function(_, _, _) -> runtime_call(l, "avin_rt_identity_hash", [MRef], MInt(64), [a])
     ByName(_) -> runtime_call(l, "avin_rt_identity_hash", [MRef], MInt(64), [a])
     Union(_) -> if is_scalar_union(t) then union_hash(l, t, a) else call_instance(l, generated(l, AnyHash, AnyType), one(a), Some(MInt(64))).unwrap()
-    Opaque(_, _, _, repr) -> hash_value(l, repr, a)
+    // An opaque type's values hash by its impl of `Hash`, or else as their representations do.
+    Opaque(_, _, _, repr) ->
+        if l.program.core.method_named("hash") is Some(h)
+            if explicit_implementation(l, t, h) is Some(i) then return call_instance(l, i, one(a), Some(MInt(64))).unwrap()
+        hash_value(l, repr, a)
     _ ->
         if is_abstract_or_trait(l, t) && seq_element(l, t) is Some(e) then call_instance(l, library_instance(l, "seqHash", e), one(a), Some(MInt(64))).unwrap()
         elif decided_at_run_time(l, t) then call_instance(l, generated(l, AnyHash, AnyType), one(a), Some(MInt(64))).unwrap()
