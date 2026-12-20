@@ -19186,9 +19186,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed 2026-12-19 (branch `ch15-probe`): **values that must agree on one type, where one is of a
   ranged or predicate type, agree on the nearest type both chains of bases share**: the branches of
   an `if`, the arms of a `match`, a `break` against its loop's `else`, the elements of a collection
-  literal and two arguments given one type parameter (built for all but the last, which still checks
-  the second argument against the first's ranged type: `tests/run/ranged_type_generic_argument_join`
-  is ignored until it does). `if c then month else month + 12` is an `int`; a `Teen` and a
+  literal and two arguments given one type parameter (the last built on branch `ranged-joins`).
+  `if c then month else month + 12` is an `int`; a `Teen` and a
   `Percent` agree on `Percent`; a literal beside a ranged value takes the root, so
   `if c then month else 500` is an `int` rather than refusing `500` as a `Month`. Types whose roots
   differ agree on none, as before. WHY: the chapter makes a ranged type a subtype of its base and
@@ -19197,6 +19196,28 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   whole `if`, each branch is still checked as it enters that type.
   ALTERNATIVES: join to the ranged type and check the other branch (traps on a value the program
   meant as a plain `int`); keep refusing and name the root to write (contradicts subtyping).
+- Proposed 2026-12-19 (branch `ranged-joins`): **inference treats a ranged or predicate type as a
+  subtype of each type down its chain of bases.** A type argument decided so far as a ranged type,
+  or as a type reading one out (`Option[Month]`, `Vector[Month]`, a tuple part), is widened by a
+  later argument rather than imposed on it, and a literal argument beside it is a value of the root:
+  `pick(month, 500)` is an `int`, `pick(Some(month), Some(500))` an `Option[int]`, `pick(big, 2)`
+  over `long` a `long`. A lower bound is met by a type down the bound's chain, so
+  `Percent.from(n).getOrElse(0)` is an `int`, while an expected `Percent` still keeps it a `Percent`.
+  Instances agree on the shared base at a covariant argument (`Option[Month]` and `Option[int]` on
+  `Option[int]`), and a `Vector[Month]` is seen as a `Vector[int]` with no conversion, as the chapter
+  already said and the checker refused; an invariant argument (`Array[Month]` as `Array[int]`) is
+  still refused. WHY: the same subtyping the `if` join follows; both are laid out as the base.
+  ALTERNATIVES: decide the parameter as the first argument's ranged type and check the rest (traps
+  or refuses a value the program meant as a plain `int`); widen only at the top level, not inside
+  `Option`/`Vector` (an `Option[Month]` beside an `Option[int]` would still be refused).
+- Proposed 2026-12-19 (branch `ranged-joins`): **a value expected as a ranged or predicate type passes
+  that type on to the parts that yield it** (the branches of an `if`, the arms of a `match`, a
+  block's last value, a loop's `break`), so each part enters the type where it is written and a
+  literal branch out of range is a compile-time error, as the literal alone is; a character literal
+  is checked against a `char` interval as a number literal is (it was checked only at run time).
+  The whole is then a value of the ranged type, checked no further. WHY: "a literal is checked where
+  it is written" should not depend on whether it sits in a branch. ALTERNATIVES: check the whole
+  as its root and enter the type once (the run-time trap this replaces).
 
 ## Open
 
