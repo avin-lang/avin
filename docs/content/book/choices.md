@@ -32,7 +32,7 @@ main()
   println(sign(-3))
   println(sign(0))
   val n = 12
-  val description = if n % 2 == 0
+  val description = if n rem 2 == 0
     val half = n / 2
     s"even, twice $half"
   else "odd"
@@ -164,7 +164,7 @@ counts up, saying "Fizz" for multiples of three, "Buzz" for multiples of five, a
 both; matching on both remainders at once says it directly:
 
 ```text run
-fizzBuzz(n: int) -> string = (n % 3, n % 5) match
+fizzBuzz(n: int) -> string = (n rem 3, n rem 5) match
   (0, 0) -> "FizzBuzz"
   (0, _) -> "Fizz"
   (_, 0) -> "Buzz"
@@ -218,7 +218,7 @@ main()
   for i in 1..3 do println(s"$i squared is ${i * i}")
   var total = 0
   for i in 0..<100
-    if i % 3 == 0 || i % 5 == 0 then total += i
+    if i rem 3 == 0 or i rem 5 == 0 then total += i
   println(total)
 ```
 
@@ -239,7 +239,7 @@ main()
   var steps = 0
   var highest = n
   while n != 1
-    n = if n % 2 == 0 then n / 2 else 3 * n + 1
+    n = if n rem 2 == 0 then n / 2 else 3 * n + 1
     if n > highest then highest = n
     steps += 1
   println(s"27 takes $steps steps, and climbs as high as $highest")
@@ -254,7 +254,7 @@ main()
 ```text run
 main()
   for n in 1..20
-    if n % 2 == 0 then continue
+    if n rem 2 == 0 then continue
     if n > 9 then break
     print(s"$n ")
   println("done")

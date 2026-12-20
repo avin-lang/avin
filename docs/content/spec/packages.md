@@ -583,8 +583,9 @@ name Avin does not know is an error at its value, listing the ones it does.
 
 ### The condition language
 
-A condition is a string naming machines: **symbols** joined by `!`, `&&`, `||` and parentheses. The
-symbols are a closed set:
+A condition is a string naming machines: **symbols** joined by `not`, `and`, `or` and parentheses,
+the word operators of Avin's own expressions, binding as they do there: `not` tightest, then `and`,
+then `or`. The symbols are a closed set:
 
 | symbol | holds on |
 |---|---|
@@ -596,8 +597,8 @@ symbols are a closed set:
 
 ```hocon
 if = "linux"
-if = "linux && x86_64"
-if = "!macos"
+if = "linux and x86_64"
+if = "not macos"
 ```
 
 **A condition is checked when the manifest is read**, every symbol of it, whichever machine the
@@ -611,7 +612,7 @@ error: `lunix` is not something a condition can ask about the machine: the
 ```
 
 A target's name is refused with the condition it means (`"x86_64-linux"` is written
-`"x86_64 && linux"`), and so is an empty condition, which is an entry every machine takes, written
+`"x86_64 and linux"`), and so is an empty condition, which is an entry every machine takes, written
 without `if`.
 
 ### Conditions in the manifest
@@ -790,7 +791,7 @@ What is decided as the program is compiled is a `match` on either value whose ar
 alternatives of them, `_` or a name (the first arm that takes the machine's variant is the only one
 compiled, a guard before it keeping the whole `match`), an `is` test of either against a variant, and
 `==` or `!=` between either and a variant or the other; an `if` over such a test, alone or as the left
-of `&&` or `||` that decides the whole, compiles only the branch taken. The values themselves are
+of `and` or `or` that decides the whole, compiles only the branch taken. The values themselves are
 declared, each in `avin.target`'s file for the machines it is true of (`target.linux.avin`,
 `target.aarch64.avin`), as a package would declare them.
 

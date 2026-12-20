@@ -134,7 +134,7 @@ fetchAll(urls: Vector[string]) -> Result[Vector[string], string]
     for u in urls do s.spawn(() -> pages.send(fetch(u)))
     var got: Vector[string] = []
     var failure: Option[string] = None
-    while got.length < urls.length && failure.isEmpty
+    while got.length < urls.length and failure.isEmpty
       pages.receive() match
         Some(Ok(page)) -> got = got :+ page
         Some(Err(e)) ->
@@ -593,7 +593,7 @@ main() -> int
   results.close()
   var total = 0
   for r in results do total += r
-  total % 256
+  total rem 256
 ```
 
 Every operation that can wait marks its thread safe for the collector while it waits, so a thread
@@ -949,14 +949,14 @@ relayPair(a: TcpStream, b: TcpStream) -> Result[unit, IoError]
   var toB: Array[byte] = Array.empty()
   var aOpen = true
   var bOpen = true
-  while aOpen || bOpen || toA.length > 0 || toB.length > 0
+  while aOpen or bOpen or toA.length > 0 or toB.length > 0
     select
-      a.readable() if aOpen && toB.length == 0 ->
+      a.readable() if aOpen and toB.length == 0 ->
         toB = a.read(4096)?
         if toB.length == 0
           aOpen = false
           b.shutdownOutput()?
-      b.readable() if bOpen && toA.length == 0 ->
+      b.readable() if bOpen and toA.length == 0 ->
         toA = b.read(4096)?
         if toA.length == 0
           bOpen = false
@@ -991,7 +991,7 @@ relay(pairs: Vector[(TcpStream, TcpStream)]) -> Result[unit, IoError]
     legs.append(Leg(a, b))
     legs.append(Leg(b, a))
   val sel = Selector[int]()
-  while legs.exists(l -> l.open || l.pending.length > 0)
+  while legs.exists(l -> l.open or l.pending.length > 0)
     sel.clear()
     for i in 0..<legs.length
       val leg = legs(i)

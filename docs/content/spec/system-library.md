@@ -493,9 +493,9 @@ an [extension](/spec/declarations/#extensions): `"ls -l".run()` is `Command.pars
 
 **Combining is spelled with words where an operator cannot be.** `|` is free on any type but the
 integers and bytes, so a pipeline is `a | b`. Running is a method rather than a postfix `!` or `!!`,
-because no method is called postfix and `!` is the language's own; `&&` and `||` are the
-language's, so sequencing is `andThen`, `orElse` and `followedBy`, and redirection `toFile`,
-`appendTo` and `fromFile`, words that say what each does where `#&&` or `#>` would not.
+because no method is called postfix; sequencing is `andThen`, `orElse` and `followedBy`, and
+redirection `toFile`, `appendTo` and `fromFile`, words that say what each does where `&&` or `#>`
+would not.
 
 **Waiting is safe for the collector.** A thread waiting in `run`, `output` or `waitFor` holds
 nothing the collector waits on, as `await` does not.
@@ -813,7 +813,7 @@ import avin.signal
 
 serve() -> Result[unit, IoError]
   val stop = signal.watch(signal.Terminate)?
-  while !stop.take()
+  while not stop.take()
     serveOne()
   cleanUp()
   Ok(())
@@ -1278,7 +1278,7 @@ or standard input alike.
 ```text
 import avin.io.{IoError, Source}
 
-count(src: Source) -> int = src.lines().count(l -> !l.isEmpty)
+count(src: Source) -> int = src.lines().count(l -> not l.isEmpty)
 
 main() -> int
   Source.fromFile("notes.txt") match
@@ -1375,7 +1375,7 @@ evictOlderThan(dir: string, age: Duration) -> Result[long, IoError]
   for name in fs.listDir(dir)?
     val file = dir + "/" + name
     val m = fs.metadata(file)?
-    if m.isFile && time.now() - m.modified > age
+    if m.isFile and time.now() - m.modified > age
       fs.remove(file)?
       freed += m.size
   Ok(freed)
@@ -1616,7 +1616,7 @@ sourcesIn(dir: string) -> Result[Vector[string], IoError] =
   fs.find(dir, "**/*.avin", prune = e -> fs.fileName(e.path) == Some("build"))
 
 firstLarge(dir: string) -> Option[string] =
-  fs.walker(dir).flatMap(r -> r.toOption).find(e -> !e.isDir && fs.size(e.path).getOrElse(0) > 1000000).map(e -> e.path)
+  fs.walker(dir).flatMap(r -> r.toOption).find(e -> not e.isDir and fs.size(e.path).getOrElse(0) > 1000000).map(e -> e.path)
 ```
 
 **A pattern is matched component by component**, so doubled and trailing `/` do not matter, and an
@@ -1820,11 +1820,11 @@ main()
         _ = log.with(f -> f.writeText(s"thread $t\n").isOk)
         ()))
   _ = log.with(f -> f.flush().isOk)
-  println(fs.readText(dir + "/app.log").ok.get.split("\n").filter(l -> !l.isEmpty).length)
+  println(fs.readText(dir + "/app.log").ok.get.split("\n").filter(l -> not l.isEmpty).length)
   val files = Channel[fs.File]()
   val writer = spawn(() ->
     val f = files.receive().get
-    f.writeText("received\n").isOk && f.close().isOk)
+    f.writeText("received\n").isOk and f.close().isOk)
   files.send(fs.create(dir + "/sent.txt").ok.get)
   println(writer.join())
   print(fs.readText(dir + "/sent.txt").ok.get)
@@ -2097,6 +2097,131 @@ main()
 NaN, a pole gives the infinity its limit approaches, and the infinities go where their limits do
 (`sqrt` of positive infinity is positive infinity, `exp` of negative infinity is `0.0`). The limits
 of `real` itself, its infinities and NaN, are on the type: `real.PositiveInfinity`, `real.NaN`.
+
+### `Float`
+
+`Float` is the trait of the binary floating-point numbers, so code generic over one reaches the
+functions above as methods: `x.sqrt`, `y.atan2(x)`, `x.hypot(y)`, `x.pow(y)`, `exp`, `expm1`, `log`,
+`log1p`, `sin`, `cos`, `tan`, `atan`, `sinh`, `cosh`, `tanh`, `abs`, `copySign(s)` and `signBit`,
+beside `real`'s own `isNaN`, `isInfinite` and `isFinite`. It builds its constants with
+`T.fromReal(x)`, `T.pi()`, `T.infinity()` and `T.nan()`, and it is a `Numeric` and a `Field`, so
+`T.zero()`, `T.one()`, the operators, `/` and `reciprocal` come with it. Each method is the function of the same name, with the same special
+values. `real` implements it, and once `avin.math` is imported its methods are a `real`'s: `2.0.sqrt`.
+[`Complex`](/spec/types/#complex) bounds its elementary functions by it, and
+[`Quaternion`](/spec/types/#quaternion) its elementary functions and rotations.
+
+```text run
+import avin.math.Float
+
+hypotenuse[T: Float](x: T, y: T) -> T = (x * x + y * y).sqrt
+
+main()
+  println(hypotenuse(3.0, 4.0)) // 5
+  println(1.0.atan2(-1.0) / real.pi()) // 0.75
+  println(real.fromReal(0.5).exp.log) // 0.5
+```
+
+```text output
+5
+0.75
+0.5
+```
+
+### `Complex` and `Quaternion`
+
+`avin.math` has two number types built over any other: `Complex[T]`, a real and an imaginary part,
+and `Quaternion[T]`, a scalar part and three vector parts, `w + x i + y j + z k`. Both are described
+in [types](/spec/types/#complex). `Complex` is a commutative ring, and a field over a field;
+`Quaternion` is a ring whose `*` does not commute, a division ring over a field (`/` divides on the
+right, `a * b.reciprocal`), and over a `T: Float` the quaternion of rotations in space:
+`Quaternion.fromAxisAngle`, `rotate` and `slerp`.
+
+```text run
+import avin.math.{Complex, Quaternion, Rational}
+
+main()
+  println(Complex(1, 2) * Complex(3, 4)) // -5+10i
+  println(Quaternion.i[int]() * Quaternion.j[int]()) // 0+0i+0j+1k
+  println(Quaternion.j[int]() * Quaternion.i[int]()) // 0+0i+0j-1k
+  println(Quaternion(Rational(1), Rational(1), Rational(0), Rational(0)).reciprocal) // 1/2-1/2i+0j+0k
+  println(Quaternion(0.0, 0.0, 3.0, 4.0).abs) // 5
+```
+
+```text output
+-5+10i
+0+0i+0j+1k
+0+0i+0j-1k
+1/2-1/2i+0j+0k
+5
+```
+
+### Algorithms over the algebraic structures
+
+`avin.math` also has the algorithms every [algebraic structure](/spec/generics/#algebraic-structures)
+of a kind shares, written once over its trait and run at every type that implements it: the
+integer widths, `BigInt`, `Rational`, `real`, and a program's own.
+
+| Function | Meaning |
+| --- | --- |
+| `gcd[T: EuclideanRing](a, b)` | The greatest common divisor by Euclid's algorithm, normalized: on the integers never negative. `gcd(a, 0)` is `a.normalized`, and `gcd(0, 0)` zero. |
+| `lcm[T: EuclideanRing](a, b)` | The least common multiple, normalized; zero when either is zero. |
+| `extendedGcd[T: EuclideanRing](a, b)` | `(g, x, y)`, `g` the `gcd` and `a * x + b * y == g`: `extendedGcd(240, 46)` is `(2, -9, 47)`. |
+| `power[T: Mul](base, n)` | `base` multiplied by itself `n` times by repeated squaring, `T.one()` for `n` of zero; a negative `n` traps. |
+| `combineN[T: Monoid](value, n)` | `value` combined with itself `n` times by repeated squaring, `T.empty()` for none; a negative `n` traps. |
+
+```text run
+import avin.math.{Rational, gcd, lcm, extendedGcd, power, combineN}
+
+main()
+  println(gcd(12, -18), lcm(4, -6))
+  println(gcd(BigInt(2).pow(80), BigInt(10).pow(10)))
+  println(extendedGcd(240, 46))
+  println(power(Rational(-1, 2), 5), power(long(3), 30))
+  println(combineN("ab", 3))
+```
+
+```text output
+6, 12
+1024
+(2, -9, 47)
+-1/32, 205891132094649
+ababab
+```
+
+## `avin.testing`
+
+Assertions a test makes beyond `assert` and `assertEq`: about source the compiler must refuse
+(`assertRefused`, in [declarations](/spec/declarations/)), and about the laws an algebraic structure
+promises, which the compiler cannot check. A type that implements `Semiring`, `Ring`,
+`CommutativeRing`, `EuclideanRing`, `DivisionRing` or `Field` keeps its trait's laws; a test checks
+them on values its author chooses:
+
+| Function | Checks |
+| --- | --- |
+| `checkSemiringLaws(samples)` | `+` and `*` associative, `+` commutative, `T.zero()` and `T.one()` identities, both distributive laws, zero annihilating |
+| `checkRingLaws(samples)` | the semiring laws, `a + -a == T.zero()`, `-(-a) == a`, `a - b == a + -b` |
+| `checkCommutativeRingLaws(samples)` | the ring laws and `a * b == b * a` |
+| `checkEuclideanRingLaws(samples)` | the commutative ring laws, and for every divisor but zero `a == (a div b) * b + a mod b`, the remainder zero or of a smaller `euclideanNorm`, a product's norm no less than a factor's, and `normalized` an associate, once |
+| `checkDivisionRingLaws(samples)` | the ring laws, `T.zero() != T.one()`, `a * a.reciprocal == T.one()` and `a.reciprocal * a == T.one()`, `a.reciprocal.reciprocal == a`, `a / b == a * b.reciprocal` and `(a / b) * b == a` |
+| `checkFieldLaws(samples)` | the division ring laws and `a * b == b * a` |
+
+Each runs every law on every pair and triple of the samples with `T.zero()` and `T.one()` added, so
+the work grows as the cube of their number and a handful of values does. The first law broken stops
+the test, naming the law and the values: `the law a * a.reciprocal == 1 fails for BadInverse(2.0)`.
+Every check but the Euclidean one has an overload taking the equality to compare by, for a type
+whose laws hold only approximately; `relativelyClose(tolerance)` is one for `real`, true when two
+values differ by at most `tolerance` times the greater of 1 and their magnitudes:
+
+```text
+import avin.math.Rational
+import avin.testing.{checkEuclideanRingLaws, checkFieldLaws, relativelyClose}
+
+@test("the numbers keep their laws")
+laws()
+  checkEuclideanRingLaws([-7, -1, 2, 12])
+  checkFieldLaws([Rational(1, 2), Rational(-3, 4)])
+  checkFieldLaws([0.1, -2.5, 1e10], relativelyClose(1e-9))
+```
 
 ## `avin.random`
 
@@ -2548,7 +2673,7 @@ hashes other systems wrote; Argon2id is the one to use.
 successful login, while the plaintext is at hand, a server hashes again whatever `needsRehash` names:
 
 ```text
-if verifyPassword(attempt, user.hash)? && needsRehash(user.hash)?
+if verifyPassword(attempt, user.hash)? and needsRehash(user.hash)?
   user.hash = hashPassword(attempt)
 ```
 
@@ -3884,7 +4009,7 @@ main()
   val report = g.port(progress)
   val worker = spawn(() ->
     for p in 1..100 do _ = report.set(p))
-  while !done.get() do _ = g.awaitWrites(time.millis(10))
+  while not done.get() do _ = g.awaitWrites(time.millis(10))
   worker.join()
   println(progress.get())
 ```
@@ -4862,7 +4987,7 @@ handler early:
 ```text
 half(r: ServerRequest) -> Result[Response, ToResponse]
   val n = r.paramAs[int]("n")?
-  if n % 2 != 0 then return Err(Response.text(422, "odd\n"))
+  if n rem 2 != 0 then return Err(Response.text(422, "odd\n"))
   Ok(Response.text(200, s"${n / 2}\n"))
 
 val handler: Handler = fromResult(half)
@@ -4992,7 +5117,7 @@ counted(inside: Atomic[int], next: Handler) -> Handler = request ->
   inside.add(1)
   defer inside.add(-1)
   request.onFailed((failure, response) ->
-    if !failure.streaming then inside.add(-1)
+    if not failure.streaming then inside.add(-1)
     response)
   next(request)
 ```
@@ -5988,7 +6113,7 @@ class Uplink(body: BodyReader, up: Channel[Piece])
 
   // The next value of `from`, or `None` once it is closed or the client has sent nothing for too long.
   next[T](from: Channel[T]) -> Option[T]
-    while !over
+    while not over
       piece match
         Some(p) ->
           select
@@ -6015,7 +6140,7 @@ forward(client: Client, base: string, request: ServerRequest) -> Response
       heads.send(Ok((r.status, r.reason)))
       loop
         val piece = r.body.read(65536).map(b -> b.toVector)
-        if !down.send(piece, seconds(30)) || piece.forall(b -> b.isEmpty) then break)
+        if not down.send(piece, seconds(30)) or piece.forall(b -> b.isEmpty) then break)
     if done is Err(e) then _ = heads.trySend(Err(e)))
   val uplink = Uplink(body, up)
   uplink.next(heads) match
@@ -6032,7 +6157,7 @@ forward(client: Client, base: string, request: ServerRequest) -> Response
 passOn(uplink: Uplink, down: Channel[Piece], w: BodyWriter)
   loop
     uplink.next(down) match
-      Some(Ok(p)) -> if p.isEmpty || w.write(p.toArray()).isErr then return
+      Some(Ok(p)) -> if p.isEmpty or w.write(p.toArray()).isErr then return
       Some(Err(e)) ->
         w.abort(e.message)
         return
@@ -6316,7 +6441,7 @@ main() -> Result[unit, MailError]
   )
   val lines = m.render()?.split("\r\n")
   for line in lines
-    if line.startsWith("From:") || line.startsWith("To:") || line.startsWith("Subject:") then println(line)
+    if line.startsWith("From:") or line.startsWith("To:") or line.startsWith("Subject:") then println(line)
   println(decodeHeaderValue(lines.find(l -> l.startsWith("Subject:")).getOrElse("").drop(9)))
   println(s"recipients: ${m.recipients}, Bcc written: ${lines.exists(l -> l.startsWith("Bcc"))}")
   Ok(())

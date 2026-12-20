@@ -89,10 +89,10 @@ one value, starting from a value you give and folding in each element in turn.
 main()
   val xs = [1, 2, 3, 4, 5, 6]
   println(xs.map(x -> x * x))
-  println(xs.filter(x -> x % 2 == 0))
+  println(xs.filter(x -> x rem 2 == 0))
   println(xs.foldLeft(0, (total, x) -> total + x))
   println(xs.foldLeft("", (text, x) -> text + x.toString()))
-  println(xs.filter(_ % 2 == 1).map(_ * 10))
+  println(xs.filter(_ rem 2 == 1).map(_ * 10))
 ```
 
 ```text output
@@ -105,7 +105,7 @@ main()
 
 `x -> x * x` is a **lambda**, a function written where it is used; [closures](/book/closures/) has
 more about them. A lambda that uses its parameter once can be written with `_` in its place:
-`_ % 2 == 1` is `x -> x % 2 == 1`.
+`_ rem 2 == 1` is `x -> x rem 2 == 1`.
 
 Many common folds have names of their own:
 
@@ -146,7 +146,7 @@ main()
   println((0..<20 by 5).toVector)
   println((10..1 by -3).toVector)
   println((1..100).sum)
-  println((1..10).filter(n -> 10 % n == 0).toVector)
+  println((1..10).filter(n -> 10 rem n == 0).toVector)
 ```
 
 ```text output
@@ -163,7 +163,7 @@ several generators nest, the last one changing fastest:
 
 ```text run
 main()
-  val evensSquared = for n in 1..10 if n % 2 == 0 yield n * n
+  val evensSquared = for n in 1..10 if n rem 2 == 0 yield n * n
   println(evensSquared)
   val pairs = for
     a in 1..3
@@ -297,7 +297,7 @@ main()
   val naturals = LazyList.from(1)
   println(naturals.take(5).toVector)
   val squares = naturals.map(n -> n * n)
-  println(squares.filter(_ % 7 == 2).take(4).toVector)
+  println(squares.filter(_ rem 7 == 2).take(4).toVector)
 ```
 
 ```text output

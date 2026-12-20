@@ -60,7 +60,8 @@ types is an error.
 
 **Arithmetic that overflows traps.** `+`, `-`, `*`, unary `-`, `++` and `--` trap when the
 mathematical result does not fit the width, and so does `/` for the one quotient that cannot fit
-(`MIN / -1`). `%` never overflows: `MIN % -1` is `0`. Division and remainder by zero trap. Code that
+(`MIN / -1`), and `div` for the same one. `rem` and `mod` never overflow: `MIN rem -1` and
+`MIN mod -1` are `0`. Division and remainder by zero trap. Code that
 wants other behaviour says so with an operator: `+%`, `-%` and `*%` wrap, and `+|`, `-|` and `*|`
 saturate at the bounds. `a.addOption(b)`, `a.subtractOption(b)` and `a.multiplyOption(b)`, on every
 integer type, answer `Some` of the result, or `None` where the operator would trap: for numbers from
@@ -78,7 +79,9 @@ alike, and meets a bound such as `Ord` or `Display` as `int` does; a parameter b
 has every integer operation and conversion, and a module implements a trait of its own for the whole
 family with one impl, `impl[N: Integer] Enc for N` ([Bounds](generics.md#bounds)). The integers and `real`
 together are the numbers, the members of the core trait `Numeric`, which `Integer` requires: a
-parameter bounded by it has the arithmetic, the ordering and `toReal`. A value that fits in a
+parameter bounded by it has the arithmetic, the ordering and `toReal`. Every number is a
+commutative ring, which `Numeric` requires; the integers are Euclidean rings and `real` a field
+([Algebraic structures](generics.md#algebraic-structures)). A value that fits in a
 `long` renders through it, at no cost for widths up to 64 bits; a wider one renders in chunks of
 eighteen digits.
 
@@ -93,7 +96,9 @@ a result does not fit:
 | `pow(n)` | The number to the power `n`, an `int`; `x.pow(0)` is `1`, `0.pow(0)` included. Traps when the result does not fit and when `n` is negative |
 | `gcd(o)` | The greatest common divisor, never negative; `0.gcd(0)` is `0`. Traps only when it is `MinValue`'s magnitude, as in `MinValue.gcd(0)` |
 | `lcm(o)` | The least positive common multiple, `0` when either is `0`; traps when it does not fit |
-| `floorDiv(o)`, `floorMod(o)` | The quotient rounded towards negative infinity, and the remainder that takes the divisor's sign, so `a == a.floorDiv(d) * d + a.floorMod(d)`. They trap where `/` and `%` do: a zero divisor, and `MinValue.floorDiv(-1)` |
+| `divides(o)` | Whether the number divides `o`, leaving no remainder: `2.divides(n)` is whether `n` is even. `0.divides(0)` is `true` and `0.divides(n)` is `false` for any other `n`; it never traps, `MinValue` and `-1` included |
+| `isMultipleOf(o)` | Whether the number is a multiple of `o`, as `o.divides(self)` is: `0` is a multiple of every number, and no other number is a multiple of `0`; it never traps |
+| `isEven`, `isOdd` | Whether the number is a multiple of two, and whether it is not |
 | `bitCount` | The number of one bits of the two's-complement form at the width: `(-1).bitCount` is `32` for an `int` |
 | `leadingZeros`, `trailingZeros` | The zero bits above the highest one and below the lowest one, an `int`; the width for zero. `leadingZeros` is `0` for a negative number |
 | `isPowerOfTwo` | Whether the number is `1`, `2`, `4`, and so on; never for zero or a negative number |
@@ -111,13 +116,13 @@ The methods above are not members of `Integer`, so generic code cannot call them
 its value needs, so its arithmetic never overflows. It is not a member of `Integer`, whose widths are
 fixed, but it is a number, an ordered value and a key: it implements `Numeric` (the five operators,
 unary `-`, `Ord`, `Display`, `Debug`, `BigInt.zero()`, `BigInt.one()` and `toReal`), `Eq` and `Hash`
-by value.
+by value, and it is a Euclidean ring, as the integers are.
 
 ```text
 var f: BigInt = 1
 for i in 2..100 do f *= i
 println(f)                              // 100!, all 158 digits
-println(f % 1000 == 0)                  // true
+println(f rem 1000 == 0)                  // true
 println(f"${BigInt(2).pow(100)}%,d")     // 1,267,650,600,228,229,401,496,703,205,376
 val big: BigInt = 123456789012345678901234567890
 println(big * 2 + 1)                    // 246913578024691357802469135781
@@ -140,10 +145,12 @@ println(BigInt.parse("12x"))            // None
 - **Arithmetic is exact.** `+`, `-`, `*` and unary `-` never trap, between two `BigInt`s or a
   `BigInt` and an integer on either side: `f * i`, `i * f`, `f - 1`, `f /= n`. The comparisons and
   `==` take an integer on either side too, chains included: `f == 0`, `0 < f < limit`. The bitwise,
-  shift, wrapping and saturating operators are the integers' alone. `/` rounds towards zero and `%`
-  takes the dividend's sign, as on the integer types; `floorDiv` and `floorMod` round towards
-  negative infinity, and `divRem(o)` gives `(self / o, self % o)` from one division. A zero divisor
-  traps with `division by zero` under every one of them.
+  shift, wrapping and saturating operators are the integers' alone. `/` rounds towards zero and `rem`
+  takes the dividend's sign, as on the integer types; `div` rounds towards negative infinity and
+  `mod` takes the divisor's sign, and `divRem(o)` gives `(self / o, self rem o)` from one division. A
+  zero divisor traps under every one of them.
+- **Divisibility.** `divides(o)`, `isMultipleOf(o)`, `isEven` and `isOdd` answer as on the integer
+  types, and never trap.
 - **Methods.** `isZero`; `sign`, `abs`, `pow(n)`, `gcd(o)`, `lcm(o)` and `toRadix(r)` as the integer
   types have them, except that nothing overflows: `pow` traps only for a negative `n`, and `gcd` and
   `lcm` never. `toLong` and `toInt` give the value as that type and trap when it does not fit, with
@@ -178,7 +185,7 @@ trait FromInteger
   integer that holds it (`i128`, `i192`, …). A type parameter bounded by `FromInteger` takes one the
   same way: `val x: T = 42` is `T.fromInteger(42)` in each instance.
 - **An integer operand beside one is converted to it.** In `a op b`, where `op` is `+`, `-`, `*`,
-  `/` or `%`, and in a comparison or `==`/`!=`, an operand whose type is an integer, or a type
+  `/`, `rem`, `mod` or `div`, and in a comparison or `==`/`!=`, an operand whose type is an integer, or a type
   parameter bounded by `Integer`, meets an operand of a type that takes integers as
   `T.fromInteger(n)`, on either side: `big * i`, `i * big`, `big < n`, `0 == big`. A chain converts
   each integer beside such an operand. The converted operand is evaluated once, where it stands. A
@@ -210,7 +217,7 @@ main()
   println(tenth + 0.2 == 0.3) // true
   val one: BigDecimal = 1
   println(one / 3) // 0.3333333333333333333333333333333333
-  println(one.div(3, scale = 4)) // 0.3333
+  println(one.divide(3, scale = 4)) // 0.3333
   println(one.exactDiv(8)) // Some(0.125)
   println(one.exactDiv(3)) // None
   val x: BigDecimal = 2.345
@@ -268,11 +275,12 @@ true
 - **Arithmetic.** `+`, `-`, `*` and unary `-` are exact: a sum has the larger scale and a product the
   sum of the scales. `/` gives the quotient to 34 significant digits, rounded half to even; where the
   exact quotient has no more digits than that, it is exact, with no zeros after it beyond the
-  dividend's scale less the divisor's (`1 / 4` is `0.25`, `6.00 / 2` is `3.00`). `a.div(b, scale =
+  dividend's scale less the divisor's (`1 / 4` is `0.25`, `6.00 / 2` is `3.00`). `a.divide(b, scale =
   n, rounding = r)` gives the quotient at `n` places and `a.divSignificant(b, n, rounding = r)` to `n`
   significant digits, `/` being `divSignificant(b, 34)`. `a.exactDiv(b)` answers the exact quotient,
-  or `None` where it never ends; where `/` is exact the two agree. `%` is what is left once the
-  quotient cut to a whole number is taken away, with the dividend's sign, and `divRem(b)` answers that
+  or `None` where it never ends; where `/` is exact the two agree. `rem` is what is left once the
+  quotient cut to a whole number is taken away, with the dividend's sign, `mod` what is left once
+  the quotient rounded down is, with the divisor's, and `divRem(b)` answers that
   whole quotient and the remainder from one division. `pow(n)` is exact. A zero divisor traps with
   `division by zero` under every one of them.
 - **Equality is by value.** `==`, the ordering and the hash look at the number, not its scale:
@@ -351,8 +359,8 @@ println(Rational(1, 3).toReal)          // 0.3333333333333333
   takes integers by [`FromInteger`](#integers-meet-a-type-that-takes-them): `val r: Rational = 5`,
   `r * 2`, `3 - r` and `r == 0` work, chains included.
 - **Arithmetic is exact.** `+`, `-`, `*`, `/` and unary `-` answer the exact fraction and never round;
-  only a zero divisor traps. `%` is the remainder of a division rounded towards zero, taking the
-  dividend's sign as on the integer types. Ordering compares by cross-multiplication.
+  only a zero divisor traps. `rem` is the remainder of a division rounded towards zero, taking the
+  dividend's sign, and `mod` that of one rounded down, taking the divisor's, as on the integer types. Ordering compares by cross-multiplication.
 - **Methods.** `numerator`, `denominator`, `isZero`, `isInteger`, `sign`, `abs`, `reciprocal`
   (trapping for zero), and `pow(n)` for any `int`, a negative `n` being the reciprocal's power,
   `x.pow(0)` being `1` (zero included) and `0.pow(-1)` trapping with `division by zero`.
@@ -365,6 +373,193 @@ println(Rational(1, 3).toReal)          // 0.3333333333333333
 - **To a `real`.** `toReal` is the nearest `real` to the exact value, a tie going to the even one,
   however large the parts are, and an infinity of the value's sign beyond the greatest finite `real`.
   A value too small for a normal `real` is rounded twice and may be one unit in the last place off.
+
+## Complex
+
+`Complex[T]`, a class of the `avin.math` module (`import avin.math.Complex`), is a complex number
+`re + im i` whose two parts are any number type, `T: Numeric`. `Complex[real]` is the usual
+floating-point complex number, `Complex[Rational]` the exact one, and `Complex[int]`, `Complex[long]`,
+any other width and `Complex[BigInt]` are the Gaussian integers. It is immutable, compared and hashed
+by its parts, and what it can do follows from its `T`, each capability under the narrowest bound
+that gives it:
+
+```text run
+import avin.math.Complex
+import avin.math.Rational
+
+main()
+  val z = Complex(3, 4)
+  println(z * z.conj) // 25+0i
+  println(z.norm) // 25
+  println(Complex(27, 23).divMod(Complex(8, 1))) // (4+2i, -3+3i)
+  println(Complex(4, 2).gcd(Complex(6, 0))) // 2+0i
+  val q = Complex(Rational(1, 2), Rational(1, 3))
+  println(q / Complex(Rational(0), Rational(1))) // 1/3-1/2i
+  val w = Complex(-4.0, 0.0)
+  println(w.sqrt) // 0+2i
+  println(Complex(-4.0, -0.0).sqrt) // 0-2i
+  println(Complex(1.0, 1.0).abs) // 1.4142135623730951
+  println(Complex.i[real]().pow(Complex.i[real]())) // 0.20787957635076193+0i
+  val n: Complex[int] = 5
+  println(n * 2 + Complex.i[int]()) // 10+1i
+```
+
+```text output
+25+0i
+25
+(4+2i, -3+3i)
+2+0i
+1/3-1/2i
+0+2i
+0-2i
+1.4142135623730951
+0.20787957635076193+0i
+10+1i
+```
+
+- **Every number type.** `Complex(re, im)`, `Complex(re)` with a zero imaginary part, and the
+  imaginary unit `Complex.i[T]()`. `+`, `-`, `*` and unary `-` through `Add`, `Sub`, `Mul` and `Neg`,
+  with `Complex[T].zero()` and `Complex[T].one()`, so `sum`, `product` and code generic over those
+  traits take it. `conj`, `norm` (`re * re + im * im`, in `T`), `isZero`, `isReal`, `scale(k)` (each
+  part times a `T`) and `pow(n)` for a whole `n` at least zero, `z.pow(0)` being one; a negative `n`
+  traps with `negative exponent`. The arithmetic is `T`'s: over a fixed-width integer a part past the
+  width's bounds traps, as that width's own arithmetic does.
+- **Literals.** An integer literal is a `Complex` where one with integer, `real`, `BigInt`,
+  `Rational` or `BigDecimal` parts is expected, `val z: Complex[int] = 5`, and an integer meets one
+  under an operator or a comparison on either side (`FromInteger`): `z * 2`, `1 - z`, `z == 0`. An
+  integer that does not fit a fixed width traps where it meets the `Complex`.
+- **The ring structure.** Every `Complex[T]` is a `CommutativeRing`
+  ([algebraic structures](/spec/generics/#algebraic-structures)); over a `T` that is a `EuclideanRing` it is a
+  `EuclideanRing`, and over a `T` that is a `Field` it is a `Field`, so code generic over those traits
+  takes it.
+- **The Gaussian integers**, `T: EuclideanRing`: an integer of any width or `BigInt`. `a div b`
+  (`Quotient`) is the Euclidean quotient: `a * conj(b) / norm(b)` rounded part by part to the nearest
+  whole number, a tie going down, so at a tie it agrees with an integer's `div`
+  (`Complex(-7, 0) div Complex(2, 0)` is `-4+0i`, as `-7 div 2` is `-4`) and elsewhere it is the
+  nearest rather than the floor (`Complex(-4, 0) div Complex(3, 0)` is `-1+0i`). `a mod b` (`Mod`) is the remainder
+  `r = a - (a div b) * b`, so `a == (a div b) * b + a mod b` and `r.norm` is at most half of
+  `b.norm`; `a.divMod(b)` gives both. A zero divisor traps, with `division by zero` from `div` and
+  `divMod` and `modulo by zero` from `mod`, as an integer's do. `gcd` is a greatest common divisor by
+  Euclid's algorithm, given as its associate with a positive real part and a non-negative imaginary
+  part (`gcd(0, 0)` is `0`); `normalized` is that associate of any value and `euclideanNorm` is
+  `norm` as a `BigInt`; `isUnit` is whether the norm is one (`1`, `-1`, `i`, `-i`); `a.divides(b)` is
+  whether `b` is a multiple of `a`, zero dividing only zero, and `b.isMultipleOf(a)` is the same
+  question asked the other way.
+- **Exact division**, `T: Field` (`real` and `Rational`): `/` (`Div`) and `reciprocal`, by Smith's method,
+  which divides by the larger part of the divisor first, so no intermediate product overflows or
+  underflows where the quotient does not, and which is exact over `Rational`. A zero divisor divides
+  each part by zero: over `Rational` that traps with `division by zero`, over `real` it gives
+  infinities and NaNs, `(1+1i) / 0` being `inf+infi`.
+- **The elementary functions**, `T: Float` ([`Float`](/spec/system-library/#float)): `abs` (the
+  magnitude, by `hypot`), `arg` (in `[-pi, pi]`), `toPolar`, `Complex.fromPolar(r, theta)`, `exp`,
+  `log`, `sqrt`, `pow(w)` with a complex exponent and `pow(x)` with a real one, `sin`, `cos`, `tan`,
+  `sinh`, `cosh` and `tanh`. Each is on its principal branch; `log`, `sqrt` and `pow` are cut along
+  the negative real axis, and the sign of a zero imaginary part chooses the side:
+  `Complex(-1.0, 0.0).log` is `0+pi i` and `Complex(-1.0, -0.0).log` is `0-pi i`. At the infinities,
+  the NaNs and the signed zeros each gives the values of the IEEE 754 annex for complex arithmetic in
+  its current revision (`tanh(0 + inf i)` is `0+NaNi`), the signs it leaves open chosen as written in
+  the library: `exp(-inf + inf i)` is `0+0i`. `pow` computes `exp(w * log(z))`, except that a zero
+  exponent gives one (`0.pow(0)` included), zero raised to a power with a positive real part gives
+  zero, and a positive real value raised to a real power is that part's `pow`, so `Complex(4.0,
+  0.0).pow(0.5)` is exactly `2+0i`. Two results are not those of the annex: a quotient whose two
+  parts both come out NaN is not recovered to an infinity or a zero, so `(1+1i) / (inf+inf i)` is
+  NaN rather than zero; and `exp` and the hyperbolic functions overflow where `exp(re)` does, even
+  where a part of the result would be finite.
+- **Text.** A value displays as its real part, then its imaginary part with its sign, then `i`:
+  `3+4i`, `3-4i`, `0+1i`, `1.5-0i`, `NaN+infi`, `1/2-2/3i`, each part as its type writes it; a
+  width and alignment apply to the whole text. The `Debug` form is the same.
+
+## Quaternion
+
+`Quaternion[T]`, a class of the `avin.math` module (`import avin.math.Quaternion`), is a quaternion
+`w + x i + y j + z k` whose four parts are any number type, `T: Numeric`, with `i * i == j * j == k *
+k == i * j * k == -1`. `w` is the scalar part and `x`, `y`, `z` the vector part. `Quaternion[real]` is
+the floating-point quaternion that describes rotations in space, and `Quaternion[Rational]` the exact
+one. It is immutable, compared and hashed by its parts, and its multiplication does not commute:
+`i * j` is `k` but `j * i` is `-k`. What it can do follows from its `T`, each capability under the
+narrowest bound that gives it:
+
+```text run
+import avin.math.{Quaternion, Rational}
+
+main()
+  val i = Quaternion.i[int]()
+  val j = Quaternion.j[int]()
+  println(i * j) // 0+0i+0j+1k
+  println(j * i) // 0+0i+0j-1k
+  val q = Quaternion(1, 2, 3, 4)
+  println(q * q.conj) // 30+0i+0j+0k
+  val a = Quaternion(Rational(1), Rational(2), Rational(3), Rational(4))
+  val b = Quaternion(Rational(2), Rational(-1), Rational(0), Rational(3))
+  println(a / b) // 6/7-2/7i+8/7j+1/7k
+  println(a / b * b == a) // true
+  println(b * (a / b) == a) // false
+  println(Quaternion(-4.0).sqrt) // 0+2i+0j+0k
+  val turn = Quaternion.fromAxisAngle((0.0, 0.0, 1.0), real.pi() / 2.0)
+  println(turn.rotate((1.0, 0.0, 0.0)))
+  val half = Quaternion.fromAxisAngle((0.0, 0.0, 1.0), real.pi())
+  println(Quaternion(1.0).slerp(half, 0.5))
+  val n: Quaternion[int] = 5
+  println(n * 2 + Quaternion.k[int]()) // 10+0i+0j+1k
+```
+
+```text output
+0+0i+0j+1k
+0+0i+0j-1k
+30+0i+0j+0k
+6/7-2/7i+8/7j+1/7k
+true
+false
+0+2i+0j+0k
+(2.220446049250313e-16, 1, 0)
+0.7071067811865475+0i+0j+0.7071067811865475k
+10+0i+0j+1k
+```
+
+- **Every number type.** `Quaternion(w, x, y, z)`, `Quaternion(w)` with a zero vector part, and the
+  units `Quaternion.i[T]()`, `j[T]()` and `k[T]()`. `+`, `-`, `*` (the Hamilton product) and unary
+  `-` through `Add`, `Sub`, `Mul` and `Neg`, with `Quaternion[T].zero()` and `Quaternion[T].one()`.
+  `conj` (`w - x i - y j - z k`), `norm` (`w * w + x * x + y * y + z * z`, in `T`, the square of the
+  magnitude, with `q * q.conj == q.conj * q == q.norm` and the norm of a product the product of the
+  norms), `dot` (the sum of the products of the parts), `scalar` (`w`), `vector` (the tuple `(x, y,
+  z)`), `isZero`, `isReal` (whether the vector part is zero), `scale(k)` and `pow(n)` for a whole `n`
+  at least zero; a negative `n` traps with `negative exponent`. The arithmetic is `T`'s, trapping
+  where a fixed width's would.
+- **Literals.** An integer literal is a `Quaternion` where one with integer, `real`, `BigInt`,
+  `Rational` or `BigDecimal` parts is expected, and an integer meets one under an operator or a
+  comparison on either side (`FromInteger`), as with `Complex`.
+- **The ring structure.** Every `Quaternion[T]` is a `Ring`, and over a `T` that is a `Field` a
+  `DivisionRing` ([algebraic structures](/spec/generics/#algebraic-structures)). It is no
+  `CommutativeRing`, so no `Field`, and it has no Euclidean division: no `div` or `mod`, at any `T`.
+- **Division**, `T: Field` (`real` and `Rational`): `reciprocal` is `conj / norm`, the inverse on
+  both sides, and `/` (`Div`) divides on the right, `a / b == a * b.reciprocal`, so `(a / b) * b ==
+  a`; the left quotient, with `b * (b.reciprocal * a) == a`, is written `b.reciprocal * a`. The
+  parts are scaled by the largest of them first, so the norm does not overflow or underflow where
+  the reciprocal would not. A zero divisor divides each part of the dividend by zero: over
+  `Rational` that traps with `division by zero`, over `real` it gives infinities and NaNs, and the
+  reciprocal of zero is `inf+NaNi+NaNj+NaNk` there, as `1 / 0` is.
+- **Floating-point parts**, `T: Float`: `abs` (the magnitude, by `hypot`), `normalize` (the value
+  over its magnitude; zero gives NaNs), `exp`, `log`, `sqrt` and `pow(p)` with a real exponent.
+  Each is the complex function of the same name taken in the plane of the value's axis: with `r` the
+  length of the vector part and `u` its direction, `f(w + r u)` is `a + b u` where
+  `Complex(w, r).f` is `a + bi`. So a value whose `y` and `z` are zero gets exactly `Complex`'s
+  result in `w` and `x`, its principal branch and its special values included, and a real value takes
+  `i` as its axis, the signs of its zero parts kept: `Quaternion(-4.0, -0.0, 0.0, 0.0).sqrt` is
+  `0-2i+0j+0k`. An infinite vector part points along its infinite parts, and a part off the axis
+  stays a zero even where the result along the axis is infinite or NaN: `Quaternion(1.0, 0.0, inf,
+  0.0).sqrt` is `inf+0i+infj+0k`. A NaN part makes the whole vector part NaN.
+- **Rotations**, `T: Float`. `Quaternion.fromAxisAngle(axis, angle)` is the unit quaternion of the
+  rotation by `angle` radians about the tuple `axis`, counterclockwise looking down the axis towards
+  the origin, the axis scaled to length one first (a zero axis gives a NaN vector part).
+  `q.rotate(v)` turns the tuple `v` by `q v q.reciprocal`, so any value but zero rotates as its
+  normalized value does, and `(p * q).rotate(v) == p.rotate(q.rotate(v))` within rounding.
+  `a.slerp(b, t)` is the spherical linear interpolation, the rotation `t` of the way along the
+  shorter arc from `a` to `b` at constant angular speed: both are normalized first, `b` is negated
+  where `-b` is the nearer (it is the same rotation), `t == 0.0` gives `a.normalize` exactly, and a
+  `t` outside `[0, 1]` goes on along the same arc.
+- **Text.** A value displays as its scalar part, then each vector part with its sign and its unit:
+  `1+2i+3j+4k`, `1-2i+3j-4k`, `NaN+infi-infj+0k`, each part as its type writes it; a width and
+  alignment apply to the whole text. The `Debug` form is the same.
 
 ## byte
 
@@ -735,7 +930,7 @@ body, when that line closes a bracket opened before the block
 ([continuation lines](/spec/operators-and-control-flow/#continuation-lines)).
 
 ```text
-divmod(a: int, b: int) -> (int, int) = a / b, a % b
+divmod(a: int, b: int) -> (int, int) = a / b, a rem b
 
 bounds(a: int, b: int) -> (int, int)
   if a > b then return b, a
@@ -1095,7 +1290,7 @@ it](/spec/operators-and-control-flow/#match-functions), written where a `Partial
 expected, makes one:
 
 ```text
-val half: PartialFunction[int, int] = match n if n % 2 == 0 -> n / 2
+val half: PartialFunction[int, int] = match n if n rem 2 == 0 -> n / 2
 half.isDefinedAt(3)           // false
 half.applyOrElse(3, n -> n)   // 3
 [2, 4].map(half)              // [1, 2]: a partial function passes where `int -> int` is expected

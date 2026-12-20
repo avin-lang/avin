@@ -8,10 +8,11 @@ module avin
 // `+`, `-`, `*` and unary `-` are exact: a sum has the larger scale of its operands and a product
 // their sum. `/` cannot always be: `1 / 3` never ends. It gives the quotient to 34 significant digits,
 // rounded half to even, and an exact quotient within that many digits exactly, with no zeros after
-// it beyond the dividend's scale less the divisor's. `div(o, scale = n, rounding = r)` gives the
-// quotient at `n` places, `divSignificant(o, n)` to `n` significant digits, and `exactDiv(o)` the
-// exact quotient, or None when it never ends. `%` is the remainder left by the quotient cut to a
-// whole number, with the dividend's sign, and `divRem(o)` gives both from one division.
+// it beyond the dividend's scale less the divisor's. `divide(o, scale = n, rounding = r)` gives
+// the quotient at `n` places, `divSignificant(o, n)` to `n` significant digits, and `exactDiv(o)` the
+// exact quotient, or None when it never ends. `rem` is the remainder left by the quotient cut to a
+// whole number, with the dividend's sign, `mod` the remainder of the quotient rounded down, with the
+// divisor's sign, and `divRem(o)` gives the quotient cut to a whole number and `rem` from one division.
 //
 // Two numbers are equal, ordered and hashed by value, whatever their scales: `2.0 == 2.00`, and both
 // are one key of a map. `scale` reads the scale and `stripTrailingZeros` drops the zeros a scale adds.
@@ -67,7 +68,7 @@ class BigDecimal(val unscaled: BigInt, val scale: int)
     var s = scale
     while s > 0
       val (q, r) = u.divRem(10)
-      if !r.isZero then break
+      if not r.isZero then break
       u = q
       s -= 1
     if s == scale then self else BigDecimal(u, s)
@@ -93,15 +94,15 @@ class BigDecimal(val unscaled: BigInt, val scale: int)
     val (q, r) = unscaled.divRem(divisor)
     var v = roundedQuotient(q, r, divisor, unscaled.sign < 0, rounding)
     // A carry, as `9.99` to `10.0`, makes one digit more, a zero, which a place after the point drops.
-    if places > 0 && digitCount(v) > digits
+    if places > 0 and digitCount(v) > digits
       v = v / 10
       places -= 1
     atScale(v, places)
 
-  // The quotient at scale `scale`, its other digits rounded by `rounding`: `BigDecimal(1).div(3,
+  // The quotient at scale `scale`, its other digits rounded by `rounding`: `BigDecimal(1).divide(3,
   // scale = 4)` is `0.3333`. A negative scale rounds to a multiple of 10 to its magnitude. A zero
   // divisor traps.
-  div(other: BigDecimal, scale: int, rounding: Rounding = HalfEven) -> BigDecimal
+  divide(other: BigDecimal, scale: int, rounding: Rounding = HalfEven) -> BigDecimal
     val (q, r, divisor) = quotientAt(self, other, scale)
     atScale(roundedQuotient(q, r, divisor, unscaled.sign != other.unscaled.sign, rounding), scale)
 
@@ -127,7 +128,7 @@ class BigDecimal(val unscaled: BigInt, val scale: int)
       places -= 1
     while places > preferred
       val (shorter, last) = v.divRem(10)
-      if !last.isZero then break
+      if not last.isZero then break
       v = shorter
       places -= 1
     atScale(v, places)
@@ -144,11 +145,11 @@ class BigDecimal(val unscaled: BigInt, val scale: int)
     val g = unscaled.gcd(other.unscaled)
     var d = (other.unscaled / g).abs
     var twos = 0
-    while (d % 2).isZero
+    while (d rem 2).isZero
       d = d / 2
       twos += 1
     var fives = 0
-    while (d % 5).isZero
+    while (d rem 5).isZero
       d = d / 5
       fives += 1
     if d != 1 then return None
@@ -193,6 +194,15 @@ impl Numeric for BigDecimal
     Some(x) -> x
     None -> if unscaled.sign < 0 then real.NegativeInfinity else real.PositiveInfinity
 
+// Decimals are a commutative ring, exactly: `+`, `-` and `*` never round, and equality is by value
+// whatever the scales. They are no field, for `/` rounds a quotient that never ends, so
+// `(1 / 3) * 3` is not `1`.
+impl Semiring for BigDecimal
+
+impl Ring for BigDecimal
+
+impl CommutativeRing for BigDecimal
+
 // A sum is exact, at the larger scale of the two.
 impl Add for BigDecimal
   add(other: BigDecimal) -> BigDecimal
@@ -219,12 +229,19 @@ impl Mul for BigDecimal
 impl Div for BigDecimal
   divide(other: BigDecimal) -> BigDecimal = divSignificant(other, 34)
 
-// `%` is what is left once the quotient cut to a whole number is taken away, with the dividend's sign,
-// at the larger scale; a zero divisor traps.
+// `rem` is what is left once the quotient cut to a whole number is taken away, with the dividend's
+// sign, at the larger scale; a zero divisor traps.
 impl Rem for BigDecimal
   remainder(other: BigDecimal) -> BigDecimal
     val s = if scale > other.scale then scale else other.scale
-    BigDecimal(aligned(self, s) % aligned(other, s), s)
+    BigDecimal(aligned(self, s) rem aligned(other, s), s)
+
+// `mod` is what is left once the quotient rounded down is taken away, with the divisor's sign, at the
+// larger scale; a zero divisor traps.
+impl Mod for BigDecimal
+  modulo(other: BigDecimal) -> BigDecimal
+    val r = self rem other
+    if (r < 0 and other > 0) or (r > 0 and other < 0) then r + other else r
 
 impl Neg for BigDecimal
   negate() -> BigDecimal = if unscaled.isZero then self else BigDecimal(-unscaled, scale)
@@ -302,14 +319,14 @@ object BigDecimal
   // `BigDecimal.fromRealExact(0.1)` is `0.1000000000000000055511151231257827021181583404541015625`.
   // NaN and the infinities trap.
   fromRealExact(x: real) -> BigDecimal
-    if !x.isFinite then fail(s"fromRealExact: $x is not a finite number")
+    if not x.isFinite then fail(s"fromRealExact: $x is not a finite number")
     BigDecimal(formatReal(x, 'f', 0, 0, 1074)).stripTrailingZeros
 
   // The shortest decimal that reads back as `x`, at the least scale that holds it, as `x` prints:
   // `BigDecimal.fromRealShortest(0.1)` is `0.1` and `fromRealShortest(2.0)` is `2`. NaN and the
   // infinities trap.
   fromRealShortest(x: real) -> BigDecimal
-    if !x.isFinite then fail(s"fromRealShortest: $x is not a finite number")
+    if not x.isFinite then fail(s"fromRealShortest: $x is not a finite number")
     BigDecimal(renderReal(x)).stripTrailingZeros
 
 // 10 to the power `n`, `n` not negative.
@@ -365,19 +382,19 @@ private roundedQuotient(
     rounding: Rounding,
 ) -> BigInt
   if r.isZero then return q
-  if !roundsAway(rounding, negative, (r.abs * 2).compare(divisor), !(q % 2).isZero) then return q
+  if not roundsAway(rounding, negative, (r.abs * 2).compare(divisor), not (q rem 2).isZero) then return q
   if negative then q - 1 else q + 1
 
 // Whether a quotient cut toward zero, with something left over, moves one away from zero: `half` is
 // `-1`, `0` or `1` by whether what is left is less than, exactly or more than half a unit, and `odd`
 // whether the cut quotient's last digit is odd.
 private roundsAway(rounding: Rounding, negative: bool, half: int, odd: bool) -> bool
-roundsAway(HalfEven, _, half, odd) = half > 0 || half == 0 && odd
+roundsAway(HalfEven, _, half, odd) = half > 0 or half == 0 and odd
 roundsAway(HalfUp, _, half, _) = half >= 0
 roundsAway(HalfDown, _, half, _) = half > 0
 roundsAway(Up, _, _, _) = true
 roundsAway(Down, _, _, _) = false
-roundsAway(Ceiling, negative, _, _) = !negative
+roundsAway(Ceiling, negative, _, _) = not negative
 roundsAway(Floor, negative, _, _) = negative
 
 // The plain digits of `u` at scale `s`: a `-` when negative, the whole part, at least `0`, and the
@@ -395,7 +412,7 @@ private plainText(u: BigInt, s: int) -> string
 private fixedText(x: BigDecimal, spec: FormatSpec) -> string
   val v = if spec.precision >= 0 then x.round(spec.precision) else x
   var body = plainText(v.unscaled.abs, v.scale)
-  if spec.alternate && v.scale == 0 then body = body + "."
+  if spec.alternate and v.scale == 0 then body = body + "."
   if spec.grouping then body = groupedLead(body)
   val sign = if v.sign < 0 then "-" elif spec.plus then "+" elif spec.space then " " else ""
   zeroFilled(sign, body, spec)
@@ -407,33 +424,33 @@ private decimalParsed(text: string) -> Option[BigDecimal]
   var negative = false
   if n > 0
     val first = char(int(text.byteAt(0)))
-    if first == '-' || first == '+'
+    if first == '-' or first == '+'
       negative = first == '-'
       i = 1
   val digits = StringWriter()
   if negative then digits.writeChar('-')
   var count = 0
   var fraction = 0
-  while i < n && '0' <= text.byteAt(i) <= '9'
+  while i < n and '0' <= text.byteAt(i) <= '9'
     digits.writeChar(char(int(text.byteAt(i))))
     count += 1
     i += 1
-  if i < n && char(int(text.byteAt(i))) == '.'
+  if i < n and char(int(text.byteAt(i))) == '.'
     i += 1
-    while i < n && '0' <= text.byteAt(i) <= '9'
+    while i < n and '0' <= text.byteAt(i) <= '9'
       digits.writeChar(char(int(text.byteAt(i))))
       fraction += 1
       i += 1
   if count + fraction == 0 then return None
   var exponent: long = 0
-  if i < n && (char(int(text.byteAt(i))) == 'e' || char(int(text.byteAt(i))) == 'E')
+  if i < n and (char(int(text.byteAt(i))) == 'e' or char(int(text.byteAt(i))) == 'E')
     i += 1
     var below = false
-    if i < n && (char(int(text.byteAt(i))) == '-' || char(int(text.byteAt(i))) == '+')
+    if i < n and (char(int(text.byteAt(i))) == '-' or char(int(text.byteAt(i))) == '+')
       below = char(int(text.byteAt(i))) == '-'
       i += 1
     val start = i
-    while i < n && '0' <= text.byteAt(i) <= '9'
+    while i < n and '0' <= text.byteAt(i) <= '9'
       // An exponent past any `int` scale is no number, and stops growing here.
       if exponent < 10000000000 then exponent = exponent * 10 + long(
         int(char(int(text.byteAt(i)))) - int('0')
@@ -443,5 +460,5 @@ private decimalParsed(text: string) -> Option[BigDecimal]
     if below then exponent = -exponent
   if i != n then return None
   val s = long(fraction) - exponent
-  if !(-2147483647 <= s <= 2147483647) then return None
+  if not (-2147483647 <= s <= 2147483647) then return None
   Some(atScale(BigInt(digits.text), int(s)))

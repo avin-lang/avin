@@ -14,7 +14,9 @@ Avin has Sysl's operator set and precedence. Operators are trait methods (`+` is
 
 | Operator | Trait | Method |
 | --- | --- | --- |
-| `+` `-` `*` `/` `%` | `Add` `Sub` `Mul` `Div` `Rem` | `add` `subtract` `multiply` `divide` `remainder` |
+| `+` `-` `*` `/` | `Add` `Sub` `Mul` `Div` | `add` `subtract` `multiply` `divide` |
+| `rem` `mod` | `Rem` `Mod` | `remainder` `modulo` |
+| `div` | `Quotient` | `quotient` |
 | unary `-` | `Neg` | `negate` |
 | `==` `!=` | `Eq` | `equals`, and its negation |
 | `<` `<=` `>` `>=` | `Ord` | `less` `lessOrEqual` `greater` `greaterOrEqual` |
@@ -53,12 +55,12 @@ impl Add for Point
 
 | Family | Operators |
 | --- | --- |
-| Arithmetic | unary `+` `-`; `+` `-` `*` `/` `%` |
+| Arithmetic | unary `+` `-`; `+` `-` `*` `/`; the words `rem`, `mod` and `div` |
 | Explicit wrapping | `+%` `-%` `*%` |
 | Explicit saturation | `+\|` `-\|` `*\|` |
 | Bitwise | `~` `&` `^` `\|` |
 | Shifts | `<<` `>>` `>>>` (shifts bind like multiplication) |
-| Logical | `!`, short-circuit `&&` `\|\|` |
+| Logical | the words `not`, and short-circuit `and` `or` |
 | Comparison | `==` `!=` `<` `<=` `>` `>=`, chained |
 | Identity | `===` `!==` (one side a reference type; see [identity](/spec/equality-and-memory/#identity)) |
 | Range | `..` `..<` |
@@ -74,6 +76,33 @@ An operator is the longest run of the characters `+ - * / % < > = ! & | ^ ~ : ? 
 operator written directly after another operator needs a space: `a = -1`, `x * -y`. A run stops
 before `//`, which begins a comment. The range operators `..` and `..<` are spelled with dots, which
 are not operator characters.
+
+The logical and remainder operators are words, and keywords: `and`, `or`, `not`, `rem`, `mod` and
+`div` name no function, parameter or local. `rem` is the remainder of the quotient cut toward zero,
+taking the dividend's sign; `mod` is the remainder of the quotient rounded down, taking the
+divisor's sign; `div` is that rounded-down quotient, so `a == (a div b) * b + a mod b`:
+
+| | `7`, `3` | `-7`, `3` | `7`, `-3` | `-7`, `-3` |
+| --- | --- | --- | --- | --- |
+| `/` | `2` | `-2` | `-2` | `2` |
+| `rem` | `1` | `-1` | `1` | `-1` |
+| `div` | `2` | `-3` | `-3` | `2` |
+| `mod` | `1` | `2` | `-2` | `-1` |
+
+On the integers a zero divisor traps under all four (`division by zero`, `remainder by zero`,
+`modulo by zero`), and `div`, like `/`, traps for the least value by -1, whose quotient does not
+fit; `rem` and `mod` of the least value by -1 are `0`. On `real`, `rem` is the IEEE remainder of the
+truncated quotient and `mod` moves it by one divisor where the signs differ, a NaN staying NaN;
+`div` is not defined on `real` or `BigDecimal`, whose `/` is exact or nearly so. `div` is the
+`Quotient` trait's, named for the operation rather than for one rounding, so a type with a division
+with remainder of its own, the Gaussian integers or polynomials, implements it too. `rem`, `mod`
+and `div` bind as `*` does. `not` takes everything that binds more tightly than `and`, the
+comparisons and `is` among it, so `not a == b` is `not (a == b)` and `not a and b` is
+`(not a) and b`. There is no compound `rem=` or `mod=`: write `x = x rem y`.
+
+Every integer type and `BigInt` also answers divisibility without trapping: `a.divides(b)` is
+whether `b rem a == 0`, with `0.divides(0)` true and `0.divides(n)` false otherwise;
+`a.isMultipleOf(b)` is `b.divides(a)`; `a.isEven` and `a.isOdd` ask about two.
 
 Bitwise operators bind more tightly than comparisons: `x & mask == 0` tests the masked value.
 Within the bitwise family, `&` binds tightest, then `^`, then `|`. Shifts bind at the multiplicative
@@ -109,10 +138,10 @@ parentheses: `a max b` is `a.max(b)`, and `xs zip ys` is `xs.zip(ys)`. The calle
 the method's author does not mark it. `a m (b, c)` passes the tuple `(b, c)` as the one argument.
 
 An infix call by a word groups to the left and binds more loosely than the arithmetic, bitwise,
-shift, cons and range operators, and more tightly than comparisons, `is`, `&&` and `||` (a method
-named by a symbol binds by [its first character](#methods-named-by-symbols)): `a max b + 1` is
-`a max (b + 1)`, `a max b max c` is `(a max b) max c`, and `xs contains x && ok` is
-`(xs contains x) && ok`. There is no postfix form: `xs size` is an error, written `xs.size`.
+shift, cons and range operators, and more tightly than comparisons, `is`, `not`, `and` and `or` (a
+method named by a symbol binds by [its first character](#methods-named-by-symbols)): `a max b + 1`
+is `a max (b + 1)`, `a max b max c` is `(a max b) max c`, and `xs contains x and ok` is
+`(xs contains x) and ok`. There is no postfix form: `xs size` is an error, written `xs.size`.
 
 An infix call stays on one line. A line that ends with the method's name continues it: the argument
 is the indented block on the lines that follow.
@@ -155,9 +184,12 @@ class Bag(val items: Vector[int])
 `a ++ b` is `a.++(b)`, and `a.++(b)` may be written as such. A function outside a type cannot be
 named by a symbol. Some of the language's own operators are not method names: declaring a method
 named `==` is an error that says to implement `Eq`. The reserved spellings are the wrapping and
-saturating `+%` `-%` `*%` `+|` `-|` `*|`, `&&` `||`, `==` `!=` `===` `!==`, `::`, `=` `:=`
+saturating `+%` `-%` `*%` `+|` `-|` `*|`, `==` `!=` `===` `!==`, `::`, `=` `:=`
 `:` `?` `->` `=>`, the [pipe](#the-pipe) `|>`, and each yielding compound form such as `+:=` and `<<:=`. Every other run is
-free, `++`, `--` and the plain compound spellings `+=` and `-=` among them.
+free, `++`, `--` and the plain compound spellings `+=` and `-=` among them, and so are `&&`, `||`,
+`%` and `!`, which the language's logical and remainder operators, being words, leave to programs:
+`&&` binds at `&`'s level, `||` at `|`'s, `%` at `*`'s and `!` among the comparisons, and none of them
+has a prefix form.
 
 `&`, `^`, `|`, `~` between two operands, and the shifts `<<`, `>>` and `>>>`, are free too, on every type
 but the integers and bytes, whose bitwise and shift operators are the machine's: a method of one of
@@ -179,7 +211,7 @@ val rw = Flags(1) | Flags(2)
 
 #### Operator methods
 
-The arithmetic operators `+` `-` `*` `/` `%` and the orderings `<` `<=` `>` `>=` are free method
+The arithmetic operators `+` `-` `*` `/`, the words `rem` `mod` `div`, and the orderings `<` `<=` `>` `>=` are free method
 names on a data type, a class or a trait, and on a [distinct type](/spec/contracts/#distinct-types)
 for an operand its built-in arithmetic and ordering do not take, with any operand and result types, and overloaded by the
 operand's type like any method. `a + b` calls `a`'s method `+` where `a`'s type, or a type
@@ -205,36 +237,37 @@ val scaled = v * 2.0
 val flipped = -v
 ```
 
-A prefix `-a` calls a method `-` taking no argument, and so do the other prefix operators: `!a` calls
-a method `!`, `~a` a method `~` and `+a` a method `+`, each taking no argument and yielding whatever
-it is declared to, at the prefix level, so `!a.b` is `!(a.b)` and `~a + b` is `(~a) + b`. A method
-`!` takes no argument at all, since `!` has no binary form; `~` and `+` may also be overloaded with
-one argument for `a ~ b` and `a + b`, which a prefix operator never calls. A query builder's `!cond`
-builds the negated condition and a bit set's `~bits` its complement:
+A prefix `-a` calls a method `-` taking no argument, and so do the other prefix operators: `not a`
+calls a method `not`, `~a` a method `~` and `+a` a method `+`, each taking no argument and yielding
+whatever it is declared to. `~` and `+` are at the prefix level, so `~a + b` is `(~a) + b`; `not` is
+at its own, so `not a == b` calls `not` on `a == b`. A method `not` takes no argument at all, since
+`not` has no binary form, and is reached by its word or by a dot, `c.not()`; `~` and `+` may also be
+overloaded with one argument for `a ~ b` and `a + b`, which a prefix operator never calls. A query
+builder's `not cond` builds the negated condition and a bit set's `~bits` its complement:
 
 ```text
 data Cond(sql: string)
 
 impl Cond
-  !() -> Cond = Cond(s"NOT ($sql)")
+  not() -> Cond = Cond(s"NOT ($sql)")
 
 class Bits(val word: int)
   ~() -> Bits = Bits(~word & 255)
   +() -> int = word
 
 trait Flip
-  !() -> Self
+  not() -> Self
 
-twice[T: Flip](x: T) -> T = ! !x
+twice[T: Flip](x: T) -> T = not not x
 ```
 
 A trait may declare them, so a type parameter bounded by it has them, and a value of the trait
-dispatches on its class. Two prefix operators written together are one name, so nested ones are
-written apart: `! !x`, `- ~x`. In an `if`, a `while` or an operand of `&&` and `||`, `!a` is a
-condition only where it is a `bool`: `if !stack` reads where the method `!` yields `bool`, and is an
-error where it yields a `Cond`. A prefix `!`, `~` or `+` on a type with no method of its name keeps
-its own meaning, so it is an error on a data type or a class: `!` needs a `bool`, `~` an integer or a
-byte, and `+` a number. No core trait stands behind them, as `Neg` stands behind `-`. A distinct
+dispatches on its class. Two symbol prefix operators written together are one name, so nested ones
+are written apart: `- ~x`; `not not x` is two words. In an `if`, a `while` or an operand of `and` and
+`or`, `not a` is a condition only where it is a `bool`: `if not stack` reads where the method `not`
+yields `bool`, and is an error where it yields a `Cond`. A prefix `not`, `~` or `+` on a type with no
+method of its name keeps its own meaning, so it is an error on a data type or a class: `not` needs a
+`bool`, `~` an integer or a byte, and `+` a number. No core trait stands behind them, as `Neg` stands behind `-`. A distinct
 type has a prefix method only where its table has no prefix operator of the name: a distinct `string`
 may have a method `-`, a distinct `int` none, since `-a` is its base's.
 
@@ -250,8 +283,8 @@ the other compound forms assign through the method: `deadline += grace` is
 
 The built-in types keep their operators: a method of one of these names on `int`, `real`, `byte`,
 `char`, `string`, `bool` or a tuple, in an extension or a trait implementation, is an error, so `+`
-on two `int`s is always the machine's addition, and so is a method `!`, or `~` taking no argument,
-there: `!` on a `bool` is always its negation. `==` and `!=` stay `Eq`'s.
+on two `int`s is always the machine's addition, and so is a method `not`, or `~` taking no argument,
+there: `not` on a `bool` is always its negation. `==` and `!=` stay `Eq`'s.
 
 One exception puts a built-in value on an operator's left. An impl adding methods to `int`,
 `long`, `real`, `byte`, `char`, `string` or `bool`, in the type's module or as an extension, may add
@@ -291,19 +324,20 @@ single `#` is no operator. The levels, tightest first:
 
 | Level | Operators | Symbol methods whose name starts with |
 | --- | --- | --- |
-| Prefix | unary `-` `+` `!` `~` | |
+| Prefix | unary `-` `+` `~` | |
 | Other symbols | | `~` `?`, and any character no lower level takes: `~>`, `??`; and every name with a `~` in it: `<~`, `^~` |
-| Multiplicative | `*` `/` `%` `<<` `>>` `>>>` `*%` `*\|` | `*` `/` `%`, `<<` and `>>`: `*:`, `<<<`, `>>-` |
+| Multiplicative | `*` `/` `rem` `mod` `div` `<<` `>>` `>>>` `*%` `*\|` | `*` `/` `%`, `<<` and `>>`: `%`, `*:`, `<<<`, `>>-` |
 | Additive | `+` `-` `+%` `-%` `+\|` `-\|` | `+` `-`: `++`, `+:`, `--` |
-| Bitwise and | `&` | `&`: `&&&` |
+| Bitwise and | `&` | `&`: `&&`, `&&&` |
 | Bitwise exclusive or | `^` | `^`: `^^` |
-| Bitwise or | `\|`, the pipe `\|>` | `\|`: `\|?`, `\|+\|` |
+| Bitwise or | `\|`, the pipe `\|>` | `\|`: `\|\|`, `\|?`, `\|+\|` |
 | Cons | `::` | `:`: `:+`, `:::`, `#::` |
 | Range | `..` `..<` | |
 | Named calls | `a max b` | |
-| Comparison | `==` `!=` `<` `<=` `>` `>=` `===` `!==`, `is` | `<` `>` `=` `!`: `<=>`, `<>`, `!!` |
-| Logical and | `&&` | none; a method declared `@precedence("&&")` |
-| Logical or | `\|\|` | none; a method declared `@precedence("\|\|")` |
+| Comparison | `==` `!=` `<` `<=` `>` `>=` `===` `!==`, `is` | `<` `>` `=` `!`: `<=>`, `<>`, `!`, `!!` |
+| Logical not | prefix `not` | |
+| Logical and | `and` | none; a method declared `@precedence("and")` |
+| Logical or | `or` | none; a method declared `@precedence("or")` |
 | Assignment | `=` `:=` and compound forms | a name ending in `=` that is not a comparison: `+=`, `++=`, `\|=` |
 
 So `a ++ b + c` is `(a ++ b) + c`, `a ++ b * c` is `a ++ (b * c)`, `xs ++ ys :+ z` is
@@ -340,7 +374,7 @@ class Column(val name: string)
   >=(v: int) -> Cond = Cond(s"$name >= $v")
 
 class Rows(val sql: string)
-  @precedence("||")
+  @precedence("or")
   |?(c: Cond) -> Rows = Rows(s"$sql WHERE ${c.sql}")
 
 val p = a ~ b <|> c ~ d             // (a ~ b) <|> (c ~ d), where `<|>` would bind as `<` does
@@ -350,7 +384,7 @@ val adults = people |? age >= 18    // people |? (age >= 18)
 
 The level is one row of the table, named by any operator of it: `"~"` for the tightest symbol
 level, `"*"`, `"+"`, `"&"`, `"^"`, `"|"`, `"::"`, `"=="`, and the two only a declaration reaches,
-`"&&"` and `"||"`; `"-"`, `"<<"` or `"!="` name their rows as well. No level is added, so the table
+`"and"` and `"or"`; `"-"`, `"<<"` or `"!="` name their rows as well. No level is added, so the table
 stays the whole account of how an expression reads, and a declared call binds exactly as the
 operator its declaration names does. A range, an assignment or the named-call level is not one a
 method may take. `@groupsRight` keeps the receiver on the left, `a ^^ b ^^ c` being
@@ -404,7 +438,7 @@ endless(n: int) -> Chain = s"c$n" #:: endless(n + 1) // returns; each next() mak
 - A companion's `op:` with a strict second parameter is not called infix; it is an ordinary function
   of the object.
 
-There are no prefix or postfix symbol methods, beyond the [methods `-`, `!`, `~` and
+There are no prefix or postfix symbol methods, beyond the [methods `-`, `~` and
 `+`](#operator-methods) taking no argument that the prefix operators call. `++` and `--` keep their update meaning when no
 operand follows them on the line: `i++` and `++i` update `i`, and `xs ++ ys` calls `++`. An operand
 here is a name, a literal or an opening bracket on the same line, or an indented block on the next;
@@ -666,7 +700,7 @@ own method among the overloads, by its two operands, so `start < t <= limit` may
 `Instant < Instant` and then `Instant <= Duration`. A chain is allowed when every link yields
 `bool`; a link whose method yields anything else, as a query builder's `age < 30` yielding a
 condition, makes the chain an error that names the link, its method and the type it yields, and says
-to join the comparisons with `&&` or to parenthesize one. The same comparison alone yields whatever
+to join the comparisons with `and` or to parenthesize one. The same comparison alone yields whatever
 its method yields.
 
 ## Blocks
@@ -770,7 +804,7 @@ digits(n: int) -> string
     var s = ""
 
     do
-        s = s"${rest % 10}" + s
+        s = s"${rest rem 10}" + s
         rest /= 10
     while rest > 0
 
@@ -967,10 +1001,10 @@ does not. The matched value is passed to the trait's method, and its answer deci
 
 ```text
 object Twice: Extractor[int, int]
-  override unapply(n: int) -> Option[int] = if n % 2 == 0 then Some(n / 2) else None
+  override unapply(n: int) -> Option[int] = if n rem 2 == 0 then Some(n / 2) else None
 
 object Even: BoolExtractor[int]
-  override unapply(n: int) -> bool = n % 2 == 0
+  override unapply(n: int) -> bool = n rem 2 == 0
 
 describe(n: int) -> string = n match
   Twice(Twice(q)) -> s"four times $q"
@@ -1038,9 +1072,10 @@ this way tests its patterns and guards once each time it is called, lifted or gi
 `x is P` tests a value against any pattern a `match` arm takes and yields a `bool`; `x is not P` is
 its negation. `order.status is Shipped` asks only which variant it is, whatever fields `Shipped`
 has, and `x is int` which type it holds, since a built-in type's name is a
-[type pattern](#match) by itself. `not` is a keyword only there, directly after `is`, where it always negates: `x is
-not(y)` tests the pattern `(y)`. Everywhere else `not` is an ordinary name, so a function, method,
-parameter or local may be called `not` and `not(p)` calls it. The names `P` binds are in scope only
+[type pattern](#match) by itself. Directly after `is`, `not` always negates the test: `x is
+not(y)` tests the pattern `(y)`. Everywhere else it is the prefix [logical `not`](#operators), so
+`not(p)` negates `p`; like every reserved word, `not` names no value, type or parameter
+([reserved words](/spec/declarations/#names)). The names `P` binds are in scope only
 where the test is known to have matched:
 
 ```text
@@ -1057,17 +1092,18 @@ total(xs: List[int]) -> int
   sum
 ```
 
-- `if x is P` binds them in the `then` branch, `while x is P` in the body, and `a && b` in `b`.
+- `if x is P` binds them in the `then` branch, `while x is P` in the body, and `a and b` in `b`.
 - `x is not P` binds them where the test failed: the `else` of an `if`, the `else` of a `while`, and
-  the right operand of `||`.
-- `!` swaps the two: `!(x is P)` binds like `x is not P`.
-- A condition binds its operands' names where it holds, for `&&`, or where it fails, for `||`. Neither
-  side of `a is P(v) || b is Q(v)` holds wherever the whole does, so the `then` branch sees no `v`.
+  the right operand of `or`.
+- `not` swaps the two: `not (x is P)` binds like `x is not P`.
+- A condition binds its operands' names where it holds, for `and`, or where it fails, for `or`.
+  Neither side of `a is P(v) or b is Q(v)` holds wherever the whole does, so the `then` branch sees
+  no `v`.
 - After an `if` whose one branch never finishes (a `return`, `break`, `continue` or trap), the rest of
   the block sees the names bound for the other branch, as `w` and `h` above.
 
 Nowhere else: not in the other branch, not after an `if` both of whose branches finish, not in the
-test of `do … while`, and not after an `is` used as a value (`val big = o is Some(n) && n > 100`).
+test of `do … while`, and not after an `is` used as a value (`val big = o is Some(n) and n > 100`).
 Using a name outside its scope is an error that says so. A condition binds a name once; its names
 may shadow the enclosing block's, as an arm's may, except those the block keeps after an `if`.
 

@@ -139,7 +139,7 @@ six pairs. A character that is no numeral is worth nothing.
       val values = s.chars.map(worth).toVector
       var total = 0
       for (v, i) in values.zipWithIndex
-        if i + 1 < values.length && v < values(i + 1) then total -= v else total += v
+        if i + 1 < values.length and v < values(i + 1) then total -= v else total += v
       total
 
 ## Trying it

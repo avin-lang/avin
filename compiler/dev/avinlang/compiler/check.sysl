@@ -2832,6 +2832,8 @@ private could_add_impl(c: *Checker, here: string, bound: &Type, arg: &Type) -> O
     val b = *bound match
         Class(b, _, _) -> b
         _ -> return None
+    // `Integer` is closed: no module can make another type meet it.
+    if is_class_named(c, b, qualified(CoreModule, "Integer")) then return None
     var involved: Buf[string] = buf()
     involved.push(c.classes[b].module_name)
     collect_type_modules(c, bound, &involved)
@@ -6286,6 +6288,8 @@ private refuse_trait_clash(c: *Checker, at: Span, t: &Type, name: string, ms: Bu
         if !a.on_trait && !a.extension && !adds_to_function(a) && !adds_to_constructor(a) && added_args(c, t, a) is Some(_)
             for o in ms
                 if trait_method_of(c, o) is Some(_) then continue
+                // A method of an impl with bounds of its own that this receiver misses is not its.
+                if unmet_conformance(c, t, o) is Some(_) then continue
                 if same_params_seen(c, t, o, ms[i])
                     c.note(unit_of(c), at, s"`$name` is ambiguous on ${type_name(zonk(c, t))}: `${head_name(a.target)}` has it, and an impl adding to `${type_name(a.target)}` adds it with the same parameter types")
                     return true
@@ -7500,14 +7504,25 @@ private is_whole_self(t: &TypeExpr) -> bool = t.kind match
 /** Whether a distinct type of a number (`number`) or of another base keeps its base's conformance to
  * trait `t`. */
 private kept_by_distinct(c: *Checker, t: &Type, number: bool) -> bool
-    val k = *t match
-        Class(k, _, _) -> k
-        _ -> return true
+    *t match
+        Class(k, _, _) -> kept_trait_by_distinct(c, k, number)
+        _ -> true
+
+/** Whether a distinct type of a number (`number`) or of another base keeps its base's conformance to
+ * the trait `k`. The parents are read from the trait's declaration, as the distinct conformances are
+ * declared before any trait's parents are. */
+private kept_trait_by_distinct(c: *Checker, k: usize, number: bool) -> bool
     if c.classes[k].module_name != CoreModule then return true
     val name = c.classes[k].name
-    if name == "Mul" || name == "Div" || name == "Numeric" || name == "Integer" then return false
-    if number then return true
-    !(name == "Add" || name == "Sub" || name == "Rem" || name == "Neg" || name == "Semigroup" || name == "Monoid")
+    if name == "Mul" || name == "Div" || name == "Quotient" || name == "Numeric" || name == "Integer" then return false
+    if !number && (name == "Add" || name == "Sub" || name == "Rem" || name == "Mod" || name == "Neg" || name == "Semigroup" || name == "Monoid") then return false
+    // A trait requiring one left out is left out with it: `Semiring` and every structure above it
+    // require `Mul`, and `Group` requires `Monoid`.
+    for parent in c.classes[k].decl.parents
+        if parent_name(parent) is Some(n)
+            if c.class_types.get(resolve_name(c, c.classes[k].unit, n)) is Some(p)
+                if p != k && !kept_trait_by_distinct(c, p, number) then return false
+    true
 
 /** The trait `stated`, an instance of a trait, is of. */
 private stated_trait_id(stated: Option[&Type]) -> Option[usize] = stated match
@@ -8087,7 +8102,8 @@ private build_data_table(c: *Checker, id: usize, conformed: Buf[usize])
                     if signature_mismatch(c, self_type, own, m) is Some(text)
                         c.note(c.symbols[own].unit, c.symbols[own].decl.name_span, s"`${c.symbols[own].name}` implements `${c.symbols[m].name}`, $text")
                         continue
-                report_conformance(c, id, t, s"`$name_of` does not implement `$name` from `${c.classes[t].name}`; implement it in an impl of `${c.classes[t].name}`")
+                val place = if bringing_trait(c, id, t) is Some(k) && k != t then s"the impl of `${c.classes[k].name}` or in an impl of `${c.classes[t].name}`" else s"an impl of `${c.classes[t].name}`"
+                report_conformance(c, id, t, s"`$name_of` does not implement `$name` from `${c.classes[t].name}`; implement it in $place")
 
 // What fills the position of a trait's `val` `tm` in data type `id`'s table: a method that reads the
 // field of that name of the type's one variant, or else `tm` itself, which leaves it abstract. A
@@ -8105,6 +8121,18 @@ private data_supplied_field(c: *Checker, id: usize, tm: usize) -> usize
         if contains_name(d.variants[0].field_names, name)
             return field_getter(c, d.unit, d.module_name, d.name, d.decl.span, name, self_type, data_owner(id), d.decl.type_params, None)
     tm
+
+// The trait of the impl of data type `id` at which a problem with its conformance to trait `t` is
+// reported: `t` itself, or a trait requiring it.
+private bringing_trait(c: *Checker, id: usize, t: usize) -> Option[usize]
+    for i in 0..<c.impls.len()
+        val block = c.impls[i]
+        if *block.target is Data(d, _, _)
+            if d != id then continue
+            if block.trait_type is Some(tt)
+                if *tt is Class(k, _, _)
+                    if k == t || requires_trait(c, t, k, 0) then return Some(k)
+    None
 
 // A problem with data type `id`'s conformance to trait `t` is reported at the impl that brings the
 // trait in: the impl of `t` itself, or of a trait requiring it.
@@ -10050,11 +10078,20 @@ private resolve_bound(c: *Checker, unit: usize, t: &TypeExpr) -> &Type
 private bounds_at(c: *Checker, owner: usize, params: Buf[TypeParam], index: usize) -> Buf[&Type] = scope_bounds(conformances(c), owner, params, index)
 
 private scope_bounds(f: Conformances, owner: usize, params: Buf[TypeParam], index: usize) -> Buf[&Type]
+    var out = stated_scope_bounds(f, owner, params, index)
+    add_family_bounds(f, owner, params, index, &out)
+    out
+
+// The bounds of a type parameter as written or gained, without the traits `Integer` brings through
+// the integer family's impls: what a call is held to and a diagnostic names, as those traits follow
+// from `Integer`.
+private stated_scope_bounds(f: Conformances, owner: usize, params: Buf[TypeParam], index: usize) -> Buf[&Type]
     var out = declared_scope_bounds(f, owner, params, index)
     for g in f.gained
         if g.owner == owner && g.index == index then out.push(g.bound)
-    add_family_bounds(f, owner, params, index, &out)
     out
+
+private stated_bounds_at(c: *Checker, owner: usize, params: Buf[TypeParam], index: usize) -> Buf[&Type] = stated_scope_bounds(conformances(c), owner, params, index)
 
 // A type parameter bounded by `Integer` stands for an integer type, so it has every trait an impl for
 // the integer family implements, beside those `Integer` requires.
@@ -12227,7 +12264,7 @@ unmet_condition(f: Conformances, owner: usize, conditions: Buf[Buf[&Type]], args
 private find_core_traits(c: *Checker)
     var traits: Map[string, usize] = map()
     var methods: Map[string, usize] = map()
-    for name in ["Eq", "Hash", "Ord", "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Numeric", "Integer", "FromInteger", "FromDecimal", "Buildable", "Display", "Debug", "Sendable", "Boundary"]
+    for name in ["Eq", "Hash", "Ord", "Add", "Sub", "Mul", "Div", "Rem", "Mod", "Quotient", "Neg", "Numeric", "Integer", "FromInteger", "FromDecimal", "Buildable", "Display", "Debug", "Sendable", "Boundary"]
         if c.class_types.get(qualified(CoreModule, name)) is Some(k)
             if is_trait(c, k)
                 traits.put(name, k)
@@ -12492,7 +12529,7 @@ private hold_to_bounds_except(c: *Checker, unit: usize, at: Span, what: string, 
                     if constructor_refusal_for_trait(c, zonk(c, args[i]), k) is Some(why)
                         c.note(unit, at, s"`${type_name(zonk(c, args[i]))}` does not implement `${c.classes[k].name}`, the bound of `${params[i].name}` in $what$why")
             continue
-        for b in bounds_at(c, owner, params, i)
+        for b in stated_bounds_at(c, owner, params, i)
             val bound = substitute(b, owner, args)
             if sendable_trait_of(c, bound) is Some(k)
                 if contains_index(sent, i) then continue
@@ -19115,8 +19152,13 @@ private rendering_methods(c: *Checker, t: &Type, name: string) -> Buf[usize]
 // that the code being checked may call. An overloaded name takes its overload from the expected
 // function type, as a function's does: of the overloads whose parameters accept that type's, the
 // most specific.
-private overloaded_method_value(c: *Checker, at: Span, receiver: &TExpr, name: string, ms: Buf[usize], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type]) -> &TExpr
-    if ms.len() == 1 || *receiver.ty is Nothing then return method_value(c, at, receiver, ms[0], explicit, expected)
+private overloaded_method_value(c: *Checker, at: Span, receiver: &TExpr, name: string, every: Buf[usize], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type]) -> &TExpr
+    if every.len() == 1 || *receiver.ty is Nothing then return method_value(c, at, receiver, every[0], explicit, expected)
+    val ms = held_methods(c, receiver.ty, every)
+    if ms.len() == 1 then return method_value(c, at, receiver, ms[0], explicit, expected)
+    // Two traits' added methods of one parameter list leave the read ambiguous, with a parameter list
+    // or without one.
+    if refuse_trait_clash(c, at, receiver.ty, name, ms) then return TExpr(at, ErrorType, UnitConst)
     // Methods declared without a parameter list are named to be called, so no expected function type
     // chooses among them: an impl's for each receiver it is for, so here none is, and the first says
     // which receiver it needs.
@@ -19124,7 +19166,6 @@ private overloaded_method_value(c: *Checker, at: Span, receiver: &TExpr, name: s
     for m in ms
         if !is_parameterless(c, m) then all_parameterless = false
     if all_parameterless then return method_value(c, at, receiver, ms[0], explicit, expected)
-    if refuse_trait_clash(c, at, receiver.ty, name, ms) then return TExpr(at, ErrorType, UnitConst)
     val unit = unit_of(c)
     var wanted: Option[Buf[&Type]] = None
     if expected is Some(t)
@@ -19205,7 +19246,30 @@ bound_methods(c: *Checker, t: &Type, name: string) -> Buf[usize]
             for m in methods_named(c, k, name)
                 if widening && c.symbols[m].static_member then continue
                 if !contains_id(out, m) then out.push(m)
-    unreplaced(c, out)
+    val found = unreplaced(c, out)
+    // Every type a parameter bounded by `Integer` stands for is an integer width, so the parameter
+    // has the methods the core library's impl for the integer family adds, as each width does. A
+    // bound's own method of the same parameter types is found first, as a type's own method is; the
+    // members of a trait the family implements are the bound's already.
+    if is_integer_param(c, t)
+        val bound_count = found.len()
+        for m in family_methods_named(c, name)
+            if c.symbols[m].static_member || contains_id(found, m) then continue
+            var hidden = false
+            for i in 0..<bound_count
+                if same_params_seen(c, t, found[i], m) then hidden = true
+            if !hidden then found.push(m)
+    found
+
+/** The methods named `name` that an impl of no trait adds to every integer width, which the code
+ * being checked may call. */
+private family_methods_named(c: *Checker, name: string) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    for i in 0..<c.builtin_methods.len()
+        val m = c.builtin_methods[i]
+        if c.symbols[m].decl.name != name || c.builtin_method_traits[i] is Some(_) then continue
+        if is_integer_family(c.symbols[m].receiver.unwrap()) && method_visible(c, m) then out.push(m)
+    out
 
 /** A bound of type parameter `t` that has a static member `name` which `bound_methods` leaves out,
  * since the bound is a widening one. */
@@ -19220,7 +19284,15 @@ private widening_bound_with_static(c: *Checker, t: &Type, name: string) -> Optio
 // The bounds of type parameter `t`, as a diagnostic names them.
 private bound_names(c: *Checker, t: &Type) -> string
     var text = ""
-    for b in bounds_of(c, t)
+    // A parameter is named by the bounds it was given; those `Integer` brings follow from it.
+    val named = *t match
+        TypeVar(owner, index, _) ->
+            var params: Buf[TypeParam] = buf()
+            if c.generic is Some(scope)
+                if scope.owner == owner then params = scope.params
+            stated_scope_bounds(conformances(c), owner, params, index)
+        _ -> bounds_of(c, t)
+    for b in named
         if text != "" then text = text + " & "
         text = text + type_name(b)
     text
@@ -19770,6 +19842,7 @@ private bound_member_value(c: *Checker, at: Span, value: &TExpr, ty: &Type, name
     if bound_class_field(c, ty, name) is Some(b)
         if *b is Class(k, _, _) then return class_member_value(c, at, TExpr(value.span, b, value.kind), k, name, expected)
     val ms = with_trait_methods(c, ty, name, bound_methods(c, ty, name))
+    if ms.len() > 1 then return overloaded_method_value(c, at, value, name, ms, None, expected)
     if ms.len() > 0 then return member_method_value(c, at, value, ms[0], None, expected)
     no_bound_member(c, at, ty, name)
     TExpr(at, ErrorType, UnitConst)
@@ -19791,8 +19864,12 @@ private bound_class_field(c: *Checker, ty: &Type, name: string) -> Option[&Type]
 // Reports that type parameter `ty` has no member `name`: only its bounds give it any.
 private no_bound_member(c: *Checker, at: Span, ty: &Type, name: string)
     val t = type_name(ty)
-    if bounds_of(c, ty).len() == 0 then c.note(unit_of(c), at, s"`$t` has no bound, so it has no member `$name`; a bound, as in `[$t: Trait]`, gives it the methods of the trait")
-    else c.note(unit_of(c), at, s"`$name` is not a member of `${bound_names(c, ty)}`, the bound of `$t`")
+    // A method every integer width has is the parameter's only where `Integer` bounds it.
+    val integer_note = if family_methods_named(c, name).len() > 0 then s"; `$name` is a method of every integer width, which a type parameter has where it is bounded by `Integer`, as in `[$t: Integer]`" else ""
+    if bounds_of(c, ty).len() == 0
+        if integer_note != "" then c.note(unit_of(c), at, s"`$t` has no bound, so it has no member `$name`$integer_note")
+        else c.note(unit_of(c), at, s"`$t` has no bound, so it has no member `$name`; a bound, as in `[$t: Trait]`, gives it the methods of the trait")
+    else c.note(unit_of(c), at, s"`$name` is not a member of `${bound_names(c, ty)}`, the bound of `$t`$integer_note")
 
 // `object.name` on an object of class `k`: a field, which outside the class must be public.
 private class_member_value(c: *Checker, at: Span, object: &TExpr, k: usize, name: string, expected: Option[&Type]) -> &TExpr
@@ -23458,7 +23535,7 @@ private shift_operator(op: BinaryOp) -> bool = op is ShiftLeft || op is ShiftRig
 
 /** Whether `a op b` with `a` of type `t` calls `a`'s method named `op`. `op` is `&`, `^`, `|`, `<<`,
  * `>>` or `>>>`, and `t` is not an integer or a byte, whose bitwise and shift operators are the machine's, but
- * has such a method; or `op` is `+`, `-`, `*`, `/` or `%`, and `t` is a data type, a class or a type
+ * has such a method; or `op` is `+`, `-`, `*`, `/`, `mod` or `rem`, and `t` is a data type, a class or a type
  * parameter with a method of that name taking one argument. Where it has none, the operator is its
  * core trait's. */
 private operator_method(c: *Checker, op: BinaryOp, t: &Type) -> bool
@@ -23567,7 +23644,7 @@ private distinct_table_has(c: *Checker, name: string, t: &Type) -> bool
 
 /** Whether the built-in table of distinct type `t` answers operator `name` with an operand of type
  * `other`. Every distinct type orders its own values as its base does. A distinct number's `+`, `-`
- * and `%` take a value of `t`; `*` a factor of the base; `/` either; an integer base's `&`, `|` and
+ * `mod` and `rem` take a value of `t`; `*` a factor of the base; `/` and `div` either; an integer base's `&`, `|` and
  * `^` a value of `t`, and its shifts an integer count. A distinct type of no number has no other. */
 private distinct_table_answers(c: *Checker, name: string, t: &Type, other: &Type) -> bool
     if ordering_method_name(name) then return same_type(other, t)
@@ -23578,11 +23655,11 @@ private distinct_table_answers(c: *Checker, name: string, t: &Type, other: &Type
     if name == "&" || name == "|" || name == "^" then return *root is Int(_) && same_type(other, t)
     if name == "~" then return false
     if name == "*" then return same_type(other, root)
-    if name == "/" then return same_type(other, t) || same_type(other, root)
+    if name == "/" || name == "div" then return same_type(other, t) || same_type(other, root)
     same_type(other, t)
 
 /** Whether the built-in table of distinct type `t` answers prefix operator `name`: a number's `-` and
- * `+`, an integer's `~`. `!` it never answers. */
+ * `+`, an integer's `~`. `not` it never answers. */
 private distinct_prefix_answers(c: *Checker, name: string, t: &Type) -> bool
     val root = distinct_number(c, t) match
         Some(r) -> r
@@ -23603,16 +23680,16 @@ private distinct_answered_message(c: *Checker, name: string, t: &Type, prefix: b
     if name == "<<" || name == ">>" || name == ">>>" then return s"$n already shifts by an integer count; an operator method `$name` takes another type"
     if name == "&" || name == "|" || name == "^" then return s"$n already combines $n bit by bit, as its base does; an operator method `$name` takes another type"
     if name == "*" then return s"$n already multiplies by $base; an operator method `*` takes another type"
-    if name == "/" then return s"$n already divides by $n and by $base; an operator method `/` takes another type"
-    val verb = if name == "+" then "adds" elif name == "-" then "subtracts" else "takes the remainder of"
+    if name == "/" || name == "div" then return s"$n already divides by $n and by $base; an operator method `$name` takes another type"
+    val verb = if name == "+" then "adds" elif name == "-" then "subtracts" elif name == "mod" then "takes the floored remainder of" else "takes the remainder of"
     s"$n already $verb $n; an operator method `$name` takes another type"
 
 // The arithmetic of a distinct number, `left op right` with one side or both of distinct number type:
 // what keeps the quantity, on the values of the type laid out as its base, so a trap of the base is
-// its trap. `+`, `-`, `%`, their wrapping and saturating forms and an integer's bitwise operators take
+// its trap. `+`, `-`, `mod`, `rem`, their wrapping and saturating forms and an integer's bitwise operators take
 // two values of the type, or one and a literal; `*` takes a value and a base factor or literal on
-// either side, `/` one on its right, both yielding the type; `/` of two values yields the base, a
-// ratio; a shift's count is an integer, as always. A compound assignment is the operation and an
+// either side, `/` and `div` one on its right, both yielding the type; `/` or `div` of two values
+// yields the base, a ratio; a shift's count is an integer, as always. A compound assignment is the operation and an
 // assignment, so its result must be its target's type.
 private distinct_operation(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: string, left: &TExpr, right: &TExpr) -> &TExpr
     val unit = unit_of(c)
@@ -23621,7 +23698,7 @@ private distinct_operation(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spe
     val sym = binary_spelling(op)
     val compound = compound_spelling(spelling)
     val scaling = op is Multiply || op is MultiplyWrapping || op is MultiplySaturating
-    val dividing = op is Divide
+    val dividing = op is Divide || op is FloorDivide
     val shift = shift_operator(op)
     val failed = TExpr(at, ErrorType, UnitConst)
     // The distinct type the operation is of, and the number it is laid out as.
@@ -23670,7 +23747,7 @@ private distinct_operation(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spe
             if settled(lt) then c.note(unit, at, s"`$sym` needs two $name, not ${type_name(lt)} and $name")
             return failed
         if dividing
-            c.note(unit, at, s"`$base_name / $name` is no $name; write `k / m.repr` for the $base_name")
+            c.note(unit, at, s"`$base_name $sym $name` is no $name; write `k $sym m.repr` for the $base_name")
             return failed
         if shift
             c.note(unit, at, s"`$sym` shifts an integer by a count; a $name is shifted, as in `m << 2`")
@@ -23769,7 +23846,7 @@ private operate(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: stri
             c.note(unit_of(c), at, what + real_beside_decimal(c, l.ty, r.ty))
         return TExpr(at, ErrorType, UnitConst)
     val bitwise = op is BitAnd || op is BitOr || op is BitXor || shift_operator(op)
-    val arithmetic = op is Add || op is Subtract || op is Multiply || op is Divide || op is Remainder
+    val arithmetic = op is Add || op is Subtract || op is Multiply || op is Divide || op is Remainder || op is Modulo
     if *l.ty is Byte && !bitwise
         c.note(unit_of(c), at, s"`$spelling` is not defined on byte, which has bitwise operators and no arithmetic")
         return TExpr(at, ErrorType, UnitConst)
@@ -24072,7 +24149,7 @@ private link_method(c: *Checker, op: CompareOp, left: &TExpr, right: &TExpr) -> 
     val call = operator_method_call(c, at, at, checked_slot(c, receiver), receiver, spelling, checked_slot(c, argument), None)
     val yields = zonk(c, call.ty)
     if !(*yields is Bool || *yields is ErrorType || *yields is Nothing)
-        c.note(unit_of(c), at, s"`$spelling` is a method of ${type_name(x)} yielding ${type_name(yields)}, and a link of a comparison chain must yield `bool`; join the comparisons with `&&`, or parenthesize one")
+        c.note(unit_of(c), at, s"`$spelling` is a method of ${type_name(x)} yielding ${type_name(yields)}, and a link of a comparison chain must yield `bool`; join the comparisons with `and`, or parenthesize one")
     LinkMethod(l, r, call)
 
 /** Whether `a op b` with `a` of type `t` calls `a`'s method named `op`: `op` is `<`, `<=`, `>` or
@@ -28229,7 +28306,7 @@ private split_hint(name: string) -> string
     if n < 2 || !is_operator_spelling(name) || name == "++" || name == "--" then return ""
     val last = name[(n - 1)..<n]
     val head = name[0..<n - 1]
-    if (last == "-" || last == "+" || last == "!" || last == "~") && (language_operator(head) || compound_operator(head))
+    if (last == "-" || last == "+" || last == "~") && (language_operator(head) || compound_operator(head))
         return s"; `$head` followed by a prefix `$last` needs a space between them"
     ""
 
@@ -28327,13 +28404,28 @@ private super_call(c: *Checker, at: Span, name_span: Span, super_span: Span, nam
 // arguments as checked while choosing. One method is chosen without looking at the arguments.
 private pick_method(c: *Checker, at: Span, name_span: Span, receiver: &TExpr, name: string, ms: Buf[usize], args: Buf[Argument], explicit: Option[Buf[&TypeExpr]]) -> Choice
     if ms.len() == 1 || *receiver.ty is Nothing then return Choice(Some(ms[0]), buf())
+    val candidates = held_methods(c, receiver.ty, ms)
+    if candidates.len() == 1 then return Choice(Some(candidates[0]), buf())
     var signatures: Buf[Signature] = buf()
-    for m in ms
+    for m in candidates
         signatures.push(method_signature(c, receiver, m, declared_result(c, m)))
-    choose(c, at, name_span, name, ms, signatures, args, explicit)
+    choose(c, at, name_span, name, candidates, signatures, args, explicit)
+
+// The methods of `ms` a receiver of type `t` has: one an impl with bounds of its own adds is not the
+// receiver's where its type arguments miss those bounds, so `pow(x: T)` of an `impl[T: Float]` does
+// not compete with `pow(n: int)` on a value whose `T` is `int`, and `gcd` of an `impl[T: Integer]`
+// does not clash with the `gcd` an `impl` for the `BigInt` instance adds. Where every one misses, all
+// stay, and the one chosen reports why.
+private held_methods(c: *Checker, t: &Type, ms: Buf[usize]) -> Buf[usize]
+    if ms.len() < 2 then return ms
+    var held: Buf[usize] = buf()
+    for m in ms
+        if unmet_conformance(c, t, m) is None then held.push(m)
+    if held.len() == 0 then ms else held
 
 // A call of a method of `name` on `receiver`, chosen among the overloads `ms` its type has.
-private call_method(c: *Checker, at: Span, name_span: Span, receiver: &TExpr, name: string, ms: Buf[usize], args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], direct: bool) -> &TExpr
+private call_method(c: *Checker, at: Span, name_span: Span, receiver: &TExpr, name: string, every: Buf[usize], args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], direct: bool) -> &TExpr
+    val ms = if *receiver.ty is Nothing then every else held_methods(c, receiver.ty, every)
     if refuse_trait_clash(c, name_span, receiver.ty, name, ms)
         for a in args
             check_ignored(c, a.value)
@@ -28392,7 +28484,15 @@ private with_self(c: *Checker, m: usize, receiver_type: &Type, t: &Type) -> &Typ
 // a conformance that does not hold at its type arguments: a method of an impl with bounds of its own
 // the arguments miss, or a trait's method the type reaches only through such an impl. A method a
 // class's subclass inherits is decided at the type arguments the subclass gives that class.
-private refuse_unmet_conformance(c: *Checker, at: Span, receiver_type: &Type, m: usize) -> bool
+private refuse_unmet_conformance(c: *Checker, at: Span, receiver_type: &Type, m: usize) -> bool = unmet_conformance(c, receiver_type, m) match
+    Some(why) ->
+        c.note(unit_of(c), at, why)
+        true
+    None -> false
+
+// Why method `m` is not one a receiver of type `receiver_type` has, as `refuse_unmet_conformance`
+// reports it; `None` where the receiver has it.
+private unmet_conformance(c: *Checker, receiver_type: &Type, m: usize) -> Option[string]
     val t = zonk(c, receiver_type)
     val symbol = c.symbols[m]
     // A method an impl with bounds of its own adds to a trait needs the trait's arguments, as the
@@ -28400,8 +28500,7 @@ private refuse_unmet_conformance(c: *Checker, at: Span, receiver_type: &Type, m:
     if trait_method_of(c, m) is Some(tm)
         // One an impl adds to a type built from its parameters needs the receiver to match it.
         if added_args(c, t, tm) is None
-            c.note(unit_of(c), at, s"`${symbol.decl.name}` is for ${added_target_phrase(c, tm)}; this is `${type_name(t)}`${unmatched_constructor_reason(c, t, tm)}")
-            return true
+            return Some(s"`${symbol.decl.name}` is for ${added_target_phrase(c, tm)}; this is `${type_name(t)}`${unmatched_constructor_reason(c, t, tm)}")
         val known = receiver_type_args(c, t, m)
         val f = conformances(c)
         for i in 0..<tm.impl_params
@@ -28409,16 +28508,15 @@ private refuse_unmet_conformance(c: *Checker, at: Span, receiver_type: &Type, m:
             if symbol.type_params[i].holes.len() > 0 then continue
             for b in bounds_at(c, symbol.type_owner, symbol.type_params, i)
                 if !meets_bound(f, zonk(c, known[i]), zonk(c, substitute(b, symbol.type_owner, known)))
-                    c.note(unit_of(c), at, s"`${symbol.decl.name}` needs `${symbol.type_params[i].name}: ${type_name(b)}`, which ${type_name(t)} does not meet${union_reason(c, known[i], substitute(b, symbol.type_owner, known))}${inherited_self_reason(c, zonk(c, known[i]), zonk(c, substitute(b, symbol.type_owner, known)))}")
-                    return true
-        return false
+                    return Some(s"`${symbol.decl.name}` needs `${symbol.type_params[i].name}: ${type_name(b)}`, which ${type_name(t)} does not meet${union_reason(c, known[i], substitute(b, symbol.type_owner, known))}${inherited_self_reason(c, zonk(c, known[i]), zonk(c, substitute(b, symbol.type_owner, known)))}")
+        return None
     var declaring = t
     if symbol.owner_class is Some(k)
         if !is_trait(c, k) then declaring = ancestor_type(c.classes, c.data, t, k).unwrap_or(t)
     val owner = *declaring match
         Class(k, _, _) -> class_owner(k)
         Data(d, _, _) -> data_owner(d)
-        _ -> return false
+        _ -> return None
     val args = *declaring match
         Class(_, _, a) -> a
         Data(_, _, a) -> a
@@ -28429,8 +28527,7 @@ private refuse_unmet_conformance(c: *Checker, at: Span, receiver_type: &Type, m:
         if symbol.type_params.len() < x.params.len() || symbol.type_params[0].site != x.params[0].site then continue
         if unmet_condition(f, x.owner, x.conditions, args) is Some((i, b))
             val why = if i < args.len() then union_reason(c, args[i], b) else ""
-            c.note(unit_of(c), at, s"`${symbol.decl.name}` needs `${x.params[i].name}: ${type_name(b)}`, which ${type_name(t)} does not meet$why")
-            return true
+            return Some(s"`${symbol.decl.name}` needs `${x.params[i].name}: ${type_name(b)}`, which ${type_name(t)} does not meet$why")
     var missing: Option[usize] = None
     for x in c.conditional
         if x.owner != owner || x.params.len() == 0 || symbol.unit != x.unit then continue
@@ -28441,9 +28538,8 @@ private refuse_unmet_conformance(c: *Checker, at: Span, receiver_type: &Type, m:
             if is_trait(c, k) && ancestor_type(c.classes, c.data, t, k) is Some(_) && holding_ancestor(f, t, k) is None then missing = Some(k)
     val k = missing match
         Some(k) -> k
-        None -> return false
-    c.note(unit_of(c), at, s"`${symbol.decl.name}` is a method of `${c.classes[k].name}`, which ${type_name(t)} does not implement")
-    true
+        None -> return None
+    Some(s"`${symbol.decl.name}` is a method of `${c.classes[k].name}`, which ${type_name(t)} does not implement")
 
 // A local or a parameter converted where it is the receiver, as a union with a scalar member is to
 // the trait its method is found on, is read where the call is made like the variable itself, so
@@ -32032,7 +32128,7 @@ private condition_parts(c: *Checker, e: &Expr) -> Condition
     if e.kind is Unary(op, operand)
         if op is Not
             val x = condition_parts(c, operand)
-            // On a type with a method `!` taking no argument, `!a` calls it, whatever it yields; a
+            // On a type with a method `not` taking no argument, `not a` calls it, whatever it yields; a
             // condition that is not a `bool` is reported where the condition is used.
             val by_method = prefix_method_call(c, e.span, Not, x.expr, None)
             if by_method is Some(call) then return Condition(call, buf(), buf())

@@ -36,10 +36,11 @@ main()
   how it was composed. Names in different scripts that merely look alike (Latin `a`, Cyrillic `а`)
   are different names.
 - A module's name is a path of names, so each directory of a program is named by the same rule.
-- **The reserved words name no value, type or parameter**: `as`, `break`, `continue`, `def`,
-  `defer`, `derives`, `do`, `elif`, `else`, `false`, `for`, `if`, `is`, `loop`, `match`,
-  `override`, `private`, `return`, `static`, `super`, `then`, `true`, `val`, `var`, `while` and
-  `yield`. Each either follows a complete operand on its line (`x is T`, `Base(x) derives Eq`), or
+- **The reserved words name no value, type or parameter**: `and`, `as`, `break`, `continue`, `def`,
+  `defer`, `derives`, `div`, `do`, `elif`, `else`, `false`, `for`, `if`, `is`, `loop`, `match`,
+  `mod`, `not`, `or`, `override`, `private`, `rem`, `return`, `static`, `super`, `then`, `true`,
+  `val`, `var`, `while` and `yield`. Each either follows a complete operand on its line (`x is T`,
+  `a mod b`, `Base(x) derives Eq`), or begins an operand (`not done`), or
   begins a statement, a binding or a member where a line could also be an expression, or is a
   value. `end` and `self` have rules of their own.
 - **`as` names something differently, and converts nothing**: it renames in an
@@ -457,7 +458,7 @@ pairs("p") // "(p, 1) (p, a) (p, 2.5)"
 
 A call is in **tail position** when its result is the function's result and nothing is left to do
 after it: the body itself, the last item of a block in tail position, a branch of an `if`, an arm of
-a `match` or a clause body in tail position, the right operand of `&&` or `||` in tail position, and
+a `match` or a clause body in tail position, the right operand of `and` or `or` in tail position, and
 the value of a `return`, wherever it is written. A call whose result is used is not: by an operator,
 a conversion, another call, a store, a pattern, a guard or a condition; nor is one inside a loop, a
 lambda, a by-name argument or a local function, which runs later or from somewhere else.
@@ -502,7 +503,7 @@ optimization level, with no annotation:
 
 ```text
 isEven(n: long) -> bool = if n == 0 then true else isOdd(n - 1)
-isOdd(n: long) -> bool = n != 0 && isEven(n - 1)
+isOdd(n: long) -> bool = n != 0 and isEven(n - 1)
 
 isEven(10000000) // true, in constant stack
 
@@ -1322,7 +1323,7 @@ impl string
   static fromUtf8Lossy(bytes: Array[byte]) -> string = …
 
 impl int
-  static parity(n: int) -> string = if n % 2 == 0 then "even" else "odd"
+  static parity(n: int) -> string = if n rem 2 == 0 then "even" else "odd"
 
 val text = string.fromUtf8Lossy(bytes)
 ```
@@ -1478,6 +1479,15 @@ which belongs to no value, reaches it as it reaches any type.
   own with the name and parameter types of one an impl adds to a type built from its parameters.
   Impls whose types no receiver matches both, as `Box[List[T]]` and `Box[Option[T]]`, may add
   methods of one name and parameter types, and the receiver says which is called.
+- **A method of an impl with bounds of its own is the receiver's only where its type arguments meet
+  them.** Among overloads of one name, one whose impl's bounds the receiver misses is no candidate,
+  as a call or as a value: with `pow(n: int)` on every `Complex[T]` and `pow(x: T)` from
+  `impl[T: Float] Complex[T]`, `Complex(1, 2).pow(3)` calls the first, which on a `Complex[int]` is the
+  only `pow`, and `Complex(1.0, 2.0).pow(0.5)` the second. Nor does such a method clash with the
+  method of the same name and parameter types an impl for one instance adds where that instance
+  misses the bounds: `impl[T: Integer] Complex[T]` and `impl Complex[BigInt]` may both add `gcd`.
+  Where every overload's bounds are missed, the call reports the bound the one it would take misses
+  ("`gcd` needs `T: Integer`, which Complex[real] does not meet").
 - **An impl may bound the type's parameters further** (`impl[T: Display] List[T]`,
   `impl[T: Ord] Ord for Box[T]`), and then holds only for the type arguments that meet the bounds:
   the trait's conformance, or the methods it adds. Calling one of those methods on an instance that

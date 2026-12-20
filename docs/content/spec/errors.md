@@ -38,7 +38,7 @@ guarantees as it goes; a contract states what a caller owes and what it is owed.
 
 ```text
 half(n: int) -> int
-  require n % 2 == 0, s"$n is even"
+  require n rem 2 == 0, s"$n is even"
   n / 2
 
 half(3) // avin: trap: requirement failed: 3 is even at main.avin:2:11, called at main.avin:5:1
