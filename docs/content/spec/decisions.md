@@ -1194,7 +1194,7 @@ Settled by the user on 2026-11-04:
   reserved. `avin.time` spells its reading arithmetic with them. This amends the two rules above.
   See [methods named by symbols](/spec/operators-and-control-flow/#methods-named-by-symbols).
 
-- (Superseded 2026-12-19 by the Proposed entry on word operators: `not` is a reserved word, the
+- (Superseded 2026-12-19 by the entry on word operators: `not` is a reserved word, the
   prefix logical not.) **`not` is a soft keyword: a keyword only directly after `is`** (user, 2026-11-04), so the parsing
   library can name its negative lookahead `not(p)`. After `is` it is always the keyword, so `x is
   not(y)` negates the pattern `(y)`; everywhere else it is an ordinary name, and a function, method,
@@ -16322,14 +16322,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   library and the docs, and a lambda (`n -> n mod 7`) names the operation as a function value as
   shortly as a method reference would. ALTERNATIVE weighed: keeping both, as `self div other` and
   `self mod other`.
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
   **a ranged or predicate type is an opaque type whose alias narrows: one representation for both,
   with the widening (`viewed`, operands, member lookup) and the entry check (`narrowed`) hooked where
   an expected type meets a value.** WHY: the layout, the type identity and the refusal of a
   representation an opaque type may not have are already an opaque type's; only the direction of
   conversion differs. ALTERNATIVES: a new kind of `Type` (every match on `Type` across the checker,
   lowering and codegen would need an arm that says "as its base").
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#a-violation)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#a-violation)):
   **the traps are private core library functions, `rangeFailure` and `predicateFailure`, overloaded
   on the root (`long`, `real`, `char`, `bool`, and none for a value never shown), which the checker
   calls with the program's place.** WHY: every trap in the library already reports the program's
@@ -16337,28 +16337,28 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   keeps the overloads to one per kind of value. ALTERNATIVES: a runtime intrinsic per trap (text in
   the runtime, far from the chapter); one function taking a string (every value formatted at the
   entry, paid on the path that does not trap).
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
-  **a bound of `within` is folded by the checker from literals, `+ - * / %`, unary minus and the
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
+  **a bound of `within` is folded by the checker from literals, `+ - * / rem`, unary minus and the
   root's `MinValue`/`MaxValue`; a named constant is refused.** WHY: the interval must be known to
   check literals, coverage and nesting at compile time, and a `val` at module level is computed when
   the program starts. ALTERNATIVES: any constant expression with module-level `val`s folded (needs a
   constant evaluator the language does not have yet; widen later without breaking a program).
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#display-and-derivation)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#display-and-derivation)):
   **a ranged or predicate value boxed as an `Any` or a trait's value is boxed as its root**, so
   `println(p)` shows the base. WHY: it displays as its base, and the root's box already has every
   trait the type has. ALTERNATIVES: a box of its own remembering the narrower type (needed for `p:
   Percent` matching an `Any` holding a `Percent` by type rather than by test; still to build).
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
   **the predicate is a private function of the declaring module, `(self: Base) -> bool`, checked as
   a function body is and called at every entry after the interval.** WHY: its names resolve where it
   is written, it is compiled once, and a caller in another module needs nothing it cannot see.
   ALTERNATIVES: inlining the predicate at each entry (its names would resolve at the use).
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
   **a literal entering a type with a predicate is checked against the interval at compile time and
   then against the predicate when the program runs**, every enclosing type's predicate included.
   WHY: the chapter says the predicate is code. ALTERNATIVES: evaluating the predicate at compile time
   (needs an evaluator).
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
   **a ranged or predicate type conforms to every trait of its root through the root's method table;
   a member answering `Self` answers the root's value, which goes through the type's entry, a private
   function `Name.entry(self: root) -> Name` of the declaring module whose body is `Name(self)`.**
@@ -16371,47 +16371,47 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   per type, the same check in each); leaving the traits out (what the branch did first; `sum[T: Add]`
   at `Percent` was refused). Only a member whose result is `Self` itself is checked: `Option[Self]`
   and `Vector[Self]` answers (`Missable.whenMissing`, `Enumerable.values`) are no root's members today.
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
   **a static member called on a ranged or predicate type is its root's where an impl of the type gives
   it none of the name; an answer of the root's type enters the type and is checked at the call**, so
   `Percent.zero()` is a `Percent` and `Month.zero()` traps. The chapter's example said
   `Month.default()`, and the core library has no `Default` trait, so the example is now `Month.zero()`
   (`Add`'s). WHY: it is the trait-member rule written where the receiver is a type. ALTERNATIVES:
   answering the root (`Month.zero()` an `int`; a call on the type answering another type).
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
   **in a union, a distinct, ranged or predicate type is a member as written, not an alias's
   expansion**: `Percent | int` and `Small | Percent` are refused naming the type to write, and the
   absorption test lets a ranged type convert to every type down its chain. WHY: the chapter's rule;
   the check had skipped every alias name, these included. ALTERNATIVES: none weighed.
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
   **a type pattern for a ranged or predicate type is a test of its root followed by the admission
   test, binding the value as the type (`PAdmits`)**; an `Any` boxes the root, so an `Any` holding a
   `Percent` and one holding an admitted `int` are told apart by nothing. WHY: observationally the
   chapter's rule, with no second box descriptor per type. ALTERNATIVES: a descriptor per ranged type
   (every box of a `Percent` would carry it, and `n: int` would need a second test).
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
   **a comparison pattern on a ranged scrutinee binds its name as the ranged type**, and a pattern no
   admitted value matches is refused as `` this pattern never matches: `150` is not a Grade (0..100) ``
   for a literal and `` … no Grade (0..100) value matches `101..200` `` for a range or a comparison.
   WHY: the bound value was already admitted; the wording names the interval the pattern misses.
   ALTERNATIVES: binding the root (losing the type for nothing).
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
   **a member is looked up down a receiver's chain of bases: the first type an `impl` gives the member
   to answers it**, so a `Small` reaches a method `impl Percent` adds, and `int`'s own after both.
   WHY: a `Small` is a `Percent`. ALTERNATIVES: the root's members only (an `impl` with no trait would
   add nothing reachable).
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
   **an interval written after the predicate (`where self > 0 within 0..1`, where `0 within 0..1` would
   be an infix call) is refused by the parser, naming the order; an opaque type with `within` or
   `where` is refused too.** WHY: both read as a ranged type the writer meant. ALTERNATIVES: accepting
   either order (two spellings of one type); leaving the infix call to the checker ("`int` has no
   method `within`", which says nothing about the mistake).
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
   **`T.from(x)` and `T.contains(x)` take a value of the root and no other number**, unlike `T(x)`,
   which converts another number to the root first. WHY: they never trap, and converting a `long` that
   does not fit an `int` would. ALTERNATIVES: converting first and answering `None`/`false` for a value
   that does not fit the root (a second meaning for the conversion).
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
   **`T.admit(x)` answers `Result[T, string]`: `Ok` of the value, or `Err` of the reason the first
   check it fails would trap with** (an enclosing type's interval before its own, an interval before a
   predicate), taking a value of the root as `from` does. WHY: a program validating input wants to say
@@ -16419,7 +16419,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVES: only `from` (the reason is lost); a hidden form only `build` could use (the same check
   twice, one of them out of reach). Review with the user: it adds a third query beside `from` and
   `contains`.
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#display-and-derivation)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#display-and-derivation)):
   **a derived `build` reads a field of a ranged or predicate type at its root, through the builder's
   `field` or `missing` hook, and admits it; a value refused returns `Err(b.invalid(f, reason))`, the
   hook being `invalid(f: FieldShape, reason: string) -> E`, found by name as `field` is.** A builder
@@ -16430,7 +16430,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   same name. Reading at the root means the hook's bound is held to the root, which conforms to every
   trait the builder may need. ALTERNATIVES: adding `invalid` to `ShapeBuilder` (every builder written
   so far would stop compiling); trapping (a builder's input comes from outside).
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#generics-collections-and-unions)):
   **a ranged or predicate type does not conform, through its root, to a trait that writes `Self` inside
   another type** (a result such as `Option[Self]` or `Result[Self, E]`, a parameter such as
   `(Self) -> unit`), nor to one requiring such a trait; `Self` written whole is checked on the way out.
@@ -16441,7 +16441,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (sound for those two, more lowering, and every other shape still needs this rule). Review with the
   user: it takes decoders such as `FromText` away from these types, which a derived `build` no longer
   needs.
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#bindings)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#bindings)):
   **a ranged or predicate type crosses into Sysl anywhere its root may, and out of Sysl only as a
   binding's whole result, checked as it comes back and trapping where the binding was called; inside
   an `Option`, a `Vector` or a tuple of a result, as a callback's parameter, or as a mirror's field it
@@ -16450,7 +16450,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   conversion written there would. WHY: a value inside another is never narrowed, by the chapter's own
   rule. ALTERNATIVES: checking each element as it comes back (a second meaning of crossing, and a
   walk over a collection the binding answered).
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#bindings)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#bindings)):
   **in a C binding, a callback's answer and the elements of an `Array` parameter of a distinct,
   ranged or predicate type cross as the root; an `Array` of ranged or predicate values is passed only
   through a `const` pointer; an `inout` parameter of a ranged or predicate type is allowed**, going in
@@ -16458,7 +16458,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   value going into C needs no check, and its representation is the root's; a `const` pointer keeps C
   from writing an unchecked value into the caller's array. ALTERNATIVES: refusing these shapes (the
   binding then takes the root and the caller converts every element).
-- Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#in-the-documentation)):
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#in-the-documentation)):
   **the `avin doc` page and the editor hover of a ranged or predicate type show its header as
   `type Name = Base within <as written> where <as written>`**, the bounds and predicate taken from
   the source text, and the type is shown as `type` (no longer `opaque type`). WHY: the reader sees the
@@ -18769,7 +18769,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   calls are then ordinary calls. WHY: one copy of the checks however many returns there are, and the
   place reported tells an early `return` from the end. ALTERNATIVES: a copy of the checks at each
   way out (code grows with each `return` and `?`).
-- Proposed 2026-12-19 (branch `complex-numbers`; [declarations](/spec/declarations/#impl)):
+- Settled on the user's delegation 2026-12-19 (built on branch `complex-numbers`; [declarations](/spec/declarations/#impl)):
   **a method of an impl with bounds of its own is no overload candidate where the receiver's type
   arguments miss those bounds**, as a call or as a value, and does not clash with the same method an
   impl for one instance adds where that instance misses them. Where every overload misses, they all
@@ -18779,12 +18779,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   contradicts that. ALTERNATIVES: different names for each bound's overload (`powReal`), which the
   bounds make unnecessary; keeping the ambiguity error (every bounded overload family would need
   distinct parameter types at every instance).
-- Proposed 2026-12-19 (branch `complex-numbers`; [generics](/spec/generics/#bounds)):
+- Settled on the user's delegation 2026-12-19 (built on branch `complex-numbers`; [generics](/spec/generics/#bounds)):
   **`Integer`, being closed, is missed for good by every type that is not an integer**, so an
   instance impl for `Complex[Rational]` stands beside `impl[T: Integer] … for Complex[T]` (before,
   the overlap check said module `avin.math` "could still make" `Rational` an `Integer`, which the
   closed family forbids). A checker bug against the generics chapter's own rule, fixed.
-- Proposed 2026-12-19 (branch `complex-numbers`; [types](/spec/types/#complex)):
+- Settled on the user's delegation 2026-12-19 (built on branch `complex-numbers`; [types](/spec/types/#complex)):
   **`Complex[T]` is one generic class in `avin.math` over `T: Numeric`**, each capability under the
   narrowest bound: the ring operations for every number (`Complex[T]` is a `CommutativeRing`),
   Euclidean `div`/`mod`/`divMod`/`gcd`/`isUnit`/`divides`/`isMultipleOf`/`euclideanNorm`/`normalized`
@@ -18796,7 +18796,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   types (two APIs for one structure); only `Complex[real]` (no exact or integer complex numbers);
   bounds on the concrete number families (`Integer`, `real`/`Rational`) rather than the algebraic
   structures (a user's own Euclidean ring or field would get no complex numbers).
-- Proposed 2026-12-19 (branch `complex-numbers`; [types](/spec/types/#complex)):
+- Settled on the user's delegation 2026-12-19 (built on branch `complex-numbers`; [types](/spec/types/#complex)):
   **Gaussian division rounds each part of `a * conj(b) / norm(b)` to the nearest whole number, a tie
   going down** (`a div b`, `Quotient`); `div` and `divMod` trap with `division by zero` and `mod`
   with `modulo by zero`, as an integer's `div` and `mod` do; `gcd` and `normalized` answer the
@@ -18810,19 +18810,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `n - r` rather than doubled, so nothing overflows beyond the product `a * conj(b)` itself.
   ALTERNATIVES: floor rounding (remainder norm up to twice as large, not always below the divisor's);
   ties away from zero.
-- Proposed 2026-12-19 (branch `complex-numbers`; [types](/spec/types/#complex)):
+- Settled on the user's delegation 2026-12-19 (built on branch `complex-numbers`; [types](/spec/types/#complex)):
   **a `Complex` displays as `3+4i` / `3-4i`**, the imaginary part with its own sign and each part as
   its type writes it (`1.5-0i`, `NaN+infi`, `1/2-2/3i`), with `Debug` the same. WHY: the usual
   mathematical form, and a negative zero imaginary part stays visible, which tells the sides of a
   branch cut apart. ALTERNATIVES: `(3, 4)` or `Complex(3, 4)` (not how the number is written);
   parenthesizing fraction parts (`1/2-(2/3)i`), clearer for `Rational` but unlike every other part.
-- Proposed 2026-12-19 (branch `complex-numbers`; [types](/spec/types/#complex)):
+- Settled on the user's delegation 2026-12-19 (built on branch `complex-numbers`; [types](/spec/types/#complex)):
   **literals reach `Complex` by `FromInteger` impls for integer parts of any width (`T(n)`, trapping
   where `n` does not fit), `real`, `BigInt`, `Rational` and `BigDecimal`**, not by a new static on
   `Numeric`. WHY: no change to `Numeric`, which every program's number type implements, and an
   implicit integer-to-`real` conversion stays impossible. ALTERNATIVES: a `Numeric.fromInteger`-like
   static (a new requirement on every `Numeric`, and `real` gaining an integer conversion through it).
-- Proposed 2026-12-19 (branch `complex-numbers`; [types](/spec/types/#complex)):
+- Settled on the user's delegation 2026-12-19 (built on branch `complex-numbers`; [types](/spec/types/#complex)):
   **complex division is Smith's method for every field part type**, a zero divisor dividing each
   part by zero; the elementary functions follow the IEEE 754 complex annex in its current revision
   (`tanh(0 + inf i)` is `0+NaNi`), signs it leaves open as the library writes them (`exp(-inf + inf
@@ -18835,7 +18835,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   for one instance would overlap). `pow(x)` with a positive real base and real exponent uses `T`'s
   own `pow`, so `Complex(4.0, 0.0).pow(0.5)` is exactly `2+0i`; a zero exponent gives one, `0.pow(0)`
   included. `pow(n: int)` takes only whole `n >= 0` and traps with `negative exponent` below.
-- Proposed 2026-12-19 (branch `complex-numbers`; [system library](/spec/system-library/#float)):
+- Settled on the user's delegation 2026-12-19 (built on branch `complex-numbers`; [system library](/spec/system-library/#float)):
   **`avin.math.Float`, a trait for the floating-point numbers, `Float: Numeric, Field`, with the elementary
   functions as methods** (`sqrt`, `exp`, `expm1`, `log`, `log1p`, `sin`, `cos`, `tan`, `atan`,
   `atan2`, `sinh`, `cosh`, `tanh`, `hypot`, `pow`, `abs`, `copySign`, `signBit`, and `real`'s own
@@ -18876,7 +18876,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   place a body that is the Sysl or C function has. WHY: a binding has no way out written in Avin.
   ALTERNATIVES: report it at the call (the call kept the precondition's place; the guarantee is the
   binding's own).
-- Proposed 2026-12-19 (branch `bound-methods`; [generics](/spec/generics/#bounds)): **a type
+- Settled on the user's delegation 2026-12-19 (built on branch `bound-methods`; [generics](/spec/generics/#bounds)): **a type
   parameter bounded by `Integer` has the integer methods**, those the core library's impl for every
   integer width adds (`x.abs`, `x.gcd(y)`, `x.divides(y)`, `x.pow(n)`), each instance calling its
   own width's, as a call on that width does; it answers the review the 2026-11-11 entry asked for
@@ -18891,8 +18891,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   declarations chapter says; that is now pinned by tests. ALTERNATIVES: making the methods members
   of `Integer` (every width implements a dozen members, and the closed bound gains an exception);
   allowing `impl[T: B] T` for other bounds (it adds nothing an `impl B` of methods on the trait does
-  not, and was refused on 2026-11-11 for its reach).
-- Proposed 2026-12-19 (branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
+  not, and was refused on 2026-11-11 for its reach). Review with the user: it reverses the
+  2026-11-11 decision that kept integer methods off bounds.
+- Settled on the user's delegation 2026-12-19 (built on branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
   **the algebraic structures are traits built on the operator traits: `Semiring: Add, Mul`, `Ring:
   Semiring, Sub, Neg`, `CommutativeRing: Ring`, `EuclideanRing: CommutativeRing, Quotient, Mod,
   Eq`, `Field: CommutativeRing, Div`**, in module `avin`. `Add` and `Mul`, which already name their
@@ -18903,7 +18904,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   hierarchy with its own method names (`plus`, `times`), which operators would not reach; separate
   `AdditiveMonoid`/`AdditiveGroup`/`MultiplicativeMonoid` traits (they would restate `Add` and `Mul`
   under new names, and a type would need two impls for one operation).
-- Proposed 2026-12-19 (branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
+- Settled on the user's delegation 2026-12-19 (built on branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
   **`Numeric` requires `CommutativeRing`** (with `Div`, `Rem`, `Mod`, `Ord`, `Display`, `Debug`)
   in place of listing `Add`, `Sub`, `Mul` and `Neg`. WHY: every number is a commutative ring, and a
   bound of `Numeric` then has the ring's laws as well as its operators; a program's own `Numeric`
@@ -18912,8 +18913,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   also implements `CommutativeRing`, `Ring` and `Semiring` and supplies their members, as an impl of
   any trait implements the traits it requires ([generics](/spec/generics/),
   [declarations](/spec/declarations/)); what changes is what such a type promises, the commutative
-  ring's laws, which `avin.testing.checkCommutativeRingLaws` can check.
-- Proposed 2026-12-19 (branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
+  ring's laws, which `avin.testing.checkCommutativeRingLaws` can check. Review with the user: every
+  `Numeric` type now promises the ring laws.
+- Settled on the user's delegation 2026-12-19 (built on branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
   **a Euclidean ring's Euclidean function is `euclideanNorm -> BigInt`, and it has
   `normalized -> Self`, its canonical associate**; `div` and `mod` are its quotient and remainder.
   WHY: the norm states the remainder law in a type every Euclidean ring can answer in (a
@@ -18922,14 +18924,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `abs`, so `gcd(12, -18)` is 6). ALTERNATIVES: no norm (the remainder law unstated and untestable);
   a norm of type `Self` or `long` (no common type for polynomials, and `long` cannot hold every
   `BigInt`'s); a `gcd` that answers up to a unit.
-- Proposed 2026-12-19 (branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
+- Settled on the user's delegation 2026-12-19 (built on branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
   **`Field.reciprocal` has no default body**; each field writes it. WHY: the natural default,
   `Self.one() / self`, calls a static member through `Self` in a default body, which the language
   refuses (a default body is shared by every implementing type), and a built-in type such as
   `real` takes no default bodies anyway. ALTERNATIVES: change default bodies to be compiled per
   type (a large compiler change for one line saved per field). `Rational`'s own `reciprocal` method
   became its `Field` impl's.
-- Proposed 2026-12-19 (branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
+- Settled on the user's delegation 2026-12-19 (built on branch `algebra`; [generics](/spec/generics/#algebraic-structures)):
   **the core impls: every integer width and `BigInt` are `EuclideanRing`s, `Rational` and `real`
   `Field`s, `BigDecimal` a `CommutativeRing`, and `bool` nothing.** The integer widths' laws hold
   wherever nothing overflows; `real`'s within rounding, documented as approximate; `i1`, which has
@@ -18939,12 +18941,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   on `bool` where it is an error today. ALTERNATIVES: `BigDecimal` a field (false: `(1 / 3) * 3 !=
   1`); `real` left out (generic numeric code over fields would exclude the commonest number);
   `bool` a Boolean ring.
-- Proposed 2026-12-19 (branch `algebra`; [generics](/spec/generics/#semigroup-and-monoid)):
+- Settled on the user's delegation 2026-12-19 (built on branch `algebra`; [generics](/spec/generics/#semigroup-and-monoid)):
   **`Group: Monoid` with `inverse()`**, implemented for `unit`, `Sum[A: Add & Neg]` and pairs of
   groups, the operation-neutral group beside `Semigroup` and `Monoid`. WHY: it completes the
   `combine` family the hierarchy was asked to include, with no second spelling of `+`.
   ALTERNATIVES: no group trait; a group trait per operation.
-- Proposed 2026-12-19 (branch `algebra`; [system library](/spec/system-library/#avinmath)):
+- Settled on the user's delegation 2026-12-19 (built on branch `algebra`; [system library](/spec/system-library/#avinmath)):
   **the generic algorithms are functions of `avin.math`: `gcd`, `lcm`, `extendedGcd` over
   `EuclideanRing`, `power` over `Mul` and `combineN` over `Monoid`**, and `sum`/`product` stay the
   collections' methods. WHY: as top-level functions of `avin` they would be in every program's
@@ -18952,7 +18954,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `avin.math.pow(x: real, y: real)` exists and `real` is a `Mul`, so `pow(2.0, 3)` would be
   ambiguous. ALTERNATIVES: methods of the traits (a call on an integer would be ambiguous with its
   own `gcd`); top-level `avin` functions.
-- Proposed 2026-12-19 (branch `algebra`; [system library](/spec/system-library/#avintesting)):
+- Settled on the user's delegation 2026-12-19 (built on branch `algebra`; [system library](/spec/system-library/#avintesting)):
   **`avin.testing` checks the laws: `checkSemiringLaws`, `checkRingLaws`,
   `checkCommutativeRingLaws`, `checkEuclideanRingLaws`, `checkFieldLaws`, each over every pair and
   triple of the samples with zero and one added, and each but the Euclidean one with an overload
@@ -18960,19 +18962,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   The first law broken stops the test with the law and the values. WHY: the laws are promises the
   compiler cannot check, and a type's author can test them in one line. ALTERNATIVES: a random
   property-testing engine (no generator library exists); checks in the test suite only.
-- Proposed 2026-12-19 (branch `algebra`; [contracts](/spec/contracts/)):
+- Settled on the user's delegation 2026-12-19 (built on branch `algebra`; [contracts](/spec/contracts/)):
   **a distinct type leaves out every core trait that requires one it leaves out**, so a distinct
   number, which leaves out `Mul`, leaves out every structure, and a distinct type of a base with no
   arithmetic leaves out `Group` with `Monoid`. WHY: a conformance without its parent's would be
   unsound; the rule follows the trait's parents rather than a list of names that each new trait
-  would have to join. ALTERNATIVES: name each structure in the list.
-- Proposed 2026-12-19 (branch `algebra`): **`EuclideanRing` requires `Quotient`, the trait `div`
+  would have to join. ALTERNATIVES: name each structure in the list. Review with the user: a distinct
+  type may lose more traits than its author expects.
+- Settled on the user's delegation 2026-12-19 (built on branch `algebra`): **`EuclideanRing` requires `Quotient`, the trait `div`
   calls, and its `quotient` is the ring's Euclidean quotient**, which on the integers rounds down and
   on another ring (Gaussian integers, polynomials) need not. Resolved by the word operators' rename of
   `FloorDiv.floorDivide` to `Quotient.quotient` (branch `word-operators`): the trait no longer names
   flooring, so a Euclidean ring whose `div` does not floor implements it without contradiction.
   ALTERNATIVES: a separate `EuclideanDiv` trait (a second spelling of `div`).
-- Proposed 2026-12-19 (branch `quaternion`; [generics](/spec/generics/#algebraic-structures)):
+- Settled on the user's delegation 2026-12-19 (built on branch `quaternion`; [generics](/spec/generics/#algebraic-structures)):
   **`DivisionRing: Ring, Div` declares `reciprocal`, and `Field: CommutativeRing, DivisionRing`
   declares nothing of its own**, so a field writes its `reciprocal` in a `DivisionRing` impl and
   has an empty `Field` impl; `real`, `Rational`, `Complex[T: Field]` and the test suite's fields
@@ -18983,14 +18986,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   was. ALTERNATIVES: a separate `reciprocal` on each trait (two members of one meaning); `/` as the
   left division (no convention favours it, and `a * b.reciprocal` reads as written); no division
   ring, quaternion division by methods only (generic code could not divide them).
-- Proposed 2026-12-19 (branch `quaternion`; [system library](/spec/system-library/#avintesting)):
+- Settled on the user's delegation 2026-12-19 (built on branch `quaternion`; [system library](/spec/system-library/#avintesting)):
   **`checkDivisionRingLaws`, with an equality overload, checks the ring laws, `0 != 1`, the
   reciprocal on both sides, `a.reciprocal.reciprocal == a`, `a / b == a * b.reciprocal` and
   `(a / b) * b == a`; `checkFieldLaws` is it plus commutativity.** WHY: the field check checked
   only the right inverse, which a field's commutativity made enough; a division ring needs both
   sides checked. ALTERNATIVES: leave `checkFieldLaws` alone and duplicate its body (the checks would
   drift apart).
-- Proposed 2026-12-19 (branch `quaternion`; [types](/spec/types/#quaternion)):
+- Settled on the user's delegation 2026-12-19 (built on branch `quaternion`; [types](/spec/types/#quaternion)):
   **`avin.math.Quaternion[T: Numeric](w, x, y, z)` over every number type, shaped as `Complex`**:
   `Add`, `Sub`, `Mul` (the Hamilton product), `Neg`, `Eq`, `Hash`, `Display`, `Debug`, the five
   `FromInteger` impls, `Semiring` and `Ring` but no `CommutativeRing`; over `T: Field` `Div` and
@@ -19002,7 +19005,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   names and the tuple are this branch's choices: a tuple is the vector `rotate` takes and gives, and
   a pure quaternion is `Quaternion(0, x, y, z)` when wanted. ALTERNATIVES: `vector` as a pure
   quaternion; `normSquared` (would differ from `Complex.norm`).
-- Proposed 2026-12-19 (branch `quaternion`; [types](/spec/types/#quaternion)):
+- Settled on the user's delegation 2026-12-19 (built on branch `quaternion`; [types](/spec/types/#quaternion)):
   **a floating-point quaternion's `exp`, `log`, `sqrt` and `pow(p)` are `Complex`'s taken in the
   plane of its axis**: `w + r u` maps to `Complex(w, r)`, and the result's imaginary part goes back
   along `u`. A real value takes `i` as its axis, keeping its zero parts' signs, so on the plane of
@@ -19013,7 +19016,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   complex one where the two meet. ALTERNATIVES: a quaternion exponent (`exp(p * log q)` and `exp(log
   q * p)` differ, so there is no one meaning); separate formulas per function (a second set of
   special values to keep in step).
-- Proposed 2026-12-19 (branch `quaternion`; [types](/spec/types/#quaternion)):
+- Settled on the user's delegation 2026-12-19 (built on branch `quaternion`; [types](/spec/types/#quaternion)):
   **rotations: `Quaternion.fromAxisAngle(axis: (T, T, T), angle: T)` scales the axis to length one,
   a zero axis giving a NaN vector part; `q.rotate(v)` is `q v q.reciprocal`, so any nonzero value
   rotates as its normalized value; `a.slerp(b, t)` normalizes both, takes the shorter arc (negating
