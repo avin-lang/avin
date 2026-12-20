@@ -3,6 +3,7 @@ module dev.avinlang.compiler
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
+import sysl.math.Float
 import sysl.text.{chars_of, from_utf8_unchecked, parse_int, str_builder, to_lower}
 
 /** A source file in a program, with the report its diagnostics go to. */
@@ -15954,6 +15955,9 @@ private root_limits(root: &Type) -> (i64, i64, real, real)
 
 // The value of a bound of `within` over `root`, as an integer and as a real, where it is a constant:
 // a literal, its negation or arithmetic of constants, or the root's `MinValue` and `MaxValue`.
+// Arithmetic folds as it runs: `rem` takes the dividend's sign, `mod` the divisor's and `div` rounds
+// down. Over an integer root a zero divisor, the least value divided by -1 or a result past `long` is
+// no constant; over `real` the arithmetic is the reals', and `div` is not defined.
 private interval_constant(e: &Expr, root: &Type) -> Option[(i64, real)]
     val real_root = *root is Real
     e.kind match
@@ -15965,20 +15969,43 @@ private interval_constant(e: &Expr, root: &Type) -> Option[(i64, real)]
         Unary(op, operand) ->
             val (i, r) = interval_constant(operand, root)?
             op match
-                Negate -> if *root is Char then None else Some((0 - i, 0.0 - r))
+                Negate ->
+                    if *root is Char then None
+                    elif real_root then Some((0, 0.0 - r))
+                    else Some((i.checked_neg()?, 0.0))
                 Plus -> Some((i, r))
                 _ -> None
         Binary(op, left, right, _) ->
             if *root is Char then return None
             val (a, x) = interval_constant(left, root)?
             val (b, y) = interval_constant(right, root)?
-            op match
-                Add -> Some((a + b, x + y))
-                Subtract -> Some((a - b, x - y))
-                Multiply -> Some((a * b, x * y))
-                Divide -> if b == 0 && !real_root then None else Some((if b == 0 then 0 else a / b, x / y))
-                Remainder -> if b == 0 then None else Some((a % b, 0.0))
-                _ -> None
+            if real_root
+                val r = op match
+                    Add -> x + y
+                    Subtract -> x - y
+                    Multiply -> x * y
+                    Divide -> x / y
+                    Remainder -> x.fmod(y)
+                    Modulo ->
+                        val t = x.fmod(y)
+                        if t != 0.0 && (t < 0.0) != (y < 0.0) then t + y else t
+                    _ -> return None
+                return Some((0, r))
+            val i = op match
+                Add -> a.checked_add(b)?
+                Subtract -> a.checked_sub(b)?
+                Multiply -> a.checked_mul(b)?
+                Divide -> a.checked_div(b)?
+                FloorDivide ->
+                    val q = a.checked_div(b)?
+                    if a % b != 0 && (a < 0) != (b < 0) then q - 1 else q
+                Remainder -> if b == 0 then return None elif b == -1 then 0 else a % b
+                Modulo ->
+                    if b == 0 then return None
+                    val t = if b == -1 then 0 else a % b
+                    if t != 0 && (t < 0) != (b < 0) then t + b else t
+                _ -> return None
+            Some((i, 0.0))
         Member(target, name) ->
             val named = target.kind match
                 Name(n) -> builtin_type(n)

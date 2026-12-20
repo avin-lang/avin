@@ -342,8 +342,9 @@ Some(8080)
   `within lo..<hi` leaves `hi` out. The base is an integer type, `char`, `real`, a
   [distinct type](#distinct-types) of one of these, or another ranged type, whose interval the new
   one must lie inside. `lo` and `hi` are constants of the base: literals,
-  negation and arithmetic of literals, and the base's `MinValue` and `MaxValue`. An empty interval is
-  an error. `NaN` lies in no interval.
+  negation and arithmetic of literals (`+ - * / rem mod div`, each meaning what it does at run
+  time), and the base's `MinValue` and `MaxValue`. A bound whose arithmetic would trap, by a zero
+  divisor or an overflow, is not a constant. An empty interval is an error. `NaN` lies in no interval.
 - **`type Name = Base where predicate`** admits the values for which `predicate`, a contract
   expression of type `bool`, is true. In it, `self` is the value tested. The base is any type an
   opaque type's representation may be.

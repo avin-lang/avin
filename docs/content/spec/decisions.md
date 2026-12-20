@@ -16521,8 +16521,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the runtime, far from the chapter); one function taking a string (every value formatted at the
   entry, paid on the path that does not trap).
 - Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
-  **a bound of `within` is folded by the checker from literals, `+ - * / rem`, unary minus and the
-  root's `MinValue`/`MaxValue`; a named constant is refused.** WHY: the interval must be known to
+  **a bound of `within` is folded by the checker from literals, `+ - * / rem mod div`, unary minus
+  and the root's `MinValue`/`MaxValue`, each operator with its run-time meaning; a fold that would
+  trap (a zero divisor, `div` or `/` of the least value by -1, an overflow) is no constant; a named
+  constant is refused.** (`mod` and `div` added on branch `bound-fold`.) WHY: the interval must be known to
   check literals, coverage and nesting at compile time, and a `val` at module level is computed when
   the program starts. ALTERNATIVES: any constant expression with module-level `val`s folded (needs a
   constant evaluator the language does not have yet; widen later without breaking a program).
