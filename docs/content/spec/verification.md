@@ -1,0 +1,657 @@
+---
+title: Verification
+summary: Contracts proved rather than checked — `for all` and `for some`, `implies`, loop and recursion variants, ghost clauses and ghost values, pure functions, what a call may write, `avin prove` discharging every condition through Why3 with integer overflow among them, and the checks a proof removes.
+weight: 17
+---
+
+A [contract](/spec/contracts/) is checked on every run that reaches it. **A proof shows, before the
+program runs, that it holds on every run there could be.** Both read the same clauses with the same
+meaning, so a program does not change when it starts being proved: what changes is that some of its
+checks are shown never to fail, and the compiler leaves them out.
+
+This chapter adds what a proof needs that checking did not: quantifiers that say something of every
+element at once, clauses on loops and recursive functions that let a prover follow them, functions
+declared pure so a clause may call them, what a call may change, and values that exist only for the
+proof. `avin prove` turns the program's conditions into goals for the Why3 platform and its provers
+and reports, at each clause and each operation, what was proved and what was not.
+
+```text
+pure isSorted(xs: Vector[int]) -> bool =
+  for all i in 0..<xs.length, j in i..<xs.length: xs(i) <= xs(j)
+
+binarySearch(xs: Vector[int], key: int) -> int
+  ghost require isSorted(xs)
+  ensure 0 <= result <= xs.length
+  ensure for all i in 0..<result: xs(i) < key
+  ensure for all i in result..<xs.length: key <= xs(i)
+  var lo = 0
+  var hi = xs.length
+  while lo < hi
+    invariant 0 <= lo <= hi <= xs.length
+    invariant for all i in 0..<lo: xs(i) < key
+    invariant for all i in hi..<xs.length: key <= xs(i)
+    variant hi - lo
+    val mid = lo + (hi - lo) / 2
+    if xs(mid) < key then lo = mid + 1 else hi = mid
+  lo
+```
+
+`avin prove` shows that every index is in range, that no arithmetic overflows, that the loop stops,
+and that the result is where `key` belongs: before it every element is smaller, from it on none is.
+Written `val mid = (lo + hi) / 2`, the same function does not prove:
+
+```text
+search.avin:15:16: cannot prove that `lo + hi` stays within int
+  for example: lo = 1073741824, hi = 1073741825, xs.length = 1073741825
+  (CVC5 and Z3: unknown in 5 s; Z3 gave the example)
+```
+
+A run with an array that long traps there, as every overflow in Avin does; the proof finds it with no
+such array and no test that builds one.
+
+The forms on this page are written in `text` fences: they are the design of what the compiler will
+accept, and nothing here runs until it does.
+
+## One meaning, checked or proved
+
+Every clause of [contracts](/spec/contracts/#checking-and-proving) is a proof's material as it
+stands: a `require` is what each call must establish and what the body may assume; an `ensure` what
+the body must establish on every way out and what a caller may assume after the call; an invariant
+what each constructor and boundary call must re-establish and what every method may assume on entry;
+a `within` or `where` what each entry into the type must establish and what every reader may assume.
+The forms below add to that list and change nothing on it.
+
+Proving is **of the contract**. A proof that `sort` returns a vector whose elements are each
+`>= 0` says exactly that, and nothing about whether they are in order; a wrong contract is proved as
+easily as a right one, and the contract is the part a reader must still read.
+
+## Quantifiers
+
+A clause may say something of every element of a range or a collection, or of at least one:
+
+```text
+for all i in 0..<xs.length: xs(i) >= 0
+for some k in keys: k.startsWith("x-")
+for all i in 0..<n, j in i..<n: xs(i) <= xs(j)
+```
+
+- **`for all binders: condition`** is true when `condition` holds for every value the binders take;
+  over an empty domain it is true.
+- **`for some binders: condition`** is true when `condition` holds for at least one; over an empty
+  domain it is false.
+- A **binder** is `name in domain`. Several binders are separated by commas, and a later domain may
+  name an earlier binder (`j in i..<n`). A pattern binds as in a `for` loop:
+  `for all (k, v) in pairs: v > 0`.
+- The **condition** is a `bool` contract expression, and it extends as far as the expression can, to
+  the end of the clause or to the closing bracket around the quantifier, as a lambda's body does.
+  Parentheses end it sooner: `(for all x in xs: x > 0) and ok`. A clause's message still follows its
+  comma: `ensure for all x in result: x >= 0, "a negative element"`.
+- The domain ends at the first `:` at its own level, so a type ascription in a domain is
+  parenthesized.
+
+`all` and `some` are keywords only directly after `for` and before a binder, so a loop over a
+collection named `all` (`for all in groups`) and a local named `some` keep their meaning: two names
+before `in` make a quantifier, one makes a loop.
+
+A quantifier is an expression, legal wherever a `bool` is; outside a contract it reads naturally as a
+test (`val ordered = for all i in 1..<n: xs(i - 1) <= xs(i)`).
+
+### Domains
+
+| Domain | Values | When the program runs |
+|---|---|---|
+| a `Range` (`0..<n`, `a..b`, `0..<n by 2`) | the range's integers | evaluated as a loop over the range, stopping at the first value that decides it |
+| a collection (any `Iterable`) | its elements, in order | evaluated as `forall` and `exists` are |
+| `T.values` of a `Discrete` type | every value of `T` | evaluated as a loop over them |
+| a type: `x in int`, `p in Percent`, `s in string` | every value of the type | never: the clause must be [ghost](#ghost-clauses) |
+
+A quantifier over a type says something no run could check (`for all n in int: n * 0 == 0`), so it
+stands only where nothing evaluates it: a ghost clause, a ghost value, a ghost function.
+
+### `implies`
+
+`a implies b` is true unless `a` is true and `b` false, and evaluates `b` only when `a` is true. It
+binds more loosely than `or` and groups to the right, so `a and b implies c or d` is
+`(a and b) implies (c or d)` and `a implies b implies c` is `a implies (b implies c)`. It is the
+conditional a quantified clause most often needs:
+
+```text
+ensure for all i in 0..<xs.length: xs(i) == key implies i >= result
+```
+
+`implies` is a word operator beside `and`, `or` and `not`, and as they are, a keyword everywhere.
+
+## Ghost clauses
+
+A clause written **`ghost require`**, **`ghost ensure`** or **`ghost invariant`** is proved and never
+checked. It is how a contract says what no run should pay for, or what no run could evaluate:
+
+- a fact too costly to check on every call: `isSorted` above compares every pair of elements, so
+  checking it would make a search that costs `log n` cost `n²`;
+- a fact over a type (`for all n in int: …`);
+- a fact that reads a [ghost value](#ghost-values).
+
+A clause that reads a ghost value or quantifies over a type and is not written `ghost` is an error
+that names the clause to write: no check is ever removed silently, and a clause that cannot be
+checked says so where it is written.
+
+**A ghost clause is a promise only a proof keeps.** In a program that has not been proved, nothing
+checks it: a caller that passes an unsorted vector to `binarySearch` gets a wrong index, not a trap.
+`avin prove` reports every ghost clause it could not prove as a failure like any other, and `avin doc`
+and an editor's hover show the word `ghost` with the clause.
+
+## Loops
+
+A loop's clauses stand at the **head of its body**, before its first statement, as a function's do:
+
+```text
+isqrt(n: int) -> int
+  require n >= 0
+  ensure long(result) * long(result) <= n < long(result + 1) * long(result + 1)
+  var r = 0
+  while long(r + 1) * long(r + 1) <= n
+    invariant 0 <= r <= 46340
+    invariant r * r <= n
+    variant n - r * r
+    r += 1
+  r
+```
+
+- **`invariant condition`** (and `invariant condition, message`) holds before the loop's first test
+  and after every pass. With the loop's test false, it is what the code after the loop knows.
+- **`variant measure`** names a quantity that is never negative at the head of a pass and is smaller
+  at the head of every pass than at the one before, so the loop cannot run for ever. The measure is an
+  integer expression, or a tuple of them compared left to right (`variant (rows - r, cols - c)`), each
+  part never negative. A variant takes no message: its failure says which way it failed.
+- `ghost invariant` is a loop invariant that is proved and not checked.
+- `old(e)` in a loop's clause is `e`'s value on entry to the function, as everywhere; a value from
+  the loop's entry is a `val` (or a ghost `val`) bound before the loop.
+
+The clauses go on every loop: `while`, `loop`, the body of a `do … while`, and `for`.
+
+### `for` loops
+
+A `for` over a range or a finite collection stops when its domain is exhausted, so it takes no
+variant. Its invariant may name the loop variable only when the loop runs over a range: there the
+invariant holds at the head of each pass with the variable bound to the pass's value, and after the
+last pass with the variable read as the range's end. Over a collection no element is current between
+passes, so an invariant that needs a position loops over `xs.indices`:
+
+```text
+sum(xs: Vector[int]) -> long
+  ensure result == xs.map(x -> long(x)).sum
+  var total: long = 0
+  for i in 0..<xs.length
+    invariant total == xs.take(i).map(x -> long(x)).sum
+    total += long(xs(i))
+  total
+```
+
+### When they run
+
+1. Before each test of the loop's condition, the first and the last included, the invariants are
+   checked, top to bottom.
+2. When the test passes, the variant is evaluated and checked: never negative, and smaller than its
+   value at the previous pass's head.
+3. The body runs. `continue` goes back to step 1.
+
+A `break` and a `return` leave without checking the invariants, since the code after a `break` knows
+what held where the `break` was. A `loop` and a `do … while` check their invariants at the head of
+each pass and where the `do … while` tests its condition.
+
+## Recursion
+
+A recursive function says why it stops with a **`variant` clause** beside its `require` and `ensure`:
+
+```text
+gcd(a: int, b: int) -> int
+  require a >= 0 and b >= 0
+  ensure result >= 0
+  variant b
+gcd(a, 0) = a
+gcd(a, b) = gcd(b, a mod b)
+```
+
+At every call that can come back to the function, the callee's variant over the arguments of that
+call must be never negative and smaller than the caller's: here `a mod b`, the next `b`, is below
+`b`. Functions that call one another in a cycle each declare a variant of the same shape (one integer
+each, or tuples of one length), and every call around the cycle must decrease it. Ackermann's
+function decreases a pair:
+
+```text
+ackermann(m: long, n: long) -> long
+  require m >= 0 and n >= 0
+  variant (m, n)
+ackermann(0, n) = n + 1
+ackermann(m, 0) = ackermann(m - 1, 1)
+ackermann(m, n) = ackermann(m - 1, ackermann(m, n - 1))
+```
+
+The variant is checked before the call, on the arguments, so nothing is left to do after the call
+and a function with a variant still loops its self calls in [tail position](/spec/contracts/#tail-calls):
+`@tailrec` and `variant` stand together.
+
+## Termination
+
+A proof that a function **returns** needs a variant on each of its loops but a `for`, and on its
+recursion. Without one, `avin prove` still proves everything else about the function: what holds if
+and when it returns, and that it never traps on the way. It lists the loops and the recursion with no
+variant as "termination not proved", which is a note, not a failure: a server's accept loop, an
+actor's turn loop and a search for a counterexample to the Collatz conjecture are correct programs
+that no one can show to stop.
+
+A **pure** function and a **ghost** function must stop, since a clause that calls one must have a
+value: each of their loops and recursions has a variant or is an error.
+
+## Pure functions
+
+A function declared **`pure`** depends only on its arguments and on what it reads, changes nothing,
+and stops. A clause may call it, and a proof reads its definition:
+
+```text
+pure count(xs: Vector[int], x: int) -> int =
+  xs.filter(y -> y == x).length
+
+pure isPermutation(a: Vector[int], b: Vector[int]) -> bool =
+  a.length == b.length and for all x in a: count(a, x) == count(b, x)
+```
+
+`pure` is written before the declaration's name, on a function, a method, a `def` member or a local
+function. A pure function:
+
+- writes nothing outside its own locals: no field, no element of a collection it did not make, no
+  module `var`;
+- makes no call of a function that is not pure, so it does no input or output, starts no thread,
+  sends no message and blocks on nothing;
+- may declare and assign its own `var`s, loop with a variant, allocate and return new values, and
+  trap where its preconditions or its operations say it does;
+- stops: every loop but a `for` and every recursion has a variant.
+
+A pure function taking a function value is pure at a call where the argument is pure: a lambda whose
+body is a contract expression calling pure functions, or a pure function named. `count` above is pure
+because `filter` is pure in its function argument and `y -> y == x` is pure.
+
+**A clause that calls a function not declared pure is still checked**, as it always was, but a proof
+does not rest on it: `avin prove` reports that clause as not provable and names the call. The core
+library declares its pure members (`length`, indexing, `take`, `slice`, `contains`, `forall`,
+`exists`, `map`, `filter`, `sum`, a string's `charCount`, the arithmetic of `BigInt`, and the rest of
+each collection's queries), so a stage-19 clause such as `xs.take(result).forall(x -> x < key)` is
+provable as written.
+
+An override of a pure member is pure; a member of a trait declared pure is pure in every
+implementation. Purity is never inferred: it is a promise a function's callers in other packages may
+build proofs on, so it is written where the function is declared.
+
+## What a call may change
+
+A proof of one call must know what the call leaves alone, or a fact the caller established before it
+would be lost after. A function says what it may change with a **`writes` clause**:
+
+```text
+class Account(private var cents: long)
+  invariant cents >= 0
+
+  pure def balance -> long = cents
+
+  withdraw(amount: long)
+    require 0 <= amount <= cents
+    writes cents
+    ensure cents == old(cents) - amount
+    cents -= amount
+
+  deposit(amount: long)
+    require amount >= 0 and cents <= long.MaxValue - amount
+    writes cents
+    ensure cents == old(cents) + amount
+    cents += amount
+
+transfer(from: Account, to: Account, amount: long)
+  require from !== to
+  require 0 <= amount <= from.balance and to.balance <= long.MaxValue - amount
+  writes from, to
+  ensure from.balance == old(from.balance) - amount
+  ensure to.balance == old(to.balance) + amount
+  from.withdraw(amount)
+  to.deposit(amount)
+```
+
+A caller holding a third account, distinct from both, knows its balance after `transfer` is what it
+was before: nothing in the frame names it.
+
+- A **target** is a field of `self` (`cents`), a field of a parameter or of a value the function can
+  name (`from.cents`), a module `var`, or a whole object or mutable collection (`from`, `xs`), which
+  means every field of it, or every element.
+- Outside the class, a target that names a private field reads as the object that holds it: to a
+  caller, `withdraw` writes `account`.
+- Allocation is not a write: a function may make and change new objects and return them.
+
+**The compiler checks a `writes` clause against the body, when it compiles it**: an assignment to a
+place outside the frame, or a call of a function whose frame is wider, is an error at the
+assignment or the call. The check costs nothing when the program runs.
+
+Where a function declares no frame:
+
+- **its body is seen** (a function, a final method, a private one), and its frame is what the body
+  writes, worked out by the compiler, so most code never writes the clause;
+- **its body is not seen** (an abstract member, a trait's, an `open` method a subclass may override,
+  a binding), and a proof assumes it may write anything its arguments, `self` and module state reach.
+  Writing `writes` on such a declaration is what makes calls of it provable; every override and
+  implementation is then held to it, and may write less, never more.
+
+A pure member with no body seen, an abstract `pure def`, says what its value depends on with
+**`reads targets`**, so a proof knows which writes may change it.
+
+## Ghost values
+
+A **ghost** value exists only for the proof. It is checked as the program is, and then erased: it has
+no storage, takes no time and leaves no trace in the program that runs.
+
+```text
+class Ring(capacity: int)
+  private val slots = Array.fill(capacity, 0)
+  private var start = 0
+  private var count = 0
+  ghost var contents: Vector[int] = Vector()
+
+  invariant 0 <= start < slots.length and 0 <= count <= slots.length
+  ghost invariant contents.length == count
+  ghost invariant for all k in 0..<count: contents(k) == slots((start + k) mod slots.length)
+
+  pure def size -> int = count
+
+  push(x: int)
+    require count < slots.length
+    writes slots, count, contents
+    ghost ensure contents == old(contents) :+ x
+    slots((start + count) mod slots.length) = x
+    count += 1
+    contents = contents :+ x
+
+  pop() -> int
+    require count > 0
+    writes start, count, contents
+    ghost ensure result == old(contents)(0)
+    ghost ensure contents == old(contents).drop(1)
+    val x = slots(start)
+    start = (start + 1) mod slots.length
+    count -= 1
+    contents = contents.drop(1)
+    x
+```
+
+A caller of `Ring` reasons about a vector, `contents`, and never about the array and the two
+indices that represent it; the running program has only the array and the indices.
+
+- **`ghost val`** and **`ghost var`** declare ghost locals, fields and module values.
+- **`ghost` on a parameter** (`f(n: int, ghost bound: long)`) makes it one the caller passes for the
+  proof alone; the argument is a ghost expression and is erased with it.
+- **`ghost` on a function** makes a function that exists only for the proof. A ghost function whose
+  result is `unit` and whose `ensure` states a fact is a **lemma**: its body proves the fact (often by
+  recursion, its variant the induction), and a call of it in ghost code makes the fact available at
+  that point.
+- An assignment to a ghost variable, and a call of a ghost function, are **ghost statements**, erased
+  with the values. `ghost assert condition` states an intermediate fact for the prover, which is
+  proved and not checked.
+
+```text
+ghost countAppend(xs: Vector[int], x: int, y: int)
+  ensure count(xs :+ x, y) == count(xs, y) + (if x == y then 1 else 0)
+  variant xs.length
+  if xs.length > 0 then countAppend(xs.drop(1), x, y)
+```
+
+**The two worlds do not mix**, so erasing ghost code cannot change what the program does:
+
+- code that runs never reads a ghost value: a ghost name in an ordinary expression, an argument to an
+  ordinary parameter or the condition of an `if` that runs is an error;
+- ghost code never writes what runs: an assignment from ghost code to an ordinary variable or field
+  is an error, and ghost code calls only pure and ghost functions;
+- ghost code stops: its loops and recursion have variants.
+
+A ghost value has its declared type and that type's arithmetic: a ghost `int` overflows where an
+`int` would, and the proof shows it does not. A count that may grow past any bound is a ghost
+`BigInt`, which never overflows and is cheaper to prove with than a `long`.
+
+## What a proof shows
+
+`avin prove` turns each function into **conditions**, one for every place the program could stop or
+a contract could fail, and shows each holds whenever that place is reached:
+
+| Condition | Where |
+|---|---|
+| A precondition | at every call, for the callee's `require` clauses (and the inherited ones) |
+| A postcondition | on every way out of the body, for each `ensure` |
+| An invariant | after construction and after every call and assignment from outside, for a class's; on every value made, for a data type's; after each message, for an actor's |
+| A loop invariant | before the loop, and after each pass on the way back to the test |
+| A variant | at the head of each pass, and at each call around a recursion |
+| A ranged or predicate type's rule | at every entry into the type |
+| **Integer overflow** | at every `+`, `-`, `*`, `/`, `div`, `mod`, `rem`, unary minus, `abs` and conversion between integer types that traps on overflow |
+| Division by zero | at every `/`, `div`, `mod` and `rem` |
+| An index | at every index, slice and `updated` of a collection, string or array |
+| A failed unwrap | at every call of an `Option` or `Result` method that traps on `None` or `Err` |
+| An `assert` | where it stands; it is then a fact for the code after it |
+| `fail(message)` or another trap called | unreachable: the call must never run |
+| A clause's own operations | each clause must itself never trap (its indices in range, its arithmetic within its type) |
+| A frame | checked by the compiler, never by the prover |
+
+What a proof does **not** show: that memory suffices (allocation can always fail), that the stack
+is deep enough for a recursion, the precision of `real` arithmetic beyond what IEEE 754 itself
+guarantees, and, where a function has no variant, that it stops.
+
+### Integer overflow
+
+Integer overflow is one condition among the others, and usually the first a proof meets. Each
+arithmetic operation of `int` and `long` must be shown to stay within its type, from what the
+function knows at that point: its preconditions, its loop invariants, the ranged types of its values,
+and the postconditions of the calls it made. The wrapping and saturating operators (`+%`, `+|` and
+their families) cannot trap and give the proof nothing to show.
+
+That is why a contract written for checking is usually the contract a proof needs. `factorial`
+already carries the bound that makes its multiplication safe:
+
+```text
+factorial(n: int) -> long
+  require 0 <= n <= 20, "the factorial overflows a long past 20"
+  ensure result >= 1
+  variant n
+factorial(0) = 1
+factorial(n) = long(n) * factorial(n - 1)
+```
+
+`long(n) * factorial(n - 1)` is within `long` only because `n <= 20` and the result of
+`factorial(n - 1)` is at most 19!; a proof needs that second fact from the callee, so it is a
+postcondition the function states (`ensure result <= 2432902008176640000`, or the exact
+`result == product(1..n)` with a pure `product`). A proof that fails for want of it says so:
+
+```text
+factorial.avin:6:15: cannot prove that `long(n) * factorial(n - 1)` stays within long
+  known of `factorial(n - 1)`: result >= 1 (its ensure on line 3)
+  for example: n = 20, factorial(n - 1) = 9223372036854775807
+```
+
+The example the prover gives is one its knowledge allows, not one a run could reach: here it shows
+that `factorial`'s own contract is too weak for a caller, which is the most common reason a proof
+fails.
+
+## `avin prove`
+
+```text
+avin prove
+avin prove app/search.avin
+avin prove binarySearch "Account.*"
+avin prove --prover z3 --timeout 20
+avin prove --status
+```
+
+`avin prove` proves the current program or package, or the files and declarations named (a name, a
+qualified name or a pattern). For each declaration it prints one line, proved or not, and for each
+condition not proved the place, the condition in words, what was known there, and a counterexample
+when a prover gives one. It ends with the counts: conditions proved, not proved, timed out, and
+loops and recursions without a variant.
+
+| Flag | Meaning |
+|---|---|
+| `--prover names` | the provers to try, in order, as Why3 names them; default: each of CVC5, Z3 and Alt-Ergo that Why3 has configured, in that order |
+| `--timeout seconds` | per condition and prover; default 5 |
+| `--jobs n` | conditions proved at once; default the machine's cores |
+| `--why3 path` | the `why3` executable |
+| `--status` | which declarations the [proof record](#the-proof-record) holds and whether each is current, without running Why3 |
+| `--emit dir` | write the WhyML it gives Why3 into `dir`, to read or to prove by hand in Why3's own tools |
+
+A condition is proved when any prover proves it. `avin prove` splits each function's conditions into
+one goal per place, so a failure names one operation or one clause rather than a whole function.
+
+The exit status is **0** when every condition is proved, **1** when one is not (a failed or timed-out
+condition, or a ghost clause unproved), and **2** when proving could not start: Why3 is missing or too
+old, no prover is configured, or the program does not compile.
+
+### Finding Why3
+
+`avin prove` runs Why3 as a separate program; nothing of Why3 or of its provers is linked into the
+compiler or shipped with it. It looks for, in order: `--why3 path`, the `AVIN_WHY3` environment
+variable, and `why3` on `PATH`. It needs Why3 1.7 or later, asked with `why3 --version`, and at least
+one prover that Why3 has detected (`why3 config detect`). The provers are found by Why3 and
+configured in Why3's own file; `avin prove` reads which ones Why3 knows and tries them in the order
+above.
+
+**Without Why3**, every other command is unchanged: `avin build`, `avin check`, `avin test` and
+`avin doc` need no prover, a proof record already in the package is honoured, and `avin prove`
+alone stops with exit status 2 and a message naming what was missing and how to install it.
+
+### The proof record
+
+`avin prove` writes what it proved to **`avin.proof`**, beside `avin.hocon`: one line per
+declaration whose every condition was proved, holding its qualified name and a hash of what its
+proof rested on — the declaration's conditions as given to Why3, the contracts of everything it
+calls, and the compiler's version. The file is text, kept in version control, and changes only when
+`avin prove` runs.
+
+A build reads it: a declaration whose hash still matches is compiled **as proved**, with the checks
+of the [next section](#what-a-proof-removes) left out. A declaration that changed, or whose callee's
+contract changed, no longer matches and is compiled with every check, so a stale record makes a
+program slower, never wrong. A checkout built on a machine with no Why3 is the same program as on the
+machine that proved it.
+
+A dependency's record is honoured only when the manifest says so for that dependency
+(`trustProofs = true`): a forged record would remove a check that can fail, and a package is trusted
+for its proofs only by a deliberate line.
+
+## What a proof removes
+
+A proved check cannot fail, so the compiler leaves it out, as [contracts](/spec/contracts/#cost)
+already let it leave out a check it has shown cannot fail. Nothing a program can observe changes.
+
+| Check | Left out when |
+|---|---|
+| A `require` | at a call from a proved declaration, which calls the function's **unchecked entry**; a call from code not proved, or from another package, enters through the checked entry, which checks and then runs the same body |
+| An `ensure` | the function is proved |
+| A class, data or actor invariant | the methods, constructors or handlers that must re-establish it are proved |
+| A `within` or `where` entry | the entry is in a proved declaration |
+| A loop invariant, a variant | the loop's or the function's declaration is proved |
+| A quantifier in a clause | with the clause that holds it |
+| Integer overflow | the operation is in a proved declaration: it is emitted as plain machine arithmetic |
+| Division by zero, an index, an unwrap | likewise: an index proved in range reads the element directly |
+| An `assert` | the declaration is proved |
+
+Beyond removing checks, **a proof's facts are passed to the code generator**: where a loop invariant
+or a precondition bounds a value (`0 <= i < xs.length`), the generated code carries that range as an
+assumption the optimizer may use, to remove further tests and to vectorize.
+
+There is still no switch that turns checking off: a check goes only where a proof, recorded and
+current, shows it cannot fail.
+
+## The translation to WhyML
+
+`avin prove` gives Why3 one WhyML module per Avin module, built from the checked program, so what a
+prover sees is what the compiler compiles: overloads resolved, defaults filled, operators as the
+methods they call.
+
+| Avin | WhyML |
+|---|---|
+| `int`, `long` | `mach.int.Int32`, `Int64`: bounded integers whose operations carry their overflow condition |
+| `BigInt` | `int`, the mathematical integers |
+| `div`, `mod` | floored division and remainder, defined in avin's prelude theory; `rem` and `/` on integers as `ComputerDivision` |
+| `real` | `ieee_float.Float64` |
+| `bool`, `char`, `byte`, `string` | `bool`, and abstract types with the core library's pure members as functions |
+| a data type, `Option`, `Result`, a union | an algebraic type; a data invariant is the type's invariant |
+| a ranged or predicate type | its base, with the rule as a condition at every entry and a fact at every read |
+| a distinct type | a new abstract type with its conversion to and from the base |
+| `Vector`, `List`, an immutable collection | `seq` and the theories of finite sequences, maps and sets |
+| a class, `Array`, `Buffer`, a mutable collection | a reference into a heap: one map per field from references to values, so two names may be one object and a write through one is seen through the other |
+| a pure function | a `function` or `predicate` with its definition, or with its contract where its body is not seen |
+| another function | a `let` function with its contract; with its frame as `writes` on the heap maps it may change |
+| `require`, `ensure`, `variant`, loop clauses | `requires`, `ensures`, `variant`, `invariant` |
+| `old(e)` | `old e` |
+| a quantifier | `forall` and `exists` over the binder's values |
+| ghost values, functions and statements | `ghost` declarations; a lemma as a `lemma` function |
+| a call of an overridable member | its declaration's contract and frame, whichever implementation runs |
+| a binding to Sysl or C | a `val` with its contract and frame, trusted |
+
+The heap of maps is what lets a proof speak of objects as Avin has them, shared and aliased: a frame
+`writes from, to` says that every map is unchanged except at `from` and `to`, and `from !== to` is
+what a proof needs to tell them apart.
+
+## Trust
+
+A proof rests on what it is not asked to prove, and Avin keeps that list short and visible:
+
+- **A binding's contract is assumed.** A Sysl or C function has no Avin body to prove, so its
+  `require`, `ensure` and `writes` are taken as written; the binding's run-time checks of its
+  contract stay in every build.
+- **`@trusted` on a declaration** says its body is not proved: `avin prove` takes its contract as
+  given at every call and lists the declaration as trusted in its report. Its own checks stay.
+- **The core library's pure members** are given to Why3 by a hand-written theory that says what
+  `length`, indexing and the rest mean; its correctness is the library's, tested as every claim of
+  this specification is.
+
+## Threads
+
+A proof is of one thread's run. It holds for a class's methods when no other thread writes the
+object during a call: true of an object only one thread reaches, of an actor's state, which only its
+turn touches, and of an object under its lock for the whole call. An actor's handlers are proved one
+message at a time, each assuming the actor's invariants and re-establishing them.
+
+## Cost
+
+| Form | Cost when the program runs |
+|---|---|
+| A quantifier over a range or collection | a loop over the domain, each time the clause is checked, until a value decides it |
+| A loop invariant | its condition at every test of the loop |
+| A loop variant | the measure and a comparison per pass, and a slot holding the last value |
+| A recursive variant | the measure over the arguments and a comparison per call around the recursion |
+| `pure` | nothing: it restricts what the body may do |
+| `writes`, `reads` | nothing: the compiler checks them |
+| A ghost clause, value, parameter, function or statement | nothing: erased |
+| A check in a proved declaration | nothing: left out |
+
+A quantified clause costs its loop, so a contract that is checked costs what it says: an
+`ensure for all i in 0..<result: …` on a search reads every element before the result. Where that
+cost matters and the clause will be proved, it is a ghost clause; where it matters and the function
+is proved, the check is gone anyway.
+
+## Diagnostics
+
+| Mistake | Diagnostic |
+|---|---|
+| A quantifier over a type in a checked clause | `` `for all n in int` cannot be checked when the program runs; write `ghost ensure` to have it proved instead `` |
+| A ghost value in a checked clause | `` this clause reads the ghost value `contents`, which the running program does not have; write `ghost invariant` `` |
+| A ghost value in running code | `` `contents` is ghost and exists only for the proof; code that runs cannot read it `` |
+| Ghost code writing what runs | `` ghost code cannot assign `count`, which the running program has `` |
+| A call of an ordinary function in ghost code | `` ghost code calls only pure and ghost functions, and `log` is neither `` |
+| A pure function writing a field | `` `size` is pure and cannot assign `count` `` |
+| A pure function calling one that is not | `` `size` is pure and cannot call `refresh`, which is not `` |
+| A loop with no variant in a pure or ghost function | `` `count` is pure, so it must stop: this `while` needs a `variant` `` |
+| A variant that is not an integer or a tuple of integers | `` a variant is an integer, or a tuple of integers compared in order; found string `` |
+| Variants of different shapes around a recursion | `` `even` and `odd` call each other, so their variants must have the same shape: one integer, or tuples of one length `` |
+| A variant with a message | `` a variant takes no message; its failure says how it failed `` |
+| A loop clause after a statement | `` an `invariant` stands at the head of the loop's body, before any statement `` |
+| A `for` invariant naming the element of a collection | `` between passes of a loop over `items` no element is current; loop over `items.indices` to name a position `` |
+| A write outside the frame | `` `withdraw` writes only `cents`, and this assigns `limit` `` |
+| A call with a wider frame | `` `transfer` writes only `from` and `to`, and `audit` may write `log` `` |
+| An override writing more than its member | `` `Savings.withdraw` may write only what `Account.withdraw` declares, `cents`; it also writes `fees` `` |
+| `old` naming a quantifier's variable | `` `old(xs(k))` is evaluated on entry, before `k` has a value; write `old(xs.toVector)(k)` `` |
+| `implies` as a name | `` `implies` is an operator, `a implies b`, and cannot name a function `` |
+| A failed run-time variant | trap: `` variant failed: `hi - lo` was 3 and is now 3 `` or `` variant failed: `b` is -1 `` |
+| A failed loop invariant | trap: `` loop invariant failed: 0 <= lo <= hi <= xs.length `` |
+| `avin prove` with no Why3 | `` avin prove needs Why3 1.7 or later: none found through --why3, AVIN_WHY3 or PATH `` (exit 2) |
+| `avin prove` with Why3 but no prover | `` Why3 has no prover configured; install CVC5, Z3 or Alt-Ergo and run `why3 config detect` `` (exit 2) |
