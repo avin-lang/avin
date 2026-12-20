@@ -1287,7 +1287,13 @@ value: `Add`'s `zero` and `Mul`'s `one` are the identities of their operators.
   the trait's other static members on `Self` (`Self.label()`), each the type's own. A method's default
   body cannot call one on `Self`, which there is no one type; a
   [constructor trait](/spec/generics/#constructor-traits)'s defaults, compiled for each implementing
-  constructor, can. A trait never overrides a static member.
+  constructor, can. A trait never overrides a static member's body; it may only restate a static
+  member of a trait it requires as `override static`, with the same parameters, no body and a result
+  that is a strict subtype of the member's (`Enumerable` narrows `Discrete`'s `values` from
+  `Seq[Self]` to `Vector[Self]`). Code bound by the narrowing trait sees the narrower result, and each
+  type implementing it gives that result. A restatement that keeps the result, widens or changes it,
+  changes the parameters, overrides no inherited static member or overrides a method of values is
+  refused.
 - **Every implementation gives it, with a body, unless the trait's member has a default**, marked
   `static` as the trait's member is: an impl, and a class's body with `override static`. An abstract
   class gives it too, since it belongs to the type and not to a subclass's objects. A built-in type

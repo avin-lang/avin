@@ -16278,7 +16278,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   **a trait may restate a static member of a trait it requires as `override static`, with no body,
   to narrow its result**; it is how `Enumerable` keeps `values` a `Vector[Self]` over `Discrete`'s
   `Seq[Self]`, and a bound of `Enumerable` sees the vector. A static member's body is still never a
-  trait's to override. WHY: the chapter designs the narrowing, and the earlier rule refused every
+  trait's to override. The restatement overrides a static member of a required trait, with the same
+  parameters and a result that is a strict subtype: one keeping the result (it would say nothing, as
+  the trait gives no body), one widening or changing it, one changing the parameters, one overriding
+  no inherited member, and an `override static` of a method of values or a bare `override` of a
+  static member are refused. WHY: the chapter designs the narrowing, and the earlier rule refused every
   `override static`. ALTERNATIVES: restating without `override` (reads as a second member of the
   name, which a trait refuses for instance methods too).
 - Proposed 2026-12-19 (branch `type-attributes`; [contracts](/spec/contracts/#type-attributes)):
