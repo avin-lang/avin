@@ -802,7 +802,8 @@ main()
   println(Weekday.last.predecessor()) // Some(6)
 ```
 
-A `real` ranged type has `first` and `last` and is not discrete. A predicate type has no attributes:
+A `real` ranged type, or an integer one of more than 2^31 values, has `first` and `last` and is not
+discrete; the `last` of a `real` one written with `..<` is the greatest `real` below `hi`. A predicate type has no attributes:
 what it admits is known only by testing.
 
 ## A violation

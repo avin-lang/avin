@@ -16274,6 +16274,28 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-19 (branch `type-attributes`; [contracts](/spec/contracts/#type-attributes)):
+  **a trait may restate a static member of a trait it requires as `override static`, with no body,
+  to narrow its result**; it is how `Enumerable` keeps `values` a `Vector[Self]` over `Discrete`'s
+  `Seq[Self]`, and a bound of `Enumerable` sees the vector. A static member's body is still never a
+  trait's to override. WHY: the chapter designs the narrowing, and the earlier rule refused every
+  `override static`. ALTERNATIVES: restating without `override` (reads as a second member of the
+  name, which a trait refuses for instance methods too).
+- Proposed 2026-12-19 (branch `type-attributes`; [contracts](/spec/contracts/#type-attributes)):
+  **a ranged type over an integer type that is not discrete, having more than 2^31 values, has
+  `first` and `last` as a `real` one does; and the `last` of a `real` range written with `..<` is the
+  greatest `real` below `hi`.** Every other attribute on a type that is not discrete is refused,
+  naming the attribute and why. WHY: the bounds are known whatever the width, and a half-open real
+  range's last value is the one it admits nearest `hi`. ALTERNATIVES: refusing `last` on a half-open
+  `real` range (the chapter gives every `real` range `first` and `last`).
+- Proposed 2026-12-19 (branch `type-attributes`; [contracts](/spec/contracts/#type-attributes)):
+  **a ranged type's `valueOf` reads decimal text as `string.toLongOption` does** (an optional `+` or
+  `-`, digits, nothing else, so `"+3"` and `"03"` name 3 and `" 3"` nothing), **and a `char` range's
+  reads exactly one character.** The `values` of a type of exactly 2^31 values iterates, indexes and
+  displays, and its `length`, one more than an `int` holds, traps, as a `Range`'s does. WHY: one
+  reading of numbers across the library; `ordinal` stays an `int`. ALTERNATIVES: accepting only what
+  `name` writes (`"+3"` refused; a second number reader to keep in step).
+
 - Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#quantifiers)):
   **quantifiers are `for all binders: condition` and `for some binders: condition`, a binder
   `name in domain` (a pattern allowed), binders separated by commas with later domains naming earlier

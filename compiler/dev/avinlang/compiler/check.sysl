@@ -1469,6 +1469,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     resolve_aliases(&c)
     for u in 0..<c.units.len()
         declare_impls(&c, u)
+    declare_discrete_impls(&c)
     declare_distinct_conformances(&c)
     declare_narrow_conformances(&c)
     for u in 0..<c.units.len()
@@ -2563,8 +2564,13 @@ private resolve_impl(c: *Checker, unit: usize, module_name: string, written_decl
     if d.trait_name is Some(_) && trait_type is None then return invalid
     if trait_type is Some(t)
         if refuse_impl_trait(c, unit, written_trait_span(d), t) then return invalid
-        // A value of a ranged or predicate type tested as its root must behave as its root.
-        if narrow_id(c, target) is Some(id)
+        // A value of a ranged or predicate type tested as its root must behave as its root; the one
+        // trait of its own is the `Discrete` the compiler gives a discrete ranged type.
+        if narrow_id(c, target) is Some(id) && !written_discrete_impl(c, id, d, t)
+            if is_discrete_range(c, id) && *t is Class(k, _, _)
+                if is_class_named(c, k, qualified(CoreModule, "Discrete"))
+                    c.note(unit, d.target.span, s"`${c.aliases[id].decl.name}` is a discrete ranged type, which conforms to `Discrete` through its interval; a program does not write the impl")
+                    return invalid
             val root = type_name(narrow_root(c, target))
             c.note(unit, d.target.span, s"`${c.aliases[id].decl.name}` is ${article(root)} `$root` and has `$root`'s traits; a type with traits of its own is a `distinct type`")
             return invalid
@@ -4002,9 +4008,12 @@ private report_static_mismatch(c: *Checker, unit: usize, at: Span, name: string,
 // static member has a body.
 private static_member_allowed(c: *Checker, unit: usize, f: &Function, owner_name: string, in_trait: bool, overrides: bool) -> bool
     val bodyless = f.body is None && f.clauses.len() == 0
+    // A trait may restate a static member of a trait it requires with `override`, to narrow its
+    // result, as `Enumerable` narrows `Discrete`'s `values` to a vector; it gives no body, since each
+    // implementing type gives its own.
     if in_trait
-        if overrides
-            c.note(unit, f.name_span, s"`${f.name}` is static, so no trait overrides it: each type implementing the trait gives its own")
+        if overrides && !bodyless
+            c.note(unit, f.name_span, s"`${f.name}` is static, so no trait overrides its body: each type implementing the trait gives its own, and an `override static` only narrows its result")
             return false
         return true
     if bodyless
@@ -7334,9 +7343,17 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
 // at the positions of every trait it conforms to, each of which it has from its root.
 private build_narrow_table(c: *Checker, b: usize, conformed: Buf[usize])
     if conformed.len() == 0 then return
-    val source = root_table(c, narrow_root(c, c.builtins[b].ty))
-    var table: Buf[Option[usize]] = buf()
+    val root = narrow_root(c, c.builtins[b].ty)
+    val source = root_table(c, root)
+    // A trait its root lacks is one of its own, `Discrete`, held by the impl the compiler writes.
+    val inherited = trait_ids(c, root)
+    var own: Buf[usize] = buf()
     for t in conformed
+        if !contains_id(inherited, t) then own.push(t)
+    build_builtin_table(c, b, own)
+    var table = c.builtins[b].table
+    for t in conformed
+        if !contains_id(inherited, t) then continue
         for j in 0..<c.classes[t].methods.len()
             val slot = c.classes[t].base + j
             while table.len() <= slot
@@ -16226,6 +16243,196 @@ private narrow_answer_query(c: *Checker, at: Span, id: usize, name: string, give
     items.push(made)
     TExpr(at, made.ty, Block(items))
 
+// A discrete ranged type, one over an integer type or `char`, or a distinct type of one, with at most
+// 2^31 values, conforms to the core library's `Discrete` with no `derives` clause: everything it
+// answers follows from its interval, so the compiler writes the impl, in the type's module, once
+// every alias's interval is known. Its bodies are written over `DiscreteAttribute`, which reads the
+// interval, and the core library's private helpers in `discrete.avin`.
+
+/** The last position of ranged type `id`, its number of values less one, where it is discrete. */
+private discrete_last(c: *Checker, id: usize) -> Option[i64]
+    val a = c.aliases[id]
+    if a.decl.within is None || a.decl.predicate is Some(_) || a.decl.type_params.len() > 0 || *a.body is ErrorType then return None
+    val v = a.interval?
+    if v.real_root || v.high < v.low then return None
+    val root = ordered_root(c, opaque_own_type(c, id))
+    if !(*root is Int(_) || *root is Char) then return None
+    // `high - low` is computed only where it cannot overflow.
+    if v.low < 0 && v.high > v.low + 2147483647 then return None
+    if v.low >= 0 && v.high - v.low > 2147483647 then return None
+    Some(v.high - v.low)
+
+/** Whether `t` or a type down its chain of ranged and predicate bases is a discrete ranged type, whose
+ * values' attributes a value of `t` has. */
+private discrete_down_chain(c: *Checker, t: &Type) -> bool
+    narrow_id(c, t) match
+        Some(id) -> if is_discrete_range(c, id) then return true
+        None -> return false
+    discrete_down_chain(c, narrow_base(c, t).unwrap())
+
+/** Whether ranged type `id` is discrete. */
+private is_discrete_range(c: *Checker, id: usize) -> bool = discrete_last(c, id) is Some(_)
+
+/** Whether impl `d` of trait `t` for ranged type `id` is the `Discrete` impl the compiler wrote for it,
+ * which it places at the type's declaration, where no impl a program writes can stand. */
+private written_discrete_impl(c: *Checker, id: usize, d: &ImplDecl, t: &Type) -> bool
+    if !is_discrete_range(c, id) || d.span != c.aliases[id].decl.span then return false
+    *t match
+        Class(k, _, _) -> is_class_named(c, k, qualified(CoreModule, "Discrete"))
+        _ -> false
+
+private declare_discrete_impls(c: *Checker)
+    if c.class_types.get(qualified(CoreModule, "Discrete")) is None then return
+    for id in 0..<c.aliases.len()
+        if discrete_last(c, id) is Some(last)
+            val a = c.aliases[id]
+            c.impls.push(resolve_impl(c, a.unit, a.module_name, discrete_impl_decl(id, a.decl, last)))
+
+/** The `Discrete` impl of ranged type `id`, declared by `decl`, whose last position is `last`. */
+private discrete_impl_decl(id: usize, decl: &AliasDecl, last: i64) -> &ImplDecl
+    val at = decl.span
+    val own = TypeExpr(at, Named(decl.name, buf()))
+    var own_args: Buf[&TypeExpr] = buf()
+    own_args.push(own)
+    val option = TypeExpr(at, Named(core_path("Option"), own_args))
+    val seq = TypeExpr(at, Named(core_path("Seq"), own_args))
+    val int_type = TypeExpr(at, Named("int", buf()))
+    val string_type = TypeExpr(at, Named("string", buf()))
+    val me = Expr(at, Name("self"))
+    val ordinal = discrete_piece(at, id, "ordinal", Some(me))
+    val last_lit = Expr(at, IntLit(last.to_string()))
+    val zero = Expr(at, IntLit("0"))
+    val one = Expr(at, IntLit("1"))
+    var members: Buf[ClassMember] = buf()
+    members.push(discrete_method(at, "first", buf(), own, discrete_piece(at, id, "at", Some(zero)), true, true))
+    members.push(discrete_method(at, "last", buf(), own, discrete_piece(at, id, "at", Some(last_lit)), true, true))
+    var values_args: Buf[&Expr] = buf()
+    values_args.push(last_lit)
+    values_args.push(discrete_from_position(at, id))
+    members.push(discrete_method(at, "values", buf(), seq, core_call(at, "discreteValues", values_args), true, true))
+    members.push(discrete_method(at, "ordinal", buf(), int_type, ordinal, true, false))
+    var before_last: Buf[&Expr] = buf()
+    before_last.push(ordinal)
+    before_last.push(last_lit)
+    var less: Buf[CompareOp] = buf()
+    less.push(Less)
+    val next = discrete_piece(at, id, "at", Some(Expr(at, Binary(Add, ordinal, one, at))))
+    val successor = Expr(at, If(Expr(at, Compare(before_last, less)), core_call(at, "Some", one_expr(next)), Some(Expr(at, Name(core_path("None"))))))
+    members.push(discrete_method(at, "successor", buf(), option, successor, false, false))
+    var after_first: Buf[&Expr] = buf()
+    after_first.push(ordinal)
+    after_first.push(zero)
+    var greater: Buf[CompareOp] = buf()
+    greater.push(Greater)
+    val previous = discrete_piece(at, id, "at", Some(Expr(at, Binary(Subtract, ordinal, one, at))))
+    val predecessor = Expr(at, If(Expr(at, Compare(after_first, greater)), core_call(at, "Some", one_expr(previous)), Some(Expr(at, Name(core_path("None"))))))
+    members.push(discrete_method(at, "predecessor", buf(), option, predecessor, false, false))
+    members.push(discrete_method(at, "name", buf(), string_type, core_call(at, "discreteName", one_expr(discrete_piece(at, id, "root", Some(me)))), true, false))
+    var read_args: Buf[&Expr] = buf()
+    read_args.push(Expr(at, Name("name")))
+    read_args.push(discrete_piece(at, id, "low", None))
+    read_args.push(discrete_piece(at, id, "high", None))
+    val position = core_call(at, "discreteOrdinal", read_args)
+    var map_args: Buf[Argument] = buf()
+    map_args.push(Argument(at, None, discrete_from_position(at, id), false))
+    val read = Expr(at, Call(Expr(at, Member(position, "map")), map_args))
+    var text_param: Buf[Param] = buf()
+    text_param.push(Param(at, Pattern(at, Name("name")), string_type, None, false, false, buf(), false))
+    members.push(discrete_method(at, "valueOf", text_param, option, read, false, true))
+    var trait_args: Buf[&TypeExpr] = buf()
+    ImplDecl(at, buf(), Some(TypeExpr(at, Named(core_path("Discrete"), trait_args))), own, members, false, None)
+
+private discrete_piece(at: Span, id: usize, op: string, value: Option[&Expr]) -> &Expr = Expr(at, DiscreteAttribute(id, op, value))
+
+/** `i -> <the value at position i>`. */
+private discrete_from_position(at: Span, id: usize) -> &Expr
+    var params: Buf[LambdaParam] = buf()
+    params.push(LambdaParam(at, "position", None, false, None))
+    Expr(at, Lambda(params, discrete_piece(at, id, "at", Some(Expr(at, Name("position"))))))
+
+private one_expr(x: &Expr) -> Buf[&Expr]
+    var out: Buf[&Expr] = buf()
+    out.push(x)
+    out
+
+/** A call of the core library's function `name`, private or not. */
+private core_call(at: Span, name: string, args: Buf[&Expr]) -> &Expr
+    var written: Buf[Argument] = buf()
+    for x in args
+        written.push(Argument(at, None, x, false))
+    Expr(at, Call(Expr(at, Name(core_path(name))), written))
+
+private discrete_method(at: Span, name: string, params: Buf[Param], result: &TypeExpr, body: &Expr, parameterless: bool, static_member: bool) -> ClassMember
+    val f = Function(buf(), at, at, name, buf(), params, Some(result), Some(body), buf(), parameterless, buf())
+    MethodMember(f, true, false, static_member)
+
+// A piece of discrete ranged type `id`'s attributes (`DiscreteAttribute`). Positions are `int`s from 0
+// and every value is reached from one as `low + position` in a `long`, then converted to the root and
+// taken as the type with no check, since every position the impl's bodies make lies in the interval.
+private discrete_attribute(c: *Checker, at: Span, id: usize, op: string, value: Option[&Expr]) -> &TExpr
+    val want = opaque_at(c, id, buf())
+    val v = c.aliases[id].interval.unwrap()
+    val ordered = ordered_root(c, want)
+    val long_type: &Type = Int(64)
+    val int_type: &Type = Int(32)
+    // The root's values are compared and named as a `long`, a `char`'s as itself.
+    val shown: &Type = if *ordered is Char then ordered else long_type
+    if op == "low" then return bound_texpr(shown, v.low, 0.0, at)
+    if op == "high" then return bound_texpr(shown, v.high, 0.0, at)
+    if op == "at"
+        val position = check_expr(c, value.unwrap(), Some(int_type))
+        val offset = TExpr(at, long_type, Arith(Add, bound_texpr(long_type, v.low, 0.0, at), TExpr(at, long_type, Convert(position, false)), at))
+        val held: &TExpr = if same_type(ordered, long_type) then offset else TExpr(at, ordered, Convert(offset, false))
+        val root = narrow_root(c, want)
+        return TExpr(at, want, Reveal(from_root(c, held, root)))
+    val given = check_expr(c, value.unwrap(), Some(want))
+    val held = to_root(c, widened(c, given))
+    val as_long: &TExpr = if same_type(zonk(c, held.ty), long_type) then held else TExpr(at, long_type, Convert(held, false))
+    if op == "root"
+        if *ordered is Char then return held
+        return as_long
+    // "ordinal"
+    val distance = TExpr(at, long_type, Arith(Subtract, as_long, bound_texpr(long_type, v.low, 0.0, at), at))
+    TExpr(at, int_type, Convert(distance, false))
+
+/** Whether `name` is one of the attributes `Discrete` gives a type, `static` ones or a value's. */
+private is_discrete_attribute(name: string, static_member: bool) -> bool
+    if static_member then return name == "first" || name == "last" || name == "values" || name == "valueOf"
+    name == "ordinal" || name == "successor" || name == "predecessor" || name == "name"
+
+/** Why ranged or predicate type `id` has no attribute `name`, which only a discrete type has. */
+private not_discrete(c: *Checker, id: usize, name: string) -> string
+    val a = c.aliases[id]
+    val type_written = a.decl.name
+    a.interval match
+        Some(v) ->
+            if v.real_root then return s"`$type_written` is a ranged type over `real`, which has `first` and `last` but is not discrete, so it has no `$name`: only an enumeration or a ranged type over an integer type or `char` has one"
+            if !is_discrete_range(c, id) && !(*ordered_root(c, opaque_own_type(c, id)) is Int(_) || *ordered_root(c, opaque_own_type(c, id)) is Char) then return s"`$type_written` is not discrete, so it has no `$name`: only an enumeration or a ranged type over an integer type or `char` has one"
+            s"`$type_written` (${v.shown}) has more than 2^31 values, so it is not discrete and has no `$name`: a discrete type's positions are `int`s"
+        None -> s"`$type_written` is a predicate type, which has no `$name`: what it admits is known only by testing"
+
+// `T.first` and `T.last` of a ranged type that is not discrete, a `real` one's or one of more than
+// 2^31 values, are its bounds; the other attributes only a discrete type has. A discrete one has them
+// all from its `Discrete` impl, and a predicate type none.
+private narrow_static_attribute(c: *Checker, at: Span, id: usize, t: &Type, name: string) -> Option[&TExpr]
+    if !is_discrete_attribute(name, true) || is_discrete_range(c, id) then return None
+    val a = c.aliases[id]
+    if (name == "first" || name == "last") && a.interval is Some(v)
+        val ordered = ordered_root(c, t)
+        var bound = if name == "first" then v.low_real else v.high_real
+        // The last value of a `real` range that leaves out `hi` is the greatest `real` below it.
+        if v.real_root && v.open && name == "last" then bound = real_below(bound)
+        val held = bound_texpr(ordered, if name == "first" then v.low else v.high, bound, at)
+        return Some(TExpr(at, t, Reveal(from_root(c, held, narrow_root(c, t)))))
+    c.note(unit_of(c), at, not_discrete(c, id, name))
+    Some(TExpr(at, ErrorType, UnitConst))
+
+/** The greatest `real` below `x`. */
+private real_below(x: real) -> real
+    if x == 0.0 then return 0.0 - real.from_bits(1u64)
+    val b = x.bits()
+    if x > 0.0 then real.from_bits(b - 1u64) else real.from_bits(b + 1u64)
+
 /** What code outside its module is told where it reaches for opaque type `id`'s representation. */
 private opaque_hidden(c: *Checker, id: usize) -> string
     val a = c.aliases[id]
@@ -18599,6 +18806,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
         narrow_id(c, want) match
             Some(id) -> narrow_answer_query(c, e.span, id, "admit", given)
             None -> TExpr(e.span, ErrorType, UnitConst)
+    DiscreteAttribute(alias, op, value) -> discrete_attribute(c, e.span, alias, op, value)
     Member(target, name) ->
         // The rewritten use is judged as this one is, by the caller, so it is checked as used.
         if module_use(c, e) is Some(q) then check_form(c, q, expected, true)
@@ -27703,6 +27911,8 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
         if found.len() > 1 then c.note(unit_of(c), at, s"`${type_name(t)}.$name` has several overloads, and nothing here says which is meant")
         return Some(TExpr(at, ErrorType, UnitConst))
     if *t is ErrorType then return None
+    if narrow_id(c, t) is Some(id)
+        if narrow_static_attribute(c, at, id, t, name) is Some(answer) then return Some(answer)
     var statics: Buf[usize] = buf()
     val all = members_of_type(c, t, name)
     for m in all
@@ -28091,6 +28301,13 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
             if static_receiver(c, target, name) is Some(ty)
                 if (name == "from" || name == "contains" || name == "admit") && explicit is None
                     if narrow_id(c, zonk(c, ty)) is Some(id) then return narrow_query(c, at, id, name, args, expected)
+                // `values` and `valueOf` of a ranged type that is not discrete name what it lacks.
+                if (name == "values" || name == "valueOf") && narrow_id(c, zonk(c, ty)) is Some(id)
+                    if !is_discrete_range(c, id)
+                        c.note(unit_of(c), name_span, not_discrete(c, id, name))
+                        for a in args
+                            check_ignored(c, a.value)
+                        return TExpr(at, ErrorType, UnitConst)
                 return static_call(c, at, name_span, target, ty, name, args, explicit, expected, false)
     var object = named_value match
         Some(v) -> v
@@ -33098,6 +33315,11 @@ private refining(c: *Checker) -> bool
 private member_operand(c: *Checker, given: &TExpr, name: string) -> &TExpr
     var value = given
     var t = zonk(c, given.ty)
+    // A value of a ranged or predicate type that is not discrete names the attribute it lacks.
+    if narrow_id(c, t) is Some(id)
+        if is_discrete_attribute(name, false) && !discrete_down_chain(c, t) && visible_methods(c, receiver_methods(c, narrow_root(c, t), name)).len() == 0
+            c.note(unit_of(c), given.span, not_discrete(c, id, name))
+            return TExpr(given.span, ErrorType, UnitConst)
     while narrow_base(c, t) is Some(base)
         if visible_methods(c, receiver_methods(c, t, name)).len() > 0 then return value
         value = TExpr(given.span, base, Reveal(given))
