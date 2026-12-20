@@ -505,6 +505,11 @@ out of range
   method](/spec/operators-and-control-flow/#operator-methods), since the operators are the root's.
 - In a union, a ranged or predicate type is absorbed by its base as any subtype is: `Percent | int`
   is `int`, an error naming the type to write; `Percent | string` keeps both.
+- Values that must agree on one type agree on the nearest type both chains of bases share: the
+  branches of an `if` and the arms of a `match`, a collection literal's elements and two arguments
+  given one type parameter. `if c then month else month + 12` is an `int`, a `Teen` and a `Percent`
+  agree on `Percent`, and a literal beside a ranged value is a value of the root, so
+  `if c then month else 500` is an `int`.
 - A [refined variant](/spec/refined-variants/)'s result does not name a ranged or predicate type
   (`Small -> Expr[Percent]` is refused): what such a type admits is a property of a value, which a
   match arm cannot learn from a variant. Its fields may be of one.
