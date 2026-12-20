@@ -19026,6 +19026,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   where `acos` of the dot product is not; with it no small-angle switch to linear interpolation is
   needed. ALTERNATIVES: require unit inputs (wrong answers from slightly-off ones); `rotate` by
   `conj` (wrong for a non-unit value); a linear-interpolation fallback below a threshold.
+- Proposed 2026-12-19 (branch `ch15-probe`): **values that must agree on one type, where one is of a
+  ranged or predicate type, agree on the nearest type both chains of bases share**: the branches of
+  an `if`, the arms of a `match`, a `break` against its loop's `else`, the elements of a collection
+  literal and two arguments given one type parameter (built for all but the last, which still checks
+  the second argument against the first's ranged type: `tests/run/ranged_type_generic_argument_join`
+  is ignored until it does). `if c then month else month + 12` is an `int`; a `Teen` and a
+  `Percent` agree on `Percent`; a literal beside a ranged value takes the root, so
+  `if c then month else 500` is an `int` rather than refusing `500` as a `Month`. Types whose roots
+  differ agree on none, as before. WHY: the chapter makes a ranged type a subtype of its base and
+  absorbs it into its base in a union; refusing the `if` contradicted both, and the book's calendar
+  (`val m = if month < 3 then month + 12 else month`) met it. Where a ranged type is expected of the
+  whole `if`, each branch is still checked as it enters that type.
+  ALTERNATIVES: join to the ranged type and check the other branch (traps on a value the program
+  meant as a plain `int`); keep refusing and name the root to write (contradicts subtyping).
 
 ## Open
 
