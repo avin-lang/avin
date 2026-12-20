@@ -46,6 +46,7 @@ values. The [design choices chapter](/spec/design/) lists each choice and what i
 | [Actors and state machines](/spec/actors/) | `actor` and `machine` declarations, typed messages and `Sendable`, `tell` and `ask`, supervision, lifecycle, scheduling, states and transitions |
 | [Errors](/spec/errors/) | `Result`, `Option`, `?`, traps |
 | [Contracts](/spec/contracts/) | `require` and `ensure` with `result` and `old`, ranged and predicate types (`within`, `where`), `distinct type`, invariants on data types, classes and actors, the `Discrete` attributes, what a violation reports and what checking costs |
+| [Verification](/spec/verification/) | Contracts proved: `for all`, `for some` and `implies`, loop `invariant` and `variant`, a recursive function's `variant`, ghost clauses, `pure` functions, `writes` frames, ghost values and lemmas, `avin prove` through Why3 with integer overflow among its conditions, the proof record and the checks a proof removes |
 | [Collections](/spec/collections/) | The Iterable hierarchy, arrays, literals, ranges, `for` |
 | [Sysl bindings](/spec/sysl-bindings/) | Calling Sysl from Avin |
 | [C bindings](/spec/c-bindings/) | Calling C libraries directly: prototypes checked against headers, handles, buffers, callbacks |

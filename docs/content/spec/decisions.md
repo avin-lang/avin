@@ -16272,6 +16272,164 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#quantifiers)):
+  **quantifiers are `for all binders: condition` and `for some binders: condition`, a binder
+  `name in domain` (a pattern allowed), binders separated by commas with later domains naming earlier
+  binders, the condition reaching as far as a lambda's body; `all`/`some` are keywords only after
+  `for` and before a binder (two names before `in`), and a quantifier is an ordinary `bool` expression
+  usable outside contracts.** WHY: reads as the sentence it states, reuses `for … in` and its
+  patterns, and leaves the clause's `, message` free. ALTERNATIVES: `forall x in d => p` (a new
+  keyword and an arrow avin uses for lambdas); a comma before the condition (meets the message's
+  comma); quantifiers only inside clauses (a finite one is an ordinary test). Review with the user:
+  new surface syntax.
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#domains)):
+  **a quantifier's domain is a `Range`, an `Iterable`, `T.values`, or a type name (`n in int`); the
+  first three are evaluated at run time as a short-circuiting loop, and a type domain stands only in
+  ghost clauses, ghost values and ghost functions.** WHY: one meaning checked or proved wherever a run
+  can evaluate it, and an explicit refusal where it cannot. ALTERNATIVES: domains only over types (no
+  run-time meaning); bounded quantifiers only (no way to state a lemma over all integers).
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#implies)):
+  **`implies` is a word operator and a hard keyword like `and`/`or`/`not`, binding more loosely than
+  `or`, grouping to the right, short-circuiting.** WHY: the conditional every quantified clause needs;
+  `not a or b` hides the intent. ALTERNATIVES: a contextual word only inside contracts (two grammars);
+  a symbol `==>` (avin moved its logical operators to words). Review with the user: a new reserved
+  word; a survey of names called `implies` is due when it is built.
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#ghost-clauses)):
+  **`ghost require`, `ghost ensure`, `ghost invariant` (and a loop's `ghost invariant`) are proved and
+  never checked; a clause that reads a ghost value or quantifies over a type must be written `ghost`,
+  never made so silently.** WHY: some facts cannot be evaluated (over a type, over ghost state) and
+  some cost more than the function (`isSorted` on a search); the stage-19 rule that no check is
+  removed silently stays true because the word is written. ALTERNATIVES: check every clause always
+  (a proved search pays `n²` unproved); infer ghostness (a check vanishes unseen). Review with the
+  user: the first clauses that a run does not check — an unproved program trusts them.
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#loops)):
+  **loop clauses stand at the head of the loop's body like a function's; invariants are checked before
+  every test of the condition (first and last included) and not at `break`/`return`; the variant at the
+  head of each pass; `old` keeps its function-entry meaning; a `for` over a range or finite collection
+  needs no variant, and its invariant may name the loop variable only over a range (read as the end
+  after the last pass).** WHY: one placement rule for every clause; the checking points are exactly
+  Floyd-Hoare's. ALTERNATIVES: clauses on the loop header line (long headers); a `loop_entry(e)` form
+  (a `val` before the loop says it).
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#loops)):
+  **a variant is an integer expression, or a tuple of integers compared lexicographically, every part
+  never negative; it takes no message.** WHY: covers loops, Euclid and Ackermann with one form; tuples
+  already order. ALTERNATIVES: any `Ord` type with a well-founded bound (no way to check
+  well-foundedness); a comma list (meets the message comma).
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#recursion)):
+  **a recursive function's `variant` is a clause beside `require`/`ensure`, checked before every call
+  around the recursion on the callee's arguments; functions in a cycle declare variants of one shape;
+  a variant does not stop `@tailrec`.** WHY: checking before the call leaves nothing after it, so tail
+  calls still loop. ALTERNATIVES: an annotation `@decreases(e)` (a clause is what the rest of the
+  contract is).
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#termination)):
+  **termination is proved only where variants are written; a loop or recursion without one is a note
+  ("termination not proved"), not a failure — except in pure and ghost functions, where every loop but
+  a `for` and every recursion must have a variant (a compile error).** WHY: servers, actor loops and
+  Collatz are correct non-terminating or unknown programs; a function a clause calls must have a value.
+  ALTERNATIVES: total correctness everywhere with a `diverges` marker (noise on every server loop).
+  Review with the user: partial correctness by default.
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#pure-functions)):
+  **`pure` is a modifier written before a function's name, never inferred: no writes outside its
+  locals, calls only pure functions, stops; it may use local `var`s and loops; it is pure at a call
+  when its function arguments are pure; overrides and trait implementations of a pure member are pure;
+  the core library declares its pure members.** WHY: purity is a promise other packages' proofs rest
+  on, so it is declared, as a type is. ALTERNATIVES: inference within a package (a change to a body
+  silently breaks another package's proof); an annotation `@pure` (it restricts the body, as a
+  modifier does). Review with the user: explicit versus inferred.
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#pure-functions)):
+  **a stage-19 clause calling a function that is not pure keeps compiling and being checked; `avin
+  prove` reports it as unprovable and names the call.** WHY: no stage-19 program breaks.
+  ALTERNATIVES: refuse such clauses (breaks every program with a logging clause).
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#what-a-call-may-change)):
+  **frames are `writes targets` (a field of `self` or of a nameable value, a module `var`, or a whole
+  object or mutable collection), checked by the compiler against the body at compile time; with no
+  clause, a seen body's frame is inferred and an unseen one (abstract, trait, `open`, binding) may
+  write everything reachable; a declared frame binds overrides, which may write less; a private field
+  in a frame reads as its object to callers; `reads` only on bodiless pure members.** WHY: most code
+  never writes the clause, and the clause is needed exactly where the body is not seen; a static check
+  costs nothing at run time. ALTERNATIVES: mandatory frames (noise); run-time frame checks (cost and
+  no static meaning); default "writes nothing" for unseen bodies (unsound where wrong).
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#the-translation-to-whyml)):
+  **classes and mutable collections are modelled as a heap of one map per field from references to
+  values (Burstall-Bornat), immutable data as algebraic types and sequences.** WHY: avin objects are
+  shared and aliased freely under the GC; Why3's own region discipline refuses aliasing a GC language
+  allows everywhere. ALTERNATIVES: Why3 mutable records with its alias checks (rejects ordinary
+  programs); separation logic (not what Why3 proves). Review with the user: it decides what kinds of
+  programs are provable.
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#ghost-values)):
+  **ghost locals, fields and module values (`ghost val`/`ghost var`), ghost parameters, ghost functions
+  (a unit-returning one with an `ensure` is a lemma), ghost statements (assignments to ghost
+  variables, ghost calls, `ghost assert`), all erased; running code never reads ghost values, ghost
+  code never writes running state and calls only pure and ghost functions, and stops; a ghost value
+  keeps its type's arithmetic (a ghost `int` overflows), `BigInt` for unbounded counts.** WHY: the
+  rules that make erasure invisible; one meaning for a type in both worlds. ALTERNATIVES: mathematical
+  integers in ghost code (two meanings of `int`); a separate `lemma` keyword (a ghost function says
+  it).
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#what-a-proof-shows)):
+  **a proof's conditions are every contract and every trap: overflow, division by zero, indices,
+  unwraps, `assert`, `fail` unreachable, ranged entries, and each clause's own operations; memory
+  exhaustion, stack depth and real precision are outside it.** WHY: a proved declaration can then
+  lose every check. ALTERNATIVES: contracts only (keeps every overflow and index check).
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#integer-overflow)):
+  **integer overflow is a condition at every trapping operation, with `int`/`long` given to Why3 as
+  `mach.int.Int32`/`Int64`; the wrapping and saturating families carry none; `div`/`mod` as floored
+  operations in avin's prelude theory.** WHY: the obligation comes with the bounded type, so nothing
+  can forget it. ALTERNATIVES: mathematical integers plus range checks generated separately (two
+  translations to keep in step).
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#avin-prove)):
+  **`avin prove [paths or names]` with `--prover`, `--timeout` (5 s), `--jobs`, `--why3`, `--status`,
+  `--emit`; one goal per place; proved when any prover proves it; counterexamples shown when a prover
+  gives one; exit 0 all proved, 1 something not, 2 could not start.** WHY: a failure must name one
+  operation, and CI must tell "not proved" from "no prover". ALTERNATIVES: a flag on `avin check`
+  (proving is slow and needs tools `check` must not).
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#finding-why3)):
+  **Why3 (1.7 or later) is a separate program found through `--why3`, `AVIN_WHY3`, then `PATH`; its
+  provers are Why3's configured ones, tried CVC5, Z3, Alt-Ergo; nothing of Why3 is linked or shipped;
+  without Why3 every other command is unchanged and `avin prove` exits 2 naming what is missing.**
+  WHY: keeps the compiler free of the tool and its licence. Review with the user: licences — Why3 is
+  LGPL 2.1 (run as a program, never linked); Z3 is MIT and CVC5 BSD; recent Alt-Ergo releases carry a
+  non-commercial licence, so it is tried last and never required.
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#the-proof-record)):
+  **`avin prove` writes `avin.proof` beside `avin.hocon`, one line per fully proved declaration with a
+  hash of its conditions, its callees' contracts and the compiler version; builds honour matching
+  lines and compile the rest with every check; the file is kept in version control so a machine with
+  no Why3 builds the same program; a dependency's record is honoured only with `trustProofs = true`.**
+  WHY: proved builds stay reproducible and CI needs no prover; a stale record only slows. ALTERNATIVES:
+  results only in the build cache (a build's checks depend on which machine proved what); re-prove in
+  every build (Why3 on every machine). Review with the user: a new file in every proved package, and a
+  forged record could remove a check that fails.
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#avin-prove)):
+  **the compiler's tests never need Why3: WhyML generation is pinned by golden tests that always run,
+  and the tests that run Why3 are a separate kind that reports how many it skipped when `why3` is
+  absent; one CI job installs Why3, Z3 and CVC5 to run them.** WHY: tests and CI pass on a machine
+  without the tool, and the translation is still tested everywhere. ALTERNATIVES: require Why3 for
+  the gate (every contributor installs OCaml tools).
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#what-a-proof-removes)):
+  **a proved declaration loses its `ensure`, invariant, ranged-entry, loop-clause, quantifier,
+  overflow, division, index, unwrap and `assert` checks; a `require` is dropped only at calls from
+  proved code, through a second, unchecked entry, the checked entry kept for every other caller; the
+  ranges a proof establishes are passed to the code generator as assumptions.** WHY: a public function
+  stays safe for unproved and foreign callers. ALTERNATIVES: drop the `require` at the callee (unsafe
+  for unproved callers); keep every `require` (loses the common case). Needs a way to state an
+  assumption to the optimizer in the generated code (reported to the director for the implementation
+  language).
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#trust)):
+  **a binding's contract and frame are assumed; `@trusted` marks a declaration whose body is not
+  proved and whose contract callers assume (its own checks stay); the core library's pure members are
+  given by a hand-written Why3 theory.** WHY: the trusted base is short and visible in the report.
+  ALTERNATIVES: no `@trusted` (one unprovable helper blocks every caller's proof); an `assume`
+  statement (trust hidden inside a body). Review with the user: `@trusted` is an escape hatch.
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#threads)):
+  **proofs are of one thread's run: valid for objects only one thread reaches, actor state, and objects
+  held under their lock for a call; actor handlers are proved one message at a time.** WHY: avin's
+  memory model gives no proof rule for unsynchronized sharing. ALTERNATIVES: a concurrency logic
+  (outside Why3's reach).
+- Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#diagnostics)):
+  **`old(e)` may not name a variable a quantifier binds inside the clause; the diagnostic suggests
+  `old(xs.toVector)(k)`.** WHY: `old` is evaluated on entry, when the bound variable has no value;
+  the snapshot form keeps one meaning checked or proved. ALTERNATIVES: allow it in ghost clauses only
+  (two rules for one form).
+
 - Proposed 2026-12-19 (branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
   **a ranged or predicate type is an opaque type whose alias narrows: one representation for both,
   with the widening (`viewed`, operands, member lookup) and the entry check (`narrowed`) hooked where

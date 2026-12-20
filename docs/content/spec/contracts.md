@@ -940,7 +940,8 @@ check it has shown cannot fail. A clause is a proof's material only if its meani
 that is why a [contract expression](#what-a-contract-may-say) neither assigns nor loops nor waits, and
 why a call it makes should change nothing. The forms a proof adds, quantifiers in a clause, loop
 invariants and variants, a recursive function's variant, functions declared pure, what a call may read
-and write, and values that exist only for the proof, extend this chapter without changing it.
+and write, and values that exist only for the proof, extend this chapter without changing it; they
+are [verification](/spec/verification/)'s.
 
 ## Diagnostics
 
