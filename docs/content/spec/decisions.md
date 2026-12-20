@@ -16274,7 +16274,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
-- Proposed 2026-12-19 (branch `type-attributes`; [contracts](/spec/contracts/#type-attributes)):
+- Settled on the user's delegation 2026-12-19 (built on branch `type-attributes`; [contracts](/spec/contracts/#type-attributes)):
   **a trait may restate a static member of a trait it requires as `override static`, with no body,
   to narrow its result**; it is how `Enumerable` keeps `values` a `Vector[Self]` over `Discrete`'s
   `Seq[Self]`, and a bound of `Enumerable` sees the vector. A static member's body is still never a
@@ -16285,14 +16285,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   static member are refused. WHY: the chapter designs the narrowing, and the earlier rule refused every
   `override static`. ALTERNATIVES: restating without `override` (reads as a second member of the
   name, which a trait refuses for instance methods too).
-- Proposed 2026-12-19 (branch `type-attributes`; [contracts](/spec/contracts/#type-attributes)):
+- Settled on the user's delegation 2026-12-19 (built on branch `type-attributes`; [contracts](/spec/contracts/#type-attributes)):
   **a ranged type over an integer type that is not discrete, having more than 2^31 values, has
   `first` and `last` as a `real` one does; and the `last` of a `real` range written with `..<` is the
   greatest `real` below `hi`.** Every other attribute on a type that is not discrete is refused,
   naming the attribute and why. WHY: the bounds are known whatever the width, and a half-open real
   range's last value is the one it admits nearest `hi`. ALTERNATIVES: refusing `last` on a half-open
   `real` range (the chapter gives every `real` range `first` and `last`).
-- Proposed 2026-12-19 (branch `type-attributes`; [contracts](/spec/contracts/#type-attributes)):
+- Settled on the user's delegation 2026-12-19 (built on branch `type-attributes`; [contracts](/spec/contracts/#type-attributes)):
   **a ranged type's `valueOf` reads decimal text as `string.toLongOption` does** (an optional `+` or
   `-`, digits, nothing else, so `"+3"` and `"03"` name 3 and `" 3"` nothing), **and a `char` range's
   reads exactly one character.** The `values` of a type of exactly 2^31 values iterates, indexes and
@@ -19211,7 +19211,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   where `acos` of the dot product is not; with it no small-angle switch to linear interpolation is
   needed. ALTERNATIVES: require unit inputs (wrong answers from slightly-off ones); `rotate` by
   `conj` (wrong for a non-unit value); a linear-interpolation fallback below a threshold.
-- Proposed 2026-12-19 (branch `ch15-probe`): **values that must agree on one type, where one is of a
+- Settled on the user's delegation 2026-12-19 (built on branch `ch15-probe`): **values that must agree on one type, where one is of a
   ranged or predicate type, agree on the nearest type both chains of bases share**: the branches of
   an `if`, the arms of a `match`, a `break` against its loop's `else`, the elements of a collection
   literal and two arguments given one type parameter (the last built on branch `ranged-joins`).
@@ -19224,7 +19224,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   whole `if`, each branch is still checked as it enters that type.
   ALTERNATIVES: join to the ranged type and check the other branch (traps on a value the program
   meant as a plain `int`); keep refusing and name the root to write (contradicts subtyping).
-- Proposed 2026-12-19 (branch `ranged-joins`): **inference treats a ranged or predicate type as a
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-joins`): **inference treats a ranged or predicate type as a
   subtype of each type down its chain of bases.** A type argument decided so far as a ranged type,
   or as a type reading one out (`Option[Month]`, `Vector[Month]`, a tuple part), is widened by a
   later argument rather than imposed on it, and a literal argument beside it is a value of the root:
@@ -19238,7 +19238,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVES: decide the parameter as the first argument's ranged type and check the rest (traps
   or refuses a value the program meant as a plain `int`); widen only at the top level, not inside
   `Option`/`Vector` (an `Option[Month]` beside an `Option[int]` would still be refused).
-- Proposed 2026-12-19 (branch `ranged-joins`): **a value expected as a ranged or predicate type passes
+- Settled on the user's delegation 2026-12-19 (built on branch `ranged-joins`): **a value expected as a ranged or predicate type passes
   that type on to the parts that yield it** (the branches of an `if`, the arms of a `match`, a
   block's last value, a loop's `break`), so each part enters the type where it is written and a
   literal branch out of range is a compile-time error, as the literal alone is; a character literal
