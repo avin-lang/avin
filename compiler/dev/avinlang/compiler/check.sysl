@@ -12558,7 +12558,8 @@ private hold_to_bounds_except(c: *Checker, unit: usize, at: Span, what: string, 
                 continue
             // The generic code passes a value of the bound as one of the parameter with no
             // conversion, as a part of a tuple is.
-            if conforms(lower, arg) || conforms(view_part(conformances(c), lower, arg), arg)
+            // A ranged or predicate type is a subtype of each type down its chain of bases.
+            if conforms(lower, arg) || conforms(view_part(conformances(c), lower, arg), arg) || on_narrow_chain(c, lower, arg)
                 if !same_type(lower, arg) then c.views.push(TypeView(one_part(lower), one_part(arg)))
             else c.note(unit, at, s"`${type_name(arg)}` is not a supertype of `${type_name(lower)}`, the lower bound of `${params[i].name}` in $what")
 
@@ -15966,9 +15967,9 @@ private narrowed(c: *Checker, value: &TExpr, want: &Type) -> &TExpr
     if !fits(c, t, root) then return value
     val rooted = widened(c, value)
     val interval = c.aliases[id].interval
-    // A number literal is checked against an interval where it is written; a predicate, being code,
-    // when the program runs.
-    if is_literal_texpr(rooted) && interval is Some(v)
+    // A number or character literal is checked against an interval where it is written; a predicate,
+    // being code, when the program runs.
+    if (is_literal_texpr(rooted) || rooted.kind is CharConst(_)) && interval is Some(v)
         if !literal_admitted(rooted, v)
             val text = from_utf8_unchecked(c.units[unit_of(c)].src.text(value.span))
             c.note(unit_of(c), value.span, s"`$text` is not a ${narrow_shown(c, id)}")
@@ -16136,6 +16137,7 @@ private literal_admitted(x: &TExpr, v: Interval) -> bool
         RealConst(r) ->
             val n = if negative then 0.0 - r else r
             v.low_real <= n && (n < v.high_real || !v.open && n == v.high_real)
+        CharConst(code) -> !negative && v.low <= i64(code) && i64(code) <= v.high
         _ -> false
 
 // `Name(x)` for ranged or predicate type `Name`: `x` converted to the root, as `int(x)` converts it,
@@ -18027,13 +18029,16 @@ private check_value(c: *Checker, e: &Expr, wanted: Option[&Type], used: bool) ->
     val want = expected match
         Some(w) -> w
         None -> return check_form(c, e, None, used)
-    // A value expected as a ranged or predicate type is checked as its root, and then as it enters.
-    if narrow_id(c, zonk(c, want)) is Some(_) then return narrowed(c, check_value(c, e, Some(narrow_root(c, zonk(c, want))), used), zonk(c, want))
+    // A value expected as a ranged or predicate type is checked as its root, and then as it enters. A
+    // form that yields one of its parts passes the type on to those parts instead, so each enters it
+    // where it is written: a literal branch out of range is refused there, as the literal alone is.
+    if narrow_id(c, zonk(c, want)) is Some(_)
+        if yields_a_part(e) then return narrowed(c, check_form(c, e, Some(zonk(c, want)), used), zonk(c, want))
+        return narrowed(c, check_value(c, e, Some(narrow_root(c, zonk(c, want))), used), zonk(c, want))
     if *zonk(c, want) is Union(_) then return union_value(c, e, zonk(c, want), used)
     if contextual_block_wanted(c, e, zonk(c, want)) then return lambda_expr(c, e, buf(), e, Some(zonk(c, want)), false)
     if !(*zonk(c, want) is AnyType) then return to_trait(c, none_as(c, results_as(c, to_sendable(c, check_form(c, e, expected, used), want), want), want), zonk(c, want))
-    val passes =e.kind is Block(_, _) || e.kind is If(_, _, _) || e.kind is Match(_, _) || e.kind is While(_, _, _) || e.kind is Loop(_) || e.kind is DoWhile(_, _, _)
-    to_any(c, check_form(c, e, if passes then expected else None, used))
+    to_any(c, check_form(c, e, if yields_a_part(e) then expected else None, used))
 
 // Whether `e`, expected as `want`, is the body of a lambda made at that type: `want` is a function type
 // whose parameters are all contextual, and `e` is neither a lambda nor a function value already. A
@@ -24821,6 +24826,11 @@ private join_args(c: *Checker, a: &Type, b: &Type) -> Option[&Type]
             if lower_join(c, zonk(c, xs[i]), zonk(c, ys[i])) is Some(t)
                 args.push(t)
                 continue
+            // A ranged or predicate type is laid out as its base, so instances agree on the nearest
+            // base the two arguments share: `Option[Month]` and `Option[int]` on `Option[int]`.
+            if narrow_base(c, zonk(c, xs[i])) is Some(_) || narrow_base(c, zonk(c, ys[i])) is Some(_)
+                args.push(narrow_join(c, zonk(c, xs[i]), zonk(c, ys[i]))?)
+                continue
         // A contravariant argument is passed in, so the instances agree on the narrower argument:
         // `In[A]` and `In[B]` for `In[-T]` agree on `In[B]`.
         if params[i].variance is Contravariant
@@ -24960,7 +24970,41 @@ private viewed(c: *Checker, x: &Type, to: &Type) -> &Type
         if *zonk(c, to) is Function(_, _, _)
             for b in bounds_of(c, x)
                 if function_ancestor(c.classes, c.data, b) is Some(_) then return view_as(conformances(c), b, zonk(c, to))
-    view_as(conformances(c), x, zonk(c, to))
+    view_as(conformances(c), narrow_parts_widened(c, x, zonk(c, to)), zonk(c, to))
+
+/** `x` with each part read out of it, a tuple's part or a covariant type argument, that is of a ranged
+ * or predicate type taken as the type `to` has there where that type is down its chain of bases: a
+ * `Vector[Percent]` is a `Vector[int]`, laid out alike, with no conversion. */
+private narrow_parts_widened(c: *Checker, x: &Type, to: &Type) -> &Type
+    val y = zonk(c, to)
+    *x match
+        Tuple(xs) -> *y match
+            Tuple(ys) ->
+                if xs.len() != ys.len() then return x
+                var parts: Buf[&Type] = buf()
+                for i in 0..<xs.len()
+                    parts.push(narrow_part_widened(c, xs[i], ys[i]))
+                Tuple(parts)
+            _ -> x
+        Data(d, name, xs) -> *y match
+            Data(e, _, ys) -> if d == e then Data(d, name, narrow_args_widened(c, c.data[d].decl.type_params, xs, ys)) else x
+            _ -> x
+        Class(k, name, xs) -> *y match
+            Class(j, _, ys) -> if k == j then Class(k, name, narrow_args_widened(c, c.classes[k].decl.type_params, xs, ys)) else x
+            _ -> x
+        _ -> x
+
+private narrow_args_widened(c: *Checker, params: Buf[TypeParam], xs: Buf[&Type], ys: Buf[&Type]) -> Buf[&Type]
+    if xs.len() != ys.len() || xs.len() != params.len() then return xs
+    var out: Buf[&Type] = buf()
+    for i in 0..<xs.len()
+        out.push(if params[i].variance is Covariant then narrow_part_widened(c, xs[i], ys[i]) else xs[i])
+    out
+
+private narrow_part_widened(c: *Checker, x: &Type, to: &Type) -> &Type
+    val a = zonk(c, x)
+    val b = zonk(c, to)
+    if narrow_base(c, a) is Some(_) && !same_type(a, b) && on_narrow_chain(c, a, b) then b else narrow_parts_widened(c, a, b)
 
 /** Whether a value of type `from` may be used where `to` is expected: an instance of a subclass is an
  * instance of its superclass, and an instance of a generic type one of another instance as its
@@ -30879,6 +30923,9 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
         if wanted is None && number_expression(arg.value)
             val decided = zonk(c, p)
             if takes_integers(c, decided) || takes_decimals(c, decided) then wanted = Some(decided)
+            // Beside a ranged or predicate value such an expression is a value of the root, which
+            // the two agree on: `pick(big, 2)` with `big` over `long` makes the `2` a `long`.
+            elif narrow_base(c, decided) is Some(_) then wanted = Some(narrow_root(c, decided))
         // A shared variant name takes its type from what the other arguments decided of the type
         // argument, even where a later one may still widen it: `same(segment, MoveTo(1.0, 2.0))`.
         if wanted is None
@@ -31168,6 +31215,12 @@ private loosen_for(c: *Checker, t: &Type, open: *Buf[usize], covariant: bool, li
         val now = zonk(c, t)
         if covariant && open_index(open, i) is Some(_) && is_reference(now)
             if literals then literal_hint(c, now) else fresh_var(c)
+        // One decided so far as a ranged or predicate type is widened by a later argument of a type
+        // down its chain of bases, or by a literal, which is a value of its root, to the base they
+        // share, as branches of an `if` are: `pick(month, 500)` takes `int`, and so, where such a type
+        // is read out of a value, `pick(Some(month), Some(500))` takes `Option[int]`.
+        elif covariant && open_index(open, i) is Some(_) && reads_narrow(c, now)
+            if literals then literal_hint(c, now) else fresh_var(c)
         // One bounded by a type parameter is decided by `lower_bound`, which caps it, not by the type
         // the argument is checked against.
         elif open_index(open, i) is Some(_) && is_capped(c, i) then fresh_var(c)
@@ -31225,6 +31278,25 @@ private literal_hint_args(c: *Checker, params: Buf[TypeParam], args: Buf[&Type])
         val widens = i < params.len() && params[i].variance is Covariant
         out.push(if widens then literal_hint(c, args[i]) else zonk(c, args[i]))
     out
+
+/** Whether `t` is a ranged or predicate type, or holds one where a value is read out: a tuple's part,
+ * or a covariant type argument. */
+private reads_narrow(c: *Checker, t: &Type) -> bool
+    val now = zonk(c, t)
+    if narrow_base(c, now) is Some(_) then return true
+    *now match
+        Tuple(items) ->
+            for item in items
+                if reads_narrow(c, item) then return true
+            false
+        Data(d, _, args) -> reads_narrow_args(c, c.data[d].decl.type_params, args)
+        Class(k, _, args) -> reads_narrow_args(c, c.classes[k].decl.type_params, args)
+        _ -> false
+
+private reads_narrow_args(c: *Checker, params: Buf[TypeParam], args: Buf[&Type]) -> bool
+    for i in 0..<args.len()
+        if i < params.len() && params[i].variance is Covariant && reads_narrow(c, args[i]) then return true
+    false
 
 private loosen_args(c: *Checker, params: Buf[TypeParam], args: Buf[&Type], open: *Buf[usize], covariant: bool, literals: bool) -> Buf[&Type]
     var out: Buf[&Type] = buf()

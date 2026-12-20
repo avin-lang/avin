@@ -380,8 +380,12 @@ not checked again. A single value is narrowed, never a collection or a function 
 `Vector[int]` is not a `Vector[Percent]`, and the error names `v.map(n -> Percent(n))`.
 
 - **A literal is checked where it is written.** `val p: Percent = 40` needs nothing at run time, and
-  `val q: Percent = 140` is an error, as a literal too wide for its type is. A predicate type's
-  literal is checked when the program runs, since its predicate is code.
+  `val q: Percent = 140` is an error, as a literal too wide for its type is; so is a character
+  literal, `'Q'` where a `char within 'a'..'z'` is expected. A value expected as a ranged type passes
+  it on to the parts that yield it, the branches of an `if`, the arms of a `match`, a block's last
+  value and a loop's `break`, so `val z: Percent = if c then p else 140` refuses the `140` where it
+  is written. A predicate type's literal is checked when the program runs, since its predicate is
+  code.
 - **`Percent.from(n)`** answers `Some(p)` or `None`, **`Percent.contains(n)`** a `bool`, and
   **`Percent.admit(n)`** `Ok(p)` or `Err` of the reason the trap would give (`"140 is out of range for
   Percent (0..100)"`), so a program meeting a value from outside asks without trapping. A value that
@@ -509,7 +513,9 @@ out of range
   branches of an `if` and the arms of a `match`, a collection literal's elements and two arguments
   given one type parameter. `if c then month else month + 12` is an `int`, a `Teen` and a `Percent`
   agree on `Percent`, and a literal beside a ranged value is a value of the root, so
-  `if c then month else 500` is an `int`.
+  `if c then month else 500` and `pick(month, 500)` for `pick[T](a: T, b: T) -> T` are `int`s. The
+  same holds where the types are read out of a value, `Option[Month]` and `Option[int]` agreeing on
+  `Option[int]`, and of a lower-bounded type parameter: `Percent.from(n).getOrElse(0)` is an `int`.
 - A [refined variant](/spec/refined-variants/)'s result does not name a ranged or predicate type
   (`Small -> Expr[Percent]` is refused): what such a type admits is a property of a value, which a
   match arm cannot learn from a variant. Its fields may be of one.
