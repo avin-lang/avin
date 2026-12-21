@@ -1281,12 +1281,26 @@ yield_now(ctx: *Context)
 // Lowers the `Yield` bit once no worker is asked to yield, so the other threads' polls stop calling
 // in. The monitor raises it again at its next tick where a thread still overruns.
 private settle_yield()
+    if !yield_asked() then _ = requested.and(~Yield)
+
+/** Whether the monitor is asking any worker to yield at its next poll. */
+yield_asked() -> bool
     var k = carrier_at(workers.load())
-    var wanted = false
     while k != null
-        if k.yield_wanted.load() != 0 then wanted = true
+        if k.yield_wanted.load() != 0 then return true
         k = k.worker_next
-    if !wanted then _ = requested.and(~Yield)
+    false
+
+// Withdraws every request to yield, for the monitor as it stops ticking: with no worker busy nothing
+// overruns, and a request it raised from a look taken just before the last threads finished would
+// otherwise outlast its rest, calling every poll into the scheduler and making the next thread a
+// worker takes yield at its first poll.
+private withdraw_yield()
+    var k = carrier_at(workers.load())
+    while k != null
+        k.yield_wanted.store(0)
+        k = k.worker_next
+    _ = requested.and(~Yield)
 
 // One thread waiting: on a lock, a condition, a join or a time. It lives in the waiting thread's
 // context, and is linked into the queue of what it waits on under that queue's guard, and into the
@@ -1654,6 +1668,7 @@ private monitor_loop(started: *Atomic[u64]) -> unit
             // A thread listed for its stack to be trimmed is seen the same way.
             monitor_resting.store(1)
             if !any_busy() && trims_listed.load() == 0
+                withdraw_yield()
                 val soonest = earliest()
                 if soonest > 0
                     val left = soonest - now_micros()
