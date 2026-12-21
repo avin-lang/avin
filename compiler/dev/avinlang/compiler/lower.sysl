@@ -171,8 +171,12 @@ private struct Lowering
     generic_slots: Buf[GenericSlot]
     generic_index: Map[string, usize]
     /** The descriptors whose method tables hold a method with type parameters of its own, each with
-     * the type it describes, so a slot found later is filled in them too. */
-    generic_holders: Buf[GenericHolder]
+     * the type it describes, by `"<position> <name>"` of each such method, so a slot found later is
+     * filled in exactly the descriptors holding its method at its position. */
+    generic_holders: Map[string, Buf[GenericHolder]]
+    /** The indices of `generic_slots` by `"<position> <name>"`, so a descriptor made later is filled
+     * in exactly the slots of the methods its table holds. */
+    generic_slots_at: Map[string, Buf[usize]]
     /** The type each record describes, by the record's index. */
     record_types: Buf[&Type]
     /** The records a type pattern tests against, each once. */
@@ -515,7 +519,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
     val ordinals = local_ordinals(program)
     var constant_globals: Buf[bool] = buf()
     val keyer = key_maker(program, ordinals, constant_globals, world)
-    var l = Lowering(program, buf(), map(), buf(), map(), buf(), buf(), map(), buf(), buf(), map(), map(), map(), map(), buf(), map(), buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), 0, buf(), buf(), 0, map(), false, global_types, generic_base, buf(), map(), buf(), buf(), buf(), false, false, Span(0, 0), buf(), false, buf(), false, 0, buf(), plan, map(), buf(), map(), buf(), buf(), false, buf(), false, None, buf(), false, buf(), buf(), map(), conformance_memo(), map(), buf(), local, ordinals, map(), "", map(), false, buf(), keyer, buf(), cached, caching, buf(), buf(), false, 0, entry_writer(), 0, false, type_names(program), map(), map(), map(), map(), 0, map(), 0, map(), 0, map(), 0, global_names(program), buf(), buf(), debug, false, buf(), 0, buf(), false, false, map(), buf(), buf(), false, mir_signatures(), map(), map())
+    var l = Lowering(program, buf(), map(), buf(), map(), buf(), buf(), map(), buf(), buf(), map(), map(), map(), map(), buf(), map(), buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), 0, buf(), buf(), 0, map(), false, global_types, generic_base, buf(), map(), map(), map(), buf(), buf(), false, false, Span(0, 0), buf(), false, buf(), false, 0, buf(), plan, map(), buf(), map(), buf(), buf(), false, buf(), false, None, buf(), false, buf(), buf(), map(), conformance_memo(), map(), buf(), local, ordinals, map(), "", map(), false, buf(), keyer, buf(), cached, caching, buf(), buf(), false, 0, entry_writer(), 0, false, type_names(program), map(), map(), map(), map(), 0, map(), 0, map(), 0, map(), 0, global_names(program), buf(), buf(), debug, false, buf(), 0, buf(), false, false, map(), buf(), buf(), false, mir_signatures(), map(), map())
     // Record 0 is for the objects no value of the program's types is: the boxes of captured
     // variables. A closure's record is its function type's.
     l.records.push(TypeRecord("a captured variable", buf(), None, None, None, None, false, buf(), 0))
@@ -1430,10 +1434,24 @@ private holds_generic_methods(l: *Lowering, t: &Type) -> bool
 
 // A descriptor whose type's table holds a method with type parameters of its own is filled in every
 // slot already made for such a method, and in each one made later.
+// Only the slots of the methods the table holds, each at its own position, are visited: a descriptor
+// is never weighed against the slots of methods it does not hold, so the work grows with the slots
+// a type can fill, not with every slot of the program.
 private hold_generic_slots(l: *Lowering, descriptor: usize, t: &Type)
-    l.generic_holders.push(GenericHolder(descriptor, t))
-    for s in 0..<l.generic_slots.len()
-        fill_generic_slot(l, descriptor, t, s)
+    val entries = checker_table(l, t)
+    for position in 0..<entries.len()
+        val m = entries[position] match
+            Some(m) -> m
+            None -> continue
+        val decl = l.program.symbols[m].decl
+        if decl.type_params.len() == 0 then continue
+        val key = s"$position ${decl.name}"
+        var holders: Buf[GenericHolder] = l.generic_holders.get(key).unwrap_or(buf())
+        holders.push(GenericHolder(descriptor, t))
+        l.generic_holders.put(key, holders)
+        val slots: Buf[usize] = l.generic_slots_at.get(key).unwrap_or(buf())
+        for s in slots
+            fill_generic_slot(l, descriptor, t, s)
 
 /** The table slot of a call through a method table to the method at checker position `position`,
  * named `name`, with its own type arguments `type_args`: made when first asked for, and filled in
@@ -1463,7 +1481,12 @@ private generic_slot_made(l: *Lowering, position: usize, name: string, type_args
     val index = l.generic_slots.len()
     l.generic_slots.push(GenericSlot(position, name, type_args, receiver))
     l.generic_index.put(key, index)
-    for h in l.generic_holders
+    val at = s"$position $name"
+    var slots: Buf[usize] = l.generic_slots_at.get(at).unwrap_or(buf())
+    slots.push(index)
+    l.generic_slots_at.put(at, slots)
+    val holders: Buf[GenericHolder] = l.generic_holders.get(at).unwrap_or(buf())
+    for h in holders
         fill_generic_slot(l, h.descriptor, h.ty, index)
     note_fact(l, s"slot $position $name ${l.generic_base + index}")
     l.generic_base + index
@@ -1482,7 +1505,6 @@ private note_fact(l: *Lowering, fact: string)
 // the slot is made on it. So does a type a value of the slot's receiver type never has.
 private fill_generic_slot(l: *Lowering, descriptor: usize, t: &Type, s: usize)
     val slot = l.generic_slots[s]
-    if !always_is(l, t, slot.receiver) then return
     val entries = checker_table(l, t)
     if slot.position >= entries.len() then return
     val m = entries[slot.position] match
@@ -1490,6 +1512,7 @@ private fill_generic_slot(l: *Lowering, descriptor: usize, t: &Type, s: usize)
         None -> return
     val symbol = l.program.symbols[m]
     if symbol.decl.name != slot.name || symbol.decl.type_params.len() != slot.type_args.len() || is_abstract_method(symbol) then return
+    if !always_is_known(l, known_type(l, t), known_type(l, slot.receiver)) then return
     var args: Buf[&Type] = buf()
     for a in implementation_args(l, t, m)
         args.push(a)

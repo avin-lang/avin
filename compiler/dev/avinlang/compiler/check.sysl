@@ -10316,9 +10316,15 @@ struct Conformances
  * question costs the work of its own level. */
 struct ConformanceAnswers
     ancestors: Map[string, Buf[&Type]]
+    /** What `holding_ancestor_from` answered of a closed type and a target, by whether the type's own
+     * conformances counted and `answer_key`. */
+    held: Map[string, Option[&Type]]
+    /** What `meets_bound` answered of a closed type and a closed bound, by the bound's key and the
+     * type's. */
+    met: Map[string, bool]
 
 /** No answers yet. */
-conformance_answers() -> ConformanceAnswers = ConformanceAnswers(map())
+conformance_answers() -> ConformanceAnswers = ConformanceAnswers(map(), map(), map())
 
 /** A bound type parameter `index` of `owner` has where an equality in scope equates it with a
  * variant parameter declaring it. */
@@ -10459,6 +10465,21 @@ meets_bound(f: Conformances, x: &Type, bound: &Type) -> bool
         _ -> return true
     // Every type compares and hashes, a type parameter without a bound too.
     if names_core_trait(f.core, k, "Eq") || names_core_trait(f.core, k, "Hash") then return true
+    // A closed type's answer at a closed bound is kept: a built-in type or a tuple is weighed against
+    // every impl for a built-in type, each with the bounds of its parts, and a structural trait
+    // walks the whole type.
+    val key = closed_type_key(x) match
+        Some(a) -> closed_type_key(bound) match
+            Some(b) -> s"$b|$a"
+            None -> return bound_met(f, x, bound, k)
+        None -> return bound_met(f, x, bound, k)
+    if f.answers.met.get(key) is Some(known) then return known
+    val answer = bound_met(f, x, bound, k)
+    f.answers.met.put(key, answer)
+    answer
+
+/** `meets_bound` of `x` and the trait or class `k` that `bound` is an instance of, worked out. */
+private bound_met(f: Conformances, x: &Type, bound: &Type, k: usize) -> bool
     // Whether a type is sendable is decided from its structure.
     if names_core_trait(f.core, k, "Sendable") then return !(sendability(f, x, k) is CannotSend(_))
     // Whether a type crosses to Sysl as one Sysl type is decided from its structure too.
@@ -12129,6 +12150,20 @@ holding_ancestor(f: Conformances, t: &Type, target: usize) -> Option[&Type] = ho
 /** `holding_ancestor`, where `own` says whether a trait type's own conformances count: they do for
  * the type asked about, and not for the traits and superclasses it is seen as on the way. */
 private holding_ancestor_from(f: Conformances, t: &Type, target: usize, own: bool) -> Option[&Type]
+    // A closed class or data type's answer is kept: lowering asks it of every type with a method
+    // table at every trait a call goes through, and each question walks the type's conformances and
+    // the bounds of its conditional impls.
+    val key = if *t is Data(_, _, _) || *t is Class(_, _, _) then closed_type_key(t) else None
+    val k = key match
+        Some(k) -> s"${if own then "o" else "i"} ${answer_key(k, target)}"
+        None -> return holding_ancestor_worked(f, t, target, own)
+    if f.answers.held.get(k) is Some(known) then return known
+    val answer = holding_ancestor_worked(f, t, target, own)
+    f.answers.held.put(k, answer)
+    answer
+
+/** `holding_ancestor_from`, worked out. */
+private holding_ancestor_worked(f: Conformances, t: &Type, target: usize, own: bool) -> Option[&Type]
     if f.instances.len() > 0 && (*t is Data(_, _, _) || *t is Class(_, _, _))
         for n in 0..<f.instances.len()
             if f.instances[n].own && !own then continue
