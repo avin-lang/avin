@@ -86,6 +86,16 @@ machine with no cache directory (no `HOME`, no `XDG_CACHE_HOME`, no `AVIN_CACHE`
 one; `avin clean --all` removes every program's cache this version keeps, and leaves the fetched
 packages, the runtime's archives and the shims.
 
+Several commands may run one program at once, the source edited between their starts. An executable
+is therefore started by a name of the process's own, a hard link in `<executable>.running-<n>/`
+beside it, so a build that replaces the executable changes nothing for a run that has begun: every
+test `avin test` runs is one of the program it read. `<n>` is a *slot* (`slots.sysl`), the first
+number no other process holds the advisory lock of, and the lock goes with the process however it
+ends. A session of `avin repl` holds a slot too, `.repl-<n>/` in the program's cache, with the
+session's source files in it: sessions open at once have their own files, executables and instance
+caches, and a session on its own finds the ones the last session left, so its first input is not
+built from nothing.
+
 The cache keeps itself within a limit, with nothing for a person to do. Each program's directory
 under `build/` (and under `test-builds/`, where the compiler's own tests build) is an entry, and so
 is each object, archive or record under `units/`, `runtime/`, `shims/`, `cunit/`, `csources/` and `resources/`; an entry's modification

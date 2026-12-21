@@ -2,7 +2,7 @@ module dev.avinlang.compiler
 @tests
 
 import sysl.buf.{Buf, buf}
-import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.fs.{exists, make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
 import sysl.path.parent
 import sysl.term.keys.Key
 import sysl.text.chars_of
@@ -15,7 +15,7 @@ import sysl.text.chars_of
 // Whether a session given `lines` one at a time, with no command among them, is still waiting after
 // the last.
 private waits(lines: []const string) -> bool
-    var s = ReplSession(repository_toolchain(), "", "", buf(), "", buf(), buf(), buf(), buf(), 1, 0, buf(), false, buf(), 0)
+    var s = ReplSession(repository_toolchain(), "", "", buf(), "", buf(), buf(), buf(), buf(), 1, 0, buf(), false, buf(), 0, None)
     for l in lines
         s.pending.push(l)
         if !repl_wants_more(&s)
@@ -149,6 +149,46 @@ private piped_session(script: string, echo: bool) -> string
     _ = remove_dir_all(parent(parent(s.file).unwrap()).unwrap())
     _ = remove_dir_all(dir)
     s"${said}--\n${noted}status $status\n"
+
+@test("sessions of one program open at once share no file and answer their own inputs, and the next one alone takes up the first's files")
+sessions_at_once()
+    val dir = make_temp_dir("avin-repl-test").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = repository_toolchain().building_in(dir + "/builds")
+    new_package(dir + "/app", false).unwrap()
+    // Started from two directories of one package, and from the first again.
+    val starts = [dir + "/app", dir + "/app/app", dir + "/app"]
+    var a = repl_session(tc, starts[0]).unwrap()
+    var b = repl_session(tc, starts[1]).unwrap()
+    var c = repl_session(tc, starts[2]).unwrap()
+    assert(a.file != b.file && b.file != c.file && a.file != c.file)
+    val caches = [program_instance_cache(tc.builds, a.file, false, "-O0"), program_instance_cache(tc.builds, b.file, false, "-O0")]
+    assert(caches[0] != caches[1])
+    var said_a = ""
+    var said_b = ""
+    val out_a: &Fn(string) -> unit = text -> said_a = said_a + text
+    val out_b: &Fn(string) -> unit = text -> said_b = said_b + text
+    for i in 1..3
+        // A type is a module of the session's, the same module of each session.
+        _ = repl_line(&a, s"data P$i(x: int)", out_a)
+        _ = repl_line(&b, s"data P$i(y: string)", out_b)
+        _ = repl_line(&a, "", out_a)
+        _ = repl_line(&b, "", out_b)
+        _ = repl_line(&a, s"P$i(10$i).x", out_a)
+        val file_a = read_text(a.file).unwrap()
+        _ = repl_line(&b, s"P$i(\"b$i\").y", out_b)
+        assert_eq(read_text(a.file).unwrap(), file_a)
+    assert(said_a.contains("res0: int = 101\n") && said_a.contains("res1: int = 102\n") && said_a.contains("res2: int = 103\n"), said_a)
+    assert(said_b.contains("res0: string = \"b1\"\n") && said_b.contains("res1: string = \"b2\"\n") && said_b.contains("res2: string = \"b3\"\n"), said_b)
+    assert(!said_a.contains("string") && !said_b.contains("int ="), said_a + said_b)
+    // The first session over, the next takes its place, with what it built.
+    val first = a.file
+    a.slot.unwrap().leave()
+    val next = repl_session(tc, starts[1]).unwrap()
+    assert_eq(next.file, first)
+    assert(exists(build_cache(tc.builds, next.file) + "/repl-O0"))
+    for scratch in [a.scratch, b.scratch, c.scratch, next.scratch]
+        _ = remove_dir_all(scratch)
 
 @test("echo writes a transcript: the prompt and the input as read, then its result as the terminal shows it")
 session_echo_transcript()

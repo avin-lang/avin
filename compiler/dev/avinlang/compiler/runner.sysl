@@ -3,7 +3,7 @@ module dev.avinlang.compiler
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.env.current_exe
-import sysl.fs.{canonicalize, exists, is_dir, make_dir_all, metadata, pending_name, publish_file, read_text, remove_file, write_text_atomic}
+import sysl.fs.{canonicalize, exists, hard_link, is_dir, make_dir_all, metadata, pending_name, publish_file, read_text, remove_file, write_text_atomic}
 import sysl.path.{file_name, parent, stem}
 import sysl.process.{Exited, Signalled, Status, Stdio, TimedOut, Var}
 import sysl.text.{StrBuilder, from_utf8_unchecked, parse_int, str_builder}
@@ -17,13 +17,28 @@ import sysl.time.monotonic
 // Two builds of one program may run at once, each from its own reading of the sources, and finish in any
 // order. The executable and its record are two files, so the record says which executable it is of: one
 // another build replaced in between matches no record, and is built again.
+//
+// What is run is never the cache's own name for the executable, which another build may replace before
+// it is started, and `avin test` starts it once for every test: it is a second name for the same file,
+// in a slot this process holds (`slots.sysl`), so every test of a run is a test of the program that run
+// read.
 
 /** An executable built for `avin run` or `avin test`. */
 struct Built
+    /** Where the cache keeps it, which the next build of the program replaces. */
     path: string
     tests: Buf[TestEntry]
     /** Whether this call built it, rather than finding it in the cache built from the same inputs. */
     built: bool
+    /** What to start: the executable under a name only this process uses, or `path` where the
+     * filesystem gives no second names or locks. */
+    program: string
+    slot: Option[Slot]
+
+    /** Gives up the name `program`, once nothing more is to be started by it. */
+    release(*self)
+        if self.slot is Some(held) then held.release()
+        self.slot = None
 
 /** Where the executables built for the program at `program` (its root directory, or its one file)
  * are kept, with its instance cache: under `builds` (a toolchain's `builds`), a directory of the
@@ -78,10 +93,14 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     val built_from = build_key(tc, files, testing, optimization, sysl, c)
     val key = if resources.len() == 0 then built_from else content_key(built_from + "\n" + resource_stamps(resources, testing))
     if exists(binary)
+        // Named before its stamp is read, so what is run is what the record was compared with.
+        var found = run_as_own(binary, binary)
         if read_text(record) is Ok(text)
-            if read_record(text, key + executable_stamp(binary)) is Some(tests)
+            if read_record(text, key + executable_stamp(found.program)) is Some(tests)
                 _ = phase_done("cached", phase_start(), "built=0")
-                return Ok(Built(binary, tests, false))
+                found.tests = tests
+                return Ok(found)
+        found.release()
     // A compiler the build was handed to has the compilation already (`link_handoff.sysl`).
     // It read the sources before this one did, so what it compiled is taken only for the same key.
     val compiled = handed_compilation(key) match
@@ -96,9 +115,30 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     defer _ = remove_file(linked)
     link_compiled(tc, compiled, () -> compile_program(tc, files, testing, sysl, c, resources = resources), linked, optimization).map_err(message -> "avin: " + message)?
     val stamp = executable_stamp(linked)
+    var made = run_as_own(linked, binary)
+    made.tests = compiled.tests
+    made.built = true
     publish_file(linked, binary).map_err(e -> s"avin: $binary: ${e.to_string()}")?
     write_text_atomic(record, write_record(key + stamp, compiled.tests)).map_err(e -> s"avin: $record: ${e.to_string()}")?
-    Ok(Built(binary, compiled.tests, true))
+    Ok(made)
+
+/** What the names of the slots an executable is run from add to its own, before their number. */
+const RunningSuffix: string = ".running-"
+
+// The executable now at `file`, which the cache keeps or is about to keep as `binary`, given a name of
+// this process's own to be started by. It keeps the executable's own name, in a slot beside it.
+private run_as_own(file: string, binary: string) -> Built
+    val shared = Built(binary, buf(), false, binary, None)
+    val slot = take_slot(binary + RunningSuffix) match
+        Some(s) -> s
+        None -> return shared
+    val program = slot.dir + "/" + file_name(binary).unwrap_or("program")
+    // What a process stopped while it ran left here.
+    _ = remove_file(program)
+    if hard_link(file, program).is_err()
+        slot.release()
+        return shared
+    Built(binary, buf(), false, program, Some(slot))
 
 // What tells the executable at `file` from another build's: its size and the time it was written, which
 // renaming it keeps. Empty for no file.
@@ -456,7 +496,7 @@ private run_part(built: Built, i: usize, part: string, limit: int) -> Ran
     var args: Buf[string] = buf()
     args.push(i.to_string())
     if part != "" then args.push(part)
-    val output = run_contained(built.path, args.view(), test_env.view(), Stdio.FromPath("/dev/null"), limit) match
+    val output = run_contained(built.program, args.view(), test_env.view(), Stdio.FromPath("/dev/null"), limit) match
         Ok(o) -> o
         Err(e) -> return Ran(Exited(1), false, false, s"$CouldNotRun: ${e.to_string()}", buf(), "")
     val err = output.err.unwrap_or("")

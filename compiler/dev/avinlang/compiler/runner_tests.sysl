@@ -398,6 +398,137 @@ replaced_by_another_build()
     assert(after.built)
     assert_eq(run_binary(after.path, [], Stdio.ToPath("/dev/null"), Stdio.ToPath("/dev/null")).unwrap(), 8)
 
+@test("what a build answered to run stays its own program while another build of the edited source replaces the cache's")
+builds_run_their_own_program()
+    val dir = make_temp_dir("avin-run").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = repository_toolchain().building_in(dir + "/builds")
+    val source = dir + "/shared.avin"
+    val old = "main() -> int = 7\n"
+    val edited = "main() -> int = 8\n"
+    val status: &Fn(Built) -> int = b -> run_binary(b.program, [], Stdio.ToPath("/dev/null"), Stdio.ToPath("/dev/null")).unwrap()
+    var first = cached_build(tc, source, single_file(source_of(source, old)), false, "-O0", buf(), buf()).unwrap()
+    // The same source again is the same executable, for another process to run under a name of its own.
+    var again = cached_build(tc, source, single_file(source_of(source, old)), false, "-O0", buf(), buf()).unwrap()
+    assert(!again.built)
+    assert(again.program != first.program)
+    var second = cached_build(tc, source, single_file(source_of(source, edited)), false, "-O0", buf(), buf()).unwrap()
+    assert(second.built)
+    assert_eq(second.path, first.path)
+    // Built and taken from the cache alike, each still runs what it was built from.
+    assert_eq(status(first), 7)
+    assert_eq(status(again), 7)
+    assert_eq(status(second), 8)
+    // A name given up is the next build's, and one never given up goes with what held it.
+    val name = first.program
+    first.release()
+    assert(!exists(name))
+    var next = cached_build(tc, source, single_file(source_of(source, edited)), false, "-O0", buf(), buf()).unwrap()
+    assert(!next.built)
+    assert_eq(next.program, name)
+    assert_eq(status(next), 8)
+    next.release()
+    again.release()
+    second.release()
+
+@test("avin test runs the tests of the program it read, while another avin test builds and runs the edited one")
+tests_run_their_own_program()
+    val dir = make_temp_dir("avin-run").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = repository_toolchain().building_in(dir + "/builds")
+    val source = dir + "/tested.avin"
+    val old = "@test\none()\n    println(\"old\")\n    assert(false)\n\n@test\ntwo()\n    assert(true)\n"
+    val edited = "@test\nonly()\n    println(\"edited\")\n    assert(false)\n"
+    val report: &Fn(Built) -> string = b ->
+        var said = ""
+        _ = run_tests(b, dir, "", false, s -> said = said + s + "\n", _ -> (), times = false)
+        said
+    var first = cached_build(tc, source, single_file(source_of(source, old)), true, "-O0", buf(), buf()).unwrap()
+    var second = cached_build(tc, source, single_file(source_of(source, edited)), true, "-O0", buf(), buf()).unwrap()
+    val of_first = report(first)
+    val of_second = report(second)
+    assert(of_first.contains("old") && !of_first.contains("edited"), of_first)
+    assert(of_first.contains("1 passed, 1 failed"), of_first)
+    assert(of_second.contains("edited") && of_second.contains("0 passed, 1 failed"), of_second)
+    first.release()
+    second.release()
+
+@test("avin run leaves no second name of the executable behind, and what a stopped run left is cleaned with the program")
+runs_leave_no_names()
+    val dir = make_temp_dir("avin-run").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = repository_toolchain().building_in("")
+    write_text(dir + "/one.avin", "main() -> int = 5\n").unwrap()
+    val held = dir + "/.avin/build/one-O0" + RunningSuffix + "0"
+    for _ in 0..<2
+        assert_eq(session_with(tc, dir, dir, ["avin", "run", dir + "/one.avin", "-O0"]).status, 5)
+        assert(!exists(held))
+    // A stopped run's name, its lock gone with it, is taken over by the next run.
+    make_dir_all(held).unwrap()
+    write_text(held + "/one-O0", "not a program").unwrap()
+    assert_eq(session_with(tc, dir, dir, ["avin", "run", dir + "/one.avin", "-O0"]).status, 5)
+    make_dir_all(held).unwrap()
+    write_text(held + "/one-O0", "not a program").unwrap()
+    assert_eq(session_with(tc, dir, dir, ["avin", "clean", dir + "/one.avin"]).status, 0)
+    assert(!exists(dir + "/.avin"))
+
+@test("slots: the first free one, kept with what is in it for the next holder, and none in a directory that cannot be written")
+slots_are_taken_in_order()
+    val dir = make_temp_dir("avin-slots").unwrap()
+    defer _ = remove_dir_all(dir)
+    var a = take_slot(dir + "/s-").unwrap()
+    var b = take_slot(dir + "/s-").unwrap()
+    assert_eq(a.dir, dir + "/s-0")
+    assert_eq(b.dir, dir + "/s-1")
+    // Another prefix's slots are its own.
+    var other = take_slot(dir + "/t-").unwrap()
+    assert_eq(other.dir, dir + "/t-0")
+    write_text(a.dir + "/kept", "x").unwrap()
+    a.leave()
+    var c = take_slot(dir + "/s-").unwrap()
+    assert_eq(c.dir, dir + "/s-0")
+    assert(exists(c.dir + "/kept"))
+    // Released, a slot is emptied, and is the next one taken.
+    c.release()
+    assert(!exists(dir + "/s-0"))
+    var d = take_slot(dir + "/s-").unwrap()
+    assert_eq(d.dir, dir + "/s-0")
+    assert(!exists(d.dir + "/kept"))
+    assert(take_slot(dir + "/missing/s-") is None)
+    b.release()
+    d.release()
+    other.release()
+
+@test("a program whose directory holds the build cache runs, tests, checks and starts a session as before, after a session has written there")
+cache_inside_the_program()
+    val dir = make_temp_dir("avin-inside").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = repository_toolchain().building_in(dir + "/cache/build")
+    val logs = make_temp_dir("avin-inside-logs").unwrap()
+    defer _ = remove_dir_all(logs)
+    write_text(dir + "/main.avin", "import tools.twice\n\nmain() -> int = twice(4)\n\n@test\nfour()\n    assertEq(twice(2), 4)\n").unwrap()
+    make_dir_all(dir + "/tools").unwrap()
+    write_text(dir + "/tools/tools.avin", "module tools\n\ntwice(n: int) -> int = n * 2\n").unwrap()
+    for round in 0..<2
+        var s = repl_session(tc, dir).unwrap()
+        var said = ""
+        val out: &Fn(string) -> unit = text -> said = said + text
+        // A declaration is a module of the session's, a file beside its main one.
+        for line in ["import tools.twice", "data P(x: int)", "", "twice(P(21).x)"]
+            assert(repl_line(&s, line, out))
+        repl_finish(&s, out)
+        assert(said.contains("res0: int = 42\n"), said)
+        assert(exists(s.file))
+        _ = remove_dir_all(s.scratch)
+        s.slot.unwrap().leave()
+        assert_eq(program_files(dir).unwrap().len(), 2)
+        val ran = session_with(tc, dir, logs, ["avin", "run", "-O0"])
+        assert_eq(ran.status, 8, ran.noted)
+        val tested = session_with(tc, dir, logs, ["avin", "test", "-O0"])
+        assert_eq(tested.status, 0, tested.noted)
+        val checked = session_with(tc, dir, logs, ["avin", "check"])
+        assert_eq(checked.status, 0, checked.noted)
+
 @test("the cached executable is built again when a Sysl package the program names changes release")
 cache_follows_sysl_packages()
     val dir = make_temp_dir("avin-run").unwrap()
