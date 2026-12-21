@@ -174,6 +174,8 @@ main()
   println(5 |> double >> addOne >> label)
   println(5 |> (n -> n * n), 5 |> _ - 1, 5 |> adder(10))
   println([3, 1, 2] |> (xs -> xs.sorted) |> (xs -> xs.map(double)))
+  val shout = label >> (_.toUpper) >> (_ + "!")
+  println(shout(7), [1, 2, 3] filter (_ > 1) map (_ * 10))
 ```
 
 ```text output
@@ -182,12 +184,18 @@ main()
 <11>
 25, 4, 15
 [2, 4, 6]
+<7>!, [20, 30]
 ```
 
 A chain reads left to right, in the order its steps run: `5 |> double |> addOne` doubles first.
 The right of `|>` may be any function: one named, a lambda, a placeholder lambda such as `_ - 1`, a
 function another call returns, or a chain built with `>>`. A lambda there takes the value's type, so
 `n` needs none written.
+
+An operator is a method call, so its right operand is that method's argument: a `_` in parentheses
+there, where the method takes a function, is a placeholder lambda of its own, as it is in
+`xs.map(_ + 1)`. So `label >> (_.toUpper)` composes `label` with `s -> s.toUpper`, and
+`xs filter (_ > 1) map (_ * 10)` filters and maps with no dots.
 
 `>>` and `<<` bind as tightly as `*`, and `|>` as loosely as `|`: below arithmetic, above
 comparisons. So `x |> f >> g` is `x |> (f >> g)`, `1 + 2 |> double` doubles `3`, and

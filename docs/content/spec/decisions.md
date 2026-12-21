@@ -16280,6 +16280,31 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-21 (branch `operand-placeholder`, asked for by the user;
+  [placeholder lambdas](/spec/types/#placeholder-lambdas)): **an operator's right operand is its
+  method's argument, so a grouped `_` there is a placeholder lambda of its own where the method
+  takes a function.** `val slug = trim >> (_.toLower) >> (_.replace(" ", "-"))`,
+  `cards exists (_.isEmpty)` and `xs filter (_ > 0) map (_ * 2)` work, for symbol operators,
+  word methods called infix and the arithmetic, shift and bitwise operators a type's methods
+  answer. The rule has three parts:
+  - **Parenthesized and holding `_`.** An unparenthesized operand, or one holding no `_`, reads as
+    before, so `xs.map((_ + 1) >> 2)` is still one lambda around a shift.
+  - **Where the method's parameter is a function type**, as the receiver's type gives it. The
+    receiver is checked first, with nothing reported, and again where the call uses it.
+  - **A receiver reading a `_` of the lambda around it leaves the operand's `_`s to that
+    lambda**: its type is known only inside that lambda, whose parameter count depends on the
+    decision. So `xs.map(_ * (_ + 1))` is still `(a, b) -> a * (b + 1)`.
+
+  WHY: an operator is a method call, and the argument of `xs.map(_.toLower)` already is a lambda of
+  its own; the parenthesized operand is the same place, written infix.
+  ALTERNATIVES: decided by syntax alone, with every grouped right operand a lambda (this breaks
+  `xs.map(100 / (_ + 1))` and `xs.reduce(_ max (_ + 1))`, common today); or a speculative check
+  of both readings (two meanings for one text, and a cost on every lambda). The checker settles a
+  call's placeholder arguments before choosing an overload, which counts a lambda's `_`s, so
+  `println(xs map (_ * 2))` passes the vector and no lambda.
+  Beside it, `n % 2`'s error now says `%` is no operator and names `rem` and `mod` for a number;
+  `&&` and `||` name `and` and `or`, and a prefix `!` names `not`.
+
 - Settled on the user's delegation 2026-12-19 (built on branch `type-attributes`; [contracts](/spec/contracts/#type-attributes)):
   **a trait may restate a static member of a trait it requires as `override static`, with no body,
   to narrow its result**; it is how `Enumerable` keeps `values` a `Vector[Self]` over `Discrete`'s
