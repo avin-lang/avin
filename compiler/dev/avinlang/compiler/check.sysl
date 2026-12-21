@@ -710,6 +710,12 @@ struct Unknown
     message: string
     covariant: bool
 
+/** A lambda written as an element of a collection literal: the type the elements before it agree on,
+ * if any, and the collection the literal builds by default. */
+struct LiteralLambda
+    agreed: Option[&Type]
+    collection: string
+
 struct Checker
     units: Buf[SourceUnit]
     symbols: Buf[FunctionSymbol]
@@ -973,6 +979,10 @@ struct Checker
     /** The function whose declaration holds the clause being checked: the contract's owner, or the
      * declaration an inherited clause was written in. */
     contract_source: usize = 0
+    /** While a lambda that is an element of a collection literal is checked, what its diagnostic for a
+     * parameter nothing types says: the type the other elements agree on, and the literal's default
+     * collection, `Vector` or `Set`. */
+    literal_lambda: Option[LiteralLambda] = None
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, "")
 
@@ -9349,9 +9359,22 @@ private signature(c: *Checker, unit: usize, module_name: string, f: &Function, o
                         c.note(unit, f.name_span, s"intrinsic `$name` has type ${type_name(expected)}, not ${type_name(declared)}")
                 None -> c.note(unit, f.name_span, s"`$name` is not an intrinsic")
     elif f.body is None && f.clauses.len() == 0 && !bodyless && !binding && !c_binding
-        c.note(unit, f.name_span, s"`${f.name}` needs a body, or clauses on the lines after it")
+        // A contract states what holds around a body: alone it computes nothing.
+        if f.contract.len() > 0 then c.note(unit, f.name_span, s"`${f.name}` has a contract but no body: write the body under its ${contract_kinds(f.contract)}, or clauses on the lines after it")
+        else c.note(unit, f.name_span, s"`${f.name}` needs a body, or clauses on the lines after it")
     c.generic = outer_generic
     FunctionSymbol(unit, module_name, f.name, f, params, names, result, intrinsic, None, buf(), buf(), buf(), false, false, false, buf(), None, owner, type_params, None, false, true, "", None, false)
+
+/** The clauses of a contract as a diagnostic names them: `` `require` clause ``, `` `ensure`
+ * clauses ``, or `` `require` and `ensure` clauses `` for both kinds. */
+private contract_kinds(contract: Buf[ContractClause]) -> string
+    var requires = 0
+    var ensures = 0
+    for clause in contract
+        if clause.guarantee then ensures += 1 else requires += 1
+    if requires > 0 && ensures > 0 then "`require` and `ensure` clauses"
+    elif requires > 0 then (if requires == 1 then "`require` clause" else "`require` clauses")
+    else (if ensures == 1 then "`ensure` clause" else "`ensure` clauses")
 
 /** The parameters of `f` (its receiver, if it has one, before the `first`) that the default of its
  * parameter `i` takes, in order: the receiver; then, for an ordinary parameter, those before it and
@@ -17576,7 +17599,7 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
             symbol.result match
                 Some(declared) ->
                     if !fits(c,body.ty, declared) && !(*declared is Unit)
-                        c.note(unit, b.body.span, s"${described(c, symbol)} yields ${apart_not(c, body.ty, declared)}${sendable_hint(c, declared, body.ty)}")
+                        c.note(unit, yield_site(b.body), s"${described(c, symbol)} yields ${apart_not(c, body.ty, declared)}${sendable_hint(c, declared, body.ty)}")
                     // A clause whose patterns refine yields the declared type, which its body was
                     // checked against under the equalities.
                     body = held_to_expected(c, body, symbol.result, mark)
@@ -17588,7 +17611,7 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
                             Some(t) -> ty = t
                             None ->
                                 val written = s"this clause yields ${type_name(body.ty)}, but the clauses before it yield ${type_name(ty)}${no_single_join(c, ty, body.ty)}"
-                                c.note(unit, b.body.span, disagreement(c, refined_clauses, typed.len(), body.ty, ty, s"clauses of `${decl.name}`", "clause").unwrap_or(written))
+                                if !either_in_error(c, ty, body.ty) then c.note(unit, b.body.span, disagreement(c, refined_clauses, typed.len(), body.ty, ty, s"clauses of `${decl.name}`", "clause").unwrap_or(written))
                                 agreed = false
             bodies.push(TGuarded(guard, body))
         c.body.visible.truncate(mark)
@@ -17610,20 +17633,7 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
     for t in params
         seen_params.push(refined_type(c, t))
     if settled_params && typed.len() == decl.clauses.len() && !clauses_cover(typed, seen_params, coverage_types(c))
-        var blanks = ""
-        for i in 0..<params.len()
-            blanks = blanks + (if i == 0 then "_" else ", _")
-        // A clause left out of a union parameter is named by the member it would take.
-        var unions = false
-        for t in params
-            if *zonk(c, t) is Union(_) then unions = true
-        if unions
-            if missing_arguments(typed, seen_params, coverage_types(c)) is Some(parts)
-                if parts.len() == params.len()
-                    blanks = ""
-                    for i in 0..<parts.len()
-                        blanks = blanks + (if i == 0 then parts[i] else ", " + parts[i])
-        c.note(unit, decl.name_span, s"the clauses of `${decl.name}` do not cover every argument; add a clause for the rest, such as `${decl.name}($blanks)`")
+        c.note(unit, decl.name_span, clauses_uncovered(c, decl.name, typed, params, seen_params))
     if settled_params && typed.len() == decl.clauses.len() && !pattern_errors
         for u in unreached_clauses(typed, seen_params, coverage_types(c))
             val at = decl.clauses[u.index].span
@@ -17642,6 +17652,49 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
     val result = c.symbols[id].result.unwrap_or(ErrorType)
     c.bodies[id] = Some(TExpr(decl.span, result, Clauses(matched, typed)))
 
+/** What is said of the clauses of `name` that leave arguments out, as a `match` says of its arms: the
+ * cases of a lone parameter's data type, union or `bool` that no clause takes, up to four, as
+ * `fee(Voucher(_))`; otherwise one call no clause takes, `half(-1)` or `f(_, -1)`, with `half(_)` for
+ * the rest where the parameters have no cases to name; and where no such call can be named, as when
+ * an extractor may answer that it does not match, the call of wildcards. */
+private clauses_uncovered(c: *Checker, name: string, typed: Buf[TClause], params: Buf[&Type], seen: Buf[&Type]) -> string
+    val known = coverage_types(c)
+    val lead = s"the clauses of `$name` do not cover every argument"
+    var blanks = ""
+    for i in 0..<params.len()
+        blanks = blanks + (if i == 0 then "_" else ", _")
+    if seen.len() == 1
+        val listed = missing_variants(clause_arms(typed), seen[0], known)
+        if listed.len() > 0
+            var calls: Buf[string] = buf()
+            for case in listed
+                calls.push(s"$name($case)")
+            val them = if listed.len() == 1 then "it" else "each"
+            return s"$lead: missing ${missing_list(calls)}; add a clause for $them"
+    var nameable = false
+    for t in seen
+        if names_cases(t, known) then nameable = true
+    if missing_arguments(typed, seen, known, true) is Some(parts)
+        var written = ""
+        var wild = true
+        for i in 0..<parts.len()
+            written = written + (if i == 0 then parts[i] else ", " + parts[i])
+            if parts[i] != "_" then wild = false
+        if parts.len() == params.len() && !wild
+            if nameable then return s"$lead, such as `$name($written)`; add a clause for it"
+            return s"$lead, such as `$name($written)`; add a clause for it, or `$name($blanks)` for the rest"
+    // A clause left out of a union parameter is named by the member it would take.
+    var unions = false
+    for t in params
+        if *zonk(c, t) is Union(_) then unions = true
+    if unions
+        if missing_arguments(typed, seen, known, false) is Some(parts)
+            if parts.len() == params.len()
+                blanks = ""
+                for i in 0..<parts.len()
+                    blanks = blanks + (if i == 0 then parts[i] else ", " + parts[i])
+    s"$lead; add a clause for the rest, such as `$name($blanks)`"
+
 // Checks a function's body against its declared result, or infers the result from it.
 // `hint` is the shape a body whose result is inferred is expected to have, such as the `Iterable[U]`
 // a lambda passed to `flatMap` yields while `U` is still unknown: branches that agree on no type of
@@ -17659,7 +17712,7 @@ private check_body(c: *Checker, id: usize, body: &Expr, hint: Option[&Type])
     symbol.result match
         Some(declared) ->
             if !fits(c,typed.ty, declared) && !(*declared is Unit)
-                c.note(symbol.unit, body.span, s"${described(c, symbol)} yields ${apart_not(c, typed.ty, declared)}${sendable_hint(c, declared, typed.ty)}")
+                c.note(symbol.unit, yield_site(body), s"${described(c, symbol)} yields ${apart_not(c, typed.ty, declared)}${sendable_hint(c, declared, typed.ty)}")
             // A body of a function that yields unit drops its value, as a statement does: a lambda
             // passed where a `(T) -> unit` is wanted, most of all.
             if *declared is Unit then report_discarded(c, yielding(body), typed)
@@ -18823,6 +18876,15 @@ private yielding(e: &Expr) -> &Expr = e.kind match
     Block(items, false) -> if items.len() > 0 then yielding(items[items.len() - 1]) else e
     _ -> e
 
+/** Where a body that yields the wrong type is reported: at the part that gives its value, the last
+ * item of a block and the `else` of a loop that has one, and at a loop without one, which yields
+ * `unit`, rather than at the block's first line. */
+private yield_site(e: &Expr) -> Span = e.kind match
+    Block(items, false) -> if items.len() > 0 then yield_site(items[items.len() - 1]) else e.span
+    While(_, _, Some(o)) -> yield_site(o)
+    DoWhile(_, _, Some(o)) -> yield_site(o)
+    _ -> e.span
+
 /** Whether `e` is a form that yields one of its parts: a block, `if`, `match` or a loop. */
 private yields_a_part(e: &Expr) -> bool =
     e.kind is Block(_, _) || e.kind is If(_, _, _) || e.kind is Match(_, _) || e.kind is While(_, _, _) || e.kind is Loop(_) || e.kind is DoWhile(_, _, _)
@@ -18879,6 +18941,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
         c.note(unit_of(c), e.span, "a type is not a value")
         TExpr(e.span, ErrorType, UnitConst)
     Ascribe(value, ty) -> ascribe_expr(c, e, value, ty)
+    RefusedAs(value, ty, at) -> refused_as_expr(c, e, value, ty, at)
     Checked(slot) -> c.checked_slots[slot]
     FieldTypeOf(owner, variant, field) -> field_type_value(c, e.span, owner, variant, field, expected)
     Admit(value, ty) ->
@@ -18966,6 +19029,34 @@ private untyped_param(name: string, more: bool) -> string
         val leaves = if shown.starts_with("(") then ", or give each name in it its type" else ""
         return s"cannot infer the type of `$shown`; write it after the pattern, as in `($shown: T$rest) -> body`$leaves"
     s"cannot infer the type of `$name`; write it, as in `($name: int$rest) -> body`"
+
+/** `untyped_param` for parameter `i` of a lambda that is an element of a collection literal, which
+ * takes no type from the other elements: the lambda written with the types of the function they
+ * agree on, and that function's collection, `(n: int) -> -n` and `Vector[(int) -> int]`. `None` for
+ * a lambda elsewhere, and for a placeholder's or a pattern's parameter, which say more of their own. */
+private literal_untyped(c: *Checker, beside: Option[LiteralLambda], params: Buf[LambdaParam], i: usize, body: &Expr) -> Option[string]
+    val at = beside?
+    val name = params[i].name
+    if name.starts_with("_$") || name.starts_with(PatternParam) || name.starts_with("yield ") then return None
+    val lead = s"cannot infer the type of `$name`: a lambda in a collection literal takes no type from the other elements"
+    var agreed_params: Buf[&Type] = buf()
+    var agreed_type: &Type = ErrorType
+    if at.agreed is Some(t)
+        if *zonk(c, t) is Function(ps, _, _)
+            if ps.len() == params.len() && !holds_error(zonk(c, t))
+                agreed_params = ps
+                agreed_type = zonk(c, t)
+    if agreed_params.len() == 0 then return Some(s"$lead; write it, as in `($name: int) -> body`, or declare the collection's type, as in `${at.collection}[(int) -> int]`")
+    var written = ""
+    for j in 0..<params.len()
+        if j > 0 then written = written + ", "
+        written = written + params[j].name + ": " + type_name(zonk(c, agreed_params[j]))
+    var shown_body = from_utf8_unchecked(c.units[unit_of(c)].src.text(body.span))
+    for b in shown_body.bytes
+        if b == u8('\n')
+            shown_body = "body"
+            break
+    Some(s"$lead; write it, as in `($written) -> $shown_body`, or declare the collection's type, as in `${at.collection}[${type_name(agreed_type)}]`")
 
 /** `untyped_param` for a parameter whose type is a call's type argument held to bounds, which no
  * example type is known to meet: the diagnostic names the bounds the written type conforms to. */
@@ -21628,6 +21719,51 @@ private ascribe_expr(c: *Checker, e: &Expr, value: &Expr, ty: &TypeExpr) -> &TEx
     items.push(typed)
     TExpr(e.span, want, Block(items))
 
+/** `value as ty`, refused at the `as`: `as` converts nothing and casts nothing. The diagnostic names
+ * what would be accepted: the ascription, `(value: ty)`, alone for a value that has the type
+ * already; the conversion, `ty(value)`, and the ascription for a literal the type takes; and the
+ * conversion alone for any other value. */
+private refused_as_expr(c: *Checker, e: &Expr, value: &Expr, ty: &TypeExpr, at: Span) -> &TExpr
+    val unit = unit_of(c)
+    val want = resolve_type(c, unit, ty)
+    var ascribes = true
+    // A value that has the type already needs no conversion, which for a class or a union would
+    // not even be a call that converts.
+    var has_type = false
+    if !(*zonk(c, want) is ErrorType)
+        if literal_value(value)
+            // A literal takes the type it is given, as `(300: byte)` does or does not.
+            c.muted += 1
+            val before = c.muted_notes
+            val tried = check_expr(c, value, Some(want))
+            ascribes = c.muted_notes == before && fits(c, tried.ty, want)
+            c.muted -= 1
+        else
+            val typed = check_expr(c, value, None)
+            if !(*zonk(c, typed.ty) is ErrorType)
+                ascribes = fits(c, typed.ty, want)
+                has_type = ascribes
+    else check_ignored(c, value)
+    // A value that spans lines is a block, not a short example: it is quoted as `…`.
+    val src = c.units[unit].src
+    var text = from_utf8_unchecked(src.text(value.span))
+    for b in src.text(value.span)
+        if b == u8('\n')
+            text = "…"
+            break
+    val named = from_utf8_unchecked(src.text(ty.span))
+    val lead = "`as` converts nothing and casts nothing: write"
+    val message = if has_type then s"$lead `($text: $named)` to give the value a type it already has"
+        elif ascribes then s"$lead `$named($text)` to convert, or `($text: $named)` to give the value a type it already has"
+        else s"$lead `$named($text)` to convert"
+    c.note(unit, at, message)
+    TExpr(e.span, ErrorType, UnitConst)
+
+/** Whether `e` is a literal whose type the type expected of it decides: a number, a string, a
+ * character or a boolean. */
+private literal_value(e: &Expr) -> bool =
+    e.kind is IntLit(_) || e.kind is RealLit(_, _) || e.kind is StringLit(_) || e.kind is CharLit(_) || e.kind is BoolLit(_)
+
 /** Brings a new local into scope; a name may be declared once per block. */
 private declare_local(c: *Checker, at: Span, name: string, ty: &Type, mutable: bool) -> usize = declare_local_shown(c, at, name, ty, mutable, ty)
 
@@ -22986,7 +23122,12 @@ private no_common_type(c: *Checker, exprs: Buf[&Expr], checked: Buf[Option[&TExp
             first = found
             second = so_far
             break
+    if either_in_error(c, first, second) then return
     c.note(unit_of(c), exprs[at].span, s"$lead; ${type_name(zonk(c, first))} and ${type_name(zonk(c, second))} have none${no_single_join(c, first, second)}")
+
+/** Whether either of two values that agree on no type holds a type in error, already reported where
+ * it went wrong, so that their disagreement says nothing more: no diagnostic shows `<error>`. */
+private either_in_error(c: *Checker, a: &Type, b: &Type) -> bool = holds_error(zonk(c, a)) || holds_error(zonk(c, b))
 
 // Whether `e` is a collection literal whose element types a type expected of it has to settle: one
 // with nothing in it, `[]` or `{}`, or one holding such a literal anywhere among its parts, as
@@ -23024,6 +23165,25 @@ private agreement_order(c: *Checker, exprs: Buf[&Expr]) -> Buf[usize]
         for i in 0..<exprs.len()
             if agreement_key(c, exprs[i]) == key then order.push(i)
     order
+
+/** `order` with the lambdas among `exprs` that leave a parameter untyped moved after the rest, each
+ * group in the order it had. */
+private untyped_lambdas_last(exprs: Buf[&Expr], order: Buf[usize]) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    for i in order
+        if !untyped_lambda(exprs[i]) then out.push(i)
+    for i in order
+        if untyped_lambda(exprs[i]) then out.push(i)
+    out
+
+/** Whether `e` is a lambda with a parameter written without its type, `n -> -n`. */
+private untyped_lambda(e: &Expr) -> bool = e.kind match
+    Lambda(params, _) ->
+        var untyped = false
+        for p in params
+            if p.declared is None then untyped = true
+        untyped
+    _ -> false
 
 /** Where `e` goes in `agreement_order`: its rank, and within it a decimal literal first. */
 private agreement_key(c: *Checker, e: &Expr) -> i32 = shared_agreement_rank(c, e) * 2 + (if decimal_first(e) then 0 else 1)
@@ -23324,9 +23484,20 @@ private collection_literal(c: *Checker, e: &Expr, shape: string, items: Buf[&Exp
         for item in items
             checked.push(None)
         var agreed: Option[&Type] = None
-        for k in agreement_order(c, items)
+        var failed = false
+        // A lambda with a parameter it does not type takes no type from the other elements, so it is
+        // checked after them, and its diagnostic can name the type they agree on.
+        for k in untyped_lambdas_last(items, agreement_order(c, items))
             val item = items[k]
+            val outer_lambda = c.literal_lambda
+            c.literal_lambda = if untyped_lambda(item) then Some(LiteralLambda(agreed, if shape == "set" then "Set" else "Vector")) else None
             var t = check_expr(c, item, agreement_hint(c, item, agreed))
+            c.literal_lambda = outer_lambda
+            // An element in error has been reported, and says nothing of the type the others agree on.
+            if holds_error(zonk(c, t.ty))
+                checked[k] = Some(t)
+                failed = true
+                continue
             // An element that is an `Option[Nothing]` converts to the other elements' option, and the
             // elements before one of another option, to that, as the arms of a `match` do.
             if agreed is Some(first)
@@ -23356,6 +23527,7 @@ private collection_literal(c: *Checker, e: &Expr, shape: string, items: Buf[&Exp
         for t in checked
             typed.push(t.unwrap())
         if agreed is Some(t) then unify(c, element, t)
+        elif failed then unify(c, element, ErrorType)
         for i in 0..<items.len()
             var args: Buf[Argument] = buf()
             args.push(Argument(items[i].span, None, items[i], false))
@@ -23690,7 +23862,7 @@ private unary_expr(c: *Checker, e: &Expr, op: UnaryOp, operand: &Expr, wanted: O
         _ -> !settled(x.ty)
     if !fits_op
         val wanted = if op is Complement then "an integer or a byte" else "a number"
-        c.note(unit_of(c), e.span, s"`${unary_spelling(op)}` needs $wanted, not ${type_name(x.ty)}")
+        c.note(unit_of(c), e.span, s"`${unary_spelling(op)}` needs $wanted, not ${type_name(x.ty)}${union_operand_hint(c, x.ty, x.ty)}")
         return TExpr(e.span, ErrorType, UnitConst)
     op match
         Negate -> TExpr(e.span, x.ty, Negate(x))
@@ -23822,7 +23994,7 @@ private binary_expr(c: *Checker, e: &Expr, op: BinaryOp, left: &Expr, right: &Ex
     // A real literal waits for the other operand too, unless that is a literal: `1 + 0.5` is a real.
     if (is_literal(left) && !is_literal(right)) || (is_real_literal(left) && !is_number_literal(right))
         val r = refined_operand(c, check_expr(c, right, operand_expected))
-        val l = check_expr(c, left, Some(r.ty))
+        val l = check_expr(c, left, unless_union(c, r.ty))
         // A literal that became a value of a type with a method of the operator's name calls it.
         if operator_method(c, op, l.ty) then return operator_method_call(c, e.span, op_span, left, l, binary_spelling(op), checked_slot(c, r), expected)
         // A literal beside a distinct number of its type is the table's: `2.0 * run`.
@@ -23859,7 +24031,9 @@ private binary_expr(c: *Checker, e: &Expr, op: BinaryOp, left: &Expr, right: &Ex
                 val arg = if integer_type(c, zonk(c, r.ty)) then from_integer(c, r, zonk(c, l.ty)) elif big_int_beside(c, r.ty, l.ty) then from_big_int(c, r, zonk(c, l.ty)) else r
                 return operator_method_call(c, e.span, op_span, left, l, binary_spelling(op), checked_slot(c, arg), expected)
         return operator_method_call(c, e.span, op_span, left, l, binary_spelling(op), right, expected)
-    val r = refined_operand(c, check_expr(c, right, Some(l.ty)))
+    // A literal beside a union is a value of its own type, which the diagnostic names: no arithmetic
+    // takes a union, so it is taken apart first.
+    val r = refined_operand(c, check_expr(c, right, unless_union(c, l.ty)))
     // A distinct number's base beside it is the table's: `2.0 * run`, `k / run`.
     if distinct_number(c, r.ty) is Some(root)
         if same_type(root, zonk(c, l.ty)) then return operate(c, e.span, op_span, op, binary_spelling(op), l, r)
@@ -23868,6 +24042,9 @@ private binary_expr(c: *Checker, e: &Expr, op: BinaryOp, left: &Expr, right: &Ex
     if scalar_left_type(c, binary_spelling(op), left, l.ty, r.ty) is Some(_) then return operator_method_call(c, e.span, op_span, left, l, binary_spelling(op), checked_slot(c, r), expected)
     if refuse_unseen_scalar_left(c, e.span, binary_spelling(op), l.ty, r.ty) then return TExpr(e.span, ErrorType, UnitConst)
     operate(c, e.span, op_span, op, binary_spelling(op), l, r)
+
+/** `t` as the type expected of the other operand of an operator, or none where it is a union. */
+private unless_union(c: *Checker, t: &Type) -> Option[&Type] = if *zonk(c, t) is Union(_) then None else Some(t)
 
 // Whether one of the methods `ms` takes an integer as its first argument.
 private takes_an_integer(c: *Checker, ms: Buf[usize]) -> bool
@@ -24190,7 +24367,7 @@ private operate(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: stri
         if width_conversion(c, l, r, compound_spelling(spelling)) is Some((operand, hint))
             c.note(unit_of(c), operand, s"$what; $hint")
         else
-            c.note(unit_of(c), at, what + real_beside_decimal(c, l.ty, r.ty))
+            c.note(unit_of(c), at, what + real_beside_decimal(c, l.ty, r.ty) + union_operand_hint(c, l.ty, r.ty))
         return TExpr(at, ErrorType, UnitConst)
     val bitwise = op is BitAnd || op is BitOr || op is BitXor || shift_operator(op)
     val arithmetic = op is Add || op is Subtract || op is Multiply || op is Divide || op is Remainder || op is Modulo
@@ -24400,6 +24577,13 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
             val t = if early.len() == 0 && first is Some(_) then first.unwrap() else refined_operand(c, check_expr(c, o, None))
             if anchor is None && settled(t.ty) then anchor = Some(t.ty)
             early.push(Some(t))
+    // No ordering takes a union, so a literal ordered against one keeps its own type, which the
+    // diagnostic names; `==` compares a member's value with the union as it is.
+    var ordering_only = true
+    for op in ops
+        if !ordering_op(op) then ordering_only = false
+    if ordering_only && anchor is Some(t)
+        if *zonk(c, t) is Union(_) then anchor = None
     var typed: Buf[&TExpr] = buf()
     for i in 0..<operands.len()
         early[i] match
@@ -24625,7 +24809,7 @@ private ordering_link(c: *Checker, at: Span, spelling: string, x: &Type, y: &Typ
     // A use settles what is still unknown: `Some(1) < None` compares two `Option[int]`s.
     if !same_type(x, y)
         if !((has_unknowns(x) || has_unknowns(y)) && unify(c, x, y))
-            c.note(unit_of(c), at, s"`$spelling` cannot compare ${apart_with(c, x, y)}")
+            c.note(unit_of(c), at, s"`$spelling` cannot compare ${apart_with(c, x, y)}${union_operand_hint(c, x, y)}")
             return
     val t = zonk(c, x)
     *t match
@@ -24640,7 +24824,12 @@ private ordering_link(c: *Checker, at: Span, spelling: string, x: &Type, y: &Typ
         Class(_, _, _) -> operator_conforms(c, at, spelling, t, "Ord")
         Tuple(_) -> operator_conforms(c, at, spelling, t, "Ord")
         Opaque(_, _, _, _) -> operator_conforms(c, at, spelling, t, "Ord")
-        _ -> c.note(unit_of(c), at, s"`$spelling` cannot compare ${type_name(t)} values")
+        _ -> c.note(unit_of(c), at, s"`$spelling` cannot compare ${type_name(t)} values${union_operand_hint(c, t, t)}")
+
+/** What an operator's diagnostic adds where an operand is a union, whose members it does not apply
+ * to as one, as member access says: take the value apart first. Empty otherwise. */
+private union_operand_hint(c: *Checker, a: &Type, b: &Type) -> string =
+    if *zonk(c, a) is Union(_) || *zonk(c, b) is Union(_) then "; take it apart with a `match` or `is` first" else ""
 
 // Whether a value of type `t` has an operator through the core trait `trait_name`: its type conforms
 // to the trait, or for a type parameter, one of its bounds does. Reports it where it does not.
@@ -25417,7 +25606,7 @@ private if_expr(c: *Checker, e: &Expr, condition: &Expr, yes: &Expr, no: Option[
                     y = inject(c, y, t)
                     n = inject(c, n, t)
                 None ->
-                    c.note(unit_of(c), e.span, s"the branches of this `if` agree on no type: `${type_name(y.ty)}` and `${type_name(n.ty)}`${no_single_join(c, y.ty, n.ty)}")
+                    if !either_in_error(c, y.ty, n.ty) then c.note(unit_of(c), e.span, s"the branches of this `if` agree on no type: `${type_name(y.ty)}` and `${type_name(n.ty)}`${no_single_join(c, y.ty, n.ty)}")
                     ty = ErrorType
         val missed_yes = note_missed_expected(c, ty, y, wanted, "branch", "if")
         val missed_no = note_missed_expected(c, ty, n, wanted, "branch", "if")
@@ -25487,7 +25676,7 @@ private while_expr(c: *Checker, e: &Expr, condition: &Expr, body: &Expr, otherwi
         elif used
             join_expected(c, ty, site.ty, expected) match
                 Some(t) -> ty = t
-                None -> c.note(unit, site.span, s"this `break` yields ${type_name(site.ty)}, but the loop yields ${type_name(ty)}${no_single_join(c, ty, site.ty)}")
+                None -> if !either_in_error(c, ty, site.ty) then c.note(unit, site.span, s"this `break` yields ${type_name(site.ty)}, but the loop yields ${type_name(ty)}${no_single_join(c, ty, site.ty)}")
     if !used then ty = Unit
     if !broken && cond.kind is BoolConst(true) then ty = Nothing
     TExpr(e.span, ty, While(label, cond, b, other))
@@ -25511,7 +25700,7 @@ private loop_expr(c: *Checker, e: &Expr, body: &Expr, expected: Option[&Type], u
         else
             join(c, ty, site.ty) match
                 Some(t) -> ty = t
-                None -> c.note(unit_of(c), site.span, s"this `break` yields ${type_name(site.ty)}, but the loop yields ${type_name(ty)}${no_single_join(c, ty, site.ty)}")
+                None -> if !either_in_error(c, ty, site.ty) then c.note(unit_of(c), site.span, s"this `break` yields ${type_name(site.ty)}, but the loop yields ${type_name(ty)}${no_single_join(c, ty, site.ty)}")
     TExpr(e.span, ty, While(label, TExpr(e.span, Bool, BoolConst(true)), b, None))
 
 // `do body while test else other` is a `while` whose first test passes without being evaluated, so
@@ -30825,6 +31014,12 @@ private call_checked(c: *Checker, at: Span, callee_span: Span, f: &TExpr, args: 
             val applies = apply_methods(c, ty)
             if applies.len() > 0 then return call_method(c, at, callee_span, f, "apply", applies, args, None, None, false)
             if *ty is Union(_) then c.note(unit, callee_span, s"a union is not called: `${type_name(ty)}` may hold a value that is no function; take it apart with a `match` first")
+            // `city(0)` asks for a character by index, which a string has no O(1) way to answer.
+            elif *zonk(c, ty) is Str && args.len() == 1 && args[0].name is None
+                val src = c.units[unit].src
+                val callee = from_utf8_unchecked(src.text(callee_span))
+                val at_text = from_utf8_unchecked(src.text(args[0].value.span))
+                c.note(unit, callee_span, s"a string is not called: a character is reached by the byte offset where it begins, `$callee.charAt($at_text)`, and the characters in order by `$callee.chars`")
             elif settled(ty) then c.note(unit, callee_span, s"a value of type ${type_name(ty)} cannot be called; only a function can")
             for a in args
                 check_ignored(c, a.value)
@@ -30892,6 +31087,9 @@ private lambda_parameter_wider(c: *Checker, declared: &Type, wanted: &Type) -> b
 private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr, expected: Option[&Type], delayed: bool) -> &TExpr
     if lambda_patterns(params, body) is Some((plain, matched)) then return lambda_expr(c, e, plain, matched, expected, delayed)
     val unit = unit_of(c)
+    // Being an element of a collection literal is this lambda's, not that of one in its body.
+    val beside = c.literal_lambda
+    c.literal_lambda = None
     var wanted: Buf[&Type] = buf()
     var wanted_result: Option[&Type] = None
     var mismatched = false
@@ -30981,7 +31179,7 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
                 elif !mismatched
                     bounded_var(c, known) match
                         Some(of) -> c.note(unit, p.span, untyped_bounded_param(p.name, of))
-                        None -> c.note(unit, p.span, untyped_param(p.name, false))
+                        None -> c.note(unit, p.span, literal_untyped(c, beside, params, i, body).unwrap_or(untyped_param(p.name, false)))
                     // A placeholder lambda written where no function is expected is reported
                     // once, here, rather than again as a function of errors meeting that type.
                     if placeholder_lambda(params) then untyped = true
@@ -32284,7 +32482,7 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
                     Some(t) -> ty = t
                     None ->
                         val written = s"this arm yields ${type_name(body.ty)}, but the arms before it yield ${type_name(ty)}${no_single_join(c, ty, body.ty)}"
-                        c.note(unit, arm.body.span, disagreement(c, refined_arms, typed.len(), body.ty, ty, "arms of this `match`", "arm").unwrap_or(written))
+                        if !either_in_error(c, ty, body.ty) then c.note(unit, arm.body.span, disagreement(c, refined_arms, typed.len(), body.ty, ty, "arms of this `match`", "arm").unwrap_or(written))
                         agreed = false
         typed.push(TArm(pattern, guard, body))
     // An arm of literals alone with a decimal among them goes first, so it decides a `real` the
@@ -32315,7 +32513,8 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
                         if !contains_index(deferred, j)
                             later = Some(j)
                             break
-                    if later is Some(j)
+                    if either_in_error(c, ty, body.ty) then ()
+                    elif later is Some(j)
                         c.note(unit, arms[j].body.span, s"this arm yields ${type_name(ty)}, but the arms before it yield ${type_name(body.ty)}${no_single_join(c, body.ty, ty)}")
                     else c.note(unit, arm.body.span, s"this arm yields ${type_name(body.ty)}, but the other arms yield ${type_name(ty)}${no_single_join(c, ty, body.ty)}")
                     agreed = false

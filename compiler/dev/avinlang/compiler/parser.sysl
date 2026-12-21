@@ -803,22 +803,14 @@ private infix(left: &Expr, t: Spanned[Token], p: *Parser) -> &Expr
             val right = expression(p, binding(t))
             Expr(left.span.to(right.span), Binary(binary_op(op), left, right, t.span))
 
-// `x as T` is no expression: `as` converts nothing and casts nothing. It is one error at the `as`,
-// naming the call that converts, `T(x)`, and the ascription that states a type the value already
-// has, `(x: T)`; the type is read so the line goes on parsing, and a chain `x as T as U` is reported
-// once, at its first `as`.
+// `x as T` is no expression: `as` converts nothing and casts nothing. It is read as `RefusedAs`,
+// which the checker reports as one error at the `as`, saying what the value's type allows; the type
+// is read so the line goes on parsing, and a chain `x as T as U` is the first `as` alone.
 private refused_as(left: &Expr, t: Spanned[Token], p: *Parser) -> &Expr
     val ty = parse_type(p)
-    if !(left.kind is Invalid)
-        // A value that spans lines is a block, not a short example: it is quoted as `…`.
-        var value = from_utf8_unchecked(p.src.text(left.span))
-        for b in p.src.text(left.span)
-            if b == u8('\n')
-                value = "…"
-                break
-        val named = from_utf8_unchecked(p.src.text(ty.span))
-        p.report.add(error(t.span, s"`as` converts nothing and casts nothing: write `$named($value)` to convert, or `($value: $named)` to give the value a type it already has"))
-    Expr(left.span.to(ty.span), Invalid)
+    if left.kind is Invalid then return Expr(left.span.to(ty.span), Invalid)
+    if left.kind is RefusedAs(_, _, _) then return Expr(left.span.to(ty.span), left.kind)
+    Expr(left.span.to(ty.span), RefusedAs(left, ty, t.span))
 
 /** What is said of an indented line inside brackets where the closing bracket `closer` is due: the
  * line is a block, and the line before it ends nothing that takes one. */
@@ -829,6 +821,12 @@ block_nothing_takes(closer: string) -> string =
 // ends with the method's name, as an indented block on the next. There is no postfix form, so a name
 // with nothing that can start an argument after it is an error.
 private infix_call(left: &Expr, t: Spanned[Token], name: string, p: *Parser) -> &Expr
+    // A name written against a number, `3_000_000_000L`, is a suffix some languages give a literal's
+    // type; a literal takes its type from an ascription instead.
+    if t.span.start == left.span.end && literal_spelling(left) is Some(spelled)
+        if suffix_type(name, left.kind is RealLit(_, _)) is Some(ty)
+            p.report.add(error(t.span, s"a number literal takes no suffix such as `$name`: write `($spelled: $ty)` to give it the type $ty"))
+            return Expr(left.span.to(t.span), Invalid)
     for b in p.src.text(Span(left.span.end, t.span.start))
         if b == u8('\n')
             p.report.add(error(t.span, s"an infix call starts on its receiver's line: end that line with `$name` to put the argument on the next"))
@@ -846,6 +844,24 @@ private infix_call(left: &Expr, t: Spanned[Token], name: string, p: *Parser) -> 
         return Expr(left.span.to(t.span), Invalid)
     val arg = if p.at_kind(Indent) then parse_body(p, false) else expression(p, InfixBinding)
     Expr(left.span.to(arg.span), InfixCall(left, name, t.span, arg))
+
+/** The spelling of a number literal, `3_000_000_000` or `2.5`, or `None` for any other expression. */
+private literal_spelling(e: &Expr) -> Option[string] = e.kind match
+    IntLit(spelling) -> Some(spelling)
+    RealLit(_, spelling) -> Some(spelling)
+    _ -> None
+
+/** The type a literal's suffix asks for elsewhere: `L` a `long`, `i64` an `i64`, `f` or `d` a `real`;
+ * a decimal literal takes only a `real`'s. */
+private suffix_type(name: string, decimal: bool) -> Option[string]
+    if name == "f" || name == "F" || name == "d" || name == "D" then return Some("real")
+    if decimal then return None
+    if name == "L" || name == "l" then return Some("long")
+    if name.bytes.len > 1 && name.bytes[0] == u8('i') && name.bytes[1] != u8('0')
+        for b in name.bytes[1..]
+            if b < u8('0') || b > u8('9') then return None
+        return Some(name)
+    None
 
 // `xs ++ ys` calls the method `++` of `xs` with `ys`, with the rules of `a max b`, at the level its
 // name gives it (`symbol_token`). Unlike a name, a symbol may start a line, which continues the
