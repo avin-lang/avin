@@ -17418,7 +17418,7 @@ private refuse_effects(c: *Checker, unit: usize, e: &Expr, form: string)
         While(_, _, _) -> Some("a `while` loop")
         Loop(_) -> Some("a `loop`")
         DoWhile(_, _, _) -> Some("a `do … while` loop")
-        For(_, _, _) -> Some("a `for` loop")
+        For(_, _, _, _) -> Some("a `for` loop")
         ForYield(_, _) -> Some("a `yield`")
         Return(_) -> Some("a `return`")
         Break(_) -> Some("a `break`")
@@ -18920,7 +18920,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
     Loop(body) -> loop_expr(c, e, body, expected, used)
 
     DoWhile(body, condition, otherwise) -> check_form(c, do_while_form(e, body, condition, otherwise), expected, used)
-    For(pattern, source, body) -> for_expr(c, e, pattern, source, body)
+    For(pattern, source, body, otherwise) -> for_expr(c, e, pattern, source, body, otherwise, expected, used)
     ForYield(generators, body) -> for_yield_expr(c, e, generators, body, expected)
     Range(lower, upper, inclusive) -> range_expr(c, e, lower, upper, inclusive)
     Cons(head, tail, op_span) -> cons_expr(c, e, head, tail, op_span, expected)
@@ -25587,7 +25587,10 @@ private range_expr(c: *Checker, e: &Expr, lower: &Expr, upper: &Expr, inclusive:
 //
 // The values the loop keeps are locals named so that no source name can equal them; the source and
 // a range's bounds are evaluated once, before the loop, left to right.
-private for_expr(c: *Checker, e: &Expr, pattern: &Pattern, source: &Expr, body: &Expr) -> &TExpr
+//
+// An `else` is the `while`'s `else`: it runs once the source is used up without a `break`, and the
+// loop then yields the value its `else` and every `break` agree on.
+private for_expr(c: *Checker, e: &Expr, pattern: &Pattern, source: &Expr, body: &Expr, otherwise: Option[&Expr], expected: Option[&Type], used: bool) -> &TExpr
     val unit = unit_of(c)
     val at = e.span
     val tag = s"${at.start}"
@@ -25617,30 +25620,34 @@ private for_expr(c: *Checker, e: &Expr, pattern: &Pattern, source: &Expr, body: 
                 hold(c, at, s"for item $tag", ErrorType, TExpr(at, ErrorType, UnitConst), &lets)
                 items.push(element_binding(pattern, name_at(at, s"for item $tag")))
                 items.push(body)
+                if otherwise is Some(o) then items.push(o)
             else
                 hold(c, at, s"for lo $tag", ty, lo, &lets)
                 hold(c, at, s"for hi $tag", ty, hi, &lets)
-                counted_range(at, tag, pattern, body, inclusive, &items)
+                counted_range(at, tag, pattern, body, otherwise, inclusive, &items)
         _ ->
             val typed = check_expr(c, source, None)
             val ty = zonk(c, typed.ty)
             val seq = s"for source $tag"
             if is_array_type(c, ty)
                 hold(c, at, seq, ty, typed, &lets)
-                indexed_array(at, tag, pattern, body, &items)
+                indexed_array(at, tag, pattern, body, otherwise, &items)
             elif is_range_type(c, ty)
                 hold(c, at, seq, ty, typed, &lets)
-                stepped_range(at, tag, pattern, body, &items)
+                stepped_range(at, tag, pattern, body, otherwise, &items)
             elif iterable_source(c, ty)
                 hold(c, at, seq, ty, typed, &lets)
-                iterated(at, tag, pattern, body, &items)
+                iterated(at, tag, pattern, body, otherwise, &items)
             else
                 if settled(ty) then c.note(unit, source.span, not_iterable(c, ty))
                 else lets.push(typed)
                 hold(c, at, s"for item $tag", ErrorType, TExpr(at, ErrorType, UnitConst), &lets)
                 items.push(element_binding(pattern, name_at(at, s"for item $tag")))
                 items.push(body)
-    val looped = check_statement(c, Expr(at, Block(items, true)))
+                if otherwise is Some(o) then items.push(o)
+    // The loop is the block's last item, so with an `else` the block yields what the loop yields.
+    val valued = otherwise is Some(_) && used
+    val looped = check_value(c, Expr(at, Block(items, !valued)), if valued then expected else None, valued)
     c.body.visible.truncate(mark)
     var all: Buf[&TExpr] = buf()
     var finishes = true
@@ -25648,7 +25655,8 @@ private for_expr(c: *Checker, e: &Expr, pattern: &Pattern, source: &Expr, body: 
         if *t.ty is Nothing then finishes = false
         all.push(t)
     all.push(looped)
-    TExpr(at, if finishes then Unit else Nothing, Block(all))
+    val ty: &Type = if !finishes || *looped.ty is Nothing then Nothing elif valued then looped.ty else Unit
+    TExpr(at, ty, Block(all))
 
 // A `for` with `yield` is calls on its sources, checked as they would be if written out. The first
 // generator's source is evaluated first; each of its guards becomes `withFilter`, which tests an
@@ -25983,7 +25991,7 @@ private loop_body(element: &Expr, steps: Buf[&Expr], body: &Expr) -> &Expr
 
 // `lo..hi` and `lo..<hi` count in `i`, while `go` says whether `i` is in the range. The step is taken
 // only from below the upper bound, so it never overflows.
-private counted_range(at: Span, tag: string, pattern: &Pattern, body: &Expr, inclusive: bool, items: *Buf[&Expr])
+private counted_range(at: Span, tag: string, pattern: &Pattern, body: &Expr, otherwise: Option[&Expr], inclusive: bool, items: *Buf[&Expr])
     val lo = s"for lo $tag"
     val hi = s"for hi $tag"
     val i = s"for i $tag"
@@ -25998,12 +26006,12 @@ private counted_range(at: Span, tag: string, pattern: &Pattern, body: &Expr, inc
     else
         steps.push(assign_at(at, i, next))
         steps.push(assign_at(at, go, compare_at(at, Less, name_at(at, i), name_at(at, hi))))
-    items.push(Expr(at, While(name_at(at, go), loop_body(element_binding(pattern, name_at(at, i)), steps, body), None)))
+    items.push(Expr(at, While(name_at(at, go), loop_body(element_binding(pattern, name_at(at, i)), steps, body), otherwise)))
 
 // A `Range` value counts from its start by its step. The next value is taken with wrapping
 // arithmetic, and the loop ends when it wrapped, having passed the largest or smallest `int`, or when
 // it lies past the limit.
-private stepped_range(at: Span, tag: string, pattern: &Pattern, body: &Expr, items: *Buf[&Expr])
+private stepped_range(at: Span, tag: string, pattern: &Pattern, body: &Expr, otherwise: Option[&Expr], items: *Buf[&Expr])
     val r = name_at(at, s"for source $tag")
     val i = s"for i $tag"
     val go = s"for go $tag"
@@ -26027,10 +26035,10 @@ private stepped_range(at: Span, tag: string, pattern: &Pattern, body: &Expr, ite
     steps.push(Expr(at, Binding(next, None, Expr(at, Binary(AddWrapping, name_at(at, i), name_at(at, step), at)), false)))
     steps.push(assign_at(at, go, Expr(at, Binary(And, advanced, within, at))))
     steps.push(assign_at(at, i, n))
-    items.push(Expr(at, While(name_at(at, go), loop_body(element_binding(pattern, name_at(at, i)), steps, body), None)))
+    items.push(Expr(at, While(name_at(at, go), loop_body(element_binding(pattern, name_at(at, i)), steps, body), otherwise)))
 
 // An array is indexed from 0 below its length, read once: an array's length never changes.
-private indexed_array(at: Span, tag: string, pattern: &Pattern, body: &Expr, items: *Buf[&Expr])
+private indexed_array(at: Span, tag: string, pattern: &Pattern, body: &Expr, otherwise: Option[&Expr], items: *Buf[&Expr])
     val a = name_at(at, s"for source $tag")
     val n = s"for length $tag"
     val i = s"for i $tag"
@@ -26041,14 +26049,14 @@ private indexed_array(at: Span, tag: string, pattern: &Pattern, body: &Expr, ite
     val element = Expr(at, Call(a, args))
     var steps: Buf[&Expr] = buf()
     steps.push(assign_at(at, i, Expr(at, Binary(AddWrapping, name_at(at, i), Expr(at, IntLit("1")), at))))
-    items.push(Expr(at, While(compare_at(at, Less, name_at(at, i), name_at(at, n)), loop_body(element_binding(pattern, element), steps, body), None)))
+    items.push(Expr(at, While(compare_at(at, Less, name_at(at, i), name_at(at, n)), loop_body(element_binding(pattern, element), steps, body), otherwise)))
 
 // Any other `Iterable` hands out an iterator, asked for each element until it has none left.
-private iterated(at: Span, tag: string, pattern: &Pattern, body: &Expr, items: *Buf[&Expr])
+private iterated(at: Span, tag: string, pattern: &Pattern, body: &Expr, otherwise: Option[&Expr], items: *Buf[&Expr])
     val it = s"for iterator $tag"
     items.push(Expr(at, Binding(it, None, call_at(at, name_at(at, s"for source $tag"), "iterator"), false)))
     val element = call_at(at, name_at(at, it), "next")
-    items.push(Expr(at, While(call_at(at, name_at(at, it), "hasNext"), loop_body(element_binding(pattern, element), buf(), body), None)))
+    items.push(Expr(at, While(call_at(at, name_at(at, it), "hasNext"), loop_body(element_binding(pattern, element), buf(), body), otherwise)))
 
 private innermost_loop(c: *Checker, e: &Expr, word: string) -> Option[usize]
     // A deferred statement is checked as a lambda, which sees no loop around it: a jump that would
@@ -30411,7 +30419,7 @@ private exits_lambda(e: &Expr) -> bool = e.kind match
     While(condition, body, otherwise) -> exits_lambda(condition) || exits_lambda(body) || exits_option(otherwise)
     Loop(body) -> exits_lambda(body)
     DoWhile(body, condition, otherwise) -> exits_lambda(body) || exits_lambda(condition) || exits_option(otherwise)
-    For(_, source, body) -> exits_lambda(source) || exits_lambda(body)
+    For(_, source, body, otherwise) -> exits_lambda(source) || exits_lambda(body) || exits_option(otherwise)
     Break(value) -> exits_option(value)
     Defer(body) -> exits_lambda(body)
     Match(subject, arms) ->
