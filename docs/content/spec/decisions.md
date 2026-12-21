@@ -19318,6 +19318,31 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   spent half its time in `lseek`: 10M lines took 5.1 s against 2.8 s now. ALTERNATIVES: start every
   file known at 0 (a pipe would answer a count of bytes where it has no position); keep asking every
   time (the cost above).
+- Proposed 2026-12-21 (branch `diag-messages`; decided by the director): **a lambda in a collection
+  literal takes no parameter type from the other elements.** `val ops = [double, n -> -n]` is one
+  error at `n`, which writes the lambda with the type of the function the other elements agree on and
+  the collection's type: "cannot infer the type of `n`: a lambda in a collection literal takes no type
+  from the other elements; write it, as in `(n: int) -> -n`, or declare the collection's type, as in
+  `Vector[(int) -> int]`". The untyped lambdas are checked after the other elements so the message can
+  name that type, and an element in error is left out of the type they agree on, so no second error
+  ("the elements … need a common type … `(<error>) -> <error>`") follows; the branches of an `if`, the
+  arms of a `match`, clauses, a loop's `break`s and a map's values drop that second error too. WHY:
+  an element's type is the join of all of them, so typing a lambda from its siblings makes one
+  element's meaning depend on the order and kinds of the others, and a wrong guess shows up as a type
+  error far from the cause; one line names the fix. ALTERNATIVES: give the lambda the first function
+  element's parameter types (order-dependent; a later element of another type changes the lambda's
+  meaning silently).
+- Proposed 2026-12-21 (branch `diag-messages`; amends the settled `as-keyword` decision): **`x as T`
+  is refused by the checker, not the parser, so its message names only what would be accepted.** The
+  parser reads `x as T` as a refused node (`RefusedAs`), a chain as its first `as`; the checker
+  reports it at the `as`: the ascription alone, "write `(dog: Animal)` to give the value a type it
+  already has", for a value that has the type already; the conversion and the ascription for a
+  literal the type takes, `(3: long)`; and the conversion alone, "write `real(xs.sum)` to convert",
+  for a literal the type refuses (`300 as byte`) and any other value. A program with an `as` still
+  never builds, and `avin parse` now accepts it. WHY: the old message offered `(xs.sum: real)`,
+  which is refused as well, and `Animal(dog)`, which is no conversion; only the checker knows the
+  value's type. ALTERNATIVES: keep the parse error and offer the conversion alone (wrong for a value
+  that has the type and for a literal); keep offering both (the bug reported from the tour book).
 
 ## Open
 
