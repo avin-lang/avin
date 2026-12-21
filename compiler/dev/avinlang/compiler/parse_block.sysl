@@ -406,17 +406,27 @@ parse_for(p: *Parser, at: Span) -> &Expr
         parse_body(p, true)
         return Expr(at.to(p.ended()), Invalid)
     val do_word = p.accept("do")
-    val indented = p.at_kind(Indent)
+    var indented = p.at_kind(Indent)
     if !do_word && !indented then p.report.add(error(p.toks.here(), "a one-line `for` needs `do`"))
     val body = parse_body(p, true)
+    var otherwise: Option[&Expr] = None
+    if following(p, "else")
+        val else_at = p.toks.here()
+        p.accept("else")
+        indented = p.at_kind(Indent)
+        otherwise = Some(parse_body(p, false))
+        // A `break` leaves only the innermost generator's loop, so no one loop would own the `else`.
+        if generators.len() > 1
+            p.report.add(error(else_at, "a `for` with several generators takes no `else`, since its `break` leaves only the innermost generator's loop; nest the loops and give the one it belongs to the `else`"))
     optional_end(p, "for", indented)
-    Expr(at.to(p.ended()), nested_loops(generators, body).kind)
+    Expr(at.to(p.ended()), nested_loops(generators, body, if generators.len() == 1 then otherwise else None).kind)
 
 // A `for` without `yield` is the loops its generators would be written as one inside another: each
 // generator's guards test in the loop it starts, each value definition binds a `val` there, and the
 // body runs in the innermost loop, so `break` and `continue` act on the innermost generator's loop and
-// `return` leaves the function, exactly as in the nested form.
-private nested_loops(generators: Buf[Generator], body: &Expr) -> &Expr
+// `return` leaves the function, exactly as in the nested form. `otherwise` is the outermost loop's
+// `else`.
+private nested_loops(generators: Buf[Generator], body: &Expr, otherwise: Option[&Expr]) -> &Expr
     var inner = body
     var i = generators.len()
     while i > 0
@@ -435,7 +445,7 @@ private nested_loops(generators: Buf[Generator], body: &Expr) -> &Expr
             items.push(inner)
             inner = Expr(definition.span.to(inner.span), Block(items, true))
         inner = guarded(g.guards, inner)
-        inner = Expr(g.span.to(inner.span), For(g.pattern, g.source, inner))
+        inner = Expr(g.span.to(inner.span), For(g.pattern, g.source, inner, if i == 0 then otherwise else None))
     inner
 
 // `body` run only where every guard holds, the first tested first.

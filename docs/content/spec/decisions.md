@@ -16271,6 +16271,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   100 and the comma added, `avin fmt` changes 216 of the 284 `.avin` files under `library/` and
   `examples/` (149 at width 120, all but one, `examples/nbody/main.avin`, unformatted before, by the
   comma alone); they are left for the user's go-ahead to reformat.
+- Settled by the user 2026-12-21 (built on branch `for-else`): **a `for` loop takes `else`, as a
+  `while` does.** The `else` runs when the source is used up without a `break`; every `break`
+  value and the `else` value must agree in type, and the loop is then an expression of that type.
+  With no `else`, a `break` with a value is refused, as in `while`. The `for` is checked as the
+  `while` it already lowers to, with the `else` given to that `while`, so the two share one path
+  for parsing the `else`, checking the value rules and lowering.
 
 ## Proposed
 
@@ -19318,6 +19324,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   spent half its time in `lseek`: 10M lines took 5.1 s against 2.8 s now. ALTERNATIVES: start every
   file known at 0 (a pipe would answer a count of bytes where it has no position); keep asking every
   time (the cost above).
+- Proposed 2026-12-21 (branch `for-else`): **a `for` with several generators takes no `else`.**
+  `for x in xs, y in ys … else …` is refused with a message saying to nest the loops. WHY: the
+  loop runs as nested loops whose `break` leaves only the innermost one, so an `else` on the
+  outermost would run whenever `xs` ran out, whatever the inner `break`s did, and one on the
+  innermost would run once per `x`; neither is what the line reads as. One generator with guards
+  and value definitions keeps a single loop and takes an `else`. ALTERNATIVES: give the `else` to
+  the outermost loop (its `break`s never reach it); make `break` in a several-generator loop leave
+  all of them (changes the settled nested-loops reading).
 
 ## Open
 

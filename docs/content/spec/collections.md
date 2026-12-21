@@ -1432,7 +1432,10 @@ implementing the [standard constructor traits](/spec/generics/#functor-applicati
 `for pattern in xs` followed by an indented body, or `for pattern in xs do body` on one line, runs the
 body once per element, binding each by the pattern: a name, `_`, a tuple or a variant pattern that
 every element matches. Each element is a new binding, so a closure made in the body keeps the
-element it saw. `break` and `continue` work as in `while`. A range written in place (`0..<n`, of any
+element it saw. `break` and `continue` work as in `while`, and so does an `else` after the body: it
+runs when the source is used up without a `break`, every `break` value and the `else` must agree in
+type, and the loop is then an expression of that type. Without an `else`, a `break` may carry no
+value. A range written in place (`0..<n`, of any
 integer type) is counted without making a `Range`, and an array is indexed; anything else must
 conform to `Iterable` and is traversed through its `iterator()`, which is what `foreach` does for
 the library's collections, and lets `break`, `continue` and `return` leave the body directly.
@@ -1448,6 +1451,10 @@ for i in 0..<n do total += i
 for (name, age) in people
   if age < 18 then continue
   println(name)
+
+val firstAdult = for (name, age) in people
+  if age >= 18 then break name
+else "nobody"
 ```
 
 A loop takes the clauses a comprehension does (below): several generators separated by commas,
@@ -1456,7 +1463,9 @@ they would be written as one inside another: each generator a `for` over its sou
 before it, each guard an `if` around the rest, each definition a `val` before the rest. So a later
 source is evaluated anew for each element of the earlier generators, a guard is tested once for each
 element that reaches it, and `break` and `continue` act on the innermost generator's loop, as in the
-nested form; `return` leaves the function from any depth. Each generator is counted, indexed or
+nested form; `return` leaves the function from any depth. Since no one loop owns its `break`s, a
+loop with several generators takes no `else`; one generator with guards and value definitions does.
+Each generator is counted, indexed or
 iterated as a loop of its own is, so a loop over ranges and arrays allocates nothing.
 
 ```text
