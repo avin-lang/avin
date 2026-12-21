@@ -507,7 +507,7 @@ well typed because the clause learns `A = B`.
 | A fresh type leaving its arm | `` this arm's result is an `Expr[A]`, and `A` is a type `Pair` takes from the value it matches, which is not known outside its arm `` |
 | A fresh type settling a type outside | `` a type declared outside this arm cannot be settled to an `Expr[A]`: `A` is a type `Pair` takes from the value it matches, which is not known outside its arm `` |
 | A field the instance does not determine | `` the field `items` of `Hold` has a type a `Holder[T]` does not determine; take the value apart with `match` `` |
-| A missing case | the usual message, naming a possible variant: `` this `match` does not cover every Expr[int] value, such as `If(_, _, _)` `` |
+| A missing case | the usual message, naming a possible variant: `` this `match` does not cover every Expr[int] value: missing `If(_, _, _)` `` |
 | Growing packs | the [polymorphic recursion](/spec/generics/#polymorphic-recursion) error, naming the variant whose hidden type grows |
 | A hidden field in a test | `` `Hold` hides `A`, and its field `value` names it: an `is` test or a binding takes apart no field of a hidden type; take the value apart with `match`, whose arm is compiled for each type the value hides `` |
 | A trait a hidden parameter lacks | `` `Tagged` has no `Display` because its field `Hide.value` names `T`, which the variant hides and a value may hold at any type; bound it, as in `[T: Display]` ``; with `derives`, `` `Loud` cannot derive `Display`: its variant `Yell` hides `A` in its field `value`, which a value may hold at any type; bound the parameter, as in `[A: Display]` `` |

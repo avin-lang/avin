@@ -290,13 +290,13 @@ render(v: int | string | Token) -> string = v match
 
 - **`_` and a bare binding** cover every member; a binding binds the union.
 
-A `match` that leaves a member uncovered names one value it leaves out, as a pattern:
+A `match` that leaves members uncovered names each, as a type pattern:
 
 ```text
 kind(v: int | string | bool) -> string = v match
   _: int -> "int"
   _: string -> "string"
-// error: this `match` does not cover every `int | string | bool` value, such as `_: bool`
+// error: this `match` does not cover every `int | string | bool` value: missing `_: bool`; add an arm for it, or `_` for the rest
 ```
 
 Unreachable arms are errors as anywhere: `_: int` after an arm that already covered the int member.

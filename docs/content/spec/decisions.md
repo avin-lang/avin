@@ -19271,6 +19271,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   back to `int`, refusing a `long` literal that the same `if` accepts in a `val`. ALTERNATIVES:
   check the branches with nothing expected and box the whole (branches of unrelated types, a
   `string` and an `int`, would no longer agree).
+- Proposed (built on branch `exhaust-msg`): **a `match` on a type made of cases names every case it
+  leaves out**, in declaration order, each as a pattern to paste in as an arm: `` this `match` does
+  not cover every Expr value: missing `Mul(_, _)` and `Neg(_)`; add an arm for each, or `_` for the
+  rest ``. The cases are a data type's variants, `true` and `false`, and a union's members; a variant
+  some arm matches only in part is named as a value of it left out (`Some(Mul(_, _))`). Up to four
+  are listed; past four, the first three and `and N more`. Any other type (numbers, characters,
+  strings, sequences, tuples) keeps naming one value (`` such as `-1` ``), and a lambda's patterns keep
+  their wording. WHY: a reader writing a `match` wants the whole list of arms still to write, and
+  "such as" hid that the one named case was often the only one. ALTERNATIVES: keep one value with
+  "such as" (the reader fixes one case per compile); list every case uncapped (a long enum floods
+  the message).
 
 ## Open
 
