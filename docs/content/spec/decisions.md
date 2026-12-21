@@ -16384,7 +16384,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   allows everywhere. ALTERNATIVES: Why3 mutable records with its alias checks (rejects ordinary
   programs); separation logic (not what Why3 proves). Review with the user: it decides what kinds of
   programs are provable.
-- Proposed 2026-12-21 (branch `takewhile-perf`; [collections](/spec/collections/#ranges)):
+- Settled on the user's delegation 2026-12-21 (built on branch `takewhile-perf`; [collections](/spec/collections/#ranges)):
   **`takeWhile` of a range finds its end as it is read, and `dropWhile` of a range is a range.** For a
   `Range` or a `NumericRange`, `takeWhile(p)` answers a `RangePrefix`, a sequence that calls `p` on
   each value once at most, in order, as far as it is asked; `dropWhile(p)` answers the range from the
