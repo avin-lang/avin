@@ -295,3 +295,120 @@ kept_answers_belong_to_their_facts()
     var answer = holding_ancestors(f, at_int, shown)
     answer.push(Str)
     assert(holding_ancestors(f, at_int, shown).len() == 1)
+
+@test("an answer about a closed type and a bound is not carried between conformances with an instance impl and without it, in either order")
+instance_impls_keep_their_own_answers()
+    val p = checked(Deep)
+    val at_int = wrapped(p, int_type(), 1)
+    val shown = class_named(p, "Shown")
+    val bound = trait_type(p, "Shown")
+    val with = finished(p)
+    val without = with.without_instances()
+    for _ in 0..<2
+        assert(meets_bound(with, at_int, bound))
+        assert(!meets_bound(without, at_int, bound))
+        assert(holding_ancestor(with, at_int, shown) is Some(_))
+        assert(holding_ancestor(without, at_int, shown) is None)
+        assert(value_always_is(with, at_int, bound))
+        assert(!value_always_is(without, at_int, bound))
+    // Asked first where the impl is absent.
+    val again = finished(p)
+    assert(!meets_bound(again.without_instances(), at_int, bound))
+    assert(meets_bound(again, at_int, bound))
+
+private const OwnImpl: string = "trait Mid\n  mid() -> int\n\ntrait Shown\n  shown() -> int\n\nimpl Shown for Mid\n  shown() -> int = mid()\n\nmain()\n  println(1)\n"
+
+@test("whether a trait type's own conformance counts is part of the question: either answer first, the other is its own")
+own_conformances_keep_their_own_answers()
+    val p = checked(OwnImpl)
+    val mid = trait_type(p, "Mid")
+    val shown = class_named(p, "Shown")
+    val first = finished(p)
+    assert(holding_ancestor(first, mid, shown) is Some(_))
+    assert(!value_always_is(first, mid, trait_type(p, "Shown")))
+    val second = finished(p)
+    assert(!value_always_is(second, mid, trait_type(p, "Shown")))
+    assert(holding_ancestor(second, mid, shown) is Some(_))
+
+// `Ping` holds a `Pong` before the array that keeps it from being sendable, and `Pong` holds only a
+// `Ping`: while `Ping` is being decided `Pong` seems sendable, which is no answer about `Pong`.
+private const Recursive: string = "trait Shape\n  area() -> int\n\ndata Ping(pong: Vector[Pong], bad: Array[int])\n\ndata Pong(ping: Option[Ping])\n\ndata Tree[T](item: T, kids: Vector[Tree[T]])\n\ndata Flat(a: int, b: string)\n\ndata Even(next: Option[Odd])\n\ndata Odd(next: Option[Even])\n\ndata Held[T](item: T)\n\nimpl[T: Sendable] Shape for Held[T]\n  area() -> int = 1\n\nmain()\n  println(1)\n"
+
+private record_type(p: TProgram, name: string) -> &Type = Data(data_named(p, name), name, buf())
+
+private generic_type(p: TProgram, name: string, t: &Type) -> &Type = Data(data_named(p, name), name, one(t))
+
+private sendable_type(p: TProgram) -> &Type
+    val k = p.core.trait_named("Sendable").unwrap()
+    Class(k, p.classes[k].name, buf())
+
+@test("a recursive type's part is not remembered by the answer it seemed to have while the whole was being decided")
+recursive_answers_are_final()
+    val p = checked(Recursive)
+    val sendable = sendable_type(p)
+    val shape = trait_type(p, "Shape")
+    val pair = Tuple(two(int_type(), record_type(p, "Ping")))
+    val f = finished(p)
+    assert(!meets_bound(f, record_type(p, "Ping"), sendable))
+    assert(!meets_bound(f, record_type(p, "Pong"), sendable))
+    val g = finished(p)
+    assert(!meets_bound(g, generic_type(p, "Held", record_type(p, "Ping")), shape))
+    assert(!meets_bound(g, generic_type(p, "Held", record_type(p, "Pong")), shape))
+    assert(!meets_bound(g, pair, sendable))
+    assert(meets_bound(g, record_type(p, "Even"), sendable))
+    assert(meets_bound(g, record_type(p, "Odd"), sendable))
+    assert(meets_bound(g, generic_type(p, "Tree", record_type(p, "Flat")), sendable))
+    assert(!meets_bound(g, generic_type(p, "Tree", record_type(p, "Pong")), sendable))
+
+@test("remembered bounds equal fresh ones: recursive types, generic records, tuples of records, types that are not sendable, forwards and backwards")
+remembered_bounds_are_fresh_ones()
+    val p = checked(Recursive)
+    var types: Buf[&Type] = buf()
+    for name in ["Ping", "Pong", "Flat", "Even", "Odd"]
+        val r = record_type(p, name)
+        types.push(r)
+        types.push(generic_type(p, "Tree", r))
+        types.push(generic_type(p, "Held", r))
+        types.push(Tuple(two(int_type(), r)))
+        types.push(generic_type(p, "Held", Tuple(two(int_type(), r))))
+        types.push(Function(one(r), int_type(), true))
+        types.push(Function(one(r), int_type(), false))
+    var yes = 0usize
+    var no = 0usize
+    val f = finished(p)
+    for round in 0..<2
+        for i in 0..<types.len()
+            val t = types[if round == 0 then i else types.len() - 1 - i]
+            for k in 0..<p.classes.len()
+                if p.classes[k].decl.type_params.len() > 0 then continue
+                val bound = Class(k, p.classes[k].name, buf())
+                val fresh = meets_bound(finished(p), t, bound)
+                assert(fresh == meets_bound(f, t, bound), s"meets_bound of ${type_name(t)} and ${p.classes[k].name} differs")
+                assert(same_answer(holding_ancestor(finished(p), t, k), holding_ancestor(f, t, k)), s"holding_ancestor of ${type_name(t)} as ${p.classes[k].name} differs")
+                if fresh then yes += 1 else no += 1
+    assert(yes > 0)
+    assert(no > 0)
+
+/** How many ancestors `f` works out to say of each of `n` types whether it is each of `n` instances of
+ * one trait. */
+private ancestors_worked_out(p: TProgram, n: usize) -> usize
+    val f = finished(p)
+    val holder = class_named(p, "Holder")
+    var parts: Buf[&Type] = buf()
+    var part = int_type()
+    for _ in 0..<n
+        parts.push(part)
+        part = Tuple(two(int_type(), part))
+    for a in 0..<n
+        for b in 0..<n
+            val is = value_always_is(f, Class(class_named(p, "Box"), "Box", one(parts[a])), Class(holder, "Holder", one(parts[b])))
+            assert(is == (a == b))
+    f.answers.held.len()
+
+@test("asking n types whether each is each of n instances of a trait works out a number of ancestors that grows with n, not its square")
+ancestors_worked_out_grow_with_the_types()
+    val p = checked(Shapes)
+    val five = ancestors_worked_out(p, 5)
+    assert(five > 0)
+    assert(ancestors_worked_out(p, 10) == five * 2)
+    assert(ancestors_worked_out(p, 20) == five * 4)
