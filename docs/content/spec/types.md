@@ -1143,8 +1143,9 @@ val inc = (x: int) -> x + 1
 inc.andThen(x -> x * 2)(3)              // 8
 inc.compose((x: int) -> x * 2)(3)       // 7
 ((a: int, b: int) -> a + b).tupled()((2, 3))   // 5
-(inc >> (x -> x * 2))(3)                // 8
-(inc << ((x: int) -> x * 2))(3)         // 7
+(inc >> (_ * 2))(3)                     // 8: the operand is a placeholder lambda
+(inc << ((_: int) * 2))(3)              // 7
+val slug = trim >> (_.toLower) >> (_.replace(" ", "-"))
 [1, 2, 3].andThen(n -> n * 10)(0)       // 10: a sequence is a function of its index
 [[1], [2, 3]].flatMap(identity)         // [1, 2, 3]
 ```
@@ -1240,6 +1241,27 @@ adder(n: int) -> (int) -> int = _ + n
   argument is a lambda of its own: in `orders.map(_.items.map(_ * 2))` the first `_` is an order and
   the second an item. A name ending in `:` is written after its argument, so in `_ +: _` the first
   `_` is the element.
+- **An operator's right operand is its method's argument.** An operator or an infix call is a
+  method call, so a right operand written in parentheses of its own and holding `_`, where the
+  method's parameter is a function type, is a placeholder lambda of its own, exactly as
+  `xs.map(_.toLower)`'s argument is:
+
+  ```text
+  val slug = trim >> (_.toLower) >> (_.replace(" ", "-"))
+  inc << ((_: int) * 10)        // `<<`'s parameter type is not given by `inc`: write it
+  xs.map(double >> (_ + 1))     // xs.map(double >> (x -> x + 1))
+  cards exists (_.isEmpty)
+  xs filter (_ > 0) map (_ * 2)
+  ```
+
+  The receiver's type decides, and it is known before the lambda around it only where the receiver
+  reads none of that lambda's `_`s; so `xs.map(_ * (_ + 1))` is still one lambda of two
+  parameters. Everything else reads as before: `xs.map((_ + 1) >> 2)` is one lambda around a
+  shift (the operand `2` holds no `_`, and an integer's `>>` takes no function),
+  `xs.map(100 / (_ + 1))` and `xs.reduce(_ max (_ + 1))` are one lambda each, an operand written
+  without parentheses, `trim >> _.toLower`, is no lambda of its own, and the pipe's right operand is the
+  function it calls already. A grouped `_` whose type the method's parameter does not give is the
+  error asking for the lambda to be written out with a type.
 - **A `_` that is a whole argument belongs to the argument around its call**: `xs.map(scale(_, 2))`
   is `xs.map(x -> scale(x, 2))`, and `apply2(scale(_, 2) + _)` is
   `apply2((a, b) -> scale(a, 2) + b)`. A lambda that would only call a named function with its
