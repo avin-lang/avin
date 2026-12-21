@@ -22770,6 +22770,64 @@ private agreement_hint(c: *Checker, e: &Expr, agreed: Option[&Type]) -> Option[&
     val so_far = useful_hint(c, agreed)?
     shaped_hint(c, e, Some(literal_hint(c, so_far)))
 
+/** What a branch or arm `t`, checked where `Any` is expected, says of the type its siblings agree on:
+ * the type of the value it boxed, so that beside a `long` boxed as `Any` a literal is a `long`, as it
+ * is where nothing is expected. A nested `if`, `match` or block says the type its parts agree on, and
+ * a part that never finishes says nothing; a value that was an `Any` already says `Any`. */
+private agreed_part(c: *Checker, t: &TExpr) -> Option[&Type]
+    if !(*zonk(c, t.ty) is AnyType) then return Some(t.ty)
+    unboxed_part(c, t) match
+        Some(u) -> Some(u)
+        None -> Some(t.ty)
+
+private any_expected(c: *Checker, wanted: Option[&Type]) -> bool = wanted match
+    Some(w) -> *zonk(c, w) is AnyType
+    None -> false
+
+/** What the arms of a `match` checked so far, where `Any` is expected, say of the type they agree on:
+ * the type of the values they boxed, where they boxed values of one type, and otherwise `agreed`. An
+ * arm not yet checked, or one that never finishes, says nothing. */
+private arms_agreed(c: *Checker, typed: Buf[TArm], agreed: &Type) -> Option[&Type]
+    var so_far: Option[&Type] = None
+    for arm in typed
+        if *zonk(c, arm.body.ty) is Nothing then continue
+        val part = unboxed_part(c, arm.body) match
+            Some(t) -> t
+            None -> return Some(agreed)
+        so_far = so_far match
+            Some(t) -> if same_type(t, part) then so_far else return Some(agreed)
+            None -> Some(part)
+    if so_far is Some(_) then so_far else Some(agreed)
+
+private unboxed_part(c: *Checker, t: &TExpr) -> Option[&Type]
+    val z = zonk(c, t.ty)
+    if !(*z is AnyType) then return Some(z)
+    t.kind match
+        Box(v) -> Some(zonk(c, v.ty))
+        If(_, yes, no) -> no match
+            Some(n) -> parts_agree(c, yes, unboxed_part(c, n), *zonk(c, n.ty) is Nothing)
+            None -> None
+        Match(_, arms) ->
+            var so_far: Option[&Type] = None
+            var first = true
+            for arm in arms
+                if *zonk(c, arm.body.ty) is Nothing then continue
+                val part = unboxed_part(c, arm.body)?
+                if first
+                    so_far = Some(part)
+                    first = false
+                elif !same_type(so_far?, part) then return None
+            so_far
+        Block(items) -> if items.len() > 0 then unboxed_part(c, items[items.len() - 1]) else None
+        _ -> None
+
+/** The type part `a` agrees on with another part, of unboxed type `b`, or which never finishes. */
+private parts_agree(c: *Checker, a: &TExpr, b: Option[&Type], b_never: bool) -> Option[&Type]
+    if b_never then return unboxed_part(c, a)
+    if *zonk(c, a.ty) is Nothing then return b
+    val x = unboxed_part(c, a)?
+    if same_type(x, b?) then Some(x) else None
+
 // `hint`, where it is a collection of the kind literal `e` is written as, or one any literal builds;
 // a set literal's kind admits a map, since `{}` is both.
 private shaped_hint(c: *Checker, e: &Expr, hint: Option[&Type]) -> Option[&Type]
@@ -25046,11 +25104,15 @@ private if_expr(c: *Checker, e: &Expr, condition: &Expr, yes: &Expr, no: Option[
     var n: &TExpr = TExpr(e.span, ErrorType, UnitConst)
     if agreeing && agreement_key(c, yes) > agreement_key(c, other)
         n = tested_branch(c, other, tested.no, wanted, used)
-        y = tested_branch(c, yes, tested.yes, hint_or(agreement_hint(c, yes, Some(n.ty)), wanted), used)
+        y = tested_branch(c, yes, tested.yes, hint_or(agreement_hint(c, yes, agreed_part(c, n)), wanted), used)
     else
         y = tested_branch(c, yes, tested.yes, wanted, used)
-        val hint = if agreeing then agreement_hint(c, other, Some(y.ty)) else None
+        val hint = if agreeing then agreement_hint(c, other, agreed_part(c, y)) else None
         n = tested_branch(c, other, tested.no, hint_or(hint, wanted), used)
+    // Where `Any` is expected, a branch checked against the type its sibling boxed is boxed too.
+    if used && any_expected(c, wanted)
+        y = to_any(c, y)
+        n = to_any(c, n)
     if used
         // A branch that is an `Option[Nothing]` converts to the other's option.
         y = none_as(c, y, n.ty)
@@ -31933,7 +31995,12 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
         if !decimal_expression(arms[k].body) then in_turn.push(k)
     for k in in_turn
         val arm = arms[k]
-        val body = check_value(c, arm.body, hint_or(agreement_hint(c, arm.body, Some(ty)), wanted), used)
+        // Where `Any` is expected, the arms checked so far are boxed, and the arm takes the type of
+        // the values they boxed, and is boxed in turn.
+        val any = used && any_expected(c, wanted)
+        val so_far = if any then arms_agreed(c, typed, ty) else Some(ty)
+        var body = check_value(c, arm.body, hint_or(agreement_hint(c, arm.body, so_far), wanted), used)
+        if any then body = to_any(c, body)
         never = false
         typed[k] = TArm(typed[k].pattern, typed[k].guard, body)
         if agreed
