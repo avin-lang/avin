@@ -16280,7 +16280,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
-- Proposed 2026-12-21 (branch `operand-placeholder`, asked for by the user;
+- Settled by the user 2026-12-21 (branch `operand-placeholder`; the user asked for `trim >> (_.toLower)` and infix word methods;
   [placeholder lambdas](/spec/types/#placeholder-lambdas)): **an operator's right operand is its
   method's argument, so a grouped `_` there is a placeholder lambda of its own where the method
   takes a function.** `val slug = trim >> (_.toLower) >> (_.replace(" ", "-"))`,
