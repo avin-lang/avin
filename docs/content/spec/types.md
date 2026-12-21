@@ -370,6 +370,20 @@ println(Rational(1, 3).toReal)          // 0.3333333333333333
   to `-3`. `fraction` is `self - self.truncate`, with the value's sign.
 - **Text.** A `Rational` displays as `n/d`, or as `n` when the denominator is 1, and its `Debug`
   form is the same; a width and alignment apply to the whole text.
+- **Reading text.** `Rational(text)` reads a fraction `n/d`, an optional sign and digits over
+  digits that are not all zero, or a whole number or decimal as `BigDecimal(text)` reads one,
+  exactly and with its exponent, and reduces it; text that is none of these traps, as `BigInt(text)`
+  does. `Rational.parse(text)` answers `None` instead. No white space is read, and the denominator
+  takes no sign, point or second slash.
+
+  ```text
+  println(Rational.parse("6/8"))        // Some(3/4)
+  println(Rational.parse("-1.25"))      // Some(-5/4)
+  println(Rational.parse("2.5e-3"))     // Some(1/400)
+  println(Rational.parse("3/0"))        // None
+  println(Rational.parse("3/-4"))       // None
+  println(Rational.parse(" 3/4"))       // None
+  ```
 - **To a `real`.** `toReal` is the nearest `real` to the exact value, a tie going to the even one,
   however large the parts are, and an infinity of the value's sign beyond the greatest finite `real`.
   A value too small for a normal `real` is rounded twice and may be one unit in the last place off.

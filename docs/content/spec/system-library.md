@@ -2127,6 +2127,30 @@ main()
 0.5
 ```
 
+### `Rational` from text
+
+`Rational.parse(text)` reads a fraction (`"3/4"`, `"-6/8"`), a whole number or an exact decimal
+(`"1.25"`, `"2.5e-3"`) and answers an `Option[Rational]` in lowest terms; `Rational(text)` traps
+on text that is none of these. White space, a signed or zero denominator and a second slash are
+refused, as is a decimal over a slash. [`Rational`](/spec/types/#rational) has the rest.
+
+```text run
+import avin.math.Rational
+
+main()
+  println(Rational.parse("6/8"))      // Some(3/4)
+  println(Rational.parse("1.25"))     // Some(5/4)
+  println(Rational.parse("3/0"))      // None
+  println(Rational.parse(" 3/4"))     // None
+```
+
+```text output
+Some(3/4)
+Some(5/4)
+None
+None
+```
+
 ### `Complex` and `Quaternion`
 
 `avin.math` has two number types built over any other: `Complex[T]`, a real and an imaginary part,
