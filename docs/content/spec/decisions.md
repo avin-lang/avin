@@ -19331,6 +19331,36 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   spent half its time in `lseek`: 10M lines took 5.1 s against 2.8 s now. ALTERNATIVES: start every
   file known at 0 (a pipe would answer a count of bytes where it has no position); keep asking every
   time (the cost above).
+- Proposed 2026-12-21 (branch `repl-diag`): **a value shown by the type it has at run time renders a
+  generic type whose `Display` or `Debug` asks of an argument what that argument lacks through the
+  implementation at `Any` in that argument's place, and a value of a type that is a function
+  (`PartialFunction`, any class or trait extending a function type) with no rendering of its own as
+  `<function>`.** A `Vector[(int) -> int]` printed, or shown by the REPL, is `[<function>,
+  <function>]`, an `Option` of one `Some(<function>)`, a tuple `(<function>, 1)`, a `Vector[Cat]` of a
+  class with no `Debug` `[Cat, Cat]`; a partial function is `<function>`. Only a reference argument is
+  replaced, so the object is laid out as the one it renders as. Static types keep their rule: a
+  function value still has no `Display`. WHY: the fallback showed the run-time class's own name,
+  `Vector1[(int) -> int]` or `MatchPartialFunction[int, int]`, a library-private class a reader never
+  wrote. ALTERNATIVES: give function types `Display` and `Debug` (refused, Settled 2026-11-12); show the
+  static type's name, `Vector[(int) -> int]` (hides the elements a reader can see in the REPL).
+- Proposed 2026-12-21 (branch `repl-diag`): **lines entered together in the REPL that declare types
+  and run code are entered a part at a time, in order, as they would be with an empty line after
+  each**: each run of declarations of types (with the annotations and comments right above them) and
+  each run of other code is a part; code's own lines at the margin (`else`, a function's next
+  clause) stay with it. Each part is an input of its own: one that fails counts once, says so where a
+  failed input does, and the parts after it are still entered. A run of several type declarations
+  stays one part, so types naming each other are declared together. WHY: a paste of `data A(x: int)`,
+  `data B(a: A)`, `val b = B(A(1))` was read as statements ("`data` is not defined"). ALTERNATIVES:
+  every line at the margin its own part (would separate clauses and `else`); refuse the mix with a
+  message (a paste is the commonest way such text arrives).
+- Proposed 2026-12-21 (branch `repl-diag`): **`avin repl` started where it takes a program (a package,
+  or a directory holding source files, in directories under it too) whose files are not where their
+  module headers say refuses to start**, with those errors and a line saying why the directory was
+  taken as a program and how to start a session of its own (an empty directory, or the program's
+  own). The same line follows any error loading that program. WHY: notes kept in a directory under
+  the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
+  anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
+  mistake).
 
 ## Open
 
