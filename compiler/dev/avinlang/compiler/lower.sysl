@@ -9703,22 +9703,29 @@ private any_rendering(l: *Lowering, name: string, entry: usize) -> MirFunction
     MirFunction(s"avin.any.$name", mir_signature(params, None), l.values, l.slots, l.blocks)
 
 // A record's `display` or `debug` entry for type `t`: the object rendered by the type's own
-// implementation of the trait that declares `name`, or, where the type has none, as the type's name.
+// implementation of the trait that declares `name`; where that implementation asks of a type argument
+// what it lacks, by the implementation at `Any` in its place, which renders each element by its own
+// type; and otherwise as the type's name, or `<function>` for a function, a partial function among
+// them.
 private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
     val params = rendering_params(l, name)
     var operands: Buf[Operand] = buf()
     for m in params
         operands.push(Value(fresh(l, m)))
     val m = l.program.core.method_named(name).unwrap()
-    own_rendering(l, t, m) match
-        Some(index) ->
+    val found = own_rendering(l, t, m) match
+        Some(index) -> Some((index, t))
+        None -> rendering_through_any(l, t, m)
+    found match
+        Some((index, at)) ->
             var args: Buf[Operand] = buf()
-            if unbox(l, t, operands[0]) is Some(x) then args.push(x)
+            if unbox(l, at, operands[0]) is Some(x) then args.push(x)
             for i in 1..<operands.len()
                 args.push(operands[i])
             call_instance(l, index, args, None)
         None ->
-            val shown = if *t is Function(_, _, _) then "<function>" else type_name(t)
+            val function = *t is Function(_, _, _) || function_ancestor(l.program.classes, l.program.data, t) is Some(_)
+            val shown = if function then "<function>" else type_name(t)
             var args: Buf[Operand] = buf()
             args.push(string_constant(l, shown))
             for i in 1..<operands.len()
@@ -9726,6 +9733,36 @@ private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
             call_instance(l, library_function(l, "renderTypeName"), args, None)
     finish(l, Return(None))
     MirFunction(s"avin.record.$name.${stable_type_key(l.program, t)}",mir_signature(params, None), l.values, l.slots, l.blocks)
+
+/** The implementation of the rendering method `m` for `t` with `Any` in place of each type argument
+ * that is a reference and does not meet the trait declaring `m`, and the type it is for: a
+ * `Vector[(int) -> int]` renders as a `Vector[Any]`, its elements by their own types. Every type
+ * argument replaced is a reference, so the object is laid out as the one it is rendered as. `None`
+ * where no argument is replaced, or the type does not meet the trait with them replaced either. */
+private rendering_through_any(l: *Lowering, t: &Type, m: usize) -> Option[(usize, &Type)]
+    val k = l.program.symbols[m].owner_class?
+    val bound = Class(k, l.program.classes[k].decl.name, buf())
+    val f = lowering_conformances(l)
+    val args = *t match
+        Class(_, _, xs) -> xs
+        Data(_, _, xs) -> xs
+        Tuple(xs) -> xs
+        _ -> return None
+    var replaced: Buf[&Type] = buf()
+    var changed = false
+    for a in args
+        if is_reference(a) && !(*a is AnyType) && !meets_bound(f, a, bound)
+            replaced.push(AnyType)
+            changed = true
+        else replaced.push(a)
+    if !changed then return None
+    val at = *t match
+        Class(id, name, _) -> Class(id, name, replaced)
+        Data(id, name, _) -> Data(id, name, replaced)
+        _ -> Tuple(replaced)
+    own_rendering(l, at, m) match
+        Some(index) -> Some((index, at))
+        None -> None
 
 /** The instance of type `t`'s own implementation of the rendering method `m`, where `t` conforms to
  * the trait declaring it. */
