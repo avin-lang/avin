@@ -536,21 +536,37 @@ class File private (
     private var ahead: Array[byte],
     private var at: int,
     private var closed: bool,
+    private val appending: bool,
 ): Sendable, io.Reader, io.ByteWriter, io.Close
   private val owner = newOwner()
+
+  // Where the handle itself stands, as its `tell` would answer, while `known` holds: before the
+  // first `position` the file may not be one with a position (a pipe), a write to a file opened to
+  // append lands wherever its end is by then, and a failed call may have dropped bytes or moved
+  // nothing. Each of those clears `known`, and the next `position` asks the handle.
+  private var sys: long = 0
+  private var known = false
 
   // How many bytes the file holds now, what other handles have written included.
   size() -> Result[long, IoError]
     mine()
     if closed then return Err(closedError("read the size of"))
-    handle.size().mapErr(failed("read the size of", name))
+    kept(handle.size().mapErr(failed("read the size of", name)))
 
-  // Where the next read or write happens, in bytes from the start of the file.
+  // Where the next read or write happens, in bytes from the start of the file: what was there when
+  // the file was opened or last moved by `seek`, plus every byte read and written since. A file
+  // opened to append puts each write at the end, wherever other handles have taken it, so after a
+  // write it answers what the platform answers then: the end as this handle's writes left it, the
+  // bytes still buffered counted in. A file with no position, a pipe, is an `Err`. The platform is
+  // asked at the first call, after a write to a file opened to append, and after a call that failed;
+  // otherwise the answer is counted, with no call to it.
   position() -> Result[long, IoError]
     mine()
     if closed then return Err(closedError("read the position in"))
-    val sysl = handle.tell().mapErr(failed("read the position in", name))?
-    Ok(sysl - long(ahead.length - at))
+    if not known
+      sys = handle.tell().mapErr(failed("read the position in", name))?
+      known = true
+    Ok(sys - long(ahead.length - at))
 
   // Moves to `offset` bytes from the start. Past the end is allowed: a read there finds the end
   // and a write leaves a gap of zero bytes. A negative offset is an `Err`.
@@ -560,7 +576,10 @@ class File private (
     if offset < 0 then return Err(IoError(io.Other(s"a negative offset: $offset"), "seek in", name))
     ahead = Array.empty[byte]()
     at = 0
-    handle.seek(offset).mapErr(failed("seek in", name))
+    val moved = handle.seek(offset).mapErr(failed("seek in", name))
+    sys = offset
+    known = moved.isOk
+    moved
 
   // Moves to the end of the file as it is now, so the next read waits for what is written after.
   seekToEnd() -> Result[unit, IoError]
@@ -624,7 +643,12 @@ class File private (
     )
     unread()?
     handle.write(bytes)
-    if handle.failed() then Err(IoError(io.Other("the write failed"), "write", name)) else Ok(())
+    if handle.failed()
+      known = false
+      return Err(IoError(io.Other("the write failed"), "write", name))
+    sys += long(bytes.length)
+    if appending then known = false
+    Ok(())
 
   // Writes `text` as UTF-8.
   writeText(text: string) -> Result[unit, IoError]
@@ -635,7 +659,7 @@ class File private (
   flush() -> Result[unit, IoError]
     mine()
     if closed then return Err(closedError("flush"))
-    handle.flush().mapErr(failed("flush", name))
+    kept(handle.flush().mapErr(failed("flush", name)))
 
   // Up to `max` bytes starting `offset` bytes from the start of the file, without moving the
   // position: reads and writes go on from where they were. Fewer bytes come back only where the file
@@ -651,10 +675,12 @@ class File private (
     )
     val got = Buffer[byte]()
     while got.length < max
-      val part = handle.readAt(
-        offset + long(got.length),
-        Array.fill(max - got.length, byte(0)),
-      ).mapErr(failed("read", name))?
+      val part = kept(
+        handle.readAt(
+          offset + long(got.length),
+          Array.fill(max - got.length, byte(0)),
+        ).mapErr(failed("read", name))
+      )?
       if part.length == 0 then break
       got.addAll(part)
     Ok(got.toArray())
@@ -671,12 +697,15 @@ class File private (
     )
     if offset < 0 then return Err(IoError(io.Other(s"a negative offset: $offset"), "write", name))
     unread()?
+    if appending then known = false
     var done = 0
     while done < bytes.length
-      val put = handle.writeAt(
-        offset + long(done),
-        bytes.slice(done, bytes.length),
-      ).mapErr(failed("write", name))?
+      val put = kept(
+        handle.writeAt(
+          offset + long(done),
+          bytes.slice(done, bytes.length),
+        ).mapErr(failed("write", name))
+      )?
       done += int(put)
     Ok(())
 
@@ -693,7 +722,7 @@ class File private (
       IoError(io.Other(s"a negative length: $length"), "set the length of", name)
     )
     unread()?
-    handle.setLength(length).mapErr(failed("set the length of", name))
+    kept(handle.setLength(length).mapErr(failed("set the length of", name)))
 
   // The same as `setLength`.
   truncate(length: long) -> Result[unit, IoError] = setLength(length)
@@ -702,7 +731,7 @@ class File private (
   // the file handed over first. The mapping outlives the file: closing the file takes nothing from it.
   map() -> Result[MappedBytes, IoError]
     if closed then return Err(closedError("map"))
-    handle.mapped().map(h -> mappedBytes(h, name)).mapErr(failed("map", name))
+    kept(handle.mapped().map(h -> mappedBytes(h, name)).mapErr(failed("map", name)))
 
   // The file's bytes mapped shared and writable, as `mapFileMutable` maps them. The file must be
   // open for reading and writing (`openUpdate`, `createUpdate`); any other is an `Err`.
@@ -710,14 +739,16 @@ class File private (
     if closed then return Err(closedError("map"))
     if not (readable and writable)
       return Err(IoError(io.Other("the file is not open for reading and writing"), "map", name))
-    syslFileMapMutable(handle).map(h -> mutableMappedBytes(h, name)).mapErr(failed("map", name))
+    kept(
+      syslFileMapMutable(handle).map(h -> mutableMappedBytes(h, name)).mapErr(failed("map", name))
+    )
 
   // Hands what has been written to the platform and asks the device to keep it, the contents and the
   // file's own details such as its length, returning once it has.
   sync() -> Result[unit, IoError]
     mine()
     if closed then return Err(closedError("sync"))
-    handle.sync().mapErr(failed("sync", name))
+    kept(handle.sync().mapErr(failed("sync", name)))
 
   // As `sync`, without the details a reader of the contents does not need, such as the modification
   // time, where the platform can skip them. On macOS there is nothing cheaper and it is `sync`, which
@@ -725,14 +756,14 @@ class File private (
   syncData() -> Result[unit, IoError]
     mine()
     if closed then return Err(closedError("sync"))
-    handle.syncData().mapErr(failed("sync", name))
+    kept(handle.syncData().mapErr(failed("sync", name)))
 
   // The strongest durability the platform offers: as `sync`, and the drive's own write cache is
   // emptied too (`F_FULLFSYNC` on macOS). The slowest of the three.
   fullSync() -> Result[unit, IoError]
     mine()
     if closed then return Err(closedError("sync"))
-    handle.fullSync().mapErr(failed("sync", name))
+    kept(handle.fullSync().mapErr(failed("sync", name)))
 
   // Makes `close` remove the file from its directory as well, for a scratch file that should not
   // outlive its use. The name is removed, so a program that renamed the file away should not ask for
@@ -793,20 +824,34 @@ class File private (
   // Up to `max` bytes from the file itself.
   private pull(max: int) -> Result[Array[byte], IoError]
     val got = handle.read(Array.fill(max, byte(0)))
-    if got.length == 0 and handle.failed() then Err(
-      IoError(io.Other("the read failed"), "read", name)
-    ) else Ok(got)
+    sys += long(got.length)
+    if got.length == 0 and handle.failed()
+      known = false
+      return Err(IoError(io.Other("the read failed"), "read", name))
+    Ok(got)
 
   // Gives back what was read ahead and not handed out, so the file's own position is the
   // logical one, which a write needs.
   private unread() -> Result[unit, IoError]
     val left = ahead.length - at
     if left > 0
-      val sysl = handle.tell().mapErr(failed("write", name))?
-      handle.seek(sysl - long(left)).mapErr(failed("write", name))?
+      if not known
+        sys = kept(handle.tell().mapErr(failed("write", name)))?
+        known = true
+      val back = sys - long(left)
+      known = false
+      handle.seek(back).mapErr(failed("write", name))?
+      sys = back
+      known = true
     ahead = Array.empty[byte]()
     at = 0
     Ok(())
+
+  // `r`, the position counted no longer once a call has failed: a failure may have dropped bytes
+  // still buffered for writing, or moved the handle part of the way.
+  private kept[T](r: Result[T, IoError]) -> Result[T, IoError]
+    if r.isErr then known = false
+    r
 
   // Reads one more chunk after what is unread; false at the end of the file.
   private fill() -> Result[bool, IoError]
@@ -846,7 +891,7 @@ class File private (
 open(file: string) -> Result[File, IoError]
   if isDir(file) then return Err(IoError(io.IsADirectory, "open", file))
   syslOpen(file).mapErr(failed("open", file)).map(
-    h -> File(file, h, true, false, Array.empty[byte](), 0, false)
+    h -> File(file, h, true, false, Array.empty[byte](), 0, false, false)
   )
 
 // Opens `file` for writing, making it if it is not there and emptying it if it is. A file it makes
@@ -856,21 +901,21 @@ open(file: string) -> Result[File, IoError]
 create(file: string, mode: int = 0o666) -> Result[File, IoError]
   checkMode(mode, "create", file)?
   syslCreate(file, mode).mapErr(failed("create", file)).map(
-    h -> File(file, h, false, true, Array.empty[byte](), 0, false)
+    h -> File(file, h, false, true, Array.empty[byte](), 0, false, false)
   )
 
 // Opens `file` for writing at its end, making it if it is not there. Every write goes to the end,
 // however many handles append to the file at once.
 append(file: string) -> Result[File, IoError]
   syslAppend(file).mapErr(failed("open", file)).map(
-    h -> File(file, h, false, true, Array.empty[byte](), 0, false)
+    h -> File(file, h, false, true, Array.empty[byte](), 0, false, true)
   )
 
 // Opens the existing file `file` for reading and writing, at its start, keeping what it holds.
 openUpdate(file: string) -> Result[File, IoError]
   if isDir(file) then return Err(IoError(io.IsADirectory, "open", file))
   syslOpenUpdate(file).mapErr(failed("open", file)).map(
-    h -> File(file, h, true, true, Array.empty[byte](), 0, false)
+    h -> File(file, h, true, true, Array.empty[byte](), 0, false, false)
   )
 
 // Opens `file` for reading and writing, making it if it is not there and emptying it if it is. A file
@@ -878,7 +923,7 @@ openUpdate(file: string) -> Result[File, IoError]
 createUpdate(file: string, mode: int = 0o666) -> Result[File, IoError]
   checkMode(mode, "create", file)?
   syslCreateUpdate(file, mode).mapErr(failed("create", file)).map(
-    h -> File(file, h, true, true, Array.empty[byte](), 0, false)
+    h -> File(file, h, true, true, Array.empty[byte](), 0, false, false)
   )
 
 // Every byte of `file` from `offset` on, empty where the file is no longer than `offset`: what has
