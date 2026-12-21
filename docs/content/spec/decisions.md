@@ -16384,6 +16384,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   allows everywhere. ALTERNATIVES: Why3 mutable records with its alias checks (rejects ordinary
   programs); separation logic (not what Why3 proves). Review with the user: it decides what kinds of
   programs are provable.
+- Proposed 2026-12-21 (branch `takewhile-perf`; [collections](/spec/collections/#ranges)):
+  **`takeWhile` of a range finds its end as it is read, and `dropWhile` of a range is a range.** For a
+  `Range` or a `NumericRange`, `takeWhile(p)` answers a `RangePrefix`, a sequence that calls `p` on
+  each value once at most, in order, as far as it is asked; `dropWhile(p)` answers the range from the
+  first value that fails `p`. WHY: `(2..n).takeWhile(d -> d * d <= n).forall(d -> n rem d != 0)` built
+  the whole prefix for every `n`, however early `forall` stopped, 70 times the time of the loop it
+  stands for. WHAT CHANGES for a program: neither result is a `Vector` (`toVector` makes one), what
+  `dropWhile` answers displays as a range does (`7..10 by 3`), and the `p` of `takeWhile` is called
+  when the prefix is read, so a variable `p` reads is read then. Through `Seq[int]` both still answer
+  a vector. ALTERNATIVES: a `Range` from `takeWhile`, which still calls `p` on the whole prefix (ten
+  times the loop); leaving laziness to `view()`, which keeps the plain form slow; ranges from `drop`,
+  `take`, `slice`, `tail` and the like too, which would make `[first, rest*]` bind a range where it is
+  settled that it binds a `Vector`, and refuse an arm beside it yielding `Vector.empty`. `filter`
+  still builds its vector, since what it keeps is no progression; `withFilter` and `view()` are the
+  lazy forms. Review with the user: it narrows the settled rule that a range answers with a `Vector`.
 - Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#ghost-values)):
   **ghost locals, fields and module values (`ghost val`/`ghost var`), ghost parameters, ghost functions
   (a unit-returning one with an `ensure` is a lemma), ghost statements (assignments to ghost

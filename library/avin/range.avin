@@ -9,7 +9,8 @@ module avin
 // A range is a sequence of its values: `(1 ..< 10 by 3)(2)` is 7, and its length, an index and
 // whether it holds a value are each computed from its bounds in constant time. It holds only a
 // progression, so what a sequence method makes of it, from `map` to `take` and `reverse`, is a
-// vector.
+// vector, but for the two that test its values from the front: `takeWhile` makes a `RangePrefix`,
+// which finds its end as it is read, and `dropWhile` a range.
 class Range(val start: int, val limit: int, val step: int, val inclusive: bool): Seq[int]
   if step == 0 then fail("range step is zero")
 
@@ -64,6 +65,22 @@ class Range(val start: int, val limit: int, val step: int, val inclusive: bool):
 
   override iterator() -> Iterator[int] = RangeIterator(start, limit, step, inclusive, nonEmpty)
 
+  // The values before the first that does not satisfy `p`, found as they are asked for: `p` is
+  // called on each value in order, once at most, and on none past the last one needed.
+  takeWhile(p: (int) -> bool) -> RangePrefix[int] = RangePrefix(
+    long(start),
+    long(step),
+    count(),
+    p,
+  )
+
+  // The values from the first that does not satisfy `p` on, a range again: `p` is called on the
+  // values up to that one, and those after it are not gone through.
+  dropWhile(p: (int) -> bool) -> Range
+    for x in self
+      if not p(x) then return Range(x, limit, step, inclusive)
+    Range(start, start, step, false)
+
   // The value `index` steps from the start, for an index below `count()`.
   private at(index: long) -> int = int(long(start) + index * long(step))
 
@@ -98,6 +115,144 @@ private rangeText(start: long, limit: long, step: long, inclusive: bool) -> stri
 private within(value: int, limit: int, step: int, inclusive: bool) -> bool
   if step > 0 then (if inclusive then value <= limit else value < limit)
   else (if inclusive then value >= limit else value > limit)
+
+// What `takeWhile(p)` of a range is: the sequence of the range's values before the first that does
+// not satisfy `p`. It holds no values. It calls `p` on a value when that value, or a later one, is
+// first asked about, going through them in order, and remembers how far it has come, so `p` is
+// called once at most on each value. A traversal that stops early, as `forall`, `exists` and `find`
+// do, therefore calls `p` only as far as it went; `length`, `last` and a comparison need the
+// whole prefix.
+class RangePrefix[T: Integer](
+    private val start: long,
+    private val step: long,
+    private val total: long,
+    private val p: (T) -> bool,
+): Seq[T]
+  // How many of the first values are known to satisfy `p`.
+  private var known: long = 0
+
+  // The number of values of the prefix, or -1 until it is known.
+  private var bound: long = -1
+
+  // The number of values; a prefix of more values than the largest `int` traps.
+  override length -> int
+    reaches(total)
+    if bound > 2147483647 then fail("range has more values than an int holds")
+    int(bound)
+
+  // The value at `index`, which traps when there is none.
+  override apply(index: int) -> T
+    if index < 0 or not reaches(long(index)) then fail("index out of range")
+    at(long(index))
+
+  override lift(index: int) -> Option[T] = if index >= 0 and reaches(long(index)) then Some(
+    at(long(index))
+  ) else None
+
+  override head -> T
+    if not reaches(0) then fail("head of an empty sequence")
+    at(0)
+
+  override headOption -> Option[T] = if reaches(0) then Some(at(0)) else None
+
+  override last -> T
+    reaches(total)
+    if bound == 0 then fail("last of an empty sequence")
+    at(bound - 1)
+
+  override lastOption -> Option[T]
+    reaches(total)
+    if bound == 0 then None else Some(at(bound - 1))
+
+  override isEmpty -> bool = not reaches(0)
+
+  override nonEmpty -> bool = reaches(0)
+
+  override iterator() -> Iterator[T] = RangePrefixIterator(self, 0)
+
+  // The traversals below go by index rather than through `iterator()`, so the prefix is held by no
+  // iterator and a chain such as `(2..n).takeWhile(p).forall(q)` runs as one loop, with no object
+  // made for the prefix.
+
+  // Whether `q` holds for some value; the values after the first that satisfies it are not reached.
+  exists(q: (T) -> bool) -> bool
+    var i: long = 0
+    while reaches(i)
+      if q(at(i)) then return true
+      i += 1
+    false
+
+  // Whether `q` holds for every value; the values after the first that does not are not reached.
+  forall(q: (T) -> bool) -> bool
+    var i: long = 0
+    while reaches(i)
+      if not q(at(i)) then return false
+      i += 1
+    true
+
+  // The first value that satisfies `q`, or `None`.
+  find(q: (T) -> bool) -> Option[T]
+    var i: long = 0
+    while reaches(i)
+      val x = at(i)
+      if q(x) then return Some(x)
+      i += 1
+    None
+
+  // How many values satisfy `q`.
+  count(q: (T) -> bool) -> int
+    var n = 0
+    var i: long = 0
+    while reaches(i)
+      if q(at(i)) then n += 1
+      i += 1
+    n
+
+  // Calls `f` with each value, in order.
+  foreach(f: (T) -> unit)
+    var i: long = 0
+    while reaches(i)
+      f(at(i))
+      i += 1
+
+  override foldLeft[B](initial: B, f: (B, T) -> B) -> B
+    var acc = initial
+    var i: long = 0
+    while reaches(i)
+      acc = f(acc, at(i))
+      i += 1
+    acc
+
+  // Whether the prefix has a value at `index`, calling `p` on the values up to it not yet tested.
+  reaches(index: long) -> bool
+    while index >= known and bound < 0
+      val i = known
+      if i < total and p(at(i)) then known = i + 1 else bound = i
+    index < known
+
+  // The value `index` steps from the start, for an index below `total`.
+  at(index: long) -> T = T(start + index * step)
+
+// A prefix displays as the vector of its values does, `[2, 3, 4]`, since where it ends is found only
+// by reading it. Its diagnostic form is the vector's too.
+impl[T: Integer] Display for RangePrefix[T]
+  display(out: Writer, spec: FormatSpec) = toVector.display(out, spec)
+
+impl[T: Integer] Debug for RangePrefix[T]
+  debug(out: Writer, spec: FormatSpec) = toVector.debug(out, spec)
+
+// Steps through a prefix: `index` is that of the next value.
+private class RangePrefixIterator[T: Integer](
+    prefix: RangePrefix[T],
+    private var index: long,
+): Iterator[T]
+  override hasNext() -> bool = prefix.reaches(index)
+
+  override next() -> T
+    if not prefix.reaches(index) then fail("next on an exhausted iterator")
+    val value = prefix.at(index)
+    index += 1
+    value
 
 // Steps through a range: `current` is the next value, and `more` whether it is one.
 private class RangeIterator(

@@ -781,7 +781,7 @@ direct calls pay.
 
 **Escape analysis and scalar replacement.** After devirtualization a pass over the MIR
 (`scalar.sysl`) keeps objects that never leave the function that makes them as their fields. It has
-three steps:
+four steps:
 
 - **Inlining.** Lowering makes a data value, a tuple or a class's object with `Alloc`, so an object
   is made in its constructor, an iterator in a sequence's `iterator()`, and it is used in the
@@ -825,6 +825,11 @@ three steps:
   wherever they are live across a collection point, as it does any local variable, and a sequence
   only an iterator holds stays alive; the object itself has no header, no root and no atomic
   access, since no other thread can reach it.
+- **Closures.** A call of a function value reads the code to run from the value's descriptor. Once
+  the methods a lambda is handed to are inlined and the objects that held it are slots, the function
+  that makes the lambda often calls it too. Where everything the called value can be was allocated in
+  the function with one descriptor, the call becomes a direct call of the lambda's code, which LLVM
+  can inline. The lambda itself stays an object.
 - **Fences.** A `fence release` is needed only where a store another thread could see has been
   made since the last fence. A forward pass over each function's blocks drops every fence before
   which, since the function started or the last fence, there has been no store other than to a
