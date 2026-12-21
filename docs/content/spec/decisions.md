@@ -19294,6 +19294,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   built from nothing, and the directories to clear away); a lock held for the whole run (a second
   `avin test` would wait for the first); executables named by their build key (old ones pile up, and
   removing one needs to know nothing runs it).
+- Proposed (built on branch `file-position`): **`File.position` counts, and asks the platform only
+  where counting cannot know.** A `File` keeps where its handle stands, moved by every read, write
+  and `seek`, and answers that minus what it has read ahead. The platform is asked at the first
+  `position`, after a write to a file opened to append (it lands at the end, wherever other handles
+  took it), and after any call that failed (a failed write drops what was buffered). A pipe keeps
+  answering `Err`, as the first call finds. WHY: a program asking the offset of every line it read
+  spent half its time in `lseek`: 10M lines took 5.1 s against 2.8 s now. ALTERNATIVES: start every
+  file known at 0 (a pipe would answer a count of bytes where it has no position); keep asking every
+  time (the cost above).
 
 ## Open
 
