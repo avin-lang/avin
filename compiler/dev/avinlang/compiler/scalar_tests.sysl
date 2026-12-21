@@ -107,3 +107,50 @@ read_argument_is_fields()
     val m = made(Point + "norm(p: Pt) -> int = p.x * p.x + p.y * p.y\n\nuse(k: int) -> int\n    val p = Pt(k, k + 1)\n    norm(p) + p.x\n\nmain()\n    println(use(1))\n", "use")
     assert_eq(m.allocations, 0)
     assert_eq(m.calls, "")
+
+/** How the calls of function values in the function `name` of `text` are made: how many read the
+ * code from the value, and the lambdas called directly, each as `;`-ended symbol. */
+private struct ValueCalls
+    entries: int
+    lambdas: string
+
+private value_calls(text: string, name: string) -> ValueCalls
+    val program = lowered(text)
+    var entries = 0
+    var lambdas = ""
+    for block in function_of(program, name).blocks
+        for inst in block.insts
+            inst match
+                CallEntry(_, _) -> entries = entries + 1
+                Call(_, Direct(g), _) ->
+                    if program.functions[g].symbol.contains("lambda") then lambdas = lambdas + program.functions[g].symbol + ";"
+                _ -> ()
+    ValueCalls(entries, lambdas)
+
+@test("a lambda called where it is made is called directly")
+lambda_made_here_is_direct()
+    val c = value_calls("use(k: int) -> int\n    val f = (x: int) -> x + k\n    f(1) + f(2)\n\nmain()\n    println(use(1))\n", "use")
+    assert_eq(c.entries, 0)
+    assert_eq(c.lambdas, "<program>.use.lambda#1#closure;<program>.use.lambda#1#closure;")
+
+@test("a prefix of a range tested by a lambda is one loop: no object for the prefix, and both lambdas called directly")
+range_prefix_chain_is_one_loop()
+    val text = "isPrime(n: int) -> bool = (2..n).takeWhile(d -> d * d <= n).forall(d -> n rem d != 0)\n\nmain()\n    println(isPrime(7))\n"
+    // The two lambdas are the only objects.
+    assert_eq(made(text, "isPrime").allocations, 2)
+    val c = value_calls(text, "isPrime")
+    assert_eq(c.entries, 0)
+    assert(c.lambdas.contains("lambda#1#closure"), c.lambdas)
+    assert(c.lambdas.contains("lambda#2#closure"), c.lambdas)
+
+@test("a function value that may be either of two lambdas, or a parameter, is called through its code")
+unknown_function_value_stays_indirect()
+    val either = value_calls("use(b: bool, k: int) -> int\n    val f: (int) -> int = if b then x -> x + k else x -> x * k\n    f(1)\n\nmain()\n    println(use(true, 1))\n", "use")
+    assert_eq(either.entries, 1)
+    assert_eq(either.lambdas, "")
+    val replaced = value_calls("use(k: int) -> int\n    var f: (int) -> int = x -> x + k\n    var t = 0\n    for i in 0..<3\n        t += f(i)\n        f = x -> x * k\n    t\n\nmain()\n    println(use(1))\n", "use")
+    assert_eq(replaced.entries, 1)
+    assert_eq(replaced.lambdas, "")
+    val handed = value_calls("use(f: (int) -> int) -> int = f(1)\n\nmain()\n    println(use(x -> x + 1))\n", "use")
+    assert_eq(handed.entries, 1)
+    assert_eq(handed.lambdas, "")

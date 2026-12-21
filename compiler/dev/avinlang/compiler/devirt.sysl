@@ -154,8 +154,20 @@ private operand_atoms(atoms: Buf[Buf[usize]], o: Operand) -> Buf[usize] = o matc
     ConstData(_, d) -> atom_set(descriptor_atom(d))
     _ -> atom_set(UnknownAtom)
 
-/** `f`'s summary: each value's atoms, found until nothing changes. */
+/** `f`'s summary: what it returns and the objects of its calls through tables, as atoms. */
 private devirt_summary(f: MirFunction) -> DevirtSummary
+    val atoms = value_atoms(f, false)
+    var returned: Buf[usize] = buf()
+    var receivers: Buf[Buf[usize]] = buf()
+    for block in f.blocks
+        for inst in block.insts
+            if inst is MethodSlot(_, object, _) then receivers.push(operand_atoms(atoms, object))
+        if block.term is Return(Some(v)) then _ = join_atoms(&returned, operand_atoms(atoms, v))
+    DevirtSummary(returned, receivers)
+
+/** Each value's atoms in `f`, found until nothing changes. With `skip_null`, a null stored to a slot
+ * adds nothing: whatever is then done with an object read from the slot, it is one of the others. */
+private value_atoms(f: MirFunction, skip_null: bool) -> Buf[Buf[usize]]
     var atoms: Buf[Buf[usize]] = buf()
     for _ in 0..<f.value_types.len() do atoms.push(buf())
     for i in 0..<f.signature.params.len()
@@ -178,6 +190,7 @@ private devirt_summary(f: MirFunction) -> DevirtSummary
         for block in f.blocks
             for inst in block.insts
                 if inst is Store(SlotAddress(x), v)
+                    if skip_null && v is NullAddress then continue
                     var set = slots[x]
                     if join_atoms(&set, operand_atoms(atoms, v))
                         slots[x] = set
@@ -196,13 +209,56 @@ private devirt_summary(f: MirFunction) -> DevirtSummary
                 if join_atoms(&set, more)
                     atoms[dest] = set
                     changed = true
-    var returned: Buf[usize] = buf()
-    var receivers: Buf[Buf[usize]] = buf()
+    atoms
+
+/** `f` with each call of a function value made in `f` itself a direct call of the closure's code. The
+ * value's descriptor is known where every value it can be was allocated in the function with that
+ * one descriptor. Scalar replacement is what brings a lambda and its calls together: once a method
+ * handed the lambda is inlined and an object holding it is kept as its fields, the call reads the
+ * lambda from a slot. */
+direct_closure_calls(f: MirFunction, descriptors: Buf[Descriptor], functions: Buf[MirFunction]) -> MirFunction
+    var calls_value = false
+    var makes_object = false
     for block in f.blocks
         for inst in block.insts
-            if inst is MethodSlot(_, object, _) then receivers.push(operand_atoms(atoms, object))
-        if block.term is Return(Some(v)) then _ = join_atoms(&returned, operand_atoms(atoms, v))
-    DevirtSummary(returned, receivers)
+            inst match
+                CallEntry(_, _) -> calls_value = true
+                Alloc(_, _) -> makes_object = true
+                StackObject(_, _) -> makes_object = true
+                _ -> ()
+    if !calls_value || !makes_object then return f
+    val atoms = value_atoms(f, true)
+    var blocks: Buf[MirBlock] = buf()
+    for block in f.blocks
+        var insts: Buf[Inst] = buf()
+        // The code values of this block whose call becomes a direct call of the paired function.
+        var codes: Buf[usize] = buf()
+        var callees: Buf[usize] = buf()
+        for i in 0..<block.insts.len()
+            val inst = block.insts[i]
+            if inst is CallEntry(code, object)
+                if closure_code(operand_atoms(atoms, object), descriptors) is Some(g)
+                    if call_of(block.insts, i, code) is Some(j)
+                        if block.insts[j] is Call(_, Indirect(_, wanted), _)
+                            if fits(functions[g].signature, *wanted)
+                                codes.push(code)
+                                callees.push(g)
+                                continue
+            if inst is Call(dest, Indirect(Value(c), _), args)
+                var direct: Option[usize] = None
+                for k in 0..<codes.len()
+                    if codes[k] == c then direct = Some(callees[k])
+                if direct is Some(g)
+                    insts.push(Call(dest, Direct(g), args))
+                    continue
+            insts.push(inst)
+        blocks.push(MirBlock(insts, block.term))
+    MirFunction(f.symbol, f.signature, f.value_types, f.slots, blocks)
+
+/** The function a call of the object with `atoms` runs, where it is of one known descriptor. */
+private closure_code(atoms: Buf[usize], descriptors: Buf[Descriptor]) -> Option[usize]
+    if atoms.len() != 1 || atoms[0] == UnknownAtom || atoms[0] % 2 == 1 then return None
+    descriptors[(atoms[0] - 2) / 2].call
 
 /** The states `rewrite` reads of `f`: each object of a call through a table, from its atoms. */
 private receiver_states(f: MirFunction, s: DevirtSummary, returns: Buf[usize]) -> Buf[usize]

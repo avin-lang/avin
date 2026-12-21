@@ -315,7 +315,9 @@ wherever the type is known:
   `flatMap`, `collect`, `filter` and `filterNot`, each a new collection, and answer the structural
   ones with a `Vector`, leaving themselves unchanged. Their in-place operations (`update`,
   `sortInPlace`, `addOne`, `append`, `prepend`, `insert`, `remove`) are their own.
-- **A range answers with a `Vector`**, since it holds only a progression.
+- **A range answers with a `Vector`**, since it holds only a progression, but for the two that test
+  its values from the front: `takeWhile` answers a `RangePrefix`, which finds its end as it is read,
+  and `dropWhile` a range ([ranges](#ranges)).
 - `zip`, `zipAll`, `scanLeft`, `grouped`, `sliding` and `indices` have one form for every sequence.
 
 **A count is held to the sequence**: below zero it is zero and past the length it is the length, so
@@ -1376,7 +1378,24 @@ from the first, so `(1..<10 by 3).contains(7)` is true and `.contains(8)` false.
 for `length`. Everything else
 it has as [every sequence](#methods-every-seq-has) does, and what those make of it, `map` and
 `filter` as much as `take` and `reverse`, is a `Vector`: `(1..5).map(x -> x * x)` is
-`[1, 4, 9, 16, 25]`.
+`[1, 4, 9, 16, 25]`. Two answer otherwise, `takeWhile` and `dropWhile`.
+
+**`takeWhile(p)` of a range is lazy.** It answers a `RangePrefix`, the sequence of the values before
+the first that fails `p`. It calls `p` on a value only when that value, or a later one, is first
+asked about, in order and once at most for each, so a traversal that stops early stops the calls of
+`p` too. This tests only divisors up to the first that divides `n`, and makes no collection:
+
+```text
+isPrime(n: int) -> bool = n >= 2 and (2..n).takeWhile(d -> d * d <= n).forall(d -> n rem d != 0)
+```
+
+`length`, `last`, `==` with an equal sequence and displaying it read the whole prefix. It displays as
+the vector of its values, `[2, 3, 4]`. Since `p` is called when the prefix is read, a variable that
+`p` reads is read then; `toVector` settles the values at once.
+
+**`dropWhile(p)` of a range is a range**, from the first value that fails `p` on:
+`(1..10 by 3).dropWhile(x -> x < 5)` is `7..10 by 3`. It calls `p` at once, on the values up to that
+one, and goes through none after it.
 
 A range displays as it is written, its bounds as given and `by` and the step where the step is not
 1: `1..5`, `0..<10`, `0..<10 by 2`, `10..1 by -3`. Its `Debug` form is the same, so `println(r)`,
