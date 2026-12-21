@@ -371,10 +371,12 @@ private struct PackChoice
     place: string
     types: Buf[&Type]
 
-/** That an instance's code was compiled for the first `count` packs under `key`. */
+/** That an instance's code was compiled for the first `count` packs under `key`, the packs of the
+ * variant `name`, spelled by qualified names. */
 private struct PackRead
     key: string
     count: usize
+    name: string
 
 /** The code of the current block from instruction `at` on comes from the source at `span`, until
  * the next mark. */
@@ -641,6 +643,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
     functions = scalar_replace(functions, l.descriptors, finalized, &scalar_facts)
     while l.instance_facts.len() < l.instances.len()
         l.instance_facts.push("")
+    note_packs(&l)
     var keyed: Buf[KeyedInstance] = buf()
     for k in 0..<l.instances.len()
         keyed.push(keyed_instance(&l, k))
@@ -678,6 +681,26 @@ private relower_stale(l: *Lowering, functions: *Buf[MirFunction]) -> bool
         if k < l.stored.len() then l.stored[k] = ""
         again = true
     again
+
+/** Records, for the key of each instance whose code was compiled for the packs of a variant, those
+ * packs, in the order its code tries them: each pack's types, with what an instance reads of a type
+ * argument, and where its fields are laid out. The packs are the whole program's, so nothing else in
+ * the instance's key says which they are. Called once no instance is to be lowered again. */
+private note_packs(l: *Lowering)
+    for k in 0..<l.consulted.len()
+        for r in l.consulted[k]
+            var out = str_builder()
+            out.push(s"packs ${r.name}\n")
+            for pack in l.packs.get(r.key).unwrap_or(buf())
+                out.push("pack " + pack_text(&l.keyer, pack.types) + "\n")
+                var places = entry_writer()
+                for field in pack.shape.fields
+                    places.flag(field is Some(_))
+                    if field is Some(slot)
+                        places.num(slot.offset)
+                        write_machine(&places, slot.ty)
+                out.push(places.finish() + "\n")
+            l.instance_facts[k] = l.instance_facts[k] + out.finish()
 
 /** The dispatch calls in the order of the functions holding them, which devirtualizing reads them
  * in: an instance lowered again records its calls after the others'. */
@@ -879,7 +902,8 @@ private layout_made(l: *Lowering, t: &Type) -> DataLayout
 // fields are laid out at the pack's types, and a `match` tells the packs apart by the descriptor. The
 // packs are found as lowering reaches the code making them, so an instance whose code was compiled
 // for the packs known then is lowered again once there are more (`relower_stale`). Neither kind of
-// instance is kept in the instance cache, whose entries replay no pack.
+// instance has a lowered entry in the instance cache, whose entries replay no pack. Each has a text
+// entry, so the packs its code was compiled for are part of its finished key (`note_packs`).
 
 /** Whether variant `variant` of data type `id` hides type parameters. */
 private hides(l: *Lowering, id: usize, variant: usize) -> bool = hidden_positions(l.program.data[id], id, variant).len() > 0
@@ -946,9 +970,9 @@ private packs_of(l: *Lowering, t: &Type, variant: usize) -> Buf[PackLayout]
     var found = false
     for i in 0..<reads.len()
         if reads[i].key == key
-            reads[i] = PackRead(key, known.len())
+            reads[i] = PackRead(key, known.len(), reads[i].name)
             found = true
-    if !found then reads.push(PackRead(key, known.len()))
+    if !found then reads.push(PackRead(key, known.len(), s"${stable_type_key(l.program, t)}#$variant"))
     l.consulted[l.function_index] = reads
     known
 
