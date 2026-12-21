@@ -1,0 +1,128 @@
+// expect: exit 0
+// An arm is kept for a variant however its values are made at the copy's type: as a constant, in a
+// `lazy val`, a class's field or a default argument, by `with`, by a derived decoder, by a constructor passed as a function, by a method of an `impl`, or by the last function
+// compiled. Each type argument below is used for one way of making a value, so nothing else at that
+// type keeps its arm.
+
+data Step[T]
+  Start(value: T)
+  Move(from: T, to: T)
+  Pause(times: int, label: string)
+  Stop
+
+name[T: Display](s: Step[T]) -> string = s match
+  Start(v) -> s"start $v"
+  Move(a, b) -> s"move $a to $b"
+  Pause(n, label) -> s"pause $n $label"
+  Stop -> "stop"
+
+// Constants: a value built only of literals is made as the program is compiled.
+val opening: Step[int] = Start(1)
+val table: Vector[Step[char]] = [Move('a', 'b'), Stop]
+
+// A `lazy val`, made at its first read.
+lazy val late: Step[long] = Move(long(3), long(4))
+
+class Player[T](val first: T)
+  val step: Step[T] = Pause(2, "field")
+  lazy val next: Step[T] = Start(first)
+
+// A default argument, compiled where the call leaves it out.
+defaulted[T: Display](x: T, s: Step[T] = Stop) -> string = name(s)
+
+// The constructor itself, as a function.
+through[T](x: T, f: (T) -> Step[T]) -> Step[T] = f(x)
+
+trait Ending
+  ended() -> Step[Self]
+
+impl Ending for bool
+  ended() -> Step[bool] = Move(self, not self)
+
+// One variant, changed by `with` where the value was made by another function.
+data Place[T](x: T, y: T)
+
+shifted[T](p: Place[T], x: T) -> Place[T] = p with { x = x }
+
+shown[T: Display](p: Place[T]) -> string = p match
+  Place(x, y) -> s"$x,$y"
+
+// Variants no code of the program names but the derived decoder.
+trait FromText: Missable
+  static fromText(text: string) -> Option[Self]
+
+impl FromText for int
+  static fromText(text: string) -> Option[int] = text.toIntOption()
+
+trait FromPairs
+  static fromPairs(pairs: Vector[(string, string)]) -> Result[Self, string]
+
+derive FromPairs for T
+  static fromPairs(pairs: Vector[(string, string)]) -> Result[T, string] = T.build(PairReader(pairs))
+
+impl FromPairs for int
+  static fromPairs(pairs: Vector[(string, string)]) -> Result[int, string] = Err("not a record")
+
+class PairReader(pairs: Vector[(string, string)])
+  var at = 1
+  var current = ""
+
+impl ShapeBuilder[string] for PairReader
+  variant(t: TypeShape) -> Result[int, string] =
+    val (_, kind) = pairs(0)
+    t.variants.find(v -> v.name == kind) match
+      Some(v) -> Ok(v.index)
+      None -> Err("no variant")
+  next(v: VariantShape) -> Result[Option[int], string] =
+    while at < pairs.length
+      val (key, text) = pairs(at)
+      at += 1
+      v.fields.find(f -> f.name == key) match
+        Some(f) ->
+          current = text
+          return Ok(Some(f.index))
+        None -> ()
+    Ok(None)
+  duplicate(f: FieldShape) -> string = s"duplicate ${f.name}"
+
+impl PairReader
+  field[F: FromText](f: FieldShape) -> Result[F, string] = F.fromText(current) match
+    Some(v) -> Ok(v)
+    None -> Err(s"bad ${f.name}")
+  missing[F: FromText](f: FieldShape) -> Result[F, string] = F.whenMissing() match
+    Some(v) -> Ok(v)
+    None -> Err(s"missing ${f.name}")
+
+data Reading[A: FromText] derives FromPairs
+  Exact(value: A)
+  Between(low: A, high: A)
+  Missing
+
+read[A: FromText & Display](r: Reading[A]) -> string = r match
+  Exact(v) -> s"exactly $v"
+  Between(a, b) -> s"$a to $b"
+  Missing -> "missing"
+
+decoded(pairs: Vector[(string, string)]) -> string = Reading[int].fromPairs(pairs) match
+  Ok(r) -> read(r)
+  Err(e) -> s"error: $e"
+
+// Matched in `main` before the function making the value is compiled, and made nowhere else.
+last(depth: int) -> Step[byte] = if depth > 0 then last(depth - 1) else Pause(9, "last")
+
+main()
+  println(name(last(3)))
+  println(name(opening))
+  for s in table do println(name(s))
+  println(name(late))
+  val player = Player("p")
+  println(name(player.step))
+  println(name(player.next))
+  println(defaulted(1.5))
+  println(name(through((1, 2), x -> Start(x))))
+  println(name(true.ended()))
+  println(shown(shifted(Place(1, 2), 7)))
+  println(decoded([("kind", "Exact"), ("value", "5")]))
+  println(decoded([("kind", "Between"), ("high", "9"), ("low", "3")]))
+  println(decoded([("kind", "Missing")]))
+  println(decoded([("kind", "Between"), ("low", "3")]))

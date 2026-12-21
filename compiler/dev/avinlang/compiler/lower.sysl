@@ -363,10 +363,15 @@ private struct Lowering
     site_owner: Option[usize] = None
     /** The place of the way out being lowered: a `return`, a `?` or the body's last expression. */
     exit_span: Span = Span(0, 0)
+    /** The variants the program makes a value of at each instance of their type, by `made_key`: an
+     * arm on a variant no code makes at the instance matched is not compiled (`unmade_pattern`). */
+    made: Map[string, bool] = map()
 
-/** One pack of a variant with hidden type parameters at one instance of its type: the hidden types,
- * the layout of its fields at them, and its descriptor's index in `layout_made`'s order. */
+/** One pack of a variant with hidden type parameters at one instance of its type: the instance, the
+ * hidden types, the layout of its fields at them, and its descriptor's index in `layout_made`'s
+ * order. */
 private struct PackLayout
+    at: &Type
     types: Buf[&Type]
     shape: VariantLayout
 
@@ -671,7 +676,7 @@ private relower_stale(l: *Lowering, functions: *Buf[MirFunction]) -> bool
         if k >= functions.len() then break
         var stale = false
         for r in l.consulted[k]
-            if l.packs.get(r.key).unwrap_or(buf()).len() > r.count then stale = true
+            if known_count(l, r.key) > r.count then stale = true
         if !stale then continue
         l.consulted[k] = buf()
         var kept: Buf[DispatchCall] = buf()
@@ -679,10 +684,11 @@ private relower_stale(l: *Lowering, functions: *Buf[MirFunction]) -> bool
             if d.function != k then kept.push(d)
         l.dispatches = kept
         if l.instance_facts.len() > k then l.instance_facts[k] = ""
+        l.stored[k] = ""
+        l.reused[k] = false
         l.in_body = true
-        functions[k] = lower_function(l, k)
+        functions[k] = lower_or_read(l, k)
         l.in_body = false
-        if k < l.stored.len() then l.stored[k] = ""
         again = true
     again
 
@@ -694,9 +700,13 @@ private note_packs(l: *Lowering)
     for k in 0..<l.consulted.len()
         for r in l.consulted[k]
             var out = str_builder()
+            if is_made_key(r.key)
+                out.push(s"made ${r.name} ${r.count}\n")
+                l.instance_facts[k] = l.instance_facts[k] + out.finish()
+                continue
             out.push(s"packs ${r.name}\n")
             for pack in l.packs.get(r.key).unwrap_or(buf())
-                out.push("pack " + pack_text(&l.keyer, pack.types) + "\n")
+                out.push(s"pack ${stable_type_key(l.program, pack.at)} " + pack_text(&l.keyer, pack.types) + "\n")
                 var places = entry_writer()
                 for field in pack.shape.fields
                     places.flag(field is Some(_))
@@ -919,8 +929,19 @@ private has_hidden(l: *Lowering, t: &Type) -> bool
             if hides(l, id, v) then return true
     false
 
-/** The key of the packs of variant `variant` at the concrete instance `t`. */
-private pack_key(t: &Type, variant: usize) -> string = s"${type_key(t)}#$variant"
+/** The key of the packs of variant `variant` a value of the concrete type `t` may be of: the type
+ * with the argument of each covariant or contravariant parameter left out, since a value made at one
+ * instance is seen as another through those with no conversion, its descriptor its own instance's. */
+private pack_key(l: *Lowering, t: &Type, variant: usize) -> string
+    val (id, args) = *t match
+        Data(id, _, args) -> (id, args)
+        _ -> panic("a pack of a type that is not data: " + type_key(t))
+    val params = l.program.data[id].decl.type_params
+    var key = s"#$id#$variant"
+    for i in 0..<args.len()
+        val kept = i >= params.len() || params[i].variance is Invariant
+        key = key + (if kept then " " + type_key(args[i]) else " _")
+    key
 
 /** Whether two lists of concrete types are the same. */
 private same_types(a: Buf[&Type], b: Buf[&Type]) -> bool
@@ -933,11 +954,11 @@ private same_types(a: Buf[&Type], b: Buf[&Type]) -> bool
  * asked for. */
 private pack_layout(l: *Lowering, t: &Type, variant: usize, types: Buf[&Type]) -> VariantLayout
     l.unrecordable = true
-    val key = pack_key(t, variant)
+    val key = pack_key(l, t, variant)
     var known: Buf[PackLayout] = buf()
     if l.packs.get(key) is Some(ps)
         for p in ps
-            if same_types(p.types, types) then return p.shape
+            if type_key(p.at) == type_key(t) && same_types(p.types, types) then return p.shape
             known.push(p)
     var id = 0usize
     var args: Buf[&Type] = buf()
@@ -957,28 +978,179 @@ private pack_layout(l: *Lowering, t: &Type, variant: usize, types: Buf[&Type]) -
     name = name + "]"
     val shape = variant_layout(l, name, variant, fields, true, true, method_table(l, t), object_record(l, t), call_entry(l, t))
     if holds_generic_methods(l, t) then hold_generic_slots(l, shape.descriptor, t)
-    known.push(PackLayout(types, shape))
+    known.push(PackLayout(t, types, shape))
     l.packs.put(key, known)
     l.new_packs = true
     shape
 
-/** The packs of variant `variant` at the concrete instance `t` made so far. The instance being
- * lowered is compiled for these, and lowered again if the program makes more. */
+/** The packs of variant `variant` a value of the concrete type `t` may be of, made so far: those made
+ * at `t` and at each instance seen as `t` through its variance, so one list of hidden types may be
+ * there more than once. The instance being lowered is compiled for these, and lowered again if the
+ * program makes more. */
 private packs_of(l: *Lowering, t: &Type, variant: usize) -> Buf[PackLayout]
     l.unrecordable = true
-    val key = pack_key(t, variant)
+    val key = pack_key(l, t, variant)
     val known = l.packs.get(key).unwrap_or(buf())
+    consult(l, key, known.len(), t, variant)
+    known
+
+/** Whether an earlier one of `packs` than the `k`th hides the same types. */
+private pack_repeated(packs: Buf[PackLayout], k: usize) -> bool
+    for i in 0..<k
+        if same_types(packs[i].types, packs[k].types) then return true
+    false
+
+/** Whether `descriptor` is of one of `packs` hiding the types `types`, at whichever instance. */
+private of_pack(l: *Lowering, descriptor: Operand, packs: Buf[PackLayout], types: Buf[&Type]) -> Operand
+    var found: Option[Operand] = None
+    for pack in packs
+        if !same_types(pack.types, types) then continue
+        val same = compare(l, CmpEq, descriptor, DescriptorAddress(pack.shape.descriptor))
+        found = found match
+            Some(before) -> Some(binary(l, MBool, OpOr, before, same))
+            None -> Some(same)
+    found.unwrap_or(ConstBool(false))
+
+/** Notes that the code of the instance being lowered was compiled for `count` of what the program
+ * has made under `key`, for variant `variant` of `t`: so many packs, or for a `made_key`, the variant
+ * made or not. Code compiled for fewer earlier in the instance keeps the smaller count, so the
+ * instance is lowered again if the program makes more than any of its code was compiled for. */
+private consult(l: *Lowering, key: string, count: usize, t: &Type, variant: usize)
     while l.consulted.len() <= l.function_index
         l.consulted.push(buf())
     var reads = l.consulted[l.function_index]
     var found = false
     for i in 0..<reads.len()
         if reads[i].key == key
-            reads[i] = PackRead(key, known.len(), reads[i].name)
+            if count < reads[i].count then reads[i] = PackRead(key, count, reads[i].name)
             found = true
-    if !found then reads.push(PackRead(key, known.len(), s"${stable_type_key(l.program, t)}#$variant"))
+    if !found then reads.push(PackRead(key, count, s"${stable_type_key(l.program, t)}#$variant"))
     l.consulted[l.function_index] = reads
-    known
+
+// A variant that hides no type is compiled into a `match` at an instance of a generic data type only
+// where the program makes a value of it at that instance, as a pack is (above): every value of such a
+// variant is made by `construct` (a constant one included), by a C binding's answer
+// (`variant_object`) or by a Sysl shim, whose crossing makes every variant of its type, and each of
+// those notes the variant made (`note_made`). An instance whose code was compiled before a variant was
+// made is lowered again once it is (`relower_stale`), and its finished key names the variants it
+// was compiled for (`note_packs`). A value made at one instance is seen as another only through a
+// covariant or contravariant parameter, with no conversion, so those arguments are left out of the
+// key. An argument holding a union says less about which instance a value is of, since lowering keeps
+// a union of references as the `Any` it is laid out as: a value made at such an instance counts as
+// made at every one (`every_instance`), and a `match` at one keeps every arm. The core library's types
+// are made by the runtime and its shims as well, and keep every arm.
+
+/** What a program that reaches an arm left out by `unmade_pattern` reports. */
+const UnmadeVariant: string = "a match took a value of a variant this program was compiled never to make"
+
+/** Whether `key` names a variant made at an instance (`made_key`), rather than a variant's packs. */
+private is_made_key(key: string) -> bool = key.starts_with("made ")
+
+/** How many packs the program has made so far under `key`; for a `made_key`, one where the variant
+ * is made there or at an instance that may be any, and none where it is not. */
+private known_count(l: *Lowering, key: string) -> usize
+    if is_made_key(key)
+        val made = l.made.get(key) is Some(_) || l.made.get(every_instance(key)) is Some(_)
+        return if made then 1 else 0
+    l.packs.get(key).unwrap_or(buf()).len()
+
+/** The `made_key` of the same variant at an instance that does not say which it is. */
+private every_instance(key: string) -> string = key[0..<key.index_of(" at").unwrap()] + " at every instance"
+
+/** Whether the lowered type `t` may stand for types the checker tells apart, or be one of several
+ * forms of one type: it holds a union, the `Any` a union is lowered as, or a type never settled. */
+private many_spellings(t: &Type) -> bool = *t match
+    AnyType -> true
+    ErrorType -> true
+    Var(_) -> true
+    Union(_) -> true
+    Tuple(items) -> any_many_spellings(items)
+    Function(params, result, _) -> any_many_spellings(params) || many_spellings(result)
+    ByName(inner) -> many_spellings(inner)
+    Contextual(inner) -> many_spellings(inner)
+    Data(_, _, args) -> any_many_spellings(args)
+    Class(_, _, args) -> any_many_spellings(args)
+    Opaque(_, _, args, _) -> any_many_spellings(args)
+    Constructor(body, _) -> many_spellings(body)
+    Applied(head, args) -> many_spellings(head) || any_many_spellings(args)
+    _ -> false
+
+private any_many_spellings(items: Buf[&Type]) -> bool
+    for item in items
+        if many_spellings(item) then return true
+    false
+
+/** Whether the arms on the variants of data type `id` are compiled only where their variant is
+ * made: a generic data type outside the core library. */
+private prunable(l: *Lowering, id: usize) -> bool
+    val d = l.program.data[id]
+    d.decl.type_params.len() > 0 && !(d.module_name == "avin" || d.module_name.starts_with("avin."))
+
+/** The key under which variant `variant` of the concrete data type `t` is made, or `None` where
+ * its arms are always compiled: the type with the argument of each covariant or contravariant
+ * parameter left out, or every instance where an argument has `many_spellings`. */
+private made_key(l: *Lowering, t: &Type, variant: usize) -> Option[string]
+    val (id, args) = *t match
+        Data(id, _, args) -> (id, args)
+        _ -> return None
+    if !prunable(l, id) || hides(l, id, variant) then return None
+    val params = l.program.data[id].decl.type_params
+    var key = s"made $id#$variant at"
+    for i in 0..<args.len()
+        val kept = i >= params.len() || params[i].variance is Invariant
+        if kept && many_spellings(args[i]) then return Some(every_instance(key))
+        key = key + (if kept then " " + type_key(args[i]) else " _")
+    Some(key)
+
+/** Notes that the program makes a value of variant `variant` at the concrete instance `t`. */
+private note_made(l: *Lowering, t: &Type, variant: usize)
+    val key = made_key(l, t, variant) match
+        Some(k) -> k
+        None -> return
+    if begin_request(l, "M")
+        record_type(l, t)
+        l.requests.num(variant)
+    made_now(l, key)
+    l.depth -= 1
+
+private made_now(l: *Lowering, key: string)
+    if l.made.get(key) is Some(_) then return
+    l.made.put(key, true)
+    l.new_packs = true
+
+/** Whether the program makes no value of variant `variant` at the concrete instance `t` so far, so
+ * an arm on it is not compiled; the instance being lowered is lowered again if it makes one later. */
+private unmade(l: *Lowering, t: &Type, variant: usize) -> bool
+    val key = made_key(l, t, variant) match
+        Some(k) -> k
+        None -> return false
+    if key == every_instance(key) then return false
+    val count = known_count(l, key)
+    // An entry of the instance cache holding this code names what it was compiled for, so a later
+    // build reads it back only where lowering would compile the same arms (`replay_requests`).
+    if begin_request(l, "W")
+        record_type(l, t)
+        l.requests.num(variant)
+        l.requests.num(count)
+    elif l.recording then l.unrecordable = true
+    l.depth -= 1
+    consult(l, key, count, t, variant)
+    count == 0
+
+/** Whether no value the program makes matches `p`: a variant pattern in it names a variant `unmade`
+ * at the instance it matches, or each alternative is such. */
+private unmade_pattern(l: *Lowering, p: &TPattern) -> bool = p.kind match
+    PVariant(variant, fields, _) ->
+        if unmade(l, concrete(l, p.ty), variant) then return true
+        for f in fields
+            if unmade_pattern(l, f) then return true
+        false
+    PNamed(_, inner) -> unmade_pattern(l, inner)
+    PAlternatives(options) ->
+        for o in options
+            if !unmade_pattern(l, o) then return false
+        options.len() > 0
+    _ -> false
 
 /** The pack the hidden variant pattern at `at` stands for in the arm being lowered, if one does. */
 private chosen_pack(l: *Lowering, at: Span) -> Option[Buf[&Type]]
@@ -1025,8 +1197,10 @@ private pack_combinations(l: *Lowering, pending: Buf[&TPattern], chosen: Buf[Pac
             val t = concrete(l, p.ty)
             if *t is Data(id, _, args)
                 if hides(l, id, variant)
-                    for pack in packs_of(l, t, variant)
-                        val choices = with_choice(chosen, p.span, pack.types)
+                    val packs = packs_of(l, t, variant)
+                    for i in 0..<packs.len()
+                        if pack_repeated(packs, i) then continue
+                        val choices = with_choice(chosen, p.span, packs[i].types)
                         val saved = l.pack_choice
                         l.pack_choice = choices
                         val depth = l.refined.len()
@@ -1643,7 +1817,9 @@ private construct(l: *Lowering, e: &TExpr, variant: usize, args: Buf[&TExpr], hi
  * `hidden`, where it hides any. */
 private made_shape(l: *Lowering, e: &TExpr, variant: usize, hidden: Buf[&Type]) -> VariantLayout
     val t = concrete(l, e.ty)
-    if hidden.len() == 0 then return layout(l, t).variants[variant]
+    if hidden.len() == 0
+        note_made(l, t, variant)
+        return layout(l, t).variants[variant]
     var pack: Buf[&Type] = buf()
     for h in hidden
         pack.push(concrete(l, h))
@@ -6638,6 +6814,7 @@ private variant_object(l: *Lowering, t: &Type, name: string, value: Option[Opera
     var v = 0usize
     for i in 0..<l.program.data[id].variants.len()
         if l.program.data[id].variants[i].name == name then v = i
+    note_made(l, t, v)
     val shape = layout(l, t).variants[v]
     if l.descriptors[shape.descriptor].constant then return ConstObject(shape.descriptor)
     val object = fresh(l, MRef)
@@ -6933,6 +7110,9 @@ private crossing(l: *Lowering, t: &Type, layouts: *Buf[Operand]) -> &Crossing
             val d = l.program.data[id]
             val shape = layout(l, t)
             val start = layouts.len()
+            // The shim makes values of every variant of a type crossing out of Sysl.
+            for v in 0..<d.variants.len()
+                note_made(l, t, v)
             for v in shape.variants
                 layouts.push(if v.descriptor == AbsentVariant then NullAddress elif l.descriptors[v.descriptor].constant then ConstObject(v.descriptor) else DescriptorAddress(v.descriptor))
             var variants: Buf[CrossVariant] = buf()
@@ -8634,6 +8814,12 @@ private lower_match(l: *Lowering, e: &TExpr, subject: &TExpr, arms: Buf[TArm], t
                 continue
             val fail = new_block(l)
             test_pattern(l, arm.pattern, s, fail)
+            // An arm on a variant the program makes no value of here is not compiled; a value
+            // reaching it would be one the compiler failed to count, and stops the program.
+            if unmade_pattern(l, arm.pattern)
+                finish_into(l, trap_at(l, UnmadeVariant, arm.pattern.span), fail)
+                l.refined.truncate(depth)
+                continue
             if arm.guard is Some(g)
                 if lower_expr(l, g) is Some(ok) then continue_if(l, ok, fail)
             store(l, slot, lower_at(l, arm.body, tail))
@@ -8750,6 +8936,13 @@ private lower_clauses(l: *Lowering, e: &TExpr, subjects: Buf[&TExpr], clauses: B
             val fail = new_block(l)
             for i in 0..<clause.patterns.len()
                 test_pattern(l, clause.patterns[i], values[i], fail)
+            var unmade_clause = false
+            for p in clause.patterns
+                if !unmade_clause && unmade_pattern(l, p) then unmade_clause = true
+            if unmade_clause
+                finish_into(l, trap_at(l, UnmadeVariant, clause.patterns[0].span), fail)
+                l.refined.truncate(depth)
+                continue
             for b in clause.bodies
                 val next = new_block(l)
                 if b.guard is Some(g)
@@ -9012,7 +9205,7 @@ private test_packs(l: *Lowering, p: &TPattern, t: &Type, variant: usize, fields:
         Some(types) ->
             for pack in packs
                 if !same_types(pack.types, types) then continue
-                continue_if(l, compare(l, CmpEq, Value(descriptor), DescriptorAddress(pack.shape.descriptor)), fail)
+                continue_if(l, of_pack(l, Value(descriptor), packs, types), fail)
                 test_fields(l, fields, pack.shape.fields, v, fail)
                 return
             finish_into(l, Jump(fail), new_block(l))
@@ -9715,12 +9908,14 @@ private structural_equals(l: *Lowering, t: &Type, a: Operand, b: Operand)
             l.insts.push(DescriptorOf(db, b))
             for v in 0..<shape.variants.len()
                 if !hides(l, id, v) then continue
-                for pack in packs_of(l, t, v)
-                    val here = DescriptorAddress(pack.shape.descriptor)
+                val packs = packs_of(l, t, v)
+                for i in 0..<packs.len()
+                    if pack_repeated(packs, i) then continue
+                    val pack = packs[i]
                     val body = new_block(l)
                     val other = new_block(l)
-                    finish_into(l, Branch(compare(l, CmpEq, Value(da), here), body, other), body)
-                    continue_if(l, compare(l, CmpEq, Value(db), here), unequal)
+                    finish_into(l, Branch(of_pack(l, Value(da), packs, pack.types), body, other), body)
+                    continue_if(l, of_pack(l, Value(db), packs, pack.types), unequal)
                     equal_fields(l, packed_fields_at(l.program.data[id], id, v, type_args_of(t), pack.types).unwrap(), pack.shape.fields, a, b, unequal)
                     finish(l, Return(Some(ConstBool(true))))
                     l.current = other
@@ -9862,12 +10057,17 @@ private any_hash(l: *Lowering, a: Operand)
 // requests in a later build grows the program exactly as lowering the instance would, so reading the
 // code back finds every name it holds.
 
-/** Instance `k`'s code: read back from the instance cache where its own key has an entry there,
- * lowered otherwise, and kept for the cache where an entry can hold it. */
+/** The code of instance `k`, the next with none. */
 private lower_instance(l: *Lowering, k: usize) -> MirFunction
     l.own_keys.push(own_key(&l.keyer, keyed_instance(l, k)))
     l.stored.push("")
     l.reused.push(false)
+    lower_or_read(l, k)
+
+/** Instance `k`'s code: read back from the instance cache where its own key has an entry there made
+ * for the variants the program has made so far, lowered otherwise, and kept for the cache where an
+ * entry can hold it. */
+private lower_or_read(l: *Lowering, k: usize) -> MirFunction
     if !l.caching || !recordable_instance(l, k) then return lower_function(l, k)
     val own = l.own_keys[k]
     if l.cached.get(own) is Some(entry)
@@ -9875,6 +10075,10 @@ private lower_instance(l: *Lowering, k: usize) -> MirFunction
             l.stored[k] = entry
             l.reused[k] = true
             return f
+    lower_recorded(l, k)
+
+/** Instance `k`'s code, lowered, and kept in `l.stored` for the cache where an entry can hold it. */
+private lower_recorded(l: *Lowering, k: usize) -> MirFunction
     l.recording = true
     l.depth = 0
     l.requests = entry_writer()
@@ -9985,12 +10189,33 @@ private replayed(l: *Lowering, k: usize, entry: string) -> Option[MirFunction]
  * back. */
 private replay_requests(l: *Lowering, r: *EntryReader, apply: bool) -> Option[unit]
     val n = r.num()
+    // The variants the entry's code makes before the request being read, which are not in `l.made`
+    // where the requests are only read.
+    var making: Buf[string] = buf()
     for _ in 0..<n
         val tag = r.word()
         if r.failed then return None
         if tag == "L"
             val t = read_type(r, l.type_names)?
             if apply then _ = layout(l, t)
+        elif tag == "M"
+            val t = read_type(r, l.type_names)?
+            val key = made_key(l, t, r.num())?
+            making.push(key)
+            if apply then made_now(l, key)
+        elif tag == "W"
+            // The code is reused only where lowering the instance now would compile the same arms, so
+            // a build reading the cache asks for what a clean build does, in the same order. Code left
+            // for later so is read back once the variant is made (`relower_stale`).
+            val t = read_type(r, l.type_names)?
+            val variant = r.num()
+            val count = r.num()
+            val key = made_key(l, t, variant)?
+            var known = known_count(l, key)
+            for m in making
+                if m == key || m == every_instance(key) then known = 1
+            if known != count then return None
+            if apply then consult(l, key, count, t, variant)
         elif tag == "S"
             val position = r.num()
             val name = r.text()

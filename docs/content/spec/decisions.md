@@ -18320,6 +18320,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     for 64-bit words; WASI preview 1 has no processes, server sockets or signals. ALTERNATIVES:
     compiling to resumable functions (cost in every program), one thread only (not the language
     the book teaches).
+- Settled on the user's delegation 2026-12-21 (branch `match-arm-prune`; swept over 159 generic corpus programs under incremental verify, thresh 48,939 → 29,086 functions, lower 33.8 s → 14.8 s): **a generic function's copy leaves out the arms
+  on variants the program never makes at its type**
+  ([Compilation](/spec/refined-variants/#compilation)), and the functions only those arms call.
+  WHY: a function over a data type of many variants, used at many types that each make a few,
+  otherwise compiles every arm at every type, and those arms' calls ask for more copies in turn,
+  which was most of the compile time of a program built that way. The program is compiled whole, so
+  what it makes is known, as the packs of a variant with hidden parameters are. The rule counts by
+  variant and type and does not follow values, keeps every arm of the core library's types and of an
+  instance whose arguments hold a union, and puts a trap where an arm was left out, so a mistake in
+  the counting stops the program and never runs the wrong code. ALTERNATIVES: following which values
+  reach each `match` (leaves out more, at the cost of an analysis of the whole program in every
+  build); leaving the arms to the optimizer (their code is made first, which is the cost, and `-O0`
+  keeps it).
 - Settled on the user's delegation 2026-12-17 (branch `diag-did-you-mean`): **an error about a name nothing declares carries a "did you mean" note** (``= note: did
   you mean `println`?`` under `` `printn` is not defined ``), for an undefined value, function or
   constructor, type (bare or `m.X`), member or field of a known type, pattern, an imported

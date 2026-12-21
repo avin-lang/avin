@@ -405,8 +405,17 @@ when the copy is made.
   [generic trait methods](/spec/generics/#reification). A field of a hidden type is laid out at the
   pack's type, unboxed where it is a value type. An arm on such a variant is compiled once per pack
   reaching it, at the hidden types, and the `match` runs the one whose pack the value's
-  descriptor names. Equality compares the descriptors before the fields: two values of one variant
-  in different packs are unequal, and they hash apart.
+  descriptor names. Equality compares the packs before the fields: two values of one variant in
+  different packs are unequal, and they hash apart. A value made at one instance and seen as another
+  through a covariant or contravariant parameter keeps its own instance's descriptor, and is of the
+  same pack as one made there with the same hidden types.
+- **An arm on a variant the program never makes at the copy's type is not compiled** where the type
+  is generic, nor is any function only that arm calls: a function over `Step[T]` used at `Step[int]`
+  has code for the variants of `Step[int]` some code of the program makes, wherever that code is. A
+  variant made at a type that varies counts at each type its value may be seen as, and one made
+  where a type argument holds a union counts at every type. The arms of the core library's types,
+  such as `Option`, are always compiled. This changes no program's meaning, since no value reaches
+  the arm; one that did would stop the program with a trap at the arm.
 - **A cycle that makes packs from ever larger hidden types** is
   [polymorphic recursion](/spec/generics/#polymorphic-recursion) and is reported as one; recursion
   through an arm that passes a part of the value matched, as `eval(a)` passes `Expr[A]` taken from

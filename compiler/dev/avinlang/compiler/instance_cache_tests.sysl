@@ -1565,6 +1565,64 @@ hidden_packs_unchanged_reuse_text()
     assert_eq(second.llvm, first.llvm)
     assert_eq(second.texts_reused, second.program.functions.len())
 
+// The arms of a generic function on a variant the program never makes at a copy's type are not
+// compiled, so the code of a copy the cache holds depends on what the whole program makes. Each edit
+// below makes or stops making a variant in a module the matching function does not name.
+
+private const Steps: string = "module geo\n\ndata Step[T]\n    Start(value: T)\n    Move(from: T, to: T)\n    Stop\n\nname[T](s: Step[T]) -> string = s match\n    Start(_) -> \"start\"\n    Move(_, _) -> moved(s)\n    Stop -> \"stop\"\n\nmoved[T](s: Step[T]) -> string = s match\n    Move(_, _) -> \"move\"\n    _ -> \"other\"\n"
+
+private const StepMain: string = "import geo.{Step, Start, name}\nimport extra.other\n\nmain()\n    println(name(Start(1)))\n    println(name(other()))\n"
+
+private const StepStarts: string = "module extra\n\nimport geo.{Step, Start}\n\nother() -> Step[int] = Start(2)\n"
+
+private const StepMoves: string = "module extra\n\nimport geo.{Step, Move}\n\nother() -> Step[int] = Move(2, 3)\n"
+
+@test("a variant an edit newly makes at a type is matched by code the cache holds from before it")
+newly_made_variant_is_matched()
+    rebuild_prints(StepMain, Steps, StepStarts, StepMain, Steps, StepMoves, "", "start\nmove\n")
+    val stops = edited(edited(StepMoves, "Move(2, 3)", "Stop"), "Step, Move", "Step, Stop")
+    rebuild_prints(StepMain, Steps, StepMoves, StepMain, Steps, stops, "", "start\nstop\n")
+
+@test("a variant no longer made at a type leaves code the cache holds with its arm, and what only the arm calls, out")
+variant_no_longer_made_is_left_out()
+    rebuild_prints(StepMain, Steps, StepMoves, StepMain, Steps, StepStarts, "", "start\nstart\n")
+    val dir = make_temp_dir("avin-ic-unmade").unwrap()
+    defer _ = remove_dir_all(dir)
+    _ = cached(program_of(dir, StepMain, Steps, StepMoves), dir + "/cache")
+    val second = cached(program_of(dir, StepMain, Steps, StepStarts), dir + "/cache")
+    for f in second.program.functions
+        assert(!f.symbol.contains("moved"), f.symbol)
+
+@test("a variant made only by code a left-out arm calls is made for no copy, warm or cold")
+variant_made_by_its_own_arm()
+    val geo = "module geo\n\ndata Step[T]\n    Start(value: T)\n    Move(from: T, to: T)\n    Stop\n\nname[T](s: Step[T]) -> string = s match\n    Start(_) -> \"start\"\n    Move(a, b) -> name(Move(b, a))\n    Stop -> \"stop\"\n"
+    val moves = edited(StepMoves, "Move(2, 3)", "Move(2, 3) match\n    Move(a, _) -> Start(a)\n    s -> s")
+    val both = edited(moves, "Step, Move", "Step, Start, Move")
+    rebuild_prints(StepMain, geo, both, StepMain, geo, StepStarts, "", "start\nstart\n")
+    rebuild_prints(StepMain, geo, StepStarts, StepMain, geo, both, "", "start\nstart\n")
+
+@test("a program whose made variants are unchanged takes every copy matching them from the cache, one compiled before they were made included")
+unchanged_made_variants_reuse_code()
+    val dir = make_temp_dir("avin-ic-made").unwrap()
+    defer _ = remove_dir_all(dir)
+    val files = program_of(dir, StepMain, Steps, StepMoves)
+    val first = cached(files, dir + "/cache")
+    assert_eq(first.llvm, clean(files))
+    val second = cached(files, dir + "/cache")
+    assert_eq(second.llvm, first.llvm)
+    assert_eq(lowered_of(second).fresh.len(), 0)
+    assert_eq(second.texts_reused, second.program.functions.len())
+
+@test("verify passes as an edit makes a variant at a type and another stops making it")
+verify_passes_made_variants()
+    val dir = make_temp_dir("avin-ic-made-verify").unwrap()
+    defer _ = remove_dir_all(dir)
+    open_incremental(dir + "/cache", IncrementalVerify)
+    defer close_incremental()
+    for extra in [StepStarts, StepMoves, StepMoves, StepStarts]
+        val compiled = compile_files(repository_toolchain(), program_of(dir, StepMain, Steps, extra))
+        assert_eq(compiled.diagnostics, "")
+
 @test("a test file removed with the only maker of a pack leaves `avin test` building the tests that remain")
 hidden_pack_removed_with_test_file()
     val dir = make_temp_dir("avin-ic-pack-tests").unwrap()

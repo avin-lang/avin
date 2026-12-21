@@ -1,0 +1,49 @@
+// expect: exit 0
+// Values made on one thread or in one actor and matched on another take their arms: sent through a
+// channel, answered by a thread and by a promise, told to an actor of a generic message type and
+// told back in its reply.
+import avin.actors.{ActorRef, spawn}
+import avin.threads.Channel
+import avin.threads as threads
+import avin.time
+
+data Step[T]
+  Start(value: T)
+  Move(from: T, to: T)
+  Stop
+
+name[T: Display](s: Step[T]) -> string = s match
+  Start(v) -> s"start $v"
+  Move(a, b) -> s"move $a to $b"
+  Stop -> "stop"
+
+data Msg[T: Sendable]
+  Put(value: T)
+  Swap(step: Step[T], reply: ActorRef[Step[T]])
+  Forget
+
+// Makes `Move`s no other code makes at its type.
+actor Keeper[T: Sendable](first: T) receives Msg[T]
+  var last = first
+  receive
+    Put(v) -> last = v
+    Swap(Start(v), reply) ->
+      reply.tell(Move(last, v))
+      last = v
+    Swap(_, reply) -> reply.tell(Stop)
+    Forget -> ()
+
+main()
+  val channel = Channel[Step[int]](4)
+  val sender = threads.spawn(() ->
+    channel.send(Start(1))
+    channel.send(Move(2, 3))
+    channel.send(Stop))
+  for _ in 0..<3 do println(name(channel.receive().get))
+  sender.join()
+  val answer = threads.spawn(() -> Move("a", "b"))
+  println(name(answer.join()))
+  val keeper = spawn(Keeper(long(5)))
+  keeper.tell(Put(6))
+  println(keeper.ask(r -> Swap(Start(7), r), timeout = time.seconds(30)).await().map(s -> name(s)))
+  println(keeper.ask(r -> Swap(Stop, r), timeout = time.seconds(30)).await().map(s -> name(s)))
