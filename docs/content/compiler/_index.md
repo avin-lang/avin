@@ -214,9 +214,10 @@ same. The key is a hash over:
 - the **world facts** the whole-program steps used on it: the slots lowering gave the methods with
   type parameters of their own it calls through a table; what devirtualization decided at each of
   its calls through a table (left, made direct to a method, or guarded by descriptors and their
-  methods); and what scalar replacement read of the others (each callee's summary, and where the
+  methods); what scalar replacement read of the others (each callee's summary, and where the
   function has fences, whether each callee may return with a store not yet fenced), with the key of
-  every function it inlined.
+  every function it inlined; and, for code taking apart a value of a variant hiding types, every
+  list of hidden types the program makes the variant with, since the code has an arm for each.
 
 A function lowering makes for a type reads that type's supertypes and table, and, for equality and
 hashing field by field, its layout and its fields' types' supertypes and tables. The keys are made

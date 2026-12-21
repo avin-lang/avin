@@ -1485,3 +1485,108 @@ two_tests_at_once()
     val ran = avin_in(bin, dir, "verify", ["run", prog])
     assert_eq(ran.status, 0, ran.text)
     assert(ran.text.contains("\n301\n"), ran.text)
+
+// A variant hiding types has a descriptor for each list of hidden types the program makes a value of
+// it with, its packs, and code taking such a value apart is compiled for every pack of the program.
+// The key of that code used to say nothing of the packs, so a build of a program whose packs had
+// changed reused the text of an instance it had lowered anew: after a pack's only maker was removed the
+// text named a descriptor the program no longer defines, which the assembler refused in every build
+// until the cache was removed, and after a pack was added the text had no code for it. `rebuild_prints`
+// compares the text with a clean build's, links it and runs it.
+
+private const Flows: string = "module geo\n\ndata Flow[T]\n    Source(value: T)\n    Mapped[A](input: Flow[A], f: (A) -> T)\n\nkind[T](f: Flow[T]) -> string = f match\n    Mapped(Source(_), _) -> \"mapped source\"\n    Mapped(_, _) -> \"mapped\"\n    Source(_) -> \"source\"\n\nisMapped(f: Flow[string]) -> bool = f is Mapped(_, _)\n\neither(f: Flow[string]) -> int = f match\n    Mapped(_, _) | Source(\"none\") -> 1\n    Source(_) -> 2\n"
+
+private const FlowUser: string = "module extra\n\nimport geo.{Flow, Source, Mapped, kind, isMapped, either}\n\nother() -> string\n    val f: Flow[string] = Mapped(Source(true), b -> s\"$b\")\n    s\"${kind(f)} ${isMapped(f)} ${either(f)}\"\n"
+
+private const NoFlowUser: string = "module extra\n\nother() -> string = \"none\"\n"
+
+private const FlowMain: string = "import geo.{Flow, Source, Mapped, kind, isMapped, either}\nimport extra.other\n\nmain()\n    val f: Flow[string] = Mapped(Source(2), n -> s\"$n\")\n    println(s\"${kind(f)} ${isMapped(f)} ${either(f)}\")\n    println(other())\n"
+
+@test("a pack of a variant hiding types whose only maker is removed is gone from the code matching the variant")
+hidden_pack_removed()
+    rebuild_prints(FlowMain, Flows, FlowUser, FlowMain, Flows, NoFlowUser, "", "mapped source true 1\nnone\n")
+
+@test("a pack of a variant hiding types made by a new function is matched by code the cache holds from before it")
+hidden_pack_added()
+    rebuild_prints(FlowMain, Flows, NoFlowUser, FlowMain, Flows, FlowUser, "", "mapped source true 1\nmapped source true 1\n")
+
+@test("the last pack of a variant hiding types removed leaves code matching the variant with no arm for it")
+hidden_packs_all_removed()
+    val main = "import geo.{Flow, Source, kind, isMapped, either}\nimport extra.other\n\nmain()\n    val f: Flow[string] = Source(\"none\")\n    println(s\"${kind(f)} ${isMapped(f)} ${either(f)}\")\n    println(other())\n"
+    rebuild_prints(main, Flows, FlowUser, main, Flows, NoFlowUser, "", "source false 1\nnone\n")
+    rebuild_prints(main, Flows, NoFlowUser, main, Flows, FlowUser, "", "source false 1\nmapped source true 1\n")
+
+@test("a pack of a variant hiding types replaced by one of another type leaves code matching the variant the new one alone")
+hidden_pack_replaced()
+    val reals = edited(FlowUser, "Source(true)", "Source(1.5)")
+    rebuild_prints(FlowMain, Flows, FlowUser, FlowMain, Flows, reals, "", "mapped source true 1\nmapped source true 1\n")
+
+@test("a pack of two hidden types is told from another by either of them after one is removed and one is added")
+hidden_pack_of_two_types()
+    val geo = "module geo\n\ndata Join\n    Both[A, B](left: A, right: B, show: (A, B) -> string)\n    Neither\n\nshown(j: Join) -> string = j match\n    Both(_, _, _) -> \"both\"\n    Neither -> \"neither\"\n"
+    val main = "import geo.{Join, Both, Neither, shown}\n\nmain()\n    println(shown(Both(1, true, (a, b) -> s\"$a $b\")))\n    println(shown(Neither))\n"
+    val swapped = edited(main, "Both(1, true,", "Both(true, 1,")
+    rebuild_prints(main, geo, PlainExtra, swapped, geo, PlainExtra, "", "both\nneither\n")
+    val more = main + "    println(shown(Both(1, \"x\", (a, b) -> s\"$a $b\")))\n"
+    rebuild_prints(main, geo, PlainExtra, more, geo, PlainExtra, "", "both\nneither\nboth\n")
+    rebuild_prints(more, geo, PlainExtra, main, geo, PlainExtra, "", "both\nneither\n")
+
+private const Helds: string = "module geo\n\ndata Held\n    Held[A](value: A, note: string)\n\nsame(a: Held, b: Held) -> bool = a == b\n\nnoted(h: Held) -> string = h.note\n\nhashed(a: Held, b: Held) -> bool = a.hash() == b.hash()\n"
+
+private const HeldMain: string = "import geo.{Held, same, noted, hashed}\nimport extra.other\n\nmain()\n    println(same(Held(1, \"n\"), Held(1, \"n\")))\n    println(same(Held(1, \"n\"), Held(2, \"n\")))\n    println(hashed(Held(1, \"n\"), Held(1, \"n\")))\n    println(noted(Held(1, \"n\")))\n    println(other())\n"
+
+private const HeldUser: string = "module extra\n\nimport geo.{Held, same, noted, hashed}\n\nother() -> string = s\"${same(Held(\"s\", \"m\"), Held(\"s\", \"m\"))} ${hashed(Held(\"s\", \"m\"), Held(\"s\", \"m\"))} ${noted(Held(\"s\", \"m\"))}\"\n"
+
+@test("equality, the hash and a field read by name of a value hiding types follow a pack removed and a pack added")
+hidden_pack_in_derived_code()
+    rebuild_prints(HeldMain, Helds, HeldUser, HeldMain, Helds, NoFlowUser, "", "true\nfalse\ntrue\nn\nnone\n")
+    rebuild_prints(HeldMain, Helds, NoFlowUser, HeldMain, Helds, HeldUser, "", "true\nfalse\ntrue\nn\ntrue true m\n")
+
+@test("a pack of an opaque type whose representation is changed is read at its new layout")
+hidden_pack_opaque_representation()
+    val geo = "module geo\n\ndata Held\n    Held[A](value: A, count: int)\n\ncounted(h: Held) -> int = h match\n    Held(_, n) -> n\n"
+    val main = "import geo.{Held, counted}\nimport extra.made\n\nmain() = println(counted(made()))\n"
+    val ints = "module extra\n\nimport geo.Held\n\nopaque type Code = int\n\nmade() -> Held\n    val c: Code = Code(1)\n    Held(c, 7)\n"
+    val texts = edited(edited(ints, "= int", "= string"), "Code(1)", "Code(\"one\")")
+    rebuild_prints(main, geo, ints, main, geo, texts, "", "7\n")
+    // Two numbers alike in their low 32 bits are equal only to code still comparing the old width.
+    val equal = "import geo.same\nimport extra.{one, two}\n\nmain()\n    println(same(one(), one()))\n    println(same(one(), two()))\n"
+    val narrow = "module extra\n\nimport geo.Held\n\nopaque type Code = int\n\none() -> Held = Held(Code(1), \"n\")\n\ntwo() -> Held = Held(Code(2), \"n\")\n"
+    val wide = edited(edited(narrow, "= int", "= long"), "Code(2)", "Code(4294967297)")
+    rebuild_prints(equal, Helds, narrow, equal, Helds, wide, "", "true\nfalse\n")
+
+@test("a program whose packs are unchanged takes the text of the code matching them from the cache")
+hidden_packs_unchanged_reuse_text()
+    val dir = make_temp_dir("avin-ic-packs").unwrap()
+    defer _ = remove_dir_all(dir)
+    val files = program_of(dir, FlowMain, Flows, FlowUser)
+    val first = cached(files, dir + "/cache")
+    val second = cached(files, dir + "/cache")
+    assert_eq(second.llvm, first.llvm)
+    assert_eq(second.texts_reused, second.program.functions.len())
+
+@test("a test file removed with the only maker of a pack leaves `avin test` building the tests that remain")
+hidden_pack_removed_with_test_file()
+    val dir = make_temp_dir("avin-ic-pack-tests").unwrap()
+    defer _ = remove_dir_all(dir)
+    val bin = compiler_in(dir)
+    val prog = dir + "/prog"
+    make_dir_all(prog + "/geo").unwrap()
+    write_text(prog + "/geo/geo.avin", Flows).unwrap()
+    write_text(prog + "/main.avin", "main() = println(1)\n").unwrap()
+    val kept = "import geo.{Flow, Source, Mapped, kind}\n\n@test\nkeeps()\n    val f: Flow[string] = Mapped(Source(2), n -> s\"$n\")\n    assert(kind(f) == \"mapped source\")\n"
+    val gone = "import geo.{Flow, Source, Mapped, kind}\n\n@test\ngoes()\n    val f: Flow[string] = Mapped(Source(true), b -> s\"$b\")\n    assert(kind(f) == \"mapped source\")\n"
+    write_text(prog + "/kept.avin", kept).unwrap()
+    write_text(prog + "/gone.avin", gone).unwrap()
+    val both = avin_in(bin, dir, "", ["test", prog])
+    assert_eq(both.status, 0, both.text)
+    assert(both.text.contains("2 passed, 0 failed"), both.text)
+    remove_file(prog + "/gone.avin").unwrap()
+    val one = avin_in(bin, dir, "", ["test", prog])
+    assert_eq(one.status, 0, one.text)
+    assert(one.text.contains("1 passed, 0 failed"), one.text)
+    // And back, whose text must have the arm again.
+    write_text(prog + "/gone.avin", gone).unwrap()
+    val again = avin_in(bin, dir, "", ["test", prog])
+    assert_eq(again.status, 0, again.text)
+    assert(again.text.contains("2 passed, 0 failed"), again.text)

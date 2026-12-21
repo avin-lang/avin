@@ -362,7 +362,8 @@ reports it rather than routing around it.
    (`arm_packs`), each tested by its descriptor (`test_packs`); an alternative, an `is` test and a
    field read by name (`pack_field`) try each pack in turn. Packs are found as lowering reaches the
    code making them, so an instance compiled for fewer than the program makes is lowered again
-   (`relower_stale`), and neither kind is kept in the instance cache. A lambda or local function in
+   (`relower_stale`). Neither kind has a lowered entry in the instance cache, and the packs an
+   instance was compiled for are part of its text entry's key (`note_packs`). A lambda or local function in
    such an arm carries its pack's arguments after its copy's (`pack_args`), and a local whose type a
    pattern decides gets a slot of the copy's machine type where it is bound. Equality compares
    descriptors first and hashes a pack's number. In `check.sysl`, a fresh type has the bounds its
