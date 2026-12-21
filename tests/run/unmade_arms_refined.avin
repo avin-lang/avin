@@ -1,0 +1,118 @@
+// expect: exit 0
+// Arms on refined variants and on variants hiding types, beside ones a copy leaves out. A refined
+// variant is made at the one instance its result names, and a nested pattern on one is matched at
+// the type the outer variant hides. A function that matches a value, makes one of a variant hiding a
+// type, and matches again has the arm in both matches, whichever comes first; so does one whose
+// value is made at a subtype's instance.
+
+data Expr[T]
+  IntLit(value: int) -> Expr[int]
+  BoolLit(value: bool) -> Expr[bool]
+  TextLit(value: string) -> Expr[string]
+  Both(a: Expr[int], b: Expr[int]) -> Expr[int]
+  Same(a: Expr[int], b: Expr[int]) -> Expr[bool]
+  If(cond: Expr[bool], yes: Expr[T], no: Expr[T])
+
+eval[T](e: Expr[T]) -> T
+eval(IntLit(n)) = n
+eval(BoolLit(b)) = b
+eval(TextLit(s)) = s
+eval(Both(a, b)) = eval(a) + eval(b)
+eval(Same(a, b)) = eval(a) == eval(b)
+eval(If(c, yes, no)) = if eval(c) then eval(yes) else eval(no)
+
+shape[T](e: Expr[T]) -> string = e match
+  If(Same(_, _), IntLit(_), _) -> "compares, then a number"
+  If(Same(_, _), _, _) -> "compares"
+  If(BoolLit(_), _, _) -> "is told"
+  If(_, _, _) -> "asks"
+  _ -> "plain"
+
+// The hidden `A` is each value's own, so `Source` is matched at every type a `Mapped` holds.
+data Flow[T]
+  Source(value: T)
+  Mapped[A](input: Flow[A], f: (A) -> T)
+  Dry
+
+run[T](f: Flow[T]) -> Option[T] = f match
+  Source(v) -> Some(v)
+  Mapped(input, g) -> run(input).map(g)
+  Dry -> None
+
+data Item[T]
+  Plain(value: T)
+  Held[A](value: A, show: (A) -> T)
+
+// The first `match` is compiled before any `Held` is made; the second after one is. The value the
+// loop's first turn makes is matched by the first in its second.
+turns[T: Display](x: T, y: T) -> string
+  var out = ""
+  var item: Item[T] = Plain(x)
+  for i in 0..<3
+    out = out + (item match
+      Plain(v) -> s"[plain $v]"
+      Held(v, f) -> s"[held ${f(v)}]")
+    item = Held(i, n -> if n == 0 then x else y)
+    out = out + (item match
+      Held(v, f) -> s"<${f(v)}>"
+      Plain(_) -> "<plain>")
+  out
+
+open class Animal(val name: string)
+
+class Dog(name: string): Animal(name)
+
+data Case[+T]
+  Bare(value: T)
+  Kept[A](key: A, open: (A) -> T)
+  Tagged[A: Display](tag: A, note: string)
+
+opened(c: Case[Animal]) -> string = c match
+  Bare(a) -> s"bare ${a.name}"
+  Kept(k, f) -> s"kept ${f(k).name}"
+  Tagged(t, note) -> s"tagged $t $note"
+
+// Tests trying every pack, in alternatives and an `is`.
+marked(c: Case[Animal]) -> bool = c match
+  Tagged(_, "x") | Bare(_) -> true
+  _ -> c is Tagged(_, _)
+
+data Sink[-T]
+  Into[A](made: Vector[A], put: (T) -> A)
+  Nowhere
+
+poured(s: Sink[Dog], d: Dog) -> int = s match
+  Into(xs, f) -> (xs :+ f(d)).length
+  Nowhere -> 0
+
+either[T, U](i: Item[T | U]) -> string = i match
+  Plain(_) -> "plain"
+  Held(_, _) -> "held"
+
+keeps[T, U](key: string, f: (string) -> U) -> Item[T | U] = Held(key, k -> f(k))
+
+main()
+  println(eval(If(Same(IntLit(2), Both(IntLit(1), IntLit(1))), TextLit("two"), TextLit("other"))))
+  println(eval(If(BoolLit(false), IntLit(1), IntLit(2))))
+  println(shape(If(Same(IntLit(1), IntLit(2)), IntLit(1), IntLit(2))))
+  println(shape(If(Same(IntLit(1), IntLit(2)), TextLit("a"), TextLit("b"))))
+  println(shape(If(BoolLit(true), TextLit("a"), TextLit("b"))))
+  val text: Flow[string] = Mapped(Mapped(Source(20), n -> real(n) + 1.5), r -> s"r$r")
+  println(run(text))
+  val dry: Flow[string] = Mapped(Dry, (c: char) -> s"$c")
+  println(run(dry))
+  println(turns("x", "y"))
+  val dog: Case[Dog] = Kept("rex", n -> Dog(n))
+  println(opened(dog))
+  // One list of hidden types at two instances is one pack to a match, equality and the hash.
+  val atDog: Case[Dog] = Tagged(1, "x")
+  val seen: Case[Animal] = atDog
+  val atAnimal: Case[Animal] = Tagged(1, "x")
+  val other: Case[Dog] = Tagged("1", "x")
+  println(s"${opened(seen)}, ${opened(atAnimal)}, ${opened(other)}")
+  println(s"${marked(seen)} ${marked(atAnimal)} ${marked(dog)}")
+  println(s"${seen == atAnimal} ${atAnimal == seen} ${seen.hash() == atAnimal.hash()}")
+  println(s"${seen == other} ${atAnimal == other} ${other == other}")
+  val names: Sink[Animal] = Into(["a"], a -> a.name)
+  println(poured(names, Dog("rex")))
+  println(either[Dog, Animal](keeps[Dog, Animal]("tom", n -> Animal(n))))
