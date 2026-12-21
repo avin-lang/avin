@@ -18320,7 +18320,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     for 64-bit words; WASI preview 1 has no processes, server sockets or signals. ALTERNATIVES:
     compiling to resumable functions (cost in every program), one thread only (not the language
     the book teaches).
-- Proposed (branch `match-arm-prune`, 2026-12-21): **a generic function's copy leaves out the arms
+- Settled on the user's delegation 2026-12-21 (branch `match-arm-prune`; swept over 159 generic corpus programs under incremental verify, thresh 48,939 → 29,086 functions, lower 33.8 s → 14.8 s): **a generic function's copy leaves out the arms
   on variants the program never makes at its type**
   ([Compilation](/spec/refined-variants/#compilation)), and the functions only those arms call.
   WHY: a function over a data type of many variants, used at many types that each make a few,
