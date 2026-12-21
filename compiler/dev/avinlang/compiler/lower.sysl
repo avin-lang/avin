@@ -363,6 +363,9 @@ private struct Lowering
     site_owner: Option[usize] = None
     /** The place of the way out being lowered: a `return`, a `?` or the body's last expression. */
     exit_span: Span = Span(0, 0)
+    /** The variants the program makes a value of at each instance of their type, by `made_key`: an
+     * arm on a variant no code makes at the instance matched is not compiled (`unmade_pattern`). */
+    made: Map[string, bool] = map()
 
 /** One pack of a variant with hidden type parameters at one instance of its type: the hidden types,
  * the layout of its fields at them, and its descriptor's index in `layout_made`'s order. */
@@ -671,7 +674,7 @@ private relower_stale(l: *Lowering, functions: *Buf[MirFunction]) -> bool
         if k >= functions.len() then break
         var stale = false
         for r in l.consulted[k]
-            if l.packs.get(r.key).unwrap_or(buf()).len() > r.count then stale = true
+            if known_count(l, r.key) > r.count then stale = true
         if !stale then continue
         l.consulted[k] = buf()
         var kept: Buf[DispatchCall] = buf()
@@ -679,10 +682,15 @@ private relower_stale(l: *Lowering, functions: *Buf[MirFunction]) -> bool
             if d.function != k then kept.push(d)
         l.dispatches = kept
         if l.instance_facts.len() > k then l.instance_facts[k] = ""
+        // Code read back from the cache and compiled for fewer packs or variants is compiled again,
+        // and the cache keeps the new code where an entry can hold it.
+        val kept_entry = l.caching && k < l.stored.len() && recordable_instance(l, k)
+        if k < l.stored.len()
+            l.stored[k] = ""
+            l.reused[k] = false
         l.in_body = true
-        functions[k] = lower_function(l, k)
+        functions[k] = if kept_entry then lower_recorded(l, k) else lower_function(l, k)
         l.in_body = false
-        if k < l.stored.len() then l.stored[k] = ""
         again = true
     again
 
@@ -694,6 +702,10 @@ private note_packs(l: *Lowering)
     for k in 0..<l.consulted.len()
         for r in l.consulted[k]
             var out = str_builder()
+            if is_made_key(r.key)
+                out.push(s"made ${r.name} ${known_count(l, r.key)}\n")
+                l.instance_facts[k] = l.instance_facts[k] + out.finish()
+                continue
             out.push(s"packs ${r.name}\n")
             for pack in l.packs.get(r.key).unwrap_or(buf())
                 out.push("pack " + pack_text(&l.keyer, pack.types) + "\n")
@@ -968,17 +980,116 @@ private packs_of(l: *Lowering, t: &Type, variant: usize) -> Buf[PackLayout]
     l.unrecordable = true
     val key = pack_key(t, variant)
     val known = l.packs.get(key).unwrap_or(buf())
+    consult(l, key, known.len(), t, variant)
+    known
+
+/** Notes that the code of the instance being lowered was compiled for `count` of what the program
+ * has made under `key`, for variant `variant` of `t`: so many packs, or for a `made_key`, the variant
+ * made or not. Code compiled for fewer earlier in the instance keeps the smaller count, so the
+ * instance is lowered again if the program makes more than any of its code was compiled for. */
+private consult(l: *Lowering, key: string, count: usize, t: &Type, variant: usize)
     while l.consulted.len() <= l.function_index
         l.consulted.push(buf())
     var reads = l.consulted[l.function_index]
     var found = false
     for i in 0..<reads.len()
         if reads[i].key == key
-            reads[i] = PackRead(key, known.len(), reads[i].name)
+            if count < reads[i].count then reads[i] = PackRead(key, count, reads[i].name)
             found = true
-    if !found then reads.push(PackRead(key, known.len(), s"${stable_type_key(l.program, t)}#$variant"))
+    if !found then reads.push(PackRead(key, count, s"${stable_type_key(l.program, t)}#$variant"))
     l.consulted[l.function_index] = reads
-    known
+
+// A variant that hides no type is compiled into a `match` at an instance of a generic data type only
+// where the program makes a value of it at that instance, as a pack is (above): every value of such a
+// variant is made by `construct` (a constant one included), by a C binding's answer
+// (`variant_object`) or by a Sysl shim, whose crossing makes every variant of its type, and each of
+// those notes the variant made (`note_made`). An instance whose code was compiled before a variant was
+// made is lowered again once it is (`relower_stale`), and its finished key names the variants it
+// was compiled for (`note_packs`). A value made at one instance is seen as another only through a
+// covariant or contravariant parameter, with no conversion, so those arguments are left out of the
+// key. The core library's types are made by the runtime and its shims as well, and keep every arm.
+
+/** What a program that reaches an arm left out by `unmade_pattern` reports. */
+const UnmadeVariant: string = "a match took a value of a variant this program was compiled never to make"
+
+/** Whether `key` names a variant made at an instance (`made_key`), rather than a variant's packs. */
+private is_made_key(key: string) -> bool = key.starts_with("made ")
+
+/** How many packs the program has made so far under `key`; for a `made_key`, one where the variant
+ * is made and none where it is not. */
+private known_count(l: *Lowering, key: string) -> usize
+    if is_made_key(key) then return if l.made.get(key) is Some(_) then 1 else 0
+    l.packs.get(key).unwrap_or(buf()).len()
+
+/** Whether the arms on the variants of data type `id` are compiled only where their variant is
+ * made: a generic data type outside the core library. */
+private prunable(l: *Lowering, id: usize) -> bool
+    val d = l.program.data[id]
+    d.decl.type_params.len() > 0 && !(d.module_name == "avin" || d.module_name.starts_with("avin."))
+
+/** The key under which variant `variant` of the concrete data type `t` is made, or `None` where
+ * its arms are always compiled: the type with the argument of each covariant or contravariant
+ * parameter left out. */
+private made_key(l: *Lowering, t: &Type, variant: usize) -> Option[string]
+    val (id, args) = *t match
+        Data(id, _, args) -> (id, args)
+        _ -> return None
+    if !prunable(l, id) || hides(l, id, variant) then return None
+    val params = l.program.data[id].decl.type_params
+    var key = s"made $id"
+    for i in 0..<args.len()
+        val kept = i >= params.len() || params[i].variance is Invariant
+        key = key + (if kept then " " + type_key(args[i]) else " _")
+    Some(key + s"#$variant")
+
+/** Notes that the program makes a value of variant `variant` at the concrete instance `t`. */
+private note_made(l: *Lowering, t: &Type, variant: usize)
+    if begin_request(l, "M")
+        record_type(l, t)
+        l.requests.num(variant)
+    made_now(l, t, variant)
+    l.depth -= 1
+
+private made_now(l: *Lowering, t: &Type, variant: usize)
+    val key = made_key(l, t, variant) match
+        Some(k) -> k
+        None -> return
+    if l.made.get(key) is Some(_) then return
+    l.made.put(key, true)
+    l.new_packs = true
+
+/** Whether the program makes no value of variant `variant` at the concrete instance `t` so far, so
+ * an arm on it is not compiled; the instance being lowered is lowered again if it makes one later. */
+private unmade(l: *Lowering, t: &Type, variant: usize) -> bool
+    val key = made_key(l, t, variant) match
+        Some(k) -> k
+        None -> return false
+    val count = known_count(l, key)
+    // An entry of the instance cache holding this code names what it was compiled for, so a later
+    // build replays it only where no variant it left out is made (`replay_requests`).
+    if begin_request(l, "W")
+        record_type(l, t)
+        l.requests.num(variant)
+        l.requests.num(count)
+    elif l.recording then l.unrecordable = true
+    l.depth -= 1
+    consult(l, key, count, t, variant)
+    count == 0
+
+/** Whether no value the program makes matches `p`: a variant pattern in it names a variant `unmade`
+ * at the instance it matches, or each alternative is such. */
+private unmade_pattern(l: *Lowering, p: &TPattern) -> bool = p.kind match
+    PVariant(variant, fields, _) ->
+        if unmade(l, concrete(l, p.ty), variant) then return true
+        for f in fields
+            if unmade_pattern(l, f) then return true
+        false
+    PNamed(_, inner) -> unmade_pattern(l, inner)
+    PAlternatives(options) ->
+        for o in options
+            if !unmade_pattern(l, o) then return false
+        options.len() > 0
+    _ -> false
 
 /** The pack the hidden variant pattern at `at` stands for in the arm being lowered, if one does. */
 private chosen_pack(l: *Lowering, at: Span) -> Option[Buf[&Type]]
@@ -1643,7 +1754,9 @@ private construct(l: *Lowering, e: &TExpr, variant: usize, args: Buf[&TExpr], hi
  * `hidden`, where it hides any. */
 private made_shape(l: *Lowering, e: &TExpr, variant: usize, hidden: Buf[&Type]) -> VariantLayout
     val t = concrete(l, e.ty)
-    if hidden.len() == 0 then return layout(l, t).variants[variant]
+    if hidden.len() == 0
+        note_made(l, t, variant)
+        return layout(l, t).variants[variant]
     var pack: Buf[&Type] = buf()
     for h in hidden
         pack.push(concrete(l, h))
@@ -6638,6 +6751,7 @@ private variant_object(l: *Lowering, t: &Type, name: string, value: Option[Opera
     var v = 0usize
     for i in 0..<l.program.data[id].variants.len()
         if l.program.data[id].variants[i].name == name then v = i
+    note_made(l, t, v)
     val shape = layout(l, t).variants[v]
     if l.descriptors[shape.descriptor].constant then return ConstObject(shape.descriptor)
     val object = fresh(l, MRef)
@@ -6933,6 +7047,9 @@ private crossing(l: *Lowering, t: &Type, layouts: *Buf[Operand]) -> &Crossing
             val d = l.program.data[id]
             val shape = layout(l, t)
             val start = layouts.len()
+            // The shim makes values of every variant of a type crossing out of Sysl.
+            for v in 0..<d.variants.len()
+                note_made(l, t, v)
             for v in shape.variants
                 layouts.push(if v.descriptor == AbsentVariant then NullAddress elif l.descriptors[v.descriptor].constant then ConstObject(v.descriptor) else DescriptorAddress(v.descriptor))
             var variants: Buf[CrossVariant] = buf()
@@ -8634,6 +8751,12 @@ private lower_match(l: *Lowering, e: &TExpr, subject: &TExpr, arms: Buf[TArm], t
                 continue
             val fail = new_block(l)
             test_pattern(l, arm.pattern, s, fail)
+            // An arm on a variant the program makes no value of here is not compiled; a value
+            // reaching it would be one the compiler failed to count, and stops the program.
+            if unmade_pattern(l, arm.pattern)
+                finish_into(l, trap_at(l, UnmadeVariant, arm.pattern.span), fail)
+                l.refined.truncate(depth)
+                continue
             if arm.guard is Some(g)
                 if lower_expr(l, g) is Some(ok) then continue_if(l, ok, fail)
             store(l, slot, lower_at(l, arm.body, tail))
@@ -8750,6 +8873,13 @@ private lower_clauses(l: *Lowering, e: &TExpr, subjects: Buf[&TExpr], clauses: B
             val fail = new_block(l)
             for i in 0..<clause.patterns.len()
                 test_pattern(l, clause.patterns[i], values[i], fail)
+            var unmade_clause = false
+            for p in clause.patterns
+                if !unmade_clause && unmade_pattern(l, p) then unmade_clause = true
+            if unmade_clause
+                finish_into(l, trap_at(l, UnmadeVariant, clause.patterns[0].span), fail)
+                l.refined.truncate(depth)
+                continue
             for b in clause.bodies
                 val next = new_block(l)
                 if b.guard is Some(g)
@@ -9875,6 +10005,10 @@ private lower_instance(l: *Lowering, k: usize) -> MirFunction
             l.stored[k] = entry
             l.reused[k] = true
             return f
+    lower_recorded(l, k)
+
+/** Instance `k`'s code, lowered, and kept in `l.stored` for the cache where an entry can hold it. */
+private lower_recorded(l: *Lowering, k: usize) -> MirFunction
     l.recording = true
     l.depth = 0
     l.requests = entry_writer()
@@ -9991,6 +10125,19 @@ private replay_requests(l: *Lowering, r: *EntryReader, apply: bool) -> Option[un
         if tag == "L"
             val t = read_type(r, l.type_names)?
             if apply then _ = layout(l, t)
+        elif tag == "M"
+            val t = read_type(r, l.type_names)?
+            val variant = r.num()
+            if apply then made_now(l, t, variant)
+        elif tag == "W"
+            // Code that left out the arms on a variant is not reused once the variant is made; code
+            // compiled for them is, and is no less right if it never is.
+            val t = read_type(r, l.type_names)?
+            val variant = r.num()
+            val count = r.num()
+            val key = made_key(l, t, variant)?
+            if count == 0 && known_count(l, key) > 0 then return None
+            if apply then consult(l, key, count, t, variant)
         elif tag == "S"
             val position = r.num()
             val name = r.text()
