@@ -19294,6 +19294,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   built from nothing, and the directories to clear away); a lock held for the whole run (a second
   `avin test` would wait for the first); executables named by their build key (old ones pile up, and
   removing one needs to know nothing runs it).
+- Proposed 2026-12-21 (branch `variant-field-method`): **a method, or a `static lazy val`, may have
+  the name of a field of a `data` type with several variants.** The bare name in the type's methods
+  is the method, and a pattern's binding hides it in its arm. A type with one declared variant,
+  refined or not, still refuses it, saying that the name reads the field. WHY: a field of a type with
+  several variants is reached by `match` alone, so the two are never confused, and `radius()` is the
+  natural name of the method that answers for every variant what `Circle(radius: real)` holds; a
+  trait's method of no parameter list could not be implemented at all on such a type, since its
+  fields do not implement it. The rule asks how many variants are declared, not what an instance can
+  hold: a refined type with several variants reads no field by name even at an instance only one of
+  them makes. COST: reading a field by name at such an instance, or a field every variant shares,
+  could be added later only where no method has the name, or with the method coming first; and
+  taking away all but one of a type's variants can make one of its methods an error.
+  ALTERNATIVES: refusing the name for every refined type (guards a read the language does not have);
+  keeping the refusal with a better message (leaves the method a worse name for no confusion
+  avoided).
 
 ## Open
 

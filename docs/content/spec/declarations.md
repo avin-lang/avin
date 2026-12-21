@@ -819,7 +819,8 @@ class Savings(owner: string, balance: int, rate: real): Account(owner, balance),
   the method, so a field holding a function is called by reading it first, `val f = x.name`;
   through the trait, or a type parameter it bounds, only the method is seen. Every
   other method of a field's name is an error at its declaration: a method of no trait, and a
-  method of no parameter list, which the field implements instead.
+  method of no parameter list, which the field implements instead. The fields of a `data` type with
+  several variants are not read by name, so [a method may have the name of one](#impl).
 - Methods take the forms top-level functions take: a body after `=`, an indented body, or clauses,
   which match the arguments and not the receiver. A method may have type parameters of its own,
   after its class's.
@@ -1448,6 +1449,26 @@ which belongs to no value, reaches it as it reaches any type.
   type's methods are in scope by bare name, and so are the fields of a `data` type with one variant,
   the fields `self.name` reaches. A type with several variants takes `self` apart with `match`.
   A `private` method of an impl is callable only in the impl's module.
+- **A method may have the name of a field of a type with several variants**, whose fields are
+  reached by `match` alone, so that `radius()` can answer for every variant what
+  `Circle(radius: real)` holds. `s.radius()` calls the method, inside the type's methods the bare
+  name is the method, and in a `match` arm a pattern's binding of the name hides it, as it hides any
+  other. This holds for a type with several refined variants too, at every instance, and for a
+  [`static lazy val`](#values-of-the-type-static-lazy-val). Where the type has
+  one variant, `x.name` and a bare `name` read the field, and a method of its name is an error
+  unless it implements a trait's method with a parameter list.
+
+  ```text
+  data Shape
+    Circle(radius: real)
+    Square(side: real)
+
+  impl Shape
+    radius() -> real = self match
+      Circle(radius) -> radius
+      Square(side) -> side / 2.0
+    diameter() -> real = radius() * 2.0
+  ```
 - **The methods of `impl Trait for Type` implement the trait's methods**, so they are not marked
   `override`, and each must be a method of the trait or of a trait it requires. A default body the
   impl leaves alone stays, and every abstract method must be implemented. One method of a name and
@@ -1582,7 +1603,8 @@ impl[A: Describe] Describe for Box[A]
   trait is no one type. Nor does an impl adding to a trait or to the types a pattern matches
   (`impl[T] Seq[T]`, `impl[A, B] (A, B)`), an impl for a type's instances at some type arguments
   (`impl Named for Box[int]`) or an extension, none of which has one type of its own to keep it for.
-  Its name may not be another of the impl's values, one of the impl's methods, or a field of the type.
+  Its name may not be another of the impl's values, one of the impl's methods, or a
+  field of a class or of a data type with one variant, which its methods read by the bare name.
 - **A value whose initializer needs its own value is a compile error** when the initializer's own
   code reads it by name, directly or through the initializers of the impl's other values it reads by
   name; the chain is reported from its earliest-declared member: ``the `static lazy val` `first`
