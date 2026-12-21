@@ -1,0 +1,51 @@
+module dev.avinlang.compiler
+
+import sysl.fs.{File, LockKind, append, make_dir_all, remove_dir_all}
+
+// **Places one process at a time may use.** Several compilers run at once on one program, and some of
+// what each keeps must be its own while it runs, yet be found again by the next one: a session's
+// files, and the name an executable is run by. Such a place is a *slot*: a numbered directory,
+// `<prefix>0`, `<prefix>1` and so on, held by an advisory lock on the file `<directory>.lock` beside
+// it. The first free one is taken, so a process on its own always finds the place the last one left,
+// and there are never more of them than were once in use together. The lock belongs to the open file,
+// so it goes with the process however that ends, and a program the process starts does not keep it.
+//
+// The lock's file is never removed by who holds it: another process may have opened it and be about to
+// ask for the lock, and would then hold a file no later process sees.
+
+/** How many slots of one prefix are tried. */
+private const SlotLimit: usize = 1000
+
+/** A slot held by this process: its directory, and the locked file, which holds it while it is open. */
+struct Slot
+    dir: string
+    lock: File
+
+    /** Gives the slot up, keeping what is in it for the next holder. */
+    leave(self)
+        var lock = self.lock
+        _ = lock.close()
+
+    /** Gives the slot up and removes what is in it. */
+    release(self)
+        _ = remove_dir_all(self.dir)
+        self.leave()
+
+/** Takes the first slot of `prefix` that no process holds, and makes its directory, which keeps what
+ * the last holder left there. `None` where a slot cannot be had: the directory is not writable, or
+ * its filesystem has no locks. */
+take_slot(prefix: string) -> Option[Slot]
+    for n in 0..<SlotLimit
+        val dir = prefix + n.to_string()
+        var lock = append(dir + ".lock") match
+            Ok(f) -> f
+            Err(_) -> return None
+        if lock.try_lock(LockKind.Exclusive) is Err(e)
+            _ = lock.close()
+            if e.would_block() then continue
+            return None
+        if make_dir_all(dir).is_err()
+            _ = lock.close()
+            return None
+        return Some(Slot(dir, lock))
+    None

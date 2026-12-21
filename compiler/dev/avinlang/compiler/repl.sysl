@@ -6,7 +6,7 @@ import sysl.container.{Map, map}
 import sysl.env.get
 import sysl.fs.{File, create, is_dir, make_dir_all, make_temp_dir, open, read_text, remove_dir_all, write_text}
 import sysl.io.{Reader, console_lines, stdin}
-import sysl.path.file_name
+import sysl.path.{file_name, parent}
 import sysl.posix.tty.{cooked, is_tty, raw, window_size}
 import sysl.process.{Exited, Signalled, Stdio, TimedOut}
 import sysl.term.keys.key_decoder
@@ -47,6 +47,11 @@ const ReplHelp: string = "Enter a declaration, an import, a statement or an expr
 
 /** The name of the module the session's modules are under: `avinrepl.c3` is the third. */
 const ReplModule: string = "avinrepl"
+
+/** What the names of the sessions' slots in a program's build cache begin with (`slots.sysl`). The dot
+ * keeps the files in them out of a program whose directory holds the cache: a program's modules are
+ * never read from a directory whose name begins with one. */
+const ReplSlot: string = ".repl-"
 
 /** What a kept input is: code of `main`, local to it; a declaration of types, a module of its own; a
  * function or a `val` hoisted to a module of its own, and also written into `main`. */
@@ -107,7 +112,8 @@ struct ReplProgram
 /** A session: what it builds with and what it has kept. */
 struct ReplSession
     tc: Toolchain
-    /** The file the session's program is, which names its cache. */
+    /** The file the session's program is, which names its cache. It is in the session's slot, so no
+     * other session open now has the same one, and one opened later finds what this one built. */
     file: string
     /** A directory of the session's own, for what its inputs write while they run. */
     scratch: string
@@ -131,6 +137,9 @@ struct ReplSession
     resources: Buf[PackageResources]
     /** How many inputs entered so far did not run: checked wrong, trapped, or refused. */
     failed: int
+    /** What holds the directory `file` is in for as long as the session lives; `None` where no slot
+     * could be had, and `file` is in `scratch`. */
+    slot: Option[Slot]
 
 /** `avin repl [<program>]`. */
 repl_command(here: string, args: []const string, tc: Option[Toolchain], say: string -> unit, note: string -> unit) -> int
@@ -199,10 +208,14 @@ repl_session(tc: Toolchain, dir: string) -> Result[ReplSession, string]
                 package = f.package
                 continue
             base.push(f)
-    val home = build_cache(tc.builds, root) + "/repl"
-    make_dir_all(home).map_err(e -> s"avin: $home: ${e.to_string()}")?
+    val entry = build_cache(tc.builds, root)
+    make_dir_all(entry).map_err(e -> s"avin: $entry: ${e.to_string()}")?
     val scratch = make_temp_dir("avin-repl").map_err(e -> s"avin: ${e.to_string()}")?
-    Ok(ReplSession(tc, home + "/repl.avin", scratch, base, package, sysl, c, buf(), buf(), 1, 0, buf(), false, resources, 0))
+    val slot = take_slot(entry + "/" + ReplSlot)
+    val home = slot match
+        Some(s) -> s.dir
+        None -> scratch
+    Ok(ReplSession(tc, home + "/repl.avin", scratch, base, package, sysl, c, buf(), buf(), 1, 0, buf(), false, resources, 0, slot))
 
 /** The feature flags of a command given none. */
 private no_feature_flags() -> FeatureFlags = FeatureFlags(false, false, false, buf())
@@ -1432,11 +1445,14 @@ repl_run(s: *ReplSession, program: ReplProgram, out: &Fn(string) -> unit) -> boo
     for m in program.modules
         _ = write_text(m.file, m.text)
     val files = repl_files(s, program)
-    val built = cached_build(s.tc, s.file, files, false, "-O0", s.sysl, s.c, s.resources) match
+    // The program's own entry in the cache holds the slot, and is kept in use as the session's is.
+    if s.slot is Some(slot) then _ = touch_entry(parent(slot.dir).unwrap_or("."))
+    var built = cached_build(s.tc, s.file, files, false, "-O0", s.sysl, s.c, s.resources) match
         Ok(b) -> b
         Err(message) ->
             out(message.trim_end() + "\n")
             return false
+    defer built.release()
     val path = s.scratch + "/output"
     var sink = create(path) match
         Ok(f) -> f
@@ -1450,7 +1466,7 @@ repl_run(s: *ReplSession, program: ReplProgram, out: &Fn(string) -> unit) -> boo
             return false
     var output = ReplOutput(false, false, "", 0, false, file_name(s.file).unwrap_or(""), program.place)
     var chunk: []u8 = [0; 4096]
-    val ran = run_attended_ticking(built.path, [], Stdio.ToFile(sink), Stdio.ToFile(sink), () -> output.drain(&source, chunk, out))
+    val ran = run_attended_ticking(built.program, [], Stdio.ToFile(sink), Stdio.ToFile(sink), () -> output.drain(&source, chunk, out))
     _ = sink.close()
     _ = source.close()
     output.finish(out)

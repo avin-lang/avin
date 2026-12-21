@@ -19271,6 +19271,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   back to `int`, refusing a `long` literal that the same `if` accepts in a `val`. ALTERNATIVES:
   check the branches with nothing expected and box the whole (branches of unrelated types, a
   `string` and an `int`, would no longer agree).
+- Proposed 2026-12-21 (branch `repl-race`): **what a process runs from the build cache is its own
+  while it runs, held by a numbered slot with an advisory lock.** `avin repl` keeps a session's files
+  in `.repl-<n>/` in the program's cache, and `avin run`, `avin test` and a session start an
+  executable by a hard link in `<executable>.running-<n>/`; the first free number is taken, and a
+  killed process's lock goes with it. WHY: sessions of one program wrote one set of files and
+  answered with each other's values, and an `avin test` whose program was edited and tested again
+  meanwhile ran the rest of its tests in the new executable, reporting them wrongly. The dot in
+  `.repl-<n>` keeps a session's files from being read as modules when `AVIN_CACHE` is a directory
+  inside the program. ALTERNATIVES: a directory named by the process (every session's first input
+  built from nothing, and the directories to clear away); a lock held for the whole run (a second
+  `avin test` would wait for the first); executables named by their build key (old ones pile up, and
+  removing one needs to know nothing runs it).
 
 ## Open
 
