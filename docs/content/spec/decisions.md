@@ -19246,6 +19246,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   The whole is then a value of the ranged type, checked no further. WHY: "a literal is checked where
   it is written" should not depend on whether it sits in a branch. ALTERNATIVES: check the whole
   as its root and enter the type once (the run-time trap this replaces).
+- Proposed 2026-12-19 (branch `long-literal-branch`): **where `Any` is expected of an `if` or a
+  `match`, a number literal branch or arm takes the type of the value its siblings box**, then is
+  boxed as that type: `println(if x > 0 then x else 20_000_000_000)` with `x: long` boxes two
+  `long`s, and `if c then r else 1` beside a `real` boxes a `real`, as the same `if` does where
+  nothing is expected. A nested `if`, `match` or block says the type its parts boxed; siblings that
+  boxed different types, or a value that was an `Any` already, leave the literal its default. WHY:
+  each branch boxes its own value where `Any` is expected, so the literal saw only `Any` and fell
+  back to `int`, refusing a `long` literal that the same `if` accepts in a `val`. ALTERNATIVES:
+  check the branches with nothing expected and box the whole (branches of unrelated types, a
+  `string` and an `int`, would no longer agree).
 
 ## Open
 
