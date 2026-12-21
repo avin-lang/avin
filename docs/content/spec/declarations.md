@@ -749,7 +749,7 @@ a method or a local may be called `with`, and `a with b` stays an infix call of 
 
 ```text
 open class Account(owner: string, var balance: int)
-  if balance < 0 then panic("an account cannot open overdrawn")
+  if balance < 0 then fail("an account cannot open overdrawn")
   val opened = clock.now()
   println(s"opened an account for $owner")
 

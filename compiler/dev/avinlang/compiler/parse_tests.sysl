@@ -429,28 +429,21 @@ private parses(text: string) -> bool = !parse(source_of("test.avin", text)).repo
 /** How many diagnostics parsing `text` reports. */
 private error_count(text: string) -> usize = parse(source_of("test.avin", text)).report.len()
 
-@test("`as` after a value is one error at the `as`, naming the call that converts and the ascription")
+@test("`as` after a value is read as one refused `as`, which the checker reports, its type read whole")
 as_refused()
-    val said = "`as` converts nothing and casts nothing: write `long(n)` to convert, or `(n: long)` to give the value a type it already has"
-    // A val's initializer, an argument, an operand, and a continuation line.
+    // A val's initializer, an argument, an operand, and a continuation line parse, the refusal being
+    // the checker's, which knows what the value's type allows (`diagnostic_place_tests`).
     for text in ["f(n: int) -> long\n    val m = n as long\n    m\n", "f(n: int) = g(n as long)\n", "f(n: int) = n as long + 1\n", "f(n: int) = h(1, n as long)\n", "f(n: int) -> long\n    val m = n\n        as long\n    m\n"]
-        assert(diagnostics(text).contains(said), text)
-        assert_eq(error_count(text), 1usize)
-    // A chain is reported once, at its first `as`.
-    val chained = "f(n: int) = n as long as real\n"
-    assert(diagnostics(chained).contains(said))
-    assert_eq(error_count(chained), 1usize)
-    // The value and the type are quoted as written, a generic type and an operation included.
-    assert(diagnostics("f(a: int, b: int) = (a + b) as Option[long]\n").contains("write `Option[long](a + b)` to convert, or `(a + b: Option[long])`"))
-    assert(diagnostics("f(xs: Vector[int]) = xs.size() as long\n").contains("write `long(xs.size())`"))
-    // A value that spans lines is quoted as `…`.
-    val multi = diagnostics("f(n: int) -> long\n    val m = (\n        val k = n\n        k\n    ) as long\n    m\n")
-    assert(multi.contains("write `long(…)` to convert, or `(…: long)`"))
+        assert(parses(text), text)
+    assert_eq(tree("n as long"), "(as n long)")
+    assert_eq(tree("n as long + 1"), "(+ (as n long) 1)")
+    // The type is read whole, a generic one and a union included, and the value is an operation.
+    assert_eq(tree("(a + b) as Option[long]"), "(as (+ a b) Option[long])")
+    // A chain is the first `as` alone, so it is reported once.
+    assert_eq(tree("n as long as real"), "(as n long)")
     // The `as` before a select arm's pattern stays its own; an `as` inside the arm's operation is refused.
     assert(parses("f(ch: Channel[int]) -> int\n    select\n        ch.receive() as Some(n) -> n\n        ch.receive() as None -> 0\n"))
-    val in_arm = "f(n: int) -> int\n    select\n        pick(n as long).receive() as Some(k) -> k\n        else 0\n"
-    assert(diagnostics(in_arm).contains("write `long(n)`"))
-    assert_eq(error_count(in_arm), 1usize)
+    assert(parses("f(n: int) -> int\n    select\n        pick(n as long).receive() as Some(k) -> k\n        else 0\n"))
     // Renaming imports and exports keep `as`.
     assert(parses("import a.b.{c as d}\nimport f.g as h\nexport a.b.{c as e}\nexport f.h as i\nmain() -> int = 0\n"))
 
@@ -1443,6 +1436,19 @@ for_loops()
     assert_eq(tree("for i in 0..10 by 2 do f(i)"), "(for i (call (. (.. 0 10) by) 2) (call f i))")
     assert(diagnostics("f() =\n    for x in xs f(x)\n").contains("a one-line `for` needs `do`"))
     assert(parses("f() =\n    for (a, b) in pairs\n        g(a)\n"))
+
+@test("`for` takes an `else` after its body, on one line or as a block, as `while` does")
+for_else()
+    assert_eq(tree("for x in xs do f(x) else g()"), "(for x xs (call f x) (call g))")
+    assert_eq(tree("for x in xs\n    if p(x) then break x\nelse -1\n"), "(for x xs (block! (if (call p x) (break x))) (- 1))")
+    assert_eq(tree("for x in xs do f(x) else\n    g()\n"), "(for x xs (call f x) (block (call g)))")
+    // In a one-line body an `if`'s `else` is the `if`'s.
+    assert_eq(tree("for x in xs do if p(x) then f(x) else g(x)"), "(for x xs (if (call p x) (call f x) (call g x)))")
+    // One generator with guards and a value definition keeps the `else` on its loop.
+    assert_eq(tree("for x in xs if p(x) do f(x) else g()"), "(for x xs (if (call p x) (call f x)) (call g))")
+    assert(diagnostics("f() =\n    for x in xs, y in ys do f(x) else g()\n").contains("a `for` with several generators takes no `else`"))
+    assert(!diagnostics("f() =\n    for x in xs if p(x), y = h(x) do f(y) else g()\n").contains("several generators"))
+    assert_eq(tree("do step() while go() else -1"), "(do (call step) (call go) (- 1))")
 
 @test("`for` with `yield` takes generators separated by commas or one to a line, each with its guards")
 for_yield()

@@ -778,7 +778,9 @@ else -1
 The condition is tested before each iteration, and `continue` returns to that test. `break` exits the
 nearest loop and may carry a value, in which case every `break` value and the loop's `else` must
 agree. The `else` runs on normal completion. Without an `else`, normal completion yields `unit`.
-A `while true` loop that no `break` leaves never finishes, so its type is `Nothing`.
+A `while true` loop that no `break` leaves never finishes, so its type is `Nothing`. A `for` loop
+takes an `else` by the same rules: it runs when the source is used up without a `break`
+([for](/spec/collections/#for-comprehensions)).
 
 ## loop
 
