@@ -19473,7 +19473,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   contract clause refused for where or how it is written does not stop the program being checked**.
   Every misplaced clause and every misplaced call of `require` is reported in one run, beside the
   program's other errors; what a misplaced clause says is not checked until it is moved. WHY: such a
-  clause is read whole, so the tree without it is the program and no recovery. ALTERNATIVES: a syntax
+  clause is read whole, so the tree without it is the program and no recovery. A `require` clause in a
+  class body is refused by name too, rather than read as an infix call with no argument; whether a
+  class body's head takes preconditions at all stays as recorded on 2026-12-19. ALTERNATIVES: a syntax
   error like any other (it hid every misplaced call and every type error until it was fixed);
   checking its condition where it stands (names such as `result` mean nothing there, so one mistake
   would be reported as several).

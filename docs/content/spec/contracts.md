@@ -972,6 +972,7 @@ are [verification](/spec/verification/)'s.
 | A clause after a statement | `` a `require` clause stands at the head of the body, before any statement; to check a condition here, call `assert(…)` `` |
 | `require(…)` at the head of a body | `` a precondition is the clause `require n > 0`, written without parentheses; `avin fmt` rewrites the call to it `` |
 | A call of `require` anywhere else | `` `require` is a precondition, the clause `require condition` at the head of a function's body; to check a condition at this point, call `assert(…)` `` |
+| `require` in a class body | `` a class body takes no `require` clause; to check a condition as an object is made, call `assert(…)` `` |
 | `ensure` with no body to return from, in a class body | `` a class body takes no `ensure`: write an `invariant` for what construction guarantees `` |
 | `result` outside an `ensure` | `` `result` names the returned value only in an `ensure` clause `` |
 | A parameter named `result` beside an `ensure` | `` the parameter `result` would be hidden by the `ensure` clauses of `f`; rename it `` |
