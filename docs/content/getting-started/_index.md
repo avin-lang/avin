@@ -351,6 +351,21 @@ avin> Doubler().run(4)
 res0: int = 8
 ```
 
+A function entered with the name of the newest functions before it and other parameter types is one
+more overload of them, as it would be in a file; with the same parameter types it replaces the one it
+matches. An overloaded name is a value only where a function type is expected, as in a file:
+
+```text
+avin> show(n: int) -> string = s"int $n"
+show(n: int) -> string
+avin> show(s: string) -> string = s
+show(s: string) -> string
+avin> show(1) + " " + show("a")
+res0: string = "int 1 a"
+avin> val f: (string) -> string = show
+f: (string) -> string = <function>
+```
+
 A function or `val` that uses a `var` of the session's stays in its code, where declarations cannot
 reach it; and the session's code sees a type declared again in place of the earlier one, so a new
 declaration is refused where earlier code no longer checks against it. After each input the whole

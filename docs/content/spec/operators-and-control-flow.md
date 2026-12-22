@@ -865,9 +865,16 @@ block and starts a line again, up to a last line that closes the brackets, which
 - named patterns (`whole @ Some(x)`);
 - `_`.
 
-Ranges and comparison patterns match integers, bytes and chars; `n + k` matches integers. Every
+Ranges match integers, bytes and chars; comparison patterns match those and reals; `n + k` matches
+integers. Every
 pattern form may appear wherever a pattern does, nested inside a constructor (`Some(n > 0)`) or in a
 function's [clauses](/spec/declarations/#clauses).
+
+An arm's guard is written `if` (`n if n > 0 ->`), while a [clause](/spec/declarations/#clauses)
+writes its guard with `|` (`f(n) | n > 0 = …`). A clause reads as a definition by cases: its guard
+sits between the head and `=`, and several stack on indented `|` lines under one head. An arm is
+part of an expression, and there a `|` after a pattern already means another alternative
+(`1 | 2 ->`), so its guard takes the word.
 
 A guard (`n if n > 0 ->`) is evaluated at most once per arm. Literals, ranges, comparison patterns
 and `n + k` count toward exhaustiveness by the values they leave out, so arms that together reach
@@ -880,7 +887,28 @@ bucket(n: int) -> string = n match
   n >= 10 -> "large"
 ```
 
-Guards do not count, since a guard may fail.
+Guards do not count, since a guard may fail. Nor do comparison patterns on a real: a NaN fails
+every comparison, so bounds that reach every number (`x < 0.0`, `x >= 0.0`) still need `_` or a
+name to cover it, and a NaN falls to that arm. `-0.0` equals `0.0`, and the infinities lie past every
+finite bound:
+
+```avin run
+sign(x: real) -> string = x match
+  x < 0.0 -> "negative"
+  x >= 0.0 -> "non-negative"
+  _ -> "NaN"
+
+main()
+  println(sign(-0.0))
+  println(sign(real.NegativeInfinity))
+  println(sign(real.NaN))
+```
+
+```text output
+non-negative
+negative
+NaN
+```
 
 An arm on a [refined variant](/spec/refined-variants/#refinement-in-a-match) learns the type
 equalities its result gives, and coverage counts only the variants possible at the type matched.

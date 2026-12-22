@@ -396,6 +396,8 @@ A clause may be guarded:
 - `f(patterns)` followed by an indented block of `| condition = body` lines tries each guard in
   order; `| _ = body` always holds and ends the block.
 - When the patterns match but every guard fails, the next clause is tried.
+- A `match` arm writes its guard `if` instead, since a `|` after a pattern there is another
+  alternative; [the `match` section](/spec/operators-and-control-flow/#match) says why the two differ.
 - A `|` that starts a line continues the expression above it, so a second guard written on its own
   line after a one-line guard is not a guard; it is reported, and the guards belong in the
   indented block.
@@ -406,7 +408,10 @@ declares it.
 
 The clauses must cover every combination of arguments, as the arms of a `match` must. A guarded
 clause counts toward that only when one of its bodies has no guard, or `| _`, so the clauses above
-end with one that matches anything. The clauses need not take an argument a simple precondition
+end with one that matches anything. A clause's patterns are any a `match` arm takes, comparison
+patterns on a `real` (`clamp(x < -1.0) = -1.0`) among them, and they count toward coverage as the
+arm's do, so comparisons on a real, which a NaN fails, still need a last clause with a name or `_`.
+The clauses need not take an argument a simple precondition
 refuses, such as the empty list under `require xs.nonEmpty` or the negative numbers under
 `require n >= 0`, since the preconditions are checked before the clauses are matched; the forms
 that count are listed under [types, patterns and coverage](/spec/contracts/#types-patterns-and-coverage).
@@ -874,7 +879,7 @@ class Savings(owner: string, balance: int, rate: real): Account(owner, balance),
   element of a `Vector[() -> int]` make the value; anywhere else, `println(c.bump)`,
   `s"${c.bump}"`, `c.bump == 0`, `val v = c.bump` with no type, `xs.iterator.next()`, or an
   argument whose parameter is a type parameter or `Any`, naming it without a call is an error
-  naming both fixes: "`bump` is called with `()`: write `c.bump()`, or `() -> c.bump()` for a
+  naming both fixes: "`bump` is declared with `()`, so call it as `c.bump()`, or `() -> c.bump()` for a
   function value". The fix is written on the receiver as the program named it: a local or a
   parameter by its name, `self`, a type for a static member, and nothing for the implicit `self` of
   a bare name. A placeholder's is `_.charIterator()` alone, since a `_` cannot stand in a lambda of

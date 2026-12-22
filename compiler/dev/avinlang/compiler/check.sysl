@@ -3062,6 +3062,8 @@ private declare_trait_method(c: *Checker, i: usize, f: &Function, public: bool, 
             if !trait_declares(c, t, f.name, 0)
                 c.note(unit, f.name_span, s"`${f.name}` is not a member of `${c.classes[t].name}`; an impl of a trait implements the trait's members, and an impl without a trait adds others")
                 return
+            // Reported once, and the method is declared as if unmarked, so nothing else is blamed.
+            if overrides then c.note(unit, f.name_span, impl_override_message(c, t, f.name))
     // A built-in type's static members may be added where its methods may, as an extension.
     if static_member && block.instance is None && (block.on_trait || block.decl.type_params.len() > 0 || !scalar_builtin(written_target))
         val adds = if block.on_trait then "a trait's member and its implementations are" else "a type's own member is"
@@ -5539,6 +5541,7 @@ private declare_methods(c: *Checker, unit: usize)
                             if !trait_declares(c, t, f.name, 0)
                                 c.note(block.unit, f.name_span, s"`${f.name}` is not a method of `${c.classes[t].name}`; an impl of a trait implements the trait's methods, and `impl ${d.name}` adds others")
                                 continue
+                            if overrides then c.note(block.unit, f.name_span, impl_override_message(c, t, f.name))
                             if static_member then stated_by.put(declared.len(), t)
                         declared.push(MethodDecl(f, public, overrides || trait_id is Some(_), block.unit, methods_module(c, block), block.decl.type_params, true, false, static_member, 0, 0))
                         made_from.push(c.derived_context)
@@ -5805,6 +5808,11 @@ private methods_module(c: *Checker, block: ImplSymbol) -> string = c.derived_con
     Some(x) -> c.units[c.derived[x].site.unit].file.module_name
     None -> block.module_name
 
+/** The error for `override` written on method `name` of an impl of trait `t`: the impl's methods
+ * implement the trait's, unmarked, whether the trait's method is abstract or has a default. */
+private impl_override_message(c: *Checker, t: usize, name: string) -> string =
+    s"an impl's methods implement `${c.classes[t].name}`'s methods and are not marked `override`; remove `override` from `$name`"
+
 private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, overrides: bool, static_member: bool)
     val block = c.impls[i]
     val unit = block.unit
@@ -5858,6 +5866,8 @@ private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, o
         if !trait_declares(c, t, f.name, 0)
             c.note(unit, f.name_span, s"`${f.name}` is not a method of `${c.classes[t].name}`; an impl of a trait implements the trait's methods, and `impl $type_name_of` adds others")
             return
+        // Reported once, and the method is declared as if unmarked, so nothing else is blamed.
+        if overrides then c.note(unit, f.name_span, impl_override_message(c, t, f.name))
     elif overrides
         c.note(unit, f.name_span, s"`${f.name}` overrides nothing; `$type_name_of` has no superclass")
     if mirror && trait_id is None && static_member && bodyless
@@ -20061,9 +20071,9 @@ private function_expected(c: *Checker, expected: Option[&Type]) -> bool
 private empty_list_without_call(c: *Checker, at: Span, receiver: &TExpr, name: string)
     val shown = shown_member(c, at, receiver, name)
     // A placeholder's `_` cannot stand in a lambda of its own, so its call alone is the fix.
-    var text = s"`$name` is called with `()`: write `$shown()`, or `() -> $shown()` for a function value"
-    if shown.starts_with("_.") then text = s"`$name` is called with `()`: write `$shown()`"
-    elif shown.starts_with(".") then text = s"`$name` is called with `()`: write `$shown()`, or a lambda calling it for a function value"
+    var text = s"`$name` is declared with `()`, so call it as `$shown()`, or `() -> $shown()` for a function value"
+    if shown.starts_with("_.") then text = s"`$name` is declared with `()`, so call it as `$shown()`"
+    elif shown.starts_with(".") then text = s"`$name` is declared with `()`, so call it as `$shown()`, or a lambda calling it for a function value"
     c.note(unit_of(c), at, text)
 
 // A member `name` of `receiver` as a diagnostic writes it out: after a named local or parameter, `_`
@@ -20453,6 +20463,10 @@ private no_bound_member(c: *Checker, at: Span, ty: &Type, name: string)
     // The hint names the traits that declare the method, which a bound gives the parameter; a method
     // every integer width has, and no trait declares, is the parameter's only where `Integer` bounds it.
     val declaring = traits_declaring(c, name)
+    if declaring.len() == 0
+        if logical_word(name) is Some(word)
+            c.note(unit_of(c), at, logical_word_message(name, word))
+            return
     var integer_note = ""
     if declaring.len() > 0
         var names: Buf[string] = buf()
@@ -25311,13 +25325,15 @@ private formatted_text(c: *Checker, e: &Expr, specifiers: bool, chunks: Buf[stri
             None ->
                 if *value.ty is Str
                     items.push(writer_call(c, at, held, writer.ty, "write", checked_slot(c, value), None))
+                elif shown_at_run_time(c, value, "Display")
+                    items.push(rendered(c, at, held, writer.ty, to_any(c, value), "display", Expr(at, Call(Expr(at, Name(core_path("FormatSpec"))), buf()))))
                 elif implements_display(c, value)
                     items.push(rendered(c, at, held, writer.ty, value, "display", Expr(at, Call(Expr(at, Name(core_path("FormatSpec"))), buf()))))
                 else ok = false
             // A distinct value is formatted as its base, which it displays as.
-            Some(p) -> specified(c, to_root(c, value), p) match
+            Some(p) -> specified(c, to_root(c, shown_hole(c, value, p.conversion)), p) match
                 Some(layout) ->
-                    val base = to_root(c, value)
+                    val base = to_root(c, shown_hole(c, value, p.conversion))
                     if (p.conversion == "s" || p.conversion == "?") && (p.precision != "" || p.precision_hole is Some(_) || (!fills_its_own_field(c, base) && (p.width != "" || p.width_hole is Some(_))))
                         items.push(cut_to_precision(c, at, held, writer.ty, base, if p.conversion == "?" then "writeDebugged" else "writeDisplayed", layout))
                     else items.push(rendered(c, at, held, writer.ty, base, if p.conversion == "?" then "debug" else "display", layout))
@@ -25363,6 +25379,22 @@ private cut_to_precision(c: *Checker, at: Span, held: usize, ty: &Type, value: &
 private fills_its_own_field(c: *Checker, h: &TExpr) -> bool = *zonk(c, h.ty) match
     Unit | Bool | Char | Real | Str | Byte | Int(_) -> true
     _ -> false
+
+// Whether the hole is a value of a type parameter that `wanted` (`Display` or `Debug`) does not
+// bound, which is shown as `println` shows it: by the type it has at run time, as an `Any` is.
+private shown_at_run_time(c: *Checker, h: &TExpr, wanted: string) -> bool
+    val t = zonk(c, h.ty)
+    if !(*t is TypeVar(_, _, _)) then return false
+    core_trait(c, wanted) match
+        Some(bound) -> !conforms_to_bound(c, t, bound)
+        None -> false
+
+// The hole a `%s` or `%?` specifier renders: a value of a type parameter its trait does not bound
+// as an `Any`, and any other value as it is.
+private shown_hole(c: *Checker, h: &TExpr, conversion: string) -> &TExpr
+    if conversion == "s" && shown_at_run_time(c, h, "Display") then return to_any(c, h)
+    if conversion == "?" && shown_at_run_time(c, h, "Debug") then return to_any(c, h)
+    h
 
 // Whether the hole's type implements `Display`, reporting why not when it does not.
 private implements_display(c: *Checker, h: &TExpr) -> bool
@@ -29179,7 +29211,8 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
         return call_method(c, at, name_span, object, name, rendering, args, explicit, expected, false)
     if infix
         if !(*zonk(c, object.ty) is ErrorType)
-            c.note(unit, name_span, s"`${type_name(zonk(c, object.ty))}` has no method `$name` to call infix" + split_hint(name) + foreign_operator_hint(zonk(c, object.ty), name))
+            if logical_word(name) is Some(word) then c.note(unit, name_span, logical_word_message(name, word))
+            else c.note(unit, name_span, s"`${type_name(zonk(c, object.ty))}` has no method `$name` to call infix" + split_hint(name) + foreign_operator_hint(zonk(c, object.ty), name))
         for a in args
             check_ignored(c, a.value)
         return TExpr(at, ErrorType, UnitConst)
@@ -29500,14 +29533,22 @@ private has_own_method(c: *Checker, t: &Type, name: string) -> bool
 
 // An operator is the longest run of operator characters, so `x=-1` reads `=-` as one name. When a
 // name is an operator of the language followed by a prefix operator, the message says so.
-// The words a number's remainder and a boolean's operators are spelled with, under an infix call of a
-// symbol no type of the language declares: `n % 2`, `a && b`, `a || b`.
+// The words a number's remainder is spelled with, under an infix call of `%`, which no type of the
+// language declares.
 private foreign_operator_hint(t: &Type, name: string) -> string
     val number = *t is Int(_) || *t is Real
     if name == "%" && number then return "; `%` is not an operator: a remainder is `rem`, with the dividend's sign, or `mod`, with the divisor's, as in `n rem 2`"
-    if name == "&&" then return "; `&&` is not an operator: write `and`, as in `a and b`"
-    if name == "||" then return "; `||` is not an operator: write `or`, as in `a or b`"
     ""
+
+// The word the language writes where a program wrote `&&` or `||`, which no built-in type declares:
+// either is a name a program may give a method of its own.
+logical_word(name: string) -> Option[string]
+    if name == "&&" then return Some("and")
+    if name == "||" then return Some("or")
+    None
+
+// The one error for `&&` or `||` written where no method of the name is found.
+logical_word_message(name: string, word: string) -> string = s"avin writes `$word`; `$name` is not an operator"
 
 private split_hint(name: string) -> string
     val n = name.bytes.len
@@ -30547,6 +30588,59 @@ private writes_name(written: string, name: string) -> bool = written == name || 
 
 private is_name_start(b: u8) -> bool = u8('a') <= b <= u8('z') || u8('A') <= b <= u8('Z') || b == u8('_') || b >= 128u8
 
+// Where the dotted path ending with the name at `start` begins, `Pair` in `Pair.Neither`; `start`
+// itself where what stands before the name is no path of names.
+private path_start(src: Source, start: usize) -> usize
+    var at = start
+    while at >= 2 && src.bytes[at - 1] == u8('.') && is_word_byte(src.bytes[at - 2])
+        at -= 1
+        while at > 0 && is_word_byte(src.bytes[at - 1])
+            at -= 1
+    if at > 0 && src.bytes[at - 1] == u8('.') then start else at
+
+// The error for type parameters a call leaves unsettled, `unsettled` already in backquotes, with
+// an example writing `spelled` on the call as the program wrote it: its receiver kept, and its own
+// arguments after the brackets. A call whose text is no plain `receiver.name(arguments)` is shown as
+// `name[…](arguments)`.
+private cannot_infer_message(c: *Checker, unit: usize, at: Span, name_span: Span, name: string, called: bool, explicit: Option[Buf[&TypeExpr]], unsettled: Buf[string], spelled: string) -> string
+    var named = ""
+    for i in 0..<unsettled.len()
+        if i > 0 then named = named + (if i + 1 == unsettled.len() then " and " else ", ")
+        named = named + unsettled[i]
+    val src = c.units[unit].src
+    // A call the compiler made up has spans of another file, so only the call's own are read.
+    val inside = at.end <= src.bytes.len && name_span.start < name_span.end && name_span.end <= src.bytes.len
+    var written_callee = if inside then from_utf8_unchecked(src.text(name_span)) else ""
+    // `Pair.Neither[int]`: the type arguments written so far are no part of the callee.
+    if written_callee.ends_with("]")
+        if written_callee.index_of("[") is Some(open) then written_callee = written_callee[0..<open]
+    val name_end = name_span.start + written_callee.bytes.len
+    val last_part = written_callee.last_index_of(".") match
+        Some(dot) -> written_callee[dot + 1..]
+        None -> written_callee
+    // A type called for its `apply` or constructor is named as the program names it, which may be by
+    // the name it was imported under.
+    val as_type = (name == "apply" || is_capitalized(name)) && is_type_name(last_part)
+    val shown = if as_type then last_part else name
+    val subject = if called then s"this call to `$shown`" else s"this `$shown`"
+    var callee = shown
+    val own = as_type || writes_name(written_callee, name)
+    if !own then return s"cannot infer $named for $subject; write the type${if unsettled.len() > 1 then "s" else ""}, as in `$shown[$spelled]${if called then "(arguments)" else ""}`"
+    val callee_start = if at.start < name_span.start then at.start else path_start(src, name_span.start)
+    val whole = from_utf8_unchecked(src.text(Span(callee_start, name_end)))
+    if writes_name(whole, shown) && !whole.contains("\n") && !whole.contains(" ") then callee = whole
+    var arguments = ""
+    if called
+        arguments = "(arguments)"
+        var from = name_span.end
+        if explicit is Some(types)
+            if types.len() > 0 then from = types[types.len() - 1].span.end + 1
+        if from < at.end
+            val written = from_utf8_unchecked(src.text(Span(from, at.end)))
+            if written.starts_with("(") && written.ends_with(")") && !written.contains("\n") then arguments = written
+    val them = if unsettled.len() > 1 then "the types" else "the type"
+    s"cannot infer $named for $subject; write $them, as in `$callee[$spelled]$arguments`"
+
 // Checks a call against a signature: binds its arguments to the parameters, solves the type
 // arguments, and checks each argument against its parameter's type. `checked` holds, for an
 // overloaded call, the arguments checked while its overload was chosen; it is empty otherwise.
@@ -30683,6 +30777,20 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
     for t in typed
         if *zonk(c, t.ty) is Nothing then never = true
     var solved: Buf[&Type] = buf()
+    // One error names every parameter this call leaves unsettled, with an example writing all the
+    // type arguments after the known ones: a settled one by its type, an unsettled one by its name.
+    var unsettled: Buf[string] = buf()
+    var spelled = ""
+    for j in known.len()..<type_args.len()
+        if j < s.fixed.len()
+            if s.fixed[j] is Some(_) then continue
+        val t = zonk(c, type_args[j])
+        var open = false
+        if *t is Var(v) then open = v >= first
+        if open then unsettled.push(s"`${type_params[j].name}`")
+        if spelled != "" then spelled = spelled + ", "
+        spelled = spelled + (if *t is Var(_) then type_params[j].name else type_name(t))
+    var inference_told = false
     for i in 0..<type_args.len()
         val t = zonk(c, type_args[i])
         // An unknown that belongs to an enclosing call, as in `f(None, 'z')`, is that call's to
@@ -30697,19 +30805,7 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
             c.vars[v] = Some(Nothing)
             solved.push(Nothing)
         elif mine && *t is Var(v)
-            val subject = if called then s"this call to `$name`" else s"this `$name`"
-            // Written type arguments fill a leading prefix, so the example spells every one up to
-            // the unsettled parameter: those already settled by their types, the others by name.
-            var written = ""
-            for j in known.len()..<i
-                if j < s.fixed.len()
-                    if s.fixed[j] is Some(_) then continue
-                val before = zonk(c, type_args[j])
-                val text = if *before is Var(_) then type_params[j].name else type_name(before)
-                written = written + text + ", "
-            val sample = sample_type_arg(type_params[i])
-            val example = if called then s"`$name[${written}$sample](arguments)`" else s"`$name[${written}$sample]`"
-            val message = s"cannot infer `${type_params[i].name}` for $subject; write it, as in $example"
+            val message = cannot_infer_message(c, unit, at, name_span, name, called, explicit, unsettled, spelled)
             if bounds_at(c, owner, type_params, i).len() == 0 && !constructor
                 // Named only where a value is read out, by the parameters and the result, it has
                 // no constraint but lower bounds, and with none it is the least type, `Nothing`.
@@ -30719,7 +30815,8 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
                 c.unknowns.push(Unknown(v, unit, name_span, message, covariant))
                 solved.push(t)
             else
-                c.note(unit, name_span, message)
+                if !inference_told then c.note(unit, name_span, message)
+                inference_told = true
                 c.vars[v] = Some(ErrorType)
                 solved.push(ErrorType)
         else solved.push(t)
@@ -32378,7 +32475,30 @@ private expected_found_for(c: *Checker, wanted: &Type, found: &Type, place: stri
     val (w, f) = names_apart(c, wanted, found)
     val text = s"expected $w$place, found $f${sendable_hint(c, wanted, found)}"
     if narrowed_inside(c, zonk(c, wanted), zonk(c, found)) is Some(name) then return s"$text: a collection is not narrowed; write `v.map(n -> $name(n))`"
+    if boxed_inside(c, zonk(c, wanted), zonk(c, found)) is Some(name) then return s"$text: a value of a value type becomes `$name` only by boxing, one value at a time, never inside a container; write `v.map(x -> (x: $name))`"
     text
+
+/** The `Any` or trait that `wanted`, an instance of the same generic type as `found`, takes as a type
+ * argument where `found` has a value type converting to it: each value would box, but a container's
+ * arguments follow variance, which only reference types share one representation for. */
+private boxed_inside(c: *Checker, wanted: &Type, found: &Type) -> Option[string]
+    var a: Buf[&Type] = buf()
+    var b: Buf[&Type] = buf()
+    if *wanted is Data(x, _, xs) && *found is Data(y, _, ys)
+        if x != y then return None
+        a = xs
+        b = ys
+    elif *wanted is Class(x, _, xs) && *found is Class(y, _, ys)
+        if x != y then return None
+        a = xs
+        b = ys
+    else return None
+    if a.len() != b.len() then return None
+    for i in 0..<a.len()
+        val w = zonk(c, a[i])
+        val f = zonk(c, b[i])
+        if (*w is AnyType || is_trait_type(c, w)) && !is_reference(f) && !(*f is Nothing) && (fits(c, f, w) || boxes_to(c, f, w)) then return Some(type_name(w))
+    None
 
 /** The ordinal word of a 1-based position from "first" to "tenth", and `None` past that. */
 private ordinal_word(n: usize) -> Option[string] = n match
@@ -33650,8 +33770,9 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
                 return TPattern(p.span, ErrorType, PWildcard)
             TPattern(p.span, ty, PBounds(None, Some(TBound(low, true)), Some(TBound(high, inclusive))))
         Bounded(binder, lower, upper) ->
-            if settled(ty) && !(*ty is Int(_) || *ty is Byte || *ty is Char)
-                c.note(unit, p.span, s"comparison patterns match integers, bytes and chars, not ${type_name(ty)}")
+            if settled(ty) && !(*ty is Int(_) || *ty is Byte || *ty is Char || *ty is Real)
+                c.note(unit, p.span, s"comparison patterns match integers, bytes, chars and reals, not ${type_name(ty)}")
+                refused_binder(c, binder, no_bind)
                 return TPattern(p.span, ErrorType, PWildcard)
             var ok = settled(ty)
             var low: Option[TBound] = None
@@ -33668,6 +33789,7 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
         Successor(binder, amount) ->
             if settled(ty) && !(*ty is Int(_))
                 c.note(unit, p.span, s"`n + k` patterns match integers, not ${type_name(ty)}")
+                refused_binder(c, binder, no_bind)
                 return TPattern(p.span, ErrorType, PWildcard)
             val k = pattern_constant(c, amount, ty)
             val local = binder_local(c, binder, ty, no_bind)
@@ -34082,8 +34204,16 @@ private variant_instances(c: *Checker, x: &Type, y: &Type) -> bool
         if !may_match(c, xs[i], ys[i]) && !may_match(c, ys[i], xs[i]) then return false
     true
 
+// The name of a refused pattern, bound as an error so its uses report nothing more; nothing is said
+// of it, the refusal being the one error.
+private refused_binder(c: *Checker, binder: &Pattern, no_bind: string)
+    if no_bind != "" then return
+    if binder.kind is Name(name)
+        if variants_named(c, name).len() == 0 then declare_local(c, binder.span, name, ErrorType, c.binds_var)
+
 // The local a comparison or `n + k` pattern binds: none for `_`. A name that is a variant is not a
 // binder there.
+
 private binder_local(c: *Checker, binder: &Pattern, ty: &Type, no_bind: string) -> Option[usize] = binder.kind match
     Name(name) ->
         if variants_named(c, name).len() > 0
@@ -35010,10 +35140,17 @@ private settle_unknowns(c: *Checker, mark: usize)
     for i in mark..<c.unknowns.len()
         val u = c.unknowns[i]
         if u.covariant && *zonk(c, Var(u.var_id)) is Var(v) then c.vars[v] = Some(Nothing)
+    // A call's unknowns share one message naming them all, said once.
+    var told: Buf[usize] = buf()
     for i in mark..<c.unknowns.len()
         val u = c.unknowns[i]
         if *zonk(c, Var(u.var_id)) is Var(v)
-            c.note(u.unit, u.at, u.message)
+            var again = false
+            for j in told
+                val t = c.unknowns[j]
+                if t.unit == u.unit && t.at.start == u.at.start && t.message == u.message then again = true
+            if !again then c.note(u.unit, u.at, u.message)
+            told.push(i)
             c.vars[v] = Some(ErrorType)
     c.unknowns.truncate(mark)
 
