@@ -16312,6 +16312,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   leave the item alone on its line and the line it leaves hardly shorter; a line with nothing else to
   break stays long. A layout an earlier formatter gave (`columnName(` / `col` / `).displayWidth`) is
   joined again.
+  **A header or body moved into block form that fits its own line takes it whole**, joining any list
+  the source broke one item per line: such a list was broken only for want of room on the line it
+  shared (`if ok then return Hash(` / `a,` / `b,` / `)` becomes `if ok` / `return Hash(a, b)`), as a
+  body moved under its `=` or `->` already was. A clause of a function (`html(Bullets(items)) = …`,
+  its patterns untyped, under the signature it belongs to) moves its body under its `=` as any
+  definition does.
+  **An expression statement with nothing else to break breaks before its loosest operators**, as
+  continuation lines, as a binding's value does: a statement no keyword starts, with no `=`, `->`,
+  `:` or assignment operator outside its brackets, and no block after it, where every other layout
+  leaves its one line too wide (`(c == 's' or c == 'd') and p < 0 and …`, whose one short item may
+  not be broken). An assignment still stays long. Lists are still broken first where there are any,
+  so only lines that would otherwise stay too wide change.
   WHY: `if columnName(col).displayWidth > w then w = columnName(col).displayWidth` at width 72 came out
   with `col` alone on a line between `columnName(` and `).displayWidth > w then …`; the block form is
   how the statement would be written by hand.

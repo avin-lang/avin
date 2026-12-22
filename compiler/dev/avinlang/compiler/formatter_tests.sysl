@@ -801,6 +801,80 @@ fmt_block_form_nested()
     assert(laid.contains("\n  else if bits > maximumBitsAllowed then "))
     assert(laid.ends_with("\n  else 2\n"))
 
+@test("fmt: an `else` line after a line holding a nested `if`, in a `match` arm, stays with that `if`")
+fmt_block_form_else_in_an_arm()
+    val head = "check(k: Key) -> Result[int, string] = k match\n  Rsa(bits) ->\n"
+    val under = "    if bits < MinRsaBits then Err(InvalidKey(s\"the RSA key has $bits bits, under the 2048 read\"))\n"
+    val tail = "    else Ok(RsaKey(bits))\n  Other -> Err(Unknown)\n"
+    val laid = head + under + "    else if bits > MaxRsaBits then Err(\n      InvalidKey(s\"the RSA key has $bits bits, over the 16384 read\")\n    )\n" + tail
+    assert_eq(formatted(laid), laid)
+    // Written on one line, too wide, the `else if` line breaks its list and keeps its line.
+    assert_eq(formatted(head + under + "    else if bits > MaxRsaBits then Err(InvalidKey(s\"the RSA key has $bits bits, over the 16384 read\"))\n" + tail), laid)
+    // Narrower, every line keeps its `else` with the `if` it goes on.
+    val narrow = formatted_at(60, laid)
+    assert(narrow.contains("\n    else if bits > MaxRsaBits then "))
+    assert(narrow.contains("\n    else Ok(RsaKey(bits))\n  Other -> Err(Unknown)\n"))
+    assert_eq(formatted_at(60, narrow), narrow)
+    // An `if` line too wide with an `else` line after it that opens a `match` goes in block form, and the
+    // `else` line keeps its arms.
+    val read = "readKey(der: Vector[byte]) -> Result[Key, Error] =\n  if der.isEmpty then Err(InvalidKey(\"there are no bytes to read a key from\"))\n  else nativeKey(der) match\n    Err(f) -> Err(unreadable(f))\n    Ok(key) -> parts(key)\n"
+    assert_eq(formatted_at(72, read), "readKey(der: Vector[byte]) -> Result[Key, Error] =\n  if der.isEmpty\n    Err(InvalidKey(\"there are no bytes to read a key from\"))\n  else nativeKey(der) match\n    Err(f) -> Err(unreadable(f))\n    Ok(key) -> parts(key)\n")
+
+@test("fmt: a head or body put in block form that fits its own line joins the lists the source broke")
+fmt_block_form_joins_lists()
+    val ret = "f()\n  if ready then return Hash(\n    hashes,\n    t.drop(hashes).trim,\n  )\n"
+    val joined = "f()\n  if ready\n    return Hash(hashes, t.drop(hashes).trim)\n"
+    assert_eq(formatted_at(50, ret), joined)
+    assert_eq(formatted_at(50, joined), joined)
+    // One item holding brackets, and an `else` branch.
+    assert_eq(formatted_at(40, "f()\n  if ready then Some(\n    (text.slice(a, b), b + n)\n  ) else None\n"), "f()\n  if ready\n    Some((text.slice(a, b), b + n))\n  else\n    None\n")
+    assert_eq(formatted_at(30, "f()\n  if a then g(x) else writeDigits(\n    written,\n    x,\n  )\n"), "f()\n  if a\n    g(x)\n  else\n    writeDigits(written, x)\n")
+    // An `elif` body that is an assignment.
+    val assigned = "f()\n  if a then b = 1\n  elif precision > digits.byteLength then digits = \"0\".repeat(\n    precision - digits.byteLength\n  ) + digits\n"
+    assert_eq(formatted_at(60, assigned), "f()\n  if a then b = 1\n  elif precision > digits.byteLength\n    digits = \"0\".repeat(precision - digits.byteLength) + digits\n")
+    // A test the source broke in its parentheses.
+    val parted = "f(p: Vec) -> Vec =\n  if (\n    floor(p.x) + floor(p.z)\n  ).toLong rem 2 == 0 then Vec(0.9, 0.9) else Vec(0.2, 0.2)\n"
+    assert_eq(formatted_at(50, parted), "f(p: Vec) -> Vec =\n  if (floor(p.x) + floor(p.z)).toLong rem 2 == 0\n    Vec(0.9, 0.9)\n  else\n    Vec(0.2, 0.2)\n")
+    // A body too wide for its own line even joined breaks its list.
+    val wide = "f()\n  if ready then return Hash(\n    someLongerName,\n    t.drop(hashes).trim,\n  )\n"
+    assert_eq(formatted_at(40, wide), "f()\n  if ready\n    return Hash(\n      someLongerName,\n      t.drop(hashes).trim,\n    )\n")
+
+@test("fmt: a clause too wide for its line puts its body on the line under it before any list is broken")
+fmt_body_below_clause()
+    val sig = "html(b: Block) -> string\n"
+    val src = sig + "html(Bullets(items)) = items.map(i -> s\"<li>${inline(i)}</li>\").mkString(\"<ul>\", \"\", \"</ul>\")\n"
+    val below = sig + "html(Bullets(items)) =\n  items.map(i -> s\"<li>${inline(i)}</li>\").mkString(\"<ul>\", \"\", \"</ul>\")\n"
+    assert_eq(formatted_at(80, src), below)
+    assert_eq(formatted_at(80, below), below)
+    // The layout an earlier formatter gave it is joined under the `=`.
+    assert_eq(formatted_at(80, sig + "html(Bullets(items)) = items.map(i -> s\"<li>${inline(i)}</li>\").mkString(\n  \"<ul>\", \"\", \"</ul>\"\n)\n"), below)
+    // A clause with a guard, and a member's clause in a class.
+    val guarded = sig + "html(Bullets(items)) | items.nonEmpty = items.map(i -> s\"<li>${inline(i)}</li>\").mkString(\"<ul>\")\n"
+    assert_eq(formatted_at(80, guarded), sig + "html(Bullets(items)) | items.nonEmpty =\n  items.map(i -> s\"<li>${inline(i)}</li>\").mkString(\"<ul>\")\n")
+    val member = "class A\n  size(n: int) -> int\n  size(0) = computeTheDefaultSizeOfTheThing(alphaValue, betaValue)\n"
+    assert_eq(formatted_at(60, member), "class A\n  size(n: int) -> int\n  size(0) =\n    computeTheDefaultSizeOfTheThing(alphaValue, betaValue)\n")
+    // Two element assignments in a row are no clauses.
+    val element = "f()\n  out(1) = digit(alpha, beta)\n  out(2) = digit(gamma, delta, epsilon)\n"
+    assert(!formatted_at(30, element).contains("=\n"))
+
+@test("fmt: an expression statement with nothing else to break breaks before its loosest operators")
+fmt_expression_breaks_at_operators()
+    val head = "f(c: char, spec: Spec) -> bool =\n  val c = spec.conversion\n"
+    val src = head + "  (c == 's' or c == 'd' or c == 'i') and spec.precision < 0 and not spec.zeroPad and not spec.plus\n"
+    val broken = head + "  (c == 's' or c == 'd' or c == 'i')\n    and spec.precision < 0\n    and not spec.zeroPad\n    and not spec.plus\n"
+    assert_eq(formatted_at(60, src), broken)
+    assert_eq(formatted_at(60, broken), broken)
+    // Continuation lines the source wrote are kept where the whole would fit, as a binding's are.
+    assert_eq(formatted_at(120, broken), broken)
+    // The body of a branch in block form breaks the same way.
+    val branch = "f(c: char) -> bool =\n  if ready then (c == 's' or c == 'd' or c == 'i') and precision < 0 and not zeroPad else false\n"
+    assert_eq(formatted_at(40, branch), "f(c: char) -> bool =\n  if ready\n    (c == 's' or c == 'd' or c == 'i')\n      and precision < 0\n      and not zeroPad\n  else\n    false\n")
+    // An assignment is no expression of its own: with nothing else to break, it stays long.
+    val assigned = "f()\n  total = (a + b) * (c + d) * (e + f)\n"
+    assert_eq(formatted_at(20, assigned), assigned)
+    // An expression with a list to break breaks the list, as before.
+    assert(!formatted_at(50, "f()\n  check(alphaValue, betaValue) and check(gammaValue, deltaValue)\n").contains("\n    and "))
+
 @test("fmt: block form keeps the line's comment, and a test still too wide breaks in parentheses")
 fmt_block_form_comment_and_test()
     assert_eq(formatted_at(40, "f()\n  if ready then go(alpha, beta, gamma, delta) // why\n"), "f()\n  if ready\n    go(alpha, beta, gamma, delta) // why\n")
