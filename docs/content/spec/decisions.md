@@ -19465,7 +19465,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   [type names in patterns](/spec/operators-and-control-flow/#type-names-in-patterns)): **a type's name with type arguments and no parentheses as a
   pattern, `a is List[int]`, is refused with the spelling to write, `_: List[int]`**, rather than
   first being told to drop the arguments and then, for `a is List`, to write them. A variant's name
-  with them (`Some[int]`, `Leaf[int]`) keeps the message to leave them out. A bare `List[int]`
+  with them (`Some[int]`, `Leaf[int]`) keeps the message to leave them out. A name written through its
+  module, `shapes.Box[int]`, is judged the same way (branch `literal-followups`). A bare `List[int]`
   after `is` stays refused: one spelling for a type pattern. ALTERNATIVES: accept `is List[int]` as
   a type pattern (two spellings for one thing).
 - Proposed (branch `list-literal-fixes`): **`x :: xs` with `xs` a value of type `Vector` says why
