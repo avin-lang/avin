@@ -1018,6 +1018,8 @@ struct BoundedVar
     id: usize
     param: string
     bounds: string
+    /** The bounds as the call instantiates them. */
+    held: Buf[&Type]
 
 /** The `lazy val` field at `index` of class `owner`, which declares it, the function its
  * initializer is checked as, and the local of the class body that holds the object, `self`, which
@@ -24988,7 +24990,7 @@ private formatted_text(c: *Checker, e: &Expr, specifiers: bool, chunks: Buf[stri
                 if b[i] == u8(',') then p.grouping = true
                 i += 1
             if i == b.len && k < typed.len()
-                p.width_hole = Some(typed[k])
+                p.width_hole = Some(as_integer_root(c, typed[k]))
                 rest = chunks[k + 1]
                 k += 1
                 b = rest.bytes
@@ -25000,7 +25002,7 @@ private formatted_text(c: *Checker, e: &Expr, specifiers: bool, chunks: Buf[stri
             if i < b.len && b[i] == u8('.')
                 i += 1
                 if i == b.len && k < typed.len()
-                    p.precision_hole = Some(typed[k])
+                    p.precision_hole = Some(as_integer_root(c, typed[k]))
                     rest = chunks[k + 1]
                     k += 1
                     b = rest.bytes
@@ -30651,10 +30653,23 @@ private note_bounded_vars(c: *Checker, owner: usize, type_params: Buf[TypeParam]
         if *type_args[i] is Var(v)
             if open_index(open, v) is None then continue
             var text = ""
+            var held: Buf[&Type] = buf()
             for b in bounds_at(c, owner, type_params, i)
                 if text != "" then text = text + " & "
                 text = text + type_name(b)
-            if text != "" then c.bounded.push(BoundedVar(v, type_params[i].name, text))
+                held.push(substitute(b, owner, type_args))
+            if text != "" then c.bounded.push(BoundedVar(v, type_params[i].name, text, held))
+
+/** `t`, given to the open type argument `p`: the root of a ranged or predicate type that misses a bound
+ * of `p` its root meets, as `int` for a `Percent` given to an `[N: Integer]`; otherwise `t`. */
+private root_for_bounds(c: *Checker, p: &Type, t: &Type) -> &Type
+    if narrow_base(c, t) is None then return t
+    if bounded_var(c, p) is Some(v)
+        val root = narrow_root(c, t)
+        for b in v.held
+            val bound = zonk(c, b)
+            if !conforms_to_bound(c, t, bound) && conforms_to_bound(c, root, bound) then return root
+    t
 
 /** The type parameter and its bounds, as a diagnostic names them, that the unknown type `t` is the
  * open type argument of: the latest call's, where a variable was opened more than once. */
@@ -32255,7 +32270,8 @@ private constrain_args(c: *Checker, params: Buf[TypeParam], xs: Buf[&Type], ys: 
             if !constrain_contra(c, xs[i], ys[i], open) then return false
             continue
         val reads = covariant && params[i].variance is Covariant && (is_reference(y) || *y is TypeVar(_, _, _) && scope_has_lowers(c))
-        if !constrain(c, xs[i], ys[i], open, reads) then return false
+        val given = if covariant && params[i].variance is Covariant then root_for_bounds(c, xs[i], y) else ys[i]
+        if !constrain(c, xs[i], given, open, reads) then return false
     true
 
 // Holds `actual` to `p` where the two are a contravariant argument of a generic type or a function
