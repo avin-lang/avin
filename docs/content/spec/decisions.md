@@ -19425,6 +19425,44 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
   anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
   mistake).
+- Settled on the user's delegation 2026-12-22 (branch `diag-0082c`): **every diagnostic quotes a
+  type's name in backticks**: "`==` cannot compare `int` with `bool`", "expected `bool`, found
+  `int`", "a range counts integers, not `char`". The shared builders do it (`names_apart`, behind
+  every "expected … found …", "cannot compare … with …" and "… not …"; `type_article`), so a message
+  written through them cannot forget. WHY: some messages quoted types and some did not, and an
+  unquoted `int` or `string` reads as an English word. ALTERNATIVES: quote none (a type is code, and
+  code is quoted everywhere else in a message).
+- Settled on the user's delegation 2026-12-22 (branch `diag-0082c`): **a warning for a `val` or
+  `var` with no declared type, or a function whose result is inferred, whose value is an `if` with no
+  `else` whose branch yields a value of a type other than `unit`**: "this `if` has no `else`, so `s`
+  is `unit`; add an `else` or drop the binding". Not warned of: an `if` with an `else`, an `if` as a
+  statement, a branch of type `unit` or one that never finishes, a declared type, a lambda's body.
+  Where a type other than `unit` is expected of such an `if` (a declared result or a `val`'s declared
+  type, or the other branches of an `elif` chain ending without `else`), the error says the `else` is
+  missing instead of naming the two types. WHY: `val s = if x > 2 then "big"` binds `unit` silently,
+  and the mistake shows up far away. ALTERNATIVES: an error (an `if` without `else` yielding `unit` is
+  the rule, and a binding of `unit` is legal); no diagnostic (the tour book's reader met it). Review
+  with the user: whether it should be an error.
+- Proposed (branch `diag-0082c`): **a line that ends with a binary operator is one error at the
+  operator**: "a line cannot end with `+`: an expression goes on to the next line only where that
+  line starts with the operator, so move `+` there", for every operator between two operands, `and`,
+  `or`, `mod`, `rem` and `div` included; the indented lines the break leads to are passed over with
+  it, so no error follows from them. WHY: the continuation rule puts the operator at the start of the
+  next line, and the parser's four cascading errors never said so. ALTERNATIVES: accept a trailing
+  operator as a continuation (two ways to write one thing, and a line cut short would silently join
+  the next).
+- Proposed (branch `diag-0082c`): **an error in one link of a comparison chain carries a note saying
+  how the chain reads** ("comparisons chain: this is `1 < 2 and 2 == true`; write `(1 < 2) == true`
+  to compare the result"), the link before the failing one grouped, or at the first link the one
+  after it; **a `for` loop's pattern that does not match every element** says so in the loop's terms
+  and points at `.flatten` for `Option` elements, or a guard otherwise; **alternatives that bind
+  names** are one error for the pattern, the names standing defined (as values in error) in the arm;
+  **a rest pattern out of place** is quoted as written (`_*`, `middle*`); **a refined variant given to
+  a field at another instance** says what the field needs, why (the type the enclosing variant has
+  where it stands), and the type argument that differs by its parameter's name; **an arm binding a
+  capitalized name** "binds a new name" and offers a variant within the did-you-mean distance.
+  WHY: the tour book's proofread met each message stating no rule. ALTERNATIVES: none weighed beyond
+  the wording.
 
 ## Open
 

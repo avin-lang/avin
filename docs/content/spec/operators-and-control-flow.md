@@ -533,6 +533,10 @@ on one line, to the operand right before it, so `names` is `people.filter(…).m
   error. A line inside the continuation that does not start with an operator or a `.` is an error,
   except a call's trailing block or an infix call's argument, indented under its own line as usual.
 - **Blank lines and comments** between continuation lines are skipped, as they are everywhere.
+- **Not before the break.** A line cannot end with a binary operator, `+` or `and` alike: that is
+  one error, at the operator, saying to start the next line with it, and the lines the break leads
+  to are passed over with it. Inside brackets a line break means nothing, so there an operator may
+  end a line.
 - **Not after a header.** The indented lines after the test of `if`, `elif`, `while` and
   `do … while`, a `for` source and a class's parents are the form's body. There, and wherever else
   an indented block follows a word or a symbol that is not a complete operand (`=`, `->`, `else`,
@@ -764,7 +768,11 @@ label(n: int) -> string
 ```
 
 A one-line branch needs `then`; an indented branch may omit it. The condition must be a `bool`.
-Without an `else`, an `if` yields `unit`.
+Without an `else`, an `if` yields `unit`. Where a value of another type is expected of it, as the
+result of a function declared `-> string`, that is an error saying the `else` is missing. A `val` or
+`var` with no declared type whose value is such an `if`, or a function whose result is inferred from
+one, is warned of where the branch yields a value of a type other than `unit`, since that value is
+lost: `val s = if x > 2 then "big"` makes `s` a `unit`.
 
 ## while
 
@@ -802,15 +810,15 @@ one makes the loop `unit`. A `loop` that no `break` leaves never finishes, so it
 
 ```text
 digits(n: int) -> string
-    var rest = n
-    var s = ""
+  var rest = n
+  var s = ""
 
-    do
-        s = s"${rest rem 10}" + s
-        rest /= 10
-    while rest > 0
+  do
+    s = s"${rest rem 10}" + s
+    rest /= 10
+  while rest > 0
 
-    s
+  s
 
 var i = 0
 do i += 1 while i < 4
@@ -986,13 +994,14 @@ code(p: Phase) -> int = p match
   Open -> 1
   Live -> 2 // binds a new name, matching every Phase
   Closing -> 3 // error: this arm is never reached: the arm `Live` on line 7 already matches
-  // every value it would; `Live` binds a new value there, since no variant
+  // every value it would; `Live` binds a new name there, since no variant
   // `Live` is in scope
 ```
 
 A bare name that is neither a variant nor a [type](#type-names-in-patterns) in scope binds, so a
 variant's name misspelled or not imported matches everything; the message says so when the covering
-arm's name starts with a capital letter.
+arm's name starts with a capital letter, and offers a variant in scope spelled nearly the same
+(`Glod` there gives "did you mean `Gold`?").
 
 ### Extractor patterns
 

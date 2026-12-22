@@ -983,8 +983,16 @@ struct Checker
      * parameter nothing types says: the type the other elements agree on, and the literal's default
      * collection, `Vector` or `Set`. */
     literal_lambda: Option[LiteralLambda] = None
+    /** The note under an error about one link of a comparison chain being checked, saying how the
+     * chain reads; "" outside one. */
+    chain_note: string = ""
+    /** The names the alternatives of patterns have bound, each refused once for its arm. */
+    refused_binders: usize = 0
+    /** Where each `for` loop's pattern begins, so that a pattern there that does not match every
+     * element is said to be the loop's. */
+    for_patterns: Buf[string] = buf()
 
-    note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, "")
+    note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, self.chain_note)
 
     /** An error, with `extra` as the note under it when it is not empty. */
     note_with(*self, unit: usize, at: Span, message: string, extra: string)
@@ -15822,7 +15830,7 @@ private admits_pattern(c: *Checker, p: &Pattern, ty: &Type, target: &Type, id: u
     val root = narrow_root(c, target)
     if !may_match(c, seen, root)
         if *seen is Union(_) then c.note(unit_of(c), p.span, s"`${type_name(target)}` is no member of `${type_name(seen)}`, so this pattern can never match")
-        else c.note(unit_of(c), p.span, s"a value of type ${type_name(seen)} is never ${type_article(target)}, so this type pattern never matches")
+        else c.note(unit_of(c), p.span, s"a value of type `${type_name(seen)}` is never ${type_article(target)}, so this type pattern never matches")
         return TPattern(p.span, ErrorType, PWildcard)
     val holder = local match
         Some(x) -> x
@@ -17712,12 +17720,16 @@ private check_body(c: *Checker, id: usize, body: &Expr, hint: Option[&Type])
     val typed = check_expr(c, body, if symbol.result is Some(_) then symbol.result else hint)
     symbol.result match
         Some(declared) ->
-            if !fits(c,typed.ty, declared) && !(*declared is Unit)
+            if !fits(c,typed.ty, declared) && !(*declared is Unit) && else_less_value(c, yielded(typed)) is Some(_)
+                c.note(symbol.unit, yield_site(body), no_else_message(type_name(zonk(c, declared))))
+            elif !fits(c,typed.ty, declared) && !(*declared is Unit)
                 c.note(symbol.unit, yield_site(body), s"${described(c, symbol)} yields ${apart_not(c, typed.ty, declared)}${sendable_hint(c, declared, typed.ty)}")
             // A body of a function that yields unit drops its value, as a statement does: a lambda
             // passed where a `(T) -> unit` is wanted, most of all.
             if *declared is Unit then report_discarded(c, yielding(body), typed)
-        None -> c.symbols[id].result = Some(typed.ty)
+        None ->
+            if symbol.name != "lambda" then warn_else_less(c, symbol.unit, yield_site(body), yielded(typed), s"`${symbol.name}` yields `unit`; add an `else` or declare the result type")
+            c.symbols[id].result = Some(typed.ty)
     // A `static lazy val`'s reader keeps the value its initializer computes, once for each copy.
     if c.type_value_of.get(id) is Some(x)
         c.bodies[id] = Some(TExpr(typed.span, typed.ty, TypeLazy(typed, c.type_values[x].name)))
@@ -18875,6 +18887,11 @@ private check_form(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
 /** The part of `e` that gives its value: the last item of a block that yields one, or `e` itself. */
 private yielding(e: &Expr) -> &Expr = e.kind match
     Block(items, false) -> if items.len() > 0 then yielding(items[items.len() - 1]) else e
+    _ -> e
+
+/** The part of a checked body that yields its value: a block's last item, else the body itself. */
+private yielded(e: &TExpr) -> &TExpr = e.kind match
+    Block(items) -> if items.len() > 0 then yielded(items[items.len() - 1]) else e
     _ -> e
 
 /** Where a body that yields the wrong type is reported: at the part that gives its value, the last
@@ -21241,17 +21258,36 @@ private binding_expr(c: *Checker, e: &Expr, name: string, declared: Option[&Type
     val typed = check_expr(c, value, want)
     var ty = typed.ty
     if want is Some(w)
-        if !fits(c,typed.ty, w) then c.note(unit, value.span, expected_found(c, w, typed.ty))
+        if !fits(c,typed.ty, w)
+            if else_less_value(c, typed) is Some(_) then c.note(unit, value.span, no_else_message(type_name(zonk(c, w))))
+            else c.note(unit, value.span, expected_found(c, w, typed.ty))
         ty = w
     // `val Refl = proof`, naming a variant of the value's type with refined variants, takes the value
     // apart, as a pattern does, and its equalities hold for the rest of the block.
     if names_refined_variant(c, refined_type(c, ty), name)
         return destructured(c, e, Pattern(e.span, Name(name)), ty, typed, mutable)
+    if declared is None then warn_else_less(c, unit, value.span, typed, s"`$name` is `unit`; add an `else` or drop the binding")
     val index = declare_local(c, e.span, name, ty, mutable)
     if declared is None && !mutable && plain_function_made(c, c.body.locals, typed)
         note_sendable_val(c, SendableVal(c.body.root, index, None, false, name, unit, e.span, SendableUndecided, "", Some(typed)))
     // A binding whose value never finishes does not finish either.
     TExpr(e.span, if *typed.ty is Nothing then Nothing else Unit, Let(index, typed))
+
+/** Warns of `typed`, a value whose type nothing declares, where it is an `if` with no `else` whose
+ * branch yields a value: the `if` yields `unit`, so the value is lost. `what` says what that makes
+ * `unit`. A branch of type `unit`, one that never finishes and one in error are not warned of. */
+private warn_else_less(c: *Checker, unit: usize, at: Span, typed: &TExpr, what: string)
+    if c.muted > 0 || c.derived_context is Some(_) then return
+    if else_less_value(c, typed) is Some(_) then c.units[unit].report.add(warning(shown_at(c.shown, at), s"this `if` has no `else`, so $what"))
+
+/** The type of the branch of `typed`, where it is an `if` with no `else` and the branch yields a value
+ * of a type other than `unit`: a value the `if`, which yields `unit`, loses. */
+private else_less_value(c: *Checker, typed: &TExpr) -> Option[&Type]
+    if typed.kind is If(_, y, None)
+        val t = zonk(c, y.ty)
+        if *t is Unit || *t is Nothing || *t is ErrorType || has_unknowns(t) then return None
+        return Some(t)
+    None
 
 /** Whether `typed` makes a function value of a plain function type: a lambda, a function reference
  * or a method value, the receiver held in a local of no name (in `locals`) and then the closure
@@ -23634,8 +23670,25 @@ private destructured(c: *Checker, e: &Expr, pattern: &Pattern, ty: &Type, typed:
         var arms: Buf[TArm] = buf()
         arms.push(TArm(shape, None, TExpr(e.span, Unit, UnitConst)))
         if !match_covers(arms, refined_type(c, ty), coverage_types(c))
-            c.note(unit, pattern.span, s"a binding's pattern must match every ${type_name(ty)} value; take the value apart with `match`")
+            c.note(unit, pattern.span, uncovered_binding(c, e, ty))
     TExpr(e.span, if *typed.ty is Nothing then Nothing else Unit, LetPattern(shape, typed))
+
+// What is said of a binding `e` whose pattern does not match every value of `ty`. A `for` loop's
+// pattern binds each element, so it points at what works there: `.flatten` for `Option` elements,
+// which visits the values inside the `Some`s, and otherwise a guard on the element.
+private uncovered_binding(c: *Checker, e: &Expr, ty: &Type) -> string
+    val shown = type_name(ty)
+    var in_for = false
+    if e.kind is Destructure(pattern, _, _, _)
+        val key = s"${unit_of(c)}:${pattern.span.start}"
+        for k in c.for_patterns
+            if k == key then in_for = true
+    if !in_for then return s"a binding's pattern must match every `$shown` value; take the value apart with `match`"
+    val option = *zonk(c, ty) match
+        Data(d, _, _) -> is_option_data(c, d)
+        _ -> false
+    if option then return s"a `for` loop's pattern must match every element, and these are `$shown` values; loop over the values inside the `Some`s with `.flatten`, as in `for n in xs.flatten`"
+    s"a `for` loop's pattern must match every element, and these are `$shown` values; bind the element and test it with a guard, as in `for x in xs if x is …`, or take it apart with `match` in the body"
 
 // `a, b = x, y` and its compound forms. Every place is read, then the whole value is made, and only
 // then is anything stored, so `a, b = b, a` swaps. A target `_` discards its part.
@@ -24554,6 +24607,24 @@ private shared_variant_use(c: *Checker, e: &Expr) -> bool
     val n = variants_named(c, name).len()
     n > 1 || n == 1 && hidden_variants(c, name).len() > 0
 
+/** How a comparison chain reads, for an error about its link `failing`: "comparisons chain: this is
+ * `1 < 2 and 2 == true`; write `(1 < 2) == true` to compare the result". The grouping offered puts
+ * the link before the failing one in parentheses, or, at the first link, the one after it. */
+private chain_reading(c: *Checker, operands: Buf[&Expr], ops: Buf[CompareOp], failing: usize) -> string
+    val src = c.units[unit_of(c)].src
+    var parts: Buf[string] = buf()
+    for o in operands
+        parts.push(from_utf8_unchecked(src.text(o.span)))
+    var links = ""
+    for i in 0..<ops.len()
+        if i > 0 then links = links + " and "
+        links = links + s"${parts[i]} ${compare_spelling(ops[i])} ${parts[i + 1]}"
+    var grouped = s"${parts[0]} ${compare_spelling(ops[0])} (${parts[1]} ${compare_spelling(ops[1])} ${parts[2]})"
+    if failing > 0
+        val k = failing - 1
+        grouped = s"(${parts[k]} ${compare_spelling(ops[k])} ${parts[k + 1]}) ${compare_spelling(ops[failing])} ${parts[failing + 1]}"
+    s"comparisons chain: this is `$links`; write `$grouped` to compare the result"
+
 private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[CompareOp]) -> &TExpr
     var early: Buf[Option[&TExpr]] = buf()
     var anchor: Option[&Type] = None
@@ -24658,7 +24729,10 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
             linked = true
     if !linked
         for i in 0..<ops.len()
-            if methods[i] is None then compare_link(c, ops[i], typed[i], typed[i + 1])
+            if methods[i] is None
+                if ops.len() > 1 then c.chain_note = chain_reading(c, operands, ops, i)
+                compare_link(c, ops[i], typed[i], typed[i + 1])
+                c.chain_note = ""
     var ty: &Type = Bool
     for t in typed
         if *t.ty is Nothing then ty = Nothing
@@ -24826,7 +24900,7 @@ private ordering_link(c: *Checker, at: Span, spelling: string, x: &Type, y: &Typ
         Class(_, _, _) -> operator_conforms(c, at, spelling, t, "Ord")
         Tuple(_) -> operator_conforms(c, at, spelling, t, "Ord")
         Opaque(_, _, _, _) -> operator_conforms(c, at, spelling, t, "Ord")
-        _ -> c.note(unit_of(c), at, s"`$spelling` cannot compare ${type_name(t)} values${union_operand_hint(c, t, t)}")
+        _ -> c.note(unit_of(c), at, s"`$spelling` cannot compare `${type_name(t)}` values${union_operand_hint(c, t, t)}")
 
 /** What an operator's diagnostic adds where an operand is a union, whose members it does not apply
  * to as one, as member access says: take the value apart first. Empty otherwise. */
@@ -25557,6 +25631,16 @@ private fits_as_written(c: *Checker, from: &Type, to: &Type) -> bool
     // expected is one.
     if has_unknowns(zonk(c, up)) || has_unknowns(zonk(c, to)) then unify(c, up, to) else false
 
+/** Whether the `elif` chain `e`, the `else` part of an `if`, ends with no `else` of its own. */
+private ends_without_else(e: &Expr) -> bool = e.kind match
+    If(_, _, None) -> true
+    If(_, _, Some(n)) -> ends_without_else(n)
+    _ -> false
+
+/** What is said of an `if` with no `else` whose taken branches yield a `wanted`. */
+private no_else_message(wanted: string) -> string =
+    s"this `if` has no `else`, so it yields `unit` when no branch is taken, where `$wanted` is expected; add an `else`"
+
 private if_expr(c: *Checker, e: &Expr, condition: &Expr, yes: &Expr, no: Option[&Expr], expected: Option[&Type], used: bool) -> &TExpr
     val tested = check_condition(c, condition)
     val cond = tested.expr
@@ -25608,7 +25692,9 @@ private if_expr(c: *Checker, e: &Expr, condition: &Expr, yes: &Expr, no: Option[
                     y = inject(c, y, t)
                     n = inject(c, n, t)
                 None ->
-                    if !either_in_error(c, y.ty, n.ty) then c.note(unit_of(c), e.span, s"the branches of this `if` agree on no type: `${type_name(y.ty)}` and `${type_name(n.ty)}`${no_single_join(c, y.ty, n.ty)}")
+                    if either_in_error(c, y.ty, n.ty) then ()
+                    elif *zonk(c, n.ty) is Unit && ends_without_else(other) then c.note(unit_of(c), e.span, no_else_message(type_name(zonk(c, y.ty))))
+                    else c.note(unit_of(c), e.span, s"the branches of this `if` agree on no type: `${type_name(y.ty)}` and `${type_name(n.ty)}`${no_single_join(c, y.ty, n.ty)}")
                     ty = ErrorType
         val missed_yes = note_missed_expected(c, ty, y, wanted, "branch", "if")
         val missed_no = note_missed_expected(c, ty, n, wanted, "branch", "if")
@@ -25741,7 +25827,7 @@ private range_expr(c: *Checker, e: &Expr, lower: &Expr, upper: &Expr, inclusive:
         hi = check_expr(c, upper, Some(zonk(c, lo.ty)))
     val ty = zonk(c, lo.ty)
     if !(*ty is Int(_))
-        if settled(ty) then c.note(unit, e.span, s"a range counts integers, not ${type_name(ty)}")
+        if settled(ty) then c.note(unit, e.span, s"a range counts integers, not `${type_name(ty)}`")
         return TExpr(at, ErrorType, UnitConst)
     if !fits(c, hi.ty, ty)
         c.note(unit, e.span, s"a range's bounds have one integer type, not ${type_name(ty)} and ${type_name(zonk(c, hi.ty))}")
@@ -25786,6 +25872,7 @@ private for_expr(c: *Checker, e: &Expr, pattern: &Pattern, source: &Expr, body: 
     val at = e.span
     val tag = s"${at.start}"
     val mark = c.body.visible.len()
+    c.for_patterns.push(s"$unit:${pattern.span.start}")
     var lets: Buf[&TExpr] = buf()
     var items: Buf[&Expr] = buf()
     source.kind match
@@ -25806,7 +25893,7 @@ private for_expr(c: *Checker, e: &Expr, pattern: &Pattern, source: &Expr, body: 
                 c.note(unit, source.span, s"a range's bounds have one integer type, not ${type_name(ty)} and ${type_name(zonk(c, hi.ty))}")
                 counted = false
             elif !counted && settled(ty)
-                c.note(unit, source.span, s"a range counts integers, not ${type_name(ty)}")
+                c.note(unit, source.span, s"a range counts integers, not `${type_name(ty)}`")
             if !counted
                 hold(c, at, s"for item $tag", ErrorType, TExpr(at, ErrorType, UnitConst), &lets)
                 items.push(element_binding(pattern, name_at(at, s"for item $tag")))
@@ -29536,7 +29623,7 @@ private construct_checked(c: *Checker, at: Span, name_span: Span, v: VariantRef,
             var field = ""
             if j < made_by.field_names.len() then field = made_by.field_names[j]
             if args[j].name is Some(n) then field = n
-            c.refined_fields.push(RefinedField(args[j].value.span, field, made_by.name))
+            c.refined_fields.push(RefinedField(args[j].value.span, field, made_by.name, expected))
     val applied = apply(c, at, name_span, variant_signature(c, v), args, explicit, expected, typed)
     c.refined_fields.truncate(outer_fields)
     // The types a value of a variant with hidden parameters holds there, which its descriptor
@@ -29566,15 +29653,32 @@ private refined_instance_refused(c: *Checker, unit: usize, at: Span, v: VariantR
     for f in c.refined_fields
         if f.span.start == at.start && f.span.end == at.end then field = Some(f)
     field match
-        Some(f) -> c.note(unit, at, s"`$text` is ${type_article_quoted(got)}, and the field `${f.field}` of `${f.variant}` is ${type_article_quoted(want)}")
-        None -> c.note(unit, at, s"`$text` is ${type_article_quoted(got)}, and ${type_article_quoted(want)} is expected here")
+        Some(f) ->
+            val because = f.whole match
+                Some(w) -> if has_unknowns(zonk(c, w)) then "" else s", since this `${f.variant}` is ${type_article_quoted(zonk(c, w))} where it stands"
+                None -> ""
+            c.note(unit, at, s"the field `${f.field}` of `${f.variant}` needs ${type_article_quoted(want)} here$because; `$text` is ${type_article_quoted(got)}${differing_argument(c, v.data, got, want)}")
+        None -> c.note(unit, at, s"${type_article_quoted(want)} is expected here, and `$text` is ${type_article_quoted(got)}${differing_argument(c, v.data, got, want)}")
     true
+
+// The first type argument at which `got` and `want`, two instances of the data type `d`, differ,
+// named by its parameter: ", whose `From` is `Shut`, not `Opened`", or "" where none is told apart.
+private differing_argument(c: *Checker, d: usize, got: &Type, want: &Type) -> string
+    if *got is Data(_, _, xs)
+        if *want is Data(_, _, ys)
+            val params = c.data[d].decl.type_params
+            for i in 0..<xs.len()
+                if i < ys.len() && i < params.len() && !same_type(zonk(c, xs[i]), zonk(c, ys[i]))
+                    return s", whose `${params[i].name}` is `${type_name(zonk(c, xs[i]))}`, not `${type_name(zonk(c, ys[i]))}`"
+    ""
 
 /** A field of a variant being made, the span of the argument given to it, and the variant's name. */
 struct RefinedField
     span: Span
     field: string
     variant: string
+    /** The type expected of the value the variant makes, where one is. */
+    whole: Option[&Type]
 
 /** The hidden type parameters of variant `v`: each named by a field and not by the result, the
  * variant's own parameters included for a variant that makes its type's own instance. */
@@ -31212,7 +31316,7 @@ private call_checked(c: *Checker, at: Span, callee_span: Span, f: &TExpr, args: 
                 val callee = from_utf8_unchecked(src.text(callee_span))
                 val at_text = from_utf8_unchecked(src.text(args[0].value.span))
                 c.note(unit, callee_span, s"a string is not called: a character is reached by the byte offset where it begins, `$callee.charAt($at_text)`, and the characters in order by `$callee.chars`")
-            elif settled(ty) then c.note(unit, callee_span, s"a value of type ${type_name(ty)} cannot be called; only a function can")
+            elif settled(ty) then c.note(unit, callee_span, s"a value of type `${type_name(ty)}` cannot be called; only a function can")
             for a in args
                 check_ignored(c, a.value)
             TExpr(at, if *ty is Nothing then Nothing else ErrorType, UnitConst)
@@ -31876,11 +31980,15 @@ private argument_place(callee: string, param: string, named: bool, n: usize) -> 
 private names_apart(c: *Checker, a: &Type, b: &Type) -> (string, string)
     val x = type_name(a)
     val y = type_name(b)
-    if x != y || same_type(zonk(c, a), zonk(c, b)) then return (x, y)
+    if x != y || same_type(zonk(c, a), zonk(c, b)) then return (backticked(x), backticked(y))
     val by_line = (type_name(with_sites_named(c, zonk(c, a), false)), type_name(with_sites_named(c, zonk(c, b), false)))
-    if by_line.0 != by_line.1 then return by_line
+    if by_line.0 != by_line.1 then return (backticked(by_line.0), backticked(by_line.1))
     // Two patterns on one line are told apart by their columns too.
-    (type_name(with_sites_named(c, zonk(c, a), true)), type_name(with_sites_named(c, zonk(c, b), true)))
+    (backticked(type_name(with_sites_named(c, zonk(c, a), true))), backticked(type_name(with_sites_named(c, zonk(c, b), true))))
+
+/** A type's name as a diagnostic quotes it, in backticks; a name that holds quoted parts of its own,
+ * a refining pattern's type named for its site, is left as it is. */
+private backticked(name: string) -> string = if name.contains("`") then name else s"`$name`"
 
 // `t` with each refining pattern's fresh type renamed for its pattern.
 private with_sites_named(c: *Checker, t: &Type, column: bool) -> &Type = *t match
@@ -32869,7 +32977,10 @@ private binds_hint(c: *Checker, patterns: Buf[&TPattern]) -> string
 private capitalized_binders(c: *Checker, p: &TPattern) -> string = p.kind match
     PBind(local) ->
         val name = c.body.locals[local].name
-        if name.len > 0 && name.bytes[0] >= u8('A') && name.bytes[0] <= u8('Z') then s"; `$name` binds a new value there, since no variant `$name` is in scope" else ""
+        if !(name.len > 0 && name.bytes[0] >= u8('A') && name.bytes[0] <= u8('Z')) then return ""
+        val near = pattern_name_note(c, name)
+        val offer = if near == "" then "" else s"; $near"
+        s"; `$name` binds a new name there, since no variant `$name` is in scope$offer"
     PNamed(_, inner) -> capitalized_binders(c, inner)
     PVariant(_, fields, _) ->
         var out = ""
@@ -33058,12 +33169,12 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
             if chosen is Some(v) then return variant_pattern(c, p, v, ignored_fields(c, p.span, v), ty, no_bind)
             if is_variant then return TPattern(p.span, ErrorType, PWildcard)
             if no_bind != ""
-                c.note(unit, p.span, no_bind)
+                refuse_binder(c, unit, p.span, name, no_bind)
                 return TPattern(p.span, ErrorType, PWildcard)
             TPattern(p.span, ty, PBind(declare_local(c, p.span, name, ty, c.binds_var)))
         Named(name, inner) ->
             if no_bind != ""
-                c.note(unit, p.span, no_bind)
+                refuse_binder(c, unit, p.span, name, no_bind)
                 return TPattern(p.span, ErrorType, PWildcard)
             val nested = check_pattern(c, inner, ty, no_bind)
             TPattern(p.span, ty, PNamed(declare_local(c, p.span, name, ty, c.binds_var), nested))
@@ -33100,7 +33211,7 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
             TPattern(p.span, ty, PBounds(local, low, high))
         Successor(binder, amount) ->
             if settled(ty) && !(*ty is Int(_))
-                c.note(unit, p.span, s"`n + k` patterns match integers, not ${type_name(ty)}")
+                c.note(unit, p.span, s"`n + k` patterns match integers, not `${type_name(ty)}`")
                 return TPattern(p.span, ErrorType, PWildcard)
             val k = pattern_constant(c, amount, ty)
             val local = binder_local(c, binder, ty, no_bind)
@@ -33117,13 +33228,18 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
                 c.note(unit, p.span, s"a union in a type pattern is written in parentheses, `$written`")
                 return TPattern(p.span, ErrorType, PWildcard)
             var typed: Buf[&TPattern] = buf()
+            val refused_before = c.refused_binders
             for o in options
                 // Each alternative matches a value on its own, so what one learns holds neither in
                 // the next nor in the arm, which runs whichever matched.
                 val sites_before = c.sites.len()
-                typed.push(check_pattern(c, o, ty, if no_bind == "" then "alternatives bind no names; write `_` for a value that is not used" else no_bind))
+                typed.push(check_pattern(c, o, ty, if no_bind == "" then alternatives_binding() else no_bind))
                 for k in sites_before..<c.sites.len()
                     out_of_scope(c, c.sites[k].marker)
+            // The names the alternatives bind are refused once, for the whole pattern.
+            if no_bind == "" && c.refused_binders > refused_before
+                c.note(unit, p.span, alternatives_binding())
+                return TPattern(p.span, ErrorType, PWildcard)
             TPattern(p.span, ty, PAlternatives(typed))
         Constructor(path, args, parens) ->
             val (chosen, is_variant) = choose_variant(c, p.span, path, Some(ty))
@@ -33133,7 +33249,9 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
             if is_variant || no_such_variant(c, p.span, path) then return failed_extractor(c, p, args, no_bind)
             extractor_pattern(c, p, path, args, ty, no_bind)
         Rest(binder) ->
-            c.note(unit, p.span, "`rest*` stands for the rest of a sequence, last in a sequence pattern or in an `unapplySeq` extractor's patterns")
+            // The pattern is quoted as written, `_*` or `rest*`, with the shape that takes it.
+            val written = from_utf8_unchecked(c.units[unit].src.text(p.span))
+            c.note(unit, p.span, s"`$written` stands for the rest of a sequence, so it comes last in a sequence pattern or in an `unapplySeq` extractor's patterns, as in `[first, $written]`")
             check_pattern(c, binder, ErrorType, no_bind)
             TPattern(p.span, ErrorType, PWildcard)
         Cons(head, tail) ->
@@ -33185,7 +33303,7 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
                 if !admitted_by(c, zonk(c, ty), id) then return admits_pattern(c, p, ty, target, id, local)
             if !may_match(c, ty, target)
                 if *zonk(c, ty) is Union(_) then c.note(unit, p.span, s"`${type_name(target)}` is no member of `${type_name(zonk(c, ty))}`, so this pattern can never match")
-                else c.note(unit, p.span, s"a value of type ${type_name(zonk(c, ty))} is never ${type_article(target)}, so this type pattern never matches")
+                else c.note(unit, p.span, s"a value of type `${type_name(zonk(c, ty))}` is never ${type_article(target)}, so this type pattern never matches")
                 return TPattern(p.span, ErrorType, PWildcard)
             c.type_tests.push(TypeView(ty, target))
             TPattern(p.span, ty, PType(target, local, !fits(c, ty, target)))
@@ -33423,9 +33541,7 @@ private any_type_params(items: Buf[&Type]) -> bool
     false
 
 /** A type's name with an article, for a sentence: `an int`, `a Dog`. */
-private type_article(t: &Type) -> string
-    val name = type_name(t)
-    s"${article(name)} $name"
+private type_article(t: &Type) -> string = type_article_quoted(t)
 
 // Whether a value of static type `from` may have type `to` at run time. It does where `from` fits
 // `to`, where `from` is `Any`, and where `to` is a subclass of the class `from` or conforms to the
@@ -33502,6 +33618,19 @@ private variant_instances(c: *Checker, x: &Type, y: &Type) -> bool
         if !may_match(c, xs[i], ys[i]) && !may_match(c, ys[i], xs[i]) then return false
     true
 
+/** What is said of a name bound inside alternatives, once for the pattern holding them. */
+private alternatives_binding() -> string = "alternatives bind no names; write `_` for a value that is not used"
+
+// A name `name` bound where `no_bind` says none may be. Inside alternatives it is counted, for the
+// one error the alternatives give, and declared as a value in error where no local of its name is
+// visible, so the arm's body does not report it as undefined; anywhere else `no_bind` is reported.
+private refuse_binder(c: *Checker, unit: usize, at: Span, name: string, no_bind: string)
+    if no_bind == alternatives_binding()
+        c.refused_binders = c.refused_binders + 1
+        if lookup_local(c, name) is None then add_local(c, at, name, ErrorType, false)
+        return
+    c.note(unit, at, no_bind)
+
 // The local a comparison or `n + k` pattern binds: none for `_`. A name that is a variant is not a
 // binder there.
 private binder_local(c: *Checker, binder: &Pattern, ty: &Type, no_bind: string) -> Option[usize] = binder.kind match
@@ -33510,7 +33639,7 @@ private binder_local(c: *Checker, binder: &Pattern, ty: &Type, no_bind: string) 
             c.note(unit_of(c), binder.span, s"`$name` is a variant; a comparison binds a name or `_`")
             return None
         if no_bind != ""
-            c.note(unit_of(c), binder.span, no_bind)
+            refuse_binder(c, unit_of(c), binder.span, name, no_bind)
             return None
         Some(declare_local(c, binder.span, name, ty, c.binds_var))
     _ -> None
