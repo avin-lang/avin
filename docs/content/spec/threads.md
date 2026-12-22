@@ -279,8 +279,8 @@ spawnOnMain(() ->
 
   ```text
   avin: trap: deadlock: all threads are waiting
-    main: waiting for a thread to end
-    thread 1, pinned to the main thread: waiting to receive from a channel
+    main: waiting for a thread to end at window.avin:11:11
+    thread 1, pinned to the main thread: waiting to receive from a channel at window.avin:9:29, started at window.avin:9:11
   ```
 
 ## What is shared
@@ -528,7 +528,10 @@ between its bodies (below).
   each receives only as its elements are asked for, and a value it receives is gone from the
   channel. `ch.take(3).toVector` receives three values and leaves the rest, waiting for no fourth;
   `takeWhile` also receives the value that ends it. The waits have
-  [timed forms](#timers-and-deadlines), `receive(timeout)` and `send(x, timeout)`.
+  [timed forms](#timers-and-deadlines), `receive(timeout)` and `send(x, timeout)`. A channel is shown
+  by its state at that moment, never its values, which stay in it: `Channel(2 of 8 waiting)`,
+  `Channel(2 waiting)` with no capacity, `Channel(closed)`, and `Channel(closed, 2 waiting)` while
+  values are left to receive.
 - **`Once`**, whose `run(body)` runs its body exactly once, whichever threads call it and however
   many at once: every other call waits until that body has returned, and returns without running its
   own. `isDone()` says whether it has run. A body that runs its own `Once` again traps, as a mutex
@@ -1243,7 +1246,8 @@ main() -> int
   without waiting; **`await(timeout: Duration) -> Option[T]`** is the same wait for a
   [`Duration`](/spec/time/), a part of a millisecond waited for as a whole one. `isCompleted()` asks
   and `value()` gives `Some` of a value already there; neither waits. Every timed wait takes a count
-  of milliseconds as a `long` or a `Duration`.
+  of milliseconds as a `long` or a `Duration`. A future is shown as its value, `Future(42)`, or as
+  `Future(pending)` while there is none, without waiting.
 - **The combinators never wait.** `map(f)` and `flatMap(f)` give the future of `f` of the value,
   `f` running on a pool thread once the value is there, so a `for … yield` over futures is a future
   too; `zip(other)` pairs two values, and `onComplete(f)` runs `f` with the value on a pool thread,
@@ -1389,14 +1393,14 @@ something nothing can end, and when the program is asked for a thread dump.
 
 ### Deadlock
 
-A program whose threads all wait for each other stops, as a trap does, with a list of its threads
-and what each waits on:
+A program whose threads all wait for each other stops, as a trap does, with a list of its threads,
+what each waits on and where, and where it was started:
 
 ```
 avin: trap: deadlock: all threads are waiting
-  main: waiting for a thread to end
-  thread 1: waiting for a lock
-  thread 2: waiting for a lock
+  main: waiting for a thread to end at locks.avin:23:11
+  thread 1: waiting for a lock at locks.avin:16:7, started at locks.avin:12:15
+  thread 2: waiting for a lock at locks.avin:21:7, started at locks.avin:17:16
 ```
 
 The program is deadlocked when `main` waits without a limit (for a lock, a condition, a join, a
@@ -1424,6 +1428,16 @@ a channel, sending to a full channel, a future, or a select, `waiting in a selec
 which counts its arms that name a channel. A select with an `after` is a wait with a limit, whose
 timer can always end it, so it is never part of a deadlock. The report goes to standard error after what the
 program had printed is flushed, the exit hooks run after it, and the program ends as a trap ends it.
+
+After what a thread waits on comes where the program waits, the call into the library that has not
+returned, and, but for `main`, where the program started the thread. A wait inside a library function
+is placed at the program's call of that function.
+
+A channel only an actor could fill is a common cause, and an actor waiting for mail has no thread to
+list, so the report ends with the live [actors](/spec/actors/) that are idle, by the names their
+references are shown by and in the order they started: `idle actors: Room#1, Person#2, Person#3`. After
+the first ten it says how many are left, `and 2 more`; with none idle there is no such line. An actor
+whose turn waits is a thread of the list instead.
 
 **Only a deadlock of the whole program is found.** Threads that wait for each other while another
 thread still runs, or while `main` computes or sleeps, are not reported: the program goes on, and
