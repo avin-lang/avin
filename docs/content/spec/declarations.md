@@ -406,7 +406,11 @@ declares it.
 
 The clauses must cover every combination of arguments, as the arms of a `match` must. A guarded
 clause counts toward that only when one of its bodies has no guard, or `| _`, so the clauses above
-end with one that matches anything. A local function may be defined by clauses too.
+end with one that matches anything. The clauses need not take an argument a simple precondition
+refuses, such as the empty list under `require xs.nonEmpty` or the negative numbers under
+`require n >= 0`, since the preconditions are checked before the clauses are matched; the forms
+that count are listed under [types, patterns and coverage](/spec/contracts/#types-patterns-and-coverage).
+A local function may be defined by clauses too.
 
 A clause no argument can reach is an error, as an [unreachable arm](/spec/operators-and-control-flow/#match)
 is: one whose arguments the clauses before it already match, counting a clause only when one of its

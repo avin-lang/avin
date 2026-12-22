@@ -1,5 +1,7 @@
 module avin
 
+import avin.regex.graphemeEnd
+
 // How many columns of a terminal a character, and a piece of text, takes: the measure that lines up
 // text in a fixed-width font, where a CJK ideograph or an emoji takes two columns and a combining
 // accent none.
@@ -16,13 +18,16 @@ module avin
 //   them: where they move the cursor is the terminal's business, not a width.
 // - 1 for everything else, the East Asian Ambiguous characters and unassigned code points included.
 //
-// Text, `string.displayWidth`, is measured cluster by cluster, as a modern terminal draws it. A
-// cluster is a character and what joins it: the zero-width characters after it, a skin-tone modifier
-// after an emoji, and, when it is a pictograph, the pictograph after each zero-width joiner (an emoji
-// family or profession). A cluster is as wide as its first character, except that a variation
-// selector 16 after an emoji makes it 2 (`❤️`, the keycap `1️⃣`), a skin tone makes an emoji 2, and
-// two regional indicators are one flag of 2. A variation selector 15 changes nothing. A control
-// character is a cluster of its own and joins nothing, and zero-width characters with nothing before
+// Text, `string.displayWidth`, is measured cluster by cluster, as a modern terminal draws it. Its
+// clusters are the extended grapheme clusters `string.graphemes` gives (Unicode's UAX #29): a
+// character with the marks and joiners after it, a skin tone after an emoji, the pictographs a
+// zero-width joiner links (an emoji family or profession), the jamo of one Hangul syllable, two
+// regional indicators of one flag, and a carriage return with the line feed after it. A cluster is
+// as wide as its first character, each character after it adding its own width, except that a
+// variation selector 16 after an emoji makes it 2 (`❤️`, the keycap `1️⃣`), a skin tone makes an emoji
+// 2, two regional indicators are one flag of 2, and a pictograph a zero-width joiner joins adds
+// nothing. A variation selector 15 changes nothing. A control character is a cluster of its own,
+// except a carriage return and line feed together, and zero-width characters with nothing before
 // them make a cluster of 0.
 //
 // The table is generated from the Unicode Character Database 17.0.0 by
@@ -42,7 +47,7 @@ impl string
   // `"e\u{301}"` (an `e` and a combining acute) is 1, and an emoji with a skin tone, a family joined
   // by zero-width joiners, or a flag is 2.
   displayWidth -> int
-    val clusters = DisplayClusters(self, 0, 0)
+    val clusters = displayClusters(self)
     var total = 0
     while clusters.advance()
       total += clusters.width
@@ -69,7 +74,7 @@ impl string
     if displayWidth <= width then return self
     val room = width - ellipsis.displayWidth
     val keep = if room >= 0 then room else width
-    val clusters = DisplayClusters(self, 0, 0)
+    val clusters = displayClusters(self)
     var used = 0
     var kept = 0
     while clusters.advance() and used + clusters.width <= keep
@@ -154,40 +159,73 @@ private decodeWidthTable() -> WidthTable
     values(k) = numbers(2 * k + 1)
   WidthTable(starts.toArraySeq, values.toArraySeq)
 
-// A walk over the clusters of `text`: each `advance()` moves to the next one, which ends just before
-// byte offset `past` and takes `width` columns, and answers false past the last.
-private class DisplayClusters(text: string, var past: int, var width: int)
+// A walk over the extended grapheme clusters of `text`: each `advance()` moves to the next one, which
+// ends just before byte offset `past` and takes `width` columns, and answers false past the last.
+// ASCII is walked byte by byte, an ASCII character before another being a cluster of its own (a
+// carriage return and line feed one together); at the first character beyond ASCII, the rest of the
+// text is decoded once, from byte `decodedFrom` on, and segmented as `string.graphemes` segments it.
+private class DisplayClusters(
+    text: string,
+    var past: int,
+    var width: int,
+    private var decodedFrom: int,
+    private var codes: Array[int],
+    private var offsets: Array[int],
+    private var index: int,
+)
   advance() -> bool
     val n = text.byteLength
     if past >= n then return false
-    val base = text.charAt(past)
-    val baseCode = int(base)
-    var at = past + encodedLength(base)
-    val kind = displayKind(baseCode)
-    width = columnsOfKind(kind)
-    if (kind & 3) == KindControl
-      past = at
+    if decodedFrom < 0
+      val b = int(text.byteAt(past))
+      if b < 0x80 and (past + 1 == n or int(text.byteAt(past + 1)) < 0x80)
+        if b == int('\r') and past + 1 < n and int(text.byteAt(past + 1)) == int('\n')
+          width = 0
+          past += 2
+        else
+          width = columnsOfKind(displayKind(b))
+          past += 1
+        return true
+      val (decoded, at) = graphemeCodes(text, past)
+      decodedFrom = past
+      codes = decoded
+      offsets = at
+      index = 0
+    val count = codes.length
+    val c = codes(index)
+    if c < 0x80 and c != int('\r') and (index + 1 == count or codes(index + 1) < 0x80)
+      width = columnsOfKind(displayKind(c))
+      index += 1
+      past = offsets(index)
       return true
-    if isRegionalIndicator(baseCode) and at < n
-      val next = text.charAt(at)
-      if isRegionalIndicator(int(next))
-        at += encodedLength(next)
-        width = 2
-    // Only a character beyond ASCII joins the one before it.
-    while at < n and int(text.byteAt(at)) >= 0x80
-      val c = text.charAt(at)
-      val code = int(c)
-      val k = displayKind(code)
-      if (k & 3) == KindZero
-        at += encodedLength(c)
-        if code == VariationSelector16 and (kind & EmojiBit) != 0 then width = 2
-        if code == ZeroWidthJoiner and (kind & PictographicBit) != 0 and at < n
-          val joined = text.charAt(at)
-          if (displayKind(int(joined)) & PictographicBit) != 0 then at += encodedLength(joined)
-      elif (k & ModifierBit) != 0 and (kind & EmojiBit) != 0
-        at += encodedLength(c)
-        width = 2
-      else
-        break
-    past = at
+    val end = graphemeEnd(codes, index, count)
+    width = clusterWidth(codes, index, end)
+    index = end
+    past = offsets(end)
     true
+
+// A walk over the clusters of `text` from its start.
+private displayClusters(text: string) -> DisplayClusters =
+  DisplayClusters(text, 0, 0, -1, newArray[int](0), newArray[int](0), 0)
+
+// The columns of the cluster `codes(from)` to `codes(to - 1)`: its first character's, with each
+// character after it adding its own, except that a variation selector 16 or a skin tone after an
+// emoji makes the cluster 2, two regional indicators are one flag of 2, and a pictograph a zero-width
+// joiner joins adds nothing.
+private clusterWidth(codes: Array[int], from: int, to: int) -> int
+  val kind = displayKind(codes(from))
+  val emoji = (kind & EmojiBit) != 0
+  var width = columnsOfKind(kind)
+  for k in (from + 1)..<to
+    val code = codes(k)
+    val own = displayKind(code)
+    val joined = codes(k - 1) == ZeroWidthJoiner and (own & PictographicBit) != 0
+    if code == VariationSelector16 and emoji
+      if width < 2 then width = 2
+    elif (own & ModifierBit) != 0 and emoji
+      width = 2
+    elif isRegionalIndicator(code) and isRegionalIndicator(codes(k - 1))
+      width = 2
+    elif not joined
+      width += columnsOfKind(own)
+  width

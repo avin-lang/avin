@@ -21,6 +21,9 @@ enum Token
      * reported where it opens; the token stands in for the value so nothing else is reported missing,
      * and a closing bracket due straight after it is taken as read, since the literal swallowed it. */
     Unclosed
+    /** A number literal refused (`1__000`, `0x_ff`), its error reported; the token stands in for the
+     * value, so nothing else is reported missing. */
+    BadNumber
     Symbol
     AddOp
     MultiplyOp
@@ -126,7 +129,7 @@ private operand_token(t: Spanned[Token], text: []const u8) -> bool
         Word ->
             val w = from_utf8_unchecked(text[t.span.start..<t.span.end])
             !is_keyword(w) || w == "self" || w == "super" || w == "true" || w == "false"
-        Number | RealNumber | Quoted | Interpolated | CharQuoted | Unclosed -> true
+        Number | RealNumber | BadNumber | Quoted | Interpolated | CharQuoted | Unclosed -> true
         _ -> false
 
 private layout_token(t: Spanned[Token]) -> bool = t.value == Newline || t.value == Indent || t.value == Dedent
@@ -863,7 +866,12 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
         elif is_digit(c)
             scan_numeric(&s) match
                 Ok(floating) -> out.push(if floating then RealNumber else Number, s.span_from(start))
-                Err(e) -> rep.add(error(where(e), e.to_string()))
+                Err(e) ->
+                    rep.add(number_error(text, e))
+                    // The rest of the literal's letters, digits and separators belong to it, so they
+                    // are not read as a name or another number after it.
+                    s.accept_while(is_ident_cont)
+                    out.push(BadNumber, s.span_from(start))
         elif c == u8('\'')
             // Read within its line, which is where it has to end.
             val eol = line_end_from(text, start, range.end)
@@ -979,6 +987,17 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
     for i in 0..<closed do out.push(Dedent, at)
     Lexed(out, rep, argument_blocks, closing_commas)
 end lex_range
+
+/** The error for a number literal `scan_numeric` refused, at the place it names. A separator out of
+ * place (`1__000`, `1_000_`, `0x_ff`) is refused where the digit after the `_` was wanted, and is
+ * said to belong between two digits. */
+number_error(text: []const u8, e: LitError) -> Diagnostic
+    val at = where(e)
+    if e is BadDigit(_)
+        val on = at.start < text.len && text[at.start] == u8('_')
+        val after = at.start > 0 && text[at.start - 1] == u8('_')
+        if on || after then return error(at, "a `_` goes between two digits")
+    error(at, e.to_string())
 
 // Scans a numeric literal and reports whether it is a real. Integer digits are scanned without a
 // width limit, since a literal's width comes from its context and may exceed 64 bits; only a

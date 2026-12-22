@@ -17633,8 +17633,12 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
     var seen_params: Buf[&Type] = buf()
     for t in params
         seen_params.push(refined_type(c, t))
-    if settled_params && typed.len() == decl.clauses.len() && !clauses_cover(typed, seen_params, coverage_types(c))
-        c.note(unit, decl.name_span, clauses_uncovered(c, decl.name, typed, params, seen_params))
+    var names: Buf[string] = buf()
+    for i in 0..<params.len()
+        names.push(param_name(decl.params[i]))
+    val covering = with_turned_away(c, decl.contract, names, seen_params, typed)
+    if settled_params && typed.len() == decl.clauses.len() && !clauses_cover(covering, seen_params, coverage_types(c))
+        c.note(unit, decl.name_span, clauses_uncovered(c, decl.name, covering, params, seen_params))
     if settled_params && typed.len() == decl.clauses.len() && !pattern_errors
         for u in unreached_clauses(typed, seen_params, coverage_types(c))
             val at = decl.clauses[u.index].span
@@ -17652,6 +17656,116 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
             if b.guard is None then open = false
     val result = c.symbols[id].result.unwrap_or(ErrorType)
     c.bodies[id] = Some(TExpr(decl.span, result, Clauses(matched, typed)))
+
+/** The clauses `typed` of a function, followed by a clause for each set of arguments its preconditions
+ * turn away. The preconditions are checked before the clauses are matched, so an argument one of them
+ * refuses never reaches the clauses, and coverage counts it as taken. A `require` turns arguments away
+ * in a fixed set of forms over a parameter the clauses match, `names[i]` of type `params[i]`:
+ * `p.nonEmpty` or `not p.isEmpty` on a list or another sequence refuses the empty one; a comparison of
+ * an integer, byte or char parameter with a literal, chained or not, refuses the values on its other
+ * side; `and` joins any of these. Every other condition turns nothing away. */
+private with_turned_away(c: *Checker, contract: Buf[ContractClause], names: Buf[string], params: Buf[&Type], typed: Buf[TClause]) -> Buf[TClause]
+    var out: Buf[TClause] = buf()
+    for t in typed
+        out.push(t)
+    for clause in contract
+        if !clause.guarantee then turn_away(c, clause.condition, names, params, out)
+    out
+
+// Adds to `out` a clause for each set of arguments condition `e` refuses, as `with_turned_away` says.
+private turn_away(c: *Checker, e: &Expr, names: Buf[string], params: Buf[&Type], out: Buf[TClause])
+    e.kind match
+        Binary(op, left, right, _) ->
+            if op is And
+                turn_away(c, left, names, params, out)
+                turn_away(c, right, names, params, out)
+        Member(target, name) ->
+            if name == "nonEmpty"
+                if parameter_named(target, names) is Some(i) then refuse_empty(c, e.span, i, params, out)
+        Unary(op, operand) ->
+            if op is Not && operand.kind is Member(target, name)
+                if name == "isEmpty"
+                    if parameter_named(target, names) is Some(i) then refuse_empty(c, e.span, i, params, out)
+        Compare(operands, ops) ->
+            for k in 0..<ops.len()
+                if parameter_named(operands[k], names) is Some(i)
+                    refuse_compared(c, e.span, i, ops[k], operands[k + 1], params, out)
+                elif parameter_named(operands[k + 1], names) is Some(i)
+                    refuse_compared(c, e.span, i, flipped(ops[k]), operands[k], params, out)
+        _ -> ()
+
+/** The index of the parameter among `names` that `e` names alone, if it does. */
+private parameter_named(e: &Expr, names: Buf[string]) -> Option[usize]
+    if e.kind is Name(n)
+        for i in 0..<names.len()
+            if names[i] == n then return Some(i)
+    None
+
+/** The comparison `b op a` says of `a` and `b`, written the other way round: `a flipped(op) b`. */
+private flipped(op: CompareOp) -> CompareOp = op match
+    Less -> Greater
+    LessEqual -> GreaterEqual
+    Greater -> Less
+    GreaterEqual -> LessEqual
+    _ -> op
+
+// Adds the clause that takes the empty value of parameter `i`, a list's `[]` or another sequence's,
+// where its type has one coverage can name.
+private refuse_empty(c: *Checker, at: Span, i: usize, params: Buf[&Type], out: Buf[TClause])
+    val t = zonk(c, params[i])
+    if is_list_type(c, t)
+        if list_variant(c, "Nil") is Some(nil)
+            out.push(refusing(at, i, params, TPattern(at, t, PVariant(nil.index, buf(), None))))
+    elif seq_element(c, t) is Some(_)
+        out.push(refusing(at, i, params, TPattern(at, t, PSequence(0, TExpr(at, Bool, BoolConst(true)), buf(), buf(), false))))
+
+// Adds the clauses that take the values of integer, byte or char parameter `i` that fail `p op value`,
+// where `value` is a literal of the parameter's type.
+private refuse_compared(c: *Checker, at: Span, i: usize, op: CompareOp, value: &Expr, params: Buf[&Type], out: Buf[TClause])
+    val t = zonk(c, params[i])
+    val k = compared_literal(t, value) match
+        Some(x) -> x
+        None -> return
+    val below = TPattern(at, t, PBounds(None, None, Some(TBound(k, op is Greater))))
+    val above = TPattern(at, t, PBounds(None, Some(TBound(k, op is Less)), None))
+    op match
+        Less -> out.push(refusing(at, i, params, above))
+        LessEqual -> out.push(refusing(at, i, params, above))
+        Greater -> out.push(refusing(at, i, params, below))
+        GreaterEqual -> out.push(refusing(at, i, params, below))
+        Equal ->
+            out.push(refusing(at, i, params, TPattern(at, t, PBounds(None, None, Some(TBound(k, false))))))
+            out.push(refusing(at, i, params, TPattern(at, t, PBounds(None, Some(TBound(k, false)), None))))
+        NotEqual -> out.push(refusing(at, i, params, TPattern(at, t, PLiteral(k))))
+        _ -> ()
+
+/** Literal `e` as a constant of type `t`: an integer literal, negated or not, for an integer or a byte,
+ * a char literal for a char; `None` for anything else. */
+private compared_literal(t: &Type, e: &Expr) -> Option[&TExpr]
+    if *t is Int(_) || *t is Byte
+        var negative = false
+        var spelling = ""
+        e.kind match
+            IntLit(s) -> spelling = s
+            Unary(op, operand) ->
+                if op is Negate && operand.kind is IntLit(s)
+                    negative = true
+                    spelling = s
+            _ -> ()
+        if spelling == "" then return None
+        val digits = literal_magnitude(spelling)?
+        return Some(TExpr(e.span, t, IntConst(if negative && digits != "0" then "-" + digits else digits)))
+    if *t is Char && e.kind is CharLit(value) then return Some(TExpr(e.span, t, CharConst(u32(value))))
+    None
+
+/** A clause that takes every argument whose parameter `i` matches `pattern`. */
+private refusing(at: Span, i: usize, params: Buf[&Type], pattern: &TPattern) -> TClause
+    var patterns: Buf[&TPattern] = buf()
+    for j in 0..<params.len()
+        patterns.push(if j == i then pattern else TPattern(at, params[j], PWildcard))
+    var bodies: Buf[TGuarded] = buf()
+    bodies.push(TGuarded(None, TExpr(at, Unit, UnitConst)))
+    TClause(patterns, bodies)
 
 /** What is said of the clauses of `name` that leave arguments out, as a `match` says of its arms: the
  * cases of a lone parameter's data type, union or `bool` that no clause takes, up to four, as

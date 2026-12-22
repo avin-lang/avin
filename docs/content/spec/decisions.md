@@ -11056,10 +11056,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (`library/avin/display_width.avin`): a character is 2 when East Asian Wide or Fullwidth; 0 when a
   nonspacing or enclosing mark, a format character (but the soft hyphen and the marks before a
   number), or a Hangul vowel or final jamo; 0 when a control character; 1 otherwise, Ambiguous and
-  unassigned included. Text is measured by cluster: a character with the zero-width characters after
-  it, a skin tone after an emoji, and, after a pictograph, each pictograph a zero-width joiner joins;
-  a cluster is as wide as its first character, except that a variation selector 16 after an emoji, or
-  a skin tone, makes it 2, and two regional indicators are one flag of 2. The table is generated from
+  unassigned included. Text is measured by cluster, the extended grapheme clusters `string.graphemes`
+  gives (settled on the user's delegation 2026-12-22, branch `repl-graphemes`; before it, a simpler
+  clustering of its own that kept a carriage return and line feed apart); a cluster is as wide as its
+  first character, each character after it adding its own width, except that a variation selector 16
+  after an emoji, or a skin tone, makes it 2, two regional indicators are one flag of 2, and a
+  pictograph a zero-width joiner joins adds nothing. The table is generated from
   the Unicode Character Database 17.0.0 (the version `sysl.unicode` answers with) by
   `scripts/display_width_table.avin` into `library/avin/display_width_table.avin`, about 3 KB of
   base-32 runs decoded on the first character beyond ASCII; ASCII is answered without it. Choices,
@@ -11072,9 +11074,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     variation selector 15 changes nothing, since terminals mostly keep a default-emoji character two
     wide under it. A lone regional indicator is 1, its East Asian width. A zero-width joiner joins only
     a pictograph to a pictograph, as the grapheme rule GB11 does, so `a` + ZWJ + `😀` is 3.
-    Alternative: full extended grapheme clusters from the break tables `avin.regex` carries (exact for
-    Indic conjuncts and prepended marks, but the prelude would carry those tables and the widths come
-    out the same for what a terminal draws).
+    The full extended grapheme clusters, once weighed as an alternative, are what it measures by since
+    2026-12-22 (see `string.graphemes`): one notion of a cluster in the library.
   - **Separate names, `padStartWidth`/`padEndWidth`, beside `padStart`/`padEnd`**, which keep counting
     characters. Alternative: a named parameter (`padEnd(10, byWidth = true)`), rejected as a flag that
     changes what the first argument means; or changing `padEnd` itself, rejected because a sequence's
@@ -19425,6 +19426,63 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
   anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
   mistake).
+- Proposed (branch `repl-graphemes`): **`string.graphemes` and `string.graphemeCount`**, the
+  extended grapheme clusters (UAX #29) as a `Vector[string]`, the shape `chars` has, and their number.
+  They segment by the rules and Unicode 17.0.0 tables `avin.regex` already carries for `\X` and
+  `\b{g}` (its `graphemeEnd`, made public in `avin.regex` for module `avin` to import). WHY: a string
+  had no way to give the one character a reader sees in `"👩🏽‍💻"` (four `char`s). ALTERNATIVES:
+  segment by `displayWidth`'s former clusters (wrong for CRLF, Hangul jamo after a non-jamo, Indic
+  conjuncts); move the break tables into module `avin` (the prelude's own namespace would carry the
+  rules' helpers); an iterator rather than a vector (`chars` is a vector, and the two read alike).
+  Settled on the user's delegation 2026-12-22: **`displayWidth`, `truncateWidth` and the padding by
+  width measure by these same clusters**, one notion of a cluster in the library; each character after
+  a cluster's first adds its own width (a spacing mark, a skin tone after a letter), so widths stay as
+  before and only where a cluster ends moves (`truncateWidth` no longer splits a carriage return from
+  its line feed, a letter from its spacing mark, or a Hangul syllable's jamo). ASCII before ASCII is
+  walked byte by byte, the rest of the text decoded once at its first character beyond ASCII.
+- Proposed (branch `repl-graphemes`): **a number literal with an `_` out of place (`1__000`,
+  `1_000_`, `0x_ff`) is refused as "a `_` goes between two digits"**, at the place the digit after the
+  `_` was wanted, and the literal's remaining letters, digits and separators are part of the one
+  mistake: it stands for a value (a `BadNumber` token, read as an invalid expression), so no
+  "expected an expression" or name error follows it. WHY: "not a digit" pointed at a newline or a
+  second `_` without saying what was wrong. ALTERNATIVES: change the shared literal reader's message
+  (it belongs to the `parsing` package, whose other grammars have other rules).
+- Proposed (branch `repl-graphemes`): **a REPL input whose words hold a mistake no later line can
+  mend is complete at once and gets its error**: a refused number, an escape that is none, a string
+  or character literal left open on its line, a character outside any name, even with a bracket
+  open. A bracket left open, a text block not yet closed, an interpolation's hole running on over
+  lines and a line indented short of its block still wait for more. WHY: `1_000_` opened a
+  continuation that swallowed the lines after it and numbered their errors inside the merged block.
+- Proposed (branch `repl-graphemes`): **in the REPL, a line ending with `=` or `->` outside every
+  bracket with a line indented under it opens a block that only an empty line ends**, as `if`'s
+  does, whatever the block's first line declares (`val q =` then `val base = 21`, `base * 2`). A
+  comparison ending a line (`==`, `!=`, `<=`, `>=`) opens none, and a lambda's block inside brackets
+  still ends with its closing bracket. One indented line under `=` is a block too, ended by an empty
+  line. WHY: the block ended after its first declaration (`q: unit = ()`), and its next line ran
+  alone. ALTERNATIVES: end the block at the first line back at the margin (a REPL cannot know a line
+  is the last until the next arrives; the empty line is the rule every other block keeps).
+- Proposed (branch `repl-graphemes`): **`avin repl` started in a program whose own files do not
+  check refuses to start, with their errors said once**, as it already did for files not where their
+  headers say (Settled above, branch `repl-diag`). WHY: every input re-reported the same errors about
+  files the session never entered. ALTERNATIVES: start and report them once, then fail each input
+  quietly (an input would fail with no error shown).
+- Settled on the user's delegation 2026-12-21 (branch `coverage-preconditions`;
+  [types, patterns and coverage](/spec/contracts/#types-patterns-and-coverage)): **the coverage of a
+  function's clauses counts the arguments a simple precondition refuses as taken.** Preconditions are
+  checked before the clauses are matched, so `maxOf([])` under `require xs.nonEmpty` never reaches
+  them, and `maxOf([x])` plus `maxOf(h :: t)` are complete. The forms read are fixed and decidable:
+  `p.nonEmpty` and `not p.isEmpty` on a `List` or another sequence (the empty one); a comparison of an
+  integer, `byte` or `char` parameter with a literal, chained or not, either side (the values on the
+  other side); `and` of those; several `require` lines. Anything else (calls, `or`, `not` around a
+  form, named constants, expressions of the parameter, relations between parameters, `ensure`) adds
+  nothing. Reachability of clauses and a `match` in a body are unchanged. The formatter keeps such
+  clauses against their signature as it does without a contract. WHY: the course book's `maxOf`
+  states its precondition, and demanding a clause the precondition makes unreachable asks the reader
+  to write dead code. ALTERNATIVES: a library `NonEmptyList` (the reader writes around the problem);
+  an explicit `unreachable` clause body (a dummy clause in a teaching book); reading any boolean
+  condition (undecidable, and coverage would depend on how a condition is phrased beyond a short
+  list). Review with the user: it changes what coverage means, from the parameter types alone to the
+  types narrowed by the contract.
 
 ## Open
 
