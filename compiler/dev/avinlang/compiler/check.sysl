@@ -30233,6 +30233,16 @@ private writes_name(written: string, name: string) -> bool = written == name || 
 
 private is_name_start(b: u8) -> bool = u8('a') <= b <= u8('z') || u8('A') <= b <= u8('Z') || b == u8('_') || b >= 128u8
 
+// Where the dotted path ending with the name at `start` begins, `Pair` in `Pair.Neither`; `start`
+// itself where what stands before the name is no path of names.
+private path_start(src: Source, start: usize) -> usize
+    var at = start
+    while at >= 2 && src.bytes[at - 1] == u8('.') && is_word_byte(src.bytes[at - 2])
+        at -= 1
+        while at > 0 && is_word_byte(src.bytes[at - 1])
+            at -= 1
+    if at > 0 && src.bytes[at - 1] == u8('.') then start else at
+
 // The error for type parameters a call leaves unsettled, `unsettled` already in backquotes, with
 // an example writing `spelled` on the call as the program wrote it: its receiver kept, and its own
 // arguments after the brackets. A call whose text is no plain `receiver.name(arguments)` is shown as
@@ -30242,15 +30252,28 @@ private cannot_infer_message(c: *Checker, unit: usize, at: Span, name_span: Span
     for i in 0..<unsettled.len()
         if i > 0 then named = named + (if i + 1 == unsettled.len() then " and " else ", ")
         named = named + unsettled[i]
-    val subject = if called then s"this call to `$name`" else s"this `$name`"
     val src = c.units[unit].src
-    var callee = name
     // A call the compiler made up has spans of another file, so only the call's own are read.
-    val own = at.end <= src.bytes.len && name_span.start <= name_span.end && name_span.end <= src.bytes.len && from_utf8_unchecked(src.text(name_span)) == name
-    if !own then return s"cannot infer $named for $subject; write the type${if unsettled.len() > 1 then "s" else ""}, as in `$name[$spelled]${if called then "(arguments)" else ""}`"
-    if at.start <= name_span.start && name_span.end <= at.end
-        val before = from_utf8_unchecked(src.text(Span(at.start, name_span.start)))
-        if before == "" || before.ends_with(".") && !before.contains("\n") && !before.contains(" ") then callee = before + name
+    val inside = at.end <= src.bytes.len && name_span.start < name_span.end && name_span.end <= src.bytes.len
+    var written_callee = if inside then from_utf8_unchecked(src.text(name_span)) else ""
+    // `Pair.Neither[int]`: the type arguments written so far are no part of the callee.
+    if written_callee.ends_with("]")
+        if written_callee.index_of("[") is Some(open) then written_callee = written_callee[0..<open]
+    val name_end = name_span.start + written_callee.bytes.len
+    val last_part = written_callee.last_index_of(".") match
+        Some(dot) -> written_callee[dot + 1..]
+        None -> written_callee
+    // A type called for its `apply` or constructor is named as the program names it, which may be by
+    // the name it was imported under.
+    val as_type = (name == "apply" || is_capitalized(name)) && is_type_name(last_part)
+    val shown = if as_type then last_part else name
+    val subject = if called then s"this call to `$shown`" else s"this `$shown`"
+    var callee = shown
+    val own = as_type || writes_name(written_callee, name)
+    if !own then return s"cannot infer $named for $subject; write the type${if unsettled.len() > 1 then "s" else ""}, as in `$shown[$spelled]${if called then "(arguments)" else ""}`"
+    val callee_start = if at.start < name_span.start then at.start else path_start(src, name_span.start)
+    val whole = from_utf8_unchecked(src.text(Span(callee_start, name_end)))
+    if writes_name(whole, shown) && !whole.contains("\n") && !whole.contains(" ") then callee = whole
     var arguments = ""
     if called
         arguments = "(arguments)"
