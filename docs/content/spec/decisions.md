@@ -11056,10 +11056,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (`library/avin/display_width.avin`): a character is 2 when East Asian Wide or Fullwidth; 0 when a
   nonspacing or enclosing mark, a format character (but the soft hyphen and the marks before a
   number), or a Hangul vowel or final jamo; 0 when a control character; 1 otherwise, Ambiguous and
-  unassigned included. Text is measured by cluster: a character with the zero-width characters after
-  it, a skin tone after an emoji, and, after a pictograph, each pictograph a zero-width joiner joins;
-  a cluster is as wide as its first character, except that a variation selector 16 after an emoji, or
-  a skin tone, makes it 2, and two regional indicators are one flag of 2. The table is generated from
+  unassigned included. Text is measured by cluster, the extended grapheme clusters `string.graphemes`
+  gives (settled on the user's delegation 2026-12-22, branch `repl-graphemes`; before it, a simpler
+  clustering of its own that kept a carriage return and line feed apart); a cluster is as wide as its
+  first character, each character after it adding its own width, except that a variation selector 16
+  after an emoji, or a skin tone, makes it 2, two regional indicators are one flag of 2, and a
+  pictograph a zero-width joiner joins adds nothing. The table is generated from
   the Unicode Character Database 17.0.0 (the version `sysl.unicode` answers with) by
   `scripts/display_width_table.avin` into `library/avin/display_width_table.avin`, about 3 KB of
   base-32 runs decoded on the first character beyond ASCII; ASCII is answered without it. Choices,
@@ -11072,9 +11074,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     variation selector 15 changes nothing, since terminals mostly keep a default-emoji character two
     wide under it. A lone regional indicator is 1, its East Asian width. A zero-width joiner joins only
     a pictograph to a pictograph, as the grapheme rule GB11 does, so `a` + ZWJ + `😀` is 3.
-    Alternative: full extended grapheme clusters from the break tables `avin.regex` carries (exact for
-    Indic conjuncts and prepended marks, but the prelude would carry those tables and the widths come
-    out the same for what a terminal draws).
+    The full extended grapheme clusters, once weighed as an alternative, are what it measures by since
+    2026-12-22 (see `string.graphemes`): one notion of a cluster in the library.
   - **Separate names, `padStartWidth`/`padEndWidth`, beside `padStart`/`padEnd`**, which keep counting
     characters. Alternative: a named parameter (`padEnd(10, byWidth = true)`), rejected as a flag that
     changes what the first argument means; or changing `padEnd` itself, rejected because a sequence's
@@ -19428,15 +19429,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed (branch `repl-graphemes`): **`string.graphemes` and `string.graphemeCount`**, the
   extended grapheme clusters (UAX #29) as a `Vector[string]`, the shape `chars` has, and their number.
   They segment by the rules and Unicode 17.0.0 tables `avin.regex` already carries for `\X` and
-  `\b{g}` (its `graphemeEnd`, made public in `avin.regex` for module `avin` to import), not by the
-  clusters `displayWidth` measures: those are a terminal's approximation, which keeps a carriage
-  return and line feed apart and knows nothing of prepended or spacing marks, so `"a\r\nb"` would be
-  three clusters by one and four by the other. WHY: a string had no way to give the one character a
-  reader sees in `"👩🏽‍💻"` (four `char`s). ALTERNATIVES: segment by `displayWidth`'s clusters (wrong
-  for CRLF, Hangul jamo after a non-jamo, Indic conjuncts); move the break tables into module `avin`
-  (the prelude's own namespace would carry the rules' helpers); an iterator rather than a vector
-  (`chars` is a vector, and the two read alike). `displayWidth` keeps its own clusters (Settled
-  above). Review with the user: whether `displayWidth` should move to the same segmentation.
+  `\b{g}` (its `graphemeEnd`, made public in `avin.regex` for module `avin` to import). WHY: a string
+  had no way to give the one character a reader sees in `"👩🏽‍💻"` (four `char`s). ALTERNATIVES:
+  segment by `displayWidth`'s former clusters (wrong for CRLF, Hangul jamo after a non-jamo, Indic
+  conjuncts); move the break tables into module `avin` (the prelude's own namespace would carry the
+  rules' helpers); an iterator rather than a vector (`chars` is a vector, and the two read alike).
+  Settled on the user's delegation 2026-12-22: **`displayWidth`, `truncateWidth` and the padding by
+  width measure by these same clusters**, one notion of a cluster in the library; each character after
+  a cluster's first adds its own width (a spacing mark, a skin tone after a letter), so widths stay as
+  before and only where a cluster ends moves (`truncateWidth` no longer splits a carriage return from
+  its line feed, a letter from its spacing mark, or a Hangul syllable's jamo). ASCII before ASCII is
+  walked byte by byte, the rest of the text decoded once at its first character beyond ASCII.
 - Proposed (branch `repl-graphemes`): **a number literal with an `_` out of place (`1__000`,
   `1_000_`, `0x_ff`) is refused as "a `_` goes between two digits"**, at the place the digit after the
   `_` was wanted, and the literal's remaining letters, digits and separators are part of the one

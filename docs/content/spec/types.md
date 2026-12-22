@@ -901,12 +901,14 @@ ideograph takes two columns and a combining accent none. A character on its own 
   where one moves the cursor is the terminal's business, not a width;
 - 1 otherwise, the East Asian Ambiguous characters and unassigned code points included.
 
-A string is measured cluster by cluster, as a modern terminal draws it. A cluster is a character with
-the zero-width characters after it, a skin-tone modifier after an emoji, and, when it is a
-pictograph, each pictograph a zero-width joiner joins to it. A cluster is as wide as its first
-character, except that a variation selector 16 after an emoji makes it 2 (`❤️`, the keycap `1️⃣`), a
-skin tone makes an emoji 2, and two regional indicators are one flag of 2. A control character is a
-cluster of its own. The table is the Unicode Character Database's, version 17.0.0.
+A string is measured cluster by cluster, as a modern terminal draws it, by the extended grapheme
+clusters `graphemes` gives ([Grapheme clusters](#grapheme-clusters)). A cluster is as wide as its
+first character, each character after it adding its own width, except that a variation selector 16
+after an emoji makes it 2 (`❤️`, the keycap `1️⃣`), a skin tone makes an emoji 2, two regional
+indicators are one flag of 2, and a pictograph a zero-width joiner joins adds nothing. A control
+character is a cluster of its own, but for a carriage return and the line feed after it, which are
+one. `truncateWidth` never cuts a cluster. The table is the Unicode Character Database's, version
+17.0.0.
 
 ```text
 "hello".displayWidth          // 5
