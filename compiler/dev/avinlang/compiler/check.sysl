@@ -31153,9 +31153,10 @@ private check_arguments(c: *Checker, args: Buf[Argument], wanted: Buf[Option[&Ty
 // The tier of `check_arguments` a call's argument `value` is checked in: values built around literals
 // take what the plain arguments decide; expressions of literals alone, integer or decimal, take that
 // too, or what the built values decide. A shared variant name goes with the literals, after what
-// decides its type. Lambdas and `match` functions are last.
+// decides its type, and so does an empty collection literal, or one holding an empty one. Lambdas and
+// `match` functions are last.
 private argument_rank(c: *Checker, value: &Expr) -> i32 =
-    if takes_parameter_type(value) then 3 elif number_expression(value) || shared_variant_owners(c, value).len() > 0 then 2 elif holds_literal(value) || holds_decimal(value) then 1 else 0
+    if takes_parameter_type(value) then 3 elif empty_literal(value) || number_expression(value) || shared_variant_owners(c, value).len() > 0 then 2 elif holds_literal(value) || holds_decimal(value) then 1 else 0
 
 // Whether `value` goes first in its tier, as one built around a decimal literal or one of literals
 // alone with a decimal among them.
@@ -31209,7 +31210,7 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                 if early[i] is Some(_) then continue
                 if i < checked.len() && checked[i] is Some(_) then continue
                 if argument_rank(c, args[i].value) != pass then continue
-                if (pass == 0 && holds_collection_literal(args[i].value)) != later then continue
+                if ((pass == 0 && holds_collection_literal(args[i].value)) || empty_literal(args[i].value)) != later then continue
                 early[i] = Some(call_argument(c, args[i], if i < wanted.len() then wanted[i] else None, open, place_of(places, i)))
         // Then the lambdas whose results belong to this tier, each once its parameter types are known.
         var progress = true
@@ -31961,6 +31962,39 @@ private partial_match(c: *Checker, e: &Expr, arms: Buf[Arm], from: &Type, to: &T
 // where it is decided for good, so `Some(dog)` after a `cat` is an `Option[Dog]`, which widens the
 // type argument, rather than an `Option[Cat]` it cannot be.
 private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *Buf[usize], place: string) -> &TExpr
+    if !empty_literal(arg.value) then return checked_argument(c, arg, param, open, place)
+    val unit = unit_of(c)
+    val first_unknown = c.unknowns.len()
+    val reports = c.units[unit].report.len()
+    val before: &Type = param match
+        Some(p) -> zonk(c, strict(p))
+        None -> ErrorType
+    val typed = checked_argument(c, arg, param, open, place)
+    if param is Some(p)
+        if *strict(p) is Var(i)
+            conclude_empty_literal(c, i, before, first_unknown, c.units[unit].report.len() > reports)
+    typed
+
+/** After an empty collection literal is checked for the type argument `i`, which the other arguments
+ * had decided as `before`: where it was `refused` there, or shares only `Any` with `before` while
+ * nothing settles its element types (the unknowns from `first_unknown` on), the one error is that,
+ * reported here in the second case. The type argument is then the error type, and so are the
+ * elements, so that neither they nor what the call yields report anything more. */
+private conclude_empty_literal(c: *Checker, i: usize, before: &Type, first_unknown: usize, refused: bool)
+    if *before is Var(_) || *before is AnyType || *before is ErrorType then return
+    if !refused && !(*zonk(c, Var(i)) is AnyType) then return
+    var unsettled = refused
+    for k in first_unknown..<c.unknowns.len()
+        val u = c.unknowns[k]
+        if u.covariant then continue
+        if *zonk(c, Var(u.var_id)) is Var(v)
+            if !refused then c.note(u.unit, u.at, u.message)
+            c.vars[v] = Some(ErrorType)
+            unsettled = true
+    if unsettled then settle(c, i, ErrorType)
+
+/** `call_argument`, but for what an empty collection literal leaves unsettled. */
+private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *Buf[usize], place: string) -> &TExpr
     val unit = unit_of(c)
     var wanted: Option[&Type] = None
     if param is Some(p)
@@ -32013,10 +32047,8 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
                         c.bodies[id] = Some(TExpr(body.span, raw, NoneAs(body)))
                         c.symbols[id].result = Some(raw)
                         return TExpr(delayed.span, ByName(raw), delayed.kind)
-                val decided = zonk(c, raw)
                 if !(*yields is Nothing) && !constrain(c, raw, yields, open, true)
                     c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place))
-                report_undecided_literal(c, arg.value, raw, decided, yields)
             return delayed
     // A `match` function so passed where a `PartialFunction` is expected makes its two lambdas as
     // `@sendable` functions, checked where they are made as a lambda passed there is.
@@ -32045,10 +32077,7 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
             val taken = TExpr(value.span, option_of(c, element), NoneAs(value))
             if !constrain(c, p, taken.ty, open, true) then c.note(unit, arg.value.span, mismatch_for(c, zonk(c, p), value.ty, place))
             return taken
-        val before = zonk(c, p)
-        val agrees = *value.ty is Nothing || constrain(c, p, value.ty, open, true)
-        report_undecided_literal(c, arg.value, p, before, value.ty)
-        if !agrees
+        if !(*value.ty is Nothing) && !constrain(c, p, value.ty, open, true)
             // A literal a decided number type cannot take is reported as it is where that type is
             // written, since it is read at that type and no union is what was meant.
             val decided = zonk(c, p)
@@ -32066,25 +32095,6 @@ private expected_argument(c: *Checker, value: &Expr, p: &Type, open: *Buf[usize]
     val tier = if takes_parameter_type(value) then lambda_tier(value) else 3
     val literals = (!is_literal(value) && (holds_literal(value) || holds_decimal(value))) || tier == 1 || tier == 2 || asks_other_collection(c, value, p)
     loosen_for(c, p, open, true, literals)
-
-/** Reports an empty collection literal given for the type argument `p` whose element types nothing
- * settles, where it shares only `Any` with `before`, what the other arguments had decided. The type
- * argument is then the error type, so that what the call yields reports nothing more. */
-private report_undecided_literal(c: *Checker, value: &Expr, p: &Type, before: &Type, found: &Type)
-    if !empty_literal(value) || *before is Var(_) || *before is AnyType || !(*zonk(c, p) is AnyType) then return
-    val i = *p match
-        Var(i) -> i
-        _ -> return
-    var reported = false
-    for k in 0..<c.unknowns.len()
-        val u = c.unknowns[k]
-        if u.covariant then continue
-        if *zonk(c, Var(u.var_id)) is Var(v)
-            if occurrence(c, found, v, true) == 0 then continue
-            c.note(u.unit, u.at, u.message)
-            c.vars[v] = Some(ErrorType)
-            reported = true
-    if reported then settle(c, i, ErrorType)
 
 // Where two arguments give one type argument types that agree on none, the union to write as the
 // type argument where both are wanted, since inference never forms one.

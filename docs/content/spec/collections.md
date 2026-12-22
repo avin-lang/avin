@@ -546,12 +546,12 @@ the last pair for a key winning, and `m -- keys` takes any collection of keys. `
 the same index, and `m.keySet` is the set of the keys; `keysIterator()` and `valuesIterator()` visit
 them lazily instead. `m.filter(p)` keeps the entries that pass, as a map of the same kind, whether `p`
 takes the key and the value, `m.filter((k, v) -> v > 0)`, or the entry as one pair,
-`m.filter(_.1 > 0)`; a mutable map's `filter` does too. `m.filterKeys(p)` keeps the entries whose key passes, `m.transform((k, v) -> w)`
-binds each key to a value made from both, and `m.updatedWith(k, f)` calls `f` with `m.get(k)` and
+`m.filter(_.1 > 0)`; a mutable map's `filter` does too. `m.filterKeys(p)` keeps the entries whose key
+passes, `m.transform((k, v) -> w)` binds each key to a value made from both, and `m.updatedWith(k, f)` calls `f` with `m.get(k)` and
 binds `k` to the `Some` it answers or leaves it unbound for `None`, so it adds, replaces or removes.
 
-`m.withDefault(f)` and `m.withDefaultValue(v)` see an immutable map of any kind with a default for the keys it
-does not hold: `apply` of an absent key answers `f(key)` (or `v`) where the map's own `apply` traps,
+`m.withDefault(f)` and `m.withDefaultValue(v)` see an immutable map of any kind with a default for
+the keys it does not hold: `apply` of an absent key answers `f(key)` (or `v`) where the map's own `apply` traps,
 and the default is never stored. Everything else sees only the real entries: `get` answers `None`,
 `contains` `false`, `getOrElse` its own default, and `size`, iteration, `keys` and `keySet` are
 those of the wrapped map. `updated`, `removed`, `++`, `--`, `updatedWith` and `filter` answer a map
@@ -1085,8 +1085,8 @@ type's values; `v ++ ["a"]` is still an error. The collection is decided the sam
 elements are: with `s: List[string]`, `same(s, ["a"])`, `same(["a"], s)` and `same(s, [])` give
 `same[T](a: T, b: T)` a `List[string]`, and so does `if c then s else ["a"]`; `assertEq(t, {})` with
 `t: TreeSet[int]` compares two `TreeSet[int]`s, and `x.getOrElse({})` with
-`x: Option[TreeSet[int]]` is a `TreeSet[int]`. The elements still join, so a literal of cats beside a `List[Dog]` makes a `List[Animal]`. The literal may stand
-anywhere inside the value: with `held: Option[List[string]]`, `same(held, Some(["b"]))` and
+`x: Option[TreeSet[int]]` is a `TreeSet[int]`. The elements still join, so a literal of cats beside a
+`List[Dog]` makes a `List[Animal]`. The literal may stand anywhere inside the value: with `held: Option[List[string]]`, `same(held, Some(["b"]))` and
 `same(Some(["b"]), held)` build a `List` inside the `Some`, as a literal in a tuple, a data
 constructor's or a generic function's argument does, however deep. It may be a branch of an `if`
 or a block's value there, an arm of a `match`, or the body of one clause of a function whose result
