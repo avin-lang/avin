@@ -19529,14 +19529,36 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   answer. ALTERNATIVES: treat every collection literal as one holding a number (tried: it reordered
   `same([total], [0.5])`, broke `same([(d, x)], [(c, x), (Puppy("p"), x)])` through the element
   join under a partly decided type, and changed overload messages); give the literal the decided
-  type outright (no element widening: `same(dogs, [cat])` would stop joining to `Animal`). Not
-  covered: a literal inside a call, `same(held, Some(["b"]))`; nor the arms of a `match`, where a non-empty literal arm is checked in its
-  turn with ints as with strings.
+  type outright (no element widening: `same(dogs, [cat])` would stop joining to `Animal`).
+- Proposed (branch `literal-followups`; [literals](/spec/collections/#literals)): **the same rule
+  reaches a literal wherever it stands in the value, and every form whose parts must agree checks a
+  literal part after the others**: (1) a call, tuple, block, `if` or `match` holding a collection
+  literal, passed where the type decided names a collection other than a literal's default anywhere
+  inside it (`Option[List[string]]`), is checked after the plain arguments and against the shape
+  decided, so `same(held, Some(["b"]))`, `same(Some(["b"]), held)`, `Ok`/`Err`, a data constructor, a
+  generic function's result and a nest two deep build the `List`; (2) a `match` arm, and with no
+  result declared a clause's body, that is or holds a collection literal is checked after the
+  other arms, against their join, with the names its pattern and guard bound brought back into
+  scope (an arm whose pattern refines is checked in its turn); an `if` checks such a branch after
+  the other, a block's value included; (3) where the element type decided is only partly known,
+  `List[(?, long)]`, the elements join as they do with none known, each checked against a fresh
+  copy of the known part, and the join must then fit it: `[(c, x), (Puppy("p"), x)]` beside a
+  `List[(Dog, long)]` is a `List[(Animal, long)]`, `(cat, "x")` is reported as missing
+  `(_, long)`. A `List` literal under an open or partly open element type now joins its elements
+  first and builds the `::` chain of them, as the builder of any other collection does. WHY: the
+  chapter says the expected type decides the collection, and where the literal stood (an argument
+  of `Some`, an arm before or after) changed the answer, and a list literal's elements failed to
+  join where a vector's joined. ALTERNATIVES: re-check a literal arm after a failed join (checks an
+  expression twice); a syntactic rule naming only `Some`/`Ok`/`Err` (user generic functions and
+  data constructors would still differ); treat every call as one holding a literal (reorders calls
+  whose type the decided one does not touch). `try`/`catch` has no counterpart in Avin, so there is
+  no such form to cover.
 - Settled on the user's delegation 2026-12-21 (branch `list-literal-fixes`;
   [type names in patterns](/spec/operators-and-control-flow/#type-names-in-patterns)): **a type's name with type arguments and no parentheses as a
   pattern, `a is List[int]`, is refused with the spelling to write, `_: List[int]`**, rather than
   first being told to drop the arguments and then, for `a is List`, to write them. A variant's name
-  with them (`Some[int]`, `Leaf[int]`) keeps the message to leave them out. A bare `List[int]`
+  with them (`Some[int]`, `Leaf[int]`) keeps the message to leave them out. A name written through its
+  module, `shapes.Box[int]`, is judged the same way (branch `literal-followups`). A bare `List[int]`
   after `is` stays refused: one spelling for a type pattern. ALTERNATIVES: accept `is List[int]` as
   a type pattern (two spellings for one thing).
 - Proposed (branch `list-literal-fixes`): **`x :: xs` with `xs` a value of type `Vector` says why
