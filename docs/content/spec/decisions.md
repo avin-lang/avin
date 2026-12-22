@@ -19645,8 +19645,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the general mismatch.
 - Proposed (branch `repl-graphemes`): **`string.graphemes` and `string.graphemeCount`**, the
   extended grapheme clusters (UAX #29) as a `Vector[string]`, the shape `chars` has, and their number.
-  They segment by the rules and Unicode 17.0.0 tables `avin.regex` already carries for `\X` and
-  `\b{g}` (its `graphemeEnd`, made public in `avin.regex` for module `avin` to import). WHY: a string
+  They segment by the rules and Unicode 17.0.0 table a regular expression's `\X` and `\b{g}` use
+  (`graphemeEnd` of `avin.unicode`, which module `avin` and `avin.regex` both import). WHY: a string
   had no way to give the one character a reader sees in `"👩🏽‍💻"` (four `char`s). ALTERNATIVES:
   segment by `displayWidth`'s former clusters (wrong for CRLF, Hangul jamo after a non-jamo, Indic
   conjuncts); move the break tables into module `avin` (the prelude's own namespace would carry the
@@ -19657,6 +19657,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   before and only where a cluster ends moves (`truncateWidth` no longer splits a carriage return from
   its line feed, a letter from its spacing mark, or a Hangul syllable's jamo). ASCII before ASCII is
   walked byte by byte, the rest of the text decoded once at its first character beyond ASCII.
+- Proposed (branch `grapheme-weight`): **the grapheme cluster rules and their table are a module of
+  their own, [`avin.unicode`](/spec/system-library/#avinunicode)**, which module `avin` and
+  `avin.regex` import. WHY: with them in `avin.regex`, every program loaded the whole of it. It has a
+  public name, since a declaration one library module shares with another is public. ALTERNATIVES: a
+  module under `avin.regex` (part of a module the program does not use); module `avin` itself (its
+  names are every program's).
+- Proposed (branch `grapheme-weight`): **a constant is written into a program only where its code
+  reaches it**: a string or an object made at compile time for a module-level `val` that nothing reads
+  is left out of the program's text, so a table in a module costs a program that does not use it
+  nothing. ALTERNATIVE: leave it to the optimizer, which has to be handed the text first.
 - Proposed (branch `repl-graphemes`): **a number literal with an `_` out of place (`1__000`,
   `1_000_`, `0x_ff`) is refused as "a `_` goes between two digits"**, at the place the digit after the
   `_` was wanted, and the literal's remaining letters, digits and separators are part of the one

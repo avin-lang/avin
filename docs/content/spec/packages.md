@@ -974,7 +974,7 @@ error: the standard library has no module `avin.regx`; the modules under
        `avin.package`, `avin.process`, `avin.random`, `avin.reactive`,
        `avin.regex`, `avin.resilience`, `avin.resources`, `avin.signal`,
        `avin.sqlite`, `avin.target`, `avin.testing`, `avin.threads`,
-       `avin.time`, `avin.toml`, `avin.uuid`
+       `avin.time`, `avin.toml`, `avin.unicode`, `avin.uuid`
  --> app/main.avin:1:8
 ```
 
