@@ -176,10 +176,16 @@ private openConnection(to: Address) -> Result[Socket, SyslError]
 @sysl("sysl.net.socket")
 private openListenSocket(to: Address) -> Result[ListenSocket, SyslError]
 
-// Every address `host` and `port` resolve to, in the order the platform prefers them; a lookup
-// waiting longer than `limitMs` milliseconds, where that is positive, fails as `TimedOut`.
+// What `operation` on `subject` fails with where `port` is not a port, one outside 0 to 65535, or
+// `None` where it is one.
+private notPort(port: int, operation: string, subject: string) -> Option[IoError]
+  if 0 <= port <= 65535 then return None
+  Some(IoError(io.Other(s"port $port is outside 0 to 65535"), operation, subject))
+
+// Every address `host` and `port`, from 0 to 65535, resolve to, in the order the platform prefers
+// them; a lookup waiting longer than `limitMs` milliseconds, where that is positive, fails as
+// `TimedOut`.
 private addressesOf(host: string, port: int, limitMs: int) -> Result[Vector[Address], IoError]
-  if port < 0 or port > 65535 then fail(s"port $port is outside 0 to 65535")
   afterWait(resolveRaw(host, port, limitMs)) match
     Ok(found) if found.nonEmpty -> Ok(found)
     Err(e) if netFailure(e) is TimedOut -> Err(IoError(io.TimedOut, "resolve", host))
@@ -524,11 +530,12 @@ private millisLeft(timeout: Duration, start: Duration) -> int
 
 object TcpStream
   // A connection to the first of the host's addresses that answers. Where none does, the error is
-  // the last address's; a host that resolves to nothing is `Other`. The lookup and the connecting,
-  // to every address tried, must be done within `timeout`, else the connection fails with
-  // `TimedOut`; zero, the default, leaves the waits to the system's own limits, and a negative
-  // timeout traps. The socket is given `options` before it connects, so its buffer sizes hold from
-  // the first byte; options no socket can be given trap before anything is looked up.
+  // the last address's; a host that resolves to nothing is `HostNotFound`, and a port outside 0 to
+  // 65535 is `Other`. The lookup and the connecting, to every address tried, must be done within
+  // `timeout`, else the connection fails with `TimedOut`; zero, the default, leaves the waits to the
+  // system's own limits, and a negative timeout traps. The socket is given `options` before it
+  // connects, so its buffer sizes hold from the first byte; options no socket can be given trap
+  // before anything is looked up.
   connect(
       host: string,
       port: int,
@@ -539,6 +546,7 @@ object TcpStream
     checkTcpOptions(options)
     val start = monotonic()
     val peer = s"$host:$port"
+    if notPort(port, "connect to", peer) is Some(e) then return Err(e)
     val looking = millisLeft(timeout, start)
     if looking < 0 then return Err(IoError(io.TimedOut, "resolve", host))
     val addresses = addressesOf(host, port, looking)?
@@ -651,8 +659,9 @@ class TcpListener private (
 
 object TcpListener
   // Listens on the first of the host's addresses, `127.0.0.1` for this machine alone and `0.0.0.0`
-  // for every address it answers on; port `0` lets the platform choose, and `port()` says which.
-  // The listener is given `options` before it binds; options no listener can be given trap before
+  // for every address it answers on; port `0` lets the platform choose, and `port()` says which. A
+  // port outside 0 to 65535 is an `Err` of kind `Other`, as a port that is taken is an `Err`. The
+  // listener is given `options` before it binds; options no listener can be given trap before
   // anything is looked up.
   bind(
       host: string,
@@ -660,8 +669,9 @@ object TcpListener
       options: ListenOptions = ListenOptions(),
   ) -> Result[TcpListener, IoError]
     checkListenOptions(options)
-    val addresses = addressesOf(host, port, 0)?
     val here = s"$host:$port"
+    if notPort(port, "listen on", here) is Some(e) then return Err(e)
+    val addresses = addressesOf(host, port, 0)?
     val a = addresses(0)
     val c = openListenSocket(a).mapErr(failed("listen on", here))?
     listening(c, a, options) match

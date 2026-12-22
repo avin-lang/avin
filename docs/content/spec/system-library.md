@@ -4293,9 +4293,12 @@ A connection and a listener are closed by `close()`; one the program forgets is 
 collector finds it unreachable, so a lost one leaks nothing for long, but only `close()` says when.
 A read, write or `accept` after `close()` answers `Other`, saying it is closed. `IoError` gains the
 variants a connection meets: `ConnectionRefused`, `ConnectionReset` (a reset, or a write to a
-connection the other end has closed) and `TimedOut`. A host that resolves to no address is `Other`,
-and a port outside 0 to 65535 or a read of fewer than one byte traps at the call. Bytes a `readLine`
-reads beyond its line are kept, and the next read of any kind takes them first. A timeout is kept in
+connection the other end has closed) and `TimedOut`. A host that resolves to no address is
+`HostNotFound`. **A port outside 0 to 65535 is an `Err`**, like a port that is taken, since a port
+usually comes from a command line or a settings file: every call that takes a port and answers a
+`Result`, TCP's, UDP's, TLS's and `http.serve` alike, answers the kind `Other` and looks nothing up:
+`cannot listen on 127.0.0.1:99999: port 99999 is outside 0 to 65535`. A read of fewer than one byte
+traps at the call. Bytes a `readLine` reads beyond its line are kept, and the next read of any kind takes them first. A timeout is kept in
 whole milliseconds, a part of one counting as one, and the longest duration is a limit that never
 runs out.
 
