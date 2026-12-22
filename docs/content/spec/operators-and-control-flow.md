@@ -543,10 +543,11 @@ on one line, to the operand right before it, so `names` is `people.filter(…).m
   `or`, `mod`, `rem`, `div`, `then`, `else`, `elif` or a comparison, or that follows a line ending
   with a binary operator, continues the line before it everywhere, the test of an `if`, `elif` or
   `while` included, since nothing else can begin with those words and operators. A comparison
-  written right before `(` or `[` is the name of a method being declared (`<(o: Money) -> bool`),
-  so a line that starts so is a line of its own; written `< (b)`, with a space, it continues the line
-  above. Such a line opens
-  no block, so the body below may stand to the left of it; and a line that starts with `then`
+  or `mod`, `rem` or `div` written right before `(` or `[` is the name of a method being declared
+  (`<(o: Money) -> bool`), so a line that starts so is a line of its own; written `< (b)`, with a
+  space, it continues the line above. The line under a `match` or a `select` is its first arm
+  (`< 5 -> …`, `else …`) and continues nothing. A line that continues the one above
+  opens no block, so the body below may stand to the left of it; and a line that starts with `then`
   continues the test before it at the test's own depth as well, as one that starts with `else` does:
 
 ```text

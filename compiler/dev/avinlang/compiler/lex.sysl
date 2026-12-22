@@ -158,21 +158,36 @@ private continues_as_operator(word: string) -> bool =
 
 // Whether the line the scanner is at starts with what can only go on with an expression: one of the
 // word operators, `then`, `else` or `elif`, or a comparison operator; only `then` where `then_only`.
-// A comparison written right before `(` or `[` names a method being declared (`<(o: A) -> bool`)
-// and starts a line of its own. The scanner stays where it is.
+// A comparison, `mod`, `rem` or `div` written right before `(` or `[` names a method being declared
+// (`<(o: A) -> bool`, `mod(n: int) -> int`) and starts a line of its own. The scanner stays where it
+// is.
 private starts_continued(s: *Scanner, text: []const u8, then_only: bool) -> bool
     val from = s.mark()
     var result = false
     if at_name_start(s)
         read_name(s)
         val word = from_utf8_unchecked(text[from..<s.mark()])
-        result = word == "then" || !then_only && (continues_as_operator(word) || word == "else" || word == "elif")
+        val method = (word == "mod" || word == "rem" || word == "div") && bracket_next(s)
+        result = word == "then" || !then_only && !method && (continues_as_operator(word) || word == "else" || word == "elif")
     elif !then_only && s.peek() is Some(c) && is_operator_char(c)
         read_operator(s)
-        val declares = s.peek() == Some(u8('(')) || s.peek() == Some(u8('['))
-        result = !declares && operator_token(from_utf8_unchecked(text[from..<s.mark()])) == CompareOp
+        result = !bracket_next(s) && operator_token(from_utf8_unchecked(text[from..<s.mark()])) == CompareOp
     s.reset(from)
     result
+
+private bracket_next(s: *Scanner) -> bool = s.peek() == Some(u8('(')) || s.peek() == Some(u8('['))
+
+// Whether the tokens so far end with a `match` or a `select` that opens its arms, so that the line
+// after it is an arm (`else -> …`, `< 5 -> …`) and continues nothing.
+private opens_arms(out: Tokens[Token], text: []const u8) -> bool
+    val n = out.len()
+    if n == 0 then return false
+    val last = out.items[n - 1]
+    if last.value == MatchKeyword then return true
+    if last.value != Word || from_utf8_unchecked(text[last.span.start..<last.span.end]) != "select" then return false
+    if n == 1 then return true
+    val before = out.items[n - 2]
+    before.value != Word || from_utf8_unchecked(text[before.span.start..<before.span.end]) != "end"
 
 /** Whether the last of the first `end` tokens that is not layout is a literal left unclosed, which
  * took with it any closing bracket due after it. */
@@ -807,10 +822,11 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
             val column = if ind.columns > margin then ind.columns - margin else 0
             // A line indented deeper than the block it stands in goes on with the line before it
             // where that line ends with a binary operator, or where it starts with a word or an
-            // operator that cannot begin an expression. It opens and closes no block, and the line
-            // after it is measured against the line it continues. A `then` goes on with the test
-            // before it at the test's own depth too, as `else` does.
-            val joined = lay.continues(column) && (ends_with_operator(out, text) || starts_continued(&s, text, false)) ||
+            // operator that cannot begin an expression, but for the first arm under a `match` or a
+            // `select`. It opens and closes no block, and the line after it is measured against the
+            // line it continues. A `then` goes on with the test before it at the test's own depth
+            // too, as `else` does.
+            val joined = lay.continues(column) && (ends_with_operator(out, text) || !opens_arms(out, text) && starts_continued(&s, text, false)) ||
                 column == lay.margin() && starts_continued(&s, text, true)
             if started && joined
                 continued_lines.push(s.mark())
