@@ -366,6 +366,8 @@ private struct Lowering
     /** The variants the program makes a value of at each instance of their type, by `made_key`: an
      * arm on a variant no code makes at the instance matched is not compiled (`unmade_pattern`). */
     made: Map[string, bool] = map()
+    /** How a trap names each unit's file, by the unit's index. */
+    trap_files: Buf[string] = buf()
 
 /** One pack of a variant with hidden type parameters at one instance of its type: the instance, the
  * hidden types, the layout of its fields at them, and its descriptor's index in `layout_made`'s
@@ -496,8 +498,9 @@ lower_program(program: TProgram) -> MirProgram = lower_program_cached(program, m
  * whose own key has an entry there is read back rather than lowered, and every instance lowered that
  * an entry can hold gets one, in the program's `key_inputs`. With `debug`, every function the source
  * declares carries where its code comes from and its variables, and the program each function's
- * `FunctionDebug`. */
-lower_program_cached(program: TProgram, cached: Map[string, string], caching: bool, debug: bool = false) -> MirProgram
+ * `FunctionDebug`. A trap names a file by its name alone, or as `files` does, by its unit's index,
+ * where that is not empty. */
+lower_program_cached(program: TProgram, cached: Map[string, string], caching: bool, debug: bool = false, files: Buf[string] = buf()) -> MirProgram
     var global_types: Buf[Option[MirType]] = buf()
     for g in 0..<program.globals.len()
         // A union with a scalar member keeps its tag and bits here, and its reference word apart.
@@ -525,6 +528,9 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
     var constant_globals: Buf[bool] = buf()
     val keyer = key_maker(program, ordinals, constant_globals, world)
     var l = Lowering(program, buf(), map(), buf(), map(), buf(), buf(), map(), buf(), buf(), map(), map(), map(), map(), buf(), map(), buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), 0, buf(), buf(), 0, map(), false, global_types, generic_base, buf(), map(), map(), map(), buf(), buf(), false, false, Span(0, 0), buf(), false, buf(), false, 0, buf(), plan, map(), buf(), map(), buf(), buf(), false, buf(), false, None, buf(), false, buf(), buf(), map(), conformance_memo(), map(), buf(), local, ordinals, map(), "", map(), false, buf(), keyer, buf(), cached, caching, buf(), buf(), false, 0, entry_writer(), 0, false, type_names(program), map(), map(), map(), map(), 0, map(), 0, map(), 0, map(), 0, global_names(program), buf(), buf(), debug, false, buf(), 0, buf(), false, false, map(), buf(), buf(), false, mir_signatures(), map(), map())
+    for i in 0..<program.sources.len()
+        val name = program.sources[i].name
+        l.trap_files.push(if i < files.len() then files[i] else file_name(name).unwrap_or(name))
     // Record 0 is for the objects no value of the program's types is: the boxes of captured
     // variables. A closure's record is its function type's.
     l.records.push(TypeRecord("a captured variable", buf(), None, None, None, None, false, buf(), 0))
@@ -4338,7 +4344,7 @@ private start_loop(l: *Lowering, symbol: FunctionSymbol)
 
 /** A `Variable` for each parameter and local of the function being lowered that lives in a slot of
  * its own or is a parameter's value: a local a closure shares lives in a box, and is left out, as
- * is one the compiler made, whose name no program can spell. A top-level function compiled as a
+ * is one the compiler made, whose name no program spells. A top-level function compiled as a
  * loop keeps its parameters in slots, which are then where they live. */
 private declare_variables(l: *Lowering, symbol: FunctionSymbol, function: usize, locals: Buf[TLocal])
     var args: Map[usize, usize] = map()
@@ -4360,11 +4366,14 @@ private declare_variables(l: *Lowering, symbol: FunctionSymbol, function: usize,
             if p.address is SlotAddress(_)
                 l.insts.push(Variable(local.name, type_name(concrete(l, local.ty)), p.address, args.get(x).unwrap_or(0)))
 
-/** Whether `name` is one a program can write: a local the compiler makes is named otherwise. */
-private spelled_name(name: string) -> bool
-    if name.len == 0 then return false
-    val c = name.bytes[0]
-    u8('a') <= c <= u8('z') || u8('A') <= c <= u8('Z') || c == u8('_')
+/** Whether `name` is one a program writes, a name from its first character to its last: a local the
+ * compiler makes holds a blank, a `$`, a `?` or a `<` (`for source 131`), or is one of a derived
+ * shape's. */
+spelled_name(name: string) -> bool
+    if !name_start_at(name.bytes, 0) || is_shape_value_name(name) then return false
+    for c in name.bytes
+        if !word_byte(c) then return false
+    true
 
 /** What the debugger is told of each function of the program, by instance: a function the source
  * declares is named as Avin spells it, its symbol without the prefix of the program's own module,
@@ -7795,7 +7804,7 @@ private trap_site_made(l: *Lowering, reason: string, at: Span) -> usize
     val position = src.locate(placed)
     val file = file_name(src.name).unwrap_or(src.name)
     val name = if made == "" then trap_name(l, reason, at, file) else s"$made+made:" + content_key(reason)[0..<12]
-    l.traps.push(TrapSite(name, intern(l, reason), intern(l, file), position.line, position.col))
+    l.traps.push(TrapSite(name, intern(l, reason), intern(l, l.trap_files[l.unit]), position.line, position.col))
     l.trap_index.put(key, l.traps.len() - 1)
     l.traps.len() - 1
 

@@ -276,16 +276,17 @@ compile_files(tc: Toolchain, files: Buf[ProgramFile]) -> Compilation = compile_p
 
 /** Compiles a program as `compile_files` does, its bindings reaching the Sysl packages `sysl` as well
  * as Sysl's standard library and its C bindings the C libraries `c`; with `testing`, into a program
- * that runs one of its tests in each process rather than `main`, which it then need not have. */
+ * that runs one of its tests in each process rather than `main`, which it then need not have, and
+ * whose traps name a file as the report of its tests does, from `root`, the program's root. */
 //
 // With the instance cache open (`open_incremental`), the build reads and writes it; in its `verify`
 // mode the program is then built again without it, and the two texts must be the same.
-compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], debug: bool = false, resources: Buf[PackageResources] = buf()) -> Compilation
+compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], debug: bool = false, resources: Buf[PackageResources] = buf(), root: string = "") -> Compilation
     val mode = incremental_now()
-    if mode != IncrementalVerify then return compile_with(tc, files, testing, sysl, c, mode == IncrementalOn, debug, resources)
-    val cached = compile_with(tc, files, testing, sysl, c, true, debug, resources)
+    if mode != IncrementalVerify then return compile_with(tc, files, testing, sysl, c, mode == IncrementalOn, debug, resources, root)
+    val cached = compile_with(tc, files, testing, sysl, c, true, debug, resources, root)
     if cached.diagnostics != "" then return cached
-    val clean = compile_with(tc, files, testing, sysl, c, false, debug, resources)
+    val clean = compile_with(tc, files, testing, sysl, c, false, debug, resources, root)
     if clean.diagnostics != "" then return clean
     val differs = first_difference(cached.llvm.unwrap_or(""), clean.llvm.unwrap_or(""))
     if differs != "" then return Compilation(differs, None, None, buf(), buf())
@@ -297,8 +298,8 @@ compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf
 // Each phase lets go of what no later phase reads, so its memory is free for the next: the parsed
 // units once the shims are built, and once the text is written, the MIR but for what the cache
 // stores of it, and the cache's text entries.
-private compile_with(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], caching: bool, debug: bool, resources: Buf[PackageResources]) -> Compilation
-    var lowered = lower_units(tc, files, testing, c, caching, debug, resources) match
+private compile_with(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], caching: bool, debug: bool, resources: Buf[PackageResources], root: string) -> Compilation
+    var lowered = lower_units(tc, files, testing, c, caching, debug, resources, root) match
         Ok(l) -> l
         Err(diagnostics) -> return Compilation(diagnostics, None, None, buf(), buf())
     var archive: Option[string] = None
@@ -778,7 +779,7 @@ private modules_under(modules: Map[string, bool], prefix: string) -> string
 // The library's modules a compilation reads are the prelude and those imported, and every module in
 // it is the core library's, `avin` or under it; the program's own modules may not be. A program's
 // C unit is built between checking and lowering, which converts at the widths it measured.
-private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary], caching: bool, debug: bool = false, resources: Buf[PackageResources] = buf()) -> Result[Lowered, string]
+private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary], caching: bool, debug: bool = false, resources: Buf[PackageResources] = buf(), root: string = "") -> Result[Lowered, string]
     val front = check_units(tc, files, testing)?
     var program = front.program
     val loaded = front.loaded
@@ -807,7 +808,11 @@ private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Bu
         c_link.push(flag)
     var store = if caching then read_instance_store(incremental_directory()) else instance_store_at("")
     if caching then began = phase_done("cache", began, s"files=${store.files} damaged=${store.damaged} lowered=${store.lowered.len()} texts=${store.texts.len()}")
-    var mir = lower_program_cached(program, store.lowered, caching, debug)
+    var shown: Buf[string] = buf()
+    if testing && root != ""
+        for src in program.sources
+            shown.push(shown_file(src.name, root))
+    var mir = lower_program_cached(program, store.lowered, caching, debug, shown)
     // Lowering is the last reader of the cache's lowered entries.
     store.lowered = map()
     var reused = 0usize
