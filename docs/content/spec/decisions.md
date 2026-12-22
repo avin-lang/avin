@@ -19427,16 +19427,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   mistake).
 - Proposed (branch `list-literal-fixes`; [literals](/spec/collections/#literals)): **a collection
   literal of any elements takes its collection from what is expected of it as a literal holding a
-  number does**: passed for a type parameter another argument decides, and as a branch of an `if`,
-  it is checked after the others and against the shape they decided, its element types left open
-  to widen. With `s: List[string]`, `same(s, ["a"])`, `same(["a"], s)`, `same(s, [])` and
+  number does, where what was decided names a collection other than its default**: passed for a
+  type parameter another argument decides (the literal, or one that is a tuple's part or a nested
+  element, checked after the plain arguments), and as a branch of an `if` after the other, it is
+  checked against the shape decided, its element types left open to widen. With
+  `s: List[string]`, `same(s, ["a"])`, `same(["a"], s)`, `same(s, [])` and
   `if c then s else ["a"]` build a `List[string]`, as `same(n, [1])` built a `List[int]` already.
   WHY: the chapter says the expected type decides the collection, and the element type changed the
-  answer. ALTERNATIVES: give the literal the decided type outright (no element widening:
-  `same(dogs, [cat])` would stop joining to `Animal`). A call holding a collection literal,
-  `pairs(["r"])`, ranks with literals too, as one holding a number literal did, so between two
-  such arguments the first written still decides. The arms of a `match` are not covered: an arm
-  that is a non-empty literal is checked in its turn, with ints as with strings.
+  answer. ALTERNATIVES: treat every collection literal as one holding a number (tried: it reordered
+  `same([total], [0.5])`, broke `same([(d, x)], [(c, x), (Puppy("p"), x)])` through the element
+  join under a partly decided type, and changed overload messages); give the literal the decided
+  type outright (no element widening: `same(dogs, [cat])` would stop joining to `Animal`). Not
+  covered: a literal inside a call, `same(held, Some(["b"]))`; nor the arms of a `match`, where a non-empty literal arm is checked in its
+  turn with ints as with strings.
 - Settled on the user's delegation 2026-12-21 (branch `list-literal-fixes`;
   [type names in patterns](/spec/operators-and-control-flow/#type-names-in-patterns)): **a type's name with type arguments and no parentheses as a
   pattern, `a is List[int]`, is refused with the spelling to write, `_: List[int]`**, rather than

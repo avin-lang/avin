@@ -23212,8 +23212,10 @@ private agreement_hint(c: *Checker, e: &Expr, agreed: Option[&Type]) -> Option[&
     if empty_literal(e) then return shaped_hint(c, e, useful_hint(c, agreed))
     if agreed is Some(t)
         if shared_variant_expected(c, t, shared_variant_owners(c, e)) is Some(decided) then return Some(decided)
-    if !holds_literal(e) && !holds_decimal(e) && !number_expression(e) then return None
     val so_far = useful_hint(c, agreed)?
+    // A collection literal beside another collection takes it whatever its elements, as one
+    // holding a number does: `if c then names else ["a"]` with `names: List[string]` is a list.
+    if !holds_literal(e) && !holds_decimal(e) && !number_expression(e) && !asks_other_collection(c, e, so_far) then return None
     shaped_hint(c, e, Some(literal_hint(c, so_far)))
 
 /** What a branch or arm `t`, checked where `Any` is expected, says of the type its siblings agree on:
@@ -30670,17 +30672,55 @@ private open_type_args(c: *Checker, type_args: Buf[&Type], from: usize) -> Buf[u
             if *zonk(c, type_args[i]) is Var(_) then open.push(v)
     open
 
-/** Whether `e` is an integer literal, a collection literal of any elements, or builds a value around
- * one: a tuple or a call (`Some(1)`, `Box(["a"])`) with such a part. Its type is then decided by
- * what is expected of it (a collection literal builds the collection asked for, whatever its
- * elements), so as a call's argument it is checked after the arguments that decide that. */
+/** Whether the collection literal `e`, or one that is a part of the tuple `e` or an element of the
+ * sequence literal `e`, stands where the type `t` decided so far names a collection other than the
+ * one that literal makes by default (`Vector`, `Set`, `Map`). As a call's argument it is then
+ * checked against `t`'s shape, as a literal holding a number is, so it builds that collection
+ * whatever its elements: with `s: List[string]`, `same(s, ["a"])` and `same(s, [])` build a list. */
+private asks_other_collection(c: *Checker, e: &Expr, t: &Type) -> bool
+    val now = zonk(c, t)
+    e.kind match
+        ListLit(items) ->
+            if !core_type_named(c, now, "Vector") then return names_collection(now)
+            val element = first_type_argument(now) match
+                Some(a) -> a
+                None -> return false
+            for item in items
+                if asks_other_collection(c, item, element) then return true
+            false
+        SetLit(_) -> !core_type_named(c, now, "Set") && names_collection(now)
+        MapLit(_, _) -> !core_type_named(c, now, "Map") && names_collection(now)
+        Tuple(items) -> *now match
+            Tuple(parts) ->
+                if parts.len() != items.len() then return false
+                for i in 0..<items.len()
+                    if asks_other_collection(c, items[i], parts[i]) then return true
+                false
+            _ -> false
+        _ -> false
+
+private core_type_named(c: *Checker, t: &Type, name: string) -> bool = *t match
+    Class(k, _, _) -> c.classes[k].module_name == CoreModule && c.classes[k].name == name
+    Data(d, _, _) -> c.data[d].module_name == CoreModule && c.data[d].name == name
+    _ -> false
+
+private names_collection(t: &Type) -> bool = *t is Class(_, _, _) || *t is Data(_, _, _)
+
+private first_type_argument(t: &Type) -> Option[&Type] = *t match
+    Class(_, _, args) -> if args.len() > 0 then Some(args[0]) else None
+    Data(_, _, args) -> if args.len() > 0 then Some(args[0]) else None
+    _ -> None
+
+/** Whether `e` is an integer literal or builds a value around one: a tuple, a collection literal or
+ * a call (`Some(1)`, `Box(1)`) with such a part. Its type is then decided by what is expected of it,
+ * so as a call's argument it is checked after the arguments that decide that. */
 private holds_literal(e: &Expr) -> bool
     if is_literal(e) then return true
     e.kind match
         Tuple(items) -> any_holds_literal(items)
-        ListLit(_) -> true
-        SetLit(_) -> true
-        MapLit(_, _) -> true
+        ListLit(items) -> any_holds_literal(items)
+        SetLit(items) -> any_holds_literal(items)
+        MapLit(keys, values) -> any_holds_literal(keys) || any_holds_literal(values)
         Call(callee, args) ->
             // A conversion, `long(1)` or `i8.wrap(300)`, has the type it names whatever is expected.
             val named = callee.kind match
@@ -30935,11 +30975,15 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
             // too it decides a `real` the integer ones then take: `same(2, 1.5)`.
             if argument_rank(c, value) != pass || !decimal_first(value) then continue
             early[i] = Some(call_argument(c, args[i], param, open, place_of(places, i)))
-        for i in 0..<args.len()
-            if early[i] is Some(_) then continue
-            if i < checked.len() && checked[i] is Some(_) then continue
-            if argument_rank(c, args[i].value) != pass then continue
-            early[i] = Some(call_argument(c, args[i], if i < wanted.len() then wanted[i] else None, open, place_of(places, i)))
+        // A collection literal of the first tier goes after the other arguments of it, so that what
+        // they decide names the collection it builds: `same(["a"], s)` with `s: List[string]`.
+        for later in [false, true]
+            for i in 0..<args.len()
+                if early[i] is Some(_) then continue
+                if i < checked.len() && checked[i] is Some(_) then continue
+                if argument_rank(c, args[i].value) != pass then continue
+                if (pass == 0 && is_collection_literal(args[i].value)) != later then continue
+                early[i] = Some(call_argument(c, args[i], if i < wanted.len() then wanted[i] else None, open, place_of(places, i)))
         // Then the lambdas whose results belong to this tier, each once its parameter types are known.
         var progress = true
         while progress
@@ -31697,7 +31741,7 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
         // where they sit inside a reference type a later argument may still widen; so does a lambda
         // whose result is such a value or a literal, `s -> Some(1)`.
         val tier = if takes_parameter_type(arg.value) then lambda_tier(arg.value) else 3
-        val literals = (!is_literal(arg.value) && (holds_literal(arg.value) || holds_decimal(arg.value))) || tier == 1 || tier == 2
+        val literals = (!is_literal(arg.value) && (holds_literal(arg.value) || holds_decimal(arg.value))) || tier == 1 || tier == 2 || asks_other_collection(c, arg.value, p)
         val known = loosen_for(c, p, open, true, literals)
         if !(*known is Var(_)) then wanted = Some(known)
         // An expression of number literals alone takes the type the other arguments decided where that
