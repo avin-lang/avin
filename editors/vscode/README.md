@@ -77,7 +77,10 @@ untrusted, and no error is shown for the missing server.
 type names, function and method declarations (including methods named by symbols), numbers in
 every base, character and string literals with their escapes, interpolated strings (`s"…"`, `f"…"`
 with format specifiers, `raw"…"`, and any other interpolator) with `$name`, `${expression}` and
-`$$`, operators, and annotations such as `@test` and `@sysl("…")`.
+`$$`, operators, and annotations such as `@test` and `@sysl("…")`. The contextual words are
+keywords only where the language makes them so: `require`, `ensure`, `invariant` and `old(…)`,
+`within` and `where`, `distinct type` and `opaque type`, the words of actors and state machines,
+`derive`, and `select`.
 
 Its tests run the grammar on the TextMate tokenizer an editor uses, against the annotated samples
 in `editors/grammar-tests/samples/`. From the repository root:
