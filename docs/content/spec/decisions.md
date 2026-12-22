@@ -229,7 +229,7 @@ a decision changes, this page and the chapter change together.
   a virtual method; impl methods that are not variance positions are no longer the only way a
   covariant type takes its parameter in. A value of the bound is one of the parameter with no
   conversion, so a type argument is the bound or a reference type it is seen as. A call infers the
-  join of the bound and the arguments, `Any` where they are references with no nearer common type;
+  join of the bound and the arguments, an error where they have none (`Any` until 2026-12-22, below);
   a written or expected type argument is held to the bound (the expected type's part is refined,
   proposed below). An override writes its method's lower
   bound or none. A type's and an impl's parameters take none.
@@ -9405,14 +9405,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   answers the trait's type for every implementing class, so `Seq` could meet `Functor` only through
   an impl for a trait, which the language does not have. Alternatives weighed: impls for trait
   types, a future language feature, added only if a library need appears.
-- Settled on the user's delegation 2026-11-14 (built on branch `hkt-7`): **`traverse` and
-  `sequence` through `Applicative.map2` apply `f` to every element and answer the first failure.**
-  The spec's "stops at the first failure" means the result, not evaluation: a sequence's
-  `traverse` folds through `map2`, which runs `f` on each element in order, and the first `None`,
-  `Err` or `Left` decides what is answered. Why: `traverse` is written once for every applicative,
-  and `map2` is all an applicative gives; stopping early would need a short-circuiting fold the
-  trait does not have. Alternatives weighed: a stopping `traverse` per constructor of the result
-  (`Option`'s, `Result`'s), which generic code at a program's own applicative would not have.
+- Settled on the user's delegation 2026-12-22 (built on branch `ch10-semantics`; it replaces the
+  decision of 2026-11-14, by which `f` ran on every element): **`traverse` into an `Option`, a
+  `Result` or an `Either` stops at the first failure**: `f` is applied to the elements in order and
+  to none after the first `None`, `Err` or `Left`. Why: a reader expects it, and running `f` past a
+  failure repeats its effects and its cost for an answer already decided. The earlier reason, that
+  `map2` is all an applicative gives, is met by giving it one more method. Review with the user.
+  Proposed, how: `Applicative` has `map2Lazy(other: -> Self[B], f)`, `map2(other, f)` unless
+  overridden, through which a sequence's `traverse` gathers; `Option`, `Result` and `Either`
+  override it to leave `other` alone where they hold a failure. An applicative of a program's own
+  that overrides nothing is given every element, as one gathering every error needs. Alternatives
+  weighed: a stopping `traverse` per constructor of the result, which generic code at a program's
+  own applicative would not have; a `bool` on the trait saying that a value decides the answer, which
+  is a second fact to keep in step with `map2`; giving `Monad` the lazy form through `flatMap`,
+  which would run `f` once for each combination in a traversal into a sequence.
 - Settled on the user's delegation 2026-11-14 (built on branch `hkt-7`): **a constructor trait's
   parameter bounds ask nothing of the conforming type's parameters**: `impl SendableMonad for
   Future`, whose `T` has no bound, conforms, since the trait applies the constructor only to
@@ -16277,6 +16283,36 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   With no `else`, a `break` with a value is refused, as in `while`. The `for` is checked as the
   `while` it already lowers to, with the `else` given to that `while`, so the two share one path
   for parsing the `else`, checking the value rules and lowering.
+- Settled on the user's delegation 2026-12-22 (built on branch `ch10-semantics`;
+  [lower bounds](/spec/generics/#lower-bounds)): **a type argument is never inferred as `Any` only
+  because two unrelated types met.** `r.flatMap(f)` on a `Result[int, NumberError]` with an `f`
+  whose errors are strings, and `cats.prepended("hello")`, are errors, as an `if` with those two
+  branches is; the error suggests the union to write. `Any` is inferred only where it is asked for:
+  by the expected type, or by an argument that is an `Any`. Why: the `Any` was silent, and the
+  mistake showed only where the value was next used. It replaces the `Any` of the 2026-11-04 rule for
+  references; value types already had no join. Alternatives: a warning (the type is still wrong);
+  inferring the union (inference never forms one). Review with the user: it refuses code that
+  compiled.
+- Settled on the user's delegation 2026-12-22 (built on branch `ch10-semantics`;
+  [`?`](/spec/errors/#propagation-with-)): **a lambda whose body is written with its type,
+  `p -> (expr: T)`, yields `T`**, as one whose function type is declared does, so a `?` or a
+  `return` in it checks against `T`. Where the function type expected already settles the result,
+  that decides, and the ascription is held to it.
+- Accepted 2026-12-22 (built on branch `ch10-semantics`): **`partitionMap` takes a function answering
+  a `Result` as well as one answering an `Either`.** Proposed: the `Err`s go first, where the
+  `Left`s do, so `val (errors, values) = xs.partitionMap(parse)` reads the same with either.
+- Proposed (built on branch `ch10-semantics`; [repeated
+  parameters](/spec/declarations/#repeated-parameters)): **a function with a repeated parameter,
+  as a value, takes what a call of it takes.** Where the function type expected passes arguments
+  the call accepts, as many as it has, the value is `x -> f(x)`, so `xs.foreach(println)` prints
+  each element; otherwise, and with no function type expected, it takes the vector itself as
+  before. Among overloads, one with a repeated parameter is taken so only where no other fits. Why:
+  naming a function where a function is expected should mean calling it with what is passed. The
+  call comes first even for a vector where the element type is `Any`, so `rows.foreach(println)`
+  prints each row as a vector whatever its elements are; `val f: (Vector[Any]) -> unit = println`
+  therefore prints one vector, where it printed the elements apart. Alternatives: only the
+  one-argument form (`foldLeft(0, total)` would still be refused); the vector first where it fits
+  (a row of strings would print unlike a row of numbers).
 
 ## Proposed
 

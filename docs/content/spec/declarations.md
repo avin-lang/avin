@@ -355,9 +355,12 @@ inside the function it is a `Vector[T]` of them, in the order written. The rules
   superclass's repeated argument on with `: Path(parts*)`. A `data` field cannot be repeated. An
   override, and a method implementing a trait's, repeats the same last parameter as the method it
   overrides, or neither does.
-- **As a value**, a function with a repeated parameter takes the vector itself:
-  `val f: (Vector[int]) -> int = total` is called `f([1, 2])`, since a function value is called with
-  all of its arguments by position.
+- **As a value**, a function with a repeated parameter takes what a call of it takes, where the
+  function type expected passes that: `val f: (int, int) -> int = total` is `(a, b) -> total(a, b)`,
+  and `[1, 2].foreach(println)` prints each element, as `x -> println(x)` does. Where the type
+  expected passes the vector and a call would not take one as an element, or no function type is
+  expected, the value takes the vector itself: `val f: (Vector[int]) -> int = total` is called
+  `f([1, 2])`.
 - **Called infix**, a method whose parameters are a repeated one, or one required parameter and a
   repeated one, takes the one argument: `w surround "!"` calls `w.surround("!")`.
 - **`main`** takes no repeated parameter: its one parameter is `args: Vector[string]`.
