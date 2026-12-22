@@ -4002,7 +4002,7 @@ reach one. A closure given to `spawn` or to `Future`, a `@sendable` function, a 
 callback, and an actor's messages and parameters cannot carry a graph or a node:
 
 ```text
-error: what is passed for `body` of `spawn` may use only sendable values from around it, but it uses `g`, a `Graph`, which is not made to be shared between threads
+error: the lambda passed to `spawn` may use only sendable values from around it, but it uses `g`, a `Graph`, which is not made to be shared between threads
 ```
 
 The execution that made a graph is therefore the only one that reads and writes it, effects

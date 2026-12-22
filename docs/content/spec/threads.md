@@ -294,7 +294,7 @@ then share nothing mutable but through the synchronized types, a `Mutex`, an `At
 `Channel`, a `Once` and a `Condition`. The error names what is captured and why it cannot be:
 
 ```text
-error: what is passed for `body` of `spawn` may use only sendable values from around it, but it uses `parts`, an `Array[int]`, which is mutable; an immutable copy (`toVector`) is sendable
+error: the lambda passed to `spawn` may use only sendable values from around it, but it uses `parts`, an `Array[int]`, which is mutable; an immutable copy (`toVector`) is sendable
 ```
 
 A captured `var` lives in a box on the heap that the closure would share with the code that made
@@ -446,7 +446,7 @@ main()
 ```
 
 ```text
-error: what is passed for `body` of `spawn` may run on another thread, which shares the program's module-level state, but through `record` it reaches `hits`, a module-level `var`, which every thread would share; share it through an `Atomic` or a `Mutex` held in a `val`
+error: the lambda passed to `spawn` may run on another thread, which shares the program's module-level state, but through `record` it reaches `hits`, a module-level `var`, which every thread would share; share it through an `Atomic` or a `Mutex` held in a `val`
 ```
 
 With `val hits = Atomic(0)` and `record() = hits.add(1)` the program is legal. Printing is legal from any
