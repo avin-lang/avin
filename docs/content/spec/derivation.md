@@ -355,6 +355,9 @@ and `@sysl`, stay its own and are not in shapes.
 type's module, `impl JsonEncoder for Order` whose body is the template's with `T` as `Order`, and
 whose `walk` and `build` are written for `Order`'s shape.
 
+- **`derives` ends the header, on the header's own line.** A header too long for one line breaks
+  inside its parentheses, and `derives` follows the `)`. On a line of its own, on a variant, an
+  object or a trait, `derives` is an error saying where it goes.
 - **Errors name the field.** Where a field's type misses the hook's bound, the error is at the
   `derives` entry: *`Order` cannot derive `JsonEncoder`: field `lines` has type `List[Line]`, which
   does not implement `JsonEncoder`* (here because `Line` does not). Deriving a trait the type also

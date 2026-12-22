@@ -1,0 +1,161 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+// An import that is wrong is the one error reported: no use of the name it was to bring in is, wherever
+// the name is written. An error the import has no part in is still reported. A wildcard import is one
+// error too, saying what to write instead.
+
+/** A module of public and private declarations of each kind. */
+private const Seek: string = "module seek\n\ndata Word(text: string)\n\nfind(w: Word) -> int = w.text.charCount\n\nprivate words(s: string) -> int = s.charCount\n\nprivate data Hidden(n: int)\n\nprivate data Shade\n  Light\n  Dark(depth: int)\n\nprivate open class Base(val n: int)\n  size() -> int = n\n\nprivate trait Sized\n  size() -> int\n\nprivate val limit = 10\n\nprivate given standard = Word(\"a\")\n\nmeasure(using w: Word) -> int = w.text.charCount\n"
+
+/** The diagnostics of a program of `main` and the module `seek`, each wrapped headline joined back
+ * onto one line, or "" when it compiles. */
+private diagnosed(main: string) -> string
+    var files: Buf[ProgramFile] = buf()
+    files.push(ProgramFile(source_of("/p/seek/seek.avin", Seek), Some("seek"), false, buf(), ""))
+    files.push(ProgramFile(source_of("/p/main.avin", main), None, false, buf(), ""))
+    lower_files(repository_toolchain(), files) match
+        Ok(_) -> ""
+        Err(d) -> unwrapped(d)
+
+private errors_in(text: string) -> int
+    var n = 0
+    for line in text.lines()
+        if line.starts_with("error: ") then n += 1
+    n
+
+/** Asserts that `main` has one error, which holds `message`. */
+private assert_only(main: string, message: string)
+    val d = diagnosed(main)
+    assert(d.contains(message), s"$main\n$d")
+    assert_eq(errors_in(d), 1, s"$main\n$d")
+
+@test("a use of a private function, value or type whose import failed is not reported beside the import")
+private_import_alone()
+    val said = "`words` is private to module `seek`"
+    assert_only("import seek.words\n\nmain()\n  println(words(\"a b\"))\n  println(words(\"c\") + 1)\n", said)
+    assert_only("import seek.words\n\nmain() = println([\"a\"].map(words))\n", said)
+    assert_only("import seek.{words as count}\n\nmain() = println(count(\"a\"))\n", said)
+    assert_only("import seek.{find, words, Word}\n\nmain() = println(find(Word(\"a\")) + words(\"a\"))\n", said)
+    assert_only("import seek.limit\n\nmain()\n  val top = limit + 1\n  println(top)\n", "`limit` is private to module `seek`")
+    assert_only("import seek.limit\n\nmain()\n  limit = 3\n", "`limit` is private to module `seek`")
+    assert_only("import seek.Hidden\n\nshow(h: Hidden) -> int = h.n\n\nmain()\n  val h: Hidden = Hidden(1)\n  println(show(h))\n", "`Hidden` is private to module `seek`")
+
+@test("a use of a name its module does not declare is not reported beside the import, in any place a name is written")
+undeclared_import_alone()
+    val said = "module `seek` declares no `Missing`"
+    val uses = [
+        "main() = println(Missing)\n",
+        "main() = println(Missing(1))\n",
+        "main() = println(Missing.of(1))\n",
+        "main() = println(Missing[int](1))\n",
+        "main() = println(Vector.empty[Missing]().length)\n",
+        "f(x: Missing) -> Missing = x\n\nmain() = ()\n",
+        "data Box(x: Option[Missing])\n\nmain() = ()\n",
+        "type Alias = Missing\n\nmain() = ()\n",
+        "same[T: Missing](x: T) -> T = x\n\nmain() = ()\n",
+        "impl Missing\n  twice() -> int = 2\n\nmain() = ()\n",
+        "data Mine(n: int)\n\nimpl Missing for Mine\n  twice() -> int = 2\n\nmain() = ()\n",
+        "data Mine(n: int) derives Missing\n\nmain() = ()\n",
+        "class Mine: Missing\n\nmain() = ()\n",
+        "class Mine: Missing(1)\n\nmain() = ()\n",
+        "trait Twice\n  twice() -> int\n\nclass Mine: Twice, Missing\n  override twice() -> int = 2\n\nmain() = ()\n",
+        "trait Mine: Missing\n  twice() -> int\n\nmain() = ()\n",
+    ]
+    for u in uses
+        assert_only("import seek.Missing\n\n" + u, said)
+
+@test("a pattern naming what a failed import was to bring in is not reported beside the import, nor are the arms after it")
+patterns_alone()
+    val said = "module `seek` declares no `Red`"
+    assert_only("import seek.{Red}\n\nf(x: int) -> int = x match\n  Red -> 1\n  _ -> 2\n\nmain() = println(f(1))\n", said)
+    assert_only("import seek.{Red}\n\nf(x: Option[int]) -> int = x match\n  Some(Red) -> 1\n  Some(n) -> n\n  None -> 2\n\nmain() = println(f(None))\n", said)
+    assert_only("import seek.{Red}\n\nf(x: int) -> int = x match\n  Red(n) -> 1\n  Red.Deep(n) -> 3\n  _ -> 2\n\nmain() = println(f(1))\n", said)
+    assert_only("import seek.{Red}\n\nf(x: int) -> bool = x is Red\n\nmain() = println(f(1))\n", said)
+    assert_only("import seek.{Red}\n\nf(x: Any) -> int = x match\n  r: Red -> 1\n  _ -> 2\n\nmain() = println(f(1))\n", said)
+    assert_only("import seek.Shade\n\nf(s: Shade) -> int = s match\n  Shade.Light -> 0\n  Shade.Dark(d) -> d\n\nmain() = ()\n", "`Shade` is private to module `seek`")
+    // A lower-case name in a pattern binds, whatever an import of it says.
+    assert_only("import seek.words\n\nf(x: Option[int]) -> int = x match\n  Some(words) -> words\n  None -> 0\n\nmain() = println(f(Some(1)))\n", "`words` is private to module `seek`")
+
+@test("a member a class would inherit from a parent whose import failed is not reported beside the import")
+inherited_members_alone()
+    for base in ["Base", "Missing"]
+        val said = if base == "Base" then "`Base` is private to module `seek`" else "module `seek` declares no `Missing`"
+        assert_only(s"import seek.$base\n\nclass Mine(k: int): $base(k)\n  override size() -> int = k\n  twice() -> int = size() * 2\n\nmain()\n  val m = Mine(1)\n  println(m.size())\n  println(m.twice())\n", said)
+    assert_only("import seek.Missing\n\nclass Mine(k: int): Missing(k)\n  override size() -> int = super.size() + n\n\nmain()\n  val m = Mine(1)\n  println(m.n)\n  println(m.grow(2))\n  println(m grow 2)\n  m.n = 3\n", "module `seek` declares no `Missing`")
+
+@test("an unknown module's import is the one error, whether a name of it or the module whole is used")
+unknown_module_alone()
+    val said = "unknown module `nowhere`"
+    assert_only("import nowhere.thing\n\nmain() = println(thing(1))\n", said)
+    assert_only("import nowhere.{Thing as T}\n\nf(x: T) -> T = x\n\nmain() = println(f(T(1)))\n", said)
+    assert_only("import nowhere.deep\n\nf(x: deep.Thing) -> int = deep.size(x)\n\nmain() = println(deep.limit)\n", said)
+    assert_only("import nowhere\n\nmain() = println(nowhere.thing(1))\n", "`nowhere` is not a declaration of a module")
+
+@test("a module the library does not have is reported alone, its names used or not")
+unknown_library_module_alone()
+    assert_only("import avin.nosuch.Thing\n\nmain() = println(Thing(1))\n", "the standard library has no module `avin.nosuch`")
+    assert_only("import avin.nosuch\n\nmain() = println(nosuch.thing(1))\n", "the standard library has no module `avin.nosuch`")
+    assert_only("import avin.fs.nothing\n\nmain() = println(nothing(1))\n", "module `avin.fs` declares no `nothing`")
+
+@test("a name whose import failed is not taken for the core library's")
+core_name_not_meant()
+    assert_only("import seek.{Missing as List}\n\nmain()\n  val xs: List = List(1, true, \"a\").nothing\n  println(xs)\n", "module `seek` declares no `Missing`")
+
+@test("a call for a given whose import failed is not reported beside the import, and one for another given is")
+givens_alone()
+    assert_only("import seek.{measure, standard}\n\nmain() = println(measure())\n", "`standard` is private to module `seek`")
+    val other = diagnosed("import seek.{measure, words}\n\nmain() = println(measure())\n")
+    assert(other.contains("`words` is private to module `seek`"), other)
+    assert(other.contains("`measure` needs a `Word` for `w`, and no given of that type is in scope"), other)
+    assert_eq(errors_in(other), 2, other)
+
+@test("errors a failed import has no part in are still reported")
+other_errors_stay()
+    val d = diagnosed("import seek.{words, find, limit}\n\nmain()\n  println(words(\"a\"))\n  println(missing)\n  val n: int = \"text\"\n  val f: find = n\n")
+    for said in ["`words` is private to module `seek`", "`limit` is private to module `seek`", "`missing` is not defined", "unknown type `find`"]
+        assert(d.contains(said), d)
+    assert(!d.contains("`words` is not defined"), d)
+    assert_eq(errors_in(d), 5, d)
+    // A local of the name is the local, and its mistakes are its own.
+    val local = diagnosed("import seek.words\n\nmain()\n  val words = 1\n  val s: string = words\n  println(s)\n")
+    assert_eq(errors_in(local), 2, local)
+    // Two failed imports are two errors, their uses none.
+    val twice = diagnosed("import seek.words\nimport seek.missing\n\nmain() = println(words(\"a\") + missing)\n")
+    assert_eq(errors_in(twice), 2, twice)
+
+@test("two imports of one name, one of them wrong, leave the name the other's")
+one_of_two_imports()
+    assert_only("import seek.{Missing as find}\nimport seek.find\nimport seek.Word\n\nmain() = println(find(Word(\"a\")))\n", "module `seek` declares no `Missing`")
+
+@test("a wildcard import is one error, naming what to write instead, however the wildcard is written")
+wildcard_imports()
+    val said = "there is no wildcard import: name what is wanted, `import avin.collections.{A, B}`, or import the module whole, `import avin.collections`, and write `collections.A`"
+    for form in ["*", "{*}", "_", "{_}", "{mutable, *}", "{mutable, _}", "{* as all}", "* as all"]
+        assert_only(s"import avin.collections.$form\n\nmain() = println(Queue(1))\n", said)
+    assert_only("import seek.*\n\nmain() = println(find(Word(\"a\")))\n", "there is no wildcard import: name what is wanted, `import seek.{A, B}`, or import the module whole, `import seek`, and write `seek.A`")
+    assert(diagnosed("import avin.collections.*\n\nmain() = ()\n").contains("/p/main.avin:1:25\n"))
+    // The imports and declarations after it are read as they are.
+    val after = diagnosed("import seek.*\nimport seek.\n\nmain() = ()\n")
+    assert_eq(errors_in(after), 2, after)
+
+@test("a wildcard export is one error, naming each declaration being what to write")
+wildcard_exports()
+    for form in ["*", "{*}", "_", "{find, *}"]
+        var files: Buf[ProgramFile] = buf()
+        files.push(ProgramFile(source_of("/p/seek/seek.avin", Seek), Some("seek"), false, buf(), ""))
+        files.push(ProgramFile(source_of("/p/kit/kit.avin", s"module kit\n\nexport seek.$form\n"), Some("kit"), false, buf(), ""))
+        files.push(ProgramFile(source_of("/p/main.avin", "main() = ()\n"), None, false, buf(), ""))
+        val d = lower_files(repository_toolchain(), files) match
+            Ok(_) -> ""
+            Err(d) -> unwrapped(d)
+        assert(d.contains("there is no wildcard export: name each declaration, `export seek.{A, B}`"), d)
+        assert_eq(errors_in(d), 1, d)
+
+@test("an import that ends at its dot is one error")
+import_of_nothing()
+    assert_only("import avin.fs.\n\nmain() = ()\n", "expected a name after the `.`")
+    assert(diagnosed("import avin.fs.\n\nmain() = ()\n").contains("/p/main.avin:1:15\n"))

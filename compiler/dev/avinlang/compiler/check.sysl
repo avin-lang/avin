@@ -1155,6 +1155,9 @@ struct FileScope
     /** Each module the file imports whole, `import a.b`, bound to the name it is reached by and
      * holding the module's path. */
     modules: Map[string, string]
+    /** The names whose imports are wrong and bring in nothing, each with the path its import wrote.
+     * The import is reported; a use of its name is no mistake of its own (`failed_use`). */
+    failed: Map[string, string]
 
 /** The name a declaration `name` of module `module_name` has in the symbol tables: `a.b.name`, or
  * `name` alone in the root module. A declaration's name holds no dot, so two declarations of
@@ -1215,6 +1218,8 @@ resolve_name(c: *Checker, unit: usize, name: string) -> string
     // A name the module exports is one of its own, seen by each of its files.
     if c.exports.get(own) is Some(key) then return key
     if scope.imports.get(name) is Some(key) then return key
+    // A failed import still names something of its own module, never the core library's.
+    if scope.failed.get(name) is Some(_) then return own
     val core = qualified(CoreModule, name)
     if declared(c, core) && exported(c, core) then return core
     own
@@ -1226,11 +1231,93 @@ private file_scope(c: *Checker, unit: usize) -> FileScope
     // in the signatures and fields declared before the imports are checked. `check_imports` replaces
     // these bindings with the ones it keeps.
     var modules: Map[string, string] = map()
+    // The names used in declarations are looked up before the imports are checked, so an import that
+    // will fail is found here, in the source, and binds nothing.
+    var failed: Map[string, string] = map()
     for i in file.imports
-        if imports.get(i.binding) is None then imports.put(i.binding, through_exports(c, i.path))
+        val target = through_exports(c, i.path)
+        if !names_public_declaration(c, target)
+            if failed.get(i.binding) is None then failed.put(i.binding, target)
+        elif imports.get(i.binding) is None then imports.put(i.binding, target)
         if i.path != file.module_name && module_has_unit(c, i.path) && !names_declaration(c, i.path) && modules.get(i.binding) is None
             modules.put(i.binding, i.path)
-    FileScope(file.module_name, imports, modules)
+    // A module imported whole is no failure, nor is a name another import brings in.
+    for i in file.imports
+        if modules.get(i.binding) is Some(_) || imports.get(i.binding) is Some(_) then failed.remove(i.binding)
+    FileScope(file.module_name, imports, modules, failed)
+
+// Whether `path` names a declaration or a variant that another module may import, read from the
+// source before anything is declared. The root module's are no one's to import.
+private names_public_declaration(c: *Checker, path: string) -> bool
+    for u in c.units
+        val m = u.file.module_name
+        if m == "" || path.bytes.len <= m.bytes.len + 1 || !path.starts_with(m) || path.bytes[m.bytes.len] != u8('.') then continue
+        val name = path[m.bytes.len + 1..]
+        for k in 0..<u.file.items.len()
+            if u.file.private_items[k] then continue
+            if item_name(u.file.items[k]) == name then return true
+            if u.file.items[k] is DataItem(d)
+                for v in d.variants
+                    if v.name == name then return true
+    false
+
+/** Whether `name`, which nothing in scope declares, is one a failed import of file `unit` was to
+ * bring in, or a member of one, `m.X`. The import's own error covers the use, so it is counted as
+ * reported and nothing more is said of it. */
+failed_use(c: *Checker, unit: usize, name: string) -> bool
+    if unit >= c.files.len() then return false
+    var first = name
+    for k in 0..<name.bytes.len
+        if name.bytes[k] == u8('.')
+            first = name[0..<k]
+            break
+    if c.files[unit].failed.get(first) is None then return false
+    count_reported(c)
+    true
+
+/** Whether `name`, a value or a function the code being checked uses and nothing declares, is a failed
+ * import's, or may be a member the enclosing class inherits from a parent whose import failed. */
+private failed_name(c: *Checker, name: string) -> bool
+    if failed_use(c, unit_of(c), name) then return true
+    enclosing_class(c) match
+        Some(k) -> failed_parent(c, k)
+        None -> false
+
+/** Counts an error already reported elsewhere, as `note_with` counts the ones it reports: what is
+ * tried under it fails, and nothing further is said. */
+private count_reported(c: *Checker)
+    if c.muted > 0 then c.muted_notes = c.muted_notes + 1
+    else c.reported_count = c.reported_count + 1
+
+/** Whether class or trait `k`, or a class it inherits from, names a parent whose import failed, so
+ * that a member it seems to lack may be that parent's; if so, counted as `failed_use` is. */
+private failed_parent(c: *Checker, k: usize) -> bool
+    var at = k
+    for _ in 0..<c.classes.len()
+        val cls = c.classes[at]
+        for parent in cls.decl.parents
+            if parent_name(parent) is Some(n)
+                if c.class_types.get(resolve_name(c, cls.unit, n)) is None && failed_use(c, cls.unit, n) then return true
+        cls.superclass match
+            Some(t) ->
+                *t match
+                    Class(next, _, _) -> at = next
+                    _ -> return false
+            None -> return false
+    false
+
+/** Whether no given fits `want` because the import of one that does failed: it names a given private
+ * to its module. */
+private failed_given(c: *Checker, want: &Type) -> bool
+    val unit = unit_of(c)
+    if unit >= c.files.len() then return false
+    var found: Buf[GivenCandidate] = buf()
+    for (binding, target) in c.files[unit].failed
+        if c.global_names.get(target) is Some(g)
+            if c.globals[g].given then given_global_fits(c, g, binding, want, &found)
+    if found.len() == 0 then return false
+    count_reported(c)
+    true
 
 private module_has_unit(c: *Checker, name: string) -> bool
     for u in c.units
@@ -1269,8 +1356,9 @@ private module_exists(c: *Checker, name: string) -> bool
     false
 
 // Each import of a unit names a public declaration of another module, under a name the file does not
-// already use. An import found wrong is reported and dropped, so its uses are reported as unknown
-// names rather than resolved to something the import did not mean.
+// already use. An import found wrong is reported and dropped, so its uses are unknown names rather
+// than resolved to something the import did not mean; the file's `failed` names keep those uses from
+// being reported too.
 private check_imports(c: *Checker, unit: usize)
     val file = c.units[unit].file
     val own = file.module_name
@@ -1348,8 +1436,12 @@ private check_imports(c: *Checker, unit: usize)
             continue
         kept.put(i.binding, target)
         index_import(c, unit, Import(i.span, target, i.binding, i.module_span, i.name_span, i.binding_span), false)
+    var failed: Map[string, string] = map()
+    for i in file.imports
+        if imported_from(kept, mods, i.binding) == "" then failed.put(i.binding, through_exports(c, i.path))
     c.files[unit].imports = kept
     c.files[unit].modules = mods
+    c.files[unit].failed = failed
 
 /** The declaration `key` means, a qualified name written `a.b.X`: the one an export of `a.b` named
  * `X` presents, else `key` itself. */
@@ -2523,7 +2615,7 @@ private resolve_impl(c: *Checker, unit: usize, module_name: string, written_decl
         c.note(unit, d.target.span, s"`$path` is a type alias, for ${alias_shown(c, a)}; an impl names the type itself")
         return invalid
     else
-        c.note_with(unit, d.target.span, s"unknown type `$path`", type_name_note(c, unit, path))
+        if !failed_use(c, unit, path) then c.note_with(unit, d.target.span, s"unknown type `$path`", type_name_note(c, unit, path))
         return invalid
     // The arguments written on the type are the impl's parameters, in order.
     var in_order = written.len() == d.type_params.len()
@@ -4475,7 +4567,9 @@ private declare_fields(c: *Checker, unit: usize)
                 var is_class = false
                 if parent_name(parent) is Some(n)
                     if c.class_types.get(resolve_name(c, unit, n)) is Some(_) then is_class = true
-                if !is_class then c.note(unit, parent.span, s"`${parent_name(parent).unwrap_or("this")}` is not a trait")
+                if !is_class
+                    val named = parent_name(parent).unwrap_or("this")
+                    if !failed_use(c, unit, named) then c.note(unit, parent.span, s"`$named` is not a trait")
                 elif declares_trait then c.note(unit, parent.span, "a trait may require only traits, not a class")
                 else c.note(unit, parent.span, "the superclass comes first after `:`, before the traits")
         // An impl of a trait for the class is the same conformance as one its header states.
@@ -4597,7 +4691,7 @@ private superclass_of(c: *Checker, unit: usize, id: usize, parent: &Expr) -> Opt
             if c.types.get(key) is Some(_) || builtin_type(name) is Some(_)
                 c.note(unit, named.span, s"`$name` is not a class, so it cannot be extended")
             elif c.alias_names.get(key) is Some(a) then c.note(unit, named.span, s"`$name` is a type alias, for ${alias_shown(c, a)}; a class names its superclass and its traits themselves")
-            else c.note(unit, named.span, s"`$name` is neither a class nor a trait")
+            elif !failed_use(c, unit, name) then c.note(unit, named.span, s"`$name` is neither a class nor a trait")
             return None
     val s = c.classes[sid]
     if !is_open(c, sid)
@@ -7037,7 +7131,7 @@ private unmatched_override(c: *Checker, id: usize, sid: Option[usize], conformed
             for other in c.classes[tid].methods
                 if c.symbols[other].decl.name == name then add_method(c, self_type, &named, other)
     if named.len() == 0
-        c.note(k.unit, symbol.decl.name_span, s"`$name` overrides nothing; no superclass or trait of `${k.name}` has a method `$name`")
+        if !failed_parent(c, id) then c.note(k.unit, symbol.decl.name_span, s"`$name` overrides nothing; no superclass or trait of `${k.name}` has a method `$name`")
     elif named.len() == 1 then overrides_matches(c, id, m, named[0])
     else c.note(k.unit, symbol.decl.name_span, s"`${method_key(c, self_type, m)}` overrides nothing; the inherited overloads are ${overload_list(c, named)}, and none takes these parameter types")
 
@@ -7070,7 +7164,7 @@ private link_methods(c: *Checker, id: usize, linked: *Buf[bool])
                     if overrides_matches(c, id, m, other) then inherit_defaults(c, m, other)
                 elif trait_method(c, id, name) is Some(other)
                     overrides_matches(c, id, m, other)
-                else c.note(unit, c.symbols[m].decl.name_span, s"`$name` overrides nothing; no trait `${k.name}` requires has a method `$name`")
+                elif !failed_parent(c, id) then c.note(unit, c.symbols[m].decl.name_span, s"`$name` overrides nothing; no trait `${k.name}` requires has a method `$name`")
             elif target is Some(other)
                 val owner = c.classes[c.symbols[other].owner_class.unwrap()].name
                 if is_trait_field(c, m) || is_trait_field(c, other) then c.note(unit, c.symbols[m].decl.name_span, s"`$name` is already a member of `$owner`, which `${k.name}` requires; a trait's field or `val` is declared once")
@@ -16928,7 +17022,7 @@ resolve_type(c: *Checker, unit: usize, t: &TypeExpr) -> &Type = t.kind match
                 if path == "Nothing" && args.len() == 0 then return Nothing
                 c.variants.get(key) match
                     Some(_) -> c.note(unit, t.span, s"`$path` is a variant of ${variant_owners(c, key)}, not a type")
-                    None -> c.note_with(unit, t.span, unknown_type_message(c, unit, path), type_name_note(c, unit, path))
+                    None -> if !failed_use(c, unit, path) then c.note_with(unit, t.span, unknown_type_message(c, unit, path), type_name_note(c, unit, path))
                 ErrorType
     Tuple(items) ->
         var types: Buf[&Type] = buf()
@@ -19686,7 +19780,7 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
     elif alias_not_value(c, unit_of(c), name) is Some(message) then c.note(symbol.unit, at, message)
     elif outside_repr(c, name) is Some(id) then c.note(symbol.unit, at, opaque_hidden(c, id))
     elif name == "result" then c.note(symbol.unit, at, "`result` names the returned value only in an `ensure` clause")
-    else c.note_with(symbol.unit, at, s"`$name` is not defined", value_name_note(c, name))
+    elif !failed_name(c, name) then c.note_with(symbol.unit, at, s"`$name` is not defined", value_name_note(c, name))
     TExpr(at, ErrorType, UnitConst)
 
 /** The representation's type where `name` is `repr` in a method an impl adds to an opaque type inside
@@ -20846,7 +20940,7 @@ private class_member_value(c: *Checker, at: Span, object: &TExpr, k: usize, name
     if method_named(c, k, name) is Some(m) then return member_method_value(c, at, object, m, None, expected)
     if ms.len() == 1 then return member_method_value(c, at, object, ms[0], None, expected)
     if forward_read(c, at, object, name, expected) is Some(read) then return read
-    no_member(c, at, object.span, object.ty, name, s"`${shown_class_name(cls)}` has no member `$name`")
+    if !failed_parent(c, k) then no_member(c, at, object.span, object.ty, name, s"`${shown_class_name(cls)}` has no member `$name`")
     TExpr(at, ErrorType, UnitConst)
 
 // ---- member exports ----
@@ -22476,7 +22570,7 @@ private assignable(c: *Checker, target: &Expr) -> Option[usize]
             elif is_type_name(c, resolve_name(c, unit, name)) then c.note(unit, target.span, s"`$name` is a type, which cannot be assigned")
             elif lookup_function(c, name) is Some(_) then c.note(unit, target.span, s"`$name` is a function, which cannot be assigned")
             elif declared(c, resolve_name(c, unit, name)) then c.note(unit, target.span, s"`$name` is not a variable; only a `var` can be assigned")
-            else c.note_with(unit, target.span, s"`$name` is not defined", value_name_note(c, name))
+            elif !failed_name(c, name) then c.note_with(unit, target.span, s"`$name` is not defined", value_name_note(c, name))
     None
 
 /** Whether the qualified name `key` is a type's: a class's, a trait's or a data type's. */
@@ -22635,7 +22729,7 @@ private field_place(c: *Checker, target: &Expr) -> Option[FieldPlace]
             else
                 if target.kind is Member(_, _)
                     if forwarded_place(c, target.span, object, name) is Some(place) then return place
-                c.note_with(unit, target.span, s"`${shown_class_name(cls)}` has no member `$name`", field_name_note(c, object.ty, name))
+                if !failed_parent(c, k) then c.note_with(unit, target.span, s"`${shown_class_name(cls)}` has no member `$name`", field_name_note(c, object.ty, name))
             return None
     val field = cls.fields[index]
     if !field_visible(c, field)
@@ -27719,7 +27813,7 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
             None ->
                 // `require` is a clause at the head of a body, never a function the prelude declares.
                 if name == "require" then c.note(unit, named.span, "`require` is a precondition, the clause `require condition` at the head of a function's body; to check a condition at this point, call `assert(…)`")
-                else c.note_with(unit, named.span, s"`$name` is not defined", value_name_note(c, name))
+                elif !failed_name(c, name) then c.note_with(unit, named.span, s"`$name` is not defined", value_name_note(c, name))
         return TExpr(at, ErrorType, UnitConst)
     // A call the functions in scope refuse may be one a function they hide would take: the error
     // then says so, since nothing else tells the reader that function is out of reach.
@@ -29766,7 +29860,11 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
         if infix && !takes_one_argument(c, rendering) then return infix_arity_error(c, at, name_span, target, name, rendering, args)
         return call_method(c, at, name_span, object, name, rendering, args, explicit, expected, false)
     if infix
-        if !(*zonk(c, object.ty) is ErrorType)
+        val lost = *zonk(c, object.ty) match
+            ErrorType -> true
+            Class(k, _, _) -> failed_parent(c, k)
+            _ -> false
+        if !lost
             if logical_word(name) is Some(word) then c.note(unit, name_span, logical_word_message(name, word))
             else c.note_with(unit, name_span, s"`${type_name(zonk(c, object.ty))}` has no method `$name` to call infix" + split_hint(name) + foreign_operator_hint(zonk(c, object.ty), name), immutable_change_note(c, object.span, zonk(c, object.ty), name))
         for a in args
@@ -30231,7 +30329,7 @@ private super_call(c: *Checker, at: Span, name_span: Span, super_span: Span, nam
         if *t is Class(s, _, _)
             ms = methods_named(c, s, name)
             if ms.len() == 0 then c.note(unit, name_span, s"`${c.classes[s].name}` has no method `$name` for `super` to call")
-    else c.note(unit, super_span, s"`${c.classes[k].name}` has no superclass for `super` to name")
+    elif !failed_parent(c, k) then c.note(unit, super_span, s"`${c.classes[k].name}` has no superclass for `super` to name")
     if c.super_args
         c.note(unit, super_span, "a superclass's arguments cannot call a method: they run before the object is initialized")
         ms = buf()
@@ -30927,7 +31025,7 @@ private fill_contextual(c: *Checker, at: Span, s: Signature, args: Buf[Argument]
             c.note(unit, at, s"$how_many givens fit `$param: ${type_name(want)}` of `${s.name}` here: ${spoken_list(each)}; pass `$param = …`")
             ok = false
         elif s.defaults[i] is None
-            c.note(unit, at, s"`${s.name}` needs ${article(type_name(want))} `${type_name(want)}` for `$param`, and no given of that type is in scope: declare one (`given $param = …`), take one as `using`, import one, or pass `$param = …`${missing_given_hint(c, at, want)}")
+            if !failed_given(c, want) then c.note(unit, at, s"`${s.name}` needs ${article(type_name(want))} `${type_name(want)}` for `$param`, and no given of that type is in scope: declare one (`given $param = …`), take one as `using`, import one, or pass `$param = …`${missing_given_hint(c, at, want)}")
             ok = false
     if c.index is Some(_) then index_filled_call(c, at, if ok then fills else buf())
     if !ok then return Filled(args, checked, Binding(binding.slots, binding.targets, false))
@@ -32618,7 +32716,7 @@ private contextual_value_arguments(c: *Checker, at: Span, ty: &Type, params: Buf
                 each.push(s"`${g.name}` (${article(kind)} `$kind`, ${place_of(c, g.unit, unit, g.span)})")
             val how_many = if found.len() == 2 then "two" elif found.len() == 3 then "three" else s"${found.len()}"
             c.note(unit, at, s"$how_many givens fit the contextual `$shown` of this `${type_name(ty)}` here: ${spoken_list(each)}; pass one after `using`, as in `(using ${found[0].name})`")
-        else c.note(unit, at, s"this `${type_name(ty)}` needs ${article(shown)} `$shown` for its `using` section, and no given of that type is in scope: declare one (`given … = …`), take one as `using`, import one, or pass one after `using`, as in `(using …)`${missing_given_hint(c, at, want)}")
+        elif !failed_given(c, want) then c.note(unit, at, s"this `${type_name(ty)}` needs ${article(shown)} `$shown` for its `using` section, and no given of that type is in scope: declare one (`given … = …`), take one as `using`, import one, or pass one after `using`, as in `(using …)`${missing_given_hint(c, at, want)}")
         out.push(TExpr(at, ErrorType, UnitConst))
     out
 
@@ -34748,7 +34846,11 @@ private type_name_pattern(c: *Checker, p: &Pattern) -> Option[&Pattern]
     if variants_named(c, name).len() > 0 then return None
     val params = type_params_named(c, unit_of(c), name) match
         Some(k) -> k
-        None -> return None
+        None ->
+            // A name spelled as a type or a variant is, or one under a module, was to be the failed
+            // import's and binds nothing.
+            if !is_capitalized(name) && !name.contains(".") then return None
+            return if failed_use(c, unit_of(c), name) then Some(Pattern(p.span, InvalidPattern)) else None
     if params > 0
         var written = name + "[int"
         for i in 1..<params do written = written + ", int"
@@ -35655,7 +35757,7 @@ private extractor_pattern(c: *Checker, p: &Pattern, path: string, args: Buf[&Pat
         None ->
             alias_not_value(c, unit, path) match
                 Some(message) -> c.note(unit, at, message)
-                None -> c.note_with(unit, at, s"`$path` is not a variant or an extractor", pattern_name_note(c, path))
+                None -> if !failed_use(c, unit, path) then c.note_with(unit, at, s"`$path` is not a variant or an extractor", pattern_name_note(c, path))
             return failed_extractor(c, p, args, no_bind)
     val instances = extractor_instances(c, t)
     if instances.len() == 0
