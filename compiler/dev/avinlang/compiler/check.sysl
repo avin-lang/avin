@@ -991,6 +991,10 @@ struct Checker
     /** Where each `for` loop's pattern begins, so that a pattern there that does not match every
      * element is said to be the loop's. */
     for_patterns: Buf[string] = buf()
+    /** Set while a lambda is checked only for its own errors, as an argument of a call that already
+     * failed (a method its receiver does not have): nothing gives its parameters types, which follows
+     * from that failure, so a parameter with no type is not reported. Its body's own errors are. */
+    orphan_lambda: bool = false
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, self.chain_note)
 
@@ -11040,11 +11044,14 @@ struct HeldArgument
     value: &TExpr
 
 /** A use, by what is passed for a marked parameter, of a local (`param` false) or a parameter of the
- * code around it; `captured` says that a closure captures it. */
+ * code around it; `captured` says that a closure captures it, and `changed` that the closure changes
+ * the captured value in place: assigns an element of it or calls a method of it that gives back
+ * `unit`. */
 struct SendUse
     index: usize
     param: bool
     captured: bool
+    changed: bool
 
 // A `val` declared with no type whose value is a lambda, a function reference or a method value takes
 // the `@sendable` function type where that value passes the checks one made where a `@sendable`
@@ -11300,6 +11307,19 @@ private held_value(e: &TExpr, held: *Buf[HeldArgument]) -> &TExpr
             if h.local == x then return h.value
     e
 
+/** How an error names the argument `arg` passed for parameter `i` of `f`: what it is (a lambda, a
+ * function or a value) and the function it is passed to, with the parameter's name where `f` marks
+ * more than one. */
+private passed_subject(c: *Checker, f: usize, i: usize, arg: &TExpr) -> string
+    val what = arg.kind match
+        FunctionValue(g, _) -> if c.symbols[g].lambda then "the lambda" else "the function"
+        _ -> if holds_function(zonk(c, arg.ty)) then "the function" else "the value"
+    var marked = 0
+    for j in 0..<c.symbols[f].params.len()
+        if param_mark(c, f, j) != NotMarked then marked += 1
+    val which = if marked > 1 then s" for `${c.symbols[f].param_names[i]}`" else ""
+    s"$what passed to `${c.symbols[f].name}`$which"
+
 // Reports, for each argument `f` takes for a marked parameter, the first use from around it that the
 // mark does not allow. A function made as a `@sendable` one is checked where it is made.
 private sendable_arguments(c: *Checker, id: usize, root: usize, f: usize, args: Buf[&TExpr], k: usize, held: *Buf[HeldArgument])
@@ -11308,11 +11328,11 @@ private sendable_arguments(c: *Checker, id: usize, root: usize, f: usize, args: 
         if mark == NotMarked then continue
         if mark == SendableMark && made_sendable(c, root, held_value(args[i], held)) then continue
         if first_send_problem(c, root, args[i], mark, k, held) is Some(why)
-            c.note(c.symbols[id].unit, args[i].span, s"what is passed for `${c.symbols[f].param_names[i]}` of `${c.symbols[f].name}` may use only sendable values from around it, but $why")
+            c.note(c.symbols[id].unit, args[i].span, s"${passed_subject(c, f, i, held_value(args[i], held))} may use only sendable values from around it, but $why")
             continue
         if mark == SendableMark && i < c.symbols[f].params.len() && !holds_function(c.symbols[f].params[i])
             if unsent_value(c, root, held_value(args[i], held), k, held) is Some(why)
-                c.note(c.symbols[id].unit, args[i].span, s"what is passed for `${c.symbols[f].param_names[i]}` of `${c.symbols[f].name}` is sendable inside it, so it is a `match` function written in place, a value of a sendable type, a parameter marked `@sendable` or a combination of them such as `f.orElse(g)`, but $why")
+                c.note(c.symbols[id].unit, args[i].span, s"${passed_subject(c, f, i, held_value(args[i], held))} is sendable inside it, so it is a `match` function written in place, a value of a sendable type, a parameter marked `@sendable` or a combination of them such as `f.orElse(g)`, but $why")
 
 // A `@sendable` parameter that does not take a function is sendable inside its function, so what is
 // passed for it is itself sendable: a value of a sendable type, a parameter so marked, a `match`
@@ -11445,6 +11465,9 @@ private send_use_problem(c: *Checker, root: usize, u: SendUse, mark: int, k: usi
                     return Some(s"it uses the state of the actor `${held[ActorClassPrefix.bytes.len..]}`, ${nested_reason(why)}")
             // The local of no name holds a method value's receiver.
             if name == "" then return Some(s"it carries its receiver, ${quoted_type(ty)}, ${nested_reason(why)}")
+            // A copy is no fix for a closure that changes the value: the change would be lost.
+            if u.changed && why.starts_with("it is mutable; an immutable copy")
+                return Some(s"it uses `$name`, ${quoted_type(ty)}, which is mutable, and changes it; a copy would not keep the change, so hold it in a `Mutex`, or share an `Atomic`, or return the result instead")
             Some(s"it uses `$name`, ${quoted_type(ty)}, ${nested_reason(why)}")
         _ -> None
 
@@ -11452,10 +11475,54 @@ private send_use_problem(c: *Checker, root: usize, u: SendUse, mark: int, k: usi
 private lazy_capture_problem(c: *Checker, root: usize, f: usize, mark: int, k: usize, seen: *Buf[usize]) -> Option[string]
     for x in c.symbols[f].captured_locals
         if contains_index(*seen, x) then continue
-        if send_use_problem(c, root, SendUse(x, false, true), mark, k, seen) is Some(why) then return Some(why)
+        if send_use_problem(c, root, SendUse(x, false, true, changes_capture(c, f, x, false)), mark, k, seen) is Some(why) then return Some(why)
     for i in c.symbols[f].captured_params
-        if send_use_problem(c, root, SendUse(i, true, true), mark, k, seen) is Some(why) then return Some(why)
+        if send_use_problem(c, root, SendUse(i, true, true, changes_capture(c, f, i, true)), mark, k, seen) is Some(why) then return Some(why)
     None
+
+/** Whether closure `f`, or a closure made inside it, changes the local (`param` false) or parameter
+ * `index` of the code around it in place: assigns an element of it (`a(i) = x`, `a(i) += 1`) or
+ * calls a method of it that gives back `unit` (`push`, `clear`, `sortInPlace`). */
+private changes_capture(c: *Checker, f: usize, index: usize, param: bool) -> bool
+    var seen: Buf[usize] = buf()
+    closure_changes(c, f, index, param, &seen)
+
+// `seen` holds the closures on the way, each scanned once, so a local function calling itself ends.
+private closure_changes(c: *Checker, f: usize, index: usize, param: bool, seen: *Buf[usize]) -> bool
+    if contains_index(*seen, f) then return false
+    seen.push(f)
+    val body = c.bodies[f] match
+        Some(b) -> b
+        None -> return false
+    var aliases: Buf[usize] = buf()
+    changes_value(c, body, index, param, &aliases, seen)
+
+private changes_value(c: *Checker, e: &TExpr, index: usize, param: bool, aliases: *Buf[usize], seen: *Buf[usize]) -> bool
+    e.kind match
+        Let(x, value) ->
+            if names_value(value, index, param, *aliases) then aliases.push(x)
+        Call(m, args, _) ->
+            if changes_receiver(c, e, m, args, index, param, *aliases) then return true
+        Dispatch(m, _, args, _) ->
+            if changes_receiver(c, e, m, args, index, param, *aliases) then return true
+        BoundCall(m, _, args, _) ->
+            if changes_receiver(c, e, m, args, index, param, *aliases) then return true
+        FunctionValue(g, _) ->
+            if c.symbols[g].root is Some(_) && closure_changes(c, g, index, param, seen) then return true
+        _ -> ()
+    for x in texpr_children(e)
+        if changes_value(c, x, index, param, aliases, seen) then return true
+    false
+
+private changes_receiver(c: *Checker, call: &TExpr, m: usize, args: Buf[&TExpr], index: usize, param: bool, aliases: Buf[usize]) -> bool
+    if args.len() == 0 || !names_value(args[0], index, param, aliases) then return false
+    if c.symbols[m].owner_class is None then return false
+    c.symbols[m].decl.name == "update" || *zonk(c, call.ty) is Unit
+
+private names_value(e: &TExpr, index: usize, param: bool, aliases: Buf[usize]) -> bool = e.kind match
+    Local(x) -> (!param && x == index) || contains_index(aliases, x)
+    Param(i) -> param && i == index
+    _ -> false
 
 private holds_function(t: &Type) -> bool = *t is Function(_, _, _) || *t is ByName(_)
 
@@ -11474,19 +11541,19 @@ private collect_send_uses(c: *Checker, e: &TExpr, uses: *Buf[SendUse], bound: *B
                 if h.local == x
                     collect_send_uses(c, h.value, uses, bound, held)
                     return
-            uses.push(SendUse(x, false, false))
-        Param(i) -> uses.push(SendUse(i, true, false))
-        Store(x, _, _) -> uses.push(SendUse(x, false, false))
-        Step(x, _, _, _) -> uses.push(SendUse(x, false, false))
+            uses.push(SendUse(x, false, false, false))
+        Param(i) -> uses.push(SendUse(i, true, false, false))
+        Store(x, _, _) -> uses.push(SendUse(x, false, false, false))
+        Step(x, _, _, _) -> uses.push(SendUse(x, false, false, false))
         MultiStore(locals, _) ->
             for l in locals
-                if l is Some(x) then uses.push(SendUse(x, false, false))
+                if l is Some(x) then uses.push(SendUse(x, false, false, false))
         FunctionValue(f, _) ->
             if c.symbols[f].root is Some(_)
                 for x in c.symbols[f].captured_locals
-                    uses.push(SendUse(x, false, true))
+                    uses.push(SendUse(x, false, true, changes_capture(c, f, x, false)))
                 for i in c.symbols[f].captured_params
-                    uses.push(SendUse(i, true, true))
+                    uses.push(SendUse(i, true, true, changes_capture(c, f, i, true)))
         Let(x, _) -> bound.push(x)
         LetPattern(p, _) -> pattern_binds(p, bound)
         Match(_, arms) ->
@@ -11666,7 +11733,7 @@ private thread_body_arguments(c: *Checker, id: usize, root: usize, f: usize, arg
         // A function made as a `@sendable` one is checked where it is made.
         if made_sendable(c, root, arg) then continue
         if module_state_path(c, sent_part(c, root, arg), k, direct) is Some(why)
-            val what = s"what is passed for `${c.symbols[f].param_names[i]}` of `${c.symbols[f].name}`"
+            val what = passed_subject(c, f, i, arg)
             // What an `@isolating` argument makes leaves isolated, so code outside must not reach it
             // through module-level state.
             if mark == IsolatingMark then c.note(c.symbols[id].unit, args[i].span, s"$what is isolated, so nothing it runs may reach module-level mutable state, but $why")
@@ -18360,7 +18427,9 @@ private check_statement(c: *Checker, e: &Expr) -> &TExpr = check_value(c, e, Non
  * `Result` it drops is not reported as discarded on top of that failure. */
 private check_ignored(c: *Checker, e: &Expr) -> &TExpr
     c.body.quiet_discards += 1
+    c.orphan_lambda = e.kind is Lambda(_, _)
     val t = check_value(c, e, None, false)
+    c.orphan_lambda = false
     c.body.quiet_discards -= 1
     t
 
@@ -21745,7 +21814,7 @@ private ascribe_expr(c: *Checker, e: &Expr, value: &Expr, ty: &TypeExpr) -> &TEx
         elif *found is Int(_) && takes_integers(c, w)
             val call = if big_int_type(c, w) || big_decimal_type(c, w) then s"${type_name(w)}($text)" else s"${type_name(w)}.fromInteger($text)"
             s": an ascription converts nothing; write `$call`"
-        elif real_beside_decimal(c, found, w) != "" then real_beside_decimal(c, found, w)
+        elif real_beside_decimal(c, typed, TExpr(value.span, w, UnitConst)) != "" then real_beside_decimal(c, typed, TExpr(value.span, w, UnitConst))
         elif fits(c, w, found) then s": an ascription only widens, and `${type_name(w)}` is narrower; test the value with `is` or `match`"
         else sendable_hint(c, want, found)
         c.note(unit_of(c), value.span, s"cannot give this `${type_name(found)}` the type `${type_name(w)}`${hint}")
@@ -24314,7 +24383,7 @@ private distinct_operation(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spe
                 c.note(unit, at, text)
             return failed
         elif !(scaling || dividing) && !literal
-            c.note(unit, at, s"`$sym` needs two $name, not $name and $base_name; write `$name(x)`, or `m.repr` for the $base_name")
+            c.note(unit, at, s"`$sym` needs two $name, not $name and $base_name; write `$name(${operand_text(c, right.span, "x")})`, or `${receiver_text(c, left.span, "m")}.repr` for the $base_name")
             return failed
         else
             val base = operate(c, at, op_at, op, spelling, to_root(c, left), right)
@@ -24332,7 +24401,7 @@ private distinct_operation(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spe
             c.note(unit, at, s"`$sym` shifts an integer by a count; a $name is shifted, as in `m << 2`")
             return failed
         if !scaling && !literal
-            c.note(unit, at, s"`$sym` needs two $name, not $base_name and $name; write `$name(x)`, or `m.repr` for the $base_name")
+            c.note(unit, at, s"`$sym` needs two $name, not $base_name and $name; write `$name(${operand_text(c, left.span, "x")})`, or `${receiver_text(c, right.span, "m")}.repr` for the $base_name")
             return failed
         val base = operate(c, at, op_at, op, spelling, left, to_root(c, right))
         if *base.ty is ErrorType then return base
@@ -24378,7 +24447,7 @@ private operate(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: stri
         c.note(unit_of(c), at, s"`$spelling` is not defined on strings; `+` joins two strings")
         return TExpr(at, ErrorType, UnitConst)
     if op is Multiply && (*l.ty is Str && *r.ty is Int(_) || *l.ty is Int(_) && *r.ty is Str)
-        c.note(unit_of(c), at, s"`*` needs two numbers of one type, not ${type_name(l.ty)} and ${type_name(r.ty)}; a string is repeated by `repeat`, as in `text.repeat(n)`")
+        c.note(unit_of(c), at, s"`*` needs two values of one type, not ${type_name(l.ty)} and ${type_name(r.ty)}; a string is repeated by `repeat`, as in `text.repeat(n)`")
         return TExpr(at, ErrorType, UnitConst)
     if *l.ty is Str && op is Add || *r.ty is Str && op is Add
         // The operands are named as they are written, and a value that displays is shown the two
@@ -24398,7 +24467,7 @@ private operate(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: stri
                 if width_conversion(c, l, r, compound_spelling(spelling)) is Some((operand, hint))
                     c.note(unit_of(c), operand, s"$what; $hint")
                 else
-                    c.note(unit_of(c), at, what + real_beside_decimal(c, l.ty, r.ty))
+                    c.note(unit_of(c), at, what + real_beside_decimal(c, l, r))
                 return TExpr(at, ErrorType, UnitConst)
             if !operator_conforms(c, at, spelling, zonk(c, l.ty), om.trait_name) then return TExpr(at, ErrorType, UnitConst)
             return TExpr(at, zonk(c, l.ty), Arith(op, l, r, op_at))
@@ -24418,11 +24487,11 @@ private operate(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: stri
             c.note(unit_of(c), at, s"`${type_name(zonk(c, l.ty))}` has no method `$spelling`")
             return TExpr(at, ErrorType, UnitConst)
     if !numeric || !same_type(l.ty, r.ty)
-        val what = s"`$spelling` needs two numbers of one type, not ${apart_and(c, l.ty, r.ty)}"
+        val what = s"`$spelling` needs two values of one type, not ${apart_and(c, l.ty, r.ty)}"
         if width_conversion(c, l, r, compound_spelling(spelling)) is Some((operand, hint))
             c.note(unit_of(c), operand, s"$what; $hint")
         else
-            c.note(unit_of(c), at, what + real_beside_decimal(c, l.ty, r.ty) + union_operand_hint(c, l.ty, r.ty))
+            c.note(unit_of(c), at, what + real_beside_decimal(c, l, r) + union_operand_hint(c, l.ty, r.ty) + char_operand_hint(c, l.ty, r.ty))
         return TExpr(at, ErrorType, UnitConst)
     val bitwise = op is BitAnd || op is BitOr || op is BitXor || shift_operator(op)
     val arithmetic = op is Add || op is Subtract || op is Multiply || op is Divide || op is Remainder || op is Modulo
@@ -24494,17 +24563,77 @@ private real_literal(c: *Checker, at: Span, value: real, spelling: string, negat
             var args: Buf[Argument] = buf()
             args.push(Argument(at, None, checked_slot(c, TExpr(at, Str, StrConst(digits))), false))
             return static_call(c, at, at, checked_slot(c, TExpr(at, to, TypeReceiver)), to, "fromDecimal", args, None, Some(to), false)
+        if decimal_less_number(c, t)
+            val to = zonk(c, t)
+            val digits = (if negative then "-" else "") + spelling.replace_all("_", "")
+            val shown = type_name(to)
+            val write = if string_apply(c, to) then s"; write it as `$shown(\"$digits\")`" else ""
+            c.note(unit_of(c), at, s"`$shown` takes no decimal literals, as it does not implement `FromDecimal`$write")
+            return TExpr(at, ErrorType, UnitConst)
     TExpr(at, Real, RealConst(if negative then -value else value))
+
+/** Whether `t` is a number type of a library or a program, one implementing `Numeric`, that takes no
+ * decimal literal: it does not implement `FromDecimal`. */
+private decimal_less_number(c: *Checker, t: &Type) -> bool = numeric_class(c, t) && !takes_decimals(c, zonk(c, t))
+
+/** Whether `t` is a class or data type implementing `Numeric`, a number of a library or a program:
+ * `BigInt`, `BigDecimal`, `Rational`, `Complex`. */
+private numeric_class(c: *Checker, t: &Type) -> bool
+    val k = zonk(c, t)
+    if !settled(k) || !(*k is Class(_, _, _) || *k is Data(_, _, _)) then return false
+    core_trait_type(c, "Numeric") match
+        Some(b) -> conforms_to_bound(c, k, b)
+        None -> false
+
+/** Whether type `t` has a static `apply`, its own or its companion object's, taking one `string`,
+ * which reads a value from its text. */
+private string_apply(c: *Checker, t: &Type) -> bool
+    var ms: Buf[usize] = buf()
+    for m in members_of_type(c, t, "apply")
+        if c.symbols[m].static_member then ms.push(m)
+    if *t is Class(k, _, _)
+        if c.classes[k].companion is Some(o)
+            for m in methods_named(c, o, "apply")
+                ms.push(m)
+    for m in ms
+        val s = c.symbols[m]
+        if s.decl.params.len() == 1 && s.params.len() > 0 && *zonk(c, s.params[s.params.len() - 1]) is Str then return true
+    false
 
 // What an operator's error adds where a `real` meets a type that takes decimals: that it converts only
 // explicitly.
-private real_beside_decimal(c: *Checker, l: &Type, r: &Type) -> string
+private real_beside_decimal(c: *Checker, l: &TExpr, r: &TExpr) -> string
+    val x = zonk(c, l.ty)
+    val y = zonk(c, r.ty)
+    val other = if *x is Real then y elif *y is Real then x else return ""
+    val real_side = if *x is Real then l else r
+    if !takes_decimals(c, other) then return ""
+    if big_decimal_type(c, other)
+        val text = operand_text(c, real_side.span, "x")
+        return s"; a `real` is converted to a `BigDecimal` only explicitly, by `BigDecimal.fromRealShortest($text)` (its shortest decimal) or `BigDecimal.fromRealExact($text)` (its exact binary value)"
+    s"; a `real` is converted to `${type_name(other)}` only explicitly"
+
+/** The source text at `at`, to fill in a message's example: as written where it is one line of at
+ * most 40 bytes, `fallback` otherwise. */
+private operand_text(c: *Checker, at: Span, fallback: string) -> string
+    val src = c.units[unit_of(c)].src
+    val text = from_utf8_unchecked(src.text(at))
+    if text.bytes.len <= 40 && src.locate(at.start).line == src.locate(at.end).line then text else fallback
+
+/** `operand_text` for an operand a member follows: parenthesized unless it is a name, a member, a
+ * call or an index. */
+private receiver_text(c: *Checker, at: Span, fallback: string) -> string
+    val text = operand_text(c, at, fallback)
+    if simple_operand(text) then text else s"($text)"
+
+// What an operator's error adds where a `char` meets a number: that a character is no number, and how
+// the two convert.
+private char_operand_hint(c: *Checker, l: &Type, r: &Type) -> string
     val x = zonk(c, l)
     val y = zonk(c, r)
-    val other = if *x is Real then y elif *y is Real then x else return ""
-    if !takes_decimals(c, other) then return ""
-    if big_decimal_type(c, other) then return "; a `real` is converted to a `BigDecimal` only explicitly, by `BigDecimal.fromRealShortest(x)` or `BigDecimal.fromRealExact(x)`"
-    s"; a `real` is converted to `${type_name(other)}` only explicitly"
+    val other = if *x is Char then y elif *y is Char then x else return ""
+    if !(*other is Int(_) || *other is Real || *other is Byte) then return ""
+    "; a `char` is not a number; `int(c)` gives a character's code and `char(n)` the character of a code"
 
 // Whether an operator spelled `spelling` is a compound assignment's, as `+=` and `+:=` are, whose
 // target keeps its type.
@@ -24799,6 +24928,12 @@ private compare_link(c: *Checker, op: CompareOp, left: &TExpr, right: &TExpr)
     val y = zonk(c, b.ty)
     val xr = reference_only(c, x)
     val yr = reference_only(c, y)
+    // A number is its value, whatever type holds it: two equal `BigInt`s made apart are two objects,
+    // so identity on one answers by how the values happened to be made.
+    val number = if numeric_class(c, x) then Some(x) elif numeric_class(c, y) then Some(y) else None
+    if number is Some(n)
+        c.note(unit_of(c), at, s"`$spelling` is undefined on ${type_name(n)}, a number, whose equal values need not be one object; compare with `${if op is Same then "==" else "!="}`")
+        return
     // Identity is defined where at least one side is a reference that cannot be a value type: a
     // boxed value is never the object of a class, so the answer is the same however the compiler
     // represents the other side's values.
@@ -27152,8 +27287,9 @@ private big_number_refusal(c: *Checker, o: usize, args: Buf[Argument]) -> Option
         Some(t) -> zonk(c, t.ty)
         None -> return None
     if !(*t is Real) then return None
-    if decimal then return Some("`BigDecimal(…)` takes an integer or a number literal, not a `real`; to turn a `real` into a `BigDecimal` use `BigDecimal.fromRealShortest(x)` (its shortest decimal) or `BigDecimal.fromRealExact(x)` (its exact binary value)")
-    Some("`BigInt(…)` takes an integer, not a `real`; to turn a `real` into a `BigInt` use `BigDecimal.fromRealExact(x).toBigInt` (its whole part, toward zero)")
+    val text = operand_text(c, value.span, "x")
+    if decimal then return Some(s"`BigDecimal(…)` takes an integer or a number literal, not a `real`; to turn a `real` into a `BigDecimal` use `BigDecimal.fromRealShortest($text)` (its shortest decimal) or `BigDecimal.fromRealExact($text)` (its exact binary value)")
+    Some(s"`BigInt(…)` takes an integer, not a `real`; to turn a `real` into a `BigInt` use `BigDecimal.fromRealExact($text).toBigInt` (its whole part, toward zero)")
 
 // The name of object `o`, which declares `apply`, where a function type is expected: of its `apply`
 // methods and its companion class's constructor, the one whose parameters accept the expected
@@ -31391,6 +31527,9 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
     // Being an element of a collection literal is this lambda's, not that of one in its body.
     val beside = c.literal_lambda
     c.literal_lambda = None
+    // So is being an argument of a failed call.
+    val orphan = c.orphan_lambda
+    c.orphan_lambda = false
     var wanted: Buf[&Type] = buf()
     var wanted_result: Option[&Type] = None
     var mismatched = false
@@ -31477,7 +31616,7 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
                 elif i < wanted.len() && (partial || !(*known is Var(_))) && !mismatched
                     ty = known
                     open_params.push(i)
-                elif !mismatched
+                elif !mismatched && !orphan
                     bounded_var(c, known) match
                         Some(of) -> c.note(unit, p.span, untyped_bounded_param(p.name, of))
                         None -> c.note(unit, p.span, literal_untyped(c, beside, params, i, body).unwrap_or(untyped_param(p.name, false)))
@@ -32468,7 +32607,7 @@ private conversion(c: *Checker, at: Span, target: &Type, args: Buf[Argument], wr
         return TExpr(at, if *x.ty is Nothing then Nothing else ErrorType, Convert(x, wrap))
     // A real has no low bits to keep: it converts by truncation, trapping where it does not fit.
     if wrap && *x.ty is Real
-        c.note(unit, at, s"`wrap` keeps the low bits of an integer, and a real has none; convert it with `${type_name(target)}(x)`, which traps where it does not fit")
+        c.note(unit, at, s"`wrap` keeps the low bits of an integer, and a real has none; convert it with `${type_name(target)}(${operand_text(c, arg.span, "x")})`, which traps where it does not fit")
         return TExpr(at, ErrorType, UnitConst)
     if !convertible(as_integer(c, x.ty), as_integer(c, target))
         // A number of a type parameter bounded by `Numeric` reaches `real` through its own method.
@@ -32535,10 +32674,19 @@ private char_literal(c: *Checker, at: Span, value: char, expected: Option[&Type]
             if code > 0x7f
                 // A C1 control character is named by its code alone, as it shows as nothing.
                 val shown = if code < 0xa0 then s"U+${code_hex(code)}" else s"'$value' (U+${code_hex(code)})"
-                c.note(unit_of(c), at, s"$shown is not an ASCII character, and a byte holds only ASCII characters, U+0000 to U+007F")
+                // A byte holds 0 to 255; a code up to 0xff is offered as the number to write.
+                val fix = if code <= 0xff then s"; write the byte as a number, as in `0x${byte_hex(code)}`" else s"; its code is past 0xff, so no byte holds it"
+                c.note(unit_of(c), at, s"$shown is not an ASCII character, and a character literal is a byte only for an ASCII character, U+0000 to U+007F$fix")
                 return TExpr(at, ErrorType, UnitConst)
             return TExpr(at, Byte, IntConst(code.to_string()))
     TExpr(at, Char, CharConst(u32(value)))
+
+/** A code up to 0xff as two lowercase hex digits, as a byte is written: `e9`. */
+private byte_hex(code: u32) -> string
+    val digits = "0123456789abcdef"
+    val hi = usize(code / 16 % 16)
+    val lo = usize(code % 16)
+    digits[hi..<hi + 1] + digits[lo..<lo + 1]
 
 /** A character code in upper-case hexadecimal, at least four digits, as `U+` writes it. */
 private code_hex(code: u32) -> string
