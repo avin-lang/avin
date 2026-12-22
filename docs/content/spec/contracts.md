@@ -138,7 +138,7 @@ readPercent(text: string) -> Result[Percent, string]
   ensure result match
     Ok(p) -> p.name == text.trim
     Err(_) -> true
-  val n = text.trim.toIntOption().okOr("not a number")?
+  val n = text.trim.toIntOption.okOr("not a number")?
   Percent.from(n).okOr("not between 0 and 100")
 ```
 

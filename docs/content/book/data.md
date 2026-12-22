@@ -180,7 +180,7 @@ data ParseError(line: int, reason: string)
 impl Display for ParseError
   display(out: Writer, spec: FormatSpec) = out.write(s"line $line: $reason")
 
-parseAge(line: int, text: string) -> Result[int, ParseError] = text.toIntOption() match
+parseAge(line: int, text: string) -> Result[int, ParseError] = text.toIntOption match
   Some(n) if 0 <= n <= 150 -> Ok(n)
   Some(n) -> Err(ParseError(line, s"$n is not an age"))
   None -> Err(ParseError(line, s"'$text' is not a number"))
@@ -209,7 +209,7 @@ data ParseError(line: int, reason: string)
 impl Display for ParseError
   display(out: Writer, spec: FormatSpec) = out.write(s"line $line: $reason")
 
-parseAge(line: int, text: string) -> Result[int, ParseError] = text.toIntOption() match
+parseAge(line: int, text: string) -> Result[int, ParseError] = text.toIntOption match
   Some(n) if 0 <= n <= 150 -> Ok(n)
   Some(n) -> Err(ParseError(line, s"$n is not an age"))
   None -> Err(ParseError(line, s"'$text' is not a number"))
@@ -237,7 +237,7 @@ unseen. `main` itself may return a `Result`, so `?` works there too; an `Err` th
 
 ```text run
 main() -> Result[unit, string]
-  val n = "12".toIntOption().okOr("not a number")?
+  val n = "12".toIntOption.okOr("not a number")?
   println(n * 2)
   Ok(())
 ```
