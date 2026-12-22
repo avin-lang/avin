@@ -30664,12 +30664,23 @@ private note_bounded_vars(c: *Checker, owner: usize, type_params: Buf[TypeParam]
  * of `p` its root meets, as `int` for a `Percent` given to an `[N: Integer]`; otherwise `t`. */
 private root_for_bounds(c: *Checker, p: &Type, t: &Type) -> &Type
     if narrow_base(c, t) is None then return t
-    if bounded_var(c, p) is Some(v)
-        val root = narrow_root(c, t)
-        for b in v.held
-            val bound = zonk(c, b)
-            if !conforms_to_bound(c, t, bound) && conforms_to_bound(c, root, bound) then return root
+    val id = *p match
+        Var(v) -> v
+        _ -> return t
+    val root = narrow_root(c, t)
+    var i = c.bounded.len()
+    while i > 0
+        i = i - 1
+        if c.bounded[i].id != id then continue
+        for b in c.bounded[i].held
+            if only_root_meets(c, b, t, root) then return root
+        return t
     t
+
+/** Whether `root` meets the bound `b` and `t`, a ranged or predicate type over it, does not. */
+private only_root_meets(c: *Checker, b: &Type, t: &Type, root: &Type) -> bool
+    val bound = zonk(c, b)
+    !conforms_to_bound(c, t, bound) && conforms_to_bound(c, root, bound)
 
 /** The type parameter and its bounds, as a diagnostic names them, that the unknown type `t` is the
  * open type argument of: the latest call's, where a variable was opened more than once. */
@@ -30723,7 +30734,7 @@ private widen_to_conforming(c: *Checker, owner: usize, type_params: Buf[TypePara
             // takes `N` as `int` for an `n` of a type over `int`.
             if narrow_base(c, t) is Some(_)
                 val root = narrow_root(c, t)
-                if conforms_to_bound(c, root, bound)
+                if only_root_meets(c, bound, t, root)
                     settle(c, v, root)
                     break
             if conforming_widening(c, t, k) is Some(up)
@@ -32270,7 +32281,12 @@ private constrain_args(c: *Checker, params: Buf[TypeParam], xs: Buf[&Type], ys: 
             if !constrain_contra(c, xs[i], ys[i], open) then return false
             continue
         val reads = covariant && params[i].variance is Covariant && (is_reference(y) || *y is TypeVar(_, _, _) && scope_has_lowers(c))
-        val given = if covariant && params[i].variance is Covariant then root_for_bounds(c, xs[i], y) else ys[i]
+        var given = ys[i]
+        if covariant && params[i].variance is Covariant
+            given = root_for_bounds(c, xs[i], y)
+            // An argument built here, `Some(n)`, was checked against `p` and decided it already.
+            if !same_type(given, y) && *xs[i] is Var(v)
+                if narrow_base(c, zonk(c, xs[i])) is Some(_) && open_index(open, v) is Some(_) then settle(c, v, given)
         if !constrain(c, xs[i], given, open, reads) then return false
     true
 
