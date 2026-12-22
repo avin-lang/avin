@@ -2054,9 +2054,11 @@ main() = println(s"${circleArea(Circle(2))}")
   are reported. The same name in different modules is no clash.
 - **Another module's declarations are imported, per file.** `import a.b.X` brings `X` into the file;
   `import a.b.{X, y as z}` brings several, and `as` names one differently. There is no wildcard
-  import. Importing a name the module does not declare, a private declaration, a name the file's own
-  module declares or one another import already brings in is an error; an import the file does not
-  use is not.
+  import: `import a.b.*` is an error that says to name what is wanted or to import the module whole.
+  An import that is an error is the one error reported: no use of the name it was to bring in is
+  reported beside it. Importing a name the module does not declare, a private declaration, a name
+  the file's own module declares or one another import already brings in is an error; an import the
+  file does not use is not.
 - **A module may be imported whole.** `import a.b` binds the module under its last segment and
   `import a.b as c` under `c`; `b.X` then reaches `a.b`'s public `X`, whatever it is: a type
   (`b.Point`, in type position too), function, value, object or variant (`b.Some(x)`, in patterns
