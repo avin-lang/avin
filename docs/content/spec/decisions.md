@@ -19483,6 +19483,57 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   condition (undecidable, and coverage would depend on how a condition is phrased beyond a short
   list). Review with the user: it changes what coverage means, from the parameter types alone to the
   types narrowed by the contract.
+- Settled on the user's delegation 2026-12-22 (branch `tour-ch5`;
+  [data](/spec/declarations/#data)): **`data NoTrumps`, with no field list and no indented variants,
+  declares the fieldless record**, the type `data NoTrumps()` declares, so the declaration reads as
+  its use, the value `NoTrumps`. `data NoTrumps()` stays accepted and `avin fmt` writes it
+  `data NoTrumps`; `data Marker[T]` the same. A line in a `data` block that names no variant is one
+  error at that line, the rest of the line skipped. WHY: the tour's `data NoTrumps` gave "expected
+  indented data variants" at the next declaration, and the form that worked was used without its
+  parentheses. ALTERNATIVES: refuse `data X` with a message pointing at `data X()` (keeps the
+  declaration and the use apart); make the use `NoTrumps()` (a value of no fields is not called).
+- Settled on the user's delegation 2026-12-22 (branch `tour-ch5`;
+  [data](/spec/declarations/#data)): **a field every variant shares is read with a dot**: where each
+  declared variant has a field of the name with one declared type (the type's parameters standing
+  for themselves), `e.name` is the `match` binding it in each variant the value can be at its
+  instance. A variant whose fields hide a type parameter shares none. A field some variants lack, or
+  that variants give different types, is still reached by `match`, the error naming the variants
+  without it or the types. A method may no longer take the name of a shared field (error at the
+  method, saying `.name` reads the field); a field only some variants have stays free for a method.
+  This amends the COST line of the 2026-12-21 `variant-field-method` entry above: the read of a
+  shared field it left for later is added, with the field coming first. Not assigned (data values
+  are immutable). `with` on a shared field stays refused by its own decision; it would be easy and
+  sound only for paths that are all shared fields (each variant rebuilt with that field replaced),
+  so it is left Proposed below rather than built. WHY: the tour's `Entry` of `File` and `Folder`
+  needed a `match` to read the name both have. ALTERNATIVES: a method per shared field written by
+  hand (the boilerplate the read removes); reading a field by name when some variants lack it, with
+  a trap (a partial read hidden behind a dot). Review with the user: it takes a name a method could
+  have had on 12-21.
+- Proposed (branch `tour-ch5`): **`with` on a field every variant shares**, `e with { name = "x" }`
+  remaking whichever variant `e` is with that field replaced. Sound where every path step is a
+  shared field; not built.
+- Settled on the user's delegation 2026-12-22 (branch `tour-ch5`;
+  [the interactive session](/getting-started/#the-interactive-session)): **the REPL echoes an instance of a class the session
+  declared with no `Debug` of its own as its debug form**, `Light(on = false)`: the class's name and
+  each `val`/`var` of its constructor in order, each field echoed the same way, `<function>` for a
+  function, `…` for an instance already being echoed further out (a cycle). A value inside another
+  type's `Debug` (an `Option`, a vector) is that type's to write, so a class there still shows by its
+  name; a generic class shows by its name too, since a type pattern names one instance. `println` and
+  interpolation keep the spec's rule (a class needs `Display`). WHY: `hall: Light = Light` showed
+  nothing of the value. ALTERNATIVES: give every class a derived `Debug` (changes the language for a
+  REPL nicety); show the name (the old echo). Review with the user: the echo of a class now differs
+  from what `%?` writes.
+- Proposed (branch `tour-ch5`): **clause coverage's message offers the call of wildcards for the
+  rest in every form**, `missing `fee(Voucher(_))`; add a clause for it, or `fee(_)` for the rest`,
+  as a `match` offers `_`; several parameters name one call, as a tuple's `match` names one value.
+- Proposed (branch `tour-ch5`): **clauses with no signature before them are one error**, "a function
+  written as clauses starts with its signature, e.g. `fee(p: Payment) -> int`", at the first
+  clause's name, the clauses after it skipped. A parameter is typed by the data type of the file (or
+  `Option`, `Result`, `Either`) declaring the variant the clause takes apart, `T` otherwise, named by
+  the type's initial; the result by a lone literal body, `R` otherwise. A list of plain lowercase
+  names (`f(x) = …`) is still a signature missing its types.
+- Proposed (branch `tour-ch5`): **a declaration's echo and hover indent a data type's variants two
+  columns**, the project's indentation, where they had four.
 
 ## Open
 

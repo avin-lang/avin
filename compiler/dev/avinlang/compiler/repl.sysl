@@ -40,6 +40,8 @@ const ReplEnd: string = "\u{1E}avin-repl-end\u{1E}"
 const ReplInputName: string = "<input>"
 /** The function the program shows a value with. */
 const ReplShow: string = "avinReplShow"
+/** The function an echoed value is written by. */
+const ReplEcho: string = "avinReplEcho"
 /** The name `:type` binds the expression it is asked about to. */
 const ReplTypeName: string = "avinReplType"
 
@@ -1283,6 +1285,57 @@ private hex_digit(n: u32) -> char = if n < 10 then char(u32('0') + n) else char(
 
 // ---- the program a session is ----
 
+/** The function an echo writes a value with, `ReplEcho(value, seen)`. A value of a class the session
+ * declared with no `Debug` of its own is written as its debug form, `Light(on = false)`: the class's
+ * name and each `val` or `var` of its constructor in order, each value written the same way, and
+ * `…` for an instance already being written further out, so a cycle ends. Every other value is
+ * written by its `Debug`, `f"${value}%?"`, a class value inside it included. A generic class, which
+ * a type pattern names only at one instance, is written by its name, as `%?` writes it; a trait is
+ * no class of values. */
+private repl_echo_function(cells: Buf[ReplCell]) -> string
+    var arms: Buf[string] = buf()
+    var named: Buf[string] = buf()
+    var debugged: Buf[string] = buf()
+    var classes: Buf[&ClassDecl] = buf()
+    for cell in cells
+        if cell.kind != CellTypes then continue
+        for text in cell.texts
+            val parsed = parse(source_of(ReplInputName, text))
+            if parsed.report.has_errors() then continue
+            for item in parsed.file.items
+                item match
+                    ClassItem(d) -> classes.push(d)
+                    ImplItem(d) ->
+                        if d.trait_name is Some(t) && type_head(t) == "Debug" then debugged.push(type_head(d.target))
+                    _ -> ()
+    // The newest class of a name is the one the name means; a subclass, declared after its
+    // superclass, is matched first.
+    var k = classes.len()
+    while k > 0
+        k -= 1
+        val d = classes[k]
+        if has_name(named, d.name) then continue
+        named.push(d.name)
+        var derived = false
+        for t in d.derives
+            if type_head(t) == "Debug" then derived = true
+        val plain = d.modifier == "" || d.modifier == "open" || d.modifier == "abstract"
+        if !plain || d.object || d.type_params.len() > 0 || derived || has_name(debugged, d.name) then continue
+        var shown = ""
+        for p in d.params
+            if !p.public then continue
+            val field = p.param.pattern.kind match
+                Name(n) -> n
+                _ -> ""
+            if field == "" then continue
+            shown = shown + (if shown == "" then "" else " + \", ") + s"$field = \" + $ReplEcho(v.$field, v :: seen)"
+        val body = if shown == "" then avin_string(d.name + "()") else s"\"${d.name}(" + shown + " + \")\""
+        arms.push(s"  v: ${d.name} -> if seen.exists(a -> a === v) then \"…\" else $body\n")
+    var out = s"private $ReplEcho(value: Any, seen: List[Any]) -> string = value match\n"
+    for a in arms
+        out = out + a
+    out + "  _ -> f\"${value}%?\"\n\n"
+
 /** Which part of a program its diagnostics are placed in: the newest code, the newest declaration, or
  * the imports. */
 const FocusCode: u8 = 0
@@ -1318,7 +1371,8 @@ repl_program(s: *ReplSession, imports: Buf[string], kept: Buf[ReplCell], code: O
     var out = ReplText(buf(), 0, 1)
     var none: Buf[string] = buf()
     out.put(module_imports(imports, cells, cells.len(), none, true, cells.len()))
-    out.put("private " + ReplShow + "(name: string, type: string, value: Any) = println(name + \": \" + type + \" = \" + f\"${value}%?\")\n\n")
+    out.put(repl_echo_function(cells))
+    out.put("private " + ReplShow + "(name: string, type: string, value: Any) = println(name + \": \" + type + \" = \" + " + ReplEcho + "(value, []))\n\n")
     val main_start = out.at
     out.put("main()\n")
     var depth = 1usize

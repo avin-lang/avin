@@ -437,9 +437,9 @@ Where the order of events is itself the contract, a refined type states it, and 
 it is a type error before the machine sees an event:
 
 ```text
-data DoorShut()
-data DoorOpen()
-data DoorLocked()
+data DoorShut
+data DoorOpen
+data DoorLocked
 
 data Step[From, To]
   OpenIt -> Step[DoorShut, DoorOpen]

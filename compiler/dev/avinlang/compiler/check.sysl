@@ -5712,8 +5712,8 @@ private declare_type_value(c: *Checker, i: usize, v: FieldDecl)
                 c.note(unit, v.span, s"`${v.name}` is already a method of this impl, so it cannot also name a `static lazy val`")
                 return
     val field = *target match
-        // With several variants no field is read by name, so none is in the value's way.
-        Data(_, _, _) -> one_variant_field(c, target, v.name)
+        // With several variants only a field every variant shares is read by name.
+        Data(_, _, _) -> named_field(c, target, v.name)
         Class(k, _, _) ->
             var found = false
             for f in c.classes[k].fields
@@ -5877,11 +5877,11 @@ private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, o
     // `x.name` reads the field and `x.name(args)` calls the method, so a field of any name leaves
     // the type its `Display`, `Debug`, `Eq`, `Ord` and every other trait's methods. Any other method
     // may have the name only where no value's field is read by it: a type with several variants
-    // reaches its fields by `match` alone, refined variants included.
+    // reads by name only a field every variant shares, and reaches the rest by `match`.
     val implements_trait = trait_id match
         Some(t) -> !f.parameterless && trait_declares(c, t, f.name, 0)
         None -> false
-    if one_variant_field(c, target, f.name) && !implements_trait
+    if named_field(c, target, f.name) && !implements_trait
         c.note(unit, f.name_span, s"`${f.name}` is already a field of `$type_name_of`, whose values all have it, so `.${f.name}` reads the field and cannot also name this method")
         return
     // The methods of this name the type's impls have added so far, which this one overloads.
@@ -17769,9 +17769,9 @@ private refusing(at: Span, i: usize, params: Buf[&Type], pattern: &TPattern) -> 
 
 /** What is said of the clauses of `name` that leave arguments out, as a `match` says of its arms: the
  * cases of a lone parameter's data type, union or `bool` that no clause takes, up to four, as
- * `fee(Voucher(_))`; otherwise one call no clause takes, `half(-1)` or `f(_, -1)`, with `half(_)` for
- * the rest where the parameters have no cases to name; and where no such call can be named, as when
- * an extractor may answer that it does not match, the call of wildcards. */
+ * `fee(Voucher(_))`; otherwise one call no clause takes, `half(-1)` or `f(_, -1)`; each followed by
+ * the call of wildcards for the rest, `fee(_)`. Where no such call can be named, as when an extractor
+ * may answer that it does not match, the call of wildcards alone. */
 private clauses_uncovered(c: *Checker, name: string, typed: Buf[TClause], params: Buf[&Type], seen: Buf[&Type]) -> string
     val known = coverage_types(c)
     val lead = s"the clauses of `$name` do not cover every argument"
@@ -17785,10 +17785,7 @@ private clauses_uncovered(c: *Checker, name: string, typed: Buf[TClause], params
             for case in listed
                 calls.push(s"$name($case)")
             val them = if listed.len() == 1 then "it" else "each"
-            return s"$lead: missing ${missing_list(calls)}; add a clause for $them"
-    var nameable = false
-    for t in seen
-        if names_cases(t, known) then nameable = true
+            return s"$lead: missing ${missing_list(calls)}; add a clause for $them, or `$name($blanks)` for the rest"
     if missing_arguments(typed, seen, known, true) is Some(parts)
         var written = ""
         var wild = true
@@ -17796,7 +17793,6 @@ private clauses_uncovered(c: *Checker, name: string, typed: Buf[TClause], params
             written = written + (if i == 0 then parts[i] else ", " + parts[i])
             if parts[i] != "_" then wild = false
         if parts.len() == params.len() && !wild
-            if nameable then return s"$lead, such as `$name($written)`; add a clause for it"
             return s"$lead, such as `$name($written)`; add a clause for it, or `$name($blanks)` for the rest"
     // A clause left out of a union parameter is named by the member it would take.
     var unions = false
@@ -20207,7 +20203,7 @@ private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: 
             c.note(unit, e.span, opaque_hidden(c, id))
             return TExpr(e.span, ErrorType, UnitConst)
     // A field of a data type with one variant comes before a method of the same name.
-    if !(*ty is Class(_, _, _)) && !one_variant_field(c, ty, name)
+    if !(*ty is Class(_, _, _)) && !named_field(c, ty, name)
         val ms = methods_of(c, ty, name)
         if ms.len() > 1 then return overloaded_method_value(c, e.span, value, name, ms, None, expected)
         if receiver_method(c, ty, name) is Some(m) then return member_method_value(c, e.span, value, m, None, expected)
@@ -20218,15 +20214,16 @@ private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: 
     *ty match
         Data(id, _, args) ->
             val d = c.data[id]
-            if !one_variant_field(c, ty, name)
+            if !named_field(c, ty, name)
                 if forward_read(c, e.span, value, name, expected) is Some(read) then return read
             if d.variants.len() > 1
+                if shared_field(c, id, name) then return shared_field_read(c, e.span, value, id, args, name)
                 // Only a name some variant has as a field is one that `match` would reach.
                 var a_field = false
                 for v in d.variants
                     for field in v.field_names
                         if field == name then a_field = true
-                if a_field then c.note(unit, e.span, s"`${type_name(ty)}` has several variants, so its fields are reached by `match`")
+                if a_field then c.note(unit, e.span, unshared_field(c, id, ty, name))
                 else c.note_with(unit, e.span, s"`${type_name(ty)}` has no member `$name`", member_name_note(c, ty, name))
                 return TExpr(e.span, ErrorType, UnitConst)
             if d.variants.len() == 1
@@ -20682,7 +20679,7 @@ private method_forward_via(c: *Checker, unit: usize, x: MemberExport, m: usize, 
 /** Whether a value of type `t` has a field `name`, of any privacy, or a trait's `val` of the name. */
 private has_own_field(c: *Checker, t: &Type, name: string) -> bool = *zonk(c, t) match
     Class(k, _, _) -> class_field(c, k, name) is Some(_) || trait_field_named(c, k, name) is Some(_)
-    Data(_, _, _) -> one_variant_field(c, zonk(c, t), name)
+    Data(_, _, _) -> named_field(c, zonk(c, t), name)
     _ -> false
 
 /** Whether a value of type `t` has a public member `name` of its own, not counting its exports. */
@@ -21115,6 +21112,83 @@ private one_variant_field(c: *Checker, t: &Type, name: string) -> bool
             for n in d.variants[0].field_names
                 if n == name then return true
     false
+
+/** Whether `.name` reads a field of a value of type `t`: the field of a data type's one variant, or
+ * a field every variant of a data type with several has (`shared_field`). */
+private named_field(c: *Checker, t: &Type, name: string) -> bool
+    if one_variant_field(c, t, name) then return true
+    *t match
+        Data(id, _, _) -> c.data[id].variants.len() > 1 && shared_field(c, id, name)
+        _ -> false
+
+// The place of field `name` in each variant of data type `id`, `None` for a variant without it.
+private field_places(c: *Checker, id: usize, name: string) -> Buf[Option[usize]]
+    var out: Buf[Option[usize]] = buf()
+    for v in c.data[id].variants
+        var at: Option[usize] = None
+        for j in 0..<v.field_names.len()
+            if v.field_names[j] == name then at = Some(j)
+        out.push(at)
+    out
+
+/** Whether every declared variant of data type `id` has a field `name` of one type, as declared:
+ * `name` of `File(name: string, size: long)` and `Folder(name: string, entries: Vector[Entry])`, and
+ * `value` of `Leaf(value: T)` and `Node(value: T, …)` in `data Tree[T]`. A variant whose type
+ * parameters its fields hide shares none, since its field's type is not the type's to say. */
+private shared_field(c: *Checker, id: usize, name: string) -> bool
+    val d = c.data[id]
+    val places = field_places(c, id, name)
+    var first: Option[&Type] = None
+    for i in 0..<d.variants.len()
+        val j = places[i] match
+            Some(j) -> j
+            None -> return false
+        if hidden_positions(d, id, i).len() > 0 then return false
+        val t = d.variants[i].fields[j]
+        first match
+            Some(f) -> if !same_type(f, t) then return false
+            None -> first = Some(t)
+    first is Some(_)
+
+/** `value.name` of a field every variant shares: the `match` that binds the field in each variant
+ * `value` can be at its type, a variant no value of the instance can be needing no arm. */
+private shared_field_read(c: *Checker, at: Span, value: &TExpr, id: usize, args: Buf[&Type], name: string) -> &TExpr
+    val d = c.data[id]
+    val places = field_places(c, id, name)
+    val ty = substitute(d.variants[0].fields[places[0].unwrap()], data_owner(id), args)
+    val held = hidden_local(c, ty)
+    var arms: Buf[TArm] = buf()
+    for i in 0..<d.variants.len()
+        val fields = variant_fields_at(d, id, i, args) match
+            Some(f) -> f
+            None -> continue
+        val j = places[i].unwrap()
+        var patterns: Buf[&TPattern] = buf()
+        for k in 0..<fields.len()
+            patterns.push(TPattern(at, fields[k], if k == j then PBind(held) else PWildcard))
+        arms.push(TArm(TPattern(at, zonk(c, value.ty), PVariant(i, patterns, None)), None, TExpr(at, ty, Local(held))))
+    TExpr(at, ty, Match(value, arms))
+
+/** Why `.name` reads no field of data type `id` (shown as `ty`), whose several variants do not all
+ * have it with one type: the variants without it, or the types the variants give it. */
+private unshared_field(c: *Checker, id: usize, ty: &Type, name: string) -> string
+    val d = c.data[id]
+    val places = field_places(c, id, name)
+    var lacking: Buf[string] = buf()
+    for i in 0..<d.variants.len()
+        if places[i] is None then lacking.push(s"`${d.variants[i].name}`")
+    val lead = s"`${type_name(ty)}` has several variants"
+    if lacking.len() > 0
+        val verb = if lacking.len() == 1 then "has" else "have"
+        return s"$lead, and ${spoken_list(lacking)} $verb no field `$name`, so it is reached by `match`"
+    var kinds: Buf[string] = buf()
+    for i in 0..<d.variants.len()
+        val j = places[i].unwrap()
+        if hidden_positions(d, id, i).len() > 0
+            kinds.push(s"a type `${d.variants[i].name}` hides")
+        else
+            kinds.push(s"${type_name(d.variants[i].fields[j])} in `${d.variants[i].name}`")
+    s"$lead, which give `$name` different types (${spoken_list(kinds)}), so it is reached by `match`"
 
 // `base with { pos.x = 3, name = "a" }`: the base is evaluated once, then each value in the order
 // written, each read against the type of the field its path ends at; the result is a new value of the
@@ -22075,7 +22149,7 @@ private field_place(c: *Checker, target: &Expr) -> Option[FieldPlace]
                 Nothing -> return None
                 Data(_, _, _) ->
                     // A field an export presents is assigned where it is: in the object the export reads.
-                    if !one_variant_field(c, object.ty, n)
+                    if !named_field(c, object.ty, n)
                         if forwarded_place(c, target.span, object, n) is Some(place) then return place
                     c.note(unit, target.span, "a field of a data value cannot be assigned; data values are immutable")
                     return None
@@ -28733,7 +28807,7 @@ private refuse_static_on_value(c: *Checker, at: Span, receiver: &TExpr, m: usize
     true
 
 // The data type `target` names where it is the bare name of the type's variant of its own name with
-// no fields, as `Lone` of `data Lone()` or `Empty[int]` of `data Empty[T]()`: a name that is both
+// no fields, as `Lone` of `data Lone` or `Empty[int]` of `data Empty[T]`: a name that is both
 // the type and a value of it.
 private names_fieldless_value(c: *Checker, target: &Expr) -> Option[usize]
     val name = target.kind match

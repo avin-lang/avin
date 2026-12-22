@@ -2,7 +2,7 @@ module dev.avinlang.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
-import sysl.text.from_utf8_unchecked
+import sysl.text.{from_utf8_unchecked, str_builder, to_lower}
 
 struct Parsed
     file: SourceFile
@@ -1088,6 +1088,130 @@ private clause_shaped(p: *Parser) -> bool
         i += 1
     false
 
+// At `(`: whether the list holds nothing but names starting with a small letter, `f(x, y)`, which
+// is a signature whose types were left out rather than a clause.
+private plain_names(p: *Parser) -> bool
+    var i = 1usize
+    loop
+        val token = p.toks.peek_at(i) match
+            Some(t) -> t
+            None -> return false
+        val text = p.spelling(token)
+        if token.value != Word || text.bytes.len == 0 || !(u8('a') <= text.bytes[0] <= u8('z')) then return false
+        val after = p.ahead(i + 1)
+        if after == ")" then return true
+        if after != "," then return false
+        i += 2
+
+/** The signature offered for clauses of `name` written with none, from the first clause at `(`: a
+ * parameter for each of its arguments, typed by the data type that declares an argument's variant
+ * where one in the file does (`p: Payment`), `T` otherwise, and the result's type where the clause's
+ * body is a lone literal, `R` otherwise. */
+private headless_signature(p: *Parser, name: string) -> string
+    var out = str_builder()
+    out.push(name)
+    out.push("(")
+    var used: Buf[string] = buf()
+    var depth = 0
+    var i = 0usize
+    var first = true
+    var close = 0usize
+    loop
+        val token = p.toks.peek_at(i) match
+            Some(t) -> t
+            None -> break
+        val text = p.spelling(token)
+        if text == "(" || text == "[" || text == "{"
+            depth += 1
+        elif text == ")" || text == "]" || text == "}"
+            depth -= 1
+            if depth == 0
+                close = i
+                break
+        if depth == 1 && (text == "(" && i == 0 || text == ",")
+            // The argument starts at the next token.
+            val ty = variant_owner(p, p.ahead(i + 1)).unwrap_or("T")
+            val base = if ty == "T" then "x" else to_lower(ty[0..<1])
+            var param = base
+            var n = 2
+            loop
+                var taken = false
+                for u in used
+                    if u == param then taken = true
+                if !taken then break
+                param = s"$base$n"
+                n += 1
+            used.push(param)
+            if !first then out.push(", ")
+            first = false
+            out.push(s"$param: $ty")
+        i += 1
+    out.push(") -> ")
+    var ends = true
+    if p.toks.peek_at(close + 3) is Some(after) then ends = after.value == Newline || after.value == Dedent
+    var result = "R"
+    if close > 0 && p.ahead(close + 1) == "=" && ends && p.toks.peek_at(close + 2) is Some(t)
+        val text = p.spelling(t)
+        if t.value == Number then result = "int"
+        elif t.value == RealNumber then result = "real"
+        elif t.value == Quoted then result = "string"
+        elif t.value == CharQuoted then result = "char"
+        elif text == "true" || text == "false" then result = "bool"
+    out.push(result)
+    out.finish()
+
+// The data type of the file that declares a variant named `variant`, with its type parameters as
+// written, `Payment` or `Tree[T]`; the core library's `Option`, `Result` and `Either` for theirs.
+private variant_owner(p: *Parser, variant: string) -> Option[string]
+    if variant == "Some" || variant == "None" then return Some("Option[T]")
+    if variant == "Ok" || variant == "Err" then return Some("Result[T, E]")
+    if variant == "Left" || variant == "Right" then return Some("Either[L, R]")
+    if variant.bytes.len == 0 || !(u8('A') <= variant.bytes[0] <= u8('Z')) then return None
+    val items = p.toks.items
+    for k in 0..<items.len()
+        if p.spelling(items[k]) != "data" || k + 1 >= items.len() then continue
+        if k > 0 && items[k - 1].value != Newline && items[k - 1].value != Indent && items[k - 1].value != Dedent && p.spelling(items[k - 1]) != "private" then continue
+        // The type's name and its type parameters as written.
+        var j = k + 1
+        var ty = p.spelling(items[j])
+        val owner = ty
+        j += 1
+        if j < items.len() && p.spelling(items[j]) == "["
+            var depth = 0
+            loop
+                if j >= items.len() then break
+                val text = p.spelling(items[j])
+                ty = ty + text + (if text == "," then " " else "")
+                if text == "[" then depth += 1
+                elif text == "]"
+                    depth -= 1
+                    if depth == 0
+                        j += 1
+                        break
+                j += 1
+        if owner == variant then return Some(ty)
+        // The variants: the words that start the lines of the block under the declaration.
+        while j < items.len() && items[j].value != Newline && items[j].value != Indent
+            j += 1
+        if j >= items.len() || items[j].value != Indent then continue
+        var depth = 0
+        var line_start = true
+        while j < items.len()
+            val t = items[j]
+            if t.value == Indent
+                depth += 1
+                line_start = true
+            elif t.value == Dedent
+                depth -= 1
+                if depth == 0 then break
+                line_start = true
+            elif t.value == Newline then line_start = true
+            else
+                if line_start && depth == 1 && p.spelling(t) == variant then return Some(ty)
+                line_start = false
+            j += 1
+    None
+
 /** Accepts `def`, reporting it written twice, and whether it was there. A `val`, `var` or `lazy val`
  * after it is reported too, and is then parsed as the value it declares. */
 accept_def(p: *Parser) -> bool
@@ -1123,6 +1247,15 @@ private parse_declared_function(p: *Parser, annotations: Buf[Annotation], define
     if defined && p.at("(") && clause_shaped(p)
         p.report.add(error(start.to(p.ended()), s"`def` begins a function's signature, and its clauses are written without it, as in `$name(parameters) = body`"))
         skip_to_next_declaration(p)
+        return Function(annotations, start.to(p.ended()), name_span, name, type_params, buf(), None, None, buf(), false, buf())
+    if !defined && !symbol && p.at("(") && clause_shaped(p) && !plain_names(p)
+        // Clauses with no signature before them: one error, and the clauses that follow are part of it.
+        p.report.add(error(name_span, s"a function written as clauses starts with its signature, e.g. `${headless_signature(p, name)}`"))
+        skip_to_next_declaration(p)
+        loop
+            if !(p.at_kind(Newline) && p.ahead(1) == name && p.ahead(2) == "(") then break
+            p.toks.advance()
+            skip_to_next_declaration(p)
         return Function(annotations, start.to(p.ended()), name_span, name, type_params, buf(), None, None, buf(), false, buf())
     if parameterless && type_params.len() > 0
         p.report.add(error(name_span, s"`$name` has no parameter list, so it takes no type parameters: a call `$name[T]` would read as indexing its result; give it a parameter list, as in `$name[T]() -> body`"))
@@ -1362,7 +1495,8 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
     val name = declared_name(p, "a type")
     val type_params = parse_type_params(p)
     var variants: Buf[Variant] = buf()
-    // The one-line form declares a type with one variant, named after the type.
+    // The one-line form declares a type with one variant, named after the type; with no parameter
+    // list and no indented variants it is that variant with no fields, `data NoTrumps`.
     val one_line = p.at("(")
     if one_line
         val fields = parse_params(p, false)
@@ -1373,6 +1507,9 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
             derives.push(parse_type(p))
             if !p.accept(",") then break
     if one_line then return DataDecl(annotations, start.to(p.ended()), name, type_params, variants, derives)
+    if !p.at_kind(Indent)
+        variants.push(Variant(start.to(p.ended()), name, buf(), buf(), buf(), None))
+        return DataDecl(annotations, start.to(p.ended()), name, type_params, variants, derives)
     p.expect_kind(Indent, "expected indented data variants")
     loop
         if p.toks.at_end() || p.accept_kind(Dedent) then break
@@ -1386,7 +1523,12 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
         val variant_annotations = parse_inline_annotations(p)
         // An annotation may stand on the line before its variant.
         if variant_annotations.len() > 0 then p.accept_kind(Newline)
+        val reported = p.report.len()
         val variant = declared_name(p, "a variant")
+        // A line that names no variant is one mistake: the rest of it is not read as more.
+        if p.report.len() > reported
+            skip_line(p)
+            continue
         // A refined variant's own type parameters follow its name, and the instance it makes follows
         // its fields: `Pair[A, B](first: Expr[A], second: Expr[B]) -> Expr[(A, B)]`.
         val variant_params = parse_type_params(p)
