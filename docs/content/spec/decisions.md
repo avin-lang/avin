@@ -16280,6 +16280,23 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed (branch `cps-tail`; [tail calls](/spec/declarations/#tail-calls)): **a parameter of a
+  lambda or local function, captured by a lambda or local function written inside it, is captured
+  as its value, as a top-level function's parameter is**, so continuation passing whose inner
+  continuation captures the outer one's parameter
+  (`f(n - 1, a -> f(0, b -> k(a + 1)))`, `fibCps(n - 1, a -> fibCps(n - 2, b -> k(a + b)))`) runs
+  in constant stack. Before, such a parameter was a local of the top-level function like any other:
+  the closure's entry copied it into a slot of its own stack and passed the slot's address, so its
+  call kept a frame and a million continuations overflowed the stack.
+  WHY: the spec already promised constant stack for a lambda capturing only parameters; a
+  parameter is never assigned and never boxed, so its value is all a capture needs. A local
+  function called directly now receives such a parameter's value too, one load at the call.
+  ALTERNATIVES: capturing every unboxed `val` by value as well (would make every closure over
+  `val`s constant stack too, but changes the spec's list of frames kept and the direct-call
+  convention for every captured local; left for a decision of its own); passing the address of the
+  value inside the closure object (needs the closure kept alive through the call by the callee,
+  which nothing roots).
+
 - Settled by the user 2026-12-21 (branch `operand-placeholder`; the user asked for `trim >> (_.toLower)` and infix word methods;
   [placeholder lambdas](/spec/types/#placeholder-lambdas)): **an operator's right operand is its
   method's argument, so a grouped `_` there is a placeholder lambda of its own where the method

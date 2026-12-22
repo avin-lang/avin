@@ -527,8 +527,9 @@ needed once the callee has started:
   parameters or as its result; the call is made in its own frame, and so is a tail call such a
   function makes;
 - a call of a lambda or local function value that captures a local of the function it is written in
-  (not only its parameters): the closure's entry holds the local where the code can reach it, so each
-  such call adds the entry's frame.
+  (not only parameters: the function's own, and those of every lambda and local function it is
+  written inside, are captured as their values): the closure's entry holds the local where the code
+  can reach it, so each such call adds the entry's frame.
 
 A trap reports the place it happened as always, but the frames a tail call replaced are gone: a
 program stopped after a million tail calls was not a million calls deep.
