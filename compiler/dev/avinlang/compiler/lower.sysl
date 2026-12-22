@@ -4131,7 +4131,21 @@ private machine(l: *Lowering, t: &Type) -> Option[MirType] = mir_type(concrete(l
  * with no machine value, or a static member's receiver, which is a type. */
 private param_machine(l: *Lowering, symbol: FunctionSymbol, i: usize) -> Option[MirType]
     if symbol.static_member && i == 0 then return None
+    if i == 0
+        if boxed_self(l, symbol) is Some(t) then return machine(l, t)
     machine(l, symbol.params[i])
+
+/** In a built-in value's copy of a trait's default body (see `builtin_default`), the value's type
+ * where a value of it is kept in a box as a trait's value: the copy takes the value itself, as a call
+ * on the value and the boxed value's table entry pass it, and boxes it once as `self`, whose type in
+ * the body is the trait where the trait does not mention `Self`. */
+private boxed_self(l: *Lowering, symbol: FunctionSymbol) -> Option[&Type]
+    if l.self_owner == 0 || l.self_args.len() == 0 || symbol.root is Some(_) || symbol.lambda || symbol.params.len() == 0 then return None
+    if symbol.static_member || is_abstract_method(symbol) || !is_trait_method(l, symbol) then return None
+    // In a trait mentioning `Self`, `self` is a `Self`, which is the value's own type here already.
+    if !(*concrete(l, symbol.params[0]) is Class(_, _, _)) then return None
+    val t = concrete(l, l.self_args[0])
+    if builtin_value_type(t) && value_boxed(l, t) then Some(t) else None
 
 // A local function takes its declared parameters, then the address of each local it captures,
 // then the value of each top-level parameter it captures.
@@ -4141,7 +4155,8 @@ private signature_of(l: *Lowering, f: TFunction) -> MirSignature
     var params: Buf[MirType] = buf()
     for i in 0..<symbol.params.len()
         if param_machine(l, symbol, i) is Some(_)
-            params.push(signature_machine(l, symbol.params[i]).unwrap())
+            val written = if i == 0 then boxed_self(l, symbol).unwrap_or(symbol.params[i]) else symbol.params[i]
+            params.push(signature_machine(l, written).unwrap())
     for x in symbol.captured_locals
         if machine(l, f.locals[x].ty) is Some(_) then params.push(MPtr)
     if symbol.root is Some(root)
@@ -4277,6 +4292,14 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
         None ->
             for i in 0..<symbol.params.len()
                 l.param_values.push(if param_machine(l, symbol, i) is Some(t) then Some(fresh(l, t)) else None)
+            // A built-in value's copy of a default body keeps `self` boxed in a slot, which the body
+            // reads where it reads the parameter.
+            if boxed_self(l, symbol) is Some(t)
+                val slot = machine_slot(l, MRef)
+                store(l, slot, box_value(l, t, l.param_values[0] match
+                    Some(v) -> Some(Value(v))
+                    None -> None))
+                l.param_slots.push(slot)
         Some(root) ->
             for i in 0..<symbol.params.len()
                 val value = if machine(l, symbol.params[i]) is Some(t) then Some(Value(fresh(l, t))) else None
@@ -4298,7 +4321,7 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
             // so it neither loops on itself nor returns a call's value as the call makes it.
             val guaranteed = f.contract.ensures.len() > 0
             take_caller_site(l, f.contract)
-            if !guaranteed && loops_on_itself(l, symbol, body) then start_loop(l, symbol)
+            if !guaranteed && boxed_self(l, symbol) is None && loops_on_itself(l, symbol, body) then start_loop(l, symbol)
             if l.locating then declare_variables(l, symbol, f.symbol, f.locals)
             enter_contract(l, f.contract)
             l.tail_calls = !guaranteed && !is_class_constructor(l.program, f.symbol)

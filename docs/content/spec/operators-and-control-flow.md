@@ -23,8 +23,10 @@ Avin has Sysl's operator set and precedence. Operators are trait methods (`+` is
 
 Each method takes and yields the implementing type: `add(other: Self) -> Self`. `Ord` requires `Eq`;
 a type implements its `compare(other: Self) -> int`, negative, zero or positive, and inherits the
-four comparisons from it, implementing any of them as well where it can answer more directly. The
-built-in types implement the traits their operators have, so `int` is an `Add` and an `Ord`, and
+four comparisons from it, implementing any of them as well where it can answer more directly. It
+also inherits `max(other)` and `min(other)`, which answer the value itself where the two are equal,
+and `clamp(low, high)`, which traps where `high` orders before `low`: `"pear" max "apple"` is
+`"pear"`, `score.clamp(0, 100)` keeps a score in range. The built-in types implement the traits their operators have, so `int` is an `Add` and an `Ord`, and
 `string` is an `Add` (joining) and an `Ord`. Both operands of an operator reached through its trait
 are of one type, with one conversion: an integer beside a value of a type that implements
 `FromInteger`, such as `BigInt`, is converted to that type, on either side, so `big * i`, `1 + big`

@@ -19561,6 +19561,12 @@ private overloaded_method_value(c: *Checker, at: Span, receiver: &TExpr, name: s
     val params = wanted match
         Some(ps) -> ps
         None ->
+            // One method declared without a parameter list is named to be called, beside overloads
+            // taking arguments: a sequence's `max` beside `Ord`'s `max(other)`.
+            var called: Buf[usize] = buf()
+            for m in ms
+                if is_parameterless(c, m) then called.push(m)
+            if called.len() == 1 then return method_value(c, at, receiver, called[0], explicit, expected)
             // With an overload of no parameters among them, the likelier slip is a call missing its
             // parentheses, so the error names the call.
             for m in ms
@@ -26750,16 +26756,20 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
     // A `static lazy val` of the impl is a value, which the call applies.
     if explicit is None && type_value_named(c, name) is Some(_) then return value_call(c, at, callee, args)
     class_member(c, name) match
+        // A method hides a function of its name, except in a call no method of the name can take
+        // and a function of it can, by the number of arguments written: inside an `Ord` type,
+        // `max(a, b)` is the free function, beside the method `max(other)`.
         Some(MethodOf(m)) ->
-            if c.super_args
-                c.note(unit, named.span, s"`$name` is a method, which a superclass's arguments cannot call: they run before the object is initialized")
-                for a in args
-                    check_ignored(c, a.value)
-                return TExpr(at, ErrorType, UnitConst)
-            val receiver = self_ref(c, named.span)
             var ms = bare_methods(c, name)
             if ms.len() == 0 then ms.push(m)
-            return call_method(c, at, named.span, receiver, name, ms, args, explicit, expected, false)
+            if self_method_called(c, name, ms, args)
+                if c.super_args
+                    c.note(unit, named.span, s"`$name` is a method, which a superclass's arguments cannot call: they run before the object is initialized")
+                    for a in args
+                        check_ignored(c, a.value)
+                    return TExpr(at, ErrorType, UnitConst)
+                val receiver = self_ref(c, named.span)
+                return call_method(c, at, named.span, receiver, name, ms, args, explicit, expected, false)
         // `name(args)` is `self.name(args)`: where the type has a method of the name as well as a
         // field, which a trait's method may, the call is the method's.
         Some(FieldOf(_)) ->
@@ -29176,6 +29186,34 @@ private takes_no_argument(c: *Checker, ms: Buf[usize]) -> bool
             if i >= s.defaults.len() || s.defaults[i] is None then required += 1
         if required == 0 then return true
     false
+
+/** Whether a bare call `name(args)` inside a type's code calls `self`'s methods `ms`: unless none of
+ * them takes that many arguments and a function `name` the code sees does. */
+private self_method_called(c: *Checker, name: string, ms: Buf[usize], args: Buf[Argument]) -> bool
+    for m in ms
+        if takes_count(c.symbols[m], args.len()) then return true
+    for f in lookup_functions(c, name)
+        if c.symbols[f].owner_class is None && c.symbols[f].receiver is None && takes_count(c.symbols[f], args.len()) then return false
+    true
+
+/** Whether function or method `s` can be called with `n` written arguments, a method's receiver
+ * aside: no fewer than its parameters without a default, and no more than it has unless one is
+ * repeated. A `using` section is filled from the givens. */
+private takes_count(s: FunctionSymbol, n: usize) -> bool
+    val first = if s.owner_class is Some(_) || s.receiver is Some(_) then 1usize else 0usize
+    var required = 0usize
+    var most = 0usize
+    var unlimited = false
+    for i in first..<s.params.len()
+        if i - first < s.decl.params.len()
+            val p = s.decl.params[i - first]
+            if p.contextual then continue
+            if p.variadic
+                unlimited = true
+                continue
+        most += 1
+        if i >= s.defaults.len() || s.defaults[i] is None then required += 1
+    required <= n && (unlimited || n <= most)
 
 /** Whether parameter `i` of method `s` (its receiver at 0) is one a call writes an argument for unless
  * it has a default: neither its repeated parameter nor in its `using` section. */
