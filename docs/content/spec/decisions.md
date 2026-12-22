@@ -19516,7 +19516,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   writing `'0' <= c <= '9'` (nothing then tells its writer that `isDigit` is the wrong test).
 - Proposed (branch `bar-body`): **in a block, `name(…) |` is a guard only where the `=` of the guard's
   body follows it**, outside brackets and before any `->`; otherwise it is a call and the operator `|`,
-  on one line or continued on the next. Right after a function's signature, and at the left margin,
+  on one line or continued on the next. `f()` with an indented line under it that starts with `.` or
+  a binary operator is likewise that call continued, while one starting with `-`, `+` or `~`, which
+  are prefix operators too, is the body of a local function `f`. Right after a function's signature, and at the left margin,
   only a clause can stand, so there a guard with its `=` missing is still reported as one. WHY: no
   expression has an `=` in that place, so no program is read two ways. ALTERNATIVES: decide by the
   arguments being typed (a clause's patterns are not); require parentheses round the call (refuses the
