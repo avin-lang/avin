@@ -2135,7 +2135,9 @@ main() = println(s"${circleArea(Circle(2))}")
 
 **The comment directly above a declaration documents it**: the run of `//` lines with no blank line
 between them and the declaration, any annotations between skipped. The comment above a file's
-`module` line documents the module. Nothing else marks a doc comment: the language server's hover
+`module` line documents the module. Nothing else marks a doc comment. A line of one written
+`/// text`, or `///` alone, reads as `// text` and `//`, and `avin fmt` writes it so; a line of four
+slashes or more, and `///text` with no space, keep all they have. The language server's hover
 shows it under the declaration's header, and [`avin doc`](/getting-started/#api-documentation)
 writes it into the program's pages.
 

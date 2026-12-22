@@ -40,18 +40,27 @@ segment, so a package embeds only what it ships.
   whole tree. A pattern matches files and directories alike, and a directory it matches is embedded
   as a tree.
 - **A file named twice is embedded once.** A path that is not there, a pattern matching nothing and
-  a directory with no file under it are errors naming the entry, so a misspelt path is not an empty
+  a directory with no file under it are errors at the entry, so a misspelt path is not an empty
   program:
 
   ```text
-  error: the resources `font` of package `typeset` are not there: `/home/ana/typeset/font`
+  error: the resources `font` of package `typeset` are not there
+   --> typeset/avin.hocon:2:14
+    |
+  2 | resources = ["font"]
+    |              ^^^^^^
   ```
 - **A symbolic link is refused**, whether named or met in a tree, naming the link: what it points at
   may lie outside the package, and differs from one checkout to the next. So is anything that is
   neither a file nor a directory.
 
   ```text
-  error: the resource `fonts/current.otf` of package `typeset` is a symbolic link, and a package embeds only files of its own: `/home/ana/typeset/fonts/current.otf`
+  error: the resource `fonts/current.otf` of package `typeset` is a symbolic link, and a package
+         embeds only files of its own
+   --> typeset/avin.hocon:2:14
+    |
+  2 | resources = ["fonts"]
+    |              ^^^^^^^
   ```
 - **`resources` belongs to a package**: a workspace with no `package` block and a
   [program of one file](/spec/packages/#programs-of-one-file) have no name to keep them under, and

@@ -4,7 +4,7 @@ module dev.avinlang.compiler
 import sh.sysl.parsing.source_of
 import sysl.buf.{Buf, buf}
 import sysl.text.from_utf8_lossy
-import sysl.fs.{exists, make_dir_all, make_temp_dir, read_bytes, read_text, remove_dir_all, remove_file, symlink, write_bytes, write_text}
+import sysl.fs.{canonicalize, exists, make_dir_all, make_temp_dir, read_bytes, read_text, remove_dir_all, remove_file, symlink, write_bytes, write_text}
 import sysl.path.parent
 import sysl.process.{Stdio, Var, capture}
 
@@ -65,7 +65,7 @@ private names_at(dir: string, testing: bool) -> string = resource_files(loaded(d
         for f in files
             out = out + (if out == "" then "" else " ") + f.name
         out
-    Err(message) -> message
+    Err(message) -> unwrapped(message)
 
 // A toolchain like the repository's whose cache is its own, at `dir`.
 private own_cache(dir: string) -> Toolchain
@@ -216,23 +216,29 @@ resource_hidden_and_nested()
 
 @test("a path that is not there, a pattern matching nothing and a directory with no file are errors naming the entry, its package and the path")
 resource_missing()
-    val dir = make_temp_dir("avin-res").unwrap()
+    val dir = canonicalize(make_temp_dir("avin-res").unwrap()).unwrap()
     defer _ = remove_dir_all(dir)
     val app = dir + "/app"
     put(app + "/fonts/a.otf", "a")
     make_dir_all(app + "/hollow/inner").unwrap()
     put(app + "/dots/.only", "hidden")
     package_at(app, "typeset", "resources = [\"font\"]", Quiet)
-    assert_eq(names_at(app, false), s"error: the resources `font` of package `typeset` are not there: `${loaded(app)[0].dir}/font`\n")
+    // At the entry, the path as it is written there.
+    assert_eq(names_at(app, false), s"error: the resources `font` of package `typeset` are not there\n --> $app/avin.hocon:2:14\n  |\n2 | resources = [\"font\"]\n  |              ^^^^^^\n")
+    // The second entry of two, one in a block for some machines, and a test's.
+    package_at(app, "typeset", "resources = [\n  \"fonts\"\n  { if = \"macos or linux\", paths = [\"fonts\", \"gone/*\"] }\n]", Quiet)
+    assert(names_at(app, false).starts_with(s"error: the resources `gone/*` of package `typeset` are not there\n --> $app/avin.hocon:4:46\n"), names_at(app, false))
+    package_at(app, "typeset", "resources = [\"fonts\"]\ntest-resources = [\"fonts\", \"font\"]", Quiet)
+    assert(names_at(app, true).starts_with(s"error: the resources `font` of package `typeset` are not there\n --> $app/avin.hocon:3:28\n"), names_at(app, true))
     package_at(app, "typeset", "resources = [\"fonts\", \"fonts/b.otf\"]", Quiet)
-    assert(names_at(app, false).starts_with("error: the resources `fonts/b.otf` of package `typeset` are not there: `"), names_at(app, false))
+    assert(names_at(app, false).starts_with("error: the resources `fonts/b.otf` of package `typeset` are not there\n --> "), names_at(app, false))
     package_at(app, "typeset", "resources = [\"fonts/*.ttf\"]", Quiet)
-    assert(names_at(app, false).starts_with("error: the resources `fonts/*.ttf` of package `typeset` are not there: `"), names_at(app, false))
+    assert(names_at(app, false).starts_with("error: the resources `fonts/*.ttf` of package `typeset` are not there\n --> "), names_at(app, false))
     // A file is not a directory to look in.
     package_at(app, "typeset", "resources = [\"fonts/a.otf/x\"]", Quiet)
     assert(names_at(app, false).starts_with("error: the resources `fonts/a.otf/x` of package `typeset` are not there"), names_at(app, false))
     package_at(app, "typeset", "resources = [\"hollow\"]", Quiet)
-    assert(names_at(app, false).starts_with("error: the resources `hollow` of package `typeset` hold no file to embed: `"), names_at(app, false))
+    assert(names_at(app, false).starts_with("error: the resources `hollow` of package `typeset` hold no file to embed\n --> "), names_at(app, false))
     package_at(app, "typeset", "resources = [\"dots\"]", Quiet)
     assert(names_at(app, false).starts_with("error: the resources `dots` of package `typeset` hold no file to embed"), names_at(app, false))
     // The absolute directory is the package's, made absolute and normal.
@@ -240,7 +246,7 @@ resource_missing()
 
 @test("a symbolic link is refused, named, met in a tree, matched by a pattern or on the way to a file, whatever it points at")
 resource_links()
-    val dir = make_temp_dir("avin-res").unwrap()
+    val dir = canonicalize(make_temp_dir("avin-res").unwrap()).unwrap()
     defer _ = remove_dir_all(dir)
     val app = dir + "/app"
     put(app + "/fonts/body.otf", "body")
@@ -250,9 +256,8 @@ resource_links()
     symlink("real", app + "/linked").unwrap()
     symlink("../outside.txt", app + "/out.txt").unwrap()
     symlink("nowhere", app + "/dangling").unwrap()
-    val there = loaded_dir(app)
     package_at(app, "typeset", "resources = [\"fonts/current.otf\"]", Quiet)
-    assert_eq(names_at(app, false), s"error: the resource `fonts/current.otf` of package `typeset` is a symbolic link, and a package embeds only files of its own: `$there/fonts/current.otf`\n")
+    assert_eq(names_at(app, false), s"error: the resource `fonts/current.otf` of package `typeset` is a symbolic link, and a package embeds only files of its own\n --> $app/avin.hocon:2:14\n  |\n2 | resources = [\"fonts/current.otf\"]\n  |              ^^^^^^^^^^^^^^^^^^^\n")
     package_at(app, "typeset", "resources = [\"fonts\"]", Quiet)
     assert(names_at(app, false).starts_with("error: the resource `fonts/current.otf` of package `typeset` is a symbolic link"), names_at(app, false))
     package_at(app, "typeset", "resources = [\"fonts/c*.otf\"]", Quiet)
@@ -278,7 +283,7 @@ resource_special_files()
     val made = capture("mkfifo", [app + "/pipes/queue"], stderr = true, timeout = 60000).unwrap()
     assert(made.status.ok(), made.text)
     package_at(app, "app", "resources = [\"pipes/queue\"]", Quiet)
-    assert(names_at(app, false).starts_with("error: the resource `pipes/queue` of package `app` is neither a file nor a directory, and a package embeds only files: `"), names_at(app, false))
+    assert(names_at(app, false).starts_with("error: the resource `pipes/queue` of package `app` is neither a file nor a directory, and a package embeds only files\n --> "), names_at(app, false))
     package_at(app, "app", "resources = [\"pipes\"]", Quiet)
     assert(names_at(app, false).starts_with("error: the resource `pipes/queue` of package `app` is neither a file nor a directory"), names_at(app, false))
     package_at(app, "app", "resources = [\"pipes/q*\"]", Quiet)
@@ -287,11 +292,6 @@ resource_special_files()
     assert(names_at(app, false).starts_with("error: the resources `pipes/queue/inside` of package `app` are not there"), names_at(app, false))
     package_at(app, "app", "resources = [\"pipes/real.txt\"]", Quiet)
     assert_eq(names_at(app, false), "app/pipes/real.txt")
-
-// The absolute directory of a package at `app`, as its resources are read from it.
-private loaded_dir(app: string) -> string
-    package_at(app, "probe", "resources = [\"avin.hocon\"]", Quiet)
-    loaded(app)[0].dir
 
 @test("a resource longer than a block can be is refused, naming it and its length")
 resource_limit()
@@ -305,7 +305,8 @@ resource_limit()
     package_at(app, "app", "resources = [\"small.txt\", \"large.txt\"]", Quiet)
     val over = resource_files_within(loaded(app), false, 5)
     assert(over is Err(_))
-    assert(over.unwrap_err().starts_with("error: the resource `large.txt` of package `app` has 6 bytes, and a resource has at most 5, the longest a `ByteBlock` can be: `"), over.unwrap_err())
+    assert(unwrapped(over.unwrap_err()).starts_with("error: the resource `large.txt` of package `app` has 6 bytes, and a resource has at most 5, the longest a `ByteBlock` can be\n --> "), over.unwrap_err())
+    assert(over.unwrap_err().contains("avin.hocon:2:27\n"), over.unwrap_err())
     assert_eq(ResourceLimit, 2147483647)
 
 @test("test-resources are embedded only with testing, only for the package the program is, and a file in both lists is one resource")
@@ -577,26 +578,26 @@ check_and_build_report()
     assert_eq(fine.status, 0, fine.noted)
     assert(!exists(resource_cache(tc)), "avin check assembled the resources")
     package_at(app, "typeset", "resources = [\"font\"]", Quiet)
-    refused(avin(tc, dir, ["avin", "check", app]), "error: the resources `font` of package `typeset` are not there: `")
-    refused(avin(repository_toolchain(), dir, ["avin", "build", app, "-o", dir + "/program"]), "error: the resources `font` of package `typeset` are not there: `")
+    refused(avin(tc, dir, ["avin", "check", app]), "error: the resources `font` of package `typeset` are not there\n --> ")
+    refused(avin(repository_toolchain(), dir, ["avin", "build", app, "-o", dir + "/program"]), "error: the resources `font` of package `typeset` are not there\n --> ")
     assert(!exists(dir + "/program"))
-    refused(avin(repository_toolchain(), dir, ["avin", "run", app]), "error: the resources `font` of package `typeset` are not there: `")
+    refused(avin(repository_toolchain(), dir, ["avin", "run", app]), "error: the resources `font` of package `typeset` are not there\n --> ")
     // A package is checked as its tests are built, so its test resources are checked too.
     package_at(app, "typeset", "resources = [\"fonts\"]\ntest-resources = [\"fixtures\"]", Quiet)
-    refused(avin(tc, dir, ["avin", "check", app]), "error: the resources `fixtures` of package `typeset` are not there: `")
+    refused(avin(tc, dir, ["avin", "check", app]), "error: the resources `fixtures` of package `typeset` are not there\n --> ")
     // The program itself builds: its tests' resources are no part of it.
     val built = avin(repository_toolchain(), dir, ["avin", "build", app, "-o", dir + "/program"])
     assert_eq(built.status, 0, built.noted)
     symlink("a.otf", app + "/fonts/current.otf").unwrap()
     package_at(app, "typeset", "resources = [\"fonts\"]", Quiet)
-    refused(avin(tc, dir, ["avin", "check", app]), "error: the resource `fonts/current.otf` of package `typeset` is a symbolic link, and a package embeds only files of its own: `")
+    refused(avin(tc, dir, ["avin", "check", app]), "error: the resource `fonts/current.otf` of package `typeset` is a symbolic link, and a package embeds only files of its own\n --> ")
     refused(avin(repository_toolchain(), dir, ["avin", "build", app, "-o", dir + "/linked"]), "is a symbolic link")
     // A dependency's resources are checked with the program's.
     remove_file(app + "/fonts/current.otf").unwrap()
     put(dir + "/lib/avin.hocon", "package { name = \"lib\", version = \"0.1.0\" }\nresources = [\"gone.txt\"]\n")
     put(dir + "/lib/lib/lib.avin", "module lib\n\none() -> int = 1\n")
     package_at(app, "typeset", "dependencies {\n  lib { path = \"../lib\" }\n}\nresources = [\"fonts\"]", Quiet)
-    refused(avin(tc, dir, ["avin", "check", app]), "error: the resources `gone.txt` of package `lib` are not there: `")
+    refused(avin(tc, dir, ["avin", "check", app]), "error: the resources `gone.txt` of package `lib` are not there\n --> ")
     assert(!exists(resource_cache(tc)))
 
 @test("a build's log has a resources line with the files, their bytes and whether the object was assembled, and none for a program with no resources")
