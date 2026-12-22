@@ -19425,6 +19425,29 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
   anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
   mistake).
+- Proposed (branch `diag-0082b`): **`===` and `!==` are refused on any type implementing `Numeric`**
+  (`BigInt`, `BigDecimal`, `Rational`, a user's number class): ``error: `===` is undefined on BigInt,
+  a number, whose equal values need not be one object; compare with `==` ``. WHY: two equal numbers
+  may or may not be one object depending on how they were made, so identity on them answers by an
+  accident of construction. ALTERNATIVES: allow it (keeps a comparison that is never what the
+  writer meant); refuse it only on the library's number classes (a user's `Numeric` class has the
+  same problem).
+- Proposed (branch `diag-0082b`): **a sendability error offers the immutable copy only when the
+  closure only reads the captured mutable value; when it changes it, the hint points to a `Mutex`,
+  an `Atomic` or returning the result.** The closure changes the value when it stores into a field
+  of it, or passes it (or a field of it, any number of fields deep, or a local naming one) to a
+  function that changes that argument. A function with a checked body changes an argument when its
+  body does so to the parameter, followed through the functions it calls; one with no body (an
+  intrinsic, a binding, an abstract method) changes only its receiver, when it is `update` or gives
+  back `unit`. So `foreach`, `length`, `contains` and `a(i)` keep the copy hint, and `a(i) = x`,
+  `a(i) += 1`, `append`, `clear`, `remove` (which answers a value) and `sortInPlaceWith` (which
+  changes the buffer's storage through a function it passes it to) get the `Mutex` hint. WHY: the
+  copy hint is wrong advice for a change, which the copy would lose; deciding by the result type
+  alone (any `unit` method) sent `foreach` to `Mutex` and `remove` to the copy. What the library's
+  own bodies do is the one source that stays right as the library grows. ALTERNATIVES: a mark on
+  mutating methods (a second statement of what the body already says, kept by hand); the method
+  being absent from the read-only trait (`Seq`) (mutable classes declare reads of their own, `map`,
+  `filter`, `toArray`); a fixed list of names (goes stale).
 
 ## Open
 

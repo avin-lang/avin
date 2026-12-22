@@ -31,7 +31,7 @@ All other types — user types, library types, collections — are PascalCase by
 Arithmetic keeps the operand width: `i8 + i8` is `i8`. Mixed widths need an explicit conversion
 (`long(x)`); there is no implicit widening. Diagnostics name `i32` and `i64` by their aliases, and
 an operation or comparison on two number types names the conversion that joins them, pointing at
-the operand to convert: ``error: `*` needs two numbers of one type, not long and int; write
+the operand to convert: ``error: `*` needs two values of one type, not long and int; write
 `long(n)` `` (an integer converts to the wider integer or to `real`, a byte to the other side's
 type; a compound assignment's target keeps its type, so there the value converts to it). A literal takes its width from context (an annotation,
 a parameter, the other operand, the other branches of an `if` or elements of a collection literal) and defaults to `int`; a literal that does not fit is a compile error.
@@ -812,7 +812,7 @@ asking for one names both; nor does `*` repeat it, and the error names `repeat`:
 ```text
 word.length    // `string` has no member `length`; a string counts its characters with `charCount` and its bytes with `byteLength`
 word.toUpperCase  // `string` has no member `toUpperCase`; a string maps its case with `toUpper` and `toLower`, as a `char` does
-"-" * 3        // `*` needs two numbers of one type, not string and int; a string is repeated by `repeat`, as in `text.repeat(n)`
+"-" * 3        // `*` needs two values of one type, not string and int; a string is repeated by `repeat`, as in `text.repeat(n)`
 ```
 
 ### Strings from bytes

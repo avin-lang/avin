@@ -48,7 +48,7 @@ for what it keeps across builds. Each is mutable, so none is
 [sendable](/spec/threads/#what-is-shared), and a closure for another thread cannot capture one:
 
 ```text
-error: what is passed for `body` of `spawn` may use only sendable values from around it, but it uses `count`, a `State[int]`, whose field `held` is a `var`; make it a `val`
+error: the lambda passed to `spawn` may use only sendable values from around it, but it uses `count`, a `State[int]`, whose field `held` is a `var`; make it a `val`
 ```
 
 ## Threads
@@ -61,7 +61,7 @@ work waiting and running a window reach the main thread's own state, a module-le
 mutable map among it, so a thread's body or a future's body that does any of them does not compile:
 
 ```text
-error: what is passed for `body` of `spawn` may run on another thread, which shares the program's module-level state, but through `inbox` it reaches `inboxes`, a module-level `var`, which every thread would share; share it through an `Atomic` or a `Mutex` held in a `val`
+error: the lambda passed to `spawn` may run on another thread, which shares the program's module-level state, but through `inbox` it reaches `inboxes`, a module-level `var`, which every thread would share; share it through an `Atomic` or a `Mutex` held in a `val`
 ```
 
 What the type rules cannot see stops the program: an inbox asked from the main thread's own code,
