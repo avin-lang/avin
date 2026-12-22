@@ -3048,8 +3048,41 @@ several variants writes the variant's name first under `"type"` (`@CborTag("kind
 `Option` is `null` when `None`; a `null` or `undefined` reads as `None`; a key a type has no field for
 is skipped, a key written twice is an error. `Vector`, `List`, `HashMap` and `TreeMap` (any key type
 that encodes), `Array[byte]` (a byte string), `Cbor` and the integers, `real`, `bool` and `string` have
-instances. An `Option[Option[A]]` written as `Some(None)` reads back `None`, as `null` does not say how
-many options deep it is.
+instances.
+
+**A field of an `Option[Option[A]]` tells an absent key from `null`**: absent it is `None`, or its
+default where it has one, `null` it is `Some(None)`, and a value `v` is `Some(Some(v))`, so it is the
+type of a patch's field. It is written the same way: `None` is left out, marked `@CborOmitNone` or
+not, and `Some(None)` is `null`. The map's length counts only the fields written.
+
+```text run
+import avin.cbor
+import avin.cbor.{CborDecoder, CborEncoder}
+
+data TaskPatch(
+    title: Option[Option[string]],
+    due: Option[Option[int]],
+) derives CborEncoder, CborDecoder
+
+main()
+  println(cbor.toTree(TaskPatch(None, Some(None))))
+  println(cbor.decode[TaskPatch](cbor.encode(TaskPatch(None, Some(None)))).ok.get)
+  println(cbor.decode[TaskPatch](cbor.encode(TaskPatch(Some(Some("tea")), None))).ok.get)
+```
+
+```text output
+{"due": null}
+TaskPatch(None, Some(None))
+TaskPatch(Some(Some(tea)), None)
+```
+
+The outer `Option` says whether the key was there, and the rest reads as it would anywhere, so in an
+`Option[Option[Option[A]]]` field too `null` is `Some(None)`. A generic type's field follows its
+instance: `x: Option[T]` is such a field where `T` is an `Option`. A plain `Option[A]` field is `None`
+both absent and `null`, whatever [`Missable`](/spec/derivation/#absent-fields-missable) answer `A` has.
+**Outside a field nothing can be absent**, so an `Option[Option[A]]` that is an array's element, a map's
+value or the whole document has only `null` to read: it is `None`, the outermost. `None` and
+`Some(None)` are both written `null` there, and `Some(None)` reads back as `None`.
 
 **Limits.** `CborOptions` bounds what a reader accepts: `maxDepth` 128 (arrays, maps and tags nested),
 `maxItems` 1,048,576 (elements or entries in one array or map), `maxBytes` 16 MiB (one string, and the
@@ -3091,6 +3124,10 @@ main()
 | `parse`, `encode`, `encodeTo`, `decode`, `toTree`, `encodeTree` | As in `avin.cbor`, with `MsgpackEncoder`, `MsgpackDecoder`, `MsgpackOptions` and `MsgpackError`. |
 | `Msgpack.timestamp(seconds, nanos = 0)`, `asTimestamp` | The extension of type -1: 4 bytes where there are no nanoseconds and the seconds fit 32 bits unsigned, 8 where they fit 34 bits, else 12. `asTimestamp` reads any of the three, and is `None` for a length that is not one of them or for a billion nanoseconds or more. |
 | `MsgpackReader`, `MsgpackWriter` | The pull reader and push writer, with `readBytes` for `bin`, `readText` for `str`, `takeNil`, and `integer`, `textString`, `binary`, `ext`, `float` and the rest. |
+
+A derived type is written and read as in `avin.cbor`, with `@MsgpackKey`, `@MsgpackTag`, `@MsgpackOmit`
+and `@MsgpackOmitNone`, and nil where CBOR has `null`: a field of an `Option[Option[A]]` is `None`
+where the key is absent and `Some(None)` where it is nil, and is left out where it is `None`.
 
 The limits are those of `avin.cbor` (`MsgpackOptions`: `maxDepth` 128, `maxItems` 1,048,576, `maxBytes`
 16 MiB, `maxSize` 64 MiB), and a length beyond the input is as much an `Err` before any allocation. With
@@ -3389,7 +3426,9 @@ field out both ways. A field absent from the input takes its default, or its typ
 own where it writes one), or is an error naming it; a key no field has is skipped. `TomlDecoder`
 requires `Missable`, as CBOR's and MessagePack's decoders do, so the formats share one answer and a
 program may import any of them together. TOML has no null, so a field holding `None` is
-left out, and a `None` anywhere else, as an array's element, is an error. The built-in encoders and
+left out, and a `None` anywhere else, as an array's element, is an error. So a field of an
+`Option[Option[A]]` reads as `None` or as `Some(Some(v))`, and its `Some(None)`, which would be the null,
+is that error rather than a field left out. The built-in encoders and
 decoders are `bool`, `int` (an integer that fits), `long`, `real` (from a float or an integer),
 `string`, `Toml`, `Zoned`, `Instant` (written in UTC), `DateTime`, `Date`, `Time`, `Option`, `Vector`,
 `List`, and `HashMap` and `TreeMap` keyed by a `TomlMapKey`: `string`, `int` or `long`.

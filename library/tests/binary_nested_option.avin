@@ -1,0 +1,340 @@
+// A field of an `Option` of an `Option` in `avin.cbor` and `avin.msgpack`: absent from the input it is
+// `None`, null it is `Some(None)`, and a value is `Some(Some(value))`, whatever the bytes come from and
+// however the type is reached. It is written so, `None` the field left out and not counted in the
+// map's length, so what is written reads back. Anywhere but in a field nothing can be absent, and null
+// is `None`. TOML, which has no null, refuses to write `Some(None)`.
+import avin.cbor
+
+import avin.cbor.{
+  Cbor, CborDecoder, CborEncoder, CborError, CborKey, CborOmit, CborOmitNone, CborOptions,
+  CborReader, CborTag, CborWriter
+}
+
+import avin.msgpack
+
+import avin.msgpack.{
+  Msgpack, MsgpackDecoder, MsgpackEncoder, MsgpackError, MsgpackKey, MsgpackOmit, MsgpackOmitNone,
+  MsgpackOptions, MsgpackReader, MsgpackTag, MsgpackWriter
+}
+
+import avin.toml
+import avin.toml.{TomlDecoder, TomlEncoder}
+
+// `library/tests` is one module, so the names here are prefixed `Bn`; `hexArray`, `hexOf`,
+// `SlowReader` and `CollectingSink` are in `binary_helpers.avin`.
+
+data BnAddress(street: string) derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+
+data BnPatch(
+    title: Option[Option[string]],
+    @CborKey("due-by") @ MsgpackKey("due-by") due: Option[Option[int]],
+    home: Option[Option[BnAddress]],
+    done: Option[bool],
+) derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+
+data BnField[T](x: T) derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+
+data BnMaybe[T](x: Option[T]) derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+
+type BnChange[A] = Option[Option[A]]
+
+type BnText = Option[string]
+
+data BnAliased(
+    a: BnChange[int],
+    b: Option[BnText],
+) derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+
+data BnDefaults(
+    a: Option[Option[int]] = None,
+    b: Option[Option[int]] = Some(None),
+    c: Option[Option[int]] = Some(Some(3)),
+) derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+
+data BnMarked(
+    @CborOmitNone @ MsgpackOmitNone a: Option[Option[int]],
+    @CborOmit @ MsgpackOmit b: Option[Option[int]] = Some(None),
+    @CborOmitNone @ MsgpackOmitNone c: Option[int] = None,
+) derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+
+class BnAccount(
+    val id: int,
+    val nick: Option[Option[string]],
+) derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+
+@CborTag("kind")
+@MsgpackTag("kind")
+data BnEvent derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+  BnMoved(to: Option[Option[string]])
+  BnStopped
+
+data BnOuter(
+    inner: Option[Option[BnMaybe[Option[int]]]],
+) derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+
+// A type with a `Missable` answer of its own, which is not an `Option`.
+data BnPort(n: int) derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+
+impl Missable for BnPort
+  static whenMissing() -> Option[BnPort] = Some(BnPort(80))
+
+data BnListener(
+    port: Option[BnPort],
+    spare: Option[Option[BnPort]],
+) derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+
+// A type whose own decoder reads null as one of its values.
+data BnLevel(n: int)
+
+impl Missable for BnLevel
+
+impl CborEncoder for BnLevel
+  encode(out: CborWriter) = if n == 0 then out.writeNull() else out.integer(long(n))
+
+impl CborDecoder for BnLevel
+  static decode(r: CborReader) -> Result[BnLevel, CborError] =
+    if r.takeNull()? then Ok(BnLevel(0)) else r.readInt().map(n -> BnLevel(n))
+
+impl MsgpackEncoder for BnLevel
+  encode(out: MsgpackWriter) = if n == 0 then out.nil() else out.integer(long(n))
+
+impl MsgpackDecoder for BnLevel
+  static decode(r: MsgpackReader) -> Result[BnLevel, MsgpackError] =
+    if r.takeNil()? then Ok(BnLevel(0)) else r.readInt().map(n -> BnLevel(n))
+
+// The same field of a TOML document.
+data BnToml(x: Option[Option[int]], y: int) derives TomlEncoder, TomlDecoder
+
+// A document in words, as the hexadecimal text of each format: `{2` a map of two entries, `[1` an array
+// of one element, `#7` a digit, `null`, `true`, `false`, and any other word itself as a string.
+bnHex(doc: string, map: string, array: string, text: string, words: Vector[string]) -> string =
+  doc
+    .split(" ")
+    .map(
+      w -> w match
+        "null" -> words(0)
+        "false" -> words(1)
+        "true" -> words(2)
+        _ if w.startsWith("{") -> map + w.drop(1)
+        _ if w.startsWith("[") -> array + w.drop(1)
+        _ if w.startsWith("#") -> "0" + w.drop(1)
+        _ -> s"$text${w.length}${hexOf(w.utf8)}"
+    )
+    .mkString("")
+
+bnCbor(doc: string) -> string = bnHex(doc, "a", "8", "6", ["f6", "f4", "f5"])
+
+bnMsgpack(doc: string) -> string = bnHex(doc, "8", "9", "a", ["c0", "c2", "c3"])
+
+// `doc` decodes to `a` in both formats, from its bytes, from a reader and from its tree.
+bnReads[A: CborDecoder & MsgpackDecoder & Debug](doc: string, a: A)
+  val c = hexArray(bnCbor(doc))
+  assertEq(cbor.decode[A](c), Ok(a))
+  assertEq(cbor.decode[A](SlowReader(c, 1)), Ok(a))
+  assertEq(cbor.decode[A](cbor.parse(c).ok.get), Ok(a))
+  val m = hexArray(bnMsgpack(doc))
+  assertEq(msgpack.decode[A](m), Ok(a))
+  assertEq(msgpack.decode[A](SlowReader(m, 1)), Ok(a))
+  assertEq(msgpack.decode[A](msgpack.parse(m).ok.get), Ok(a))
+
+// `a` is written as `doc` in both formats, to bytes, to a sink and to a tree.
+bnWrites[A: CborEncoder & MsgpackEncoder & Debug](a: A, doc: string)
+  assertEq(hexOf(cbor.encode(a)), bnCbor(doc))
+  assertEq(cbor.toTree(a), cbor.parse(hexArray(bnCbor(doc))).ok.get)
+  val c = CollectingSink()
+  assertEq(cbor.encodeTo(c, a), Ok(()))
+  assertEq(hexOf(c.got.toArray()), bnCbor(doc))
+  assertEq(hexOf(msgpack.encode(a)), bnMsgpack(doc))
+  assertEq(msgpack.toTree(a), msgpack.parse(hexArray(bnMsgpack(doc))).ok.get)
+  val m = CollectingSink()
+  assertEq(msgpack.encodeTo(m, a), Ok(()))
+  assertEq(hexOf(m.got.toArray()), bnMsgpack(doc))
+
+// `a` is written as `doc` and reads back, from the deterministic encoding too.
+bnBoth[A: CborEncoder & CborDecoder & MsgpackEncoder & MsgpackDecoder & Debug](a: A, doc: string)
+  bnWrites(a, doc)
+  bnReads(doc, a)
+  assertEq(cbor.decode[A](cbor.encode(a, deterministic = true), CborOptions(strict = true)), Ok(a))
+  assertEq(
+    msgpack.decode[A](msgpack.encode(a, deterministic = true), MsgpackOptions(strict = true)),
+    Ok(a),
+  )
+
+@test(
+  "a binary field of an Option of an Option: absent is None, null is Some(None), a value is Some(Some(value))"
+)
+bnThreeAnswers()
+  bnBoth(BnPatch(None, None, None, Some(true)), "{1 done true")
+  bnBoth(
+    BnPatch(Some(None), Some(None), Some(None), Some(true)),
+    "{4 title null due-by null home null done true",
+  )
+  bnBoth(
+    BnPatch(Some(Some("a")), Some(Some(0)), Some(Some(BnAddress("s"))), Some(false)),
+    "{4 title a due-by #0 home {1 street s done false",
+  )
+  bnBoth(BnPatch(None, Some(None), None, Some(true)), "{2 due-by null done true")
+  bnReads("{4 done null due-by null other null more [1 null", BnPatch(None, Some(None), None, None))
+
+@test("beside it, a plain Option field of a binary format is None whether absent or null")
+bnPlainOption()
+  bnReads("{0", BnPatch(None, None, None, None))
+  bnBoth(BnPatch(None, None, None, None), "{1 done null")
+
+@test("a map of indefinite length reads by the same rule, and undefined is a null")
+bnIndefinite()
+  assertEq(cbor.decode[BnMaybe[Option[int]]](hexArray("bfff")), Ok(BnMaybe(None)))
+  assertEq(cbor.decode[BnMaybe[Option[int]]](hexArray("bf6178f6ff")), Ok(BnMaybe(Some(None))))
+  assertEq(cbor.decode[BnMaybe[Option[int]]](hexArray("bf617804ff")), Ok(BnMaybe(Some(Some(4)))))
+  assertEq(cbor.decode[BnMaybe[Option[int]]](hexArray("bf6178f7ff")), Ok(BnMaybe(Some(None))))
+  assertEq(cbor.decode[BnMaybe[Option[int]]](hexArray("a16178f7")), Ok(BnMaybe(Some(None))))
+  assertEq(cbor.decode[BnMaybe[int]](hexArray("bf6178f6ff")), Ok(BnMaybe(None)))
+  // The key itself of indefinite length.
+  assertEq(cbor.decode[BnMaybe[Option[int]]](hexArray("bf7f6178fff6ff")), Ok(BnMaybe(Some(None))))
+  assertEq(
+    cbor.decode[BnMaybe[Option[int]]](SlowReader(hexArray("bf6178f6ff"), 1)),
+    Ok(BnMaybe(Some(None))),
+  )
+
+@test("a MessagePack map with a long header reads by the same rule")
+bnLongHeaders()
+  assertEq(msgpack.decode[BnMaybe[Option[int]]](hexArray("de0000")), Ok(BnMaybe(None)))
+  assertEq(msgpack.decode[BnMaybe[Option[int]]](hexArray("de0001a178c0")), Ok(BnMaybe(Some(None))))
+  assertEq(
+    msgpack.decode[BnMaybe[Option[int]]](hexArray("df00000001a17804")),
+    Ok(BnMaybe(Some(Some(4)))),
+  )
+
+@test("in a binary format an Option of a type with a Missable answer of its own is not nested")
+bnMissableInside()
+  bnReads("{1 port null", BnListener(None, None))
+  bnReads("{0", BnListener(None, None))
+  bnBoth(BnListener(Some(BnPort(1)), Some(None)), "{2 port {1 n #1 spare null")
+  bnBoth(BnListener(None, None), "{1 port null")
+  bnReads("{0", BnField(BnPort(80)))
+
+@test("a binary field is nested where a generic type's instance makes it so, and through an alias")
+bnGeneric()
+  bnBoth(BnMaybe[Option[int]](None), "{0")
+  bnBoth(BnMaybe[Option[int]](Some(None)), "{1 x null")
+  bnBoth(BnMaybe[Option[int]](Some(Some(4))), "{1 x #4")
+  bnBoth(BnField[Option[Option[int]]](None), "{0")
+  bnBoth(BnField[Option[Option[int]]](Some(None)), "{1 x null")
+  bnBoth(BnMaybe[int](None), "{1 x null")
+  bnBoth(BnField[Option[int]](None), "{1 x null")
+  bnBoth(BnAliased(None, None), "{0")
+  bnBoth(BnAliased(Some(None), Some(None)), "{2 a null b null")
+  bnBoth(BnAliased(Some(Some(1)), Some(Some("x"))), "{2 a #1 b x")
+
+@test("deeper nesting in a binary field: the outermost Option says whether it was there")
+bnDeeper()
+  bnBoth(BnField[Option[Option[Option[int]]]](None), "{0")
+  bnBoth(BnField[Option[Option[Option[int]]]](Some(None)), "{1 x null")
+  bnBoth(BnField[Option[Option[Option[int]]]](Some(Some(Some(1)))), "{1 x #1")
+  // Written as `Some(None)` is, there being no more than null to write.
+  bnWrites(BnField[Option[Option[Option[int]]]](Some(Some(None))), "{1 x null")
+
+@test("nested maps, classes and variants of a binary format follow the rule at each level's fields")
+bnShapes()
+  bnBoth(BnOuter(None), "{0")
+  bnBoth(BnOuter(Some(None)), "{1 inner null")
+  bnBoth(BnOuter(Some(Some(BnMaybe(None)))), "{1 inner {0")
+  bnBoth(BnOuter(Some(Some(BnMaybe(Some(None))))), "{1 inner {1 x null")
+  bnBoth[Vector[BnMaybe[Option[int]]]]([BnMaybe(None), BnMaybe(Some(None))], "[2 {0 {1 x null")
+  bnBoth[BnEvent](BnMoved(None), "{1 kind BnMoved")
+  bnBoth[BnEvent](BnMoved(Some(None)), "{2 kind BnMoved to null")
+  bnBoth[BnEvent](BnMoved(Some(Some("a"))), "{2 kind BnMoved to a")
+  bnBoth[BnEvent](BnStopped, "{1 kind BnStopped")
+  assertEq(hexOf(cbor.encode(BnAccount(1, None))), bnCbor("{1 id #1"))
+  assertEq(hexOf(msgpack.encode(BnAccount(1, Some(None)))), bnMsgpack("{2 id #1 nick null"))
+  assertEq(cbor.decode[BnAccount](hexArray(bnCbor("{1 id #1"))).ok.get.nick, None)
+  assertEq(cbor.decode[BnAccount](hexArray(bnCbor("{2 id #1 nick null"))).ok.get.nick, Some(None))
+  assertEq(msgpack.decode[BnAccount](hexArray(bnMsgpack("{1 id #1"))).ok.get.nick, None)
+  assertEq(
+    msgpack.decode[BnAccount](hexArray(bnMsgpack("{2 id #1 nick null"))).ok.get.nick,
+    Some(None),
+  )
+
+@test("an absent binary field takes its default; null is Some(None) whatever the default")
+bnDefaulted()
+  bnReads("{0", BnDefaults(None, Some(None), Some(Some(3))))
+  bnBoth(BnDefaults(Some(None), Some(None), Some(None)), "{3 a null b null c null")
+  bnReads("{1 c #4", BnDefaults(None, Some(None), Some(Some(4))))
+  // Left out, a `None` is read as the default, as a field marked to be left out is.
+  bnWrites(BnDefaults(None, None, None), "{0")
+
+@test(
+  "the marks of a binary format: left out where None changes nothing, omitted is neither written nor read"
+)
+bnMarks()
+  bnBoth(BnMarked(None), "{0")
+  bnBoth(BnMarked(Some(None)), "{1 a null")
+  bnBoth(BnMarked(Some(None), c = Some(2)), "{2 a null c #2")
+  bnWrites(BnMarked(None, None), "{0")
+  bnReads("{1 b #7", BnMarked(None, Some(None)))
+
+@test(
+  "outside a binary field nothing is absent: null is None in an array, a map and the whole document"
+)
+bnNotFields()
+  bnBoth[Vector[Option[Option[int]]]]([None, Some(Some(1))], "[2 null #1")
+  bnReads[List[Option[Option[int]]]]("[1 null", [None])
+  bnBoth[TreeMap[string, Option[Option[int]]]](
+    TreeMap(("a", None), ("b", Some(Some(2)))),
+    "{2 a null b #2",
+  )
+  bnBoth[Option[Option[int]]](None, "null")
+  bnBoth[Option[Option[int]]](Some(Some(1)), "#1")
+  bnWrites[Option[Option[int]]](Some(None), "null")
+  bnWrites[Vector[Option[Option[int]]]]([Some(None)], "[1 null")
+  bnBoth(BnField[Vector[Option[Option[int]]]]([None]), "{1 x [1 null")
+  // An `Option` of an array that is a field is a plain one, whatever the array holds.
+  bnBoth(BnMaybe[Vector[Option[Option[int]]]](None), "{1 x null")
+
+@test("a type that reads a binary null itself, and a tree: the Option next to it takes the null")
+bnOwnNull()
+  bnBoth(BnField(BnLevel(0)), "{1 x null")
+  bnReads("{1 x null", BnMaybe[BnLevel](None))
+  bnBoth(BnMaybe[Option[BnLevel]](Some(None)), "{1 x null")
+  bnBoth(BnMaybe[Option[BnLevel]](Some(Some(BnLevel(3)))), "{1 x #3")
+  assertEq(cbor.decode[BnMaybe[Option[Cbor]]](hexArray("a16178f6")), Ok(BnMaybe(Some(None))))
+  assertEq(cbor.decode[BnMaybe[Option[Cbor]]](hexArray("a0")), Ok(BnMaybe(None)))
+  assertEq(
+    msgpack.decode[BnMaybe[Option[Msgpack]]](hexArray("81a178c0")),
+    Ok(BnMaybe(Some(None))),
+  )
+
+@test(
+  "an error in a nested Option field names it, and a field written twice is one, null both times"
+)
+bnErrors()
+  val inside = "{1 home {1 street #1"
+  assert(cbor.decode[BnPatch](hexArray(bnCbor(inside))).err.get.toString.contains("home.street"))
+  assert(
+    msgpack.decode[BnPatch](hexArray(bnMsgpack(inside))).err.get.toString.contains("home.street")
+  )
+  val twice = "{2 title null title null"
+  assertEq(
+    cbor.decode[BnPatch](hexArray(bnCbor(twice))).err.map(e -> e.message),
+    Some("duplicate field \"title\""),
+  )
+  assertEq(
+    msgpack.decode[BnPatch](hexArray(bnMsgpack(twice))).err.map(e -> e.message),
+    Some("duplicate field \"title\""),
+  )
+  // The input ending where the field's value should be.
+  assert(cbor.decode[BnMaybe[Option[int]]](hexArray("a16178")).isErr)
+  assert(msgpack.decode[BnMaybe[Option[int]]](hexArray("81a178")).isErr)
+
+@test(
+  "TOML has no null: a nested Option field is its value or left out, and Some(None) is an error"
+)
+bnTomlHasNoNull()
+  assertEq(toml.encode(BnToml(None, 1)), Ok("y = 1\n"))
+  assertEq(toml.encode(BnToml(Some(Some(2)), 1)), Ok("x = 2\ny = 1\n"))
+  assertEq(toml.decode[BnToml]("y = 1"), Ok(BnToml(None, 1)))
+  assertEq(toml.decode[BnToml]("x = 2\ny = 1"), Ok(BnToml(Some(Some(2)), 1)))
+  assertEq(
+    toml.encode(BnToml(Some(None), 1)).err.map(e -> s"$e"),
+    Some("x: TOML has no null, so a None is written only as a field, which is left out"),
+  )

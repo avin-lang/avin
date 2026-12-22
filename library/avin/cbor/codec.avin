@@ -14,12 +14,22 @@ import avin.io.Reader
 trait CborEncoder
   encode(out: CborWriter)
   isCborNone() -> bool = false
+  // Whether the type is an `Option`, whose `None` is written `null`.
+  static cborEncodesOption() -> bool = false
+  // Whether a field of the type is left out where its value is `None`, marked `@CborOmitNone` or not:
+  // so for an `Option` of an `Option`, whose `Some(None)` is the `null`.
+  static cborLeavesOutNone() -> bool = false
 
 // A value read from CBOR. The value of a field absent from the input is the core's `Missable` answer
 // for its type, the one every format's decoder shares: `Some(None)` for an `Option`, and otherwise
 // `None`, an absence that is an error.
 trait CborDecoder: Missable
   static decode(r: CborReader) -> Result[Self, CborError]
+  // Whether the type is an `Option`, which reads `null` as `None`.
+  static cborDecodesOption() -> bool = false
+  // The value of a field of the type that the input has, `decode`'s but for an `Option` of an
+  // `Option`, whose outer `Option` says whether the field was there: `null` is `Some(None)`.
+  static decodeCborField(r: CborReader) -> Result[Self, CborError] = Self.decode(r)
 
 // A field's or a variant's name in the map, in place of its name in the program.
 data CborKey(name: string)
@@ -32,7 +42,8 @@ impl Annotation for CborTag
 // A field never written, and skipped where the input has it: a decoded value takes the field's default.
 object CborOmit: Annotation
 
-// A field left out of the map where its value is `None`, rather than written as `null`.
+// A field left out of the map where its value is `None`, rather than written as `null`. A field of an
+// `Option` of an `Option` is left out where it is `None` without the mark.
 object CborOmitNone: Annotation
 
 // `value` as CBOR. With `deterministic`, the bytes are the deterministic encoding of RFC 8949
@@ -145,16 +156,24 @@ impl CborDecoder for Cbor
 impl Missable for Cbor
 
 // An `Option` is `null` when it is `None`, and its value otherwise; a field of an `Option` type absent
-// from the input is `None`. A `null` or an `undefined` reads as `None`.
+// from the input is `None`. A `null` or an `undefined` reads as `None`. An `Option` of an `Option` has
+// two values to tell apart that are not a value of `A`: as a field, `None` is the field left out and
+// `Some(None)` is `null`; anywhere else nothing can be left out, both are written `null`, and `null`
+// reads as `None`.
 impl[A: CborEncoder] CborEncoder for Option[A]
   encode(out: CborWriter) = self match
     Some(a) -> a.encode(out)
     None -> out.writeNull()
   isCborNone() -> bool = self is None
+  static cborEncodesOption() -> bool = true
+  static cborLeavesOutNone() -> bool = A.cborEncodesOption()
 
 impl[A: CborDecoder] CborDecoder for Option[A]
   static decode(r: CborReader) -> Result[Option[A], CborError]
     if r.takeNull()? then Ok(None) else A.decode(r).map(a -> Some(a))
+  static cborDecodesOption() -> bool = true
+  static decodeCborField(r: CborReader) -> Result[Option[A], CborError] =
+    if A.cborDecodesOption() then A.decode(r).map(a -> Some(a)) else Option[A].decode(r)
 
 // A vector and a list are arrays, the path of an error in an element naming its index.
 impl[A: CborEncoder] CborEncoder for Vector[A]
@@ -233,6 +252,13 @@ derive CborEncoder for T
     val count = T.walk(self, FieldCounter(T.shape(), 0)).count
     T.walk(self, FieldWriter(out, T.shape(), count))
 
+// Whether `value`, the field `f`'s, is written: asked by the count of the map's entries and by the
+// writing of them, so the two agree.
+private isWritten[F: CborEncoder](f: FieldShape, value: F) -> bool =
+  not f.has(CborOmit) and not (
+    value.isCborNone() and (F.cborLeavesOutNone() or f.has(CborOmitNone))
+  )
+
 private data FieldCounter(shape: TypeShape, count: int)
 
 impl ShapeVisitor for FieldCounter
@@ -243,9 +269,7 @@ impl ShapeVisitor for FieldCounter
 
 impl FieldCounter
   field[F: CborEncoder](f: FieldShape, value: F) -> FieldCounter =
-    if f.has(CborOmit) or (
-      value.isCborNone() and f.has(CborOmitNone)
-    ) then self else FieldCounter(shape, count + 1)
+    if isWritten(f, value) then FieldCounter(shape, count + 1) else self
 
 private data FieldWriter(out: CborWriter, shape: TypeShape, count: int)
 
@@ -259,7 +283,7 @@ impl ShapeVisitor for FieldWriter
 
 impl FieldWriter
   field[F: CborEncoder](f: FieldShape, value: F) -> FieldWriter
-    if not f.has(CborOmit) and not (value.isCborNone() and f.has(CborOmitNone))
+    if isWritten(f, value)
       out.textString(keyOf(f))
       value.encode(out)
     self
@@ -298,9 +322,8 @@ impl ShapeBuilder[CborError] for FieldReader
   duplicate(f: FieldShape) -> CborError = r.error(s"duplicate field \"${keyOf(f)}\"")
 
 impl FieldReader
-  field[F: CborDecoder](f: FieldShape) -> Result[F, CborError] = F.decode(r).mapErr(
-    e -> e.inField(keyOf(f))
-  )
+  field[F: CborDecoder](f: FieldShape) -> Result[F, CborError] =
+    F.decodeCborField(r).mapErr(e -> e.inField(keyOf(f)))
 
   missing[F: CborDecoder](f: FieldShape) -> Result[F, CborError] = F.whenMissing() match
     Some(value) -> Ok(value)

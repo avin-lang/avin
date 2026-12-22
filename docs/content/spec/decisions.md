@@ -6480,8 +6480,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   infinity is written `null` (as `render` writes it) and `null` does not read as a `real`.
   *Alternatives*: integer literals only; `null` reading back as NaN, which would make every `real`
   field silently nullable.
-- **`Option[Option[A]]`**: `Some(None)` and `None` both write `null` and read back as `None`. *Why*:
-  JSON has one null. *Alternatives*: refusing to derive for nested options.
+- **`Option[Option[A]]`**: outside a field, `Some(None)` and `None` both write `null` and read back as
+  `None`. *Why*: JSON has one null. *Alternatives*: refusing to derive for nested options. (In a field
+  the two are told apart by the key's absence, as in the entry on branch `binary-nested-option`.)
 - **Maps** are `Map[K, A]`, `HashMap[K, A]` and `TreeMap[K, A]` with `K: JsonMapKey`, a trait the
   package implements for `string`, `int` and `long` (the digits, read back only from what
   `toLongOption` reads); a key written twice keeps its last value. A field typed as the `Map` trait
@@ -15244,8 +15245,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   decoder; the keys of a generic map decode are not checked); the default reading accepts every
   well-formed form, as the RFC requires of a general decoder. (6) A MessagePack timestamp stays an
   `Ext(-1, bytes)` in the tree, with `Msgpack.timestamp` and `asTimestamp` converting, so an
-  extension of type -1 of a wrong length survives a round trip. (7) `Option[Option[A]]` as `Some(None)`
-  reads back `None`, as in JSON's package; a `null` or `undefined` is `None`. (8) A field's key is
+  extension of type -1 of a wrong length survives a round trip. (7) A `null` or
+  `undefined` is `None` (a field of an `Option[Option[A]]` has its own rule, in the entry on branch
+  `binary-nested-option` below). (8) A field's key is
   written as a text string; a map decoded into a derived type with another key type is an error.
   Alternatives weighed: one shared `avin.binary` core for both formats (the formats differ in every
   head; the shared part is a few lines of buffering); a tree of `Vector[byte]` instead of `Array[byte]`
@@ -15253,6 +15255,28 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   first); a reader that re-checks sortedness with the encoded bytes of the input (needs the input kept).
   Review with the user: the `Dict` of pairs (a lookup by key is a scan) against a hash map keyed by
   the tree, which CBOR's keys of any type make awkward.
+- Settled on the user's delegation 2026-12-22 (branch `binary-nested-option`; the JSON package's
+  branch `nested-option` has the same rule): **a field of an `Option[Option[A]]` tells an absent key
+  from null in CBOR and MessagePack** ([system library](/spec/system-library/#avin-cbor)). Absent it is
+  `None`, or its default, null it is `Some(None)`, a value is `Some(Some(v))`; the encoder leaves the
+  field out where it is `None`, marked `@CborOmitNone` or `@MsgpackOmitNone` or not, and the map's
+  length does not count it. A plain `Option[A]` is as before, and an `Option` of a type with its own
+  `Missable` answer is a plain one. Outside a field null stays the outermost `None`, as nothing can be
+  absent there. TOML has no null, and a field's `Some(None)` stays an error. *Why*: the type is the
+  obvious one for a patch, and it lost the difference silently. *Alternatives*: keeping the loss and
+  documenting it; an annotation asking for the rule, which a field without it would still lose
+  silently. Review with the user: a program that wrote such a field's `None` as null now leaves the
+  key out.
+  - Proposed: **each format's traits say it, with static members that have defaults**
+    (`cborEncodesOption`, `cborLeavesOutNone`, `cborDecodesOption` and `decodeCborField`, and
+    MessagePack's likewise), so a hand-written impl is unchanged and a field's own type decides,
+    through an alias or a generic instance. *Alternative*: one shared static on the core's `Missable`
+    saying whether a type is an `Option`. It would serve the decoders alone, since an encoder does not
+    require `Missable` and requiring it would refuse every hand-written encoder without an impl of
+    it; what remains is a line or two for each format, naming its own reader and error, and a format can
+    move to a shared answer later without changing what it reads or writes.
+  - Proposed: **`undefined` in such a CBOR field is `Some(None)`**, as it reads as `null` everywhere.
+    *Alternative*: `None`, as if absent; but the key is there.
 - Settled on the user's delegation 2026-11-23 (branch `http-static`): **static files are served by
   `FileServer` in `avin.net.http`, mounted by `server.at(prefix)`, a `GET` route of the new last
   pattern segment `*name`.** `*name` binds the rest of the path joined by `/`; the server itself

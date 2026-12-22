@@ -426,6 +426,10 @@ main()
 
 - **A field's own default comes first**: the field takes its default where it has one, else its
   type's `whenMissing`, else the absence is an error.
+- **`whenMissing` is asked only of an absent field.** One written as null, in a format that has a
+  null, is what the format's decoder makes of it: `None` for an `Option`, and `Some(None)` for an
+  `Option` of an `Option`, whose `None` is the field absent
+  ([`avin.cbor`](/spec/system-library/#avin-cbor)).
 
 ## Cost
 
