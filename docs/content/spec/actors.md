@@ -137,6 +137,9 @@ main() -> int
   `timeout`, `Ended` where the asked actor had already ended, so the message could not be
   delivered, and `Full` where its bounded mailbox was full, so the question was not put in it. The
   timeout is required: an ask always ends.
+- **`avin.threads` has a `spawn` of its own**, which starts a thread. A file that starts both imports
+  one under another name, `import avin.threads.{spawn as startThread}`, or its module whole,
+  `import avin.threads`, and calls `threads.spawn`.
 - **A reply address is an ordinary `ActorRef[R]`.** An actor that asks another passes the reply
   reference `ask` makes, or its own `self` where its message type is `R`, or an **adapter**:
   `adapter[R: Sendable](f: R -> M) -> ActorRef[R]`, called in an actor, makes a reference whose
@@ -754,7 +757,10 @@ machine Door receives DoorEvent
 
 An actor's body takes the same `state` blocks, so an actor with phases is written as a machine
 driven by its mailbox. Each message is an event, the arms yield the next state, and `enter`,
-`leave`, `stay` and the check that every state handles every message work as they do in a machine:
+`leave`, `stay` and the check that every state handles every message work as they do in a machine.
+The actor's own `stop()` is an arm's value too, wherever `stay` is one: the actor
+[stops](#lifecycle) and has no next state to name, so it keeps the one it is in, as `stop()` and
+then `stay` does:
 
 ```text
 data ConnMsg
@@ -762,6 +768,7 @@ data ConnMsg
   Connected(socket: Socket)
   Send(bytes: Vector[byte])
   Closed
+  Quit
 
 actor Connection receives ConnMsg
   var pending = Vector[Vector[byte]]()
@@ -789,6 +796,7 @@ actor Connection receives ConnMsg
     Closed -> Idle
 
   receive
+    Quit -> stop()
     _ -> stay
 ```
 

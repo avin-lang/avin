@@ -10908,8 +10908,56 @@ private hold_to_sendable(c: *Checker, unit: usize, at: Span, context: string, t:
     val arg = zonk(c, t)
     sendability(conformances(c), arg, k) match
         CannotSend(why) -> c.note(unit, at, s"${type_name_quoted(arg)} does not conform to `Sendable`, $context: $why")
-        NotYetKnown -> c.late_sendables.push(LateSendable(unit, at, context, arg, c.generic, ""))
+        NotYetKnown -> c.late_sendables.push(LateSendable(unit, at, context, arg, c.generic, "", None))
         CanSend -> ()
+
+// `hold_to_sendable` for the argument of a type parameter `owner` declares. One of `avin.actors`,
+// as `spawn`'s, takes the message type of an actor, which is refused where the actor is declared
+// and so not again at each use.
+private hold_argument_to_sendable(c: *Checker, unit: usize, at: Span, context: string, owner: usize, t: &Type, k: usize)
+    val arg = zonk(c, t)
+    sendability(conformances(c), arg, k) match
+        CannotSend(why) ->
+            if !refused_as_message(c, owner, arg, k) then c.note(unit, at, s"${type_name_quoted(arg)} does not conform to `Sendable`, $context: $why")
+        NotYetKnown -> c.late_sendables.push(LateSendable(unit, at, context, arg, c.generic, "", Some(owner)))
+        CanSend -> ()
+
+/** Whether `t`, given for a type parameter `owner` declares in `avin.actors`, is the message type of
+ * an actor of the program that is not sendable: the actor's declaration says so. */
+private refused_as_message(c: *Checker, owner: usize, t: &Type, k: usize) -> bool
+    var of_actors = false
+    for s in c.symbols
+        if s.type_owner == owner && s.module_name == ActorsModule then of_actors = true
+    for i in 0..<c.classes.len()
+        if class_owner(i) == owner && c.classes[i].module_name == ActorsModule then of_actors = true
+    if !of_actors then return false
+    for s in c.symbols
+        if s.owner_class is Some(_) || s.lambda then continue
+        val site = actor_started(c, s.unit, s.decl.name_span) match
+            Some(x) -> x
+            None -> continue
+        if s.name != site.name then continue
+        // The behaviour function's result is `Behaviour[M]`.
+        val message = *zonk(c, s.result.unwrap_or(ErrorType)) match
+            Class(_, _, args) -> if args.len() == 1 then args[0] else continue
+            _ -> continue
+        if !same_type(message, t) && !same_declaration(message, t) then continue
+        val outer_generic = c.generic
+        c.generic = if s.type_params.len() > 0 then Some(GenericScope(s.type_owner, s.type_params)) else None
+        val refused = sendability(conformances(c), message, k) is CannotSend(_)
+        c.generic = outer_generic
+        if refused then return true
+    false
+
+// Whether `a` and `b` are instances of one data type or one class.
+private same_declaration(a: &Type, b: &Type) -> bool = *a match
+    Data(x, _, _) -> *b match
+        Data(y, _, _) -> x == y
+        _ -> false
+    Class(x, _, _) -> *b match
+        Class(y, _, _) -> x == y
+        _ -> false
+    _ -> false
 
 private type_name_quoted(t: &Type) -> string = s"`${type_name(t)}`"
 
@@ -10923,6 +10971,8 @@ struct LateSendable
     /** Where it is not empty, what the report begins with in place of the type: the type is then the
      * one a function value gives a marked parameter (`hold_marked_params`). */
     marked: string
+    /** What declares the type parameter the type was given for, if it was (`refused_as_message`). */
+    owner: Option[usize]
 
 // Holds again each type whose sendability waited for a field's type, now that every body is checked:
 // a field still unknown is one whose initializer failed, already reported.
@@ -10935,7 +10985,10 @@ private check_late_sendables(c: *Checker)
         c.generic = late.scope
         if sendability(conformances(c), zonk(c, late.ty), k) is CannotSend(why)
             val t = zonk(c, late.ty)
-            if late.marked == ""
+            var said_at_actor = false
+            if late.owner is Some(o) then said_at_actor = refused_as_message(c, o, t, k)
+            if said_at_actor then ()
+            elif late.marked == ""
                 c.note(late.unit, late.at, s"${type_name_quoted(t)} does not conform to `Sendable`, ${late.context}: $why")
             else
                 val hint = if *t is Function(_, _, false) then s"; give that parameter a `@sendable` function type, as in ${type_name_quoted(as_sendable(t))}" else ""
@@ -11023,7 +11076,7 @@ private hold_marked_params(c: *Checker, unit: usize, at: Span, f: usize, from: u
         val mark = param_mark(c, f, from + i)
         if mark == NotMarked then continue
         val name = c.symbols[f].param_names[from + i]
-        c.late_sendables.push(LateSendable(unit, at, "", ps[i], c.generic, s"`${c.symbols[f].name}` cannot be a value of this function type: it marks its parameter `$name` `${mark_name(mark)}`, which a call through a function value does not check, and the type gives that parameter"))
+        c.late_sendables.push(LateSendable(unit, at, "", ps[i], c.generic, s"`${c.symbols[f].name}` cannot be a value of this function type: it marks its parameter `$name` `${mark_name(mark)}`, which a call through a function value does not check, and the type gives that parameter", None))
 
 /** A local with no name that holds an argument, evaluated before the call as its parameters' defaults
  * need, and the expression it holds. */
@@ -11374,8 +11427,76 @@ private first_send_problem(c: *Checker, root: usize, e: &TExpr, mark: int, k: us
     for u in uses
         if !u.param && contains_index(bound, u.index) then continue
         var seen: Buf[usize] = buf()
-        if send_use_problem(c, root, u, mark, k, &seen) is Some(why) then return Some(why)
+        if send_use_problem(c, root, u, mark, k, &seen) is Some(why)
+            if actor_state_use(c, root, u, sent_part(c, root, e), k, held) is Some(said) then return Some(said)
+            return Some(why)
     None
+
+/** The field of an actor's state a closure sent elsewhere uses: its class and place in it, and
+ * whether the closure changes it. */
+private struct ActorFieldUse
+    owner: usize
+    index: usize
+    changed: bool
+
+/** Why a closure in `e` may not use an actor's state, `u`, naming the field it uses and how the actor
+ * is given what the closure makes: a message, whose arm changes the field. `None` where `u` is no
+ * actor's state, or no field the program declares is used directly. */
+private actor_state_use(c: *Checker, root: usize, u: SendUse, e: &TExpr, k: usize, held: *Buf[HeldArgument]) -> Option[string]
+    if !u.param || u.index >= c.symbols[root].params.len() || c.symbols[root].param_names[u.index] != "self" then return None
+    val ty = zonk(c, c.symbols[root].params[u.index])
+    val id = *ty match
+        Class(id, _, _) -> id
+        _ -> return None
+    if !c.classes[id].decl.name.starts_with(ActorClassPrefix) then return None
+    var uses: Buf[ActorFieldUse] = buf()
+    var seen: Buf[usize] = buf()
+    actor_field_uses(c, e, &uses, held, &seen)
+    var best: Option[ActorFieldUse] = None
+    for x in uses
+        // An assignment is told of before a read, and a `var` read before a `val`.
+        val better = best match
+            Some(b) -> x.changed && !b.changed || (x.changed == b.changed && c.classes[x.owner].fields[x.index].mutable && !c.classes[b.owner].fields[b.index].mutable)
+            None -> true
+        if better then best = Some(x)
+    val used = best?
+    val actor = c.classes[id].decl.name[ActorClassPrefix.bytes.len..]
+    val fld = c.classes[used.owner].fields[used.index]
+    val lead = s"it ${if used.changed then "changes" else "reads"} `${fld.name}`, a field of the actor `$actor`, which only the actor's own turns may use"
+    val send = "send the actor what this makes as a message, as `pipeToSelf(future, value -> …)` does with a future's value"
+    if used.changed then return Some(s"$lead: $send, and change `${fld.name}` in the arm that handles it")
+    val field_type = substitute(fld.ty.unwrap_or(ErrorType), class_owner(used.owner), class_args_of(ty))
+    if sendability(conformances(c), zonk(c, field_type), k) is CannotSend(_) then return Some(s"$lead: $send, and read `${fld.name}` in the arm that handles it")
+    Some(s"$lead: copy it into a `val` first, or $send, and read `${fld.name}` in the arm that handles it")
+
+private class_args_of(t: &Type) -> Buf[&Type] = *t match
+    Class(_, _, args) -> args
+    _ -> buf()
+
+// Each use of an actor's field in `e` and in the closures it makes, but of those no program declares.
+// `seen` holds the closures looked into, since a local function may name itself.
+private actor_field_uses(c: *Checker, e: &TExpr, uses: *Buf[ActorFieldUse], held: *Buf[HeldArgument], seen: *Buf[usize])
+    e.kind match
+        Field(object, index) -> actor_field_use(c, object, index, false, uses)
+        LazyField(object, index, _, _) -> actor_field_use(c, object, index, false, uses)
+        StoreField(object, index, _, _) -> actor_field_use(c, object, index, true, uses)
+        FunctionValue(f, _) ->
+            if c.symbols[f].root is Some(_) && f < c.bodies.len() && !contains_index(*seen, f)
+                seen.push(f)
+                if c.bodies[f] is Some(body) then actor_field_uses(c, body, uses, held, seen)
+        Local(x) ->
+            for h in *held
+                if h.local == x then actor_field_uses(c, h.value, uses, held, seen)
+        _ -> ()
+    for x in texpr_children(e)
+        actor_field_uses(c, x, uses, held, seen)
+
+private actor_field_use(c: *Checker, object: &TExpr, index: usize, changed: bool, uses: *Buf[ActorFieldUse])
+    if *zonk(c, object.ty) is Class(id, _, _)
+        if !c.classes[id].decl.name.starts_with(ActorClassPrefix) || index >= c.classes[id].fields.len() then return
+        // The actor's reference and its current state are fields no program names.
+        if c.classes[id].fields[index].name.contains("$") then return
+        uses.push(ActorFieldUse(id, index, changed))
 
 // Why a use is not allowed: a `var` captured for a `@sendable` parameter, or a value whose type is not
 // sendable.
@@ -11421,20 +11542,12 @@ private send_use_problem(c: *Checker, root: usize, u: SendUse, mark: int, k: usi
     // methods (`stop`, `after`, `watch`, ...) act for the actor that is running.
     if name == "self" && *ty is Class(id, _, _)
         val held = c.classes[id].decl.name
-        if held.starts_with(ActorClassPrefix) && !(sendability(conformances(c), ty, k) is CannotSend(_))
+        if held.starts_with(ActorClassPrefix)
             return Some(s"it uses the state of the actor `${held[ActorClassPrefix.bytes.len..]}`, which only the actor's own code reaches; copy what it needs into a `val` first")
     sendability(conformances(c), ty, k) match
         CannotSend(why) ->
             if holds_function(ty) && u.param then return Some(s"it uses `$name`, ${quoted_type(ty)}, ${nested_reason(why)}; mark the parameter `${mark_name(mark)}`, and what is passed for it is checked in turn")
             if u.param && why.starts_with("it is a trait") then return Some(s"it uses `$name`, ${quoted_type(ty)}, ${nested_reason(why)}; or mark the parameter `@sendable`, and what is passed for it is checked in turn")
-            // An actor's methods and fields are read on the object holding its state.
-            if *ty is Class(id, _, _)
-                val held = c.classes[id].decl.name
-                if name == "self" && held.starts_with(ActorClassPrefix)
-                    // An actor with states moves between them, so no field of it can be made a
-                    // `val` to make it sendable.
-                    if has_states(c.classes[id]) then return Some(s"it uses the state of the actor `${held[ActorClassPrefix.bytes.len..]}`, which only the actor's own code reaches; copy what it needs into a `val` first")
-                    return Some(s"it uses the state of the actor `${held[ActorClassPrefix.bytes.len..]}`, ${nested_reason(why)}")
             // The local of no name holds a method value's receiver.
             if name == "" then return Some(s"it carries its receiver, ${quoted_type(ty)}, ${nested_reason(why)}")
             Some(s"it uses `$name`, ${quoted_type(ty)}, ${nested_reason(why)}")
@@ -11450,12 +11563,6 @@ private lazy_capture_problem(c: *Checker, root: usize, f: usize, mark: int, k: u
     None
 
 private holds_function(t: &Type) -> bool = *t is Function(_, _, _) || *t is ByName(_)
-
-// Whether a class holds a current state: a machine's, or an actor's with `state` blocks.
-private has_states(cls: ClassSymbol) -> bool
-    for fld in cls.fields
-        if fld.name == MachineCurrent then return true
-    false
 
 // The locals and parameters `e` uses, a closure's captures among them, and the locals it binds itself.
 // A local holding an argument evaluated before the call stands for the expression it holds.
@@ -12631,7 +12738,7 @@ private hold_to_bounds_except(c: *Checker, unit: usize, at: Span, what: string, 
                         c.actor_messages_held.put(key, true)
                         hold_to_sendable(c, unit, at, s"so the actor `${site.name}` cannot receive it", args[i], k)
                     continue
-                hold_to_sendable(c, unit, at, s"the bound of `${params[i].name}` in $what", args[i], k)
+                hold_argument_to_sendable(c, unit, at, s"the bound of `${params[i].name}` in $what", owner, args[i], k)
                 continue
             if !conforms_to_bound(c, args[i], bound)
                 val arg = zonk(c, args[i])
@@ -17820,7 +17927,7 @@ private construct(c: *Checker, k: usize, upto: Option[usize])
                 if declared is None then settle_unknowns(c, mark)
                 declared match
                     Some(want) ->
-                        if !fits(c,typed.ty, want) then c.note(unit, f.value.span, expected_found(c, want, typed.ty))
+                        if !fits(c,typed.ty, want) then c.note(unit, yield_site(f.value), expected_found(c, want, typed.ty))
                     None ->
                         val inferred = zonk(c, typed.ty)
                         if has_unknowns(inferred)
@@ -18103,7 +18210,55 @@ private module_use(c: *Checker, e: &Expr) -> Option[&Expr]
                     c.note(unit, e.span, s"`$name` is private to module `$module_path`")
                     return Some(Expr(e.span, Invalid))
                 return Some(Expr(e.span, Name(m + "." + name)))
+        if unimported_module(c, e, target, name) then return Some(Expr(e.span, Invalid))
     None
+
+/** Whether nothing in scope is called `name`: no value, function, type or imported module. */
+private names_nothing(c: *Checker, name: string) -> bool
+    if name == "_" || name == "self" || name == "super" || name.contains("$") || name.contains(":") then return false
+    if lookup_local(c, name) is Some(_) || param_index(c, name) is Some(_) || local_function(c, name) is Some(_) || class_member(c, name) is Some(_) then return false
+    if type_value_named(c, name) is Some(_) || builtin_type(name) is Some(_) || c.files[unit_of(c)].modules.get(name) is Some(_) then return false
+    if c.generic is Some(scope)
+        if names_type_param(scope.params, name) then return false
+    !declared(c, resolve_name(c, unit_of(c), name)) && lookup_functions(c, name).len() == 0 && global_named(c, name) is None
+
+/** The path `a.b.c` a chain of names writes, and its first name; `None` for any other expression. */
+private written_path(e: &Expr) -> Option[(string, string)] = e.kind match
+    Name(n) -> Some((n, n))
+    Member(target, name) -> written_path(target) match
+        Some((path, first)) -> Some((path + "." + name, first))
+        None -> None
+    _ -> None
+
+/** Reports `e`, `target.name`, where it goes through a module by its whole path, as `avin.threads.spawn`
+ * does, and the file imports no name for it: a path is written in an import alone, and a declaration
+ * is reached by the name the import gives. False, with nothing reported, where the path begins with
+ * a name in scope or no module of the program or the library has it. */
+private unimported_module(c: *Checker, e: &Expr, target: &Expr, name: string) -> bool
+    val (path, first) = written_path(target) match
+        Some(p) -> p
+        None -> return false
+    if !names_nothing(c, first) then return false
+    val whole = qualified(path, name)
+    val itself = module_known(c, whole)
+    if !itself && !module_known(c, path) then return false
+    val module_path = if itself then whole else path
+    var binding = module_path
+    for k in 0..<module_path.bytes.len
+        if module_path.bytes[k] == u8('.') then binding = module_path[k + 1..]
+    var imported = false
+    for (b, m) in c.files[unit_of(c)].modules
+        if m == module_path
+            binding = b
+            imported = true
+    val use = if itself then s"`$binding.name`, for a declaration `name` of it" else s"`$binding.$name`"
+    val how = if imported then s"this file imports it as `$binding`: write $use" else s"which a path does not reach without an import: write `import $module_path`, then $use"
+    c.note(unit_of(c), if itself then e.span else target.span, s"`$module_path` is a module, $how")
+    true
+
+// Whether the program or the standard library has a module `path`, imported by some file or not.
+private module_known(c: *Checker, path: string) -> bool =
+    module_exists(c, path) || contains_name(c.units[unit_of(c)].file.library_modules, path)
 
 local_function(c: *Checker, name: string) -> Option[usize]
     var i = c.body.functions.len()
@@ -20001,6 +20156,17 @@ private type_apply(c: *Checker, e: &Expr, target: &Expr, types: Buf[&TypeExpr], 
         if ms.len() > 1 then return overloaded_method_value(c, e.span, object, name, ms, Some(types), expected)
         if method_of(c, object.ty, name) is Some(m) then return member_method_value(c, e.span, object, m, Some(types), expected)
         if ms.len() == 1 then return member_method_value(c, e.span, object, ms[0], Some(types), expected)
+        // A value that failed, or a member it does not have, is the one mistake reported.
+        if *zonk(c, object.ty) is ErrorType then return TExpr(e.span, ErrorType, UnitConst)
+        c.shown.push((target.span, member_name_span(c, target, name)))
+        val read = member_of(c, target, object, name, None)
+        c.shown.pop()
+        if *read.ty is ErrorType then return read
+    // A use of a module's declaration already reported is left invalid, and a name nothing declares is
+    // reported as it is without type arguments.
+    if target.kind is Invalid then return TExpr(e.span, ErrorType, UnitConst)
+    if target.kind is Name(name)
+        if names_nothing(c, name) then return TExpr(e.span, ErrorType, check_expr(c, target, None).kind)
     unsupported(c, e, "a value with type arguments that is not called")
 
 // A field is read by name from a value of a data type with one variant; a type with several is
@@ -20268,8 +20434,31 @@ private class_member_value(c: *Checker, at: Span, object: &TExpr, k: usize, name
     if method_named(c, k, name) is Some(m) then return member_method_value(c, at, object, m, None, expected)
     if ms.len() == 1 then return member_method_value(c, at, object, ms[0], None, expected)
     if forward_read(c, at, object, name, expected) is Some(read) then return read
-    c.note_with(unit_of(c), at, s"`${cls.name}` has no member `$name`", member_name_note(c, object.ty, name))
+    note_no_member(c, at, object, k, name, s"`${cls.name}` has no member `$name`", member_name_note(c, object.ty, name))
     TExpr(at, ErrorType, UnitConst)
+
+// Reports `said`, that class `k` of `object` has no `name`, with the `note` offering a name it has. An
+// actor's behaviour or reference where another was meant is told apart, since neither shows the state
+// the actor declares.
+private note_no_member(c: *Checker, at: Span, object: &TExpr, k: usize, name: string, said: string, note: string)
+    val hint = actor_value_hint(c, object, k, name, note != "")
+    c.note_with(unit_of(c), at, s"$said$hint", if hint == "" then note else "")
+
+/** Why `name` is not found on `object`, of class `k`, where it is an actor's behaviour or its
+ * reference: a behaviour is not running until `spawn` starts it, and an actor's state is reached
+ * only by a message. "" for any other class, and where `near` says a name it has was likely meant. */
+private actor_value_hint(c: *Checker, object: &TExpr, k: usize, name: string, near: bool) -> string
+    if c.classes[k].module_name != ActorsModule then return ""
+    if c.classes[k].name == "ActorRef" then return if near then "" else "; an actor's state is its own, reached only by a message"
+    if c.classes[k].name != "Behaviour" then return ""
+    val written = from_utf8_unchecked(c.units[unit_of(c)].src.text(object.span))
+    val started = if written.contains("\n") || written.bytes.len > 40 then "spawn(…)" else s"spawn($written)"
+    var on_reference = false
+    for i in 0..<c.classes.len()
+        if c.classes[i].name == "ActorRef" && c.classes[i].module_name == ActorsModule && methods_named(c, i, name).len() > 0 then on_reference = true
+    if on_reference then return s"; a `Behaviour` is not running until `$started` starts it and gives its `ActorRef`, which has `$name`"
+    if near then return ""
+    s"; a `Behaviour` is not running until `$started` starts it and gives its `ActorRef`, and an actor's state is its own, reached only by a message"
 
 // ---- member exports ----
 //
@@ -21241,7 +21430,9 @@ private binding_expr(c: *Checker, e: &Expr, name: string, declared: Option[&Type
     val typed = check_expr(c, value, want)
     var ty = typed.ty
     if want is Some(w)
-        if !fits(c,typed.ty, w) then c.note(unit, value.span, expected_found(c, w, typed.ty))
+        if !fits(c,typed.ty, w)
+            val next = if name == MachineArm then "; an arm's value is the next state, or `stay` to keep the current one" else ""
+            c.note(unit, yield_site(value), s"${expected_found(c, w, typed.ty)}$next")
         ty = w
     // `val Refl = proof`, naming a variant of the value's type with refined variants, takes the value
     // apart, as a pattern does, and its equalities hold for the rest of the block.
@@ -21549,7 +21740,7 @@ private given_binding_expr(c: *Checker, e: &Expr, name: string, declared: Option
     val typed = check_expr(c, value, want)
     var ty = typed.ty
     if want is Some(w)
-        if !fits(c, typed.ty, w) then c.note(unit, value.span, expected_found(c, w, typed.ty))
+        if !fits(c, typed.ty, w) then c.note(unit, yield_site(value), expected_found(c, w, typed.ty))
         ty = w
     ty = zonk(c, ty)
     val problem = given_type_problem(c, ty, "a given")
@@ -21981,7 +22172,7 @@ private field_place(c: *Checker, target: &Expr) -> Option[FieldPlace]
             else
                 if target.kind is Member(_, _)
                     if forwarded_place(c, target.span, object, name) is Some(place) then return place
-                c.note_with(unit, target.span, s"`${cls.name}` has no member `$name`", field_name_note(c, object.ty, name))
+                note_no_member(c, target.span, object, k, name, s"`${cls.name}` has no member `$name`", field_name_note(c, object.ty, name))
             return None
     val field = cls.fields[index]
     if !field_visible(c, field)
@@ -22023,7 +22214,7 @@ private assign_field(c: *Checker, e: &Expr, target: &Expr, op: Option[BinaryOp],
         None ->
             val typed = check_expr(c, value, Some(place.ty))
             if !fits(c,typed.ty, place.ty)
-                c.note(unit_of(c), value.span, expected_found(c, place.ty, typed.ty))
+                c.note(unit_of(c), yield_site(value), expected_found(c, place.ty, typed.ty))
             typed
     place.wrap(e.span, place_store(c, place, e.span, stored, yields))
 
@@ -22449,7 +22640,7 @@ private assign_global(c: *Checker, e: &Expr, target: &Expr, g: usize, op: Option
         None ->
             val typed = check_expr(c, value, Some(ty))
             if !conforms(typed.ty, ty)
-                c.note(unit_of(c), value.span, expected_found(c, ty, typed.ty))
+                c.note(unit_of(c), yield_site(value), expected_found(c, ty, typed.ty))
             typed
     val result: &Type = if *stored.ty is Nothing then Nothing elif yields then ty else Unit
     TExpr(e.span, result, StoreGlobal(g, stored, yields))
@@ -23006,7 +23197,7 @@ private assign_place(c: *Checker, e: &Expr, written: &Expr, op: Option[BinaryOp]
         None ->
             val typed = check_expr(c, value, Some(local.ty))
             if !fits(c,typed.ty, local.ty)
-                c.note(unit, value.span, expected_found(c, local.ty, typed.ty))
+                c.note(unit, yield_site(value), expected_found(c, local.ty, typed.ty))
             typed
     val ty: &Type = if *stored.ty is Nothing then Nothing elif yields then local.ty else Unit
     TExpr(e.span, ty, Store(index, stored, yields))
@@ -23616,7 +23807,7 @@ private destructure_expr(c: *Checker, e: &Expr, pattern: &Pattern, declared: Opt
     val typed = check_expr(c, value, want)
     var ty = typed.ty
     if want is Some(w)
-        if !fits(c,typed.ty, w) then c.note(unit, value.span, expected_found(c, w, typed.ty))
+        if !fits(c,typed.ty, w) then c.note(unit, yield_site(value), expected_found(c, w, typed.ty))
         ty = w
     destructured(c, e, pattern, ty, typed, mutable)
 
@@ -25610,8 +25801,8 @@ private if_expr(c: *Checker, e: &Expr, condition: &Expr, yes: &Expr, no: Option[
                 None ->
                     if !either_in_error(c, y.ty, n.ty) then c.note(unit_of(c), e.span, s"the branches of this `if` agree on no type: `${type_name(y.ty)}` and `${type_name(n.ty)}`${no_single_join(c, y.ty, n.ty)}")
                     ty = ErrorType
-        val missed_yes = note_missed_expected(c, ty, y, wanted, "branch", "if")
-        val missed_no = note_missed_expected(c, ty, n, wanted, "branch", "if")
+        val missed_yes = note_missed_expected(c, yield_site(yes), ty, y, wanted, "branch", "if")
+        val missed_no = note_missed_expected(c, no.map(yield_site).unwrap_or(n.span), ty, n, wanted, "branch", "if")
         if missed_yes || missed_no then ty = ErrorType
     TExpr(e.span, ty, If(cond, y, Some(n)))
 
@@ -25629,12 +25820,12 @@ private misses_expected(c: *Checker, agreed: &Type, branch: &Type, expected: Opt
     val f = conformances(c)
     !conforms(view_part(f, t, w), w) && !conforms(view_part(f, x, w), w)
 
-// Reports a branch or arm that misses the type expected of it (see `misses_expected`), and whether it
-// did.
-private note_missed_expected(c: *Checker, agreed: &Type, branch: &TExpr, expected: Option[&Type], what: string, keyword: string) -> bool
+// Reports a branch or arm that misses the type expected of it (see `misses_expected`) at `at`, the part
+// that gives its value, and whether it did.
+private note_missed_expected(c: *Checker, at: Span, agreed: &Type, branch: &TExpr, expected: Option[&Type], what: string, keyword: string) -> bool
     if !misses_expected(c, agreed, branch.ty, expected) then return false
     val w = zonk(c, expected.unwrap_or(ErrorType))
-    c.note(unit_of(c), branch.span, s"this $what yields ${type_name(branch.ty)}, not the ${type_name(w)} expected of the `$keyword`")
+    c.note(unit_of(c), at, s"this $what yields ${type_name(branch.ty)}, not the ${type_name(w)} expected of the `$keyword`")
     true
 
 /** Where a union and a value of one of its members meet, as two branches, they agree on the union,
@@ -26678,6 +26869,20 @@ private member_name_span(c: *Checker, e: &Expr, name: string) -> Span
     val span = Span(e.span.end - length, e.span.end)
     if from_utf8_unchecked(src.text(span)) == name then span else e.span
 
+/** `call`, a `stop()` that is the value of an arm in an actor or a machine with states. The actor's
+ * own `stop` leaves no next state to name, so the arm keeps the current one, as `stop()` and then
+ * `stay` does; a `stop` of the program's, a local or a machine's method, is called for its value. */
+private stop_value(c: *Checker, call: &Expr) -> &Expr
+    if !in_actor(c) || lookup_local(c, "stop") is Some(_) || param_index(c, "stop") is Some(_) then return call
+    if !(class_member(c, "stop") is Some(MethodOf(_))) then return call
+    var own = false
+    for m in bare_methods(c, "stop")
+        if actor_context_method(c, m) && c.symbols[m].params.len() == 1 then own = true
+    if !own then return call
+    var before: Buf[&Expr] = buf()
+    before.push(call)
+    stayed(call.span, before)
+
 private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], expected: Option[&Type]) -> &TExpr
     val unit = unit_of(c)
     var explicit: Option[Buf[&TypeExpr]] = None
@@ -26705,6 +26910,7 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
     val name = named.kind match
         Name(n) -> n
         _ -> return value_call(c, at, callee, args)
+    if name == MachineStop then return check_expr(c, stop_value(c, args[0].value), expected)
     // A local or a parameter hides a function of the same name, as it does where it is not called.
     if explicit is None && (lookup_local(c, name) is Some(_) || param_index(c, name) is Some(_))
         return value_call(c, at, callee, args)
@@ -28775,7 +28981,10 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
         return call_method(c, at, name_span, object, name, rendering, args, explicit, expected, false)
     if infix
         if !(*zonk(c, object.ty) is ErrorType)
-            c.note(unit, name_span, s"`${type_name(zonk(c, object.ty))}` has no method `$name` to call infix" + split_hint(name) + foreign_operator_hint(zonk(c, object.ty), name))
+            val actor_hint = *zonk(c, object.ty) match
+                Class(k, _, _) -> actor_value_hint(c, object, k, name, false)
+                _ -> ""
+            c.note(unit, name_span, s"`${type_name(zonk(c, object.ty))}` has no method `$name` to call infix" + split_hint(name) + foreign_operator_hint(zonk(c, object.ty), name) + actor_hint)
         for a in args
             check_ignored(c, a.value)
         return TExpr(at, ErrorType, UnitConst)
@@ -29819,13 +30028,25 @@ private bind_arguments(c: *Checker, at: Span, s: Signature, args: Buf[Argument],
         fits = false
         if !report then return Binding(slots, targets, false)
         if !named && !has_defaults && s.variadic
-            c.note(unit, at, s"`${s.name}` takes at least ${count(written - 1, "argument")}, not ${args.len()}")
+            c.note(unit, at, s"`${s.name}` takes at least ${count(written - 1, "argument")}, not ${args.len()}${missing_said(c, s, missing)}")
         elif !named && !has_defaults
-            c.note(unit, at, s"`${s.name}` takes ${count(written, "argument")}, not ${args.len()}")
+            c.note(unit, at, s"`${s.name}` takes ${count(written, "argument")}, not ${args.len()}${missing_said(c, s, missing)}")
         else
             for m in missing
                 c.note(unit, at, s"`${s.name}` needs an argument for `$m`, which has no default")
     Binding(slots, targets, fits)
+
+/** What a call short of arguments lacks, `; `timeout: Duration` is missing`: each parameter of `s`
+ * named in `missing` with its type. "" where one has no name to show, as a parameter written as a
+ * pattern has none. */
+private missing_said(c: *Checker, s: Signature, missing: Buf[string]) -> string
+    var shown: Buf[string] = buf()
+    for m in missing
+        if m == "" || m == "_" || m.contains("$") then return ""
+        for i in 0..<s.names.len()
+            if s.names[i] == m then shown.push(s"`$m: ${type_name(zonk(c, s.params[i]))}`")
+    if shown.len() == 0 then return ""
+    s"; ${spoken_list(shown)} ${if shown.len() == 1 then "is" else "are"} missing"
 
 /** A call's arguments with its `using` section filled: the written ones, then one by name for each
  * contextual parameter a given fills, already checked, and their binding. */
@@ -32646,7 +32867,7 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
         if refined_here && used
             if wanted is Some(w)
                 if !(*body.ty is Nothing) && !(*body.ty is ErrorType) && !fits(c, body.ty, w)
-                    c.note(unit, arm.body.span, s"this arm yields ${type_name(body.ty)}, not the ${type_name(w)} expected of the `match`")
+                    c.note(unit, yield_site(arm.body), s"this arm yields ${type_name(body.ty)}, not the ${type_name(w)} expected of the `match`")
                     body = TExpr(body.span, ErrorType, body.kind)
         body = held_to_expected(c, body, wanted, mark)
         val inside: Buf[Equality] = if refined_here then active_equalities(c) else buf()
@@ -32679,7 +32900,7 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
                     Some(t) -> ty = t
                     None ->
                         val written = s"this arm yields ${type_name(body.ty)}, but the arms before it yield ${type_name(ty)}${no_single_join(c, ty, body.ty)}"
-                        if !either_in_error(c, ty, body.ty) then c.note(unit, arm.body.span, disagreement(c, refined_arms, typed.len(), body.ty, ty, "arms of this `match`", "arm").unwrap_or(written))
+                        if !either_in_error(c, ty, body.ty) then c.note(unit, yield_site(arm.body), disagreement(c, refined_arms, typed.len(), body.ty, ty, "arms of this `match`", "arm").unwrap_or(written))
                         agreed = false
         typed.push(TArm(pattern, guard, body))
     // An arm of literals alone with a decimal among them goes first, so it decides a `real` the
@@ -32712,12 +32933,12 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
                             break
                     if either_in_error(c, ty, body.ty) then ()
                     elif later is Some(j)
-                        c.note(unit, arms[j].body.span, s"this arm yields ${type_name(ty)}, but the arms before it yield ${type_name(body.ty)}${no_single_join(c, body.ty, ty)}")
-                    else c.note(unit, arm.body.span, s"this arm yields ${type_name(body.ty)}, but the other arms yield ${type_name(ty)}${no_single_join(c, ty, body.ty)}")
+                        c.note(unit, yield_site(arms[j].body), s"this arm yields ${type_name(ty)}, but the arms before it yield ${type_name(body.ty)}${no_single_join(c, body.ty, ty)}")
+                    else c.note(unit, yield_site(arm.body), s"this arm yields ${type_name(body.ty)}, but the other arms yield ${type_name(ty)}${no_single_join(c, ty, body.ty)}")
                     agreed = false
     if agreed && used
-        for arm in typed
-            if note_missed_expected(c, ty, arm.body, wanted, "arm", "match") then agreed = false
+        for i in 0..<typed.len()
+            if note_missed_expected(c, yield_site(arms[i].body), ty, typed[i].body, wanted, "arm", "match") then agreed = false
     if !agreed then ty = ErrorType
     elif !used then ty = if never then Nothing else Unit
     // Arms that met a union they belong to yield it, each injected.

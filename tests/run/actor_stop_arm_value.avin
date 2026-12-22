@@ -1,0 +1,93 @@
+// expect: exit 0
+// In an actor with states `stop()` is an arm's value: it ends the actor and keeps the current state,
+// as `stop()` and then `stay` does. The state's `leave` does not run, nor any `enter`; the `stopping`
+// block does and reads the state the actor ended in, with its data. It is the value as an arm's whole
+// body, as the last line of one, and as a branch of an `if` or a `match` beside `stay`, a state or
+// another `stop()`; in the shared `receive` arms as in a state's own; and where the arm has moved a
+// field first. A message left in the mailbox is dropped. An actor's own `stop` with a parameter is
+// another method, which leaves `stop()` the actor's.
+import avin.actors.{ActorRef, spawn}
+import avin.threads.Channel
+
+data Msg
+  Go(n: int)
+  Whole
+  Last
+  Branch(n: int)
+  Matched(n: int)
+  Shared
+  Plain
+
+actor Worker(log: Channel[string]) receives Msg
+  var handled = 0
+
+  state Idle
+    enter
+      log.send("enter idle")
+    leave
+      log.send("leave idle")
+    Go(n) -> Busy(n)
+    Whole -> stop()
+
+  state Busy(n: int)
+    enter
+      log.send(s"enter busy $n")
+    leave
+      log.send(s"leave busy $n")
+    Go(m) -> Busy(n + m)
+    Last ->
+      handled += 1
+      stop()
+    Branch(m) -> if m > n then stop() else stay
+    Matched(m) -> m match
+      0 -> stay
+      1 -> Idle
+      _ ->
+        if m > 5
+          log.send("over")
+          stop()
+        else stop()
+
+  receive
+    Shared -> stop()
+    _ -> stay
+
+  stopping
+    log.send(s"stopping in ${state()} handled $handled")
+
+actor Overloaded(log: Channel[string]) receives int
+  stop(why: string)
+    log.send(why)
+
+  state Only
+    1 ->
+      stop("a word first")
+      stay
+    _ -> stop()
+
+  stopping
+    log.send("ended")
+
+run(messages: Vector[Msg])
+  val log = Channel[string](100)
+  val w = spawn(Worker(log))
+  for m in messages do w.tell(m)
+  val ending = w.ended().await()
+  log.close()
+  println(s"$ending: ${log.toVector.mkString(", ")}")
+
+main()
+  run([Whole, Go(1)])
+  run([Go(1), Last, Go(2)])
+  run([Go(1), Branch(1), Branch(2), Go(2)])
+  run([Go(1), Matched(0), Matched(2), Go(2)])
+  run([Go(1), Matched(1), Matched(9), Shared])
+  run([Go(4), Matched(9)])
+  run([Go(3), Shared, Whole])
+  val log = Channel[string](10)
+  val o = spawn(Overloaded(log))
+  o.tell(1)
+  o.tell(2)
+  println(o.ended().await())
+  log.close()
+  println(log.toVector)

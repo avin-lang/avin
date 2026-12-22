@@ -20,6 +20,9 @@ main() -> int
   worker.join() + mine
 ```
 
+- A file that also starts [actors](/spec/actors/), whose module has a `spawn` too, imports this one
+  under another name, `import avin.threads.{spawn as startThread}`, or the module whole,
+  `import avin.threads`, and calls `threads.spawn`.
 - `spawn[T: Sendable](@sendable body: () -> T, stack: long = 8388608) -> Thread[T]` starts `body`
   on a new [lightweight thread](#lightweight-threads) with a stack of its own (8 MiB unless asked
   otherwise, 64 KiB at the least). The body
