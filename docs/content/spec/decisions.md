@@ -19437,11 +19437,13 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   an `Atomic` or returning the result.** The closure changes the value when it stores into a field
   of it, or passes it (or a field of it, any number of fields deep, or a local naming one) to a
   function that changes that argument. A function with a checked body changes an argument when its
-  body does so to the parameter, followed through the functions it calls; one with no body (an
-  intrinsic, a binding, an abstract method) changes only its receiver, when it is `update` or gives
-  back `unit`. So `foreach`, `length`, `contains` and `a(i)` keep the copy hint, and `a(i) = x`,
-  `a(i) += 1`, `append`, `clear`, `remove` (which answers a value) and `sortInPlaceWith` (which
-  changes the buffer's storage through a function it passes it to) get the `Mutex` hint. WHY: the
+  body does so to the parameter, followed through the functions it calls; an intrinsic or a binding
+  changes only its receiver, when it is `update` or gives back `unit`; an abstract method is not
+  taken to change anything, since its implementations differ and one giving back `unit` may write
+  to another argument (`display(out, spec)`, which `toString` calls). So `foreach`, `length`,
+  `contains`, `toString` and `a(i)` keep the copy hint, and `a(i) = x`, `a(i) += 1`, `append`,
+  `clear`, `remove` (which answers a value) and `sortInPlaceWith` (which changes the buffer's
+  storage through a function it passes it to) get the `Mutex` hint. WHY: the
   copy hint is wrong advice for a change, which the copy would lose; deciding by the result type
   alone (any `unit` method) sent `foreach` to `Mutex` and `remove` to the copy. What the library's
   own bodies do is the one source that stays right as the library grows. ALTERNATIVES: a mark on

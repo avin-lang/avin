@@ -11475,8 +11475,8 @@ private lazy_capture_problem(c: *Checker, root: usize, f: usize, mark: int, k: u
 /** Whether closure `f`, or a closure made inside it, changes the local (`param` false) or parameter
  * `index` of the code around it in place: stores into a field of it, or passes it, or a field of it,
  * to a function that changes that argument. A function with a checked body changes an argument when
- * its body does so to the parameter; one with no body (an intrinsic, a binding, an abstract method)
- * changes only its receiver, when it is `update` or gives back `unit` (`a(i) = x`, `push`). Reading
+ * its body does so to the parameter; an intrinsic or a binding changes only its receiver, when it is
+ * `update` or gives back `unit` (`a(i) = x`, `push`); an abstract method is not taken to. Reading
  * the value, iterating it (`foreach`, `length`, `contains`) changes nothing. */
 private changes_capture(c: *Checker, f: usize, index: usize, param: bool) -> bool
     var methods: Buf[ChangedArg] = buf()
@@ -11529,13 +11529,22 @@ private changes_argument(c: *Checker, call: &TExpr, m: usize, args: Buf[&TExpr],
 private function_changes(c: *Checker, call: &TExpr, m: usize, position: usize, methods: *Buf[ChangedArg]) -> bool
     val body = c.bodies[m] match
         Some(b) -> b
-        None -> return position == 0 && c.symbols[m].owner_class is Some(_) && (c.symbols[m].decl.name == "update" || *zonk(c, call.ty) is Unit)
+        None -> return position == 0 && c.symbols[m].owner_class is Some(_) && implemented_outside(c, m) && (c.symbols[m].decl.name == "update" || *zonk(c, call.ty) is Unit)
     for a in *methods
         if a.function == m && a.position == position then return false
     methods.push(ChangedArg(m, position))
     var seen: Buf[usize] = buf()
     var aliases: Buf[usize] = buf()
     changes_value(c, body, position, true, &aliases, &seen, methods)
+
+// Whether function `m`, which has no body, is carried out by the compiler or by Sysl (`@intrinsic`,
+// `@sysl`, `@c`) rather than declared abstract: an abstract method's implementations differ, and one
+// giving back `unit` may write to another of its arguments (`display(out, spec)`) and not its receiver.
+private implemented_outside(c: *Checker, m: usize) -> bool
+    if c.symbols[m].intrinsic is Some(_) then return true
+    for a in c.symbols[m].decl.annotations
+        if a.name == "sysl" || a.name == "c" then return true
+    false
 
 // Whether `e` is the value, an alias of it, or a field of one of them, reached any number of fields
 // deep: what changes it changes the value's own state.
@@ -24551,9 +24560,15 @@ private real_literal(c: *Checker, at: Span, value: real, spelling: string, negat
             return TExpr(at, ErrorType, UnitConst)
     TExpr(at, Real, RealConst(if negative then -value else value))
 
-/** Whether `t` is a number type of a library or a program, one implementing `Numeric`, that takes no
- * decimal literal: it does not implement `FromDecimal`. */
-private decimal_less_number(c: *Checker, t: &Type) -> bool = numeric_class(c, t) && !takes_decimals(c, zonk(c, t))
+/** Whether `t` is a number type of a library or a program, one implementing `Numeric`, whose values
+ * include fractions (it implements `Field`: `Rational`, `Complex`), that takes no decimal literal: it
+ * does not implement `FromDecimal`. A number type holding no fractions (`BigInt`) is not one: a
+ * decimal is simply not a value of it. */
+private decimal_less_number(c: *Checker, t: &Type) -> bool
+    if !numeric_class(c, t) || takes_decimals(c, zonk(c, t)) then return false
+    core_trait_type(c, "Field") match
+        Some(b) -> conforms_to_bound(c, zonk(c, t), b)
+        None -> false
 
 /** Whether `t` is a class or data type implementing `Numeric`, a number of a library or a program:
  * `BigInt`, `BigDecimal`, `Rational`, `Complex`. */
