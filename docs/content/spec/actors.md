@@ -890,3 +890,5 @@ Ok([a, b, c])
 `receives` only after an actor's or machine's header; and `state`, `receive`, `enter`, `leave`,
 `stopping` and `stay` only inside an actor's or a machine's body, at the start of a line (`stay` as
 an arm's value). Everywhere else they are ordinary names, so a variable called `state` stays legal.
+`stop` is no keyword: it is the actor's own method, and `stop()` is an arm's value only where the
+name means that method.
