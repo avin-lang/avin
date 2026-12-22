@@ -23744,7 +23744,7 @@ private compound_assign(c: *Checker, e: &Expr, target: &Expr, spelling: string, 
                 items.push(Expr(object.span, Binding(held, None, object, false)))
                 place = Expr(target.span, Member(Expr(object.span, Name(held)), field))
         Call(callee, args) ->
-            val h = held_element(Expr(op_span, UnitLit), callee, args, &items)
+            val h = held_element(c, Expr(op_span, UnitLit), callee, args, &items)
             place = Expr(target.span, Call(h.callee, h.args))
         _ -> return assign_place(c, e, target, op, value, false, op_span)
     val mark = c.body.visible.len()
@@ -23792,7 +23792,7 @@ private assign_place(c: *Checker, e: &Expr, written: &Expr, op: Option[BinaryOp]
         items.push(dropped)
         return TExpr(e.span, if *dropped.ty is Nothing then Nothing else Unit, Block(items))
     val target = module_target(c, written)
-    if target.kind is Call(callee, args) then return check_form(c, element_assignment(e, callee, args, op, value, yields, op_span), None, yields)
+    if target.kind is Call(callee, args) then return check_form(c, element_assignment(c, e, callee, args, op, value, yields, op_span), None, yields)
     if targets_field(c, target) then return assign_field(c, e, target, op, value, yields, op_span)
     if targets_global(c, target) is Some(g) then return assign_global(c, e, target, g, op, value, yields, op_span)
     val unit = unit_of(c)
@@ -23818,14 +23818,14 @@ private assign_place(c: *Checker, e: &Expr, written: &Expr, op: Option[BinaryOp]
 // `:=` forms that yield the stored element, evaluate the sequence and the indices once each, into
 // locals named so that no source name can equal them, then read the element, store, and for `:=`
 // read the element back.
-private element_assignment(e: &Expr, callee: &Expr, args: Buf[Argument], op: Option[BinaryOp], value: &Expr, yields: bool, op_span: Span) -> &Expr
+private element_assignment(c: *Checker, e: &Expr, callee: &Expr, args: Buf[Argument], op: Option[BinaryOp], value: &Expr, yields: bool, op_span: Span) -> &Expr
     if op is None && !yields
         var all: Buf[Argument] = buf()
         for a in args do all.push(a)
         all.push(Argument(value.span, None, value, false))
         return Expr(e.span, Call(Expr(callee.span, Member(callee, "update")), all))
     var items: Buf[&Expr] = buf()
-    val held = held_element(e, callee, args, &items)
+    val held = held_element(c, e, callee, args, &items)
     val current = Expr(held.callee.span, Call(held.callee, held.args))
     val stored: &Expr = op match
         Some(o) -> Expr(e.span, Binary(o, current, value, op_span))
@@ -23839,12 +23839,12 @@ private element_assignment(e: &Expr, callee: &Expr, args: Buf[Argument], op: Opt
 
 // `xs(i)++` and `xs(i)--`, as `xs(i) += 1` and `xs(i) -= 1`; the prefix form yields the new element
 // and the postfix form the old one.
-private element_update(e: &Expr, callee: &Expr, args: Buf[Argument], increment: bool, postfix: bool, op_span: Span) -> &Expr
+private element_update(c: *Checker, e: &Expr, callee: &Expr, args: Buf[Argument], increment: bool, postfix: bool, op_span: Span) -> &Expr
     val op: BinaryOp = if increment then Add else Subtract
     val one = Expr(op_span, IntLit("1"))
-    if !postfix then return element_assignment(e, callee, args, Some(op), one, true, op_span)
+    if !postfix then return element_assignment(c, e, callee, args, Some(op), one, true, op_span)
     var items: Buf[&Expr] = buf()
-    val held = held_element(e, callee, args, &items)
+    val held = held_element(c, e, callee, args, &items)
     val old = s"element old ${e.span.start}"
     items.push(Expr(e.span, Binding(old, None, Expr(e.span, Call(held.callee, held.args)), false)))
     var all: Buf[Argument] = buf()
@@ -23859,12 +23859,24 @@ private struct HeldElement
     callee: &Expr
     args: Buf[Argument]
 
-// Binds the sequence and each index to a hidden local, adding the bindings to `items`.
-private held_element(e: &Expr, callee: &Expr, args: Buf[Argument], items: *Buf[&Expr]) -> HeldElement
+/** Whether an index is the same wherever it is written and takes its type from what expects it: a
+ * literal, or a name of no variable, such as a variant's. Kept as it is written, it is an index of
+ * the type the element's `apply` and `update` take, which a local holding it would not be. */
+private fixed_index(c: *Checker, e: &Expr) -> bool = e.kind match
+    Unary(op, operand) -> op is Negate && (operand.kind is IntLit(_) || operand.kind is RealLit(_, _))
+    Name(n) -> lookup_local(c, n) is None && param_index(c, n) is None && class_member(c, n) is None && global_named(c, n) is None && type_value_named(c, n) is None
+    _ -> literal_value(e)
+
+// Binds the sequence and each index that is not fixed to a hidden local, adding the bindings to
+// `items`.
+private held_element(c: *Checker, e: &Expr, callee: &Expr, args: Buf[Argument], items: *Buf[&Expr]) -> HeldElement
     val seq = s"element seq ${e.span.start}"
     items.push(Expr(callee.span, Binding(seq, None, callee, false)))
     var held: Buf[Argument] = buf()
     for i in 0..<args.len()
+        if fixed_index(c, args[i].value)
+            held.push(args[i])
+            continue
         val name = s"element index ${e.span.start} $i"
         items.push(Expr(args[i].span, Binding(name, None, args[i].value, false)))
         held.push(Argument(args[i].span, args[i].name, Expr(args[i].span, Name(name)), args[i].block))
@@ -24541,7 +24553,7 @@ private multi_assign_expr(c: *Checker, e: &Expr, targets: Buf[&Expr], op: Option
                 types.push(None)
                 continue
             var bindings: Buf[&Expr] = buf()
-            val held = held_element(t, callee, args, &bindings)
+            val held = held_element(c, t, callee, args, &bindings)
             for b in bindings
                 setups[at].push(check_statement(c, b))
             val current = check_expr(c, Expr(t.span, Call(held.callee, held.args)), None)
@@ -24786,7 +24798,7 @@ private element_store(c: *Checker, place: ElementPlace, value: &Expr, setup: *Bu
     val unit = unit_of(c)
     val reported = c.units[unit].report.len()
     val muted = c.muted_notes
-    val call = check_form(c, element_assignment(Expr(place.span, UnitLit), place.callee, place.args, None, value, false, place.span), None, false)
+    val call = check_form(c, element_assignment(c, Expr(place.span, UnitLit), place.callee, place.args, None, value, false, place.span), None, false)
     if *zonk(c, call.ty) is ErrorType then return None
     // Each block of the call holds its receiver, or its arguments in the order written and then its
     // defaults, before the call it ends with. One that ends otherwise ends with an argument that never
@@ -24861,12 +24873,11 @@ private element_store(c: *Checker, place: ElementPlace, value: &Expr, setup: *Bu
         for i in first..<position
             held.push(Argument(args[i].span, None, checked_slot(c, args[i]), false))
         val callee = if receives then checked_slot(c, args[0]) else place.callee
-        val again = element_assignment(Expr(place.span, UnitLit), callee, held, None, Expr(value.span, Name(name)), false, place.span)
+        val again = element_assignment(c, Expr(place.span, UnitLit), callee, held, None, Expr(value.span, Name(name)), false, place.span)
         return Some(ElementStore(whole, Some(local), check_form(c, again, None, false)))
     val local = hidden_local(c, given.ty)
     args[position] = TExpr(given.span, given.ty, Local(local))
     Some(ElementStore(given, Some(local), inner))
-
 
 /** A local the compiler introduces to hold a value for a moment; no name reaches it. */
 private hidden_local(c: *Checker, ty: &Type) -> usize
@@ -24876,7 +24887,7 @@ private hidden_local(c: *Checker, ty: &Type) -> usize
 
 private update_expr(c: *Checker, e: &Expr, written: &Expr, increment: bool, postfix: bool, op_span: Span) -> &TExpr
     val target = module_target(c, written)
-    if target.kind is Call(callee, args) then return check_form(c, element_update(e, callee, args, increment, postfix, op_span), None, true)
+    if target.kind is Call(callee, args) then return check_form(c, element_update(c, e, callee, args, increment, postfix, op_span), None, true)
     if targets_field(c, target) then return update_field(c, e, target, increment, postfix, op_span)
     if targets_global(c, target) is Some(g) then return update_global(c, e, target, g, increment, postfix, op_span)
     val index = assignable(c, target) match
