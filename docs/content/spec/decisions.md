@@ -19553,6 +19553,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   why** (operators-and-control-flow § match): a clause reads as a definition by cases with guards
   between the head and `=`, stacked on `|` lines, while in an arm a `|` after a pattern already
   means another alternative. No rule changes.
+- Proposed (branch `tour-ch4`): **a call whose type arguments cannot be inferred is one error naming
+  every unsettled type parameter, with an example that is the call as written**: "cannot infer `K`
+  and `V` for this call to `empty`; write the types, as in `Map.empty[K, V]()`". A settled type
+  argument is spelled by its type and an unsettled one by its parameter's name; a type called for its
+  `apply` or constructor goes by the name the program calls it by, an imported alias included. The
+  callee is shown without its receiver where that holds a space or a line break, and arguments over
+  several lines are shown as `(arguments)`. WHY: `empty[int](arguments)` lost the receiver, invented
+  a type and named one parameter of two. ALTERNATIVES: an invented type for each (reads as advice to
+  use it).
 
 ## Open
 
