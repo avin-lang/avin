@@ -78,6 +78,11 @@ private val turnStack: long = 8388608
 @intrinsic("actor_guarded")
 private guarded(run: () -> unit, name: string, outcome: Any) -> bool
 
+// Gives the runtime `run`, which puts the names of the idle actors in `names`, an array of one string,
+// for the report of a deadlock, the one time it runs.
+@intrinsic("idle_actors")
+private giveIdleActors(run: () -> unit, names: Any)
+
 // Stops the program, whose trap was reported already, from an actor whose failure no parent took.
 @intrinsic("stop_reported")
 private stopProgram() -> Nothing
@@ -459,6 +464,10 @@ private trait Core: Sendable
   // While its `stopping` blocks run, the reason of the failure they run after; read by its own code.
   stoppingFailure() -> Option[string]
 
+  // The actor's shown name where it is idle: it has not begun to end, and has no turn running or
+  // queued.
+  idleName() -> Option[string]
+
 // A running actor: its mailbox, whether it is queued on its executor or running there, its owner of
 // Sysl handles, its handler, made by its behaviour's start on its first turn, and its place in the
 // tree of actors. Its turns are the only code that reads or changes its handler, its timers, its
@@ -519,6 +528,9 @@ private class Actor[M: Sendable](
   private var stoppingAfter: Option[string] = None
 
   override stoppingFailure() -> Option[string] = stoppingAfter
+
+  override idleName() -> Option[string] = if phase.load() == Live and not scheduled.load() then Some(label) else None
+
   // Set once the actor has escalated a failure to its parent: it handles nothing more, and waits
   // for the parent's failure to stop it.
   private var halted = false
@@ -810,8 +822,15 @@ private class Actor[M: Sendable](
 
 // The running actors, by their owner of Sysl handles, so code finds the actor running it: `spawn`
 // its parent, and an `ActorContext` its actor. Every thread reaches it, under its mutex.
+@trusted_sendable(
+  "`naming` is set as the registry is made, and `names` once, by the thread that reports a deadlock, every other parked"
+)
 private class Registry(): Sendable
   private val actors = Mutex(MutableMap[long, Core]())
+  // Where the names of the idle actors go for the runtime to read, and what puts them there, which
+  // stays alive here.
+  private val names = Array.fill(1, "")
+  private var naming: () -> unit = () -> ()
 
   enrol(owner: long, a: Core) = actors.with(m -> m(owner) = a)
 
@@ -824,7 +843,24 @@ private class Registry(): Sendable
     val me = currentOwner()
     actors.with(m -> m.get(me))
 
-private lazy val registry: Registry = Registry()
+  // Gives the runtime what names the idle actors, and answers this registry.
+  opened() -> Registry
+    naming = () -> nameIdle()
+    giveIdleActors(naming, names)
+    self
+
+  // Leaves in `names` the shown names of the idle actors, in the order the actors started: the first
+  // ten, and how many more there are.
+  private nameIdle()
+    val idle = actors.with(m -> m.values).sortBy(a -> a.id()).flatMap(a -> a.idleName())
+    val more = idle.length - mostNamed
+    names(0) = idle.take(mostNamed).mkString(", ") + (if more > 0 then s" and $more more" else "")
+
+// Made as the first actor starts, which is when the runtime is given what names the idle ones.
+private lazy val registry: Registry = Registry().opened()
+
+// The most idle actors a deadlock's report names.
+private val mostNamed = 10
 
 // In an actor's `stopping` block, and in whatever it calls, the reason of the trap that is ending
 // or restarting the actor, as its `Failed` reason has it; `None` where the actor stops without a

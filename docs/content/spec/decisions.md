@@ -19425,6 +19425,33 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
   anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
   mistake).
+- Settled on the user's delegation 2026-12-22 (branch `ch12-runtime`): **the deadlock report says where each thread waits
+  and where it was started** ([diagnostics](/spec/threads/#deadlock)): `thread 1: waiting for a lock at
+  locks.avin:16:7, started at locks.avin:12:15`. The waiting place is the program's call that last
+  entered the library, which the thread's context holds already for a trap's report, so nothing is
+  recorded as a thread waits; the starting place is that same word of the starting thread, one store
+  as a thread starts. WHY: "waiting to receive from a channel" does not say which channel's.
+  ALTERNATIVES: a place passed to every wait (a cost on the fast path); the whole call chain (frames
+  do not record their functions). Proposed: the thread dump keeps its lines without places, since it
+  reads threads that are running, whose place may change as it is read.
+- Settled on the user's delegation 2026-12-22 (branch `ch12-runtime`): **the deadlock report ends with the live actors
+  that are idle**, `idle actors: Room#1, Person#2, Person#3`, the first ten and then `and N more`, in
+  the order they started, and no line where there is none. WHY: a channel only an actor could fill is
+  a common cause, and an idle actor has no thread to list. The library's registry of running actors
+  already holds each one; it gives the runtime a closure that names the idle ones as the first actor
+  starts, and only a deadlock runs it, so a spawn or a message costs nothing more. Idle means not
+  ending, with no turn running or queued. ALTERNATIVES: a count of idle actors kept by the runtime (a
+  cost on every turn); finding actors by walking the heap (needs nothing kept, but the registry is
+  there already).
+- Proposed 2026-12-22 (branch `ch12-runtime`): **a `Channel` is shown by its state and a `Future` by its value**, in
+  `Display` and `Debug` alike, so in the REPL, in strings and inside other values: `Channel(2 of 8
+  waiting)`, `Channel(2 waiting)` with no capacity, `Channel(closed)`, `Channel(closed, 2 waiting)` while
+  values are left; `Future(42)` or `Future(pending)`, its value in the form asked for. That the REPL
+  shows their state is settled on the user's delegation 2026-12-22; the exact format is the proposal.
+  Showing neither waits nor receives. WHY: `Channel[int]` repeats the type the REPL has just printed.
+  ALTERNATIVES: a rendering of the REPL's own (a `println` would then disagree with it); listing a
+  channel's values (another thread may take them meanwhile, and they may be many); the count alone
+  once closed (hides that a send would trap).
 
 ## Open
 
