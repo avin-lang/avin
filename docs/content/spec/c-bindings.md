@@ -156,7 +156,8 @@ A binding that needs a library lives in a package ([Packages](/spec/packages/); 
   ```
 
   A file that is not there, or a search directory that is not one, stops the build with the
-  library, the package and the path; `avin check` says the same.
+  library, the package and the path as it is written, at its entry in `avin.hocon`; `avin check`
+  says the same.
 - `dynamic-only` says why the library is never linked statically, for a licence that asks for it or
   an installation that has no archive. It is a requirement, not a choice: how a program meets it is
   in [How a program links its C libraries](#how-a-program-links-its-c-libraries).
@@ -225,11 +226,15 @@ c-libraries {
   /home/ana/vend/vendor/vend.c:3:38: error: expected ';' after return statement
   ```
 
-  A source that is not there and a pattern matching no file are errors naming the path; `avin check`
+  A source that is not there and a pattern matching no file are errors at the entry; `avin check`
   reports those too, and compiles no source:
 
   ```text
-  error: the sources `vendor/*.c` of the C library `vend` of package `vend` match no file: `/home/ana/vend/vendor/*.c`
+  error: the sources `vendor/*.c` of the C library `vend` of package `vend` match no file
+   --> vend/avin.hocon:4:16
+    |
+  4 |     sources = ["vendor/*.c"]
+    |                ^^^^^^^^^^^^
   ```
 - **Sources that differ by machine are entries with an [`if`](/spec/packages/#machines)**: what is
   common in one entry, and each machine's own in another, each a C library of the package.
