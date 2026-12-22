@@ -19979,6 +19979,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   mutating methods (a second statement of what the body already says, kept by hand); the method
   being absent from the read-only trait (`Seq`) (mutable classes declare reads of their own, `map`,
   `filter`, `toArray`); a fixed list of names (goes stale).
+- Proposed (branch `tour-ch8`): **a given reported as the second of its type in its block, module or
+  object fills no call**, so the calls after it are checked with the first alone and are not also
+  reported for having two that fit. WHY: one mistake is one error, at the line to change. Two givens
+  nothing reports as a second (two contextual parameters of one type, two imported ones) are still
+  two that fit at the call. ALTERNATIVES: dropping every "two givens" error once a second given is
+  reported (hides a third given of another type, which stays ambiguous when the second goes).
+- Proposed (branch `tour-ch8`): **the "no given" error names up to three givens in scope of a near
+  type**, the nearest first and each type once: a supertype of the one needed, or a type sharing a
+  superclass or a trait with it that the standard library does not declare. Where an import would
+  bring in a given that fits, only that is said. WHY: the reader took the given in scope to fill the
+  parameter, and the sentence says why it does not. ALTERNATIVES: counting the library's traits too
+  (`Eq`, `Display` and `Close` make almost any two types near); naming every given in scope (noise).
+- Proposed (branch `tour-ch8`): **a function whose parameters differ from the type expected only in
+  which are contextual is shown the lambda that converts it**, `using log -> f(log)` or
+  `log -> f(using log)`, its parameters named for their types and the function called `f`. It is left
+  out where the lambda would not compile: another parameter or result type, or a function that is not
+  `@sendable` where one is expected. ALTERNATIVES: converting it silently (the modes are part of the
+  type).
 
 ## Open
 

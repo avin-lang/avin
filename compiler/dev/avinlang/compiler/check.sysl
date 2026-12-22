@@ -467,11 +467,13 @@ fresh_body(root: usize) -> BodyState = BodyState(root, buf(), buf(), buf(), buf(
 
 /** A given declared in a block, or a contextual parameter of a local function or a lambda: its local,
  * where it is declared, and its scope, the position in `visible` where its block, or the function's
- * parameters, begin. */
+ * parameters, begin. One reported as a second given of its type in its block is `repeated`, and fills
+ * no call, so the calls after it are not reported for having two that fit. */
 struct GivenLocal
     local: usize
     span: Span
     scope: usize
+    repeated: bool
 
 /** A local type equality: type parameter `index` of `owner` is `ty` wherever local `marker`, which a
  * refining pattern declares beside the names it binds, is in scope. */
@@ -18660,7 +18662,7 @@ private check_local_symbol(c: *Checker, id: usize)
     // Its contextual parameters are givens in its body, a level of their own outside it.
     val offset = symbol.params.len() - decl.params.len()
     for k in 0..<decl.params.len()
-        if decl.params[k].contextual then c.body.givens.push(GivenLocal(param_locals[k + offset], decl.params[k].span, mark))
+        if decl.params[k].contextual then c.body.givens.push(GivenLocal(param_locals[k + offset], decl.params[k].span, mark, false))
     note_refined_function(c, id)
     var subjects: Buf[&TExpr] = buf()
     for i in 0..<param_locals.len()
@@ -22203,6 +22205,7 @@ private given_binding_expr(c: *Checker, e: &Expr, name: string, declared: Option
         ty = w
     ty = zonk(c, ty)
     val problem = given_type_problem(c, ty, "a given")
+    var repeated = false
     if problem != "" then c.note(unit, e.span, problem)
     else
         for g in c.body.givens
@@ -22210,9 +22213,10 @@ private given_binding_expr(c: *Checker, e: &Expr, name: string, declared: Option
             val other = c.body.locals[g.local]
             if same_type(zonk(c, other.ty), ty)
                 c.note(unit, e.span, s"`$name` is a second given of type `${type_name(ty)}` in this block, beside `${other.name}` (${line_label(c, unit, g.span.start)})")
+                repeated = true
                 break
     val index = declare_local(c, e.span, name, ty, false)
-    c.body.givens.push(GivenLocal(index, e.span, c.body.block_start))
+    c.body.givens.push(GivenLocal(index, e.span, c.body.block_start, repeated))
     TExpr(e.span, if *typed.ty is Nothing then Nothing else Unit, Let(index, typed))
 
 /** Whether local `index` is declared in the innermost block, and in scope there. */
@@ -30923,7 +30927,7 @@ private fill_contextual(c: *Checker, at: Span, s: Signature, args: Buf[Argument]
             c.note(unit, at, s"$how_many givens fit `$param: ${type_name(want)}` of `${s.name}` here: ${spoken_list(each)}; pass `$param = …`")
             ok = false
         elif s.defaults[i] is None
-            c.note(unit, at, s"`${s.name}` needs ${article(type_name(want))} `${type_name(want)}` for `$param`, and no given of that type is in scope: declare one (`given $param = …`), take one as `using`, import one, or pass `$param = …`${given_import_hint(c, want)}")
+            c.note(unit, at, s"`${s.name}` needs ${article(type_name(want))} `${type_name(want)}` for `$param`, and no given of that type is in scope: declare one (`given $param = …`), take one as `using`, import one, or pass `$param = …`${missing_given_hint(c, at, want)}")
             ok = false
     if c.index is Some(_) then index_filled_call(c, at, if ok then fills else buf())
     if !ok then return Filled(args, checked, Binding(binding.slots, binding.targets, false))
@@ -30962,21 +30966,29 @@ private enum GivenSource
 // parameters a level between its body and the block it is written in; then the contextual parameters
 // of the function being checked; then those of the enclosing class's constructor or actor, for its
 // methods and field initializers; then the givens of the enclosing object's body; then the module's own
-// top-level givens. A nearer level wins outright; two fitting at one level are both returned.
-private fitting_givens(c: *Checker, at: Span, want: &Type) -> Buf[GivenCandidate]
+// top-level givens. A nearer level wins outright; two fitting at one level are both returned, but one
+// reported as a second given of its type there is left out, since that error is the one to fix.
+private fitting_givens(c: *Checker, at: Span, want: &Type) -> Buf[GivenCandidate] = givens_in_scope(c, at, want, false)
+
+// The givens in scope where a call is written that `answers_given` takes for a parameter of type `want`:
+// where `near` is false, those that fit at the nearest level holding any; where it is true, those of
+// every level whose type is near `want`, the nearest first.
+private givens_in_scope(c: *Checker, at: Span, want: &Type, near: bool) -> Buf[GivenCandidate]
     var found: Buf[GivenCandidate] = buf()
     // A given's scope is the position in `visible` where its block begins: a nested block's is
     // greater than that of any block enclosing it which holds a given visible here.
     var nearest = 0usize
-    for g in c.body.givens
-        if !local_visible(c, g.local) then continue
+    val count = c.body.givens.len()
+    for n in 0..<count
+        val g = c.body.givens[if near then count - 1 - n else n]
+        if g.repeated || !local_visible(c, g.local) then continue
         val ty = zonk(c, c.body.locals[g.local].ty)
-        if !given_fits(c, ty, want) then continue
-        if found.len() > 0 && g.scope < nearest then continue
-        if found.len() > 0 && g.scope > nearest then found.clear()
+        if !answers_given(c, ty, want, near) then continue
+        if !near && found.len() > 0 && g.scope < nearest then continue
+        if !near && found.len() > 0 && g.scope > nearest then found.clear()
         nearest = g.scope
         found.push(GivenCandidate(c.body.locals[g.local].name, ty, unit_of(c), g.span, LocalGiven(g.local)))
-    if found.len() > 0 then return found
+    if found.len() > 0 && !near then return found
     val root = c.symbols[c.body.root]
     // A constructor's parameters are its fields, but in its superclass's arguments.
     if !root.constructor || c.super_args
@@ -30985,9 +30997,11 @@ private fitting_givens(c: *Checker, at: Span, want: &Type) -> Buf[GivenCandidate
             val p = root.decl.params[k]
             if !p.contextual || k + offset >= root.params.len() then continue
             val ty = zonk(c, root.params[k + offset])
-            if given_fits(c, ty, want) then found.push(GivenCandidate(root.param_names[k + offset], ty, root.unit, p.span, ParamGiven(k + offset)))
-        if found.len() > 0 then return found
-    if c.super_args || in_static(c) then return given_module_level(c, want)
+            if answers_given(c, ty, want, near) then found.push(GivenCandidate(root.param_names[k + offset], ty, root.unit, p.span, ParamGiven(k + offset)))
+        if found.len() > 0 && !near then return found
+    if c.super_args || in_static(c)
+        given_module_level(c, want, near, &found)
+        return found
     if enclosing_class(c) is Some(k)
         val cls = c.classes[k]
         if !cls.decl.object
@@ -31000,7 +31014,7 @@ private fitting_givens(c: *Checker, at: Span, want: &Type) -> Buf[GivenCandidate
                     Some(i) -> i
                     None -> continue
                 val ty = zonk(c, field_type(c, k, i, at))
-                if given_fits(c, ty, want) then found.push(GivenCandidate(name, ty, cls.unit, cp.param.span, FieldGiven(k, i)))
+                if answers_given(c, ty, want, near) then found.push(GivenCandidate(name, ty, cls.unit, cp.param.span, FieldGiven(k, i)))
         else
             for m in cls.decl.members
                 val f = m match
@@ -31014,22 +31028,37 @@ private fitting_givens(c: *Checker, at: Span, want: &Type) -> Buf[GivenCandidate
                 if c.body.root == cls.initializer && i >= c.classes[k].ready then continue
                 if cls.fields[i].ty is None && c.building[k] == 1 then continue
                 val ty = zonk(c, field_type(c, k, i, at))
-                if given_fits(c, ty, want) then found.push(GivenCandidate(f.name, ty, cls.unit, f.span, FieldGiven(k, i)))
-        if found.len() > 0 then return found
-    given_module_level(c, want)
+                // The second of a type in the body is reported where it is declared (`check_givens`).
+                if !near && holds_given_of(found, ty) then continue
+                if answers_given(c, ty, want, near) then found.push(GivenCandidate(f.name, ty, cls.unit, f.span, FieldGiven(k, i)))
+        if found.len() > 0 && !near then return found
+    given_module_level(c, want, near, &found)
+    found
 
-/** The givens of the module level that fit `want`: the module's own top-level givens, of every file of
- * the module, together with those another module declares that the module exports by name and those
- * the call's file imports by name, each under the name the export or import binds. A module imported
- * whole brings in none. One whose initializer is being checked, the call's own among them, is not yet
- * a value. */
-private given_module_level(c: *Checker, want: &Type) -> Buf[GivenCandidate]
-    var found: Buf[GivenCandidate] = buf()
+/** Whether one of `found` is of type `ty`. */
+private holds_given_of(found: Buf[GivenCandidate], ty: &Type) -> bool
+    for g in found
+        if same_type(g.ty, ty) then return true
+    false
+
+/** Adds to `found` the givens of the module level that fit `want`, or are `near` it: the module's own
+ * top-level givens, of every file of the module, together with those another module declares that the
+ * module exports by name and those the call's file imports by name, each under the name the export or
+ * import binds. A module imported whole brings in none. One whose initializer is being checked, the
+ * call's own among them, is not yet a value. */
+private given_module_level(c: *Checker, want: &Type, near: bool, found: *Buf[GivenCandidate])
     val module_name = c.symbols[c.current].module_name
+    var own: Buf[GivenCandidate] = buf()
     for g in 0..<c.globals.len()
         val global = c.globals[g]
         if !global.given || global.module_name != module_name then continue
-        given_global_fits(c, g, global.name, want, &found)
+        given_global_fits(c, g, global.name, want, near, &own)
+    // The second of a type at the module's top level is reported where it is declared (`check_givens`).
+    var kept: Buf[GivenCandidate] = buf()
+    for g in own
+        if holds_given_of(kept, g.ty) then continue
+        kept.push(g)
+        found.push(g)
     var seen: Buf[usize] = buf()
     for u in c.units
         if u.file.module_name != module_name then continue
@@ -31038,7 +31067,7 @@ private given_module_level(c: *Checker, want: &Type) -> Buf[GivenCandidate]
                 if c.global_names.get(key) is Some(g)
                     if c.globals[g].given && c.globals[g].module_name != module_name && !holds_index(seen, g)
                         seen.push(g)
-                        given_global_fits(c, g, e.binding, want, &found)
+                        given_global_fits(c, g, e.binding, want, near, found)
     val unit = unit_of(c)
     if unit < c.files.len()
         for i in c.units[unit].file.imports
@@ -31046,23 +31075,28 @@ private given_module_level(c: *Checker, want: &Type) -> Buf[GivenCandidate]
                 if c.global_names.get(key) is Some(g)
                     if c.globals[g].given && c.globals[g].module_name != module_name && !holds_index(seen, g)
                         seen.push(g)
-                        given_global_fits(c, g, i.binding, want, &found)
-    found
+                        given_global_fits(c, g, i.binding, want, near, found)
 
-/** Adds module-level given `g`, reached by `name`, to `found` where it fits `want`. */
-private given_global_fits(c: *Checker, g: usize, name: string, want: &Type, found: *Buf[GivenCandidate])
+/** Adds module-level given `g`, reached by `name`, to `found` where it fits `want`, or is `near` it. */
+private given_global_fits(c: *Checker, g: usize, name: string, want: &Type, near: bool, found: *Buf[GivenCandidate])
     val global = c.globals[g]
     val init = global.init
     if c.symbols[init].result is None
         if c.states[init] != 0 then return
         check_function(c, init)
     val ty = zonk(c, c.symbols[init].result.unwrap_or(ErrorType))
-    if given_fits(c, ty, want) then found.push(GivenCandidate(name, ty, global.unit, global.span, ModuleGiven(g)))
+    if answers_given(c, ty, want, near) then found.push(GivenCandidate(name, ty, global.unit, global.span, ModuleGiven(g)))
 
 private holds_index(items: Buf[usize], x: usize) -> bool
     for i in items
         if i == x then return true
     false
+
+/** What the error of a call that finds no given for a `want` adds: the import that brings one in, or
+ * else the givens in scope whose types are near `want`. */
+private missing_given_hint(c: *Checker, at: Span, want: &Type) -> string
+    val hint = given_import_hint(c, want)
+    if hint != "" then hint else near_given_hint(c, at, want)
 
 /** The note a call that finds no given adds where a module its file imports whole declares one that
  * fits, or exports one: the import to write. Empty where none does. */
@@ -31105,6 +31139,55 @@ private given_import_hint(c: *Checker, want: &Type) -> string
 
 /** Whether a given of type `ty` fills a parameter of type `want`: its type conforms to it. */
 private given_fits(c: *Checker, ty: &Type, want: &Type) -> bool = !(*ty is ErrorType) && fits(c, ty, want)
+
+/** Whether a given of type `ty` is one looked for where a parameter of type `want` is filled: one
+ * whose type is near it, or else one that fits. */
+private answers_given(c: *Checker, ty: &Type, want: &Type, near: bool) -> bool =
+    if near then given_near(c, ty, want) else given_fits(c, ty, want)
+
+/** Whether a given of type `ty`, which does not fit a parameter of type `want`, may be the one its
+ * reader took to fill it: `ty` is a supertype of `want`, or the two share a superclass or a trait. One
+ * the standard library declares does not count as shared, since types with nothing else in common
+ * share those (`Eq`, `Display`, `Close`). */
+private given_near(c: *Checker, ty: &Type, want: &Type) -> bool
+    if *ty is ErrorType || has_unknowns(ty) || has_unknowns(want) then return false
+    if fits(c, want, ty) then return true
+    val mine = declared_supertypes(c, ty)
+    for theirs in declared_supertypes(c, want)
+        for t in mine
+            if same_type(t, theirs) then return true
+    false
+
+/** The traits and superclasses of `t`, those the standard library declares left out. */
+private declared_supertypes(c: *Checker, t: &Type) -> Buf[&Type]
+    var all: Buf[&Type] = buf()
+    collect_traits(c, t, &all)
+    var up = ancestor_parent(c, t)
+    while up is Some(s) && all.len() < 1000
+        all.push(s)
+        up = ancestor_parent(c, s)
+    var out: Buf[&Type] = buf()
+    for s in all
+        if *s is Class(k, _, _)
+            val from = c.classes[k].module_name
+            if from != CoreModule && !from.starts_with(CoreModule + ".") then out.push(s)
+    out
+
+/** What the error of a call that finds no given for a `want` adds where givens near it are in scope:
+ * up to three, the nearest first, each of another type, and that it is no `want`. Empty where none is
+ * near. */
+private near_given_hint(c: *Checker, at: Span, want: &Type) -> string
+    val wanted = type_name(want)
+    var shown: Buf[GivenCandidate] = buf()
+    var out = ""
+    for g in givens_in_scope(c, at, want, true)
+        if holds_given_of(shown, g.ty) then continue
+        if shown.len() == 3 then break
+        shown.push(g)
+        val kind = type_name(g.ty)
+        val one = s"${article(kind)} `$kind`"
+        out = out + s"; `${g.name}` ($one) is in scope, but $one is not ${article(wanted)} `$wanted`"
+    out
 
 /** Whether local `index` is in scope. */
 private local_visible(c: *Checker, index: usize) -> bool
@@ -32535,7 +32618,7 @@ private contextual_value_arguments(c: *Checker, at: Span, ty: &Type, params: Buf
                 each.push(s"`${g.name}` (${article(kind)} `$kind`, ${place_of(c, g.unit, unit, g.span)})")
             val how_many = if found.len() == 2 then "two" elif found.len() == 3 then "three" else s"${found.len()}"
             c.note(unit, at, s"$how_many givens fit the contextual `$shown` of this `${type_name(ty)}` here: ${spoken_list(each)}; pass one after `using`, as in `(using ${found[0].name})`")
-        else c.note(unit, at, s"this `${type_name(ty)}` needs ${article(shown)} `$shown` for its `using` section, and no given of that type is in scope: declare one (`given … = …`), take one as `using`, import one, or pass one after `using`, as in `(using …)`${given_import_hint(c, want)}")
+        else c.note(unit, at, s"this `${type_name(ty)}` needs ${article(shown)} `$shown` for its `using` section, and no given of that type is in scope: declare one (`given … = …`), take one as `using`, import one, or pass one after `using`, as in `(using …)`${missing_given_hint(c, at, want)}")
         out.push(TExpr(at, ErrorType, UnitConst))
     out
 
@@ -32739,7 +32822,7 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
         val at = if written then params[i].span else e.span
         param_locals.push(declare_local(c, at, names[i], local_types[i], false))
         // A parameter after `using`, written or left out, is a given in the body.
-        if !written || params[i].contextual then c.body.givens.push(GivenLocal(param_locals[i], at, mark))
+        if !written || params[i].contextual then c.body.givens.push(GivenLocal(param_locals[i], at, mark, false))
     c.symbols[id].param_locals = param_locals
     note_refined_function(c, id)
     val reported = c.reported_count
@@ -33265,9 +33348,74 @@ private apart_not(c: *Checker, a: &Type, b: &Type) -> string
     val (x, y) = names_apart(c, a, b)
     s"$x, not $y"
 
+/** The lambda that makes a function of type `found`, called `f` in it, one of type `wanted`, where the
+ * two differ in which parameters are contextual and in nothing the lambda would not accept:
+ * `using log -> f(log)` where a `(using Log) -> unit` is expected and a `(Log) -> unit` found, and
+ * `log -> f(using log)` the other way. Empty where that is not the difference. */
+private section_adapter(c: *Checker, wanted: &Type, found: &Type) -> string
+    val (ws, wr, wanted_sendable) = *wanted match
+        Function(ps, r, sendable) -> (ps, r, sendable)
+        _ -> return ""
+    val (fs, fr, found_sendable) = *found match
+        Function(ps, r, sendable) -> (ps, r, sendable)
+        _ -> return ""
+    val ws_plain = ws.len() - contextual_count(ws)
+    val fs_plain = fs.len() - contextual_count(fs)
+    // A `@sendable` lambda captures `f`, which must be `@sendable` itself.
+    if ws.len() != fs.len() || ws_plain == fs_plain || wanted_sendable && !found_sendable then return ""
+    var names: Buf[string] = buf()
+    for i in 0..<ws.len()
+        val given = uncontextual(zonk(c, ws[i]))
+        val taken = uncontextual(zonk(c, fs[i]))
+        if has_unknowns(given) || has_unknowns(taken) || !fits(c, given, taken) then return ""
+        names.push(parameter_name_for(given, names))
+    val gives = zonk(c, fr)
+    val wants = zonk(c, wr)
+    if !has_unknowns(gives) && !has_unknowns(wants) && !fits(c, gives, wants) then return ""
+    val params = sectioned(names, ws_plain)
+    val shown = if names.len() == 1 then params else s"($params)"
+    s"$shown -> f(${sectioned(names, fs_plain)})"
+
+/** `names` as a list whose items from `plain` on are after `using`: `a, using log`. */
+private sectioned(names: Buf[string], plain: usize) -> string
+    var out = ""
+    for i in 0..<names.len()
+        if i > 0 then out = out + ", "
+        if i == plain then out = out + "using "
+        out = out + names[i]
+    out
+
+/** A name for a parameter of type `t` in an example, unlike those of `taken`: a named type's own with
+ * a small first letter, `log` for a `Log`, or all in small letters where it has no others, `db` for a
+ * `DB`; and `x` for any other type. */
+private parameter_name_for(t: &Type, taken: Buf[string]) -> string
+    val of_type = *t match
+        Class(_, name, _) -> name
+        Data(_, name, _) -> name
+        Opaque(_, name, _, _) -> name
+        _ -> "x"
+    var capitals = true
+    for ch in chars_of(of_type.bytes)
+        if is_lower_char(ch) then capitals = false
+    var out = str_builder()
+    var first = true
+    for ch in chars_of(of_type.bytes)
+        out.push_char(if first || capitals then lower_char(ch) else ch)
+        first = false
+    var base = out.finish()
+    if is_keyword(base) || base == "using" || base == "given" || base == "f" then base = base + "1"
+    var name = base
+    var n = 2
+    while contains_name(taken, name)
+        name = s"$base$n"
+        n += 1
+    name
+
 private sendable_hint(c: *Checker, wanted: &Type, found: &Type) -> string
     val w = zonk(c, wanted)
     val f = zonk(c, found)
+    val adapted = section_adapter(c, w, f)
+    if adapted != "" then return s"; pass `$adapted`"
     if scalar_union_inside(c, w, f) is Some(u)
         return s"; `${type_name(u)}` has a scalar member, so a value inside another type becomes one of it only when rebuilt, as by `r.mapErr(e -> e)` or `xs.map(x -> x)`, whose lambda injects"
     val plain: &Type = *w match
