@@ -19440,7 +19440,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   comparisons), and `real` with the NaN-aware runtime functions, so nothing is ambiguous or
   duplicated. **`clamp` with `high` ordering before `low` traps**, "clamp: the upper bound orders
   before the lower", as the free `clamp` does. A sequence keeps its parameterless `max` and `min`
-  beside `Ord`'s. **A bare call inside a type's code that no method of the name can take, by the
+  beside `Ord`'s, a read of `xs.max` naming it. Since `Ord` now reads `Self` out, a subclass of a
+  class implementing it meets an `Ord` bound as that class (`max(tagged1, tagged2)` answers the
+  superclass), as with `Add`. **A bare call inside a type's code that no method of the name can take, by the
   number of arguments written, and a function of the name can, calls the function**: inside an
   `Ord` type, `max(a, b)` is still the free function. WHY: the tour book's Chapter 7 needs
   `describe()` on a string and `a max b` on any ordered type; "a built-in takes no default bodies"

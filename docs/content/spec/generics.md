@@ -63,7 +63,8 @@ class SortedPair[T: Ordered](first: T, second: T)
   argument, the expected type, an invariant position or a type written in a declaration that makes
   it the subclass is an error naming the superclass to give, and so is a type parameter bounded by
   an open class, which may be a subclass. A trait taking `Self` only as a parameter or as the
-  receiver, as `Ord` and `Display` do, holds of the subclass itself. A bound's type arguments are inferred from the argument, as `A` in
+  receiver, as `Display` does, holds of the subclass itself; `Ord` reads `Self` out of its `max`,
+  `min` and `clamp`, so a subclass meets it as the class that conforms. A bound's type arguments are inferred from the argument, as `A` in
   `drain[S: Source[A], A](s: S)` is from the source passed.
 - **A bound is a trait or a class**, and may name the declaration's other parameters. A trait whose
   methods mention `Self` is named only here, and in an impl's header. A function's or a method's own
