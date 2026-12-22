@@ -3658,7 +3658,7 @@ private call_operands(l: *Lowering, callee: FunctionSymbol, args: Buf[&TExpr], d
 // A local function also receives what it captures, from where the caller keeps it.
 private push_captures(l: *Lowering, callee: FunctionSymbol, operands: *Buf[Operand])
     for x in callee.captured_locals
-        if l.local_slots[x] is Some(p) then operands.push(p.address)
+        if l.local_slots[x] is Some(p) then operands.push(if captured_by_value(l, x) then load(l, Some(p)).unwrap() else p.address)
     for x in callee.captured_params
         if param_operand(l, x) is Some(v) then operands.push(v)
 
@@ -3933,6 +3933,13 @@ private local_place(l: *Lowering, x: usize) -> Option[Place]
     val box = load(l, Some(place)).unwrap()
     Some(Place(field_address(l, box, FieldSlot(0, t)), t))
 
+/** Whether local `x`, captured by a local function or lambda, is handed to it as a value rather than
+ * as its place: a parameter of an enclosing lambda or local function, which nothing assigns, is
+ * captured as a top-level parameter is. A closure's entry then needs no slot of its own to hand the
+ * value on from, so its call of the function is a tail call. */
+private captured_by_value(l: *Lowering, x: usize) -> bool =
+    !l.boxed[x] && contains_index(l.program.symbols[l.locals[x].owner].param_locals, x)
+
 /** Whether local `x` is the function being lowered's own, kept in a slot of its own. */
 private own_local(l: *Lowering, x: usize) -> bool
     if x >= l.local_slots.len() || l.function_index >= l.instances.len() then return false
@@ -4109,8 +4116,9 @@ private param_machine(l: *Lowering, symbol: FunctionSymbol, i: usize) -> Option[
     if symbol.static_member && i == 0 then return None
     machine(l, symbol.params[i])
 
-// A local function takes its declared parameters, then the address of each local it captures,
-// then the value of each top-level parameter it captures.
+// A local function takes its declared parameters, then each local it captures: the value of an
+// enclosing function's parameter (`captured_by_value`), the address of any other; then the value of
+// each top-level parameter it captures.
 private signature_of(l: *Lowering, f: TFunction) -> MirSignature
     val program = l.program
     val symbol = program.symbols[f.symbol]
@@ -4119,7 +4127,8 @@ private signature_of(l: *Lowering, f: TFunction) -> MirSignature
         if param_machine(l, symbol, i) is Some(_)
             params.push(signature_machine(l, symbol.params[i]).unwrap())
     for x in symbol.captured_locals
-        if machine(l, f.locals[x].ty) is Some(_) then params.push(MPtr)
+        if machine(l, f.locals[x].ty) is Some(_)
+            params.push(if captured_by_value(l, x) then signature_machine(l, f.locals[x].ty).unwrap() else MPtr)
     if symbol.root is Some(root)
         for x in symbol.captured_params
             if signature_machine(l, program.symbols[root].params[x]) is Some(t) then params.push(t)
@@ -4257,13 +4266,23 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
             for i in 0..<symbol.params.len()
                 val value = if machine(l, symbol.params[i]) is Some(t) then Some(Value(fresh(l, t))) else None
                 bind_local(l, symbol.param_locals[i], value)
+            // A local captured as a value gets a slot of the function's own, which it is stored
+            // into once every parameter has its value.
+            var taken: Buf[usize] = buf()
+            var taken_values: Buf[Operand] = buf()
             for x in symbol.captured_locals
                 if machine(l, f.locals[x].ty) is Some(t)
-                    l.local_slots[x] = Some(Place(Value(fresh(l, MPtr)), if l.boxed[x] then MRef else t))
+                    if captured_by_value(l, x)
+                        taken.push(x)
+                        taken_values.push(Value(fresh(l, t)))
+                    else l.local_slots[x] = Some(Place(Value(fresh(l, MPtr)), if l.boxed[x] then MRef else t))
             for _ in l.program.symbols[root].params
                 l.param_values.push(None)
             for x in symbol.captured_params
                 if machine(l, l.program.symbols[root].params[x]) is Some(t) then l.param_values[x] = Some(fresh(l, t))
+            for k in 0..<taken.len()
+                l.local_slots[taken[k]] = new_slot(l, f.locals[taken[k]].ty)
+                store(l, l.local_slots[taken[k]], Some(taken_values[k]))
     l.contract_post = None
     l.contract_value = None
     l.contract_exit = None
@@ -4457,8 +4476,10 @@ private tail_call(l: *Lowering, function: usize, args: Buf[&TExpr]) -> Option[Op
     None
 
 // A closure entry takes the closure and the function's parameters. It keeps each captured local
-// the closure holds in a slot of its own and calls the function with the slot's address, as a
-// direct caller passes the address of its own; captured parameters are passed as values.
+// the closure holds that the function takes by its place in a slot of its own and calls the function
+// with the slot's address, as a direct caller passes the address of its own; captured parameters,
+// top-level or of an enclosing function (`captured_by_value`), are passed as values, so an entry
+// with none of the former makes its call as a tail call.
 private lower_entry(l: *Lowering, inst: Instance) -> MirFunction
     val f = l.program.functions[inst.function]
     val direct = signature_of(l, f)
@@ -4478,9 +4499,11 @@ private lower_entry(l: *Lowering, inst: Instance) -> MirFunction
     for x in symbol.captured_locals
         if machine(l, l.locals[x].ty) is Some(_)
             val field = shape.fields[i]
-            val slot = machine_slot(l, value_machine(field.ty)).unwrap()
-            l.insts.push(Store(slot.address, load_field(l, closure, field)))
-            args.push(slot.address)
+            if captured_by_value(l, x) then args.push(load_field(l, closure, field))
+            else
+                val slot = machine_slot(l, value_machine(field.ty)).unwrap()
+                l.insts.push(Store(slot.address, load_field(l, closure, field)))
+                args.push(slot.address)
             i += 1
     while i < shape.fields.len()
         args.push(load_field(l, closure, shape.fields[i]))

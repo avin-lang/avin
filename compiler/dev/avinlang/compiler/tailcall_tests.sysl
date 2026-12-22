@@ -145,3 +145,28 @@ stack_arguments_keep_c_convention()
     // An integer wider than a register never has the program's convention.
     assert(ir.contains("define internal i128 @\"<program>.wide\"("))
     assert(!symbol_text(ir, "<program>.other").contains("musttail"))
+
+const CapturedParams: string = "f(n: long, k: long -> long) -> long =\n  if n == 0 then k(0) else f(n - 1, a -> f(0, b -> k(a + 1)))\n\nkept(n: long, k: long -> long) -> long\n  val m = n * 2\n  if n == 0 then k(0) else kept(n - 1, s -> k(s + m))\n\ndirect(n: long) -> long\n  go(i: long, acc: long) -> long\n    bump(x: long) -> long = x + i\n    if i == 0 then acc else go(i - 1, bump(acc))\n  go(n, 0)\n\nmain()\n  println(f(3, identity) + kept(3, identity) + direct(3))\n"
+
+@test("a closure capturing a parameter of the lambda it is written in takes it as a value, and its entry makes a tail call")
+captured_lambda_parameter_entry_is_tail_call()
+    val ir = emit_llvm(lowered(CapturedParams))
+    // `a`, the outer lambda's parameter, comes as an `i64` value beside `k`, the function's.
+    assert(ir.contains("define internal tailcc i64 @\"<program>.f.lambda#2\"(ptr %ctx, i64 %v0, i64 %v1, ptr %v2) {"))
+    val entry = symbol_text(ir, "<program>.f.lambda#2#closure")
+    assert(!entry.contains("%s0 = alloca"))
+    assert_eq(entry.count_of("musttail call tailcc i64 @\"<program>.f.lambda#2\"("), 1usize)
+
+@test("a closure capturing a `val` of the function it is written in keeps the entry's slot and makes an ordinary call")
+captured_val_entry_keeps_frame()
+    val ir = emit_llvm(lowered(CapturedParams))
+    assert(ir.contains("define internal tailcc i64 @\"<program>.kept.lambda#1\"(ptr %ctx, i64 %v0, ptr %v1, ptr %v2) {"))
+    val entry = symbol_text(ir, "<program>.kept.lambda#1#closure")
+    assert(entry.contains("%s0 = alloca i64"))
+    assert(!entry.contains("musttail"))
+    assert(entry.contains("call tailcc i64 @\"<program>.kept.lambda#1\"(ptr %ctx, i64 %v1, ptr %s0, "))
+
+@test("a local function called directly receives the value of the enclosing local function's parameter it captures")
+captured_local_function_parameter_is_a_value()
+    val ir = emit_llvm(lowered(CapturedParams))
+    assert(ir.contains("define internal tailcc i64 @\"<program>.direct.bump#1\"(ptr %ctx, i64 %v0, i64 %v1) {"))
