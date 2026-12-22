@@ -28641,6 +28641,9 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         for j in 0..<args.len()
             if typed[j] is None && hint == ""
                 if written_parameters(argument_value(args[j])) is Some(shown) then hint = s"; the lambda given takes `$shown`"
+        // An argument sharing no type with what a candidate's lower bound holds, as `ints ++ words` does.
+        for k in 0..<bound.len()
+            if hint == "" then hint = unrelated_hint(c, bound_signatures[k], bindings[k], args, typed, written)
         c.note(unit, name_span, s"no overload of `$name` accepts these arguments; the overloads are ${joined_labels(labels)}$hint")
         return Choice(None, typed)
     var owners: Buf[usize] = buf()
@@ -33793,7 +33796,10 @@ private type_argument_union_hint(c: *Checker, a: &Type, b: &Type) -> string
 // Where `actual` does not fit parameter type `p` because a type argument with a lower bound inside it
 // has no common type with what `actual` gives it, as the `string` errors of a function given to
 // `Result.flatMap` on a `Result[int, NumberError]`: the union to write in the type wanted.
-private widened_union_hint(c: *Checker, p: &Type, actual: &Type) -> string
+private widened_union_hint(c: *Checker, p: &Type, actual: &Type) -> string = widened_hint(c, p, actual, "declare the type this call yields, with", "in it")
+
+// `widened_union_hint` advising to keep both types by `before`, the union, then `after`.
+private widened_hint(c: *Checker, p: &Type, actual: &Type, before: string, after: string) -> string
     val (held, given) = widened_clash(c, p, actual) match
         Some(pair) -> pair
         None -> return ""
@@ -33801,7 +33807,38 @@ private widened_union_hint(c: *Checker, p: &Type, actual: &Type) -> string
     var both: Buf[&Type] = buf()
     both.push(given)
     both.push(held)
-    s"; `${type_name(held)}` and `${type_name(given)}` have no common type, and a type argument is never inferred as a union: to keep either, declare the type this call yields, with `${type_name(union_of(both))}` in it"
+    s"; `${type_name(held)}` and `${type_name(given)}` have no common type, and a type argument is never inferred as a union: to keep either, $before `${type_name(union_of(both))}` $after"
+
+// The hint of `widened_union_hint` for the first typed argument that candidate `s` of an overloaded
+// method refuses, where that is what keeps the candidate from the call; empty otherwise. An overload
+// is chosen before the type expected of the call is looked at, so declaring that type would not help:
+// the receiver's type has to hold the union.
+private unrelated_hint(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type]) -> string
+    if s.known.len() == 0 then return ""
+    val saved = save_vars(c)
+    val widening = c.widening.len()
+    val capped = c.capped.len()
+    var type_args: Buf[&Type] = buf()
+    for i in 0..<s.type_params.len()
+        type_args.push(if i < s.known.len() then s.known[i] else fresh_var(c))
+    for i in 0..<written.len()
+        unify(c, type_args[s.known.len() + i], written[i])
+    var open = open_type_args(c, type_args, s.known.len())
+    constrain_lowers(c, s.owner, s.type_params, s.known.len(), type_args, &open)
+    val params = substitute_all(s.params, s.owner, type_args)
+    var hint = ""
+    var refused = false
+    for j in 0..<args.len()
+        if refused then break
+        if typed[j] is Some(t)
+            val p = strict(argument_type(c, s, params, binding, args, j).unwrap())
+            if !(*t.ty is Nothing) && mentions_open(p, &open) && !constrain(c, p, strict(t.ty), &open, true)
+                refused = true
+                hint = widened_hint(c, p, strict(t.ty), "call it on a value with", "in its type")
+    c.widening.truncate(widening)
+    c.capped.truncate(capped)
+    restore_vars(c, saved)
+    hint
 
 /** What a type argument with a lower bound inside `p` is so far and what `actual` gives it there,
  * where neither is an instance of the other. */
@@ -33822,9 +33859,12 @@ private widened_clash(c: *Checker, p: &Type, actual: &Type) -> Option[(&Type, &T
         Data(d, _, xs) -> *given match
             Data(e, _, ys) if d == e -> widened_clash_among(c, xs, ys)
             _ -> None
-        Class(k, _, xs) -> *given match
-            Class(j, _, ys) if k == j -> widened_clash_among(c, xs, ys)
-            _ -> None
+        // A collection given for an `Iterable[W]` is seen as the `Iterable` it is.
+        Class(k, _, xs) -> ancestor_type(c.classes, c.data, given, k) match
+            Some(up) -> *up match
+                Class(_, _, ys) -> widened_clash_among(c, xs, ys)
+                _ -> None
+            None -> None
         _ -> None
 
 private widened_clash_among(c: *Checker, xs: Buf[&Type], ys: Buf[&Type]) -> Option[(&Type, &Type)]

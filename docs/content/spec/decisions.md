@@ -16347,6 +16347,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   references; value types already had no join. Alternatives: a warning (the type is still wrong);
   inferring the union (inference never forms one). Review with the user: it refuses code that
   compiled.
+  - Proposed: **an overloaded method refused for this reason (`nums ++ words`) advises calling it on a
+    value with the union in its type**, not declaring the type the call yields: an overload is chosen
+    before the type expected is looked at, so the declaration would not help.
 - Settled on the user's delegation 2026-12-22 (built on branch `ch10-semantics`;
   [`?`](/spec/errors/#propagation-with-)): **a lambda whose body is written with its type,
   `p -> (expr: T)`, yields `T`**, as one whose function type is declared does, so a `?` or a
