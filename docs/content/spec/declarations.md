@@ -107,8 +107,8 @@ class Rect(w: real, h: real): Shape
 - `def` is a keyword: it names no function, type, value or parameter.
 
 **An argument of the wrong type is reported with the parameter it is given to**, under the argument:
-`area(2, "3")` against `area(width: real, height: real)` is ``expected real for `height`, the second
-argument of `area`, found string``. The place is an ordinal word from "first" to "tenth", then
+`area(2, "3")` against `area(width: real, height: real)` is `` expected `real` for `height`, the second
+argument of `area`, found `string` ``. The place is an ordinal word from "first" to "tenth", then
 "argument 11" on. An argument written with its name is named by it alone (``for `height` of
 `area` ``); a method is named with its receiver's type (`` `Point.area` ``), a constructor by its
 class (`` `Point` ``), a variant by its own name (`` `Circle` ``), and a type's `apply` called as the
@@ -1068,7 +1068,7 @@ s.map(x -> x * 10) // Vector(10, 20)
   method, nor a method with type parameters of its own, nor an export of a data type, whose trait
   impls write their methods. A member that does not fit the trait's method is one error at the
   export, naming the export, both signatures and the mismatch: "`t.size` (`Text.size -> string`),
-  exported as `size`, implements `Sized.size -> int` but yields string, not int"; a member that
+  exported as `size`, implements `Sized.size -> int` but yields `string`, not `int`"; a member that
   does not take the method's parameters, or is a field where the method takes some, is told the
   same way, and a generic member is judged by what it yields at the method's arguments.
 - **`private export` presents the members to the type's module alone**, as a private method is;
@@ -2392,7 +2392,7 @@ import avin.testing.{assertRefused}
 
 @test("an area is not a string")
 areaIsAnInt()
-  assertRefused("import shapes.area\n\nlabel() -> string = area(2, 3)\n", "yields int, not string")
+  assertRefused("import shapes.area\n\nlabel() -> string = area(2, 3)\n", "yields `int`, not `string`")
 ```
 
 | function | the test fails unless |

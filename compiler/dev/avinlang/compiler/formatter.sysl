@@ -110,6 +110,10 @@ private struct FmtLine
     /** A head line whose statement holds a comma that ends the blocks opened inside its brackets:
      * what follows the comma stands on a later line, so the statement keeps its lines. */
     keeps: bool
+    /** For a line outside brackets that goes on with the statement above it, after an operator that
+     * ended a line or starting with `and` or `then`: the line that statement starts on; 0 for any
+     * other. It is a head line, laid out by itself, that opens and closes no block. */
+    statement: usize
 
 // The file as the formatter reads it.
 private struct Fmt
@@ -315,7 +319,7 @@ private fmt_scan(doc: Source, program: Source, margin: usize, width: usize) -> R
     val n = fmt_line_count(program)
     var lines: Buf[FmtLine] = buf()
     for i in 0..n
-        lines.push(FmtLine(0, 0, "", false, 0, false, false, 0, 0, 0, 0, 0, 0, i, false, false))
+        lines.push(FmtLine(0, 0, "", false, 0, false, false, 0, 0, 0, 0, 0, 0, i, false, false, 0))
     var toks: Buf[FmtToken] = buf()
     var physical = 1usize
     // The line a token is written on: a token on the line a text block closes on is written after
@@ -397,9 +401,6 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argumen
     opened.push(0)
     var waiting: Buf[usize] = buf()
     var heads: Buf[usize] = buf()
-    // The last line that went on with the statement above it: the lines inside a bracket opened on
-    // it are measured from it, as a head's are from the head, until a later head owns the lines.
-    var continued_from = 0usize
     for l in 1..n
         if lines[l].count == 0
             if lines[l].comment != "" then waiting.push(l)
@@ -409,15 +410,18 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argumen
                 lines[c].indent = fmt_comment_indent(lay, stack, lines[c].column, lines[l].column)
         lines[l].brackets = lay.brackets
         // A line that goes on with the statement above outside brackets opens and closes no block:
-        // it keeps the depth it was written at under that statement's head line, and the statement
-        // keeps its lines.
-        val continued = head_next && offset_listed(continued_lines, toks[lines[l].first].start)
+        // it keeps the depth it was written at under that statement's head line.
+        val continued = head_next && owner > 0 && offset_listed(continued_lines, toks[lines[l].first].start)
         if continued
-            val h = lines[owner]
+            val statement = if lines[owner].statement > 0 then lines[owner].statement else owner
+            val h = lines[statement]
             lines[l].indent = h.indent + (if lines[l].column > h.column then lines[l].column - h.column else 0)
             lines[l].level = h.level
-            lines[owner].keeps = true
-            continued_from = l
+            lines[l].head = true
+            lines[l].continues = true
+            lines[l].statement = statement
+            owner = l
+            heads.push(l)
             for c in waiting
                 lines[c].indent = lines[l].indent
         elif head_next
@@ -468,7 +472,7 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argumen
             owner = l
             heads.push(l)
         else
-            val h = lines[if continued_from > owner then continued_from else owner]
+            val h = lines[owner]
             val inner = if lines[l].brackets > lines[l].closers then lines[l].brackets - lines[l].closers else 0
             val rel = if inner > h.brackets then inner - h.brackets else 0
             lines[l].indent = h.indent + FormatCallIndent * rel
@@ -501,7 +505,9 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argumen
         // A continuation line that closes every bracket opened since its head line began, as the
         // last line of a parenthesised `if` test spanning lines does, hands a block that follows back
         // to that head: the block stands a step under the head, not under the continuation line.
-        if !lines[l].head && lay.brackets <= lines[owner].brackets then prev_indent = lines[owner].indent
+        // So does a line that goes on with a statement outside brackets.
+        if (!lines[l].head || lines[owner].statement > 0) && lay.brackets <= lines[owner].brackets
+            prev_indent = lines[if lines[owner].statement > 0 then lines[owner].statement else owner].indent
         head_next = lay.significant()
     for c in waiting
         lines[c].indent = fmt_comment_indent(lay, stack, lines[c].column, 0)
@@ -976,10 +982,11 @@ private fmt_render_test(f: Fmt, a: usize, t: usize, b: usize, indent: usize, out
     out[out.len() - 1] = out[out.len() - 1] + ")"
 
 // Where the value of a `val`, `var` or `return` line starts, when the line may go on in
-// continuation lines: no block follows it.
+// continuation lines: no block follows it, and no line goes on with it already.
 private fmt_value_start(f: Fmt, l: usize) -> usize
     val ln = f.lines[l]
     if ln.next_level > ln.level then return 0
+    if ln.end < f.toks.len() && f.lines[f.toks[ln.end].line].statement > 0 then return 0
     var k = ln.first
     while k < ln.end && (f.toks[k].text == "private" || f.toks[k].text == "lazy")
         k += 1

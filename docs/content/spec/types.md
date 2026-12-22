@@ -812,7 +812,7 @@ asking for one names both; nor does `*` repeat it, and the error names `repeat`:
 ```text
 word.length    // `string` has no member `length`; a string counts its characters with `charCount` and its bytes with `byteLength`
 word.toUpperCase  // `string` has no member `toUpperCase`; a string maps its case with `toUpper` and `toLower`, as a `char` does
-"-" * 3        // `*` needs two values of one type, not string and int; a string is repeated by `repeat`, as in `text.repeat(n)`
+"-" * 3        // `*` needs two values of one type, not `string` and `int`; a string is repeated by `repeat`, as in `text.repeat(n)`
 ```
 
 ### Strings from bytes

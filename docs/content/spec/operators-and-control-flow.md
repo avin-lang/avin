@@ -989,17 +989,17 @@ function type in a type pattern is written in parentheses, because an arm's `->`
 A `match` that does not cover every value names what it leaves out, written as patterns that can
 be pasted in as arms. On a type made of cases (the variants of a data type, `true` and `false`, the
 members of a union) it names each case it leaves out, in declaration order: a variant no arm matches
-with its fields as wildcards (`` this `match` does not cover every Shape value: missing
+with its fields as wildcards (`` this `match` does not cover every `Shape` value: missing
 `Rect(_, _)`; add an arm for it, or `_` for the rest ``), a field-less one by its name, and one some
 arm matches only in part as a value of it left out (`` this `match` does not cover every
-Option[Expr] value: missing `Some(Mul(_, _))` and `None`; add an arm for each, or `_` for the rest
+`Option[Expr]` value: missing `Some(Mul(_, _))` and `None`; add an arm for each, or `_` for the rest
 ``). Past four cases it names the first three and counts the rest
 (`` missing `Mon`, `Tue`, `Wed` and 2 more ``). On any other type (a number, a character, a string,
-a sequence, a tuple) it names one value: `` this `match` does not cover every int value, such as
+a sequence, a tuple) it names one value: `` this `match` does not cover every `int` value, such as
 `-1`; add an arm for it, or `_` for the rest ``. A value is named only
 where no arm can match it whatever its extractors answer; where only extractors stand between the
 arms and every value, the message says so instead:
-`` this `match` does not cover every int value, since an extractor may answer that it does not
+`` this `match` does not cover every `int` value, since an extractor may answer that it does not
 match; add an arm for the rest, such as `_` ``.
 
 An arm no value can reach is an error: one after `_` or a binding, one after a pattern that covers

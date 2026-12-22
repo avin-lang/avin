@@ -19428,10 +19428,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Settled on the user's delegation 2026-12-22 (branch `diag-0082c`): **every diagnostic quotes a
   type's name in backticks**: "`==` cannot compare `int` with `bool`", "expected `bool`, found
   `int`", "a range counts integers, not `char`". The shared builders do it (`names_apart`, behind
-  every "expected … found …", "cannot compare … with …" and "… not …"; `type_article`), so a message
-  written through them cannot forget. WHY: some messages quoted types and some did not, and an
-  unquoted `int` or `string` reads as an English word. ALTERNATIVES: quote none (a type is code, and
-  code is quoted everywhere else in a message).
+  every "expected … found …", "cannot compare … with …" and "… not …"; `type_article`), and a
+  message that names a type itself writes it with `type_name_quoted`. A kind of value named with an
+  article ("a string is repeated by `repeat`") is English and stays unquoted.
+  WHY: some messages quoted types and some did not, and an unquoted `int` or `string` reads as an
+  English word. ALTERNATIVES: quote none (a type is code, and code is quoted everywhere else in a
+  message).
 - Settled on the user's delegation 2026-12-22 (branch `diag-0082c`): **a warning for a `val` or
   `var` with no declared type, or a function whose result is inferred, whose value is an `if` with no
   `else` whose branch yields a value of a type other than `unit`**: "this `if` has no `else`, so `s`
