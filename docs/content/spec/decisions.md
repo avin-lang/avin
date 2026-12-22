@@ -19488,6 +19488,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `add`, `prepend`, `put`, `insert` and `remove` on one keep "has no member" and get the same kind of
   note. A `Seq` may hold a `Buffer`, so nothing is said of it. WHY: "no member `update`" named a
   method the program never wrote.
+- Proposed (branch `ch9-messages`): **a line in the block of generators after `for` that is no clause gets one
+  error, and the rest of the block is passed over.** With no `yield` after the block it was meant as the
+  body: "the body of a `for` needs `yield` or `do` before it". With one, it was meant as a clause, and
+  the error says what a clause is. WHY: the line was read as a pattern, so the first error was about
+  `n + k` patterns.
 
 ## Open
 
