@@ -275,7 +275,8 @@ the trait itself declares. It does not convert to `Display` or `Debug` as a valu
 trait holds only objects whose types implement it. It renders through its own type's implementation, so a `Seq[int]` holding
 a vector prints `[1, 2, 3]`, as the vector would, and a `Vector[Seq[int]]` prints
 `[[1, 2, 3], [4]]`. A type with no `Display` (or no `Debug`) of its own renders as its name, `Cat` or
-`Box[int]`, and a function value as `<function>`, in the field the spec describes. The rule is for
+`Box[int]`, a function value as `<function>` and an iterator of the standard library's as the
+`Iterator` it is, `Iterator[int]`, in the field the spec describes. The rule is for
 values whose type is decided at run time only: a value whose static type is a class or a data type
 still needs that type's own `Display` to be interpolated, and a type parameter its bound's (`print`
 and `println` take their arguments as `Any`, so they show such a value by its name). No impl gives a trait a

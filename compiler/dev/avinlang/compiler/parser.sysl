@@ -1047,18 +1047,32 @@ private skip_bracketed(p: *Parser) -> Span
         inner = start.to(p.toks.here())
         p.toks.advance()
 
+// Reports brackets after a value `left` whose contents `inner` are no type, as `why` says: they were
+// most likely meant to index.
+private index_refused(left: &Expr, p: *Parser, at: Span, why: string, inner: Span) -> &Expr
+    val shown = left.kind match
+        Name(n) -> n
+        _ -> "xs"
+    p.report.add(error(at, s"brackets after a value hold type arguments, and $why; a sequence is indexed by calling it, as in `$shown(${from_utf8_unchecked(p.src.text(inner))})`"))
+    Expr(left.span.to(p.ended()), Invalid)
+
+// Whether an operator or a call stands where a type argument has ended.
+private value_goes_on(p: *Parser) -> bool
+    val t = p.toks.peek_at(0) match
+        Some(t) -> t
+        None -> return false
+    val word = p.spelling(t)
+    word == "(" || word == "rem" || word == "mod" || word == ".." || word == "..<" || is_operator_spelling(word) && word != "->" && word != "=>" && word != "="
+
 private type_application(left: &Expr, p: *Parser) -> &Expr
     var args: Buf[&TypeExpr] = buf()
+    val opened = p.toks.mark()
     if !p.at("]") && !p.at("(") && !p.at("[") && !p.at("_") && !p.at_kind(Word)
         // Brackets after a value hold type arguments; what stands here begins no type, so the
         // brackets were most likely meant to index, which a sequence does by being called.
         val at = p.toks.here()
-        val shown = left.kind match
-            Name(n) -> n
-            _ -> "xs"
         val inner = skip_bracketed(p)
-        p.report.add(error(at, s"brackets after a value hold type arguments, and a type cannot begin here; a sequence is indexed by calling it, as in `$shown(${from_utf8_unchecked(p.src.text(inner))})`"))
-        return Expr(left.span.to(p.ended()), Invalid)
+        return index_refused(left, p, at, "a type cannot begin here", inner)
     if p.at("]") then p.report.add(error(p.toks.here(), "expected at least one type argument"))
     else
         loop
@@ -1069,6 +1083,12 @@ private type_application(left: &Expr, p: *Parser) -> &Expr
                 args.push(TypeExpr(hole, Hole))
             else args.push(parse_type(p))
             if !p.accept(",") || p.at("]") then break
+        // An operator or a call after what was read as a type, `xs[i + 1]`, makes it an expression.
+        if args.len() == 1 && value_goes_on(p)
+            val at = p.toks.here()
+            p.toks.reset(opened)
+            val inner = skip_bracketed(p)
+            return index_refused(left, p, at, s"`${from_utf8_unchecked(p.src.text(inner))}` is no type", inner)
     // Without its `]` the application ends at its last argument, so the token the bracket was
     // expected at stays outside it, as the next expression's part.
     val end = if p.at("]") then p.toks.here() else if args.len() > 0 then args[args.len() - 1].span else left.span
