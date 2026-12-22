@@ -23,7 +23,12 @@ data Result[+T, +E]
 `[T: Bound]` requires `T` to conform to `Bound`, which may be a trait or a class; `[T: A & B]` requires
 both, and `[T: A & B & C]` all three. A bound declared on a type applies everywhere that type's parameters appear. An unbounded `T`
 may be stored, passed and returned; using an operator, a method or a field on it needs the bound that
-provides it. Errors are reported at the generic definition, not at an instantiation.
+provides it, except for what every type has: `==` and `!=`, `equals` and `hash()` (so it meets an
+`Eq` or `Hash` bound, and is a set's element or a map's key), `print` and `println`, which show any
+value, conversion to `Any`, and `is` and type patterns. It is not `Display` or `Debug` without the
+bound (no interpolation, `toString()` or `%?`), and `===` needs a class type. Errors are reported at
+the generic definition, not at an instantiation, and a definition is told of each missing bound once,
+at its first use: `a <= b <= c` on an unbounded `T` is one error.
 
 ```text
 trait Ordered
@@ -58,7 +63,8 @@ class SortedPair[T: Ordered](first: T, second: T)
   argument, the expected type, an invariant position or a type written in a declaration that makes
   it the subclass is an error naming the superclass to give, and so is a type parameter bounded by
   an open class, which may be a subclass. A trait taking `Self` only as a parameter or as the
-  receiver, as `Ord` and `Display` do, holds of the subclass itself. A bound's type arguments are inferred from the argument, as `A` in
+  receiver, as `Display` does, holds of the subclass itself; `Ord` reads `Self` out of its `max`,
+  `min` and `clamp`, so a subclass meets it as the class that conforms. A bound's type arguments are inferred from the argument, as `A` in
   `drain[S: Source[A], A](s: S)` is from the source passed.
 - **A bound is a trait or a class**, and may name the declaration's other parameters. A trait whose
   methods mention `Self` is named only here, and in an impl's header. A function's or a method's own

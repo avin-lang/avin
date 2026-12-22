@@ -1300,10 +1300,15 @@ private method_table(l: *Lowering, t: &Type) -> Buf[Option[usize]]
 // of `m`, or, for an option kept as a pointer, whose table only the object it stands for carries, one
 // that takes that object where the trait's method takes `Self` and calls `m` with the pointer. A
 // trait's default body takes the object itself.
-private table_entry(l: *Lowering, t: &Type, m: usize, type_args: Buf[&Type], position: usize) -> usize
+private table_entry(l: *Lowering, t: &Type, m: usize, given_args: Buf[&Type], position: usize) -> usize
+    // A built-in value's copy of a trait's default body is compiled for its type, and a boxed value's
+    // table reaches it through an entry that takes the value out of its box.
+    var type_args = given_args
+    val own_copy = builtin_default(l, l.program.symbols[m], t) && type_args.len() == l.program.symbols[m].type_params.len()
+    if own_copy then type_args = with_static_self(l, l.program.symbols[m], t, type_args)
     // A constructor trait's default body is compiled for the constructor `t` is an application of.
     val code = instance(l, m, with_constructor(l, m, t, type_args))
-    if is_trait_method(l, l.program.symbols[m]) then return code
+    if is_trait_method(l, l.program.symbols[m]) && !own_copy then return code
     if !pointer_option(l, t) && !value_boxed(l, t) then return code
     val key = s"adapter ${instance_key(m, type_args, false)}"
     if l.instance_index.get(key) is Some(index) then return index
@@ -3521,6 +3526,11 @@ private direct_call_keeping(l: *Lowering, e: &TExpr, function: usize, args: Buf[
     if static_default(l, callee) && args.len() > 0
         val operands = call_operands(l, callee, args, false, kept)?
         return call_resolved(l, e, function, callee, args, operands, with_static_self(l, callee, args[0].ty, type_args))
+    // A trait's default body called on a built-in value is compiled for the value's type, its `Self`
+    // that type and `self` the value itself, with no box.
+    if args.len() > 0 && builtin_default(l, callee, args[0].ty) && type_args.len() == callee.type_params.len()
+        val operands = call_operands(l, callee, args, false, kept)?
+        return call_resolved(l, e, function, callee, args, operands, with_static_self(l, callee, args[0].ty, type_args))
     // A trait's default body called on a value of a type with a covariant or contravariant parameter
     // is compiled for the instance the value is seen as, which its `Self` then is: the methods it
     // calls on `Self` are that instance's. Through the object's method table they would be its own
@@ -3611,6 +3621,19 @@ private static_default(l: *Lowering, symbol: FunctionSymbol) -> bool
     symbol.owner_class match
         Some(k) -> l.program.classes[k].decl.modifier == "trait" && !l.program.classes[k].constructor_trait
         None -> false
+
+/** Whether `symbol` is a trait's default body for values, called on a value of type `receiver`, a
+ * built-in type, a tuple or a function: a type no object of which holds a method table of its own
+ * conformances' defaults, so each takes its own copy of the body. */
+private builtin_default(l: *Lowering, symbol: FunctionSymbol, receiver: &Type) -> bool
+    if symbol.static_member || is_abstract_method(symbol) || !is_trait_method(l, symbol) then return false
+    builtin_value_type(concrete(l, receiver))
+
+/** Whether values of `t` take a copy of a trait's default bodies for their type. */
+private builtin_value_type(t: &Type) -> bool = *t match
+    Tuple(_) -> true
+    Function(_, _, _) -> true
+    _ -> is_builtin(t)
 
 /** The type arguments of an instance of static default `symbol` for the type `receiver`: the
  * method's own, then the type, which `Self` stands for in it. */
@@ -4070,8 +4093,9 @@ private set_self(l: *Lowering, function: usize)
         Some(k) -> k
         None -> return
     // A static member's default body is given the type taking it the same way, and so is a default
-    // body compiled for the instance its receiver is seen as (`variant_view`).
-    val own_self = l.program.classes[k].decl.modifier == "trait" && !symbol.lambda && !symbol.static_member && !is_abstract_method(symbol) && takes_self(l, k)
+    // body compiled for the instance its receiver is seen as (`variant_view`), or for a built-in type
+    // (`builtin_default`): each is given one more type argument than the method has.
+    val own_self = l.program.classes[k].decl.modifier == "trait" && !symbol.lambda && !symbol.static_member && !is_abstract_method(symbol)
     if !(l.program.classes[k].constructor_trait || static_default(l, symbol) || own_self) || l.subst.len() <= symbol.type_params.len() then return
     l.self_owner = self_owner(k)
     var args: Buf[&Type] = buf()
@@ -4107,7 +4131,21 @@ private machine(l: *Lowering, t: &Type) -> Option[MirType] = mir_type(concrete(l
  * with no machine value, or a static member's receiver, which is a type. */
 private param_machine(l: *Lowering, symbol: FunctionSymbol, i: usize) -> Option[MirType]
     if symbol.static_member && i == 0 then return None
+    if i == 0
+        if boxed_self(l, symbol) is Some(t) then return machine(l, t)
     machine(l, symbol.params[i])
+
+/** In a built-in value's copy of a trait's default body (see `builtin_default`), the value's type
+ * where a value of it is kept in a box as a trait's value: the copy takes the value itself, as a call
+ * on the value and the boxed value's table entry pass it, and boxes it once as `self`, whose type in
+ * the body is the trait where the trait does not mention `Self`. */
+private boxed_self(l: *Lowering, symbol: FunctionSymbol) -> Option[&Type]
+    if l.self_owner == 0 || l.self_args.len() == 0 || symbol.root is Some(_) || symbol.lambda || symbol.params.len() == 0 then return None
+    if symbol.static_member || is_abstract_method(symbol) || !is_trait_method(l, symbol) then return None
+    // In a trait mentioning `Self`, `self` is a `Self`, which is the value's own type here already.
+    if !(*concrete(l, symbol.params[0]) is Class(_, _, _)) then return None
+    val t = concrete(l, l.self_args[0])
+    if builtin_value_type(t) && value_boxed(l, t) then Some(t) else None
 
 // A local function takes its declared parameters, then the address of each local it captures,
 // then the value of each top-level parameter it captures.
@@ -4117,7 +4155,8 @@ private signature_of(l: *Lowering, f: TFunction) -> MirSignature
     var params: Buf[MirType] = buf()
     for i in 0..<symbol.params.len()
         if param_machine(l, symbol, i) is Some(_)
-            params.push(signature_machine(l, symbol.params[i]).unwrap())
+            val written = if i == 0 then boxed_self(l, symbol).unwrap_or(symbol.params[i]) else symbol.params[i]
+            params.push(signature_machine(l, written).unwrap())
     for x in symbol.captured_locals
         if machine(l, f.locals[x].ty) is Some(_) then params.push(MPtr)
     if symbol.root is Some(root)
@@ -4253,6 +4292,14 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
         None ->
             for i in 0..<symbol.params.len()
                 l.param_values.push(if param_machine(l, symbol, i) is Some(t) then Some(fresh(l, t)) else None)
+            // A built-in value's copy of a default body keeps `self` boxed in a slot, which the body
+            // reads where it reads the parameter.
+            if boxed_self(l, symbol) is Some(t)
+                val slot = machine_slot(l, MRef)
+                store(l, slot, box_value(l, t, l.param_values[0] match
+                    Some(v) -> Some(Value(v))
+                    None -> None))
+                l.param_slots.push(slot)
         Some(root) ->
             for i in 0..<symbol.params.len()
                 val value = if machine(l, symbol.params[i]) is Some(t) then Some(Value(fresh(l, t))) else None
@@ -4274,7 +4321,7 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
             // so it neither loops on itself nor returns a call's value as the call makes it.
             val guaranteed = f.contract.ensures.len() > 0
             take_caller_site(l, f.contract)
-            if !guaranteed && loops_on_itself(l, symbol, body) then start_loop(l, symbol)
+            if !guaranteed && boxed_self(l, symbol) is None && loops_on_itself(l, symbol, body) then start_loop(l, symbol)
             if l.locating then declare_variables(l, symbol, f.symbol, f.locals)
             enter_contract(l, f.contract)
             l.tail_calls = !guaranteed && !is_class_constructor(l.program, f.symbol)

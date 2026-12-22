@@ -960,6 +960,9 @@ struct Checker
     /** The plain literals warned of as missing their `s`, by `"<unit>:<offset>"`, so a literal
      * checked more than once is warned of once. */
     stray_warned: Map[string, bool] = map()
+    /** The bounds reported missing on a type parameter, by `"<definition> <owner> <index> <trait>"`, so
+     * a definition hears of each missing bound once, at its first use. */
+    bound_reported: Map[string, bool] = map()
     /** Each function's checked contract, by symbol, for the functions that have one. */
     contracts: Map[usize, TContract] = map()
     /** What contract expression is being checked: `ContractNone`, a `require` clause, an `ensure`
@@ -6003,7 +6006,7 @@ private receiver_method(c: *Checker, t: &Type, name: string) -> Option[usize]
         _ ->
             for m in c.builtin_methods
                 if c.symbols[m].decl.name == name && builtin_covers(c.symbols[m].receiver.unwrap(), t) && method_holds(c, m, t) then return Some(m)
-            val defaults = opaque_defaults(c, t, name)
+            val defaults = builtin_defaults(c, t, name)
             if defaults.len() > 0 then Some(defaults[0]) else None
 
 /** Whether built-in method `m` is one a value of type `t` has: for a method of an impl for a tuple
@@ -6045,15 +6048,15 @@ receiver_methods(c: *Checker, t: &Type, name: string) -> Buf[usize]
             // The name first: it is the cheap test, and most built-in methods fail it.
             for m in c.builtin_methods
                 if c.symbols[m].decl.name == name && builtin_covers(c.symbols[m].receiver.unwrap(), t) && method_holds(c, m, t) then out.push(m)
-            for m in opaque_defaults(c, t, name)
+            for m in builtin_defaults(c, t, name)
                 if !contains_id(out, m) then out.push(m)
     out
 
-/** The default bodies of the traits opaque type `t` conforms to, named `name`, that its impls take
- * rather than implement. */
-private opaque_defaults(c: *Checker, t: &Type, name: string) -> Buf[usize]
+/** The default bodies of the traits built-in or opaque type `t` (a tuple and a function type
+ * included) conforms to, named `name`, that its impls take rather than implement. */
+private builtin_defaults(c: *Checker, t: &Type, name: string) -> Buf[usize]
     var out: Buf[usize] = buf()
-    if !(*t is Opaque(_, _, _, _)) then return out
+    if !(is_builtin_or_opaque(t) || *t is Tuple(_) || *t is Function(_, _, _)) then return out
     // A distinct type has the members of the traits it keeps from its base as the traits declare
     // them, so a member answering `Self` answers the distinct type; its table holds the base's.
     if distinct_base(c, t) is Some(base)
@@ -6062,11 +6065,14 @@ private opaque_defaults(c: *Checker, t: &Type, name: string) -> Buf[usize]
             if !contains_id(inherited, k) then continue
             for m in c.classes[k].methods
                 if c.symbols[m].decl.name == name && !contains_id(out, m) then out.push(m)
+    // The table is kept by the type's first impl, whose bounds need not be the ones that let `t`
+    // conform to the default's trait; the default is `t`'s where `t` conforms to that trait.
     for b in c.builtins
         if !builtin_covers(b.ty, t) then continue
         for entry in b.table
             if entry is Some(m)
-                if c.symbols[m].decl.name == name && c.symbols[m].owner_class is Some(_) && !contains_id(out, m) then out.push(m)
+                if c.symbols[m].decl.name == name && c.symbols[m].owner_class is Some(k) && !contains_id(out, m)
+                    if *t is Opaque(_, _, _, _) || trait_view(c, t, k) is Some(_) then out.push(m)
     out
 
 /** `t` as an instance of trait `k`, where it conforms to it at its type arguments; a type parameter
@@ -7245,10 +7251,9 @@ private place_traits(c: *Checker)
         build_instance_table(c, n, instance_conformed[n])
 
 // A built-in type's method table, kept by the first of its conformances: at each position of a
-// trait it conforms to, the method of the type's impl that implements it. A built-in value is no
-// object, so it cannot take a trait's default body, which is shared by objects of every conforming
-// type; its impl implements every method of the trait. A static member's default belongs to no
-// value, so the table holds it where the impl gives none.
+// trait it conforms to, the method of the type's impl that implements it, or the trait's default
+// body where the impl gives none: lowering compiles a copy of the default for the type, with `self`
+// the value. A static member's default belongs to no value, and is the type's the same way.
 private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
     if conformed.len() == 0 then return
     val ty = c.builtins[b].ty
@@ -7306,8 +7311,9 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
                 table[c.classes[t].base + j] = Some(methods[j])
                 continue
             if several && own is None then continue
-            // An opaque type takes the trait's default bodies, which run on its value boxed.
-            if own is None && *ty is Opaque(_, _, _, _) && !is_abstract_method(c.symbols[methods[j]]) && !is_trait_field(c, methods[j])
+            // An opaque type takes the trait's default bodies, which run on its value boxed; every other
+            // built-in type takes them too, each compiled for the type with `self` the value.
+            if own is None && !is_abstract_method(c.symbols[methods[j]]) && !is_trait_field(c, methods[j])
                 table[c.classes[t].base + j] = Some(methods[j])
                 continue
             own match
@@ -7342,7 +7348,7 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
                     var through = ""
                     if exact is None && requiring is Some(_)
                         if *c.builtins[at].trait_type is Class(k, _, _) then through = s", which `${c.classes[k].name}` requires"
-                    val what = if is_trait_field(c, methods[j]) then s"`val $name`$through, which a built-in type has no field to supply" else s"`$name`$through; a built-in type takes no default bodies, so its impl implements every method of the trait"
+                    val what = if is_trait_field(c, methods[j]) then s"`val $name`$through, which a built-in type has no field to supply" else s"`$name`$through; it has no default body, so the impl implements it"
                     c.note(c.builtins[at].unit, c.builtins[at].span, s"`$name_of` does not implement ${c.classes[t].name}'s $what")
     c.builtins[b].table = table
 
@@ -19555,6 +19561,12 @@ private overloaded_method_value(c: *Checker, at: Span, receiver: &TExpr, name: s
     val params = wanted match
         Some(ps) -> ps
         None ->
+            // One method declared without a parameter list is named to be called, beside overloads
+            // taking arguments: a sequence's `max` beside `Ord`'s `max(other)`.
+            var called: Buf[usize] = buf()
+            for m in ms
+                if is_parameterless(c, m) then called.push(m)
+            if called.len() == 1 then return method_value(c, at, receiver, called[0], explicit, expected)
             // With an overload of no parameters among them, the likelier slip is a call missing its
             // parentheses, so the error names the call.
             for m in ms
@@ -19642,6 +19654,18 @@ bound_methods(c: *Checker, t: &Type, name: string) -> Buf[usize]
                 if same_params_seen(c, t, found[i], m) then hidden = true
             if !hidden then found.push(m)
     found
+
+/** The traits the code being checked sees that declare a method `name` for values, at most three,
+ * in the order they are declared. */
+private traits_declaring(c: *Checker, name: string) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    for k in 0..<c.classes.len()
+        if !is_trait(c, k) || out.len() == 3 then continue
+        for m in c.classes[k].methods
+            if c.symbols[m].decl.name == name && !c.symbols[m].static_member && method_visible(c, m)
+                out.push(k)
+                break
+    out
 
 /** The methods named `name` that an impl of no trait adds to every integer width, which the code
  * being checked may call. */
@@ -20246,8 +20270,24 @@ private bound_class_field(c: *Checker, ty: &Type, name: string) -> Option[&Type]
 // Reports that type parameter `ty` has no member `name`: only its bounds give it any.
 private no_bound_member(c: *Checker, at: Span, ty: &Type, name: string)
     val t = type_name(ty)
-    // A method every integer width has is the parameter's only where `Integer` bounds it.
-    val integer_note = if family_methods_named(c, name).len() > 0 then s"; `$name` is a method of every integer width, which a type parameter has where it is bounded by `Integer`, as in `[$t: Integer]`" else ""
+    // Each definition hears of a member missing from a parameter once, at its first use.
+    if *ty is TypeVar(owner, index, _)
+        if c.muted == 0 && c.derived_context is None
+            val key = s"${c.current} $owner $index .$name"
+            if c.bound_reported.get(key) is Some(_) then return
+            c.bound_reported.put(key, true)
+    // The hint names the traits that declare the method, which a bound gives the parameter; a method
+    // every integer width has, and no trait declares, is the parameter's only where `Integer` bounds it.
+    val declaring = traits_declaring(c, name)
+    var integer_note = ""
+    if declaring.len() > 0
+        var names: Buf[string] = buf()
+        for k in declaring
+            names.push(s"`${c.classes[k].name}`")
+        val which = if declaring.len() == 1 then "it" else "one of them"
+        integer_note = s"; `$name` is a method of ${spoken_list(names)}, which a type parameter has where it is bounded by $which, as in `[$t: ${c.classes[declaring[0]].name}]`"
+    elif family_methods_named(c, name).len() > 0
+        integer_note = s"; `$name` is a method of every integer width, which a type parameter has where it is bounded by `Integer`, as in `[$t: Integer]`"
     if bounds_of(c, ty).len() == 0
         if integer_note != "" then c.note(unit_of(c), at, s"`$t` has no bound, so it has no member `$name`$integer_note")
         else c.note(unit_of(c), at, s"`$t` has no bound, so it has no member `$name`; a bound, as in `[$t: Trait]`, gives it the methods of the trait")
@@ -24845,7 +24885,12 @@ private operator_conforms(c: *Checker, at: Span, spelling: string, t: &Type, tra
     // Every type has `==` and a hash, so a type parameter and a trait's `Self` have them without a bound.
     if *t is TypeVar(_, _, _)
         if trait_name == "Eq" || trait_name == "Hash" then return true
-    if *t is TypeVar(_, _, name)
+    if *t is TypeVar(owner, index, name)
+        // Each definition hears of a missing bound once, at its first use: `a <= b <= c` is one error.
+        if c.muted == 0 && c.derived_context is None
+            val key = s"${c.current} $owner $index $trait_name"
+            if c.bound_reported.get(key) is Some(_) then return false
+            c.bound_reported.put(key, true)
         c.note(unit_of(c), at, s"`$spelling` on `$name` needs a bound that is `$trait_name` or requires it, as in `[$name: $trait_name]`")
     else c.note(unit_of(c), at, s"`$spelling` needs ${type_name(t)} to implement `$trait_name`")
     false
@@ -26711,16 +26756,20 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
     // A `static lazy val` of the impl is a value, which the call applies.
     if explicit is None && type_value_named(c, name) is Some(_) then return value_call(c, at, callee, args)
     class_member(c, name) match
+        // A method hides a function of its name, except in a call no method of the name can take
+        // and a function of it can, by the number of arguments written: inside an `Ord` type,
+        // `max(a, b)` is the free function, beside the method `max(other)`.
         Some(MethodOf(m)) ->
-            if c.super_args
-                c.note(unit, named.span, s"`$name` is a method, which a superclass's arguments cannot call: they run before the object is initialized")
-                for a in args
-                    check_ignored(c, a.value)
-                return TExpr(at, ErrorType, UnitConst)
-            val receiver = self_ref(c, named.span)
             var ms = bare_methods(c, name)
             if ms.len() == 0 then ms.push(m)
-            return call_method(c, at, named.span, receiver, name, ms, args, explicit, expected, false)
+            if self_method_called(c, name, ms, args)
+                if c.super_args
+                    c.note(unit, named.span, s"`$name` is a method, which a superclass's arguments cannot call: they run before the object is initialized")
+                    for a in args
+                        check_ignored(c, a.value)
+                    return TExpr(at, ErrorType, UnitConst)
+                val receiver = self_ref(c, named.span)
+                return call_method(c, at, named.span, receiver, name, ms, args, explicit, expected, false)
         // `name(args)` is `self.name(args)`: where the type has a method of the name as well as a
         // field, which a trait's method may, the call is the method's.
         Some(FieldOf(_)) ->
@@ -29137,6 +29186,34 @@ private takes_no_argument(c: *Checker, ms: Buf[usize]) -> bool
             if i >= s.defaults.len() || s.defaults[i] is None then required += 1
         if required == 0 then return true
     false
+
+/** Whether a bare call `name(args)` inside a type's code calls `self`'s methods `ms`: unless none of
+ * them takes that many arguments and a function `name` the code sees does. */
+private self_method_called(c: *Checker, name: string, ms: Buf[usize], args: Buf[Argument]) -> bool
+    for m in ms
+        if takes_count(c.symbols[m], args.len()) then return true
+    for f in lookup_functions(c, name)
+        if c.symbols[f].owner_class is None && c.symbols[f].receiver is None && takes_count(c.symbols[f], args.len()) then return false
+    true
+
+/** Whether function or method `s` can be called with `n` written arguments, a method's receiver
+ * aside: no fewer than its parameters without a default, and no more than it has unless one is
+ * repeated. A `using` section is filled from the givens. */
+private takes_count(s: FunctionSymbol, n: usize) -> bool
+    val first = if s.owner_class is Some(_) || s.receiver is Some(_) then 1usize else 0usize
+    var required = 0usize
+    var most = 0usize
+    var unlimited = false
+    for i in first..<s.params.len()
+        if i - first < s.decl.params.len()
+            val p = s.decl.params[i - first]
+            if p.contextual then continue
+            if p.variadic
+                unlimited = true
+                continue
+        most += 1
+        if i >= s.defaults.len() || s.defaults[i] is None then required += 1
+    required <= n && (unlimited || n <= most)
 
 /** Whether parameter `i` of method `s` (its receiver at 0) is one a call writes an argument for unless
  * it has a default: neither its repeated parameter nor in its `using` section. */
