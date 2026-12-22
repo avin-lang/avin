@@ -1,0 +1,64 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.buf
+
+const ChangePrelude: string = "import avin.collections.mutable\n\nclass Shelf()\n\nmain()\n  var xs = [1, 2]\n  var counts = {\"a\": 1}\n  val r = 1..3\n  val l = List(1)\n  val z = LazyList(1, 2)\n  val o = OrderedMap[string, int]()\n  val s = Set(1)\n  val w = \"abc\"\n  val q: Seq[int] = xs\n  "
+
+// Asserts that `line`, after the prelude, gives one error, `message`, with the note `note`, or with no
+// note about immutability where `note` is "".
+private change_refused(line: string, message: string, note: string)
+    val report = check_for(repository_toolchain(), single_file(source_of("test.avin", ChangePrelude + line + "\n")), true, buf(), "")
+    val said = unwrapped(report.render())
+    assert(said.starts_with("error: " + message + "\n"), said)
+    assert(said.split("error: ").len == 2, said)
+    if note == "" then assert(!said.contains("= note: a"), said) else assert(said.contains("= note: " + note + "\n"), said)
+
+@test("an element assigned in an immutable collection is refused as that assignment, with the method that makes a changed copy and the collection that changes in place")
+immutable_element_assigned()
+    val vector = "a `Vector[int]` is immutable, so its elements cannot be assigned"
+    val updated = "`xs.updated(i, v)` makes a copy with `v` at `i`; an `Array` or a `Buffer` is changed in place"
+    change_refused("xs(0) = 5", vector, updated)
+    change_refused("xs(0) += 5", vector, updated)
+    change_refused("xs(0)++", vector, updated)
+    val map = "a `Map[string, int]` is immutable, so its entries cannot be assigned"
+    val entry = "`counts.updated(k, v)` makes a copy with `v` at `k`; a `mutable.Map` is changed in place"
+    change_refused("counts(\"a\") = 1", map, entry)
+    change_refused("counts(\"a\") += 1", map, entry)
+    change_refused("o(\"a\") = 4", "an `OrderedMap[string, int]` is immutable, so its entries cannot be assigned", "`o.updated(k, v)` makes a copy with `v` at `k`; a `mutable.Map` is changed in place")
+    change_refused("r(0) = 1", "a `Range` is immutable, so its elements cannot be assigned", "`r.updated(i, v)` makes a copy with `v` at `i`; an `Array` or a `Buffer` is changed in place")
+    change_refused("l(0) = 1", "a `List[int]` is immutable, so its elements cannot be assigned", "`l.updated(i, v)` makes a copy with `v` at `i`; an `Array` or a `Buffer` is changed in place")
+    // A receiver with no name of its own is `xs` in the note, and a lazy list has no `updated`.
+    change_refused("List(1)(0) = 1", "a `List[int]` is immutable, so its elements cannot be assigned", updated)
+    change_refused("z(0) = 4", "a `LazyList[int]` is immutable, so its elements cannot be assigned", "an `Array` or a `Buffer` is changed in place")
+    change_refused("s(0) = true", "a `Set[int]` is immutable, so its elements cannot be assigned", "`s.incl(x)` and `s.excl(x)` make a copy with `x` and without it; a `mutable.Set` is changed in place")
+    change_refused("w(0) = 'c'", "a `string` is immutable, so its characters cannot be assigned", "")
+
+@test("a method that grows or shrinks a mutable collection, called on an immutable one, is noted with the method that makes a changed copy")
+immutable_method_called()
+    val grown = "a `Vector[int]` is immutable: `xs :+ x` makes a copy with `x` at its end; a `Buffer` grows in place, by `append`"
+    change_refused("xs.append(3)", "`Vector` has no member `append`", grown)
+    change_refused("xs.push(3)", "`Vector` has no member `push`", grown)
+    change_refused("xs.add(3)", "`Vector` has no member `add`", grown)
+    change_refused("xs append 3", "`Vector[int]` has no method `append` to call infix", grown)
+    change_refused("xs.prepend(3)", "`Vector` has no member `prepend`", "a `Vector[int]` is immutable: `x +: xs` makes a copy with `x` at its front; a `Buffer` grows in place, by `prepend`")
+    change_refused("l.append(3)", "`List[int]` has no member `append`", "a `List[int]` is immutable: `l :+ x` makes a copy with `x` at its end; a `Buffer` grows in place, by `append`")
+    change_refused("counts.put(\"b\", 2)", "`Map` has no member `put`", "a `Map[string, int]` is immutable: `counts.updated(k, v)` makes a copy with `v` at `k`; a `mutable.Map` is changed in place")
+    change_refused("counts.remove(\"a\")", "`Map` has no member `remove`", "a `Map[string, int]` is immutable: `counts.removed(k)` makes a copy without `k`; a `mutable.Map` is changed in place")
+    change_refused("s.add(2)", "`Set` has no member `add`", "a `Set[int]` is immutable: `s.incl(x)` makes a copy with `x` in it; a `mutable.Set` is changed in place")
+    change_refused("s.remove(1)", "`Set` has no member `remove`", "a `Set[int]` is immutable: `s.excl(x)` makes a copy without `x`; a `mutable.Set` is changed in place")
+
+@test("a `Seq`, which may be mutable, a program's own class and an `update` written out keep the plain message")
+immutable_change_unsaid()
+    change_refused("q.append(3)", "`Seq` has no member `append`", "")
+    change_refused("q(0) = 3", "`Seq` has no member `update`", "")
+    change_refused("Shelf().append(3)", "`Shelf` has no member `append`", "")
+    change_refused("Shelf()(0) = 3", "`Shelf` has no member `update`", "")
+    change_refused("xs.update(0, 1)", "`Vector` has no member `update`", "did you mean `updated`?")
+
+@test("a mutable collection is changed in place by each of them")
+mutable_change_accepted()
+    val text = "import avin.collections.mutable\n\nmain()\n  val b: Buffer[int] = [1]\n  b(0) = 2\n  b.append(3)\n  val m = mutable.Map[string, int]()\n  m(\"a\") = 1\n  m(\"a\") += 1\n  println(b, m)\n"
+    val report = check_for(repository_toolchain(), single_file(source_of("test.avin", text)), true, buf(), "")
+    assert(report.clean(), report.render())
