@@ -147,6 +147,9 @@ struct Parser
         // follows the block's last line with no layout token of its own.
         elif self.open_lines == 0 || !after_dedent(self) then return None
         if starts_continuation(self, skipped) then Some(skipped) else None
+
+    /** Whether the token `offset` places ahead, the first of its line, continues the line above. */
+    continuation_at(self, offset: usize) -> bool = starts_continuation(self, offset)
 end Parser
 
 impl TokenStream for Parser
@@ -540,7 +543,33 @@ plain_literal_value(text: string) -> Option[string]
         Ok(v) -> if s.at_end() then Some(v) else None
         Err(_) -> None
 
+// Whether `t`, the token where an operand is due, is a line break after a binary operator that ends
+// its line. The lexer joins the next line to such a line where that line is indented deeper than the
+// statement, so a line break here means the operand never came: the next line is at the statement's
+// depth or shallower, or there is none.
+private layout_after_operator(p: *Parser, t: Spanned[Token]) -> bool
+    if !(t.value == Newline || t.value == Indent || t.value == Dedent) || p.toks.position < 2 then return false
+    val before = p.toks.items[p.toks.position - 2]
+    before.value match
+        OrOp | AndOp | CompareOp | RangeOp | ConsOp | BitOrOp | BitXorOp | BitAndOp | AddOp | MultiplyOp | SymbolOp -> true
+        // `and`, `or`, `mod`, `rem` and `div` are words the operator loop reads as operators.
+        Word -> word_operator_token(p.spelling(before)) is Some(_)
+        _ -> false
+
+// Reports a binary operator that ends a line with no operand after it once, at the operator, and
+// leaves the line break to the block it belongs to.
+private operand_missing_after_line_end(p: *Parser) -> &Expr
+    val op = p.toks.items[p.toks.position - 2]
+    p.report.add(error(op.span, operand_missing_after(p.spelling(op))))
+    p.toks.reset(p.toks.position - 1)
+    Expr(op.span, Invalid)
+
+/** The error for the binary operator `op` ending a line that nothing continues. */
+operand_missing_after(op: string) -> string =
+    s"`$op` ends its line with no operand after it: the next line continues the expression only where it is indented deeper than the line the expression began on"
+
 private prefix(t: Spanned[Token], p: *Parser) -> &Expr
+    if layout_after_operator(p, t) then return operand_missing_after_line_end(p)
     val text = p.spelling(t)
     t.value match
         Number -> Expr(t.span, IntLit(text))
@@ -907,6 +936,10 @@ private suffix_type(name: string, decimal: bool) -> Option[string]
 // without parentheses. `x |> f` is the language's pipe, read as a symbol call at `|`'s level and
 // checked as the call `f(x)`.
 private symbol_call(left: &Expr, t: Spanned[Token], name: string, p: *Parser) -> &Expr
+    // At the end of a line, the line after it is not deeper, so nothing continues it.
+    if p.toks.at_end() || p.at_kind(Newline) || p.at_kind(Dedent)
+        p.report.add(error(t.span, operand_missing_after(name)))
+        return Expr(left.span.to(t.span), Invalid)
     if !p.at_kind(Indent) && (p.at_line_end() || argument_cannot_start(p))
         p.report.add(error(t.span, s"`$name` has no right operand: a method named by a symbol is called between two operands, and has no postfix form"))
         return Expr(left.span.to(t.span), Invalid)

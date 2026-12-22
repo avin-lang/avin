@@ -241,7 +241,7 @@ own, `ignore: "why"` for one that is checked and not run. `@setup` and `@teardow
 around each of a module's tests, and `@setup_all` and `@teardown_all` once around them all. A file
 whose header says `@tests` holds fixtures and helpers only the tests may use, and only `avin test`
 builds. A test can also assert that a piece of source does not compile:
-`assertRefused(source, "yields int, not string")` from `avin.testing` checks the source as one more
+`` assertRefused(source, "yields `int`, not `string`") `` from `avin.testing` checks the source as one more
 module of the program, with the compiler running the tests, and fails unless an error holds the text.
 The [declarations chapter](/spec/declarations/#tests) has the details.
 

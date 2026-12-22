@@ -489,7 +489,7 @@ out of range
   pass(g: Grade) -> bool = g match
     g >= 60 -> true
     0..50 -> false
-  // error: this `match` does not cover every Grade value, such as `51`
+  // error: this `match` does not cover every `Grade` value, such as `51`
   ```
 
 - A pattern no admitted value matches is unreachable, and an error: `150 -> …` on a `Grade` says
@@ -1023,7 +1023,7 @@ are [verification](/spec/verification/)'s.
 | `old` holding `result` or `old` | `` `old(…)` is evaluated on entry, before `result` exists `` |
 | `old` of a mutable value | warning: `` `old(items)` keeps the same Buffer, not its contents; keep a value instead, such as `old(items.length)` or `old(items.toVector)` `` |
 | A statement in a contract expression | `` a contract states a fact and changes nothing: an assignment cannot stand in a `require` clause `` (and so on for each form refused) |
-| A condition that is not a `bool` | `` expected bool for the condition of this `ensure` clause, found int `` |
+| A condition that is not a `bool` | `` expected `bool` for the condition of this `ensure` clause, found `int` `` |
 | A precondition on an override | `` an override takes the preconditions of the member it overrides, `Shape.scale`, and declares none `` |
 | Preconditions from two declarations | `` `push` takes preconditions from both `Stack` and `Queue`; a member takes them from one declaration at most `` |
 | `@tailrec` beside `ensure` | `` `sumTo` cannot be `@tailrec`: its `ensure` clause on line 3 is checked after each call returns; move the loop into a local function `` |
@@ -1034,7 +1034,7 @@ are [verification](/spec/verification/)'s.
 | A bound that is not a constant | `` a bound of `within` is a constant of `int`: a literal, its negation or arithmetic, or `int.MinValue` and `int.MaxValue` `` |
 | `within` on a base with no order of its own | `` `within` narrows an integer type, `char`, `real` or a distinct type of one; narrow a `string` with `where` `` |
 | A pattern outside the interval | `` this pattern never matches: `150` is not a Grade (0..100) `` |
-| A missing case | the usual message, naming an admitted value: `` this `match` does not cover every Grade value, such as `51` `` |
+| A missing case | the usual message, naming an admitted value: `` this `match` does not cover every `Grade` value, such as `51` `` |
 | A trait impl for a ranged or predicate type | `` `Percent` is an `int` and has `int`'s traits; a type with traits of its own is a `distinct type` `` |
 | A distinct type mixed with its base | `` `+` needs two Meters, not Meters and real; write `Meters(x)`, or `m.repr` for the real `` |
 | Two values of a distinct type multiplied | `` `*` of two Meters would not be a Meters; scale by a real (`m * 2.0`), or declare the product's type with an operator method `*` on Meters `` |

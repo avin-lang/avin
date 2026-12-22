@@ -398,6 +398,19 @@ def_declarations()
 symbol_errors()
     assert(parses("class A\n    +(o: A) -> A = o\n    -(o: A) -> A = o\n    -() -> A = self\n    *(k: real) -> A = self\n    /(o: A) -> A = o\n    mod(o: A) -> A = o\n    rem(o: A) -> A = o\n    div(o: A) -> A = o\n"))
     assert(parses("class A\n    <(o: A) -> bool = true\n    <=(o: A) -> bool = true\n    >(o: A) -> bool = true\n    >=(o: A) -> bool = true\n"))
+    // A comparison right before `(` or `[` at a line's start names the method declared there, the
+    // class's first member and a generic one included, and does not continue the line above.
+    assert(diagnostics("class A\n    <(o: A) -> bool = true\n") == "")
+    assert(parses("class A\n    <[T](o: T) -> bool = true\n    >=[T](o: T) -> bool = true\n"))
+    assert(parses("trait T\n    <(o: Self) -> bool\n    >(o: Self) -> bool\n"))
+    // So do `mod`, `rem` and `div`, first in an `impl`, a class and a trait.
+    for op in ["mod", "rem", "div"]
+        assert_eq(diagnostics(s"data D(n: int)\n\nimpl D\n  $op(k: int) -> int = k\n  other() -> int = 1\n"), "", op)
+        assert_eq(diagnostics(s"class A\n  $op(k: int) -> int = k\n\ntrait T\n  $op(k: int) -> int\n"), "", op)
+        assert_eq(declarations(s"f() =\n  a\n    $op (b)\n"), declarations(s"f() =\n  a $op (b)\n"), op)
+    // With a space after it, the comparison continues the line above.
+    assert_eq(declarations("f() =\n  a\n    < (b)\n"), declarations("f() =\n  a < (b)\n"))
+    assert_eq(declarations("f() =\n  a\n    <= b\n"), declarations("f() =\n  a <= b\n"))
     assert(diagnostics("class A\n    !=(o: A) -> bool = true\n").contains("by implementing `Eq`"))
     assert(parses("class A\n    not() -> A = self\n    ~() -> int = 1\n    +() -> bool = true\n    -() -> A = self\n"))
     assert(parses("trait T\n    not() -> Self\n    ~() -> Self\n    mod(o: Self) -> Self\n"))
@@ -2184,6 +2197,54 @@ block_in_brackets_forms()
     assert(as_argument("g(\n    while more()\n        step())\n", "while more()\n    step()\n"))
     assert(as_argument("g(\n    for x in xs\n        step(x))\n", "for x in xs\n    step(x)\n"))
     assert(as_argument("g(\n    n match\n        3 -> 10\n        _ -> 20)\n", "n match\n    3 -> 10\n    _ -> 20\n"))
+
+@test("a line that ends with a binary operator, a symbol or a word, goes on on the next line indented deeper, as if on one line")
+line_ending_in_operator_continues()
+    val one = declarations("f(a: int, b: bool) -> bool =\n  val t = a + 2 * a\n  b and t > 2 or t mod 3 == 0\n")
+    assert_eq(declarations("f(a: int, b: bool) -> bool =\n  val t = a +\n    2 *\n      a\n  b and\n    t > 2 or\n    t mod\n        3 ==\n      0\n"), one)
+    // Every symbol operator family and every word operator.
+    for op in ["+", "-", "*", "/", "<<", "+%", "*|", "==", "!=", "<", ">=", "..", "..<", "::", "|", "^", "&", "|>", "and", "or", "mod", "rem", "div"]
+        assert_eq(declarations(s"f() =\n  a $op\n    b\n"), declarations(s"f() =\n  a $op b\n"))
+        assert(diagnostics(s"f() =\n  a $op\n  b\n").contains(s"`$op` ends its line with no operand after it"), op)
+    // A return value and a call's argument outside brackets of its own.
+    assert_eq(declarations("f() =\n  return a +\n    b\n"), declarations("f() =\n  return a + b\n"))
+    assert_eq(declarations("f() =\n  g(1) + h(2) *\n    k(3)\n"), declarations("f() =\n  g(1) + h(2) * k(3)\n"))
+    // The last line of a function, and the last line of the file, ending in an operator.
+    assert(diagnostics("f() =\n  a +\ng() = 1\n").contains("`+` ends its line with no operand after it"))
+    assert_eq(error_count("f() =\n  a *\n"), 1usize)
+    // `++` and `?` end a line.
+    assert(parses("f() =\n  i++\n  j\n"))
+    assert(parses("f() =\n  g()?\n  j\n"))
+    // A method named by a symbol ending a line nothing continues is the same error; inside brackets
+    // with nothing after it, it has no postfix form.
+    assert(diagnostics("f() =\n  a :+\n  b\n").contains("`:+` ends its line with no operand after it"))
+    assert_eq(error_count("f() =\n  a :+\n"), 1usize)
+    assert(diagnostics("f() =\n  (a :+)\n").contains("`:+` has no right operand"))
+
+@test("a line indented deeper that starts with `and`, `or`, `then`, `else`, `elif`, a word operator or a comparison continues the line before it, in the test of an `if` or `while` too; `then` does at the `if`'s depth")
+leading_continuation_in_headers()
+    val one = declarations("f(x: int) -> int =\n  if x > 0 and x < 5 then 1 else 2\n")
+    assert_eq(declarations("f(x: int) -> int =\n  if x > 0\n      and x < 5\n  then 1\n  else 2\n"), one)
+    assert_eq(declarations("f(x: int) -> int =\n  if x > 0\n      and x < 5\n    then 1\n    else 2\n"), one)
+    assert_eq(declarations("f(x: int) -> int =\n  if x > 0 and x < 5\n  then 1\n  else 2\n"), one)
+    // The body to the left of the continuation, after a trailing and a leading operator.
+    val body = declarations("f(x: int) -> int =\n  if x > 0 and x < 5\n    1\n  else 2\n")
+    assert_eq(declarations("f(x: int) -> int =\n  if x > 0 and\n      x < 5\n    1\n  else 2\n"), body)
+    assert_eq(declarations("f(x: int) -> int =\n  if x > 0\n      and x < 5\n    1\n  else 2\n"), body)
+    assert_eq(declarations("f(x: int) -> int =\n  if x\n      > 0 and x < 5\n    1\n  else 2\n"), body)
+    // `while`, `elif` and a match guard.
+    assert_eq(declarations("f(n: int) =\n  while n > 0\n      or n < -3\n    g()\n"), declarations("f(n: int) =\n  while n > 0 or n < -3\n    g()\n"))
+    assert_eq(declarations("f(n: int) =\n  if n > 0 then 1\n  elif n < 0\n      and n > -3\n    2\n  else 3\n"), declarations("f(n: int) =\n  if n > 0 then 1\n  elif n < 0 and n > -3\n    2\n  else 3\n"))
+    assert_eq(declarations("f(n: int) = n match\n  k if k > 0\n      and k < 3 -> 1\n  _ -> 2\n"), declarations("f(n: int) = n match\n  k if k > 0 and k < 3 -> 1\n  _ -> 2\n"))
+    // The line under a `match` or a `select` is its first arm, an `else` too, inside brackets as well.
+    assert_eq(diagnostics("f(n: int) = n match\n  else 3\n"), "")
+    assert_eq(diagnostics("f(n: int) = g(n match\n    else 3)\n"), "")
+    assert_eq(diagnostics("f() =\n  val x = select\n    else 3\n  x\n"), "")
+    assert_eq(diagnostics("f() = g(select\n    else 3, 6)\n"), "")
+    assert_eq(diagnostics("f(n: int) =\n  val x = n match\n    else 2\n  end match\n  x\n"), "")
+    // A `-x` line under a header is the body's, and a `|` line a clause's.
+    assert(parses("f(x: int) -> int =\n  if x < 0\n    -x\n  else x\n"))
+    assert(parses("f(n: int) -> int\nf(n)\n  | n < 10 = 1\n  | _ = 2\n"))
 
 @test("inside brackets a line that ends with an infix method's name, an operator, a comma or an opening bracket goes on as it did")
 block_in_brackets_unchanged()

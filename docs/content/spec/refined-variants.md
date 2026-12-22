@@ -512,7 +512,7 @@ well typed because the clause learns `A = B`.
 | A hidden type leaving its arm | `` this arm's result is an `R`, a type `Ask` hides in the value matched, which is not known outside the arm `` |
 | Arms needing an expected type | `` the arms of this `match` agree on no type: `IntLit`'s yields an `int`, which is `T` only inside that arm; declare the result type `` |
 | Clauses needing a declared result | `` the clauses of `f` agree on no type: `IntLit`'s yields an `int`, which is `T` only inside that clause; declare the result type `` |
-| An arm not the expected type | `` this arm yields int, not the T expected of the `match` `` |
+| An arm not the expected type | `` this arm yields `int`, not the `T` expected of the `match` `` |
 | A fresh type leaving its arm | `` this arm's result is an `Expr[A]`, and `A` is a type `Pair` takes from the value it matches, which is not known outside its arm `` |
 | A fresh type settling a type outside | `` a type declared outside this arm cannot be settled to an `Expr[A]`: `A` is a type `Pair` takes from the value it matches, which is not known outside its arm `` |
 | A field the instance does not determine | `` the field `items` of `Hold` has a type a `Holder[T]` does not determine; take the value apart with `match` `` |

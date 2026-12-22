@@ -19967,6 +19967,53 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVES: a rendering of the REPL's own (a `println` would then disagree with it); listing a
   channel's values (another thread may take them meanwhile, and they may be many); the count alone
   once closed (hides that a send would trap).
+- Settled on the user's delegation 2026-12-22 (branch `diag-0082c`): **every diagnostic quotes a
+  type's name in backticks**: "`==` cannot compare `int` with `bool`", "expected `bool`, found
+  `int`", "a range counts integers, not `char`". The shared builders do it (`names_apart`, behind
+  every "expected … found …", "cannot compare … with …" and "… not …"; `type_article`), and a
+  message that names a type itself writes it with `type_name_quoted`. A kind of value named with an
+  article ("a string is repeated by `repeat`") is English and stays unquoted.
+  WHY: some messages quoted types and some did not, and an unquoted `int` or `string` reads as an
+  English word. ALTERNATIVES: quote none (a type is code, and code is quoted everywhere else in a
+  message).
+- Settled on the user's delegation 2026-12-22 (branch `diag-0082c`): **a warning for a `val` or
+  `var` with no declared type, or a function whose result is inferred, whose value is an `if` with no
+  `else` whose branch yields a value of a type other than `unit`**: "this `if` has no `else`, so `s`
+  is `unit`; add an `else` or drop the binding". Not warned of: an `if` with an `else`, an `if` as a
+  statement, a branch of type `unit` or one that never finishes, a declared type, a lambda's body.
+  Where a type other than `unit` is expected of such an `if` (a declared result or a `val`'s declared
+  type, or the other branches of an `elif` chain ending without `else`), the error says the `else` is
+  missing instead of naming the two types. WHY: `val s = if x > 2 then "big"` binds `unit` silently,
+  and the mistake shows up far away. ALTERNATIVES: an error (an `if` without `else` yielding `unit` is
+  the rule, and a binding of `unit` is legal); no diagnostic (the tour book's reader met it). Review
+  with the user: whether it should be an error.
+- Note (branch `diag-0082c`, a bug fix, no decision): **the line-continuation rule of
+  [Operators and control flow](operators-and-control-flow.md) is implemented as written**: a line
+  ending with a binary operator (word operators `and`, `or`, `mod`, `rem`, `div` included) goes on
+  to the next line, and so does a line starting with one, in every place an expression stands. The
+  parser had not implemented continuation, and a broken line gave four cascading errors.
+- Proposed (branch `diag-0082c`): **a line starting with a comparison, `mod`, `rem` or `div`
+  written right before `(` or `[` (`<(o: A) -> bool`, `>=[T](o: T)`, `mod(n: int)`) is a line of its
+  own, not a continuation**: it declares a method of that name, the first member of a class body
+  included. The first arm under a `match` or a `select`, an `else` too, is no continuation
+  either. A continued comparison is written with a space (`< (b)`). A method
+  named by a symbol ending a line nothing continues (`a :+`) is the same "ends its line
+  with no operand after it" error as `+`; inside brackets with nothing after it, it keeps the "no postfix form" error. WHY: a class's first member `<(o: A)` was
+  read as the class header continued. ALTERNATIVES: ask the parser whether the line above opens a
+  block (the lexer joins lines before the grammar is known); refuse comparison-named methods at the
+  start of a body (they are part of the language).
+- Proposed (branch `diag-0082c`): **an error in one link of a comparison chain carries a note saying
+  how the chain reads** ("comparisons chain: this is `1 < 2 and 2 == true`; write `(1 < 2) == true`
+  to compare the result"), the link before the failing one grouped, or at the first link the one
+  after it; **a `for` loop's pattern that does not match every element** says so in the loop's terms
+  and points at `.flatten` for `Option` elements, or a guard otherwise; **alternatives that bind
+  names** are one error for the pattern, the names standing defined (as values in error) in the arm;
+  **a rest pattern out of place** is quoted as written (`_*`, `middle*`); **a refined variant given to
+  a field at another instance** says what the field needs, why (the type the enclosing variant has
+  where it stands), and the type argument that differs by its parameter's name; **an arm binding a
+  capitalized name** "binds a new name" and offers a variant within the did-you-mean distance.
+  WHY: the tour book's proofread met each message stating no rule. ALTERNATIVES: none weighed beyond
+  the wording.
 - Proposed (branch `diag-0082b`): **`===` and `!==` are refused on any type implementing `Numeric`**
   (`BigInt`, `BigDecimal`, `Rational`, a user's number class): ``error: `===` is undefined on BigInt,
   a number, whose equal values need not be one object; compare with `==` ``. WHY: two equal numbers
@@ -20066,6 +20113,23 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed 2026-12-22 (branch `ch14-tools`): **a doc comment above `def`, `private`, `override` or
   `static` documents the declaration after it**, in the pages and in hover; it was lost, since the
   declaration's place begins after the word.
+- Settled on the user's delegation 2026-12-22 (branch `bar-body`; [char](/spec/types/#real-and-char)):
+  **`char` has `isAscii`, `isAsciiDigit` and `isAsciiLetter`**, parameterless as its other tests are.
+  WHY: `isDigit` is a decimal digit of any script while `toInt` reads ASCII digits only, so a
+  tokenizer that collects characters with `isDigit` and reads them with `toInt` traps on `"٣"`;
+  `isAsciiDigit` accepts exactly the digits `toInt` reads. ALTERNATIVES: `toInt` reading the digits
+  of every script (changes what programs accept as a number); `isDigit` for ASCII only (parts from
+  `isLetter`, `isUpper` and the rest, which follow the Unicode Character Database); each program
+  writing `'0' <= c <= '9'` (nothing then tells its writer that `isDigit` is the wrong test).
+- Proposed (branch `bar-body`): **in a block, `name(…) |` is a guard only where the `=` of the guard's
+  body follows it**, outside brackets and before any `->`; otherwise it is a call and the operator `|`,
+  on one line or continued on the next. `f()` with an indented line under it that starts with `.` or
+  a binary operator is likewise that call continued, while one starting with `-`, `+` or `~`, which
+  are prefix operators too, is the body of a local function `f`. Right after a function's signature, and at the left margin,
+  only a clause can stand, so there a guard with its `=` missing is still reported as one. WHY: no
+  expression has an `=` in that place, so no program is read two ways. ALTERNATIVES: decide by the
+  arguments being typed (a clause's patterns are not); require parentheses round the call (refuses the
+  way a grammar's alternatives are written).
 
 ## Open
 
