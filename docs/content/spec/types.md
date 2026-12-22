@@ -1014,7 +1014,9 @@ main()
   as written.
 - Parameters are counted as they are for the name where a function of *n* parameters is expected: a
   default is not left out, a `using` section is filled where the value is made, and a
-  [repeated parameter](/spec/declarations/#repeated-parameters) takes the elements left for it.
+  [repeated parameter](/spec/declarations/#repeated-parameters) takes the elements left for it. A
+  repeated parameter with none before it takes the tuple as one value where it can, so
+  `pairs.foreach(println)` prints each pair, while `pairs.map(max)` is the larger of each.
 - A value of a function type does not adapt, since its type says what it takes. For a function of
   two parameters `f.tupled()` is the function of the pair, and the error says so:
   ``expected ((int, int)) -> _, found (int, int) -> int; `f.tupled()` takes the pair``. For more,

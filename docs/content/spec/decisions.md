@@ -16327,9 +16327,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type now behave differently in this one place.
   - Proposed: **the name counts as many parameters as it does where a function of *n* parameters is
     expected**, so one with a repeated parameter takes the elements left for it (`total(xs: int*)`
-    over `(int, int)` pairs), first the whole tuple as one value where its element type takes it.
-    Alternative: refusing a repeated parameter there (`(int, int) -> int` takes the name, so the
-    pair would be the one place it does not).
+    over `(int, int)` pairs). Where the whole tuple fits too, a repeated parameter alone takes it as
+    one value (`pairs.foreach(println)` prints pairs), and one with parameters before it takes the
+    elements (`pairs.map(max)`, of `max(first: T, rest: T*)`, whose one-argument form would answer
+    the pair itself). Alternatives: the whole tuple first always (`map(max)` changes nothing);
+    refusing a repeated parameter there (`(int, int) -> int` takes the name, so the pair would be
+    the one place it does not).
   - Proposed: **an argument naming a function of two parameters or more, given for a function of one
     whose type the other arguments decide, is checked after them**, as a lambda is, so
     `turned(add, (1, 2))` reads as `applied((1, 2), add)` does.
