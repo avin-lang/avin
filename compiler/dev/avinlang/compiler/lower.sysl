@@ -2408,8 +2408,12 @@ private record_made(l: *Lowering, t: &Type) -> usize
     if *t is Tuple(items)
         for item in items
             parts.push(record_of(l, item))
-    // A class or data part is seen through what its declarations make it, as a reference both ways.
-    val part_view = if *t is Class(_, _, _) || *t is Data(_, _, _) then ancestors.len() elif object then 1 else 0
+    // A class or data part is seen through what its declarations make it, as a reference both ways;
+    // a ranged or predicate part through its chain of bases, laid out as it is.
+    val narrow = *t match
+        Opaque(id, _, _, _) -> narrows_alias(l, id)
+        _ -> false
+    val part_view = if *t is Class(_, _, _) || *t is Data(_, _, _) || narrow then ancestors.len() elif object then 1 else 0
     l.records[index] = TypeRecord(name, ancestors, None, None, None, None, keeps_owners(l, t), parts, part_view)
     index
 
@@ -2491,13 +2495,18 @@ private holds_handles(l: *Lowering, t: &Type, seen: *Buf[string], hidden: bool =
         TypeVar(_, _, _) -> hidden
         _ -> false
 
-/** The classes and traits `t` conforms to besides itself and `Any`, each once. A tuple's other
- * tuple types are tested through its parts' records, so they are not among them. */
+/** The classes and traits `t` conforms to besides itself and `Any`, each once, and for a ranged or
+ * predicate type each type down its chain of bases. A tuple's other tuple types are tested through
+ * its parts' records, so they are not among them. */
 private supertypes(l: *Lowering, t: &Type) -> Buf[&Type]
     var out: Buf[&Type] = buf()
     *t match
         Class(_, _, _) -> class_ancestors(l, t, &out)
         Data(_, _, _) -> class_ancestors(l, t, &out)
+        Opaque(id, _, _, base) ->
+            if narrows_alias(l, id)
+                out.push(base)
+                for up in supertypes(l, base) do out.push(up)
         _ -> ()
     out
 
@@ -2871,7 +2880,8 @@ private note_tested(l: *Lowering, index: usize)
 
 /** Whether only a value of exactly type `t` has type `t`: true of every type but an open or
  * abstract class, a trait, an instance of a type with a parameter that is not invariant, a function
- * type (whose parameters and result vary, and which a class may extend), and a tuple with a part of
+ * type (whose parameters and result vary, and which a class may extend), a ranged or predicate type
+ * and the root of one the program declares (a `Percent` is an `int`), and a tuple with a part of
  * one. */
 private exact(l: *Lowering, t: &Type) -> bool = *t match
     Class(k, _, _) -> l.program.classes[k].decl.modifier == "" && all_invariant(l.program.classes[k].decl.type_params)
@@ -2881,7 +2891,15 @@ private exact(l: *Lowering, t: &Type) -> bool = *t match
         for item in items
             if *item is AnyType || !exact(l, item) then return false
         true
-    _ -> true
+    Opaque(id, _, _, _) -> !narrows_alias(l, id)
+    _ -> !is_narrow_root(l, t)
+
+/** Whether `t` is the root of a ranged or predicate type of the program: the type its entry takes. */
+private is_narrow_root(l: *Lowering, t: &Type) -> bool
+    for entry in l.program.narrow_entries
+        if entry is Some(e)
+            if same_type(l.program.symbols[e].params[0], t) then return true
+    false
 
 private all_invariant(params: Buf[TypeParam]) -> bool
     for p in params
@@ -3020,7 +3038,11 @@ private option_pointer(l: *Lowering, t: &Type, object: Operand) -> Operand
 // Whether a value of static type `from` always has type `to`: `to` is `Any`, or `from` itself, or
 // a type a value of `from` is with no conversion: an ancestor, an instance of the same generic type
 // as variance allows, a tuple part by part.
-private always_is(l: *Lowering, from: &Type, to: &Type) -> bool = value_always_is(lowering_conformances(l), from, to)
+// A ranged or predicate type is a subtype of each type down its chain of bases, laid out as its root,
+// itself and as a covariant part of another type (`narrow_always_is`).
+private always_is(l: *Lowering, from: &Type, to: &Type) -> bool
+    if value_always_is(lowering_conformances(l), from, to) then return true
+    narrow_always_is(l, from, to)
 
 /** `always_is` as the conformances `f` of a finished program decide it. */
 value_always_is(f: Conformances, from: &Type, to: &Type) -> bool
@@ -3033,7 +3055,99 @@ value_always_is(f: Conformances, from: &Type, to: &Type) -> bool
 /** `always_is` of two types with their numbers, remembered. */
 private always_is_known(l: *Lowering, from: KnownType, to: KnownType) -> bool
     val f = lowering_conformances(l)
-    l.memo.always_is(f, from, to)
+    if l.memo.always_is(f, from, to) then return true
+    narrow_always_is(l, from.ty, to.ty)
+
+// Whether a value of type `from`, where `value_always_is` says no, still always has type `to` through a
+// ranged or predicate type in it: `from` is such a type and `to` is down its chain of bases, or `from`
+// seen as `to`'s class, data type or tuple has such a type at a covariant place where `to` has a type
+// down its chain. A `Percent` is an `int`, and a `Vector[Percent]` a `Vector[int]` and so a `Seq[int]`,
+// laid out alike with no conversion, as the checker sees them; a method table, a record's ancestors
+// and a type test must agree with it.
+private narrow_always_is(l: *Lowering, from: &Type, to: &Type) -> bool
+    if !names_narrow(l, from) then return false
+    val f = lowering_conformances(l)
+    val seen = narrow_widened(l, from, to).unwrap_or(from)
+    if !same_type(seen, from) && value_always_is(f, seen, to) then return true
+    if !is_reference(seen) then return false
+    narrow_widened(l, view_as(f, seen, to), to) match
+        Some(w) -> same_type(w, to)
+        None -> false
+
+/** Whether `t` names a ranged or predicate type anywhere in it. */
+private names_narrow(l: *Lowering, t: &Type) -> bool = *t match
+    Opaque(id, _, args, _) -> narrows_alias(l, id) || any_names_narrow(l, args)
+    Tuple(items) -> any_names_narrow(l, items)
+    Data(_, _, args) -> any_names_narrow(l, args)
+    Class(_, _, args) -> any_names_narrow(l, args)
+    _ -> false
+
+private any_names_narrow(l: *Lowering, items: Buf[&Type]) -> bool
+    for item in items
+        if names_narrow(l, item) then return true
+    false
+
+/** Whether alias `id`, which an `Opaque` type names, is a ranged or predicate type. */
+private narrows_alias(l: *Lowering, id: usize) -> bool = id < l.program.narrow_entries.len() && l.program.narrow_entries[id] is Some(_)
+
+/** Whether `t` is on the chain of bases of `from`, `from` itself included. */
+private on_narrow_chain(l: *Lowering, from: &Type, t: &Type) -> bool
+    if same_type(from, t) then return true
+    *from match
+        Opaque(id, _, _, base) -> narrows_alias(l, id) && on_narrow_chain(l, base, t)
+        _ -> false
+
+/** `from` with each ranged or predicate type in it that `to` names a type down its chain of bases at
+ * the same place taken as that type: `from` itself where it is such a type, a tuple's part, and a
+ * covariant type argument. A `Percent` is an `int` and a `Vector[Percent]` a `Vector[int]`, laid out
+ * alike, with no conversion; the checker sees them so, and a method table, a record's ancestors and a
+ * type test must agree with it. `None` where nothing is taken so. */
+private narrow_widened(l: *Lowering, from: &Type, to: &Type) -> Option[&Type]
+    if same_type(from, to) then return None
+    if *from is Opaque(id, _, _, base)
+        if narrows_alias(l, id) && on_narrow_chain(l, base, to) then return Some(to)
+        return None
+    *from match
+        Tuple(xs) -> *to match
+            Tuple(ys) ->
+                if xs.len() != ys.len() then return None
+                val parts = widened_parts(l, xs, ys, None)?
+                Some(Tuple(parts))
+            _ -> None
+        Data(d, name, xs) -> *to match
+            Data(e, _, ys) ->
+                if d != e then return None
+                val args = widened_args(l, l.program.data[d].decl.type_params, xs, ys)?
+                Some(Data(d, name, args))
+            _ -> None
+        Class(k, name, xs) -> *to match
+            Class(j, _, ys) ->
+                if k != j then return None
+                val args = widened_args(l, l.program.classes[k].decl.type_params, xs, ys)?
+                Some(Class(k, name, args))
+            _ -> None
+        _ -> None
+
+// The type arguments `xs` with each covariant one taken as its `ys` counterpart as `narrow_widened`
+// takes it; `None` where none is.
+private widened_args(l: *Lowering, params: Buf[TypeParam], xs: Buf[&Type], ys: Buf[&Type]) -> Option[Buf[&Type]]
+    if xs.len() != ys.len() || xs.len() != params.len() then return None
+    widened_parts(l, xs, ys, Some(params))
+
+private widened_parts(l: *Lowering, xs: Buf[&Type], ys: Buf[&Type], params: Option[Buf[TypeParam]]) -> Option[Buf[&Type]]
+    var out: Buf[&Type] = buf()
+    var changed = false
+    for i in 0..<xs.len()
+        val covariant = params match
+            Some(ps) -> ps[i].variance is Covariant
+            None -> true
+        val part = if covariant then narrow_widened(l, xs[i], ys[i]) else None
+        part match
+            Some(p) ->
+                out.push(p)
+                changed = true
+            None -> out.push(xs[i])
+    if changed then Some(out) else None
 
 /** `t` as an instance of the class or trait `target`, through the conformances that hold at its type
  * arguments, as `holding_ancestor` finds it, remembered. */
@@ -3384,19 +3498,21 @@ private union_rendering(l: *Lowering, function: usize, t: &Type, operands: Buf[O
 // value of the static type `receiver`: some type argument the parameter does not take the other way
 // is a number, a `char`, a `bool` or `unit` on one side and a different type on the other. A value of
 // such a type has no subtype but `Nothing` and is never boxed inside a container, so a `Vector[Any]`
-// or a `Vector[Shape]` is never a `Vector[int]`, and the reverse.
-private never_reaches(f: Conformances, head: usize, up: &Type, receiver: &Type) -> bool
+// or a `Vector[Shape]` is never a `Vector[int]`, and the reverse. A ranged or predicate type is the
+// exception: where the parameter is covariant, a `Vector[Percent]` is a `Vector[int]`.
+private never_reaches(l: *Lowering, head: usize, up: &Type, receiver: &Type) -> bool
     val xs = *up match
         Class(_, _, a) -> a
         _ -> return false
     val ys = *receiver match
         Class(_, _, a) -> a
         _ -> return false
-    val params = f.classes[head].decl.type_params
+    val params = l.program.classes[head].decl.type_params
     if xs.len() != ys.len() || xs.len() != params.len() then return false
     for i in 0..<xs.len()
         if params[i].variance is Contravariant then continue
         if same_type(xs[i], ys[i]) || *xs[i] is Nothing || *ys[i] is Nothing then continue
+        if params[i].variance is Covariant && narrow_widened(l, xs[i], ys[i]) is Some(_) then continue
         if is_plain_value(xs[i]) || is_plain_value(ys[i]) then return true
     false
 
@@ -3470,11 +3586,11 @@ private dispatch_sites(l: *Lowering) -> Buf[DispatchSite]
         for held in group
             val g = held.function
             if held.up is Some(up)
-                if never_reaches(f, head, up, call.receiver) then continue
+                if never_reaches(l, head, up, call.receiver) then continue
             single match
                 Some(s) -> if s != g then many = true
                 None -> single = Some(g)
-            if held.up is Some(_) && l.memo.always_is(f, types[held.descriptor], receiver) then guards.push(DispatchGuard(held.descriptor, g))
+            if held.up is Some(_) && always_is_known(l, types[held.descriptor], receiver) then guards.push(DispatchGuard(held.descriptor, g))
             // A call reaching more than one method through more guards than a guarded call tests
             // stays a call through the table, whatever else the descriptors hold.
             if many && guards.len() > MaxGuards then break
