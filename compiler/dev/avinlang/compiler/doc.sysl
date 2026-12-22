@@ -115,6 +115,9 @@ struct DocSite
     /** What is wrong with the doc comments of the program's own modules. */
     problems: Buf[string]
     pages: Buf[string]
+    /** The functions only `avin test` runs, by path and by name, which no page shows: a link to one
+     * says so. */
+    tests: Map[string, bool] = map()
 
 /** `avin doc [<program>] [-o <dir>] [--check] [--std-url <url>] [<features>]` and `avin doc --std`:
  * the program's API documentation written to `-o` (`.avin/doc` beside the program by default), or with
@@ -279,6 +282,7 @@ doc_site(title: string, std_url: string, units: Buf[SourceUnit], library: usize,
             if !site.unit_shown[u] || doc_group_rank(site.unit_groups[u]) != pass then continue
             doc_module_of(&site, u)
     for u in 0..<units.len()
+        doc_tests_of(&site, u)
         if site.unit_shown[u] then doc_unit(&site, u)
     doc_keyed(&site)
     for u in 0..<units.len()
@@ -333,13 +337,33 @@ private doc_unit(site: *DocSite, u: usize)
     for i in 0..<file.items.len()
         if i < file.private_items.len() && file.private_items[i] then continue
         val e = file.items[i] match
-            FunctionItem(f) -> doc_function(site, u, m, f, None, false)
+            FunctionItem(f) -> if doc_is_test(f) then None else doc_function(site, u, m, f, None, false)
             DataItem(d) -> doc_data(site, u, m, d)
             ClassItem(d) -> doc_class(site, u, m, d)
             ValueItem(v) -> doc_value(site, u, m, v)
             AliasItem(a) -> Some(doc_add(site, "type", a.name, m, alias_header(a, site.units[u].src), doc_comment(site, u, a.span, a.name), u, a.span, None, doc_param_names(a.type_params)))
             ImplItem(_) -> None
         if e is Some(k) then site.modules[m].items.push(k)
+
+// Whether a function is run only by `avin test`, a test or a hook around tests: no part of what its
+// module offers, wherever it is written.
+private doc_is_test(f: &Function) -> bool
+    for a in f.annotations
+        if a.name == "test" || is_hook_annotation(a.name) then return true
+    false
+
+private doc_tests_of(site: *DocSite, u: usize)
+    val file = site.units[u].file
+    for item in file.items
+        if item is FunctionItem(f)
+            if doc_is_test(f)
+                site.tests.put(f.name, true)
+                site.tests.put(doc_qualified(file.module_name, f.name), true)
+
+// What is wrong with a link to `path`, which leads to no declaration a page shows.
+private doc_dead_link(site: DocSite, path: string, otherwise: string) -> string =
+    if site.tests.get(path) is Some(_) then s"links to `$path`, which only `avin test` runs, so no page documents it"
+    else s"links to `$path`, $otherwise"
 
 // Adds an entry, named by its path and, for the shorter forms a doc comment may use, by its name.
 private doc_add(site: *DocSite, kind: string, name: string, m: usize, signature: string, doc: string, u: usize, span: Span, parent: Option[usize], type_params: Buf[string]) -> usize
@@ -707,7 +731,7 @@ private doc_markdown(site: *DocSite, text: string, m: usize, k: Option[usize], p
         if !doc_path_like(path) then continue
         doc_resolve(*site, path, m, k) match
             Some(url) -> defs.push(s"\n\n[$label]: <$url>")
-            None -> if ticked && own then doc_problem(site, s"$place links to `$path`, which names no declaration")
+            None -> if ticked && own then doc_problem(site, place + " " + doc_dead_link(*site, path, "which names no declaration"))
     val doc = parse_with(text + defs.finish(), gfm())
     for i in 0..<doc.len()
         val n = NodeId(u32(i))
@@ -720,7 +744,7 @@ private doc_markdown(site: *DocSite, text: string, m: usize, k: Option[usize], p
                     if doc_path_like(dest)
                         doc_resolve(*site, dest, m, k) match
                             Some(url) -> doc.set_kind(n, Kind.Link(url, title))
-                            None -> if !doc_is_page(*site, bare) && own then doc_problem(site, s"$place links to `$dest`, which names no declaration and no page")
+                            None -> if !doc_is_page(*site, bare) && own then doc_problem(site, place + " " + doc_dead_link(*site, dest, "which names no declaration and no page"))
                     elif bare != "" && !doc_is_page(*site, bare) && own then doc_problem(site, s"$place links to `$dest`, which is no page of the documentation")
             Kind.CodeBlock(info, literal, fenced) ->
                 if fenced && own && doc_avin_block(info)

@@ -107,20 +107,38 @@ struct Manifest
     fmt_width: usize
 
 /** One path of a manifest's `resources` or `test-resources`: as written, relative to the package's
- * directory, and the machines it is embedded on, as its block's `if` writes them, or empty for every
- * machine. */
+ * directory, the machines it is embedded on, as its block's `if` writes them, or empty for every
+ * machine, and where it is written. */
 struct ResourceEntry
     written: string
     condition: string
+    span: Span
+
+/** Where a manifest lists the path `written` under `key`. */
+struct ListedPath
+    key: string
+    written: string
+    span: Span
+
+/** The error `message` about the path `written` that the manifest `src` lists under `key`, rendered
+ * at its entry, one of `listed`; with no place for a path no manifest is known to list. */
+listed_error(src: Option[Source], listed: Buf[ListedPath], key: string, written: string, message: string) -> string
+    if src is Some(s)
+        for l in listed
+            if l.key == key && l.written == written then return error(l.span, message).render(s)
+    s"error: $message\n"
 
 /** The resources one package of a program embeds: the package's name, which begins each resource's
  * name, its directory, made absolute, and the paths its manifest lists for the machine built for;
- * `test` are those of `test-resources`, held only for the package the program is. */
+ * `test` are those of `test-resources`, held only for the package the program is. `src` is the
+ * manifest and `listed` where it lists each of them, which places an error about one. */
 struct PackageResources
     package: string
     dir: string
     entries: Buf[string]
     test: Buf[string]
+    src: Option[Source] = None
+    listed: Buf[ListedPath] = buf()
 
 /** How a program links its C libraries, as its root package's `c-linking` block says beyond its
  * default: the C libraries it links statically and those it links dynamically, each named
@@ -185,6 +203,10 @@ struct CLibrary
     installs: Buf[MachineText]
     sources: Buf[string]
     cflags: Buf[string]
+    /** The manifest naming the library, once it is in a program, and where it lists each of `files`,
+     * `search` and `sources`, which places an error about one. */
+    src: Option[Source] = None
+    listed: Buf[ListedPath] = buf()
 
 /** A C library of `package` named `label`, found by `pkg_config` or linked by `link`, checked against
  * `headers`, with `install` to say where it is missing, linked statically when `statically` (as
@@ -508,6 +530,10 @@ private read_c_libraries(f: Field, into: *Buf[CLibrary]) -> Result[unit, Diagnos
             return Err(error(d.key_span, s"the C library `${d.key}` names both `sources` and `dynamic-only`: its sources are compiled into the program, which links them statically, always"))
         if library.cflags.len() > 0 && library.sources.len() == 0
             return Err(error(d.key_span, s"the C library `${d.key}` names `cflags` and no `sources`: `cflags` are what its sources are compiled with, and the C unit is compiled with its `include` and `pkg-config` flags"))
+        for g in d.value.fields()
+            if g.key != "files" && g.key != "search" && g.key != "sources" then continue
+            for v in g.value.items()
+                library.listed.push(ListedPath(g.key, v.as_text().unwrap_or(""), v.span))
         into.push(library)
     Ok(())
 
@@ -584,8 +610,10 @@ private read_resources(f: Field) -> Result[Buf[ResourceEntry], Diagnostic]
                 else return Err(error(g.key_span, s"`${g.key}` is not a key of an entry of `$key`, which holds `if` and `paths`"))
             if !said then return Err(error(v.span, s"a block of `$key` says which machines embed its `paths`, `{ if = \"macos\", paths = [\"mac\"] }`: paths every machine embeds are written as they are"))
             if paths.len() == 0 then return Err(error(v.span, s"a block of `$key` names the `paths` its machines embed, `{ if = \"macos\", paths = [\"mac\"] }`"))
-            for p in paths
-                out.push(ResourceEntry(p, condition))
+            for g in v.fields()
+                if g.key != "paths" then continue
+                for w in g.value.items()
+                    out.push(ResourceEntry(w.as_text().unwrap_or(""), condition, w.span))
             continue
         val p = v.as_text() match
             Some(t) -> t
@@ -595,7 +623,7 @@ private read_resources(f: Field) -> Result[Buf[ResourceEntry], Diagnostic]
         for segment in p.split("/")
             if segment == ".." then return Err(error(v.span, s"`$p` leaves the package's directory, and a package's paths stay inside it, so it builds wherever it is fetched"))
         resource_stars(v, p)?
-        out.push(ResourceEntry(p, ""))
+        out.push(ResourceEntry(p, "", v.span))
     Ok(out)
 
 private resource_stars(v: Value, p: string) -> Result[unit, Diagnostic]
@@ -1949,15 +1977,18 @@ program_resources(res: Resolution) -> Buf[PackageResources]
     var out: Buf[PackageResources] = buf()
     for i in 0..<res.packages.len()
         val p = res.packages[i]
+        var listed: Buf[ListedPath] = buf()
         var entries: Buf[string] = buf()
         for e in p.manifest.resources
             entries.push(e.written)
+            listed.push(ListedPath("resources", e.written, e.span))
         var test: Buf[string] = buf()
         if i == 0usize
             for e in p.manifest.test_resources
                 test.push(e.written)
+                listed.push(ListedPath("test-resources", e.written, e.span))
         if entries.len() == 0 && test.len() == 0 then continue
-        out.push(PackageResources(p.name, normalize(absolute_path(p.manifest.dir)), entries, test))
+        out.push(PackageResources(p.name, normalize(absolute_path(p.manifest.dir)), entries, test, Some(p.manifest.src), listed))
     out
 
 /** A Sysl package a program's bindings may reach: its name in the shim package's manifest, and where
@@ -2381,6 +2412,7 @@ linked_c_libraries(res: Resolution, linking: Option[bool]) -> Result[Buf[CLibrar
         for library in p.manifest.c_libraries
             var linked = library
             linked.dir = normalize(absolute_path(p.manifest.dir))
+            linked.src = Some(p.manifest.src)
             linked.static_system = chosen.static_system
             linked.system_search = system_search
             val qualified = library.package + "/" + library.label

@@ -50,7 +50,8 @@ What the debugger sees:
 - **Lines and columns** of the source as the reader has it: a literate program's places are the
   lines of its `.lavin` document, so `b doubling.lavin:12` stops at that line of the document.
 - **Variables**: every parameter, and every local but one a lambda shares (it lives in a box the
-  debugger is not shown). `int`, `long`, `byte`, `char`, `bool` and `real` read as numbers,
+  debugger is not shown). Only names the source spells are shown, none the compiler made, such as
+  the position a `for` keeps. `int`, `long`, `byte`, `char`, `bool` and `real` read as numbers,
   characters and truth values (lldb names them by its own words, `double` for `real` and `char32_t`
   for `char`); a string, an object or a function value reads as its address, typed by its Avin type,
   `(string *) s = 0x…`.

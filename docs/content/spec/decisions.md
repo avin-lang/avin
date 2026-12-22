@@ -16309,6 +16309,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `"aeiou" contains c` reads as written (it was refused as "expected string for `needle` … found
   char"); `indexOf`, `lastIndexOf` and `split` already had the `char` overload. A `char` occurs in
   no empty string. WHY: the char-or-string siblings answer alike for either needle.
+- Settled on the user's delegation 2026-12-22 (branch `ch14-tools`): **`avin doc` leaves out a test
+  written beside a module's code**, as it leaves out a test module, and with it the hooks (`@setup`
+  and the rest): only `avin test` runs them, so they are no part of what a module offers. A doc
+  comment's link to one is a problem that says so: ``links to `doubles`, which only `avin test`
+  runs, so no page documents it``. ALTERNATIVES: list them (a reader takes a test for something to
+  call); show the link as plain text without a word (a dead link would pass `--check`).
+- Settled on the user's delegation 2026-12-22 (branch `ch14-tools`): **a doc comment's line
+  `/// text` reads as `// text`, and `avin fmt` writes it so.** Exactly three slashes, followed by a
+  space or the line's end, on a line of its own in the comment directly above a declaration; a rule
+  of four or more, `///text`, a comment after code and one that documents nothing stay as written.
+  There is no warning. WHY: the third slash was shown as text (`/ Twice a number.`) in the pages and
+  in hover. ALTERNATIVES: a second kind of comment that alone documents (two ways to write one
+  thing); refuse it (a habit of the hand is no error). Review with the user: the formatter now
+  changes the text of a comment, which it otherwise never does.
 
 ## Proposed
 
@@ -20010,6 +20024,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   wildcard is recognized as `*` or `_` after the path's last dot or in its braces. WHY: `derives`
   could instead have been let onto a line of its own, but a header already breaks inside its
   parentheses, and one form is enough.
+- Proposed 2026-12-22 (branch `ch14-tools`): **a trap in a program built for its tests names its file
+  by the path from the program's root**, the form the report's headings have: an assertion, a trap
+  the compiler places, and a contract's `called at`. A file outside the root (a dependency's, the
+  library's) and every trap of `avin run` and `avin build` keep the file's name alone. An error of
+  compiling the tests keeps the path from the working directory, as `avin check` prints it, since it
+  can be opened from there. ALTERNATIVES: shorten the headings to names (two `dates.avin` in one
+  program would read alike); full paths in every trap (a program would carry its builder's
+  directories).
+- Proposed 2026-12-22 (branch `ch14-tools`): **what a package's manifest names and the disk does not
+  have is reported at its entry in `avin.hocon`**, the path as it is written there and no absolute
+  one: a resource, a C source, a search directory, a linked file. ALTERNATIVE: keep the absolute path
+  as a note (it repeats what the place says).
+- Proposed 2026-12-22 (branch `ch14-tools`): **debug information describes a local only when its name
+  is one a program can write.** One test on the name covers every local the compiler makes, whatever
+  made it. ALTERNATIVE: mark each made local where it is made (a new one forgotten would show).
+- Proposed 2026-12-22 (branch `ch14-tools`): **a doc comment above `def`, `private`, `override` or
+  `static` documents the declaration after it**, in the pages and in hover; it was lost, since the
+  declaration's place begins after the word.
 
 ## Open
 

@@ -13,6 +13,8 @@ struct Parsed
     /** The preconditions written as calls at the head of a body (`Parser.require_calls`), which
      * `avin fmt` rewrites to the clause. */
     require_calls: Buf[ContractClause]
+    /** Where each declaration begins (`Parser.documented`), whose doc comment `avin fmt` tidies. */
+    documented: Buf[usize] = buf()
 
 parse(src: Source) -> Parsed = parse_declared(src, buf())
 
@@ -29,6 +31,7 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
     var p = declared_parser_for(program, declared)
     val header = p.toks.here()
     if declares_ahead(&p, "module", 0)
+        p.documented.push(header.start)
         p.expect("module")
         file.module_name = qualified_name(&p)
         file.module_span = header.to(p.ended())
@@ -77,6 +80,7 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
         // A misplaced `@tests` was refused and left out; what follows it is read afresh.
         if annotated && annotations.len() == 0 then continue
         declared = true
+        p.documented.push(p.toks.here().start)
         val hidden = p.accept("private")
         skip_top_level_modifiers(&p)
         if hidden && export_ahead(&p)
@@ -163,7 +167,7 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
             skip_to_next_declaration(&p)
         if p.toks.position == before then p.toks.advance()
     file.tuple_widths = tuple_widths_seen(&p.tuple_widths)
-    Parsed(file, p.report, program, p.require_calls)
+    Parsed(file, p.report, program, p.require_calls, p.documented)
 end parse_declared
 
 /** The span of a top-level line that is a call, `name(arguments)` alone on its line, or `None` when
@@ -945,6 +949,7 @@ parse_params(p: *Parser, function: bool) -> Buf[Param]
     if !p.at(")")
         loop
             val start = p.toks.here()
+            p.documented.push(start.start)
             if using_ahead(p, 0)
                 if contextual then p.report.add(error(start, "`using` begins the contextual section once: every parameter after it is contextual already"))
                 elif !function then p.report.add(error(start, "a data variant's fields take no `using` section: each is given where the value is made"))
@@ -1231,6 +1236,7 @@ private variant_owner(p: *Parser, variant: string) -> Option[string]
 /** Accepts `def`, reporting it written twice, and whether it was there. A `val`, `var` or `lazy val`
  * after it is reported too, and is then parsed as the value it declares. */
 accept_def(p: *Parser) -> bool
+    if p.at("def") then p.documented.push(p.toks.here().start)
     if !p.accept("def") then return false
     // `def def(…)` names a function `def`, which the name's own check reports.
     val after = p.ahead(1)
@@ -1249,6 +1255,7 @@ accept_def(p: *Parser) -> bool
 
 private parse_declared_function(p: *Parser, annotations: Buf[Annotation], defined: bool) -> &Function
     val start = p.toks.here()
+    p.documented.push(start.start)
     val symbol = operator_method_name(p.ahead(0))
     val name = if symbol then symbol_name(p) else declared_name(p, "a function")
     val name_span = start.to(p.ended())
@@ -1554,6 +1561,9 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
         val variant_annotations = parse_inline_annotations(p)
         // An annotation may stand on the line before its variant.
         if variant_annotations.len() > 0 then p.accept_kind(Newline)
+        // Its comment is above its annotation, or between the two.
+        p.documented.push(at.start)
+        p.documented.push(p.toks.here().start)
         val reported = p.report.len()
         val variant = declared_name(p, "a variant")
         // A line that names no variant is one mistake: the rest of it is not read as more.
@@ -1937,6 +1947,7 @@ parse_field_params(p: *Parser, by_name: string) -> Buf[ClassParam]
     if !p.at(")")
         loop
             val start = p.toks.here()
+            p.documented.push(start.start)
             if using_ahead(p, 0)
                 if contextual then p.report.add(error(start, "`using` begins the contextual section once: every parameter after it is contextual already"))
                 p.toks.advance()
@@ -1990,6 +2001,9 @@ parse_class_member(p: *Parser) -> ClassMember
     val overrides = p.accept("override")
     if !static_member then static_member = p.accept("static")
     skip_member_modifiers(p)
+    // A statement the constructor runs is no declaration; a method with no modifier says so itself.
+    if p.toks.here().start != start.start || p.at("def") || p.at("val") || p.at("var") || lazy_ahead(p) || given_ahead(p) || member_export_ahead(p)
+        p.documented.push(start.start)
     if member_export_ahead(p)
         if annotations.len() > 0 then p.report.add(error(annotations[0].span, "an export takes no annotations"))
         if overrides then p.report.add(error(start, "an export is no method, so it takes no `override`"))
