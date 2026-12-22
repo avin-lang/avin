@@ -11481,43 +11481,84 @@ private lazy_capture_problem(c: *Checker, root: usize, f: usize, mark: int, k: u
     None
 
 /** Whether closure `f`, or a closure made inside it, changes the local (`param` false) or parameter
- * `index` of the code around it in place: assigns an element of it (`a(i) = x`, `a(i) += 1`) or
- * calls a method of it that gives back `unit` (`push`, `clear`, `sortInPlace`). */
+ * `index` of the code around it in place: stores into a field of it, or passes it, or a field of it,
+ * to a function that changes that argument. A function with a checked body changes an argument when
+ * its body does so to the parameter; an intrinsic or a binding changes only its receiver, when it is
+ * `update` or gives back `unit` (`a(i) = x`, `push`); an abstract method is not taken to. Reading
+ * the value, iterating it (`foreach`, `length`, `contains`) changes nothing. */
 private changes_capture(c: *Checker, f: usize, index: usize, param: bool) -> bool
+    var methods: Buf[ChangedArg] = buf()
     var seen: Buf[usize] = buf()
-    closure_changes(c, f, index, param, &seen)
+    closure_changes(c, f, index, param, &seen, &methods)
 
-// `seen` holds the closures on the way, each scanned once, so a local function calling itself ends.
-private closure_changes(c: *Checker, f: usize, index: usize, param: bool, seen: *Buf[usize]) -> bool
+// A function and the position of an argument it is being asked about, so a function calling itself
+// ends.
+private struct ChangedArg
+    function: usize
+    position: usize
+
+// `seen` holds the closures on the way, each scanned once, so a local function calling itself ends;
+// `methods` holds the functions asked about on the way, for the same reason.
+private closure_changes(c: *Checker, f: usize, index: usize, param: bool, seen: *Buf[usize], methods: *Buf[ChangedArg]) -> bool
     if contains_index(*seen, f) then return false
     seen.push(f)
     val body = c.bodies[f] match
         Some(b) -> b
         None -> return false
     var aliases: Buf[usize] = buf()
-    changes_value(c, body, index, param, &aliases, seen)
+    changes_value(c, body, index, param, &aliases, seen, methods)
 
-private changes_value(c: *Checker, e: &TExpr, index: usize, param: bool, aliases: *Buf[usize], seen: *Buf[usize]) -> bool
+private changes_value(c: *Checker, e: &TExpr, index: usize, param: bool, aliases: *Buf[usize], seen: *Buf[usize], methods: *Buf[ChangedArg]) -> bool
     e.kind match
         Let(x, value) ->
-            if names_value(value, index, param, *aliases) then aliases.push(x)
+            if names_state(value, index, param, *aliases) then aliases.push(x)
+        StoreField(object, _, _, _) ->
+            if names_state(object, index, param, *aliases) then return true
         Call(m, args, _) ->
-            if changes_receiver(c, e, m, args, index, param, *aliases) then return true
+            if changes_argument(c, e, m, args, index, param, *aliases, methods) then return true
         Dispatch(m, _, args, _) ->
-            if changes_receiver(c, e, m, args, index, param, *aliases) then return true
+            if changes_argument(c, e, m, args, index, param, *aliases, methods) then return true
         BoundCall(m, _, args, _) ->
-            if changes_receiver(c, e, m, args, index, param, *aliases) then return true
+            if changes_argument(c, e, m, args, index, param, *aliases, methods) then return true
         FunctionValue(g, _) ->
-            if c.symbols[g].root is Some(_) && closure_changes(c, g, index, param, seen) then return true
+            if c.symbols[g].root is Some(_) && closure_changes(c, g, index, param, seen, methods) then return true
         _ -> ()
     for x in texpr_children(e)
-        if changes_value(c, x, index, param, aliases, seen) then return true
+        if changes_value(c, x, index, param, aliases, seen, methods) then return true
     false
 
-private changes_receiver(c: *Checker, call: &TExpr, m: usize, args: Buf[&TExpr], index: usize, param: bool, aliases: Buf[usize]) -> bool
-    if args.len() == 0 || !names_value(args[0], index, param, aliases) then return false
-    if c.symbols[m].owner_class is None then return false
-    c.symbols[m].decl.name == "update" || *zonk(c, call.ty) is Unit
+// Whether the call `call` of `m` changes the value, by an argument that is the value or a field of it.
+private changes_argument(c: *Checker, call: &TExpr, m: usize, args: Buf[&TExpr], index: usize, param: bool, aliases: Buf[usize], methods: *Buf[ChangedArg]) -> bool
+    for j in 0..<args.len()
+        if names_state(args[j], index, param, aliases) && function_changes(c, call, m, j, methods) then return true
+    false
+
+// Whether function `m`, called by `call`, changes its argument at `position`.
+private function_changes(c: *Checker, call: &TExpr, m: usize, position: usize, methods: *Buf[ChangedArg]) -> bool
+    val body = c.bodies[m] match
+        Some(b) -> b
+        None -> return position == 0 && c.symbols[m].owner_class is Some(_) && implemented_outside(c, m) && (c.symbols[m].decl.name == "update" || *zonk(c, call.ty) is Unit)
+    for a in *methods
+        if a.function == m && a.position == position then return false
+    methods.push(ChangedArg(m, position))
+    var seen: Buf[usize] = buf()
+    var aliases: Buf[usize] = buf()
+    changes_value(c, body, position, true, &aliases, &seen, methods)
+
+// Whether function `m`, which has no body, is carried out by the compiler or by Sysl (`@intrinsic`,
+// `@sysl`, `@c`) rather than declared abstract: an abstract method's implementations differ, and one
+// giving back `unit` may write to another of its arguments (`display(out, spec)`) and not its receiver.
+private implemented_outside(c: *Checker, m: usize) -> bool
+    if c.symbols[m].intrinsic is Some(_) then return true
+    for a in c.symbols[m].decl.annotations
+        if a.name == "sysl" || a.name == "c" then return true
+    false
+
+// Whether `e` is the value, an alias of it, or a field of one of them, reached any number of fields
+// deep: what changes it changes the value's own state.
+private names_state(e: &TExpr, index: usize, param: bool, aliases: Buf[usize]) -> bool = e.kind match
+    Field(value, _) -> names_state(value, index, param, aliases)
+    _ -> names_value(e, index, param, aliases)
 
 private names_value(e: &TExpr, index: usize, param: bool, aliases: Buf[usize]) -> bool = e.kind match
     Local(x) -> (!param && x == index) || contains_index(aliases, x)
@@ -12425,11 +12466,11 @@ unmet_condition(f: Conformances, owner: usize, conditions: Buf[Buf[&Type]], args
             if !meets_bound(f, args[i], substitute(b, owner, args)) then return Some((i, b))
     None
 
-/** The core library's operator and equality traits and their methods, by name. */
+/** The core library's operator, equality and number traits and their methods, by name. */
 private find_core_traits(c: *Checker)
     var traits: Map[string, usize] = map()
     var methods: Map[string, usize] = map()
-    for name in ["Eq", "Hash", "Ord", "Add", "Sub", "Mul", "Div", "Rem", "Mod", "Quotient", "Neg", "Numeric", "Integer", "FromInteger", "FromDecimal", "Buildable", "Display", "Debug", "Sendable", "Boundary"]
+    for name in ["Eq", "Hash", "Ord", "Add", "Sub", "Mul", "Div", "Rem", "Mod", "Quotient", "Neg", "Numeric", "Integer", "Field", "FromInteger", "FromDecimal", "Buildable", "Display", "Debug", "Sendable", "Boundary"]
         if c.class_types.get(qualified(CoreModule, name)) is Some(k)
             if is_trait(c, k)
                 traits.put(name, k)
@@ -24572,12 +24613,19 @@ private real_literal(c: *Checker, at: Span, value: real, spelling: string, negat
             return TExpr(at, ErrorType, UnitConst)
     TExpr(at, Real, RealConst(if negative then -value else value))
 
-/** Whether `t` is a number type of a library or a program, one implementing `Numeric`, that takes no
- * decimal literal: it does not implement `FromDecimal`. */
-private decimal_less_number(c: *Checker, t: &Type) -> bool = numeric_class(c, t) && !takes_decimals(c, zonk(c, t))
+/** Whether `t` is a class or data type of a library or a program whose values include fractions (it
+ * implements `Field`: `Rational`, `Complex[real]`) that takes no decimal literal: it does not
+ * implement `FromDecimal`. A number type holding no fractions (`BigInt`, `Complex[BigInt]`) is not
+ * one: a decimal is simply not a value of it. */
+private decimal_less_number(c: *Checker, t: &Type) -> bool
+    val k = zonk(c, t)
+    if !settled(k) || !(*k is Class(_, _, _) || *k is Data(_, _, _)) || takes_decimals(c, k) then return false
+    core_trait_type(c, "Field") match
+        Some(b) -> conforms_to_bound(c, k, b)
+        None -> false
 
 /** Whether `t` is a class or data type implementing `Numeric`, a number of a library or a program:
- * `BigInt`, `BigDecimal`, `Rational`, `Complex`. */
+ * `BigInt`, `BigDecimal`, `Rational`. */
 private numeric_class(c: *Checker, t: &Type) -> bool
     val k = zonk(c, t)
     if !settled(k) || !(*k is Class(_, _, _) || *k is Data(_, _, _)) then return false

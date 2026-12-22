@@ -19443,14 +19443,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   and the mistake shows up far away. ALTERNATIVES: an error (an `if` without `else` yielding `unit` is
   the rule, and a binding of `unit` is legal); no diagnostic (the tour book's reader met it). Review
   with the user: whether it should be an error.
-- Proposed (branch `diag-0082c`): **a line that ends with a binary operator is one error at the
-  operator**: "a line cannot end with `+`: an expression goes on to the next line only where that
-  line starts with the operator, so move `+` there", for every operator between two operands, `and`,
-  `or`, `mod`, `rem` and `div` included; the indented lines the break leads to are passed over with
-  it, so no error follows from them. WHY: the continuation rule puts the operator at the start of the
-  next line, and the parser's four cascading errors never said so. ALTERNATIVES: accept a trailing
-  operator as a continuation (two ways to write one thing, and a line cut short would silently join
-  the next).
+- Note (branch `diag-0082c`, a bug fix, no decision): **the line-continuation rule of
+  [Operators and control flow](operators-and-control-flow.md) is implemented as written**: a line
+  ending with a binary operator (word operators `and`, `or`, `mod`, `rem`, `div` included) goes on
+  to the next line, and so does a line starting with one, in every place an expression stands. The
+  parser had not implemented continuation, and a broken line gave four cascading errors.
 - Proposed (branch `diag-0082c`): **an error in one link of a comparison chain carries a note saying
   how the chain reads** ("comparisons chain: this is `1 < 2 and 2 == true`; write `(1 < 2) == true`
   to compare the result"), the link before the failing one grouped, or at the first link the one
@@ -19463,6 +19460,40 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   capitalized name** "binds a new name" and offers a variant within the did-you-mean distance.
   WHY: the tour book's proofread met each message stating no rule. ALTERNATIVES: none weighed beyond
   the wording.
+- Proposed (branch `diag-0082b`): **`===` and `!==` are refused on any type implementing `Numeric`**
+  (`BigInt`, `BigDecimal`, `Rational`, a user's number class): ``error: `===` is undefined on BigInt,
+  a number, whose equal values need not be one object; compare with `==` ``. WHY: two equal numbers
+  may or may not be one object depending on how they were made, so identity on them answers by an
+  accident of construction. ALTERNATIVES: allow it (keeps a comparison that is never what the
+  writer meant); refuse it only on the library's number classes (a user's `Numeric` class has the
+  same problem).
+- Proposed (branch `diag-0082b`): **a decimal literal where a class or data type implementing
+  `Field` but not `FromDecimal` is expected is refused by name** (``error: `Rational` takes no
+  decimal literals, as it does not implement `FromDecimal`; write it as `Rational("0.5")` ``, the
+  `T("…")` advice only where the type has a static `apply` taking a `string`). `Field` joins the
+  core traits the checker finds by name. WHY: the literal names a value of such a type, which only
+  lacks a way to read it from digits. A type holding no fractions (`BigInt`, `Complex[BigInt]`)
+  keeps "expected BigInt, found real": a decimal is not one of its values, and `BigInt("1.5")`
+  would fail. ALTERNATIVES: every `Numeric` class (gave `BigInt` the wrong advice, and missed
+  `Complex`, which is no `Numeric`); convert through `real` (rounds, which the literal never does).
+- Proposed (branch `diag-0082b`): **a sendability error offers the immutable copy only when the
+  closure only reads the captured mutable value; when it changes it, the hint points to a `Mutex`,
+  an `Atomic` or returning the result.** The closure changes the value when it stores into a field
+  of it, or passes it (or a field of it, any number of fields deep, or a local naming one) to a
+  function that changes that argument. A function with a checked body changes an argument when its
+  body does so to the parameter, followed through the functions it calls; an intrinsic or a binding
+  changes only its receiver, when it is `update` or gives back `unit`; an abstract method is not
+  taken to change anything, since its implementations differ and one giving back `unit` may write
+  to another argument (`display(out, spec)`, which `toString` calls). So `foreach`, `length`,
+  `contains`, `toString` and `a(i)` keep the copy hint, and `a(i) = x`, `a(i) += 1`, `append`,
+  `clear`, `remove` (which answers a value) and `sortInPlaceWith` (which changes the buffer's
+  storage through a function it passes it to) get the `Mutex` hint. WHY: the
+  copy hint is wrong advice for a change, which the copy would lose; deciding by the result type
+  alone (any `unit` method) sent `foreach` to `Mutex` and `remove` to the copy. What the library's
+  own bodies do is the one source that stays right as the library grows. ALTERNATIVES: a mark on
+  mutating methods (a second statement of what the body already says, kept by hand); the method
+  being absent from the read-only trait (`Seq`) (mutable classes declare reads of their own, `map`,
+  `filter`, `toArray`); a fixed list of names (goes stale).
 
 ## Open
 
