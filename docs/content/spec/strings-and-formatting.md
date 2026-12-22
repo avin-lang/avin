@@ -8,8 +8,9 @@ String literals are written as Sysl's string reference describes them
 (`docs/content/reference/strings.md`). Text blocks, interpolation, format specifiers and rendering
 are specified here. A string's methods, and the two kinds of number they take and answer, a byte
 offset (a place in the encoding, what a search answers and `slice`, `sliceFrom` and `sliceUntil`
-take) and a character count (what `take`, `drop` and the padding widths take), are in
-[`string`](/spec/types/#string).
+take) and a character count (what `take`, `drop`, `padStart` and `padEnd` take), are in
+[`string`](/spec/types/#string). A format's width is neither: it counts the columns of a terminal
+([below](#format-specifiers)).
 
 | Form | Meaning |
 | --- | --- |
