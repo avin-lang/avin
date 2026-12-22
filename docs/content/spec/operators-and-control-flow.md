@@ -217,7 +217,7 @@ val rw = Flags(1) | Flags(2)
 #### Operator methods
 
 The arithmetic operators `+` `-` `*` `/`, the words `rem` `mod` `div`, and the orderings `<` `<=` `>` `>=` are free method
-names on a data type, a class or a trait, and on a [distinct type](/spec/contracts/#distinct-types)
+names on a data type, a class, a trait or an [opaque type](/spec/declarations/#opaque-types), and on a [distinct type](/spec/contracts/#distinct-types)
 for an operand its built-in arithmetic and ordering do not take, with any operand and result types, and overloaded by the
 operand's type like any method. `a + b` calls `a`'s method `+` where `a`'s type, or a type
 parameter's bound, has one taking one argument, at the built-in `+`'s own precedence, so
@@ -271,7 +271,7 @@ dispatches on its class. Two symbol prefix operators written together are one na
 are written apart: `- ~x`; `not not x` is two words. In an `if`, a `while` or an operand of `and` and
 `or`, `not a` is a condition only where it is a `bool`: `if not stack` reads where the method `not`
 yields `bool`, and is an error where it yields a `Cond`. A prefix `not`, `~` or `+` on a type with no
-method of its name keeps its own meaning, so it is an error on a data type or a class: `not` needs a
+method of its name keeps its own meaning, so it is an error on a data type, a class or an opaque type: `not` needs a
 `bool`, `~` an integer or a byte, and `+` a number. No core trait stands behind them, as `Neg` stands behind `-`. A distinct
 type has a prefix method only where its table has no prefix operator of the name: a distinct `string`
 may have a method `-`, a distinct `int` none, since `-a` is its base's.

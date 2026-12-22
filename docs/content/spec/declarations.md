@@ -2005,6 +2005,46 @@ representation's: two values are equal when their representations are, so an opa
 of a `Map` and an element of a `Set`. A value with no `Display` prints as the type's name, which
 shows nothing of the representation. An opaque type derives nothing.
 
+Its operators come from its impls too. An impl may name a method by any operator a data type's may:
+the arithmetic, the orderings, the bitwise and shift operators and the prefix ones
+([operator methods](/spec/operators-and-control-flow/#operator-methods)):
+
+```text run
+opaque type Port = int
+
+impl Port
+  +(n: int) -> Port = Port(repr + n)
+  -(other: Port) -> int = repr - other.repr
+  <(other: Port) -> bool = repr < other.repr
+  def number -> int = repr
+
+main()
+  var p = Port(80)
+  p += 1
+  println(p.number)
+  println(p - Port(1))
+  println(Port(1) < p)
+```
+
+```text output
+81
+80
+true
+```
+
+- `p + 1` calls the method in every module, as `p.number` does, though only the declaring module sees
+  the representation. An extension in another module may add operators, made of what the type offers.
+- The representation's own operator is never reached for: with no method `*` and no `impl Mul`,
+  `p * p` is an error, inside the module too, where `p.repr * p.repr` is written.
+- An operator the type has no method for is its core trait's, as a data type's is: `impl Add` gives
+  `+`, `impl Neg` a prefix `-`, and `impl Ord` the orderings. A type with both a method `<` and an
+  `impl Ord` has the method called by `a < b`, and `compare` by sorting and by code bounded by `Ord`.
+- `==` and `!=` are never methods: they are the representation's, or an `impl Eq`'s where the module
+  writes one.
+- An opaque type that implements `FromInteger` takes integers beside its operators and as literals,
+  as [any type implementing it](/spec/types/#integers-meet-a-type-that-takes-them) does; one that does
+  not meets an integer only through a method that takes one.
+
 A value of an opaque type becomes an `Any` or a trait's value in a box that names the opaque type,
 whatever the representation, a reference included. A type pattern for the opaque type finds it
 there, one for the representation does not, and a value of the representation is never taken for
