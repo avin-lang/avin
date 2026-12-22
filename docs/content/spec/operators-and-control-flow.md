@@ -736,12 +736,44 @@ parenthesized: `(a, b) = (b, a)`.
 
 A place is a `var` local or a `var` field, written `obj.field`, `self.field`, or by its bare name
 inside its class: `self.lo, self.hi = hi, lo`, or a module-level `var`, by its bare name or another
-module's through that module's name: `low, store.high = high, low`. The object a field belongs to is evaluated first, left
-to right across the places, before anything else; then the right side is made, then every place is
-stored.
+module's through that module's name: `low, store.high = high, low`. An element is a place too, any
+that `x(i) = v` stores into, of an array, a buffer, a mutable map or a type with an `update` method
+of its own, with as many indices as it takes: `a(i), a(j) = a(j), a(i)` swaps two elements, and
+`self.heap(i), m(r, c), n = n, 0, m(r, c)` mixes them with other places.
+
+First each place's object is evaluated, and then an element's indices, left to right across the
+places, each once; then the right side is made; then every place is stored, left to right. So
+`i, a(i) = 1, 5` stores 5 at the `i` the statement started with, and `a(0), a(0) = 1, 2` leaves 2.
 
 The compound forms read every place first, then make the right side, then combine and store:
-`a, b += b, a` adds each to the other using the values the statement started with.
+`a, b += b, a` adds each to the other using the values the statement started with. An element is read
+as `x(i)` and stored as `x(i) = v`.
+
+A trap in an object, an index, the right side or a compound form's reading and combining leaves every
+place as it was. An index out of bounds in a plain `=` is found only as its element is stored, and
+leaves the places before it stored.
+
+```avin run
+main()
+  val a = Array(5, 3, 8, 1)
+  for i in 1..<a.length
+    var j = i
+    while j > 0 and a(j) < a(j - 1)
+      a(j), a(j - 1) = a(j - 1), a(j)
+      j -= 1
+  println(a)
+  var i = 0
+  i, a(i) = 3, 9
+  println(s"$i $a")
+  a(0), a(i) += a(i), a(0)
+  println(a)
+```
+
+```output
+[1, 3, 5, 8]
+3 [9, 3, 5, 8]
+[17, 3, 5, 17]
+```
 
 A multiple assignment is a statement, not an expression: it has no `:=` form, and it fills a whole
 line, so it is not the body of a one-line `if` or `while`.

@@ -22574,7 +22574,7 @@ private assignable(c: *Checker, target: &Expr) -> Option[usize]
         // A module's member the target names, which `module_target` has already reported.
         Invalid -> return None
         _ ->
-            c.note(unit, target.span, "only a local `var` can be assigned")
+            c.note(unit, target.span, s"only a `var` (a local, a field or a module-level value) or an element, `xs(i)`, can be assigned${unassignable_kind(target)}")
             return None
     lookup_local(c, name) match
         Some(index) ->
@@ -22594,6 +22594,30 @@ private assignable(c: *Checker, target: &Expr) -> Option[usize]
             elif declared(c, resolve_name(c, unit, name)) then c.note(unit, target.span, s"`$name` is not a variable; only a `var` can be assigned")
             elif !failed_name(c, name) then c.note_with(unit, target.span, s"`$name` is not defined", value_name_note(c, name))
     None
+
+/** What an assignment's target that is no place is, as the end of the message refusing it; empty for
+ * a form with no short name. */
+private unassignable_kind(target: &Expr) -> string
+    val what = target.kind match
+        IntLit(_) -> "a literal"
+        RealLit(_, _) -> "a literal"
+        CharLit(_) -> "a literal"
+        StringLit(_) -> "a literal"
+        BoolLit(_) -> "a literal"
+        UnitLit -> "a literal"
+        Interpolate(_, _, _, _) -> "a string made here"
+        ListLit(_) -> "a collection made here"
+        SetLit(_) -> "a collection made here"
+        MapLit(_, _) -> "a collection made here"
+        Tuple(_) -> "a tuple"
+        TupleIndex(_, _) -> "a part of a tuple, which is immutable"
+        Lambda(_, _) -> "a function"
+        Unary(_, _) -> "an operator's result"
+        Binary(_, _, _, _) -> "an operator's result"
+        Compare(_, _) -> "an operator's result"
+        InfixCall(_, _, _, _) -> "a method's result"
+        _ -> return ""
+    s"; this is $what"
 
 /** Whether the qualified name `key` is a type's: a class's, a trait's or a data type's. */
 private is_type_name(c: *Checker, key: string) -> bool = c.types.get(key) is Some(_) || c.class_types.get(key) is Some(_) || c.alias_names.get(key) is Some(_)
@@ -24474,6 +24498,19 @@ private destructured(c: *Checker, e: &Expr, pattern: &Pattern, ty: &Type, typed:
 // then is anything stored, so `a, b = b, a` swaps. A target `_` discards its part.
 private multi_assign_expr(c: *Checker, e: &Expr, targets: Buf[&Expr], op: Option[BinaryOp], value: &Expr, op_span: Span) -> &TExpr
     val unit = unit_of(c)
+    val mark = c.body.visible.len()
+    // What holds each place, its object and an element's indices, evaluated before anything else.
+    var setups: Buf[Buf[&TExpr]] = buf()
+    // An element is stored through a hidden local too, then by the call that `x(i) = v` is; `reads`
+    // is what a compound form reads of it, and `stores` the call.
+    var elements: Buf[Option[ElementPlace]] = buf()
+    var reads: Buf[Option[&TExpr]] = buf()
+    var stores: Buf[Option[&TExpr]] = buf()
+    for _ in targets
+        setups.push(buf())
+        elements.push(None)
+        reads.push(None)
+        stores.push(None)
     var locals: Buf[Option[usize]] = buf()
     var types: Buf[Option[&Type]] = buf()
     // A field is stored through a hidden local the multiple store writes, then copied into the field;
@@ -24494,11 +24531,34 @@ private multi_assign_expr(c: *Checker, e: &Expr, targets: Buf[&Expr], op: Option
             fields.push(None)
             globals.push(None)
             continue
+        val at = locals.len()
+        if t.kind is Call(callee, args)
+            locals.push(None)
+            fields.push(None)
+            globals.push(None)
+            if op is None
+                elements[at] = Some(ElementPlace(t.span, callee, args))
+                types.push(None)
+                continue
+            var bindings: Buf[&Expr] = buf()
+            val held = held_element(t, callee, args, &bindings)
+            for b in bindings
+                setups[at].push(check_statement(c, b))
+            val current = check_expr(c, Expr(t.span, Call(held.callee, held.args)), None)
+            types.push(Some(current.ty))
+            elements[at] = Some(ElementPlace(t.span, held.callee, held.args))
+            reads[at] = Some(current)
+            if *zonk(c, current.ty) is ErrorType then ok = false
+            continue
         if targets_field(c, t)
             globals.push(None)
             field_place(c, t) match
-                Some(place) ->
-                    if place.setup is Some(s) then block.push(s)
+                Some(found) ->
+                    var place = found
+                    if place.setup is Some(s) then setups[at].push(s)
+                    // The object a `var` names is the one it names now, whatever the statement stores in it.
+                    place.object = held_operand(c, place.object, &setups[at])
+                    if c.index is Some(_) then index_expr(c, t, place_read(c, place, t.span))
                     locals.push(Some(hidden_local(c, place.ty)))
                     types.push(Some(place.ty))
                     fields.push(Some(place))
@@ -24525,6 +24585,7 @@ private multi_assign_expr(c: *Checker, e: &Expr, targets: Buf[&Expr], op: Option
         globals.push(None)
         assignable(c, t) match
             Some(i) ->
+                if c.index is Some(_) then index_expr(c, t, TExpr(t.span, c.body.locals[i].ty, Local(i)))
                 locals.push(Some(i))
                 types.push(Some(c.body.locals[i].ty))
             None ->
@@ -24535,6 +24596,11 @@ private multi_assign_expr(c: *Checker, e: &Expr, targets: Buf[&Expr], op: Option
     var olds: Buf[Option[usize]] = buf()
     if op is Some(_)
         for i in 0..<locals.len()
+            if reads[i] is Some(current)
+                val old = hidden_local(c, current.ty)
+                block.push(TExpr(e.span, Unit, Let(old, current)))
+                olds.push(Some(old))
+                continue
             locals[i] match
                 Some(local) ->
                     val ty = c.body.locals[local].ty
@@ -24557,6 +24623,18 @@ private multi_assign_expr(c: *Checker, e: &Expr, targets: Buf[&Expr], op: Option
             ok = false
         for i in 0..<items.len()
             val want = if i < types.len() then types[i] else None
+            // An element's part is checked as the value of `x(i) = v` is, in the call that stores it.
+            if op is None && i < elements.len() && elements[i] is Some(place)
+                element_store(c, place, items[i], &setups[i]) match
+                    Some(s) ->
+                        locals[i] = s.local
+                        stores[i] = Some(s.call)
+                        parts.push(s.value)
+                        if s.local is None then never = true
+                    None ->
+                        elements[i] = None
+                        ok = false
+                continue
             val t = check_expr(c, items[i], want)
             if *t.ty is Nothing then never = true
             if op is Some(_)
@@ -24576,14 +24654,39 @@ private multi_assign_expr(c: *Checker, e: &Expr, targets: Buf[&Expr], op: Option
                     val held = hidden_local(c, whole.ty)
                     block.push(TExpr(value.span, Unit, Let(held, whole)))
                     for i in 0..<item_types.len()
-                        parts.push(TExpr(value.span, item_types[i], Field(TExpr(value.span, whole.ty, Local(held)), i)))
+                        val part = TExpr(value.span, item_types[i], Field(TExpr(value.span, whole.ty, Local(held)), i))
+                        if op is None && elements[i] is Some(place)
+                            element_store(c, place, named_part(c, part, &block), &setups[i]) match
+                                Some(s) ->
+                                    locals[i] = s.local
+                                    stores[i] = Some(s.call)
+                                    parts.push(s.value)
+                                    if s.local is None then never = true
+                                None ->
+                                    elements[i] = None
+                                    ok = false
+                            continue
+                        parts.push(part)
             ErrorType -> ok = false
             Nothing -> ()
             _ ->
                 c.note(unit, value.span, s"a multiple assignment takes its values from a tuple, not ${type_name(whole.ty)}")
                 ok = false
-    if !ok then return TExpr(e.span, ErrorType, UnitConst)
-    if never then return TExpr(e.span, Nothing, Block(block))
+    if !ok
+        // The indices of an element no value was found for are checked all the same.
+        for i in 0..<elements.len()
+            if reads[i] is None && stores[i] is None && elements[i] is Some(place)
+                check_ignored(c, place.callee)
+                for a in place.args
+                    check_ignored(c, a.value)
+        c.body.visible.truncate(mark)
+        return TExpr(e.span, ErrorType, UnitConst)
+    if never
+        c.body.visible.truncate(mark)
+        if op is None
+            for p in parts
+                block.push(p)
+        return TExpr(e.span, Nothing, Block(after_setups(setups, block)))
     // Each stored value: the part itself, or the place's old value combined with it.
     var stored: Buf[&TExpr] = buf()
     var stored_types: Buf[&Type] = buf()
@@ -24596,11 +24699,22 @@ private multi_assign_expr(c: *Checker, e: &Expr, targets: Buf[&Expr], op: Option
                     Some(o) ->
                         val old = TExpr(targets[i].span, ty, Local(olds[i].unwrap()))
                         result = operate(c, targets[i].span, op_span, o, binary_spelling(o) + "=", old, part)
+                        if elements[i] is Some(place)
+                            if *zonk(c, result.ty) is ErrorType then ok = false
+                            else
+                                element_store(c, place, named_part(c, result, &block), &setups[i]) match
+                                    Some(s) ->
+                                        locals[i] = s.local
+                                        stores[i] = Some(s.call)
+                                        result = s.value
+                                    None -> ok = false
                     None ->
                         if !fits(c,part.ty, ty) then c.note(unit, part.span, expected_found(c, ty, part.ty))
             None -> ()
         stored.push(result)
         stored_types.push(result.ty)
+    c.body.visible.truncate(mark)
+    if !ok then return TExpr(e.span, ErrorType, UnitConst)
     block.push(TExpr(e.span, Unit, MultiStore(locals, TExpr(value.span, Tuple(stored_types), Construct(0, stored, buf())))))
     for i in 0..<fields.len()
         if fields[i] is Some(place)
@@ -24609,7 +24723,150 @@ private multi_assign_expr(c: *Checker, e: &Expr, targets: Buf[&Expr], op: Option
         elif globals[i] is Some(g)
             val held = TExpr(targets[i].span, c.body.locals[locals[i].unwrap()].ty, Local(locals[i].unwrap()))
             block.push(TExpr(targets[i].span, Unit, StoreGlobal(g, held, false)))
-    TExpr(e.span, Unit, Block(block))
+        elif stores[i] is Some(call) then block.push(call)
+    TExpr(e.span, Unit, Block(after_setups(setups, block)))
+
+/** An element a multiple assignment writes, `callee(args)`, with its span. */
+private struct ElementPlace
+    span: Span
+    callee: &Expr
+    args: Buf[Argument]
+
+/** An element's store in a multiple assignment: `value`, evaluated with the right side and kept in
+ * the hidden `local`, and `call`, which stores it. There is no local where `value` or an index never
+ * finishes, so that nothing is stored. */
+private struct ElementStore
+    value: &TExpr
+    local: Option[usize]
+    call: &TExpr
+
+/** `block` after what holds each place, in the order the places are written. */
+private after_setups(setups: Buf[Buf[&TExpr]], block: Buf[&TExpr]) -> Buf[&TExpr]
+    var items: Buf[&TExpr] = buf()
+    for setup in setups
+        for s in setup
+            items.push(s)
+    for b in block
+        items.push(b)
+    items
+
+/** `t` where evaluating it again later gives the same value and does nothing else: a `val`, a
+ * parameter or a constant. Any other is held in a hidden local, set in `setup`. */
+private held_operand(c: *Checker, t: &TExpr, setup: *Buf[&TExpr]) -> &TExpr
+    val fixed = t.kind match
+        Local(i) -> !c.body.locals[i].mutable
+        Param(_) -> true
+        IntConst(_) -> true
+        BoolConst(_) -> true
+        CharConst(_) -> true
+        RealConst(_) -> true
+        StrConst(_) -> true
+        UnitConst -> true
+        TypeReceiver -> true
+        _ -> false
+    if fixed then return t
+    // A union converted to the type its method is found on stays a union until the call is made.
+    if t.kind is Box(inner) && *zonk(c, inner.ty) is Union(_) then return TExpr(t.span, t.ty, Box(held_operand(c, inner, setup)))
+    val held = hidden_local(c, t.ty)
+    setup.push(TExpr(t.span, Unit, Let(held, t)))
+    TExpr(t.span, t.ty, Local(held))
+
+/** A name, which no source name equals, for the value `t` that is already checked, set in `out`. */
+private named_part(c: *Checker, t: &TExpr, out: *Buf[&TExpr]) -> &Expr
+    val name = s"element value ${c.body.locals.len()}"
+    val local = declare_local(c, t.span, name, t.ty, false)
+    out.push(TExpr(t.span, Unit, Let(local, t)))
+    Expr(t.span, Name(name))
+
+// The store of `value` into the element `place`, checked as `x(i) = value` is, in the call of
+// `update` that is made of it, so the two take the same places and report the same errors. The call is
+// then taken apart: what gives its receiver and its indices goes to `setup`, its value is kept apart
+// for the right side, and the call itself, left with names and constants, stores.
+private element_store(c: *Checker, place: ElementPlace, value: &Expr, setup: *Buf[&TExpr]) -> Option[ElementStore]
+    val unit = unit_of(c)
+    val reported = c.units[unit].report.len()
+    val muted = c.muted_notes
+    val call = check_form(c, element_assignment(Expr(place.span, UnitLit), place.callee, place.args, None, value, false, place.span), None, false)
+    if *zonk(c, call.ty) is ErrorType then return None
+    // Each block of the call holds its receiver, or its arguments in the order written and then its
+    // defaults, before the call it ends with. One that ends otherwise ends with an argument that never
+    // finishes. The call and its blocks are at the element; what is written in it is inside.
+    var lets: Buf[&TExpr] = buf()
+    var inner = call
+    while inner.kind is Block(items) && inner.span.start == place.span.start && inner.span.end == place.span.end && items.len() > 0
+        for i in 0..<items.len() - 1
+            lets.push(items[i])
+        inner = items[items.len() - 1]
+    val at_element = inner.span.start == place.span.start && inner.span.end == place.span.end
+    if !at_element && *zonk(c, inner.ty) is Nothing
+        for l in lets
+            setup.push(l)
+        if within(inner.span, value.span) then return Some(ElementStore(inner, None, inner))
+        setup.push(inner)
+        return Some(ElementStore(TExpr(value.span, Unit, UnitConst), None, inner))
+    var args: Buf[&TExpr] = buf()
+    var receives = true
+    var repeated: Option[usize] = None
+    var found = at_element
+    inner.kind match
+        Call(m, passed, _) ->
+            args = passed
+            repeated = repeated_at(c.symbols[m].decl)
+        Dispatch(m, _, passed, _) ->
+            args = passed
+            repeated = repeated_at(c.symbols[m].decl)
+        BoundCall(m, _, passed, _) ->
+            args = passed
+            repeated = repeated_at(c.symbols[m].decl)
+        CallValue(_, passed) ->
+            args = passed
+            receives = false
+        _ -> found = false
+    // Where the call holds its arguments itself, the value is among what it holds.
+    for i in 0..<lets.len()
+        if found && within(lets[i].span, value.span) && lets[i].kind is Let(local, held)
+            var rest: Buf[&TExpr] = buf()
+            for l in i + 1..<lets.len()
+                rest.push(lets[l])
+            for l in 0..<i
+                setup.push(lets[l])
+            rest.push(inner)
+            return Some(ElementStore(held, Some(local), TExpr(call.span, call.ty, Block(rest))))
+    val first = if receives then 1usize else 0usize
+    var position = args.len()
+    for i in first..<args.len()
+        if within(args[i].span, value.span) then position = i
+    // A repeated parameter takes the value in the vector of its arguments.
+    if repeated is Some(r) then position = r + first
+    if !found || position >= args.len()
+        if c.units[unit].report.len() == reported && c.muted_notes == muted
+            c.note(unit, place.span, "this element cannot be a place of a multiple assignment; assign it by itself")
+        return None
+    for l in lets
+        setup.push(l)
+    if receives then args[0] = held_operand(c, args[0], setup)
+    for i in first..<position
+        if *zonk(c, args[i].ty) is Nothing
+            setup.push(args[i])
+            return Some(ElementStore(TExpr(value.span, Unit, UnitConst), None, call))
+        args[i] = held_operand(c, args[i], setup)
+    val given = args[position]
+    if *zonk(c, given.ty) is Nothing then return Some(ElementStore(given, None, call))
+    // A value taken by name is evaluated once, with the right side, and the call reads what it gave.
+    if *zonk(c, given.ty) is ByName(_)
+        val whole = evaluated(given)
+        val name = s"element value ${c.body.locals.len()}"
+        val local = declare_local(c, value.span, name, whole.ty, false)
+        var held: Buf[Argument] = buf()
+        for i in first..<position
+            held.push(Argument(args[i].span, None, checked_slot(c, args[i]), false))
+        val callee = if receives then checked_slot(c, args[0]) else place.callee
+        val again = element_assignment(Expr(place.span, UnitLit), callee, held, None, Expr(value.span, Name(name)), false, place.span)
+        return Some(ElementStore(whole, Some(local), check_form(c, again, None, false)))
+    val local = hidden_local(c, given.ty)
+    args[position] = TExpr(given.span, given.ty, Local(local))
+    Some(ElementStore(given, Some(local), inner))
+
 
 /** A local the compiler introduces to hold a value for a moment; no name reaches it. */
 private hidden_local(c: *Checker, ty: &Type) -> usize
