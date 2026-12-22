@@ -19425,6 +19425,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
   anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
   mistake).
+- Proposed (branch `ranged-elements`): **a ranged or predicate type's subtyping holds through
+  every view of a value, not only at the type itself**: a `Vector[Percent]` is a `Vector[int]`, and
+  through `Vector`'s ancestors a `Seq[int]` and an `Iterable[int]` (the checker widened only the same
+  generic type, refusing `val s: Seq[int] = percents`); a `Buffer[Percent]` is a `Seq[int]` though not
+  a `Buffer[int]`. At run time the same holds: a method table holds each method a call on the wider
+  type reaches, a record lists the type's chain of bases, so an `Any` holding a `Vector[Percent]` or a
+  `(Percent, string)` matches `Vector[int]` or `(int, string)`, and a type pattern on the root of a
+  ranged type the program declares asks the record's ancestors rather than comparing records.
+  WHY: the spec says a `Percent` is an `int` and a `Vector[Percent]` a `Vector[int]`; reading one as
+  the other called an empty method-table slot (a segfault), and `off is int` answered false.
+  COST: in a program declaring a ranged type over `int`, a type pattern `int` on an `Any` is a runtime
+  call rather than one comparison. ALTERNATIVES: compile `Vector[Percent]` as `Vector[int]` (loses the
+  per-instance entry checks the spec requires of generic code at `T` = `Percent`); refuse the widening
+  (contradicts the spec).
 
 ## Open
 
