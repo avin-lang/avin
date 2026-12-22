@@ -366,8 +366,8 @@ and passes wherever an `int` is expected with no conversion and no check. The ot
 made **where a value enters the narrower type**:
 
 - **A binding with the type**: `val p: Percent = n`, and every assignment to a `var` of it.
-- **An argument** passed to a parameter of the type, a type argument's included: `add(n)` on a
-  `Buffer[Percent]` checks `n`.
+- **An argument** passed to a parameter of the type, a type argument's included: `addOne(n)` on
+  a `Buffer[Percent]` checks `n`.
 - **A return** from a function whose result is the type, and the value of a lambda expected to
   yield it.
 - **An assignment to a field** of the type, and a constructor's argument for one.
@@ -391,7 +391,9 @@ not checked again. A single value is narrowed, never a collection or a function 
   **`Percent.admit(n)`** `Ok(p)` or `Err` of the reason the trap would give (`"140 is out of range for
   Percent (0..100)"`), so a program meeting a value from outside asks without trapping. A value that
   may be out of range in a correct program is asked about this way; a binding that traps is for a
-  value the program's own logic keeps in range.
+  value the program's own logic keeps in range. Each may be called infix, `Percent contains n`, and
+  is a function where one is wanted, as the conversion is: `ns.map(Percent.from)`,
+  `ns.map(Percent)`.
 - **Widening needs nothing, and may be written**: `int(p)` converts a `Percent` to its root and
   never checks, and the ascription `(p: int)` says the same where only the type is wanted, as in
   choosing an overload.
@@ -684,9 +686,12 @@ module sees. The two differ in what they share:
 
 An opaque type may carry `within` and `where`, having no arithmetic to pass through larger values,
 and then **`Name(r)` checks them** in the module
-that declares it: `opaque type Port = int within 1..65535` makes `Port(0)` trap there, so a module
-that hands out `Port`s cannot hand out a bad one by mistake. Nothing else about an opaque type
-changes.
+that declares it: with `opaque type Port = int within 1..65535`, `Port(n)` traps there where `n` is
+`0`, and `Port(0)`, a literal, is an error where it is written, so a module that hands out `Port`s
+cannot hand out a bad one by mistake. A generic opaque type's predicate is checked at each type
+argument, as in `opaque type NonEmpty[T] = Vector[T] where not self.isEmpty`. Nothing else about an
+opaque type changes: a `Port` is not an `int`, and has no `from`, `contains` or `admit` but what its
+module gives it.
 
 ## Invariants
 

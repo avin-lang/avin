@@ -15688,6 +15688,9 @@ private alias_body(c: *Checker, id: usize) -> &Type
         c.note(a.unit, a.decl.body.span, s"an opaque type is laid out as its representation, which may not be $why")
         c.aliases[id].body = ErrorType
         return ErrorType
+    if (a.decl.within is Some(_) || a.decl.predicate is Some(_)) && !(*body is ErrorType) && !narrowing_declared(c, id, body)
+        c.aliases[id].body = ErrorType
+        return ErrorType
     if a.decl.distinct && distinct_base_refused(c, body) is Some(why)
         c.note(a.unit, a.decl.body.span, why)
         c.aliases[id].body = ErrorType
@@ -15831,7 +15834,7 @@ private coverage_types(c: *Checker) -> CoverageTypes
     for a in c.aliases
         val narrowing = narrows(a.decl)
         a.interval match
-            Some(v) -> narrowings.push(CoverageNarrowing(narrowing, !v.real_root, v.low.to_string(), v.high.to_string()))
+            Some(v) -> narrowings.push(CoverageNarrowing(narrowing, narrowing && !v.real_root,v.low.to_string(), v.high.to_string()))
             None -> narrowings.push(CoverageNarrowing(narrowing, false, "", ""))
     CoverageTypes(c.data, narrowings)
 
@@ -15910,8 +15913,8 @@ private narrowed_constant_pattern(c: *Checker, p: &Pattern, t: &Type, id: usize,
     else c.note(unit_of(c), p.span, s"this pattern never matches: no ${narrow_shown(c, id)} value matches `$written`")
     TPattern(p.span, ErrorType, PWildcard)
 
-// Checks the declaration of ranged or predicate type `id` over `base`, and keeps its interval;
-// false where it is refused, which has been reported.
+// Checks the declaration of ranged or predicate type `id` over `base`, or of an opaque type with
+// `within` or `where`, and keeps its interval; false where it is refused, which has been reported.
 private narrowing_declared(c: *Checker, id: usize, base: &Type) -> bool
     val a = c.aliases[id]
     val name = a.decl.name
@@ -15928,7 +15931,7 @@ private narrowing_declared(c: *Checker, id: usize, base: &Type) -> bool
     val range = a.decl.within match
         Some(r) -> r
         None ->
-            c.aliases[id].entry = Some(entry_function(c, id, base))
+            if narrows(a.decl) then c.aliases[id].entry = Some(entry_function(c, id, base))
             return true
     val (lower, upper, inclusive) = range.kind match
         Range(lo, hi, inc) -> (lo, hi, inc)
@@ -15971,15 +15974,16 @@ private narrowing_declared(c: *Checker, id: usize, base: &Type) -> bool
         c.note(a.unit, range.span, s"`$name` must lie within $enclosing, and `within $written` does not")
         return false
     c.aliases[id].interval = Some(Interval(lo.0, high, lo.1, hi.1, !inclusive && real_root, real_root, written))
-    c.aliases[id].entry = Some(entry_function(c, id, base))
+    if narrows(a.decl) then c.aliases[id].entry = Some(entry_function(c, id, base))
     true
 
 /** The predicate `rule` of predicate type `id` over `base` as a private function of the type's module,
- * `(self: base) -> bool`, checked as any function is, so its names are the declaring module's. */
+ * `(self: base) -> bool`, checked as any function is, so its names are the declaring module's. A
+ * generic opaque type's is generic in the type's parameters. */
 private predicate_function(c: *Checker, id: usize, base: &Type, rule: &Expr) -> usize
     val a = c.aliases[id]
     // The declaration is named as the type, which tells it from any function the program declares.
-    val decl = Function(buf(), rule.span, a.decl.name_span, a.decl.name, buf(), buf(), None, Some(rule), buf(), false, buf())
+    val decl = Function(buf(), rule.span, a.decl.name_span, a.decl.name, a.decl.type_params, buf(), None, Some(rule), buf(), false, buf())
     var params: Buf[&Type] = buf()
     params.push(base)
     var names: Buf[string] = buf()
@@ -15987,7 +15991,7 @@ private predicate_function(c: *Checker, id: usize, base: &Type, rule: &Expr) -> 
     var defaults: Buf[Option[usize]] = buf()
     defaults.push(None)
     val f = c.symbols.len()
-    c.symbols.push(FunctionSymbol(a.unit, a.module_name, a.decl.name + ".where", decl, params, names, Some(Bool), None, None, buf(), buf(), buf(), false, false, false, defaults, None, f, buf(), None, false, false, "", None, false))
+    c.symbols.push(FunctionSymbol(a.unit, a.module_name, a.decl.name + ".where", decl, params, names, Some(Bool), None, None, buf(), buf(), buf(), false, false, false, defaults, None, if a.decl.type_params.len() > 0 then alias_owner(id) else f, a.decl.type_params, None, false, false, "", None, false))
     c.states.push(0)
     c.bodies.push(None)
     c.locals.push(buf())
@@ -16102,6 +16106,12 @@ private narrowed(c: *Checker, value: &TExpr, want: &Type) -> &TExpr
     if *t is ErrorType || *t is Nothing || admitted_by(c, t, id) then return value
     val root = narrow_root(c, want)
     if !fits(c, t, root) then return value
+    entered(c, id, value, want, root, buf())
+
+// `value`, whose type is of root `root`, as a value of `want`, checked against the interval and the
+// predicate of its alias `id`: a ranged or predicate type, or an opaque type with `within` or `where`
+// at the type arguments `type_args`.
+private entered(c: *Checker, id: usize, value: &TExpr, want: &Type, root: &Type, type_args: Buf[&Type]) -> &TExpr
     val rooted = widened(c, value)
     val interval = c.aliases[id].interval
     // A number or character literal is checked against an interval where it is written; a predicate,
@@ -16118,19 +16128,19 @@ private narrowed(c: *Checker, value: &TExpr, want: &Type) -> &TExpr
     items.push(TExpr(value.span, Unit, Let(local, rooted)))
     val held = TExpr(value.span, root, Local(local))
     // An enclosing ranged type's interval is checked first, as entering it would.
-    narrow_checks(c, id, held, value.span, &items)
+    narrow_checks(c, id, held, type_args, value.span, &items)
     items.push(TExpr(value.span, want, Reveal(held)))
     TExpr(value.span, want, Block(items))
 
 // The checks entering ranged type `id` makes of `held`, a value of its root, pushed on `items`: each
-// enclosing ranged type's first, then its own interval.
-private narrow_checks(c: *Checker, id: usize, held: &TExpr, at: Span, items: *Buf[&TExpr])
+// enclosing ranged type's first, then its own interval. `type_args` are a generic opaque type's.
+private narrow_checks(c: *Checker, id: usize, held: &TExpr, type_args: Buf[&Type], at: Span, items: *Buf[&TExpr])
     val base = c.aliases[id].body
-    if narrow_id(c, base) is Some(outer) then narrow_checks(c, outer, held, at, items)
+    if narrow_id(c, base) is Some(outer) then narrow_checks(c, outer, held, buf(), at, items)
     if interval_test(c, id, held, at) is Some(admitted)
         if narrow_failure(c, id, to_root(c, held), at, false) is Some(failed) then items.push(TExpr(at, Unit, If(TExpr(at, Bool, Not(admitted)), failed, None)))
     // The predicate is called only on a value the interval admitted.
-    if predicate_test(c, id, held, at) is Some(admitted)
+    if predicate_test(c, id, held, type_args, at) is Some(admitted)
         if predicate_failure(c, id, held, at, false) is Some(failed) then items.push(TExpr(at, Unit, If(TExpr(at, Bool, Not(admitted)), failed, None)))
 
 /** Whether ranged or predicate type `id` admits `held`, a value of its root, as a `bool`: each
@@ -16139,7 +16149,7 @@ private admits(c: *Checker, id: usize, held: &TExpr, at: Span) -> &TExpr
     var test: Option[&TExpr] = None
     if narrow_id(c, c.aliases[id].body) is Some(outer) then test = Some(admits(c, outer, held, at))
     if interval_test(c, id, held, at) is Some(t) then test = Some(and_then(test, t, at))
-    if predicate_test(c, id, held, at) is Some(t) then test = Some(and_then(test, t, at))
+    if predicate_test(c, id, held, buf(), at) is Some(t) then test = Some(and_then(test, t, at))
     test.unwrap_or(TExpr(at, Bool, BoolConst(true)))
 
 /** `first && next`, `next` evaluated only where `first` holds; `next` alone with no `first`. */
@@ -16147,12 +16157,13 @@ private and_then(first: Option[&TExpr], next: &TExpr, at: Span) -> &TExpr = firs
     Some(f) -> TExpr(at, Bool, If(f, next, Some(TExpr(at, Bool, BoolConst(false)))))
     None -> next
 
-/** The call of predicate type `id`'s predicate on `held`, a value of its root, where it has one. */
-private predicate_test(c: *Checker, id: usize, held: &TExpr, at: Span) -> Option[&TExpr]
+/** The call of predicate type `id`'s predicate on `held`, a value of its root, where it has one, at
+ * the type arguments `type_args` of a generic opaque type. */
+private predicate_test(c: *Checker, id: usize, held: &TExpr, type_args: Buf[&Type], at: Span) -> Option[&TExpr]
     val f = c.aliases[id].predicate?
     var args: Buf[&TExpr] = buf()
-    args.push(TExpr(at, c.aliases[id].body, Reveal(held)))
-    Some(TExpr(at, Bool, Call(f, args, buf())))
+    args.push(TExpr(at, substitute(c.aliases[id].body, alias_owner(id), type_args), Reveal(held)))
+    Some(TExpr(at, Bool, Call(f, args, type_args)))
 
 /** Whether entering ranged or predicate type `id` calls a predicate: its own or an enclosing type's. */
 private predicated(c: *Checker, id: usize) -> bool
@@ -16236,7 +16247,7 @@ private narrow_reasons(c: *Checker, id: usize, held: &TExpr, at: Span, checks: *
     if narrow_id(c, base) is Some(outer) then narrow_reasons(c, outer, held, at, checks)
     if interval_test(c, id, held, at) is Some(admitted)
         if narrow_failure(c, id, to_root(c, held), at, true) is Some(why) then checks.push((admitted, why))
-    if predicate_test(c, id, held, at) is Some(admitted)
+    if predicate_test(c, id, held, buf(), at) is Some(admitted)
         if predicate_failure(c, id, held, at, true) is Some(why) then checks.push((admitted, why))
 
 /** The core library's function `name` whose first parameter is of type `first`. */
@@ -16374,7 +16385,7 @@ private narrow_answer_query(c: *Checker, at: Span, id: usize, name: string, give
 /** The last position of ranged type `id`, its number of values less one, where it is discrete. */
 private discrete_last(c: *Checker, id: usize) -> Option[i64]
     val a = c.aliases[id]
-    if a.decl.within is None || a.decl.predicate is Some(_) || a.decl.type_params.len() > 0 || *a.body is ErrorType then return None
+    if !narrows(a.decl) || a.decl.within is None || a.decl.predicate is Some(_) || a.decl.type_params.len() > 0 || *a.body is ErrorType then return None
     val v = a.interval?
     if v.real_root || v.high < v.low then return None
     val root = ordered_root(c, opaque_own_type(c, id))
@@ -16570,8 +16581,9 @@ private opaque_own_type(c: *Checker, id: usize) -> &Type
     Opaque(id, c.aliases[id].decl.name, args, alias_body(c, id))
 
 // `Name(value)` for opaque type `Name`, inside its module: the representation `value` as a value of
-// the opaque type, which changes nothing at run time. Its type arguments are written or inferred as a
-// function's are, from the representation.
+// the opaque type, which changes nothing at run time, once it is checked against the type's `within`
+// and `where`. Its type arguments are written or inferred as a function's are, from the
+// representation.
 private opaque_wrap(c: *Checker, at: Span, name_span: Span, id: usize, args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type]) -> &TExpr
     val unit = unit_of(c)
     if narrows(c.aliases[id].decl) then return narrow_conversion(c, at, id, args)
@@ -16595,7 +16607,14 @@ private opaque_wrap(c: *Checker, at: Span, name_span: Span, id: usize, args: Buf
     val signature = Signature(d.name, true, d.type_params, alias_owner(id), params, names, defaults, opaque_own_type(c, id), buf(), None, false, buf(), buf(), 0)
     val applied = apply(c, at, name_span, signature, args, explicit, expected, buf())
     if applied.cut || applied.args.len() != 1 then return applied.wrap(at, UnitConst)
-    applied.wrap(at, Reveal(applied.args[0]))
+    if c.aliases[id].interval is None && c.aliases[id].predicate is None then return applied.wrap(at, Reveal(applied.args[0]))
+    val value = applied.args[0]
+    if *zonk(c, value.ty) is ErrorType then return applied.wrap(at, Reveal(value))
+    val want = applied.wrap(at, UnitConst).ty
+    val type_args = *zonk(c, want) match
+        Opaque(_, _, ts, _) -> ts
+        _ -> buf()
+    applied.wrap(at, entered(c, id, value, want, narrow_root(c, substitute(body, alias_owner(id), type_args)), type_args).kind)
 
 /** Alias `id`'s expansion as a diagnostic shows it, its parameters by their names. */
 private alias_shown(c: *Checker, id: usize) -> string = "`" + type_name(c.aliases[id].body) + "`"
@@ -16607,6 +16626,9 @@ private alias_not_value(c: *Checker, unit: usize, name: string) -> Option[string
         Some(id) -> id
         None -> return None
     if c.aliases[id].decl.distinct then return Some(s"`$name` is a distinct type: `$name(r)` makes one of its base `r`, and `x.repr` is the base value inside one; it is not a value or a pattern")
+    if narrows(c.aliases[id].decl)
+        val kind = if c.aliases[id].decl.within is Some(_) then "ranged" else "predicate"
+        return Some(s"`$name` is a $kind type: `$name(x)` checks `x` and makes one of it, and `$name.from(x)` asks first; it is not a value or a pattern")
     if c.aliases[id].decl.opaque
         if !inside_opaque(c, id) then return Some(opaque_hidden(c, id))
         return Some(s"`$name` is an opaque type: `$name(r)` makes one of its representation `r`, and `x.repr` is the representation of one; it is not a value or a pattern")
@@ -19447,9 +19469,7 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
     if binding_ref(c, at, name) is Some(t) then return evaluated(t)
     if type_value_named(c, name) is Some(x) then return type_value_read(c, at, x)
     // In a method an impl adds to an opaque type in its module, `repr` is `self.repr`.
-    if name == "repr" && !in_static(c)
-        if c.symbols[c.body.root].receiver is Some(r)
-            if *r is Opaque(id, _, _, repr) && inside_opaque(c, id) && class_member(c, name) is None then return TExpr(at, repr, Reveal(self_ref(c, at)))
+    if own_repr(c, name) is Some(repr) then return TExpr(at, repr, Reveal(self_ref(c, at)))
     val symbol = c.symbols[c.current]
     if name == "super" && enclosing_class(c) is Some(_)
         c.note(symbol.unit, at, "`super` calls a superclass's method, as in `super.describe()`")
@@ -19494,12 +19514,28 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
         if c.data[v.data].variants[v.index].fields.len() == 0 then return construct(c, at, at, v, buf(), None, expected)
         return variant_function(c, at, name_at(at, name), name, v, None, expected)
     elif is_variant then ()
+    elif conversion_value(c, at, name_at(at, name), expected) is Some(f) then return f
     elif tested_named(c, name) then c.note(symbol.unit, at, s"`$name` is bound by an `is` test, and is in scope only where that test is known to hold")
     elif alias_not_value(c, unit_of(c), name) is Some(message) then c.note(symbol.unit, at, message)
     elif outside_repr(c, name) is Some(id) then c.note(symbol.unit, at, opaque_hidden(c, id))
     elif name == "result" then c.note(symbol.unit, at, "`result` names the returned value only in an `ensure` clause")
     else c.note_with(symbol.unit, at, s"`$name` is not defined", value_name_note(c, name))
     TExpr(at, ErrorType, UnitConst)
+
+/** The representation's type where `name` is `repr` in a method an impl adds to an opaque type inside
+ * its module, which means `self.repr`. */
+private own_repr(c: *Checker, name: string) -> Option[&Type]
+    if name != "repr" || in_static(c) then return None
+    if c.symbols[c.body.root].receiver is Some(r)
+        if *r is Opaque(id, _, _, repr) && inside_opaque(c, id) && class_member(c, name) is None then return Some(repr)
+    None
+
+/** The conversion `callee` names (`names_conversion`) as the function `expected`: a lambda calling it.
+ * `None` where it names none or no function type is expected, which alone says what it converts. */
+private conversion_value(c: *Checker, at: Span, callee: &Expr, expected: Option[&Type]) -> Option[&TExpr]
+    val want = zonk(c, expected?)
+    if !(*want is Function(_, _, _)) || !names_conversion(c, callee) then return None
+    Some(calling_lambda_of(c, at, callee, function_arity(want), want))
 
 /** The `static lazy val` named `name` of the impl whose body holds the code being checked, by its
  * place in `type_values`. An impl made from a template shares the template's declarations, so the
@@ -27418,6 +27454,8 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
                     for a in args
                         check_ignored(c, a.value)
                     return TExpr(at, ErrorType, UnitConst)
+        // `repr(i)` in a method of an opaque type calls its representation, as `self.repr(i)` does.
+        if explicit is None && own_repr(c, name) is Some(_) then return value_call(c, at, callee, args)
         if opaque_named(c, unit, name) is Some(id) then return opaque_wrap(c, at, named.span, id, args, explicit, expected)
         alias_not_value(c, unit, name) match
             Some(message) -> c.note(unit, named.span, message)
@@ -28905,6 +28943,13 @@ private with_static_defaults(c: *Checker, t: &Type, name: string, found: Buf[usi
 // a static member `name`, so the expression is read as any other member.
 private static_value(c: *Checker, at: Span, target: &Expr, name: string, expected: Option[&Type]) -> Option[&TExpr]
     if !(target.kind is Name(_) || target.kind is TypeApply(_, _)) then return None
+    if name == "wrap"
+        val callee = Expr(at, Member(target, name))
+        if conversion_value(c, at, callee, expected) is Some(f) then return Some(f)
+        if names_conversion(c, callee)
+            val shown = written_path(callee).unwrap_or(name)
+            c.note(unit_of(c), at, s"`$shown` converts any integer type, so it is a function only where a function type is expected; write a lambda, as in `(n: long) -> $shown(n)`")
+            return Some(TExpr(at, ErrorType, UnitConst))
     val ty = static_receiver(c, target, name)?
     val t = zonk(c, ty)
     // Through a type parameter, `T.values` reads the bound's static member declared without a
@@ -28939,6 +28984,7 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
     if *t is ErrorType then return None
     if narrow_id(c, t) is Some(id)
         if narrow_static_attribute(c, at, id, t, name) is Some(answer) then return Some(answer)
+        if narrow_static_value(c, at, target, ty, name, expected) is Some(answer) then return Some(answer)
     var statics: Buf[usize] = buf()
     val all = members_of_type(c, t, name)
     for m in all
@@ -28961,8 +29007,47 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
                     for i in 0..<ps.len()
                         if !same_type(zonk(c, ps[i]), params[i + 1]) then fits = false
                     if fits then return Some(method_value(c, at, receiver, m, None, expected))
-    c.note(unit_of(c), at, s"`${type_name(t)}.$name` has several overloads, and nothing here says which is meant; give it a function type, as in `val f: (int) -> int = ${type_name(t)}.$name`")
+    overloads_undecided(c, at, t, name)
     Some(TExpr(at, ErrorType, UnitConst))
+
+/** Reports static member `name` of `t` named as a function value where its overloads are not told
+ * apart. */
+private overloads_undecided(c: *Checker, at: Span, t: &Type, name: string)
+    c.note(unit_of(c), at, s"`${type_name(t)}.$name` has several overloads, and nothing here says which is meant; give it a function type, as in `val f: (int) -> int = ${type_name(t)}.$name`")
+
+// `Percent.name` not called, for ranged or predicate type `ty`, written `target`, where no function of
+// its own is meant: a query (`from`, `contains`, `admit`), or a static member of its root, which a call
+// answers through the type (`static_call`). It is the lambda making that call, of what is expected, or
+// of the member's own parameters where that is no function type. `None` for any other name.
+private narrow_static_value(c: *Checker, at: Span, target: &Expr, ty: &Type, name: string, expected: Option[&Type]) -> Option[&TExpr]
+    val t = zonk(c, ty)
+    val root = narrow_root(c, t)
+    val wanted: Option[&Type] = expected match
+        Some(e) -> if *zonk(c, e) is Function(_, _, _) then Some(zonk(c, e)) else None
+        None -> None
+    var params: Buf[&Type] = buf()
+    if is_narrow_query(name) then params.push(root)
+    else
+        if has_static(c, members_of_type(c, t, name)) then return None
+        var inherited: Buf[usize] = buf()
+        for m in members_of_type(c, root, name)
+            if c.symbols[m].static_member then inherited.push(m)
+        if inherited.len() == 0 then return None
+        val s = c.symbols[inherited[0]]
+        if is_parameterless(c, inherited[0]) then return Some(static_call(c, at, at, target, ty, name, buf(), None, expected, true))
+        // The root's overloads are told apart by the function type expected, as a call's arguments do.
+        if inherited.len() > 1 && wanted is None
+            overloads_undecided(c, at, t, name)
+            return Some(TExpr(at, ErrorType, UnitConst))
+        for i in 1..<s.params.len()
+            params.push(s.params[i])
+    val want: &Type = wanted match
+        Some(w) -> w
+        None -> Function(params, fresh_var(c), false)
+    Some(calling_lambda_of(c, at, Expr(at, Member(target, name)), function_arity(want), want))
+
+/** Whether `name` is a query every ranged or predicate type answers of a value of its root. */
+private is_narrow_query(name: string) -> bool = name == "from" || name == "contains" || name == "admit"
 
 /** Reports `name` read (or, with `call`, called) on type `t`, which has no static member of that
  * name. Where a value of the type has a member of the name, `instance` says what it is, a method or a
@@ -29311,26 +29396,34 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
             return super_call(c, at, name_span, target.span, name, args, explicit, expected, true)
     // `i8.wrap(x)` converts an integer keeping the low bits, where `i8(x)` traps on a value that does
     // not fit; a value of the name hides the type.
-    if !infix && name == "wrap" && explicit is None && target.kind is Name(type_name_written)
+    if name == "wrap" && explicit is None && target.kind is Name(type_name_written)
         if lookup_local(c, type_name_written) is None && param_index(c, type_name_written) is None
             if builtin_type(type_name_written) is Some(to) then return conversion(c, at, to, args, true)
             if integer_param_named(c, type_name_written) is Some(to) then return conversion(c, at, to, args, true)
     var named_value: Option[&TExpr] = None
-    if !infix
-        if names_fieldless_value(c, target) is Some(id)
-            if !has_static_member(c, id, name) then named_value = Some(check_expr(c, target, None))
-        if named_value is None
-            if static_receiver(c, target, name) is Some(ty)
-                if (name == "from" || name == "contains" || name == "admit") && explicit is None
-                    if narrow_id(c, zonk(c, ty)) is Some(id) then return narrow_query(c, at, id, name, args, expected)
-                // `values` and `valueOf` of a ranged type that is not discrete name what it lacks.
-                if (name == "values" || name == "valueOf") && narrow_id(c, zonk(c, ty)) is Some(id)
-                    if !is_discrete_range(c, id)
-                        c.note(unit_of(c), name_span, not_discrete(c, id, name))
-                        for a in args
-                            check_ignored(c, a.value)
-                        return TExpr(at, ErrorType, UnitConst)
-                return static_call(c, at, name_span, target, ty, name, args, explicit, expected, false)
+    if names_fieldless_value(c, target) is Some(id)
+        if !has_static_member(c, id, name) then named_value = Some(check_expr(c, target, None))
+    if named_value is None
+        if static_receiver(c, target, name) is Some(ty)
+            if is_narrow_query(name) && explicit is None
+                if narrow_id(c, zonk(c, ty)) is Some(id) then return narrow_query(c, at, id, name, args, expected)
+            // `values` and `valueOf` of a ranged type that is not discrete name what it lacks.
+            if (name == "values" || name == "valueOf") && narrow_id(c, zonk(c, ty)) is Some(id)
+                if !is_discrete_range(c, id)
+                    c.note(unit_of(c), name_span, not_discrete(c, id, name))
+                    for a in args
+                        check_ignored(c, a.value)
+                    return TExpr(at, ErrorType, UnitConst)
+            if infix
+                val t = zonk(c, ty)
+                // A ranged type's static members are its root's where it has none of the name.
+                val own = members_of_type(c, t, name)
+                var statics: Buf[usize] = buf()
+                val members = if has_static(c, own) then own else members_of_type(c, narrow_root(c, t), name)
+                for m in members
+                    if c.symbols[m].static_member then statics.push(m)
+                if statics.len() > 0 && !takes_one_argument(c, statics) then return infix_arity_error(c, at, name_span, target, name, statics, args)
+            return static_call(c, at, name_span, target, ty, name, args, explicit, expected, false)
     var object = named_value match
         Some(v) -> v
         None -> member_operand(c, check_expr(c, target, None), name)
@@ -29503,15 +29596,7 @@ private own_operand(c: *Checker, left: &Expr, name: string, operand: &Expr) -> &
     val inner = operand.kind match
         GroupedOperand(v) -> v
         _ -> return operand
-    if !holds_blank(inner) || !receiver_takes_function(c, left, name) then return inner
-    var problems: Buf[Spanned[string]] = buf()
-    val scoped = scope_placeholders(inner, &problems)
-    note_problems(c, problems)
-    scoped
-
-private note_problems(c: *Checker, problems: Buf[Spanned[string]])
-    for d in problems
-        c.note(unit_of(c), d.span, d.value)
+    if !holds_blank(inner) || !receiver_takes_function(c, left, name) then inner else placeholder_scope(inner)
 
 /** Whether `body`, a placeholder lambda's, holds a grouped operand its `_`s reached. */
 private holds_grouped_operand(e: &Expr) -> bool
@@ -29630,26 +29715,59 @@ private settle_right(c: *Checker, left: &Expr, name: string, right: &Expr, kept:
         if reads_parameter(inner, &one)
             own.insert(0, kept[i])
             kept.remove(i)
-    var problems: Buf[Spanned[string]] = buf()
-    val made = if own.len() == 0 then scope_placeholders(inner, &problems) else placeholder_lambda_of(inner.span, own, inner, &problems)
-    note_problems(c, problems)
-    made
+    if own.len() == 0 then placeholder_scope(inner) else Expr(inner.span, Lambda(own, inner))
 
 /** `args` with each placeholder lambda among them settled before the call chooses among overloads,
- * which see a lambda by its count of `_`s: `println(xs map (_ * 2))` passes the vector, no lambda. */
+ * which see a lambda by its count of `_`s: `println(xs map (_ * 2))` passes the vector, no lambda. A
+ * conversion passed by its name, `xs.map(long)`, is the lambda calling it, which takes its type from
+ * the parameter as any lambda does. */
 private settled_arguments(c: *Checker, args: Buf[Argument]) -> Buf[Argument]
     var changed = false
     for a in args
         if a.value.kind is Lambda(ps, body)
             if placeholder_lambda(ps) && holds_grouped_operand(body) then changed = true
+        elif names_conversion(c, a.value) then changed = true
     if !changed then return args
     var out: Buf[Argument] = buf()
     for a in args
         val value = a.value.kind match
             Lambda(ps, body) -> if placeholder_lambda(ps) && holds_grouped_operand(body) then settled_placeholders(c, a.value.span, ps, body) else a.value
-            _ -> a.value
+            _ -> if names_conversion(c, a.value) then conversion_lambda(a.value) else a.value
         out.push(Argument(a.span, a.name, value, a.block))
     out
+
+/** The parameter of the lambda a conversion passed by its name is, a name no program can write. */
+const ConversionParam: string = "converted value"
+
+/** `x -> callee(x)`, for the conversion `callee` names. */
+private conversion_lambda(callee: &Expr) -> &Expr
+    var params: Buf[LambdaParam] = buf()
+    params.push(LambdaParam(callee.span, ConversionParam, None, false, None))
+    var args: Buf[Argument] = buf()
+    args.push(Argument(callee.span, None, Expr(callee.span, Name(ConversionParam)), false))
+    Expr(callee.span, Lambda(params, Expr(callee.span, Call(callee, args))))
+
+/** Whether `e` names a conversion, which a call of it makes and no function declares: a built-in
+ * type, `long`; its `wrap`, `i8.wrap`; a type parameter bounded by `Integer`; or a ranged, predicate,
+ * distinct or, in its own module, opaque type. A value or a function of the name hides the type. */
+private names_conversion(c: *Checker, e: &Expr) -> bool = e.kind match
+    Name(name) ->
+        val number = names_number_type(c, name)
+        val made = if number then false else opaque_named(c, unit_of(c), name) match
+            Some(id) -> narrows(c.aliases[id].decl) || inside_opaque(c, id)
+            None -> false
+        (number || made) && !names_value(c, name)
+    Member(target, "wrap") -> target.kind match
+        Name(name) -> names_number_type(c, name) && !names_value(c, name)
+        _ -> false
+    _ -> false
+
+/** Whether `name` names a built-in type or a type parameter bounded by `Integer`. */
+private names_number_type(c: *Checker, name: string) -> bool = builtin_type(name) is Some(_) || integer_param_named(c, name) is Some(_)
+
+/** Whether `name` is a value, a function or a variant where the checker is. */
+private names_value(c: *Checker, name: string) -> bool =
+    lookup_local(c, name) is Some(_) || param_index(c, name) is Some(_) || class_member(c, name) is Some(_) || global_named(c, name) is Some(_) || lookup_functions(c, name).len() > 0 || variants_named(c, name).len() > 0
 
 private buf1_param(p: LambdaParam) -> Buf[LambdaParam]
     var out: Buf[LambdaParam] = buf()
@@ -30845,6 +30963,7 @@ private cannot_infer_message(c: *Checker, unit: usize, at: Span, name_span: Span
             if written.starts_with("(") && written.ends_with(")") && !written.contains("\n") then arguments = written
     val them = if unsettled.len() > 1 then "the types" else "the type"
     s"cannot infer $named for $subject; write $them, as in `$callee[$spelled]$arguments`"
+
 // Adds to the first error a call of `callee`, the `fold` of an `Option`, a `Result` or an `Either`,
 // reported for its arguments, from position `from` of the unit's report, a note saying what that
 // `fold` takes, where the call has the shape of the others': `Option.fold` takes a value and a
@@ -32139,6 +32258,20 @@ private lambda_parameter_wider(c: *Checker, declared: &Type, wanted: &Type) -> b
     theirs.push(w)
     fits(c, Function(mine, Unit, false), Function(theirs, Unit, false))
 
+/** Whether `name` alone, written at `at`, is accepted as the function `expected` there, or is a function
+ * where no function type is known: what `name(_)` then only repeats. An object called through its
+ * `apply` is no function by its name. */
+private function_alone(c: *Checker, at: Span, name: string, expected: Option[&Type]) -> bool
+    val saved = save_vars(c)
+    var alone = false
+    if muted_check(c, Expr(at, Name(name)), expected) is Some(t)
+        val ty = zonk(c, t.ty)
+        alone = *ty is Function(_, _, _)
+        if expected is Some(want)
+            if *zonk(c, want) is Function(_, _, _) then alone = fits(c, ty, zonk(c, want))
+    restore_vars(c, saved)
+    alone
+
 // A lambda is an anonymous local function, checked where it is written. Its parameter types are
 // written or come from the function type expected there, and its result type comes from that type
 // or from its body.
@@ -32149,6 +32282,27 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
         return settled.kind match
             Lambda(ps, b) -> lambda_expr(c, settled, ps, b, expected, delayed)
             _ -> check_expr(c, settled, expected)
+    if placeholder_lambda(params)
+        if forwarding_name(body, params.len()) is Some(name)
+            if function_alone(c, e.span, name, expected)
+                var blanks = "_"
+                for _ in 1..<params.len()
+                    blanks = blanks + ", _"
+                c.note(unit_of(c), e.span, s"`$name($blanks)` is the function `$name` itself; pass it as `$name`")
+                return TExpr(e.span, ErrorType, UnitConst)
+    // A conversion named as an argument is one only where a function is expected.
+    if params.len() == 1 && params[0].name == ConversionParam
+        val wants_function = expected match
+            Some(want) -> *zonk(c, want) is Function(_, _, _)
+            None -> false
+        if !wants_function
+            if body.kind is Call(callee, _) then return check_expr(c, callee, expected)
+        if *zonk(c, expected.unwrap()) is Function(ps, _, _)
+            val before = ps.len() - contextual_count(ps)
+            if before != 1
+                if body.kind is Call(callee, _)
+                    c.note(unit_of(c), e.span, s"`${written_path(callee).unwrap_or("this")}` converts one value, and a function of ${count(before, "parameter")} is expected here")
+                    return TExpr(e.span, ErrorType, UnitConst)
     val unit = unit_of(c)
     // Being an element of a collection literal is this lambda's, not that of one in its body.
     val beside = c.literal_lambda
@@ -32646,6 +32800,8 @@ private mismatch(c: *Checker, wanted: &Type, found: &Type) -> string = mismatch_
 private mismatch_for(c: *Checker, wanted: &Type, found: &Type, place: string) -> string
     if constructor_mismatch(c, zonk(c, wanted), zonk(c, found)) is Some(why) then return why
     val text = expected_found_for(c, wanted, found, place)
+    // The advice for a collection of a narrower type says what to write; a common type would not help.
+    if narrowed_inside(c, zonk(c, wanted), zonk(c, found)) is Some(_) then return text
     val traits = shared_traits(c, wanted, zonk(c, found))
     if traits.len() < 2 then return text
     var names = ""

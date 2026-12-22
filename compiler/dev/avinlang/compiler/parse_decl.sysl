@@ -443,17 +443,10 @@ private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaqu
             last = p.toks.here()
             p.toks.advance()
         p.report.add(error(at.to(last), "a distinct type narrows through a ranged type over it: `distinct type Celsius = real` and `type BodyTemp = Celsius within 30.0..45.0`"))
-    elif opaque && (p.at("within") || p.at("where"))
-        val at = p.toks.here()
-        var last = at
-        while !p.at_line_end() && !p.toks.at_end()
-            last = p.toks.here()
-            p.toks.advance()
-        p.report.add(error(at.to(last), "an opaque type is not narrowed: a ranged or predicate type is a plain `type`, a subtype of its base, as in `type Percent = int within 0..100`"))
-    // `within` and `where` are keywords only here, after a plain `type`'s body.
+    // `within` and `where` are keywords only here, after a plain or an opaque `type`'s body.
     var within: Option[&Expr] = None
     var predicate: Option[&Expr] = None
-    if !opaque && p.at("within")
+    if !distinct && p.at("within")
         val at = p.toks.here()
         p.toks.advance()
         val first = p.toks.here()
@@ -463,13 +456,13 @@ private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaqu
         // The interval spans every token of it, so a bound written in parentheses is shown with them.
         if interval.kind is Range(_, _, _) then within = Some(Expr(first.to(p.ended()), interval.kind))
         else p.report.add(error(at.to(interval.span), "`within` takes an interval, `lo..hi` or `lo..<hi`"))
-    if !opaque && p.at("where")
+    if !distinct && p.at("where")
         p.toks.advance()
         val rule = expression(p, 0)
         predicate = Some(rule)
         if trailing_within(rule) is Some(at)
             p.report.add(error(at, "`within` comes before `where`: the interval is checked first, as in `type Port = int within 1..65535 where self != 0`"))
-    val narrowing = within is Some(_) || predicate is Some(_)
+    val narrowing = !opaque && (within is Some(_) || predicate is Some(_))
     if narrowing && type_params.len() > 0
         p.report.add(error(type_params[0].span.to(type_params[type_params.len() - 1].span), "a ranged or predicate type takes no type parameters: it narrows one type, its base"))
     if narrowing && p.at("derives")
@@ -482,7 +475,7 @@ private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaqu
     if narrowing
         for a in annotations
             p.report.add(error(a.span, "a ranged or predicate type takes no annotations"))
-        return AliasDecl(start.to(p.ended()), name_span, name, type_params, body, true, false, within, predicate)
+        return AliasDecl(start.to(p.ended()), name_span, name, type_params, body, true, false, true, within, predicate)
     if opaque && p.at("derives")
         val at = p.toks.here()
         var last = at
@@ -491,7 +484,7 @@ private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaqu
             p.toks.advance()
         val why = if distinct then "what it has, it has from its base, and an `impl` adds methods to it" else "an `impl` gives it a trait, written in its module against its representation"
         p.report.add(error(at.to(last), s"$kind derives nothing: $why"))
-    AliasDecl(start.to(p.ended()), name_span, name, type_params, body, opaque, distinct, None, None)
+    AliasDecl(start.to(p.ended()), name_span, name, type_params, body, opaque, distinct, false, within, predicate)
 
 /** Reports `lazy var`: a lazy value is computed once and never assigned. */
 reject_lazy_var(p: *Parser, at: Span, mutable: bool)
@@ -1310,7 +1303,7 @@ private parse_declared_function(p: *Parser, annotations: Buf[Annotation], define
         val raw = parse_line_body(p, !equals && result is None)
         end = raw.span
         if p.contract.len() > 0 && raw.kind is Block(items, _) && items.len() == 0 then contract_only = true
-        else body = Some(result_body(p, raw, scoped))
+        else body = Some(result_body(raw, scoped))
         optional_end(p, name, indented)
     val contract = p.contract
     p.contract = outer_contract
@@ -1383,8 +1376,8 @@ private parse_clause(p: *Parser, scoped: bool) -> Clause
         if line_start_guard(p, body) is Some(bar)
             p.report.add(error(bar, s"a guard on a line of its own continues the line above, not a second guard; write the guards in an indented block below the clause: `${from_utf8_unchecked(p.src.text(start))}(parameters)` then `    | condition = body` for each, ending with `| _ = body`"))
             body = Expr(body.span, Invalid)
-        bodies.push(GuardedBody(Some(guard), result_body(p, body, scoped)))
-    elif p.accept("=") then bodies.push(GuardedBody(None, result_body(p, parse_line_body(p, false), scoped)))
+        bodies.push(GuardedBody(Some(guard), result_body(body, scoped)))
+    elif p.accept("=") then bodies.push(GuardedBody(None, result_body(parse_line_body(p, false), scoped)))
     elif p.accept_kind(Indent)
         loop
             if p.toks.at_end() || p.accept_kind(Dedent) then break
@@ -1399,7 +1392,7 @@ private parse_clause(p: *Parser, scoped: bool) -> Clause
             if p.at("_") && p.ahead(1) == "=" then p.toks.advance()
             else guard = Some(expression(p, 3))
             p.expect("=")
-            bodies.push(GuardedBody(guard, result_body(p, parse_line_body(p, false), scoped)))
+            bodies.push(GuardedBody(guard, result_body(parse_line_body(p, false), scoped)))
             if p.toks.position == before then p.toks.advance()
     else p.report.add(error(p.toks.here(), "expected `=`, a guard, or indented guards after a clause's arguments"))
     val end = if bodies.len() > 0 then bodies[bodies.len() - 1].body.span else start
@@ -1407,7 +1400,7 @@ private parse_clause(p: *Parser, scoped: bool) -> Clause
 
 // A function's or clause's body, made a placeholder lambda where it holds one and `scoped` says the
 // written result type expects it.
-private result_body(p: *Parser, body: &Expr, scoped: bool) -> &Expr = if scoped then placeholder_scope(p, body) else body
+private result_body(body: &Expr, scoped: bool) -> &Expr = if scoped then placeholder_scope(body) else body
 
 // A one-line guard's body followed by a line that starts with `|` reads as the body continued, so
 // `| n < 0 = 1` then `| _ = 2` is `1 | _ = 2`, an assignment. The span of that `|` where the body is
@@ -1526,7 +1519,10 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
         loop
             derives.push(parse_type(p))
             if !p.accept(",") then break
-    if one_line then return DataDecl(annotations, start.to(p.ended()), name, type_params, variants, derives)
+    if one_line
+        val declared = start.to(p.ended())
+        refuse_invariant_block(p)
+        return DataDecl(annotations, declared, name, type_params, variants, derives)
     if !p.at_kind(Indent)
         variants.push(Variant(start.to(p.ended()), name, buf(), buf(), buf(), None))
         return DataDecl(annotations, start.to(p.ended()), name, type_params, variants, derives)
@@ -1539,6 +1535,9 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
         if given_ahead(p)
             p.report.add(error(at, "a data type declares no givens: declare one in a block, at the module's top level or in an object"))
             skip_line(p)
+            continue
+        if invariant_ahead(p, 0)
+            refuse_invariant(p)
             continue
         val variant_annotations = parse_inline_annotations(p)
         // An annotation may stand on the line before its variant.
@@ -1557,6 +1556,7 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
         var result: Option[&TypeExpr] = None
         if p.accept("->") then result = Some(parse_type(p))
         variants.push(Variant(at.to(p.ended()), variant, fields, variant_annotations, variant_params, result))
+        refuse_invariant_block(p)
         if p.toks.position == before then p.toks.advance()
     DataDecl(annotations, start.to(p.ended()), name, type_params, variants, derives)
 
@@ -1749,7 +1749,8 @@ private parse_class_body(p: *Parser, name: string) -> Buf[ClassMember]
             if p.at("@") && p.ahead(1) == "tests"
                 _ = parse_annotations(p, false)
                 continue
-            members.push(parse_class_member(p))
+            if invariant_ahead(p, 0) then refuse_invariant(p)
+            else members.push(parse_class_member(p))
             if p.toks.position == before then p.toks.advance()
             if !p.toks.at_end() && !p.at_kind(Newline) && !p.at_kind(Dedent) && !after_block(p)
                 if p.report.len() == reported then p.report.add(error(p.toks.here(), "expected a new line between class members"))

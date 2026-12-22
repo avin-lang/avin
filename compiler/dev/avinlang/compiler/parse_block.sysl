@@ -116,13 +116,41 @@ const BlockOfLambda: u8 = 2
  * do. Off a function's head, a clause-shaped line is still read as one, to report where it stands. */
 contract_keyword_ahead(p: *Parser) -> string
     val word = p.ahead(0)
-    if word != "require" && word != "ensure" then return ""
-    if !p.at_kind(Word) || p.toks.position + 1 >= p.toks.items.len() then return ""
-    val here = p.toks.items[p.toks.position]
-    val next = p.toks.items[p.toks.position + 1]
-    if next.span.start <= here.span.end then return ""
+    if (word == "require" || word == "ensure") && clause_begins(p, 0) then word else ""
+
+/** Whether an `invariant` clause begins `offset` tokens ahead, on the terms `require` does. */
+invariant_ahead(p: *Parser, offset: usize) -> bool = p.ahead(offset) == "invariant" && clause_begins(p, offset)
+
+/** Refuses the `invariant` clause at the parser's place, which is read whole so that nothing after
+ * it is misread. */
+refuse_invariant(p: *Parser)
+    val clause = parse_contract_clause(p, false)
+    p.report.add(error(clause.span, "invariants are not built yet; check the condition with `require` in each constructor and method"))
+
+/** Refuses the `invariant` clauses of an indented block that begins with one, under a data type of
+ * one line or a variant, where nothing else may stand. */
+refuse_invariant_block(p: *Parser)
+    if !p.at_kind(Indent) || !invariant_ahead(p, 1) then return
+    p.toks.advance()
+    loop
+        if p.toks.at_end() || p.accept_kind(Dedent) then break
+        if p.accept_kind(Newline) then continue
+        val reported = p.report.len()
+        if invariant_ahead(p, 0) then refuse_invariant(p)
+        if !p.toks.at_end() && !p.at_kind(Newline) && !p.at_kind(Dedent)
+            if p.report.len() == reported then p.report.add(error(p.toks.here(), "only `invariant` clauses stand in this block"))
+            skip_line(p)
+
+/** Whether the word `offset` tokens ahead is followed, on the same line after a space, by a token that
+ * begins an expression, as a contract clause's keyword is. */
+private clause_begins(p: *Parser, offset: usize) -> bool
+    val at = p.toks.position + offset
+    if at + 1 >= p.toks.items.len() || p.toks.items[at].value != Word then return false
+    val here = p.toks.items[at]
+    val next = p.toks.items[at + 1]
+    if next.span.start <= here.span.end then return false
     val text = p.spelling(next)
-    val begins = next.value match
+    next.value match
         Word -> !(text == "match" || text == "is" || text == "as" || text == "then" || text == "else" || text == "do" || text == "in" || text == "with" || word_operator_token(text) is Some(_))
         Number -> true
         RealNumber -> true
@@ -130,7 +158,6 @@ contract_keyword_ahead(p: *Parser) -> string
         Interpolated -> true
         CharQuoted -> true
         _ -> text == "(" || text == "["
-    if begins then word else ""
 
 /** Reads one contract clause: the keyword, the condition, and the message after a comma. */
 parse_contract_clause(p: *Parser, guarantee: bool) -> ContractClause
@@ -322,10 +349,10 @@ binding_value(p: *Parser, at: Span, mutable: bool, pattern: Option[&Pattern], na
     var value = parse_line_body(p, false)
     // A declared value's type is the function type a placeholder lambda takes its parameters from:
     // `val inc: (int) -> int = _ + 1`, or a type alias of one.
-    if pattern is None && declared is Some(d) && !(d.kind is Tuple(_)) then value = placeholder_scope(p, value)
+    if pattern is None && declared is Some(d) && !(d.kind is Tuple(_)) then value = placeholder_scope(value)
     // An undeclared value that is a partial application, `val add5 = add(5, _)`, is a lambda too:
     // each `_` takes its type from the parameter of the callee it stands for.
-    elif pattern is None && declared is None && partial_application(value) then value = placeholder_scope(p, value)
+    elif pattern is None && declared is None && partial_application(value) then value = placeholder_scope(value)
     optional_end(p, if mutable then "var" else "val", indented)
     pattern match
         Some(shape) -> Expr(at.to(value.span), Destructure(shape, declared, value, mutable))

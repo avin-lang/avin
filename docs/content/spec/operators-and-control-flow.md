@@ -169,7 +169,8 @@ last parameter can: `w surround "!"` gives `surround(marks: string*)` one mark. 
 function is not called infix, and neither is a
 function `m(a, b)` declared outside the type: `a m b` never means `m(a, b)`. A method of two
 parameters is not called infix even with a tuple after its name: `a put (1, 2)` against
-`put(i: int, j: int)` is an error that says to write `a.put(1, 2)`.
+`put(i: int, j: int)` is an error that says to write `a.put(1, 2)`. A static member of one argument is
+called the same way on its type: `Percent contains n` is `Percent.contains(n)`.
 
 A word that keeps its meaning after an operand, such as `then`, `do`, `else`, `if`, `is` or
 `match`, is never read as a method's name, so `if a max b then c` and `n is int` read as before.
