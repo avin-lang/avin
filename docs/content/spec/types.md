@@ -701,7 +701,8 @@ bytes inline in one object; it gets its methods from the library through `impl s
 conforms to traits through `impl` (`Eq`, `Hash`, `Ord`, `Display`). A type pattern `s: string` on an
 `Any` matches it like any other type.
 
-- `s.byteLength` is O(1). Iteration is by `char` (`s.chars`) or by byte (`s.bytes`).
+- `s.byteLength` is O(1). Iteration is by `char` (`s.chars`), by byte (`s.bytes`), or by
+  user-perceived character (`s.graphemes`).
 - There is no `s(i)` returning a char by index, because that would be O(n) behind O(1) syntax.
   Slicing takes byte offsets and traps on an offset that is not a character boundary.
 - `+` concatenates two strings and nothing else. Other values reach text through interpolation
@@ -763,6 +764,8 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `splitOnce(sep)`, `splitOnceLast(sep)` | `Some` of the pair of texts either side of the first, or the last, `sep`, or `None` when there is none: `"a=b=c".splitOnce("=")` is `Some(("a", "b=c"))` |
 | `words` | The runs of characters that are not `White_Space`, as a `Vector[string]`; none is empty, so a blank string has none |
 | `chars` | The characters, in order, as a `Vector[char]` |
+| `graphemes` | The extended grapheme clusters, the characters a reader sees, in order, as a `Vector[string]`: `"👩🏽‍💻".graphemes` is one string of four characters ([Grapheme clusters](#grapheme-clusters)) |
+| `graphemeCount` | The number of extended grapheme clusters, O(n): `"e\u{301}"` holds one |
 | `bytes` | The bytes of the encoding, in order, as a `Vector[byte]` |
 | `utf8` | The bytes of the encoding in a new `Array[byte]`, `byteLength` of them, which the caller owns: each call makes another, so writing to one changes neither the string nor any other. It is what a file, a socket or a request body is written from, and `string.fromUtf8(s.utf8)` is `Ok(s)` |
 | `count(p)` with a function | The number of characters satisfying `p` |
@@ -898,12 +901,14 @@ ideograph takes two columns and a combining accent none. A character on its own 
   where one moves the cursor is the terminal's business, not a width;
 - 1 otherwise, the East Asian Ambiguous characters and unassigned code points included.
 
-A string is measured cluster by cluster, as a modern terminal draws it. A cluster is a character with
-the zero-width characters after it, a skin-tone modifier after an emoji, and, when it is a
-pictograph, each pictograph a zero-width joiner joins to it. A cluster is as wide as its first
-character, except that a variation selector 16 after an emoji makes it 2 (`❤️`, the keycap `1️⃣`), a
-skin tone makes an emoji 2, and two regional indicators are one flag of 2. A control character is a
-cluster of its own. The table is the Unicode Character Database's, version 17.0.0.
+A string is measured cluster by cluster, as a modern terminal draws it, by the extended grapheme
+clusters `graphemes` gives ([Grapheme clusters](#grapheme-clusters)). A cluster is as wide as its
+first character, each character after it adding its own width, except that a variation selector 16
+after an emoji makes it 2 (`❤️`, the keycap `1️⃣`), a skin tone makes an emoji 2, two regional
+indicators are one flag of 2, and a pictograph a zero-width joiner joins adds nothing. A control
+character is a cluster of its own, but for a carriage return and the line feed after it, which are
+one. `truncateWidth` never cuts a cluster. The table is the Unicode Character Database's, version
+17.0.0.
 
 ```text
 "hello".displayWidth          // 5
@@ -916,6 +921,33 @@ cluster of its own. The table is the Unicode Character Database's, version 17.0.
 
 A formatted field's width counts these columns too, so `f"${name}%-10s"` lines up whatever `name`
 is written in ([Strings and formatting](/spec/strings-and-formatting/)).
+
+### Grapheme clusters
+
+A character a reader sees may be several `char`s: an `e` and a combining accent, an emoji with a
+skin tone, a family of pictographs joined by zero-width joiners, a flag of two regional indicators.
+`graphemes` gives each such unit, an **extended grapheme cluster** as Unicode's text segmentation
+(UAX #29) defines it, as a string of its own, and `graphemeCount` counts them. The rules are the
+ones a regular expression's `\X` matches by, from the same Unicode Character Database 17.0.0
+tables: a cluster also holds the jamo of one Hangul syllable, the spacing marks and conjunct
+consonants of the Indic scripts, and a carriage return with the line feed after it. Joined, the
+clusters are the string again.
+
+```text run
+main()
+  val coder = "👩🏽‍💻"
+  println(s"${coder.charCount} ${coder.graphemeCount} ${coder.displayWidth}")
+  println("e\u{301}🇫🇷x".graphemes.map(_.charCount))
+  println("a\r\nb".graphemeCount)
+  println("".graphemes)
+```
+
+```text output
+4 1 2
+[2, 2, 1]
+3
+[]
+```
 
 ## unit
 
