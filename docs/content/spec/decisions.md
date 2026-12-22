@@ -954,7 +954,10 @@ Settled by the user on 2026-11-04:
   per line stays so, except that a broken sequence or set literal of short, simple items is filled
   as many to a line as fit, and so is a call's or tuple's list of short literals too long for its line (settled 2026-12-16, branch `fmt-pack-literals`); a binding's value with no list to break is broken before its loosest operators
   as continuation lines, though only after the last `then`, `elif` or `else` of a one-line `if`
-  (a line after an `if`'s test is its block, so a test and an earlier branch stay whole). A comma
+  (a line after an `if`'s test is its block, so a test and an earlier branch stay whole). A one-line
+  `if`, `while` or `for` statement too wide for its line goes in block form first, a definition's,
+  binding's or `match` arm's body goes on the line under its `=` or `->` before any list is broken,
+  and brackets holding one short item are never broken (Proposed, under [Proposed](#proposed)). A comma
   is added after the last item of a list broken one item per line (not a filled one, and not in
   parentheses holding one item); the formatter keeps every other token and
   refuses a file that does not parse; its result parses to the same syntax tree.
@@ -16325,6 +16328,54 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   convention for every captured local; left for a decision of its own); passing the address of the
   value inside the closure object (needs the closure kept alive through the call by the callee,
   which nothing roots).
+- Proposed 2026-12-21 (branch `fmt-block-form`; the user asked for it): **a one-line form too wide
+  for its line goes in block form before anything else is broken.** A statement `if t then x` (with
+  its `elif … then …` and `else …` branches), `while t do x`, `for x in xs do y` (either with an
+  `else`), and an `elif … then …` or `else …` line after a block, is written with each branch's
+  header on a line of its own, without `then` or `do`, and its body on the lines under it a block
+  level in; a header still too wide breaks as an `if` or `while` header does (its test in
+  parentheses), and a body still too wide is laid out in turn, in block form again where it is a
+  one-line form itself. Every branch of the form goes in block form, not only the one that is too
+  wide, so the form reads one way throughout. Only a statement outside brackets with no deeper line
+  after it is changed: an `if` used as a value (`val x = if a then b else c`, `x = if …`) and a
+  one-line form in a lambda's block inside brackets keep their line. A body holding a form of its
+  own (a nested `if`, `while`, `for`, `match`, or a lambda) runs to the end of the line, since that
+  form takes the `elif`s and the `else` after it, and a header holding one leaves the line alone.
+  The formatter's check compares a block of one item as that item and leaves `then` and `do` out
+  of the tokens it compares, so block form is no change of meaning.
+  **A body goes on the line under its `=` or `->` before any list is broken** (the user, 2026-12-21,
+  through the course book: never a lone argument or parameter on a line of its own where moving the
+  body would fit). A function or member defined with `=`, a `val`, `var` or `given` binding, and an
+  arm of a `match` block, too wide for its line, is written with the line up to and through its `=`
+  or `->` on one line and the body under it a block level in, where that line fits and the body fits
+  on its own line, or (not for a binding's value) is a one-line form that goes in block form there.
+  A binding's value with operators to break before still breaks there first, as continuation lines.
+  A header holding a list the source wrote one item per line (a long parameter list, four in) keeps
+  it, and the rest of the line breaks as before. An assignment keeps its `=` and value together.
+  **Brackets holding one short item are never broken**, however the source wrote them: no comma and
+  no brackets inside them, and no wider than 32 characters (`FormatPackedItem`). Breaking them would
+  leave the item alone on its line and the line it leaves hardly shorter; a line with nothing else to
+  break stays long. A layout an earlier formatter gave (`columnName(` / `col` / `).displayWidth`) is
+  joined again.
+  **A header or body moved into block form that fits its own line takes it whole**, joining any list
+  the source broke one item per line: such a list was broken only for want of room on the line it
+  shared (`if ok then return Hash(` / `a,` / `b,` / `)` becomes `if ok` / `return Hash(a, b)`), as a
+  body moved under its `=` or `->` already was. A clause of a function (`html(Bullets(items)) = …`,
+  its patterns untyped, under the signature it belongs to) moves its body under its `=` as any
+  definition does.
+  **An expression statement with nothing else to break breaks before its loosest operators**, as
+  continuation lines, as a binding's value does: a statement no keyword starts, with no `=`, `->`,
+  `:` or assignment operator outside its brackets, and no block after it, where every other layout
+  leaves its one line too wide (`(c == 's' or c == 'd') and p < 0 and …`, whose one short item may
+  not be broken). An assignment still stays long. Lists are still broken first where there are any,
+  so only lines that would otherwise stay too wide change.
+  WHY: `if columnName(col).displayWidth > w then w = columnName(col).displayWidth` at width 72 came out
+  with `col` alone on a line between `columnName(` and `).displayWidth > w then …`; the block form is
+  how the statement would be written by hand.
+  ALTERNATIVES: block form for only the branch too wide (`if a` / body / `else c` on one line) reads
+  two ways in one statement; keeping `then` before the block (`if a then` / body) keeps a word the
+  block form does not need; breaking a lone item only when the item is long rather than never puts
+  the threshold in two places.
 
 - Settled by the user 2026-12-21 (branch `operand-placeholder`; the user asked for `trim >> (_.toLower)` and infix word methods;
   [placeholder lambdas](/spec/types/#placeholder-lambdas)): **an operator's right operand is its
