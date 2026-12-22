@@ -16305,14 +16305,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   parameters](/spec/declarations/#repeated-parameters)): **a function with a repeated parameter,
   as a value, takes what a call of it takes.** Where the function type expected passes arguments
   the call accepts, as many as it has, the value is `x -> f(x)`, so `xs.foreach(println)` prints
-  each element; otherwise, and with no function type expected, it takes the vector itself as
-  before. Among overloads, one with a repeated parameter is taken so only where no other fits. Why:
-  naming a function where a function is expected should mean calling it with what is passed. The
-  call comes first even for a vector where the element type is `Any`, so `rows.foreach(println)`
-  prints each row as a vector whatever its elements are; `val f: (Vector[Any]) -> unit = println`
-  therefore prints one vector, where it printed the elements apart. Alternatives: only the
-  one-argument form (`foldLeft(0, total)` would still be refused); the vector first where it fits
-  (a row of strings would print unlike a row of numbers).
+  each element. Where the type expected is the function's own, a `Vector[T]` for `T*`, and with no
+  function type expected, it takes the vector itself as before. Among overloads, one with a repeated
+  parameter is taken so only where no other fits. Why: naming a function where a function is
+  expected should mean calling it with what is passed. It changes what one kind of accepted code
+  does: `[["a", "b"]].foreach(println)` prints `[a, b]`, as `[[1, 2]]` prints `[1, 2]`, where it
+  printed `a, b`, a vector of strings having passed for the `Vector[Any]`. A row that is a
+  `Vector[Any]` is still taken as the vector, and prints its elements apart. Alternatives: only the
+  one-argument form (`foldLeft(0, total)` would still be refused); the vector wherever it fits (a
+  row of strings would print unlike a row of numbers); the call even for the function's own type
+  (it would change what the declared `(Vector[int]) -> int` means). Review with the user.
 - Settled on the user's delegation 2026-12-22 (built on branch `tuple-names`;
   [tuples](/spec/types/#tuples)): **a function's name takes a tuple apart, as a lambda does.** Where
   a function of one parameter whose type is an *n*-tuple (*n* ≥ 2) is expected, the name of a
