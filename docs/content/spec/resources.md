@@ -44,7 +44,7 @@ segment, so a package embeds only what it ships.
   program:
 
   ```text
-  error: the resources `font` of package `typeset` are not there
+  error: the resource `font` of package `typeset` is not there
    --> typeset/avin.hocon:2:14
     |
   2 | resources = ["font"]
