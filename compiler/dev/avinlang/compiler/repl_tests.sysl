@@ -2,7 +2,7 @@ module dev.avinlang.compiler
 @tests
 
 import sysl.buf.{Buf, buf}
-import sysl.fs.{exists, make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.fs.{exists, make_dir_all, make_temp_dir, read_text, remove_dir_all, remove_file, write_text}
 import sysl.path.parent
 import sysl.term.keys.Key
 import sysl.text.chars_of
@@ -403,6 +403,89 @@ session_in_a_package()
     val said = transcript_in(dir, "import shapes.square\nsquare(4)\n")
     _ = remove_dir_all(dir)
     assert_eq(said, "res0: int = 16\n")
+
+@test("a session started in a directory whose source files do not load says it took them as its program, and how to start one of its own")
+session_in_a_directory_that_does_not_load()
+    val tc = repository_toolchain()
+    // Files in a directory under the start with no module header, as notes kept beside a book's code are.
+    val dir = make_temp_dir("avin-repl-files").unwrap()
+    make_dir_all(dir + "/check/ch02").unwrap()
+    write_text(dir + "/check/ch02/fragments.avin", "// fragments\nval x = 1\n").unwrap()
+    write_text(dir + "/check/ch02/more.avin", "// more\nval y = 2\n").unwrap()
+    val said = repl_session(tc, dir) match
+        Ok(_) -> "loaded"
+        Err(m) -> m
+    assert(said.starts_with("error: this file is in module `check.ch02`"), said)
+    assert(said.contains("more.avin"), said)
+    assert(said.ends_with(s"\navin repl: $dir holds source files (${dir}/check/ch02/fragments.avin and 1 more), so the session is the program they make, and it does not load; start `avin repl` in an empty directory for a session of its own, or in the program's own directory"), said)
+    // One file alone is named alone.
+    remove_file(dir + "/check/ch02/more.avin").unwrap()
+    val one = repl_session(tc, dir) match
+        Ok(_) -> "loaded"
+        Err(m) -> m
+    assert(one.ends_with(s"holds source files (${dir}/check/ch02/fragments.avin), so the session is the program they make, and it does not load; start `avin repl` in an empty directory for a session of its own, or in the program's own directory"), one)
+    _ = remove_dir_all(dir)
+    // A package that does not load is named as the package, from a directory inside it too.
+    val pkg = make_temp_dir("avin-repl-broken").unwrap()
+    make_dir_all(pkg + "/shapes").unwrap()
+    write_text(pkg + "/avin.hocon", "package {\n  name = \"shapes\"\n  version = \"0.1.0\"\n}\n").unwrap()
+    write_text(pkg + "/shapes/area.avin", "module other\n\nsquare(n: int) -> int = n * n\n").unwrap()
+    write_text(pkg + "/main.avin", "main() = println(\"main\")\n").unwrap()
+    for start in [pkg, pkg + "/shapes"]
+        val broken = repl_session(tc, start) match
+            Ok(_) -> "loaded"
+            Err(m) -> m
+        assert(broken.ends_with(s"\navin repl: $start is in the package at $pkg, so the session is that package's, and the package does not load; fix it, or start `avin repl` in an empty directory for a session of its own"), broken)
+    _ = remove_dir_all(pkg)
+    // A directory of files that load starts a session as before, and an empty one a session of its own.
+    assert_eq(transcript("1 + 1\n"), "res0: int = 2\n")
+
+@test("lines entered together that declare types and run code are entered a part at a time, in order, as with an empty line after each")
+session_declarations_and_code_together()
+    // The paste from the tour's Chapter 5.
+    assert_eq(transcript("data A(x: int)\ndata B(a: A)\nval b = B(A(1))\n"), "data A(x: int)\ndata B(a: A)\nb: B = B(A(1))\n")
+    // A declaration with an indented body, then code.
+    assert_eq(transcript("class C\n  val n = 1\nC().n\n"), "class C\nres0: int = 1\n")
+    // A statement before a declaration, and code after it reaching both.
+    assert_eq(transcript("val k = 2\ndata P(a: int)\nP(k)\n"), "k: int = 2\ndata P(a: int)\nres0: P = P(2)\n")
+    // Clauses of one function on consecutive lines stay one function, with a declaration after them.
+    assert_eq(transcript("half(n: int) -> int\nhalf(n < 2) = 0\nhalf(n) = 1 + half(n - 2)\ndata Q(a: int)\nQ(half(7))\n"), "half(n: int) -> int\ndata Q(a: int)\nres0: Q = Q(3)\n")
+    // An `if` whose `else` is at the margin stays one statement.
+    assert_eq(transcript("data R(a: int)\nif true\n  R(1)\nelse\n  R(2)\n"), "data R(a: int)\nres0: R = R(1)\n")
+    // An annotation or comment right above a declaration goes with it.
+    assert_eq(transcript("val n = 3\n// a pair\ndata Pair(a: int, b: int)\nPair(n, n)\n"), "n: int = 3\ndata Pair(a: int, b: int)\nres0: Pair = Pair(3, 3)\n")
+    // An error in the middle fails its part; the parts after it are entered, as they would be alone.
+    val said = piped_session("data A(x: int)\nval bad = undefinedName\ndata B(a: A)\nB(A(1))\n", false)
+    assert(said.starts_with("data A(x: int)\ndata B(a: A)\nres0: B = B(A(1))\n--\nerror: "), said)
+    assert(said.contains("undefinedName"), said)
+    assert(said.ends_with("status 1\n"), said)
+
+@test("the parts of an input: runs of declarations of types and runs of other code, code's own lines at the margin kept with it")
+parts_of_an_input()
+    assert_eq(repl_parts("1 + 1").len(), 1)
+    assert_eq(repl_parts("data A(x: int)\ndata B(a: A)").len(), 1)
+    val parts = repl_parts("val k = 2\n// P\n@derive\ndata P(a: int)\n  sum() -> int = a\nimpl P\n  twice() -> int = a * 2\nif true\n  1\nelse\n  2\nf(0) = 0\nf(n) = n")
+    assert_eq(parts.len(), 3)
+    assert_eq(parts[0], "val k = 2")
+    assert_eq(parts[1], "// P\n@derive\ndata P(a: int)\n  sum() -> int = a\nimpl P\n  twice() -> int = a * 2")
+    assert_eq(parts[2], "if true\n  1\nelse\n  2\nf(0) = 0\nf(n) = n")
+    // A declaration's `end` and closing brackets at the margin stay with it.
+    assert_eq(repl_parts("class C\n  val n = 1\nend C\nC().n").len(), 2)
+    assert_eq(repl_parts("data D(\n  a: int,\n)\nD(1)")[0], "data D(\n  a: int,\n)")
+
+@test("a vector of functions shows each as `<function>`, and a partial function is `<function>`: no class of the library's own is named")
+session_functions_inside_values()
+    val said = transcript("double(n: int) = n * 2\nval ops: Vector[int -> int] = [double, n -> -n, double]\nval half: PartialFunction[int, int] = match n if n rem 2 == 0 -> n / 2\nval rest: PartialFunction[int, int] = match n -> n\nhalf.orElse(rest)\nSome(double)\n(double, 1)\n[[double], []]\nList(double)\nprintln(ops)\n[1, 2]\n")
+    assert_eq(said, "double(n: int) -> int\nops: Vector[(int) -> int] = [<function>, <function>, <function>]\nhalf: PartialFunction[int, int] = <function>\nrest: PartialFunction[int, int] = <function>\nres0: PartialFunction[int, int] = <function>\nres1: Option[(int) -> int] = Some(<function>)\nres2: ((int) -> int, int) = (<function>, 1)\nres3: Vector[Vector[(int) -> int]] = [[<function>], []]\nres4: List[(int) -> int] = [<function>]\n[<function>, <function>, <function>]\nres5: Vector[int] = [1, 2]\n")
+    // A class with no `Debug` of its own is shown by its name inside a vector too.
+    assert_eq(transcript("class Cat\n\n[Cat(), Cat()]\n"), "class Cat\nres0: Vector[Cat] = [Cat, Cat]\n")
+
+@test("a function's header is shown as declared: a variadic parameter with `*`, and a default after `=`")
+session_header_variadic_and_defaults()
+    assert_eq(transcript("g(w: int, h: int = w, rest: string*) = w\n"), "g(w: int, h: int = w, rest: string*) -> int\n")
+    assert_eq(transcript("greet(name: string = \"you\", times: int = 1 + 1) = name\n"), "greet(name: string = \"you\", times: int = 1 + 1) -> string\n")
+    assert_eq(transcript("total(xs: int*) -> int = xs.sum\ntotal(1, 2)\n"), "total(xs: int*) -> int\nres0: int = 3\n")
+    assert_eq(transcript("apply(fs: (int -> int)*) -> int = fs.length\n"), "apply(fs: ((int) -> int)*) -> int\n")
 
 // ---- the pieces of a file `:load` enters ----
 

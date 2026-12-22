@@ -571,7 +571,7 @@ private prefix(t: Spanned[Token], p: *Parser) -> &Expr
             // Only a name starting with a prefix operator can be two prefixes written together.
             val first = text.bytes[0]
             val joined = first == u8('-') || first == u8('+') || first == u8('~')
-            val tail = if joined then ", and a prefix operator written right before another needs a space between them" else ""
+            val tail = if text == "!" then "; a boolean is negated with `not`, as in `not done`" elif joined then ", and a prefix operator written right before another needs a space between them" else ""
             p.report.add(error(t.span, s"`$text` is a method's name, called between its two operands; a symbol method has no prefix form$tail"))
             val operand = expression(p, PrefixBinding)
             Expr(t.span.to(operand.span), Invalid)
@@ -800,8 +800,10 @@ private infix(left: &Expr, t: Spanned[Token], p: *Parser) -> &Expr
             // `xs*` with nothing after the `*` in an argument list is a splice, which the checker
             // accepts only as the last argument of a call to a function with a repeated parameter.
             if op == "*" && (p.at(")") || p.at(",")) then return Expr(left.span.to(t.span), Splice(left))
-            val right = expression(p, binding(t))
-            Expr(left.span.to(right.span), Binary(binary_op(op), left, right, t.span))
+            val kind = binary_op(op)
+            val written = expression(p, binding(t))
+            val right = if kind is And || kind is Or then written else grouped_operand(p, written)
+            Expr(left.span.to(right.span), Binary(kind, left, right, t.span))
 
 // `x as T` is no expression: `as` converts nothing and casts nothing. It is read as `RefusedAs`,
 // which the checker reports as one error at the `as`, saying what the value's type allows; the type
@@ -842,8 +844,36 @@ private infix_call(left: &Expr, t: Spanned[Token], name: string, p: *Parser) -> 
                 break
         p.report.add(error(t.span, s"`$name` has no argument: an infix call takes one, and there is no postfix form; a member is reached with a dot, as `$receiver.$name`, or `$receiver.$name()` for a method declared with an empty parameter list"))
         return Expr(left.span.to(t.span), Invalid)
-    val arg = if p.at_kind(Indent) then parse_body(p, false) else expression(p, InfixBinding)
+    val arg = if p.at_kind(Indent) then parse_body(p, false) else grouped_operand(p, expression(p, InfixBinding))
     Expr(left.span.to(arg.span), InfixCall(left, name, t.span, arg))
+
+/** `operand`, the right operand of an operator or an infix call, marked as one that may be a
+ * placeholder lambda of its own: written in parentheses of its own and holding `_`. The checker
+ * decides, by whether the method called there takes a function. */
+private grouped_operand(p: *Parser, operand: &Expr) -> &Expr
+    if !holds_blank(operand) then return operand
+    for g in p.grouped
+        if g.start == operand.span.start && g.end == operand.span.end then return Expr(operand.span, GroupedOperand(operand))
+    operand
+
+/** Whether `value`, standing where a placeholder lambda may, holds a `_` that would make it one. */
+holds_blank(value: &Expr) -> bool
+    value.kind match
+        If(_, yes, no) ->
+            if holds_blank(yes) then return true
+            return no match
+                Some(e) -> holds_blank(e)
+                None -> false
+        Match(_, arms) ->
+            for a in arms
+                if holds_blank(a.body) then return true
+            return false
+        Block(items, false) -> return items.len() > 0 && holds_blank(items[items.len() - 1])
+        _ -> ()
+    if value.kind is Name("_") then return false
+    var params: Buf[LambdaParam] = buf()
+    with_placeholders(value, &params)
+    params.len() > 0
 
 /** The spelling of a number literal, `3_000_000_000` or `2.5`, or `None` for any other expression. */
 private literal_spelling(e: &Expr) -> Option[string] = e.kind match
@@ -881,7 +911,7 @@ private symbol_call(left: &Expr, t: Spanned[Token], name: string, p: *Parser) ->
     val operand = if p.at_kind(Indent) then parse_body(p, false) else expression(p, if right then level - 1 else level)
     // The pipe's right operand is the function it calls, so a `_` in it makes that function:
     // `x |> _ * 2` is `x |> (a -> a * 2)`.
-    val arg = if name == "|>" then placeholder_scope(p, operand) else operand
+    val arg = if name == "|>" then placeholder_scope(p, operand) elif groups_right(name) then operand else grouped_operand(p, operand)
     if !right then return Expr(left.span.to(arg.span), InfixCall(left, name, t.span, arg))
     mixed_grouping(p, arg, right, level, t.span)
     if !groups_right(name) then return Expr(left.span.to(arg.span), InfixCall(left, name, t.span, arg))
@@ -1176,17 +1206,25 @@ private callee_name(callee: &Expr) -> string = callee.kind match
  * `if up then _ + 1 else _ - 1` is two lambdas, and the condition, subject, guards and earlier lines
  * keep their own `_`. */
 placeholder_scope(p: *Parser, value: &Expr) -> &Expr
+    var problems: Buf[Spanned[string]] = buf()
+    val scoped = scope_placeholders(value, &problems)
+    for d in problems
+        p.report.add(error(d.span, d.value))
+    scoped
+
+/** `placeholder_scope`'s lambda of `value`, with what it finds wrong added to `problems`. */
+scope_placeholders(value: &Expr, problems: *Buf[Spanned[string]]) -> &Expr
     value.kind match
         If(condition, yes, no) ->
-            val then_part = placeholder_scope(p, yes)
+            val then_part = scope_placeholders(yes, problems)
             val else_part: Option[&Expr] = no match
-                Some(e) -> Some(placeholder_scope(p, e))
+                Some(e) -> Some(scope_placeholders(e, problems))
                 None -> None
             return Expr(value.span, If(condition, then_part, else_part))
         Match(subject, arms) ->
             var scoped: Buf[Arm] = buf()
             for a in arms
-                scoped.push(Arm(a.pattern, a.guard, placeholder_scope(p, a.body)))
+                scoped.push(Arm(a.pattern, a.guard, scope_placeholders(a.body, problems)))
             return Expr(value.span, Match(subject, scoped))
         Block(items, false) ->
             if items.len() == 0 then return value
@@ -1194,20 +1232,25 @@ placeholder_scope(p: *Parser, value: &Expr) -> &Expr
             var lines: Buf[&Expr] = buf()
             for i in 0..<last
                 lines.push(items[i])
-            lines.push(placeholder_scope(p, items[last]))
+            lines.push(scope_placeholders(items[last], problems))
             return Expr(value.span, Block(lines, false))
         _ -> ()
     if value.kind is Name("_") then return value
     var params: Buf[LambdaParam] = buf()
     val body = with_placeholders(value, &params)
     if params.len() == 0 then return value
+    placeholder_lambda_of(value.span, params, body, problems)
+
+/** The placeholder lambda of `params` and `body`, written at `at`; or, where it would only call a
+ * named function with its parameters in order, an error saying to pass that function. */
+placeholder_lambda_of(at: Span, params: Buf[LambdaParam], body: &Expr, problems: *Buf[Spanned[string]]) -> &Expr
     if forwarding_name(body, params.len()) is Some(name)
         var blanks = "_"
         for _ in 1..<params.len()
             blanks = blanks + ", _"
-        p.report.add(error(value.span, s"`$name($blanks)` is the function `$name` itself; pass it as `$name`"))
-        return Expr(value.span, Invalid)
-    Expr(value.span, Lambda(params, body))
+        problems.push(Spanned(s"`$name($blanks)` is the function `$name` itself; pass it as `$name`", at))
+        return Expr(at, Invalid)
+    Expr(at, Lambda(params, body))
 
 /** Whether `value` is a partial application: a call with an argument that is `_` alone,
  * `add(5, _)` or `s.substring(1, _)`. */
@@ -1273,6 +1316,7 @@ private with_placeholders(e: &Expr, params: *Buf[LambdaParam]) -> &Expr
             if value.kind is Name("_") then params[params.len() - 1] = LambdaParam(value.span, params[params.len() - 1].name, Some(ty), false, None)
             Expr(e.span, Ascribe(inner, ty))
         With(base, changes) -> Expr(e.span, With(with_placeholders(base, params), changes))
+        GroupedOperand(value) -> Expr(e.span, GroupedOperand(with_placeholders(value, params)))
         Tuple(items) ->
             var parts: Buf[&Expr] = buf()
             for x in items

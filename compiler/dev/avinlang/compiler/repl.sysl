@@ -197,7 +197,7 @@ repl_session(tc: Toolchain, dir: string) -> Result[ReplSession, string]
     var resources: Buf[PackageResources] = buf()
     if holds_program(dir)
         // A session runs the program's modules, so it reads them as `avin run` does, without its tests.
-        val program = load_program_with(dir, default_fetching(), no_feature_flags().choice(false), None, false).map_err(m -> m.trim_end())?
+        val program = load_program_with(dir, default_fetching(), no_feature_flags().choice(false), None, false).map_err(m -> m.trim_end() + "\n" + taken_as_program(dir))?
         root = absolute_path(program.root)
         sysl = program.sysl
         c = program.c
@@ -208,6 +208,15 @@ repl_session(tc: Toolchain, dir: string) -> Result[ReplSession, string]
                 package = f.package
                 continue
             base.push(f)
+        // A file placed where its header says it is not would fail every input, so it fails the start.
+        var misplaced = ""
+        for f in base
+            if f.dependency then continue
+            if f.module_name is Some(m) && !is_package_info_module(m)
+                var parsed = parse(f.src)
+                place_file(&parsed, m, false)
+                if parsed.report.has_errors() then misplaced = misplaced + parsed.report.render(f.src)
+        if misplaced != "" then return Err(misplaced.trim_end() + "\n" + taken_as_program(dir))
     val entry = build_cache(tc.builds, root)
     make_dir_all(entry).map_err(e -> s"avin: $entry: ${e.to_string()}")?
     val scratch = make_temp_dir("avin-repl").map_err(e -> s"avin: ${e.to_string()}")?
@@ -216,6 +225,21 @@ repl_session(tc: Toolchain, dir: string) -> Result[ReplSession, string]
         Some(s) -> s.dir
         None -> scratch
     Ok(ReplSession(tc, home + "/repl.avin", scratch, base, package, sysl, c, buf(), buf(), 1, 0, buf(), false, resources, 0, slot))
+
+/** Why a session started in `dir` read a program there, and how to start one of its own, said after
+ * that program's errors: `dir` is in a package, or holds source files, which may be in directories
+ * under it. */
+taken_as_program(dir: string) -> string
+    val start = "start `avin repl` in an empty directory for a session of its own"
+    if enclosing_package(dir) is Ok(Some(root))
+        return s"avin repl: $dir is in the package at $root, so the session is that package's, and the package does not load; fix it, or $start"
+    val files = program_files(dir) match
+        Ok(fs) -> fs
+        Err(_) -> return s"avin repl: the session is the program of the source files in $dir and the directories under it, and they cannot be read; $start"
+    val first = if files.len() > 0 then files[0].src.name else dir
+    val more = if files.len() > 0 then files.len() - 1 else 0
+    val others = if more == 0 then "" elif more == 1 then " and 1 more" else s" and $more more"
+    s"avin repl: $dir holds source files ($first$others), so the session is the program they make, and it does not load; $start, or in the program's own directory"
 
 /** The feature flags of a command given none. */
 private no_feature_flags() -> FeatureFlags = FeatureFlags(false, false, false, buf())
@@ -261,8 +285,10 @@ repl_terminal(session: *ReplSession, echo: bool, note: string -> unit) -> int
 repl_feed(session: *ReplSession, line: string, held: Buf[string], echo: bool, say: string -> unit, note: string -> unit) -> bool
     if echo then say((if session.pending.len() == 0 then ReplPrompt else ReplMorePrompt) + line + "\n")
     val piped: &Fn(string) -> unit = text -> held.push(text)
+    // Each part of an input is passed on as it is entered, as an input of its own would be.
+    val done: &Fn(bool) -> unit = failed -> repl_pass(failed, held, echo, say, note)
     val before = session.failed
-    val going = repl_line(session, line, piped)
+    val going = repl_line_parts(session, line, piped, done)
     repl_pass(session.failed != before, held, echo, say, note)
     going
 
@@ -270,8 +296,9 @@ repl_feed(session: *ReplSession, line: string, held: Buf[string], echo: bool, sa
 repl_feed_end(session: *ReplSession, held: Buf[string], echo: bool, say: string -> unit, note: string -> unit)
     if session.pending.len() == 0 then return
     val piped: &Fn(string) -> unit = text -> held.push(text)
+    val done: &Fn(bool) -> unit = failed -> repl_pass(failed, held, echo, say, note)
     val before = session.failed
-    repl_finish(session, piped)
+    repl_finish_parts(session, piped, done)
     repl_pass(session.failed != before, held, echo, say, note)
 
 /** Passes on what the newest input of a session away from a terminal said: to standard error when it
@@ -368,6 +395,12 @@ private repl_write(text: string)
 /** Takes one line of input: a command, or a line of an input, which is entered once it is complete.
  * Answers false once the session is to end. */
 repl_line(s: *ReplSession, line: string, out: &Fn(string) -> unit) -> bool
+    val done: &Fn(bool) -> unit = _ -> ()
+    repl_line_parts(s, line, out, done)
+
+/** `repl_line`, calling `done` after each part of a complete input is entered (`repl_parts`), with
+ * whether it failed. */
+repl_line_parts(s: *ReplSession, line: string, out: &Fn(string) -> unit, done: &Fn(bool) -> unit) -> bool
     if s.pending.len() == 0
         val trimmed = line.trim()
         if trimmed == "" || trimmed.starts_with("//") then return true
@@ -377,16 +410,29 @@ repl_line(s: *ReplSession, line: string, out: &Fn(string) -> unit) -> bool
     val text = repl_joined(s.pending)
     s.pending.clear()
     s.block = false
-    if !repl_enter(s, text, out) then s.failed += 1
+    repl_enter_parts(s, text, out, done)
     true
 
 /** Enters what is left of an input when the input ends without an empty line after it. */
 repl_finish(s: *ReplSession, out: &Fn(string) -> unit)
+    val done: &Fn(bool) -> unit = _ -> ()
+    repl_finish_parts(s, out, done)
+
+/** `repl_finish`, calling `done` after each part is entered, with whether it failed. */
+repl_finish_parts(s: *ReplSession, out: &Fn(string) -> unit, done: &Fn(bool) -> unit)
     if s.pending.len() == 0 then return
     val text = repl_joined(s.pending)
     s.pending.clear()
     s.block = false
-    if text.trim() != "" && !repl_enter(s, text, out) then s.failed += 1
+    if text.trim() != "" then repl_enter_parts(s, text, out, done)
+
+/** Enters each part of a complete input in turn (`repl_parts`), each counted as an input of its own:
+ * one that fails is one failed input, and the parts after it are still entered. */
+private repl_enter_parts(s: *ReplSession, text: string, out: &Fn(string) -> unit, done: &Fn(bool) -> unit)
+    for part in repl_parts(text)
+        val kept = repl_enter_one(s, part, out)
+        if !kept then s.failed += 1
+        done(!kept)
 
 // The lines of an input as one text, the empty lines at its end left off.
 private repl_joined(lines: Buf[string]) -> string
@@ -704,8 +750,57 @@ repl_pieces(text: string) -> Buf[string]
 
 // ---- entering an input ----
 
-/** Enters one complete input, and answers whether the session kept it. */
+/** Enters one complete input, and answers whether the session kept it. An input whose lines hold
+ * declarations of types and other code side by side, as a paste with no empty lines between them does,
+ * is entered a part at a time (`repl_parts`), in order, as it would be with an empty line after each,
+ * and is kept only if every part is. */
 repl_enter(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
+    val parts = repl_parts(text)
+    if parts.len() > 1
+        var kept = true
+        for part in parts
+            if !repl_enter_one(s, part, out) then kept = false
+        return kept
+    repl_enter_one(s, text, out)
+
+/** The parts of an input entered one after another: each run of declarations of types (with the
+ * annotations and comments right above them, and their indented members) and each run of other code
+ * between them. A part begins at a line written at the left margin; code's own lines at the margin,
+ * as `else` or a function's next clause, stay with the code before them. */
+repl_parts(text: string) -> Buf[string]
+    var parts: Buf[string] = buf()
+    var current: Buf[string] = buf()
+    var leading: Buf[string] = buf()
+    // Whether `current` holds declarations of types; meaningful only once it holds a line.
+    var types = false
+    for line in text.lines()
+        val margin = line != "" && !line.starts_with(" ") && !line.starts_with("\t")
+        if !margin || line.starts_with("end") || line.starts_with(")") || line.starts_with("]") || line.starts_with("}")
+            move_lines(leading, current)
+            current.push(line)
+            continue
+        if line.starts_with("@") || line.starts_with("//") || line.starts_with("/*")
+            leading.push(line)
+            continue
+        val declares = declares_type(line.trim())
+        if current.len() > 0 && declares != types
+            parts.push(repl_joined(current))
+            current.clear()
+        if current.len() == 0 then types = declares
+        move_lines(leading, current)
+        current.push(line)
+    move_lines(leading, current)
+    if current.len() > 0 then parts.push(repl_joined(current))
+    parts
+
+// Moves every line of `from` to the end of `to`.
+private move_lines(from: Buf[string], to: Buf[string])
+    for l in from
+        to.push(l)
+    from.clear()
+
+/** Enters one part of an input, and answers whether the session kept it. */
+private repl_enter_one(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
     val parsed = parse(source_of(ReplInputName, text + "\n"))
     if !parsed.report.has_errors()
         if parsed.file.module_name != ""

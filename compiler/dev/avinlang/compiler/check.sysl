@@ -17500,6 +17500,7 @@ private contract_parts(e: &Expr) -> Buf[&Expr]
             out.push(tail)
         Is(value, _, _) -> out.push(value)
         Propagate(value) -> out.push(value)
+        GroupedOperand(value) -> out.push(value)
         Call(callee, args) ->
             out.push(callee)
             for a in args
@@ -18962,8 +18963,9 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
         elif bare_placeholder(args) is Some(blank)
             c.note(unit_of(c), blank, "`_` alone as an argument makes the call around it a lambda, which stands only as another call's argument, a declared `val`'s value or the body of a function with a declared result, or a branch of one of these; write the lambda out, as in `x -> body`")
             TExpr(e.span, ErrorType, UnitConst)
-        else call_expr(c, e.span, callee, args, expected)
-    InfixCall(target, name, name_span, arg) -> infix_call(c, e.span, target, name, name_span, arg, expected)
+        else call_expr(c, e.span, callee, settled_arguments(c, args), expected)
+    InfixCall(target, name, name_span, arg) -> infix_call(c, e.span, target, name, name_span, own_operand(c, target, name, arg), expected)
+    GroupedOperand(value) -> check_expr(c, value, expected)
     Block(items, discard) -> block_expr(c, e, items, discard, expected, used)
     Binding(name, declared, value, mutable) -> binding_expr(c, e, name, declared, value, mutable)
     GivenBinding(name, declared, value) -> given_binding_expr(c, e, name, declared, value)
@@ -18976,7 +18978,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
     TupleIndex(target, index) -> tuple_index(c, e, target, index)
     With(base, changes) -> with_expr(c, e, base, changes)
     Update(target, increment, postfix, op_span) -> update_expr(c, e, target, increment, postfix, op_span)
-    Binary(op, left, right, op_span) -> binary_expr(c, e, op, left, right, op_span, expected)
+    Binary(op, left, right, op_span) -> binary_expr(c, e, op, left, own_operand(c, left, binary_spelling(op), right), op_span, expected)
     Compare(operands, ops) -> compare_expr(c, e, operands, ops)
     If(condition, yes, no) -> if_expr(c, e, condition, yes, no, expected, used)
     While(condition, body, otherwise) -> while_expr(c, e, condition, body, otherwise, expected, used)
@@ -28773,7 +28775,7 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
         return call_method(c, at, name_span, object, name, rendering, args, explicit, expected, false)
     if infix
         if !(*zonk(c, object.ty) is ErrorType)
-            c.note(unit, name_span, s"`${type_name(zonk(c, object.ty))}` has no method `$name` to call infix" + split_hint(name))
+            c.note(unit, name_span, s"`${type_name(zonk(c, object.ty))}` has no method `$name` to call infix" + split_hint(name) + foreign_operator_hint(zonk(c, object.ty), name))
         for a in args
             check_ignored(c, a.value)
         return TExpr(at, ErrorType, UnitConst)
@@ -28831,6 +28833,186 @@ private infix_call(c: *Checker, at: Span, target: &Expr, name: string, name_span
             c.checked_slots.push(evaluated)
     val callee = Expr(callee_span, Member(receiver, name))
     member_call(c, at, callee, name_span, receiver, name, args, None, expected, true)
+
+// An operator is a method call, so its right operand is that call's argument: written in parentheses
+// of its own and holding `_`, it is a placeholder lambda of its own where the method takes a function
+// there, as `xs.map(_.toLower)`'s argument is: `trim >> (_.toLower)`, `xs map (_ * 2)`. Anywhere else
+// it is read as written. The receiver's type decides, so it is checked first with nothing reported,
+// and checked again where the call uses it.
+
+/** Whether a method `name` of a value of type `t` takes a function as its argument. */
+private takes_function_operand(c: *Checker, t: &Type, name: string) -> bool
+    for m in methods_of(c, zonk(c, t), name)
+        val s = c.symbols[m]
+        if s.params.len() >= 2
+            if *zonk(c, strict(s.params[1])) is Function(_, _, _) then return true
+    false
+
+/** Whether `left`, the receiver of an operator or an infix call named `name`, is of a type whose
+ * method of that name takes a function. A receiver that does not check takes none. */
+private receiver_takes_function(c: *Checker, left: &Expr, name: string) -> bool = muted_check(c, left, None) match
+    Some(t) -> takes_function_operand(c, t.ty, name)
+    None -> false
+
+/** `operand`, the right operand of `left name operand`, as the call reads it: a grouped operand
+ * holding its own `_` is a placeholder lambda where the method takes a function, and is the
+ * expression written anywhere else. */
+private own_operand(c: *Checker, left: &Expr, name: string, operand: &Expr) -> &Expr
+    val inner = operand.kind match
+        GroupedOperand(v) -> v
+        _ -> return operand
+    if !holds_blank(inner) || !receiver_takes_function(c, left, name) then return inner
+    var problems: Buf[Spanned[string]] = buf()
+    val scoped = scope_placeholders(inner, &problems)
+    note_problems(c, problems)
+    scoped
+
+private note_problems(c: *Checker, problems: Buf[Spanned[string]])
+    for d in problems
+        c.note(unit_of(c), d.span, d.value)
+
+/** Whether `body`, a placeholder lambda's, holds a grouped operand its `_`s reached. */
+private holds_grouped_operand(e: &Expr) -> bool
+    if e.kind is GroupedOperand(_) then return true
+    for x in placeholder_parts(e)
+        if holds_grouped_operand(x) then return true
+    false
+
+/** The expressions inside `e` that a placeholder lambda's `_` is found through. */
+private placeholder_parts(e: &Expr) -> Buf[&Expr]
+    var out: Buf[&Expr] = buf()
+    e.kind match
+        Unary(_, operand) -> out.push(operand)
+        Binary(_, left, right, _) ->
+            out.push(left)
+            out.push(right)
+        Compare(operands, _) -> out = operands
+        Range(lower, upper, _) ->
+            out.push(lower)
+            out.push(upper)
+        Cons(head, tail, _) ->
+            out.push(head)
+            out.push(tail)
+        Is(value, _, _) -> out.push(value)
+        Propagate(value) -> out.push(value)
+        Member(target, _) -> out.push(target)
+        TupleIndex(target, _) -> out.push(target)
+        TypeApply(target, _) -> out.push(target)
+        Ascribe(value, _) -> out.push(value)
+        With(base, _) -> out.push(base)
+        GroupedOperand(value) -> out.push(value)
+        Tuple(items) -> out = items
+        InfixCall(target, _, _, arg) ->
+            out.push(target)
+            out.push(arg)
+        Call(callee, args) ->
+            out.push(callee)
+            for a in args
+                if !a.block && a.value.kind is Name(_) then out.push(a.value)
+        _ -> ()
+    out
+
+/** Whether `e` reads one of the parameters `params` through the forms a `_` is found through. */
+private reads_parameter(e: &Expr, params: *Buf[LambdaParam]) -> bool
+    if e.kind is Name(n)
+        for i in 0..<params.len()
+            if params[i].name == n then return true
+        return false
+    for x in placeholder_parts(e)
+        if reads_parameter(x, params) then return true
+    false
+
+/** A placeholder lambda of `params` and `body`, written at `at`, with each grouped operand in it
+ * settled: one whose method takes a function is a lambda of its own `_`s, which the lambda around
+ * it then does not take, and any other is the expression written. A receiver that reads a `_` of
+ * the lambda around it has a type only inside that lambda, so its operand's `_`s stay that lambda's.
+ * The lambda, or its body alone where every `_` went to an operand. */
+private settled_placeholders(c: *Checker, at: Span, params: Buf[LambdaParam], body: &Expr) -> &Expr
+    var kept: Buf[LambdaParam] = buf()
+    for p in params
+        kept.push(p)
+    val settled = settle_operands(c, body, &kept)
+    if kept.len() == 0 then settled else Expr(at, Lambda(kept, settled))
+
+private settle_operands(c: *Checker, e: &Expr, kept: *Buf[LambdaParam]) -> &Expr
+    e.kind match
+        Unary(op, operand) -> Expr(e.span, Unary(op, settle_operands(c, operand, kept)))
+        Binary(op, left, right, at) ->
+            val l = settle_operands(c, left, kept)
+            Expr(e.span, Binary(op, l, settle_right(c, l, binary_spelling(op), right, kept), at))
+        InfixCall(target, name, at, arg) ->
+            if groups_right(name)
+                val a = settle_operands(c, arg, kept)
+                return Expr(e.span, InfixCall(settle_operands(c, target, kept), name, at, a))
+            val t = settle_operands(c, target, kept)
+            Expr(e.span, InfixCall(t, name, at, settle_right(c, t, name, arg, kept)))
+        Compare(operands, ops) ->
+            var items: Buf[&Expr] = buf()
+            for x in operands
+                items.push(settle_operands(c, x, kept))
+            Expr(e.span, Compare(items, ops))
+        Range(lower, upper, inclusive) ->
+            val l = settle_operands(c, lower, kept)
+            Expr(e.span, Range(l, settle_operands(c, upper, kept), inclusive))
+        Cons(head, tail, at) ->
+            val h = settle_operands(c, head, kept)
+            Expr(e.span, Cons(h, settle_operands(c, tail, kept), at))
+        Is(value, pattern, negated) -> Expr(e.span, Is(settle_operands(c, value, kept), pattern, negated))
+        Propagate(value) -> Expr(e.span, Propagate(settle_operands(c, value, kept)))
+        Member(target, name) -> Expr(e.span, Member(settle_operands(c, target, kept), name))
+        TupleIndex(target, index) -> Expr(e.span, TupleIndex(settle_operands(c, target, kept), index))
+        TypeApply(target, args) -> Expr(e.span, TypeApply(settle_operands(c, target, kept), args))
+        Ascribe(value, ty) -> Expr(e.span, Ascribe(settle_operands(c, value, kept), ty))
+        With(base, changes) -> Expr(e.span, With(settle_operands(c, base, kept), changes))
+        GroupedOperand(value) -> settle_operands(c, value, kept)
+        Tuple(items) ->
+            var parts: Buf[&Expr] = buf()
+            for x in items
+                parts.push(settle_operands(c, x, kept))
+            Expr(e.span, Tuple(parts))
+        Call(callee, args) -> Expr(e.span, Call(settle_operands(c, callee, kept), args))
+        _ -> e
+
+// The right operand `right` of `left name right` in a placeholder lambda whose `_`s not yet given
+// to an operand are `kept`.
+private settle_right(c: *Checker, left: &Expr, name: string, right: &Expr, kept: *Buf[LambdaParam]) -> &Expr
+    val inner = right.kind match
+        GroupedOperand(v) -> v
+        _ -> return settle_operands(c, right, kept)
+    if reads_parameter(left, kept) || !receiver_takes_function(c, left, name) then return settle_operands(c, inner, kept)
+    var own: Buf[LambdaParam] = buf()
+    var i = kept.len()
+    while i > 0
+        i -= 1
+        var one = buf1_param(kept[i])
+        if reads_parameter(inner, &one)
+            own.insert(0, kept[i])
+            kept.remove(i)
+    var problems: Buf[Spanned[string]] = buf()
+    val made = if own.len() == 0 then scope_placeholders(inner, &problems) else placeholder_lambda_of(inner.span, own, inner, &problems)
+    note_problems(c, problems)
+    made
+
+/** `args` with each placeholder lambda among them settled before the call chooses among overloads,
+ * which see a lambda by its count of `_`s: `println(xs map (_ * 2))` passes the vector, no lambda. */
+private settled_arguments(c: *Checker, args: Buf[Argument]) -> Buf[Argument]
+    var changed = false
+    for a in args
+        if a.value.kind is Lambda(ps, body)
+            if placeholder_lambda(ps) && holds_grouped_operand(body) then changed = true
+    if !changed then return args
+    var out: Buf[Argument] = buf()
+    for a in args
+        val value = a.value.kind match
+            Lambda(ps, body) -> if placeholder_lambda(ps) && holds_grouped_operand(body) then settled_placeholders(c, a.value.span, ps, body) else a.value
+            _ -> a.value
+        out.push(Argument(a.span, a.name, value, a.block))
+    out
+
+private buf1_param(p: LambdaParam) -> Buf[LambdaParam]
+    var out: Buf[LambdaParam] = buf()
+    out.push(p)
+    out
 
 // `x |> f`, the pipe, is the call `f(x)` with `x` evaluated first, so whatever `f(x)` may call, `f`
 // may be: a function by its name, generic or overloaded, a method value, a lambda, a variant, any
@@ -28914,6 +29096,15 @@ private has_own_method(c: *Checker, t: &Type, name: string) -> bool
 
 // An operator is the longest run of operator characters, so `x=-1` reads `=-` as one name. When a
 // name is an operator of the language followed by a prefix operator, the message says so.
+// The words a number's remainder and a boolean's operators are spelled with, under an infix call of a
+// symbol no type of the language declares: `n % 2`, `a && b`, `a || b`.
+private foreign_operator_hint(t: &Type, name: string) -> string
+    val number = *t is Int(_) || *t is Real
+    if name == "%" && number then return "; `%` is not an operator: a remainder is `rem`, with the dividend's sign, or `mod`, with the divisor's, as in `n rem 2`"
+    if name == "&&" then return "; `&&` is not an operator: write `and`, as in `a and b`"
+    if name == "||" then return "; `||` is not an operator: write `or`, as in `a or b`"
+    ""
+
 private split_hint(name: string) -> string
     val n = name.bytes.len
     if n < 2 || !is_operator_spelling(name) || name == "++" || name == "--" then return ""
@@ -30638,6 +30829,7 @@ private exits_lambda(e: &Expr) -> bool = e.kind match
         false
     TypeApply(target, _) -> exits_lambda(target)
     Ascribe(value, _) -> exits_lambda(value)
+    GroupedOperand(value) -> exits_lambda(value)
     _ -> true
 
 private any_exits_lambda(items: Buf[&Expr]) -> bool
@@ -31086,6 +31278,11 @@ private lambda_parameter_wider(c: *Checker, declared: &Type, wanted: &Type) -> b
 // or from its body.
 private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr, expected: Option[&Type], delayed: bool) -> &TExpr
     if lambda_patterns(params, body) is Some((plain, matched)) then return lambda_expr(c, e, plain, matched, expected, delayed)
+    if placeholder_lambda(params) && holds_grouped_operand(body)
+        val settled = settled_placeholders(c, e.span, params, body)
+        return settled.kind match
+            Lambda(ps, b) -> lambda_expr(c, settled, ps, b, expected, delayed)
+            _ -> check_expr(c, settled, expected)
     val unit = unit_of(c)
     // Being an element of a collection literal is this lambda's, not that of one in its body.
     val beside = c.literal_lambda

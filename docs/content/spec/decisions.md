@@ -16306,6 +16306,31 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Settled by the user 2026-12-21 (branch `operand-placeholder`; the user asked for `trim >> (_.toLower)` and infix word methods;
+  [placeholder lambdas](/spec/types/#placeholder-lambdas)): **an operator's right operand is its
+  method's argument, so a grouped `_` there is a placeholder lambda of its own where the method
+  takes a function.** `val slug = trim >> (_.toLower) >> (_.replace(" ", "-"))`,
+  `cards exists (_.isEmpty)` and `xs filter (_ > 0) map (_ * 2)` work, for symbol operators,
+  word methods called infix and the arithmetic, shift and bitwise operators a type's methods
+  answer. The rule has three parts:
+  - **Parenthesized and holding `_`.** An unparenthesized operand, or one holding no `_`, reads as
+    before, so `xs.map((_ + 1) >> 2)` is still one lambda around a shift.
+  - **Where the method's parameter is a function type**, as the receiver's type gives it. The
+    receiver is checked first, with nothing reported, and again where the call uses it.
+  - **A receiver reading a `_` of the lambda around it leaves the operand's `_`s to that
+    lambda**: its type is known only inside that lambda, whose parameter count depends on the
+    decision. So `xs.map(_ * (_ + 1))` is still `(a, b) -> a * (b + 1)`.
+
+  WHY: an operator is a method call, and the argument of `xs.map(_.toLower)` already is a lambda of
+  its own; the parenthesized operand is the same place, written infix.
+  ALTERNATIVES: decided by syntax alone, with every grouped right operand a lambda (this breaks
+  `xs.map(100 / (_ + 1))` and `xs.reduce(_ max (_ + 1))`, common today); or a speculative check
+  of both readings (two meanings for one text, and a cost on every lambda). The checker settles a
+  call's placeholder arguments before choosing an overload, which counts a lambda's `_`s, so
+  `println(xs map (_ * 2))` passes the vector and no lambda.
+  Beside it, `n % 2`'s error now says `%` is no operator and names `rem` and `mod` for a number;
+  `&&` and `||` name `and` and `or`, and a prefix `!` names `not`.
+
 - Settled on the user's delegation 2026-12-19 (built on branch `type-attributes`; [contracts](/spec/contracts/#type-attributes)):
   **a trait may restate a static member of a trait it requires as `override static`, with no body,
   to narrow its result**; it is how `Enumerable` keeps `values` a `Vector[Self]` over `Discrete`'s
@@ -19396,6 +19421,36 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   which is refused as well, and `Animal(dog)`, which is no conversion; only the checker knows the
   value's type. ALTERNATIVES: keep the parse error and offer the conversion alone (wrong for a value
   that has the type and for a literal); keep offering both (the bug reported from the tour book).
+- Settled on the user's delegation 2026-12-21 (branch `repl-diag`): **a value shown by the type it has at run time renders a
+  generic type whose `Display` or `Debug` asks of an argument what that argument lacks through the
+  implementation at `Any` in that argument's place, and a value of a type that is a function
+  (`PartialFunction`, any class or trait extending a function type) with no rendering of its own as
+  `<function>`.** A `Vector[(int) -> int]` printed, or shown by the REPL, is `[<function>,
+  <function>]`, an `Option` of one `Some(<function>)`, a tuple `(<function>, 1)`, a `Vector[Cat]` of a
+  class with no `Debug` `[Cat, Cat]`; a partial function is `<function>`. Only a reference argument is
+  replaced, so the object is laid out as the one it renders as. Static types keep their rule: a
+  function value still has no `Display`. WHY: the fallback showed the run-time class's own name,
+  `Vector1[(int) -> int]` or `MatchPartialFunction[int, int]`, a library-private class a reader never
+  wrote. ALTERNATIVES: give function types `Display` and `Debug` (refused, Settled 2026-11-12); show the
+  static type's name, `Vector[(int) -> int]` (hides the elements a reader can see in the REPL).
+- Settled on the user's delegation 2026-12-21 (branch `repl-diag`): **lines entered together in the REPL that declare types
+  and run code are entered a part at a time, in order, as they would be with an empty line after
+  each**: each run of declarations of types (with the annotations and comments right above them) and
+  each run of other code is a part; code's own lines at the margin (`else`, a function's next
+  clause) stay with it. Each part is an input of its own: one that fails counts once, says so where a
+  failed input does, and the parts after it are still entered. A run of several type declarations
+  stays one part, so types naming each other are declared together. WHY: a paste of `data A(x: int)`,
+  `data B(a: A)`, `val b = B(A(1))` was read as statements ("`data` is not defined"). ALTERNATIVES:
+  every line at the margin its own part (would separate clauses and `else`); refuse the mix with a
+  message (a paste is the commonest way such text arrives).
+- Settled on the user's delegation 2026-12-21 (branch `repl-diag`): **`avin repl` started where it takes a program (a package,
+  or a directory holding source files, in directories under it too) whose files are not where their
+  module headers say refuses to start**, with those errors and a line saying why the directory was
+  taken as a program and how to start a session of its own (an empty directory, or the program's
+  own). The same line follows any error loading that program. WHY: notes kept in a directory under
+  the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
+  anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
+  mistake).
 
 ## Open
 
