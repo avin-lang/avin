@@ -27283,7 +27283,8 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         // against each candidate's parameter once they have, as it is checked in a call to one function.
         elif follows_parameter(c, value) || is_real_literal(value) then typed.push(None)
         elif value.kind is CharLit(_) && char_literal_byte_only(c, bound_signatures, views, bindings, args, j) then typed.push(Some(check_expr(c, value, Some(Byte))))
-        elif block_body
+        // So is a function with a repeated parameter, which each candidate's parameter may take otherwise.
+        elif block_body || names_variadic(c, value)
             typed.push(None)
             trials.push(j)
         else
@@ -30900,9 +30901,20 @@ private check_arguments(c: *Checker, args: Buf[Argument], wanted: Buf[Option[&Ty
 // The tier of `check_arguments` a call's argument `value` is checked in: values built around literals
 // take what the plain arguments decide; expressions of literals alone, integer or decimal, take that
 // too, or what the built values decide. A shared variant name goes with the literals, after what
-// decides its type. Lambdas and `match` functions are last.
+// decides its type. Lambdas and `match` functions are last, with a named function that has a repeated
+// parameter, whose type as a value is what the function type expected passes.
 private argument_rank(c: *Checker, value: &Expr) -> i32 =
-    if takes_parameter_type(value) then 3 elif number_expression(value) || shared_variant_owners(c, value).len() > 0 then 2 elif holds_literal(value) || holds_decimal(value) then 1 else 0
+    if takes_parameter_type(value) || names_variadic(c, value) then 3 elif number_expression(value) || shared_variant_owners(c, value).len() > 0 then 2 elif holds_literal(value) || holds_decimal(value) then 1 else 0
+
+/** Whether `value` is the name of a function with a repeated parameter. */
+private names_variadic(c: *Checker, value: &Expr) -> bool
+    val name = value.kind match
+        Name(n) -> n
+        _ -> return false
+    if lookup_local(c, name).is_some() || param_index(c, name).is_some() then return false
+    for id in lookup_functions(c, name)
+        if declares_variadic(c.symbols[id].decl) then return true
+    false
 
 // Whether `value` goes first in its tier, as one built around a decimal literal or one of literals
 // alone with a decimal among them.
@@ -31523,7 +31535,11 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
     // result as a function type expected of it does, so a `?` or a `return` in it checks against that.
     var ascribed = false
     if result is None || has_unknowns(result.unwrap_or(Unit))
-        body.kind match
+        // A body on lines of its own is a block of the one expression.
+        val whole = body.kind match
+            Block(items, false) -> if items.len() == 1 then items[0] else body
+            _ -> body
+        whole.kind match
             Ascribe(value, ty) ->
                 if exits_lambda(value)
                     // A type that does not resolve is reported where the body is checked.
