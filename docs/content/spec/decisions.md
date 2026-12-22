@@ -19448,6 +19448,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ending with a binary operator (word operators `and`, `or`, `mod`, `rem`, `div` included) goes on
   to the next line, and so does a line starting with one, in every place an expression stands. The
   parser had not implemented continuation, and a broken line gave four cascading errors.
+- Proposed (branch `diag-0082c`): **a line starting with a comparison written right before `(` or
+  `[` (`<(o: A) -> bool`, `>=[T](o: T)`) is a line of its own, not a continuation**: it declares a
+  method named by the comparison, the first member of a class body included. A continued comparison
+  is written with a space (`< (b)`). A method named by a symbol ending a line nothing continues
+  (`a :+`) is the same "ends its line with no operand after it" error as `+`; inside brackets with
+  nothing after it, it keeps the "no postfix form" error. WHY: a class's first member `<(o: A)` was
+  read as the class header continued. ALTERNATIVES: ask the parser whether the line above opens a
+  block (the lexer joins lines before the grammar is known); refuse comparison-named methods at the
+  start of a body (they are part of the language).
 - Proposed (branch `diag-0082c`): **an error in one link of a comparison chain carries a note saying
   how the chain reads** ("comparisons chain: this is `1 < 2 and 2 == true`; write `(1 < 2) == true`
   to compare the result"), the link before the failing one grouped, or at the first link the one
