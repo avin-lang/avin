@@ -29,7 +29,9 @@ main() -> int
   join, several at once: one waits for the thread and the others wait for that one, and a `Thread`
   is itself sendable. A `Thread` is
   collected like any other object once nothing reaches it; a thread that is never joined still gives
-  its stack back when its body returns. Once `join` answers, the ended thread keeps nothing alive: its
+  its stack back when its body returns. A thread whose body answers a `Result` or a `Future` is not
+  dropped by a statement, since its failure would pass unseen ([errors](/spec/errors/#a-result-is-not-dropped)):
+  join it, or write `_ = spawn(…)`. Once `join` answers, the ended thread keeps nothing alive: its
   body and what the body captured are collected at the next collection unless something else still
   reaches them. A thread that overflows its own stack traps with
   `stack overflow` like any other thread's trap, whatever its stack's size: one under the least a
@@ -521,7 +523,11 @@ between its bodies (below).
   and every value sent before is received. `close()` wakes every waiting thread, and a send to a
   closed channel traps; closing twice does nothing. `trySend(x) -> bool` and
   `tryReceive() -> Option[T]` never wait, and `isClosed()` asks. A channel is `Iterable`:
-  `for x in ch` receives until it is closed and drained. The waits have
+  `for x in ch` receives until it is closed and drained. `take(n)`, `drop(n)`, `takeWhile(p)` and
+  `dropWhile(p)` answer an iterator, as they do on an iterator, since a channel too is read once:
+  each receives only as its elements are asked for, and a value it receives is gone from the
+  channel. `ch.take(3).toVector` receives three values and leaves the rest, waiting for no fourth;
+  `takeWhile` also receives the value that ends it. The waits have
   [timed forms](#timers-and-deadlines), `receive(timeout)` and `send(x, timeout)`.
 - **`Once`**, whose `run(body)` runs its body exactly once, whichever threads call it and however
   many at once: every other call waits until that body has returned, and returns without running its
@@ -1103,6 +1109,26 @@ What a program can rely on:
   close to the time it did. A timeout of zero or less runs nothing and answers `None`. Timeouts nest:
   an inner one ends at its own time or when an outer one's runs out, whichever is sooner, and a
   `withTimeout` on a thread a scope cancels stops with that thread, its body first.
+- **A lock held is not interrupted.** A thread inside [`Mutex.with`](#synchronization) is cancelled
+  only once it has let the lock go, since what the lock guards may be half changed. So a body that
+  spends its time under a lock may run past its timeout, and where it returns before anything else can
+  stop it, it has returned, and `withTimeout` answers `Some` of its result:
+
+```avin run
+import avin.threads.{Mutex, sleep, withTimeout}
+import avin.time.millis
+
+main()
+  val total = Mutex(0)
+  println(withTimeout(50.millis, _ -> total.with(n -> sleep(200.millis))))
+  println(withTimeout(50.millis, _ -> sleep(200.millis)))
+```
+
+```text output
+Some(())
+None
+```
+
 - **The body of a `withTimeout` runs on a lightweight thread of its own**, so that it can be stopped
   wherever it is, even when `withTimeout` is called from `main`, whose own thread no cancellation
   reaches. The calling thread waits for it, so the body reads and assigns the caller's variables, uses

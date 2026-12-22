@@ -362,8 +362,11 @@ neither: `int` for `Percent` and for `Teen`, `string` for `Name`. Its operations
 ### A narrower type of the same values
 
 A ranged or predicate type is a **subtype of its base**: a `Percent` is an `int`, laid out as one,
-and passes wherever an `int` is expected with no conversion and no check. The other way is a check,
-made **where a value enters the narrower type**:
+and passes wherever an `int` is expected with no conversion and no check. That holds where the
+language itself asks for an integer too: a `Percent` is a range's bound, so `for i in 1..p` counts
+`int`s and `0..p` is a `Range`, whatever the interval of `p`; and where a type argument has to be an
+[`Integer`](/spec/types/), which a ranged type is not, it is taken as the root. The other way is a
+check, made **where a value enters the narrower type**:
 
 - **A binding with the type**: `val p: Percent = n`, and every assignment to a `var` of it.
 - **An argument** passed to a parameter of the type, a type argument's included: `add(n)` on a
@@ -432,7 +435,8 @@ it enters the `Percent` that `raise` answers.
   roots are.
 - **A compound assignment is an assignment**: `p += n` with `p` a `Percent` var is `p = p + n`, the sum
   computed in the root and checked as it enters `p`, whatever type `n` has. It never converts `n` alone,
-  which a negative step would fail. The same holds of a field, `item.discount -= 5`.
+  which a negative step would fail. The same holds of a field, `item.discount -= 5`. `p++` and `p--`
+  are `p += 1` and `p -= 1`, the new value checked as it enters, so `p++` traps at the interval's end.
 - A predicate type is the same: `e + 2` of an `Even` is an `int`, and `val f: Even = e + 2` checks the
   predicate.
 - Comparison, equality and hashing are the root's.

@@ -145,6 +145,11 @@ save(text: string)
   fs.writeText("out.txt", text) // error: a `Result` is discarded here
 ```
 
+**A `Thread` whose body answers a `Result` or a `Future` is held to the same rule**, since the answer
+goes with it: `spawn(() -> fs.writeText("out.txt", text))` as a statement is an error. Join the thread
+and handle what it answers, or write `_ = spawn(…)`. A thread that answers anything else is started
+and left freely, one answering an `Option` among them, as an `Option` itself is dropped freely.
+
 A failure is handled with `?`, a `match`, or one of `Result`'s methods (`getOrElse`, `isOk`, …).
 **`_ = e` drops a value on purpose**: it evaluates `e` and keeps nothing, which says to a reader that
 the failure was considered and does not matter, as with a socket closed after its answer was read:

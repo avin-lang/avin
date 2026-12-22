@@ -983,6 +983,9 @@ struct Checker
      * parameter nothing types says: the type the other elements agree on, and the literal's default
      * collection, `Vector` or `Set`. */
     literal_lambda: Option[LiteralLambda] = None
+    /** The local `val`s made as a function value of a plain function type their declaration writes, by
+     * `sendable_val_key`: without the type each would take the `@sendable` one where it may. */
+    written_functions: Map[string, bool] = map()
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, "")
 
@@ -4369,7 +4372,12 @@ own_class_type(k: ClassSymbol, id: usize) -> &Type
     var args: Buf[&Type] = buf()
     for i in 0..<k.decl.type_params.len()
         args.push(TypeVar(class_owner(id), i, k.decl.type_params[i].name))
-    Class(id, k.name, args)
+    Class(id, shown_class_name(k), args)
+
+/** The name a type of class `k` is shown by: `mutable.Map` for one of the mutable collections, whose
+ * names the immutable ones share, and the class's own name for any other. A type is told apart by its
+ * index, never by this name. */
+shown_class_name(k: ClassSymbol) -> string = if k.module_name == MutableModule then s"mutable.${k.name}" else k.name
 
 // A class's fields: its parameters, then the `val` and `var` fields of its body, resolved with the
 // class's type parameters in scope. What this compiler does not build yet is reported here, once.
@@ -11437,7 +11445,8 @@ private send_use_problem(c: *Checker, root: usize, u: SendUse, mark: int, k: usi
                     return Some(s"it uses the state of the actor `${held[ActorClassPrefix.bytes.len..]}`, ${nested_reason(why)}")
             // The local of no name holds a method value's receiver.
             if name == "" then return Some(s"it carries its receiver, ${quoted_type(ty)}, ${nested_reason(why)}")
-            Some(s"it uses `$name`, ${quoted_type(ty)}, ${nested_reason(why)}")
+            val written = c.written_functions.get(sendable_val_key(root, u.index, None)) is Some(_)
+            Some(s"it uses `$name`, ${quoted_type(ty)}, ${nested_reason(why)}${function_cure(ty, written)}")
         _ -> None
 
 // The first capture of lambda `f`, a local `lazy val`'s initializer, that `mark` does not allow.
@@ -11450,6 +11459,19 @@ private lazy_capture_problem(c: *Checker, root: usize, f: usize, mark: int, k: u
     None
 
 private holds_function(t: &Type) -> bool = *t is Function(_, _, _) || *t is ByName(_)
+
+/** What makes a value of plain function type `t` one a thread may use, said after why it is refused:
+ * where its declaration writes the type of a function made there (`written`), leaving the type out or
+ * marking it; elsewhere the type is given by what the value comes from. Empty for any other type. */
+private function_cure(t: &Type, written: bool) -> string
+    if !(*t is Function(_, _, false)) then return ""
+    val marked = type_name(as_sendable(t))
+    if written then s"; leave its type out, so that it is inferred, or write `$marked`" else s"; what it comes from has to give `$marked`"
+
+/** What lets threads share a mutable module-level value, said after why it is refused as it is: empty
+ * where `why` is not that it is mutable. */
+private sharing_cure(why: string) -> string =
+    if why.contains("is mutable") then ", or share it through an `Atomic` or a `Mutex`" elif why.contains("is a `var`") then "; or share it through an `Atomic` or a `Mutex`" else ""
 
 // Whether a class holds a current state: a machine's, or an actor's with `state` blocks.
 private has_states(cls: ClassSymbol) -> bool
@@ -12047,8 +12069,14 @@ private module_state_problem(c: *Checker, g: usize, k: usize) -> Option[string]
             if global.object is Some(_) then return Some(s"the object `${global.name}`, ${nested_reason(why)}")
             // A `val` that could have taken the `@sendable` function type says why it did not.
             if refused_sendable_global(c, g) is Some(v) then return Some(s"`${global.name}`, a module-level value declared with no type, which is not `@sendable`: its value ${v.reason}")
-            Some(s"`${global.name}`, a module-level value holding ${quoted_type(t)}, ${nested_reason(why)}")
+            val written = c.symbols[global.init].decl.result is Some(_) && global_makes_function(c, global.init)
+            Some(s"`${global.name}`, a module-level value holding ${quoted_type(t)}, ${nested_reason(why)}${function_cure(t, written)}${sharing_cure(why)}")
         _ -> None
+
+/** Whether the module-level value function `init` computes is a function value made there. */
+private global_makes_function(c: *Checker, init: usize) -> bool = c.bodies[init] match
+    Some(body) -> makes_function_value(c.locals[init], body)
+    None -> false
 
 // Holds each type that promises `Sendable` to the promise, the standard library's as much as any
 // other: a class whose header, superclass or impl makes it, and a data type an impl makes it for.
@@ -16726,7 +16754,7 @@ resolve_type(c: *Checker, unit: usize, t: &TypeExpr) -> &Type = t.kind match
                 return ErrorType
             check_type_args(c, unit, t.span, s"`$path`", class_owner(id), k.decl.type_params, resolved)
             index_class(c, unit, Span(t.span.start, t.span.start + path.bytes.len), id)
-            return Class(id, k.name, resolved)
+            return Class(id, shown_class_name(k), resolved)
         builtin_type(path) match
             Some(ty) ->
                 if args.len() > 0
@@ -18897,12 +18925,29 @@ private yields_a_part(e: &Expr) -> bool =
 // could pass a failure on, so `defer f.close()` stays as it is written.
 private report_discarded(c: *Checker, e: &Expr, t: &TExpr)
     if c.body.defer_floor is Some(_) || c.body.quiet_discards > 0 then return
-    val what = *zonk(c, t.ty) match
-        Data(id, name, _) -> if name == "Result" && c.data[id].module_name == "avin" then "a `Result`" else return
-        Class(k, name, _) -> if name == "Future" && c.classes[k].module_name == "avin.threads" then "a `Future`" else return
-        _ -> return
-    val hint = if what == "a `Result`" then "handle it (`?`, `match`, `getOrElse`)" else "`await` it"
-    c.note(unit_of(c), e.span, s"$what is discarded here; $hint, or write `_ = …` to drop it on purpose")
+    val ty = zonk(c, t.ty)
+    val hint = checked_answer(c, ty) match
+        Some("Result") -> "a `Result` is discarded here; handle it (`?`, `match`, `getOrElse`)"
+        Some(_) -> "a `Future` is discarded here; `await` it"
+        None ->
+            *ty match
+                Class(k, "Thread", args) ->
+                    if c.classes[k].module_name != ThreadsModule || args.len() != 1 then return
+                    val answer = checked_answer(c, zonk(c, args[0])) match
+                        Some(name) -> name
+                        None -> return
+                    s"a `Thread` whose body answers a `$answer` is discarded here; `join` it, and handle what it answers"
+                _ -> return
+    c.note(unit_of(c), e.span, s"$hint, or write `_ = …` to drop it on purpose")
+
+/** The module of threads, channels and futures. */
+private const ThreadsModule: string = "avin.threads"
+
+/** `Result` or `Future` where `t` is one: an answer no program drops without saying so. */
+private checked_answer(c: *Checker, t: &Type) -> Option[string] = *t match
+    Data(id, "Result", _) -> if c.data[id].module_name == CoreModule then Some("Result") else None
+    Class(k, "Future", _) -> if c.classes[k].module_name == ThreadsModule then Some("Future") else None
+    _ -> None
 
 // A module-level `@c(const: "NAME") val` is the C constant, of its declared type: an integer type, a
 // `real` or a `string`. The C unit measures it, and the driver checks that it fits.
@@ -19465,7 +19510,7 @@ private union_members_join(c: *Checker, t: &Type) -> Option[&Type]
  * type parameters, and otherwise the one instance all of them hold, as `Seq[int]` for `Vector[int]`
  * and `List[int]`. */
 private shared_instance(c: *Checker, f: Conformances, members: Buf[&Type], k: usize) -> Option[&Type]
-    if c.classes[k].decl.type_params.len() == 0 then return Some(Class(k, c.classes[k].name, buf()))
+    if c.classes[k].decl.type_params.len() == 0 then return Some(Class(k, shown_class_name(c.classes[k]), buf()))
     if members.len() == 0 then return None
     for up in holding_ancestors(f, members[0], k)
         var everyone = true
@@ -21248,8 +21293,9 @@ private binding_expr(c: *Checker, e: &Expr, name: string, declared: Option[&Type
     if names_refined_variant(c, refined_type(c, ty), name)
         return destructured(c, e, Pattern(e.span, Name(name)), ty, typed, mutable)
     val index = declare_local(c, e.span, name, ty, mutable)
-    if declared is None && !mutable && plain_function_made(c, c.body.locals, typed)
-        note_sendable_val(c, SendableVal(c.body.root, index, None, false, name, unit, e.span, SendableUndecided, "", Some(typed)))
+    if !mutable && plain_function_made(c, c.body.locals, typed)
+        if declared is None then note_sendable_val(c, SendableVal(c.body.root, index, None, false, name, unit, e.span, SendableUndecided, "", Some(typed)))
+        else c.written_functions.put(sendable_val_key(c.body.root, index, None), true)
     // A binding whose value never finishes does not finish either.
     TExpr(e.span, if *typed.ty is Nothing then Nothing else Unit, Let(index, typed))
 
@@ -22027,25 +22073,38 @@ private assign_field(c: *Checker, e: &Expr, target: &Expr, op: Option[BinaryOp],
             typed
     place.wrap(e.span, place_store(c, place, e.span, stored, yields))
 
+/** Whether `++` and `--` step a place of type `ty`, an integer or a ranged or predicate type over one,
+ * reporting any other type at `e`. */
+private steps(c: *Checker, e: &Expr, ty: &Type, increment: bool) -> bool
+    val root = narrow_root(c, zonk(c, ty))
+    if *root is Int(_) then return true
+    if !(*root is ErrorType) then c.note(unit_of(c), e.span, s"`${if increment then "++" else "--"}` needs an integer, not ${type_name(ty)}")
+    false
+
+/** `current` one up or one down, with the usual overflow check, as the type it is of: a value of a
+ * ranged or predicate type is stepped as its root and checked as it enters the type again, as the
+ * value of `n += 1` is. */
+private stepped(c: *Checker, at: Span, current: &TExpr, increment: bool, op_span: Span) -> &TExpr
+    val ty = zonk(c, current.ty)
+    val root = narrow_root(c, ty)
+    val one = TExpr(op_span, root, IntConst("1"))
+    narrowed(c, TExpr(at, root, Arith(if increment then Add else Subtract, widened(c, current), one, op_span)), ty)
+
 // `++` and `--` on a field: the field is read, stepped with the usual overflow check, and stored.
 private update_field(c: *Checker, e: &Expr, target: &Expr, increment: bool, postfix: bool, op_span: Span) -> &TExpr
     val place = field_place(c, target) match
         Some(p) -> p
         None -> return TExpr(e.span, ErrorType, UnitConst)
     val ty = place.ty
-    if !(*ty is Int(_) || *ty is ErrorType)
-        c.note(unit_of(c), e.span, s"`${if increment then "++" else "--"}` needs an integer, not ${type_name(ty)}")
-        return TExpr(e.span, ErrorType, UnitConst)
-    val op = if increment then Add else Subtract
-    val one = TExpr(op_span, ty, IntConst("1"))
+    if !steps(c, e, ty, increment) then return TExpr(e.span, ErrorType, UnitConst)
     val current = place_read(c, place, target.span)
     if !postfix
-        return place.wrap(e.span, place_store(c, place, e.span, TExpr(e.span, ty, Arith(op, current, one, op_span)), true))
+        return place.wrap(e.span, place_store(c, place, e.span, stepped(c, e.span, current, increment, op_span), true))
     val old = hidden_local(c, ty)
     val previous = TExpr(target.span, ty, Local(old))
     var items: Buf[&TExpr] = buf()
     items.push(TExpr(e.span, Unit, Let(old, current)))
-    items.push(place_store(c, place, e.span, TExpr(e.span, ty, Arith(op, previous, one, op_span)), false))
+    items.push(place_store(c, place, e.span, stepped(c, e.span, previous, increment, op_span), false))
     items.push(previous)
     place.wrap(e.span, TExpr(e.span, ty, Block(items)))
 
@@ -22458,19 +22517,15 @@ private assign_global(c: *Checker, e: &Expr, target: &Expr, g: usize, op: Option
 private update_global(c: *Checker, e: &Expr, target: &Expr, g: usize, increment: bool, postfix: bool, op_span: Span) -> &TExpr
     if !writable_global(c, target.span, g) then return TExpr(e.span, ErrorType, UnitConst)
     val ty = global_type(c, g, target.span)
-    if !(*ty is Int(_) || *ty is ErrorType)
-        c.note(unit_of(c), e.span, s"`${if increment then "++" else "--"}` needs an integer, not ${type_name(ty)}")
-        return TExpr(e.span, ErrorType, UnitConst)
-    val op = if increment then Add else Subtract
-    val one = TExpr(op_span, ty, IntConst("1"))
+    if !steps(c, e, ty, increment) then return TExpr(e.span, ErrorType, UnitConst)
     val current = TExpr(target.span, ty, Global(g))
     if c.index is Some(_) then index_expr(c, target, current)
-    if !postfix then return TExpr(e.span, ty, StoreGlobal(g, TExpr(e.span, ty, Arith(op, current, one, op_span)), true))
+    if !postfix then return TExpr(e.span, ty, StoreGlobal(g, stepped(c, e.span, current, increment, op_span), true))
     val old = hidden_local(c, ty)
     val previous = TExpr(target.span, ty, Local(old))
     var items: Buf[&TExpr] = buf()
     items.push(TExpr(e.span, Unit, Let(old, current)))
-    items.push(TExpr(e.span, Unit, StoreGlobal(g, TExpr(e.span, ty, Arith(op, previous, one, op_span)), false)))
+    items.push(TExpr(e.span, Unit, StoreGlobal(g, stepped(c, e.span, previous, increment, op_span), false)))
     items.push(previous)
     TExpr(e.span, ty, Block(items))
 
@@ -23793,10 +23848,17 @@ private update_expr(c: *Checker, e: &Expr, written: &Expr, increment: bool, post
         Some(i) -> i
         None -> return TExpr(e.span, ErrorType, UnitConst)
     val ty = c.body.locals[index].ty
-    if !(*ty is Int(_) || *ty is ErrorType)
-        c.note(unit_of(c), e.span, s"`${if increment then "++" else "--"}` needs an integer, not ${type_name(ty)}")
-        return TExpr(e.span, ErrorType, UnitConst)
-    TExpr(e.span, ty, Step(index, increment, postfix, op_span))
+    if !steps(c, e, ty, increment) then return TExpr(e.span, ErrorType, UnitConst)
+    if narrow_base(c, zonk(c, ty)) is None then return TExpr(e.span, ty, Step(index, increment, postfix, op_span))
+    val current = TExpr(target.span, ty, Local(index))
+    if !postfix then return TExpr(e.span, ty, Store(index, stepped(c, e.span, current, increment, op_span), true))
+    val old = hidden_local(c, ty)
+    val previous = TExpr(target.span, ty, Local(old))
+    var items: Buf[&TExpr] = buf()
+    items.push(TExpr(e.span, Unit, Let(old, current)))
+    items.push(TExpr(e.span, Unit, Store(index, stepped(c, e.span, previous, increment, op_span), false)))
+    items.push(previous)
+    TExpr(e.span, ty, Block(items))
 
 // An integer literal, possibly negated, takes its type from context rather than giving one.
 private is_literal(e: &Expr) -> bool = e.kind match
@@ -25724,6 +25786,16 @@ private do_while_form(e: &Expr, body: &Expr, condition: &Expr, otherwise: Option
     items.push(Expr(e.span, While(test, body, otherwise)))
     Expr(e.span, Block(items, false))
 
+/** The bounds of `a..b`, checked: an integer literal takes its type from the other bound, and a bound
+ * of a ranged or predicate type is a value of its root, so `1..n` counts `int`s whatever interval `n`
+ * keeps to, and a literal beside `n` need not be in that interval. */
+private range_bounds(c: *Checker, lower: &Expr, upper: &Expr) -> (&TExpr, &TExpr)
+    if is_literal(lower) && !is_literal(upper)
+        val hi = widened(c, check_expr(c, upper, None))
+        return (check_expr(c, lower, Some(zonk(c, hi.ty))), hi)
+    val lo = widened(c, check_expr(c, lower, None))
+    (lo, widened(c, check_expr(c, upper, Some(zonk(c, lo.ty)))))
+
 // `a..b` and `a..<b` written as values make the core library's `Range` where the bounds are `int`s
 // and its `NumericRange` where they are any other integer type, by the constructor, with a step of
 // one. Each bound is evaluated once, left to right, and an integer literal takes its type from the
@@ -25733,15 +25805,7 @@ private range_expr(c: *Checker, e: &Expr, lower: &Expr, upper: &Expr, inclusive:
     val at = e.span
     val tag = s"${at.start}"
     val mark = c.body.visible.len()
-    val literal_first = is_literal(lower) && !is_literal(upper)
-    var lo: &TExpr = TExpr(at, ErrorType, UnitConst)
-    var hi: &TExpr = TExpr(at, ErrorType, UnitConst)
-    if literal_first
-        hi = check_expr(c, upper, None)
-        lo = check_expr(c, lower, Some(zonk(c, hi.ty)))
-    else
-        lo = check_expr(c, lower, None)
-        hi = check_expr(c, upper, Some(zonk(c, lo.ty)))
+    val (lo, hi) = range_bounds(c, lower, upper)
     val ty = zonk(c, lo.ty)
     if !(*ty is Int(_))
         if settled(ty) then c.note(unit, e.span, s"a range counts integers, not ${type_name(ty)}")
@@ -25793,16 +25857,7 @@ private for_expr(c: *Checker, e: &Expr, pattern: &Pattern, source: &Expr, body: 
     var items: Buf[&Expr] = buf()
     source.kind match
         Range(lower, upper, inclusive) ->
-            // An integer literal takes its type from the other bound.
-            val literal_first = is_literal(lower) && !is_literal(upper)
-            var lo: &TExpr = TExpr(at, ErrorType, UnitConst)
-            var hi: &TExpr = TExpr(at, ErrorType, UnitConst)
-            if literal_first
-                hi = check_expr(c, upper, None)
-                lo = check_expr(c, lower, Some(zonk(c, hi.ty)))
-            else
-                lo = check_expr(c, lower, None)
-                hi = check_expr(c, upper, Some(zonk(c, lo.ty)))
+            val (lo, hi) = range_bounds(c, lower, upper)
             val ty = zonk(c, lo.ty)
             var counted = *ty is Int(_)
             if counted && !fits(c, hi.ty, ty)
@@ -30218,7 +30273,9 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
                 if i < s.names.len() && !is_contextual_argument(args[j])
                     place = argument_place(callee, s.names[i], args[j].name is Some(_), j + 1)
         places.push(place)
+    val reported = c.reported_count
     var typed = check_arguments_after(c, passed_args, targets, checked, &open, &later_declared, &later_wanted, places)
+    val refused = c.reported_count > reported
     c.sendable_args = outer_sendable
     val sent_matches = sendable_match_args(c, type_params, known.len(), type_args, sendable_args, targets, typed)
     // A type argument the arguments settled settles those its bounds name: `[S: Source[A], A]`
@@ -30267,6 +30324,11 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
         if mine && never && !constructor && *t is Var(v)
             c.vars[v] = Some(Nothing)
             solved.push(Nothing)
+        // An argument already reported may be the one that would have decided it, so what the call
+        // gives is the error type, and no use of it is reported on top.
+        elif mine && refused && *t is Var(v)
+            c.vars[v] = Some(ErrorType)
+            solved.push(ErrorType)
         elif mine && *t is Var(v)
             val subject = if called then s"this call to `$name`" else s"this `$name`"
             // Written type arguments fill a leading prefix, so the example spells every one up to
@@ -30636,6 +30698,14 @@ private widen_to_conforming(c: *Checker, owner: usize, type_params: Buf[TypePara
                 Class(k, _, _) -> k
                 _ -> continue
             if conforms_to_bound(c, t, bound) then continue
+            // A ranged or predicate type is no `Integer`, whose members hand out a `Self`, but its
+            // values are its root's, which is one: `gen(n, n)` for `gen[N: Integer](a: N, b: N) -> N`
+            // takes `N` as `int` for an `n` of a type over `int`.
+            if narrow_base(c, t) is Some(_)
+                val root = narrow_root(c, t)
+                if conforms_to_bound(c, root, bound)
+                    settle(c, v, root)
+                    break
             if conforming_widening(c, t, k) is Some(up)
                 settle(c, v, up)
                 break
@@ -35374,8 +35444,8 @@ private field_type_code(c: *Checker, at: Span, t: &Type) -> &Expr
             name = n
             home = c.data[id].module_name
             parts = xs
-        Class(k, n, xs) ->
-            name = n
+        Class(k, _, xs) ->
+            name = c.classes[k].name
             home = c.classes[k].module_name
             parts = xs
         Opaque(a, n, xs, _) ->
