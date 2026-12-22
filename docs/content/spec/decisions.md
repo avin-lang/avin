@@ -19487,7 +19487,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   maps of any two kinds by their entries and sets of any two kinds by their elements**, mutable ones
   included, where the key and value types, or the element types, are the same; equal ones hash alike.
   WHY: the chapter promised it, and sequences compare so. The comparison is the one two `Any`s
-  holding them have. ALTERNATIVES: refuse a mutable against an immutable collection (sequences do
+  holding them have. A message saying what two collections share leaves out `Eq`, `Hash` and the
+  traits the library compares them through. ALTERNATIVES: refuse a mutable against an immutable collection (sequences do
   not).
 - Proposed (branch `ch9-library`): **`withDefault` and `withDefaultValue` on every mutable map answer
   a new map of its own kind, a copy with the default**, not a view of the receiver. The default
