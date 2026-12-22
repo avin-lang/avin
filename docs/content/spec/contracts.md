@@ -841,7 +841,7 @@ avin: trap: requirement failed: `n >= 0`; `n` was -3
   `bool`s, but for literals, whose values are already in the condition. Each operand is evaluated
   once, for the check, and the failure shows that value. A chain such as `low <= x < high` stops at
   the first link that fails, and shows the operands evaluated up to there. A condition joined by
-  `and` or `or` shows only its text.
+  `and` or `or` shows only its text, and an operand whose type is a type parameter is not shown.
 - **The first place is the clause; the second is where it was broken.** A precondition's second place
   is the call that broke it, since the caller owes it; a postcondition's is the return taken, so an
   early `return` is told from falling off the end; an invariant's is the call or assignment that left
