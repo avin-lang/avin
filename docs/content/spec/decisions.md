@@ -19425,6 +19425,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
   anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
   mistake).
+- Proposed (branch `fs-lock-cancel`): **the runner watch's kqueue is opened, and the runner's exit
+  registered on it, as the program starts, before `main`**, and the watch's thread only waits on it;
+  `AVIN_RUNNER_WATCH_PAUSE_MS`, read and taken out of the environment as the program starts, holds the
+  thread back that many milliseconds, for tests. WHY: the thread opened the kqueue itself, and on a
+  loaded machine it ran after `main` had begun, so a program counting its descriptors (`/dev/fd`) saw
+  one appear behind its back: `fs_lock_cancel` and `net_split_closes_socket` failed that way in merge
+  trains while passing alone. ALTERNATIVES: have such tests allow one stray descriptor (hides a real
+  leak); wait in `main`'s start for the thread to have opened it (a handshake on every runner-started
+  program, for nothing the thread needs to do itself); a test hook compiled only into test builds
+  (there is no separate runtime build for tests).
 
 ## Open
 
