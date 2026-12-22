@@ -19446,6 +19446,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   after the failing link was never evaluated. ALTERNATIVES: every operand in its `Debug` form, as
   `assertEq` shows (a password or a whole collection could reach a log); the values after a message
   too (most messages interpolate them already). **Review with the user:** whether strings are shown.
+- Proposed (branch `trap-reports`): **the runtime builds the reason of a failed comparison**, from
+  numbers the failing path hands it one at a time. WHY: a function that built the text would keep a
+  shadow-stack frame on every call, for a path almost never taken; a clause is to cost its condition
+  and a branch. ALTERNATIVES: build it in the function (that frame); a function of its own for each
+  clause's failure (more code for the same result).
 
 ## Open
 
