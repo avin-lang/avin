@@ -279,6 +279,15 @@ private fmt_shape(file: SourceFile, program: Source) -> string
     // and the formatter puts one after the last item of a list it breaks.
     for i in 0..<texts.len()
         if texts[i] == "," && i + 1 < texts.len() && is_closer(texts[i + 1]) then dropped[i] = true
+    // A fieldless record's empty parameter list adds nothing the tree does not show, and the
+    // formatter leaves it out.
+    var starts: Buf[bool] = buf()
+    for i in 0..<texts.len()
+        starts.push(i == 0 || broken[i - 1])
+    for i in 0..<texts.len()
+        if texts[i] == "(" && i + 1 < texts.len() && texts[i + 1] == ")" && fmt_record_head(texts, starts, i)
+            dropped[i] = true
+            dropped[i + 1] = true
     for i in 0..<texts.len()
         if dropped[i] then continue
         out.push("\n")
@@ -286,6 +295,27 @@ private fmt_shape(file: SourceFile, program: Source) -> string
     out.finish()
 
 private fmt_test_word(text: string) -> bool = text == "if" || text == "elif" || text == "while"
+
+/** Whether the tokens before `end` close the head of a data declaration, `data Name` or
+ * `data Name[T]`, with `data` starting its line or after a visibility word: an empty parameter list
+ * there declares a fieldless record, which is written without it. */
+private fmt_record_head(texts: Buf[string], starts: Buf[bool], end: usize) -> bool
+    if end == 0 then return false
+    var j = end - 1
+    if texts[j] == "]"
+        var depth = 0
+        loop
+            if texts[j] == "]" then depth += 1
+            elif texts[j] == "["
+                depth -= 1
+                if depth == 0 then break
+            if j == 0 then return false
+            j -= 1
+        if j == 0 then return false
+        j -= 1
+    if j == 0 || texts[j].bytes.len == 0 || !(u8('A') <= texts[j].bytes[0] <= u8('Z')) || texts[j - 1] != "data" then return false
+    val d = j - 1
+    starts[d] || d > 0 && (texts[d - 1] == "private" || texts[d - 1] == "public" || texts[d - 1] == "protected")
 
 private fmt_same_program(name: string, text: string, before: string) -> bool
     val parsed = parse(source_of(name, text))
@@ -321,8 +351,28 @@ private fmt_scan(doc: Source, program: Source, margin: usize, width: usize) -> R
     // The line a token is written on: a token on the line a text block closes on is written after
     // the block, on the line the block began on.
     var line = 1usize
-    for t in lexed.items.items
+    // A fieldless record is written `data NoTrumps`, with no empty parameter list.
+    val items = lexed.items.items
+    var dropping = false
+    for at in 0..<items.len()
+        val t = items[at]
         if t.value == Newline || t.value == Indent || t.value == Dedent then continue
+        if dropping
+            dropping = false
+            continue
+        if at + 1 < items.len() && from_utf8_unchecked(program.text(t.span)) == "(" && from_utf8_unchecked(program.text(items[at + 1].span)) == ")"
+            // The tokens of the line so far, each starting it or not.
+            var first = toks.len()
+            while first > 0 && toks[first - 1].line == toks[toks.len() - 1].line
+                first -= 1
+            var texts: Buf[string] = buf()
+            var starts: Buf[bool] = buf()
+            for k in first..<toks.len()
+                texts.push(toks[k].text)
+                starts.push(k == first)
+            if fmt_record_head(texts, starts, texts.len())
+                dropping = true
+                continue
         while physical < n && program.line_span(physical + 1).start <= t.span.start
             physical += 1
             if !lines[physical].covered then line = physical

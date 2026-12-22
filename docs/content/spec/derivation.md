@@ -732,7 +732,7 @@ derive Enumerable for T
   fields, so every build succeeds.
 
 What stays the compiler's is who may derive it: only a data type of no type parameters whose every
-variant has no fields, the single-line form included when it has none (`data Marker()`). A variant
+variant has no fields, the single-line form included when it has none (`data Marker`). A variant
 with fields, a type parameter and a class are each reported at the `derives` entry:
 *`Shape` cannot derive `Enumerable`: its variant `Circle` has fields, and an enumeration's values
 are variants without fields*; *`Tag` cannot derive `Enumerable`: it has type parameters, and an

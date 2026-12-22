@@ -40,6 +40,10 @@ const ReplEnd: string = "\u{1E}avin-repl-end\u{1E}"
 const ReplInputName: string = "<input>"
 /** The function the program shows a value with. */
 const ReplShow: string = "avinReplShow"
+/** The function an echoed value is written by. */
+const ReplEcho: string = "avinReplEcho"
+/** What the function writing one class's debug form is named by, before the class's name. */
+const ReplDebug: string = "avinReplDebug"
 /** The name `:type` binds the expression it is asked about to. */
 const ReplTypeName: string = "avinReplType"
 
@@ -1061,7 +1065,7 @@ repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
                     if t != "unit"
                         code = bound
                         result = name
-                        shows.push(repl_show_call(name, t))
+                        shows.push(repl_show_call(s.cells, name, t))
                         found = Some((c, tried))
     if result == ""
         val program = repl_program(s, s.imports, s.cells, Some(text), buf(), false, 0, FocusCode, 0)
@@ -1074,9 +1078,9 @@ repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
                     var bound: Buf[string] = buf()
                     pattern_names(pattern, &bound)
                     for name in bound
-                        if repl_value_type(&c, s.file, program.text, name) is Some(t) then shows.push(repl_show_call(name, t))
+                        if repl_value_type(&c, s.file, program.text, name) is Some(t) then shows.push(repl_show_call(s.cells, name, t))
                     continue
-                repl_shown(&c, s.file, program.text, x) match
+                repl_shown(&c, s.cells, s.file, program.text, x) match
                     Some(line) -> shows.push(line)
                     None -> ()
         found = Some((c, program))
@@ -1245,11 +1249,11 @@ is_expression(e: &Expr) -> bool = e.kind match
 
 /** The call that shows a statement's value: a `val` or `var` by its name and type, and a local
  * function by its header, written as a string the program prints. */
-private repl_shown(c: *Checked, file: string, text: string, e: &Expr) -> Option[string]
+private repl_shown(c: *Checked, cells: Buf[ReplCell], file: string, text: string, e: &Expr) -> Option[string]
     e.kind match
         Binding(name, _, _, _) ->
             if name.starts_with("_") then return None
-            if repl_value_type(c, file, text, name) is Some(t) then return Some(repl_show_call(name, t))
+            if repl_value_type(c, file, text, name) is Some(t) then return Some(repl_show_call(cells, name, t))
         LazyBinding(name, _, _) ->
             if repl_value_type(c, file, text, name) is Some(t) then return Some(s"println(${avin_string(name + ": " + t + " = <lazy>")})")
         LocalFunction(f) ->
@@ -1257,8 +1261,38 @@ private repl_shown(c: *Checked, file: string, text: string, e: &Expr) -> Option[
         _ -> ()
     None
 
-// The statement showing the value `name` of type `ty`.
-private repl_show_call(name: string, ty: string) -> string = s"$ReplShow(${avin_string(name)}, ${avin_string(ty)}, $name)"
+// The statement showing the value `name` of type `ty`. One whose type is an instance of a generic
+// class the session declared, `Cell[int]`, is written by that class's own function, since no type
+// pattern names a generic class at every instance.
+private repl_show_call(cells: Buf[ReplCell], name: string, ty: string) -> string
+    var shown = s"$ReplEcho($name, _ -> false)"
+    if instance_head(ty) is Some(head)
+        var classes: Buf[Buf[EchoedClass]] = buf()
+        var declared = 0
+        for cell in cells
+            classes.push(echoed_classes(cell))
+            if has_name(cell.names, head) then declared += 1
+        // A type is shown by its bare name, so one the session declared twice may be either.
+        if declared == 1 && echoed_generic(cells, classes, cells.len(), head) is Some(k)
+            shown = s"${module_alias(cells[k].number)}.$ReplDebug$head($name, _ -> false, $ReplEcho)"
+    s"$ReplShow(${avin_string(name)}, ${avin_string(ty)}, $shown)"
+
+// The name heading `ty` where it is one instance of a generic type, `Cell` of `Cell[int]`, and not a
+// larger type that starts with one, `Cell[int] | string`.
+private instance_head(ty: string) -> Option[string]
+    var depth = 0
+    var head = ""
+    for i in 0..<ty.bytes.len
+        if ty.bytes[i] == u8('[')
+            if depth == 0
+                if head != "" then return None
+                head = ty[0..<i]
+            depth += 1
+        elif ty.bytes[i] == u8(']')
+            depth -= 1
+            if depth == 0 && i + 1 < ty.bytes.len then return None
+        elif depth == 0 && ty.bytes[i] == u8(' ') then return None
+    if head == "" then None else Some(head)
 
 /** `text` as an Avin string literal: a quote, a backslash, a line break and every other control
  * character escaped. */
@@ -1283,6 +1317,130 @@ private hex_digit(n: u32) -> char = if n < 10 then char(u32('0') + n) else char(
 
 // ---- the program a session is ----
 
+/** A class an echo shows by its fields: its name, its type parameters as a function would declare
+ * them, `[T: Ord]`, and as arguments, `[T]`, or "" for none, and its constructor's `val` and `var`
+ * fields with their types. */
+private struct EchoedClass
+    name: string
+    type_params: string
+    type_args: string
+    fields: Buf[string]
+    types: Buf[&TypeExpr]
+
+/** The classes `cell` declares that an echo shows by their fields. A class with no field to show is
+ * written by its name, as every type with no `Debug` is, and a class private to its module is no
+ * type `main` can name. */
+private echoed_classes(cell: ReplCell) -> Buf[EchoedClass]
+    var out: Buf[EchoedClass] = buf()
+    if cell.kind != CellTypes then return out
+    for text in cell.texts
+        val parsed = parse(source_of(ReplInputName, text))
+        if parsed.report.has_errors() then continue
+        for item in parsed.file.items
+            item match
+                ClassItem(d) ->
+                    val plain = d.modifier == "" || d.modifier == "open" || d.modifier == "abstract"
+                    if !plain || d.object || !has_name(cell.names, d.name) then continue
+                    var fields: Buf[string] = buf()
+                    var types: Buf[&TypeExpr] = buf()
+                    for p in d.params
+                        if !p.public then continue
+                        p.param.pattern.kind match
+                            Name(n) ->
+                                fields.push(n)
+                                types.push(p.param.ty)
+                            _ -> ()
+                    if fields.len() == 0 then continue
+                    var params = ""
+                    var args = ""
+                    for p in d.type_params
+                        val written = text[p.span.start..<p.span.end]
+                        // A function's type parameters have no variance.
+                        val bare = if written.starts_with("+") || written.starts_with("-") then written[1..<written.bytes.len] else written
+                        val lead = if params == "" then "" else ", "
+                        params = params + lead + bare
+                        args = args + lead + p.name
+                    if params != ""
+                        params = "[" + params + "]"
+                        args = "[" + args + "]"
+                    out.push(EchoedClass(d.name, params, args, fields, types))
+                _ -> ()
+    out
+
+/** Where the generic class `name` means to the code after the cells before `upto`: the cell, when
+ * the newest declaration of the name is a generic class an echo shows by its fields. */
+private echoed_generic(cells: Buf[ReplCell], classes: Buf[Buf[EchoedClass]], upto: usize, name: string) -> Option[usize]
+    var k = upto
+    while k > 0
+        k -= 1
+        if !has_name(cells[k].names, name) then continue
+        for d in classes[k]
+            if d.name == name && d.type_params != "" then return Some(k)
+        return None
+    None
+
+/** The functions of the session's module `k` that write its classes' debug forms,
+ * `ReplDebugLight(v, seen, echo)`: the class's name and each `val` or `var` of its constructor in
+ * order, `Light(on = false)`, each value written by `echo`, and `…` for an instance already being
+ * written further out, so a cycle ends. A value whose class has a `Debug` of its own, or is a
+ * subclass of the one named, is not written by its name there, and is left to `echo`. They stand in
+ * the class's module, where every name its declaration uses means what it meant there. */
+private echoed_class_functions(cells: Buf[ReplCell], classes: Buf[Buf[EchoedClass]], k: usize) -> string
+    var out = str_builder()
+    for d in classes[k]
+        val generic = d.type_params != ""
+        out.push(s"\n$ReplDebug${d.name}${d.type_params}(v: ${d.name}${d.type_args}, seen: (Any) -> bool, echo: (Any, (Any) -> bool) -> string) -> string =\n")
+        out.push("  val held: Any = v\n  if seen(held) then \"…\"\n")
+        // The root file's function hands a plain class's function only the class's own instances.
+        if generic
+            out.push("  elif not f\"${held}%?\"")
+            out.push(s".startsWith(\"${d.name}[\") then echo(held, seen)\n")
+        out.push("  else\n    val within = (a: Any) -> a === v or seen(a)\n")
+        out.push(s"    \"${d.name}(\"")
+        for i in 0..<d.fields.len()
+            val field = d.fields[i]
+            val lead = if i == 0 then "" else ", "
+            out.push(s" + \"$lead$field = \" + ")
+            out.push(generic_field_writer(cells, classes, k, d.types[i]) match
+                Some(writer) -> s"$writer(v.$field, within, echo)"
+                None -> s"echo(v.$field, within)")
+        out.push(" + \")\"\n")
+    out.finish()
+
+// The function that writes a field of the written type `t` in module `k`, where `t` is a generic class
+// an echo shows by its fields, which no type pattern names at every instance. Its arguments are bare
+// names, so that a class holding itself at an ever larger instance is written by its name.
+private generic_field_writer(cells: Buf[ReplCell], classes: Buf[Buf[EchoedClass]], k: usize, t: &TypeExpr) -> Option[string]
+    t.kind match
+        Named(path, args) ->
+            if args.len() == 0 then return None
+            for a in args
+                a.kind match
+                    Named(_, inner) -> if inner.len() > 0 then return None
+                    _ -> return None
+            if has_name(cells[k].names, path)
+                for d in classes[k]
+                    if d.name == path && d.type_params != "" then return Some(ReplDebug + path)
+                return None
+            if echoed_generic(cells, classes, cells[k].upto, path) is Some(j) then Some(s"${module_alias(cells[j].number)}.$ReplDebug$path") else None
+        _ -> None
+
+/** The function of the root file that writes a value of any type, `ReplEcho(value, seen)`: an
+ * instance of a class the session declared with no `Debug` of its own by its fields, and every other
+ * value by its `Debug`, a class value inside it included. A class is named by its module, so one
+ * whose name a later declaration took is still shown. */
+private repl_echo_function(cells: Buf[ReplCell], classes: Buf[Buf[EchoedClass]]) -> string
+    var out = str_builder()
+    out.push(s"private $ReplEcho(value: Any, seen: (Any) -> bool) -> string =\n")
+    out.push("  val shown = f\"${value}%?\"\n  value match\n")
+    for k in 0..<classes.len()
+        val m = module_alias(cells[k].number)
+        for d in classes[k]
+            if d.type_params != "" then continue
+            out.push(s"    v: $m.${d.name} if shown == \"${d.name}\" -> $m.$ReplDebug${d.name}(v, seen, $ReplEcho)\n")
+    out.push("    _ -> if seen(value) then \"…\" else shown\n\n")
+    out.finish()
+
 /** Which part of a program its diagnostics are placed in: the newest code, the newest declaration, or
  * the imports. */
 const FocusCode: u8 = 0
@@ -1296,6 +1454,9 @@ const FocusImports: u8 = 2
  * for a declaration), `first` columns of the code's first line being no part of what was typed. */
 repl_program(s: *ReplSession, imports: Buf[string], kept: Buf[ReplCell], code: Option[string], shows: Buf[string], marked: bool, first: usize, focus: u8, focus_cell: usize) -> ReplProgram
     val cells = written_cells(kept)
+    var classes: Buf[Buf[EchoedClass]] = buf()
+    for cell in cells
+        classes.push(echoed_classes(cell))
     var modules: Buf[ReplModuleFile] = buf()
     var place = ReplPlace(s.file, 1, imports.len(), 0, 0)
     for k in 0..<cells.len()
@@ -1314,11 +1475,13 @@ repl_program(s: *ReplSession, imports: Buf[string], kept: Buf[ReplCell], code: O
             if i > 0 then out.put("\n")
             if focus == FocusDecl && k == focus_cell && i + 1 == cell.texts.len() then place = ReplPlace(file, out.line, count_lines(t), 0, 0)
             out.put(t + "\n")
+        out.put(echoed_class_functions(cells, classes, k))
         modules.push(ReplModuleFile(file, cell_module(cell.number), out.finish()))
     var out = ReplText(buf(), 0, 1)
     var none: Buf[string] = buf()
     out.put(module_imports(imports, cells, cells.len(), none, true, cells.len()))
-    out.put("private " + ReplShow + "(name: string, type: string, value: Any) = println(name + \": \" + type + \" = \" + f\"${value}%?\")\n\n")
+    out.put(repl_echo_function(cells, classes))
+    out.put(s"private $ReplShow(name: string, type: string, shown: string) = println(name + \": \" + type + \" = \" + shown)\n\n")
     val main_start = out.at
     out.put("main()\n")
     var depth = 1usize
