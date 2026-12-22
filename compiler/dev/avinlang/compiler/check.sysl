@@ -17544,6 +17544,14 @@ private check_definition(c: *Checker, id: usize, subjects: Buf[&TExpr])
     if decl.body is Some(body) then check_body(c, id, body, None)
     elif decl.clauses.len() > 0 then check_clauses(c, id, subjects)
 
+/** A clause's body checked after the others: the clause as written and among those checked, the
+ * body's place in it, and the names in scope there, from the clause's patterns and guard. */
+struct DeferredBody
+    written: usize
+    clause: usize
+    body: usize
+    scope: Buf[usize]
+
 // Each clause is checked like a match arm over all the parameters at once: its pattern names are
 // scoped to the clause, its bodies must agree with the result, and the clauses that can always be
 // taken once their patterns match must together cover every combination of arguments.
@@ -17569,7 +17577,20 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
     var ty: &Type = Nothing
     var agreed = true
     var refined_clauses: Buf[RefinedArm] = buf()
+    // With no result declared, a body that is or holds a collection literal is checked after the
+    // others, against the type they agree on, as such an arm of a `match` is: beside a clause
+    // yielding a `List[string]`, `["c"]` is one.
+    var literal_bodies = false
+    var other_bodies = false
     for clause in decl.clauses
+        for b in clause.bodies
+            if holds_collection_literal(b.body) then literal_bodies = true else other_bodies = true
+    val deferring = symbol.result is None && literal_bodies && other_bodies
+    var waiting: Buf[DeferredBody] = buf()
+    var next_clause = 0usize
+    for clause in decl.clauses
+        val written_at = next_clause
+        next_clause += 1
         if clause.patterns.len() != params.len()
             val section = if contextual > 0 then s" besides its `using` section" else ""
             c.note(unit, clause.span, s"`${decl.name}` takes ${count(params.len(), "argument")}$section, but this clause matches ${clause.patterns.len()}")
@@ -17596,6 +17617,13 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
                 val t = check_expr(c, g, Some(Bool))
                 expect_bool(c, t)
                 guard = Some(t)
+            if deferring && holds_collection_literal(b.body) && !holds_equalities_from(c, mark)
+                var kept: Buf[usize] = buf()
+                for i in mark..<c.body.visible.len()
+                    kept.push(c.body.visible[i])
+                waiting.push(DeferredBody(written_at, typed.len(), bodies.len(), kept))
+                bodies.push(TGuarded(guard, TExpr(b.body.span, Nothing, UnitConst)))
+                continue
             var body = check_expr(c, b.body, symbol.result)
             symbol.result match
                 Some(declared) ->
@@ -17625,6 +17653,35 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
                     agreed = false
                     bodies[j] = TGuarded(bodies[j].guard, held)
         typed.push(TClause(patterns, bodies))
+    // The deferred bodies, those with something in their literal first and an empty one last, each
+    // with the names its clause's patterns and guard bound in scope again.
+    for empty in [false, true]
+        for w in waiting
+            val b = decl.clauses[w.written].bodies[w.body]
+            if empty_literal(b.body) != empty then continue
+            val mark = c.body.visible.len()
+            val outer_start = c.body.block_start
+            c.body.block_start = mark
+            for v in w.scope
+                c.body.visible.push(v)
+            var body = check_expr(c, b.body, agreement_hint(c, b.body, Some(ty)))
+            val held = escape_checked(c, body, "this clause's result")
+            if *held.ty is ErrorType && !(*body.ty is ErrorType)
+                agreed = false
+                body = held
+            c.body.visible.truncate(mark)
+            c.body.block_start = outer_start
+            if agreed
+                join(c, ty, body.ty) match
+                    Some(t) -> ty = t
+                    None ->
+                        if !either_in_error(c, ty, body.ty) then c.note(unit, b.body.span, s"this clause yields ${type_name(body.ty)}, but the other clauses yield ${type_name(ty)}${no_single_join(c, ty, body.ty)}")
+                        agreed = false
+            val before = typed[w.clause]
+            var bodies: Buf[TGuarded] = buf()
+            for j in 0..<before.bodies.len()
+                bodies.push(if j == w.body then TGuarded(before.bodies[j].guard, body) else before.bodies[j])
+            typed[w.clause] = TClause(before.patterns, bodies)
     if symbol.result is None then c.symbols[id].result = Some(if agreed then ty else ErrorType)
     var settled_params = true
     for t in params
@@ -23110,6 +23167,106 @@ private literal_parts(c: *Checker, exprs: Buf[&Expr], want: &Type, what: string)
         out.push(if same then t else TExpr(t.span, agreed_type, t.kind))
     out
 
+/** The elements of a sequence or set literal checked to agree on one type, which then settles
+ * `element`, the literal's element type, open or only partly known: `[(c, x), (p, x)]` where a
+ * `List[(?, long)]` is expected, with `c` a `Cat` and `p` a `Puppy`, has elements of type
+ * `(Animal, long)`. A number literal or an empty collection literal among them is checked after the
+ * rest, against the type they agree on, and each element first takes the part of `element` that is
+ * known, the open parts its own to decide. Elements that agree on a type the known part is not are
+ * reported where they miss it. `default_name` is the collection a lambda element's diagnostic
+ * names. Answers the checked elements in the order written. */
+private agreed_elements(c: *Checker, items: Buf[&Expr], element: &Type, default_name: string) -> Buf[&TExpr]
+    val known_part = if *zonk(c, element) is Var(_) then None else Some(zonk(c, element))
+    var checked: Buf[Option[&TExpr]] = buf()
+    for item in items
+        checked.push(None)
+    var agreed: Option[&Type] = None
+    var failed = false
+    // A lambda with a parameter it does not type takes no type from the other elements, so it is
+    // checked after them, and its diagnostic can name the type they agree on.
+    for k in untyped_lambdas_last(items, agreement_order(c, items))
+        val item = items[k]
+        val outer_lambda = c.literal_lambda
+        c.literal_lambda = if untyped_lambda(item) then Some(LiteralLambda(agreed, default_name)) else None
+        // The known part of the element type is a fresh copy for each element, whose open parts that
+        // element alone decides, so that the elements may still join.
+        val partly = known_part match
+            Some(k) -> Some(reopened(c, k))
+            None -> None
+        var t = check_expr(c, item, hint_or(agreement_hint(c, item, agreed), partly))
+        c.literal_lambda = outer_lambda
+        // An element in error has been reported, and says nothing of the type the others agree on.
+        if holds_error(zonk(c, t.ty))
+            checked[k] = Some(t)
+            failed = true
+            continue
+        // An element that is an `Option[Nothing]` converts to the other elements' option, and the
+        // elements before one of another option, to that, as the arms of a `match` do.
+        if agreed is Some(first)
+            var so_far = first
+            t = none_as(c, t, so_far)
+            if converts_none(c, so_far, t.ty)
+                for i in 0..<checked.len()
+                    if checked[i] is Some(before) then checked[i] = Some(none_as(c, before, t.ty))
+                so_far = t.ty
+                agreed = Some(t.ty)
+            // So does an element that is a function yielding `Nothing`, to the others' function
+            // type, and the elements before one of another function type, to that.
+            t = results_as(c, t, so_far)
+            if widens_results(c, so_far, t.ty)
+                for i in 0..<checked.len()
+                    if checked[i] is Some(before) then checked[i] = Some(results_as(c, before, t.ty))
+                agreed = Some(t.ty)
+        checked[k] = Some(t)
+        agreed = agreed match
+            None -> Some(t.ty)
+            Some(so_far) -> join(c, so_far, t.ty) match
+                Some(j) -> Some(j)
+                None ->
+                    no_common_type(c, items, checked, k, so_far, t.ty, "the elements of a collection literal need a common type")
+                    Some(ErrorType)
+    var typed: Buf[&TExpr] = buf()
+    for t in checked
+        typed.push(t.unwrap())
+    if agreed is Some(t)
+        if known_part is Some(k)
+            if !holds_error(zonk(c, t)) && !fits_partly(c, zonk(c, t), k)
+                // The elements agree on a type the expected element type is not: each element that
+                // misses it is reported, and the literal is in error.
+                for i in 0..<typed.len()
+                    if !holds_error(zonk(c, typed[i].ty)) && !fits_partly(c, zonk(c, typed[i].ty), k)
+                        c.note(unit_of(c), items[i].span, mismatch(c, zonk(c, k), zonk(c, typed[i].ty)))
+                        typed[i] = TExpr(typed[i].span, ErrorType, typed[i].kind)
+                unify(c, element, ErrorType)
+                return typed
+            // The known part keeps a wider type the elements fit: `(Cat, Dog)` elements of a
+            // `(?, Animal)`.
+            if !fits(c, t, element) then unify(c, element, ErrorType)
+        else unify(c, element, t)
+    elif failed then unify(c, element, ErrorType)
+    typed
+
+/** Whether a value of type `t` fits the partly known type `known`, its open parts taking anything:
+ * checked against a fresh copy, so `known` keeps its open parts. */
+private fits_partly(c: *Checker, t: &Type, known: &Type) -> bool = fits(c, t, reopened(c, known))
+
+/** `t` with each of its open parts a fresh unknown: a tuple's parts and a class's or data type's type
+ * arguments are copied, so the copy is decided without deciding `t`. */
+private reopened(c: *Checker, t: &Type) -> &Type
+    val now = zonk(c, t)
+    *now match
+        Var(_) -> fresh_var(c)
+        Tuple(items) -> Tuple(reopened_all(c, items))
+        Data(d, name, args) -> Data(d, name, reopened_all(c, args))
+        Class(k, name, args) -> Class(k, name, reopened_all(c, args))
+        _ -> now
+
+private reopened_all(c: *Checker, items: Buf[&Type]) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for item in items
+        out.push(reopened(c, item))
+    out
+
 // Reports that the part `k` of `exprs`, of type `found`, has no common type with `so_far`, what the
 // parts checked before it agree on. The report reads in the order the parts are written: where `k`
 // was checked after a part written later (a literal is checked after the rest), it names `found`
@@ -23481,57 +23638,9 @@ private collection_literal(c: *Checker, e: &Expr, shape: string, items: Buf[&Exp
             if never && !failed then given.push(Some(never_made(span, typed_parts)))
             else given.push(Some(TExpr(span, if failed then ErrorType else pair, Construct(0, typed_parts, buf()))))
             steps.push(method_call(c, span, span, receiver, adds[0], args, None, None, false, given))
-    elif *element is Var(_)
-        // No element type is expected, so the elements decide it. A number literal or an empty
-        // collection literal among them is checked after the rest, against the type they agree on.
-        var checked: Buf[Option[&TExpr]] = buf()
-        for item in items
-            checked.push(None)
-        var agreed: Option[&Type] = None
-        var failed = false
-        // A lambda with a parameter it does not type takes no type from the other elements, so it is
-        // checked after them, and its diagnostic can name the type they agree on.
-        for k in untyped_lambdas_last(items, agreement_order(c, items))
-            val item = items[k]
-            val outer_lambda = c.literal_lambda
-            c.literal_lambda = if untyped_lambda(item) then Some(LiteralLambda(agreed, if shape == "set" then "Set" else "Vector")) else None
-            var t = check_expr(c, item, agreement_hint(c, item, agreed))
-            c.literal_lambda = outer_lambda
-            // An element in error has been reported, and says nothing of the type the others agree on.
-            if holds_error(zonk(c, t.ty))
-                checked[k] = Some(t)
-                failed = true
-                continue
-            // An element that is an `Option[Nothing]` converts to the other elements' option, and the
-            // elements before one of another option, to that, as the arms of a `match` do.
-            if agreed is Some(first)
-                var so_far = first
-                t = none_as(c, t, so_far)
-                if converts_none(c, so_far, t.ty)
-                    for i in 0..<checked.len()
-                        if checked[i] is Some(before) then checked[i] = Some(none_as(c, before, t.ty))
-                    so_far = t.ty
-                    agreed = Some(t.ty)
-                // So does an element that is a function yielding `Nothing`, to the others' function
-                // type, and the elements before one of another function type, to that.
-                t = results_as(c, t, so_far)
-                if widens_results(c, so_far, t.ty)
-                    for i in 0..<checked.len()
-                        if checked[i] is Some(before) then checked[i] = Some(results_as(c, before, t.ty))
-                    agreed = Some(t.ty)
-            checked[k] = Some(t)
-            agreed = agreed match
-                None -> Some(t.ty)
-                Some(so_far) -> join(c, so_far, t.ty) match
-                    Some(j) -> Some(j)
-                    None ->
-                        no_common_type(c, items, checked, k, so_far, t.ty, "the elements of a collection literal need a common type")
-                        Some(ErrorType)
-        var typed: Buf[&TExpr] = buf()
-        for t in checked
-            typed.push(t.unwrap())
-        if agreed is Some(t) then unify(c, element, t)
-        elif failed then unify(c, element, ErrorType)
+    elif has_unknowns(element)
+        // No element type is expected, or one only partly known, so the elements decide it.
+        val typed = agreed_elements(c, items, element, if shape == "set" then "Set" else "Vector")
         for i in 0..<items.len()
             var args: Buf[Argument] = buf()
             args.push(Argument(items[i].span, None, items[i], false))
@@ -25579,7 +25688,10 @@ private if_expr(c: *Checker, e: &Expr, condition: &Expr, yes: &Expr, no: Option[
     val agreeing = used && !settled_outside
     var y: &TExpr = TExpr(e.span, ErrorType, UnitConst)
     var n: &TExpr = TExpr(e.span, ErrorType, UnitConst)
-    if agreeing && agreement_key(c, yes) > agreement_key(c, other)
+    // So is a branch that is or holds a collection literal, after one that holds none, so that the
+    // collection the other is names the one it builds: `if c then ["a"] else names`.
+    val later = agreement_key(c, yes) > agreement_key(c, other) || (agreement_key(c, yes) == agreement_key(c, other) && holds_collection_literal(yes) && !holds_collection_literal(other))
+    if agreeing && later
         n = tested_branch(c, other, tested.no, wanted, used)
         y = tested_branch(c, yes, tested.yes, hint_or(agreement_hint(c, yes, agreed_part(c, n)), wanted), used)
     else
@@ -26124,6 +26236,13 @@ private list_literal(c: *Checker, e: &Expr, items: Buf[&Expr], expected: Option[
     if items.len() == 0
         val nil = list_variant(c, "Nil").unwrap()
         return construct(c, e.span, e.span, nil, buf(), None, expected)
+    // Where the element type is open, or only partly known, the elements decide it together, as
+    // those of any other collection literal do, and the list is built of them as checked.
+    if expected is Some(t)
+        if first_type_argument(zonk(c, t)) is Some(element)
+            if has_unknowns(zonk(c, element))
+                val typed = agreed_elements(c, items, element, "List")
+                return cons_chain(c, e, items, typed, 0, zonk(c, element), expected)
     var rest: Buf[&Expr] = buf()
     for i in 1..<items.len()
         rest.push(items[i])
@@ -26132,6 +26251,30 @@ private list_literal(c: *Checker, e: &Expr, items: Buf[&Expr], expected: Option[
     args.push(Argument(items[0].span, None, items[0], false))
     args.push(Argument(tail.span, None, tail, false))
     construct(c, e.span, items[0].span, list_variant(c, "Cons").unwrap(), args, None, expected)
+
+/** The list of the elements of the literal `e` from position `from` on, built of `typed`, the
+ * elements already checked, each a value of `element`, the type they agreed on. */
+private cons_chain(c: *Checker, e: &Expr, items: Buf[&Expr], typed: Buf[&TExpr], from: usize, element: &Type, expected: Option[&Type]) -> &TExpr
+    var rest: Buf[&Expr] = buf()
+    for i in from + 1..<items.len()
+        rest.push(items[i])
+    val start = if from == 0 then e.span.start else items[from].span.start
+    val at = Span(start, e.span.end)
+    val tail_at = Span(if rest.len() > 0 then rest[0].span.start else e.span.end, e.span.end)
+    val tail_expr = Expr(tail_at, ListLit(rest))
+    val nil = list_variant(c, "Nil").unwrap()
+    val tail = if rest.len() > 0 then cons_chain(c, e, items, typed, from + 1, element, expected) else construct(c, tail_at, tail_at, nil, buf(), None, expected)
+    // An element of a narrower type is the agreed type as it is.
+    val t = typed[from]
+    val agreed = zonk(c, element)
+    val head: &TExpr = if same_type(zonk(c, t.ty), agreed) || *t.ty is Nothing || *t.ty is ErrorType then t else TExpr(t.span, agreed, t.kind)
+    var args: Buf[Argument] = buf()
+    args.push(Argument(items[from].span, None, items[from], false))
+    args.push(Argument(tail_at, None, tail_expr, false))
+    var given: Buf[Option[&TExpr]] = buf()
+    given.push(Some(head))
+    given.push(Some(tail))
+    construct_checked(c, at, items[from].span, list_variant(c, "Cons").unwrap(), args, None, expected, given)
 
 /** Whether a value of type `t` may be the source of a `for` loop: whether it conforms to the core
  * trait `Iterable` at some element type, through its class's or data type's conformances, a type
@@ -30697,6 +30840,69 @@ private asks_other_collection(c: *Checker, e: &Expr, t: &Type) -> bool
                     if asks_other_collection(c, items[i], parts[i]) then return true
                 false
             _ -> false
+        // A call holding a collection literal among its arguments, `Some(["a"])` or `box(["a"])`,
+        // where `t` names another collection anywhere inside it: the call's own parameters carry
+        // what is expected of it on to the literal.
+        Call(_, args) ->
+            for a in args
+                if holds_collection_literal(a.value) then return names_other_collection(c, now)
+            false
+        // A block yields its last value, and a nested `if` or `match` any of its branches.
+        Block(items, _) -> items.len() > 0 && asks_other_collection(c, items[items.len() - 1], now)
+        If(_, yes, no) -> no match
+            Some(n) -> asks_other_collection(c, yes, now) || asks_other_collection(c, n, now)
+            None -> false
+        Match(_, arms) ->
+            for arm in arms
+                if asks_other_collection(c, arm.body, now) then return true
+            false
+        _ -> false
+
+/** Whether `e` is a collection literal or builds a value around one: a tuple's part, a call's
+ * argument, a block's value or a branch of an `if` or a `match`. */
+private holds_collection_literal(e: &Expr) -> bool = e.kind match
+    ListLit(_) -> true
+    SetLit(_) -> true
+    MapLit(_, _) -> true
+    Tuple(items) -> any_holds_collection_literal(items)
+    Call(_, args) ->
+        for a in args
+            if holds_collection_literal(a.value) then return true
+        false
+    Block(items, _) -> items.len() > 0 && holds_collection_literal(items[items.len() - 1])
+    If(_, yes, no) -> no match
+        Some(n) -> holds_collection_literal(yes) || holds_collection_literal(n)
+        None -> false
+    Match(_, arms) ->
+        for arm in arms
+            if holds_collection_literal(arm.body) then return true
+        false
+    _ -> false
+
+private any_holds_collection_literal(items: Buf[&Expr]) -> bool
+    for item in items
+        if holds_collection_literal(item) then return true
+    false
+
+/** Whether `t` is, or holds anywhere among its type arguments and tuple parts, a collection a
+ * literal builds that is not one a literal makes by default: a `List`, a `Buffer`, a `TreeSet`. */
+private names_other_collection(c: *Checker, t: &Type) -> bool
+    val now = zonk(c, t)
+    val collection = collection_shape(c, now) != "" || builds_literals(c, now)
+    if collection && !core_type_named(c, now, "Vector") && !core_type_named(c, now, "Set") && !core_type_named(c, now, "Map") then return true
+    *now match
+        Tuple(items) ->
+            for item in items
+                if names_other_collection(c, item) then return true
+            false
+        Data(_, _, args) ->
+            for a in args
+                if names_other_collection(c, a) then return true
+            false
+        Class(_, _, args) ->
+            for a in args
+                if names_other_collection(c, a) then return true
+            false
         _ -> false
 
 private core_type_named(c: *Checker, t: &Type, name: string) -> bool = *t match
@@ -30975,14 +31181,15 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
             // too it decides a `real` the integer ones then take: `same(2, 1.5)`.
             if argument_rank(c, value) != pass || !decimal_first(value) then continue
             early[i] = Some(call_argument(c, args[i], param, open, place_of(places, i)))
-        // A collection literal of the first tier goes after the other arguments of it, so that what
-        // they decide names the collection it builds: `same(["a"], s)` with `s: List[string]`.
+        // A collection literal of the first tier, or a value built around one, goes after the other
+        // arguments of it, so that what they decide names the collection it builds: `same(["a"], s)`
+        // and `same(Some(["a"]), held)` with `s: List[string]` and `held: Option[List[string]]`.
         for later in [false, true]
             for i in 0..<args.len()
                 if early[i] is Some(_) then continue
                 if i < checked.len() && checked[i] is Some(_) then continue
                 if argument_rank(c, args[i].value) != pass then continue
-                if (pass == 0 && is_collection_literal(args[i].value)) != later then continue
+                if (pass == 0 && holds_collection_literal(args[i].value)) != later then continue
                 early[i] = Some(call_argument(c, args[i], if i < wanted.len() then wanted[i] else None, open, place_of(places, i)))
         // Then the lambdas whose results belong to this tier, each once its parameter types are known.
         var progress = true
@@ -32677,8 +32884,10 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
     var decimals_wait = false
     for arm in arms
         if !empty_literal(arm.body) && !number_expression(arm.body) then decimals_wait = true
+    // So is an arm that is or holds a collection literal, `["b"]` or `Some(["b"])`, so that the
+    // collection the other arms agree on, a `List` among them, is the one it builds.
     for arm in arms
-        if waits_for_arms(arm.body, decimals_wait) then waiting = true else others = true
+        if waits_for_arms(arm.body, decimals_wait) || holds_collection_literal(arm.body) then waiting = true else others = true
         if empty_literal(arm.body) then any_empty = true
     val wanted = expected_of_branches(c, expected, used, any_empty)
     val settled_outside = useful_hint(c, wanted) is Some(_)
@@ -32686,6 +32895,7 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
     // A pattern that failed to check is not judged for reachability, nor are the ones after it.
     var pattern_errors = false
     var deferred: Buf[usize] = buf()
+    var scopes: Buf[Buf[usize]] = buf()
     var refined_arms: Buf[RefinedArm] = buf()
     for arm in arms
         val mark = c.body.visible.len()
@@ -32702,7 +32912,14 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
             val t = check_expr(c, g, Some(Bool))
             expect_bool(c, t)
             guard = Some(t)
-        if deferring && waits_for_arms(arm.body, decimals_wait)
+        // A deferred arm keeps the names its pattern and guard bind, to be in scope again when it
+        // is checked; an arm whose pattern refines is checked in its turn.
+        val literal_arm = holds_collection_literal(arm.body) && !holds_equalities_from(c, mark)
+        if deferring && (waits_for_arms(arm.body, decimals_wait) || literal_arm)
+            var kept: Buf[usize] = buf()
+            for i in mark..<c.body.visible.len()
+                kept.push(c.body.visible[i])
+            scopes.push(kept)
             c.body.visible.truncate(mark)
             c.body.block_start = outer_start
             deferred.push(typed.len())
@@ -32753,18 +32970,33 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
         typed.push(TArm(pattern, guard, body))
     // An arm of literals alone with a decimal among them goes first, so it decides a `real` the
     // integer ones take.
+    // Then the arms holding a collection literal with something in it, and an empty literal last,
+    // which takes the element types those before it agree on.
     var in_turn: Buf[usize] = buf()
     for k in deferred
         if decimal_expression(arms[k].body) then in_turn.push(k)
     for k in deferred
-        if !decimal_expression(arms[k].body) then in_turn.push(k)
+        if !decimal_expression(arms[k].body) && !empty_literal(arms[k].body) then in_turn.push(k)
+    for k in deferred
+        if !decimal_expression(arms[k].body) && empty_literal(arms[k].body) then in_turn.push(k)
     for k in in_turn
         val arm = arms[k]
         // Where `Any` is expected, the arms checked so far are boxed, and the arm takes the type of
         // the values they boxed, and is boxed in turn.
         val any = used && any_expected(c, wanted)
         val so_far = if any then arms_agreed(c, typed, ty) else Some(ty)
+        // The names the arm's pattern and guard bound are in scope again while it is checked.
+        val mark = c.body.visible.len()
+        val outer_start = c.body.block_start
+        c.body.block_start = mark
+        for j in 0..<deferred.len()
+            if deferred[j] == k
+                for v in scopes[j]
+                    c.body.visible.push(v)
         var body = check_value(c, arm.body, hint_or(agreement_hint(c, arm.body, so_far), wanted), used)
+        if used then body = escape_checked(c, body, "this arm's result")
+        c.body.visible.truncate(mark)
+        c.body.block_start = outer_start
         if any then body = to_any(c, body)
         never = false
         typed[k] = TArm(typed[k].pattern, typed[k].guard, body)
