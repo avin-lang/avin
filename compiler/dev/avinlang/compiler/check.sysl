@@ -855,8 +855,8 @@ struct Checker
     /** The lower bound of each function's or method's own type parameter that has one, resolved
      * where it is declared, by `bound_key`. */
     lowers: Map[string, &Type]
-    /** The inference variables of type arguments with a lower bound, whose lower bounds join to
-     * `Any` where they are references with no nearer common type. */
+    /** The inference variables of type arguments with a lower bound, which an argument of a type the
+     * bound is an instance of widens to that type, an `Any` among them. */
     widening: Buf[usize]
     /** While above zero, diagnostics are counted in `muted_notes` rather than reported: a pattern
      * asks this way whether its name is a value with an extractor method. */
@@ -1010,6 +1010,9 @@ struct Checker
      * failed (a method its receiver does not have): nothing gives its parameters types, which follows
      * from that failure, so a parameter with no type is not reported. Its body's own errors are. */
     orphan_lambda: bool = false
+    /** While set, a function's name is tried against a function type as it is written only: it takes no
+     * tuple apart (see `apart_passing`), so that a candidate that needs it to is taken after the others. */
+    whole_names: bool = false
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, self.chain_note)
 
@@ -18294,7 +18297,7 @@ private construct(c: *Checker, k: usize, upto: Option[usize])
                 if declared is None then settle_unknowns(c, mark)
                 declared match
                     Some(want) ->
-                        if !fits(c,typed.ty, want) then c.note(unit, f.value.span, expected_found(c, want, typed.ty))
+                        if !fits(c,typed.ty, want) then c.note(unit, f.value.span, expected_found(c, want, typed.ty) + tupled_hint(c, f.value, want, typed.ty))
                     None ->
                         val inferred = zonk(c, typed.ty)
                         if has_unknowns(inferred)
@@ -20137,6 +20140,16 @@ private overloaded_method_value(c: *Checker, at: Span, receiver: &TExpr, name: s
         if accepts(c, view, s.owner, s.type_params.len(), params)
             fitting.push(m)
             compared.push(view)
+    // One with a repeated parameter is taken where no other fits, as in a call, and then one that takes
+    // the tuple expected apart.
+    for apart in [false, true]
+        if fitting.len() > 0 then break
+        for m in ms
+            val s = method_signature(c, receiver, m, ErrorType)
+            val view = before_section(substitute_all(s.params, s.owner, s.known), s.section)
+            if passes_to(c, view, s.owner, s.type_params.len(), s.variadic, apart, expected)
+                fitting.push(m)
+                compared.push(view)
     if fitting.len() == 0
         c.note(unit, at, s"no overload of `$name` has the parameter types of ${type_name_quoted(zonk(c, expected.unwrap()))}; the overloads are ${overload_list(c, ms)}")
         return TExpr(at, ErrorType, UnitConst)
@@ -20326,7 +20339,14 @@ private method_value(c: *Checker, at: Span, receiver: &TExpr, m: usize, explicit
         for i in target.params.len() - section..<target.params.len()
             params.push(Contextual(with_self(c, m, receiver.ty, target.params[i])))
             names.push(target.param_names[i])
-    val declared: &Type = Function(substitute_all(marked_value_params(c, m, 1, params, expected), target.type_owner, type_args), substitute(with_self(c, m, receiver.ty, result), target.type_owner, type_args), sendable_wanted(c, expected))
+    // Where the function type expected takes what a call of a repeated parameter does, or the arguments
+    // as one tuple, the closure makes that call.
+    val passing = if keeps then None else passing_for(c, substitute_all(params, target.type_owner, type_args), declares_variadic(target.decl), type_args, expected)
+    if passing is Some(p)
+        params = p.params
+        names = spread_names(p.params.len())
+    val value_params = if passing is Some(_) then params else substitute_all(marked_value_params(c, m, 1, params, expected), target.type_owner, type_args)
+    val declared: &Type = Function(value_params, substitute(with_self(c, m, receiver.ty, result), target.type_owner, type_args), sendable_wanted(c, expected))
     if expected is Some(want) then unify(c, declared, want)
     var solved: Buf[&Type] = buf()
     for i in 0..<type_args.len()
@@ -20351,7 +20371,16 @@ private method_value(c: *Checker, at: Span, receiver: &TExpr, m: usize, explicit
     val held_receiver: &TExpr = if on_type then receiver else TExpr(at, receiver.ty, Local(held))
     if !on_type then c.body.uses.push(CaptureUse(id, held, false))
     c.body.calls.push(LocalCall(c.current, id))
-    if section > 0
+    if passing is Some(p)
+        val shown = c.body.visible.len()
+        val written = spread_arguments(c, at, closure, p)
+        val outer = c.current
+        c.current = id
+        val call = method_call(c, at, at, held_receiver, m, written, explicit, Some(closure.result), false, buf())
+        c.current = outer
+        c.body.visible.truncate(shown)
+        c.bodies[id] = Some(call)
+    elif section > 0
         // The closure calls the method as a call written here would, so its section is filled from
         // the givens in scope here, which the closure captures, or from the section's defaults.
         val passed = passed_on(at, closure, names, repeated_at(target.decl))
@@ -22028,7 +22057,7 @@ private binding_expr(c: *Checker, e: &Expr, name: string, declared: Option[&Type
     if want is Some(w)
         if !fits(c,typed.ty, w)
             if else_less_value(c, typed) is Some(_) then c.note(unit, value.span, no_else_message(type_name(zonk(c, w))))
-            else c.note(unit, value.span, expected_found(c, w, typed.ty))
+            else c.note(unit, value.span, expected_found(c, w, typed.ty) + tupled_hint(c, value, w, typed.ty))
         ty = w
     // `val Refl = proof`, naming a variant of the value's type with refined variants, takes the value
     // apart, as a pattern does, and its equalities hold for the rest of the block.
@@ -22830,7 +22859,7 @@ private assign_field(c: *Checker, e: &Expr, target: &Expr, op: Option[BinaryOp],
         None ->
             val typed = check_expr(c, value, Some(place.ty))
             if !fits(c,typed.ty, place.ty)
-                c.note(unit_of(c), value.span, expected_found(c, place.ty, typed.ty))
+                c.note(unit_of(c), value.span, expected_found(c, place.ty, typed.ty) + tupled_hint(c, value, place.ty, typed.ty))
             typed
     place.wrap(e.span, place_store(c, place, e.span, stored, yields))
 
@@ -23136,12 +23165,20 @@ private variant_function(c: *Checker, at: Span, callee: &Expr, written: string, 
                     params.clear()
                     result = made
                     sendable = false
+            // Where the fields are expected as one tuple, the lambda takes it apart.
+            elif apart_passing(c, fields, false, type_args, expected) is Some(p)
+                if fits_settled(c, made, r)
+                    matched = true
+                    sendable = m
+                    result = r
+                    params = p.params
     if !matched
         for f in fields
             params.push(zonk(c, f))
     // A parameter neither the expected type nor written type arguments decide leaves the value's type
     // open, as a generic function's name leaves it.
-    for p in params
+    val taken = if params.len() == fields.len() then params else tuple_elements(zonk(c, params[0]))
+    for p in taken
         if *p is Var(x)
             var named = "a type argument"
             var sample = "int"
@@ -23151,7 +23188,7 @@ private variant_function(c: *Checker, at: Span, callee: &Expr, written: string, 
                     sample = sample_type_arg(s.type_params[i])
             cannot_infer(c, unit, at, s"cannot infer $named for `$written` used as a value; write it, as in `$written[$sample]`")
             return TExpr(at, ErrorType, UnitConst)
-    calling_lambda_of(c, at, callee, params.len(), Function(params, result, sendable))
+    calling_lambda_of(c, at, callee, fields.len(), Function(params, result, sendable))
 
 // `T.V(args)`: the variant made from the arguments. Type arguments are written once, on the type,
 // `T[A].V(…)`, or on the variant, `T.V[A](…)`.
@@ -23822,7 +23859,7 @@ private assign_place(c: *Checker, e: &Expr, written: &Expr, op: Option[BinaryOp]
         None ->
             val typed = check_expr(c, value, Some(local.ty))
             if !fits(c,typed.ty, local.ty)
-                c.note(unit, value.span, expected_found(c, local.ty, typed.ty))
+                c.note(unit, value.span, expected_found(c, local.ty, typed.ty) + tupled_hint(c, value, local.ty, typed.ty))
             typed
     val ty: &Type = if *stored.ty is Nothing then Nothing elif yields then local.ty else Unit
     TExpr(e.span, ty, Store(index, stored, yields))
@@ -28243,6 +28280,19 @@ private apply_value(c: *Checker, at: Span, name: string, o: usize, ids: Buf[usiz
             owners.push(s.owner)
             counts.push(s.type_params.len())
             compared.push(view)
+    // One with a repeated parameter is taken where no other fits, as in a call, and then one that takes
+    // the tuple expected apart.
+    for apart in [false, true]
+        if fitting.len() > 0 then break
+        for k in 0..<first_method + ms.len()
+            val s = if k < constructors.len() then function_signature(c, constructors[k], ErrorType) elif k < first_method then variant_signature(c, variants[0]) else method_signature(c, receiver, ms[k - first_method], ErrorType)
+            val view = before_section(substitute_all(s.params, s.owner, s.known), s.section)
+            if passes_to(c, view, s.owner, s.type_params.len(), s.variadic, apart, expected)
+                fitting.push(k)
+                fitting_labels.push(labels[k])
+                owners.push(s.owner)
+                counts.push(s.type_params.len())
+                compared.push(view)
     if fitting.len() == 0
         c.note(unit, at, s"no overload of `$name` has the parameter types of ${type_name_quoted(zonk(c, expected.unwrap()))}; the overloads are ${joined_labels(labels)}")
         return TExpr(at, ErrorType, UnitConst)
@@ -28391,7 +28441,8 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         // against each candidate's parameter once they have, as it is checked in a call to one function.
         elif follows_parameter(c, value) || is_real_literal(value) then typed.push(None)
         elif value.kind is CharLit(_) && char_literal_byte_only(c, bound_signatures, views, bindings, args, j) then typed.push(Some(check_expr(c, value, Some(Byte))))
-        elif block_body
+        // So is a function with a repeated parameter, which each candidate's parameter may take otherwise.
+        elif block_body || names_variadic(c, value)
             typed.push(None)
             trials.push(j)
         else
@@ -28447,10 +28498,12 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     if !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
         var retried = false
         for j in 0..<args.len()
-            if typed[j] is Some(_) && collection_literal(argument_value(args[j]))
-                typed[j] = None
-                trials.push(j)
-                retried = true
+            // So is a function's name, which may take apart the tuple a candidate's function is given.
+            if typed[j] is Some(t)
+                if collection_literal(argument_value(args[j])) || (names_function(argument_value(args[j])) && apart_offered(c, t.ty, views, bound_signatures, bindings, args, j))
+                    typed[j] = None
+                    trials.push(j)
+                    retried = true
         if retried
             fixed_fits = false
             direct_fits = false
@@ -28481,11 +28534,35 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     var only: Option[usize] = None
     for j in trials
         var survivors: Buf[usize] = buf()
-        for k in 0..<bound.len()
-            if considered[k] && argument_trial(c, bound_signatures[k], bindings[k], args, j, written) then survivors.push(k)
         val value = argument_value(args[j])
-        if survivors.len() == 1 && (only is None || only == Some(survivors[0]))
-            only = Some(survivors[0])
+        // A candidate that has a function's name take a tuple apart is chosen only where none takes it
+        // as written.
+        val outer_whole = c.whole_names
+        // The tuple the name takes apart, and whether two candidates give it different ones.
+        var wanted_apart: Option[&Type] = None
+        var apart_differs = false
+        if names_function(value)
+            c.whole_names = true
+            for k in 0..<bound.len()
+                if considered[k] && argument_trial(c, bound_signatures[k], bindings[k], args, j, written) then survivors.push(k)
+            c.whole_names = outer_whole
+            if survivors.len() == 0 && !outer_whole
+                for k in 0..<bound.len()
+                    if considered[k] && apart_expected(c, bound_signatures[k], bindings[k], args, typed, j, written) is Some(tuple)
+                        survivors.push(k)
+                        if wanted_apart is Some(other)
+                            if !same_type(other, tuple) then apart_differs = true
+                        wanted_apart = Some(tuple)
+        else
+            for k in 0..<bound.len()
+                if considered[k] && argument_trial(c, bound_signatures[k], bindings[k], args, j, written) then survivors.push(k)
+        val alone = survivors.len() == 1 && (only is None || only == Some(survivors[0]))
+        if alone then only = Some(survivors[0])
+        // What a name taking a tuple apart yields is left open, and chooses among the candidates that
+        // give it that tuple as any argument's type does.
+        if wanted_apart is Some(tuple) && (alone || !apart_differs)
+            typed[j] = Some(check_expr(c, value, Some(Function(one_type(tuple), fresh_var(c), false))))
+        elif alone
             if !takes_parameter_type(value) then typed[j] = Some(check_expr(c, value, Some(trial_expected(c, bound_signatures[survivors[0]], bindings[survivors[0]], args, j, written))))
         elif takes_parameter_type(value) then typed[j] = Some(check_expr(c, value, opened[j]))
         else typed[j] = Some(check_expr(c, value, None))
@@ -28554,6 +28631,12 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         for j in 0..<args.len()
             if typed[j] is Some(x)
                 if takes_parameter_type(argument_value(args[j])) && hint == "" then hint = s"; the function given is ${type_name_quoted(zonk(c, x.ty))}"
+        // A function value that takes the elements of the tuple a candidate's function is given.
+        for j in 0..<args.len()
+            for k in 0..<bound.len()
+                if hint == ""
+                    if typed[j] is Some(x)
+                        if argument_type(c, bound_signatures[k], views[k], bindings[k], args, j) is Some(p) then hint = tupled_hint(c, argument_value(args[j]), strict(p), x.ty)
         // A lambda no candidate takes for the parameter types it writes is named by them.
         for j in 0..<args.len()
             if typed[j] is None && hint == ""
@@ -28889,6 +28972,25 @@ private any_fits(c: *Checker, signatures: Buf[Signature], bindings: Buf[Binding]
         if fits_call(c, signatures[k], bindings[k], args, typed, written, reach) then return true
     false
 
+/** Whether `value` is written as a function's name is: bare, after a value or a type, or with type
+ * arguments. */
+private names_function(value: &Expr) -> bool = value.kind is Name(_) || value.kind is Member(_, _) || value.kind is TypeApply(_, _)
+
+/** Whether some candidate gives argument `j` a function type of one tuple of as many elements as the
+ * function type `t` has parameters, two at least, or of one type argument, which may be such a tuple. */
+private apart_offered(c: *Checker, t: &Type, views: Buf[Buf[&Type]], signatures: Buf[Signature], bindings: Buf[Binding], args: Buf[Argument], j: usize) -> bool
+    val arity = function_arity(zonk(c, t))
+    if arity < 2 then return false
+    for k in 0..<signatures.len()
+        argument_type(c, signatures[k], views[k], bindings[k], args, j) match
+            Some(p) ->
+                if *zonk(c, strict(p)) is Function(ps, _, _)
+                    if ps.len() == 1
+                        val one = zonk(c, ps[0])
+                        if *one is TypeVar(_, _, _) || tuple_elements(one).len() == arity then return true
+            None -> ()
+    false
+
 /** Whether candidate `s` has a lambda among `args` take a tuple apart: a lambda whose parameters are
  * not as many as those of the function it is given as. */
 private untuples_lambda(c: *Checker, s: Signature, params: Buf[&Type], binding: Binding, args: Buf[Argument]) -> bool
@@ -29050,6 +29152,40 @@ private argument_trial(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
     while c.late_sendables.len() > sendables
         c.late_sendables.pop()
     ok
+
+/** The tuple that argument `j`, a function's name, takes apart where candidate `s` expects a function of
+ * it: with the type arguments the other arguments, checked already, decide, since the
+ * tuple may be one of them. `None` where the name does not fit it so. */
+private apart_expected(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], typed: Buf[Option[&TExpr]], j: usize, written: Buf[&Type]) -> Option[&Type]
+    val saved = save_vars(c)
+    val sendables = c.late_sendables.len()
+    var type_args: Buf[&Type] = buf()
+    for i in 0..<s.type_params.len()
+        type_args.push(if i < s.known.len() then s.known[i] else fresh_var(c))
+    for i in 0..<written.len()
+        unify(c, type_args[s.known.len() + i], written[i])
+    var open = open_type_args(c, type_args, s.known.len())
+    val params = substitute_all(s.params, s.owner, type_args)
+    for i in 0..<args.len()
+        if i != j
+            // One built around number literals, set aside for the parameter to decide them, gives the
+            // types it has by itself.
+            val given = if typed[i] is None && holds_literal(argument_value(args[i])) then muted_check(c, argument_value(args[i]), None) else typed[i]
+            if given is Some(t)
+                val p = strict(argument_type(c, s, params, binding, args, i).unwrap())
+                if mentions_open(p, &open) then constrain(c, p, strict(t.ty), &open, true)
+    val declared = zonk(c, strict(argument_type(c, s, params, binding, args, j).unwrap()))
+    var wanted: Option[&Type] = None
+    if *declared is Function(ps, _, _)
+        if ps.len() == 1 && tuple_elements(zonk(c, ps[0])).len() >= 2
+            if muted_check(c, argument_value(args[j]), Some(declared)) is Some(t)
+                if fits(c, strict(t.ty), declared)
+                    if *zonk(c, t.ty) is Function(taken, _, _)
+                        if !has_unknowns(taken[0]) then wanted = Some(taken[0])
+    restore_vars(c, saved)
+    while c.late_sendables.len() > sendables
+        c.late_sendables.pop()
+    wanted
 
 /** Whether `t` is the error type, or a function whose result is. */
 private yields_error(c: *Checker, t: &Type) -> bool = *zonk(c, t) match
@@ -29470,6 +29606,16 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
                     for i in 0..<ps.len()
                         if !same_type(zonk(c, ps[i]), params[i + 1]) then fits = false
                     if fits then return Some(method_value(c, at, receiver, m, None, expected))
+            // One that takes the tuple expected apart is taken where no other fits.
+            var fitting: Buf[usize] = buf()
+            var compared: Buf[Buf[&Type]] = buf()
+            for m in statics
+                val s = method_signature(c, receiver, m, ErrorType)
+                val view = before_section(substitute_all(s.params, s.owner, s.known), s.section)
+                if passes_to(c, view, s.owner, s.type_params.len(), s.variadic, true, expected)
+                    fitting.push(m)
+                    compared.push(view)
+            if most_specific(c, fitting, compared) is Some(m) then return Some(method_value(c, at, receiver, m, None, expected))
     overloads_undecided(c, at, t, name)
     Some(TExpr(at, ErrorType, UnitConst))
 
@@ -32018,7 +32164,7 @@ private default_type_args(c: *Checker, s: Signature, default: usize, solved: Buf
 
 // Gives each open type argument with a lower bound that bound as its first lower bound, so the
 // arguments widen it to their join with the bound: `cats.prepended(dog)` takes `W >: Cat` as
-// `Animal`, and with no nearer common type, two references join to `Any`. One decided already, by
+// `Animal`. An argument that has no common type with the bound is refused. One decided already, by
 // a written type argument or the expected type, is held to its bound once the call is solved.
 // An open type argument bounded by a type parameter, `J` for `[J: I]`, is capped by the type the call
 // gives `I` (see `lower_bound`).
@@ -32444,9 +32590,45 @@ private check_arguments(c: *Checker, args: Buf[Argument], wanted: Buf[Option[&Ty
 // The tier of `check_arguments` a call's argument `value` is checked in: values built around literals
 // take what the plain arguments decide; expressions of literals alone, integer or decimal, take that
 // too, or what the built values decide. A shared variant name goes with the literals, after what
-// decides its type. Lambdas and `match` functions are last.
-private argument_rank(c: *Checker, value: &Expr) -> i32 =
-    if takes_parameter_type(value) then 3 elif number_expression(value) || shared_variant_owners(c, value).len() > 0 then 2 elif holds_literal(value) || holds_decimal(value) then 1 else 0
+// decides its type. Lambdas and `match` functions are last, with a named function that has a repeated
+// parameter, whose type as a value is what the function type expected passes, and one that may take
+// apart a tuple the others decide.
+private argument_rank(c: *Checker, value: &Expr, param: Option[&Type]) -> i32 =
+    if takes_parameter_type(value) || names_variadic(c, value) || awaits_tuple(c, value, param) then 3 elif number_expression(value) || shared_variant_owners(c, value).len() > 0 then 2 elif holds_literal(value) || holds_decimal(value) then 1 else 0
+
+/** Whether `value` names a function of two parameters or more given for `param`, a function of one whose
+ * type nothing has decided yet: it fits only a tuple, which the other arguments may decide. */
+private awaits_tuple(c: *Checker, value: &Expr, param: Option[&Type]) -> bool
+    if !names_function(value) then return false
+    val wanted = param match
+        Some(p) -> zonk(c, strict(zonk(c, p)))
+        None -> return false
+    *wanted match
+        Function(ps, _, _) -> if ps.len() != 1 || !(*zonk(c, ps[0]) is Var(_)) then return false
+        _ -> return false
+    if value.kind is Name(name)
+        if lookup_local(c, name) is None && param_index(c, name) is None && class_member(c, name) is None
+            val ids = lookup_functions(c, name)
+            for id in ids
+                if c.symbols[id].params.len() - section_size(c.symbols[id].decl) < 2 then return false
+            if ids.len() > 0 then return true
+            val vs = variants_named(c, name)
+            for v in vs
+                if c.data[v.data].variants[v.index].fields.len() < 2 then return false
+            if vs.len() > 0 then return true
+    muted_check(c, value, None) match
+        Some(t) -> function_arity(zonk(c, t.ty)) >= 2
+        None -> false
+
+/** Whether `value` is the name of a function with a repeated parameter. */
+private names_variadic(c: *Checker, value: &Expr) -> bool
+    val name = value.kind match
+        Name(n) -> n
+        _ -> return false
+    if lookup_local(c, name).is_some() || param_index(c, name).is_some() then return false
+    for id in lookup_functions(c, name)
+        if declares_variadic(c.symbols[id].decl) then return true
+    false
 
 // Whether `value` goes first in its tier, as one built around a decimal literal or one of literals
 // alone with a decimal among them.
@@ -32485,12 +32667,12 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                             if converts_none(c, t.ty, p) then t = TExpr(t.span, p, NoneAs(t))
                             val agrees = *t.ty is Nothing || same_type(t.ty, p) || constrain(c, p, t.ty, open, true)
                             if !agrees
-                                c.note(unit_of(c), value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i)))
+                                c.note(unit_of(c), value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i)) + tupled_hint(c, value, p, t.ty))
                         early[i] = Some(t)
                     continue
             // Within a tier, one with a decimal literal goes first, so that where the others are literals
             // too it decides a `real` the integer ones then take: `same(2, 1.5)`.
-            if argument_rank(c, value) != pass || !decimal_first(value) then continue
+            if argument_rank(c, value, param) != pass || !decimal_first(value) then continue
             early[i] = Some(call_argument(c, args[i], param, open, place_of(places, i)))
         // A collection literal of the first tier, or a value built around one, goes after the other
         // arguments of it, so that what they decide names the collection it builds: `same(["a"], s)`
@@ -32499,9 +32681,10 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
             for i in 0..<args.len()
                 if early[i] is Some(_) then continue
                 if i < checked.len() && checked[i] is Some(_) then continue
-                if argument_rank(c, args[i].value) != pass then continue
+                val param = if i < wanted.len() then wanted[i] else None
+                if argument_rank(c, args[i].value, param) != pass then continue
                 if (pass == 0 && holds_collection_literal(args[i].value)) != later then continue
-                early[i] = Some(call_argument(c, args[i], if i < wanted.len() then wanted[i] else None, open, place_of(places, i)))
+                early[i] = Some(call_argument(c, args[i], param, open, place_of(places, i)))
         // Then the lambdas whose results belong to this tier, each once its parameter types are known.
         var progress = true
         while progress
@@ -32591,6 +32774,16 @@ private named_function_value(c: *Checker, at: Span, name: string, explicit: Opti
         if accepts(c, taken, f.type_owner, f.type_params.len(), params)
             fitting.push(id)
             compared.push(taken)
+    // One with a repeated parameter is taken where no other fits, as in a call, and then one that takes
+    // the tuple expected apart.
+    for apart in [false, true]
+        if fitting.len() > 0 then break
+        for id in ids
+            val f = c.symbols[id]
+            val taken = before_section(f.params, section_size(f.decl))
+            if passes_to(c, taken, f.type_owner, f.type_params.len(), declares_variadic(f.decl), apart, expected)
+                fitting.push(id)
+                compared.push(taken)
     if fitting.len() == 0
         c.note(unit, at, s"no overload of `$name` has the parameter types of ${type_name_quoted(zonk(c, expected.unwrap()))}; the overloads are ${overload_list(c, ids)}")
         return TExpr(at, ErrorType, UnitConst)
@@ -32675,16 +32868,21 @@ private function_value(c: *Checker, at: Span, id: usize, explicit: Option[Buf[&T
     // where a function type with a section of the same length is expected, the value keeps its own,
     // whose parameters whoever calls it fills.
     val section = section_size(target.decl)
-    val taken = before_section(target.params, section)
+    var taken = before_section(target.params, section)
     val keeps = keeps_section(c, expected, taken.len(), section)
-    var value_params = marked_value_params(c, id, 0, taken, expected)
+    // Where the function type expected takes what a call of a repeated parameter does, or the arguments
+    // as one tuple, the value is a closure making that call.
+    val passing = if keeps then None else passing_for(c, substitute_all(taken, target.type_owner, type_args), declares_variadic(target.decl), type_args, expected)
+    if passing is Some(p) then taken = p.params
+    val spread = passing is Some(_)
+    var value_params = if spread then taken else marked_value_params(c, id, 0, taken, expected)
     if keeps
         for i in taken.len()..<target.params.len()
             value_params.push(Contextual(target.params[i]))
     val declared: &Type = Function(value_params, result, sendable_wanted(c, expected))
     val ty = substitute(declared, target.type_owner, type_args)
     if expected is Some(want) then unify(c, ty, want)
-    hold_marked_params(c, unit, at, id, 0, ty)
+    if !spread then hold_marked_params(c, unit, at, id, 0, ty)
     var solved: Buf[&Type] = buf()
     for i in 0..<type_args.len()
         val t = zonk(c, type_args[i])
@@ -32696,9 +32894,22 @@ private function_value(c: *Checker, at: Span, id: usize, explicit: Option[Buf[&T
     // The type arguments, written or taken from the expected type, are held to their bounds as a
     // call's are.
     hold_to_bounds(c, unit, at, s"`${target.name}`", target.type_owner, type_params, solved, known.len())
-    if section == 0 || keeps
+    if !spread && (section == 0 || keeps)
         c.symbols[id].value = true
         return TExpr(at, zonk(c, ty), FunctionValue(id, solved))
+    if passing is Some(p)
+        val made = zonk(c, ty)
+        val closure = value_closure(c, at, made, spread_names(taken.len()))
+        val shown = c.body.visible.len()
+        val args = spread_arguments(c, at, closure, p)
+        c.body.calls.push(LocalCall(c.current, closure.id))
+        val outer = c.current
+        c.current = closure.id
+        val call = call_function(c, at, at, id, args, explicit, Some(closure.result), buf())
+        c.current = outer
+        c.body.visible.truncate(shown)
+        c.bodies[closure.id] = Some(call)
+        return TExpr(at, made, FunctionValue(closure.id, buf()))
     // With a section, the value is a closure calling the function as a call written here would: its
     // section filled from the givens in scope here, which the closure captures, or from its defaults.
     // `rows.foreach(insert)` is `rows.foreach(row -> insert(row))`.
@@ -32719,6 +32930,143 @@ private function_value(c: *Checker, at: Span, id: usize, explicit: Option[Buf[&T
     c.current = outer
     c.bodies[closure.id] = Some(call)
     TExpr(at, made, FunctionValue(closure.id, buf()))
+
+// The parameter types of the value a function with a repeated parameter is made where the function type
+// `expected` is: those expected, where a call passing one argument of each is a call the function
+// takes, `println` as `(int) -> unit` being `x -> println(x)`. `params` are the function's own, the
+// repeated one last and any `using` section left out, whose unknown type arguments this decides.
+// `None` where no function is expected, where the one expected is of the function's own type, a
+// `(Vector[int]) -> int` for `xs: int*`, or where a call does not take the arguments: the value then
+// takes the vector itself.
+private spread_params(c: *Checker, params: Buf[&Type], expected: Option[&Type]) -> Option[Buf[&Type]]
+    val wanted = *zonk(c, expected?) match
+        Function(ps, _, _) -> ps
+        _ -> return None
+    val fixed = params.len() - 1
+    if wanted.len() < fixed || contextual_count(wanted) > 0 then return None
+    val saved = save_vars(c)
+    // The function's own type, vector and all, is taken as it is.
+    if wanted.len() == params.len() && !(*zonk(c, wanted[fixed]) is Var(_))
+        var own = true
+        for i in 0..<params.len()
+            if own && !unify(c, params[i], wanted[i]) then own = false
+        restore_vars(c, saved)
+        if own then return None
+    var out: Buf[&Type] = buf()
+    for i in 0..<wanted.len()
+        val given = zonk(c, wanted[i])
+        val p = strict(if i < fixed then params[i] else repeated_element(params[fixed]))
+        // With an argument's type still open there is no telling whether a call takes it, except where
+        // the vector itself could not be meant.
+        if *given is Var(_) && wanted.len() != params.len()
+            out.push(p)
+            continue
+        if has_unknowns(given) || !(fits(c, given, p) || boxes_to(c, given, p))
+            restore_vars(c, saved)
+            return None
+        out.push(given)
+    Some(out)
+
+/** The names of the `count` parameters of a closure made for `spread_params`, which no program can
+ * write. */
+private spread_names(count: usize) -> Buf[string]
+    var names: Buf[string] = buf()
+    for i in 0..<count
+        names.push(s"spread $i")
+    names
+
+/** How a function's value that is not the function itself calls it: `params` are the value's parameter
+ * types. With `apart` above zero the one parameter is a tuple of that many elements, each an argument;
+ * otherwise each parameter is an argument. With `spliced` the last argument is the vector a repeated
+ * parameter takes whole. */
+private struct Passing
+    params: Buf[&Type]
+    apart: usize
+    spliced: bool
+
+/** How the value of a function with the parameter types `params` calls it where the function type
+ * `expected` is not one of its own: by a call of its repeated parameter (`spread_params`), or by
+ * taking the one tuple expected apart (`apart_passing`). `None` where the function is the value as it
+ * is, or does not fit. `type_args` are the function's type arguments, which this decides.
+ *
+ * Where a repeated parameter would take the tuple either way, one with parameters before it takes the
+ * elements, as `max` does of a pair, since the tuple as one argument would leave it nothing; alone, it
+ * takes the tuple as one value, so `pairs.foreach(println)` prints each pair. */
+private passing_for(c: *Checker, params: Buf[&Type], variadic: bool, type_args: Buf[&Type], expected: Option[&Type]) -> Option[Passing]
+    if variadic
+        if params.len() > 1
+            // Tried as written only, one that would take the elements does not fit instead of taking
+            // the tuple whole, so another candidate that gives it the elements is chosen.
+            val saved = save_vars(c)
+            val outer = c.whole_names
+            c.whole_names = false
+            val taken = apart_passing(c, params, variadic, type_args, expected)
+            c.whole_names = outer
+            if taken is Some(_)
+                if !outer then return taken
+                restore_vars(c, saved)
+                return None
+        if spread_params(c, params, expected) is Some(ps) then return Some(Passing(ps, 0, false))
+    apart_passing(c, params, variadic, type_args, expected)
+
+// Where `expected` is a function of one tuple of two elements or more, how a function that takes an
+// argument of each element's type is called with the tuple's elements, as a lambda of as many parameters
+// takes the tuple apart. An element may be passed wherever a call would pass it, and one the expected
+// type leaves unknown takes the parameter's type.
+private apart_passing(c: *Checker, params: Buf[&Type], variadic: bool, type_args: Buf[&Type], expected: Option[&Type]) -> Option[Passing]
+    if c.whole_names then return None
+    val wanted = *zonk(c, expected?) match
+        Function(ps, _, _) -> ps
+        _ -> return None
+    if wanted.len() != 1 then return None
+    val elements = tuple_elements(zonk(c, wanted[0]))
+    if elements.len() < 2 then return None
+    if variadic
+        if spread_params(c, params, Some(Function(elements, Unit, false))) is Some(ps) then return Some(Passing(one_type(Tuple(ps)), elements.len(), false))
+    if params.len() != elements.len() then return None
+    val saved = save_vars(c)
+    var open = open_type_args(c, type_args, 0)
+    var out: Buf[&Type] = buf()
+    for i in 0..<params.len()
+        val given = zonk(c, elements[i])
+        val p = strict(params[i])
+        val taken = if has_unknowns(given) then unify(c, given, p) elif mentions_open(p, &open) then constrain(c, p, given, &open, true) else fits(c, given, p) || boxes_to(c, given, p)
+        if !taken
+            restore_vars(c, saved)
+            return None
+        out.push(if has_unknowns(given) then p else given)
+    Some(Passing(one_type(Tuple(out)), elements.len(), variadic))
+
+private one_type(t: &Type) -> Buf[&Type]
+    var types: Buf[&Type] = buf()
+    types.push(t)
+    types
+
+/** The arguments of the call in the body of `closure`, made for `passing`, whose parameters are now in
+ * scope: each parameter, or each element of the one tuple. */
+private spread_arguments(c: *Checker, at: Span, closure: ValueClosure, passing: Passing) -> Buf[Argument]
+    var args: Buf[Argument] = buf()
+    for i in 0..<closure.locals.len()
+        c.body.visible.push(closure.locals[i])
+        if passing.apart == 0 then args.push(Argument(at, None, name_at(at, s"spread $i"), false))
+    for i in 0..<passing.apart
+        val element = Expr(at, TupleIndex(name_at(at, "spread 0"), i))
+        args.push(Argument(at, None, if passing.spliced && i + 1 == passing.apart then Expr(at, Splice(element)) else element, false))
+    args
+
+/** Whether a function with the parameter types `params`, once its own `type_params` type parameters
+ * are solved, is a value of the function type `expected` by a call: of its repeated parameter where it
+ * is `variadic`, or, with `apart`, taking the one tuple expected apart. */
+private passes_to(c: *Checker, params: Buf[&Type], owner: usize, type_params: usize, variadic: bool, apart: bool, expected: Option[&Type]) -> bool
+    if !apart && !variadic then return false
+    val saved = save_vars(c)
+    var type_args: Buf[&Type] = buf()
+    for _ in 0..<type_params
+        type_args.push(fresh_var(c))
+    val solved = substitute_all(params, owner, type_args)
+    val fits = if apart then apart_passing(c, solved, variadic, type_args, expected) is Some(_) else spread_params(c, solved, expected) is Some(_)
+    restore_vars(c, saved)
+    fits
 
 /** Whether a function or method of `before` parameters and a `using` section of `section`, taken as a
  * value where `expected` is, keeps its section: `expected` is a function type of as many positional
@@ -33022,6 +33370,24 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
         if !has_unknowns(known) then result = Some(known)
         elif question_shape(c, known) && exits_lambda(body) then result = Some(known)
         elif !(*known is Var(_)) then hint = Some(known)
+    // A body written with its type, `p -> (Ok(read(p)?): Result[int, E])`, declares the lambda's
+    // result as a function type expected of it does, so a `?` or a `return` in it checks against that.
+    var ascribed = false
+    if result is None || has_unknowns(result.unwrap_or(Unit))
+        // A body on lines of its own is a block of the one expression.
+        val whole = body.kind match
+            Block(items, false) -> if items.len() == 1 then items[0] else body
+            _ -> body
+        whole.kind match
+            Ascribe(value, ty) ->
+                if exits_lambda(value)
+                    // A type that does not resolve is reported where the body is checked.
+                    c.muted += 1
+                    result = Some(resolve_type(c, unit, ty))
+                    c.muted -= 1
+                    hint = None
+                    ascribed = true
+            _ -> ()
     val enclosing = c.symbols[c.current]
     val decl = Function(buf(), e.span, e.span, "lambda", buf(), buf(), None, Some(body), buf(), false, buf())
     val id = c.symbols.len()
@@ -33074,7 +33440,7 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
     // Making the closure needs everything the lambda captures where it is written.
     c.body.calls.push(LocalCall(previous, id))
     val yields = c.symbols[id].result.unwrap_or(ErrorType)
-    if result is None
+    if result is None || ascribed
         if wanted_result is Some(r) then unify(c, r, yields)
     // A lambda written where a `@sendable` function is expected is converted to one where it is made,
     // which holds what it captures and what it reaches to the rules for one (`check_sendable_arguments`).
@@ -33348,7 +33714,8 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
                         c.symbols[id].result = Some(raw)
                         return TExpr(delayed.span, ByName(raw), delayed.kind)
                 if !(*yields is Nothing) && !constrain(c, raw, yields, open, true)
-                    c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place))
+                    val hint = if *raw is Var(_) then type_argument_union_hint(c, zonk(c, raw), yields) else widened_union_hint(c, raw, yields)
+                    c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place) + hint)
             return delayed
     // A `match` function so passed where a `PartialFunction` is expected makes its two lambdas as
     // `@sendable` functions, checked where they are made as a lambda passed there is.
@@ -33382,9 +33749,35 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
             // written, since it is read at that type and no union is what was meant.
             val decided = zonk(c, p)
             val read_as_number = number_expression(arg.value) && (*decided is Int(_) || *decided is Real || *decided is Byte || takes_integers(c, decided) || takes_decimals(c, decided))
-            val hint = if *p is Var(_) && !read_as_number then type_argument_union_hint(c, decided, value.ty) else ""
-            c.note(unit, arg.value.span, mismatch_for(c, decided, value.ty, place) + hint)
+            val hint = if !(*p is Var(_)) then widened_union_hint(c, p, value.ty) elif !read_as_number then type_argument_union_hint(c, decided, value.ty) else ""
+            c.note(unit, arg.value.span, mismatch_for(c, decided, value.ty, place) + hint + tupled_hint(c, arg.value, p, value.ty))
     value
+
+// Where function value `value`, of type `found`, takes the elements of the one tuple the function type
+// `wanted` is given, how to pass it: a function's name takes the tuple apart, and a value never does.
+private tupled_hint(c: *Checker, value: &Expr, wanted: &Type, found: &Type) -> string
+    val (ps, r) = *zonk(c, wanted) match
+        Function(ps, r, _) -> (ps, r)
+        _ -> return ""
+    val (qs, q) = *zonk(c, found) match
+        Function(qs, q, _) -> (qs, q)
+        _ -> return ""
+    if ps.len() != 1 || qs.len() > 26 then return ""
+    val elements = tuple_elements(zonk(c, ps[0]))
+    if elements.len() < 2 || elements.len() != qs.len() then return ""
+    for i in 0..<qs.len()
+        if !fits_settled(c, elements[i], qs[i]) then return ""
+    // A candidate's own type parameter takes any result.
+    if !has_type_params(zonk(c, r)) && !fits_settled(c, q, r) then return ""
+    val src = c.units[unit_of(c)].src
+    val text = from_utf8_unchecked(src.text(value.span))
+    val named = names_function(value) && text.len <= 40 && !text.contains("\n")
+    if qs.len() == 2 then return if named then s"; `$text.tupled()` takes the pair" else "; its `tupled()` takes the pair"
+    var names = ""
+    for i in 0..<qs.len()
+        if i > 0 then names = names + ", "
+        names = names + "abcdefghijklmnopqrstuvwxyz"[i..<i + 1]
+    s"; a lambda takes the tuple apart, as in `($names) -> ${if named then text else "f"}($names)`"
 
 // Where two arguments give one type argument types that agree on none, the union to write as the
 // type argument where both are wanted, since inference never forms one.
@@ -33396,6 +33789,50 @@ private type_argument_union_hint(c: *Checker, a: &Type, b: &Type) -> string
     both.push(y)
     both.push(x)
     s"; a type argument is never inferred as a union: to take either, write it, as in `[${type_name(union_of(both))}]`"
+
+// Where `actual` does not fit parameter type `p` because a type argument with a lower bound inside it
+// has no common type with what `actual` gives it, as the `string` errors of a function given to
+// `Result.flatMap` on a `Result[int, NumberError]`: the union to write in the type wanted.
+private widened_union_hint(c: *Checker, p: &Type, actual: &Type) -> string
+    val (held, given) = widened_clash(c, p, actual) match
+        Some(pair) -> pair
+        None -> return ""
+    if !union_member_type(held) || !union_member_type(given) || shared_traits(c, held, given).len() >= 2 then return ""
+    var both: Buf[&Type] = buf()
+    both.push(given)
+    both.push(held)
+    s"; `${type_name(held)}` and `${type_name(given)}` have no common type, and a type argument is never inferred as a union: to keep either, declare the type this call yields, with `${type_name(union_of(both))}` in it"
+
+/** What a type argument with a lower bound inside `p` is so far and what `actual` gives it there,
+ * where neither is an instance of the other. */
+private widened_clash(c: *Checker, p: &Type, actual: &Type) -> Option[(&Type, &Type)]
+    val given = zonk(c, actual)
+    if *p is Var(i)
+        val held = zonk(c, p)
+        if !contains_id(c.widening, i) || has_unknowns(held) || has_unknowns(given) || holds_error(held) || holds_error(given) then return None
+        return if fits(c, given, held) || fits(c, held, given) then None else Some((held, given))
+    *p match
+        Function(_, r, _) -> *given match
+            Function(_, q, _) -> widened_clash(c, r, q)
+            _ -> None
+        ByName(r) -> widened_clash(c, r, given)
+        Tuple(xs) -> *given match
+            Tuple(ys) -> widened_clash_among(c, xs, ys)
+            _ -> None
+        Data(d, _, xs) -> *given match
+            Data(e, _, ys) if d == e -> widened_clash_among(c, xs, ys)
+            _ -> None
+        Class(k, _, xs) -> *given match
+            Class(j, _, ys) if k == j -> widened_clash_among(c, xs, ys)
+            _ -> None
+        _ -> None
+
+private widened_clash_among(c: *Checker, xs: Buf[&Type], ys: Buf[&Type]) -> Option[(&Type, &Type)]
+    if xs.len() != ys.len() then return None
+    for i in 0..<xs.len()
+        val clash = widened_clash(c, xs[i], ys[i])
+        if clash is Some(_) then return clash
+    None
 
 /** "expected T, found U", and why two classes that share several traits do not join to one. */
 private mismatch(c: *Checker, wanted: &Type, found: &Type) -> string = mismatch_for(c, wanted, found, "")
@@ -33949,13 +34386,14 @@ private lower_bound(c: *Checker, i: usize, v: &Type, open: *Buf[usize], covarian
             settle(c, i, zonk(c, t))
             true
         None ->
-            // A type argument with a lower bound widens as far as `Any`, the top, where its lower
-            // bounds are references with no nearer common type. Each is passed as the `Any` with
-            // no conversion, as a part of a tuple is.
-            if !contains_id(c.widening, i) || !is_reference(now) || !is_reference(zonk(c, v)) then return false
-            c.views.push(TypeView(one_part(now), one_part(AnyType)))
-            c.views.push(TypeView(one_part(zonk(c, v)), one_part(AnyType)))
-            settle(c, i, AnyType)
+            // What a type argument with a lower bound is so far may be an instance of `v`, as anything
+            // is of an `Any` given: it is then `v`, passed with no conversion, as a part of a tuple
+            // is. Two references of no common type are never widened to `Any`.
+            val given = zonk(c, v)
+            if !contains_id(c.widening, i) || !is_reference(now) || !is_reference(given) then return false
+            if has_unknowns(now) || has_unknowns(given) || !conforms(upcast(c, now, given), given) then return false
+            c.views.push(TypeView(one_part(now), one_part(given)))
+            settle(c, i, given)
             true
 
 /** Whether inference variable `i` is a type argument bounded by a type parameter. */

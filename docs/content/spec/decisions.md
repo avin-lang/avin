@@ -229,7 +229,7 @@ a decision changes, this page and the chapter change together.
   a virtual method; impl methods that are not variance positions are no longer the only way a
   covariant type takes its parameter in. A value of the bound is one of the parameter with no
   conversion, so a type argument is the bound or a reference type it is seen as. A call infers the
-  join of the bound and the arguments, `Any` where they are references with no nearer common type;
+  join of the bound and the arguments, an error where they have none (`Any` until 2026-12-22, below);
   a written or expected type argument is held to the bound (the expected type's part is refined,
   proposed below). An override writes its method's lower
   bound or none. A type's and an impl's parameters take none.
@@ -9412,14 +9412,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   answers the trait's type for every implementing class, so `Seq` could meet `Functor` only through
   an impl for a trait, which the language does not have. Alternatives weighed: impls for trait
   types, a future language feature, added only if a library need appears.
-- Settled on the user's delegation 2026-11-14 (built on branch `hkt-7`): **`traverse` and
-  `sequence` through `Applicative.map2` apply `f` to every element and answer the first failure.**
-  The spec's "stops at the first failure" means the result, not evaluation: a sequence's
-  `traverse` folds through `map2`, which runs `f` on each element in order, and the first `None`,
-  `Err` or `Left` decides what is answered. Why: `traverse` is written once for every applicative,
-  and `map2` is all an applicative gives; stopping early would need a short-circuiting fold the
-  trait does not have. Alternatives weighed: a stopping `traverse` per constructor of the result
-  (`Option`'s, `Result`'s), which generic code at a program's own applicative would not have.
+- Settled on the user's delegation 2026-12-22 (built on branch `ch10-semantics`; it replaces the
+  decision of 2026-11-14, by which `f` ran on every element): **`traverse` into an `Option`, a
+  `Result` or an `Either` stops at the first failure**: `f` is applied to the elements in order and
+  to none after the first `None`, `Err` or `Left`. Why: a reader expects it, and running `f` past a
+  failure repeats its effects and its cost for an answer already decided. The earlier reason, that
+  `map2` is all an applicative gives, is met by giving it one more method. Review with the user.
+  Proposed, how: `Applicative` has `map2Lazy(other: -> Self[B], f)`, `map2(other, f)` unless
+  overridden, through which a sequence's `traverse` gathers; `Option`, `Result` and `Either`
+  override it to leave `other` alone where they hold a failure. An applicative of a program's own
+  that overrides nothing is given every element, as one gathering every error needs. Alternatives
+  weighed: a stopping `traverse` per constructor of the result, which generic code at a program's
+  own applicative would not have; a `bool` on the trait saying that a value decides the answer, which
+  is a second fact to keep in step with `map2`; giving `Monad` the lazy form through `flatMap`,
+  which would run `f` once for each combination in a traversal into a sequence.
 - Settled on the user's delegation 2026-11-14 (built on branch `hkt-7`): **a constructor trait's
   parameter bounds ask nothing of the conforming type's parameters**: `impl SendableMonad for
   Future`, whose `T` has no bound, conforms, since the trait applies the constructor only to
@@ -16331,6 +16337,63 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   in hover. ALTERNATIVES: a second kind of comment that alone documents (two ways to write one
   thing); refuse it (a habit of the hand is no error). Review with the user: the formatter now
   changes the text of a comment, which it otherwise never does.
+- Settled on the user's delegation 2026-12-22 (built on branch `ch10-semantics`;
+  [lower bounds](/spec/generics/#lower-bounds)): **a type argument is never inferred as `Any` only
+  because two unrelated types met.** `r.flatMap(f)` on a `Result[int, NumberError]` with an `f`
+  whose errors are strings, and `cats.prepended("hello")`, are errors, as an `if` with those two
+  branches is; the error suggests the union to write. `Any` is inferred only where it is asked for:
+  by the expected type, or by an argument that is an `Any`. Why: the `Any` was silent, and the
+  mistake showed only where the value was next used. It replaces the `Any` of the 2026-11-04 rule for
+  references; value types already had no join. Alternatives: a warning (the type is still wrong);
+  inferring the union (inference never forms one). Review with the user: it refuses code that
+  compiled.
+- Settled on the user's delegation 2026-12-22 (built on branch `ch10-semantics`;
+  [`?`](/spec/errors/#propagation-with-)): **a lambda whose body is written with its type,
+  `p -> (expr: T)`, yields `T`**, as one whose function type is declared does, so a `?` or a
+  `return` in it checks against `T`. Where the function type expected already settles the result,
+  that decides, and the ascription is held to it.
+- Accepted 2026-12-22 (built on branch `ch10-semantics`): **`partitionMap` takes a function answering
+  a `Result` as well as one answering an `Either`.** Proposed: the `Err`s go first, where the
+  `Left`s do, so `val (errors, values) = xs.partitionMap(parse)` reads the same with either.
+- Proposed (built on branch `ch10-semantics`; [repeated
+  parameters](/spec/declarations/#repeated-parameters)): **a function with a repeated parameter,
+  as a value, takes what a call of it takes.** Where the function type expected passes arguments
+  the call accepts, as many as it has, the value is `x -> f(x)`, so `xs.foreach(println)` prints
+  each element. Where the type expected is the function's own, a `Vector[T]` for `T*`, and with no
+  function type expected, it takes the vector itself as before. Among overloads, one with a repeated
+  parameter is taken so only where no other fits. Why: naming a function where a function is
+  expected should mean calling it with what is passed. It changes what one kind of accepted code
+  does: `[["a", "b"]].foreach(println)` prints `[a, b]`, as `[[1, 2]]` prints `[1, 2]`, where it
+  printed `a, b`, a vector of strings having passed for the `Vector[Any]`. A row that is a
+  `Vector[Any]` is still taken as the vector, and prints its elements apart. Alternatives: only the
+  one-argument form (`foldLeft(0, total)` would still be refused); the vector wherever it fits (a
+  row of strings would print unlike a row of numbers); the call even for the function's own type
+  (it would change what the declared `(Vector[int]) -> int` means). Review with the user.
+- Settled on the user's delegation 2026-12-22 (built on branch `tuple-names`;
+  [tuples](/spec/types/#tuples)): **a function's name takes a tuple apart, as a lambda does.** Where
+  a function of one parameter whose type is an *n*-tuple (*n* ≥ 2) is expected, the name of a
+  function, a method, a constructor or a variant of exactly *n* parameters is the function that
+  calls it with the elements: `xs.zip(ys).map(max)`, `Box((l, r)) ^^ Sum`. Only where the name does
+  not fit as written, and among overloads, of the name and of the function called, only where none
+  fits as written; an inner tuple is one element, and type arguments come from the elements. A value
+  of a function type does not adapt, and the error names `f.tupled()`. Why: a lambda of *n*
+  parameters is taken there already, and `(a, b) -> Sum(a, b)` says nothing `Sum` does not.
+  Alternative: `tupled()` on every name (it needs a value first, and a constructor or an overloaded
+  name is one only where its type is expected). Review with the user: a name and a value of the same
+  type now behave differently in this one place.
+  - Proposed: **the name counts as many parameters as it does where a function of *n* parameters is
+    expected**, so one with a repeated parameter takes the elements left for it (`total(xs: int*)`
+    over `(int, int)` pairs). Where the whole tuple fits too, a repeated parameter alone takes it as
+    one value (`pairs.foreach(println)` prints pairs), and one with parameters before it takes the
+    elements (`pairs.map(max)`, of `max(first: T, rest: T*)`, whose one-argument form would answer
+    the pair itself). Alternatives: the whole tuple first always (`map(max)` changes nothing);
+    refusing a repeated parameter there (`(int, int) -> int` takes the name, so the pair would be
+    the one place it does not).
+  - Proposed: **an argument naming a function of two parameters or more, given for a function of one
+    whose type the other arguments decide, is checked after them**, as a lambda is, so
+    `turned(add, (1, 2))` reads as `applied((1, 2), add)` does.
+  - Proposed: for a function value of three parameters or more, which has no `tupled()`, the error
+    shows the lambda, ``a lambda takes the tuple apart, as in `(a, b, c) -> f(a, b, c)` ``.
 
 ## Proposed
 

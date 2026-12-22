@@ -356,8 +356,11 @@ inside the function it is a `Vector[T]` of them, in the order written. The rules
   override, and a method implementing a trait's, repeats the same last parameter as the method it
   overrides, or neither does.
 - **As a value**, a function with a repeated parameter takes the vector itself:
-  `val f: (Vector[int]) -> int = total` is called `f([1, 2])`, since a function value is called with
-  all of its arguments by position.
+  `val f: (Vector[int]) -> int = total` is called `f([1, 2])`. Where the function type expected
+  passes anything else that a call takes, the value makes that call:
+  `val f: (int, int) -> int = total` is `(a, b) -> total(a, b)`, and `[1, 2].foreach(println)`
+  prints each element, as `x -> println(x)` does. With no function type expected it takes the
+  vector.
 - **Called infix**, a method whose parameters are a repeated one, or one required parameter and a
   repeated one, takes the one argument: `w surround "!"` calls `w.surround("!")`.
 - **`main`** takes no repeated parameter: its one parameter is `args: Vector[string]`.

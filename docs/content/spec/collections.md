@@ -201,7 +201,7 @@ parameterless accessors, and on an iterator they read from it: `it.head` takes o
 | `collectFirst(pf)` | `Option[B]` | O(n) |
 | `scanLeft(initial, f)` | `Vector[B]`: `initial`, then each partial result of `foldLeft(initial, f)`; one more than there are elements | O(n) |
 | `tapEach(f)` | `Vector[T]`, the elements, `f` called with each in order before it is answered | O(n) |
-| `partitionMap(f)` (`f: (T) -> Either[A, B]`) | `(Vector[A], Vector[B])`: the values of the `Left`s and of the `Right`s, each in order | O(n) |
+| `partitionMap(f)` (`f: (T) -> Either[A, B]`, or `f: (T) -> Result[B, A]`) | `(Vector[A], Vector[B])`: the values of the `Left`s and of the `Right`s, each in order; of a `Result`, the errors of the `Err`s and the values of the `Ok`s | O(n) |
 | `span(p)` | `(Vector[T], Vector[T])`: the elements before the first that fails `p`, and the rest; `p` not called after that | O(n) |
 | `grouped(size)`, `sliding(size, step = 1)` | `Iterator[Vector[T]]`, an iterator's own `grouped` and `sliding` of the elements; a size or step below 1 traps | O(n) |
 | `concat(other)` | `Vector[W]`, the elements then `other`'s, `W` a supertype of both element types | O(n) |
@@ -384,6 +384,8 @@ array of the type the call asks for.
 | `permutations()` | `Iterator[Vector[T]]`: each distinct order of all the elements once; the empty sequence gives `[]` once | | O(n) a step after an O(n) set-up |
 | `search(x)`, `search(x, from, until)` (`T: Ord`) | `SearchResult`: `Found(i)` or `InsertionPoint(i)`, see [sorting](#sorting) | | O(log n) comparisons |
 | `searchBy(key, wanted)` | `SearchResult`, the sequence in ascending order of `key` | | O(log n) calls of `key` |
+| `traverse(f)` (`f: (T) -> G[B]`, `G` an [applicative](/spec/generics/#functor-applicative-monad-traverse): `Option`, `Result`, `Either`, …), on a List, Vector, ArraySeq or Queue | | `G` of its own kind: `Some`, `Ok` or `Right` of every result, or the first `None`, `Err` or `Left`, `f` not called after it | O(n) |
+| `sequence()`, on a List, Vector, ArraySeq or Queue of applicatives' values | | as `traverse(x -> x)`: a `Vector[Option[T]]` becomes an `Option[Vector[T]]` | O(n) |
 
 On a `Seq[Seq[T]]`, `transpose` answers the `Vector[Vector[T]]` of the columns: the first elements of
 the rows, then the seconds, and so on. There are no columns for no rows, and rows that are not all as

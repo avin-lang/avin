@@ -121,7 +121,8 @@ so a whole program can use `?`: an `Err` reaching the end of `main` is written t
 
 `?` returns from the function it is written in; inside a lambda, from the lambda. That function's
 result type must be declared, or for a lambda known where it is written, as in
-`val f: (string) -> Option[int] = s -> Some(parse(s)? + 1)`. For a lambda, known in shape is
+`val f: (string) -> Option[int] = s -> Some(parse(s)? + 1)`, or by a type written on its body, as in
+`lines.map(s -> (Some(parse(s)? + 1): Option[int]))`. For a lambda, known in shape is
 enough: where the function expected yields an `Option`, or a `Result` whose error type is known,
 and the value's type is still to be inferred, as in a generic
 `transaction[T](f: (Tx) -> Result[T, DbError]) -> Result[T, DbError]`, `?` checks against that
@@ -283,7 +284,11 @@ A default or an alternative is passed by name, so it is evaluated only when it i
 that takes in a value which may be wider than the one held takes it as a type with `T` (or `E`) as
 its [lower bound](/spec/generics/#lower-bounds), and the result widens to it: on an `Option[Cat]`,
 `getOrElse(dog)` is an `Animal`, `orElse(Some(dog))` an `Option[Animal]`, and `contains(animal)`
-compares the cat with an `Animal`. On an `Option[int]` the bound admits only `int`.
+compares the cat with an `Animal`. On an `Option[int]` the bound admits only `int`. A type that
+shares nothing with the one held is an error rather than an `Any`: `r.flatMap(f)` on a
+`Result[int, NumberError]`, with an `f` whose errors are strings, is refused. To keep either error,
+declare the union, `val q: Result[int, string | NumberError] = r.flatMap(f)`, or make the two agree
+first with `mapErr`.
 
 `None` with nothing to settle its type is an `Option[Nothing]`, and `Ok(1)` a `Result[int,
 Nothing]` (see [inference](/spec/generics/#inference)). No value has type `Nothing`, so either is an

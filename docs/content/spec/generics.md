@@ -328,9 +328,12 @@ impl[A] Chain[A]
 - **Inference starts from the bound**: the type argument is the join of the lower bound and the
   arguments a value is read from, so `cats.prepended(dog)` is a `Chain[Animal]`, `cats.prepended(cat)`
   stays a `Chain[Cat]`, and a literal takes the bound's type (`longs.prepended(3)` is a
-  `Chain[long]`). Where the bound and the arguments are references with no nearer common type, the
-  join is `Any`, the top: `cats.prepended("hello")` is a `Chain[Any]`. Two value types still have no
-  join. A delayed (by-name) argument widens it as any other argument does, so on a map of cats
+  `Chain[long]`). Where the bound and the arguments have no common type but `Any`, there is no join
+  and the call is an error: `cats.prepended("hello")` is refused, as an `if` with those two branches
+  is. `Any`, or a union, is what the type argument is only where it is asked for: written
+  (`cats.prepended[Cat | string]("hello")`), decided by the expected type
+  (`val any: Chain[Any] = cats.prepended("hello")`), or the type of an argument given. A delayed
+  (by-name) argument widens it as any other argument does, so on a map of cats
   `getOrElse(key, dog)` is an `Animal`. A written type argument is held to the bound. The expected
   type decides a type argument only where it admits the bound; otherwise the argument is inferred as
   if nothing were expected and the result then passed as any value is, so `m.getOrElse(k, "none")`
@@ -1347,6 +1350,7 @@ trait Foldable[+A]
 trait Applicative[A]: Functor[A]
   static pure[X](value: X) -> Self[X]
   map2[B, C](other: Self[B], f: (A, B) -> C) -> Self[C]
+  map2Lazy[B, C](other: -> Self[B], f: (A, B) -> C) -> Self[C] = map2(other, f)
 
 trait Monad[A]: Applicative[A]
   flatMap[B](f: (A) -> Self[B]) -> Self[B]
@@ -1410,10 +1414,12 @@ a constructor trait:
 - **A sequence's `map2` and `flatMap` pair every element with every element**, as a two-generator
   `for` does; `zip` still pairs them by position, and is no trait's.
 - **`traverse` and `sequence` answer the first `None`, `Err` or `Left`** where there is one, and
-  otherwise the applicative of all the results. A sequence's `traverse` gathers through `map2`, so
-  `f` is applied to every element, in order, and the first failure decides the result; it is the
-  result that stops at the first failure, never the evaluation. `flatten` keeps the values that are
-  present and drops the rest:
+  otherwise the applicative of all the results. `f` is applied to the elements in order and to none
+  after the first failure. A sequence's `traverse` gathers through `map2Lazy`, which is `map2` with
+  its second value delayed: `Option`, `Result` and `Either` leave that value alone where the first
+  has failed, and an applicative that overrides nothing has it evaluated always, so one that gathers
+  every error is given every element. `flatten` keeps the values that are present and drops the
+  rest:
 
 ```text run
 data Line(name: string, size: int)
