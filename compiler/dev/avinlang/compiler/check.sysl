@@ -11,6 +11,9 @@ struct SourceUnit
     src: Source
     file: SourceFile
     report: Report
+    /** Whether the file is the standard library's or a dependency's, which the program cannot add a
+     * conformance to. */
+    foreign: bool = false
 
 /** How a message numbers the lines it names. Lines `line` to `line + count - 1` of the file named
  * `file` are what a reader typed, numbered from 1, as a REPL's input is: a message naming one of
@@ -963,6 +966,9 @@ struct Checker
     /** The bounds reported missing on a type parameter, by `"<definition> <owner> <index> <trait>"`, so
      * a definition hears of each missing bound once, at its first use. */
     bound_reported: Map[string, bool] = map()
+    /** The lambdas passed to the `map` of a value that also has `traverse`, by `span_key`: one using
+     * `?` is told of `traverse`. */
+    mapping_lambdas: Map[string, bool] = map()
     /** Each function's checked contract, by symbol, for the functions that have one. */
     contracts: Map[usize, TContract] = map()
     /** What contract expression is being checked: `ContractNone`, a `require` clause, an `ensure`
@@ -17895,7 +17901,7 @@ private check_body(c: *Checker, id: usize, body: &Expr, hint: Option[&Type])
     val typed = check_expr(c, body, if symbol.result is Some(_) then symbol.result else hint)
     symbol.result match
         Some(declared) ->
-            if !fits(c,typed.ty, declared) && !(*declared is Unit)
+            if !holds_error(zonk(c, typed.ty)) && !fits(c,typed.ty, declared) && !(*declared is Unit)
                 c.note(symbol.unit, yield_site(body), s"${described(c, symbol)} yields ${apart_not(c, typed.ty, declared)}${sendable_hint(c, declared, typed.ty)}")
             // A body of a function that yields unit drops its value, as a statement does: a lambda
             // passed where a `(T) -> unit` is wanted, most of all.
@@ -19053,9 +19059,12 @@ private boxes_to(c: *Checker, t: &Type, want: &Type) -> bool
 
 private check_form(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -> &TExpr
     if completing_expr(c, e) then return TExpr(e.span, ErrorType, UnitConst)
+    val reported = c.reported_count
     val t = check_kind(c, e, expected, used)
     if c.index is Some(_) then index_expr(c, e, t)
-    if !used && !yields_a_part(e) then report_discarded(c, e, t)
+    // A statement with an error of its own is reported for that alone: mending it often changes what
+    // the statement yields.
+    if !used && !yields_a_part(e) && c.reported_count == reported then report_discarded(c, e, t)
     t
 
 /** The part of `e` that gives its value: the last item of a block that yields one, or `e` itself. */
@@ -27035,7 +27044,7 @@ private propagate_expr(c: *Checker, e: &Expr, value: &Expr) -> &TExpr
     val declared = symbol.result match
         Some(r) -> zonk(c, r)
         None ->
-            if symbol.lambda then c.note(unit, e.span, "this lambda uses `?`, so its result type must be known where it is written, as in `val f: (string) -> Option[int] = body`")
+            if symbol.lambda then c.note(unit, e.span, lambda_question_hint(c, symbol, ty, is_option))
             else c.note(unit, e.span, s"`${symbol.name}` uses `?`, so it needs a declared result type")
             return TExpr(e.span, ErrorType, UnitConst)
     if *declared is ErrorType then return TExpr(e.span, ErrorType, UnitConst)
@@ -27044,7 +27053,9 @@ private propagate_expr(c: *Checker, e: &Expr, value: &Expr) -> &TExpr
     *declared match
         Data(id, _, xs) if id == d -> failure = xs
         _ ->
-            c.note(unit, e.span, s"`?` on ${type_name(ty)} returns ${if is_option then "`None`" else "the `Err`"} from ${described(c, symbol)}, which yields ${type_name(declared)}, not $wanted")
+            val passes = if is_option then "`None`" else "the `Err`"
+            if at_prompt(c) then c.note(unit, e.span, s"`?` on ${type_name(ty)} returns $passes from the function it is written in, and at the prompt it is in none; take the value apart with `match` or `getOrElse`, or write the `?` in a function")
+            else c.note(unit, e.span, s"`?` on ${type_name(ty)} returns $passes from ${described(c, symbol)}, which yields ${type_name(declared)}, not $wanted")
             return TExpr(e.span, ErrorType, UnitConst)
     // The value's own local and the failure's are hidden from the program's names.
     val held = c.body.locals.len()
@@ -27072,6 +27083,51 @@ private propagate_expr(c: *Checker, e: &Expr, value: &Expr) -> &TExpr
     arms.push(TArm(TPattern(e.span, ty, PVariant(variant_index(c, d, "Ok"), success, None)), None, TExpr(e.span, args[0], Local(held))))
     arms.push(TArm(TPattern(e.span, ty, PVariant(variant_index(c, d, "Err"), failed, None)), None, TExpr(e.span, Nothing, Return(Some(err)))))
     TExpr(e.span, args[0], Match(s, arms))
+
+/** Whether the code being checked is what a REPL's reader typed at the prompt, outside every function:
+ * it is written into the session's `main`, which the reader never sees. */
+private at_prompt(c: *Checker) -> bool
+    if c.lines_shown.file == "" then return false
+    c.scope.get(qualified(c.root_module, "main")) match
+        Some(ids) -> ids.len() > 0 && ids[0] == c.current
+        None -> false
+
+/** What is said of a `?` on a `ty` in the lambda `symbol`, whose result type nothing gives: the type to
+ * declare it by, made of the lambda's own parameters and of `ty`, and `traverse` where the lambda is
+ * passed to a `map`. */
+private lambda_question_hint(c: *Checker, symbol: FunctionSymbol, ty: &Type, is_option: bool) -> string
+    var params: Buf[&Type] = buf()
+    var known = !has_unknowns(ty) && !holds_error(ty)
+    for p in symbol.params
+        val t = zonk(c, p)
+        if has_unknowns(t) || holds_error(t) then known = false
+        params.push(t)
+    val shape: &Type = Function(params, ty, false)
+    val example = if known then type_name(shape) elif is_option then "(string) -> Option[int]" else "(string) -> Result[int, string]"
+    val success = if is_option then "a `Some`" else "an `Ok`"
+    val text = s"this lambda uses `?`, so its result type must be known where it is written, as in `val f: $example = …`, whose body yields $success"
+    if c.mapping_lambdas.get(span_key(symbol.unit, symbol.decl.span)) is None then return text
+    val kind = if is_option then "`Option`" else "`Result`"
+    s"$text; to stop at the first ${if is_option then "`None`" else "`Err`"}, use `traverse` in place of `map`: its function yields the $kind itself, with no `?`"
+
+/** Whether a program declares the type `t` itself, and so can write an impl of a library trait for it. */
+private programs_own(c: *Checker, t: &Type) -> bool = *t match
+    Data(id, _, _) -> !c.units[c.data[id].unit].foreign
+    Class(id, _, _) -> !c.units[c.classes[id].unit].foreign
+    Opaque(id, _, _, _) -> !c.units[c.aliases[id].unit].foreign
+    _ -> false
+
+/** How to pass an error of `error` on from a function whose errors are `passed`, which has no
+ * conversion from it: a conformance to `From` (`implement`, as the caller words it) where the program
+ * declares `passed`, a bound where `passed` is a type parameter, and otherwise a union of the two. */
+private conversion_advice(c: *Checker, error: &Type, passed: &Type, implement: string) -> string
+    if programs_own(c, passed) then return s"$implement, or convert the error first with `mapErr`"
+    if *passed is TypeVar(_, _, _) then return s"bound `${type_name(passed)}` by it, or convert the error first with `mapErr`"
+    if !union_member_type(passed) || !union_member_type(error) then return "convert the error first with `mapErr`"
+    var both: Buf[&Type] = buf()
+    both.push(passed)
+    both.push(error)
+    s"declare the errors as `${type_name(union_of(both))}`, or convert the error first with `mapErr`"
 
 // The error `read` that `?` passes on, as an error of `passed`, the type the enclosing function
 // yields errors of. One that converts to `passed` is passed on as it is, injected into a union.
@@ -27105,7 +27161,7 @@ private passed_error(c: *Checker, e: &Expr, value: &Expr, read: &TExpr, passed: 
         if missing.len() > 0
             val what = if missing.len() == 1 then s"its member ${missing[0]} has" else s"its members ${spoken_list(missing)} have"
             val them = if missing.len() == 1 then "it" else "each"
-            c.note(unit, e.span, s"`?` cannot pass on an error of `${type_name(error)}` from ${described(c, symbol)}, whose errors are `${type_name(passed)}`: $what no conversion to it; implement `From` for $them, or convert the error first with `mapErr`")
+            c.note(unit, e.span, s"`?` cannot pass on an error of `${type_name(error)}` from ${described(c, symbol)}, whose errors are `${type_name(passed)}`: $what no conversion to it; ${conversion_advice(c, error, passed, s"implement `From` for $them")}")
             return failed
         // A `match` on the error takes each member apart and converts it.
         var arms: Buf[TArm] = buf()
@@ -27171,7 +27227,7 @@ private converted_error(c: *Checker, e: &Expr, value: &Expr, read: &TExpr, passe
         Some(s) -> s
         None ->
             if candidates.len() == 0
-                c.note(unit, e.span, s"`?` passes on an error of ${type_name(error)}, but ${described(c, symbol)} yields errors of ${type_name(passed)}, which does not implement From[${type_name(error)}]; implement it, or convert the error first with `mapErr`")
+                c.note(unit, e.span, s"`?` passes on an error of ${type_name(error)}, but ${described(c, symbol)} yields errors of ${type_name(passed)}, which does not implement From[${type_name(error)}]; ${conversion_advice(c, error, passed, "implement it")}")
                 return failed
             var best: Buf[&Type] = buf()
             for x in candidates
@@ -30786,6 +30842,26 @@ private cannot_infer_message(c: *Checker, unit: usize, at: Span, name_span: Span
             if written.starts_with("(") && written.ends_with(")") && !written.contains("\n") then arguments = written
     val them = if unsettled.len() > 1 then "the types" else "the type"
     s"cannot infer $named for $subject; write $them, as in `$callee[$spelled]$arguments`"
+// Adds to the first error a call of `callee`, the `fold` of an `Option`, a `Result` or an `Either`,
+// reported for its arguments, from position `from` of the unit's report, a note saying what that
+// `fold` takes, where the call has the shape of the others': `Option.fold` takes a value and a
+// function, and the other two take two functions. `first` is the first argument as checked.
+private hint_fold_shape(c: *Checker, unit: usize, callee: string, args: Buf[Argument], first: &TExpr, from: usize)
+    var given = zonk(c, first.ty)
+    if *given is ByName(inner) then given = zonk(c, inner)
+    val function = takes_parameter_type(args[0].value) || *given is Function(_, _, _)
+    var note = ""
+    if callee == "Option.fold" && function
+        note = "`Option.fold` takes the value for a `None`, then a function of the value held, as in `o.fold(0, n -> n + 1)`; `Result.fold` and `Either.fold` take two functions"
+    elif (callee == "Result.fold" || callee == "Either.fold") && !function && !(*given is ErrorType)
+        val side = if callee == "Result.fold" then "error" else "`Left`'s value"
+        note = s"`$callee` takes two functions, the first of the $side, as in `r.fold(e -> 0, n -> n + 1)`; `Option.fold` takes a value and a function"
+    if note == "" then return
+    val d = c.units[unit].report.at(from)
+    if d.note != "" || !(within(d.span, args[0].value.span) || d.message.starts_with("expected (")) then return
+    c.units[unit].report.items[from] = d.with_note(note)
+
+private within(inner: Span, outer: Span) -> bool = outer.start <= inner.start && inner.end <= outer.end
 
 // Checks a call against a signature: binds its arguments to the parameters, solves the type
 // arguments, and checks each argument against its parameter's type. `checked` holds, for an
@@ -30887,7 +30963,12 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
                 if i < s.names.len() && !is_contextual_argument(args[j])
                     place = argument_place(callee, s.names[i], args[j].name is Some(_), j + 1)
         places.push(place)
+    if name == "map" && args.len() == 1 && s.receiver is Some(r)
+        if argument_value(args[0]).kind is Lambda(_, _) && methods_of(c, r.ty, "traverse").len() > 0
+            c.mapping_lambdas.put(span_key(unit, argument_value(args[0]).span), true)
+    val before_arguments = c.units[unit].report.len()
     var typed = check_arguments_after(c, passed_args, targets, checked, &open, &later_declared, &later_wanted, places)
+    if name == "fold" && typed.len() == 2 && c.units[unit].report.len() > before_arguments then hint_fold_shape(c, unit, callee, passed_args, typed[0], before_arguments)
     c.sendable_args = outer_sendable
     val sent_matches = sendable_match_args(c, type_params, known.len(), type_args, sendable_args, targets, typed)
     // A type argument the arguments settled settles those its bounds name: `[S: Source[A], A]`

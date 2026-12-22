@@ -102,7 +102,9 @@ function yielding errors of `F`:
   `F` has none, a conformance `From[X]` with `E` an `X` serves, if exactly one is more specific
   than every other: an error of a subclass converts through its superclass's.
 - **No conformance is an error** naming the one missing, `From[E]`; several equally specific are an
-  error naming them.
+  error naming them. An impl belongs in the module of its type, so one can be written only where the
+  program declares `F`. For an `F` of the library or a built-in type, such as `string`, the ways on
+  are the union `F | E` below and converting the error first, `r.mapErr(e -> …)?`.
 - **A union of errors needs no wrapper type.** "`E` is an `F`" includes `E` being a member of a
   union `F`, or a union whose members are all members of `F`; where `F` is a union, the one member
   implementing `From[E]` converts it; where `E` is a union and `F` is not, each member converts on
@@ -125,7 +127,10 @@ and the value's type is still to be inferred, as in a generic
 `transaction[T](f: (Tx) -> Result[T, DbError]) -> Result[T, DbError]`, `?` checks against that
 shape and the body decides the value's type, so `db.transaction(tx -> Ok(tx.execute(sql)? + 1))`
 takes `T = int`. `return` in such a lambda checks against the same shape. A `Result` whose error
-type is itself still unknown, and a result of any other shape, are not enough. A delayed argument
+type is itself still unknown, and a result of any other shape, are not enough. So
+`prices.map(p -> p.toIntResult()?)` is an error, since `map` takes a function of any result: to stop
+at the first failure, `prices.traverse(p -> p.toIntResult())` maps with a function yielding the
+`Result` itself and gives one `Result` of all the values. A delayed argument
 and a class body cannot be left by `?`, as they cannot by `return`.
 
 ## A Result is not dropped

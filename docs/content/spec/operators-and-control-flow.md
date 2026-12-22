@@ -77,7 +77,9 @@ impl Add for Point
 An operator is the longest run of the characters `+ - * / % < > = ! & | ^ ~ : ? #`, so a prefix
 operator written directly after another operator needs a space: `a = -1`, `x * -y`. A run stops
 before `//`, which begins a comment. The range operators `..` and `..<` are spelled with dots, which
-are not operator characters.
+are not operator characters. `?:` written against the operand before it and followed by a space is a
+`?` and the `:` of a type, `(x?: int)`; a method named `?:` is called with a space on both sides,
+`a ?: b`, or on neither.
 
 The logical and remainder operators are words, and keywords: `and`, `or`, `not`, `rem`, `mod` and
 `div` name no function, parameter or local. `rem` is the remainder of the quotient cut toward zero,

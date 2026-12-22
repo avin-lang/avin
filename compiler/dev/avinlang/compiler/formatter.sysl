@@ -735,6 +735,8 @@ private fmt_starts_head(f: Fmt, k: usize) -> bool
 
 private fmt_space(f: Fmt, k: usize) -> bool
     val space = fmt_wanted_space(f, k).unwrap_or(f.toks[k].spaced)
+    // `x?: T`: the `:` of a type is read apart from the `?` it is written against.
+    if f.toks[k - 1].text == "?" && f.toks[k].text == ":" then return false
     space || fmt_would_join(f.toks[k - 1].text, f.toks[k].text)
 
 // The space the style asks for between tokens `k - 1` and `k`, or None where it keeps the source's.
@@ -954,8 +956,9 @@ private fmt_pack(f: Fmt, o: usize, c: usize, indent: usize, out: *Buf[string])
 
 /** Tokens `a` to `b`, one line or several, at `indent`. `value_from` is where a binding's value
  * starts when the tokens are a whole `val`, `var` or `return` line that may go on in continuation
- * lines, and 0 otherwise; inside brackets (`nested`) a line may be broken before any operator. */
-private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, value_from: usize, out: *Buf[string])
+ * lines, and 0 otherwise; inside brackets (`nested`) a line may be broken before any operator. `lead`
+ * is the columns the first line has before the tokens, which the caller writes. */
+private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, value_from: usize, out: *Buf[string], lead: usize = 0)
     var forced: Option[usize] = None
     var longest: Option[usize] = None
     var widest = 0usize
@@ -969,7 +972,7 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
                 // A list is broken only where the line up to it fits: breaking one whose opening
                 // bracket is past the limit would leave the long line long and the list split.
                 val inside = fmt_width(fmt_flat(f, k + 1, c))
-                val fits = indent + fmt_width(fmt_flat(f, a, k + 1)) <= f.width
+                val fits = indent + lead + fmt_width(fmt_flat(f, a, k + 1)) <= f.width
                 if fits && (longest is None || inside > widest)
                     longest = Some(k)
                     widest = inside
@@ -977,15 +980,18 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
         else
             k += 1
     val text = fmt_flat_joined(f, a, b)
-    if forced is None && indent + fmt_width(text) <= f.width
+    if forced is None && indent + lead + fmt_width(text) <= f.width
         out.push(fmt_spaces(indent) + text)
         return
+    // Inside brackets the `elif`s and the `else` of a one-line `if` may each have a line, so one too
+    // wide takes them before any of its parts is broken, however the source wrote it.
+    if nested && indent + lead + fmt_width(text) > f.width && fmt_render_nested_branches(f, a, b, indent, out) then return
     // Where the tokens may go on in continuation lines, they break before their loosest operators
     // first, so an argument list is split only where one operand alone is still too long. A list
     // the source broke counts for nothing here when the tokens would not fit on one line anyway:
     // breaking at the operators is what a first run did with them on one line, so a second run
     // gives the same.
-    val too_wide = indent + fmt_width(text) > f.width
+    val too_wide = indent + lead + fmt_width(text) > f.width
     if (forced is None || too_wide) && fmt_break_operators(f, a, b, indent, nested, value_from, out) then return
     val group = if forced is Some(g) then Some(g) else longest
     if group is Some(o)
@@ -995,7 +1001,7 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
         // Brackets of short, simple items are filled. Parentheses only where their items cannot
         // share the line: a call the source wrote one argument per line that would fit on one
         // keeps its lines, as any call's do.
-        val overflows = indent + fmt_width(text) > f.width
+        val overflows = indent + lead + fmt_width(text) > f.width
         if fmt_packable(f, o, c) && (f.toks[o].text != "(" || overflows)
             fmt_pack(f, o, c, indent + step, out)
             fmt_render(f, c, b, indent, nested, 0, out)
@@ -1025,6 +1031,32 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
     // Nothing may be broken: the line stays long.
     out.push(fmt_spaces(indent) + text)
 end fmt_render
+
+/** The item `a` to `b` of a bracketed list with each branch of its one-line `if` on a line of its own:
+ * an item that is an `if`, a named argument's value or a lambda's body that is one, or an `else` that
+ * holds the next. The `elif`s and the `else` stand under an `if` that begins the item, and two columns
+ * in from one that does not. False, writing nothing, where the item has no such `if` or it has one
+ * branch. */
+private fmt_render_nested_branches(f: Fmt, a: usize, b: usize, indent: usize, out: *Buf[string]) -> bool
+    var start = b
+    var depth = 0usize
+    for i in a..<b
+        val t = f.toks[i].text
+        if is_opener(t) then depth += 1
+        elif is_closer(t) && depth > 0 then depth -= 1
+        elif depth == 0 && t == "if"
+            val before = if i > a then f.toks[i - 1].text else ""
+            if i == a || before == "->" || before == "=" || i == a + 1 && before == "else" then start = i
+            break
+    if start == b then return false
+    val branches = fmt_one_line_branches(f, start, b)
+    if branches.len() < 2 then return false
+    val under = if start == a || f.toks[a].text == "else" then indent else indent + FormatCallIndent
+    for i in 0..<branches.len()
+        val br = branches[i]
+        // Only the last branch may go on before an operator (see `fmt_break_operators`).
+        fmt_render(f, if i == 0 then a else br.head, br.body_end, if i == 0 then indent else under, i + 1 == branches.len(), 0, out)
+    true
 
 /** Whether the brackets `o` to `c` hold one short item: no comma and no brackets inside them, and no
  * wider than `FormatPackedItem`. Such brackets are never broken, however the source wrote them: the
@@ -1345,7 +1377,10 @@ private fmt_render_body_below(f: Fmt, l: usize, clause: bool, out: *Buf[string])
     val b = ln.end
     val indent = ln.indent
     if indent + fmt_width(fmt_flat(f, a, b)) <= f.width then return false
-    if indent + fmt_width(fmt_flat(f, a, s)) > f.width || fmt_has_broken_list(f, a, s) then return false
+    // An arm's pattern is one line wherever it fits one (see `fmt_render_arm`), a list in it joined.
+    val arm = fmt_in_match_block(f, l)
+    val head = if arm then fmt_flat_joined(f, a, s) else fmt_flat(f, a, s)
+    if indent + fmt_width(head) > f.width || !arm && fmt_has_broken_list(f, a, s) then return false
     val value_from = fmt_value_start(f, l)
     if value_from > 0
         var broken: Buf[string] = buf()
@@ -1355,11 +1390,32 @@ private fmt_render_body_below(f: Fmt, l: usize, clause: bool, out: *Buf[string])
             return true
     val fits = indent + FormatIndent + fmt_width(fmt_flat_joined(f, s, b)) <= f.width
     if !fits && (value_from > 0 || fmt_one_line_branches(f, s, b).len() == 0) then return false
-    out.push(fmt_spaces(indent) + fmt_flat(f, a, s))
+    out.push(fmt_spaces(indent) + head)
     // A body that fits its own line takes it whole, though the source broke a list in it: a list
     // broken only for want of room on the line it shared is joined again.
     if fits then out.push(fmt_spaces(indent + FormatIndent) + fmt_flat_joined(f, s, b))
     else fmt_render_statement(f, s, b, indent + FormatIndent, out)
+    true
+
+/** The head line `l`, an arm of a `match` block too wide for its line, with its pattern whole: its body
+ * broken where it starts, after the `->`, or on the lines under it where it has nothing there to
+ * break. A list the source broke in the pattern is joined, since the pattern and `->` fit a line.
+ * False, writing nothing, for any other line, and where the pattern alone is too wide. */
+private fmt_render_arm(f: Fmt, l: usize, out: *Buf[string]) -> bool
+    if !fmt_in_match_block(f, l) then return false
+    val ln = f.lines[l]
+    val s = fmt_body_start(f, l, false)
+    if s == 0 || ln.indent + fmt_width(fmt_flat_joined(f, ln.first, ln.end)) <= f.width then return false
+    val head = fmt_flat_joined(f, ln.first, s)
+    if ln.indent + fmt_width(head) > f.width then return false
+    var laid: Buf[string] = buf()
+    fmt_render(f, s, ln.end, ln.indent, false, 0, &laid, fmt_width(head) + 1)
+    if laid.len() == 1
+        out.push(fmt_spaces(ln.indent) + head)
+        fmt_render_statement(f, s, ln.end, ln.indent + FormatIndent, out)
+        return true
+    for i in 0..<laid.len()
+        out.push(if i == 0 then fmt_spaces(ln.indent) + head + " " + laid[0][ln.indent..] else laid[i])
     true
 
 // Where the value of a `val`, `var` or `return` line starts, when the line may go on in
@@ -1627,7 +1683,7 @@ private fmt_layout(doc: Source, program: Source, reflow: bool, width: usize) -> 
                 fmt_render_test(f, ln.first, test, ln.end, ln.indent, &rendered)
             elif fmt_block_form_line(f, l)
                 fmt_render_statement(f, ln.first, ln.end, ln.indent, &rendered)
-            elif !fmt_render_body_below(f, l, clause, &rendered)
+            elif !fmt_render_body_below(f, l, clause, &rendered) && !fmt_render_arm(f, l, &rendered)
                 if ln.next_level > ln.level
                     fmt_render(f, ln.first, ln.end, ln.indent, false, 0, &rendered)
                 else fmt_render_expression(f, ln.first, ln.end, ln.indent, fmt_value_start(f, l), &rendered)
