@@ -484,8 +484,9 @@ a decision changes, this page and the chapter change together.
   argument, makes a vector of the arguments, and gives every type record its rendering entry**, since
   any value may reach `Any`'s rendering; a string or an object is passed as it is. A program that
   wants none of that writes to `StandardOutput` through a `Display` bound.
-- A built-in type conforms to a trait through an impl and implements every method of the trait,
-  since a trait's default bodies are shared by objects and a built-in value is not one.
+- A built-in type conforms to a trait through an impl. Each such impl takes its own copy of every
+  default body of the trait it does not implement (see the Proposed entry on default bodies for
+  built-in impls, which replaced the rule that a built-in implements every method).
 - A variant's fields take defaults, each a function of the fields before it, as a constructor's
   parameters do.
 - Avin has Sysl's full string interpolation and formatting.
@@ -19478,6 +19479,44 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   leak); wait in `main`'s start for the thread to have opened it (a handshake on every runner-started
   program, for nothing the thread needs to do itself); a test hook compiled only into test builds
   (there is no separate runtime build for tests).
+- Proposed (branch `builtin-trait-defaults`): **a trait's default bodies reach built-in types, and
+  `Ord` gives `max`, `min` and `clamp`.** Each impl of a trait for a built-in type (`string`, every
+  integer width, `real`, `char`, `bool`, `byte`, `unit`, a tuple) takes its own copy of every default
+  body it does not implement, compiled for that type with `self` the value, as a static member's
+  default is compiled once per type; a call on the value, a parameter bounded by the trait and the
+  value seen as the trait all run that copy. An impl leaving out an abstract method is told
+  "`int` does not implement X's `m`; it has no default body, so the impl implements it". `Ord`
+  declares `max(other: Self) -> Self`, `min(other: Self) -> Self` and `clamp(low: Self, high: Self)
+  -> Self` with default bodies, so `a max b` works on strings, tuples, derived data, classes and a
+  `[T: Ord]` parameter; `max` and `min` answer the value itself where the two are equal. The integer
+  widths, `byte` and `char` implement `max` and `min` in their `Ord` impls (their machine
+  comparisons), and `real` with the NaN-aware runtime functions, so nothing is ambiguous or
+  duplicated. **`clamp` with `high` ordering before `low` traps**, "clamp: the upper bound orders
+  before the lower", as the free `clamp` does. A sequence keeps its parameterless `max` and `min`
+  beside `Ord`'s, a read of `xs.max` naming it. Since `Ord` now reads `Self` out, a subclass of a
+  class implementing it meets an `Ord` bound as that class (`max(tagged1, tagged2)` answers the
+  superclass), as with `Add`. **A bare call inside a type's code that no method of the name can take, by the
+  number of arguments written, and a function of the name can, calls the function**: inside an
+  `Ord` type, `max(a, b)` is still the free function. WHY: the tour book's Chapter 7 needs
+  `describe()` on a string and `a max b` on any ordered type; "a built-in takes no default bodies"
+  made every impl restate each default, and the integer widths' `max` was the only one. Without the
+  call rule, giving `Ord` a `max` would have hidden the free `max(a, b)` in every ordered type.
+  ALTERNATIVES: keep the rule and add `max`/`min` as free functions only (no infix `a max b`);
+  `clamp` with crossed bounds answering `low` or `high` silently (hides a caller's mistake); make
+  the free functions reachable only qualified inside an ordered type (every existing body breaks).
+- Proposed (branch `builtin-trait-defaults`): **bound diagnostics name the real provider and come
+  once, and an unbounded type parameter's universal operations are listed.** A member missing from a
+  type parameter names up to three traits that declare it (`` `compare` is a method of `Ord`, which
+  a type parameter has where it is bounded by it ``), and points at `Integer` only for a method no
+  trait declares and every integer width has. Each definition is told of a missing operator or
+  member on a type parameter once, at its first use: `a <= b <= c` on an unbounded `T` is one error.
+  An unbounded `T` has, without a bound, `==` and `!=`, `equals` and `hash()` (so it meets `Eq` and
+  `Hash` bounds, as a set's element or a map's key), `print` and `println`, conversion to `Any`,
+  and `is` and type patterns; not interpolation, `toString()` or `%?` (it is not `Display` or
+  `Debug` without the bound), and not `===`, which needs a class type ([generics](/spec/generics/)
+  § Bounds). WHY: the old hint sent a reader with `Ord & Display` to `Integer`, and a chain of
+  comparisons gave the same error twice. ALTERNATIVES: report at every use (noise); make every type
+  `Display` (shows values a type chose not to show).
 
 ## Open
 
