@@ -43,7 +43,7 @@ const ReplShow: string = "avinReplShow"
 /** The name `:type` binds the expression it is asked about to. */
 const ReplTypeName: string = "avinReplType"
 
-const ReplHelp: string = "Enter a declaration, an import, a statement or an expression. An expression's value is shown with its type, as `res0: int = 42`, and a `val` or `var` by its own name.\nAn input that opens a block (`if`, `for`, a function's body, a type's declaration) goes on over the lines after it until an empty line.\nA function or a `val` that uses no local of the session's code can be called or read by the classes and functions entered after it.\nAt a terminal, Tab completes a name, and the arrow keys move through an input's lines and the inputs entered before.\n:type <expression>   show an expression's type without running it\n:imports             list the session's imports\n:load <file>         enter a file's imports and declarations, one at a time\n:reset               forget every input\n:help                show this\n:quit                end the session (so does Ctrl-D on an empty line)"
+const ReplHelp: string = "Enter a declaration, an import, a statement or an expression. An expression's value is shown with its type, as `res0: int = 42`, and a `val` or `var` by its own name.\nAn input that opens a block (`if`, `for`, a function's body, a value's body indented under `val q =`, a type's declaration) goes on over the lines after it until an empty line.\nA function or a `val` that uses no local of the session's code can be called or read by the classes and functions entered after it.\nAt a terminal, Tab completes a name, and the arrow keys move through an input's lines and the inputs entered before.\n:type <expression>   show an expression's type without running it\n:imports             list the session's imports\n:load <file>         enter a file's imports and declarations, one at a time\n:reset               forget every input\n:help                show this\n:quit                end the session (so does Ctrl-D on an empty line)"
 
 /** The name of the module the session's modules are under: `avinrepl.c3` is the third. */
 const ReplModule: string = "avinrepl"
@@ -220,11 +220,36 @@ repl_session(tc: Toolchain, dir: string) -> Result[ReplSession, string]
     val entry = build_cache(tc.builds, root)
     make_dir_all(entry).map_err(e -> s"avin: $entry: ${e.to_string()}")?
     val scratch = make_temp_dir("avin-repl").map_err(e -> s"avin: ${e.to_string()}")?
+    // The program's own files are checked once, as the session starts: one that does not check would
+    // fail every input with the same errors, so it fails the start, and they are said once.
+    if base.len() > 0
+        var trial = ReplSession(tc, scratch + "/repl.avin", scratch, base, package, sysl, c, buf(), buf(), 1, 0, buf(), false, resources, 0, None)
+        val errors = program_errors(&trial)
+        if errors != ""
+            _ = remove_dir_all(scratch)
+            return Err(errors.trim_end() + "\n" + taken_as_program(dir))
     val slot = take_slot(entry + "/" + ReplSlot)
     val home = slot match
         Some(s) -> s.dir
         None -> scratch
     Ok(ReplSession(tc, home + "/repl.avin", scratch, base, package, sysl, c, buf(), buf(), 1, 0, buf(), false, resources, 0, slot))
+
+/** The errors of the files of the program session `s` was started in, the session's own files left
+ * out, as `avin check` renders them; "" where they check. */
+private program_errors(s: *ReplSession) -> string
+    val program = repl_program(s, s.imports, s.cells, None, buf(), false, 0, FocusImports, 0)
+    val loaded = load_units(s.tc.library_dir(), repl_files(s, program), false, src -> src) match
+        Ok(l) -> l
+        Err(message) -> return s"avin: $message\n"
+    var out = str_builder()
+    if loaded.broken
+        for u in loaded.units
+            if u.report.has_errors() && !session_file(s, u.src.name) then out.push(u.report.render(u.src))
+        return out.finish()
+    val checked = check_program(loaded.units, loaded.root_module, false, true)
+    for u in checked.units
+        if u.report.has_errors() && !session_file(s, u.src.name) then out.push(u.report.render(u.src))
+    out.finish()
 
 /** Why a session started in `dir` read a program there, and how to start one of its own, said after
  * that program's errors: `dir` is in a package, or holds source files, which may be in directories
@@ -459,7 +484,11 @@ wants_more_at(lines: Buf[string], block: *bool) -> bool
     if *block then return last.trim() != ""
     val text = repl_joined(lines)
     if text.trim() == "" then return false
+    if mistake_in_words(text) then return false
     if open_brackets(text) > 0 then return true
+    if indented_under_opener(lines)
+        *block = true
+        return true
     if continues_line(text.trim_end()) then return true
     if n == 1 && declares_type(text.trim())
         *block = true
@@ -479,6 +508,36 @@ input_wants_more(lines: Buf[string]) -> bool
         so_far.push(l)
         more = wants_more_at(so_far, &block)
     more
+
+/** Whether a line of `lines` ending with `=` or `->` outside every bracket has a line indented under
+ * it: the block of a value or a function (`val q =` with `val base = 21` under it), which goes on
+ * until an empty line ends it, as an `if`'s does, whatever its first line declares. A comparison
+ * ending a line (`==`, `!=`, `<=`, `>=`) opens no block. */
+indented_under_opener(lines: Buf[string]) -> bool
+    var depth = 0
+    for i in 1..<lines.len()
+        val before = lines[i - 1]
+        depth += open_brackets(before)
+        if depth != 0 || lines[i].trim() == "" then continue
+        if leading_spaces(lines[i]) <= leading_spaces(before) then continue
+        val end = before.trim_end()
+        val compares = end.ends_with("==") || end.ends_with("!=") || end.ends_with("<=") || end.ends_with(">=")
+        if end.ends_with("->") || (end.ends_with("=") && !compares) then return true
+    false
+
+/** Whether the words of `text` hold a mistake no later line can mend: a number literal refused
+ * (`1_000_`), an escape that is none, a string or character literal left open on its line, a
+ * character outside any name. Such an input is complete, and is entered to get its error. A bracket
+ * left open, a text block not yet closed, an interpolation's hole running on over lines and a line
+ * indented short of its block are still being typed. */
+mistake_in_words(text: string) -> bool
+    val lexed = lex(source_of(ReplInputName, text))
+    for i in 0..<lexed.report.len()
+        val d = lexed.report.at(i)
+        if !d.is_error() then continue
+        if d.message == "unclosed delimiter" || d.message == "unterminated text block" || d.message == "unterminated interpolated string literal" || d.message == "indentation does not match an enclosing block" then continue
+        return true
+    false
 
 /** How many brackets `text` leaves open, outside its strings, characters and comments. */
 open_brackets(text: string) -> int

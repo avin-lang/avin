@@ -356,9 +356,11 @@ afresh (a random number, the time) may differ from the one shown when it was ent
 does not check, traps, or ends the program is left out, and the session goes on without it; a
 diagnostic or a trap names its place in the input as it was typed.
 
-An input that opens a block (an `if`, a `for`, a function's body, a type's declaration with its
-members) goes on over the lines after it until an empty line; so does one with a bracket left open
-or ending with an operator. At a terminal the input is edited whole: Enter on an unfinished input
+An input that opens a block (an `if`, a `for`, a function's body, a value's body indented under
+`val q =`, a type's declaration with its members) goes on over the lines after it until an empty
+line, whatever the block's first line declares; so does one with a bracket left open or ending with
+an operator. An input whose words hold a mistake no later line mends, such as a number literal
+`1_000_`, is complete at once and gets its error. At a terminal the input is edited whole: Enter on an unfinished input
 begins a new line under a `|` prompt, indented for what the line above opened, and the arrow keys
 move through its lines and, past the first or the last, through the inputs entered before. Tab
 completes the name before the cursor (a local, a declaration, a member after a `.`, a module after

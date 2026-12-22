@@ -82,6 +82,91 @@ unfinished_opens_blocks()
     assert(!waits(["1 + 2"]))
     assert(!waits([""]))
 
+@test("a line whose words hold a mistake no later line mends is complete at once, and gets its error")
+mistaken_words_complete()
+    // Number literals refused: none opens a continuation, alone or with more on the line.
+    for t in ["1_000_", "1__000", "0x_ff", "1_", "val n = 1_000_", "1_000_ + 2", "f(1__0)", "0b_1"]
+        assert(mistake_in_words(t), t)
+        assert(!waits([t]), t)
+    // A refused number with a bracket still open is complete too: its own error is the one to show.
+    assert(!waits(["f(1_000_,"]))
+    // An escape that is none, literals left open on their line, a character outside any name.
+    for t in ["\"a\\q\"", "\"abc", "'ab", "'a", "f(\"abc", "g('x", "x § y"]
+        assert(mistake_in_words(t), t)
+        assert(!waits([t]), t)
+    // What is still being typed is no mistake: a bracket open, an operator or `=` at the end, a block.
+    for t in ["f(1,", "1_000 +", "val x =", "if x > 0", "1_000", "0xff_ff", "\"a\\n\"", "'\\''"]
+        assert(!mistake_in_words(t), t)
+    assert(waits(["f(1_000,"]))
+    assert(waits(["val big = 1_000 +"]))
+    // A text block not yet closed and an interpolation's hole running on are still being typed.
+    assert(!mistake_in_words("val t = \"\"\"\n  line"))
+    assert(!mistake_in_words("println(s\"a ${f("))
+
+@test("a refused number literal ends its input: the lines after it are inputs of their own, numbered from 1")
+session_number_mistake_ends_input()
+    val said = transcript("1_000_\n1 + 1\n1__000\n0x_ff\n2 + 2\n")
+    assert_eq(said.split("a `_` goes between two digits").len(), 4)
+    assert(!said.contains("not a digit"), said)
+    assert(said.contains("<input>:1:7"), said)
+    assert(said.contains("<input>:1:3"), said)
+    assert(!said.contains("<input>:2:"), said)
+    assert(!said.contains("<input>:3:"), said)
+    assert(said.contains("res0: int = 2\n"), said)
+    assert(said.ends_with("res1: int = 4\n"), said)
+    // A string left open, a bad escape and a character outside any name end theirs too.
+    val more = transcript("\"abc\n'ab\n\"a\\q\"\nx § y\n3 + 3\n")
+    assert(more.ends_with("res0: int = 6\n"), more)
+    assert(!more.contains("<input>:2:"), more)
+
+@test("a block opened by `=` or `->` and indented under it goes on until an empty line, whatever its first line declares")
+value_blocks_stay_open()
+    assert(indented_under_opener(lines_of(["val q =", "  val base = 21"])))
+    assert(indented_under_opener(lines_of(["val f = (n: int) ->", "  val d = n * 2"])))
+    assert(indented_under_opener(lines_of(["double(n: int) -> int =", "  var d = n", "  d * 2"])))
+    // Not under an opener: a line at the same indentation, a comparison, inside brackets, an empty line.
+    assert(!indented_under_opener(lines_of(["val q =", "1"])))
+    assert(!indented_under_opener(lines_of(["val b = a ==", "  b"])))
+    assert(!indented_under_opener(lines_of(["val b = a <=", "  b"])))
+    assert(!indented_under_opener(lines_of(["xs.map(x ->", "  val y = x", "  y)"])))
+    assert(!indented_under_opener(lines_of(["val q =", ""])))
+    assert(!indented_under_opener(lines_of(["val q = 1"])))
+    // `=`: the block stays open over a first `val`, `var` or local function, and two deep.
+    assert(waits(["val q =", "  val base = 21"]))
+    assert(waits(["val q =", "  val base = 21", "  base * 2"]))
+    assert(!waits(["val q =", "  val base = 21", "  base * 2", ""]))
+    assert(waits(["val q =", "  var base = 21", "  base * 2"]))
+    assert(waits(["val q =", "  twice(n: int) = n * 2", "  twice(21)"]))
+    assert(waits(["val q =", "  val r =", "    val b = 1", "    b + 1", "  r * 2"]))
+    assert(!waits(["val q =", "  val r =", "    val b = 1", "    b + 1", "  r * 2", ""]))
+    // `->`, `then`, `else` and `do`.
+    assert(waits(["val f = (n: int) ->", "  val d = n * 2", "  d + 1"]))
+    assert(waits(["val r = if true then", "  val a = 1", "  a + 1", "else", "  val b = 2", "  b"]))
+    assert(waits(["var i = 0", "while i < 3 do", "  val step = 1", "  i += step"]))
+    // A lambda's block inside brackets still ends with its closing bracket.
+    assert(!waits(["List(1, 2).map(x ->", "  val y = x * 2", "  y)"]))
+    // One line under `=` is a block as well, ended by an empty line.
+    assert(waits(["val q =", "  42"]))
+    assert(!waits(["val q =", "  42", ""]))
+
+// `lines` as a buffer, as the session holds them.
+private lines_of(lines: []const string) -> Buf[string]
+    var out: Buf[string] = buf()
+    for l in lines do out.push(l)
+    out
+
+@test("a value's block, a lambda's and the blocks of `then`, `else` and `do` run whole in a session, as in a file")
+session_value_blocks()
+    assert_eq(transcript("val q =\n  val base = 21\n  base * 2\n\nq\n"), "q: int = 42\nres0: int = 42\n")
+    assert_eq(transcript("val q =\n  var base = 20\n  base += 1\n  base * 2\n\n"), "q: int = 42\n")
+    assert_eq(transcript("val q =\n  twice(n: int) = n * 2\n  twice(21)\n\n"), "q: int = 42\n")
+    assert_eq(transcript("val q =\n  val r =\n    val b = 20\n    b + 1\n  r * 2\n\n"), "q: int = 42\n")
+    assert_eq(transcript("val f = (n: int) ->\n  val d = n * 2\n  d\n\nf(21)\n"), "f: (int) -> int = <function>\nres0: int = 42\n")
+    assert_eq(transcript("val r = if 1 > 0 then\n  val a = 41\n  a + 1\nelse\n  val b = 0\n  b\n\n"), "r: int = 42\n")
+    assert_eq(transcript("var i = 0\nwhile i < 3 do\n  val step = 1\n  i += step\n\ni\n"), "i: int = 0\nres0: int = 3\n")
+    // Without an empty line, the input ends where the script does.
+    assert_eq(transcript("val q =\n  val base = 21\n  base * 2\n"), "q: int = 42\n")
+
 @test("a local function's header with parameters opens a block; a call, and a header of no parameters, do not")
 function_headers_open_blocks()
     assert(heads_function("addTo(k: int)"))
@@ -425,6 +510,25 @@ session_in_a_directory_that_does_not_load()
         Err(m) -> m
     assert(one.ends_with(s"holds source files (${dir}/check/ch02/fragments.avin), so the session is the program they make, and it does not load; start `avin repl` in an empty directory for a session of its own, or in the program's own directory"), one)
     _ = remove_dir_all(dir)
+    // Files with their headers that do not check fail the start too, each error said once, rather
+    // than after every input.
+    val typed = make_temp_dir("avin-repl-typed").unwrap()
+    make_dir_all(typed + "/probe").unwrap()
+    write_text(typed + "/probe/a.avin", "module probe\n\nanswer() -> int = \"forty-two\"\n").unwrap()
+    write_text(typed + "/probe/b.avin", "module probe\n\nother() -> int = missingName\n").unwrap()
+    val refused = repl_session(tc, typed) match
+        Ok(_) -> "loaded"
+        Err(m) -> m
+    assert(refused.starts_with("error: "), refused)
+    assert(refused.contains("a.avin") && refused.contains("b.avin"), refused)
+    assert(refused.contains("missingName"), refused)
+    assert_eq(refused.split("missingName").len(), 2)
+    assert(refused.ends_with(s"\navin repl: $typed holds source files (${typed}/probe/a.avin and 1 more), so the session is the program they make, and it does not load; start `avin repl` in an empty directory for a session of its own, or in the program's own directory"), refused)
+    // Mended, they start a session that reaches them.
+    write_text(typed + "/probe/a.avin", "module probe\n\nanswer() -> int = 42\n").unwrap()
+    write_text(typed + "/probe/b.avin", "module probe\n\nother() -> int = answer() + 1\n").unwrap()
+    assert_eq(transcript_in(typed, "import probe.other\nother()\n"), "res0: int = 43\n")
+    _ = remove_dir_all(typed)
     // A package that does not load is named as the package, from a directory inside it too.
     val pkg = make_temp_dir("avin-repl-broken").unwrap()
     make_dir_all(pkg + "/shapes").unwrap()

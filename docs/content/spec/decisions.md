@@ -19425,6 +19425,44 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
   anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
   mistake).
+- Proposed (branch `repl-graphemes`): **`string.graphemes` and `string.graphemeCount`**, the
+  extended grapheme clusters (UAX #29) as a `Vector[string]`, the shape `chars` has, and their number.
+  They segment by the rules and Unicode 17.0.0 tables `avin.regex` already carries for `\X` and
+  `\b{g}` (its `graphemeEnd`, made public in `avin.regex` for module `avin` to import), not by the
+  clusters `displayWidth` measures: those are a terminal's approximation, which keeps a carriage
+  return and line feed apart and knows nothing of prepended or spacing marks, so `"a\r\nb"` would be
+  three clusters by one and four by the other. WHY: a string had no way to give the one character a
+  reader sees in `"👩🏽‍💻"` (four `char`s). ALTERNATIVES: segment by `displayWidth`'s clusters (wrong
+  for CRLF, Hangul jamo after a non-jamo, Indic conjuncts); move the break tables into module `avin`
+  (the prelude's own namespace would carry the rules' helpers); an iterator rather than a vector
+  (`chars` is a vector, and the two read alike). `displayWidth` keeps its own clusters (Settled
+  above). Review with the user: whether `displayWidth` should move to the same segmentation.
+- Proposed (branch `repl-graphemes`): **a number literal with an `_` out of place (`1__000`,
+  `1_000_`, `0x_ff`) is refused as "a `_` goes between two digits"**, at the place the digit after the
+  `_` was wanted, and the literal's remaining letters, digits and separators are part of the one
+  mistake: it stands for a value (a `BadNumber` token, read as an invalid expression), so no
+  "expected an expression" or name error follows it. WHY: "not a digit" pointed at a newline or a
+  second `_` without saying what was wrong. ALTERNATIVES: change the shared literal reader's message
+  (it belongs to the `parsing` package, whose other grammars have other rules).
+- Proposed (branch `repl-graphemes`): **a REPL input whose words hold a mistake no later line can
+  mend is complete at once and gets its error**: a refused number, an escape that is none, a string
+  or character literal left open on its line, a character outside any name, even with a bracket
+  open. A bracket left open, a text block not yet closed, an interpolation's hole running on over
+  lines and a line indented short of its block still wait for more. WHY: `1_000_` opened a
+  continuation that swallowed the lines after it and numbered their errors inside the merged block.
+- Proposed (branch `repl-graphemes`): **in the REPL, a line ending with `=` or `->` outside every
+  bracket with a line indented under it opens a block that only an empty line ends**, as `if`'s
+  does, whatever the block's first line declares (`val q =` then `val base = 21`, `base * 2`). A
+  comparison ending a line (`==`, `!=`, `<=`, `>=`) opens none, and a lambda's block inside brackets
+  still ends with its closing bracket. One indented line under `=` is a block too, ended by an empty
+  line. WHY: the block ended after its first declaration (`q: unit = ()`), and its next line ran
+  alone. ALTERNATIVES: end the block at the first line back at the margin (a REPL cannot know a line
+  is the last until the next arrives; the empty line is the rule every other block keeps).
+- Proposed (branch `repl-graphemes`): **`avin repl` started in a program whose own files do not
+  check refuses to start, with their errors said once**, as it already did for files not where their
+  headers say (Settled above, branch `repl-diag`). WHY: every input re-reported the same errors about
+  files the session never entered. ALTERNATIVES: start and report them once, then fail each input
+  quietly (an input would fail with no error shown).
 
 ## Open
 
