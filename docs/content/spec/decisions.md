@@ -16277,6 +16277,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   With no `else`, a `break` with a value is refused, as in `while`. The `for` is checked as the
   `while` it already lowers to, with the `else` given to that `while`, so the two share one path
   for parsing the `else`, checking the value rules and lowering.
+- Settled on the user's delegation 2026-12-22 (branch `ch14-modules`): **`self` in an import's braces
+  names the module itself.** `import a.b.{self, X}` binds the module and its `X`, as `import a.b` and
+  `import a.b.{X}` do together; `{self as c, X}` binds it as `c`. Every rule of the two imports holds
+  (clashes, a gated module, an optional dependency). In an `export` it is refused, since a module is
+  not a declaration. WHY: a file that uses a module's type often and its other names seldom wrote two
+  import lines for one module. ALTERNATIVES: two lines (stays legal); `import a.b, a.b.{X}` (repeats
+  the path, and a list of paths has no other use). Review with the user: the word, and whether the
+  book prefers the one line.
 
 ## Proposed
 
@@ -19425,6 +19433,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
   anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
   mistake).
+- Proposed 2026-12-22 (branch `ch14-modules`): **`self` in an import's braces always means the module**,
+  also where the module above declares its name (`a` declares `b`, and there is a module `a.b`), which
+  `import a.b` reads as the declaration. It may stand anywhere in the list, and `avin fmt` leaves the
+  list in the order written, as it does every import. `import a.b.self`, with no braces, is refused
+  with the import to write. ALTERNATIVES: whatever `import a.b` means (a declaration would then be
+  bound by a word that says module); `self` only first in the list (an error for an order that
+  misleads no one).
+- Proposed 2026-12-22 (branch `ch14-modules`): **a call refused before its arguments are matched is one
+  error.** Its arguments are still checked, and their own mistakes told, but a type the call would
+  have given them (an empty collection's element, a generic call's type argument, a lambda's parameter)
+  is not reported as one that cannot be inferred. ALTERNATIVES: check no argument of a refused call
+  (hides an undefined name until the refusal is fixed); match the arguments against the refused
+  declaration all the same (errors about a call the reader has to change anyway).
+- Proposed 2026-12-22 (branch `ch14-modules`): **`avin doc` tells of a problem in a doc comment at the
+  line and column of the link, or of the code that does not parse**, in the file the comment is in,
+  rather than at the declaration below it. A link written twice is told of twice.
 
 ## Open
 

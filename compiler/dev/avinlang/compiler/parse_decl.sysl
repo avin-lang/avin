@@ -1938,7 +1938,8 @@ private member_name(p: *Parser) -> string
     required_name(p)
 
 // `import a.b.c`, `import a.b.c as d`, `import a.b.{c, d as e}`, and `export` written the same ways;
-// `what` names which it is in diagnostics.
+// `what` names which it is in diagnostics. In the braces of an import, `self` names the module before
+// them: `import a.b.{self, c}` binds `b` and `c`, and `{self as m}` binds the module as `m`.
 private parse_import(p: *Parser, at: Span, imports: Buf[Import], what: string)
     val first = p.toks.here()
     var path = required_name(p)
@@ -1956,10 +1957,15 @@ private parse_import(p: *Parser, at: Span, imports: Buf[Import], what: string)
                 var binding_span = name_span
                 val aliased = p.accept("as")
                 if aliased then binding_span = p.toks.here()
-                val binding = if aliased then declared_name(p, what) else name
+                val itself = name == "self"
+                val binding = if aliased then declared_name(p, what) elif itself then last_segment(path) else name
                 if aliased then binding_span = binding_span.to(p.ended())
-                if !aliased then reject_keyword(p, at, name, what)
-                imports.push(Import(at.to(p.ended()), path + "." + name, binding, selected_from, name_span, binding_span))
+                if itself && what == "an export"
+                    p.report.add(error(name_span, s"`self` names the module `$path` itself, and a module is not a declaration, so it cannot be exported: export its declarations by name"))
+                else
+                    if !aliased then reject_keyword(p, at, binding, what)
+                    val named = if itself then path else path + "." + name
+                    imports.push(Import(at.to(p.ended()), named, binding, itself, selected_from, name_span, binding_span))
                 if !p.accept(",") || p.at("}") then break
             p.expect("}")
             return
@@ -1973,8 +1979,13 @@ private parse_import(p: *Parser, at: Span, imports: Buf[Import], what: string)
     if aliased then binding_span = p.toks.here()
     val binding = if aliased then declared_name(p, what) else last_segment(path)
     if aliased then binding_span = binding_span.to(p.ended())
+    if what == "an import" && path.ends_with(".self")
+        val whole = path[0..<path.bytes.len - ".self".bytes.len]
+        val renamed = if aliased then " as " + binding else ""
+        p.report.add(error(name_span, s"`self` names a module only in the braces of an import, `import $whole.{self}`; alone, the module is imported as `import $whole$renamed`"))
+        return
     if !aliased then reject_keyword(p, at, binding, what)
-    imports.push(Import(at.to(p.ended()), path, binding, module_span, name_span, binding_span))
+    imports.push(Import(at.to(p.ended()), path, binding, false, module_span, name_span, binding_span))
 
 private last_segment(path: string) -> string
     var start = 0usize

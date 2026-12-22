@@ -82,9 +82,18 @@ struct DocModule
     page: string
     group: DocGroup
     doc: string
+    /** The file `doc` is written in, or the module's first where no file has a comment. */
     unit: usize
     items: Buf[usize]
     exports: Buf[DocExport]
+
+/** Where a doc comment is written, for telling what is wrong with it: its file, where the declaration
+ * below it begins, its whole text, and what it is called. */
+private struct DocSource
+    unit: usize
+    starts: usize
+    text: string
+    what: string
 
 /** An `export` line of a module, with what it presents where the site documents it. */
 struct DocExport
@@ -308,7 +317,9 @@ private doc_module_of(site: *DocSite, u: usize) -> usize
     val name = site.units[u].file.module_name
     val doc = doc_module_comment(site.units[u])
     if site.module_index.get(name) is Some(m)
-        if site.modules[m].doc == "" then site.modules[m].doc = doc
+        if site.modules[m].doc == "" && doc != ""
+            site.modules[m].doc = doc
+            site.modules[m].unit = u
         return m
     val m = site.modules.len()
     site.modules.push(DocModule(name, doc_page_name(name), site.unit_groups[u], doc, u, buf(), buf()))
@@ -694,12 +705,12 @@ private doc_is_type(kind: string) -> bool = kind == "class" || kind == "trait" |
 
 /** A doc comment as HTML, its links to declarations resolved from entry `k`; what is wrong with it is
  * added to the site's problems when the entry is the program's own. */
-private doc_markdown(site: *DocSite, text: string, m: usize, k: Option[usize], place: string) -> string
+private doc_markdown(site: *DocSite, text: string, m: usize, k: Option[usize], source: DocSource) -> string
     if text == "" then return ""
     val own = site.modules[m].group == OwnModule
     var defs = str_builder()
     var defined: Map[string, bool] = map()
-    for label in doc_shortcut_labels(text)
+    for (label, at) in doc_shortcut_labels(text)
         if defined.get(label) is Some(_) then continue
         defined.put(label, true)
         val ticked = label.bytes.len >= 2 && label.starts_with("`") && label.ends_with("`")
@@ -707,7 +718,7 @@ private doc_markdown(site: *DocSite, text: string, m: usize, k: Option[usize], p
         if !doc_path_like(path) then continue
         doc_resolve(*site, path, m, k) match
             Some(url) -> defs.push(s"\n\n[$label]: <$url>")
-            None -> if ticked && own then doc_problem(site, s"$place links to `$path`, which names no declaration")
+            None -> if ticked && own then doc_problem(site, source, at, s" links to `$path`, which names no declaration")
     val doc = parse_with(text + defs.finish(), gfm())
     for i in 0..<doc.len()
         val n = NodeId(u32(i))
@@ -720,20 +731,67 @@ private doc_markdown(site: *DocSite, text: string, m: usize, k: Option[usize], p
                     if doc_path_like(dest)
                         doc_resolve(*site, dest, m, k) match
                             Some(url) -> doc.set_kind(n, Kind.Link(url, title))
-                            None -> if !doc_is_page(*site, bare) && own then doc_problem(site, s"$place links to `$dest`, which names no declaration and no page")
-                    elif bare != "" && !doc_is_page(*site, bare) && own then doc_problem(site, s"$place links to `$dest`, which is no page of the documentation")
+                            None -> if !doc_is_page(*site, bare) && own then doc_problem(site, source, doc.span(n).start, s" links to `$dest`, which names no declaration and no page")
+                    elif bare != "" && !doc_is_page(*site, bare) && own then doc_problem(site, source, doc.span(n).start, s" links to `$dest`, which is no page of the documentation")
             Kind.CodeBlock(info, literal, fenced) ->
                 if fenced && own && doc_avin_block(info)
-                    if doc_block_problem(literal) is Some(why) then doc_problem(site, s"$place: an Avin block in it does not parse: $why")
+                    if doc_block_fault(literal) is Some(fault)
+                        doc_problem(site, source, doc_block_place(text, doc.span(n).start, literal, fault), s": an Avin block in it does not parse: ${fault.shown()}")
             _ -> ()
     val code: &Fn(string, string) -> Option[string] = (info, literal) -> if doc_avin_block(info) then Some(weave_code_block(literal)) else None
     to_html_with(doc, gfm_html() with { highlight = Some(code) })
 
-// A problem, once: a module's first paragraph is read for the index as well as for its page.
-private doc_problem(site: *DocSite, text: string)
+// A problem, once: a module's first paragraph is read for the index as well as for its page. It is at
+// byte `at` of the comment's text, and told with the file, line and column that byte is written at.
+private doc_problem(site: *DocSite, source: DocSource, at: usize, problem: string)
+    val src = site.units[source.unit].src
+    val place = src.locate(doc_source_offset(src.bytes, source.starts, source.text, at))
+    val text = s"${src.name}:${place.line}:${place.col}: ${source.what}$problem"
     for p in site.problems
         if p == text then return
     site.problems.push(text)
+
+/** Where byte `at` of `text` is written in the file `b`, `text` being the doc comment `doc_before`
+ * reads above the declaration beginning at `starts`; the declaration's own place when `text` is not
+ * written there. */
+doc_source_offset(b: []const u8, starts: usize, text: string, at: usize) -> usize
+    // The line of the text `at` is on, and where that line begins.
+    var row = 0usize
+    var row_start = 0usize
+    for k in 0..<(if at < text.bytes.len then at else text.bytes.len)
+        if text.bytes[k] == u8('\n')
+            row += 1
+            row_start = k + 1
+    // Each line of the text, from the last up, is on a line of the file above the one before it.
+    var lines: Buf[string] = buf()
+    for line in text.split("\n")
+        lines.push(line)
+    var end = if starts > b.len then b.len else starts
+    while end > 0 && b[end - 1] != u8('\n')
+        end -= 1
+    var i = lines.len()
+    while i > row
+        val wanted = lines[i - 1]
+        if end == 0 then return starts
+        var begin = end - 1
+        while begin > 0 && b[begin - 1] != u8('\n')
+            begin -= 1
+        val written = from_utf8_lossy(b[begin..<end - 1])
+        end = begin
+        // Annotations stand between a comment and its declaration.
+        if i == lines.len() && written.trim_start().starts_with("@") then continue
+        // A blank line of the text is written as the comment's marks alone.
+        val column = if wanted == "" then (if doc_marks_only(written) then Some(0usize) else None) else written.index_of(wanted)
+        if column is Some(c)
+            i -= 1
+            if i == row then return begin + c + (at - row_start)
+    starts
+
+// Whether a line of a comment holds nothing but the marks that make it one.
+private doc_marks_only(line: string) -> bool
+    for c in line.bytes
+        if c != u8('/') && c != u8('*') && c != u8(' ') && c != u8('\t') && c != u8('\r') then return false
+    true
 
 // A block of a doc comment is Avin when its info string names no language or names `avin`.
 private doc_avin_block(info: string) -> bool
@@ -750,7 +808,41 @@ private doc_is_page(site: DocSite, name: string) -> bool
 
 /** Why an Avin block of a doc comment does not parse, or `None` when it does: as a file of
  * declarations, or failing that as the statements of a function's body. */
-doc_block_problem(code: string) -> Option[string]
+doc_block_problem(code: string) -> Option[string] = doc_block_fault(code) match
+    Some(fault) -> Some(fault.shown())
+    None -> None
+
+/** What stops an Avin block parsing, with its line and column in the block, counted from one. */
+private struct DocBlockFault
+    message: string
+    line: usize
+    column: usize
+
+    shown(self) -> string = s"${self.message} (line ${self.line} of the block)"
+
+// The byte of a doc comment's text a block's fault is at, the block's opening fence being at `fence`.
+private doc_block_place(text: string, fence: usize, code: string, fault: DocBlockFault) -> usize
+    val b = text.bytes
+    var at = fence
+    for _ in 0..<fault.line
+        while at < b.len && b[at] != u8('\n')
+            at += 1
+        if at == b.len then return fence
+        at += 1
+    var number = 0usize
+    for line in code.split("\n")
+        number += 1
+        if number < fault.line then continue
+        var end = at
+        while end < b.len && b[end] != u8('\n')
+            end += 1
+        // A block inside a list or a quotation is written further in than its code.
+        val shift = text[at..<end].index_of(line).unwrap_or(0)
+        val place = at + shift + fault.column - 1
+        return if place < end then place else end
+    fence
+
+private doc_block_fault(code: string) -> Option[DocBlockFault]
     val whole = parse(source_of("doc.avin", code))
     if !whole.report.has_errors() then return None
     var wrapped = str_builder()
@@ -770,13 +862,16 @@ doc_block_problem(code: string) -> Option[string]
     for i in 0..<report.len()
         val d = report.at(i)
         if d.severity is Error
-            val line = src.locate(d.span.start).line
-            return Some(s"${d.message} (line ${if line > shift then line - shift else 1} of the block)")
-    Some("it does not parse")
+            val found = src.locate(d.span.start)
+            // The statements were set two columns in, a line down.
+            val indent = 2 * shift
+            return Some(DocBlockFault(d.message, if found.line > shift then found.line - shift else 1, if found.col > indent then found.col - indent else 1))
+    Some(DocBlockFault("it does not parse", 1, 1))
 
-// The labels of the links a comment writes as `[label]` alone, with no destination after them.
-private doc_shortcut_labels(text: string) -> Buf[string]
-    var out: Buf[string] = buf()
+// The labels of the links a comment writes as `[label]` alone, with no destination after them, each
+// with the place of its `[`.
+private doc_shortcut_labels(text: string) -> Buf[(string, usize)]
+    var out: Buf[(string, usize)] = buf()
     val b = text.bytes
     var fenced = false
     var line_start = true
@@ -798,7 +893,7 @@ private doc_shortcut_labels(text: string) -> Buf[string]
             k += 1
             continue
         val next = if j + 1 < b.len then b[j + 1] else u8(' ')
-        if next != u8('(') && next != u8('[') && next != u8(':') && j > k + 1 then out.push(text[k + 1..<j])
+        if next != u8('(') && next != u8('[') && next != u8(':') && j > k + 1 then out.push((text[k + 1..<j], k))
         k = j + 1
     out
 
@@ -849,7 +944,7 @@ private doc_index_page(site: *DocSite, shown: Buf[usize]) -> string
     body.push(s"<h1>${doc_escape(site.title)}</h1>\n")
     for m in shown
         if site.modules[m].name == ""
-            body.push(doc_markdown(site, site.modules[m].doc, m, None, doc_module_place(*site, m)))
+            body.push(doc_markdown(site, site.modules[m].doc, m, None, doc_module_source(*site, m)))
             doc_sections(site, &body, m)
     var sorted: Buf[usize] = buf()
     for m in shown
@@ -876,18 +971,18 @@ private doc_summary(site: *DocSite, m: usize) -> string
     val first = text.index_of("\n\n") match
         Some(i) -> text[0..<i]
         None -> text
-    var html = doc_markdown(site, first, m, None, doc_module_place(*site, m)).trim()
+    var html = doc_markdown(site, first, m, None, doc_module_source(*site, m)).trim()
     if html.starts_with("<p>") && html.ends_with("</p>") then html = html[3..<html.bytes.len - 4]
     html
 
-private doc_module_place(site: DocSite, m: usize) -> string
+private doc_module_source(site: DocSite, m: usize) -> DocSource
     val u = site.modules[m].unit
-    s"${site.units[u].src.name}: the comment of module `${site.modules[m].name}`"
+    DocSource(u, site.units[u].file.module_span.start, site.modules[m].doc, s"the comment of module `${site.modules[m].name}`")
 
 private doc_module_page(site: *DocSite, m: usize) -> string
     var body = str_builder()
     body.push(s"<h1><span class=\"kind\">module</span> ${doc_escape(site.modules[m].name)}</h1>\n")
-    body.push(doc_markdown(site, site.modules[m].doc, m, None, doc_module_place(*site, m)))
+    body.push(doc_markdown(site, site.modules[m].doc, m, None, doc_module_source(*site, m)))
     doc_sections(site, &body, m)
     doc_page_text(*site, site.modules[m].name + " – " + site.title, body.finish())
 
@@ -922,8 +1017,7 @@ private doc_entry_html(site: *DocSite, body: *StrBuilder, k: usize)
     body.push(s"<div class=\"sig\"><a class=\"anchor\" href=\"#${doc_escape(e.anchor)}\" aria-label=\"link to ${doc_escape(e.name)}\">#</a>")
     body.push("<pre><code>" + doc_signature_html(*site, k) + "</code></pre></div>\n")
     if e.from_module != "" then body.push(s"<p class=\"from\">in module <code>${doc_escape(e.from_module)}</code></p>\n")
-    val place = s"${site.units[e.unit].src.name}:${site.units[e.unit].src.locate(e.span.start).line}: the doc comment of `${e.name}`"
-    val doc = doc_markdown(site, e.doc, e.home, Some(k), place)
+    val doc = doc_markdown(site, e.doc, e.home, Some(k), DocSource(e.unit, e.span.start, e.doc, s"the doc comment of `${e.name}`"))
     if doc != "" then body.push("<div class=\"doc\">\n" + doc + "</div>\n")
     if e.members.len() > 0
         body.push("<div class=\"members\">\n")
