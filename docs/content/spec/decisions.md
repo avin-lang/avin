@@ -19425,6 +19425,33 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
   anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
   mistake).
+- Settled on the user's delegation 2026-12-22 (branch `ch14-library`): **an HTTP request's `timeout`, the limit on each read
+  and write of its connection, is 60 seconds unless the request sets another**
+  ([the HTTP client](/spec/system-library/#http)). It was none, so a server that took the connection
+  and stayed silent held the caller for ever. `totalTimeout` stays none, since a large download may
+  rightly be long and each of its waits is short. `withTimeout(Duration.Zero)` or `timeout = None`
+  asks for no limit, which a long poll or an often silent event stream may need. An upgraded
+  connection and a WebSocket keep no limit once the handshake is done. ALTERNATIVES: 30 seconds, as
+  `connectTimeout` (a slow report or a large query passes it more often than a silent server is
+  met); a default total limit (cuts good downloads); the old none. Review with the user: it stops
+  requests that used to wait.
+- Proposed 2026-12-22 (branch `ch14-library`): **a wait that ran out names the limit it ran past**, in the error's
+  `subject`: `cannot read from 127.0.0.1:8080 within the request's timeout of 60s: timed out`, the
+  kind and the operation as they were; and **a negative `timeout` traps as the request is made**, as
+  a negative `connectTimeout` does. WHY: with a limit nobody wrote, "timed out" alone does not say
+  what to change. ALTERNATIVES: a new `HttpError` variant (breaks every `match` on `TimedOut`).
+- Settled on the user's delegation 2026-12-22 (branch `ch14-library`): **`resources.requireText(name)` and
+  `requireBytes(name)` answer a resource that must be there, and trap where it is not**
+  ([embedded resources](/spec/resources/#reading-them)), at the caller's place, naming the resource
+  and the nearest name the program has. WHY: `text(name).get` said "get of None". Proposed while
+  building: the nearest is a name differing only in the case of its letters, else one within two
+  edits, and a name written without its package's is matched too, the commonest slip. ALTERNATIVES:
+  names checked by the build (they are strings, and may be computed).
+- Proposed 2026-12-22 (branch `ch14-library`): **a library class shown by a text has a `Debug` form of its name and that
+  text**: `Regex("\\d+")`, `Pattern("\\d+")`, `Match("42")`, `StringWriter("so far")` and
+  `ActorRef(Counter#3)`, where the bare type name was shown; `Display` stays the text. A regex shows
+  its pattern alone, not its group names, step limit or being unanchored. ALTERNATIVES: `Debug` the
+  same as `Display` (a regex in a `Vector` would look like a string without quotes).
 
 ## Open
 
