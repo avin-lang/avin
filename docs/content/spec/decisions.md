@@ -16313,6 +16313,28 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   therefore prints one vector, where it printed the elements apart. Alternatives: only the
   one-argument form (`foldLeft(0, total)` would still be refused); the vector first where it fits
   (a row of strings would print unlike a row of numbers).
+- Settled on the user's delegation 2026-12-22 (built on branch `tuple-names`;
+  [tuples](/spec/types/#tuples)): **a function's name takes a tuple apart, as a lambda does.** Where
+  a function of one parameter whose type is an *n*-tuple (*n* ≥ 2) is expected, the name of a
+  function, a method, a constructor or a variant of exactly *n* parameters is the function that
+  calls it with the elements: `xs.zip(ys).map(max)`, `Box((l, r)) ^^ Sum`. Only where the name does
+  not fit as written, and among overloads, of the name and of the function called, only where none
+  fits as written; an inner tuple is one element, and type arguments come from the elements. A value
+  of a function type does not adapt, and the error names `f.tupled()`. Why: a lambda of *n*
+  parameters is taken there already, and `(a, b) -> Sum(a, b)` says nothing `Sum` does not.
+  Alternative: `tupled()` on every name (it needs a value first, and a constructor or an overloaded
+  name is one only where its type is expected). Review with the user: a name and a value of the same
+  type now behave differently in this one place.
+  - Proposed: **the name counts as many parameters as it does where a function of *n* parameters is
+    expected**, so one with a repeated parameter takes the elements left for it (`total(xs: int*)`
+    over `(int, int)` pairs), first the whole tuple as one value where its element type takes it.
+    Alternative: refusing a repeated parameter there (`(int, int) -> int` takes the name, so the
+    pair would be the one place it does not).
+  - Proposed: **an argument naming a function of two parameters or more, given for a function of one
+    whose type the other arguments decide, is checked after them**, as a lambda is, so
+    `turned(add, (1, 2))` reads as `applied((1, 2), add)` does.
+  - Proposed: for a function value of three parameters or more, which has no `tupled()`, the error
+    shows the lambda, ``a lambda takes the tuple apart, as in `(a, b, c) -> f(a, b, c)` ``.
 
 ## Proposed
 

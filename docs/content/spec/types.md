@@ -983,6 +983,43 @@ map.filter((k, _) -> k != "skip")
   error naming both shapes: `expected a function of 1 parameter, (int, int), but this lambda takes
   3: a lambda takes that tuple as one parameter or as 2 parameters, one for each element`.
 
+**A name takes the tuple apart too.** In the same place the name of a function, of a method
+(`obj.m`, `Type.m`), of a class or of a variant with exactly *n* parameters is the function that
+takes the tuple and calls it with the elements.
+
+```text run
+data Expr
+  Num(n: int)
+  Sum(a: Expr, b: Expr)
+
+add(a: int, b: int) -> int = a + b
+
+main()
+  println([1, 2].zip([3, 4]).map(add))
+  println([(Num(1), Num(2))].map(Sum))
+  println([1, 5].zip([4, 2]).map(max))
+```
+
+```text output
+[4, 6]
+[Sum(Num(1), Num(2))]
+[4, 5]
+```
+
+- Each element is passed as an argument of a call is: it may be of a narrower type than the
+  parameter, and a generic function's type arguments come from the elements. An inner tuple is one
+  element.
+- It applies only where the name does not fit as it is. Among the overloads of the name, and among
+  those of the function called, a reading that takes the tuple apart is chosen only where none fits
+  as written.
+- Parameters are counted as they are for the name where a function of *n* parameters is expected: a
+  default is not left out, a `using` section is filled where the value is made, and a
+  [repeated parameter](/spec/declarations/#repeated-parameters) takes the elements left for it.
+- A value of a function type does not adapt, since its type says what it takes. For a function of
+  two parameters `f.tupled()` is the function of the pair, and the error says so:
+  ``expected ((int, int)) -> _, found (int, int) -> int; `f.tupled()` takes the pair``. For more,
+  write the lambda, `(a, b, c) -> f(a, b, c)`.
+
 ### Patterns as lambda parameters
 
 A lambda's parameter may be written as any pattern a `match` arm takes: a tuple nested to any depth,
@@ -1137,7 +1174,8 @@ There is no arity limit.
 
 **Functions compose.** The core library adds to every function of one parameter `f.andThen(g)`, the
 function that runs `f` and then `g` on its result, and `f.compose(g)`, which runs `g` first; and to
-every function of two parameters `f.tupled()`, the function taking its two arguments as one pair. A
+every function of two parameters `f.tupled()`, the function taking its two arguments as one pair,
+which a function named where one of a pair is expected [needs not](#tuples). A
 function type is a trait, so they reach every value that is a function of that shape: a lambda, a
 reference to a function, a method value (of a method declared with a parameter list, one declared
 with an empty list `()` only where a function type is expected; a
