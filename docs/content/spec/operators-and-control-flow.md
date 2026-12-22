@@ -143,8 +143,9 @@ method named by a symbol binds by [its first character](#methods-named-by-symbol
 is `a max (b + 1)`, `a max b max c` is `(a max b) max c`, and `xs contains x and ok` is
 `(xs contains x) and ok`. There is no postfix form: `xs size` is an error, written `xs.size`.
 
-An infix call stays on one line. A line that ends with the method's name continues it: the argument
-is the indented block on the lines that follow.
+An infix call stays on one line: the method's name stands on the line its receiver ends on, which
+is the line of the `)` for a receiver whose parentheses span several. A line that ends with the
+method's name continues it: the argument is the indented block on the lines that follow.
 
 ```text
 val widest = current max

@@ -16257,7 +16257,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   interpolation, and a line that cannot be made to fit stays long. A list the source wrote one item
   per line stays so though it fits, with or without the comma; a list on one line that fits stays
   on it, a comma after its last item left out (kept until branch `fmt-tuple-comma`, 2026-12-22).
-  The comma is not added in parentheses holding one item (`(x,)` is a one-item tuple), nor to a filled literal, which keeps the source's. The parser now
+  The comma is not added in parentheses holding one item (`(x,)` is a one-item tuple), nor to a
+  filled literal, which keeps the source's. The parser now
   takes a comma after a repeated parameter, the last in its list (`f(xs: int*,)`), which it refused,
   so a parameter list ending in one can be broken. Two instabilities a narrower width exposed are
   fixed, both where a source-broken list sat inside an expression too wide for one line: such a
@@ -19518,6 +19519,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   arguments or a declaration's parameters, so in a type, `(int,)`, and a lambda's `(x,) -> …` too,
   since the tokens do not tell those from a tuple or its pattern; and an argument breaks before its
   first operator also where one name or literal stands before it, which was left too long.
+  With it, an infix call's name may follow the `)` of a receiver whose parentheses span lines,
+  `(` … `) orElse b`, which was refused as not on its receiver's line though it was, and which the
+  formatter writes where such a receiver is too long for a line.
   WHY: `,)` reads as a slip, and the comma earns its place only where the next item would be added
   on a new line. ALTERNATIVES: keep the source's comma on a list that fits (the style then depends
   on who wrote it); a comma that asks for the list to be broken (a one-character change would
