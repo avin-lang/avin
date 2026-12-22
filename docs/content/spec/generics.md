@@ -23,7 +23,12 @@ data Result[+T, +E]
 `[T: Bound]` requires `T` to conform to `Bound`, which may be a trait or a class; `[T: A & B]` requires
 both, and `[T: A & B & C]` all three. A bound declared on a type applies everywhere that type's parameters appear. An unbounded `T`
 may be stored, passed and returned; using an operator, a method or a field on it needs the bound that
-provides it. Errors are reported at the generic definition, not at an instantiation.
+provides it, except for what every type has: `==` and `!=`, `equals` and `hash()` (so it meets an
+`Eq` or `Hash` bound, and is a set's element or a map's key), `print` and `println`, which show any
+value, conversion to `Any`, and `is` and type patterns. It is not `Display` or `Debug` without the
+bound (no interpolation, `toString()` or `%?`), and `===` needs a class type. Errors are reported at
+the generic definition, not at an instantiation, and a definition is told of each missing bound once,
+at its first use: `a <= b <= c` on an unbounded `T` is one error.
 
 ```text
 trait Ordered

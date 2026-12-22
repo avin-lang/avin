@@ -1435,10 +1435,26 @@ to a trait whose members are all static is also no [variance](/spec/generics/#va
 a class or `data` type.
 
 A built-in type conforms to a trait only through an impl, and meets the trait as a bound: each
-instance of generic code calls the impl's method directly. A built-in value is not an object, so a
-trait's default bodies, which every conforming object shares, do not reach it: an impl for a
-built-in type implements every method of the trait, defaults included. A static member's default,
-which belongs to no value, reaches it as it reaches any type.
+instance of generic code calls the impl's method directly. A trait's default bodies reach it too:
+each impl for a built-in type (a `string`, every integer width, `real`, `char`, `bool`, `byte`,
+`unit`, a tuple or a function type) takes its own copy of every default body it does not implement,
+compiled for that type with `self` the value itself, no box, the way a static member's default is
+compiled once per type. The copy is what a call on the value runs (`"ab".describe()`), what a
+parameter bounded by the trait runs at that type, and what the value's table holds where it is seen
+as the trait. A default calling another default calls the type's copy of it, or the impl's own
+method where the impl gives one.
+
+```avin
+trait Sized
+  size -> int
+  describe() -> string = s"$size units"
+
+impl Sized for string
+  size -> int = charCount
+
+main()
+  println("héllo".describe())   // 5 units
+```
 
 - **An impl adds methods, never state.** Its body declares methods only: no fields and no
   statements. A method an impl in a class's or an object's module adds to it is one of its methods,
