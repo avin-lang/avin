@@ -1165,13 +1165,14 @@ private parse_declared_function(p: *Parser, annotations: Buf[Annotation], define
         // A clause is a line that starts with the function's name and an argument list. After a
         // clause with an indented body, the next line follows the end of that block directly.
         loop
-            if p.at_kind(Newline) && p.ahead(1) == "def" && p.ahead(2) == name && p.ahead(3) == "(" && clause_ahead(p, 2)
+            val first = clauses.len() == 0
+            if p.at_kind(Newline) && p.ahead(1) == "def" && p.ahead(2) == name && p.ahead(3) == "(" && clause_ahead(p, 2, true)
                 // A clause written with `def` is reported and read as the clause it is.
                 p.toks.advance()
                 p.report.add(error(p.toks.here(), s"`def` begins a function's signature, and its clauses are written without it, as in `$name(parameters) = body`"))
                 p.toks.advance()
-            elif p.at_kind(Newline) && p.ahead(1) == name && p.ahead(2) == "(" && clause_ahead(p, 1) then p.toks.advance()
-            elif !(after_block(p) && p.at(name) && p.ahead(1) == "(" && clause_ahead(p, 0)) then break
+            elif p.at_kind(Newline) && p.ahead(1) == name && p.ahead(2) == "(" && clause_ahead(p, 1, first) then p.toks.advance()
+            elif !(after_block(p) && p.at(name) && p.ahead(1) == "(" && clause_ahead(p, 0, first)) then break
             val clause = parse_clause(p, scoped)
             end = clause.span
             clauses.push(clause)
@@ -1187,8 +1188,14 @@ private only_tailrec(annotations: Buf[Annotation]) -> bool
 // Whether the line whose name is `offset` tokens ahead is a clause: its argument list is followed by
 // `=`, a guard, or an indented block of guards. A line of the same name followed by `->` or by the
 // end of the line is another declaration, an overload without a body, as two abstract methods of one
-// name are.
-private clause_ahead(p: *Parser, offset: usize) -> bool
+// name are. `first` says the line right after the signature, which only a clause can be; after a
+// clause, a line inside a block may also be a call of the function, `f(1) | 8`, so there a guard is
+// known by its `=`. At the left margin no expression stands, so a guard with its `=` missing is
+// still read, and reported, as one.
+private clause_ahead(p: *Parser, offset: usize, first: bool) -> bool
+    val at_margin = p.toks.peek_at(offset) match
+        Some(t) -> p.src.locate(t.span.start).col == 1
+        None -> false
     var depth = 0
     var i = offset + 1
     loop
@@ -1204,7 +1211,40 @@ private clause_ahead(p: *Parser, offset: usize) -> bool
                 val after = p.toks.peek_at(i + 1) match
                     Some(t) -> t
                     None -> return false
-                return p.spelling(after) == "=" || p.spelling(after) == "|" || after.value == Indent
+                if first || at_margin then return p.spelling(after) == "=" || p.spelling(after) == "|" || after.value == Indent
+                return clause_body_at(p, i + 1)
+        i += 1
+    false
+
+// Whether the token `at` places ahead, the one after a parameter list or a clause's arguments, gives
+// the clause a body: `=`, a guard, or an indented block that does not continue the line above it, as
+// one starting with `| 8` or `.max(9)` does.
+private clause_body_at(p: *Parser, at: usize) -> bool
+    if p.ahead(at) == "=" then return true
+    if p.ahead(at) == "|" then return guard_at(p, at)
+    val token = p.toks.peek_at(at) match
+        Some(t) -> t
+        None -> return false
+    if token.value != Indent then return false
+    if p.ahead(at + 1) == "|" then guard_at(p, at + 1) else !p.continuation_at(at + 1)
+
+// Whether the `|` `at` places ahead begins a guard, not the right side of a `|` between two values:
+// a guard is followed by the `=` of its body, outside brackets and before any `->`, on its line or on
+// one that continues it. No expression has an `=` there.
+private guard_at(p: *Parser, at: usize) -> bool
+    var depth = 0
+    var i = at + 1
+    loop
+        val token = p.toks.peek_at(i) match
+            Some(t) -> t
+            None -> return false
+        if token.value == Newline || token.value == Dedent then return false
+        if token.value == Indent && !p.continuation_at(i + 1) then return false
+        val text = p.spelling(token)
+        if text == "(" || text == "[" || text == "{" then depth += 1
+        elif text == ")" || text == "]" || text == "}" then depth -= 1
+        elif depth == 0 && text == "=" then return true
+        elif depth == 0 && text == "->" then return false
         i += 1
     false
 
@@ -1287,9 +1327,9 @@ skip_line(p: *Parser)
         if t.value == Dedent then depth -= 1
         p.toks.advance()
 
-// A local declaration has a parameter list followed by `=`, `->`, `|` or an indented body, or is a
-// signature with typed parameters followed by its clauses. A bare call or a type application stays
-// an expression.
+// A local declaration has a parameter list followed by `=`, `->`, a guard or an indented body, or is
+// a signature with typed parameters followed by its clauses. A call, alone or as the first operand of
+// an expression, on its line or continued on the next, and a type application stay expressions.
 local_function_ahead(p: *Parser) -> bool
     if !p.at_kind(Word) then return false
     // A keyword followed by parentheses starts a statement, as in `val (a, b) = pair`.
@@ -1298,6 +1338,7 @@ local_function_ahead(p: *Parser) -> bool
     val next = p.ahead(1)
     if next != "(" && next != "[" then return false
     var depth = 0
+    var brackets = 0
     var braces = 0
     var params = false
     var typed = false
@@ -1309,7 +1350,11 @@ local_function_ahead(p: *Parser) -> bool
             None -> return false
         val text = p.spelling(token)
         if token.value == Newline || token.value == Dedent then return false
-        if text == "("
+        if !params && text == "[" then brackets += 1
+        elif !params && text == "]" then brackets -= 1
+        // A type in the brackets may be a function type: `id[(int) -> int](g)`.
+        elif !params && brackets > 0 && (text == "(" || text == ")" || text == "->") then ()
+        elif text == "("
             depth += 1
             if !params then empty = p.ahead(i + 1) == ")"
             params = true
@@ -1329,10 +1374,13 @@ local_function_ahead(p: *Parser) -> bool
                 if after.value == Newline then return typed && p.ahead(i + 2) == p.ahead(0) && p.ahead(i + 3) == "(" && clause_follows(p, i + 3)
                 // `xs(i) = v` assigns an element, and `retry(3)` before an indented block passes the
                 // block as its last argument: a declaration's parameters are typed.
-                return (word == "=" || after.value == Indent) && (typed || empty) || word == "->" || word == "|"
+                // `f(1) | 8` is two values combined, where a guard has its body's `=`.
+                if word == "->" then return true
+                if word == "|" then return guard_at(p, i + 1)
+                return (typed || empty) && clause_body_at(p, i + 1)
         // Before the parameters, a type parameter list: bounds joined by `&`, a lower bound, and a
         // constructor parameter's holes with their variance, `G[-_, +_]`.
-        elif !params && text != "[" && token.value != Word && text != "]" && text != "," && text != ":" && text != "&" && text != "+" && text != "-" && text != ">:" then return false
+        elif !params && text != "[" && token.value != Word && text != "," && text != ":" && text != "&" && text != "+" && text != "-" && text != ">:" then return false
         i += 1
     false
 
@@ -1352,10 +1400,7 @@ private clause_follows(p: *Parser, open: usize) -> bool
         elif text == ")"
             depth -= 1
             if depth == 0
-                val after = p.toks.peek_at(i + 1) match
-                    Some(t) -> t
-                    None -> return false
-                return p.spelling(after) == "=" || p.spelling(after) == "|" || after.value == Indent
+                return clause_body_at(p, i + 1)
         i += 1
 
 private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &DataDecl

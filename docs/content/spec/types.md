@@ -683,6 +683,9 @@ A `char` has these methods, classifying by the Unicode Character Database:
 | `isDigit` | A decimal digit of any script (category `Nd`) |
 | `isLetter` | A letter of any script (categories `Lu`, `Ll`, `Lt`, `Lm`, `Lo`) |
 | `isLetterOrDigit` | `isLetter` or `isDigit` |
+| `isAscii` | U+0000 to U+007F |
+| `isAsciiDigit` | `0` to `9` |
+| `isAsciiLetter` | `a` to `z` or `A` to `Z` |
 | `isWhitespace` | A space separator other than the non-breaking ones (U+00A0, U+2007, U+202F), or U+0009 to U+000D, or U+001C to U+001F; this is not `strip`'s test, which is the `White_Space` property and so counts U+00A0 |
 | `isSpaceChar` | A character of category `Zs`, `Zl` or `Zp` |
 | `isUpper`, `isLower` | Cased and upper, cased and lower |
@@ -690,6 +693,9 @@ A `char` has these methods, classifying by the Unicode Character Database:
 | `displayWidth` | The columns of a terminal it takes drawn on its own: 2, 1, or 0 ([Display width](#display-width)) |
 | `toUpper`, `toLower` | The simple case mapping, one character for one: `'ß'.toUpper` is `'ß'` |
 | `asDigit` | The digit's value in radix 36: a decimal digit of any script gives its value, an ASCII or fullwidth letter, either case, gives 10 to 35; any other character gives -1 |
+
+`toInt` reads the digits `isAsciiDigit` accepts, not every digit `isDigit` does, so a program that
+collects digits to read as a number tests them with `isAsciiDigit`.
 
 ## string
 

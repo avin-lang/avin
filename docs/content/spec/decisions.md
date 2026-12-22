@@ -19506,6 +19506,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   mutating methods (a second statement of what the body already says, kept by hand); the method
   being absent from the read-only trait (`Seq`) (mutable classes declare reads of their own, `map`,
   `filter`, `toArray`); a fixed list of names (goes stale).
+- Settled on the user's delegation 2026-12-22 (branch `bar-body`; [char](/spec/types/#real-and-char)):
+  **`char` has `isAscii`, `isAsciiDigit` and `isAsciiLetter`**, parameterless as its other tests are.
+  WHY: `isDigit` is a decimal digit of any script while `toInt` reads ASCII digits only, so a
+  tokenizer that collects characters with `isDigit` and reads them with `toInt` traps on `"٣"`;
+  `isAsciiDigit` accepts exactly the digits `toInt` reads. ALTERNATIVES: `toInt` reading the digits
+  of every script (changes what programs accept as a number); `isDigit` for ASCII only (parts from
+  `isLetter`, `isUpper` and the rest, which follow the Unicode Character Database); each program
+  writing `'0' <= c <= '9'` (nothing then tells its writer that `isDigit` is the wrong test).
+- Proposed (branch `bar-body`): **in a block, `name(…) |` is a guard only where the `=` of the guard's
+  body follows it**, outside brackets and before any `->`; otherwise it is a call and the operator `|`,
+  on one line or continued on the next. Right after a function's signature, and at the left margin,
+  only a clause can stand, so there a guard with its `=` missing is still reported as one. WHY: no
+  expression has an `=` in that place, so no program is read two ways. ALTERNATIVES: decide by the
+  arguments being typed (a clause's patterns are not); require parentheses round the call (refuses the
+  way a grammar's alternatives are written).
 
 ## Open
 
