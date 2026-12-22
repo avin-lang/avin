@@ -3071,7 +3071,7 @@ main()
 ```
 
 ```text output
-{"due": null}
+Dict([(Text(due), Null)])
 TaskPatch(None, Some(None))
 TaskPatch(Some(Some(tea)), None)
 ```

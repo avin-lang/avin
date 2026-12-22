@@ -15277,6 +15277,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     move to a shared answer later without changing what it reads or writes.
   - Proposed: **`undefined` in such a CBOR field is `Some(None)`**, as it reads as `null` everywhere.
     *Alternative*: `None`, as if absent; but the key is there.
+  - Proposed: **an unknown inside an invariant type argument is settled by the type it is joined
+    with** ([inference](/spec/generics/#inference)), so with `m: Maybe[Option[int]]`,
+    `assertEq(m, Maybe(Some(None)))` is well typed, as `val m: Maybe[Option[int]] = Maybe(Some(None))`
+    is. The chapter already says a use as an argument settles an unknown; joining refused one that was
+    only a part of the invariant argument. *Alternative*: writing the type argument at every such call.
 - Settled on the user's delegation 2026-11-23 (branch `http-static`): **static files are served by
   `FileServer` in `avin.net.http`, mounted by `server.at(prefix)`, a `GET` route of the new last
   pattern segment `*name`.** `*name` binds the rest of the path joined by `/`; the server itself
