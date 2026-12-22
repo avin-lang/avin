@@ -16,6 +16,7 @@ parse_body(p: *Parser, discard: bool) -> &Expr
     var items: Buf[&Expr] = buf()
     // A function's contract is the run of clauses its block opens with.
     var heading = owner == BlockOfFunction
+    var refused: Option[Span] = None
     // A block starts a new line context: commas inside it make tuples again.
     val outer = p.in_list
     p.in_list = false
@@ -32,10 +33,12 @@ parse_body(p: *Parser, discard: bool) -> &Expr
         val clauses_before = p.contract.len()
         if keyword != ""
             val clause = parse_contract_clause(p, keyword == "ensure")
+            // A misplaced clause is reported and left out of the block, which is checked without it.
             if heading then p.contract.push(clause)
-            elif owner == BlockOfLambda && items.len() == 0 then p.report.add(error(clause.span, "a lambda takes no contract: declare a local function and pass it"))
-            elif keyword == "ensure" then p.report.add(error(clause.span, "an `ensure` clause stands at the head of the body, before any statement"))
-            else p.report.add(error(clause.span, RequireAfterStatement))
+            elif owner == BlockOfLambda && items.len() == 0 then p.refuse_clause(clause.span, "a lambda takes no contract: declare a local function and pass it")
+            elif keyword == "ensure" then p.refuse_clause(clause.span, "an `ensure` clause stands at the head of the body, before any statement")
+            else p.refuse_clause(clause.span, RequireAfterStatement)
+            if !heading then refused = Some(clause.span)
         elif heading && p.at("require") && p.ahead(1) == "("
             // `require(…)` at the head of a body is a precondition misspelled as a call: refused, read
             // as the clause so the rest of the function checks, and rewritten by `avin fmt`.
@@ -43,7 +46,7 @@ parse_body(p: *Parser, discard: bool) -> &Expr
             require_call_clause(p, item) match
                 Some(clause) ->
                     val shown = if clause.message is Some(_) then s"require ${clause.text}, …" else s"require ${clause.text}"
-                    p.report.add(error(item.span, s"a precondition is the clause `${shown}`, written without parentheses; `avin fmt` rewrites the call to it"))
+                    p.refuse_clause(item.span, s"a precondition is the clause `${shown}`, written without parentheses; `avin fmt` rewrites the call to it")
                     p.contract.push(clause)
                     p.require_calls.push(clause)
                 None -> items.push(item)
@@ -93,6 +96,8 @@ parse_body(p: *Parser, discard: bool) -> &Expr
     p.in_list = outer
     p.in_header = header
     p.open_lines = lines
+    // A block of only misplaced clauses has had each reported, and is no empty block.
+    if items.len() == 0 && refused is Some(at) then items.push(Expr(at, Invalid))
     // A block of only clauses is a bodiless declaration's contract, which its parser takes as such.
     if items.len() == 0 && !(owner == BlockOfFunction && p.contract.len() > 0) then p.report.add(error(start, "expected a nonempty block"))
     Expr(start.to(p.ended()), Block(items, discard))

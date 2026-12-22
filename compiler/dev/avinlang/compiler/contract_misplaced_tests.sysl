@@ -1,0 +1,76 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.buf
+
+// Contract clauses written anywhere but the head of a function's body: each is reported at its own
+// place, once, and the rest of the program is checked without it.
+
+private const AfterRequire: string = "a `require` clause stands at the head of the body, before any statement"
+private const AfterEnsure: string = "an `ensure` clause stands at the head of the body, before any statement"
+private const InLambda: string = "a lambda takes no contract"
+private const Called: string = "`require` is a precondition, the clause `require condition`"
+private const Mismatch: string = "expected int, found string"
+
+/** Holds the program `text` to exactly the errors `want`, in the order of their places: each a place,
+ * `line:column`, and how its message begins. */
+private refused(text: string, want: []const (string, string))
+    val report = check_for(repository_toolchain(), single_file(source_of("test.avin", text)), false, buf(), "")
+    val rendered = unwrapped(report.render())
+    var n: usize = 0
+    var message = ""
+    for line in rendered.split("\n")
+        if line.starts_with("error: ") then message = line["error: ".bytes.len..]
+        if !line.trim_start().starts_with("--> test.avin:") then continue
+        assert(n < want.len, rendered)
+        val (place, start) = want[n]
+        assert(line.ends_with(s"test.avin:$place"), s"$place:\n$rendered")
+        assert(message.starts_with(start), s"$place: $start\n$rendered")
+        n += 1
+    assert(n == want.len, rendered)
+
+@test("every clause after a statement is reported, two and three to a body, and so is a type error beside them")
+misplaced_several()
+    refused("f(n: int) -> int\n  val m = n\n  require m > 0\n  require m > 1, \"one\"\n  m\n\nmain() = println(f(1))\n", [("3:3", AfterRequire), ("4:3", AfterRequire)])
+    refused("f(n: int) -> int\n  val m = n\n  require m > 0\n  val k: int = \"a\"\n  ensure result > m\n  ensure result > k\n  m\n\nmain() = println(f(1))\n", [("3:3", AfterRequire), ("4:16", Mismatch), ("5:3", AfterEnsure), ("6:3", AfterEnsure)])
+
+@test("a misplaced clause and a misplaced call of `require` are both reported, in one function and in two")
+misplaced_clause_and_call()
+    refused("f(n: int) -> int\n  val m = n\n  require m > 0\n  require(m > 1)\n  require(m > 2, \"two\")\n  m\n\ng(n: int) -> int\n  val m = n\n  require(m > 3)\n  m\n\nmain() = println(f(1) + g(1))\n", [("3:3", AfterRequire), ("4:3", Called), ("5:3", Called), ("10:3", Called)])
+    // A call at the head is read as the clause, and hides no call after it.
+    refused("f(n: int) -> int\n  require(n > 0)\n  val m = n\n  require(m > 1)\n  m\n\nmain() = println(f(1))\n", [("2:3", "a precondition is the clause `require n > 0`"), ("4:3", Called)])
+
+@test("clauses in an `if`, a loop, a lambda, a method and a constructor are each reported")
+misplaced_in_blocks()
+    refused("f(n: int) -> int\n  require n > 0\n  if n > 1\n    require n > 2\n    println(n)\n  for i in 0..<n\n    println(i)\n    require i > 4\n    ensure i > 3\n  n\n\nmain() = println(f(1))\n", [("4:5", AfterRequire), ("8:5", AfterRequire), ("9:5", AfterEnsure)])
+    refused("main()\n  val f = (x: int) ->\n    require x > 5\n    ensure x > 6\n    x\n  println(f(1))\n", [("3:5", InLambda), ("4:5", InLambda)])
+    refused("class Box(n: int)\n  new(a: int, b: int)\n    self(a + b)\n    require b > 0\n    require b > 1\n  get(k: int) -> int\n    require k > 0\n    val j = k + n\n    require j > 9\n    ensure result > 1\n    j\n\nmain() = println(Box(3).get(4))\n", [("4:5", AfterRequire), ("5:5", AfterRequire), ("9:5", AfterRequire), ("10:5", AfterEnsure)])
+
+@test("a class body's `ensure` hides no error after it")
+misplaced_in_class_body()
+    refused("class Box(val n: int)\n  ensure n > 0\n  ensure n > 1\n  val k: int = \"a\"\n\nmain() = println(Box(3).n)\n", [("2:3", "a class body takes no `ensure`"), ("3:3", "a class body takes no `ensure`"), ("4:16", Mismatch)])
+
+@test("a local function keeps its own contract, and a clause after its statements is reported")
+misplaced_in_local_function()
+    refused("f(n: int) -> int\n  inner(q: int) -> int\n    require q > 7\n    ensure result >= q\n    val z = q\n    require z > 8\n    z\n  require n > 0\n  inner(n)\n\nmain() = println(f(1))\n", [("6:5", AfterRequire), ("8:3", AfterRequire)])
+
+@test("a block of only misplaced clauses is reported for them alone, not as an empty block")
+misplaced_alone_in_block()
+    refused("f(n: int) -> int\n  if n > 1\n    require n > 2\n    require n > 3\n  n\n\nmain() = println(f(1))\n", [("3:5", AfterRequire), ("4:5", AfterRequire)])
+
+@test("names only a misplaced clause reads, declared or not, are reported neither as unused nor as undefined")
+misplaced_names()
+    refused("f(n: int) -> int\n  val only = n\n  require only > nowhere\n  require(only > nowhere)\n  ensure result > nowhere\n  n\n\nmain() = println(f(1))\n", [("3:3", AfterRequire), ("4:3", Called), ("5:3", AfterEnsure)])
+
+@test("a clause in the hole of an interpolated string is reported, and the program around it is checked")
+misplaced_in_hole()
+    refused("main()\n  val n = 1\n  println(s\"${[n].map(x ->\n    require x > 0\n    x)}\")\n  val k: int = \"a\"\n  println(k)\n", [("4:5", InLambda), ("6:16", Mismatch)])
+
+@test("a syntax error beside a misplaced clause stops the check, and both are reported")
+misplaced_beside_syntax_error()
+    refused("f(n: int) -> int\n  val m = n\n  require m > 0\n  val k = )\n  val s: int = \"a\"\n  m\n\nmain() = println(f(1))\n", [("3:3", AfterRequire), ("4:11", "expected an expression")])
+
+@test("a program's own `require` is called after a statement as any function, beside a misplaced clause")
+misplaced_beside_own_require()
+    refused("require(n: int) -> int = n\n\nmain()\n  println(0)\n  println(require(1))\n  require n > 0\n  _ = require(2)\n", [("6:3", AfterRequire)])

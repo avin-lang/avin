@@ -68,7 +68,8 @@ the clause and at the call that passed `-1`.
   operator; its message follows the comma on the condition's last line.
 - A clause stands only at the head of a body. After a statement it is an error, since a check made
   after part of the work is not a precondition; a check needed there is an
-  [`assert`](#one-spelling), which is an ordinary statement.
+  [`assert`](#one-spelling), which is an ordinary statement. Each misplaced clause is reported where
+  it stands, and the rest of the program is checked without it.
 - A function with a contract has an indented body: a one-line `name(params) = expression` has no
   head to hold clauses, so a contract turns it into the indented form.
 
