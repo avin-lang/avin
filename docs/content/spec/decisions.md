@@ -19432,6 +19432,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   accident of construction. ALTERNATIVES: allow it (keeps a comparison that is never what the
   writer meant); refuse it only on the library's number classes (a user's `Numeric` class has the
   same problem).
+- Proposed (branch `diag-0082b`): **a decimal literal where a class or data type implementing
+  `Field` but not `FromDecimal` is expected is refused by name** (``error: `Rational` takes no
+  decimal literals, as it does not implement `FromDecimal`; write it as `Rational("0.5")` ``, the
+  `T("…")` advice only where the type has a static `apply` taking a `string`). `Field` joins the
+  core traits the checker finds by name. WHY: the literal names a value of such a type, which only
+  lacks a way to read it from digits. A type holding no fractions (`BigInt`, `Complex[BigInt]`)
+  keeps "expected BigInt, found real": a decimal is not one of its values, and `BigInt("1.5")`
+  would fail. ALTERNATIVES: every `Numeric` class (gave `BigInt` the wrong advice, and missed
+  `Complex`, which is no `Numeric`); convert through `real` (rounds, which the literal never does).
 - Proposed (branch `diag-0082b`): **a sendability error offers the immutable copy only when the
   closure only reads the captured mutable value; when it changes it, the hint points to a `Mutex`,
   an `Atomic` or returning the result.** The closure changes the value when it stores into a field
