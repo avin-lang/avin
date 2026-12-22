@@ -1,0 +1,158 @@
+// expect: exit 0
+// How long each read and write of a request may wait: 60 seconds unless it says otherwise, and for ever
+// where it is `None` or zero. A server that takes the connection and says nothing fails the request, the
+// error naming the request's timeout; so does one that stops in the middle of a head or of a body, for
+// `send` as for `stream`; the limit is each wait's, not the whole's; a kept connection takes the limit of
+// the request on it; and what a request is upgraded to, or a WebSocket, may be idle for longer.
+import avin.io.{IoError, Reader, TimedOut}
+import avin.net.{TcpListener, TcpStream}
+import avin.net.http
+
+import avin.net.http.{
+  Client, HttpError, Io, Request, Response, Switched, Text, WebSocket, webSocket
+}
+
+import avin.threads.{sleep, spawn}
+import avin.time.{Duration, millis, seconds}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// The response's text or its error, `port` written `PORT`, marked where the error is a wait's that ran out.
+said(r: Result[Response, HttpError], port: int) -> string = r match
+  Ok(res) -> s"${res.status} ${res.text}"
+  Err(Io(IoError(TimedOut, operation, subject))) ->
+    s"timed out: $operation | ${subject.replace(port.toString(), "PORT")}"
+  Err(e) -> s"error: ${e.message}"
+
+// A server that, for each connection, reads a request's head, writes `pieces` with `gap` before each but
+// the first, and then says nothing until the client goes.
+server(gap: Duration, pieces: Vector[string]) -> int
+  val l = ok(TcpListener.bind("127.0.0.1", 0))
+  val port = l.port()
+  _ = spawn(() ->
+    loop
+      val s = ok(l.accept())
+      _ = spawn(() -> answer(s, gap, pieces)))
+  port
+
+answer(s: TcpStream, gap: Duration, pieces: Vector[string])
+  while ok(s.readLine()).getOrElse("") != "" do ()
+  for i in 0..<pieces.length
+    if i > 0 then sleep(gap)
+    _ = s.writeText(pieces(i))
+  _ = s.readAll()
+  _ = s.close()
+
+// A body in one piece.
+class Once(private val text: string): Reader
+  private var given = false
+
+  override read(max: int) -> Result[Array[byte], IoError]
+    if given then return Ok(Array.empty[byte]())
+    given = true
+    Ok(text.utf8)
+
+main()
+  println("-- the limit a request has")
+  val plain = Request("GET", "http://x/")
+  println(plain.timeout)
+  println(plain.withHeader("A", "b").withBody("c").timeout)
+  println(plain.withTimeout(seconds(5)).withHeader("A", "b").timeout)
+  println(plain.withTimeout(Duration.Zero).timeout)
+  println(Request("GET", "http://x/", timeout = None).withHeader("A", "b").timeout)
+  println((plain.connectTimeout, plain.totalTimeout))
+
+  println("-- a server that says nothing")
+  // Connections wait in the listener's backlog, never accepted.
+  val l = ok(TcpListener.bind("127.0.0.1", 0))
+  val silent = l.port()
+  val asked = Request("GET", s"http://127.0.0.1:$silent/").withTimeout(millis(50))
+  println(said(http.send(asked), silent))
+  println(said(Client().send(asked), silent))
+  println(http.send(asked).err.get.message.replace(silent.toString(), "PORT"))
+  println(
+    said(
+      http.send(
+        Request("POST", s"http://127.0.0.1:$silent/", timeout = Some(millis(50))).withBody("x")
+      ),
+      silent,
+    )
+  )
+  println(said(http.send(asked.withBody(Once("x"), None)), silent))
+
+  println("-- one that stops in the head, or in the body")
+  val head = server(millis(0), ["HTTP/1.1 200 OK\r\nContent-Le"])
+  println(said(http.send(Request("GET", s"http://127.0.0.1:$head/").withTimeout(millis(50))), head))
+  val half = server(millis(0), ["HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\none"])
+  val short = Request("GET", s"http://127.0.0.1:$half/").withTimeout(millis(50))
+  println(said(http.send(short), half))
+  val streamed = http.stream(short, r ->
+    val first = string.fromUtf8Lossy(ok(r.body.read(3)))
+    val e = r.body.read(3).err.get
+    s"${r.status} $first, then ${e.kind}: ${e.message.replace(half.toString(), "PORT")}")
+  println(streamed)
+
+  println("-- no limit, and one for each wait")
+  val late = server(millis(300), ["HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n", "late"])
+  val patient = Request("GET", s"http://127.0.0.1:$late/")
+  println(said(http.send(patient.withTimeout(millis(50))), late))
+  println(said(http.send(patient.withTimeout(millis(50)).withTimeout(Duration.Zero)), late))
+  println(said(http.send(Request("GET", patient.url, timeout = None)), late))
+  println(said(http.send(patient), late))
+  val drip = server(
+    millis(100),
+    "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n" +: Vector.fill(12, "."),
+  )
+  println(said(http.send(Request("GET", s"http://127.0.0.1:$drip/").withTimeout(seconds(1))), drip))
+
+  println("-- a kept connection")
+  val served = ok(
+    http.serve("127.0.0.1", 0, r -> r.path match
+      "/slow" ->
+        sleep(millis(400))
+        Response.text(200, "slow")
+      "/ws" -> webSocket(r, ws ->
+        sleep(millis(600))
+        _ = ws.send("after a silence")
+        _ = ws.receive())
+      _ -> Response.text(200, "quick"))
+  )
+  val port = served.port()
+  val client = Client()
+  println(
+    said(client.send(Request("GET", s"http://127.0.0.1:$port/").withTimeout(seconds(30))), port)
+  )
+  println(
+    said(client.send(Request("GET", s"http://127.0.0.1:$port/slow").withTimeout(millis(50))), port)
+  )
+  println(said(client.send(Request("GET", s"http://127.0.0.1:$port/")), port))
+  println(said(client.send(Request("GET", s"http://127.0.0.1:$port/slow")), port))
+  println(client.stats().opened)
+
+  println("-- idle after a handshake")
+  val ws = WebSocket.connect(s"ws://127.0.0.1:$port/ws", timeout = millis(300)).ok.get
+  ws.receive() match
+    Ok(Text(t)) -> println(t)
+    other -> println(other.isErr)
+  _ = ws.close()
+  val echo = server(
+    millis(600),
+    [
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\n",
+      "after a silence\n",
+    ],
+  )
+  val asking = Request(
+    "GET",
+    s"http://127.0.0.1:$echo/",
+  ).withHeader("Upgrade", "echo").withTimeout(millis(300))
+  client.upgrade(asking).ok.get match
+    Switched(_, _, s) ->
+      println(s.readLine())
+      _ = s.close()
+    _ -> println("declined")
+  client.close()
+  served.stop()
+  _ = l.close()

@@ -148,7 +148,7 @@ main() -> int
 - **`ActorRef[-M]`** is contravariant: a reference that accepts every `Shape` is also one that
   accepts `Circle`s. It compares by the actor it refers to (`==` and `hash`), is `Sendable` and is shown
   as the declaration's name and a number, `Counter#3`, the actors of a program being numbered from
-  one in the order they are spawned. It holds no state, so holding one keeps
+  one in the order they are spawned; `debug(ref)` is `ActorRef(Counter#3)`. It holds no state, so holding one keeps
   nothing but the reference alive.
 
 Any thread may `tell` and `ask`. Inside an actor, waiting for an ask's future with `await` holds the
