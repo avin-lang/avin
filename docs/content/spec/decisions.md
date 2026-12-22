@@ -19453,7 +19453,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed (branch `diag-0082c`): **a line starting with a comparison, `mod`, `rem` or `div`
   written right before `(` or `[` (`<(o: A) -> bool`, `>=[T](o: T)`, `mod(n: int)`) is a line of its
   own, not a continuation**: it declares a method of that name, the first member of a class body
-  included. The first arm under a `match` or a `select` (`< 5 -> …`, `else …`) is no continuation
+  included. The first arm under a `match` or a `select`, an `else` too, is no continuation
   either. A continued comparison is written with a space (`< (b)`). A method
   named by a symbol ending a line nothing continues (`a :+`) is the same "ends its line
   with no operand after it" error as `+`; inside brackets with nothing after it, it keeps the "no postfix form" error. WHY: a class's first member `<(o: A)` was
