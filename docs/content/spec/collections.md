@@ -1054,7 +1054,17 @@ on a `List[long]` is a `List[long]`, and beside a `Vector[BigInt]` or a `Vector`
 type's values; `v ++ ["a"]` is still an error. The collection is decided the same way whatever the
 elements are: with `s: List[string]`, `same(s, ["a"])`, `same(["a"], s)` and `same(s, [])` give
 `same[T](a: T, b: T)` a `List[string]`, and so does `if c then s else ["a"]`, while the elements
-still join, so a literal of cats beside a `List[Dog]` makes a `List[Animal]`. A map
+still join, so a literal of cats beside a `List[Dog]` makes a `List[Animal]`. The literal may stand
+anywhere inside the value: with `held: Option[List[string]]`, `same(held, Some(["b"]))` and
+`same(Some(["b"]), held)` build a `List` inside the `Some`, as a literal in a tuple, a data
+constructor's or a generic function's argument does, however deep. It may be a branch of an `if`
+or a block's value there, an arm of a `match`, or the body of one clause of a function whose result
+is not declared, written before or after the value that decides it: an arm `false -> ["b"]` beside an arm
+`true -> s` yields a `List[string]`, and so does `Some(x) -> [x, x]` beside `None -> s`. Where only part
+of the element type is decided, the rest is the elements' join: beside a `List[(Dog, long)]`,
+`[(cat, x), (puppy, x)]` is a `List[(Animal, long)]`, and an element missing the decided part,
+`(cat, "x")`, is an error. A mutable collection's element type is decided whole, so beside a
+`Buffer[(Dog, long)]` that cat is an error. A map
 literal's keys agree on one type and its values on another, so `{a: dog, b: cat}` is a
 `Map[string, Animal]`. A literal in braces is all elements or all entries; `{1, b: 2}` is an
 error. Set and map literals nest inside one another and inside sequence literals, and like them may
