@@ -19607,6 +19607,23 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   headers say (Settled above, branch `repl-diag`). WHY: every input re-reported the same errors about
   files the session never entered. ALTERNATIVES: start and report them once, then fail each input
   quietly (an input would fail with no error shown).
+- Settled on the user's delegation 2026-12-21 (branch `coverage-preconditions`;
+  [types, patterns and coverage](/spec/contracts/#types-patterns-and-coverage)): **the coverage of a
+  function's clauses counts the arguments a simple precondition refuses as taken.** Preconditions are
+  checked before the clauses are matched, so `maxOf([])` under `require xs.nonEmpty` never reaches
+  them, and `maxOf([x])` plus `maxOf(h :: t)` are complete. The forms read are fixed and decidable:
+  `p.nonEmpty` and `not p.isEmpty` on a `List` or another sequence (the empty one); a comparison of an
+  integer, `byte` or `char` parameter with a literal, chained or not, either side (the values on the
+  other side); `and` of those; several `require` lines. Anything else (calls, `or`, `not` around a
+  form, named constants, expressions of the parameter, relations between parameters, `ensure`) adds
+  nothing. Reachability of clauses and a `match` in a body are unchanged. The formatter keeps such
+  clauses against their signature as it does without a contract. WHY: the course book's `maxOf`
+  states its precondition, and demanding a clause the precondition makes unreachable asks the reader
+  to write dead code. ALTERNATIVES: a library `NonEmptyList` (the reader writes around the problem);
+  an explicit `unreachable` clause body (a dummy clause in a teaching book); reading any boolean
+  condition (undecidable, and coverage would depend on how a condition is phrased beyond a short
+  list). Review with the user: it changes what coverage means, from the parameter types alone to the
+  types narrowed by the contract.
 
 ## Open
 

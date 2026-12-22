@@ -489,7 +489,49 @@ out of range
 - A pattern no admitted value matches is unreachable, and an error: `150 -> …` on a `Grade` says
   `` this pattern never matches: `150` is not a Grade (0..100) ``.
 - A predicate type adds nothing to coverage: a `match` on an `Even` is checked as one on an `int`,
-  since what a predicate admits is not known to the checker.
+  since what a predicate admits is not known to the checker; so does a precondition, but for the
+  simple forms below.
+
+**A simple precondition narrows the clauses' coverage.** A function defined by clauses checks its
+preconditions before its clauses are matched, so an argument a `require` refuses never reaches
+them, and the clauses need not take it. The checker reads a fixed set of forms over a parameter the
+clauses match:
+
+- `p.nonEmpty` or `not p.isEmpty` on a `List` or another sequence refuses the empty one, `[]`;
+- a comparison of an integer, `byte` or `char` parameter with a literal, `n >= 0`, `n != 0`,
+  `'a' <= c <= 'f'`, chained or not and with the literal on either side, refuses the values on its
+  other side, as a ranged type's interval does;
+- `and` joins any of these, and several `require` lines combine.
+
+```avin run
+maxOf(xs: List[int]) -> int
+  require xs.nonEmpty, "maxOf of an empty list"
+maxOf([x]) = x
+maxOf(h :: t) = if h > maxOf(t) then h else maxOf(t)
+
+digitName(n: int) -> string
+  require 0 <= n <= 2
+digitName(0) = "zero"
+digitName(1) = "one"
+digitName(2) = "two"
+
+main()
+  println(maxOf([3, 9, 4]))
+  println(digitName(1))
+```
+
+```text output
+9
+one
+```
+
+Every other condition refuses nothing coverage can see, exactly as if it were not there: a call,
+`or`, `not` around a form, a comparison with a named constant or with an expression of the
+parameter, a relation between two parameters, `xs.length > 0`, and every `ensure`. A string has no
+case for coverage to remove, so `s.nonEmpty` changes nothing for clauses over a `string`. The
+precondition still runs: `maxOf([])` stops the program with
+``requirement failed: maxOf of an empty list`` before any clause is tried. A `match` in a body is
+not narrowed by the function's preconditions.
 
 ### Generics, collections and unions
 
