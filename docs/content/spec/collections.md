@@ -243,6 +243,9 @@ has, which build vectors:
 | `buffered()` | a `BufferedIterator[T]` of the elements |
 | `flatten`, on an iterator of collections | their elements, each collection read when it is reached |
 
+`it.nextOption()` is `Some` of the next element, moving past it, or `None` when none is left, so
+`digits.findAllIn(line).nextOption()` is the first match alone.
+
 A `BufferedIterator` is an iterator that can look ahead: `peek()` is the element `next()` would give,
 read from the source if it has not been and held until `next()` gives it, and traps when none is left;
 `peekOption()` is `Some` of it or `None`. Since each lazy form reads only as far as it is asked, an
@@ -424,8 +427,9 @@ s.takeWhile(x -> x < 3)                      // a Vector: [1, 2]
 Every collection type has a **builder**, through one library trait: `List.newBuilder[int]()`,
 `Vector.newBuilder[string]()`, `Set.newBuilder[A]()`. A builder takes elements with `addOne(x)` and
 `addAll(xs)`, and `result()` hands over the finished collection; the builder is then spent, and using
-it again traps until `clear()` empties it to build another. Transformations, conversions such as
-`toList` and collection literals all build through builders, and code that assembles a collection
+it again traps until `clear()` empties it to build another. Conversions such as `toList`, collection
+literals and most transformations build through builders (a collection may have a quicker way of its
+own, as a [list's `map` and `filter`](#list-and-cons) do), and code that assembles a collection
 element by element uses one too. The trait is `Builder[-A, +C]`: `addOne(element: A)`,
 `addAll(elements: Iterable[A])`, which adds each in turn unless a builder does better,
 `result() -> C`, `clear()`, which every builder defines and which leaves a collection already handed
@@ -450,7 +454,10 @@ squares(n: int) -> List[int]
 
 Every collection companion, immutable or mutable, has `from(xs)`, which takes any `Iterable` of the
 element type and builds the collection from its elements in iteration order: `List.from(1..4)`,
-`TreeSet.from(words)`, `HashMap.from(pairs)`, `BitSet.from(ids)`. A map's `from` takes an `Iterable` of
+`TreeSet.from(words)`, `HashMap.from(pairs)`, `Array.from(names)`, `BitSet.from(ids)`. The companion
+of a trait builds its default kind, as its literals do: `Map.from(pairs)` a `HashMap` typed as a
+`Map`, `SortedSet.from(xs)` a `TreeSet`. `LazyList` alone has another `from`, the endless count from a
+number, and `xs.toLazyList()` converts instead. A map's `from` takes an `Iterable` of
 `(key, value)` pairs, and a later pair's value replaces an earlier one's for the same key (an ordered
 map keeps the key at its first place). A set holds an element equal to an earlier one once. Sorted
 targets take their input in any order, and `BitSet.from` traps on a negative element. The result's
@@ -461,7 +468,9 @@ so on, `length` of them (`f` is called `length - 1` times, and a length that is 
 empty vector); `Vector.unfold(state, f)` and `List.unfold(state, f)` repeat `f` from `state` while it
 answers `Some((element, next))`, adding each element, and end at its first `None`. Any `Iterable` of
 ordered elements has `toSortedSet`, a `TreeSet`, and any `Iterable` of pairs with ordered keys has
-`toSortedMap`, a `TreeMap`.
+`toSortedMap`, a `TreeMap`. Any `Iterable` has `toOrderedSet`, an `OrderedSet` of its elements in the
+order each first comes, and any `Iterable` of pairs `toOrderedMap`, an `OrderedMap` of its entries in
+the order each key first comes.
 
 ## Maps and sets
 
@@ -510,8 +519,12 @@ A map's values are covariant, so a method that puts a value in takes any superty
 `Dog` is a `Map[string, Animal]`.
 
 Two maps are equal when they hold the same keys bound to equal values, and two sets when they hold
-the same elements, whatever their kinds: a `HashMap` equals a `TreeMap` of the same entries, through
-the traits or `Any`. Equal collections hash alike, whatever order they were built in.
+the same elements, whatever their kinds, as sequences of different kinds compare: a `HashMap` equals
+a `TreeMap` of the same entries, an `OrderedMap` or a mutable `Map` of them too, and a `TreeSet` equals
+a mutable `Set` of the same elements, as their own types, through the traits or as `Any`. The two have
+one key and value type, or one element type; a map of other types is an error to compare. A mutable
+collection is compared as it is when the comparison runs. Equal collections hash alike, whatever
+order they were built in.
 
 ```text
 var counts = Map.empty[string, int]()
@@ -531,11 +544,13 @@ An immutable map has the same two forms: `m ++ pairs` takes any collection of `(
 the last pair for a key winning, and `m -- keys` takes any collection of keys. `m.keys` and
 `m.values` are vectors in the map's iteration order, the value at each index belonging to the key at
 the same index, and `m.keySet` is the set of the keys; `keysIterator()` and `valuesIterator()` visit
-them lazily instead. `m.filterKeys(p)` keeps the entries whose key passes, `m.transform((k, v) -> w)`
+them lazily instead. `m.filter(p)` keeps the entries that pass, as a map of the same kind, whether `p`
+takes the key and the value, `m.filter((k, v) -> v > 0)`, or the entry as one pair,
+`m.filter(_.1 > 0)`; a mutable map's `filter` does too. `m.filterKeys(p)` keeps the entries whose key passes, `m.transform((k, v) -> w)`
 binds each key to a value made from both, and `m.updatedWith(k, f)` calls `f` with `m.get(k)` and
 binds `k` to the `Some` it answers or leaves it unbound for `None`, so it adds, replaces or removes.
 
-`m.withDefault(f)` and `m.withDefaultValue(v)` see a map of any kind with a default for the keys it
+`m.withDefault(f)` and `m.withDefaultValue(v)` see an immutable map of any kind with a default for the keys it
 does not hold: `apply` of an absent key answers `f(key)` (or `v`) where the map's own `apply` traps,
 and the default is never stored. Everything else sees only the real entries: `get` answers `None`,
 `contains` `false`, `getOrElse` its own default, and `size`, iteration, `keys` and `keySet` are
@@ -547,6 +562,14 @@ wrapper is sendable where the map it wraps and `v` are, so the function `f` is `
 only sendable values from around it: a default that counts its calls does so through an `Atomic`. A
 counter reads `val counts = HashMap.empty[string, int]().withDefaultValue(0)` and then
 `counts.updated(w, counts(w) + 1)`.
+
+A mutable map of any kind has both methods too, and each answers a new map of that kind, with the same
+entries and the default, which shares nothing with the map it was made from. It is of the same type
+as any other, so it goes wherever a `mutable.Map` does, and since `m(k) += 1` reads `m(k)` first, a
+counter is `val counts = mutable.Map[string, int]().withDefaultValue(0)` and then `counts(w) += 1`. The
+default is never stored, and `get`, `contains`, `getOrElse`, `size`, iteration, equality and hashing see
+only the entries. `copy`, `filter`, `filterKeys` and a tree map's ranges of keys keep the default; the
+maps that `map`, `mapValues` and `transform` make have none. The function `f` may be any.
 
 A hash, tree or ordered map's `partition((k, v) -> bool)` answers two maps of its own kind, the
 entries that pass and those that do not, each keeping the order of the whole and `p` called once per
@@ -946,6 +969,13 @@ so `val fibs = 0 #:: fibs` is an error naming `fibs` as needed by its own initia
 and evaluate nothing: `[0, 1, 4, 9]` when every cell has been evaluated, `[0, 1, …]` when the cell
 after 1 has not, `[…]` when nothing has.
 
+**Equality.** Two lazy lists are equal when they have the same elements in the same order. Comparing
+them evaluates the cells of both up to the first difference or the end of one, so comparing equal
+lists forces both whole, and comparing two endless lists that never differ does not finish. A list
+is equal to itself at once, evaluating nothing, and two lists that come to share a tail,
+`(1 +: xs) == (1 +: xs)`, are equal without evaluating it. Equal lists hash alike, and a hash forces the
+whole list.
+
 `LazyList` is an `Iterable` and not a `Seq`, and `::` and list patterns are `List`'s: there is no
 `head #:: tail` pattern, since a pattern names an extractor by a word and only `::` is written between
 its parts. A lazy list is taken apart with `headOption` and `tail`, or with `head` after
@@ -1053,8 +1083,9 @@ on a `List[long]` is a `List[long]`, and beside a `Vector[BigInt]` or a `Vector`
 [takes integers](/spec/types/#integers-meet-a-type-that-takes-them) the literal's numbers are that
 type's values; `v ++ ["a"]` is still an error. The collection is decided the same way whatever the
 elements are: with `s: List[string]`, `same(s, ["a"])`, `same(["a"], s)` and `same(s, [])` give
-`same[T](a: T, b: T)` a `List[string]`, and so does `if c then s else ["a"]`, while the elements
-still join, so a literal of cats beside a `List[Dog]` makes a `List[Animal]`. The literal may stand
+`same[T](a: T, b: T)` a `List[string]`, and so does `if c then s else ["a"]`; `assertEq(t, {})` with
+`t: TreeSet[int]` compares two `TreeSet[int]`s, and `x.getOrElse({})` with
+`x: Option[TreeSet[int]]` is a `TreeSet[int]`. The elements still join, so a literal of cats beside a `List[Dog]` makes a `List[Animal]`. The literal may stand
 anywhere inside the value: with `held: Option[List[string]]`, `same(held, Some(["b"]))` and
 `same(Some(["b"]), held)` build a `List` inside the `Some`, as a literal in a tuple, a data
 constructor's or a generic function's argument does, however deep. It may be a branch of an `if`
