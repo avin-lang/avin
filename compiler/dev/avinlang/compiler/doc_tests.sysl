@@ -253,11 +253,14 @@ doc_check_fails()
     val checked = doc_avin(["avin", "doc", dir + "/p", "--check"])
     assert_eq(checked.status, 1)
     assert_eq(checked.said, "")
-    val place = dir + "/p/p/lib.avin:25: the doc comment of `thing`"
-    assert(checked.noted.contains(place + " links to `Nowhere`, which names no declaration\n"))
-    assert(checked.noted.contains(place + " links to `Missing.thing`, which names no declaration and no page\n"))
-    assert(checked.noted.contains(place + " links to `other.html`, which names no declaration and no page\n"))
-    assert(checked.noted.contains(place + ": an Avin block in it does not parse: "))
+    // Each problem is told at its own line and column.
+    val file = dir + "/p/p/lib.avin"
+    val what = ": the doc comment of `thing`"
+    val place = file + ":3:8" + what
+    assert(checked.noted.contains(place + " links to `Nowhere`, which names no declaration\n"), checked.noted)
+    assert(checked.noted.contains(file + ":3:21" + what + " links to `Missing.thing`, which names no declaration and no page\n"), checked.noted)
+    assert(checked.noted.contains(file + ":3:52" + what + " links to `other.html`, which names no declaration and no page\n"), checked.noted)
+    assert(checked.noted.contains(file + ":10:8" + what + ": an Avin block in it does not parse: "), checked.noted)
     assert(checked.noted.contains("(line 1 of the block)"))
     assert(checked.noted.contains("avin: 4 documentation problems are reported above\n"))
     assert(!checked.noted.contains("prose"))
@@ -361,6 +364,45 @@ doc_member_exports()
     assert(index.contains("id=\"Names.export\""))
     assert(!doc_page(dir + "/out", "search.js").contains("\"export\""))
     assert_eq(doc_member_export_text(MemberExport(Span(0, 0), "f", Span(0, 0), buf(), true, Span(0, 0), true)), "export f.*")
+
+@test("doc: --check tells of a module's comment in the file that holds it, whichever of the module's files that is, and of a member's at its line")
+doc_check_places()
+    val dir = make_temp_dir("avin-doc").unwrap()
+    defer _ = remove_dir_all(dir)
+    doc_put(dir + "/p/avin.hocon", "package { name = \"p\", version = \"0.1.0\" }\n")
+    doc_put(dir + "/p/seek/dates.avin", "module seek\n\nday() -> int = 1\n")
+    doc_put(dir + "/p/seek/index.avin", "// Finds words.\n//\n// More in\n// [the guide](guide.html).\nmodule seek\n\n" +
+        "class Index\n  // Uses [`gone`].\n  @tailrec\n  old(n: int) -> int = if n == 0 then 0 else old(n - 1)\n\n" +
+        "impl Index\n  // Starts here.\n  //\n  // - See [`lost`].\n  extra() -> int = 1\n")
+    // Two files with a comment: the first one read is the module's, and the problem is in it.
+    doc_put(dir + "/p/seek/words.avin", "// Never shown: [`unread`].\nmodule seek\n\n// - [x](nope.html)\nword() -> int = 2\n")
+    val run = doc_avin(["avin", "doc", dir + "/p", "--check"])
+    assert_eq(run.status, 1)
+    assert(run.noted.contains(dir + "/p/seek/index.avin:4:4: the comment of module `seek` links to `guide.html`"), run.noted)
+    assert(run.noted.contains(dir + "/p/seek/index.avin:8:11: the doc comment of `old` links to `gone`"), run.noted)
+    assert(run.noted.contains(dir + "/p/seek/index.avin:15:12: the doc comment of `extra` links to `lost`"), run.noted)
+    assert(run.noted.contains(dir + "/p/seek/words.avin:4:6: the doc comment of `word` links to `nope.html`"), run.noted)
+    assert(!run.noted.contains("dates.avin"), run.noted)
+    assert(run.noted.contains("avin: 4 documentation problems are reported above\n"), run.noted)
+
+@test("doc: a byte of a doc comment's text is found where the file writes it")
+doc_places_in_source()
+    // The text of the comment above `f`, and where `needle` in it is found: the text there.
+    val found: &Fn(string, string) -> string = (text, needle) ->
+        val starts = text.index_of("f()").unwrap()
+        val doc = doc_before(text.bytes, starts)
+        val at = doc_source_offset(text.bytes, starts, doc, doc.index_of(needle).unwrap())
+        text[at..]
+    assert(found("// One [a].\n// Two [b].\nf() = 1\n", "[a]").starts_with("[a].\n// Two"))
+    assert(found("// One [a].\n// Two [b].\nf() = 1\n", "[b]").starts_with("[b].\nf()"))
+    // A line that repeats is found at its own place, past blank ones and annotations.
+    assert(found("// x\n//\n// x\n@test(\"x\")\nf() = 1\n", "x\n").starts_with("x\n//\n// x"))
+    assert(found("/** First.\n *\n * Last. */\nf() = 1\n", "Last").starts_with("Last. */"))
+    assert(found("/** Café [a]. */\nf() = 1\n", "[a]").starts_with("[a]. */"))
+    assert(found("// One.\r\n// [b].\r\nf() = 1\r\n", "[b]").starts_with("[b]."))
+    // Text that is not written there is placed at the declaration.
+    val lone = "f() = 1\n"
+    assert_eq(doc_source_offset(lone.bytes, 0, "elsewhere", 3), 0usize)
 
 @test("doc: an Avin block parses as declarations or as statements, and one that does neither says where")
 doc_blocks()

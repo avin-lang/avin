@@ -451,7 +451,8 @@ struct BodyState
      * left. `None` outside one, and inside a lambda or a local function written in one. */
     defer_floor: Option[usize]
     /** Above zero while an expression is checked only to report its own errors, after the form
-     * around it already failed: a value it drops is not reported as discarded (`check_ignored`). */
+     * around it already failed: a value it drops is not reported as discarded, nor a type that form
+     * would have given it as one that cannot be inferred (`check_ignored`). */
     quiet_discards: usize
     /** The local type equalities refining patterns have given, each held where its pattern's
      * marker local is in scope. */
@@ -1236,10 +1237,11 @@ private file_scope(c: *Checker, unit: usize) -> FileScope
     var failed: Map[string, string] = map()
     for i in file.imports
         val target = through_exports(c, i.path)
-        if !names_public_declaration(c, target)
+        // `import a.b.{self}` means the module `a.b`, whatever `a` declares.
+        if i.itself || !names_public_declaration(c, target)
             if failed.get(i.binding) is None then failed.put(i.binding, target)
         elif imports.get(i.binding) is None then imports.put(i.binding, target)
-        if i.path != file.module_name && module_has_unit(c, i.path) && !names_declaration(c, i.path) && modules.get(i.binding) is None
+        if i.path != file.module_name && module_has_unit(c, i.path) && (i.itself || !names_declaration(c, i.path)) && modules.get(i.binding) is None
             modules.put(i.binding, i.path)
     // A module imported whole is no failure, nor is a name another import brings in.
     for i in file.imports
@@ -1350,7 +1352,8 @@ private imported_from(kept: Map[string, string], mods: Map[string, string], bind
     if mods.get(binding) is Some(earlier) then return earlier
     ""
 
-private module_exists(c: *Checker, name: string) -> bool
+/** Whether the program holds a file of module `name`. */
+module_exists(c: *Checker, name: string) -> bool
     for f in c.files
         if f.module_name == name then return true
     false
@@ -1370,7 +1373,7 @@ private check_imports(c: *Checker, unit: usize)
         var dotted = false
         for k in 0..<i.path.bytes.len
             if i.path.bytes[k] == u8('.') then dotted = true
-        if module_exists(c, i.path) && !(dotted && declared(c, i.path))
+        if module_exists(c, i.path) && (i.itself || !(dotted && declared(c, i.path)))
             if i.path == own
                 c.note(unit, i.name_span, s"`${i.path}` is this file's own module")
             elif declared(c, qualified(own, i.binding))
@@ -1382,6 +1385,11 @@ private check_imports(c: *Checker, unit: usize)
             else
                 mods.put(i.binding, i.path)
                 index_import(c, unit, i, true)
+            continue
+        if i.itself
+            if declared(c, through_exports(c, i.path))
+                c.note(unit, i.name_span, s"`self` names a module, and `${i.path}` is a declaration: import it as `import ${i.path}`")
+            else c.note_with(unit, i.module_span, s"unknown module `${i.path}`", module_name_note(c, i.path))
             continue
         var dot: Option[usize] = None
         for k in 0..<i.path.bytes.len
@@ -1435,7 +1443,7 @@ private check_imports(c: *Checker, unit: usize)
             c.note(unit, i.binding_span, s"`${i.binding}` is already imported, from `${imported_from(kept, mods, i.binding)}`")
             continue
         kept.put(i.binding, target)
-        index_import(c, unit, Import(i.span, target, i.binding, i.module_span, i.name_span, i.binding_span), false)
+        index_import(c, unit, Import(i.span, target, i.binding, false, i.module_span, i.name_span, i.binding_span), false)
     var failed: Map[string, string] = map()
     for i in file.imports
         if imported_from(kept, mods, i.binding) == "" then failed.put(i.binding, through_exports(c, i.path))
@@ -1513,7 +1521,7 @@ private check_exports(c: *Checker, unit: usize)
         val (reason, at) = export_problem(c, own, e)
         if reason == ""
             if export_target(c, e.path) is Some(target)
-                if exported(c, target) then index_import(c, unit, Import(e.span, target, e.binding, e.module_span, e.name_span, e.binding_span), false)
+                if exported(c, target) then index_import(c, unit, Import(e.span, target, e.binding, false, e.module_span, e.name_span, e.binding_span), false)
             continue
         c.note(unit, at, reason)
         // Only the export that bound the name unbinds it: a wrong second one leaves the first.
@@ -18801,14 +18809,28 @@ check_expr(c: *Checker, e: &Expr, expected: Option[&Type]) -> &TExpr = check_val
 private check_statement(c: *Checker, e: &Expr) -> &TExpr = check_value(c, e, None, false)
 
 /** Checks an expression only for its own errors, where the form around it already failed, so a
- * `Result` it drops is not reported as discarded on top of that failure. */
+ * `Result` it drops is not reported as discarded on top of that failure, and neither is a type the
+ * form would have given it, the `K` of `Index(TreeMap(), {})` or the type of a lambda's parameter. */
 private check_ignored(c: *Checker, e: &Expr) -> &TExpr
+    val first_var = c.vars.len()
+    val mark = c.unknowns.len()
     c.body.quiet_discards += 1
     c.orphan_lambda = e.kind is Lambda(_, _)
     val t = check_value(c, e, None, false)
     c.orphan_lambda = false
     c.body.quiet_discards -= 1
+    // What it left open is an error that says nothing. An unknown made before it, that of a value it
+    // names, is still that value's own to settle or to report.
+    for i in mark..<c.unknowns.len()
+        if *zonk(c, Var(c.unknowns[i].var_id)) is Var(v)
+            if v >= first_var then c.vars[v] = Some(ErrorType)
     t
+
+/** Reports that a type cannot be inferred, unless the expression is one whose surrounding form
+ * already failed (`check_ignored`): that form is what would have given the type. A muted check, which
+ * only asks whether something holds, is always told. */
+private cannot_infer(c: *Checker, unit: usize, at: Span, message: string)
+    if c.body.quiet_discards == 0 || c.muted > 0 then c.note(unit, at, message)
 
 // A value expected as `Any` converts to it where it is written. Only the forms that yield one of
 // their parts (a block, `if`, `match`, a loop) pass `Any` on to those parts, so each converts its
@@ -20293,7 +20315,7 @@ private method_value(c: *Checker, at: Span, receiver: &TExpr, m: usize, explicit
         val t = zonk(c, type_args[i])
         if *t is Var(v)
             if v >= first
-                if !failed then c.note(unit, at, s"cannot infer `${type_params[i].name}` for `$name` used as a value; write it, as in `$name[${sample_type_arg(type_params[i])}]`")
+                if !failed then cannot_infer(c, unit, at, s"cannot infer `${type_params[i].name}` for `$name` used as a value; write it, as in `$name[${sample_type_arg(type_params[i])}]`")
                 c.vars[v] = Some(ErrorType)
                 failed = true
         solved.push(zonk(c, t))
@@ -23090,7 +23112,7 @@ private variant_function(c: *Checker, at: Span, callee: &Expr, written: string, 
                 if *zonk(c, type_args[i]) is Var(y) && x == y && y >= first
                     named = s"`${s.type_params[i].name}`"
                     sample = sample_type_arg(s.type_params[i])
-            c.note(unit, at, s"cannot infer $named for `$written` used as a value; write it, as in `$written[$sample]`")
+            cannot_infer(c, unit, at, s"cannot infer $named for `$written` used as a value; write it, as in `$written[$sample]`")
             return TExpr(at, ErrorType, UnitConst)
     calling_lambda_of(c, at, callee, params.len(), Function(params, result, sendable))
 
@@ -31606,7 +31628,7 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
                 c.unknowns.push(Unknown(v, unit, name_span, message, covariant))
                 solved.push(t)
             else
-                if !inference_told then c.note(unit, name_span, message)
+                if !inference_told then cannot_infer(c, unit, name_span, message)
                 inference_told = true
                 c.vars[v] = Some(ErrorType)
                 solved.push(ErrorType)
@@ -32562,7 +32584,7 @@ private function_value(c: *Checker, at: Span, id: usize, explicit: Option[Buf[&T
         val t = zonk(c, type_args[i])
         if *t is Var(v)
             if v >= first
-                c.note(unit, at, s"cannot infer `${type_params[i].name}` for `${target.name}` used as a value; write it, as in `${target.name}[${sample_type_arg(type_params[i])}]`")
+                cannot_infer(c, unit, at, s"cannot infer `${type_params[i].name}` for `${target.name}` used as a value; write it, as in `${target.name}[${sample_type_arg(type_params[i])}]`")
                 c.vars[v] = Some(ErrorType)
         solved.push(zonk(c, t))
     // The type arguments, written or taken from the expected type, are held to their bounds as a
@@ -32872,8 +32894,8 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
                     open_params.push(i)
                 elif !mismatched && !orphan
                     bounded_var(c, known) match
-                        Some(of) -> c.note(unit, p.span, untyped_bounded_param(p.name, of))
-                        None -> c.note(unit, p.span, literal_untyped(c, beside, params, i, body).unwrap_or(untyped_param(p.name, false)))
+                        Some(of) -> cannot_infer(c, unit, p.span, untyped_bounded_param(p.name, of))
+                        None -> cannot_infer(c, unit, p.span, literal_untyped(c, beside, params, i, body).unwrap_or(untyped_param(p.name, false)))
                     // A placeholder lambda written where no function is expected is reported
                     // once, here, rather than again as a function of errors meeting that type.
                     if placeholder_lambda(params) then untyped = true
@@ -32934,8 +32956,8 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
         val left = zonk(c, types[i])
         if has_unknowns(left)
             if partial
-                if !call_failed then c.note(unit, params[i].span, untyped_partial())
-            else c.note(unit, params[i].span, untyped_param(params[i].name, false))
+                if !call_failed then cannot_infer(c, unit, params[i].span, untyped_partial())
+            else cannot_infer(c, unit, params[i].span, untyped_param(params[i].name, false))
             give_up_unknowns(c, left)
     c.body.visible.truncate(mark)
     c.body.block_start = outer_start
@@ -33050,11 +33072,11 @@ private untupled_lambda(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &
                 keep = None
                 ok = false
         elif has_unknowns(element) && p.name != "_"
-            c.note(unit, p.span, untyped_param(p.name, true))
+            cannot_infer(c, unit, p.span, untyped_param(p.name, true))
             ok = false
         declared.push(keep)
     if !ok || has_unknowns(zonk(c, Tuple(elements)))
-        if ok then c.note(unit, e.span, "cannot infer the type of the tuple this lambda takes apart; declare its parameters' types")
+        if ok then cannot_infer(c, unit, e.span, "cannot infer the type of the tuple this lambda takes apart; declare its parameters' types")
         return TExpr(e.span, ErrorType, UnitConst)
     var items: Buf[&Expr] = buf()
     for i in 0..<params.len()
@@ -33103,7 +33125,7 @@ private match_function_expr(c: *Checker, e: &Expr, arms: Buf[Arm], expected: Opt
 // Whether the type of the value a `match` function matches is known; reports it when not.
 private matched_type_known(c: *Checker, e: &Expr, t: &Type) -> bool
     if !has_unknowns(zonk(c, t)) then return true
-    c.note(unit_of(c), e.span, "cannot infer the type of the value this `match` matches; declare the function's type, as in `(int) -> string` or `PartialFunction[int, string]`")
+    cannot_infer(c, unit_of(c), e.span, "cannot infer the type of the value this `match` matches; declare the function's type, as in `(int) -> string` or `PartialFunction[int, string]`")
     false
 
 private match_params(at: Span) -> Buf[LambdaParam]

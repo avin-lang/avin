@@ -2133,6 +2133,13 @@ main() = println(s"${circleArea(Circle(2))}")
   import, and a local, parameter or member of the enclosing class named like the module hides it.
   Importing `a.b` makes only `a.b` reachable, not its submodules; each module named in code is
   imported.
+- **`self` in an import's braces is the module itself**: `import a.b.{self, X}` binds the module as
+  `b` and its `X`, as `import a.b` and `import a.b.{X}` do together, and `import a.b.{self as c, X}`
+  binds the module as `c`. It stands anywhere in the list, and every rule of the two imports holds.
+  What stands before the braces must be a module; where a module `a` declares a `b` and there is a
+  module `a.b` too, `import a.b` names the declaration and `import a.b.{self}` the module. `self`
+  names a module nowhere else: `import a.b.self` is an error, and so is `self` in an `export`, since a
+  module is not a declaration.
 - **Importing a module, or any declaration of it, also brings in the methods its
   [extensions](#extensions) add**, so `"hey".shout()` works in every file that imports `words`.
 - **A module may export declarations of other modules**, presenting one surface over modules it
@@ -2226,7 +2233,7 @@ data Shape
   `avin.fs.File` or a module's name, then the prelude, then the one declaration of the program with
   that name. `[Name]` that names nothing is left as the text it is; `` [`Name`] `` that names nothing,
   and a destination that names neither a declaration nor a page of the documentation, are what
-  `avin doc --check` fails on.
+  `avin doc --check` fails on. Each problem is told with the file, line and column it is written at.
 
 ## Literate source
 
