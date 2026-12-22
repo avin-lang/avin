@@ -1847,7 +1847,7 @@ type Parsed[T] = Result[T, ParseError]
 type Lookup = (Index, string) -> Parsed[int]
 
 serve(path: string, h: Handler) -> unit = …
-val log: (string) -> unit = println(_)
+val log: (string) -> unit = println
 ```
 
 A short type needs no alias, and a value with its own identity and named fields is a `data` type
@@ -1977,6 +1977,8 @@ representation is.
   one type twice, the opaque type or the representation, collapses to it.
 - An opaque type has no supertype (`opaque type X <: Y` is refused), no annotations and no
   `derives` clause.
+- An opaque type may carry `within` and `where`, which `Name(r)` checks in its module:
+  `opaque type Port = int within 1..65535` ([contracts](/spec/contracts/#distinct-and-opaque)).
 - Its name is a type's, under the rules for an alias's name; it is public unless marked `private`,
   and imported or reached through its module as any type is.
 

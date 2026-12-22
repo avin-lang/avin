@@ -47,7 +47,12 @@ has no `wrap` form; `char(n)` traps on a value that
 is not a Unicode scalar. Conversions are written as a call of the target type, and these exist: between
 any two integer types; integers and `real` in both directions; an integer or `byte` to `byte` and
 `char`; `byte` and `char` to any integer type; `byte` to `real`. A conversion to the same type is
-allowed and does nothing.
+allowed and does nothing. Named without a call where a function is expected, a conversion is the
+function that converts, taking what is expected there: `marks.map(long)` is `marks.map(m -> long(m))`,
+and `xs.map(i8.wrap)` keeps low bits. So are a type parameter bounded by `Integer` and a
+[ranged, predicate or distinct type](/spec/contracts/#ranged-and-predicate-types), and an opaque type
+in its own module. Where no function type is expected, `val f = long`, the name is a type's and no
+value.
 
 **Limits.** Every integer type has its least and greatest value as constants, `MinValue` and `MaxValue`:
 `int.MaxValue`, `long.MinValue`, `i8.MaxValue`, `i1.MinValue`, `i257.MaxValue`, and `byte.MaxValue` (255)
@@ -1280,7 +1285,9 @@ adder(n: int) -> (int) -> int = _ + n
   is `xs.map(x -> scale(x, 2))`, and `apply2(scale(_, 2) + _)` is
   `apply2((a, b) -> scale(a, 2) + b)`. A lambda that would only call a named function with its
   parameters in order, `xs.map(double(_))`, is that function: it is an error saying to pass
-  `double`. A constructor's name is no function's, so `xs.map(Some(_))` is `x -> Some(x)`.
+  `double`, wherever `double` alone is accepted there. An object called through its `apply` is no
+  function by its name, so `xs.map(grid(_))`, and `xs.map(self(_))` in its class, are lambdas; and a
+  constructor's name is no function's, so `xs.map(Some(_))` is `x -> Some(x)`.
 - **A lambda, a block, an `if`, a `match`, a collection literal and an interpolation keep their
   own `_`**: none of them is searched from around it, so `xs.map(n -> n + _)` is an error, as is any
   `_` outside the places above, `val y = x + _`; only an `if`'s branches, a `match`'s arms and a

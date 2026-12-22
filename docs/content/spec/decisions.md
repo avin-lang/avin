@@ -16633,8 +16633,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   add nothing reachable).
 - Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#ranged-and-predicate-types)):
   **an interval written after the predicate (`where self > 0 within 0..1`, where `0 within 0..1` would
-  be an infix call) is refused by the parser, naming the order; an opaque type with `within` or
-  `where` is refused too.** WHY: both read as a ranged type the writer meant. ALTERNATIVES: accepting
+  be an infix call) is refused by the parser, naming the order.** (An opaque type with `within` or
+  `where`, refused then too, is allowed since 2026-12-22.) WHY: it reads as a ranged type the writer
+  meant. ALTERNATIVES: accepting
   either order (two spellings of one type); leaving the infix call to the checker ("`int` has no
   method `within`", which says nothing about the mistake).
 - Settled on the user's delegation 2026-12-19 (built on branch `ranged-types`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)):
@@ -19439,6 +19440,35 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   call rather than one comparison. ALTERNATIVES: compile `Vector[Percent]` as `Vector[int]` (loses the
   per-instance entry checks the spec requires of generic code at `T` = `Percent`); refuse the widening
   (contradicts the spec).
+- Settled on the user's delegation 2026-12-22 (branch `ch11-contracts`;
+  [types](/spec/types/), [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)): **a
+  conversion named without a call is a function value where a function type is expected**
+  (`marks.map(int)`, `xs.map(i8.wrap)`, `ns.map(Percent)`), and `Percent.from`, `contains`, `admit` and
+  the static members a ranged type has from its root are function values as other static members are.
+  Each is the lambda that calls it, so it takes the parameter type expected and is checked, inferred
+  and chosen among overloads as that lambda is. Proposed: with no function type expected, `Percent.from`
+  takes the root, and a bare conversion is refused, since a conversion takes several types and
+  nothing says which.
+  ALTERNATIVES: a function symbol per pair of types (many symbols, and none for a type parameter).
+- Settled on the user's delegation 2026-12-22 (branch `ch11-contracts`): **`f(_)` is refused in favour
+  of `f` only where `f` alone is accepted there**; where `f` is an object called through its `apply`,
+  `self(_)` included, it is the lambda. The checker decides this rather than the parser, which cannot
+  tell a function from an object. ALTERNATIVES: accepting an object with `apply` as a function value
+  (a wider change to what a function type admits).
+- Settled on the user's delegation 2026-12-22 (branch `ch11-contracts`;
+  [contracts](/spec/contracts/#distinct-and-opaque)): **an opaque type may carry `within` and `where`,
+  which `Name(r)` checks in its module**, replacing the refusal settled 2026-12-19. Proposed: a literal
+  out of the interval is an error where it is written, as a ranged type's is; and a generic opaque type
+  may have a predicate, checked at each instance, though a ranged or predicate type takes no
+  parameters. ALTERNATIVES: trapping on a literal too (a mistake known at compile time left to run);
+  refusing parameters (no `NonEmpty[T]`).
+- Settled on the user's delegation 2026-12-22 (branch `ch11-contracts`): **`Percent contains n` is
+  `Percent.contains(n)`**. Proposed: so is every static member of one argument, and `wrap`, called infix
+  on its type, since an infix call is resolved as the dotted call is. ALTERNATIVES: the three queries
+  alone (a rule with a list of names).
+- Settled on the user's delegation 2026-12-22 (branch `ch11-contracts`): **until invariants are built,
+  each `invariant` clause of a type is one error saying to check the condition with `require`**, and the
+  clause is read whole so that nothing after it is misread.
 
 ## Open
 
