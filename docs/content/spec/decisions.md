@@ -19509,6 +19509,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   hand (the boilerplate the read removes); reading a field by name when some variants lack it, with
   a trap (a partial read hidden behind a dot). Review with the user: it takes a name a method could
   have had on 12-21.
+- Proposed (branch `tour-ch5`): **a shared field is a field of the type wherever a one-variant type's
+  is**: read by its bare name in the type's impls, offered by completion, and supplying a trait's
+  `val` or abstract method of no parameter list, which a method can no longer do once the name is
+  the field's. An export still reads the field of a one-variant type only. WHY: with the method of
+  the name refused and the field not counted, no impl could supply `name -> string` for `Entry`.
 - Proposed (branch `tour-ch5`): **`with` on a field every variant shares**, `e with { name = "x" }`
   remaking whichever variant `e` is with that field replaced. Sound where every path step is a
   shared field; not built.
@@ -19516,9 +19521,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   [the interactive session](/getting-started/#the-interactive-session)): **the REPL echoes an instance of a class the session
   declared with no `Debug` of its own as its debug form**, `Light(on = false)`: the class's name and
   each `val`/`var` of its constructor in order, each field echoed the same way, `<function>` for a
-  function, `…` for an instance already being echoed further out (a cycle). A value inside another
+  function, `…` for an instance already being echoed further out (a cycle); a class with no such
+  field is its bare name, as a derived `Debug` writes one with no parameters. A value inside another
   type's `Debug` (an `Option`, a vector) is that type's to write, so a class there still shows by its
-  name; a generic class shows by its name too, since a type pattern names one instance. `println` and
+  name; a generic class is shown by its fields where the echoed value's or the field's own type is
+  an instance of it, and by its name where only a wider type, `Any` or a trait, is known, since a
+  type pattern names one instance. `println` and
   interpolation keep the spec's rule (a class needs `Display`). WHY: `hall: Light = Light` showed
   nothing of the value. ALTERNATIVES: give every class a derived `Debug` (changes the language for a
   REPL nicety); show the name (the old echo). Review with the user: the echo of a class now differs

@@ -722,6 +722,8 @@ A field some variants lack, `e.size`, or one the variants give different types, 
 `match`, and the error names the variants without it or the types they give it; a variant whose
 fields hide a type parameter shares none. A shared field is not assigned, as no field of a data
 value is, a method may not take its name, and `with` stays refused on a type with several variants.
+It supplies a trait's `val` of the name, or its abstract method of no parameter list, as the field of
+a one-variant type does.
 
 ### Changing fields: `with`
 
@@ -1221,7 +1223,8 @@ impl Named for Book
   trait's `val` is public, is never `var`, and shares its name with no other member of the trait.
 - **A conforming type supplies it with a public field of that name**: a class parameter marked `val`
   or `var`, a `val` or `var` of the class body, a field inherited from the superclass, or, through an
-  impl, a field of a `data` type with one variant. The field's type is the `val`'s or, where that is a
+  impl, a field every value of a `data` type has: one of its one variant, or one
+  [every variant shares](#data). The field's type is the `val`'s or, where that is a
   class or a trait, one conforming to it. A `var` field supplies a `val`: the class assigns it, and a
   read through the trait sees the current value. A method does not supply a `val`, and neither does a
   private field. A class that is not abstract supplies every `val` of its traits; an abstract class
@@ -1478,8 +1481,9 @@ which belongs to no value, reaches it as it reaches any type.
   subclass may override it. A method with the name and parameter types of one the type already has
   is an error; one with other parameter types overloads it.
 - **Inside an impl's methods the receiver is implicit**, as in a class: `self` is the value, the
-  type's methods are in scope by bare name, and so are the fields of a `data` type with one variant,
-  the fields `self.name` reaches. A type with several variants takes `self` apart with `match`.
+  type's methods are in scope by bare name, and so are the fields `self.name`
+  reaches: those of a `data` type with one variant, and those every variant of a type with several
+  shares. Such a type reaches its other fields by taking `self` apart with `match`.
   A `private` method of an impl is callable only in the impl's module.
 - **A method may have the name of a field some variants of a type with several lack**, which is
   reached by `match` alone, so that `radius()` can answer for every variant what
@@ -1638,7 +1642,7 @@ impl[A: Describe] Describe for Box[A]
   (`impl[T] Seq[T]`, `impl[A, B] (A, B)`), an impl for a type's instances at some type arguments
   (`impl Named for Box[int]`) or an extension, none of which has one type of its own to keep it for.
   Its name may not be another of the impl's values, one of the impl's methods, or a
-  field of a class or of a data type with one variant, which its methods read by the bare name.
+  field of a class or one every value of a data type has, which its methods read by the bare name.
 - **A value whose initializer needs its own value is a compile error** when the initializer's own
   code reads it by name, directly or through the initializers of the impl's other values it reads by
   name; the chain is reported from its earliest-declared member: ``the `static lazy val` `first`
