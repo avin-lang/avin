@@ -1044,7 +1044,12 @@ private newest_types_cell(cells: Buf[ReplCell], name: string) -> Option[usize]
  * the next `resN`. Checked, then built and run; kept when it runs to its end. */
 repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
     val items = cell_items(text)
-    var code = text
+    // A function entered under the name of earlier ones with other parameter types is one more
+    // overload of them, as in a file: its block declares them again before it.
+    val earlier = earlier_overloads(s, text)
+    val skipped = count_lines(earlier) - 1
+    val entered = earlier + text
+    var code = entered
     var shows: Buf[string] = buf()
     var result = ""
     var found: Option[(Checked, ReplProgram)] = None
@@ -1064,7 +1069,8 @@ repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
                         shows.push(repl_show_call(name, t))
                         found = Some((c, tried))
     if result == ""
-        val program = repl_program(s, s.imports, s.cells, Some(text), buf(), false, 0, FocusCode, 0)
+        var program = repl_program(s, s.imports, s.cells, Some(entered), buf(), false, 0, FocusCode, 0)
+        program.place = past_overloads(program.place, skipped)
         var c = repl_check(s, program, out) match
             Some(checked) -> checked
             None -> return false
@@ -1086,6 +1092,8 @@ repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
     if result != ""
         val p = run.place
         run.place = if text.contains("\n") then ReplPlace(p.file, p.line + 1, p.count - 1, p.indent + 2, 0) else ReplPlace(p.file, p.line, p.count, p.indent, s"val $result = ".bytes.len)
+    else
+        run.place = past_overloads(run.place, skipped)
     if !repl_run(s, run, out) then return false
     if result != "" then s.results += 1
     found match
@@ -1094,6 +1102,88 @@ repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
             repl_keep(s, code, items, result, &checked, program)
         None -> ()
     true
+
+/** `place` moved past the `skipped` lines of earlier overloads written before an input. */
+private past_overloads(place: ReplPlace, skipped: usize) -> ReplPlace = ReplPlace(place.file, place.line + skipped, place.count - skipped, place.indent, place.first)
+
+/** One function of an input: its parameter types, as a key, and its text. */
+private struct ReplOverload
+    key: string
+    text: string
+
+/** The functions of the newest kept input that declares the name `text`'s functions have, written
+ * again before `text`, each followed by a newline: those of other parameter types than any of
+ * `text`'s, which are overloads of them; one with the same parameter types is replaced. Nothing when
+ * `text` is not functions of one name, or that input is not functions of it only. */
+earlier_overloads(s: *ReplSession, text: string) -> string
+    val (name, entered) = function_overloads(text) match
+        Some(found) -> found
+        None -> return ""
+    var k = s.cells.len()
+    while k > 0
+        k -= 1
+        if !has_name(s.cells[k].names, name) then continue
+        val (other, kept) = function_overloads(s.cells[k].texts[0]) match
+            Some(found) -> found
+            None -> return ""
+        if other != name then return ""
+        var out = str_builder()
+        for o in kept
+            var replaced = false
+            for e in entered
+                if e.key == o.key then replaced = true
+            if !replaced then out.push(o.text + "\n")
+        return out.finish()
+    ""
+
+/** The name and the functions of an input made of functions of one name only. */
+private function_overloads(text: string) -> Option[(string, Buf[ReplOverload])]
+    val items = cell_items(text) match
+        Some(xs) -> xs
+        None -> return None
+    // The text `cell_items` parsed, which the spans are in.
+    val source = "main()\n" + repl_indented(text, 2, 0)
+    var name = ""
+    var out: Buf[ReplOverload] = buf()
+    for x in items
+        x.kind match
+            LocalFunction(f) ->
+                if name != "" && f.name != name then return None
+                name = f.name
+                out.push(ReplOverload(parameter_key(source, f), unindented(source[x.span.start..<x.span.end])))
+            _ -> return None
+    if name == "" then None else Some((name, out))
+
+// A function's parameter types as written, spaces left out, with `*` after a repeated one and `->`
+// before one passed by name; a `using` parameter is no part of what tells overloads apart.
+private parameter_key(source: string, f: &Function) -> string
+    var key = str_builder()
+    for p in f.params
+        if p.contextual then continue
+        if p.by_name then key.push("->")
+        val written = source[p.ty.span.start..<p.ty.span.end]
+        var from = 0usize
+        var i = 0usize
+        for b in written.bytes
+            if b == u8(' ')
+                key.push(written[from..<i])
+                from = i + 1
+            i += 1
+        key.push(written[from..])
+        if p.variadic then key.push("*")
+        key.push(",")
+    key.finish()
+
+// A statement's text as `cell_items` read it, two columns further right after its first line, moved
+// back to the margin.
+private unindented(text: string) -> string
+    var out = str_builder()
+    var line = 0usize
+    for l in text.lines()
+        if line > 0 then out.push("\n")
+        out.push(if line > 0 && l.starts_with("  ") then l[2..] else l)
+        line += 1
+    out.finish()
 
 /** Keeps code that ran: hoisted to a module of its own when it is one function (its clauses
  * together) or one `val`, a result's among them, that uses no local of `main` and checks there; and

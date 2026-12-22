@@ -839,7 +839,7 @@ class Savings(owner: string, balance: int, rate: real): Account(owner, balance),
   element of a `Vector[() -> int]` make the value; anywhere else, `println(c.bump)`,
   `s"${c.bump}"`, `c.bump == 0`, `val v = c.bump` with no type, `xs.iterator.next()`, or an
   argument whose parameter is a type parameter or `Any`, naming it without a call is an error
-  naming both fixes: "`bump` is called with `()`: write `c.bump()`, or `() -> c.bump()` for a
+  naming both fixes: "`bump` is declared with `()`, so call it as `c.bump()`, or `() -> c.bump()` for a
   function value". The fix is written on the receiver as the program named it: a local or a
   parameter by its name, `self`, a type for a static member, and nothing for the implicit `self` of
   a bare name. A placeholder's is `_.toInt()` alone, since a `_` cannot stand in a lambda of its

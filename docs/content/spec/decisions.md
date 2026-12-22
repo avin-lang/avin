@@ -9086,7 +9086,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   failure being fixed). Review with the user: whether a pre-release suffix should be accepted in the
   library's stamp; manifests accept three numbers only, as `sysl.hocon`'s version does.
 - Settled on the user's delegation 2026-11-15 (built on branch `c1-diagnostics`): **A method declared `m()` and named bare where a
-  value is expected is reported as "`m` is called with `()`: write `c.m()`, or `() -> c.m()` for a
+  value is expected is reported as "`m` is declared with `()`, so call it as `c.m()`, or `() -> c.m()` for a
   function value"**, the call first, written on the receiver as the program named it (a local or
   parameter by name, `self`, a type for a static member, nothing for a bare name's implicit `self`),
   `_.m()` alone for a placeholder, and `.m()` with "a lambda calling it" for any other receiver.
