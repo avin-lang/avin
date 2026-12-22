@@ -396,6 +396,8 @@ A clause may be guarded:
 - `f(patterns)` followed by an indented block of `| condition = body` lines tries each guard in
   order; `| _ = body` always holds and ends the block.
 - When the patterns match but every guard fails, the next clause is tried.
+- A `match` arm writes its guard `if` instead, since a `|` after a pattern there is another
+  alternative; [the `match` section](/spec/operators-and-control-flow/#match) says why the two differ.
 - A `|` that starts a line continues the expression above it, so a second guard written on its own
   line after a one-line guard is not a guard; it is reported, and the guards belong in the
   indented block.
@@ -406,7 +408,10 @@ declares it.
 
 The clauses must cover every combination of arguments, as the arms of a `match` must. A guarded
 clause counts toward that only when one of its bodies has no guard, or `| _`, so the clauses above
-end with one that matches anything. A local function may be defined by clauses too.
+end with one that matches anything. A clause's patterns are any a `match` arm takes, comparison
+patterns on a `real` (`clamp(x < -1.0) = -1.0`) among them, and they count toward coverage as the
+arm's do, so comparisons on a real, which a NaN fails, still need a last clause with a name or `_`.
+A local function may be defined by clauses too.
 
 A clause no argument can reach is an error, as an [unreachable arm](/spec/operators-and-control-flow/#match)
 is: one whose arguments the clauses before it already match, counting a clause only when one of its

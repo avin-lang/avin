@@ -413,8 +413,9 @@ a decision changes, this page and the chapter change together.
   clause counts toward that only through an unguarded body.
 - Comparison patterns bind a name or `_` beside one literal bound or between two (`n < 0`,
   `0 <= n < 10`), and `n + k` matches an integer of at least the positive literal `k`, binding the
-  value minus `k`. Both go wherever a pattern does, on integers (comparisons also on bytes and
-  chars), and they count toward exhaustiveness, as literals and ranges do.
+  value minus `k`. Both go wherever a pattern does, on integers (comparisons also on bytes, chars
+  and reals), and they count toward exhaustiveness, as literals and ranges do, except comparisons
+  on a real, which a NaN fails (the `tour-ch4` entry under Proposed).
 - Variadic parameters are written `values: T*`; by-name parameters are written `value: -> T`, with no
   memoization.
 - Blocks yield their last expression. `if`, `while` and loop values follow Sysl.
@@ -19504,7 +19505,54 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `Debug` without the bound), and not `===`, which needs a class type ([generics](/spec/generics/)
   § Bounds). WHY: the old hint sent a reader with `Ord & Display` to `Integer`, and a chain of
   comparisons gave the same error twice. ALTERNATIVES: report at every use (noise); make every type
-  `Display` (shows values a type chose not to show).
+  `Display` (shows values a type chose not to show). Interpolation was since given to an unbounded
+  `T` (the `tour-ch4` entry below).
+- Settled on the user's delegation 2026-12-22 (branch `tour-ch4`): **in the REPL, a function entered
+  with other parameter types adds an overload instead of hiding the earlier one**, as in a file;
+  one with the same parameter types replaces the one it matches. An overloaded name is a value only
+  where a function type is expected, as in a file. WHY: `show(n: int)`, then `show(s: string)`,
+  then `show(1)` was refused ("the local `show` of this block hides it"), so a session could not
+  show overloading. ALTERNATIVES: keep "the newest declaration of a name hides the earlier ones".
+  Review with the user: a user correcting a function by changing a parameter's type now keeps the
+  old one beside it.
+- Settled on the user's delegation 2026-12-22 (branch `tour-ch4`): **comparison patterns match
+  `real`** (`x < 0.0 ->`, `Some(x > 2.5)`,
+  `clamp(x > 1.0) = 1.0`), and never count toward a `match` or clauses being total, since a NaN fails
+  every comparison: bounds reaching every number still need `_` or a name, where a NaN lands. `-0.0`
+  equals `0.0`. Ranges and `n + k` stay integer-only. WHY: the tour's clause examples on reals had to
+  fall back to guards, against the house style of comparison patterns over guards. ALTERNATIVES:
+  count `x < c` and `x >= c` as covering every real (a NaN would reach no arm); refuse NaN-reachable
+  comparison sets outright (no way to write the common case). `!=` stays no pattern (a pattern is a
+  set given by bounds): `x != 0.0 ->` is one error pointing at the guard. Review with the user:
+  a `match` on a real that looks total by its bounds still asks for `_`, which may surprise.
+- Settled on the user's delegation 2026-12-22 (branch `tour-ch4`): **a value of a type parameter no `Display` bounds is interpolated as
+  `println` shows it**, by its type at run time, under no specifier, `%s` and `%?` (widths and
+  alignment as usual). A number specifier (`%x`, `%d`, `%f`) still needs a bound that gives it,
+  `x.toString()` still needs `Display`, and the parameter still meets no `Display` bound. A
+  `Display` bound renders through the bound. WHY: `show[T](x: T) = println(x)` worked while
+  `s"<$x>"` was refused, though an `Any` value interpolates: the two ways of showing a value
+  disagreed. ALTERNATIVES: keep refusing (the tour had to explain why `println` and `s"…"` differ);
+  make every type parameter `Display` (it would meet `Display` bounds and gain `toString()`, which
+  a type may have chosen not to give).
+- Settled on the user's delegation 2026-12-22 (branch `tour-ch4`): **an impl's methods are never
+  marked `override`**, as [declarations](/spec/declarations/) § impl says; `override` written on one
+  is one error, "an impl's methods implement `Shape`'s methods and are not marked `override`; remove
+  `override` from `area`", for an abstract and a defaulted method alike, and the method still
+  implements the trait's, so nothing else is reported. It had been accepted silently. A class's
+  method implementing a trait's is always `override`. WHY: the spec's rule stands (an impl only
+  implements; there is no inherited body of the type's own to override), and silently accepting the
+  word let two spellings of one program exist. ALTERNATIVES: require `override` in an impl where
+  the trait's method has a default (two rules for one construct); accept it silently (the bug).
+  Review with the user: an impl replacing a default body reads differently from a class doing so.
+- Proposed (branch `tour-ch4`): **an option kept as a pointer, inside a value rendered through
+  `Any` because what it holds has no `Debug`, keeps its `Some(…)` and `None`**: `(1, Some([f]))`
+  prints `(1, Some([<function>]))`, not `(1, [<function>])`. The option is rendered as an option of
+  `Any` in place of `Any`, since its `Some` has no object of its own. A fix of the rendering, no
+  new rule. WHY: found while running the function-display test.
+- Proposed (branch `tour-ch4`): **an arm's guard is `if` and a clause's is `|`, and the spec says
+  why** (operators-and-control-flow § match): a clause reads as a definition by cases with guards
+  between the head and `=`, stacked on `|` lines, while in an arm a `|` after a pattern already
+  means another alternative. No rule changes.
 
 ## Open
 

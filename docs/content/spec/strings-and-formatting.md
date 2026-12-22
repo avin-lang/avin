@@ -277,8 +277,14 @@ a vector prints `[1, 2, 3]`, as the vector would, and a `Vector[Seq[int]]` print
 `[[1, 2, 3], [4]]`. A type with no `Display` (or no `Debug`) of its own renders as its name, `Cat` or
 `Box[int]`, and a function value as `<function>`, in the field the spec describes. The rule is for
 values whose type is decided at run time only: a value whose static type is a class or a data type
-still needs that type's own `Display` to be interpolated, and a type parameter its bound's (`print`
-and `println` take their arguments as `Any`, so they show such a value by its name). No impl gives a trait a
+still needs that type's own `Display` to be interpolated (`print` and `println` take their arguments
+as `Any`, so they show such a value by its name). A value of a type parameter is shown as `println`
+shows it, by the type it has at run time, where no `Display` bound gives it a `display` of its own:
+`show[T](x: T) -> string = s"<$x>"` makes `show(Cat())` `<Cat>` and `show(Some(3))` `<Some(3)>`. That
+holds under no specifier, `%s` and `%?`, with a width or alignment as usual; a specifier that asks
+for a number (`%x`, `%d`, `%f`) still needs a bound that gives one, and `x.toString()` still needs a
+`Display` bound, since it is a method of the trait. A `Display` bound renders through the bound's own
+implementation. No impl gives a trait a
 `Display` of its own; its values are always shown by their own types.
 
 ```avin
