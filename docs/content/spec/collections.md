@@ -1051,7 +1051,10 @@ what the receiver and the other arguments decide of its parameter, an overloaded
 with `v: Vector[long]`, `v ++ [400]` and `v ++ [5_000_000_000]` are `Vector[long]`, `l ++ List(400)`
 on a `List[long]` is a `List[long]`, and beside a `Vector[BigInt]` or a `Vector` of a type that
 [takes integers](/spec/types/#integers-meet-a-type-that-takes-them) the literal's numbers are that
-type's values; `v ++ ["a"]` is still an error. A map
+type's values; `v ++ ["a"]` is still an error. The collection is decided the same way whatever the
+elements are: with `s: List[string]`, `same(s, ["a"])`, `same(["a"], s)` and `same(s, [])` give
+`same[T](a: T, b: T)` a `List[string]`, and so does `if c then s else ["a"]`, while the elements
+still join, so a literal of cats beside a `List[Dog]` makes a `List[Animal]`. A map
 literal's keys agree on one type and its values on another, so `{a: dog, b: cat}` is a
 `Map[string, Animal]`. A literal in braces is all elements or all entries; `{1, b: 2}` is an
 error. Set and map literals nest inside one another and inside sequence literals, and like them may
