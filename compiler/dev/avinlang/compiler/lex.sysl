@@ -80,6 +80,10 @@ struct Lexed
     /** The offset of each comma that ends its line and, with it, the blocks opened inside its
      * brackets: the line after it is the brackets' own. */
     closing_commas: Buf[usize]
+    /** The offset of the first token of each line that goes on with the line before it outside
+     * brackets, after a binary operator ending that line or with a word that cannot begin an
+     * expression: such a line opens and closes no block. */
+    continued_lines: Buf[usize]
 
 // The first line with code on it from the scanner's place, which is the start of a line: its
 // indentation, where its first token starts, and whether that token can begin a block's first line.
@@ -130,6 +134,43 @@ private operand_token(t: Spanned[Token], text: []const u8) -> bool
         _ -> false
 
 private layout_token(t: Spanned[Token]) -> bool = t.value == Newline || t.value == Indent || t.value == Dedent
+
+/** Whether the tokens so far end with a binary operator after an operand, so that the line they end
+ * is not finished: `+`, `*`, `==`, `::`, `..`, `|`, a method named by a symbol, or the words `and`,
+ * `or`, `mod`, `rem` and `div`. `++`, `--`, `?` and `=` end a line, and the `*` of `import a.*`
+ * follows no operand. */
+ends_with_operator(out: Tokens[Token], text: []const u8) -> bool
+    val n = out.len()
+    if n < 2 then return false
+    val last = out.items[n - 1]
+    val binary = last.value match
+        AddOp | MultiplyOp | CompareOp | RangeOp | ConsOp | BitOrOp | BitXorOp | BitAndOp | SymbolOp -> true
+        Word -> continues_as_operator(from_utf8_unchecked(text[last.span.start..<last.span.end]))
+        _ -> false
+    if !binary then return false
+    val before = out.items[n - 2]
+    if operand_token(before, text) || closer_token(before, text) then return true
+    before.value == Postfix && text[before.span.start] == u8('?')
+
+// `and`, `or`, `mod`, `rem` and `div`: the words that stand between two operands.
+private continues_as_operator(word: string) -> bool =
+    word == "and" || word == "or" || word == "mod" || word == "rem" || word == "div"
+
+// Whether the line the scanner is at starts with what can only go on with an expression: one of the
+// word operators, `then`, `else` or `elif`, or a comparison operator; only `then` where `then_only`.
+// The scanner stays where it is.
+private starts_continued(s: *Scanner, text: []const u8, then_only: bool) -> bool
+    val from = s.mark()
+    var result = false
+    if at_name_start(s)
+        read_name(s)
+        val word = from_utf8_unchecked(text[from..<s.mark()])
+        result = word == "then" || !then_only && (continues_as_operator(word) || word == "else" || word == "elif")
+    elif !then_only && s.peek() is Some(c) && is_operator_char(c)
+        read_operator(s)
+        result = operator_token(from_utf8_unchecked(text[from..<s.mark()])) == CompareOp
+    s.reset(from)
+    result
 
 /** Whether the last of the first `end` tokens that is not layout is a literal left unclosed, which
  * took with it any closing bracket due after it. */
@@ -745,6 +786,7 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
     var bracket_offsets: Buf[usize] = buf()
     var argument_blocks: Buf[usize] = buf()
     var closing_commas: Buf[usize] = buf()
+    var continued_lines: Buf[usize] = buf()
     var head = lines
     var started = false
     // The token count just after an `end` word, so the `match` of `end match` is read as its label.
@@ -760,7 +802,19 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
                 continue
             if ind.is_mixed() then rep.add(error(s.here(), "mixed tabs and spaces in indentation"))
             val at = s.here()
-            line_column = if ind.columns > margin then ind.columns - margin else 0
+            val column = if ind.columns > margin then ind.columns - margin else 0
+            // A line indented deeper than the block it stands in goes on with the line before it
+            // where that line ends with a binary operator, or where it starts with a word or an
+            // operator that cannot begin an expression. It opens and closes no block, and the line
+            // after it is measured against the line it continues. A `then` goes on with the test
+            // before it at the test's own depth too, as `else` does.
+            val joined = lay.continues(column) && (ends_with_operator(out, text) || starts_continued(&s, text, false)) ||
+                column == lay.margin() && starts_continued(&s, text, true)
+            if started && joined
+                continued_lines.push(s.mark())
+                head = false
+                continue
+            line_column = column
             lay.line(line_column) match
                 Same ->
                     if started then out.push(Newline, at)
@@ -977,7 +1031,7 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
     if brackets.len() > 0 && !unclosed_before(out, out.len()) then rep.add(error(at, "unclosed delimiter"))
     val closed = lay.finish()
     for i in 0..<closed do out.push(Dedent, at)
-    Lexed(out, rep, argument_blocks, closing_commas)
+    Lexed(out, rep, argument_blocks, closing_commas, continued_lines)
 end lex_range
 
 // Scans a numeric literal and reports whether it is a real. Integer digits are scanned without a

@@ -516,11 +516,12 @@ on one line, to the operand right before it, so `names` is `people.filter(…).m
 `a + b` with `.toString` on the next line is `a + b.toString`.
 
 - **What starts one.** Every operator that stands between two operands: the arithmetic, wrapping,
-  saturating, shift, bitwise, comparison, logical, range and cons operators, a method named by a
-  symbol, `~`, and `++` or `--` with an operand after it. `-` and `+` there are binary, written
-  `- d` or `-d`. And the `.` of a member, a method call or a field read, after which the line goes
-  on as any line does: with `?` (`.get("a")?`), more members, calls and operators. A word never
-  starts one (a named infix call ends its line instead, as [above](#infix-method-calls)), and
+  saturating, shift, bitwise, comparison, logical, range and cons operators, the words `and`, `or`,
+  `mod`, `rem` and `div`, a method named by a symbol, `~`, and `++` or `--` with an operand after
+  it. `-` and `+` there are binary, written `- d` or `-d`. And the `.` of a member, a method call or
+  a field read, after which the line goes on as any line does: with `?` (`.get("a")?`), more
+  members, calls and operators. A method's name never starts one (a named infix call ends its line
+  instead, as [above](#infix-method-calls)), and
   neither do `!`, `?`, a bracket, `=` and the compound assignments.
 - **Where.** Wherever an expression ends a line and has a complete operand: a binding's value, an
   assignment, a `return` value, a call's argument, a `match` arm's or a lambda's body, a branch of a
@@ -533,11 +534,31 @@ on one line, to the operand right before it, so `names` is `people.filter(…).m
   error. A line inside the continuation that does not start with an operator or a `.` is an error,
   except a call's trailing block or an infix call's argument, indented under its own line as usual.
 - **Blank lines and comments** between continuation lines are skipped, as they are everywhere.
-- **Not before the break.** A line cannot end with a binary operator, `+` or `and` alike: that is
-  one error, at the operator, saying to start the next line with it, and the lines the break leads
-  to are passed over with it. Inside brackets a line break means nothing, so there an operator may
-  end a line.
-- **Not after a header.** The indented lines after the test of `if`, `elif`, `while` and
+- **Or after the break.** A line that ends with a binary operator, a symbol (`+`, `*`, `==`, `::`,
+  `..<`, `|`, a method named by a symbol) or a word (`and`, `or`, `mod`, `rem`, `div`), is not
+  finished: the next line continues it where that line is indented deeper than the line the
+  expression began on. An operator ending a line that nothing continues, because the next line is
+  at the expression's depth or shallower or there is none, is one error, at the operator.
+- **In a header too.** A line indented deeper than the line before it that starts with `and`,
+  `or`, `mod`, `rem`, `div`, `then`, `else`, `elif` or a comparison, or that follows a line ending
+  with a binary operator, continues the line before it everywhere, the test of an `if`, `elif` or
+  `while` included, since nothing else can begin with those words and operators. Such a line opens
+  no block, so the body below may stand to the left of it; and a line that starts with `then`
+  continues the test before it at the test's own depth as well, as one that starts with `else` does:
+
+```text
+inRange(x: int) -> int =
+  if x > 0
+      and x < 5
+  then 1
+  else 2
+
+if line.split(" ") is [id, customer, due, pence] and
+    parseDate(due) is Ok(d)
+  record(id, customer, d, pence)
+```
+
+- **Not after a header otherwise.** The indented lines after the test of `if`, `elif`, `while` and
   `do … while`, a `for` source and a class's parents are the form's body. There, and wherever else
   an indented block follows a word or a symbol that is not a complete operand (`=`, `->`, `else`,
   `do`, `then`, a declaration's signature), a line that starts with `-x` is a block's line:

@@ -369,7 +369,7 @@ private fmt_scan(doc: Source, program: Source, margin: usize, width: usize) -> R
         if is_opener(toks[k].text) then open.push(k)
         elif is_closer(toks[k].text)
             if open.pop() is Some(o) then partner[o] = k
-    fmt_measure(&lines, toks, n, lexed.argument_blocks, lexed.closing_commas)?
+    fmt_measure(&lines, toks, n, lexed.argument_blocks, lexed.closing_commas, lexed.continued_lines)?
     var f = Fmt(toks, lines, partner, buf(), margin, width)
     for k in 0..<f.toks.len()
         f.space.push(k > 0 && fmt_space(f, k))
@@ -379,7 +379,7 @@ end fmt_scan
 // Runs the lexer's layout over the lines, as the lexer does, and gives each line its new
 // indentation: a head line its block's, a line inside brackets its head line's and a step for each
 // bracket open since, and a comment line the indentation a line of code at its column would have.
-private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argument_blocks: Buf[usize], closing_commas: Buf[usize]) -> Result[unit, string]
+private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argument_blocks: Buf[usize], closing_commas: Buf[usize], continued_lines: Buf[usize]) -> Result[unit, string]
     var lay = layout()
     var stack: Buf[usize] = buf()
     stack.push(0)
@@ -405,7 +405,18 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argumen
             for c in waiting
                 lines[c].indent = fmt_comment_indent(lay, stack, lines[c].column, lines[l].column)
         lines[l].brackets = lay.brackets
-        if head_next
+        // A line that goes on with the statement above outside brackets opens and closes no block:
+        // it keeps the depth it was written at under that statement's head line, and the statement
+        // keeps its lines.
+        val continued = head_next && offset_listed(continued_lines, toks[lines[l].first].start)
+        if continued
+            val h = lines[owner]
+            lines[l].indent = h.indent + (if lines[l].column > h.column then lines[l].column - h.column else 0)
+            lines[l].level = h.level
+            lines[owner].keeps = true
+            for c in waiting
+                lines[c].indent = lines[l].indent
+        elif head_next
             lines[l].head = true
             // The head whose brackets a line is measured from when it leaves a block opened inside
             // them at no enclosing block's depth: it is one of the brackets' own lines again.
@@ -560,7 +571,10 @@ private fmt_operator_kind(t: FmtToken) -> bool = t.kind match
 // in its list.
 private fmt_splice(f: Fmt, k: usize) -> bool
     if f.toks[k].text != "*" then return false
-    if k + 1 >= f.toks.len() || f.toks[k + 1].line != f.toks[k].line then return true
+    if k + 1 >= f.toks.len() then return true
+    // A `*` that ends its line with the next line continuing the expression multiplies.
+    if f.toks[k + 1].line != f.toks[k].line && !f.lines[f.toks[k + 1].line].head && f.lines[f.toks[k + 1].line].brackets == 0 then return false
+    if f.toks[k + 1].line != f.toks[k].line then return true
     val next = f.toks[k + 1].text
     next == ")" || next == "]" || next == ","
 
