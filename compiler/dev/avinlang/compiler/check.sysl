@@ -19177,7 +19177,12 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
     Cons(head, tail, op_span) -> cons_expr(c, e, head, tail, op_span, expected)
     ListLit(items) -> collection_literal(c, e, "sequence", items, buf(), expected)
     SetLit(items) -> collection_literal(c, e, "set", items, buf(), expected)
-    MapLit(keys, values) -> collection_literal(c, e, "map", keys, values, expected)
+    MapLit(keys, values) ->
+        for key in keys
+            key.kind match
+                StringLit(name) -> warn_bare_key(c, key.span, name)
+                _ -> ()
+        collection_literal(c, e, "map", keys, values, expected)
     Break(value) -> break_expr(c, e, value)
     Continue -> continue_expr(c, e)
     Return(value) -> return_expr(c, e, value)
@@ -19390,6 +19395,22 @@ private warn_stray_hole(c: *Checker, at: Span, value: string)
             .with_label("not interpolated")
             .with_note(s"write the $form with an `s` before it to fill this in; for the text `$shown` as written, write it with the `s` and the dollar doubled, `$doubled`"))
         return
+
+// A map literal's key written as a bare name, `{item: 4}`, is the string "item". Where a value of that
+// name is in scope the reader cannot tell which was meant, so it is warned of, once; the quoted key and
+// the variable in parentheses each say. The literal keeps its meaning.
+private warn_bare_key(c: *Checker, at: Span, name: string)
+    if c.suggesting || c.derived_context is Some(_) then return
+    val unit = unit_of(c)
+    val key = s"$unit:${at.start}"
+    if c.stray_warned.get(key) is Some(_) then return
+    val src = c.units[unit].src
+    // As in `warn_stray_hole`, the literal may be another file's; a quoted key's text is not its name.
+    if at.start >= at.end || at.end > src.bytes.len || from_utf8_unchecked(src.text(at)) != name then return
+    if !named_in_scope(c, name, false) then return
+    c.stray_warned.put(key, true)
+    c.units[unit].report.add(warning(at, s"the key `$name` is the string \"$name\", not the value of `$name`")
+        .with_note(s"write `\"$name\"` for the string, or `($name)` for the value"))
 
 // Whether `name` is a value in scope where the checker is (a local, a parameter, a field, a module's
 // value), or with `functions` a method or function as well.
@@ -20208,7 +20229,35 @@ private type_apply(c: *Checker, e: &Expr, target: &Expr, types: Buf[&TypeExpr], 
         if ms.len() > 1 then return overloaded_method_value(c, e.span, object, name, ms, Some(types), expected)
         if method_of(c, object.ty, name) is Some(m) then return member_method_value(c, e.span, object, m, Some(types), expected)
         if ms.len() == 1 then return member_method_value(c, e.span, object, ms[0], Some(types), expected)
-    unsupported(c, e, "a value with type arguments that is not called")
+    bracketed_value(c, e, target, types)
+
+// Type arguments written after a value that takes none. They are read as an attempt to index where one
+// argument is written that names a value and no type, on a value that is indexed: a sequence, a map or
+// a set by being called, a string by `charAt`.
+private bracketed_value(c: *Checker, e: &Expr, target: &Expr, types: Buf[&TypeExpr]) -> &TExpr
+    val value = check_expr(c, target, None)
+    val ty = zonk(c, value.ty)
+    if *ty is ErrorType then return TExpr(e.span, ErrorType, UnitConst)
+    var hint = ""
+    if types.len() == 1 && names_value(c, types[0])
+        val written = from_utf8_unchecked(c.units[unit_of(c)].src.text(types[0].span))
+        if *ty is Str then hint = s"; a character of a string is read at the byte offset where it begins, as in `${receiver_shown(c, target.span, "s")}.charAt($written)`"
+        elif methods_of(c, ty, "apply").len() > 0 then hint = s"; a sequence is indexed by calling it, as in `${receiver_shown(c, target.span, "xs")}($written)`"
+    c.note(unit_of(c), e.span, "brackets after a value hold type arguments, and this value takes none" + hint)
+    TExpr(e.span, ErrorType, UnitConst)
+
+// Whether what is written as a type is a value in scope, or a member of one, `n` or `xs.size`.
+private names_value(c: *Checker, t: &TypeExpr) -> bool
+    t.kind match
+        Named(name, args) ->
+            if args.len() > 0 then return false
+            var head = name
+            for i in 0..<name.bytes.len
+                if name.bytes[i] == u8('.')
+                    head = name[0..<i]
+                    break
+            named_in_scope(c, head, false)
+        _ -> false
 
 // A field is read by name from a value of a data type with one variant; a type with several is
 // taken apart by `match`, since which fields a value has depends on its variant.
@@ -20321,7 +20370,7 @@ private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: 
                     for field in v.field_names
                         if field == name then a_field = true
                 if a_field then c.note(unit, e.span, unshared_field(c, id, ty, name))
-                else c.note_with(unit, e.span, s"`${type_name(ty)}` has no member `$name`", member_name_note(c, ty, name))
+                else no_member(c, e.span, value.span, ty, name, s"`${type_name(ty)}` has no member `$name`")
                 return TExpr(e.span, ErrorType, UnitConst)
             if d.variants.len() == 1
                 val names = d.variants[0].field_names
@@ -20329,7 +20378,7 @@ private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: 
                     if names[i] == name
                         if refines_type(d, 0) && c.derived_context is None then return refined_field(c, e, value, id, i)
                         return TExpr(e.span, variant_fields(d, id, 0, args)[i], Field(value, i))
-            c.note_with(unit, e.span, s"`${type_name(ty)}` has no field `$name`", member_name_note(c, ty, name))
+            no_member(c, e.span, value.span, ty, name, s"`${type_name(ty)}` has no field `$name`")
         Class(k, _, _) -> return class_member_value(c, e.span, value, k, name, expected)
         TypeVar(_, _, _) -> return bound_member_value(c, e.span, value, ty, name, expected)
         Applied(_, _) -> if bounded_receiver(ty) then return bound_member_value(c, e.span, value, ty, name, expected)
@@ -20340,7 +20389,7 @@ private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: 
             val hint = s"${string_length_hint(ty, name)}${tuple_part_hint(ty, name)}"
             // A tuple's parts are its fields; any other type's members are its methods.
             val said = if *ty is Tuple(_) then s"${type_name(ty)} has no field `$name`" else s"`${type_name(ty)}` has no member `$name`"
-            c.note_with(unit, e.span, s"$said$hint", if hint == "" then member_name_note(c, ty, name) else "")
+            if hint == "" then no_member(c, e.span, value.span, ty, name, said) else c.note(unit, e.span, said + hint)
     TExpr(e.span, ErrorType, UnitConst)
 
 // A field of a refined type's one variant, read by name: every value of the instance is the
@@ -20412,6 +20461,95 @@ private string_length_hint(ty: &Type, name: string) -> string =
     if *ty is Str && (name == "length" || name == "size") then "; a string counts its characters with `charCount` and its bytes with `byteLength`"
     elif *ty is Str && (name == "toUpperCase" || name == "toLowerCase") then "; a string maps its case with `toUpper` and `toLower`, as a `char` does"
     else ""
+
+/** Which immutable collection of the core library a type is, for what is said of a change it refuses. */
+private enum ImmutableKind
+    ImmutableSequence
+    ImmutableMap
+    ImmutableSet
+
+// The immutable collection `t` is: a core sequence whose elements never change, or anything conforming
+// to the core library's `Map` or `Set`. A `Seq` may be a `Buffer`, so it is none.
+private immutable_kind(c: *Checker, t: &Type) -> Option[ImmutableKind]
+    val ty = zonk(c, t)
+    val (name, module_name) = *ty match
+        Class(k, _, _) -> (c.classes[k].name, c.classes[k].module_name)
+        Data(d, _, _) -> (c.data[d].name, c.data[d].module_name)
+        _ -> return None
+    if module_name == CoreModule
+        for sequence in ["Vector", "List", "LazyList", "ArraySeq", "Queue", "Range", "NumericRange"]
+            if name == sequence then return Some(ImmutableSequence)
+    if is_core_kind(c, ty, "Map") then return Some(ImmutableMap)
+    if is_core_kind(c, ty, "Set") then return Some(ImmutableSet)
+    None
+
+private is_core_kind(c: *Checker, ty: &Type, name: string) -> bool = c.class_types.get(qualified(CoreModule, name)) match
+    Some(k) -> holding_ancestors(conformances(c), ty, k).len() > 0
+    None -> false
+
+// How a receiver written `at` is named in a note: by its own name where it is one, and otherwise by
+// `other`.
+private receiver_shown(c: *Checker, at: Span, other: string) -> string
+    val src = c.units[unit_of(c)].src
+    if at.start >= at.end || at.end > src.bytes.len then return other
+    for b in src.bytes[at.start..<at.end]
+        if !(u8('a') <= b <= u8('z') || u8('A') <= b <= u8('Z') || u8('0') <= b <= u8('9') || b == u8('_')) then return other
+    if u8('0') <= src.bytes[at.start] <= u8('9') then return other
+    from_utf8_unchecked(src.text(at))
+
+// The note for `name`, the method a mutable collection grows or shrinks by, called on an immutable one:
+// the method that makes a changed copy, and the collection that changes in place; empty for any other
+// name or type, and where the type has no such method.
+private immutable_change_note(c: *Checker, object: Span, ty: &Type, name: string) -> string
+    val grows = name == "append" || name == "push" || name == "add" || name == "addOne"
+    val drops = name == "remove" || name == "delete"
+    if !grows && name != "prepend" && name != "insert" && name != "put" && !drops then return ""
+    val kind = immutable_kind(c, ty) match
+        Some(k) -> k
+        None -> return ""
+    val immutable = s"${type_article_quoted(ty)} is immutable"
+    kind match
+        ImmutableSequence ->
+            val xs = receiver_shown(c, object, "xs")
+            if grows && methods_of(c, ty, ":+").len() > 0 then return s"$immutable: `$xs :+ x` makes a copy with `x` at its end; a `Buffer` grows in place, by `append`"
+            if name == "prepend" && methods_of(c, ty, "+:").len() > 0 then return s"$immutable: `x +: $xs` makes a copy with `x` at its front; a `Buffer` grows in place, by `prepend`"
+            ""
+        ImmutableMap ->
+            val m = receiver_shown(c, object, "m")
+            if name == "prepend" then ""
+            elif drops then s"$immutable: `$m.removed(k)` makes a copy without `k`; a `mutable.Map` is changed in place"
+            else s"$immutable: `$m.updated(k, v)` makes a copy with `v` at `k`; a `mutable.Map` is changed in place"
+        ImmutableSet ->
+            val s = receiver_shown(c, object, "s")
+            if name == "prepend" then ""
+            elif drops then s"$immutable: `$s.excl(x)` makes a copy without `x`; a `mutable.Set` is changed in place"
+            else s"$immutable: `$s.incl(x)` makes a copy with `x` in it; a `mutable.Set` is changed in place"
+
+// Reports that a value of type `ty`, written at `object`, has no member `name`, `said` being the
+// message. `xs(i) = v` calls `xs.update(i, v)`, whose place is then the receiver's alone: on an
+// immutable collection it is reported as the assignment that was written.
+private no_member(c: *Checker, at: Span, object: Span, ty: &Type, name: string, said: string)
+    val unit = unit_of(c)
+    if name == "update" && at.start == object.start && at.end == object.end
+        val refused = s"${type_article_quoted(ty)} is immutable, so its"
+        if *zonk(c, ty) is Str
+            c.note(unit, at, s"$refused characters cannot be assigned")
+            return
+        if immutable_kind(c, ty) is Some(kind)
+            kind match
+                ImmutableSequence ->
+                    val xs = receiver_shown(c, object, "xs")
+                    val copy = if methods_of(c, ty, "updated").len() > 0 then s"`$xs.updated(i, v)` makes a copy with `v` at `i`; " else ""
+                    c.note_with(unit, at, s"$refused elements cannot be assigned", copy + "an `Array` or a `Buffer` is changed in place")
+                ImmutableMap ->
+                    val m = receiver_shown(c, object, "m")
+                    c.note_with(unit, at, s"$refused entries cannot be assigned", s"`$m.updated(k, v)` makes a copy with `v` at `k`; a `mutable.Map` is changed in place")
+                ImmutableSet ->
+                    val s = receiver_shown(c, object, "s")
+                    c.note_with(unit, at, s"$refused elements cannot be assigned", s"`$s.incl(x)` and `$s.excl(x)` make a copy with `x` and without it; a `mutable.Set` is changed in place")
+            return
+    val change = immutable_change_note(c, object, ty, name)
+    c.note_with(unit, at, said, if change != "" then change else member_name_note(c, ty, name))
 
 /** What is said of a member a union does not have. */
 union_no_member(t: &Type, name: string) -> string =
@@ -20496,7 +20634,7 @@ private class_member_value(c: *Checker, at: Span, object: &TExpr, k: usize, name
     if method_named(c, k, name) is Some(m) then return member_method_value(c, at, object, m, None, expected)
     if ms.len() == 1 then return member_method_value(c, at, object, ms[0], None, expected)
     if forward_read(c, at, object, name, expected) is Some(read) then return read
-    c.note_with(unit_of(c), at, s"`${cls.name}` has no member `$name`", member_name_note(c, object.ty, name))
+    no_member(c, at, object.span, object.ty, name, s"`${cls.name}` has no member `$name`")
     TExpr(at, ErrorType, UnitConst)
 
 // ---- member exports ----
@@ -26211,7 +26349,7 @@ private for_expr(c: *Checker, e: &Expr, pattern: &Pattern, source: &Expr, body: 
                 hold(c, at, seq, ty, typed, &lets)
                 iterated(at, tag, pattern, body, otherwise, &items)
             else
-                if settled(ty) then c.note(unit, source.span, not_iterable(c, ty))
+                if settled(ty) then c.note(unit, source.span, not_iterable(c, ty) + string_source_hint(ty, source))
                 else lets.push(typed)
                 hold(c, at, s"for item $tag", ErrorType, TExpr(at, ErrorType, UnitConst), &lets)
                 items.push(element_binding(pattern, name_at(at, s"for item $tag")))
@@ -26306,7 +26444,7 @@ private admitted_source(c: *Checker, g: Generator, source: &TExpr, more: bool, p
         Name(n) -> s"`$n` is ${type_article_quoted(ty)}"
         _ -> s"this source is ${type_article_quoted(ty)}"
     if !implements_role(c, ty, role) && !implements_role(c, ty, sendable)
-        c.note(unit_of(c), g.source.span, s"$shown, which is neither an `Iterable` nor a `$role`, and $place draws only from those${role_remedy(c, ty, role)}")
+        c.note(unit_of(c), g.source.span, s"$shown, which is neither an `Iterable` nor a `$role`, and $place draws only from those${string_source_hint(ty, g.source)}${role_remedy(c, ty, role)}")
         return None
     guard match
         Some(gd) ->
@@ -26586,6 +26724,14 @@ private not_iterable(c: *Checker, t: &Type) -> string
             if c.data[d].module_name == CoreModule && c.data[d].name == "Option" then s"$refused; an option is not an Iterable, and `toList` makes one of its value"
             else implement
         _ -> refused
+
+// What a string written as the source of a `for` offers in its place: its characters.
+private string_source_hint(t: &Type, source: &Expr) -> string
+    if !(*t is Str) then return ""
+    val shown = source.kind match
+        Name(n) -> n
+        _ -> "s"
+    s"; a string's characters are a sequence, `$shown.chars`"
 
 private name_at(at: Span, name: string) -> &Expr = Expr(at, Name(name))
 
@@ -29212,7 +29358,7 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
     if infix
         if !(*zonk(c, object.ty) is ErrorType)
             if logical_word(name) is Some(word) then c.note(unit, name_span, logical_word_message(name, word))
-            else c.note(unit, name_span, s"`${type_name(zonk(c, object.ty))}` has no method `$name` to call infix" + split_hint(name) + foreign_operator_hint(zonk(c, object.ty), name))
+            else c.note_with(unit, name_span, s"`${type_name(zonk(c, object.ty))}` has no method `$name` to call infix" + split_hint(name) + foreign_operator_hint(zonk(c, object.ty), name), immutable_change_note(c, object.span, zonk(c, object.ty), name))
         for a in args
             check_ignored(c, a.value)
         return TExpr(at, ErrorType, UnitConst)

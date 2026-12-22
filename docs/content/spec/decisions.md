@@ -19740,6 +19740,33 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   several lines are shown as `(arguments)`. WHY: `empty[int](arguments)` lost the receiver, invented
   a type and named one parameter of two. ALTERNATIVES: an invented type for each (reads as advice to
   use it).
+- Settled on the user's delegation 2026-12-22 (branch `ch9-messages`): **a map literal's bare key that is also the name
+  of a value in scope is warned of**: with `val item = "tea"`, `{item: 4}` says "the key `item` is the
+  string "item", not the value of `item`". `{"item": 4}` and `{(item): 4}` do not warn, and the literal
+  keeps its meaning. A value is a local, a parameter, a field or a module's `val`; a function's name does
+  not count. WHY: the literal compiled either way and the wrong map showed only when it was read.
+  ALTERNATIVES: say nothing; make the bare name mean the variable (the shorthand is for string keys,
+  which most map literals have). Review with the user: `{name: name}`, a common way to fill a map from
+  variables of the same names, warns too.
+- Proposed (branch `ch9-messages`): **an iterator of the standard library's, shown by its run-time type,
+  is shown as the `Iterator` it is**, `Iterator[int]`, by `println` and the REPL alike; a program's own
+  iterator class keeps its name. WHY: it showed `VectorIterator[int]`, a class a reader never wrote, as
+  functions once did. ALTERNATIVES: `<iterator>` (says less than the type); the REPL alone (it shows
+  what `println` prints).
+- Proposed (branch `ch9-messages`): **the REPL, and an editor's hover, name a mutable collection
+  through its module**, `m: mutable.Map[string, int] = {}`, whatever name the program imported it by.
+  WHY: `Map[string, int]` is the immutable one's name.
+- Proposed (branch `ch9-messages`): **`xs(i) = v` on an immutable collection is reported as that
+  assignment**, "a `Vector[int]` is immutable, so its elements cannot be assigned", with a note giving
+  the method that makes a changed copy and the collection that changes in place; `append`, `push`,
+  `add`, `prepend`, `put`, `insert` and `remove` on one keep "has no member" and get the same kind of
+  note. A `Seq` may hold a `Buffer`, so nothing is said of it. WHY: "no member `update`" named a
+  method the program never wrote.
+- Proposed (branch `ch9-messages`): **a line in the block of generators after `for` that is no clause gets one
+  error, and the rest of the block is passed over.** With no `yield` after the block it was meant as the
+  body: "the body of a `for` needs `yield` or `do` before it". With one, it was meant as a clause, and
+  the error says what a clause is. WHY: the line was read as a pattern, so the first error was about
+  `n + k` patterns.
 
 ## Open
 

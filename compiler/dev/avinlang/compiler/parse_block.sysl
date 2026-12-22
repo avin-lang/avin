@@ -371,6 +371,17 @@ parse_for(p: *Parser, at: Span) -> &Expr
             if p.toks.at_end() || p.accept_kind(Dedent) then break
             if p.accept_kind(Newline) then continue
             val before = p.toks.position
+            if clauses.len() > 0 && !p.at("if") && !clause_ahead(p)
+                if yield_after_block(p)
+                    // The body is where it belongs, so this line was meant as one more clause.
+                    p.report.add(error(p.toks.here(), "a line before `yield` is a generator, `pattern in source`, a definition, `pattern = value`, or a guard, `if condition`"))
+                    skip_clause_block(p)
+                    if following(p, "yield") && p.accept("yield") then parse_line_body(p, false)
+                    return Expr(at.to(p.ended()), Invalid)
+                p.report.add(error(p.toks.here(), "the body of a `for` needs `yield` or `do` before it")
+                    .with_note("after generators on lines of their own, `yield` and the body start a line at the `for`'s own indentation; for a loop with `do`, write the generators on the `for`'s line with commas between them"))
+                skip_clause_block(p)
+                return Expr(at.to(p.ended()), Invalid)
             if p.at("if") && clauses.len() > 0 then guards_after(p, &clauses) else clause(p, &clauses)
             if p.toks.position == before then break
         if clauses.len() == 0 then clause(p, &clauses)
@@ -475,6 +486,46 @@ private clause(p: *Parser, clauses: *Buf[Clause])
         p.expect("in")
         clauses.push(GeneratorClause(start, pattern, header_expression(p)))
     guards_after(p, clauses)
+
+// Whether the line ahead is a clause, holding its `in` or `=` outside every bracket.
+private clause_ahead(p: *Parser) -> bool
+    if p.at("yield") || p.at("do") || p.at("val") || p.at("var") then return false
+    var depth = 0
+    var i = 0usize
+    loop
+        val t = p.toks.peek_at(i) match
+            Some(t) -> t
+            None -> return false
+        if t.value == Newline || t.value == Indent || t.value == Dedent then return false
+        val word = p.spelling(t)
+        if word == "(" || word == "[" || word == "{" then depth += 1
+        elif word == ")" || word == "]" || word == "}" then depth -= 1
+        elif depth == 0 && (word == "in" || word == "=") then return true
+        i += 1
+
+// Whether `yield` starts the line after the block of clauses being read.
+private yield_after_block(p: *Parser) -> bool
+    var depth = 1
+    var i = 0usize
+    while depth > 0
+        val t = p.toks.peek_at(i) match
+            Some(t) -> t
+            None -> return false
+        if t.value == Indent then depth += 1
+        elif t.value == Dedent then depth -= 1
+        i += 1
+    if p.toks.peek_at(i) is Some(t) && t.value == Newline then i += 1
+    p.ahead(i) == "yield"
+
+// Steps over the rest of the block of clauses, whose `Indent` was taken, and its `Dedent`.
+private skip_clause_block(p: *Parser)
+    var depth = 1
+    while depth > 0
+        val t = p.toks.advance() match
+            Some(t) -> t
+            None -> return
+        if t.value == Indent then depth += 1
+        elif t.value == Dedent then depth -= 1
 
 private guards_after(p: *Parser, clauses: *Buf[Clause])
     while p.accept("if") do clauses.push(GuardClause(header_expression(p)))

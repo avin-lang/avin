@@ -1001,6 +1001,10 @@ out names one, such as `[_, _, _*]` for every length from two on.
 | `{a: 1, b: 2}` | The same map; a bare identifier directly before `:` is a string key |
 | `Map.empty[string, int]()` | Empty `Map` |
 
+A bare key is a string even where a variable has its name: with `val item = "tea"`, `{item: 4}` is
+`{"item": 4}`. There the literal is warned of, since a reader cannot tell which was meant; write
+`{"item": 4}` for the string, or `{(item): 4}` for the variable's value, neither of which warns.
+
 **A literal builds the collection its expected type asks for.** With no expected collection type,
 or one the default satisfies (`Seq[int]`, `Iterable[int]`), a sequence literal is a `Vector`, a set
 literal a `Set` and a map literal a `Map`. When the expected type is another collection — from an
