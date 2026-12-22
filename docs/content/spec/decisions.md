@@ -19889,6 +19889,35 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Settled on the user's delegation 2026-12-22 (branch `ch11-contracts`): **until invariants are built,
   each `invariant` clause of a type is one error saying to check the condition with `require`**, and the
   clause is read whole so that nothing after it is misread.
+- Proposed (branch `ch12-language`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)): **a
+  ranged or predicate value serves wherever the language itself asks for an integer.** (1) A range's
+  bound of such a type is a value of its root, so `1..n` counts `int`s and the literal beside `n` need
+  not be in `n`'s interval. (2) `++` and `--` step one as `+= 1` does, checked as it enters. (3) A type
+  argument bounded by a trait the type does not conform to and its root does, `Integer` above all, is
+  taken as the root where only covariant positions decided it, as a class is widened to the superclass
+  that conforms. WHY: the spec says a `Percent` passes wherever an `int` is expected.
+  ALTERNATIVES: a range of `n`'s own type (`1..9` would count `Percent`s, and stepping past the end
+  would trap); conforming to `Integer` (its members hand out `Self`, unchecked).
+- Settled on the user's delegation 2026-12-22 (built on branch `ch12-language`;
+  [errors](/spec/errors/#a-result-is-not-dropped)): **a `Thread` whose body answers a `Result` is not
+  dropped by a statement**, as a `Result` is not. Proposed with it: a thread answering a `Future` is
+  held to it too, being the other type the rule names, and one answering an `Option` is not, as an
+  `Option` is dropped freely. `Thread` has no method that lets it go, so `_ = spawn(…)` says it, the
+  spelling every other drop has. ALTERNATIVE: a `detach()` method (a second way to say `_ =`).
+- Proposed (branch `ch12-language`; [threads](/spec/threads/#synchronization)): **a `Channel` has `take`,
+  `drop`, `takeWhile` and `dropWhile`, each answering an iterator.** `Iterable` does not have them, only
+  the collections and `Iterator`, so a channel had none. A channel is read once, so the answer receives
+  as its elements are asked for: `take(n)` leaves the rest in the channel. `map`, `filter` and the
+  other operations of every `Iterable` still read a channel to its end; `ch.iterator()` gives the lazy
+  ones. ALTERNATIVES: add the four to `Iterable` (each collection answers its own kind); answer a
+  `Vector` (`takeWhile` on a channel nobody closes would show nothing until it ended).
+- Proposed (branch `ch12-language`): **a type of `avin.collections.mutable` is shown as `mutable.Map`,
+  `mutable.Set`, `mutable.BitSet`, `mutable.PriorityQueue` in every message**, whatever the file imports it
+  as. The immutable `Map`, `Set` and `BitSet` share the names, and a message naming both read as if one type
+  were refused as itself. `Buffer`, `Deque` and `Array` have one meaning and stay bare. A `FieldType`
+  still holds the declared name and its module.
+- Proposed (branch `ch12-language`): **a call with an argument already reported gives the error type
+  where nothing else decided its type arguments**, so no use of its answer is reported as well.
 
 ## Open
 
