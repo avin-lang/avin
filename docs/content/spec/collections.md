@@ -95,7 +95,7 @@ iterable by conforming to `Iterable[A]` and returning an `Iterator[A]` of its ow
   ([overloads](/spec/declarations/#default-and-named-arguments)).
 - Every collection's `flatMap`, and every iterator's, also takes a function answering an `Option`,
   and keeps the values of those that hold one, in a collection of its own kind:
-  `words.flatMap(_.toIntOption())` is a vector of the numbers, a list's a list, a set's a set, and a
+  `words.flatMap(_.toIntOption)` is a vector of the numbers, a list's a list, a set's a set, and a
   map's a map where the options hold pairs. A collection or an iterator of options has `flatten`,
   the values they hold (`[Some(1), None].flatten` is `[1]`). So a `for` comprehension may draw from
   collections and options alike: `for w in words, n in parse(w) yield n` keeps the numbers, guarded

@@ -126,7 +126,7 @@ trait FromPg
   static fromPg(text: string) -> Option[Self]
 
 impl FromPg for int
-  static fromPg(text: string) -> Option[int] = text.toIntOption()
+  static fromPg(text: string) -> Option[int] = text.toIntOption
 
 // `bytea`: the bytes themselves.
 impl FromPg for Vector[byte]
@@ -267,7 +267,7 @@ impl[A: Enc, B: Enc] Enc for (A, B)
   enc() -> string = s"<${self.0.enc()} ${self.1.enc()}>"
 
 impl[N: Integer] Dec for N
-  static dec(text: string) -> Option[N] = text.toLongOption().map(n -> N.wrap(n))
+  static dec(text: string) -> Option[N] = text.toLongOption.map(n -> N.wrap(n))
 
 put[A: Enc](a: A) -> string = a.enc()
 
@@ -673,8 +673,8 @@ infer is.
 - A lambda whose parameter types are known takes part in the tiers above by what it yields, as any
   other argument does: one yielding a value with a type of its own is checked with the arguments
   that hold no literal, after them, so a number literal beside it takes the type it decides. For
-  `pick[T](read: (string) -> Option[T], absent: T)`, `pick(s -> s.toLongOption(), 0)` takes
-  `T = long`, whichever argument is written first, and `pick(s -> s.toRealOption(), 0)` takes
+  `pick[T](read: (string) -> Option[T], absent: T)`, `pick(s -> s.toLongOption, 0)` takes
+  `T = long`, whichever argument is written first, and `pick(s -> s.toRealOption, 0)` takes
   `real`. A lambda yielding a value built around a literal (`s -> Some(1)`) or a literal alone
   (`s -> 1`) is checked in that tier, after the other arguments of it, and takes their numbers:
   `yielding(s -> 1, long(5))` is a `long`. The value a lambda yields is the last item of its block,
@@ -738,7 +738,7 @@ pairUp[F[_]: Monad, A, B](fa: F[A], fb: F[B]) -> F[(A, B)] =
 
 data AgeError(text: string)
 
-age(text: string) -> Result[int, AgeError] = text.toIntOption() match
+age(text: string) -> Result[int, AgeError] = text.toIntOption match
   Some(n) -> Ok(n)
   None -> Err(AgeError(text))
 
@@ -968,7 +968,7 @@ Some((7, rest))
   `F` as `Option`; with nothing expected and no argument naming `F`, the call is an error asking for
   it, `wrap[Option](3)`.
 - A lambda's result decides a constructor as any type argument it yields does: in
-  `words.traverse(_.toIntOption())` the lambda yields an `Option[int]`, so `G` is `Option`.
+  `words.traverse(_.toIntOption)` the lambda yields an `Option[int]`, so `G` is `Option`.
 
 ### Impls over a constructor parameter
 
@@ -1413,12 +1413,12 @@ data Line(name: string, size: int)
 data ParseError(line: string)
 
 parseLine(text: string) -> Result[Line, ParseError] = text.split(" ") match
-  [name, size] -> size.toIntOption().map(n -> Line(name, n)).okOr(ParseError(text))
+  [name, size] -> size.toIntOption.map(n -> Line(name, n)).okOr(ParseError(text))
   _ -> Err(ParseError(text))
 
 main()
-  println(["1", "2"].traverse(_.toIntOption()))
-  println(["1", "two", "x"].traverse(_.toIntOption()))
+  println(["1", "2"].traverse(_.toIntOption))
+  println(["1", "two", "x"].traverse(_.toIntOption))
   println([Some(1), None].sequence())
   println([Some(1), None].flatten)
   println(["a 1", "b 2"].traverse(parseLine))

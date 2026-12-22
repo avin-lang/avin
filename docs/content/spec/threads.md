@@ -322,7 +322,7 @@ import avin.threads.spawn
 
 data Rule[T](run: @sendable (string) -> Option[T])
 
-val digits: Rule[int] = Rule((s) -> s.toIntOption())
+val digits: Rule[int] = Rule((s) -> s.toIntOption)
 
 main() = println(spawn(() -> digits.run("42")).join())
 ```

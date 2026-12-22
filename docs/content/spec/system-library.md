@@ -944,7 +944,7 @@ import avin.io
 main()
   var total = 0
   for line in io.lines()
-    line.trim.toIntOption() match
+    line.trim.toIntOption match
       Some(n) -> total += n
       None -> eprintln(s"not a number: $line")
   println(total)

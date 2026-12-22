@@ -8063,7 +8063,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   **Kept with `()`, the borderline calls**: (1) string's `toInt()`, `toLong()`, `toIntOption()`,
   `toLongOption()` have overloads taking a radix, and a parameterless method is the only one of its
   name, so they keep `()`, and `toReal()`, `toRealOption()`, `toBool()`, `toBoolOption()` keep them
-  with them, one spelling for the family of parsers; `stripMargin()` likewise beside
+  with them, one spelling for the family of parsers (**superseded** for string's conversions by the
+  entry "Settled by the user 2026-12-21 (built on branch `string-parse-names`)": they take no
+  parameter list, and a base has `parseInt(radix)`); `stripMargin()` likewise beside
   `stripMargin(c)`. (2) The core traits' members every type implements or derives —
   `toString()`, `hash()`, `zero()`, `one()`, `negate()`, `shape()`, Codec's `whenMissing()` and
   `jsonKey()` — and so Duration's and Period's `zero()`/`negate()`, since changing these changes
@@ -16277,6 +16279,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   With no `else`, a `break` with a value is refused, as in `while`. The `for` is checked as the
   `while` it already lowers to, with the `else` given to that `while`, so the two share one path
   for parsing the `else`, checking the value rules and lowering.
+- Settled by the user 2026-12-21 (built on branch `string-parse-names`; supersedes the string
+  half of "Kept with `()`" in the `parameterless-wave2` entry): **string's conversions take no
+  parameter list**, the user: *"we would not have `toInt(16)`"*. `s.toInt`, `s.toLong`, `s.toReal`,
+  `s.toBool` and their `…Option` and `…Result` forms are each the only method of its name, read as
+  the pure accessors they are. The overloads taking a radix (`toInt(16)`, `toLongOption(16)`,
+  `toIntResult(16)` and the rest) are removed. The compiler keeps no memory of the old spellings
+  (the user: *"it doesn't have to remember the old spellings and clutter up the compiler. they
+  would just error because they don't exist"*): `s.toInt()` is refused as any parameterless method
+  called with `()` is, and `s.toInt(16)` as any call of a member with no such overload; no
+  diagnostic names the change.
+- Settled on the user's delegation 2026-12-21 (built on branch `string-parse-names`): **reading in
+  another base is `s.parseInt(radix) -> Option[int]` and `s.parseLong(radix) -> Option[long]`**,
+  radix 2 to 36, with the digits, signs and refusals of the removed radix overloads (a radix
+  outside 2 to 36 traps, being the caller's mistake and not the text's); the trapping form is
+  `.get`. The removed family had int and long only (BigInt reads a base through
+  `BigInt.parse(text, radix)`), so these two are all. WHY: a name of its own says the receiver is
+  read in a base, and leaves the decimal conversions bare. ALTERNATIVES: `toIntRadix(16)` (keeps
+  the `to…` family wider with a second spelling of each); a `Result` form per base (`.get` and
+  `Option` serve the rare base reading; the decimal `…Result` forms keep `NumberError`).
+- Settled on the user's delegation 2026-12-21 (built on branch `string-parse-names`): **string's
+  `contains`, `startsWith`, `endsWith` and `count` take a `char` as well as a string**, so
+  `"aeiou" contains c` reads as written (it was refused as "expected string for `needle` … found
+  char"); `indexOf`, `lastIndexOf` and `split` already had the `char` overload. A `char` occurs in
+  no empty string. WHY: the char-or-string siblings answer alike for either needle.
 
 ## Proposed
 

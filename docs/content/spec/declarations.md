@@ -839,9 +839,9 @@ class Savings(owner: string, balance: int, rate: real): Account(owner, balance),
   naming both fixes: "`bump` is called with `()`: write `c.bump()`, or `() -> c.bump()` for a
   function value". The fix is written on the receiver as the program named it: a local or a
   parameter by its name, `self`, a type for a static member, and nothing for the implicit `self` of
-  a bare name. A placeholder's is `_.toInt()` alone, since a `_` cannot stand in a lambda of its
-  own; any other receiver, `Some(1).iterator`, is not repeated, and the fix is `.iterator()`. Among overloads that include one of no
-  parameters, a bare name with no expected function type gets the same error. A missing `()` is
+  a bare name. A placeholder's is `_.charIterator()` alone, since a `_` cannot stand in a lambda of
+  its own; any other receiver, `Some(1).iterator`, is not repeated, and the fix is `.iterator()`.
+  Among overloads that include one of no parameters, a bare name with no expected function type gets the same error. A missing `()` is
   far likelier there than a wanted function, which would otherwise surface only as wrong output.
   A method with parameters, `acct.deposit`, is a value wherever it is named.
 - A field declared in the body without a type has its initializer's type. The body cannot
@@ -895,15 +895,15 @@ val f = () -> c.head
 - **The standard library declares every pure accessor without a parameter list**: a method of no
   parameters that answers from its receiver, or a static one from its type, changing nothing and
   handing out nothing to change or use up. `opt.isDefined`, `opt.get`, `r.isOk`, `e.swap`,
-  `s.trim`, `s.headOption`, `c.isDigit`, `n.abs`, `x.isNaN`, `d.toSeconds`, `date.year`,
-  `5.seconds`, `m.groupCount`, `err.message`, `json.keys`. What keeps `()` is what has an effect or
-  hands out a fresh mutable object or an iterator (`next()`, `iterator()`, `toBuffer()`,
-  `charIterator()`); what reaches a resource outside the program (a file, a socket, a child process,
-  a lock, a future, a signal); a constructor or factory (`Vector.empty[int]()`, `newBuilder()`); a
-  name that also has an overload with parameters (`s.toInt()` beside `s.toInt(16)`, and with it the
-  whole family `toLong()`, `toReal()`, `toBool()` and their `…Option()`; `stripMargin()` beside
-  `stripMargin('#')`); and the methods of the traits every type implements and derives produce,
-  `toString()`, `hash()`, `zero()`, `one()`, `negate()` and `shape()`.
+  `s.trim`, `s.headOption`, `s.toInt`, `s.toIntOption`, `c.isDigit`, `n.abs`, `x.isNaN`,
+  `d.toSeconds`, `date.year`, `5.seconds`, `m.groupCount`, `err.message`, `json.keys`. What keeps
+  `()` is what has an effect or hands out a fresh mutable object or an iterator (`next()`,
+  `iterator()`, `toBuffer()`, `charIterator()`); what reaches a resource outside the program (a
+  file, a socket, a child process, a lock, a future, a signal); a constructor or factory
+  (`Vector.empty[int]()`, `newBuilder()`); a name that also has an overload with parameters
+  (`stripMargin()` beside `stripMargin('#')`); and the methods of the traits every type implements
+  and derives produce, `toString()`, `hash()`, `zero()`, `one()`, `negate()` and `shape()`. Reading
+  in another base has a name of its own, so the conversions keep theirs bare: `s.parseInt(16)`.
 - **With `def`, the result type may be left to inference**: `def perimeter = 2.0 * (w + h)`. Without
   `def`, a name followed by `=` is an assignment.
 - It is not a field: `c.head = 3` is an error, and a class cannot declare a field and a method of

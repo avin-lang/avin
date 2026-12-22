@@ -732,7 +732,7 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `byteLength` | The number of bytes, O(1) |
 | `charCount` | The number of characters, O(n) |
 | `isEmpty`, `nonEmpty` | Whether it has no bytes, or some |
-| `startsWith(p)`, `endsWith(p)`, `contains(p)` | Whether `p` occurs at the start, the end, anywhere; the empty string occurs in every string |
+| `startsWith(p)`, `endsWith(p)`, `contains(p)` | Whether `p`, a string or a `char`, occurs at the start, the end, anywhere; the empty string occurs in every string, and no `char` in the empty string. `"aeiou" contains c` asks whether `c` is a vowel |
 | `startsWith(p, at)` | Whether `p` occurs at byte offset `at`; false when it would reach outside the string, and the empty string occurs only where a character begins or at the end |
 | `byteAt(at)`, `charAt(at)` | The byte at offset `at`, and the character whose encoding begins there; each traps when `at` is outside the string, and `charAt` also when `at` is inside a character's encoding |
 | `slice(from, until)` | The bytes from byte offset `from` up to byte offset `until`; traps unless `0 <= from <= until <= byteLength()` and both offsets are character boundaries |
@@ -757,7 +757,7 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `center(w, c)` | At least `w` characters, `c` (default `' '`) repeated on both sides, the odd one after; `w` counts characters, and a string already that long is unchanged |
 | `truncate(w, e)` | At most `w` characters: the string itself when it is no longer, or else as many characters from the start as fit with the ellipsis `e` (default `"…"`) after them; an ellipsis longer than `w` is left off, and a `w` of 0 or less keeps nothing. `truncateWidth` counts columns instead |
 | `replaceFirst(old, new)` | The first occurrence of `old` replaced by `new`; unchanged when there is none or `old` is empty |
-| `count(p)` with a string | The number of occurrences of `p`, left to right and not overlapping (`"aaaa".count("aa")` is 2); 0 for an empty `p` |
+| `count(p)` with a string or a `char` | The number of occurrences of `p`, left to right and not overlapping (`"aaaa".count("aa")` is 2, `"banana".count('a')` is 3); 0 for an empty `p` |
 | `before(p)`, `after(p)` | `Some` of the text before, or after, the first `p`, or `None` when there is none; an empty `p` is found at the start. `"key=value".after("=")` is `Some("value")`, with no offset to get wrong |
 | `beforeLast(p)`, `afterLast(p)` | `Some` of the text before, or after, the last `p`, or `None`; an empty `p` is found at the end. `path.afterLast("/")` is a base name |
 | `splitOnce(sep)`, `splitOnceLast(sep)` | `Some` of the pair of texts either side of the first, or the last, `sep`, or `None` when there is none: `"a=b=c".splitOnce("=")` is `Some(("a", "b=c"))` |
@@ -778,13 +778,12 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `equalsIgnoreCase(o)` | Whether the two are equal after each character's simple lower-case mapping |
 | `take(n)`, `drop(n)` | The first `n` characters, all but the first `n`; `n` is a character count, not a byte offset, and is clamped to the string, so 0 or less takes none. The text before or from a search's answer is `sliceUntil`'s or `sliceFrom`'s |
 | `takeRight(n)`, `dropRight(n)` | The last `n` characters, all but the last `n`; `n` is a character count |
-| `toInt()`, `toLong()` | The number written in decimal: an optional `-` or `+`, then one or more ASCII digits and nothing else; a trap, `For input string: "…"`, otherwise or when it does not fit the type |
-| `toReal()` | The number written as a decimal fraction, correctly rounded: an optional sign, digits with an optional point, an optional exponent (`3.25`, `-.5`, `1e10`); a trap, as `toInt`'s, for anything else, including white space, `nan`, `inf`, hexadecimal, and a number too large to be finite |
-| `toIntOption()`, `toLongOption()`, `toRealOption()` | `Some` of the number `toInt`, `toLong` or `toReal` reads, and `None` where it would trap |
-| `toInt(radix)`, `toLong(radix)` | As `toInt()` and `toLong()` with digits of base `radix`, 2 to 36: `0`–`9`, then `a`–`z` in either case; the same trap for text that is not such a number or does not fit, and a trap for a `radix` outside 2 to 36 |
-| `toIntOption(radix)`, `toLongOption(radix)` | `Some` of the number the radix form reads, and `None` where its text would trap; a `radix` outside 2 to 36 still traps, being the caller's mistake and not the text's |
-| `toIntResult()`, `toLongResult()`, `toRealResult()`, `toIntResult(radix)`, `toLongResult(radix)` | `Ok` of the number the `Option` form reads, or `Err` of a `NumberError` saying why there is none: `NotANumber(text)` for a text that does not write such a number, `NumberOutOfRange(text)` for one that does and is too large for the type. `"hello".toRealResult()` is the first and `"1e9999".toRealResult()` the second; a number too small to tell from zero reads as zero |
-| `toBool()`, `toBoolOption()` | `true` for the text `true`, `false` for `false`, exactly (no other case, no white space); `toBool` traps, as `toInt` does, on any other text and `toBoolOption` answers `None` |
+| `toInt`, `toLong` | The number written in decimal: an optional `-` or `+`, then one or more ASCII digits and nothing else; a trap, `For input string: "…"`, otherwise or when it does not fit the type |
+| `toReal` | The number written as a decimal fraction, correctly rounded: an optional sign, digits with an optional point, an optional exponent (`3.25`, `-.5`, `1e10`); a trap, as `toInt`'s, for anything else, including white space, `nan`, `inf`, hexadecimal, and a number too large to be finite |
+| `toIntOption`, `toLongOption`, `toRealOption` | `Some` of the number `toInt`, `toLong` or `toReal` reads, and `None` where it would trap |
+| `parseInt(radix)`, `parseLong(radix)` | `Some` of the number written with digits of base `radix`, 2 to 36 (`0`–`9`, then `a`–`z` in either case) after an optional `-` or `+`, and `None` for text that is not such a number or does not fit the type; a `radix` outside 2 to 36 traps, being the caller's mistake and not the text's. `"ff".parseInt(16).get` traps where the text is no number |
+| `toIntResult`, `toLongResult`, `toRealResult` | `Ok` of the number the `Option` form reads, or `Err` of a `NumberError` saying why there is none: `NotANumber(text)` for a text that does not write such a number, `NumberOutOfRange(text)` for one that does and is too large for the type. `"hello".toRealResult` is the first and `"1e9999".toRealResult` the second; a number too small to tell from zero reads as zero |
+| `toBool`, `toBoolOption` | `true` for the text `true`, `false` for `false`, exactly (no other case, no white space); `toBool` traps, as `toInt` does, on any other text and `toBoolOption` answers `None` |
 | `map(f)`, `flatMap(f)` | A string of `f` applied to each character: `f` answers a `char` for `map` and a `string` for `flatMap`, and the results are joined in order |
 | `filter(p)`, `filterNot(p)` | The characters that do, or do not, satisfy `p`, in order |
 | `foreach(f)` | Calls `f` on each character, in order |
