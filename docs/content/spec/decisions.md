@@ -19477,6 +19477,33 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
   anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
   mistake).
+- Proposed 2026-12-22 (branch `ch10-messages`): **what an error about `?` advises is something the
+  program can write.** Where the enclosing function's error type has no `From` for the error, the
+  advice is to implement it only where the program declares that type (not the standard library or a
+  dependency), to bound a type parameter by it, and otherwise the union of the two types; `mapErr` is
+  offered in every case. A lambda whose result type nothing gives is told a type made of its own
+  parameters and of the value its `?` takes apart, and one passed to the `map` of a type that has
+  `traverse` is told of `traverse`. At the REPL's prompt a `?` is told there is no function to return
+  from, and `main`, which the reader never wrote, is not named. WHY: `implement it` was said of
+  `From[NumberError]` for `IoError`, an impl no program may write. ALTERNATIVES: always offer all
+  three (two of them wrong at any one place).
+- Proposed 2026-12-22 (branch `ch10-messages`): **a statement with an error of its own is not also
+  reported as a dropped `Result`.** Mending the error often changes what the statement yields; if the
+  `Result` is still dropped then, it is reported then.
+- Proposed 2026-12-22 (branch `ch10-messages`): **`?:` against the operand before it and followed by a
+  space is a `?` and the `:` of a type**, `(x?: int)`; with a space on both sides, or on neither, it is
+  a method named `?:`, as before. WHY: `(p.toIntResult()?: Result[int, E])` was read as a call of `?:`
+  with a type applied to nothing, and reported as such. ALTERNATIVES: reserve `?:` (takes a name types
+  may give a method); an error asking for the space (the spelling has one sensible meaning).
+- Proposed 2026-12-22 (branch `ch10-messages`): **`avin fmt` keeps a `match` arm's pattern whole
+  wherever the pattern and its `->` fit a line**, joining one an earlier layout broke. An arm too wide
+  for its line takes its body on the line under the `->` where it fits there, breaks inside the body
+  where it does not, and puts a body with nothing to break under the `->` too. **A one-line `if` too
+  wide for its line inside brackets takes a line for each branch**, the `elif`s and the `else` under
+  the `if` that begins an item and two columns in from one after `name =` or `->`, before any part of it is
+  broken, so the formatter never joins such an `if` past the width. ALTERNATIVES: break the longest
+  list of the line wherever it is (splits patterns); keep the source's line breaks in the `if` (the
+  same `if` would be laid out two ways).
 
 ## Open
 
