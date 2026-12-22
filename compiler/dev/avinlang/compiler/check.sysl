@@ -16605,6 +16605,9 @@ private alias_not_value(c: *Checker, unit: usize, name: string) -> Option[string
         Some(id) -> id
         None -> return None
     if c.aliases[id].decl.distinct then return Some(s"`$name` is a distinct type: `$name(r)` makes one of its base `r`, and `x.repr` is the base value inside one; it is not a value or a pattern")
+    if narrows(c.aliases[id].decl)
+        val kind = if c.aliases[id].decl.within is Some(_) then "ranged" else "predicate"
+        return Some(s"`$name` is a $kind type: `$name(x)` checks `x` and makes one of it, and `$name.from(x)` asks first; it is not a value or a pattern")
     if c.aliases[id].decl.opaque
         if !inside_opaque(c, id) then return Some(opaque_hidden(c, id))
         return Some(s"`$name` is an opaque type: `$name(r)` makes one of its representation `r`, and `x.repr` is the representation of one; it is not a value or a pattern")
@@ -19250,9 +19253,7 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
     if binding_ref(c, at, name) is Some(t) then return evaluated(t)
     if type_value_named(c, name) is Some(x) then return type_value_read(c, at, x)
     // In a method an impl adds to an opaque type in its module, `repr` is `self.repr`.
-    if name == "repr" && !in_static(c)
-        if c.symbols[c.body.root].receiver is Some(r)
-            if *r is Opaque(id, _, _, repr) && inside_opaque(c, id) && class_member(c, name) is None then return TExpr(at, repr, Reveal(self_ref(c, at)))
+    if own_repr(c, name) is Some(repr) then return TExpr(at, repr, Reveal(self_ref(c, at)))
     val symbol = c.symbols[c.current]
     if name == "super" && enclosing_class(c) is Some(_)
         c.note(symbol.unit, at, "`super` calls a superclass's method, as in `super.describe()`")
@@ -19301,6 +19302,14 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
     elif name == "result" then c.note(symbol.unit, at, "`result` names the returned value only in an `ensure` clause")
     else c.note_with(symbol.unit, at, s"`$name` is not defined", value_name_note(c, name))
     TExpr(at, ErrorType, UnitConst)
+
+/** The representation's type where `name` is `repr` in a method an impl adds to an opaque type inside
+ * its module, which means `self.repr`. */
+private own_repr(c: *Checker, name: string) -> Option[&Type]
+    if name != "repr" || in_static(c) then return None
+    if c.symbols[c.body.root].receiver is Some(r)
+        if *r is Opaque(id, _, _, repr) && inside_opaque(c, id) && class_member(c, name) is None then return Some(repr)
+    None
 
 /** The conversion `callee` names (`names_conversion`) as the function `expected`: a lambda calling it.
  * `None` where it names none or no function type is expected, which alone says what it converts. */
@@ -26803,6 +26812,8 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
                     for a in args
                         check_ignored(c, a.value)
                     return TExpr(at, ErrorType, UnitConst)
+        // `repr(i)` in a method of an opaque type calls its representation, as `self.repr(i)` does.
+        if explicit is None && own_repr(c, name) is Some(_) then return value_call(c, at, callee, args)
         if opaque_named(c, unit, name) is Some(id) then return opaque_wrap(c, at, named.span, id, args, explicit, expected)
         alias_not_value(c, unit, name) match
             Some(message) -> c.note(unit, named.span, message)
@@ -28770,7 +28781,8 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, targe
                 // A ranged type's static members are its root's where it has none of the name.
                 val own = members_of_type(c, t, name)
                 var statics: Buf[usize] = buf()
-                for m in if has_static(c, own) then own else members_of_type(c, narrow_root(c, t), name)
+                val members = if has_static(c, own) then own else members_of_type(c, narrow_root(c, t), name)
+                for m in members
                     if c.symbols[m].static_member then statics.push(m)
                 if statics.len() > 0 && !takes_one_argument(c, statics) then return infix_arity_error(c, at, name_span, target, name, statics, args)
             return static_call(c, at, name_span, target, ty, name, args, explicit, expected, false)
