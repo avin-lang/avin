@@ -19425,6 +19425,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
   anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
   mistake).
+- Proposed (branch `list-literal-fixes`; [literals](/spec/collections/#literals)): **a collection
+  literal of any elements takes its collection from what is expected of it as a literal holding a
+  number does**: passed for a type parameter another argument decides, and as a branch of an `if`,
+  it is checked after the others and against the shape they decided, its element types left open
+  to widen. With `s: List[string]`, `same(s, ["a"])`, `same(["a"], s)`, `same(s, [])` and
+  `if c then s else ["a"]` build a `List[string]`, as `same(n, [1])` built a `List[int]` already.
+  WHY: the chapter says the expected type decides the collection, and the element type changed the
+  answer. ALTERNATIVES: give the literal the decided type outright (no element widening:
+  `same(dogs, [cat])` would stop joining to `Animal`). A call holding a collection literal,
+  `pairs(["r"])`, ranks with literals too, as one holding a number literal did, so between two
+  such arguments the first written still decides. The arms of a `match` are not covered: an arm
+  that is a non-empty literal is checked in its turn, with ints as with strings.
+- Settled on the user's delegation 2026-12-21 (branch `list-literal-fixes`;
+  [type names in patterns](/spec/operators-and-control-flow/#type-names-in-patterns)): **a type's name with type arguments and no parentheses as a
+  pattern, `a is List[int]`, is refused with the spelling to write, `_: List[int]`**, rather than
+  first being told to drop the arguments and then, for `a is List`, to write them. A variant's name
+  with them (`Some[int]`, `Leaf[int]`) keeps the message to leave them out. A bare `List[int]`
+  after `is` stays refused: one spelling for a type pattern. ALTERNATIVES: accept `is List[int]` as
+  a type pattern (two spellings for one thing).
+- Proposed (branch `list-literal-fixes`): **`x :: xs` with `xs` a value of type `Vector` says why
+  and names both fixes**: declaring `xs: List[…]`, or the vector's own `x +: xs`. WHY: a literal
+  declared with no type is a Vector, and "expected List[_], found Vector[int]" left the reader to
+  work out that, and the way out. The message covers a tail written as a name; any other tail keeps
+  the general mismatch.
 
 ## Open
 

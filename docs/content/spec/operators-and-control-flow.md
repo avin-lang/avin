@@ -937,7 +937,9 @@ The name tests and binds nothing, so the value is bound beside its type as `n: i
 `n @ int`, and `_: int | string` and `_: Dog | Bird` are two such alternatives. A generic type's
 name alone is an error, since a type pattern compares the type arguments: `x is Box` asks for
 `_: Box[int]` or whichever arguments are meant, and `_: Vector[int]` and `v: Vector[int]` stay as
-they are.
+they are. The name with its arguments and no `_` before it, `x is Box[int]`, is an error too, one
+asking for `_: Box[int]`: a type pattern with type arguments has one spelling. A variant's name with
+type arguments, `Some[int]`, is told to leave them out, since the value matched decides them.
 
 Because a type's name in a pattern always tests the type, it never names a value. A local, a
 parameter or a lambda's parameter named after a type in scope (`val Cell = 3`, `f(Dog: int)`) is an

@@ -26087,10 +26087,34 @@ private cons_expr(c: *Checker, e: &Expr, head: &Expr, tail: &Expr, op_span: Span
     val v = list_variant(c, "Cons") match
         Some(v) -> v
         None -> return unsupported(c, e, "`::`")
+    // A tail named by a value that is a `Vector`, as a literal declared with no type is, is told the
+    // two ways to write what was meant.
+    if tail.kind is Name(name)
+        if muted_check(c, tail, None) is Some(t)
+            if is_vector_type(c, zonk(c, t.ty))
+                check_expr(c, head, None)
+                val shown = type_name(zonk(c, t.ty))
+                val element = head.kind match
+                    Name(n) -> n
+                    IntLit(spelling) -> spelling
+                    _ -> "x"
+                val list = list_of_vector(c, zonk(c, t.ty))
+                c.note(unit_of(c), tail.span, s"`::` puts an element in front of a List, and `$name` is a $shown, as a collection literal with no type expected of it is: declare `$name: $list`, or put the element in front of the vector with `$element +: $name`")
+                return TExpr(e.span, ErrorType, UnitConst)
     var args: Buf[Argument] = buf()
     args.push(Argument(head.span, None, head, false))
     args.push(Argument(tail.span, None, tail, false))
     construct(c, e.span, op_span, v, args, None, expected)
+
+/** Whether `t` is an instance of the core library's `Vector`. */
+private is_vector_type(c: *Checker, t: &Type) -> bool = *t match
+    Class(k, _, _) -> c.classes[k].module_name == CoreModule && c.classes[k].name == "Vector"
+    _ -> false
+
+/** The `List` type spelled with the element type of the vector type `t`, as in `List[int]`. */
+private list_of_vector(c: *Checker, t: &Type) -> string = *t match
+    Class(_, _, args) -> if args.len() == 1 then s"List[${type_name(zonk(c, args[0]))}]" else "List"
+    _ -> "List"
 
 // A sequence literal where a `List` is expected builds that list, element by element from the front:
 // `[a, b]` is `a :: b :: []`, and `[]` is the empty list.
@@ -30646,16 +30670,17 @@ private open_type_args(c: *Checker, type_args: Buf[&Type], from: usize) -> Buf[u
             if *zonk(c, type_args[i]) is Var(_) then open.push(v)
     open
 
-/** Whether `e` is an integer literal or builds a value around one: a tuple, a collection literal or
- * a call (`Some(1)`, `Box(1)`) with such a part. Its type is then decided by what is expected of it,
- * so as a call's argument it is checked after the arguments that decide that. */
+/** Whether `e` is an integer literal, a collection literal of any elements, or builds a value around
+ * one: a tuple or a call (`Some(1)`, `Box(["a"])`) with such a part. Its type is then decided by
+ * what is expected of it (a collection literal builds the collection asked for, whatever its
+ * elements), so as a call's argument it is checked after the arguments that decide that. */
 private holds_literal(e: &Expr) -> bool
     if is_literal(e) then return true
     e.kind match
         Tuple(items) -> any_holds_literal(items)
-        ListLit(items) -> any_holds_literal(items)
-        SetLit(items) -> any_holds_literal(items)
-        MapLit(keys, values) -> any_holds_literal(keys) || any_holds_literal(values)
+        ListLit(_) -> true
+        SetLit(_) -> true
+        MapLit(_, _) -> true
         Call(callee, args) ->
             // A conversion, `long(1)` or `i8.wrap(300)`, has the type it names whatever is expected.
             val named = callee.kind match
@@ -33051,6 +33076,7 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
     p.kind match
         Wildcard -> TPattern(p.span, ty, PWildcard)
         InvalidPattern -> TPattern(p.span, ErrorType, PWildcard)
+        Applied(path, _) -> applied_pattern(c, p, path)
         Name(name) ->
             // A bare name is a variant when one is in scope, and otherwise binds. A variant with
             // fields named alone tests for the variant and binds none of them, as `V(_, _)` does.
@@ -33190,6 +33216,18 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
             c.type_tests.push(TypeView(ty, target))
             TPattern(p.span, ty, PType(target, local, !fits(c, ty, target)))
 
+// A plain name with type arguments and no parentheses, `List[int]`, which a pattern never is. Where
+// the name is a type's and no variant's, what was meant is the type pattern, written with `_` (or a
+// name to bind) before the type; otherwise it is a variant, which takes its type arguments from the
+// value matched. The pattern answered matches nothing further.
+private applied_pattern(c: *Checker, p: &Pattern, path: string) -> &TPattern
+    if variants_named(c, path).len() == 0 && type_params_named(c, unit_of(c), path) is Some(_)
+        val shown = show_pattern(p)
+        c.note(unit_of(c), p.span, s"`$shown` is a type, and a type pattern puts `_` or a name to bind before it: write `_: $shown`")
+    else
+        c.note(unit_of(c), p.span, s"a pattern takes its type arguments from the value it matches; write `$path`")
+    TPattern(p.span, ErrorType, PWildcard)
+
 // A bare name, or a dotted one without parentheses, that is no variant but names a type: a class, a
 // trait, an object, a data type, an alias or a type parameter. It is the type pattern `_: T`. A
 // generic type's name alone is refused, since a type pattern compares the type arguments, and none
@@ -33263,6 +33301,7 @@ private union_in_type_pattern(c: *Checker, options: Buf[&Pattern]) -> Option[str
 private applies_to_members(c: *Checker, p: &Pattern) -> bool = p.kind match
     Wildcard -> false
     InvalidPattern -> false
+    Applied(_, _) -> false
     Named(_, _) -> false
     Alternatives(_) -> false
     Name(name) -> variants_named(c, name).len() > 0
