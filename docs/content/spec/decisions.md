@@ -19425,6 +19425,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
   anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
   mistake).
+- Proposed 2026-12-22 (branch `ch14-messages`): **an import that fails is the only error about its
+  name.** No use of the name is reported, as a value, a type, a parent, a pattern or the first part of
+  a dotted name; nor is a member that a class whose parent failed to import seems to lack, nor a call
+  that needs the given a failed import names. Every other error of the file is still reported, and
+  the name is never taken for the core library's of the same name. WHY: one mistake is one error, and
+  the uses are right once the import is. ALTERNATIVES: stop at the file's import errors (hides
+  unrelated mistakes); bind a private declaration all the same and check its uses (reports mistakes
+  in uses of something the file may not use).
+- Proposed 2026-12-22 (branch `ch14-messages`): **a wildcard import or export, and `derives` anywhere
+  but the end of a data type's or class's header line, are each one error saying what to write.** A
+  wildcard is recognized as `*` or `_` after the path's last dot or in its braces. WHY: `derives`
+  could instead have been let onto a line of its own, but a header already breaks inside its
+  parentheses, and one form is enough.
 
 ## Open
 

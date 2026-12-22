@@ -55,6 +55,9 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
             parse_import(&p, start, file.exports, "an export")
             if !p.toks.at_end() then p.expect_kind(Newline, "expected a new line after an export")
             continue
+        if p.at("derives")
+            refuse_derives(&p, derives_header(&p, file.items))
+            continue
         val reported = p.report.len()
         // A call where a declaration belongs is a statement outside any body; the lines of a run of
         // them are one mistake, reported once.
@@ -1372,13 +1375,23 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
         loop
             derives.push(parse_type(p))
             if !p.accept(",") then break
-    if one_line then return DataDecl(annotations, start.to(p.ended()), name, type_params, variants, derives)
+    if one_line
+        val whole = start.to(p.ended())
+        refuse_indented_derives(p, DerivesHeader("data", name, true))
+        return DataDecl(annotations, whole, name, type_params, variants, derives)
+    // Between the header and its variants, `derives` at the header's own depth.
+    if p.at_kind(Newline) && p.ahead(1) == "derives"
+        p.toks.advance()
+        refuse_clause(p, DerivesHeader("data", name, false))
     p.expect_kind(Indent, "expected indented data variants")
     loop
         if p.toks.at_end() || p.accept_kind(Dedent) then break
         if p.accept_kind(Newline) then continue
         val before = p.toks.position
         val at = p.toks.here()
+        if p.at("derives")
+            refuse_derives(p, DerivesHeader("data", name, false))
+            continue
         if given_ahead(p)
             p.report.add(error(at, "a data type declares no givens: declare one in a block, at the module's top level or in an object"))
             skip_line(p)
@@ -1395,6 +1408,8 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
         var result: Option[&TypeExpr] = None
         if p.accept("->") then result = Some(parse_type(p))
         variants.push(Variant(at.to(p.ended()), variant, fields, variant_annotations, variant_params, result))
+        if p.at("derives") then refuse_derives(p, DerivesHeader("variant", name, false))
+        else refuse_indented_derives(p, DerivesHeader("variant", name, false))
         if p.toks.position == before then p.toks.advance()
     DataDecl(annotations, start.to(p.ended()), name, type_params, variants, derives)
 
@@ -1423,8 +1438,79 @@ private parse_class(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &C
         loop
             derives.push(parse_type(p))
             if !p.accept(",") then break
-    val members = parse_class_body(p, name)
+    val members = parse_class_body(p, name, DerivesHeader("class", name, params.len() > 0))
     ClassDecl(annotations, start.to(p.ended()), name_span, name, modifier, modifier_span, type_params, params, parents, derives, members, false, private_constructor)
+
+/** The declaration a `derives` out of place comes after: `kind` is `data`, `class`, `object`, `trait`,
+ * or `variant`, whose `name` is its data type's, or "" for any other. `fields` says whether its header
+ * has a parameter list. */
+private struct DerivesHeader
+    kind: string
+    name: string
+    fields: bool
+
+/** The header a `derives` at the start of a top-level line was meant for: the declaration before it. */
+private derives_header(p: *Parser, items: Buf[Item]) -> DerivesHeader
+    val none = DerivesHeader("", "", false)
+    if items.len() == 0 then return none
+    val (at, header) = items[items.len() - 1] match
+        DataItem(d) ->
+            val fields = d.variants.len() == 1 && d.variants[0].name == d.name && d.variants[0].fields.len() > 0
+            (d.span, DerivesHeader("data", d.name, fields))
+        ClassItem(d) ->
+            val kind = if d.object then "object" elif d.modifier == "trait" then "trait" else "class"
+            (d.span, DerivesHeader(kind, d.name, d.params.len() > 0))
+        _ -> return none
+    // A machine or an actor is a class and a data type its declaration never writes.
+    if from_utf8_unchecked(p.src.text(at)).contains(s"${header.kind} ${header.name}") then header else none
+
+/** Reports the `derives` clause at hand, which no header takes where it stands, and skips it with any
+ * block indented under it. */
+private refuse_derives(p: *Parser, header: DerivesHeader)
+    refuse_clause(p, header)
+    if p.at_kind(Indent) then skip_block(p)
+
+/** Reports the `derives` clause at hand and skips it to its line's end. */
+private refuse_clause(p: *Parser, header: DerivesHeader)
+    val at = p.toks.here()
+    p.toks.advance()
+    loop
+        if p.toks.at_end() || p.at_kind(Newline) || p.at_kind(Indent) || p.at_kind(Dedent) then break
+        p.toks.advance()
+    val span = at.to(p.ended())
+    val clause = from_utf8_unchecked(p.src.text(span))
+    val name = header.name
+    val said = header.kind match
+        "variant" -> error(span, s"a variant derives nothing of its own: `derives` goes on the header's line, `data $name $clause`")
+        "object" -> error(span, "an object derives nothing: `derives` belongs to a data type or a class")
+        "trait" -> error(span, "a trait derives nothing: `derives` belongs to a data type or a class")
+        "" -> error(span, "`derives` belongs at the end of a data type's or a class's header, on the header's own line")
+        kind ->
+            val shown = if header.fields then name + "(…)" else name
+            val d = error(span, s"`derives` goes on the header's own line, `$kind $shown $clause`")
+            if header.fields then d.with_note("a header too long for one line breaks inside its parentheses, and `derives` follows the `)`") else d
+    p.report.add(said)
+
+/** Skips the indented block at hand, to just past its end. */
+private skip_block(p: *Parser)
+    var depth = 0
+    loop
+        val t = p.toks.advance() match
+            Some(t) -> t
+            None -> return
+        if t.value == Indent then depth += 1
+        elif t.value == Dedent
+            depth -= 1
+            if depth == 0 then return
+
+/** Reports a `derives` that begins an indented line after a complete header, which takes no block. */
+private refuse_indented_derives(p: *Parser, header: DerivesHeader)
+    if !p.at_kind(Indent) || p.ahead(1) != "derives" then return
+    p.toks.advance()
+    refuse_derives(p, header)
+    loop
+        if !p.accept_kind(Newline) then break
+    p.accept_kind(Dedent)
 
 // `object Name: Parent, Trait` and an optional indented body like a class's. An object is its one
 // instance, so it takes neither type parameters nor parameters.
@@ -1440,7 +1526,9 @@ private parse_object(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &
         p.report.add(error(p.toks.here(), "an object has one instance, made by its body, so it takes no parameters"))
         parse_class_params(p)
     val parents = parse_parents(p)
-    val members = parse_class_body(p, name)
+    val header = DerivesHeader("object", name, false)
+    if p.at("derives") then refuse_derives(p, header)
+    val members = parse_class_body(p, name, header)
     ClassDecl(annotations, start.to(p.ended()), name_span, name, "", start, buf(), buf(), parents, buf(), members, true, false)
 
 // `trait Name[+T]: Required, Other` and an optional indented body of methods, each with or without
@@ -1457,7 +1545,9 @@ private parse_trait(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &C
         p.report.add(error(p.toks.here(), "a trait has no constructor, so it takes no parameters"))
         parse_class_params(p)
     val parents = parse_parents(p)
-    val members = parse_class_body(p, name)
+    val header = DerivesHeader("trait", name, false)
+    if p.at("derives") then refuse_derives(p, header)
+    val members = parse_class_body(p, name, header)
     ClassDecl(annotations, start.to(p.ended()), name_span, name, "trait", modifier_span, type_params, buf(), parents, buf(), members, false, false)
 
 /** The private class of the values Sysl makes of the `@sysl` trait `t`, where it is one: a handle on
@@ -1572,14 +1662,18 @@ private parse_derive(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &
     val members = parse_class_body(p, name)
     ImplDecl(start.to(p.ended()), type_params, Some(trait_name), TypeExpr(name_at.to(name_at), Named(name, buf())), members, true, None)
 
-// The indented body of a class or an object: fields, methods and statements, one per line.
-private parse_class_body(p: *Parser, name: string) -> Buf[ClassMember]
+// The indented body of a class or an object: fields, methods and statements, one per line. `header` is
+// the declaration's, for a `derives` written in the body.
+private parse_class_body(p: *Parser, name: string, header: DerivesHeader = DerivesHeader("", "", false)) -> Buf[ClassMember]
     var members: Buf[ClassMember] = buf()
     val indented = p.accept_kind(Indent)
     if indented
         loop
             if p.toks.at_end() || p.accept_kind(Dedent) then break
             if p.accept_kind(Newline) then continue
+            if p.at("derives")
+                refuse_derives(p, header)
+                continue
             val before = p.toks.position
             val reported = p.report.len()
             // A member's annotations start with `@tests` only where it is misplaced: it is refused
@@ -1947,9 +2041,22 @@ private parse_import(p: *Parser, at: Span, imports: Buf[Import], what: string)
     var module_span = segment
     loop
         if !p.accept(".") then break
+        if wildcard_ahead(p)
+            refuse_wildcard(p, path, what)
+            skip_line(p)
+            return
+        // A path that ends at its dot names nothing to import.
+        if !p.at("{") && !p.at_kind(Word)
+            p.report.add(error(p.ended(), "expected a name after the `.`"))
+            skip_line(p)
+            return
         if p.accept("{")
             val selected_from = first.to(segment)
             loop
+                if wildcard_ahead(p)
+                    refuse_wildcard(p, path, what)
+                    skip_line(p)
+                    return
                 val name_at = p.toks.here()
                 val name = required_name(p)
                 val name_span = name_at.to(p.ended())
@@ -1975,6 +2082,15 @@ private parse_import(p: *Parser, at: Span, imports: Buf[Import], what: string)
     if aliased then binding_span = binding_span.to(p.ended())
     if !aliased then reject_keyword(p, at, binding, what)
     imports.push(Import(at.to(p.ended()), path, binding, module_span, name_span, binding_span))
+
+// Whether a `*` or a `_` stands where an import names a declaration.
+private wildcard_ahead(p: *Parser) -> bool = p.at("*") || p.at("_")
+
+// Reports the wildcard at hand, written for every declaration of the module `path`.
+private refuse_wildcard(p: *Parser, path: string, what: string)
+    val at = p.toks.here()
+    if what == "an export" then p.report.add(error(at, s"there is no wildcard export: name each declaration, `export $path.{A, B}`"))
+    else p.report.add(error(at, s"there is no wildcard import: name what is wanted, `import $path.{A, B}`, or import the module whole, `import $path`, and write `${last_segment(path)}.A`"))
 
 private last_segment(path: string) -> string
     var start = 0usize
