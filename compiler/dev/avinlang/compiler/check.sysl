@@ -17363,7 +17363,7 @@ private check_contract(c: *Checker, id: usize)
             c.body.visible.push(x)
             result_local = Some(x)
         c.contract_mode = if clause.guarantee then ContractEnsure else ContractRequire
-        val condition = check_expr(c, clause.condition, Some(Bool))
+        var condition = check_expr(c, clause.condition, Some(Bool))
         if !fits(c, condition.ty, Bool)
             c.note(clause_unit, clause.condition.span, s"expected bool for the condition of this `${if clause.guarantee then "ensure" else "require"}` clause, found ${type_name(condition.ty)}")
         var message: Option[&TExpr] = None
@@ -17372,6 +17372,9 @@ private check_contract(c: *Checker, id: usize)
             val typed = check_expr(c, m, Some(Str))
             if !fits(c, typed.ty, Str) then c.note(clause_unit, m.span, s"the message of a contract clause is a string, not ${type_name(typed.ty)}")
             message = Some(typed)
+        elif compared_values(c, id, clause_unit, clause, condition) is Some(shown)
+            condition = shown.0
+            message = Some(shown.1)
         if inherited
             c.muted -= 1
             c.contract_names = outer_names
@@ -17389,6 +17392,113 @@ private check_contract(c: *Checker, id: usize)
     c.contract_mode = outer_mode
     c.contract_olds = outer_olds
     c.contract_owner = outer_owner
+
+// A clause of function `id` with no message whose condition is a comparison: the condition with each
+// operand whose value its failure shows kept in a local as it is evaluated, so none is evaluated
+// twice, and the message, the condition as written and those values: `` `n >= 0`; `n` was -3 ``. An
+// operand is shown where it is a number, a `char` or a `bool` and is not a literal, so a trap never
+// prints a string or a structure that may be large or private. `None` where no operand is shown.
+private compared_values(c: *Checker, id: usize, unit: usize, clause: ContractClause, condition: &TExpr) -> Option[(&TExpr, &TExpr)]
+    var written: Buf[&Expr] = buf()
+    clause.condition.kind match
+        Compare(operands, _) -> written = operands
+        _ -> return None
+    condition.kind match
+        Compare(operands, ops, methods) ->
+            if operands.len() != written.len() then return None
+            for m in methods
+                if m is Some(_) then return None
+            var kept: Buf[&TExpr] = buf()
+            var shown: Buf[Option[&TExpr]] = buf()
+            // Whether each operand can be read again on the failing path.
+            var readable: Buf[bool] = buf()
+            var any = false
+            for i in 0..<operands.len()
+                val operand = operands[i]
+                val literal = is_number_literal(written[i]) || written[i].kind is CharLit(_) || written[i].kind is BoolLit(_)
+                val scalar = shown_scalar(c, operand)
+                readable.push(scalar)
+                if literal || !scalar
+                    kept.push(operand)
+                    shown.push(None)
+                    continue
+                val x = c.body.locals.len()
+                c.body.locals.push(TLocal(s"operand $i", operand.ty, false, id))
+                val read = TExpr(operand.span, operand.ty, Local(x))
+                var items: Buf[&TExpr] = buf()
+                items.push(TExpr(operand.span, Unit, Let(x, operand)))
+                items.push(read)
+                kept.push(TExpr(operand.span, operand.ty, Block(items)))
+                shown.push(value_shown(c, collapsed_text(c.units[unit].src, written[i].span), read))
+                any = true
+            if !any then return None
+            val at = condition.span
+            var again: Buf[&TExpr] = buf()
+            for i in 0..<operands.len()
+                again.push(if shown[i] is Some(_) then TExpr(at, operands[i].ty, Local(kept_local(kept[i]))) else operands[i])
+            val message = values_message(at, s"`${clause.text}`", again, ops, readable, shown, 0)
+            Some((TExpr(at, condition.ty, Compare(kept, ops, methods)), message))
+        _ -> None
+
+// The local the block `kept`, made by `compared_values`, keeps an operand in.
+private kept_local(kept: &TExpr) -> usize = kept.kind match
+    Block(items) -> items[1].kind match
+        Local(x) -> x
+        _ -> 0
+    _ -> 0
+
+// The message of a comparison that failed at link `k` or a later one: `condition`, then the values of
+// the operands evaluated. A chain stops at its first link that does not hold, leaving the operands
+// after it unevaluated, so which link that was is found again from the values kept.
+private values_message(at: Span, condition: string, operands: Buf[&TExpr], ops: Buf[CompareOp], readable: Buf[bool], shown: Buf[Option[&TExpr]], k: usize) -> &TExpr
+    var here = TExpr(at, Str, StrConst(condition))
+    var first = true
+    for i in 0..k + 1
+        if shown[i] is Some(s)
+            here = joined_text(at, joined_text(at, here, TExpr(at, Str, StrConst(if first then "; " else ", "))), s)
+            first = false
+    if k + 1 == ops.len() || !readable[k] || !readable[k + 1] then return here
+    var pair: Buf[&TExpr] = buf()
+    pair.push(operands[k])
+    pair.push(operands[k + 1])
+    var op: Buf[CompareOp] = buf()
+    op.push(ops[k])
+    var methods: Buf[Option[LinkMethod]] = buf()
+    methods.push(None)
+    TExpr(at, Str, If(TExpr(at, Bool, Compare(pair, op, methods)), values_message(at, condition, operands, ops, readable, shown, k + 1), Some(here)))
+
+private joined_text(at: Span, left: &TExpr, right: &TExpr) -> &TExpr = TExpr(at, Str, Arith(Add, left, right, at))
+
+// Whether the value of `x` is one a failed clause shows: a number, a `char` or a `bool`, or a value of
+// a ranged, predicate or distinct type of one.
+private shown_scalar(c: *Checker, x: &TExpr) -> bool
+    val root = zonk(c, scalar_root(c, x).ty)
+    *root is Int(_) || *root is Byte || *root is Real || *root is Char || *root is Bool
+
+// `x` as the built-in type it is laid out as, through every ranged, predicate and distinct type.
+private scalar_root(c: *Checker, x: &TExpr) -> &TExpr
+    var out = x
+    loop
+        val next = to_root(c, widened(c, out))
+        if same_type(zonk(c, next.ty), zonk(c, out.ty)) then return next
+        out = next
+
+// `` `n` was -3 ``: the call of the core library's `operandShown` saying that `value`, written `text`,
+// was what it is.
+private value_shown(c: *Checker, text: string, value: &TExpr) -> Option[&TExpr]
+    val held = scalar_root(c, value)
+    val root = zonk(c, held.ty)
+    val at = value.span
+    val wide = *root match
+        Int(bits) -> bits != 64
+        Byte -> true
+        _ -> false
+    val arg = if wide then TExpr(at, Int(64), Convert(held, false)) else held
+    val f = core_function_at(c, "operandShown", zonk(c, arg.ty))?
+    var args: Buf[&TExpr] = buf()
+    args.push(arg)
+    args.push(TExpr(at, Str, StrConst(s"`$text`")))
+    Some(TExpr(at, Str, Call(f, args, buf())))
 
 // `old(e)` in a postcondition: `e` is checked as it reads on entry, with no `result` and no other
 // `old`, and kept in a local of the function the entry fills.

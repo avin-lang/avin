@@ -400,7 +400,8 @@ doubt, and the runtime can contain it:
   message being handled, and reports the trap as it reports any, naming the actor:
 
   ```text
-  avin: trap in Counter#3: integer overflow at counter.avin:12:31
+  avin: trap in Counter#3: integer overflow
+    at counter.avin:12:31
   ```
 
   A trap inside the core library is reported where the actor's code called it, as any library trap

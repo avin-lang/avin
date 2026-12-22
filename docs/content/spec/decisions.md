@@ -19425,6 +19425,27 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the start failed every input with errors about files the reader had not named. ALTERNATIVES: start
   anyway and fail each input (the old behaviour); ignore files with no header (hides a real program's
   mistake).
+- Settled on the user's delegation 2026-12-22 (branch `trap-reports`; [errors](/spec/errors/#a-traps-report)):
+  **a trap's report wraps its reason at 76 columns, by the rule of a compile-time message, and puts
+  each place on a line of its own**; a clause's condition stands in backquotes. WHY: a report fits a
+  page and a terminal, and a place no longer runs into the advice before it. ALTERNATIVES: one line
+  (a place is hard to find at the end of a long reason).
+- Proposed (branch `trap-reports`): **a place is indented two columns, not to the reason's first
+  character**; `avin test` shows the same lines under a failed test, the reason joined and wrapped
+  again to its own indent, and `should_trap` matches its text however the report was broken. WHY: a
+  place is told from the reason's own lines at a glance and by a program reading the report, and it
+  does not move with the length of an actor's name. ALTERNATIVES: under the reason (a place reads as
+  the reason's last line).
+- Settled on the user's delegation 2026-12-22 (branch `trap-reports`; [contracts](/spec/contracts/#a-violation)):
+  **a failed `require` or `ensure` whose condition is a comparison shows the values it compared**,
+  each operand evaluated once.
+- Proposed (branch `trap-reports`): **the values shown are the operands that are numbers, `char`s or
+  `bool`s and not literals; a clause with a message shows only its message; a chain shows the
+  operands evaluated up to the link that failed**. WHY: a contract's trap already prints no string or
+  structure, which may be large or private; a message says what its author chose to say; an operand
+  after the failing link was never evaluated. ALTERNATIVES: every operand in its `Debug` form, as
+  `assertEq` shows (a password or a whole collection could reach a log); the values after a message
+  too (most messages interpolate them already). **Review with the user:** whether strings are shown.
 
 ## Open
 

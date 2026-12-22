@@ -335,7 +335,8 @@ that handed it over traps at any use of it while the body runs, though the comma
 body returns, the next code to use it takes it back:
 
 ```text
-avin: trap: `Child` belongs to another thread at main.avin:12:3
+avin: trap: `Child` belongs to another thread
+  at main.avin:12:3
 ```
 
 **What a `Child` knows of its processes any thread may ask** ([proposed](/spec/decisions/#proposed)):
@@ -375,7 +376,8 @@ the `Child`'s to wait for: `waitFor`, `isAlive` and `kill` trap, and a second `d
 `pid()` again.
 
 ```text
-avin: trap: a detached `Child` is not waited for, asked after or stopped at main.avin:9:5
+avin: trap: a detached `Child` is not waited for, asked after or stopped
+  at main.avin:9:5
 ```
 
 **Nothing reaps a detached program.** A detached program that ends while the program that started it
@@ -2006,7 +2008,8 @@ program that maps a file in a loop and drops each mapping does not run out of ad
 on a closed mapping, other than `close`, traps:
 
 ```text
-avin: trap: `MappedBytes` is closed at main.avin:9:11
+avin: trap: `MappedBytes` is closed
+  at main.avin:9:11
 ```
 
 **A mapping belongs to one thread at a time**, as every handle on a Sysl value does. It is `Sendable`
@@ -2025,7 +2028,8 @@ platform answers a touch of such a page of a writable mapping with a bus error r
 value, so the program stops with a trap that says why, and never writes into memory nothing reads:
 
 ```text
-avin: trap: bus error: touched a page with nothing behind it (a mapped file cut short under its mapping)
+avin: trap: bus error: touched a page with nothing behind it (a mapped file
+            cut short under its mapping)
 ```
 
 A read-only mapping is private to the program, and what touching such a page does is the platform's
@@ -4329,7 +4333,8 @@ included ([proposed](/spec/decisions/#proposed)); a listener's `port`, `accept` 
 checked the same way:
 
 ```text
-avin: trap: `TcpStream` belongs to another thread at main.avin:16:25
+avin: trap: `TcpStream` belongs to another thread
+  at main.avin:16:25
 ```
 
 **`ByteStream` is what the three connections share**: a trait with `read`, `readLine`, `readAll`,

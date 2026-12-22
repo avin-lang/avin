@@ -262,7 +262,8 @@ spawnOnMain(() ->
   calls `spawnOnMain` stops the program:
 
   ```text
-  avin: trap: a thread pinned to the main thread is started on the main thread, and `spawnOnMain` was called on another
+  avin: trap: a thread pinned to the main thread is started on the main
+              thread, and `spawnOnMain` was called on another
   ```
 
   `runMainThreads()` called anywhere but the main thread's own code, a pinned thread included, runs

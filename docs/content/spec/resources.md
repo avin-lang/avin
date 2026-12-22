@@ -99,7 +99,8 @@ is refused.
   they would write, a `fill` of no bytes too:
 
   ```text
-  avin: trap: the `ByteBlock` of an embedded resource is read-only at main.avin:7:3
+  avin: trap: the `ByteBlock` of an embedded resource is read-only
+    at main.avin:7:3
   ```
 
   The memory is mapped read-only and shared by every process running the executable, so several
