@@ -9,7 +9,10 @@ String literals are written as Sysl's string reference describes them
 are specified here. A string's methods, and the two kinds of number they take and answer, a byte
 offset (a place in the encoding, what a search answers and `slice`, `sliceFrom` and `sliceUntil`
 take) and a character count (what `take`, `drop` and the padding widths take), are in
-[`string`](/spec/types/#string).
+[`string`](/spec/types/#string). A character a reader sees may be several `char`s (`"👩🏽‍💻"` is four):
+`s.graphemes` gives each such extended grapheme cluster as a string and `s.graphemeCount` counts
+them ([Grapheme clusters](/spec/types/#grapheme-clusters)); the columns a string takes on a terminal
+are `displayWidth`'s.
 
 | Form | Meaning |
 | --- | --- |
