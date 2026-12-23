@@ -11382,7 +11382,7 @@ private sendable_val_problem(c: *Checker, v: SendableVal, k: usize, reach: *Reac
     var problem: Option[string] = None
     if first_send_problem(c, root, value, SendableMark, k, &held) is Some(why)
         problem = Some(s"may use only sendable values from around it, but $why")
-    elif module_state_path(c, sent_part(c, root, value), k, reach) is Some(why)
+    elif module_state_path(c, root, sent_part(c, root, value), k, reach) is Some(why)
         problem = Some(s"may run on another thread, which shares the program's module-level state, but $why")
     c.generic = outer_generic
     problem
@@ -11415,30 +11415,41 @@ private report_unsendable_reads(c: *Checker)
             Some(b) -> b
             None -> continue
         val root = c.symbols[id].root.unwrap_or(id)
-        scan_unsendable_reads(c, c.symbols[id].unit, root, body)
+        scan_unsendable_reads(c, id, root, body)
 
-private scan_unsendable_reads(c: *Checker, unit: usize, root: usize, e: &TExpr)
+private scan_unsendable_reads(c: *Checker, id: usize, root: usize, e: &TExpr)
     if is_sendable_function(zonk(c, e.ty))
         e.kind match
-            Local(x) -> unsendable_local_read(c, unit, root, x, e)
+            Local(x) -> unsendable_local_read(c, id, root, x, e)
             LazyLocal(cell, _, _, _) ->
-                if cell.kind is Local(x) then unsendable_local_read(c, unit, root, x, e)
-            Global(g) -> unsendable_global_read(c, unit, g, e)
-            LazyGlobal(g, _, _) -> unsendable_global_read(c, unit, g, e)
+                if cell.kind is Local(x) then unsendable_local_read(c, id, root, x, e)
+            Global(g) -> unsendable_global_read(c, id, g, e)
+            LazyGlobal(g, _, _) -> unsendable_global_read(c, id, g, e)
             _ -> ()
     for x in texpr_children(e)
-        scan_unsendable_reads(c, unit, root, x)
+        scan_unsendable_reads(c, id, root, x)
 
-private unsendable_local_read(c: *Checker, unit: usize, root: usize, x: usize, e: &TExpr)
-    if refused_sendable_local(c, root, x) is Some(v)
-        c.note(unit, e.span, unsendable_read(c, unit, v, e.ty))
+private unsendable_local_read(c: *Checker, id: usize, root: usize, x: usize, e: &TExpr)
+    if refused_sendable_local(c, root, x) is Some(v) then refuse_unsendable_read(c, id, v, e)
 
-private unsendable_global_read(c: *Checker, unit: usize, g: usize, e: &TExpr)
+// Why `v` keeps its plain type may be the module-level state it reaches in this program, so a read of
+// it outside the program's own files is refused only where the program may run it.
+private refuse_unsendable_read(c: *Checker, id: usize, v: SendableVal, e: &TExpr)
+    val unit = c.symbols[id].unit
+    val message = unsendable_read(c, unit, v, e.ty)
+    if !c.units[unit].foreign
+        c.note(unit, e.span, message)
+        return
+    var graph = reach_graph(c)
+    refuse_thread_code(c, &graph, id, e.span, message)
+
+private unsendable_global_read(c: *Checker, id: usize, g: usize, e: &TExpr)
+    val unit = c.symbols[id].unit
     if !sendable_global_candidate(c, g) then return
     val global = c.globals[g]
     if is_sendable_function(zonk(c, c.symbols[global.init].result.unwrap_or(ErrorType))) then return
     if refused_sendable_global(c, g) is Some(v)
-        c.note(unit, e.span, unsendable_read(c, unit, v, e.ty))
+        refuse_unsendable_read(c, id, v, e)
         return
     val kind = if global.lazy then "lazy val" else "val"
     c.note(unit, e.span, s"`${global.name}`, declared with no type (${place_of(c, global.unit, unit, global.span)}), is not ${quoted_type(zonk(c, e.ty))} as expected here: a module-level `$kind` takes the `@sendable` function type only where its value is a lambda, a function reference or a method value, and this one's is not, so its type does not say what it captures")
@@ -12038,12 +12049,12 @@ private check_module_state_in_threads(c: *Checker)
 
 private scan_thread_bodies(c: *Checker, id: usize, root: usize, e: &TExpr, k: usize, direct: *ReachGraph, held: *Buf[HeldArgument])
     if sendable_match_attempt(c, e) is Some(attempt)
-        if module_state_path(c, attempt, k, direct) is Some(why)
-            c.note(c.symbols[id].unit, e.span, s"a `match` function passed for a type argument bounded by `Sendable` may run on another thread, which shares the program's module-level state, but $why")
+        if module_state_path(c, root, attempt, k, direct) is Some(why)
+            refuse_thread_code(c, direct, id, e.span, s"a `match` function passed for a type argument bounded by `Sendable` may run on another thread, which shares the program's module-level state, but $why")
         return
     if made_sendable(c, root, e)
-        if module_state_path(c, sent_part(c, root, e), k, direct) is Some(why)
-            c.note(c.symbols[id].unit, e.span, s"${sendable_made(c, c.symbols[id].unit, e)} may run on another thread, which shares the program's module-level state, but $why")
+        if module_state_path(c, root, sent_part(c, root, e), k, direct) is Some(why)
+            refuse_thread_code(c, direct, id, e.span, s"${sendable_made(c, c.symbols[id].unit, e)} may run on another thread, which shares the program's module-level state, but $why")
         if e.kind is Block(items)
             if items.len() == 2 then scan_thread_bodies(c, id, root, items[0], k, direct, held)
         return
@@ -12070,19 +12081,117 @@ private thread_body_arguments(c: *Checker, id: usize, root: usize, f: usize, arg
         val arg = held_value(args[i], held)
         // A function made as a `@sendable` one is checked where it is made.
         if made_sendable(c, root, arg) then continue
-        if module_state_path(c, sent_part(c, root, arg), k, direct) is Some(why)
+        if module_state_path(c, root, sent_part(c, root, arg), k, direct) is Some(why)
             val what = passed_subject(c, f, i, arg)
             // What an `@isolating` argument makes leaves isolated, so code outside must not reach it
             // through module-level state.
-            if mark == IsolatingMark then c.note(c.symbols[id].unit, args[i].span, s"$what is isolated, so nothing it runs may reach module-level mutable state, but $why")
-            else c.note(c.symbols[id].unit, args[i].span, s"$what may run on another thread, which shares the program's module-level state, but $why")
+            if mark == IsolatingMark then refuse_thread_code(c, direct, id, args[i].span, s"$what is isolated, so nothing it runs may reach module-level mutable state, but $why")
+            else refuse_thread_code(c, direct, id, args[i].span, s"$what may run on another thread, which shares the program's module-level state, but $why")
+
+// Reports `message` at `at` in function `id`, whose code hands a thread what reaches module-level state
+// it may not. Which state that is may depend on the program: library code that prints an `Any` reaches
+// the `Display` of every type. So code outside the program's own files, the standard library's and its
+// dependencies', is refused only where the program may run it, and the error then says from where.
+private refuse_thread_code(c: *Checker, g: *ReachGraph, id: usize, at: Span, message: string)
+    val unit = c.symbols[id].unit
+    if !c.units[unit].foreign
+        c.note(unit, at, message)
+        return
+    if program_leads_to(c, g, id) is Some(lead) then c.note_with(unit, at, message, lead)
+
+/** The code the program may run: for each node of the graph, whether it is reached, the node it is
+ * first reached through, and the function of the program's own files that reaches the first of them. */
+private struct ProgramReach
+    seen: Buf[bool]
+    parent: Buf[usize]
+    from: Buf[usize]
+
+// Every function of the program's own files counts as run, called or not: each is checked whatever
+// calls it, so a library's own package needs no `main`, and a program is held to the same rules by
+// `avin check`, by a build and by a build for its tests. The module-level values of the other files
+// are computed as every program starts, so their initializers are run too.
+private program_reach(c: *Checker, g: *ReachGraph) -> ProgramReach
+    var r = ProgramReach(buf(), buf(), buf())
+    var pending: Buf[usize] = buf()
+    for id in 0..<c.symbols.len()
+        if id >= g.raw.len() then break
+        if c.units[c.symbols[id].unit].foreign then continue
+        if g.raw[id] is Some(u)
+            for n in reach_successors(c, g, c.symbols[id].root.unwrap_or(id), u, no_reach_env())
+                enter_program(g, &r, &pending, n, NoReach, id)
+    for global in c.globals
+        if global.lazy || !c.units[global.unit].foreign then continue
+        enter_program(g, &r, &pending, reach_node(c, g, global.init, no_reach_env()), NoReach, NoReach)
+    var next = 0usize
+    while next < pending.len()
+        val n = pending[next]
+        next += 1
+        for callee in node_successors(c, g, n)
+            enter_program(g, &r, &pending, callee, n, NoReach)
+    r
+
+private enter_program(g: *ReachGraph, r: *ProgramReach, pending: *Buf[usize], n: usize, parent: usize, from: usize)
+    while r.seen.len() < g.nodes.len()
+        r.seen.push(false)
+        r.parent.push(NoReach)
+        r.from.push(NoReach)
+    if r.seen[n] then return
+    r.seen[n] = true
+    r.parent[n] = parent
+    r.from[n] = from
+    pending.push(n)
+
+// How the program comes to run function `id` of a file that is not its own: the place of its own code
+// that leads there, and the functions on the way. Empty where that function runs as every program
+// starts, and `None` where the program never runs it.
+private program_leads_to(c: *Checker, g: *ReachGraph, id: usize) -> Option[string]
+    if g.program is None then g.program = Some(program_reach(c, g))
+    val r = g.program?
+    var found: Option[usize] = None
+    for n in 0..<r.seen.len()
+        if r.seen[n] && g.nodes[n].function == id
+            found = Some(n)
+            break
+    val last = found?
+    var chain: Buf[usize] = buf()
+    var at = last
+    while r.parent[at] != NoReach
+        chain.push(g.nodes[at].function)
+        at = r.parent[at]
+    val first = g.nodes[at].function
+    val from = r.from[at]
+    if from == NoReach then return Some("")
+    var via: Buf[usize] = buf()
+    via.push(first)
+    var j = chain.len()
+    while j > 0
+        j -= 1
+        via.push(chain[j])
+    // The place of the call that leads there: one of a method found through a method table names
+    // another function, so the place is then that of the function making it.
+    val symbol = c.symbols[from]
+    var place = symbol.decl.name_span
+    if g.raw[from] is Some(u)
+        for site in u.sites
+            if site.function == first
+                place = site.at
+                break
+    val through = functions_named(c, via)
+    Some(s"the program leads here from ${place_of(c, symbol.unit, NoReach, place)}" + (if through == "" then "" else s", through $through"))
 
 // Where the code `arg` runs reaches module-level state a thread's body may not: the functions it is
-// reached through and what it is.
-private module_state_path(c: *Checker, arg: &TExpr, k: usize, g: *ReachGraph) -> Option[string]
-    val r = module_state_reached(c, g, uses_of(arg), k)?
+// reached through and what it is. `root` owns the locals `arg` names.
+private module_state_path(c: *Checker, root: usize, arg: &TExpr, k: usize, g: *ReachGraph) -> Option[string]
+    val r = module_state_reached(c, g, root, uses_of(arg), k)?
+    val through = functions_named(c, r.via)
+    val via = if through == "" then "" else s"through $through "
+    val what = module_state_problem(c, r.global, k).unwrap_or("")
+    Some(s"${via}it reaches $what")
+
+/** The functions `via` as an error names them, one after another. */
+private functions_named(c: *Checker, via: Buf[usize]) -> string
     var through = ""
-    for step in r.via
+    for step in via
         val s = c.symbols[step]
         // A `lazy val` field's initializer is named as the field its read names.
         if lazy_field_named(c, step) is Some(field)
@@ -12100,9 +12209,7 @@ private module_state_path(c: *Checker, arg: &TExpr, k: usize, g: *ReachGraph) ->
                 Some(d) -> shown = shown[d + 1..]
                 None -> continue
         through = through + (if through == "" then "" else " → ") + s"`$shown`"
-    val via = if through == "" then "" else s"through $through "
-    val what = module_state_problem(c, r.global, k).unwrap_or("")
-    Some(s"${via}it reaches $what")
+    through
 
 /** Where `f` is the initializer of a `lazy val` field, the field as code names it: `Box.v`, or
  * only `v` for an actor's own field, which its code reads by its name alone. */
@@ -12117,13 +12224,13 @@ private lazy_field_named(c: *Checker, f: usize) -> Option[string]
 // The first module-level value the uses `start` reach that a thread's body may not, found breadth
 // first so that the path to it is a shortest one. The code is followed instance by instance: a generic
 // function called at known type arguments reaches only what those types implement.
-private module_state_reached(c: *Checker, g: *ReachGraph, start: Uses, k: usize) -> Option[StateReached]
+private module_state_reached(c: *Checker, g: *ReachGraph, root: usize, start: Uses, k: usize) -> Option[StateReached]
     if forbidden_global(c, start, k) is Some(global) then return Some(StateReached(global, buf()))
     val none = NoReach
     var parent: Buf[usize] = buf()
     var seen: Buf[bool] = buf()
     var pending: Buf[usize] = buf()
-    for n in reach_successors(c, g, start, no_reach_env())
+    for n in reach_successors(c, g, root, start, no_reach_env())
         grow_marks(&parent, &seen, g.nodes.len(), none)
         if !seen[n]
             seen[n] = true
@@ -12162,12 +12269,21 @@ private grow_marks(parent: *Buf[usize], seen: *Buf[bool], len: usize, none: usiz
 
 /** One instance of a function as a thread's body reaches it: `args` instantiate the type parameters
  * `owner` owns. An instance whose arguments are not known (`known` false) stands for every instance:
- * its calls on its type parameters reach every implementation the program has. */
+ * its calls on its type parameters reach every implementation the program has. `shown` is what is
+ * known of the values its `Vector[Any]` parameter holds. */
 private struct ReachNode
     function: usize
     owner: usize
     args: Buf[&Type]
     known: bool
+    shown: Option[AnyValues]
+
+/** The types the elements of a function's parameter `param`, a `Vector[Any]`, have before they are
+ * converted to `Any`, the built-in scalars left out: `eprintln("n is", n)` shows a string and an
+ * `int`, so it runs no other type's `display`. */
+private struct AnyValues
+    param: usize
+    types: Buf[&Type]
 
 /** The instances of functions the thread-state check has met, each once, and what each reaches. */
 private struct ReachGraph
@@ -12178,12 +12294,18 @@ private struct ReachGraph
     /** The traits each class and each data type conforms to. */
     class_traits: Buf[Buf[usize]]
     data_traits: Buf[Buf[usize]]
+    /** The locals of a function that hold an element of its `Vector[Any]` parameter, by function. */
+    elements: Map[usize, Buf[usize]] = map()
+    /** What the program's own code leads to, worked out when it is first asked for. */
+    program: Option[ProgramReach] = None
 
-/** The type arguments in force where code runs: `owner`'s parameters are `args` when `known`. */
+/** The type arguments in force where code runs: `owner`'s parameters are `args` when `known`; and what
+ * is known of the values its `Vector[Any]` parameter holds. */
 private struct ReachEnv
     owner: usize
     args: Buf[&Type]
     known: bool
+    shown: Option[AnyValues] = None
 
 /** No node and no owner. */
 private const NoReach: usize = 0xffffffffffffffff
@@ -12197,9 +12319,9 @@ private const ReachTypeKeyLimit: usize = 200
 
 private reach_graph(c: *Checker) -> ReachGraph
     var raw: Buf[Option[Uses]] = buf()
-    for b in c.bodies
-        raw.push(b match
-            Some(body) -> Some(uses_of(body))
+    for id in 0..<c.bodies.len()
+        raw.push(c.bodies[id] match
+            Some(body) -> Some(function_uses(body, c.contracts.get(id)))
             None -> None)
     var class_traits: Buf[Buf[usize]] = buf()
     for k in 0..<c.classes.len()
@@ -12238,7 +12360,10 @@ private meets_traits(have: Buf[usize], need: Buf[usize]) -> bool
 /** The node of `f` at `env`, made the first time it is met. */
 private reach_node(c: *Checker, g: *ReachGraph, f: usize, env: ReachEnv) -> usize
     var known = env.known
-    if g.nodes.len() >= ReachInstanceLimit then known = false
+    var shown = env.shown
+    if g.nodes.len() >= ReachInstanceLimit
+        known = false
+        shown = None
     var key = s"$f"
     if known
         key = key + s"@${env.owner}"
@@ -12250,21 +12375,26 @@ private reach_node(c: *Checker, g: *ReachGraph, f: usize, env: ReachEnv) -> usiz
     if !known || env.args.len() == 0
         known = false
         key = s"$f"
+    if shown is Some(values)
+        var held = " of"
+        for t in values.types
+            held = held + " " + type_key(t)
+        if held.bytes.len > ReachTypeKeyLimit then shown = None else key = key + held
     if g.index.get(key) is Some(n) then return n
     val n = g.nodes.len()
-    g.nodes.push(ReachNode(f, env.owner, if known then env.args else buf(), known))
+    g.nodes.push(ReachNode(f, env.owner, if known then env.args else buf(), known, shown))
     g.next.push(None)
     g.index.put(key, n)
     n
 
-private node_env(node: ReachNode) -> ReachEnv = ReachEnv(node.owner, node.args, node.known)
+private node_env(node: ReachNode) -> ReachEnv = ReachEnv(node.owner, node.args, node.known, node.shown)
 
 /** What node `n` reaches, worked out once. */
 private node_successors(c: *Checker, g: *ReachGraph, n: usize) -> Buf[usize]
     if g.next[n] is Some(out) then return out
     val node = g.nodes[n]
     val out = g.raw[node.function] match
-        Some(u) -> reach_successors(c, g, u, node_env(node))
+        Some(u) -> reach_successors(c, g, c.symbols[node.function].root.unwrap_or(node.function), u, node_env(node))
         None -> buf()
     g.next[n] = Some(out)
     out
@@ -12275,12 +12405,21 @@ private in_env(c: *Checker, t: &Type, env: ReachEnv) -> &Type
     if env.known then substitute(solved, env.owner, env.args) else solved
 
 /** The instances the code with uses `u` reaches, running at `env`: each function it calls or makes,
- * and each implementation its calls through a method table or a bound and its operators may reach. */
-private reach_successors(c: *Checker, g: *ReachGraph, u: Uses, env: ReachEnv) -> Buf[usize]
+ * and each implementation its calls through a method table or a bound and its operators may reach.
+ * `root` owns the locals the code names. */
+private reach_successors(c: *Checker, g: *ReachGraph, root: usize, u: Uses, env: ReachEnv) -> Buf[usize]
     var out: Buf[usize] = buf()
     for site in u.sites
-        add_node(&out, reach_node(c, g, site.function, site_env(c, site, env)))
+        var made = site_env(c, site, env)
+        made.shown = values_passed(c, root, site, env)
+        add_node(&out, reach_node(c, g, site.function, made))
     for i in 0..<u.dispatched.len()
+        if env.shown is Some(values)
+            if u.dispatched_on[i] is Some(on)
+                if any_element(c, g, root, on, values.param)
+                    for t in values.types
+                        dispatch_targets(c, g, &out, u.dispatched[i], u.dispatched_slots[i], Some(t))
+                    continue
         val receiver = u.dispatched_receivers[i] match
             Some(t) -> Some(in_env(c, t, env))
             None -> None
@@ -12300,6 +12439,119 @@ private reach_successors(c: *Checker, g: *ReachGraph, u: Uses, env: ReachEnv) ->
             if same then add_node(&out, reach_node(c, g, init.function, no_reach_env()))
     out
 
+/** The parameter of `f` that is a `Vector[Any]`, as a repeated `Any*` is. A local function has none
+ * that counts, since its code names the parameters of the functions around it too. */
+private any_vector_param(c: *Checker, f: usize) -> Option[usize]
+    val s = c.symbols[f]
+    if s.root is Some(_) || s.lambda then return None
+    for i in 0..<s.params.len()
+        if *s.params[i] is Class(k, _, args)
+            if args.len() == 1
+                if *args[0] is Any && is_vector_class(c.classes[k]) then return Some(i)
+    None
+
+// What is known of the values the call at `site`, in code running at `env`, passes for its function's
+// `Vector[Any]` parameter: the types the arguments of a repeated parameter have where they are packed
+// into its vector, or what is known of the caller's own parameter where that is passed on. `None` where
+// any type may be among them.
+private values_passed(c: *Checker, root: usize, site: CallSite, env: ReachEnv) -> Option[AnyValues]
+    val p = any_vector_param(c, site.function)?
+    if p >= site.args.len() then return None
+    if site.args[p].kind is Param(i)
+        val own = env.shown?
+        return if own.param == i then Some(AnyValues(p, own.types)) else None
+    val types = packed_types(c, root, site.args[p], env)?
+    Some(AnyValues(p, types))
+
+/** The types of the elements of the vector `e` makes, where it is one the compiler packs
+ * (`repeated_vector`, or a collection literal): a builder no program names, given each element. */
+private packed_types(c: *Checker, root: usize, e: &TExpr, env: ReachEnv) -> Option[Buf[&Type]]
+    val items = e.kind match
+        Block(items) -> items
+        Collection(_, built) -> return packed_types(c, root, built, env)
+        _ -> return None
+    if items.len() < 2 then return None
+    val builder = items[0].kind match
+        Let(x, made) ->
+            if called(c, made, "newBuilder") is None then return None
+            x
+        _ -> return None
+    if builder >= c.locals[root].len() || c.locals[root][builder].name != "" then return None
+    var types: Buf[&Type] = buf()
+    for i in 1..<items.len()
+        val last = i == items.len() - 1
+        val args = called(c, items[i], if last then "result" else "addOne") match
+            Some(args) -> args
+            None ->
+                if last then return None
+                called(c, items[i], "addAll")?
+        if args.len() != (if last then 1 else 2) || !is_local(args[0], builder) then return None
+        if last then break
+        val t: &Type = if called(c, items[i], "addAll") is Some(_)
+            *in_env(c, args[1].ty, env) match
+                Class(k, _, xs) -> if is_vector_class(c.classes[k]) && xs.len() == 1 then xs[0] else return None
+                _ -> return None
+        else args[1].kind match
+            Box(x) -> in_env(c, x.ty, env)
+            _ -> in_env(c, args[1].ty, env)
+        if builtin_scalar(t) || *t is Nothing then continue
+        *t match
+            Data(_, _, _) -> ()
+            Class(_, _, _) -> ()
+            TypeVar(_, _, _) -> ()
+            _ -> return None
+        var have = false
+        for x in types
+            if same_type(x, t) then have = true
+        if !have then types.push(t)
+    Some(types)
+
+private is_local(e: &TExpr, x: usize) -> bool = e.kind match
+    Local(y) -> x == y
+    _ -> false
+
+/** The arguments of `e`, its receiver first, where it calls the core library's method `name`. */
+private called(c: *Checker, e: &TExpr, name: string) -> Option[Buf[&TExpr]]
+    val (f, args) = e.kind match
+        Call(f, args, _) -> (f, args)
+        Dispatch(f, _, args, _) -> (f, args)
+        BoundCall(f, _, args, _) -> (f, args)
+        _ -> return None
+    val s = c.symbols[f]
+    if s.decl.name == name && s.module_name == CoreModule && (s.owner_class is Some(_) || s.receiver is Some(_)) then Some(args) else None
+
+/** Whether `e` is an element of the running function's parameter `param`: read from it, or a `val`
+ * holding one. A parameter is never assigned and a vector never changes, so nothing else is. */
+private any_element(c: *Checker, g: *ReachGraph, f: usize, e: &TExpr, param: usize) -> bool
+    e.kind match
+        Local(x) ->
+            val held = g.elements.get(f) match
+                Some(held) -> held
+                None ->
+                    var iterators: Buf[usize] = buf()
+                    var found: Buf[usize] = buf()
+                    if c.bodies[f] is Some(body) then collect_elements(c, f, body, param, &iterators, &found)
+                    g.elements.put(f, found)
+                    found
+            contains_id(held, x)
+        _ -> reads_element(c, e, param, buf())
+
+private reads_element(c: *Checker, e: &TExpr, param: usize, iterators: Buf[usize]) -> bool
+    if called(c, e, "apply") is Some(args) then return args.len() == 2 && args[0].kind is Param(i) && i == param
+    if called(c, e, "next") is Some(args)
+        if args.len() == 1
+            if args[0].kind is Local(x) then return contains_id(iterators, x)
+    false
+
+private collect_elements(c: *Checker, f: usize, e: &TExpr, param: usize, iterators: *Buf[usize], found: *Buf[usize])
+    if e.kind is Let(x, value)
+        if x < c.locals[f].len() && !c.locals[f][x].mutable
+            if reads_element(c, value, param, *iterators) then found.push(x)
+            elif called(c, value, "iterator") is Some(args)
+                if args.len() == 1 && args[0].kind is Param(i) && i == param then iterators.push(x)
+    for x in texpr_children(e)
+        collect_elements(c, f, x, param, iterators, found)
+
 private add_node(out: *Buf[usize], n: usize)
     for x in *out
         if x == n then return
@@ -12318,7 +12570,7 @@ private site_env(c: *Checker, site: CallSite, env: ReachEnv) -> ReachEnv
         return ReachEnv(s.type_owner, args, true)
     if s.root is Some(_) || s.lambda then return env
     if s.type_params.len() == 0 then return ReachEnv(s.type_owner, buf(), true)
-    site.receiver match
+    site.receiver() match
         Some(t) -> receiver_env(c, site.function, in_env(c, t, env))
         None -> no_reach_env()
 
@@ -23645,9 +23897,9 @@ private add_named(c: *Checker, u: *Uses, table: Buf[Option[usize]], name: string
  * its operators may reach among its functions. */
 private direct_uses(c: *Checker) -> Buf[Option[Uses]]
     var direct: Buf[Option[Uses]] = buf()
-    for b in c.bodies
-        direct.push(b match
-            Some(body) -> Some(with_implementations(c, uses_of(body)))
+    for id in 0..<c.bodies.len()
+        direct.push(c.bodies[id] match
+            Some(body) -> Some(with_implementations(c, function_uses(body, c.contracts.get(id))))
             None -> None)
     direct
 

@@ -1,0 +1,38 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+// Which code a thread's body reaches that is held to what threads may share: library code only where
+// the program may run it, and printing only as far as the types of what is printed.
+
+private const ReachRules: string = "trait Rule\n  apply(n: int) -> int\n\nobject Twice: Rule\n  override apply(n: int) -> int = n * 2\n\nval rules: Map[string, Rule] = Map((\"twice\", Twice))\n\ndata Box(n: int)\n\nimpl Display for Box\n  display(out: Writer, spec: FormatSpec) =\n    out.write(s\"${rules(\"twice\").apply(n)}\")\n\n"
+
+/** The diagnostics of a program, or "" when it compiles, each headline and note on one line. */
+private reach_errors(text: string) -> string = lower_source(repository_toolchain(), source_of("probe.avin", text)) match
+    Ok(_) -> ""
+    Err(d) -> unwrapped(d)
+
+@test("importing a library module whose unused functions start threads refuses no program")
+reach_unused_imports()
+    for name in ["io", "fs", "cli", "process", "signal", "actors", "threads", "net", "testing"]
+        val said = reach_errors(s"import avin.$name\n\n" + ReachRules + "main() = println(Box(4))\n")
+        assert(said == "", s"avin.$name: $said")
+
+@test("with such an import, a thread that shows the value is refused, and one that shows another is not")
+reach_imports_and_threads()
+    for name in ["io", "fs", "cli", "process", "signal"]
+        val head = s"import avin.$name\nimport avin.threads.spawn\n\n" + ReachRules
+        val refused = reach_errors(head + "main() = spawn(() -> println(Box(4))).join()\n")
+        assert(refused.contains("the lambda passed to `spawn` may run on another thread, which shares the program's module-level state, but through `println` → `writeValues` → `Box.display` it reaches `rules`"), s"avin.$name: $refused")
+        val said = reach_errors(head + "main() = spawn(() -> println(4, \"boxes\")).join()\n")
+        assert(said == "", s"avin.$name: $said")
+
+@test("a refusal in the library's code says where the program leads there")
+reach_library_place()
+    val head = "import avin.actors.spawn\n\nvar total = 0\n\nclass Counted(val n: int)\n\nimpl Eq for Counted\n  equals(other: Counted) -> bool = n == other.n and total > 0\n\nactor Quiet receives int\n  receive\n    n -> ()\n\n"
+    val said = reach_errors(head + "main()\n  val q = spawn(Quiet())\n  q.tell(1)\n")
+    assert(said.contains("actors.avin:"), said)
+    assert(said.contains("`Counted.equals` it reaches `total`"), said)
+    assert(said.contains("= note: the program leads here from probe.avin, line "), said)
