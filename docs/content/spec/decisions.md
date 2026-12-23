@@ -20223,6 +20223,33 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `ActorRef(Counter#3)`, where the bare type name was shown; `Display` stays the text. A regex shows
   its pattern alone, not its group names, step limit or being unanchored. ALTERNATIVES: `Debug` the
   same as `Display` (a regex in a `Vector` would look like a string without quotes).
+- Proposed 2026-12-22 (branch `union-advice`): **a type argument is decided only as what each type
+  given to it from inside an argument is seen as with no conversion**
+  ([generics](/spec/generics/)). An argument that is itself the type argument's value converts; an
+  element, a tuple's part or a function's result does not, as variance already says. Before, `one(x,
+  words)` with `x: int | string` and `words: Vector[string]`, `u ++ words` with `u: Vector[int |
+  string]`, and `made(any, f)` with `any: Any` and `f: () -> int` were taken and read the wrong
+  layout as they ran. ALTERNATIVES: rebuilding the argument where it is passed (a hidden copy of a
+  collection, and a function value replaced by another); a lambda or a tuple written there checked
+  against an `Any` already decided (it would no longer widen the type argument with the others, as
+  `[1]` beside a `Vector[Any]` does not).
+- Proposed 2026-12-22 (branch `union-advice`): **the error for two arguments that give a type
+  argument types with nothing in common advises only what makes the call check**. A union of
+  references: written as the type argument where one argument is its value (all of the call's type
+  arguments, where it has several), otherwise by declaring the type the call yields, or, for an
+  overloaded method, a receiver holding the union. A union with a scalar member: the receiver and the
+  argument rebuilt, spelled for a `Result`, an `Option`, an `Either`, a map and a collection, and in
+  words for any other type. Nothing is advised where an invariant position, a written type argument or
+  the type expected of the call decided the type argument. ALTERNATIVES: making the expected type
+  decide it for a scalar union too (no `Result[int, string]` is a `Result[int, bool | string]`
+  without being rebuilt); one general sentence for every case (it leaves the reader to find the form
+  that checks).
+- Proposed 2026-12-22 (branch `union-advice`): **a named function with a union parameter decides a
+  type argument still open there, by its own type**: `keep(5, describe)` for
+  `keep[T](a: T, f: (T) -> string) -> string` and `describe(x: int | string)` takes `T` as
+  `int | string`. Where the parameter is known it is still made a function of the member, as before.
+  ALTERNATIVES: the literal deciding first, so that `T` is `int` (every other argument is asked
+  before a literal is).
 
 ## Open
 
