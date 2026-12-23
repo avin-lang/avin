@@ -19588,7 +19588,9 @@ private yields_a_part(e: &Expr) -> bool =
 // at, so it is an error; `_ = e` drops one on purpose. A form that yields one of its parts (a block,
 // `if`, `match`, a loop) is not judged itself: each of its parts is, where it is discarded. A
 // deferred statement may drop one: it runs while its block is being left, where no `?` or `return`
-// could pass a failure on, so `defer f.close()` stays as it is written.
+// could pass a failure on, so `defer f.close()` stays as it is written. A value of a contextual
+// function type is a block that was made and never run, `rule` for `rule()` in a builder's block or a
+// call answering a block where one is expected, so it is held to the same rule.
 private report_discarded(c: *Checker, e: &Expr, t: &TExpr)
     if c.body.defer_floor is Some(_) || c.body.quiet_discards > 0 then return
     val ty = zonk(c, t.ty)
@@ -19603,6 +19605,10 @@ private report_discarded(c: *Checker, e: &Expr, t: &TExpr)
                         Some(name) -> name
                         None -> return
                     s"a `Thread` whose body answers a `$answer` is discarded here; `join` it, and handle what it answers"
+                Function(ps, _, _) ->
+                    if contextual_count(ps) == 0 then return
+                    val how = if contextual_count(ps) == ps.len() then "call it with `()`" else "call it with its arguments"
+                    s"a `${type_name(ty)}` is discarded here, and never runs; $how"
                 _ -> return
     c.note(unit_of(c), e.span, s"$hint, or write `_ = …` to drop it on purpose")
 
@@ -28755,9 +28761,10 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     // a candidate takes the call so, then to the types that take its kind of literal and no wider kind,
     // then to every type that takes it. `BigDecimal(2)` keeps `apply(n: long)`, `BigDecimal(4.50)`
     // reaches `apply(n: BigDecimal)` and reads the literal exactly, and an integer literal too large
-    // for a `long` reaches `apply(n: BigInt)` before `apply(n: BigDecimal)`.
+    // for a `long` reaches `apply(n: BigInt)` before `apply(n: BigDecimal)`. Last, it is the body of a
+    // block, where a candidate expects a function whose parameters are all contextual.
     var reach = 0
-    while reach < 2 && !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
+    while reach < 3 && !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
         reach += 1
     // A candidate with a repeated parameter is chosen only where no candidate without one fits.
     var fixed_fits = false
@@ -28927,6 +28934,14 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                 if hint == ""
                     if typed[j] is Some(x)
                         if argument_type(c, bound_signatures[k], views[k], bindings[k], args, j) is Some(p) then hint = tupled_hint(c, argument_value(args[j]), strict(p), x.ty)
+        // A lambda that writes a contextual parameter as a positional one.
+        for j in 0..<args.len()
+            if argument_value(args[j]).kind is Lambda(params, _)
+                for k in 0..<bound.len()
+                    if hint == ""
+                        if argument_type(c, bound_signatures[k], views[k], bindings[k], args, j) is Some(p)
+                            if *zonk(c, strict(p)) is Function(ps, _, _)
+                                if ps.len() == params.len() && misses_using(ps, params) then hint = "; a lambda writes a contextual parameter after `using`, as in `using x ->`, or leaves it out"
         // A lambda no candidate takes for the parameter types it writes is named by them.
         for j in 0..<args.len()
             if typed[j] is None && hint == ""
@@ -29208,9 +29223,15 @@ private follower_expected(c: *Checker, value: &Expr, p: &Type, open: *Buf[usize]
 // candidate takes the call so, it also becomes a type that takes it, as it does where that one type is
 // expected: an integer literal a type that takes integers but not decimals (`BigInt`), a decimal
 // literal a type that takes decimals (`BigDecimal`), and either an open type argument whatever its
-// bounds. At `reach` 2 an integer literal becomes a type that takes decimals too.
+// bounds. At `reach` 2 an integer literal becomes a type that takes decimals too. At `reach` 3 it is the
+// body of a block: a function type whose parameters are all contextual takes it where its result does.
 private number_literal_fits(c: *Checker, s: Signature, type_args: Buf[&Type], open: *Buf[usize], value: &Expr, p: &Type, reach: int) -> bool
     if *p is ErrorType then return true
+    if reach > 2
+        if *p is Function(ps, r, _)
+            if ps.len() == 0 || contextual_count(ps) != ps.len() then return false
+            val result = zonk(c, r)
+            return *result is Unit || number_literal_fits(c, s, type_args, open, value, result, 2)
     val integer = is_literal(value)
     val own: &Type = if integer then literal_own_type(value) else Real
     if *p is Var(v)
@@ -29284,8 +29305,10 @@ private apart_offered(c: *Checker, t: &Type, views: Buf[Buf[&Type]], signatures:
             None -> ()
     false
 
-/** Whether candidate `s` has a lambda among `args` take a tuple apart: a lambda whose parameters are
- * not as many as those of the function it is given as. */
+/** Whether candidate `s` takes a lambda among `args` otherwise than as it is written: a lambda whose
+ * parameters are not as many as those of the function it is given as, which takes a tuple apart or
+ * leaves a `using` section out, or one that writes `using` before a parameter the function takes by
+ * position. */
 private untuples_lambda(c: *Checker, s: Signature, params: Buf[&Type], binding: Binding, args: Buf[Argument]) -> bool
     for j in 0..<args.len()
         val value = argument_value(args[j])
@@ -29295,6 +29318,8 @@ private untuples_lambda(c: *Checker, s: Signature, params: Buf[&Type], binding: 
                     val p = zonk(c, strict(t))
                     if *p is Function(ps, _, _)
                         if ps.len() != written.len() then return true
+                        for i in 0..<ps.len()
+                            if written[i].contextual && !(*ps[i] is Contextual(_)) then return true
                 None -> ()
     false
 
@@ -29334,7 +29359,7 @@ private result_open_params(c: *Checker, signatures: Buf[Signature], views: Buf[B
         // A lambda taking a tuple apart sees the same elements from every candidate giving it that
         // tuple, so its body decides the result alike.
         val apart = ps.len() == 1 && written >= 2 && tuple_elements(zonk(c, ps[0])).len() == written
-        if ps.len() != written && !apart then return None
+        if ps.len() != written && !apart && !leaves_section_out(ps, written) then return None
         val sig = signatures[k]
         for i in sig.known.len()..<sig.type_params.len()
             if any_names_param(ps, sig.owner, i) then return None
@@ -29493,13 +29518,25 @@ private open_argument_fits(value: &Expr, p: &Type) -> bool
     if is_literal(value) then return literal_fits(value, p)
     value.kind match
         Lambda(params, _) -> *p match
-            Function(ps, _, _) -> ps.len() == params.len() || (contextual_count(ps) > 0 && ps.len() - contextual_count(ps) == params.len()) || ps.len() == 1 && params.len() >= 2 && tuple_elements(ps[0]).len() == params.len()
+            Function(ps, _, _) -> (ps.len() == params.len() && !misses_using(ps, params)) || leaves_section_out(ps, params.len()) || ps.len() == 1 && params.len() >= 2 && tuple_elements(ps[0]).len() == params.len()
             _ -> false
         MatchFunction(_) -> *p match
             Function(ps, _, _) -> ps.len() == 1
             Class(_, name, _) -> name == "PartialFunction"
             _ -> false
         _ -> true
+
+/** Whether a lambda of `written` parameters given as a function of the parameters `ps` leaves out its
+ * `using` section, whose parameters are then givens of its body. */
+private leaves_section_out(ps: Buf[&Type], written: usize) -> bool =
+    contextual_count(ps) > 0 && ps.len() - contextual_count(ps) == written
+
+/** Whether a lambda of the parameters `written` stands for a contextual one of `ps`, as many, by a
+ * parameter it does not write after `using`. */
+private misses_using(ps: Buf[&Type], written: Buf[LambdaParam]) -> bool
+    for i in 0..<ps.len()
+        if *ps[i] is Contextual(_) && !written[i].contextual then return true
+    false
 
 /** The parameters of a lambda that writes a type for at least one of them, as it writes them:
  * `(a: long, b)`. None for any other expression. */
@@ -29511,6 +29548,7 @@ private written_parameters(value: &Expr) -> Option[string]
     var out = "("
     for i in 0..<params.len()
         if i > 0 then out = out + ", "
+        if params[i].contextual && (i == 0 || !params[i - 1].contextual) then out = out + "using "
         val name = if params[i].name.starts_with("_$") then "_" else shown_param_name(params[i].name)
         params[i].declared match
             Some(d) ->
@@ -29531,7 +29569,9 @@ private written_parameters_fit(c: *Checker, value: &Expr, p: &Type, open: *Buf[u
         _ -> return true
     var wanted: Buf[&Type] = buf()
     if *p is Function(ps, _, _)
-        if ps.len() == params.len() then wanted = ps
+        if ps.len() == params.len() || leaves_section_out(ps, params.len())
+            for i in 0..<params.len()
+                wanted.push(uncontextual(ps[i]))
         elif ps.len() == 1 then wanted = tuple_elements(zonk(c, ps[0]))
     if wanted.len() != params.len() then return true
     for i in 0..<params.len()

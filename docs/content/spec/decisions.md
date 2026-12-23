@@ -10244,6 +10244,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the section as for a declared one; by-name and positional modes already work this way.
   Alternatives weighed: converting `(Tx) -> R` to `(using Tx) -> R` (a value would change mode by
   being passed).
+- Proposed (2026-12-22, branch `context-functions`): **a contextual function value thrown away is an
+  error**, where a dropped `Result` is one, and `_ = e` drops it on purpose. Why: a call where a block
+  is expected is the block's body, so `server(host, presets())` with a `presets` that answers a
+  `(using Server) -> unit` compiled and configured nothing, and so did `rule` for `rule()` in a
+  builder's block: with a `unit` result nothing else reports it. Alternatives weighed: passing on a
+  call that answers a function of the expected type (the call would have to be tried before it is known
+  to be a body, twice per level of nested blocks, and a call's meaning would turn on its type); every
+  function value (a method that answers one, called for its effect, would need `_ =`); leaving it.
+- Proposed (2026-12-22, branch `context-functions`): **a block among overloads.** An overload that takes
+  an argument as it is written is chosen before one that would make it a block's body, a number literal
+  included, which becomes a body only where no overload takes it as a value. A lambda's `using` chooses
+  the contextual parameter over the positional one, and its absence the positional. Why: adding a
+  builder overload then changes no call already written, and the mode a lambda writes is the only thing
+  that tells the two parameters apart. Alternatives weighed: reporting each as ambiguous (the lambda
+  has said which it means).
 - Settled on the user's delegation 2026-11-19 (proposed 2026-11-13 on branch `given-design`; to be
   built at step 5 of the plan): **a given does not cross `spawn` by itself**; a
   closure that uses one captures it and is checked as any capture (sendability, no `var`). Why: a

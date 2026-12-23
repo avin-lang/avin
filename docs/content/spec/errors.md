@@ -156,6 +156,10 @@ goes with it: `spawn(() -> fs.writeText("out.txt", text))` as a statement is an 
 and handle what it answers, or write `_ = spawn(…)`. A thread that answers anything else is started
 and left freely, one answering an `Option` among them, as an `Option` itself is dropped freely.
 
+**A value of a [contextual function type](/spec/contextual-parameters/#contextual-function-types) is
+held to it too**, since it is a block that was made and never ran: `rule` as a statement is an error
+where `rule()` was meant.
+
 A failure is handled with `?`, a `match`, or one of `Result`'s methods (`getOrElse`, `isOk`, …).
 **`_ = e` drops a value on purpose**: it evaluates `e` and keeps nothing, which says to a reader that
 the failure was considered and does not matter, as with a socket closed after its answer was read:

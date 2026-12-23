@@ -1,0 +1,122 @@
+// expect: exit 0
+// A small configuration builder of nested sections of different types: `server`, `listener` and
+// `route` each take a block with its own section as a given, and return the finished, immutable
+// value. A setting belongs to a section by its `using` type, so one of an outer section may be
+// written in an inner block and reaches the outer one, while `label`, which takes any `Labelled`
+// section, reaches the nearest. Presets are values of the function types, applied in a block, joined
+// into one, and picked from a map; `check` returns the first problem out of a block with `?`.
+
+trait Labelled
+  label(name: string)
+
+data Route(path: string, target: string, timeout: int, name: string)
+
+data Listener(port: int, secure: bool, name: string)
+
+data Server(
+    host: string,
+    workers: int,
+    name: string,
+    listeners: Vector[Listener],
+    routes: Vector[Route],
+)
+
+class RouteSection(val path: string): Labelled
+  var target = ""
+  var timeout = 30
+  var name = path
+  override label(name: string) = self.name = name
+
+class ListenerSection(val port: int): Labelled
+  var secure = false
+  var name = s"port $port"
+  override label(name: string) = self.name = name
+
+class ServerSection(val host: string): Labelled
+  var workers = 1
+  var name = host
+  var listeners: Vector[Listener] = Vector()
+  var routes: Vector[Route] = Vector()
+  override label(name: string) = self.name = name
+
+type Preset = (using ServerSection) -> unit
+
+server(host: string, body: (using ServerSection) -> unit) -> Server
+  given section = ServerSection(host)
+  body()
+  Server(host, section.workers, section.name, section.listeners, section.routes)
+
+workers(count: int, using section: ServerSection) = section.workers = count
+
+listener(port: int, body: (using ListenerSection) -> unit = (), using section: ServerSection)
+  given made = ListenerSection(port)
+  body()
+  section.listeners = section.listeners :+ Listener(port, made.secure, made.name)
+
+secure(using section: ListenerSection) = section.secure = true
+
+route(path: string, body: (using RouteSection) -> unit, using section: ServerSection)
+  given made = RouteSection(path)
+  body()
+  section.routes = section.routes :+ Route(path, made.target, made.timeout, made.name)
+
+to(target: string, using section: RouteSection) = section.target = target
+
+timeout(seconds: int, using section: RouteSection) = section.timeout = seconds
+
+label(name: string, using section: Labelled) = section.label(name)
+
+joined(presets: Vector[Preset]) -> Preset = using section -> for p in presets do p()
+
+checked(host: string, body: (using ServerSection) -> Result[unit, string]) -> Result[Server, string]
+  given section = ServerSection(host)
+  body()?
+  Ok(Server(host, section.workers, section.name, section.listeners, section.routes))
+
+positive(count: int) -> Result[int, string] =
+  if count > 0 then Ok(count) else Err(s"$count is not positive")
+
+show(s: Server)
+  println(s"${s.name} at ${s.host}, ${s.workers} workers")
+  for l in s.listeners
+    println(s"  listen ${l.port}${if l.secure then " secure" else ""} (${l.name})")
+  for r in s.routes do println(s"  ${r.path} -> ${r.target} in ${r.timeout}s (${r.name})")
+
+main()
+  val site = server("example.org")
+    workers(4)
+    label("site")
+    listener(80)
+    listener(443)
+      secure()
+      label("public")
+    route("/api")
+      to("backend:9000")
+      timeout(5)
+      label("api")
+      workers(8)
+    for name in Vector("css", "img")
+      route(s"/$name")
+        to(s"files/$name")
+  show(site)
+  val web: Preset =
+    listener(80)
+    listener(443, secure())
+  val busy: Preset = workers(64)
+  val presets = {"web": web, "busy": busy}
+  val both = joined([web, busy])
+  show(server("a.example", both))
+  val picked = server("b.example")
+    for name in Vector("busy", "none")
+      presets.get(name) match
+        Some(preset) -> preset()
+        None -> label(s"no preset $name")
+  show(picked)
+  for count in Vector(3, 0)
+    val made = checked("c.example")
+      workers(positive(count)?)
+      label("checked")
+      Ok(())
+    made match
+      Ok(s) -> show(s)
+      Err(problem) -> println(problem)
