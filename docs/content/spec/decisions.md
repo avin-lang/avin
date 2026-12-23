@@ -20763,6 +20763,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   nobody wrote an override. The subclass's own `override` in its body, and an impl of the default's
   trait or of one requiring it, replace the default as before. ALTERNATIVE: requiring `override` on
   the impl's method, which an impl never writes.
+- Settled on the user's delegation 2026-12-23 (built on branch `spawn-generic-reach`): **a generic
+  function that starts a thread is held to the
+  rule on module-level state at the types the program calls it at, and at every type its bounds allow
+  where nothing calls it** ([threads](/spec/threads/)). The calls are followed from the program's own
+  functions that have no type parameters, its module-level values and tests, through every function
+  they reach; the error's note names the call and the type arguments. A function that only an uncalled
+  one calls is held to the types of that call. WHY: every function of the program's files is checked,
+  called or not, and what an uncalled one may be called at is what its bounds say, so a library's own
+  package hears of the fault before its users do. The cost is that such a function may be refused
+  until its first harmless call. ALTERNATIVES: checking an uncalled one only for what it reaches
+  whatever its types are (nothing said of a type of the same package that breaks it); checking every
+  one at its bounds, called or not (a type of the program that is never used with it refuses it).
 
 ## Open
 

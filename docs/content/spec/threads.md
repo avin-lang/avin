@@ -436,13 +436,22 @@ the types it is called at. So `Map[int, string]` in a body never reaches a progr
 `[Money(1), Money(2)].sum` reaches `Money`'s `+`. What a body prints reaches the `Display` of the
 types it prints: `println("n is", n)` of an `int` reaches no type's of the program, while one of an
 `Any` may reach every type's. Every function of the program's own files is held to this, called or
-not; a library's code is held to it only where the program may run it, so an import alone refuses
-nothing, and an error in a library's code says which place of the program leads there. A module-level `val` of an
-`Atomic`, a `Mutex`, a `Channel` or immutable data is the way to share state between threads; a
-`lazy val` of a sendable type is initialized once whichever threads read it. A local `lazy val` a
-body captures brings its initializer along, so what that initializer captures and reaches is held to
-these rules too. The error names the
-module-level item and the functions it is reached through:
+not. One with type parameters that starts a thread is held to it at each type the program calls it
+at, directly or through other functions, and the error says which call leads there:
+
+```avin
+fold[M: Monoid & Sendable](xs: Vector[M]) -> M = spawn(() -> xs.combineAll).join()
+```
+
+`fold([Sum(1), Sum(2)])` is legal though another type's `combine` changes a module-level `var`, and
+`fold` called at that type, or at a type holding it, is an error. Where nothing in the program calls
+such a function, it is held to the rule at every type its bounds allow. A library's code is held to
+it only where the program may run it, so an import alone refuses nothing, and an error in a library's
+code says which place of the program leads there. A module-level `val` of an `Atomic`, a `Mutex`, a
+`Channel` or immutable data is the way to share state between threads; a `lazy val` of a
+sendable type is initialized once whichever threads read it. A local `lazy val` a body captures
+brings its initializer along, so what that initializer captures and reaches is held to these rules
+too. The error names the module-level item and the functions it is reached through:
 
 ```text
 var hits = 0
