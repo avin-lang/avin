@@ -308,11 +308,12 @@ and sets that is given one (`++=`, `--=`, `addAll`, `appendAll`, `prependAll`, `
 indirectly: by a view of it, a `withFilter`, a `zip`, or an `Iterable` of the program's own.
 
 ```avin run
-val b = Buffer(1, 2, 3)
-b ++= b.view().map(x -> x * 10)
-println(b)
-b.filterInPlace(x -> x * 10 <= b.last)
-println(b)
+main()
+  val b = Buffer(1, 2, 3)
+  b ++= b.view().map(x -> x * 10)
+  println(b)
+  b.filterInPlace(x -> x * 10 <= b.last)
+  println(b)
 ```
 
 ```output
