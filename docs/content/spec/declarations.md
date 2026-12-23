@@ -947,9 +947,11 @@ val f = () -> c.head
   `iterator()`, `toBuffer()`, `charIterator()`); what reaches a resource outside the program (a
   file, a socket, a child process, a lock, a future, a signal); a constructor or factory
   (`Vector.empty[int]()`, `newBuilder()`); a name that also has an overload with parameters
-  (`stripMargin()` beside `stripMargin('#')`); and the methods of the traits every type implements
-  and derives produce, `toString()`, `hash()`, `zero()`, `one()`, `negate()` and `shape()`. Reading
-  in another base has a name of its own, so the conversions keep theirs bare: `s.parseInt(16)`.
+  (`stripMargin()` beside `stripMargin('#')`). Reading in another base has a name of its own, so the
+  conversions keep theirs bare: `s.parseInt(16)`. The members of the traits every type implements and
+  derives produce follow the same rule and have no parameter list: `x.toString`, `x.hash`, `x.negate`,
+  `T.zero`, `T.one`, `T.shape` and `T.whenMissing`. An impl declares them so, `toString -> string`, and
+  one written `toString() -> string` is an error naming that.
 - **With `def`, the result type may be left to inference**: `def perimeter = 2.0 * (w + h)`. Without
   `def`, a name followed by `=` is an assignment.
 - It is not a field: `c.head = 3` is an error, and a class cannot declare a field and a method of
