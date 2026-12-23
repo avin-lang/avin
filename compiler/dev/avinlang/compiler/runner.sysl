@@ -3,7 +3,7 @@ module dev.avinlang.compiler
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.env.current_exe
-import sysl.fs.{canonicalize, exists, hard_link, is_dir, make_dir_all, metadata, pending_name, publish_file, read_text, remove_file, write_text_atomic}
+import sysl.fs.{File, canonicalize, exists, hard_link, is_dir, make_dir_all, metadata, pending_name, publish_file, read_text, remove_file, write_text_atomic}
 import sysl.path.{file_name, parent, stem}
 import sysl.process.{Exited, Signalled, Status, Stdio, TimedOut, Var}
 import sysl.text.{StrBuilder, from_utf8_unchecked, parse_int, str_builder}
@@ -34,11 +34,17 @@ struct Built
      * filesystem gives no second names or locks. */
     program: string
     slot: Option[Slot]
+    /** What holds the program's directory in the cache against a sweep (`hold_entry`). */
+    entry: Option[File]
 
-    /** Gives up the name `program`, once nothing more is to be started by it. */
+    /** Gives up the name `program` and the program's directory, once nothing more is to be started. */
     release(*self)
         if self.slot is Some(held) then held.release()
         self.slot = None
+        if self.entry is Some(f)
+            var held = f
+            _ = held.close()
+        self.entry = None
 
 /** Where the executables built for the program at `program` (its root directory, or its one file)
  * are kept, with its instance cache: under `builds` (a toolchain's `builds`), a directory of the
@@ -82,7 +88,10 @@ private path_key(full: string, target: string) -> string
  * build that compiles tells `warn` the warnings of the program's own files, before it links. */
 cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], resources: Buf[PackageResources] = buf(), warn: string -> unit = _ -> ()) -> Result[Built, string]
     val cache = build_cache_for(tc.builds, program, tc.target)
-    // Touched before anything in it is read, so a sweep of the cache sees it in use (`cache.sysl`).
+    // Held and touched before anything in it is read, so a sweep of the cache leaves it (`cache.sysl`).
+    // One that is not there yet is made, and held, once the program has compiled. A directory beside
+    // the program, on a machine with no cache, is never swept.
+    var held: Option[File] = if tc.builds == "" then None else hold_entry(cache, program, false)
     _ = touch_entry(cache)
     val kind = if testing then "-tests" else ""
     // A program named `.` is named by the directory it is.
@@ -99,6 +108,7 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
             if read_record(text, key + executable_stamp(found.program)) is Some(tests)
                 _ = phase_done("cached", phase_start(), "built=0")
                 found.tests = tests
+                found.entry = held
                 return Ok(found)
         found.release()
     // A compiler the build was handed to has the compilation already (`link_handoff.sysl`).
@@ -109,6 +119,7 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     if compiled.diagnostics != "" then return Err(compiled.diagnostics)
     if compiled.warnings != "" then warn(compiled.warnings)
     make_dir_all(cache).map_err(e -> s"avin: $cache: ${e.to_string()}")?
+    if tc.builds != "" && held is None then held = hold_entry(cache, program, true)
     hand_off_link(compiled, key)
     // Linked under a name of this build's own, so its stamp is this executable's and no other's.
     val linked = pending_name(binary)
@@ -118,6 +129,7 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     var made = run_as_own(linked, binary)
     made.tests = compiled.tests
     made.built = true
+    made.entry = held
     publish_file(linked, binary).map_err(e -> s"avin: $binary: ${e.to_string()}")?
     write_text_atomic(record, write_record(key + stamp, compiled.tests)).map_err(e -> s"avin: $record: ${e.to_string()}")?
     Ok(made)
@@ -128,7 +140,7 @@ const RunningSuffix: string = ".running-"
 // The executable now at `file`, which the cache keeps or is about to keep as `binary`, given a name of
 // this process's own to be started by. It keeps the executable's own name, in a slot beside it.
 private run_as_own(file: string, binary: string) -> Built
-    val shared = Built(binary, buf(), false, binary, None)
+    val shared = Built(binary, buf(), false, binary, None, None)
     val slot = take_slot(binary + RunningSuffix) match
         Some(s) -> s
         None -> return shared
@@ -138,7 +150,7 @@ private run_as_own(file: string, binary: string) -> Built
     if hard_link(file, program).is_err()
         slot.release()
         return shared
-    Built(binary, buf(), false, program, Some(slot))
+    Built(binary, buf(), false, program, Some(slot), None)
 
 // What tells the executable at `file` from another build's: its size and the time it was written, which
 // renaming it keeps. Empty for no file.

@@ -84,8 +84,11 @@ edit makes again only what the edit can change ([incremental builds](/compiler/#
 every program's; either is always safe.
 
 The cache looks after its own size: builds keep it within 5G, removing what was used longest ago
-first, and clear away what interrupted builds and older versions of Avin left. `AVIN_CACHE_LIMIT`
-sets another limit (`20G`, `500M`, or `off` for none). `avin cache info` shows what it holds, `avin
+first, and clear away what interrupted builds, older versions of Avin and programs that are no longer
+there left. It may hold up to twice that while all of it was used within the hour, and less when the
+disk is short of space. `AVIN_CACHE_LIMIT`
+sets another limit (`20G`, `500M`, or `off` for none). `avin cache info` shows what it holds, the
+largest programs first, `avin
 cache trim` trims it now, and `avin cache clean` empties it (`--older-than 7d` for only what has not
 been used for a week, `--packages` for the fetched packages too).
 

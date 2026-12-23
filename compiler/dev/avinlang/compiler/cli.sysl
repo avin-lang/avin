@@ -2,7 +2,7 @@ module dev.avinlang.compiler
 
 import sysl.buf.{Buf, buf}
 import sysl.env.get
-import sysl.fs.{canonicalize, entries, exists, is_dir, make_dir_all, read_text, remove_dir_all, remove_file, write_text_atomic}
+import sysl.fs.{File, canonicalize, entries, exists, is_dir, make_dir_all, read_text, remove_dir_all, remove_file, write_text_atomic}
 import sysl.path.{parent, stem}
 import sysl.process.Stdio
 import sysl.slices.sort_by
@@ -72,7 +72,7 @@ run_command(here: string, args: []const string, tc: Option[Toolchain], say: stri
             Some(t) -> cache_layout_at(t.cache)
             None -> cache_layout()
         return cache_limit() match
-            Ok(limit) -> cache_command(args, layout, limit, sweep_now(), say, note)
+            Ok(limit) -> cache_command(args, layout, limit, sweep_now(), say, note, disk_shortage(layout.dir))
             Err(message) ->
                 note(message)
                 1
@@ -229,6 +229,11 @@ run_command(here: string, args: []const string, tc: Option[Toolchain], say: stri
         Err(message) ->
             note(message)
             return 1
+    // The program's own directory is held first, so neither this sweep nor another's takes it while
+    // the command lasts.
+    val entry = build_cache_for(toolchain.builds, program.root, toolchain.target)
+    var entry_held: Option[File] = None
+    if toolchain.builds != "" && command != "check" then entry_held = hold_entry(entry, program.root, false)
     if command != "check" || bindings then _ = sweep_if_due(cache_layout_at(toolchain.cache), limit, sweep_now())
     val level = optimization.unwrap_or("-O2")
     // The instance cache is on for every command that builds, kept beside the executables `run` and
@@ -291,6 +296,8 @@ run_command(here: string, args: []const string, tc: Option[Toolchain], say: stri
     val compiled = handed_compilation() match
         Some(handed) -> handed
         None -> compile_program(toolchain, files, testing, program.sysl, program.c, debug, program.resources)
+    // The first build of a program makes its directory, for the instances it kept.
+    if toolchain.builds != "" && command != "check" && entry_held is None then entry_held = hold_entry(entry, program.root, false)
     if compiled.diagnostics != ""
         note(compiled.diagnostics)
         return 1
