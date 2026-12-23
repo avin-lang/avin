@@ -2748,6 +2748,19 @@ their words are reserved.
   - Proposed (branch `sendable-reach`): **a contract's clauses count as its function's code**, for
     this rule and for the order module-level values are computed in: `require n > total` runs on the
     calling thread, and a value whose initializer calls the function needs `total` first.
+  - Proposed (branch `init-reach`): **the order of the module-level values follows the same calls as the
+    thread rule.** One graph of the program's calls answers both: a call through a method table, a bound
+    or an operator reaches the methods of types conforming to that method's own trait, and generic code
+    is followed at its type arguments. The order used to count every method of the name at the same
+    place of any type's table, so a class whose `add` reads `known` was refused with
+    `val known = "a b c".words.toSet`, whose builder has an `add` too. The graph now also reaches, for
+    both rules, an impl for a built-in type, a tuple or some instances of a type
+    (`impl Shown for Vector[int]`), the `equals` and `hash` of the fields of a value compared or hashed
+    field by field, and the `apply` of a value made of a type that is a function; without them a value
+    could be read before it was computed, and a thread could read a `var`. *Alternatives*: only asking
+    for the trait in the old rule (a `Map[int, …]` still waits for every type's `hash`, and two analyses
+    of one question may disagree); following a value that is a function to each call of its function
+    type (every `f(x)` in the library would reach every such `apply`).
 
 - Settled on the user's delegation 2026-11-05 (built on branch `lambda-untupling`): **A lambda takes a tuple apart by its parameters** ([tuples](/spec/types/#tuples); branch
   `lambda-untupling`). Where a function of one parameter whose type is an *n*-tuple (*n* ≥ 2) is

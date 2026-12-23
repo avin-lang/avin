@@ -1734,14 +1734,14 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     check_tests_files(&c)
     check_expansion(&c)
     check_tailrec(&c)
-    val direct = direct_uses(&c)
-    check_module_state_in_threads(&c)
-    check_lazy_cycles(&c, direct)
+    var reach = reach_graph(&c)
+    check_module_state_in_threads(&c, &reach)
+    check_lazy_cycles(&c, &reach)
     check_lazy_field_cycles(&c)
     check_local_lazy_cycles(&c)
     check_givens(&c)
     check_exposure(&c)
-    val init = initializer(&c, initialization_order(&c, direct), testing)
+    val init = initializer(&c, initialization_order(&c, &reach), testing)
     // A program without `main` is told so in its last file.
     var main_unit = given - 1
     var entry: Option[usize] = None
@@ -12032,12 +12032,10 @@ private push_all(out: *Buf[&TExpr], items: Buf[&TExpr])
 // to it too: it runs at once, but what it makes leaves isolated, as an `Isolated`'s objects do, and a
 // module-level value it stored one in would let code outside reach it. What is passed for an
 // `@isolated` parameter runs at once on the calling thread, and is not held to this.
-private check_module_state_in_threads(c: *Checker)
+private check_module_state_in_threads(c: *Checker, g: *ReachGraph)
     val k = c.core.trait_named("Sendable") match
         Some(k) -> k
         None -> return
-    var graph = reach_graph(c)
-    val g = &graph
     for id in 0..<c.symbols.len()
         if id >= c.bodies.len() then break
         val body = c.bodies[id] match
@@ -12285,15 +12283,20 @@ private struct AnyValues
     param: usize
     types: Buf[&Type]
 
-/** The instances of functions the thread-state check has met, each once, and what each reaches. */
+/** The instances of functions met while following the program's calls, each once, and what each
+ * reaches. The thread rule and the order of the module-level values follow the same calls. */
 private struct ReachGraph
     raw: Buf[Option[Uses]]
     nodes: Buf[ReachNode]
     index: Map[string, usize]
     next: Buf[Option[Buf[usize]]]
-    /** The traits each class and each data type conforms to. */
+    /** The traits each class and each data type conforms to, at some of its instances or at all. */
     class_traits: Buf[Buf[usize]]
     data_traits: Buf[Buf[usize]]
+    /** The traits each built-in type's table holds, by its first conformance, which keeps the table;
+     * and those each instance conformance places. */
+    builtin_traits: Buf[Buf[usize]]
+    instance_traits: Buf[Buf[usize]]
     /** The locals of a function that hold an element of its `Vector[Any]` parameter, by function. */
     elements: Map[usize, Buf[usize]] = map()
     /** What the program's own code leads to, worked out when it is first asked for. */
@@ -12329,7 +12332,73 @@ private reach_graph(c: *Checker) -> ReachGraph
     var data_traits_of: Buf[Buf[usize]] = buf()
     for d in 0..<c.data.len()
         data_traits_of.push(data_traits(c, d))
-    ReachGraph(raw, buf(), map(), buf(), class_traits, data_traits_of)
+    var builtin_traits: Buf[Buf[usize]] = buf()
+    for b in c.builtins
+        builtin_traits.push(if b.table.len() > 0 then trait_ids(c, b.ty) else buf())
+    var placed: Buf[Buf[usize]] = buf()
+    for n in 0..<c.instances.len()
+        val ids = instance_traits(c, n)
+        placed.push(ids)
+        *c.instances[n].ty match
+            Data(d, _, _) -> data_traits_of[d] = joined_ids(data_traits_of[d], ids)
+            Class(k, _, _) ->
+                for kk in 0..<c.classes.len()
+                    if !is_trait(c, kk) && descends(c, kk, k) then class_traits[kk] = joined_ids(class_traits[kk], ids)
+            _ -> ()
+    ReachGraph(raw, buf(), map(), buf(), class_traits, data_traits_of, builtin_traits, placed)
+
+/** The graph over the same program that leaves out the functions marked in `dropped` where the code
+ * only makes them; without `values`, the values it makes of types that are functions as well. */
+private narrowed_graph(g: *ReachGraph, dropped: Buf[bool], values: bool) -> ReachGraph
+    var raw: Buf[Option[Uses]] = buf()
+    for uses in g.raw
+        raw.push(uses match
+            Some(u) ->
+                var kept = u
+                var sites: Buf[CallSite] = buf()
+                for site in u.sites
+                    if !(site.made && dropped[site.function]) then sites.push(site)
+                kept.sites = sites
+                if !values then kept.values = buf()
+                Some(kept)
+            None -> None)
+    ReachGraph(raw, buf(), map(), buf(), g.class_traits, g.data_traits, g.builtin_traits, g.instance_traits)
+
+private joined_ids(a: Buf[usize], b: Buf[usize]) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    for x in a
+        out.push(x)
+    for x in b
+        if !contains_id(out, x) then out.push(x)
+    out
+
+/** The module-level values the code of function `start` reaches, in the order they are first found.
+ * With `lazy`, the module-level `lazy val`s it reads instead, whose initializers, marked in `stops`,
+ * are not entered. */
+private values_reached(c: *Checker, g: *ReachGraph, start: usize, lazy: bool, stops: Buf[bool]) -> Buf[usize]
+    var seen: Buf[bool] = buf()
+    var pending: Buf[usize] = buf()
+    pending.push(reach_node(c, g, start, no_reach_env()))
+    var out: Buf[usize] = buf()
+    var found: Buf[bool] = buf()
+    for _ in c.globals
+        found.push(false)
+    var next = 0usize
+    while next < pending.len()
+        val n = pending[next]
+        next += 1
+        if g.raw[g.nodes[n].function] is Some(u)
+            for x in (if lazy then u.lazies else u.globals)
+                if !found[x]
+                    found[x] = true
+                    out.push(x)
+        for callee in node_successors(c, g, n)
+            while seen.len() < g.nodes.len()
+                seen.push(false)
+            if seen[callee] || (lazy && stops[g.nodes[callee].function]) then continue
+            seen[callee] = true
+            pending.push(callee)
+    out
 
 /** The traits every type a value of type `t` may have conforms to: a type parameter's bounds, or the
  * trait whose `Self` it is. Empty where nothing is known of it. */
@@ -12426,6 +12495,14 @@ private reach_successors(c: *Checker, g: *ReachGraph, root: usize, u: Uses, env:
         dispatch_targets(c, g, &out, u.dispatched[i], u.dispatched_slots[i], receiver)
     for i in 0..<u.operators.len()
         operator_targets(c, g, &out, u.operators[i], in_env(c, u.operator_types[i], env))
+    // A value of a type that is a function is one the code makes, as a lambda is.
+    for t in u.values
+        val made = in_env(c, t, env)
+        val call = *made match
+            Data(d, _, _) -> c.data[d].call
+            Class(k, _, _) -> c.classes[k].call
+            _ -> None
+        if call is Some(m) then add_node(&out, reach_node(c, g, m, receiver_env(c, m, made)))
     // A `lazy val` field's read runs the initializer its class made: where the object's class is not
     // known, every field of that name.
     for read in u.lazy_fields
@@ -12620,46 +12697,122 @@ private builtin_scalar(t: &Type) -> bool = *t match
     _ -> false
 
 // A call through a method table or a bound reaches the method in `slot` of the table of the receiver's
-// type: a data type's own table, or that of the class or of any class descending from it. Where the
-// receiver's type is not known (a trait, a type parameter, `Any`), it reaches the method of that name
-// in that slot of the table of any class, or of a class descending from the method's own, and of any
-// data type, among those that conform to the trait or to the type parameter's bounds.
+// type: a data type's own table, that of the class or of any class descending from it, or a built-in
+// type's, and that of an impl for some instances of the type. Where the receiver's type is not known (a
+// trait, a type parameter, `Any`), it reaches the method of that name in that slot of the table of any
+// type that conforms to the method's own trait, and to the receiver's trait or its bounds, or of any
+// class descending from the method's own. One slot may hold the methods of several traits, in types
+// conforming to only one of them, so the trait is always asked for.
 private dispatch_targets(c: *Checker, g: *ReachGraph, out: *Buf[usize], f: usize, slot: usize, receiver: Option[&Type])
     val name = c.symbols[f].decl.name
+    // The method's own trait, or the class whose subclasses may override it.
+    var declared: Option[usize] = None
+    var of: Buf[usize] = buf()
+    if c.symbols[f].owner_class is Some(o)
+        if is_trait(c, o) then of.push(o) else declared = Some(o)
     if receiver is Some(t)
-        if builtin_scalar(t) then return
+        if builtin_scalar(t)
+            for i in 0..<c.builtins.len()
+                if builtin_covers(c.builtins[i].ty, t) then builtin_target(c, g, out, i, slot, name, of)
+            return
         *t match
             Data(d, _, _) ->
-                if slot < c.data[d].table.len()
-                    if c.data[d].table[slot] is Some(m)
-                        if c.symbols[m].decl.name == name then add_node(out, reach_node(c, g, m, receiver_env(c, m, t)))
+                val own = slot_method(c, c.data[d].table, slot, name)
+                if own is Some(m) then add_node(out, reach_node(c, g, m, receiver_env(c, m, t)))
+                elif is_universal(c, f) then compared_targets(c, g, out, f, slot, t)
+                instance_targets(c, g, out, slot, name, of, Some(t))
                 return
+            Tuple(_) ->
+                if is_universal(c, f)
+                    compared_targets(c, g, out, f, slot, t)
+                    return
             Class(k, _, _) ->
                 if !is_trait(c, k)
                     for kk in 0..<c.classes.len()
                         if !descends(c, kk, k) then continue
-                        if slot < c.classes[kk].table.len()
-                            if c.classes[kk].table[slot] is Some(m)
-                                if c.symbols[m].decl.name == name then add_node(out, reach_node(c, g, m, receiver_env(c, m, t)))
+                        if slot_method(c, c.classes[kk].table, slot, name) is Some(m) then add_node(out, reach_node(c, g, m, receiver_env(c, m, t)))
+                    instance_targets(c, g, out, slot, name, of, Some(t))
                     return
             _ -> ()
-    var declared: Option[usize] = None
-    if c.symbols[f].owner_class is Some(o)
-        if !is_trait(c, o) then declared = Some(o)
-    val need = required_of(c, receiver)
-    for kk in 0..<c.classes.len()
-        if declared is Some(o)
+    if declared is Some(o)
+        for kk in 0..<c.classes.len()
             if !descends(c, kk, o) then continue
+            if slot_method(c, c.classes[kk].table, slot, name) is Some(m) then add_node(out, reach_node(c, g, m, no_reach_env()))
+        return
+    // Every type compares and hashes, one with no method for it by its fields' own, so a bound says
+    // nothing of the types whose methods run.
+    val need = if is_universal(c, f) then of else joined_ids(of, required_of(c, receiver))
+    for kk in 0..<c.classes.len()
         if !candidate_class(c, g, kk, need) then continue
-        if slot < c.classes[kk].table.len()
-            if c.classes[kk].table[slot] is Some(m)
-                if c.symbols[m].decl.name == name then add_node(out, reach_node(c, g, m, no_reach_env()))
-    if declared is Some(_) then return
+        if slot_method(c, c.classes[kk].table, slot, name) is Some(m) then add_node(out, reach_node(c, g, m, no_reach_env()))
     for d in 0..<c.data.len()
         if !meets_traits(g.data_traits[d], need) then continue
-        if slot < c.data[d].table.len()
-            if c.data[d].table[slot] is Some(m)
-                if c.symbols[m].decl.name == name then add_node(out, reach_node(c, g, m, no_reach_env()))
+        if slot_method(c, c.data[d].table, slot, name) is Some(m) then add_node(out, reach_node(c, g, m, no_reach_env()))
+    for i in 0..<c.builtins.len()
+        builtin_target(c, g, out, i, slot, name, of)
+    instance_targets(c, g, out, slot, name, of, None)
+
+/** The method named `name` in place `slot` of `table`. */
+private slot_method(c: *Checker, table: Buf[Option[usize]], slot: usize, name: string) -> Option[usize]
+    if slot >= table.len() then return None
+    val m = table[slot]?
+    if c.symbols[m].decl.name == name then Some(m) else None
+
+// Adds the method built-in type conformance `i` has at `slot`, where the type conforms to `of`.
+private builtin_target(c: *Checker, g: *ReachGraph, out: *Buf[usize], i: usize, slot: usize, name: string, of: Buf[usize])
+    if !meets_traits(g.builtin_traits[i], of) then return
+    if slot_method(c, c.builtins[i].table, slot, name) is Some(m) then add_node(out, reach_node(c, g, m, no_reach_env()))
+
+// Adds the methods at `slot` of the impls for some instances of a type that place `of`: those of the
+// type of `receiver`, or of every type where that is not known.
+private instance_targets(c: *Checker, g: *ReachGraph, out: *Buf[usize], slot: usize, name: string, of: Buf[usize], receiver: Option[&Type])
+    for n in 0..<c.instances.len()
+        val x = c.instances[n]
+        if receiver is Some(t)
+            val may = *t match
+                Data(_, _, _) -> same_head(x.ty, t)
+                Class(k, _, _) -> *x.ty match
+                    Class(j, _, _) -> descends(c, k, j) || descends(c, j, k)
+                    _ -> false
+                _ -> true
+            if !may then continue
+        if !meets_traits(g.instance_traits[n], of) then continue
+        if slot_method(c, x.table, slot, name) is Some(m) then add_node(out, reach_node(c, g, m, no_reach_env()))
+
+// `equals` or `hash`, the method `f`, on a value of type `t`, a tuple or a data type with none of its
+// own: its fields are compared or hashed each by its own type's method.
+private compared_targets(c: *Checker, g: *ReachGraph, out: *Buf[usize], f: usize, slot: usize, t: &Type)
+    var parts: Buf[&Type] = buf()
+    var seen: Map[string, bool] = map()
+    compared_parts(c, c.symbols[f].decl.name, slot, t, &seen, &parts)
+    for p in parts
+        dispatch_targets(c, g, out, f, slot, Some(p))
+
+/** How many types `compared_parts` takes apart before it says any type may be among them. */
+private const ComparedTypeLimit: usize = 200
+
+/** The types whose own `equals` or `hash` (`name`, at `slot`) decides that of a value of type `t`:
+ * `t` itself, or those of its fields where it is a tuple or a data type with no such method. */
+private compared_parts(c: *Checker, name: string, slot: usize, t: &Type, seen: *Map[string, bool], out: *Buf[&Type])
+    if builtin_scalar(t) then return
+    val key = type_key(t)
+    if seen.get(key) is Some(_) then return
+    if seen.len() >= ComparedTypeLimit
+        out.push(AnyType)
+        return
+    seen.put(key, true)
+    *t match
+        Tuple(items) ->
+            for x in items
+                compared_parts(c, name, slot, zonk(c, x), seen, out)
+        Data(d, _, args) ->
+            if slot_method(c, c.data[d].table, slot, name) is Some(_)
+                out.push(t)
+                return
+            for v in c.data[d].variants
+                for field in v.fields
+                    compared_parts(c, name, slot, substitute(zonk(c, field), data_owner(d), args), seen, out)
+        _ -> out.push(t)
 
 /** The traits a receiver of type `receiver` is known to conform to. */
 private required_of(c: *Checker, receiver: Option[&Type]) -> Buf[usize] = receiver match
@@ -12671,48 +12824,11 @@ private required_of(c: *Checker, receiver: Option[&Type]) -> Buf[usize] = receiv
 private candidate_class(c: *Checker, g: *ReachGraph, k: usize, need: Buf[usize]) -> bool
     is_trait(c, k) || meets_traits(g.class_traits[k], need)
 
-// An operator calls the core trait method `name` of its operand's type: nothing on a built-in scalar, a
-// data type's own method, or that of the class or of a class descending from it. Where the type is not
-// known (a trait, a type parameter, `Any`), it reaches the method of that name of every type that may
-// be the operand's: one conforming to the type parameter's bounds or to the trait. An equality on a
-// type with no `equals` of its own compares fields and elements by their own methods, so it reaches
-// every `equals`.
+// An operator calls the core trait method `name` of its operand's type through that type's table:
+// nothing on a built-in scalar, whose operators are the machine's own.
 private operator_targets(c: *Checker, g: *ReachGraph, out: *Buf[usize], name: string, t: &Type)
     if builtin_scalar(t) then return
-    var found = false
-    var known = false
-    *t match
-        Data(d, _, _) ->
-            known = true
-            found = named_targets(c, g, out, c.data[d].table, name, Some(t))
-        Class(k, _, _) ->
-            if !is_trait(c, k)
-                known = true
-                for kk in 0..<c.classes.len()
-                    if descends(c, kk, k)
-                        if named_targets(c, g, out, c.classes[kk].table, name, Some(t)) then found = true
-        _ -> ()
-    if known && (found || name != "equals") then return
-    // A type parameter's value conforms to its bounds, so only the types that do are candidates; an
-    // equality is not narrowed, since it compares fields and elements by their own methods.
-    val need: Buf[usize] = if name == "equals" then buf() else required_traits(c, t)
-    for kk in 0..<c.classes.len()
-        if candidate_class(c, g, kk, need) then named_targets(c, g, out, c.classes[kk].table, name, None)
-    for d in 0..<c.data.len()
-        if meets_traits(g.data_traits[d], need) then named_targets(c, g, out, c.data[d].table, name, None)
-
-/** Adds each method of `table` named `name`, answering whether there is one. */
-private named_targets(c: *Checker, g: *ReachGraph, out: *Buf[usize], table: Buf[Option[usize]], name: string, receiver: Option[&Type]) -> bool
-    var found = false
-    for entry in table
-        if entry is Some(m)
-            if c.symbols[m].decl.name == name
-                val env = receiver match
-                    Some(t) -> receiver_env(c, m, t)
-                    None -> no_reach_env()
-                add_node(out, reach_node(c, g, m, env))
-                found = true
-    found
+    if c.core.method_named(name) is Some(m) then dispatch_targets(c, g, out, m, trait_slot(c, m), Some(t))
 
 private forbidden_global(c: *Checker, u: Uses, k: usize) -> Option[usize]
     for g in u.globals
@@ -23846,97 +23962,19 @@ private struct InitOrder
 // directly, or in the functions it calls and the closures it makes, however deeply. Otherwise they
 // keep their declaration order. A value that needs itself is a cycle, reported with the values it
 // passes through.
-// A call through a method table reaches the method the call names or any override of it: the method
-// of that name in the same slot of the table of a class its receiver may have. A class's method is
-// overridden only in the classes descending from it; a trait's is implemented by any class or data
-// type. Every one counts as called.
-private with_implementations(c: *Checker, uses: Uses) -> Uses
-    var u = uses
-    for i in 0..<u.dispatched.len()
-        val name = c.symbols[u.dispatched[i]].decl.name
-        val slot = u.dispatched_slots[i]
-        var declared: Option[usize] = None
-        if c.symbols[u.dispatched[i]].owner_class is Some(o)
-            if !is_trait(c, o) then declared = Some(o)
-        for kk in 0..<c.classes.len()
-            val k = c.classes[kk]
-            if declared is Some(o)
-                if !descends(c, kk, o) then continue
-            if slot < k.table.len()
-                if k.table[slot] is Some(m)
-                    if c.symbols[m].decl.name == name then add_function(&u, m)
-        // A class's method is never in a data type's table.
-        if declared is Some(_) then continue
-        // A method table of a data type is called through a bound as well.
-        for d in c.data
-            if slot < d.table.len()
-                if d.table[slot] is Some(m)
-                    if c.symbols[m].decl.name == name then add_function(&u, m)
-    // An operator on a data type or a class calls the core trait method in the type's table. A data
-    // type's own operator is found in its table, and a class's in the table of that class or of a
-    // class descending from it, the classes its values may have. The rest, which may be a trait, a
-    // type parameter, `Any`, or an equality that compares fields and elements by their own methods,
-    // reaches every method of that name.
-    for i in 0..<u.operators.len()
-        val name = u.operators[i]
-        var own: Option[usize] = None
-        var class_of: Option[usize] = None
-        if name != "equals"
-            *zonk(c, u.operator_types[i]) match
-                Data(id, _, _) -> own = Some(id)
-                Class(id, _, _) -> if !is_trait(c, id) then class_of = Some(id)
-                _ -> ()
-        if own is Some(d)
-            add_named(c, &u, c.data[d].table, name)
-        elif class_of is Some(declared)
-            for kk in 0..<c.classes.len()
-                if descends(c, kk, declared) then add_named(c, &u, c.classes[kk].table, name)
-        else
-            for k in c.classes
-                add_named(c, &u, k.table, name)
-            for d in c.data
-                add_named(c, &u, d.table, name)
-    // A `lazy val` field's read runs its initializer the first time, on whichever thread reads it,
-    // so the code reaches what the initializer reaches. The initializer is the one the class that
-    // declares the field made; where the object's class is not known, every field of that name.
-    for read in u.lazy_fields
-        val declaring: Option[usize] = *zonk(c, read.object) match
-            Class(id, _, _) -> if read.index < c.classes[id].fields.len() then Some(c.classes[id].fields[read.index].owner) else None
-            _ -> None
-        for init in c.lazy_initializers
-            val same = declaring match
-                Some(owner) -> init.owner == owner && init.index == read.index
-                None -> c.classes[init.owner].fields[init.index].name == read.name
-            if same then add_function(&u, init.function)
-    u
-
-/** Records that the code may call each method of `table` named `name`. */
-private add_named(c: *Checker, u: *Uses, table: Buf[Option[usize]], name: string)
-    for entry in table
-        if entry is Some(m)
-            if c.symbols[m].decl.name == name then add_function(u, m)
-
-/** What each function's code uses directly, the implementations its calls through a method table and
- * its operators may reach among its functions. */
-private direct_uses(c: *Checker) -> Buf[Option[Uses]]
-    var direct: Buf[Option[Uses]] = buf()
-    for id in 0..<c.bodies.len()
-        direct.push(c.bodies[id] match
-            Some(body) -> Some(with_implementations(c, function_uses(body, c.contracts.get(id))))
-            None -> None)
-    direct
-
-private initialization_order(c: *Checker, direct: Buf[Option[Uses]]) -> Buf[usize]
+// What a value's initializer reaches is what `reach_successors` follows, as for the thread rule.
+private initialization_order(c: *Checker, reach: *ReachGraph) -> Buf[usize]
     // A `lazy val` field's initializer runs only when the field is read, and a read is a call of
     // it, so making it, as a constructor does, needs nothing.
     var read_only: Buf[bool] = buf()
-    for _ in direct
+    for _ in c.symbols
         read_only.push(false)
     for init in c.lazy_initializers
-        if init.function < read_only.len() then read_only[init.function] = true
+        read_only[init.function] = true
+    var graph = narrowed_graph(reach, read_only, true)
     var o = InitOrder(buf(), buf(), buf(), buf())
     for g in c.globals
-        o.needs.push(globals_reached(direct, read_only, g.init))
+        o.needs.push(values_reached(c, &graph, g.init, false, buf()))
         o.state.push(0)
     // A `lazy val` has no place in the order: nothing reads it as a module-level value, since its
     // reads call its initializer, so the values that initializer needs are needed by its readers.
@@ -23981,16 +24019,19 @@ private report_cycle(c: *Checker, o: *InitOrder, start: usize)
 // other lazy values it reads, would read it while it is being initialized: an error naming the
 // chain of lazy values. A function the code only makes is not followed, since it may run after the
 // initializer has returned; a read through one is checked when it runs.
-private check_lazy_cycles(c: *Checker, direct: Buf[Option[Uses]])
+private check_lazy_cycles(c: *Checker, reach: *ReachGraph)
     var stops: Buf[bool] = buf()
-    for _ in direct
+    var made: Buf[bool] = buf()
+    for _ in c.symbols
         stops.push(false)
+        made.push(true)
     for g in c.globals
-        if g.lazy && g.init < stops.len() then stops[g.init] = true
+        if g.lazy then stops[g.init] = true
+    var graph = narrowed_graph(reach, made, false)
     var o = InitOrder(buf(), buf(), buf(), buf())
     var members: Buf[LazyMember] = buf()
     for g in c.globals
-        o.needs.push(if g.lazy then lazies_reached(direct, stops, g.init) else buf())
+        o.needs.push(if g.lazy then values_reached(c, &graph, g.init, true, stops) else buf())
         o.state.push(0)
         members.push(LazyMember(g.unit, g.span, g.name))
     for g in 0..<c.globals.len()
@@ -24205,30 +24246,37 @@ private reach_call(c: *Checker, r: *LazyReach, f: usize, at: *SelfAt, g: usize, 
     reach_function(c, r, g, next)
 
 // A call through a method table reaches the method it names or an override of it: on the object, in
-// a class descending from the one declaring the field; on any other value, in any class.
+// a class descending from the one declaring the field; on any other value, in any class the value may
+// be of.
 private reach_dispatch(c: *Checker, r: *LazyReach, f: usize, at: *SelfAt, g: usize, slot: usize, args: Buf[&TExpr])
     reach_call(c, r, f, at, g, args)
-    val name = c.symbols[g].decl.name
+    reach_overrides(c, r, f, at, g, slot, args)
+
+private reach_overrides(c: *Checker, r: *LazyReach, f: usize, at: *SelfAt, g: usize, slot: usize, args: Buf[&TExpr])
     val on_self = args.len() > 0 && is_self(r, at, args[0])
     for kk in 0..<c.classes.len()
-        if !on_self || descends(c, kk, r.owner)
-            if slot < c.classes[kk].table.len()
-                if c.classes[kk].table[slot] is Some(m)
-                    if m != g && c.symbols[m].decl.name == name then reach_call(c, r, f, at, m, args)
+        if on_self && !descends(c, kk, r.owner) then continue
+        if slot_method(c, c.classes[kk].table, slot, c.symbols[g].decl.name) is Some(m)
+            if on_self || args.len() == 0 || may_receive(c, g, zonk(c, args[0].ty), kk) then reach_call(c, r, f, at, m, args)
 
-// An operator applied to the object calls the core trait method of that name in the table of its
-// class, which may be any class descending from the field's.
+/** Whether a call of method `g` on a value of type `t` may be made on an object of class `k`, or run
+ * what trait `k` gives its implementers. */
+private may_receive(c: *Checker, g: usize, t: &Type, k: usize) -> bool
+    if *t is Class(x, _, _)
+        if !is_trait(c, x) && !descends(c, k, x) then return false
+    if is_trait(c, k) then return true
+    val owner = c.symbols[g].owner_class match
+        Some(o) -> o
+        None -> return true
+    if is_trait(c, owner) then contains_id(conformed_traits(c, k), owner) else descends(c, k, owner)
+
+// An operator applied to the object, or to a value beside it, calls the core trait method of that name.
 private reach_operator(c: *Checker, r: *LazyReach, f: usize, at: *SelfAt, name: string, operands: Buf[&TExpr])
     var any = false
     for x in operands
         if is_self(r, at, x) then any = true
     if !any then return
-    val on_self = is_self(r, at, operands[0])
-    for kk in 0..<c.classes.len()
-        if !on_self || descends(c, kk, r.owner)
-            for entry in c.classes[kk].table
-                if entry is Some(m)
-                    if c.symbols[m].decl.name == name then reach_call(c, r, f, at, m, operands)
+    if c.core.method_named(name) is Some(m) then reach_overrides(c, r, f, at, m, trait_slot(c, m), operands)
 
 /** Whether class `k` is `ancestor` or descends from it. */
 private descends(c: *Checker, k: usize, ancestor: usize) -> bool

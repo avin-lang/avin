@@ -6,21 +6,12 @@ import sysl.buf.{Buf, buf}
 // What a function's checked code needs of the rest of the program, which orders the initialization
 // of module-level values: each value is computed after every value its initializer reaches.
 
-/** What one function's code uses directly: the module-level values it reads or writes, and the
- * functions it calls or makes closures of. Each is listed once, in the order first used. */
+/** What one function's code uses directly: the module-level values it reads or writes, each listed
+ * once in the order first used, and the functions it calls or makes closures of. */
 struct Uses
     globals: Buf[usize]
-    /** Every function the code calls or makes: `calls` and `made` together. */
-    functions: Buf[usize]
-    /** The functions the code runs itself: those it calls, the implementations a call through a
-     * method table or an operator may reach, and the initializers of the lazy values it reads. */
-    calls: Buf[usize]
-    /** The functions the code makes and hands on without running them: lambdas, arguments passed
-     * by name and method values. */
-    made: Buf[usize]
     /** The method and the method table slot of each call made through a method table. Which
-     * functions such a call may reach depends on the classes of the program, so the caller adds
-     * them to `functions`. */
+     * functions such a call may reach depends on the types of the program (`dispatch_targets`). */
     dispatched: Buf[usize]
     dispatched_slots: Buf[usize]
     /** The type of the receiver of each call in `dispatched`, where it has one: what the receiver was
@@ -33,15 +24,18 @@ struct Uses
     sites: Buf[CallSite]
     /** The core trait method (`add`, `less`, `equals`, `negate`, ...) and the operand type of each
      * operator applied to values that are not built-in scalars. Which impl method it calls is
-     * decided when the program is lowered, so the caller adds the candidates to `functions`. */
+     * decided when the program is lowered, so each candidate counts (`operator_targets`). */
     operators: Buf[string]
     operator_types: Buf[&Type]
     /** The module-level `lazy val`s the code reads. A read runs the initializer, whose call is
-     * among `functions`; the value is not among `globals`, since it has no place in the order. */
+     * among `sites`; the value is not among `globals`, since it has no place in the order. */
     lazies: Buf[usize]
     /** Each `lazy val` field the code reads. A read may run the initializer the field's class body
-     * made, which the caller finds from the field's class and adds to `functions`. */
+     * made, which is found from the field's class. */
     lazy_fields: Buf[LazyFieldRead]
+    /** The type of each value of a data type or a class the code makes. One of a type that is a
+     * function is a function made there, which runs that type's `apply` wherever it is called. */
+    values: Buf[&Type]
 
 /** A read of the `lazy val` field at `index`, named `name`, of an object of type `object`. */
 struct LazyFieldRead
@@ -50,17 +44,19 @@ struct LazyFieldRead
     name: string
 
 /** A call or a closure of `function`: the type arguments that instantiate it, empty where none are
- * written, the arguments of a call, its receiver first, and its place. */
+ * written, the arguments of a call, its receiver first, and its place. `made` marks a function the
+ * code makes and hands on without running it: a lambda, an argument passed by name, a method value. */
 struct CallSite
     function: usize
     type_args: Buf[&Type]
     args: Buf[&TExpr]
     at: Span
+    made: bool = false
 
     /** The type of the call's receiver, or of its first argument, where it has one. */
     receiver(self) -> Option[&Type] = if self.args.len() > 0 then Some(self.args[0].ty) else None
 
-private no_uses() -> Uses = Uses(buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf())
+private no_uses() -> Uses = Uses(buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf())
 
 uses_of(body: &TExpr) -> Uses
     var u = no_uses()
@@ -123,69 +119,6 @@ private compare_method(op: CompareOp) -> Option[string] = op match
     GreaterEqual -> Some("greaterOrEqual")
     _ -> None
 
-/** Records that the code may call `f`. */
-add_function(u: *Uses, f: usize)
-    add(&u.functions, f)
-    add(&u.calls, f)
-
-/** Records that the code makes a function value of `f`. */
-private add_made(u: *Uses, f: usize)
-    add(&u.functions, f)
-    add(&u.made, f)
-
-/** The module-level values `start` uses, directly or through every function it calls or makes, in
- * the order they are first found. A function marked in `read_only` (a `lazy val` field's
- * initializer, which only a read of the field runs, and every read calls it) is followed where it
- * is called, not where it is made. */
-globals_reached(direct: Buf[Option[Uses]], read_only: Buf[bool], start: usize) -> Buf[usize]
-    var seen: Buf[bool] = buf()
-    for _ in direct
-        seen.push(false)
-    var pending: Buf[usize] = buf()
-    pending.push(start)
-    seen[start] = true
-    var out: Buf[usize] = buf()
-    var next = 0usize
-    while next < pending.len()
-        val f = pending[next]
-        next += 1
-        if direct[f] is Some(u)
-            for g in u.globals
-                add(&out, g)
-            for callee in u.calls
-                if !seen[callee]
-                    seen[callee] = true
-                    pending.push(callee)
-            for made in u.made
-                if !seen[made] && !read_only[made]
-                    seen[made] = true
-                    pending.push(made)
-    out
-
-/** The module-level `lazy val`s whose read the code of `start` runs itself: directly or through the
- * functions it calls, however deeply, but not through a function it only makes. The initializer of
- * a lazy value it reads, marked in `stops`, is not entered: that value is listed instead. */
-lazies_reached(direct: Buf[Option[Uses]], stops: Buf[bool], start: usize) -> Buf[usize]
-    var seen: Buf[bool] = buf()
-    for _ in direct
-        seen.push(false)
-    var pending: Buf[usize] = buf()
-    pending.push(start)
-    seen[start] = true
-    var out: Buf[usize] = buf()
-    var next = 0usize
-    while next < pending.len()
-        val f = pending[next]
-        next += 1
-        if direct[f] is Some(u)
-            for g in u.lazies
-                add(&out, g)
-            for callee in u.calls
-                if callee < seen.len() && !seen[callee] && !stops[callee]
-                    seen[callee] = true
-                    pending.push(callee)
-    out
-
 private add(items: *Buf[usize], x: usize)
     for item in *items
         if item == x then return
@@ -211,7 +144,6 @@ private collect(u: *Uses, e: &TExpr)
             collect(u, initialize)
         // A local one's read may run the lambda its declaration made, wherever the read is.
         LazyLocal(cell, initialize, function, _) ->
-            add_function(u, function)
             add_site(u, function, buf(), buf(), e.span)
             collect(u, cell)
             collect(u, initialize)
@@ -221,28 +153,26 @@ private collect(u: *Uses, e: &TExpr)
             add(&u.globals, g)
             collect(u, value)
         Call(f, args, type_args) ->
-            add_function(u, f)
             add_site(u, f, type_args, args, e.span)
             collect_all(u, args)
         Dispatch(f, slot, args, type_args) ->
-            add_function(u, f)
             add_site(u, f, type_args, args, e.span)
             add_dispatch(u, f, slot, args)
             collect_all(u, args)
         // A call through a bound reaches the implementation of whichever type an instance has.
         BoundCall(f, slot, args, type_args) ->
-            add_function(u, f)
             add_site(u, f, type_args, args, e.span)
             if slot is Some(s) then add_dispatch(u, f, s, args)
             collect_all(u, args)
         // A function value is made here and runs wherever it is called, which the code may hand on.
-        FunctionValue(f, type_args) ->
-            add_made(u, f)
-            add_site(u, f, type_args, buf(), e.span)
+        FunctionValue(f, type_args) -> u.sites.push(CallSite(f, type_args, buf(), e.span, true))
         CallValue(callee, args) ->
             collect(u, callee)
             collect_all(u, args)
-        Construct(_, args, _) -> collect_all(u, args)
+        Construct(_, args, _) ->
+            u.values.push(e.ty)
+            collect_all(u, args)
+        New -> u.values.push(e.ty)
         Collection(_, built) -> collect(u, built)
         Field(value, _) -> collect(u, value)
         StoreField(object, _, value, _) ->

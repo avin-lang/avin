@@ -2723,7 +2723,13 @@ passed by name, a method value), and it traps at that read rather than read what
 
   The order is the program's, across modules as within one: modules may import one another in a
   cycle, and only a cycle of values is an error. A call through a trait or an `open` class depends on
-  every implementation it may reach, and an operator on every method it may call. An object that
+  every implementation it may reach, and an operator on every method it may call. Which those are
+  follows the types, as for [what a thread's body reaches](threads.md): the types conforming to the
+  method's trait, an impl for a built-in type or a tuple among them, and, in a generic function called
+  at known type arguments, those types' own. A method of another trait that has the same name is not
+  one, so a class whose `add` reads `known` has no part in the `add` that
+  `val known = "a b c".words.toSet` calls. Making a value of a type that is a function counts as
+  making a lambda that calls its `apply`. An object that
   extends a class depends on what its superclass's arguments and constructor read. Making an
   object with a `lazy val` field depends on nothing its initializer reads, since only a read of
   the field runs it; a read does, wherever it is. So two objects whose lazy fields read each other
