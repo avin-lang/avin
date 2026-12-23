@@ -413,9 +413,9 @@ data Server(name: string, port: Port, nick: Option[string]) derives TomlDecoder,
 data Named(name: string) derives TomlEncoder, CborEncoder
 
 main()
-  val fromToml = toml.decode[Server](toml.encode(Named("web")).ok.get).ok.get
+  val fromToml = toml.decode[Server](toml.encode(Named("web")).get).get
   println(s"${fromToml.port.number} ${fromToml.nick}")
-  val fromCbor = cbor.decode[Server](cbor.encode(Named("web"))).ok.get
+  val fromCbor = cbor.decode[Server](cbor.encode(Named("web"))).get
   println(s"${fromCbor.port.number} ${fromCbor.nick}")
 ```
 
@@ -721,7 +721,7 @@ trait Enumerable
   static valueOf(name: string) -> Option[Self]
 
 derive Enumerable for T
-  static values() -> Vector[T] = Vector.tabulate(T.shape().variantCount, i -> T.build(ChooseVariant(i)).ok.get)
+  static values() -> Vector[T] = Vector.tabulate(T.shape().variantCount, i -> T.build(ChooseVariant(i)).get)
   ordinal() -> int = T.variantOf(self).index
   name() -> string = T.variantOf(self).name
   static valueOf(name: string) -> Option[T] =
