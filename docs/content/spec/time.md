@@ -357,7 +357,7 @@ other type as its display.
 | `parseTimestamp(text) -> Result[Instant, TimeParseError]` | a date-time and an offset: `Z`, `±hh:mm` or `±hhmm` |
 | `parseZoned(text) -> Result[Zoned, TimeParseError]` | a timestamp and, optionally, a zone name in brackets |
 | `parseHttpDate(text) -> Result[Instant, TimeParseError]`, `parseHttpDate(text, now)` | an HTTP-date in any of its three forms (below) |
-| `parsePeriod(text) -> Result[Period, TimeParseError]` | `P`, then years `Y`, months `M` and days `D` in that order, at least one, each with its own `-` where negative: what `toIsoString` writes |
+| `parsePeriod(text) -> Result[Period, TimeParseError]` | `P`, then years `Y`, months `M`, weeks `W` and days `D` in that order, at least one, each with its own `-` where negative: what `toIsoString` writes, and weeks, seven days each (`P2W` is `Period(0, 14)`, written back as `P14D`) |
 | `parseDuration(text) -> Result[Duration, TimeParseError]` | an optional `-` or `+`, `P`, days `D`, then `T` and hours `H`, minutes `M` and seconds `S` in that order, at least one number: what `toIsoString` writes, and more (below) |
 
 **Every display of `Instant`, `Date`, `Time`, `DateTime` and `Zoned` reads back** to an equal value,
