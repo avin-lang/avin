@@ -1,0 +1,139 @@
+// expect: exit 0
+// stderr: traps
+// What the server says when it refuses a request: each refusal's status and its reason, sent by raw
+// socket; no byte of the client's but the one that was wrong, shown escaped where it is a control
+// character or not ASCII; the reason given to a server's error page and to a request's own; none for
+// the `500` of a trap; and `plainError` and `rendered` with a reason and without.
+import avin.io.IoError
+import avin.net.{TcpServer, TcpStream}
+import avin.net.http
+import avin.net.http.{ErrorPage, RequestErrorPage, Response, ServerRequest, plainError, rendered}
+import avin.threads.sleep
+import avin.time.{millis, seconds}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// The status line and the body of the one answer to `pieces`, written with a moment between them.
+answer(server: TcpServer, pieces: Vector[Array[byte]]) -> string
+  val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(c.setTimeout(seconds(20)))
+  for i in 0..<pieces.length
+    if i > 0 then sleep(millis(50))
+    _ = c.write(pieces(i))
+  val got = string.fromUtf8Lossy(c.readAll().ok.getOrElse(Array.empty[byte]()))
+  _ = c.close()
+  if got.isEmpty then return "no answer"
+  val end = got.indexOf("\r\n\r\n")
+  s"${got.slice(9, got.indexOf("\r\n"))} | ${got.slice(end + 4, got.byteLength).trim}"
+
+ask(server: TcpServer, text: string) = println(answer(server, [text.utf8]))
+
+// A request for `target`, whose bytes may be any.
+target(server: TcpServer, bytes: Array[byte])
+  val all = Buffer[byte]()
+  all.addAll("GET ".utf8)
+  all.addAll(bytes)
+  all.addAll(" HTTP/1.1\r\nHost: t\r\n\r\n".utf8)
+  println(answer(server, [all.toArray()]))
+
+raw(codes: Vector[int]) -> Array[byte] = codes.map(c -> byte(c)).toArray
+
+handled(r: ServerRequest) -> Response = r.path match
+  "/trap" -> fail("a secret of the server's")
+  _ -> Response.text(200, "served")
+
+// A handler reading its body as it arrives, within 8 bytes, under a page of its own.
+val told: RequestErrorPage = (status, reason, r) -> Response.text(status, s"own [$reason] ${r.path}")
+
+streaming(r: ServerRequest) -> Response = r.withErrorPage(told, () ->
+  _ = r.bodyReader(8).readAll()
+  Response.text(200, "read"))
+
+main()
+  val server = ok(http.serve("127.0.0.1", 0, handled, date = false, maxHeaderBytes = 200, maxHeaders = 3, maxBodyBytes = 8))
+  println("-- the target")
+  for t in ["/a?where=due<2026-06-15", "/a?x=%zz", "/a%", "/a%4", "/a?x=%", "/a\"b", "/a|b", "/a?b|c", "/%ff", "/?%C3", "/a#b", "*", "h:80",
+    "ftp://h/", "http://h:99999/", "http://h:x/?q", "http://[1/a", "http://h/a<b", "http://h?a<b", "http://h%zz/"]
+    print(s"$t: ")
+    target(server, t.utf8)
+  target(server, raw([0x2f, 0xfc]))
+  target(server, raw([0x2f, 0x01]))
+  println("-- the request line")
+  ask(server, "garbage\r\n\r\n")
+  ask(server, "GET /a b HTTP/1.1\r\nHost: t\r\n\r\n")
+  ask(server, " / HTTP/1.1\r\n\r\n")
+  ask(server, "GET\t/ HTTP/1.1\r\n\r\n")
+  ask(server, "G(T / HTTP/1.1\r\n\r\n")
+  ask(server, "Gü / HTTP/1.1\r\n\r\n")
+  ask(server, "GET / HTTP\r\n\r\n")
+  ask(server, "GET / HTTP/2.0\r\n\r\n")
+  ask(server, "GET / HTTP/1.1\n\n")
+  ask(server, "GET / HTTP/1.1\rx\r\n\r\n")
+  ask(server, "\r\n" * 100)
+  ask(server, s"GET /${"a" * 300} HTTP/1.1\r\n\r\n")
+  println("-- the headers")
+  ask(server, "GET / HTTP/1.1\r\n\r\n")
+  ask(server, "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+  ask(server, "GET / HTTP/1.1\r\nHost: t\r\n folded\r\n\r\n")
+  ask(server, "GET / HTTP/1.1\r\nHost\r\n\r\n")
+  ask(server, "GET / HTTP/1.1\r\n: t\r\n\r\n")
+  ask(server, "GET / HTTP/1.1\r\nHost : t\r\n\r\n")
+  ask(server, "GET / HTTP/1.1\r\nHöst: t\r\n\r\n")
+  ask(server, "GET / HTTP/1.1\r\nHost: t\r\nA: \u{7f}\r\n\r\n")
+  ask(server, s"GET / HTTP/1.1\r\nHost: t\r\nA: ${"a" * 300}\r\n\r\n")
+  ask(server, "GET / HTTP/1.1\r\nHost: t\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n")
+  println("-- the body and its framing")
+  val post = "POST / HTTP/1.1\r\nHost: t\r\n"
+  val chunked = post + "Transfer-Encoding: chunked\r\n\r\n"
+  ask(server, post + "Expect: tea\r\n\r\n")
+  ask(server, post + "Content-Length: 9\r\n\r\n123456789")
+  ask(server, post + "Content-Length: 0x1\r\n\r\n")
+  ask(server, post + "Content-Length: 1\r\nContent-Length: x\r\n\r\n")
+  ask(server, post + "Content-Length: x\r\nContent-Length: 1\r\n\r\n")
+  ask(server, post + "Content-Length: 1\r\nContent-Length: 2\r\n\r\n")
+  ask(server, post + "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n")
+  ask(server, post + "Transfer-Encoding: gzip\r\n\r\n")
+  ask(server, post + "Transfer-Encoding: gzip, chunked\r\n\r\n")
+  ask(server, post + "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n")
+  ask(server, "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n")
+  ask(server, chunked + "zz\r\n")
+  ask(server, chunked + "1;" + "a" * 1100 + "\r\n")
+  ask(server, chunked + "1\r\nabc\r\n")
+  ask(server, chunked + "9\r\n123456789\r\n0\r\n\r\n")
+  ask(server, chunked + "0\r\nA: " + "a" * 300 + "\r\n\r\n")
+  println("-- a trap")
+  ask(server, "GET /trap HTTP/1.1\r\nHost: t\r\n\r\n")
+  println("-- stopping")
+  val c = ok(TcpStream.connect("127.0.0.1", server.port()))
+  ok(c.writeText("GET / HTTP/1.1\r\n"))
+  sleep(millis(200))
+  server.stop()
+  sleep(millis(200))
+  ok(c.writeText("Host: t\r\n\r\n"))
+  println(string.fromUtf8Lossy(ok(c.readAll())).split("\r\n\r\n")(1).trim)
+  _ = c.close()
+
+  println("-- too slow")
+  val hasty = ok(http.serve("127.0.0.1", 0, handled, date = false, headerTimeout = millis(100), readTimeout = millis(200)))
+  ask(hasty, "GET / HTTP/1.1\r\n")
+  ask(hasty, post + "Content-Length: 5\r\n\r\nab")
+  hasty.stop()
+
+  println("-- a page of the server's, and one of the request's")
+  val page: ErrorPage = (status, reason) -> Response.text(status, s"page $status [$reason]")
+  val paged = ok(
+    http.serve("127.0.0.1", 0, r -> if r.path == "/trap" then fail("secret") else streaming(r), date = false, errors = page, streamsBody = _ -> true)
+  )
+  ask(paged, "GET /%zz HTTP/1.1\r\nHost: t\r\n\r\n")
+  ask(paged, "GET /trap HTTP/1.1\r\nHost: t\r\n\r\n")
+  ask(paged, "POST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 9\r\n\r\n123456789")
+  ask(paged, "POST /up HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+  ask(paged, "POST /up HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nabc\r\n")
+  paged.stop()
+
+  println("-- in a program's own code")
+  println(plainError(404).text.trim, plainError(400, "no id").text.trim)
+  println(rendered(plainError, 410).text.trim, rendered(plainError, 410, "sold").text.trim)
+  println(rendered(page, 409).text, rendered(page, 409, "taken").text)
