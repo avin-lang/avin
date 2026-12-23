@@ -517,6 +517,18 @@ a decision changes, this page and the chapter change together.
   multiple assignment: a statement that makes the whole right side before storing anything, with
   compound forms that read every place first. Its places are `var` locals, `var` fields and module-level
   `var`s, each field's object evaluated before anything else.
+- Settled on the user's delegation 2026-12-22: an element is a place of a multiple assignment,
+  `a(i), a(j) = a(j), a(i)`, wherever `x(i) = v` is an assignment, checked as that is and mixed with
+  the other places. Each place's object and then its indices are evaluated once, left to right; then
+  the right side is made; then the places are stored left to right, so `i, a(i) = 1, 5` stores at the
+  old `i`, and a store that traps leaves the places before it stored. Weighed against: storing into
+  every element only after checking every index, which would need a check of its own from each type
+  with an `update`. Built on the branch `indexed-places`. Review with the user: the order is visible
+  where an index is one of the places.
+- Proposed (branch `indexed-places`): a compound multiple assignment of elements combines by the
+  operator alone, as one of fields does, and never calls an element's own `op=` method, so
+  `rows(0), rows(1) += x, y` is not `rows(0) += x` and `rows(1) += y` where a row has `+=`. An `update`
+  that takes its value by name is given one already evaluated with the right side.
 - Inside brackets whose commas separate items (call arguments, tuple and collection literals), a
   `return` or `break` value stops at the comma, so `f(a = return 1, b = 2)` has two arguments; a
   parenthesised `return 1, 2` is two tuple items, and `return (1, 2)` returns a tuple. An indented
