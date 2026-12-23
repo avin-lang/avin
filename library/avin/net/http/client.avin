@@ -18,7 +18,7 @@ import avin.io.{IoError, Reader, TimedOut}
 import avin.net.{ByteStream, TcpStream, Url}
 import avin.net.tls.{TlsClient, TlsError, TlsStream, TlsVersion, Transport}
 import avin.threads.{Condition, Mutex, withTimeout}
-import avin.time.{Duration, minutes, monotonic, seconds}
+import avin.time.{Duration, millis, minutes, monotonic, seconds}
 
 // Fetches `url`, sending `headers` besides the ones the client writes.
 get(
@@ -377,7 +377,9 @@ class Client(
     val head = begin(c, request, url, origin, not keepAlive, maxHeaderBytes) match
       Ok(h) -> h
       Err(e) ->
-        val repeat = c.uses > 1 and c.received == 0 and not isTimeout(e) and isRepeatable(request.method)
+        val repeat = c.uses > 1 and c.received == 0 and not isTimeout(e) and isRepeatable(
+          request.method
+        )
           and not request.streamed.exists(b -> b.begun)
         return if repeat then Again else Finished(Err(e))
     if head.status == 101
@@ -399,7 +401,9 @@ class Client(
       Ok(fr) -> fr
       Err(e) -> return Finished(Err(e))
     val wire = BodyWire(c, framing, maxHeaderBytes)
-    val coding = if decodes(request) and not (framing is Sized(0)) then codingOf(head.headers) else None
+    val coding = if decodes(request) and not (
+      framing is Sized(0)
+    ) then codingOf(head.headers) else None
     val (headers, body) = coding match
       Some(format) ->
         val limit = request.decoding.getOrElse(defaultMaxBytes)
@@ -967,7 +971,9 @@ private connect(
         Ok(_) -> ()
         Err(e) ->
           _ = tcp.close()
-          return Err(e)
+          return Err(e match
+            Io(io) -> Io(boundedOpening(io, request, start))
+            other -> other)
     _ -> ()
   if not origin.secure then return Ok(Conn(tcp, tcp, origin.key, monotonic()))
   handshaken(tcp, origin.address, request.tls, start, limit) match
@@ -975,8 +981,16 @@ private connect(
     Err(e) ->
       _ = tcp.close()
       Err(e match
-        Transport(io) -> Io(io)
+        Transport(io) -> Io(boundedOpening(io, request, start))
         other -> Tls(other))
+
+// `e`, met while a connection for `request`, begun at `start`, was being opened: a wait that ran out
+// says it was the request's `timeout` that did, unless `connectTimeout` is spent, to within the
+// millisecond a wait cut to what was left of it may end early.
+private boundedOpening(e: IoError, request: Request, start: Duration) -> IoError
+  val limit = request.connectTimeout
+  if not limit.isZero and monotonic() - start + millis(1) >= limit then return e
+  bounded(e, request.timeout.getOrElse(Duration.Zero))
 
 // The host as a connection names it: an IPv6 address without its brackets, its zone's `%25` as `%`.
 private addressOf(host: string) -> string =

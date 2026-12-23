@@ -5022,7 +5022,8 @@ offering `h2` and
 connection that settled on `acme-tls/1` was made to see the certificate that answers a challenge, so
 it is closed once its handshake is done, as RFC 8737 asks, and nothing is read from it.
 
-A `ServerRequest` has its `method`, its `target` as the request line gave it, its `version`
+A `ServerRequest` has its `method`, its `target` as the request line gave it (a character
+beyond ASCII as its percent-escapes), its `version`
 (`HTTP/1.1` or `HTTP/1.0`), its `headers` in order with `header(name)` looking one up without regard
 to case, its `body` with `text` reading it as UTF-8, and the `params` its route bound, with
 `param(name)` trapping where the route has none of that name. From the target come `path`, its
@@ -5178,14 +5179,27 @@ main()
 `GET /api/me` with an `Authorization` header is answered `hello` and the token; `/me`, outside
 `auth`, finds no `User`.
 
-**Error pages.** `type ErrorPage = @sendable (int) -> Response` renders the responses a server makes
-itself for an error status: `http.serve(…, errors)` every status of the table below, and a router a
-package provides its `404` and `405`. The status sent is the one given, whatever the page answered.
-`http.plainError`, the default, answers the status's reason phrase as plain text. A request may carry
-a page of its own, a `RequestErrorPage` given the request too, which renders in place of `errors` what
-the server answers for it once its handler runs (*A request's own error page*, below).
-`http.rendered(page, status)` is that rendering, the page's headers and body under `status` and its
-reason phrase, for code that answers an error status of its own as the server does.
+**Error pages.** `type ErrorPage = @sendable (int, string) -> Response` renders the responses a server
+makes itself for an error status: `http.serve(…, errors)` every status of the table below, and a router
+a package provides its `404` and `405`. It is given the status and a short reason, and the status sent
+is the one given, whatever the page answered. `http.plainError(status, reason = "")`, the default,
+answers the status's reason phrase as plain text, then `: ` and the reason where there is one. A
+request may carry a page of its own, a `RequestErrorPage` given the request too, which renders in place
+of `errors` what the server answers for it once its handler runs (*A request's own error page*, below).
+`http.rendered(page, status, reason = "")` is that rendering, the page's headers and body under
+`status` and its reason phrase, for code that answers an error status of its own as the server does.
+
+**Every refusal says why.** The reason is one the client's developer can act on: `GET /a?due<3` is
+answered
+
+```text
+Bad Request: the target's query holds '<', which must be percent-encoded
+```
+
+A reason is printable ASCII and repeats nothing the client sent but the one byte that was wrong,
+written `'\xFC'` where it is a control character or not ASCII. That byte may be a quote or a `<`, so a
+page writing HTML or JSON escapes the reason as it does any text. The reason is empty for the `500` of
+a trap, which tells the client nothing of the trap: its message is for the server's log.
 
 **What a middleware sees of a request.** `request.remote: Option[string]` is the client's IP address,
 written numerically without its port (`127.0.0.1`, `::1`), over TCP and over TLS alike; `None` for a
@@ -5256,14 +5270,14 @@ it, the middleware inside it included, which traps before any handler of its own
 ```text
 api(next: Handler) -> Handler = request ->
   request.withErrorPage(
-    (status, r) -> Response.json(status, s"{\"status\": $status, \"path\": \"${r.path}\"}"),
+    (status, _, r) -> Response.json(status, s"{\"status\": $status, \"path\": \"${r.path}\"}"),
     () -> next(request)
   )
 ```
 
-`type RequestErrorPage = @sendable (int, ServerRequest) -> Response` is given the status and the
-request: the request as the server read it, as a failure observer is shown it, with its method,
-target, headers, version and `remote`, and without its body, its server or the values handed on with
+`type RequestErrorPage = @sendable (int, string, ServerRequest) -> Response` is given the status and the
+reason, as an `ErrorPage` is, and then the request: the request as the server read it, as
+a failure observer is shown it, with its method, target, headers, version and `remote`, and without its body, its server or the values handed on with
 it, so a page made from a copy (`routed`, `withValue`) sees no route, params or values. The page is
 given the request rather than capturing it, and is `@sendable` as `errors` is, because the `500` of a
 trap is rendered after the code serving the connection has ended, from what the server holds for the
@@ -5277,8 +5291,8 @@ traps, or answers a header the server cannot write, is reported as a handler's t
 way to the server's `errors`, and that to `plainError`. So a broken page never leaves a client
 unanswered, the failure observers begin from the response of the page that answered, and the metrics
 count the request as they would have. Like an observer, a page reaches only what it captured and what
-it is given. `rendered(page, status)` called in a program's own code runs the page where it is called,
-and a trap there is that code's.
+it is given. `rendered(page, status, reason)` called in a program's own code runs the page where
+it is called, and a trap there is that code's.
 
 The page is in effect for the extent of the call. Calls nest, the innermost running winning, and the
 page in effect before is back once `answer` returns, so a trap after it, in a middleware outside, is
@@ -5478,6 +5492,14 @@ lost to a reset and a client that goes on trickling is closed all the same.
 | `501` | A transfer coding besides `chunked` |
 | `503` | A request read once the server is stopping |
 | `505` | A version other than 1.0 and 1.1 |
+
+**A target may be sent with characters beyond ASCII as they are**, as `curl` and other clients send
+one, and is read as if each were percent-encoded: `/café?q=é` is `/caf%C3%A9?q=%C3%A9`. `path`,
+`segments` and `queryParams` are the text it decodes to, and `target` and `query` hold the encoded
+form, so what a handler writes on in a `Location` header, a proxied request or a log line is ASCII. A
+`ServerRequest` a program makes reads its target the same way. The bytes must be UTF-8, or the request
+is refused with `400`. An ASCII character RFC 3986 does not let a target hold as it is, such as `<`,
+`"`, `|` or a control character, is refused with `400` too.
 
 **Streamed request bodies.** A request takes its body as a stream where the server is told so:
 `serve(…, streamsBody)`, a `@sendable (ServerRequest) -> bool` asked of each request once its head
@@ -6036,8 +6058,9 @@ traps as it is made, whether the header came to `Request`'s constructor, to a ve
 `withTimeout(d)` (or the constructor) sets another**, so a server that takes the connection and says
 nothing does not hold its caller for ever. A wait that runs out fails with `Io` of kind `TimedOut`,
 the message saying which limit it was: `cannot read from 127.0.0.1:8080 within the request's timeout
-of 60s: timed out`. It bounds each wait and not the whole, so a long download is never cut while its
-bytes keep coming, for `stream` as for `send`. `withTimeout(Duration.Zero)`, or `timeout = None` in
+of 60s: timed out`. The waits of a TLS handshake, and of a proxy's tunnel, say it too, unless it was
+the `connectTimeout` that ran out. It bounds each wait and not the whole, so a long
+download is never cut while its bytes keep coming, for `stream` as for `send`. `withTimeout(Duration.Zero)`, or `timeout = None` in
 the constructor, takes the limit away, and a negative one traps as the request is made. **A long poll, or a
 stream of events that may rightly be silent for longer, sets a limit above the longest silence it
 expects, or none**: a server that sends a comment every 15 seconds, as `Response.events` does, keeps
