@@ -165,6 +165,68 @@ callback_refusals()
     assert_eq(refused("char *f(char *(*g)(userdata void *u), userdata void *u)"), "a callback answers C a scalar or an enum mirror; a string it answered would have to outlive the call, which nothing frees")
     assert_eq(refused("void f(userdata void (*g)(userdata void *u), userdata void *u)"), "a parameter taking a function is passed in, with no `userdata`, `out`, `inout` or `length` of its own")
 
+@test("`frees(data)` marks the function C is passed to free the memory of `data`, and is no Avin parameter")
+freed_params()
+    val p = prototype("int f(void *self, const uint8_t *data, length(data) size_t n, frees(data) void (*destroy)(userdata void *closure), userdata void *closure)")
+    assert_eq(p.params[3].frees, "data")
+    assert_eq(p.params[3].text, "void (*)(void *)")
+    assert_eq(p.params[3].callback.len(), 0)
+    assert_eq(p.params[3].freer[0].params[0].name, "closure")
+    assert_eq(c_avin_positions(p).len(), 2)
+    assert_eq(c_freer_param(p, "data").unwrap(), 3)
+    assert(c_freer_param(p, "self") is None && c_freer_param(p, "") is None)
+    assert_eq(c_freed_of_userdata(p, 4).unwrap(), 1)
+    // Freed as itself, with no closure, through a pointer of its own type, the function first.
+    val own = prototype("int f(frees(s) int (*g)(int why, userdata const char *s), const char *s)")
+    assert_eq(own.params[0].frees, "s")
+    assert_eq(own.params[0].text, "int (*)(int, const char *)")
+    assert_eq(c_avin_positions(own).len(), 1)
+    // A callback and memory, each with a `userdata` of its own.
+    val both = prototype("void f(void (*g)(userdata void *u), userdata void *u, const char *s, frees(s) void (*d)(userdata void *v), userdata void *v)")
+    assert(c_freed_of_userdata(both, 1) is None)
+    assert_eq(c_callback_of_userdata(both, 1), 0)
+    assert_eq(c_freed_of_userdata(both, 4).unwrap(), 2)
+    // The word is a name anywhere else.
+    assert_eq(prototype("int f(int frees)").params[0].name, "frees")
+    assert_eq(prototype("int f(frees x)").params[0].frees, "")
+
+@test("a `frees` that marks no function, names no memory, or leaves C no way to say what to free is refused")
+freed_refusals()
+    assert_eq(refused("int f(char *s, frees() void (*d)(userdata void *s))"), "`frees` names the parameter whose memory the function frees, in parentheses, as in `frees(data) void (*destroy)(userdata void *data)`")
+    assert_eq(refused("int f(char *s, frees(s) void *d)"), "`frees(s)` marks the pointer to the function that frees `s`, as in `void (*destroy)(userdata void *s)`, and `void *` is not one")
+    for word in ["null", "out", "inout", "userdata", "length"]
+        assert_eq(refused(s"int f(char *s, frees(s) $word void (*d)(userdata void *s))"), s"`frees(s)` marks the pointer to the function that frees `s`, which the binding passes, so it is not `$word` too")
+    assert_eq(refused("int f(char *s, void (*g)(frees(s) void (*d)(void *s), userdata void *u), userdata void *u)"), "`frees` marks a parameter of the binding, never one of a function C calls")
+    assert_eq(refused("int f(char *s, frees(s) void (*)(userdata void *s))"), "the function that frees `s` is named, as in `frees(s) void (*destroy)(userdata void *s)`")
+    assert_eq(refused("int f(char *s, frees(s) struct a (*d)(userdata void *s))"), "`d`, which frees `s`, answers nothing or a scalar, and `struct a` is neither")
+    assert_eq(refused("int f(char *s, frees(t) void (*d)(userdata void *t))"), "`frees(t)` names no parameter of the prototype")
+    assert_eq(refused("int f(char *s, frees(s) void (*d)(userdata void *s), frees(s) void (*e)(userdata void *s))"), "`s` is freed by one function, and two say `frees(s)`")
+    for text in ["int f(int n, frees(n) void (*d)(userdata void *n))", "int f(null char *n, frees(n) void (*d)(userdata void *n))", "int f(out char **n, frees(n) void (*d)(userdata void *n))", "int f(null void (*n)(void), frees(n) void (*d)(userdata void *n))"]
+        assert_eq(refused(text), "`frees(n)` names the memory the call hands C, an array or a string passed in, and `n` is neither")
+    assert_eq(refused("int f(char *self, frees(self) void (*d)(userdata void *self))"), "`frees(self)` names the memory the call hands C, an array or a string passed in, and `self` is neither")
+    val none = "`d` frees `s`, so the one of its parameters C passes the memory through is marked `userdata`, as in `void (*d)(userdata void *s)`"
+    assert_eq(refused("int f(char *s, frees(s) void (*d)(void *s))"), none)
+    assert_eq(refused("int f(char *s, frees(s) void (*d)(userdata void *s, userdata void *u), userdata void *u)"), none)
+    assert_eq(refused("int f(char *s, frees(s) void (*d)(userdata void *u))"), "`d` is passed what it frees through `u`, which is neither `s` nor a parameter of the binding marked `userdata`")
+    assert_eq(refused("int f(char *s, frees(s) void (*d)(userdata int s))"), "`userdata` marks the pointer to the memory the function frees, and `int` is not one")
+    assert_eq(refused("int f(char *s, frees(s) void (*d)(userdata char *s, length(s) int n))"), "`d` frees `s` whole, so its parameters carry no `length`")
+    assert_eq(refused("int f(char *s, frees(s) void (*d)(userdata void *s), userdata void *u)"), "`u` is marked `userdata`, and no parameter takes a function whose `userdata` it carries")
+    assert_eq(refused("int f(char *s, void (*g)(userdata void *u), frees(s) void (*d)(userdata void *u), userdata void *u)"), "`u` carries what two functions are passed; a binding takes one function per `userdata`")
+    assert_eq(refused("int f(char *s, void (*destroy)(void *data))"), "`destroy` takes a function with no `userdata`: C passes the function its closure through the `void *` marked `userdata`; or, where it frees memory the call hands C, it is marked with that parameter's name, as in `frees(data) void (*destroy)(userdata void *data)`")
+
+@test("every rule of memory given to C with the function that frees it holds against the fixture, at -O0 and -O2")
+c_given_rules()
+    val dir = make_temp_dir("avin-c-given").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = fixture_toolchain(repository_toolchain(), dir)
+    for level in ["-O0", "-O2"]
+        var said = ""
+        var noted = ""
+        val status = run_cli_in(".", ["avin", "test", tc.root + "/tests/c/given_tests", level], Some(tc), s -> said = said + s + "\n", s -> noted = noted + s + "\n", Stdio.ToPath(dir + "/out"), Stdio.ToPath(dir + "/err"))
+        val out = read_text(dir + "/out").unwrap_or("")
+        assert_eq(status, 0, said + noted + out)
+        assert((said + out).contains("15 passed, 0 failed"), said + noted + out)
+
 @test("a prototype that is no C declaration, or names what cannot cross, is refused saying why")
 prototype_refusals()
     assert_eq(refused("int"), "it names no function: a prototype is a result type, the function's name and its parameters, as in `int abs(int)`")

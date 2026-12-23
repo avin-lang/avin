@@ -588,6 +588,15 @@ binding is **not** a shim: it is a direct call from the program's own code.
   then `avin_rt_c_callback_leave`. In a program with a trampoline, every call of a C library
   function is planned as one during which the collector may run, its live values rooted, since C
   may call back.
+- **Memory given to C.** For a function pointer marked `frees(data)`, `avin_rt_c_give_array` or
+  `avin_rt_c_give_text` (`runtime/avin/rt/cgiven.sysl`) copies the memory after a sixteen-byte header
+  holding its state: the call is running, C freed it in the call, or it is C's. The binding passes the
+  copy, the address the glue's `avin_c_freer_<symbol>_<param>` answers, null for a null copy, and the
+  copy again for the `userdata`. That address is of a glue function of C's own type, which calls
+  `avin_rt_c_give_destroy` with the parameter marked `userdata`. Once what C answered has been read,
+  `avin_rt_c_give_end` frees the copy where C freed it in the call or the call failed, and leaves it to
+  C otherwise. One compare-and-set on the state decides between the call's end and C's freeing it on
+  another thread.
 - **Buffers.** `ByteView`, `MutByteView` and `ByteBlock` (`library/avin/c`) are laid out by lowering
   as the runtime's `CMemory` (`runtime/avin/rt/cmemory.sysl`): address, owner, length, closed flag,
   the closed and foreign reasons and the lender, the last three traced. Their methods are `c_view_*`

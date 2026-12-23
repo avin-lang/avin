@@ -57,6 +57,12 @@ struct CParam
      * an `out` pointer whose value is not wanted, or an optional pointer the binding leaves out. It
      * is no Avin parameter and no part of the result. */
     nulled: bool
+    /** For a pointer to the function that frees another parameter's memory, marked `frees(data)`, that
+     * parameter's name, or "". It is no Avin parameter: C is passed a copy of `data` it owns, and a
+     * function that frees the copy. */
+    frees: string
+    /** For a parameter marked `frees`, the function pointer's own prototype, one entry. */
+    freer: Buf[CPrototype]
 
 /** How a prototype's parameter crosses: passed in, or `out`, a pointer C writes a value through that
  * is part of the binding's result, or `inout`, one C is also passed a value through. */
@@ -127,16 +133,18 @@ parse_prototype(text: string) -> Result[CPrototype, string]
     if at >= tokens.len() || tokens[at] != "("
         return Err(s"`$symbol` is not followed by its parameters in parentheses")
     at += 1
-    val params = c_param_list(tokens, &at, false)?
+    val params = c_param_list(tokens, &at, false, false)?
     if at < tokens.len() && tokens[at] == ";" then at += 1
     if at < tokens.len() then return Err(s"`${tokens[at]}` follows the parameter list")
     c_check_lengths(params)?
     c_check_callbacks(params)?
+    c_check_freed(params)?
     Ok(CPrototype(symbol, declared.ty, declared.text, params))
 
 // The parameters of a parameter list from `tokens[*at]`, just after its `(`, through its `)`. A
-// callback's own list, `inner`, takes no `out`, `inout` or `length` parameter and no function.
-private c_param_list(tokens: Buf[string], at: *usize, inner: bool) -> Result[Buf[CParam], string]
+// callback's own list, `inner`, takes no `out`, `inout` or `length` parameter and no function; that of
+// a function that frees what it is passed, `freeing`, takes it as a pointer of any type.
+private c_param_list(tokens: Buf[string], at: *usize, inner: bool, freeing: bool) -> Result[Buf[CParam], string]
     var params: Buf[CParam] = buf()
     if *at + 1 < tokens.len() && tokens[*at] == "void" && tokens[*at + 1] == ")"
         *at = *at + 1
@@ -144,6 +152,15 @@ private c_param_list(tokens: Buf[string], at: *usize, inner: bool) -> Result[Buf
         loop
             if *at < tokens.len() && tokens[*at] == "..."
                 return Err("a variadic function cannot be bound: the types of the arguments `...` takes cannot be checked")
+            var frees = ""
+            if *at + 1 < tokens.len() && tokens[*at] == "frees" && tokens[*at + 1] == "("
+                if *at + 3 >= tokens.len() || !is_c_word(tokens[*at + 2]) || tokens[*at + 3] != ")"
+                    return Err("`frees` names the parameter whose memory the function frees, in parentheses, as in `frees(data) void (*destroy)(userdata void *data)`")
+                if inner then return Err("`frees` marks a parameter of the binding, never one of a function C calls")
+                frees = tokens[*at + 2]
+                *at = *at + 4
+                for word in ["length", "null", "out", "inout", "userdata"]
+                    if *at < tokens.len() && tokens[*at] == word then return Err(s"`frees($frees)` marks the pointer to the function that frees `$frees`, which the binding passes, so it is not `$word` too")
             var length_of = ""
             if *at < tokens.len() && tokens[*at] == "length"
                 if *at + 3 >= tokens.len() || tokens[*at + 1] != "(" || !is_c_word(tokens[*at + 2]) || tokens[*at + 3] != ")"
@@ -174,11 +191,13 @@ private c_param_list(tokens: Buf[string], at: *usize, inner: bool) -> Result[Buf
             val function = *at < tokens.len() && tokens[*at] == "("
             if nulled && !function && !p.text.ends_with("*")
                 return Err(s"`null` marks a pointer the binding passes null, as in `null int *num_clusters`, and `${p.text}` is not one")
+            if frees != "" && !function
+                return Err(s"`frees($frees)` marks the pointer to the function that frees `$frees`, as in `void (*destroy)(userdata void *$frees)`, and `${p.text}` is not one")
             if function
                 if inner then return Err("a callback's parameter taking a function cannot cross a C binding: a function crosses only as a binding's own parameter")
                 if userdata || length_of != "" || !(mode is CIn) then return Err("a parameter taking a function is passed in, with no `userdata`, `out`, `inout` or `length` of its own")
                 if p.name is Some(n) then return Err(s"a parameter taking a function is written `${p.text} (*$n)(...)`, its name in parentheses after a `*`")
-                val f = c_function_pointer(tokens, at, p, nulled)?
+                val f = c_function_pointer(tokens, at, p, nulled, frees != "")?
                 var shown = ""
                 for q in f.params
                     shown = shown + (if shown == "" then "" else ", ") + q.text
@@ -186,14 +205,18 @@ private c_param_list(tokens: Buf[string], at: *usize, inner: bool) -> Result[Buf
                 // A function pointer passed null is never called, so it carries no closure and no
                 // trampoline: it is a pointer like any other marked `null`.
                 var own: Buf[CPrototype] = buf()
-                if !nulled then own.push(f)
-                params.push(CParam(CPointerType, s"${p.text} (*)($shown)", f.symbol, CIn, CVoidType, "", "", false, own, nulled))
+                var freer: Buf[CPrototype] = buf()
+                if frees != "" then freer.push(f)
+                elif !nulled then own.push(f)
+                params.push(CParam(CPointerType, s"${p.text} (*)($shown)", f.symbol, CIn, CVoidType, "", "", false, own, nulled, frees, freer))
                 if *at < tokens.len() && tokens[*at] == ","
                     *at = *at + 1
                     continue
                 break
             if p.ty is CVoidType then return Err("a parameter cannot be `void`; a function taking nothing is written `(void)`")
-            if userdata && p.text != "void *"
+            if userdata && freeing
+                if !p.text.ends_with("*") then return Err(s"`userdata` marks the pointer to the memory the function frees, and `${p.text}` is not one")
+            elif userdata && p.text != "void *"
                 return Err(s"`userdata` marks the `void *` that carries a callback's closure, and `${p.text}` is not `void *`")
             var pointee = CVoidType
             var pointee_text = ""
@@ -216,7 +239,7 @@ private c_param_list(tokens: Buf[string], at: *usize, inner: bool) -> Result[Buf
                 if parse_c_type(inner_text) is Ok(t)
                     pointee = t.ty
                     pointee_text = inner_text
-            params.push(CParam(p.ty, p.text, p.name.unwrap_or(""), mode, pointee, pointee_text, length_of, userdata, buf(), nulled))
+            params.push(CParam(p.ty, p.text, p.name.unwrap_or(""), mode, pointee, pointee_text, length_of, userdata, buf(), nulled, "", buf()))
             if *at < tokens.len() && tokens[*at] == ","
                 *at = *at + 1
                 continue
@@ -229,7 +252,7 @@ private c_param_list(tokens: Buf[string], at: *usize, inner: bool) -> Result[Buf
 // A function pointer's declarator from `tokens[*at]`, after its result type `result`: `(*name)` and
 // its parameter list, read as the prototype of the function C calls, named by the parameter.
 // One marked `null` is never called, so C's types alone are read: no `userdata`, and any result.
-private c_function_pointer(tokens: Buf[string], at: *usize, result: CDeclared, nulled: bool) -> Result[CPrototype, string]
+private c_function_pointer(tokens: Buf[string], at: *usize, result: CDeclared, nulled: bool, freeing: bool) -> Result[CPrototype, string]
     val shape = "a parameter taking a function is written as C declares a function pointer, as in `void (*listener)(userdata void *data, int value)`"
     *at = *at + 1
     if *at >= tokens.len() || tokens[*at] != "*" then return Err(shape)
@@ -242,7 +265,7 @@ private c_function_pointer(tokens: Buf[string], at: *usize, result: CDeclared, n
     *at = *at + 1
     if *at >= tokens.len() || tokens[*at] != "(" then return Err(shape)
     *at = *at + 1
-    val params = c_param_list(tokens, at, true)?
+    val params = c_param_list(tokens, at, true, freeing)?
     if nulled
         if name == "" then return Err(s"a parameter taking a function is named, as in `null ${result.text} (*callback)(...)`")
         for q in params
@@ -268,6 +291,9 @@ private c_check_callbacks(params: Buf[CParam]) -> Result[unit, string]
             if r.userdata
                 own = Some(r)
                 count += 1
+        // A function answering nothing and passed one pointer is the shape of one that frees it.
+        if count == 0 && f.result is CVoidType && f.params.len() == 1 && f.params[0].ty is CPointerType
+            return Err(s"`${q.name}` takes a function with no `userdata`: C passes the function its closure through the `void *` marked `userdata`; or, where it frees memory the call hands C, it is marked with that parameter's name, as in `frees(data) void (*${q.name})(userdata void *data)`")
         if count == 0 then return Err(s"`${q.name}` takes a function with no `userdata`: C passes the function its closure through the `void *` marked `userdata`, and with none there is nowhere to find it")
         if count > 1 then return Err(s"`${q.name}` takes a function with ${count} parameters marked `userdata`, and one carries its closure")
         val word = own.unwrap().name
@@ -279,6 +305,14 @@ private c_check_callbacks(params: Buf[CParam]) -> Result[unit, string]
         for c in carried
             if c == word then return Err(s"`$word` carries the closure of two functions; a binding takes one function per `userdata`")
         carried.push(word)
+    // A `userdata` may carry memory instead, to the function that frees it.
+    for q in params
+        if q.freer.len() == 0 then continue
+        for r in q.freer[0].params
+            if !r.userdata || r.name == "" then continue
+            for c in carried
+                if c == r.name then return Err(s"`${r.name}` carries what two functions are passed; a binding takes one function per `userdata`")
+            carried.push(r.name)
     for q in params
         if !q.userdata then continue
         if q.name == "" then return Err("a `userdata` parameter is named, as the `userdata` of the function it carries is")
@@ -287,6 +321,61 @@ private c_check_callbacks(params: Buf[CParam]) -> Result[unit, string]
             if c == q.name then used = true
         if !used then return Err(s"`${q.name}` is marked `userdata`, and no parameter takes a function whose `userdata` it carries")
     Ok(())
+
+// Each `frees(data)` marks a named function pointer and names a pointer passed in, `data`, which no
+// other function frees. C passes the function the memory through its one `userdata`: the binding's own
+// `userdata` of that name, or `data` itself.
+private c_check_freed(params: Buf[CParam]) -> Result[unit, string]
+    for k in 0..<params.len()
+        val q = params[k]
+        if q.frees == "" then continue
+        val name = q.frees
+        val f = q.freer[0]
+        if q.name == "" then return Err(s"the function that frees `$name` is named, as in `frees($name) void (*destroy)(userdata void *$name)`")
+        if f.result is CRecordType(_) then return Err(s"`${q.name}`, which frees `$name`, answers nothing or a scalar, and `${f.result_text}` is neither")
+        var found = false
+        for j in 0..<params.len()
+            if j == k then continue
+            val a = params[j]
+            if a.frees == name then return Err(s"`$name` is freed by one function, and two say `frees($name)`")
+            if a.name != name then continue
+            found = true
+            val pointer = a.ty is CPointerType || a.ty is CText(_)
+            if name == "self" || !pointer || !(a.mode is CIn) || a.nulled || a.userdata || a.length_of != "" || a.callback.len() > 0 || a.frees != ""
+                return Err(s"`frees($name)` names the memory the call hands C, an array or a string passed in, and `$name` is neither")
+        if !found then return Err(s"`frees($name)` names no parameter of the prototype")
+        var own: Buf[string] = buf()
+        for r in f.params
+            if r.length_of != "" then return Err(s"`${q.name}` frees `$name` whole, so its parameters carry no `length`")
+            if r.userdata then own.push(r.name)
+        if own.len() != 1 then return Err(s"`${q.name}` frees `$name`, so the one of its parameters C passes the memory through is marked `userdata`, as in `void (*${q.name})(userdata void *$name)`")
+        var carries = own[0] == name
+        for r in params
+            if r.userdata && r.name != "" && r.name == own[0] then carries = true
+        if !carries then return Err(s"`${q.name}` is passed what it frees through `${own[0]}`, which is neither `$name` nor a parameter of the binding marked `userdata`")
+    Ok(())
+
+/** The index of the parameter pointing at the function that frees the parameter `name`, if one does. */
+c_freer_param(p: CPrototype, name: string) -> Option[usize]
+    if name == "" then return None
+    for k in 0..<p.params.len()
+        if p.params[k].frees == name then return Some(k)
+    None
+
+/** The index of the parameter whose memory the `userdata` parameter `k` of `p` carries to the function
+ * that frees it; `None` where it carries a callback's closure. */
+c_freed_of_userdata(p: CPrototype, k: usize) -> Option[usize]
+    for q in p.params
+        if q.freer.len() == 0 then continue
+        for r in q.freer[0].params
+            if !r.userdata || r.name != p.params[k].name then continue
+            for j in 0..<p.params.len()
+                if p.params[j].name == q.frees then return Some(j)
+    None
+
+/** The name of the C unit's function answering the address of the one the parameter `k` of the binding
+ * `symbol`, marked `frees`, points at. */
+c_freer_glue(symbol: usize, k: usize) -> string = s"avin_c_freer_${symbol}_$k"
 
 // Each `length(data)` names a pointer parameter passed in, `data`, which no other parameter's length
 // names, and marks an integer, or an `inout` pointer to one.
@@ -1075,8 +1164,8 @@ c_avin_positions(p: CPrototype) -> Buf[usize]
     out
 
 /** Whether a prototype's parameter is one an Avin binding takes: not `out`, carrying no length, and
- * not a `userdata`. */
-c_is_avin_param(q: CParam) -> bool = !(q.mode is COut) && q.length_of == "" && !q.userdata && !q.nulled
+ * neither a `userdata` nor the function that frees another's memory. */
+c_is_avin_param(q: CParam) -> bool = !(q.mode is COut) && q.length_of == "" && !q.userdata && !q.nulled && q.frees == ""
 
 /** The number of `out` and `inout` parameters of a prototype. */
 c_out_count(p: CPrototype) -> usize

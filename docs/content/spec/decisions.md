@@ -20431,6 +20431,27 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed (branch `c-owned-memory`): **`frees(data)` before a function pointer in a C prototype gives C
+  a copy of `data` and the function that frees it**
+  ([C bindings](/spec/c-bindings/#memory-c-keeps-and-frees)). *Why*: Cairo's
+  `cairo_surface_set_mime_data` and functions like it keep memory past the handle they were called on,
+  so nothing Avin holds can say when it may go; `keeps:` with a null destroy was a use after free. A
+  copy needs no pin, no root and no Avin code, so C may free it on any thread, in a collection or in a
+  finalizer, and a word in the prototype says which function frees which parameter, as `length(data)`
+  does. ALTERNATIVES: pinning the Avin object and unpinning it from the function, which saves the copy
+  but keeps an array C may read while the program writes it, and cannot find the pin where C passes back
+  the memory alone; a package's own C function, which is what the gap asked for; a key of `@c`, as
+  `gives: "data"`, which would still have to name the function.
+  - **The function's own `userdata` says which of its parameters is the memory**: the binding's
+    `userdata`, or `data` itself where the function takes no closure. ALTERNATIVE: taking the first
+    pointer, wrong for `(info, data, size)` functions passed another `info`.
+  - **A failed call frees the copy unless C freed it during the call**, so a library that destroys on
+    failure and one that does not are bound alike. Trusted: a library that fails calls the function
+    before it returns or never. ALTERNATIVE: a word saying which, a double free or a leak where it is
+    wrong. Only an `Err` or a `None` handle is a failure; an `int` or `bool` answer leaves the copy
+    to C, since a wrong guess would free memory C uses, where a leak is safe.
+  - **A `ByteBlock` is refused**, since it is never copied. ALTERNATIVE: keeping the block until the
+    function is called, a possible addition for memory too large to copy.
 
 ## Open
 
