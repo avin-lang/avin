@@ -1,0 +1,182 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.fs.{canonicalize, make_temp_dir, remove_dir_all}
+
+// What a generic function hands a thread is held to the rule on module-level state at the types the
+// program calls the function at. `Loud`'s `combine` changes module-level state and `Sum`'s does not, so
+// each program here is legal at `Sum` and refused as soon as a call at `Loud` may reach a thread.
+
+private const GenericHead: string = "import avin.actors.spawn as start\nimport avin.threads.{spawn, scope, Executor, Future}\n\nclass Tally\n  var n = 0\n\nval tally = Tally()\n\ndata Loud(value: int)\n\nimpl Monoid for Loud\n  combine(o: Loud) -> Loud\n    tally.n += 1\n    Loud(value + o.value)\n  static empty() -> Loud = Loud(0)\n\n"
+
+private const JoinTwo: string = "join2[M: Semigroup & Sendable](a: M, b: M) -> M = spawn(() -> a.combine(b)).join()\n\n"
+
+private generic_errors(text: string) -> string = lower_source(repository_toolchain(), source_of("probe.avin", GenericHead + text)) match
+    Ok(_) -> ""
+    Err(d) -> unwrapped(d)
+
+private generic_legal(text: string)
+    val said = generic_errors(text)
+    assert(said == "", text + "\n" + said)
+
+/** Refused for reaching `tally`, with `lead` in the note under the error. */
+private generic_refused(text: string, lead: string)
+    val said = generic_errors(text)
+    assert(said.contains("it reaches `tally`"), text + "\n" + said)
+    assert(said.contains(lead), text + "\n" + said)
+
+@test("a generic function that starts a thread is held to the types it is called at")
+generic_called_at()
+    generic_legal(JoinTwo + "main()\n  println(join2(Sum(1), Sum(2)))\n  println(Loud(1).combine(Loud(2)).value)\n")
+    generic_legal("fold[M: Monoid & Sendable](xs: Vector[M]) -> M = spawn(() -> xs.combineAll).join()\n\nmain() = println(fold([Sum(1), Sum(2)]))\n")
+    generic_refused(JoinTwo + "main() = println(join2(Loud(1), Loud(2)).value)\n", "through `join2`, where `M` is `Loud`")
+    generic_refused(JoinTwo + "main()\n  println(join2(Sum(1), Sum(2)))\n  println(join2(Loud(1), Loud(2)).value)\n", "= note: the program leads here from probe.avin, line 20, through `join2`, where `M` is `Loud`")
+
+@test("a type holding the harmful one is as harmful")
+generic_called_at_holders()
+    generic_refused(JoinTwo + "main() = println(join2({\"a\": Loud(1)}, {\"a\": Loud(2)}).size)\n", "where `M` is `Map[string, Loud]`")
+    generic_refused(JoinTwo + "main() = println(join2(Some(Loud(1)), Some(Loud(2))).isDefined)\n", "where `M` is `Option[Loud]`")
+    generic_refused(JoinTwo + "main() = println(join2((Loud(1), Sum(1)), (Loud(2), Sum(2))).0.value)\n", "where `M` is `(Loud, Sum[int])`")
+    generic_legal(JoinTwo + "main() = println(join2(Some(Sum(1)), Some(Sum(2))).isDefined)\n")
+
+@test("a generic function nothing calls is held to every type its bounds allow")
+generic_uncalled()
+    val fold = "fold[M: Monoid & Sendable](xs: Vector[M]) -> M = spawn(() -> xs.combineAll).join()\n\n"
+    generic_refused(fold + "main() = println(spawn(() -> [Sum(1), Sum(2)].combineAll).join())\n", "= note: nothing in the program calls `fold`, so it is held to the rule at every type its bounds allow")
+    // One that only an uncalled function calls is held to the types of that call.
+    generic_legal(JoinTwo + "unused[N](n: N) -> Sum[int] = join2(Sum(1), Sum(2))\n\nmain() = println(1)\n")
+    generic_refused(JoinTwo + "unused[N](n: N) -> Loud = join2(Loud(1), Loud(2))\n\nmain() = println(join2(Sum(1), Sum(2)))\n", "where `M` is `Loud`")
+    generic_refused(JoinTwo + "unused[N: Semigroup & Sendable](n: N) -> N = join2(n, n)\n\nmain() = println(1)\n", "the program leads here from")
+
+@test("what the types have no part in is refused whatever they are, with no word of them")
+generic_whatever_types()
+    val touch = "touch[T: Sendable](a: T) -> int\n  spawn(() -> tally.n).join()\n  1\n\n"
+    for call in ["touch(1)", "touch(\"s\")", "1"]
+        val said = generic_errors(touch + s"main() = println($call)\n")
+        assert(said.contains("it reaches `tally`"), said)
+        assert(!said.contains("= note"), said)
+
+@test("a call through other generic functions is followed at its type arguments")
+generic_through_functions()
+    val outer = JoinTwo + "outer[N: Semigroup & Sendable](a: N) -> N = join2(a, a)\n\n"
+    generic_legal(outer + "main() = println(outer(Sum(1)))\n")
+    generic_refused(outer + "main()\n  println(outer(Sum(1)))\n  println(outer(Loud(1)).value)\n", "through `outer` → `join2`, where `M` is `Loud`")
+    // A function value, a call from a lambda, a default and a module-level value call it too.
+    val applied = JoinTwo + "applied[A, B](f: A -> B, a: A) -> B = f(a)\n\n"
+    generic_refused(applied + "main()\n  val f: (Loud, Loud) -> Loud = join2\n  println(join2(Sum(1), Sum(2)))\n  println(f(Loud(1), Loud(2)).value)\n", "where `M` is `Loud`")
+    generic_refused(applied + "main()\n  println(applied(x -> join2(x, x), Sum(1)))\n  println(applied(x -> join2(x, x), Loud(1)).value)\n", "where `M` is `Loud`")
+    generic_refused(JoinTwo + "late(x: Loud = join2(Loud(1), Loud(2))) -> int = x.value\n\nmain()\n  println(join2(Sum(1), Sum(2)))\n  println(late())\n", "where `M` is `Loud`")
+    generic_refused(JoinTwo + "val first = join2(Loud(1), Loud(2)).value\n\nmain() = println(join2(Sum(first), Sum(2)))\n", "where `M` is `Loud`")
+
+@test("generic functions that call each other are followed at each type")
+generic_recursion()
+    val pair = "even[M: Semigroup & Sendable](n: int, a: M) -> M =\n  if n == 0 then a else spawn(() -> odd(n - 1, a.combine(a))).join()\n\nodd[M: Semigroup & Sendable](n: int, a: M) -> M = even(n, a)\n\n"
+    generic_legal(pair + "main() = println(even(3, Sum(1)))\n")
+    generic_refused(pair + "main()\n  println(even(3, Sum(1)))\n  println(odd(3, Loud(1)).value)\n", "through `odd` → `even`, where `M` is `Loud`")
+    generic_refused(pair + "main() = println(1)\n", "it reaches `tally`")
+    val grow = "grow[M: Semigroup & Sendable](n: int, a: M) -> int\n  if n == 0 then return 0\n  spawn(() -> a.combine(a)).join()\n  1 + grow(n - 1, Some(a))\n\n"
+    generic_refused(grow + "main() = println(grow(3, Loud(1)))\n", "polymorphic recursion")
+
+@test("methods are followed at the type arguments of their class, trait, impl and call")
+generic_methods()
+    val pair = "open class Pair[M: Semigroup & Sendable](a: M)\n  run() -> M\n    val x = a\n    spawn(() -> x.combine(x)).join()\n\n"
+    generic_legal(pair + "main() = println(Pair(Sum(1)).run())\n")
+    generic_refused(pair + "main()\n  println(Pair(Sum(1)).run())\n  println(Pair(Loud(1)).run().value)\n", "through `Pair.run`, where `M` is `Loud`")
+    generic_legal(pair + "class Sums : Pair[Sum[int]](Sum(1))\n\nmain() = println(Sums().run())\n")
+    generic_refused(pair + "class Louds : Pair[Loud](Loud(1))\n\nmain()\n  println(Pair(Sum(1)).run())\n  println(Louds().run().value)\n", "where `M` is `Loud`")
+    val runner = "class Runner(n: int)\n  run[M: Semigroup & Sendable](a: M) -> M = spawn(() -> a.combine(a)).join()\n\n"
+    generic_legal(runner + "main() = println(Runner(1).run(Sum(1)))\n")
+    generic_refused(runner + "main() = println(Runner(1).run(Loud(1)).value)\n", "through `Runner.run`, where `M` is `Loud`")
+    val runs = "trait Runs[M: Semigroup & Sendable]\n  item() -> M\n  run() -> M\n    val x = item()\n    spawn(() -> x.combine(x)).join()\n\nclass A(n: int) : Runs[Sum[int]]\n  override item() -> Sum[int] = Sum(n)\n\n"
+    generic_legal(runs + "main() = println(A(1).run())\n")
+    generic_refused(runs + "class B(n: int) : Runs[Loud]\n  override item() -> Loud = Loud(n)\n\nmain()\n  println(A(1).run())\n  println(B(1).run().value)\n", "where `M` is `Loud`")
+    val boxes = "data Box[A](item: A)\n\ntrait Runs\n  run() -> int\n\nimpl[A: Semigroup & Sendable] Runs for Box[Vector[A]]\n  run() -> int\n    val x = item(0)\n    spawn(() -> x.combine(x)).join()\n    1\n\n"
+    generic_legal(boxes + "main() = println(Box([Sum(1)]).run())\n")
+    generic_refused(boxes + "main()\n  println(Box([Sum(1)]).run())\n  println(Box([Loud(1)]).run())\n", "where `A` is `Loud`")
+    generic_refused(boxes + "go(r: Runs) = println(r.run())\n\nmain()\n  go(Box([Sum(1)]))\n  go(Box([Loud(1)]))\n", "it reaches `tally`")
+
+@test("a class body's values and an operator call at the types of their class")
+generic_class_bodies()
+    val kept = JoinTwo + "class Kept[M: Semigroup & Sendable](a: M)\n  val twice = join2(a, a)\n\nopen class Base[M: Semigroup & Sendable](val b: M)\n  val k = Kept(b)\n\n"
+    generic_legal(kept + "class Sub : Base[Sum[int]](Sum(1))\n\nmain() = println(Sub().k.twice)\n")
+    // Nothing makes a `Base`, so it counts at every type its bounds allow.
+    generic_refused(kept + "main() = println(Kept(Sum(1)).twice)\n", "through `Base` → `Kept` → `join2`")
+    generic_refused(kept + "class Sub : Base[Loud](Loud(1))\n\nmain()\n  println(Kept(Sum(1)).twice)\n  println(Sub().b.value)\n", "through `Base` → `Kept` → `join2`, where `M` is `Loud`")
+    val lazy_kept = JoinTwo + "class Kept[M: Semigroup & Sendable](a: M)\n  lazy val twice = join2(a, a)\n\n"
+    generic_refused(lazy_kept + "main()\n  println(join2(Sum(1), Sum(2)))\n  println(Kept(Loud(1)).twice.value)\n", "it reaches `tally`")
+    val boxes = "data Box[A](item: A)\n\nimpl[A: Semigroup & Sendable] Semigroup for Box[A]\n  combine(o: Box[A]) -> Box[A]\n    val x = item\n    Box(spawn(() -> x.combine(x)).join())\n\njoined[S: Semigroup](a: S) -> S = a.combine(a)\n\n"
+    generic_legal(boxes + "main() = println(joined(Box(Sum(1))).item)\n")
+    generic_refused(boxes + "main()\n  println(joined(Box(Sum(1))).item)\n  println(joined(Box(Loud(1))).item.value)\n", "where `A` is `Loud`")
+
+@test("a closure passed on to the function that starts the thread is followed where it is made")
+generic_closures()
+    val passed = "runIt[M: Sendable](body: @sendable () -> M) -> M = spawn(body).join()\n\ntwice[M: Semigroup & Sendable](a: M) -> M = runIt(() -> a.combine(a))\n\n"
+    generic_legal(passed + "main() = println(twice(Sum(1)))\n")
+    generic_refused(passed + "main()\n  println(twice(Sum(1)))\n  println(twice(Loud(1)).value)\n", "through `twice`, where `M` is `Loud`")
+    val held = "twice[M: Semigroup & Sendable](a: M) -> M\n  val body = () -> a.combine(a)\n  spawn(body).join()\n\n"
+    generic_legal(held + "main() = println(twice(Sum(1)))\n")
+    generic_refused(held + "main()\n  println(twice(Sum(1)))\n  println(twice(Loud(1)).value)\n", "(the program leads here from probe.avin, line 22, through `twice`, where `M` is `Loud`)")
+
+@test("a generic local function's own bounds and calls count")
+generic_local_functions()
+    val local = "main()\n  twice[M: Semigroup & Sendable](a: M) -> M = spawn(() -> a.combine(a)).join()\n"
+    generic_legal(local + "  println(twice(Sum(1)))\n")
+    generic_refused(local + "  println(twice(Sum(1)))\n  println(twice(Loud(1)).value)\n", "through `twice`, where `M` is `Loud`")
+    val held = "main()\n  twice[M: Semigroup & Sendable](a: M) -> M\n    val body = () -> a.combine(a)\n    spawn(() -> spawn(body).join()).join()\n"
+    generic_legal(held + "  println(twice(Sum(1)))\n")
+    generic_refused(held + "  println(twice(Loud(1)).value)\n", "it reaches `tally`")
+    // One in a generic function has the type parameters of both.
+    val nested = "outer[N: Semigroup & Sendable](n: N) -> N\n  inner[M: Semigroup & Sendable](a: M) -> (M, N) = spawn(() -> (a.combine(a), n.combine(n))).join()\n  inner(Sum(1)).1\n\n"
+    generic_legal(nested + "main() = println(outer(Sum(2)))\n")
+    generic_refused(nested + "main()\n  println(outer(Sum(2)))\n  println(outer(Loud(2)).value)\n", "it reaches `tally`")
+    val unbounded = generic_errors("main()\n  twice[M: Semigroup](a: M) -> M = spawn(() -> a.combine(a)).join()\n  println(twice(Sum(1)))\n")
+    assert(unbounded.contains("bound it, as in `[M: Sendable]`"), unbounded)
+
+@test("a value of a trait's type may be of any type conforming to it")
+generic_trait_values()
+    val joins = "trait Joins : Sendable\n  join() -> int\n\nclass Calm(n: int) : Joins\n  override join() -> int = n\n\nclass Wild(n: int) : Joins\n  override join() -> int\n    tally.n += 1\n    n\n\ngo[J: Joins](j: J) -> int = spawn(() -> j.join()).join()\n\npick(n: int) -> Joins = if n > 0 then Calm(n) else Wild(n)\n\n"
+    generic_legal(joins + "main()\n  println(go(Calm(1)))\n  println(Wild(1).join())\n")
+    generic_refused(joins + "main()\n  println(go(Calm(1)))\n  println(go(pick(1)))\n", "where `J` is `Joins`")
+
+@test("futures, executors, scopes and actors are held to the same")
+generic_other_threads()
+    for body in ["Future(a.combine(a)).await()", "Executor.shared().future(a.combine(a)).await()", "scope(s -> s.spawn(() -> a.combine(a)).join())"]
+        val later = s"later[M: Semigroup & Sendable](a: M) -> M = $body\n\n"
+        generic_legal(later + "main() = println(later(Sum(1)))\n")
+        generic_refused(later + "main()\n  println(later(Sum(1)))\n  println(later(Loud(1)).value)\n", "through `later`, where `M` is `Loud`")
+    val adder = "actor Adder[M: Semigroup & Sendable](start: M) receives M\n  var total = start\n\n  receive\n    m -> total = total.combine(m)\n\n"
+    generic_legal(adder + "main()\n  val a = start(Adder(Sum(1)))\n  a.tell(Sum(2))\n")
+    generic_refused(adder + "main()\n  val a = start(Adder(Sum(1)))\n  val b = start(Adder(Loud(1)))\n  a.tell(Sum(2))\n  b.tell(Loud(2))\n", "it reaches `tally`")
+
+@test("a type's own equality, hash, display and static members are reached the same way")
+generic_core_traits()
+    val odd = "data Odd(n: int)\n\nimpl Eq for Odd\n  equals(o: Odd) -> bool\n    tally.n += 1\n    n == o.n\n\nimpl Hash for Odd\n  hash -> long\n    tally.n += 1\n    long(n)\n\nimpl Display for Odd\n  display(out: Writer, spec: FormatSpec)\n    tally.n += 1\n    out.write(\"odd\")\n\n"
+    val same = odd + "same[T: Sendable](a: T, b: T) -> bool = spawn(() -> a == b).join()\n\n"
+    generic_legal(same + "main()\n  println(same(1, 1))\n  println(Odd(1) == Odd(1))\n")
+    generic_refused(same + "main()\n  println(same(1, 1))\n  println(same(Some(Odd(1)), Some(Odd(1))))\n", "where `T` is `Option[Odd]`")
+    val hashed = odd + "hashed[T: Hash & Sendable](a: T) -> long = spawn(() -> a.hash).join()\n\n"
+    generic_legal(hashed + "main()\n  println(hashed(1))\n  println(Odd(1).hash)\n")
+    generic_refused(hashed + "main()\n  println(hashed(1))\n  println(hashed((1, Odd(1))))\n", "where `T` is `(int, Odd)`")
+    val show = odd + "show[T: Display & Sendable](a: T) = spawn(() -> println(a)).join()\n\n"
+    generic_legal(show + "main()\n  show(1)\n  println(Odd(1))\n")
+    generic_refused(show + "main()\n  show(1)\n  show(Odd(1))\n", "through `show`, where `T` is `Odd`")
+    val blank = "blank[M: Monoid & Sendable]() -> M = spawn(() -> M.empty().combine(M.empty())).join()\n\n"
+    generic_legal(blank + "main() = println(blank[Sum[int]]())\n")
+    generic_refused(blank + "main()\n  println(blank[Sum[int]]())\n  println(blank[Loud]().value)\n", "where `M` is `Loud`")
+
+@test("a library's generic function is held to what the program calls it at, and to nothing where it calls none")
+generic_library_functions()
+    val dir = canonicalize(make_temp_dir("avin-generic-reach").unwrap()).unwrap()
+    defer _ = remove_dir_all(dir)
+    val text = "module avin.joining\n\nimport avin.threads.spawn\n\nvar noted = 0\n\ndata Noted(n: int)\n\nimpl Semigroup for Noted\n  combine(o: Noted) -> Noted\n    noted += 1\n    Noted(n + o.n)\n\njoined[M: Semigroup & Sendable](a: M, b: M) -> M = spawn(() -> a.combine(b)).join()\n"
+    val tc = library_fixture_toolchain(dir, [("joining/joining.avin", text)])
+    val said = (body: string) -> lower_source(tc, source_of("probe.avin", "import avin.joining.{joined, Noted}\n\n" + GenericHead + body)) match
+        Ok(_) -> ""
+        Err(d) -> unwrapped(d)
+    for body in ["main() = println(1)\n", "main() = println(joined(Sum(1), Sum(2)))\n"]
+        assert(said(body) == "", said(body))
+    val own = said("main()\n  println(joined(Sum(1), Sum(2)))\n  println(joined(Loud(1), Loud(2)).value)\n")
+    assert(own.contains("it reaches `tally`") && own.contains("through `joined`, where `M` is `Loud`"), own)
+    val theirs = said("main() = println(joined(Noted(1), Noted(2)).n)\n")
+    assert(theirs.contains("it reaches `noted`") && theirs.contains("where `M` is `Noted`"), theirs)
