@@ -286,8 +286,13 @@ declared with no type that holds a lambda, a function reference or a method valu
 `@sendable` type where its value passes ([what is shared](/spec/threads/#what-is-shared)). The error names the part that is not sendable:
 
 ```text
-error: `JobMsg` cannot be sent between actors: its variant `Fill` holds a `Buffer[byte]`, which is mutable; send an immutable copy (`toVector`), or the buffer as an `Isolated[Buffer[byte]]`
+error: `JobMsg` does not conform to `Sendable`, so the actor `Job` cannot
+       receive it: its field `into` holds a `Buffer[byte]`, which is
+       mutable; an immutable copy (`toVector`) is sendable
 ```
+
+That is the error for an actor `Job` whose messages are `data JobMsg` with a variant
+`Fill(into: Buffer[byte])`.
 
 An `Array` is not sendable either, however it is used; it crosses without a copy as an
 `Isolated[Array[T]]`, made by [`Isolated.move`](#handing-over-ownership).

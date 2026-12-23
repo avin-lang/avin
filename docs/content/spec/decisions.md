@@ -20705,6 +20705,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   shadow-stack frame on every call, for a path almost never taken; a clause is to cost its condition
   and a branch. ALTERNATIVES: build it in the function (that frame); a function of its own for each
   clause's failure (more code for the same result).
+- Settled on the user's delegation 2026-12-23 (branch `fmt-operator-space`): **where `avin fmt` joins two lines, the space
+  between them is the one the two tokens take on a line, whatever the source's line break.** `++` and
+  `--` between two operands are spaced as every binary operator is (`a++b` becomes `a ++ b`), and a
+  chain of them too wide for its line breaks before each, as one of `+` does. A line is never broken
+  where that would change its meaning: a value that is a one-line `if` or `while` with its `else` on
+  the next line stays on the line it began; a statement starting with a call of no arguments
+  (`size() - n`) is not broken after it, where `size()` would declare a function; a lambda's clause
+  keeps its patterns and guard on one line. Such a line stays long where nothing else in it breaks.
+  WHY: the file was laid out again with all its own line breaks when one such line would have
+  changed it. ALTERNATIVES: keep `a++b` as written (the one operator spaced two ways).
 
 ## Open
 
