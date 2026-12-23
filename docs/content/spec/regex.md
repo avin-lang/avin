@@ -331,7 +331,7 @@ main()
     from = next
 ```
 
-```output
+```text output
 name x1
 other =
 number 42
@@ -393,7 +393,7 @@ main()
     from = m.end()
 ```
 
-```output
+```text output
 2 say
 1 "hi"
 0 // aloud
