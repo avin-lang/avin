@@ -22,13 +22,13 @@ class Pattern private (
   // With a `limit` above 0 there are at most `limit` pieces, the last holding the rest of the
   // text; with 0 the empty pieces at the end are dropped; below 0 every piece is kept.
   split(input: string, limit: int = 0) -> Array[string] = splitting(
-    Searched(input, program, patternNames, Vector.empty[string](), true),
+    Searched(MatchInput(input), 0, 0, program, patternNames, Vector.empty[string](), true),
     limit,
   )
 
   // The pieces, as `split` gives them, or the error where an attempt spent its step budget.
   trySplit(input: string, limit: int = 0) -> Result[Array[string], MatchError]
-    val e = Searched(input, program, patternNames, Vector.empty[string](), false)
+    val e = Searched(MatchInput(input), 0, 0, program, patternNames, Vector.empty[string](), false)
     val pieces = splitting(e, limit)
     e.checked(pieces)
 
@@ -80,36 +80,69 @@ class Regex private (
 
   // Whether the whole of `source` matches; for a regex made by `unanchored()`, whether any part of
   // it does.
-  matches(source: string) -> bool
-    val e = searching(source)
-    if unanchoredMatch then e.engine.search(0) else e.engine.matchAt(0, true)
+  matches(source: string) -> bool = matches(MatchInput(source))
 
   // The first match in `source`, as text.
-  findFirstIn(source: string) -> Option[string]
-    val e = searching(source)
-    if e.engine.search(0) then Some(e.matched) else None
+  findFirstIn(source: string) -> Option[string] = findFirstIn(MatchInput(source))
 
   // The first match in `source`.
-  findFirstMatchIn(source: string) -> Option[Match]
-    val e = searching(source)
-    if e.engine.search(0) then Some(e.snapshot()) else None
+  findFirstMatchIn(source: string) -> Option[Match] = findFirstMatchIn(MatchInput(source))
 
   // A match at the start of `source`, as text.
-  findPrefixOf(source: string) -> Option[string]
-    val e = searching(source)
-    if e.engine.matchAt(0, false) then Some(e.matched) else None
+  findPrefixOf(source: string) -> Option[string] = findPrefixOf(MatchInput(source))
 
   // A match at the start of `source`.
-  findPrefixMatchOf(source: string) -> Option[Match]
-    val e = searching(source)
-    if e.engine.matchAt(0, false) then Some(e.snapshot()) else None
+  findPrefixMatchOf(source: string) -> Option[Match] = findPrefixMatchOf(MatchInput(source))
 
   // Every match in `source`, left to right and not overlapping, as text. After an empty match the
   // next search starts one character further on.
-  findAllIn(source: string) -> MatchIterator = MatchIterator(searching(source))
+  findAllIn(source: string) -> MatchIterator = findAllIn(MatchInput(source))
 
   // Every match in `source`, as `findAllIn` finds them.
-  findAllMatchIn(source: string) -> Iterator[Match] = findAllIn(source).matchData()
+  findAllMatchIn(source: string) -> Iterator[Match] = findAllMatchIn(MatchInput(source))
+
+  // The searches from a place in a text. Each takes the text as a `MatchInput`, which many searches
+  // share, and `from`, the byte offset to search from. The text before `from` is there for `^`, `\b`,
+  // `\B` and a lookbehind to see. `\G` matches at `lastEnd`, a byte offset too: `from` where it is
+  // left out, and nowhere where it is -1.
+
+  // Whether the text from `from` to the input's end matches; for a regex made by `unanchored()`,
+  // whether any part of it does.
+  matches(input: MatchInput, from: int = 0, lastEnd: int = from) -> bool = matching(
+    searching(input, from, lastEnd)
+  )
+
+  // The first match that starts at `from` or after it, as text.
+  findFirstIn(input: MatchInput, from: int = 0, lastEnd: int = from) -> Option[string]
+    val e = searching(input, from, lastEnd)
+    if e.findNext() then Some(e.matched) else None
+
+  // The first match that starts at `from` or after it.
+  findFirstMatchIn(input: MatchInput, from: int = 0, lastEnd: int = from) -> Option[Match]
+    val e = searching(input, from, lastEnd)
+    if e.findNext() then Some(e.snapshot()) else None
+
+  // A match that starts exactly at `from`, as text.
+  findPrefixOf(input: MatchInput, from: int = 0, lastEnd: int = from) -> Option[string]
+    val e = searching(input, from, lastEnd)
+    if e.matchHere(false) then Some(e.matched) else None
+
+  // A match that starts exactly at `from`.
+  findPrefixMatchOf(input: MatchInput, from: int = 0, lastEnd: int = from) -> Option[Match]
+    val e = searching(input, from, lastEnd)
+    if e.matchHere(false) then Some(e.snapshot()) else None
+
+  // Every match from `from` on, as text; after the first, `\G` matches where the one before ended.
+  findAllIn(input: MatchInput, from: int = 0, lastEnd: int = from) -> MatchIterator = MatchIterator(
+    searching(input, from, lastEnd)
+  )
+
+  // Every match from `from` on, as `findAllIn` finds them.
+  findAllMatchIn(
+      input: MatchInput,
+      from: int = 0,
+      lastEnd: int = from,
+  ) -> Iterator[Match] = findAllIn(input, from, lastEnd).matchData()
 
   // `target` with every match replaced by `replacement`, in which `$n` and `${name}` stand for
   // what a group matched (nothing where it took no part) and a backslash makes the character after
@@ -148,37 +181,91 @@ class Regex private (
   // The checked searches: each answers what the search of its name does, or a `MatchError` where
   // an attempt at a start spent its step budget, in place of trapping. A search over text from
   // outside the program, or with a pattern from outside it, uses these to go on.
-  tryMatches(source: string) -> Result[bool, MatchError]
-    val e = checking(source)
-    val found = if unanchoredMatch then e.engine.search(0) else e.engine.matchAt(0, true)
-    e.checked(found)
+  tryMatches(source: string) -> Result[bool, MatchError] = tryMatches(MatchInput(source))
 
-  tryFindFirstIn(source: string) -> Result[Option[string], MatchError]
-    val e = checking(source)
-    e.checked(if e.engine.search(0) then Some(e.matched) else None)
+  tryFindFirstIn(source: string) -> Result[Option[string], MatchError] = tryFindFirstIn(
+    MatchInput(source)
+  )
 
-  tryFindFirstMatchIn(source: string) -> Result[Option[Match], MatchError]
-    val e = checking(source)
-    e.checked(if e.engine.search(0) then Some(e.snapshot()) else None)
+  tryFindFirstMatchIn(source: string) -> Result[Option[Match], MatchError] = tryFindFirstMatchIn(
+    MatchInput(source)
+  )
 
-  tryFindPrefixOf(source: string) -> Result[Option[string], MatchError]
-    val e = checking(source)
-    e.checked(if e.engine.matchAt(0, false) then Some(e.matched) else None)
+  tryFindPrefixOf(source: string) -> Result[Option[string], MatchError] = tryFindPrefixOf(
+    MatchInput(source)
+  )
 
-  tryFindPrefixMatchOf(source: string) -> Result[Option[Match], MatchError]
-    val e = checking(source)
-    e.checked(if e.engine.matchAt(0, false) then Some(e.snapshot()) else None)
+  tryFindPrefixMatchOf(source: string) -> Result[Option[Match], MatchError] = tryFindPrefixMatchOf(
+    MatchInput(source)
+  )
 
   // Every match, as `findAllIn` finds them, gathered: the error ends the search wherever it is met,
   // and none of the matches found before it is given.
-  tryFindAllIn(source: string) -> Result[Vector[string], MatchError]
-    val e = checking(source)
+  tryFindAllIn(source: string) -> Result[Vector[string], MatchError] = tryFindAllIn(
+    MatchInput(source)
+  )
+
+  tryFindAllMatchIn(source: string) -> Result[Vector[Match], MatchError] = tryFindAllMatchIn(
+    MatchInput(source)
+  )
+
+  // The checked searches from a place in a text.
+  tryMatches(
+      input: MatchInput,
+      from: int = 0,
+      lastEnd: int = from,
+  ) -> Result[bool, MatchError]
+    val e = checking(input, from, lastEnd)
+    e.checked(matching(e))
+
+  tryFindFirstIn(
+      input: MatchInput,
+      from: int = 0,
+      lastEnd: int = from,
+  ) -> Result[Option[string], MatchError]
+    val e = checking(input, from, lastEnd)
+    e.checked(if e.findNext() then Some(e.matched) else None)
+
+  tryFindFirstMatchIn(
+      input: MatchInput,
+      from: int = 0,
+      lastEnd: int = from,
+  ) -> Result[Option[Match], MatchError]
+    val e = checking(input, from, lastEnd)
+    e.checked(if e.findNext() then Some(e.snapshot()) else None)
+
+  tryFindPrefixOf(
+      input: MatchInput,
+      from: int = 0,
+      lastEnd: int = from,
+  ) -> Result[Option[string], MatchError]
+    val e = checking(input, from, lastEnd)
+    e.checked(if e.matchHere(false) then Some(e.matched) else None)
+
+  tryFindPrefixMatchOf(
+      input: MatchInput,
+      from: int = 0,
+      lastEnd: int = from,
+  ) -> Result[Option[Match], MatchError]
+    val e = checking(input, from, lastEnd)
+    e.checked(if e.matchHere(false) then Some(e.snapshot()) else None)
+
+  tryFindAllIn(
+      input: MatchInput,
+      from: int = 0,
+      lastEnd: int = from,
+  ) -> Result[Vector[string], MatchError]
+    val e = checking(input, from, lastEnd)
     val found = Vector.newBuilder[string]()
     while e.findNext() do found.addOne(e.matched)
     e.checked(found.result())
 
-  tryFindAllMatchIn(source: string) -> Result[Vector[Match], MatchError]
-    val e = checking(source)
+  tryFindAllMatchIn(
+      input: MatchInput,
+      from: int = 0,
+      lastEnd: int = from,
+  ) -> Result[Vector[Match], MatchError]
+    val e = checking(input, from, lastEnd)
     val found = Vector.newBuilder[Match]()
     while e.findNext() do found.addOne(e.snapshot())
     e.checked(found.result())
@@ -211,9 +298,8 @@ class Regex private (
   // or any part for a regex made by `unanchored()`. This makes a regex an extractor, so the pattern
   // `date(y, m, d)` takes a date apart. A group that took no part gives the empty string.
   override unapplySeq(source: string) -> Option[List[string]]
-    val e = searching(source)
-    val found = if unanchoredMatch then e.engine.search(0) else e.engine.matchAt(0, true)
-    if found then Some(groupTexts(e.snapshot())) else None
+    val e = searching(MatchInput(source), 0, 0)
+    if matching(e) then Some(groupTexts(e.snapshot())) else None
 
   // The same pattern, where `matches` asks whether any part of the text matches.
   unanchored -> Regex = Regex(text, program, patternNames, names, true)
@@ -228,21 +314,34 @@ class Regex private (
     if limit <= 0 then fail(s"step limit $limit is not above 0")
     Regex(text, limitedTo(program, limit), patternNames, names, unanchoredMatch)
 
-  private searching(source: string) -> Searched = Searched(
-    source,
-    program,
-    patternNames,
-    names,
-    true,
-  )
+  private searching(
+      input: MatchInput,
+      from: int,
+      lastEnd: int,
+  ) -> Searched = searchedFrom(input, from, lastEnd, true)
 
-  private checking(source: string) -> Searched = Searched(
-    source,
-    program,
-    patternNames,
-    names,
-    false,
-  )
+  private checking(
+      input: MatchInput,
+      from: int,
+      lastEnd: int,
+  ) -> Searched = searchedFrom(input, from, lastEnd, false)
+
+  private searchedFrom(input: MatchInput, from: int, lastEnd: int, trapping: bool) -> Searched
+    val start = input.indexOf(from)
+    searched(input, start, input.lastIndex(from, start, lastEnd), trapping)
+
+  // A search of `input` from the character index `start`, with `\G` at the index `last`.
+  private searched(
+      input: MatchInput,
+      start: int,
+      last: int,
+      trapping: bool,
+  ) -> Searched = Searched(input, start, last, program, patternNames, names, trapping)
+
+  // Whether `e` matches as `matches` asks.
+  private matching(
+      e: Searched
+  ) -> bool = if unanchoredMatch then e.findNext() else e.matchHere(true)
 
   // `target` with the matches `replacer` gives a replacement for replaced, the first only when
   // `once`.
@@ -250,14 +349,14 @@ class Regex private (
       target: string,
       replacer: (Match) -> Option[string],
       once: bool,
-  ) -> string = replacingIn(searching(target), replacer, once)
+  ) -> string = replacingIn(searching(MatchInput(target), 0, 0), replacer, once)
 
   private tryReplacing(
       target: string,
       replacer: (Match) -> Option[string],
       once: bool,
   ) -> Result[string, MatchError]
-    val e = checking(target)
+    val e = checking(MatchInput(target), 0, 0)
     val replaced = replacingIn(e, replacer, once)
     e.checked(replaced)
 
@@ -398,19 +497,32 @@ impl string
   // The string compiled as a pattern, as `Regex(self, groupNames*)`.
   r(groupNames: string*) -> Regex = Regex(self, groupNames*)
 
-// A text being searched: its characters as code points, the byte offset each starts at with the
-// text's length after the last, and the matcher running over them.
-// A `trapping` search traps when an attempt spends its step budget; any other ends, and `checked`
-// answers its error.
+// A text being searched from the character index `from`, with `\G` at `lastEnd`, and the matcher
+// running over it. A `trapping` search traps when an attempt spends its step budget; any other ends,
+// and `checked` answers its error.
 private class Searched(
-    val source: string,
+    input: MatchInput,
+    from: int,
+    lastEnd: int,
     program: Program,
     private val patternNames: Vector[(string, int)],
     private val names: Vector[string],
     trapping: bool,
 )
-  private val offsets = Buffer[int]()
-  val engine: Engine = Engine(program, decode(source, offsets), trapping)
+  val source: string = input.source
+  private val offsets: Array[int] = input.decoded.offsets
+  val engine: Engine = Engine(
+    program,
+    input.decoded.codes,
+    input.to,
+    input.room,
+    from,
+    lastEnd,
+    trapping,
+  )
+
+  // Whether the pattern matches from the place to search from exactly, and to the end when `whole`.
+  matchHere(whole: bool) -> bool = engine.matchAt(engine.last, whole)
 
   // `value`, or the error where the search spent its budget.
   checked[T](value: T) -> Result[T, MatchError] = if engine.exhausted then Err(
@@ -428,10 +540,10 @@ private class Searched(
   findNext() -> bool
     var from = engine.last
     if from == engine.first then from += 1
-    if from > engine.text.length
+    if from > engine.to
       for k in 0..<engine.groups.length do engine.groups(k) = -1
       return false
-    engine.search(from)
+    engine.search(from, engine.to + 1)
 
   // The current match, with its groups as byte offsets.
   snapshot() -> Match
@@ -444,19 +556,6 @@ private class Searched(
         starts(g) = offsets(s)
         ends(g) = offsets(engine.groups(g * 2 + 1))
     Match(source, starts.toArraySeq, ends.toArraySeq, patternNames, names)
-
-// The code points of `s`, with the byte offset of each and of the end added to `offsets`.
-private decode(s: string, offsets: Buffer[int]) -> Array[int]
-  val codes = Buffer[int]()
-  val n = s.byteLength
-  var i = 0
-  while i < n
-    offsets.addOne(i)
-    val c = s.charAt(i)
-    codes.addOne(int(c))
-    i += charWidth(int(c))
-  offsets.addOne(n)
-  codes.toArray()
 
 // One match: the text it was found in, and where the whole match and each group start and end, as
 // byte offsets. A group that took no part in the match starts and ends at -1 and has no text. Nothing

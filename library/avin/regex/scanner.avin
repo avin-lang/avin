@@ -1,0 +1,70 @@
+module avin.regex
+
+// Several regexes searching one text together: `findFirstMatch` answers the match that starts first,
+// whichever regex made it, and which one that was, the earlier in `regexes` where two start at one
+// place. It is what a tokenizer asks at each step, once it has made a scanner for the text or line.
+//
+// A scanner remembers how far each regex has looked and the match it found there, so as the position
+// moves on through the text a regex is not run again until the position passes its match. Asking about
+// an earlier position is answered too, by searching again. Like the input, a scanner belongs to one
+// thread.
+class MatchScanner(val input: MatchInput, val regexes: Vector[Regex])
+  private val known: Array[Known] = Array.tabulate(regexes.length, _ -> Known())
+
+  // The index in `regexes` of the regex whose first match at `from` or after it starts first, and
+  // that match; `\G` matches at `lastEnd`, as in `Regex.findFirstMatchIn`.
+  findFirstMatch(from: int = 0, lastEnd: int = from) -> Option[(int, Match)] = scan(
+    from,
+    lastEnd,
+    true,
+  ) match
+    Ok(found) -> found
+    Err(e) -> fail(e.message)
+
+  // As `findFirstMatch`, or the error where a regex spent its step budget at a start before any match
+  // found.
+  tryFindFirstMatch(
+      from: int = 0,
+      lastEnd: int = from,
+  ) -> Result[Option[(int, Match)], MatchError] = scan(from, lastEnd, false)
+
+  private scan(
+      from: int,
+      lastEnd: int,
+      trapping: bool,
+  ) -> Result[Option[(int, Match)], MatchError]
+    val start = input.indexOf(from)
+    val last = input.lastIndex(from, start, lastEnd)
+    // Where the best match so far starts: only a match before it is better.
+    var before = input.to + 1
+    var best = -1
+    for which in 0..<regexes.length if before > start
+      val regex = regexes(which)
+      val k = known(which)
+      if not (k.from <= start <= k.next) or (regex.program.seesLastEnd and k.lastEnd != last)
+        k.from = start
+        k.next = start
+        k.lastEnd = last
+        k.found = None
+      if k.found.isEmpty and k.next < before
+        val e = regex.searched(input, k.next, last, trapping)
+        val found = e.engine.search(k.next, before)
+        if e.engine.exhausted then return Err(e.engine.error())
+        if found
+          k.next = e.engine.first
+          k.found = Some(e.snapshot())
+        else
+          k.next = before
+      if k.found.nonEmpty and k.next < before
+        before = k.next
+        best = which
+    Ok(if best < 0 then None else known(best).found.map(m -> (best, m)))
+
+// What a scanner knows of one regex, in character indices: no match starts at `from` or after it and
+// before `next`, with `\G` at `lastEnd`, and `found` is the match that starts at `next`, where one is
+// known to.
+private class Known
+  var from = 0
+  var next = 0
+  var lastEnd = -1
+  var found: Option[Match] = None
