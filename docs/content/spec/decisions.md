@@ -20431,6 +20431,78 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed (branch `impl-visibility`; a design, not built): **an impl of a trait never clashes with
+  another trait's, and a call sees the methods of the traits its file sees.** Two modules that do not
+  know of each other can then always be in one program.
+  - *Today*: a type has one method of each name and parameter types, whichever impl gives it and
+    wherever that impl is, and the second is an error at its declaration: "`describe` is already a
+    method of `int` with the same parameter types". The same holds of `int`, `Vector[T]`, a data type
+    and a class, of a trait's method and one of the type's own (`take(n: int)` on `string`), of
+    `describe` in one trait and `describe(n: int)` in the other, and of an extension beside a
+    conformance. A conformance's methods are called from every file, importing its trait or not, while
+    an extension's are seen only where its module is, so a dependency's trait takes its names from
+    every program, a private trait's too, whose method any file can call. One error is silent: where
+    `Tell` has a default `describe` and `impl Tell for int` gives none, `Tell`'s `describe` on an `int`
+    is the other trait's. Two exceptions exist already: static members, apart by trait since
+    2026-12-17 and ambiguous only at the call, and a width's impls beside those for every width.
+  - *Declaring*: impls of two traits may give a type one name, with the same parameter types or other
+    ones, with a parameter list or without, and so may an impl of a trait and the type itself. Within
+    one impl, one trait and the traits it requires, or the type's own methods, the overload rules stay.
+    A class that names both traits in its header still implements both with one method.
+  - *Implementing*: a trait's method is the one its own impl gives, or an impl of a trait requiring it;
+    then the trait's default; never an unrelated trait's. An impl that gives neither lacks the method,
+    and is refused where it is written.
+  - *Calling* `x.describe`, a method value and a bare name in an impl alike: (1) the type's own
+    methods, those of its class or of an impl without a trait in its module; (2) those of conformances
+    and extensions whose module the file sees, by the rule extensions have: it is the file's own, it is
+    imported, whole or a declaration of it, or it is the core library. A conformance written in its
+    type's module is seen wherever the type is, and a private trait's only in its own module. A method
+    of an earlier step hides only those of the same parameter types. Of two in step 2 with the same
+    ones, a trait the file can name (declares, imports, or has from the core library) comes before one
+    it cannot. Two that remain are an error at the call, naming both traits and the way to pick.
+  - *Picking*: the ascription, `(x: Tell).describe`, works today, but not for a trait that mentions
+    `Self`, which is a bound and no type (`(1: Near).near(2)` is refused), and its receiver is boxed.
+    The smallest form for every trait is the one refused today with advice about static members:
+    **`Tell.describe(x)`, `Near.near(x, y)`**, the trait's method with its receiver as the first
+    argument, called directly. A member of the trait's companion object with that name is found first.
+    Static members are picked by a type parameter bounded by the trait, as today.
+  - *A method not seen* is reported as an extension's is: "`describe` is added to `int` by module `a`,
+    which this file does not import".
+  - *Through the trait*: a bound (`T: Tell`) and a value of type `Tell` always get `Tell`'s, by its
+    place in the type's method table, and need no import. `is` and a type pattern test the conformance,
+    not a name. What the language calls by itself calls its own trait's method: a hole and `println`
+    `Display`'s, `==` `Eq`'s, `<` `Ord`'s, `for` `Iterable`'s, an operator the one of `Add` and its
+    like where the type has it. Holes, comprehensions and operators find theirs by name today, so each
+    has to say which trait it means. A derive template's code sees what the template's file sees, so a
+    derived codec never depends on the imports of the type's file. An interpolator keeps the rule it
+    has, which is step 2's.
+  - *Tools*: completion offers what a call would find; it adds no imports today, and offering an unseen
+    trait's method with its import is a separate feature.
+  - *What it breaks*: nothing found. A textual count of the calls whose name is a method of a trait
+    implemented for another module's type, in a file that cannot name the trait, gave 263 candidates in
+    this repository (`library` 73, `tests/run` 159, `tests/programs` 19, the documentation 9,
+    `examples` 3) and 133 in twelve of the avin-lang repositories. Judged by their text, each is a
+    function of a module (`json.encode`), a method of the type's own (`BigInt`'s `pow`, `int`'s `abs`,
+    `real`'s `isNaN`) or a name inside a text. The count sees no receiver's type; the compiler, once
+    built, decides. Not counted: impls that lean on an unrelated trait's method, now refused. The
+    reject corpora pin the wording of the old message in 21 files, of which those where two traits
+    meet change.
+  - *Compile time*: nothing is keyed by a method's name for a type; lookup reads the type's methods, or
+    those of all built-in types, comparing names. The new test runs only on the methods whose name
+    matched. The impl's trait is recorded for static members already and would be for every method, and
+    such a method's symbol gets the suffix static members have, `as a.Describe`, only where two share
+    a name.
+  - ALTERNATIVES: *only traits the file can name are seen* (simpler, without the tie rule, but
+    `import avin.html.Html` would no longer bring `html"…"`, as `tests/run/html_page.avin` and every
+    other user of it expects); *every method callable as today, an error only where two are found
+    and neither trait is in scope* (breaks nothing, but a call that leans on an unseen trait breaks when
+    a second dependency adds the name, and no program was found that needs it); *no tie rule* (importing
+    a class from a module would make a program's own trait's call ambiguous); *the type's own methods
+    and traits' equal* (a method the library adds to `int` would break programs instead of being
+    taken in silence; an extension already gives way to the type's own); *the ascription alone to
+    pick* (no new form, but a trait that mentions `Self` needs a function written for the call).
+    **Review with the user**: a call can need an import it did
+    not need, and a type's new method takes over a call that found a trait's.
 
 ## Open
 
