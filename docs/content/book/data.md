@@ -88,7 +88,8 @@ Triangle(3, 4, 5) has area 6.000
 The patterns `Circle(r)` and `Rect(w, h)` test which variant a shape is and name its fields at the
 same time. A `match` takes data apart the same way. The compiler knows every variant of `Shape`, so
 it checks that every one is handled: add a `Square` variant, and each function that forgets it is an
-error until it learns how.
+error until it learns how. A pattern may also name the fields it wants and leave out the rest:
+`Rect(height = h)` matches any `Rect` and names its second field.
 
 A variant may hold values of its own type, which makes a **recursive** type. A binary search tree is
 either empty or a node with a value and two smaller trees, every value on its left less than its own

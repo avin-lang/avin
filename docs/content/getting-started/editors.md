@@ -109,6 +109,7 @@ what would compile there:
 | After a type's name, `Map.` | Its static members, and the members of its companion object |
 | A name in an expression | The locals and parameters in scope at the cursor, then the enclosing class's members, then the module's declarations, then the file's imports, then the core library's, then the keywords that begin an expression or a local declaration: `def`, `val`, `var`, `if`, `match`, `for`, `while`, `loop`, `return`, `break`, `continue`, `true`, `false` |
 | Where a type is written: after `:`, after `->`, in `[…]` | Types only: type parameters, the module's types, imported ones, the core library's and the built-in types |
+| Among a variant's patterns, `Shipped(` | The fields the pattern does not match yet, by name or by position, each with its type |
 | In an import, `import a.` or `import a.b.{…}` | The modules below the one named and its public declarations; inside braces, the declarations only |
 
 Each item carries what hover would show for it, a signature or a type, and the comment above its
