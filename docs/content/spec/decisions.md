@@ -8181,9 +8181,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Settled on the user's delegation 2026-11-12 (built on branch `lazylist-perf`): **A lazy list's cell is one object of three words,
   filled in place by the one function that evaluates it.** `LazyList[+T]` holds `pending` (the
   evaluating function until it has run, a constant trapping function while it runs, then `None`),
-  `first` and `rest`; an empty cell is one whose `rest` is itself, and a cell evaluated as another
-  list's first cell whose rest would be itself points at that other cell instead (the same element,
-  then itself again), so a list that is its own tail still repeats. Making a cell allocates the cell
+  `first` and `rest`; an empty cell is one whose `rest` is `None` (branch `lazy-list-cycles`), so a
+  list that is its own tail is a cell whose rest is itself. Making a cell allocates the cell
   and the function that evaluates it, and evaluating it allocates only the cells after it and the
   elements; a cell is read with a test of `pending` and no lock, since a lazy list is not sendable.
   To keep the element and the rest in a covariant class, the core library gains the intrinsic
@@ -14066,7 +14065,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `--packages` the fetched packages too. `avin clean` keeps its meaning (one program's builds, or
   `--all` every program's). Why: the user sees what the cache holds and can empty it without
   knowing its layout. Alternatives: folding these into `avin clean` (whose argument is a program).
-- Proposed 2026-12-23 (branch `cache-limit`): **the build cache's limit holds under load**, which
+- Settled on the user's delegation 2026-12-23 (branch `cache-limit`): **the build cache's limit holds under load**, which
   replaces "nothing used within the hour is evicted" above. The cache had reached 31G against its
   limit of 5G, nearly all of it used within the hour. (1) A program's instance cache keeps, of the
   module files its last build does not name, only the newest up to 32 MB; before, each edit left
@@ -17904,18 +17903,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   reason repeats only the one byte that was wrong, escaped where it is not printable ASCII, and a
   trap's `500` has none. Source-breaking for a page written `(status) -> …`. Review with the user: the
   break, and how much a refusal should say.
-  - Proposed: `RequestErrorPage` is `(int, string, ServerRequest)`, the reason second, so the two pages
+  - Settled on the user's delegation 2026-12-23: `RequestErrorPage` is `(int, string, ServerRequest)`, the reason second, so the two pages
     begin alike. An absent reason is `""` and not an `Option`, since every page would only turn `None`
     into no text. Limits are named with their numbers, which a client could find by trying.
 - Settled on the user's delegation 2026-12-22 (branch `refusal-reason`): **bytes at 0x80 and above in a
   request's target are accepted where they are UTF-8 and read as if percent-encoded; others are `400`.**
   Clients send them raw. ASCII that RFC 3986 does not allow stays `400`. Review with the user.
-  - Proposed: `request.target` and `query` hold the encoded form, not the bytes as sent, so a redirect,
+  - Settled on the user's delegation 2026-12-23: `request.target` and `query` hold the encoded form, not the bytes as sent, so a redirect,
     a proxied request or a log line made from them is ASCII, and a target has one form whichever way it
     was sent. The alternative, keeping the raw text, would put bytes in a header that clients read
     differently. A `ServerRequest` a program makes does the same. The characters `Url.parse` refuses
     beyond ASCII (a no-break space, U+0085) are accepted, as their escapes are.
-- Proposed 2026-12-22 (branch `refusal-reason`): **a wait that runs out in a TLS handshake or a proxy's
+- Settled on the user's delegation 2026-12-23 (branch `refusal-reason`): **a wait that runs out in a TLS handshake or a proxy's
   tunnel names the request's `timeout`, unless `connectTimeout` is what ran out**, where the message
   stays as it was.
 - Proposed 2026-12-13 (branch `gc-parallel`): **a collection's mark is shared by the threads its
@@ -19205,7 +19204,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   mark that can arrive late makes the file's first lines lie. ALTERNATIVES: accepting it anywhere at
   the top level (the old behaviour); requiring it on the line right after `module` (refuses a header
   with comments or imports before the mark, which nothing gains from).
-- Proposed 2026-12-22 (built on branch `tests-import`; [declarations](/spec/declarations/#tests)):
+- Settled on the user's delegation 2026-12-23 (built on branch `tests-import`; [declarations](/spec/declarations/#tests)):
   **an import of what a `@tests` file declares is allowed in any file, and each use of the name is
   judged where it stands; an export of one from an ordinary file is still refused, once.** The
   chapter let a test in any file name a `@tests` file's declarations, while the import that would
@@ -20563,6 +20562,35 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   name a string it did not define, which failed in clang. `type_of` still describes a type as it was
   written. ALTERNATIVES: the spelling in the instance's cache key (every instance over a union made
   once per spelling).
+- Settled on the user's delegation 2026-12-23 (branch `lazy-list-cycles`; [LazyList](/spec/collections/#lazylist)): **a lazy list that goes
+  round is shown with each element once and then `↻`**, by `Display` and `Debug`: `[1, ↻]`,
+  `[0, 1, 2, ↻]`, in constant memory and evaluating nothing. The mark comes once the circle's closing
+  cell is evaluated; before that the end is `…`. The elements counted when the showing begins are the
+  ones shown, whatever the elements' own text evaluates. WHY: `…` says there is more not yet
+  computed, and here everything is computed, so the two ends need different marks. ALTERNATIVES: `…`
+  for both (says something false); brackets round the elements that repeat, `[0, (1, 2)…]` (says where
+  the circle begins, but looks like a list of a tuple); the word `again` (reads as an element of a list of
+  strings); each cell once (the closing cell is a copy of the first, so a circle of one would show
+  `[1, 1, ↻]`).
+- Settled on the user's delegation 2026-12-23 (branch `lazy-list-cycles`): **`x +: xs` puts a cell of its own between `x` and `xs`'s
+  second cell**, a copy of `xs`'s first evaluated when it is read, where the cell of `x` was followed by
+  `xs` itself. Two cells then have the same rest only where one is a copy of the other, which is how a
+  circle's first element is told exactly without comparing elements. Comparing `(1 +: xs)` with
+  `(1 +: xs)` evaluates the first cell of `xs`, and nothing after it. ALTERNATIVES: a flag in every cell
+  (a fourth word); comparing elements (runs a program's `==` while printing).
+- Settled on the user's delegation 2026-12-23 (branch `lazy-list-cycles`): **`==` of two circles made apart that never differ does not
+  end, and neither does the hash of a circle**; two lists on one circle are equal when they come to
+  the same cell. ALTERNATIVE: `==` that notices the pair of cells coming round again (it could answer
+  `true`, but a hash that agreed with it would have to give circles of the same elements and
+  different lengths one value).
+- Settled on the user's delegation 2026-12-23 (branch `lazy-list-cycles`): **every method of a lazy list that answers a sequence of
+  elements is lazy**: `scanLeft`, `collect`, `withFilter`, `tapEach`, `concat`, `zip` with any
+  collection, `partition`, `partitionMap` and `span` answer lazy lists where they built vectors, so
+  each works on an endless list and a guarded comprehension over one is one. The functions given are
+  called once for each element. `grouped` and `sliding` stay iterators, already lazy; `groupBy`,
+  `groupMap`, the conversions and the folds need every element. `flatten` still makes a vector: an impl
+  adding it to `LazyList[Iterable[T]]` is ambiguous with the one adding it to `Iterable[Iterable[T]]`.
+  ALTERNATIVE: `scanLeft` alone (leaves `for n in naturals if p(n) yield n` never ending).
 
 ## Open
 
