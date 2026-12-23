@@ -3234,6 +3234,32 @@ named is of the first thing wrong.
 | `Truncated(at)` | The text ends inside a unit: an odd number of hexadecimal digits, base64 whose length is not a multiple of four, base64url one character past one, base32 whose digits past a multiple of eight are 1, 3 or 6 or whose padding is not completed to eight. `at` is the text's length. |
 | `UnusedBits(at)` | The last digit of the data sets bits no bytes would set. |
 
+## `avin.unicode`
+
+Where Unicode's extended grapheme clusters, the characters a reader sees, begin and end in an array
+of code points: the rules and the table `string.graphemes`, `string.displayWidth` and a regular
+expression's `\X` and `\b{g}` share. A program with a string wants
+[`graphemes`](/spec/types/#grapheme-clusters); these are for one that already holds code points.
+
+- `graphemeEnd(text, i, to)` is where the cluster that starts at `i` ends, in `text` up to `to`.
+- `isGraphemeBoundary(text, i, to)` is whether `i` is between two clusters, or at either end.
+
+```text run
+import avin.unicode.{graphemeEnd, isGraphemeBoundary}
+
+main()
+  val codes = "e\u{301}x".chars.map(c -> int(c)).toArray()
+  println(graphemeEnd(codes, 0, codes.length))
+  println(isGraphemeBoundary(codes, 1, codes.length))
+  println(isGraphemeBoundary(codes, 2, codes.length))
+```
+
+```text output
+2
+false
+true
+```
+
 ## `avin.html`
 
 Text made safe to stand in HTML, and markup built from templates that escape every value they are

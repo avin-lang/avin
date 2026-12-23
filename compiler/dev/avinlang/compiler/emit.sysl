@@ -51,8 +51,13 @@ emit_llvm_cached(program: MirProgram, texts: Map[string, string], caching: bool)
     // A string literal is a constant object laid out as the runtime lays out a string: a header
     // naming the program's descriptor for strings, the length in bytes, then the bytes.
     check_names(program)
+    // A module-level value made at compile time is made whether or not the program reads it, so only
+    // the constants the program's code reaches are written: a table of a module the program loads and
+    // does not use costs its text nothing.
+    val reached = reached_constants(program)
     val strings = program.string_descriptor
     for i in 0..<program.strings.len()
+        if !reached.strings[i] then continue
         val text = program.strings[i]
         val n = text.bytes.len
         out.push(s"${symbol(str_name(program, i) + ".const")} = private constant { ptr, i64, i64, [$n x i8] } { ptr ${desc_symbol(program, strings)}, i64 0, i64 $n, [$n x i8] c\"")
@@ -85,7 +90,7 @@ emit_llvm_cached(program: MirProgram, texts: Map[string, string], caching: bool)
         out.push(s"${symbol(closure_name(program, i) + ".const")} = private constant { ptr, i64 } { ptr ${desc_symbol(program, k.descriptor)}, i64 0 }, align 16\n")
         constant_payload(&out, closure_name(program, i))
     for i in 0..<program.constants.len()
-        emit_constant(&out, program, i)
+        if reached.constants[i] then emit_constant(&out, program, i)
     // A trap site is what the runtime reports when the program stops there: the reason and the file
     // as constant strings, then the line and column.
     for i in 0..<program.traps.len()
@@ -1064,6 +1069,40 @@ call_graph(program: MirProgram) -> CallGraph
 
 private take(taken: *Buf[bool], o: Operand)
     if o is FunctionAddress(g) then (*taken)[g] = true
+
+/** Which of a program's constants its text names: each string and each object made at compile time,
+ * by its index in `MirProgram.strings` and `MirProgram.constants`. */
+private struct ReachedConstants
+    strings: Buf[bool]
+    constants: Buf[bool]
+
+/** The constants the functions' code names, the strings of the trap sites, and what the fields of a
+ * constant object reached name in turn. */
+private reached_constants(program: MirProgram) -> ReachedConstants
+    var r = ReachedConstants(buf(), buf())
+    for _ in 0..<program.strings.len() do r.strings.push(false)
+    for _ in 0..<program.constants.len() do r.constants.push(false)
+    for t in program.traps
+        r.strings[t.reason] = true
+        r.strings[t.file] = true
+    for f in program.functions
+        for block in f.blocks
+            for inst in block.insts
+                for o in inst_operands(inst) do reach_constant(&r, program, o)
+            block.term match
+                Return(Some(o)) -> reach_constant(&r, program, o)
+                Branch(o, _, _) -> reach_constant(&r, program, o)
+                _ -> ()
+    r
+
+private reach_constant(r: *ReachedConstants, program: MirProgram, o: Operand)
+    o match
+        ConstStr(i) -> r.strings[i] = true
+        ConstData(i, _) ->
+            if r.constants[i] then return
+            r.constants[i] = true
+            for f in program.constants[i].fields do reach_constant(r, program, f.value)
+        _ -> ()
 
 inst_operands(inst: Inst) -> Buf[Operand]
     var out: Buf[Operand] = buf()

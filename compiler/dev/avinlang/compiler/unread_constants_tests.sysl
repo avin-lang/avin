@@ -1,0 +1,95 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.fs.{canonicalize, make_temp_dir, remove_dir_all}
+
+// What a program's text carries of the library modules it loads: a string or an object made at
+// compile time is written only where the program's code reaches it, so a table of a module it does
+// not use, the library's Unicode tables among them, costs it nothing.
+
+private lowered_with(tc: Toolchain, text: string) -> MirProgram = lower_source(tc, source_of("probe.avin", text)) match
+    Ok(p) -> p
+    Err(d) -> panic(d)
+
+private lowered(text: string) -> MirProgram = lowered_with(repository_toolchain(), text)
+
+private ir_of(text: string) -> string = emit_llvm(lowered(text))
+
+/** How the library's table of grapheme clusters begins, and its table of display widths. */
+private const GraphemeTable: string = "c\"A3122311I3YV0X13901G30131GoH0ZGZ4eJ07"
+private const WidthTable: string = "c\"X033014601450A4Y50X13901K401KoH0ZG1e"
+
+/** Whether `program` has loaded module `name`, which declares a module-level value: every loaded
+ * module's values are the program's. */
+private loads_module(program: MirProgram, name: string) -> bool
+    for g in program.global_names
+        if g.starts_with(name + ".") then return true
+    false
+
+@test("a program that uses no regular expression loads no part of `avin.regex`, one of graphemes and display widths included")
+no_regex_is_loaded()
+    assert(!loads_module(lowered("main()\n    println(\"hello\")\n"), "avin.regex"))
+    assert(!loads_module(lowered("main() = 7\n"), "avin.regex"))
+    assert(!loads_module(lowered("main()\n    println(\"abc\".graphemes)\n    println(\"abc\".displayWidth)\n"), "avin.regex"))
+    // The one that does is told apart.
+    assert(loads_module(lowered("import avin.regex.Regex\n\nmain() = if Regex(\"a\").findFirstIn(\"a\").isDefined then 1 else 0\n"), "avin.regex"))
+
+// A program that prints measures its fields in columns, so these answer with a number instead.
+@test("a program carries the tables of grapheme clusters and display widths only where its code reaches them")
+tables_only_where_used()
+    val seven = ir_of("main() = 7\n")
+    assert(!seven.contains(GraphemeTable))
+    assert(!seven.contains(WidthTable))
+    val counted = ir_of("main() = \"abc\".graphemeCount\n")
+    assert(counted.contains(GraphemeTable))
+    assert(!counted.contains(WidthTable))
+    val split = ir_of("main() = \"abc\".graphemes.length\n")
+    assert(split.contains(GraphemeTable))
+    assert(!split.contains(WidthTable))
+    val measured = ir_of("main() = \"abc\".displayWidth\n")
+    assert(measured.contains(GraphemeTable))
+    assert(measured.contains(WidthTable))
+    // A character's own width needs no cluster.
+    val one = ir_of("main() = 'a'.displayWidth\n")
+    assert(!one.contains(GraphemeTable))
+    assert(one.contains(WidthTable))
+
+/** A library module of values made at compile time, each holding a text of its own, and functions
+ * that reach them one at a time; `Made` is made at run time, from a value made at compile time. */
+private const Herd: string = "module avin.herd\n\ndata Pt(name: string, at: int)\ndata Box(inner: Pt)\n\nval Word = \"zebra word\"\nval Point = Pt(\"zebra point\", 3)\nval Boxed = Box(Pt(\"zebra boxed\", 4))\nval Points = [Pt(\"zebra points\", 5)]\nval Nested = Some(Some(\"zebra nested\"))\nval Same = Point\nval Spare = \"zebra spare\"\nval Source = \"zebra source\"\nval Made = Source.byteLength\n\npoint() -> Pt = Point\nboxed() -> Box = Boxed\npoints() -> Vector[Pt] = Points\nnested() -> Option[Option[string]] = Nested\nsame() -> Pt = Same\nchoice(n: int) -> string = if n > 2 then Word else Spare\nlazily() -> () -> string = () -> Word\n"
+
+/** The texts of `Herd` the program answering with `body`, which may name its declarations, has in its
+ * own text, in the order `Herd` declares them. */
+private herd_in(body: string) -> string
+    val dir = canonicalize(make_temp_dir("avin-unread").unwrap()).unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = library_fixture_toolchain(dir, [("herd/herd.avin", Herd)])
+    val ir = emit_llvm(lowered_with(tc, "import avin.herd\n\nmain() -> int = " + body + "\n"))
+    var found = ""
+    for name in ["word", "point", "boxed", "points", "nested", "spare", "source"]
+        if ir.contains("c\"zebra " + name + "\"") then found = found + name + " "
+    found
+
+@test("a compile-time value of a loaded module that nothing reads leaves nothing in the text, and one a run-time value is made from stays")
+unread_values()
+    assert_eq(herd_in("7"), "source ")
+
+@test("a compile-time value is written with all it holds wherever the code reaches it, and no other is")
+read_values()
+    assert_eq(herd_in("herd.Word.byteLength"), "word source ")
+    assert_eq(herd_in("herd.point().name.byteLength"), "point source ")
+    assert_eq(herd_in("herd.same().name.byteLength"), "point source ")
+    // Through an object inside another, a vector's elements, and options in options.
+    assert_eq(herd_in("herd.boxed().inner.name.byteLength"), "boxed source ")
+    assert_eq(herd_in("herd.points()(0).name.byteLength"), "points source ")
+    assert_eq(herd_in("herd.nested().get.get.byteLength"), "nested source ")
+    // Each side of a choice, and what a lambda answers with.
+    assert_eq(herd_in("herd.choice(3).byteLength"), "word spare source ")
+    assert_eq(herd_in("herd.lazily()().byteLength"), "word source ")
+
+@test("the reason and the file of every place a program may stop are written, though no code names them")
+trap_strings()
+    val ir = ir_of("main(args: Vector[string]) -> int = args.length / (args.length - 1)\n")
+    assert(ir.contains("division by zero"), ir)
+    assert(ir.contains("c\"probe.avin"), ir)
