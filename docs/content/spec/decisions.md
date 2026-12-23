@@ -2721,6 +2721,33 @@ their words are reserved.
     sendable like any object with no field; only the collections themselves are mutable.
     Review with the user: whether the `Annotation` promise is wanted, and whether the trait and
     operator over-approximation rejects too much in practice.
+  - Proposed (branch `sendable-reach`): **library code is held to the rule only where the program
+    may run it.** Every function of the program's own files is checked, called or not. Code of the
+    standard library or of a dependency is refused only where some function of the program's own
+    leads to it, or it runs as every program starts (the initializer of a module-level value), and
+    the error's note then says which place of the program leads there and through what. *Why*: which
+    state library code reaches may depend on the program, since the actors print an `Any` and compare
+    elements; so `import avin.io` alone, whose `import`s bring in the actors, refused a program that
+    starts no thread for a `Display` reading its own module-level value. Counting every function of
+    the program's own files, rather than what `main` reaches, keeps the answer the same for
+    `avin check`, a build, a test build and a package with no `main`, and still checks a package's
+    unused functions while it is written; a dependency's are checked when it is built itself.
+    *Alternatives*: starting from `main`, the tests and the hooks (an unused function's fault appears
+    only when something calls it, and a library package has no start); no change but narrower printing
+    (an unused import still refuses a stateful `Eq`, `Hash` or `Iterator`).
+  - Proposed (branch `sendable-reach`): **what a call prints reaches the types of its arguments.**
+    A function's `Vector[Any]` parameter, as a repeated `Any*` is, carries at each call the types the
+    arguments have before they are converted, through functions that pass it on whole, and the
+    elements it reads from the parameter reach those types' methods alone; a value converted to `Any`
+    where a method is called on it, as a trait's value in an interpolation is, reaches its own type's.
+    An argument that is itself an `Any`, a tuple, a union or a function still reaches every type's.
+    *Why*: `eprintln("text")` in the actors reached the `Display` of every type in the program, so an
+    actor that prints a string was refused for a type only `main` prints. *Alternative*: the types the
+    whole program converts to `Any` (unsound for a value that arrives from elsewhere, and still
+    refuses what `main` alone prints).
+  - Proposed (branch `sendable-reach`): **a contract's clauses count as its function's code**, for
+    this rule and for the order module-level values are computed in: `require n > total` runs on the
+    calling thread, and a value whose initializer calls the function needs `total` first.
 
 - Settled on the user's delegation 2026-11-05 (built on branch `lambda-untupling`): **A lambda takes a tuple apart by its parameters** ([tuples](/spec/types/#tuples); branch
   `lambda-untupling`). Where a function of one parameter whose type is an *n*-tuple (*n* ≥ 2) is

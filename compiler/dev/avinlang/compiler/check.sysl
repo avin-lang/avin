@@ -12411,7 +12411,7 @@ private reach_successors(c: *Checker, g: *ReachGraph, root: usize, u: Uses, env:
     var out: Buf[usize] = buf()
     for site in u.sites
         var made = site_env(c, site, env)
-        made.shown = values_passed(c, root, site, env)
+        made.shown = values_passed(c, g, root, site, env)
         add_node(&out, reach_node(c, g, site.function, made))
     for i in 0..<u.dispatched.len()
         if env.shown is Some(values)
@@ -12447,28 +12447,28 @@ private any_vector_param(c: *Checker, f: usize) -> Option[usize]
     for i in 0..<s.params.len()
         if *s.params[i] is Class(k, _, args)
             if args.len() == 1
-                if *args[0] is Any && is_vector_class(c.classes[k]) then return Some(i)
+                if *args[0] is AnyType && is_vector_class(c.classes[k]) then return Some(i)
     None
 
 // What is known of the values the call at `site`, in code running at `env`, passes for its function's
 // `Vector[Any]` parameter: the types the arguments of a repeated parameter have where they are packed
 // into its vector, or what is known of the caller's own parameter where that is passed on. `None` where
 // any type may be among them.
-private values_passed(c: *Checker, root: usize, site: CallSite, env: ReachEnv) -> Option[AnyValues]
+private values_passed(c: *Checker, g: *ReachGraph, root: usize, site: CallSite, env: ReachEnv) -> Option[AnyValues]
     val p = any_vector_param(c, site.function)?
     if p >= site.args.len() then return None
     if site.args[p].kind is Param(i)
         val own = env.shown?
         return if own.param == i then Some(AnyValues(p, own.types)) else None
-    val types = packed_types(c, root, site.args[p], env)?
+    val types = packed_types(c, g, root, site.args[p], env)?
     Some(AnyValues(p, types))
 
 /** The types of the elements of the vector `e` makes, where it is one the compiler packs
  * (`repeated_vector`, or a collection literal): a builder no program names, given each element. */
-private packed_types(c: *Checker, root: usize, e: &TExpr, env: ReachEnv) -> Option[Buf[&Type]]
+private packed_types(c: *Checker, g: *ReachGraph, root: usize, e: &TExpr, env: ReachEnv) -> Option[Buf[&Type]]
     val items = e.kind match
         Block(items) -> items
-        Collection(_, built) -> return packed_types(c, root, built, env)
+        Collection(_, built) -> return packed_types(c, g, root, built, env)
         _ -> return None
     if items.len() < 2 then return None
     val builder = items[0].kind match
@@ -12487,6 +12487,12 @@ private packed_types(c: *Checker, root: usize, e: &TExpr, env: ReachEnv) -> Opti
                 called(c, items[i], "addAll")?
         if args.len() != (if last then 1 else 2) || !is_local(args[0], builder) then return None
         if last then break
+        // One element of the caller's own parameter passed on.
+        if env.shown is Some(own)
+            if any_element(c, g, root, args[1], own.param)
+                for x in own.types
+                    add_type(&types, x)
+                continue
         val t: &Type = if called(c, items[i], "addAll") is Some(_)
             *in_env(c, args[1].ty, env) match
                 Class(k, _, xs) -> if is_vector_class(c.classes[k]) && xs.len() == 1 then xs[0] else return None
@@ -12500,11 +12506,13 @@ private packed_types(c: *Checker, root: usize, e: &TExpr, env: ReachEnv) -> Opti
             Class(_, _, _) -> ()
             TypeVar(_, _, _) -> ()
             _ -> return None
-        var have = false
-        for x in types
-            if same_type(x, t) then have = true
-        if !have then types.push(t)
+        add_type(&types, t)
     Some(types)
+
+private add_type(types: *Buf[&Type], t: &Type)
+    for x in *types
+        if same_type(x, t) then return
+    types.push(t)
 
 private is_local(e: &TExpr, x: usize) -> bool = e.kind match
     Local(y) -> x == y
@@ -12528,29 +12536,44 @@ private any_element(c: *Checker, g: *ReachGraph, f: usize, e: &TExpr, param: usi
             val held = g.elements.get(f) match
                 Some(held) -> held
                 None ->
-                    var iterators: Buf[usize] = buf()
-                    var found: Buf[usize] = buf()
-                    if c.bodies[f] is Some(body) then collect_elements(c, f, body, param, &iterators, &found)
-                    g.elements.put(f, found)
-                    found
+                    var held = ElementLocals(param, buf(), buf(), buf())
+                    if c.bodies[f] is Some(body) then collect_elements(c, f, body, &held)
+                    g.elements.put(f, held.elements)
+                    held.elements
             contains_id(held, x)
-        _ -> reads_element(c, e, param, buf())
+        _ ->
+            val none = ElementLocals(param, buf(), buf(), buf())
+            reads_element(c, e, &none)
 
-private reads_element(c: *Checker, e: &TExpr, param: usize, iterators: Buf[usize]) -> bool
-    if called(c, e, "apply") is Some(args) then return args.len() == 2 && args[0].kind is Param(i) && i == param
+/** The `val`s of a function that hold its parameter `param`, an iterator of it, and an element. */
+private struct ElementLocals
+    param: usize
+    vectors: Buf[usize]
+    iterators: Buf[usize]
+    elements: Buf[usize]
+
+private names_vector(e: &TExpr, held: *ElementLocals) -> bool = e.kind match
+    Param(i) -> i == held.param
+    Local(x) -> contains_id(held.vectors, x)
+    _ -> false
+
+private reads_element(c: *Checker, e: &TExpr, held: *ElementLocals) -> bool
+    if called(c, e, "apply") is Some(args) then return args.len() == 2 && names_vector(args[0], held)
     if called(c, e, "next") is Some(args)
         if args.len() == 1
-            if args[0].kind is Local(x) then return contains_id(iterators, x)
+            if args[0].kind is Local(x) then return contains_id(held.iterators, x)
     false
 
-private collect_elements(c: *Checker, f: usize, e: &TExpr, param: usize, iterators: *Buf[usize], found: *Buf[usize])
+private collect_elements(c: *Checker, f: usize, e: &TExpr, held: *ElementLocals)
     if e.kind is Let(x, value)
         if x < c.locals[f].len() && !c.locals[f][x].mutable
-            if reads_element(c, value, param, *iterators) then found.push(x)
+            // A `for` holds the vector it reads, and then its iterator.
+            if names_vector(value, held) then held.vectors.push(x)
+            elif reads_element(c, value, held) then held.elements.push(x)
             elif called(c, value, "iterator") is Some(args)
-                if args.len() == 1 && args[0].kind is Param(i) && i == param then iterators.push(x)
+                if args.len() == 1 && names_vector(args[0], held) then held.iterators.push(x)
     for x in texpr_children(e)
-        collect_elements(c, f, x, param, iterators, found)
+        collect_elements(c, f, x, held)
 
 private add_node(out: *Buf[usize], n: usize)
     for x in *out
