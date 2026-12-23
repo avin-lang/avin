@@ -36,7 +36,8 @@ import sysl.text.{StrBuilder, chars_of, from_utf8_unchecked, str_builder}
 // for a line and holding no list is broken before its loosest operators, as continuation lines. A
 // line holding a comment inside its brackets, or a block opened inside them, keeps its line breaks
 // and is only re-indented. Brackets holding one short item are never broken: the item would sit
-// alone on its line.
+// alone on its line. Nor does a call's only argument, however long, stand between its brackets on a
+// line of its own: the break is inside it (see `fmt_render_argument`).
 //
 // **A one-line form too wide for its line goes in block form first.** A statement `if t then x`, with
 // its `elif … then …` and `else …` branches, `while t do x`, `for x in xs do y`, either with an
@@ -140,6 +141,8 @@ private struct Fmt
     margin: usize
     /** The widest a line may be before it is broken. */
     width: usize
+    /** Whether a line may end at the `->` of a sole lambda argument, its body a block on the next. */
+    opens: bool
 
 /** A source file formatted, or why it is not: its diagnostics where it does not parse. */
 format_source(doc: Source) -> Result[string, string] = fmt_checked(doc, true, FormatWidth)
@@ -518,7 +521,7 @@ private fmt_scan(doc: Source, program: Source, margin: usize, width: usize) -> R
         elif is_closer(toks[k].text)
             if open.pop() is Some(o) then partner[o] = k
     fmt_measure(&lines, toks, n, lexed.argument_blocks, lexed.closing_commas, lexed.continued_lines)?
-    var f = Fmt(toks, lines, partner, buf(), buf(), margin, width)
+    var f = Fmt(toks, lines, partner, buf(), buf(), margin, width, true)
     for k in 0..<f.toks.len()
         f.space.push(k > 0 && fmt_space(f, k))
         f.idle_comma.push(false)
@@ -1071,6 +1074,7 @@ private fmt_written_broken(f: Fmt, o: usize) -> bool
 private fmt_pick(f: Fmt, from: usize, to: usize, a: usize, used: usize) -> Option[usize]
     var written: Option[usize] = None
     var longest: Option[usize] = None
+    var reached: Option[usize] = None
     var widest = 0usize
     var k = from
     while k < to
@@ -1079,17 +1083,46 @@ private fmt_pick(f: Fmt, from: usize, to: usize, a: usize, used: usize) -> Optio
             if fmt_breakable(f, k)
                 if written is None && !fmt_holds_one(f, k) && fmt_written_broken(f, k) then written = Some(k)
                 val inside = fmt_width(fmt_flat(f, k, c + 1))
-                val fits = used + fmt_width(fmt_flat(f, a, k + 1)) <= f.width
+                // A sole argument's first line runs to the first break inside it.
+                val fits = used + fmt_width(fmt_flat(f, a, fmt_first_break(f, k))) <= f.width
+                if !fits && reached is None && used + fmt_width(fmt_flat(f, a, k + 1)) <= f.width then reached = Some(k)
                 if fits && (longest is None || inside > widest)
                     longest = Some(k)
                     widest = inside
             k = c
         k += 1
+    if longest is None then longest = reached
     if written is Some(w)
         // A sole argument before it leaves no such mark of having been broken.
         if longest is Some(o) && o < w && fmt_holds_one(f, o) then return longest
         return written
     longest
+
+// The index of the first token after the first line the brackets opened at `o` are broken over, at the
+// shortest: right after a list's opening bracket, and at the first place a sole argument may break.
+private fmt_first_break(f: Fmt, o: usize) -> usize
+    if !fmt_holds_one(f, o) then return o + 1
+    val g = fmt_argument_of(f, o)
+    if g.arrow > 0 && f.opens then return g.arrow + 1
+    val from = if g.arrow > 0 then g.arrow + 1 else g.value
+    if f.toks[from].text == "if"
+        val branches = fmt_one_line_branches(f, from, g.end)
+        if branches.len() > 1
+            val tests = fmt_operator_cuts(f, from + 1, branches[0].head_end)
+            return if tests.len() > 0 then tests[0] else branches[0].head_end
+    var at = g.end
+    loop
+        val cuts = fmt_operator_cuts(f, from, at)
+        if cuts.len() == 0 then break
+        at = cuts[0]
+    if at < g.end then return at
+    var k = from
+    while k < g.end
+        if is_opener(f.toks[k].text)
+            if fmt_breakable(f, k) then return fmt_first_break(f, k)
+            k = f.partner[k]
+        k += 1
+    g.end
 
 // ---- a sole argument ----
 //
@@ -1171,9 +1204,8 @@ private fmt_is_primary(f: Fmt, a: usize, b: usize) -> bool =
 private fmt_render_argument(f: Fmt, a: usize, o: usize, b: usize, indent: usize, header: bool, out: *Buf[string], lead: usize) -> bool
     val g = fmt_argument_of(f, o)
     val under = indent + (if header then FormatDefinitionIndent else FormatCallIndent)
-    var from = if header && g.arrow > 0 then g.arrow + 1 else g.value
-    if g.arrow > 0 && !header
-        from = g.arrow + 1
+    val from = if g.arrow > 0 then g.arrow + 1 else g.value
+    if g.arrow > 0 && !header && f.opens
         val opens = indent + lead + fmt_width(fmt_flat(f, a, from)) <= f.width
         val fits = under + fmt_width(fmt_flat(f, from, b)) <= f.width
         if opens && (fits || !fmt_is_primary(f, from, g.end) || fmt_pick(f, from, g.end, a, indent + lead) is None)
@@ -1885,6 +1917,46 @@ private fmt_doc_comments(lines: *Buf[FmtLine], f: Fmt, program: Source, document
             elif commented || !fmt_annotations_only(f, ln.first, ln.first + ln.count) then break
             above -= 1
 
+/** The statement of the head line `l`, laid out afresh. */
+private fmt_render_head(f: Fmt, l: usize, clause: bool, out: *Buf[string])
+    val ln = f.lines[l]
+    val test = fmt_test_start(f, l)
+    if test > 0
+        fmt_render_test(f, ln.first, test, ln.end, ln.indent, out)
+    elif ln.statement > 0 || fmt_goes_on(f, l)
+        // A statement written over continued lines keeps them: its body goes nowhere else.
+        fmt_render(f, ln.first, ln.end, ln.indent, false, 0, out)
+    elif fmt_block_form_line(f, l)
+        fmt_render_statement(f, ln.first, ln.end, ln.indent, out)
+    elif !fmt_render_body_below(f, l, clause, out) && !fmt_render_arm(f, l, out)
+        // Deeper lines that start with an operator, `+` say, go on with the value and are no block.
+        if ln.next_level > ln.level && !fmt_operator_kind(f.toks[ln.end])
+            fmt_render_header(f, ln.first, ln.end, ln.indent, out)
+        elif ln.next_level > ln.level
+            fmt_render(f, ln.first, ln.end, ln.indent, false, 0, out)
+        else fmt_render_expression(f, ln.first, ln.end, ln.indent, fmt_value_start(f, l), out)
+
+/** Whether a statement laid out as `lines` at `indent` is given the same indentation when it is read
+ * again. A line that ends at a `->` opens a block inside brackets, so the statement then keeps its
+ * lines, each measured from the brackets open where it starts, and a line that stands elsewhere (an
+ * operator's, a parameter's) would move. Any other statement is laid out afresh. */
+private fmt_reads_back(lines: Buf[string], indent: usize, width: usize) -> bool
+    var opened = false
+    for i in 0..<lines.len()
+        if i + 1 < lines.len() && lines[i].ends_with("->") then opened = true
+    if !opened then return true
+    var text = str_builder()
+    for line in lines.view()
+        text.push(line[indent..])
+        text.push("\n")
+    val src = source_of("statement", text.finish())
+    fmt_scan(src, src, 0, width) match
+        Err(_) -> false
+        Ok(g) ->
+            for i in 0..<lines.len()
+                if fmt_width(lines[i]) != fmt_width(lines[i].trim_start()) + indent + g.lines[i + 1].indent then return false
+            true
+
 private fmt_layout(doc: Source, program: Source, documented: Buf[usize], reflow: bool, width: usize) -> Result[string, string]
     val margin = literate_margin(doc)
     var f = fmt_scan(doc, program, margin, width)?
@@ -1931,18 +2003,12 @@ private fmt_layout(doc: Source, program: Source, documented: Buf[usize], reflow:
             after_annotation = fmt_annotations_only(f, ln.first, ln.end)
         if ln.head && reflow && fmt_reflowable(f, l) is Some(last)
             var rendered: Buf[string] = buf()
-            val test = fmt_test_start(f, l)
-            if test > 0
-                fmt_render_test(f, ln.first, test, ln.end, ln.indent, &rendered)
-            elif ln.statement > 0 || fmt_goes_on(f, l)
-                // A statement written over continued lines keeps them: its body goes nowhere else.
-                fmt_render(f, ln.first, ln.end, ln.indent, false, 0, &rendered)
-            elif fmt_block_form_line(f, l)
-                fmt_render_statement(f, ln.first, ln.end, ln.indent, &rendered)
-            elif !fmt_render_body_below(f, l, clause, &rendered) && !fmt_render_arm(f, l, &rendered)
-                if ln.next_level > ln.level
-                    fmt_render_header(f, ln.first, ln.end, ln.indent, &rendered)
-                else fmt_render_expression(f, ln.first, ln.end, ln.indent, fmt_value_start(f, l), &rendered)
+            fmt_render_head(f, l, clause, &rendered)
+            if !fmt_reads_back(rendered, ln.indent, width)
+                f.opens = false
+                rendered.clear()
+                fmt_render_head(f, l, clause, &rendered)
+                f.opens = true
             for i in 0..<rendered.len()
                 val text = if i + 1 == rendered.len() then fmt_with_comment(pad + rendered[i], f.lines[last].comment) else pad + rendered[i]
                 out.code(text, if i == 0 then item else 0u8)
