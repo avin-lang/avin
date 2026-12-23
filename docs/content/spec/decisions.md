@@ -20232,6 +20232,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `ActorRef(Counter#3)`, where the bare type name was shown; `Display` stays the text. A regex shows
   its pattern alone, not its group names, step limit or being unanchored. ALTERNATIVES: `Debug` the
   same as `Display` (a regex in a `Vector` would look like a string without quotes).
+- Proposed 2026-12-22 (branch `variant-trait-clash`): **a bare name that is something else, where the type wanted has
+  a variant of that name, is reported as that clash** ([data](/spec/declarations/#data)):
+  `c != Ord` with only `maths.MathClass` imported says that `Ord` here is a trait, that `MathClass`
+  has a variant of that name, and to write `MathClass.Ord` or `import maths.Ord`. The type wanted is
+  the one expected, the other operand's in a comparison, and the matched value's in a pattern. A name
+  that is no value there (a trait, an abstract class, a type alias) has this for its whole message; one
+  that is a value of another type (a class, a function, an object, another type's variant) has it after
+  the mismatch. Only ways that work in the file are offered: the type by the name the file has for it,
+  or an import of it; the variant's import only where the file has no other meaning for the name than
+  the core library's, saying what it then hides. What compiles does not change. WHY: "`Ord` is a
+  trait, so it cannot be instantiated" is true and sends the reader looking for a class. ALTERNATIVES:
+  the bare name taken as the expected type's variant (an import would no longer say what a name
+  means); a note under the old message (the first line would still mislead).
 
 ## Open
 

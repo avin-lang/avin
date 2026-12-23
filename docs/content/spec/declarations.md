@@ -701,6 +701,18 @@ main()
   val none: Option[string] = Option.None
 ```
 
+Importing a type does not import its variants, so a bare name may mean something else where the
+variant was meant: the core library's trait `Ord`, or a class, a function or another type's variant.
+Where a value or a pattern of a type with a variant of that name stands, the error says what the
+name is there and the ways of writing the variant that work in that file:
+
+```text
+import maths.MathClass // has a variant Ord
+
+ordinary(c: MathClass) = c != Ord
+error: `Ord` here is a trait, but `MathClass` has a variant of that name: write `MathClass.Ord`, or import the variant, `import maths.Ord`, which hides the trait in this file
+```
+
 A variant of a generic type may say which instance it makes, `IntLit(value: int) -> Expr[int]`, and
 take type parameters of its own; a `match` arm on it then knows that instance. These are
 [refined variants](/spec/refined-variants/).

@@ -18188,7 +18188,7 @@ private check_body(c: *Checker, id: usize, body: &Expr, hint: Option[&Type])
             if refused && else_less_value(c, yielded(typed)) is Some(_)
                 c.note(symbol.unit, yield_site(body), no_else_message(type_name(zonk(c, declared))))
             elif refused
-                c.note(symbol.unit, yield_site(body), s"${described(c, symbol)} yields ${apart_not(c, typed.ty, declared)}${sendable_hint(c, declared, typed.ty)}")
+                c.note(symbol.unit, yield_site(body), s"${described(c, symbol)} yields ${apart_not(c, typed.ty, declared)}${sendable_hint(c, declared, typed.ty)}${misnamed_hint(c, body, Some(declared))}")
             // A body of a function that yields unit drops its value, as a statement does: a lambda
             // passed where a `(T) -> unit` is wanted, most of all.
             if *declared is Unit then report_discarded(c, yielding(body), typed)
@@ -18297,7 +18297,7 @@ private construct(c: *Checker, k: usize, upto: Option[usize])
                 if declared is None then settle_unknowns(c, mark)
                 declared match
                     Some(want) ->
-                        if !fits(c,typed.ty, want) then c.note(unit, f.value.span, expected_found(c, want, typed.ty) + tupled_hint(c, f.value, want, typed.ty))
+                        if !fits(c,typed.ty, want) then c.note(unit, f.value.span, expected_found(c, want, typed.ty) + value_hint(c, f.value, want, typed.ty))
                     None ->
                         val inferred = zonk(c, typed.ty)
                         if has_unknowns(inferred)
@@ -18989,6 +18989,8 @@ private to_any(c: *Checker, given: &TExpr) -> &TExpr
 private union_value(c: *Checker, e: &Expr, want: &Type, used: bool) -> &TExpr
     val passes = e.kind is Block(_, _) || e.kind is If(_, _, _) || e.kind is Match(_, _) || e.kind is While(_, _, _) || e.kind is Loop(_) || e.kind is DoWhile(_, _, _)
     if passes then return inject(c, check_form(c, e, Some(want), used), want)
+    // A name that is no value is in error, which names the variant a member of the union has.
+    if names_no_value(c, e) then return check_form(c, e, Some(want), used)
     val hint = union_hint(c, e, want) match
         Some(h) -> h
         None -> return TExpr(e.span, ErrorType, UnitConst)
@@ -19810,7 +19812,7 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
         if !constructor_value then return global_read(c, at, g)
     if lookup_function(c, name) is Some(id)
         if parameterless_function(c, name) is Some(f) then return parameterless_function_read(c, at, f, expected)
-        if abstract_constructor(c, id, at) then return TExpr(at, ErrorType, UnitConst)
+        if abstract_constructor(c, id, at, expected, false) then return TExpr(at, ErrorType, UnitConst)
         if adapted_function(c, at, name, id, expected) is Some(lambda) then return lambda
         return named_function_value(c, at, name, None, expected)
     val (chosen, is_variant) = choose_variant(c, at, name, made_type(c, expected))
@@ -19820,7 +19822,7 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
     elif is_variant then ()
     elif conversion_value(c, at, name_at(at, name), expected) is Some(f) then return f
     elif tested_named(c, name) then c.note(symbol.unit, at, s"`$name` is bound by an `is` test, and is in scope only where that test is known to hold")
-    elif alias_not_value(c, unit_of(c), name) is Some(message) then c.note(symbol.unit, at, message)
+    elif alias_not_value(c, unit_of(c), name) is Some(message) then c.note(symbol.unit, at, misnamed_variant(c, name, expected, false).unwrap_or(message))
     elif outside_repr(c, name) is Some(id) then c.note(symbol.unit, at, opaque_hidden(c, id))
     elif name == "result" then c.note(symbol.unit, at, "`result` names the returned value only in an `ensure` clause")
     elif !failed_name(c, name) then c.note_with(symbol.unit, at, s"`$name` is not defined", value_name_note(c, name))
@@ -20516,8 +20518,9 @@ private private_constructor_message(c: *Checker, k: usize) -> string =
     s"the constructor of `${c.classes[k].name}` is private to ${module_label(c.classes[k].module_name)}"
 
 // An abstract class has a constructor its subclasses' constructors run, but cannot be called to make
-// an object of its own; reports whether `id` is one.
-private abstract_constructor(c: *Checker, id: usize, at: Span) -> bool
+// an object of its own; reports whether `id` is one. Where the type `expected` has a variant of the
+// class's name, `called` with arguments or not, the variant is likely what was meant, and is named.
+private abstract_constructor(c: *Checker, id: usize, at: Span, expected: Option[&Type], called: bool) -> bool
     val symbol = c.symbols[id]
     if !symbol.constructor then return false
     val k = symbol.owner_class.unwrap()
@@ -20538,13 +20541,189 @@ private abstract_constructor(c: *Checker, id: usize, at: Span) -> bool
     if has_unset_field(c, k) && !inside_class(c, k)
         c.note(unit_of(c), at, s"`${c.classes[k].name}` keeps fields its own code fills in, so only the class and its companion make one")
         return true
-    if constructor_hidden(c, k)
-        c.note(unit_of(c), at, private_constructor_message(c, k))
-        return true
-    if !is_abstract_class(c, k) then return false
-    if is_trait(c, k) then c.note(unit_of(c), at, s"`${c.classes[k].name}` is a trait, so it cannot be instantiated; instantiate a class that conforms to it")
+    val hidden = constructor_hidden(c, k)
+    if !hidden && !is_abstract_class(c, k) then return false
+    if misnamed_variant(c, name_in_source(c, at), expected, called) is Some(message) then c.note(unit_of(c), at, message)
+    elif hidden then c.note(unit_of(c), at, private_constructor_message(c, k))
+    elif is_trait(c, k) then c.note(unit_of(c), at, s"`${c.classes[k].name}` is a trait, so it cannot be instantiated; instantiate a class that conforms to it")
     else c.note(unit_of(c), at, s"`${c.classes[k].name}` is abstract, so it cannot be instantiated; instantiate a subclass")
     true
+
+/** The text at `at` in the file being checked, which is the name written there, or empty where the
+ * code was not written in the file. */
+private name_in_source(c: *Checker, at: Span) -> string
+    val src = c.units[unit_of(c)].src
+    if at.start >= at.end || at.end > src.bytes.len then "" else from_utf8_unchecked(src.text(at))
+
+/** The variant named `name` of the one data type a value of type `t` may be: `t` itself, or the only
+ * member of the union `t` with such a variant. */
+private variant_within(c: *Checker, t: &Type, name: string) -> Option[VariantRef]
+    var found: Option[VariantRef] = None
+    for m in members_of(zonk(c, t))
+        if *zonk(c, m) is Data(id, _, _)
+            for i in 0..<c.data[id].variants.len()
+                if c.data[id].variants[i].name == name
+                    if found is Some(_) then return None
+                    found = Some(VariantRef(id, i))
+    found
+
+/** What the bare `name` means where it is used, as a diagnostic says it, "a trait", and the word for
+ * it alone, "trait"; `None` where nothing in scope has the name. */
+private name_meaning(c: *Checker, name: string) -> Option[(string, string)]
+    if lookup_local(c, name) is Some(_) || param_index(c, name) is Some(_) then return Some(("a local value", "value"))
+    if class_member(c, name) is Some(_) then return Some(("a member of this class", "member"))
+    if local_function(c, name) is Some(_) then return Some(("a function", "function"))
+    val key = resolve_name(c, unit_of(c), name)
+    if c.class_types.get(key) is Some(k)
+        if is_trait(c, k) then return Some(("a trait", "trait"))
+        if c.classes[k].decl.object then return Some(("an object", "object"))
+        if is_abstract_class(c, k) then return Some(("an abstract class", "class"))
+        return Some(("a class", "class"))
+    if global_named(c, name) is Some(g)
+        if c.globals[g].object is Some(_) then return Some(("an object", "object"))
+        return Some(("a value", "value"))
+    if lookup_function(c, name) is Some(_) then return Some(("a function", "function"))
+    val vs = variants_named(c, name)
+    if vs.len() > 0
+        val owner = s"variant of `${c.data[vs[0].data].name}`"
+        return Some((s"a $owner", owner))
+    if c.alias_names.get(key) is Some(id)
+        val decl = c.aliases[id].decl
+        if decl.distinct || decl.opaque || narrows(decl) then return Some(("a type", "type"))
+        return Some(("a type alias", "alias"))
+    if type_params_named(c, unit_of(c), name) is Some(_) then return Some(("a type", "type"))
+    None
+
+/** Whether `import m.name`, `m` being `module_name`, may be added to the file being checked and makes
+ * the bare `name` that declaration where the checker is: the name is public, and neither the file nor
+ * the code around the use has another meaning for it. */
+private importable(c: *Checker, module_name: string, name: string) -> bool
+    val scope = c.files[unit_of(c)]
+    if module_name == "" || module_name == scope.module_name || !exported(c, qualified(module_name, name)) then return false
+    val own = qualified(scope.module_name, name)
+    if declared(c, own) || c.exports.get(own) is Some(_) then return false
+    if scope.imports.get(name) is Some(_) || scope.modules.get(name) is Some(_) || scope.failed.get(name) is Some(_) then return false
+    lookup_local(c, name) is None && param_index(c, name) is None && class_member(c, name) is None && local_function(c, name) is None
+
+/** How the code being checked may write data type `id`, whose variant is `name`: by its own name, by
+ * the one an import gives it, or through a module imported whole. */
+private data_written(c: *Checker, id: usize, name: string) -> Option[string]
+    val d = c.data[id]
+    if names_data(c, d.name, id, name) then return Some(d.name)
+    for i in c.units[unit_of(c)].file.imports
+        for written in [i.binding, s"${i.binding}.${d.name}"]
+            if names_data(c, written, id, name) then return Some(written)
+    None
+
+private names_data(c: *Checker, written: string, id: usize, name: string) -> bool = variant_qualifier(c, s"$written.$name") match
+    Some((d, _)) -> d == id
+    None -> false
+
+/** What is said of the bare `name` where a value of type `wanted` is, or is matched, and the name is
+ * not the variant of that type which has it, but a trait, a class, a function or anything else of the
+ * name that is nearer: what it is there, whose variant was likely meant, and the ways of writing it
+ * that work at that place. `suffix` follows the name in what is written, "(…)" for a variant that
+ * takes its fields. `None` where the type has no such variant, the use cannot see the type, or the name
+ * already is the variant. */
+private variant_meant(c: *Checker, name: string, wanted: &Type, suffix: string) -> Option[string]
+    if name == "" || name.contains(".") then return None
+    val v = variant_within(c, wanted, name)?
+    for w in variants_named(c, name)
+        if w.data == v.data then return None
+    val scope = c.files[unit_of(c)]
+    if scope.failed.get(name) is Some(_) then return None
+    val d = c.data[v.data]
+    if d.module_name != scope.module_name && !exported(c, qualified(d.module_name, d.name)) then return None
+    var ways = ""
+    data_written(c, v.data, name) match
+        Some(written) -> ways = s": write `$written.$name$suffix`"
+        None -> if importable(c, d.module_name, d.name) then ways = s": import the type, `import ${d.module_name}.${d.name}`, and write `${d.name}.$name$suffix`"
+    val meaning = name_meaning(c, name)
+    if importable(c, d.module_name, name)
+        ways = ways + s"${if ways == "" then ":" else ", or"} import the variant, `import ${d.module_name}.$name`"
+        if meaning is Some((_, word)) then ways = ways + s", which hides the $word in this file"
+    val here = meaning match
+        Some((what, _)) -> s"here is $what"
+        None -> "is not in scope here"
+    Some(s"`$name` $here, but `${d.name}` has a variant of that name$ways")
+
+/** `variant_meant` for a name written as a value where `expected` is wanted, `called` with arguments
+ * or not. Where a function is expected, a variant with fields is one that makes the result. */
+private misnamed_variant(c: *Checker, name: string, expected: Option[&Type], called: bool) -> Option[string]
+    var t = zonk(c, expected?)
+    if *t is ByName(inner) then t = zonk(c, inner)
+    var makes = false
+    if *t is Function(_, r, _)
+        if called then return None
+        t = zonk(c, r)
+        makes = true
+    val v = variant_within(c, t, name)?
+    val fields = c.data[v.data].variants[v.index].fields.len()
+    if makes && fields == 0 then return None
+    variant_meant(c, name, t, if fields > 0 && !makes then "(…)" else "")
+
+/** `misnamed_variant` for the expression `e`, a name or a call of one, or a block ending in one, whose
+ * value is not of the type `wanted`: what follows the mismatch, or nothing. */
+private misnamed_hint(c: *Checker, e: &Expr, wanted: Option[&Type]) -> string = e.kind match
+    Name(name) -> after_semicolon(misnamed_variant(c, name, wanted, false))
+    Call(callee, _) -> applied_name(callee) match
+        Some(name) -> after_semicolon(misnamed_variant(c, name, wanted, true))
+        None -> ""
+    Block(items, false) -> if items.len() > 0 then misnamed_hint(c, items[items.len() - 1], wanted) else ""
+    _ -> ""
+
+/** What `misnamed_hint` says of `b`, wanted as a `for_b`, or else of `a`, wanted as a `for_a`: the two
+ * branches of an `if`, or the operands of a comparison, each wanted as the other's type. */
+private either_hint(c: *Checker, a: &Expr, b: &Expr, for_a: Option[&Type], for_b: Option[&Type]) -> string
+    val of_b = misnamed_hint(c, b, for_b)
+    if of_b != "" then of_b else misnamed_hint(c, a, for_a)
+
+private said_or(said: string, otherwise: string) -> string = if said != "" then said else otherwise
+
+private after_semicolon(message: Option[string]) -> string = message match
+    Some(m) -> s"; $m"
+    None -> ""
+
+// The bare name `callee` is, with type arguments or without.
+private applied_name(callee: &Expr) -> Option[string] = callee.kind match
+    Name(name) -> Some(name)
+    TypeApply(target, _) -> applied_name(target)
+    _ -> None
+
+/** Whether `e` is a bare name, or a call of one, that is an abstract class, a trait or a plain type
+ * alias, none of which is a value: a use in error whatever is expected of it. */
+private names_no_value(c: *Checker, e: &Expr) -> bool
+    val callee = e.kind match
+        Call(callee, _) -> callee
+        _ -> e
+    val name = applied_name(callee) match
+        Some(n) -> n
+        None -> return false
+    if lookup_local(c, name) is Some(_) || param_index(c, name) is Some(_) || class_member(c, name) is Some(_) || global_named(c, name) is Some(_) then return false
+    if lookup_function(c, name) is Some(id)
+        return c.symbols[id].constructor && is_abstract_class(c, c.symbols[id].owner_class.unwrap())
+    if variants_named(c, name).len() > 0 then return false
+    if c.alias_names.get(resolve_name(c, unit_of(c), name)) is Some(id)
+        val decl = c.aliases[id].decl
+        return !decl.distinct && !decl.opaque && !narrows(decl)
+    false
+
+/** What is said of the bare `name` as a pattern where it names a type and not the variant of the
+ * matched type `ty` that has the name, and as a type pattern is an error: the type is no type of a
+ * value, or one no value of type `ty` is. */
+private misnamed_type_pattern(c: *Checker, p: &Pattern, ty: &Type) -> Option[string]
+    val name = p.kind match
+        Name(n) -> n
+        Constructor(n, args, parens) -> if parens || args.len() > 0 then return None else n
+        _ -> return None
+    if variant_within(c, ty, name) is None || variants_named(c, name).len() > 0 then return None
+    // A generic type's name alone is no type pattern.
+    if type_params_named(c, unit_of(c), name)? == 0
+        c.muted = c.muted + 1
+        val target = resolve_type(c, unit_of(c), TypeExpr(p.span, Named(name, buf())))
+        c.muted = c.muted - 1
+        if !(*target is ErrorType) && may_match(c, ty, narrow_root(c, target)) then return None
+    variant_meant(c, name, ty, "")
 
 // A local or a parameter by name, as it is stored: a by-name parameter is its delayed expression,
 // not yet evaluated.
@@ -20578,7 +20757,7 @@ private type_apply(c: *Checker, e: &Expr, target: &Expr, types: Buf[&TypeExpr], 
         if lookup_local(c, name) is None && param_index(c, name) is None
             if class_member(c, name) is Some(MethodOf(m)) then return method_value(c, e.span, self_ref(c, target.span), m, Some(types), expected)
         if lookup_function(c, name) is Some(id)
-            if abstract_constructor(c, id, target.span) then return TExpr(e.span, ErrorType, UnitConst)
+            if abstract_constructor(c, id, target.span, expected, false) then return TExpr(e.span, ErrorType, UnitConst)
             return named_function_value(c, e.span, name, Some(types), expected)
         if lookup_local(c, name) is None && param_index(c, name) is None
             val (chosen, is_variant) = choose_variant(c, target.span, name, made_type(c, expected))
@@ -22057,7 +22236,7 @@ private binding_expr(c: *Checker, e: &Expr, name: string, declared: Option[&Type
     if want is Some(w)
         if !fits(c,typed.ty, w)
             if else_less_value(c, typed) is Some(_) then c.note(unit, value.span, no_else_message(type_name(zonk(c, w))))
-            else c.note(unit, value.span, expected_found(c, w, typed.ty) + tupled_hint(c, value, w, typed.ty))
+            else c.note(unit, value.span, expected_found(c, w, typed.ty) + value_hint(c, value, w, typed.ty))
         ty = w
     // `val Refl = proof`, naming a variant of the value's type with refined variants, takes the value
     // apart, as a pattern does, and its equalities hold for the rest of the block.
@@ -22383,7 +22562,7 @@ private given_binding_expr(c: *Checker, e: &Expr, name: string, declared: Option
     val typed = check_expr(c, value, want)
     var ty = typed.ty
     if want is Some(w)
-        if !fits(c, typed.ty, w) then c.note(unit, value.span, expected_found(c, w, typed.ty))
+        if !fits(c, typed.ty, w) then c.note(unit, value.span, expected_found(c, w, typed.ty) + misnamed_hint(c, value, Some(w)))
         ty = w
     ty = zonk(c, ty)
     val problem = given_type_problem(c, ty, "a given")
@@ -22859,7 +23038,7 @@ private assign_field(c: *Checker, e: &Expr, target: &Expr, op: Option[BinaryOp],
         None ->
             val typed = check_expr(c, value, Some(place.ty))
             if !fits(c,typed.ty, place.ty)
-                c.note(unit_of(c), value.span, expected_found(c, place.ty, typed.ty) + tupled_hint(c, value, place.ty, typed.ty))
+                c.note(unit_of(c), value.span, expected_found(c, place.ty, typed.ty) + value_hint(c, value, place.ty, typed.ty))
             typed
     place.wrap(e.span, place_store(c, place, e.span, stored, yields))
 
@@ -23306,7 +23485,7 @@ private assign_global(c: *Checker, e: &Expr, target: &Expr, g: usize, op: Option
         None ->
             val typed = check_expr(c, value, Some(ty))
             if !conforms(typed.ty, ty)
-                c.note(unit_of(c), value.span, expected_found(c, ty, typed.ty))
+                c.note(unit_of(c), value.span, expected_found(c, ty, typed.ty) + misnamed_hint(c, value, Some(ty)))
             typed
     val result: &Type = if *stored.ty is Nothing then Nothing elif yields then ty else Unit
     TExpr(e.span, result, StoreGlobal(g, stored, yields))
@@ -23859,7 +24038,7 @@ private assign_place(c: *Checker, e: &Expr, written: &Expr, op: Option[BinaryOp]
         None ->
             val typed = check_expr(c, value, Some(local.ty))
             if !fits(c,typed.ty, local.ty)
-                c.note(unit, value.span, expected_found(c, local.ty, typed.ty) + tupled_hint(c, value, local.ty, typed.ty))
+                c.note(unit, value.span, expected_found(c, local.ty, typed.ty) + value_hint(c, value, local.ty, typed.ty))
             typed
     val ty: &Type = if *stored.ty is Nothing then Nothing elif yields then local.ty else Unit
     TExpr(e.span, ty, Store(index, stored, yields))
@@ -23931,7 +24110,7 @@ private literal_parts(c: *Checker, exprs: Buf[&Expr], want: &Type, what: string)
         for x in exprs
             val t = to_trait(c, check_expr(c, x, Some(wanted)), wanted)
             if !(*t.ty is Nothing) && !(*t.ty is ErrorType) && !fits(c, t.ty, wanted)
-                c.note(unit, x.span, mismatch(c, wanted, t.ty))
+                c.note(unit, x.span, mismatch(c, wanted, t.ty) + misnamed_hint(c, x, Some(wanted)))
                 typed.push(TExpr(t.span, ErrorType, t.kind))
             else typed.push(t)
         return typed
@@ -24031,7 +24210,7 @@ private agreed_elements(c: *Checker, items: Buf[&Expr], element: &Type, default_
                 // misses it is reported, and the literal is in error.
                 for i in 0..<typed.len()
                     if !holds_error(zonk(c, typed[i].ty)) && !fits_partly(c, zonk(c, typed[i].ty), k)
-                        c.note(unit_of(c), items[i].span, mismatch(c, zonk(c, k), zonk(c, typed[i].ty)))
+                        c.note(unit_of(c), items[i].span, mismatch(c, zonk(c, k), zonk(c, typed[i].ty)) + misnamed_hint(c, items[i], Some(k)))
                         typed[i] = TExpr(typed[i].span, ErrorType, typed[i].kind)
                 unify(c, element, ErrorType)
                 return typed
@@ -24523,7 +24702,7 @@ private destructure_expr(c: *Checker, e: &Expr, pattern: &Pattern, declared: Opt
     val typed = check_expr(c, value, want)
     var ty = typed.ty
     if want is Some(w)
-        if !fits(c,typed.ty, w) then c.note(unit, value.span, expected_found(c, w, typed.ty))
+        if !fits(c,typed.ty, w) then c.note(unit, value.span, expected_found(c, w, typed.ty) + misnamed_hint(c, value, Some(w)))
         ty = w
     destructured(c, e, pattern, ty, typed, mutable)
 
@@ -25576,12 +25755,13 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
     var anchor: Option[&Type] = None
     // `a < b` alone, on a type with a method `<` taking one argument, calls it, whatever it yields.
     var first: Option[&TExpr] = None
-    if ops.len() == 1 && ordering_op(ops[0]) && !is_literal(operands[0]) && !(operands[0].kind is CharLit(_)) && !is_collection_literal(operands[0])
+    if ops.len() == 1 && ordering_op(ops[0]) && !names_no_value(c, operands[0]) && !is_literal(operands[0]) && !(operands[0].kind is CharLit(_)) && !is_collection_literal(operands[0])
         val l = refined_operand(c, check_expr(c, operands[0], None))
         if ordering_method(c, ops[0], l.ty) then return operator_method_call(c, e.span, e.span, operands[0], l, compare_spelling(ops[0]), operands[1], None)
         first = Some(l)
     // A number or collection literal takes its type from another operand: `xs == [1, 2]` builds the
-    // collection `xs` is. So does a variant's name several types share: `w == Normal`.
+    // collection `xs` is. So does a variant's name several types share: `w == Normal`, and
+    // a name that is no value, whose error names the variant of that name the operand's type has.
     // A real literal waits for another operand's type where one is not a literal, as in `x < 0.5`
     // with `x` a `BigDecimal`; among literals alone it is a real, and `1 < 2.5` compares reals.
     // A character literal waits too, so it is a byte beside a byte: `'0' <= b <= '9'`.
@@ -25591,7 +25771,7 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
         if !is_number_literal(o) then plain = true
         if !(o.kind is CharLit(_)) then not_char = true
     for o in operands
-        if is_literal(o) || (plain && is_real_literal(o)) || (not_char && o.kind is CharLit(_)) || is_collection_literal(o) || shared_variant_use(c, o) then early.push(None)
+        if is_literal(o) || (plain && is_real_literal(o)) || (not_char && o.kind is CharLit(_)) || is_collection_literal(o) || shared_variant_use(c, o) || names_no_value(c, o) then early.push(None)
         else
             val t = if early.len() == 0 && first is Some(_) then first.unwrap() else refined_operand(c, check_expr(c, o, None))
             if anchor is None && settled(t.ty) then anchor = Some(t.ty)
@@ -25669,7 +25849,7 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
         val y = zonk(c, typed[1].ty)
         val loose = *x is AnyType || *y is AnyType || (*x is TypeVar(_, _, _) && !reference_only(c, x)) || (*y is TypeVar(_, _, _) && !reference_only(c, y))
         if loose && !same_type(x, y) && (reference_only(c, x) || reference_only(c, y))
-            compare_link(c, ops[0], typed[0], typed[1])
+            compare_link(c, ops[0], operands[0], operands[1], typed[0], typed[1])
             typed[0] = to_any(c, typed[0])
             typed[1] = to_any(c, typed[1])
             linked = true
@@ -25677,7 +25857,7 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
         for i in 0..<ops.len()
             if methods[i] is None
                 if ops.len() > 1 then c.chain_note = chain_reading(c, operands, ops, i)
-                compare_link(c, ops[i], typed[i], typed[i + 1])
+                compare_link(c, ops[i], operands[i], operands[i + 1], typed[i], typed[i + 1])
                 c.chain_note = ""
     var ty: &Type = Bool
     for t in typed
@@ -25727,7 +25907,8 @@ private settle_operand(c: *Checker, operand: &TExpr, other: &TExpr) -> &TExpr
     unify(c, t, o)
     TExpr(operand.span, o, operand.kind)
 
-private compare_link(c: *Checker, op: CompareOp, left: &TExpr, right: &TExpr)
+// Checks one link of a comparison, between `l` and `r`, which are `left` and `right` once checked.
+private compare_link(c: *Checker, op: CompareOp, l: &Expr, r: &Expr, left: &TExpr, right: &TExpr)
     val a = settle_operand(c, left, right)
     val b = settle_operand(c, right, a)
     if !settled(a.ty) || !settled(b.ty) then return
@@ -25739,8 +25920,8 @@ private compare_link(c: *Checker, op: CompareOp, left: &TExpr, right: &TExpr)
         if width_conversion(c, a, b, false) is Some((operand, hint))
             c.note(unit_of(c), operand, s"`$spelling` cannot compare ${apart_with(c, zonk(c, a.ty), zonk(c, b.ty))}; $hint")
             return
-    if op is Equal || op is NotEqual then return equality_link(c, at, spelling, zonk(c, a.ty), zonk(c, b.ty))
-    if !identity then return ordering_link(c, at, spelling, zonk(c, a.ty), zonk(c, b.ty))
+    if op is Equal || op is NotEqual then return equality_link(c, at, spelling, l, r, zonk(c, a.ty), zonk(c, b.ty))
+    if !identity then return ordering_link(c, at, spelling, l, r, zonk(c, a.ty), zonk(c, b.ty))
     val x = zonk(c, a.ty)
     val y = zonk(c, b.ty)
     val xr = reference_only(c, x)
@@ -25811,7 +25992,7 @@ private identity_comparable(c: *Checker, x: &Type, y: &Type, xr: bool, yr: bool)
 // trait one is an instance of, or two sequences of one element type. On `Any` and on trait types the comparison is decided at run time by
 // the values' own types. A value of a type parameter compares through a bound that is `Eq` or
 // requires it.
-private equality_link(c: *Checker, at: Span, spelling: string, x: &Type, y: &Type)
+private equality_link(c: *Checker, at: Span, spelling: string, l: &Expr, r: &Expr, x: &Type, y: &Type)
     if *x is AnyType && *y is AnyType then return
     // A value of a type parameter's lower bound is a value of the parameter, so `v == x` compares an
     // option's `T` with a `T1 >: T`.
@@ -25829,15 +26010,15 @@ private equality_link(c: *Checker, at: Span, spelling: string, x: &Type, y: &Typ
     if seq_element(c, x) is Some(a)
         if seq_element(c, y) is Some(b)
             if same_type(zonk(c, a), zonk(c, b)) then return
-    c.note(unit_of(c), at, s"`$spelling` cannot compare ${apart_with(c, x, y)}")
+    c.note(unit_of(c), at, s"`$spelling` cannot compare ${apart_with(c, x, y)}${either_hint(c, l, r, Some(y), Some(x))}")
 
 // `<`, `<=`, `>` and `>=` are `Ord`'s: the numbers, chars, bytes, bools (`false < true`) and strings
 // have them, and a type parameter, a data type or a class through `Ord`.
-private ordering_link(c: *Checker, at: Span, spelling: string, x: &Type, y: &Type)
+private ordering_link(c: *Checker, at: Span, spelling: string, l: &Expr, r: &Expr, x: &Type, y: &Type)
     // A use settles what is still unknown: `Some(1) < None` compares two `Option[int]`s.
     if !same_type(x, y)
         if !((has_unknowns(x) || has_unknowns(y)) && unify(c, x, y))
-            c.note(unit_of(c), at, s"`$spelling` cannot compare ${apart_with(c, x, y)}${union_operand_hint(c, x, y)}")
+            c.note(unit_of(c), at, s"`$spelling` cannot compare ${apart_with(c, x, y)}${union_operand_hint(c, x, y)}${either_hint(c, l, r, Some(y), Some(x))}")
             return
     val t = zonk(c, x)
     *t match
@@ -26675,7 +26856,7 @@ private if_expr(c: *Checker, e: &Expr, condition: &Expr, yes: &Expr, no: Option[
                 None ->
                     if either_in_error(c, y.ty, n.ty) then ()
                     elif *zonk(c, n.ty) is Unit && ends_without_else(other) then c.note(unit_of(c), e.span, no_else_message(type_name(zonk(c, y.ty))))
-                    else c.note(unit_of(c), e.span, s"the branches of this `if` agree on no type: `${type_name(y.ty)}` and `${type_name(n.ty)}`${no_single_join(c, y.ty, n.ty)}")
+                    else c.note(unit_of(c), e.span, s"the branches of this `if` agree on no type: `${type_name(y.ty)}` and `${type_name(n.ty)}`${said_or(either_hint(c, yes, other, wanted, wanted), no_single_join(c, y.ty, n.ty))}")
                     ty = ErrorType
         val missed_yes = note_missed_expected(c, ty, y, wanted, "branch", "if")
         val missed_no = note_missed_expected(c, ty, n, wanted, "branch", "if")
@@ -27455,7 +27636,7 @@ private return_expr(c: *Checker, e: &Expr, value: Option[&Expr]) -> &TExpr
                 Some(v) ->
                     val t = check_expr(c, v, Some(r))
                     if !fits(c, t.ty, r) && !(*r is Unit)
-                        c.note(unit, v.span, s"${described(c, symbol)} yields ${type_name_quoted(r)}, not ${type_name_quoted(t.ty)}")
+                        c.note(unit, v.span, s"${described(c, symbol)} yields ${type_name_quoted(r)}, not ${type_name_quoted(t.ty)}${misnamed_hint(c, v, Some(r))}")
                     typed = Some(t)
                 None ->
                     if !(*r is Unit || *r is ErrorType)
@@ -27957,7 +28138,7 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
         if explicit is None && own_repr(c, name) is Some(_) then return value_call(c, at, callee, args)
         if opaque_named(c, unit, name) is Some(id) then return opaque_wrap(c, at, named.span, id, args, explicit, expected)
         alias_not_value(c, unit, name) match
-            Some(message) -> c.note(unit, named.span, message)
+            Some(message) -> c.note(unit, named.span, misnamed_variant(c, name, expected, true).unwrap_or(message))
             None ->
                 // `require` is a clause at the head of a body, never a function the prelude declares.
                 if name == "require" then c.note(unit, named.span, "`require` is a precondition, the clause `require condition` at the head of a function's body; to check a condition at this point, call `assert(…)`")
@@ -28091,7 +28272,7 @@ private taking_function(c: *Checker, at: Span, name_span: Span, name: string, id
 
 // A call of one function, with `typed` holding the arguments already checked, if any.
 private call_function(c: *Checker, at: Span, name_span: Span, id: usize, args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], typed: Buf[Option[&TExpr]]) -> &TExpr
-    if abstract_constructor(c, id, name_span)
+    if abstract_constructor(c, id, name_span, expected, true)
         for i in 0..<args.len()
             if i >= typed.len() || typed[i] is None then check_ignored(c, args[i].value)
         return TExpr(at, ErrorType, UnitConst)
@@ -28565,7 +28746,15 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         elif alone
             if !takes_parameter_type(value) then typed[j] = Some(check_expr(c, value, Some(trial_expected(c, bound_signatures[survivors[0]], bindings[survivors[0]], args, j, written))))
         elif takes_parameter_type(value) then typed[j] = Some(check_expr(c, value, opened[j]))
-        else typed[j] = Some(check_expr(c, value, None))
+        else
+            // A name that is no value is reported against the first candidate wanting a type with a
+            // variant of that name.
+            var meant: Option[&Type] = None
+            if names_no_value(c, value)
+                for k in 0..<bound.len()
+                    if meant is None && argument_type(c, bound_signatures[k], views[k], bindings[k], args, j) is Some(p)
+                        if misnamed_hint(c, value, Some(strict(p))) != "" then meant = Some(strict(p))
+            typed[j] = Some(check_expr(c, value, meant))
     // The body of a lambda that writes every parameter type chooses among the candidates those types
     // leave: where they expect functions with different results, it is tried against each, and one
     // whose result the body's type does not fit is no candidate, so `get(h: (Req) -> Response)`
@@ -28636,7 +28825,7 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
             for k in 0..<bound.len()
                 if hint == ""
                     if typed[j] is Some(x)
-                        if argument_type(c, bound_signatures[k], views[k], bindings[k], args, j) is Some(p) then hint = tupled_hint(c, argument_value(args[j]), strict(p), x.ty)
+                        if argument_type(c, bound_signatures[k], views[k], bindings[k], args, j) is Some(p) then hint = value_hint(c, argument_value(args[j]), strict(p), x.ty)
         // A lambda no candidate takes for the parameter types it writes is named by them.
         for j in 0..<args.len()
             if typed[j] is None && hint == ""
@@ -32672,7 +32861,7 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                             if converts_none(c, t.ty, p) then t = TExpr(t.span, p, NoneAs(t))
                             val agrees = *t.ty is Nothing || same_type(t.ty, p) || constrain(c, p, t.ty, open, true)
                             if !agrees
-                                c.note(unit_of(c), value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i)) + tupled_hint(c, value, p, t.ty))
+                                c.note(unit_of(c), value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i)) + value_hint(c, value, p, t.ty))
                         early[i] = Some(t)
                     continue
             // Within a tier, one with a decimal literal goes first, so that where the others are literals
@@ -33772,7 +33961,7 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
                 val given = delayed_argument(c, arg, p, inner)
                 if c.units[unit].report.len() == before && *given.ty is ByName(yields)
                     if !(*yields is Nothing) && !same_type(zonk(c, yields), zonk(c, inner)) && !constrain(c, raw, yields, open, true)
-                        c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place))
+                        c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place) + misnamed_hint(c, arg.value, Some(raw)))
                 return given
             val delayed = delayed_argument(c, arg, ByName(loose), loose)
             if *delayed.ty is ByName(yields)
@@ -33785,7 +33974,7 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
                         return TExpr(delayed.span, ByName(raw), delayed.kind)
                 if !(*yields is Nothing) && !constrain(c, raw, yields, open, true)
                     val hint = if *raw is Var(_) then type_argument_union_hint(c, zonk(c, raw), yields) else widened_union_hint(c, raw, yields)
-                    c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place) + hint)
+                    c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place) + hint + misnamed_hint(c, arg.value, Some(raw)))
             return delayed
     // A `match` function so passed where a `PartialFunction` is expected makes its two lambdas as
     // `@sendable` functions, checked where they are made as a lambda passed there is.
@@ -33820,12 +34009,16 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
             val decided = zonk(c, p)
             val read_as_number = number_expression(arg.value) && (*decided is Int(_) || *decided is Real || *decided is Byte || takes_integers(c, decided) || takes_decimals(c, decided))
             val hint = if !(*p is Var(_)) then widened_union_hint(c, p, value.ty) elif !read_as_number then type_argument_union_hint(c, decided, value.ty) else ""
-            c.note(unit, arg.value.span, mismatch_for(c, decided, value.ty, place) + hint + tupled_hint(c, arg.value, p, value.ty))
+            c.note(unit, arg.value.span, mismatch_for(c, decided, value.ty, place) + hint + value_hint(c, arg.value, p, value.ty))
     value
 
-// Where function value `value`, of type `found`, takes the elements of the one tuple the function type
-// `wanted` is given, how to pass it: a function's name takes the tuple apart, and a value never does.
-private tupled_hint(c: *Checker, value: &Expr, wanted: &Type, found: &Type) -> string
+// What a mismatch adds of `value`, of type `found`, where `wanted` is: the variant of `wanted` its
+// name was likely meant for, or, where a function value `value` takes the elements of the one tuple
+// the function type `wanted` is given, how to pass it: a function's name takes the tuple apart, and a
+// value never does.
+private value_hint(c: *Checker, value: &Expr, wanted: &Type, found: &Type) -> string
+    val misnamed = misnamed_hint(c, value, Some(wanted))
+    if misnamed != "" then return misnamed
     val (ps, r) = *zonk(c, wanted) match
         Function(ps, r, _) -> (ps, r)
         _ -> return ""
@@ -34968,7 +35161,7 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
                 None -> union_join(c, ty, body.ty) match
                     Some(t) -> ty = t
                     None ->
-                        val written = s"this arm yields ${type_name_quoted(body.ty)}, but the arms before it yield ${type_name_quoted(ty)}${no_single_join(c, ty, body.ty)}"
+                        val written = s"this arm yields ${type_name_quoted(body.ty)}, but the arms before it yield ${type_name_quoted(ty)}${said_or(misnamed_hint(c, arm.body, wanted), no_single_join(c, ty, body.ty))}"
                         if !either_in_error(c, ty, body.ty) then c.note(unit, arm.body.span, disagreement(c, refined_arms, typed.len(), body.ty, ty, "arms of this `match`", "arm").unwrap_or(written))
                         agreed = false
         typed.push(TArm(pattern, guard, body))
@@ -35019,7 +35212,7 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
                     if either_in_error(c, ty, body.ty) then ()
                     elif later is Some(j)
                         c.note(unit, arms[j].body.span, s"this arm yields ${type_name_quoted(ty)}, but the arms before it yield ${type_name_quoted(body.ty)}${no_single_join(c, body.ty, ty)}")
-                    else c.note(unit, arm.body.span, s"this arm yields ${type_name_quoted(body.ty)}, but the other arms yield ${type_name_quoted(ty)}${no_single_join(c, ty, body.ty)}")
+                    else c.note(unit, arm.body.span, s"this arm yields ${type_name_quoted(body.ty)}, but the other arms yield ${type_name_quoted(ty)}${said_or(misnamed_hint(c, arm.body, wanted), no_single_join(c, ty, body.ty))}")
                     agreed = false
     if agreed && used
         for arm in typed
@@ -35352,6 +35545,9 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
     // A value of a type parameter an equality in scope fixes is matched as the type it is there.
     var ty = given
     if *zonk(c, given) is TypeVar(_, _, _) then ty = refined_type(c, given)
+    if misnamed_type_pattern(c, p, ty) is Some(message)
+        c.note(unit, p.span, message)
+        return TPattern(p.span, ErrorType, PWildcard)
     if type_name_pattern(c, p) is Some(typed) then return check_pattern_kind(c, typed, ty, no_bind)
     if *zonk(c, ty) is Union(members)
         if applies_to_members(c, p) then return union_pattern(c, p, zonk(c, ty), members, no_bind)
@@ -35912,8 +36108,13 @@ private variant_pattern(c: *Checker, p: &Pattern, v: VariantRef, args: Buf[&Patt
                 unknown_matched(c, unit, p.span, variant.name)
                 reported = true
         _ -> ok = false
-    if !ok && !reported then c.note(unit, p.span, s"`${variant.name}` is a variant of `${d.name}`, but the value it matches is ${type_name_quoted(ty)}")
-    if args.len() != variant.fields.len()
+    var meant: Option[string] = None
+    if !ok && !reported
+        // `variant` may hide the one of its name that the matched type has.
+        val written = name_in_source(c, Span(p.span.start, p.span.start + variant.name.bytes.len))
+        meant = variant_meant(c, written, ty, if p.kind is Constructor(_, _, true) then "(…)" else "")
+        c.note(unit, p.span, meant.unwrap_or(s"`${variant.name}` is a variant of `${d.name}`, but the value it matches is ${type_name_quoted(ty)}"))
+    if args.len() != variant.fields.len() && meant is None
         c.note(unit, p.span, s"`${variant.name}` has ${count(variant.fields.len(), "field")}, not ${args.len()}")
         ok = false
     var typed: Buf[&TPattern] = buf()
@@ -36449,16 +36650,18 @@ private extractor_pattern(c: *Checker, p: &Pattern, path: string, args: Buf[&Pat
     val unit = unit_of(c)
     val at = p.span
     val target = path_expr(at, path)
+    val meant = variant_meant(c, path, ty, if args.len() > 0 then "(…)" else "")
     val t = extractor_type(c, target) match
         Some(t) -> t
         None ->
-            alias_not_value(c, unit, path) match
+            if meant is Some(message) then c.note(unit, at, message)
+            else alias_not_value(c, unit, path) match
                 Some(message) -> c.note(unit, at, message)
                 None -> if !failed_use(c, unit, path) then c.note_with(unit, at, s"`$path` is not a variant or an extractor", pattern_name_note(c, path))
             return failed_extractor(c, p, args, no_bind)
     val instances = extractor_instances(c, t)
     if instances.len() == 0
-        c.note(unit, at, s"`$path` is not a variant, and ${type_name_quoted(t)} implements no extractor trait${extractor_remedy(c, t)}")
+        c.note(unit, at, meant.unwrap_or(s"`$path` is not a variant, and ${type_name_quoted(t)} implements no extractor trait${extractor_remedy(c, t)}"))
         return failed_extractor(c, p, args, no_bind)
     // The `unapply` traits come first, so where a type implements one and `SeqExtractor` both, its
     // `unapply` serves a value both take.
