@@ -6490,8 +6490,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   infinity is written `null` (as `render` writes it) and `null` does not read as a `real`.
   *Alternatives*: integer literals only; `null` reading back as NaN, which would make every `real`
   field silently nullable.
-- **`Option[Option[A]]`**: `Some(None)` and `None` both write `null` and read back as `None`. *Why*:
-  JSON has one null. *Alternatives*: refusing to derive for nested options.
+- **`Option[Option[A]]`**: outside a field, `Some(None)` and `None` both write `null` and read back as
+  `None`. *Why*: JSON has one null. *Alternatives*: refusing to derive for nested options. (In a field
+  the two are told apart by the key's absence, as in the entry on branch `binary-nested-option`.)
 - **Maps** are `Map[K, A]`, `HashMap[K, A]` and `TreeMap[K, A]` with `K: JsonMapKey`, a trait the
   package implements for `string`, `int` and `long` (the digits, read back only from what
   `toLongOption` reads); a key written twice keeps its last value. A field typed as the `Map` trait
@@ -15302,8 +15303,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   decoder; the keys of a generic map decode are not checked); the default reading accepts every
   well-formed form, as the RFC requires of a general decoder. (6) A MessagePack timestamp stays an
   `Ext(-1, bytes)` in the tree, with `Msgpack.timestamp` and `asTimestamp` converting, so an
-  extension of type -1 of a wrong length survives a round trip. (7) `Option[Option[A]]` as `Some(None)`
-  reads back `None`, as in JSON's package; a `null` or `undefined` is `None`. (8) A field's key is
+  extension of type -1 of a wrong length survives a round trip. (7) A `null` or
+  `undefined` is `None` (a field of an `Option[Option[A]]` has its own rule, in the entry on branch
+  `binary-nested-option` below). (8) A field's key is
   written as a text string; a map decoded into a derived type with another key type is an error.
   Alternatives weighed: one shared `avin.binary` core for both formats (the formats differ in every
   head; the shared part is a few lines of buffering); a tree of `Vector[byte]` instead of `Array[byte]`
@@ -15311,6 +15313,57 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   first); a reader that re-checks sortedness with the encoded bytes of the input (needs the input kept).
   Review with the user: the `Dict` of pairs (a lookup by key is a scan) against a hash map keyed by
   the tree, which CBOR's keys of any type make awkward.
+- Settled on the user's delegation 2026-12-22 (branch `binary-nested-option`; the JSON package's
+  branch `nested-option` has the same rule): **a field of an `Option[Option[A]]` tells an absent key
+  from null in CBOR and MessagePack** ([system library](/spec/system-library/#avin-cbor)). Absent it is
+  `None`, or its default, null it is `Some(None)`, a value is `Some(Some(v))`; the encoder leaves the
+  field out where it is `None`, marked `@CborOmitNone` or `@MsgpackOmitNone` or not, and the map's
+  length does not count it. A plain `Option[A]` is as before, and an `Option` of a type with its own
+  `Missable` answer is a plain one. Outside a field null stays the outermost `None`, as nothing can be
+  absent there. TOML has no null, and a field's `Some(None)` stays an error. *Why*: the type is the
+  obvious one for a patch, and it lost the difference silently. *Alternatives*: keeping the loss and
+  documenting it; an annotation asking for the rule, which a field without it would still lose
+  silently. Review with the user: a program that wrote such a field's `None` as null now leaves the
+  key out.
+  - Proposed: **each format's traits say it, with static members that have defaults**
+    (`cborEncodesOption`, `cborLeavesOutNone`, `cborDecodesOption` and `decodeCborField`, and
+    MessagePack's likewise), so a hand-written impl is unchanged and a field's own type decides,
+    through an alias or a generic instance. *Alternative*: one shared static on the core's `Missable`
+    saying whether a type is an `Option`. It would serve the decoders alone, since an encoder does not
+    require `Missable` and requiring it would refuse every hand-written encoder without an impl of
+    it; what remains is a line or two for each format, naming its own reader and error, and a format can
+    move to a shared answer later without changing what it reads or writes.
+  - Proposed: **`undefined` in such a CBOR field is `Some(None)`**, as it reads as `null` everywhere.
+    *Alternative*: `None`, as if absent; but the key is there.
+  - Proposed: **an unknown inside an invariant type argument is settled by the type it is joined
+    with** ([inference](/spec/generics/#inference)), so with `m: Maybe[Option[int]]`,
+    `assertEq(m, Maybe(Some(None)))` is well typed, as `val m: Maybe[Option[int]] = Maybe(Some(None))`
+    is. The chapter already says a use as an argument settles an unknown; joining refused one that was
+    only a part of the invariant argument. *Alternative*: writing the type argument at every such call.
+- Settled on the user's delegation 2026-12-22 (branch `tag-anywhere`): **a derived CBOR or MessagePack
+  decoder finds the discriminator wherever it stands in the map**
+  ([system library](/spec/system-library/#avin-cbor)), and deterministic output stays sorted, as RFC 8949
+  section 4.2.1 asks. The discriminator first stays the fast path, read as the bytes come. *Why*: a
+  deterministic encoding sorts a field `to` before the discriminator `kind`, so Avin refused what it had
+  itself written, and other programs write a map's keys in any order. *Alternatives*: writing the
+  discriminator first in deterministic output too, which is then not the RFC's; decoding from a tree,
+  which costs every such map a second representation. Review with the user.
+  - Proposed: **from a `Reader`, the discriminator is looked for in the map's first `maxBytes` bytes**
+    (16 MiB by default), since they are held until it is found; bytes in memory are held already, and
+    have no limit but `maxSize`. `maxBytes` is already the most a reader holds for one item, and a
+    program reading an endless stream raises `maxSize`, which would then bound nothing. *Alternatives*:
+    `maxSize`; an option of its own.
+  - Proposed: **what is read ahead is remembered**: where each array, map and indefinite-length string of
+    at least 64 bytes ends, 8 bytes for each, so a map inside it that names its variant late passes
+    them in one step and the time stays linear in the document. Without it, variants nested to the
+    depth limit would each pass all they hold again. *Alternative*: leaving `maxDepth` as the bound, 128
+    times the work on input chosen for it.
+  - Proposed: **a discriminator written twice is an error**, `duplicate field "kind"`, wherever the two
+    stand; the second was skipped as an unknown key. With keys in any order neither is the one meant. A
+    field that has the discriminator's own key takes the second, as before. *Alternative*: the first
+    counts and the rest are skipped, as the JSON package does.
+  - Proposed: **a map without it says `missing "kind", naming the variant`**, as TOML's decoder does, in
+    place of `expected "kind" first, naming the variant`.
 - Settled on the user's delegation 2026-11-23 (branch `http-static`): **static files are served by
   `FileServer` in `avin.net.http`, mounted by `server.at(prefix)`, a `GET` route of the new last
   pattern segment `*name`.** `*name` binds the rest of the path joined by `/`; the server itself

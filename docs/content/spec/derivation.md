@@ -426,6 +426,10 @@ main()
 
 - **A field's own default comes first**: the field takes its default where it has one, else its
   type's `whenMissing`, else the absence is an error.
+- **`whenMissing` is asked only of an absent field.** One written as null, in a format that has a
+  null, is what the format's decoder makes of it: `None` for an `Option`, and `Some(None)` for an
+  `Option` of an `Option`, whose `None` is the field absent
+  ([`avin.cbor`](/spec/system-library/#avin-cbor)).
 
 ## Cost
 
@@ -608,7 +612,9 @@ the same without `"home"`, gives it back with `visits` at `0`. `Rect(2.0, 3.0)` 
 `{"kind":"rect","width":2.0,"height":3.0}`. Decoding `{"full_name":"Ada","age":36,"home":{"street":
 1}}` fails with the path `home.street` and the position of the `1`. A discriminator that is not the
 object's first key is refused by this decoder; a library that wants to accept it reads that object
-into a tree first and decodes from the tree, with nothing new from the language.
+into a tree first and decodes from the tree, or has its reader look ahead for the key and come back, as
+[`avin.cbor` and `avin.msgpack`](/spec/system-library/#avin-cbor) do, with nothing new from the
+language.
 
 ## The built-in derivations
 

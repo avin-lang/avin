@@ -650,7 +650,9 @@ infer is.
   type only where they leave it open. `watch(spawn(Worker()), …)`, whose parameter is an
   `ActorRef[Nothing]`, takes `M` from the `Behaviour` passed to `spawn`. An invariant or contravariant
   use (an argument of `Box[T]` for an invariant `T`, a lambda's parameter) decides it for good, as
-  the type the lower bounds so far fit, and a later argument must be an instance of that. An argument
+  the type the lower bounds so far fit, and a later argument must be an instance of that. What is
+  still unknown inside an invariant argument is settled by the type it is joined with: beside a
+  `Box[Option[int]]`, `Box(None)` is one too, as an argument or a branch. An argument
   is held to its parameter by each type argument's variance: at a contravariant argument of a
   generic type or a function type's parameter it may name a supertype of what the parameter names,
   so `take(x)` for `take[T](b: Box[B, T])`, `Box[-I, +T]`, accepts an `x: Box[A, int]` where `B` is an
