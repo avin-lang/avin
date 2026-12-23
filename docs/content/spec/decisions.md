@@ -313,6 +313,10 @@ a decision changes, this page and the chapter change together.
   hexadecimal and a value too large to be finite. Revised 2026-11-04 by the user to the reference
   library's: `toInt`, `toLong` and `toReal` answer the number and trap on a refusal with
   `For input string: "…"`, and `toIntOption`, `toLongOption` and `toRealOption` answer `None` for it.
+  Proposed (branch `tour-ch13`): a text that does write a number, one the type does not hold, traps
+  with `"99999999999" is outside int's range, -2147483648 to 2147483647` (`long`'s likewise, and
+  `"1e400" is outside real's range`). *Why:* the text is a number, so "for input string" sent the
+  reader looking for a stray character. Alternative: the one message for both.
 - Settled 2026-11-04: the core library follows the reference language's library in names and
   behaviour unless it genuinely improves on it. `Option` has `isDefined`, `isEmpty` and `nonEmpty`
   (not `isSome`/`isNone`), `get` (trapping on `None`) and `filterNot`; there is no `orNull`, since
@@ -20397,6 +20401,33 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the module (`p + 1` would mean two things on the two sides of a module's edge); core traits only
   (`Port + int` has two operand types, which `Add` cannot say). A built-in, tuple, function or
   ranged type is refused as before.
+- Settled on the user's delegation 2026-12-22 (branch `tour-ch13`; [actors](/spec/actors/#an-actor-s-states)):
+  **in an actor with states, the actor's own `stop()` is an arm's value** wherever `stay` is one: the
+  arm's whole body, its last statement, and each branch of an `if` or a `match` in such a place. It
+  stops the actor and keeps the current state, as `stop()` and then `stay` does: no `leave` or `enter`
+  runs, and `stopping` does. Only the context's `stop` with no arguments: `stop(child)`, a local
+  function or a method of the program's of that name is a call like any other, and an arm ending in any
+  other `unit` value is still refused, so a forgotten transition is still caught. A machine has no
+  `stop()`, and one it declares is its own method. WHY: a stopping actor has no next state to name.
+  ALTERNATIVES: any `unit` value means `stay` (hides a forgotten transition); `stop()` typed `Nothing`
+  (false: the code after it runs). **Review with the user.**
+- Proposed (branch `tour-ch13`): **a function that leaves an actor's turns and uses its state is told
+  the field it uses and the way back**: a message to the actor, as `pipeToSelf` sends, whose arm uses
+  the field; a copy in a `val` is offered as well where the field is only read and its value may be
+  shared. Never "make it a `val`". WHY: an actor's `var` is there to be changed, and a `val` would not
+  let another thread use the state either. ALTERNATIVE: naming the state alone (sends the reader to
+  find which field).
+- Proposed (branch `tour-ch13`): **a call short of arguments names what it lacks**, each missing
+  parameter with its type (`` `ask` takes 2 arguments, not 1; `timeout: Duration` is missing ``).
+  ALTERNATIVE: the count alone.
+- Proposed (branch `tour-ch13`): **a module's whole path in an expression is refused by naming the
+  module and the import it needs**, whether or not any file imports the module; the rule that a path is
+  written in an import alone is unchanged. ALTERNATIVE: "`avin` is not defined", which names nothing
+  the reader can act on.
+- Proposed (branch `tour-ch13`): **an actor's message type that is not sendable is reported at the
+  actor's declaration alone**, and not again where `avin.actors` takes the type (`spawn`, a router). A
+  type no actor of the program declares is still reported where it is used. ALTERNATIVE: a report at
+  each `spawn` too, one mistake told many times.
 
 ## Open
 

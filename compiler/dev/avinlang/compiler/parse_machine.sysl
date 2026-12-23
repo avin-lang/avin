@@ -50,6 +50,11 @@ const MachineEvent: string = "machine$event"
 const MachineNext: string = "machine$next"
 const MachineArm: string = "machine$arm"
 
+/** What the checker reads `stop()` as an arm's value through, in an actor or a machine with states:
+ * `machine$stop(stop())`. Where the call is the actor's own `stop`, the arm keeps the current state,
+ * as `stay` does; any other is the call as written. */
+const MachineStop: string = "machine$stop"
+
 parse_machine(p: *Parser, start: Span, annotations: Buf[Annotation]) -> Machine
     p.expect("machine")
     val name_start = p.toks.here()
@@ -199,14 +204,15 @@ private state_pattern(state: StateBlock) -> &Pattern
     Pattern(state.span, Constructor(state.name, args, true))
 
 // `stay`, as an arm's value: it records that no transition happens and yields the current state.
-// An arm's value is the last item of a block and each branch of an `if` or a `match`.
+// An arm's value is the last item of a block and each branch of an `if` or a `match`. A `stop()`
+// there is marked for the checker, which knows whether it is the actor's own (`MachineStop`).
 private replace_stay(e: &Expr) -> &Expr = e.kind match
-    Name(n) ->
-        if n != "stay" then return e
-        var items: Buf[&Expr] = buf()
-        items.push(flag(e.span, MachineStayed, true))
-        items.push(name_expr(e.span, MachineCurrent))
-        Expr(e.span, Block(items, false))
+    Name(n) -> if n == "stay" then stayed(e.span, buf()) else e
+    Call(callee, args) ->
+        if args.len() > 0 || !(callee.kind is Name("stop")) then return e
+        var stop: Buf[Argument] = buf()
+        stop.push(Argument(e.span, None, e, false))
+        Expr(e.span, Call(name_expr(e.span, MachineStop), stop))
     Block(items, discard) ->
         if items.len() == 0 || discard then return e
         var copy: Buf[&Expr] = buf()
@@ -225,6 +231,13 @@ private replace_stay(e: &Expr) -> &Expr = e.kind match
             out.push(Arm(arm.pattern, arm.guard, replace_stay(arm.body)))
         Expr(e.span, Match(subject, out))
     _ -> e
+
+/** `before`, then the record that no transition happens, yielding the current state. */
+stayed(at: Span, before: Buf[&Expr]) -> &Expr
+    var items = before
+    items.push(flag(at, MachineStayed, true))
+    items.push(name_expr(at, MachineCurrent))
+    Expr(at, Block(items, false))
 
 // Each arm's value is bound as the state type, so an arm yielding anything else is reported at the
 // arm, as the state type expected.
