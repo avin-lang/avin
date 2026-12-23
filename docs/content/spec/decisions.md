@@ -20431,6 +20431,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed 2026-12-23 (branch `lazy-self-reads`; [collections](/spec/collections/#methods-every-iterable-has)):
+  **a mutable collection takes the elements it is given as they were when the call began, and
+  `Iterable` says by `holdsElements` whether that needs a copy.** The member is `false` unless a type
+  overrides it, so a view, an iterator, a `withFilter` and a program's own `Iterable` or `Seq` are read
+  into an `ArraySeq` first, and the library's own collections and ranges, which answer `true`, go straight
+  in at the cost of one call. WHY: `b ++= b.view().map(f)` read what it had just written, for ever, and
+  a set's `++=` and `--=` read a table that was changing; no collection can tell what a function reads,
+  so the safe answer is the default. It follows that nothing of a view, an iterator or a channel is in
+  the collection until all of it is read. ALTERNATIVES: always copy (every `++=` of a vector pays);
+  copy where `knownSize` is -1 (a list has none and is copied, and a program's `Seq` over the buffer has
+  one and is not); write past the buffer's end and count the elements at the last (no copy, but a
+  function that removes from the buffer meanwhile leaves unwritten places inside it, and tables have no
+  such form); a fixed list of the library's types tested by `match` (a program's own collection could
+  never be spared the copy).
+- Proposed 2026-12-23 (branch `lazy-self-reads`): **`filterInPlace` tests every element before it takes
+  any out**, on a `Buffer`, a `Deque` and a mutable `BitSet` as on the maps and other sets, so the
+  test may read the collection (`b.filterInPlace(x -> b.count(y -> y == x) == 1)`). A buffer notes the
+  answers in a bit an element. `mapInPlace` still replaces as it goes, so its function finds the earlier
+  elements replaced: reading them as they were would cost a second array of the elements, which `map`
+  already offers. ALTERNATIVE: leave what the test reads undefined (a wrong result with no trap).
 
 ## Open
 

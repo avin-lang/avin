@@ -1,0 +1,375 @@
+import avin.collections.mutable
+import avin.collections.mutable.{LinkedMap, LinkedSet, PriorityQueue}
+
+// A mutable collection given elements computed from itself takes them as they were when the call
+// began: each method over a mapped, a filtered and a zipped view of the collection, a `withFilter`,
+// and an `Iterable` and a `Seq` of the program's own, for no elements, one, and enough to grow past
+// the capacity the collection starts with.
+
+private val Sizes = [0, 1, 3, 8, 9, 40]
+
+// Reads `source` as it is reached and holds nothing.
+private class Tenfold(source: Iterable[int]): Iterable[int]
+  override iterator() -> Iterator[int] = source.iterator().map(x -> x * 10)
+
+// A sequence of the program's own over a buffer, last element first: its length is the buffer's now.
+private class Backwards(source: Buffer[int]): Seq[int]
+  override length -> int = source.length
+  override apply(index: int) -> int = source(source.length - 1 - index)
+
+// The ways to compute elements from `xs` as they are read, each given `xs` anew.
+private val Lazily: Vector[(Iterable[int]) -> Iterable[int]] = [
+  xs -> xs.view(),
+  xs -> xs.view().map(x -> x + 100),
+  xs -> xs.view().filter(x -> x rem 2 == 0),
+  xs -> xs.view().zip(xs.view().drop(1)).map(p -> p.0 * 1000 + p.1),
+  xs -> xs.view().zipWithIndex.map(p -> p.0 + p.1),
+  xs -> xs.view().map(x -> x + 1).filter(x -> x rem 3 != 0).take(5),
+  xs -> xs.view().flatMap(x -> [x, x + 200]),
+  xs -> Tenfold(xs),
+  xs -> Tenfold(Tenfold(xs)),
+]
+
+@test("a buffer appends what a lazy reading of itself gave when the call began")
+bufferAppend()
+  for n in Sizes, way in Lazily
+    val start = (0..<n).toVector
+    val added = way(start).toVector
+    val a = Buffer.from(start)
+    a ++= way(a)
+    assertEq(a.toVector, start ++ added)
+    val b = Buffer.from(start)
+    b.addAll(way(b))
+    assertEq(b.toVector, start ++ added)
+    val c = Buffer.from(start)
+    c.appendAll(way(c))
+    assertEq(c.toVector, start ++ added)
+
+@test("a buffer puts a lazy reading of itself at the front, in the middle and at the end")
+bufferInsert()
+  for n in Sizes, way in Lazily
+    val start = (0..<n).toVector
+    val added = way(start).toVector
+    val a = Buffer.from(start)
+    a.prependAll(way(a))
+    assertEq(a.toVector, added ++ start)
+    for at in [0, n / 2, n]
+      val b = Buffer.from(start)
+      b.insertAll(at, way(b))
+      assertEq(b.toVector, start.take(at) ++ added ++ start.drop(at))
+      val c = Buffer.from(start)
+      c.patchInPlace(at, way(c), n - at)
+      assertEq(c.toVector, start.take(at) ++ added)
+
+@test("a deque takes what a lazy reading of itself gave when the call began, wrapped around or not")
+dequeEveryMethod()
+  for n in Sizes, way in Lazily, turned in [false, true]
+    val start = (0..<n).toVector
+    val added = way(start).toVector
+    make() -> Deque[int]
+      val d = Deque[int]()
+      if not turned
+        d.appendAll(start)
+        return d
+      for x in start.drop(n / 2) do d.append(x)
+      for x in start.take(n / 2).reverse do d.prepend(x)
+      d
+    val a = make()
+    a.addAll(way(a))
+    assertEq(a.toVector, start ++ added)
+    val b = make()
+    b.appendAll(way(b))
+    assertEq(b.toVector, start ++ added)
+    val c = make()
+    c.prependAll(way(c))
+    assertEq(c.toVector, added ++ start)
+    for at in [0, n / 2, n]
+      val e = make()
+      e.insertAll(at, way(e))
+      assertEq(e.toVector, start.take(at) ++ added ++ start.drop(at))
+      val f = make()
+      f.patchInPlace(at, way(f), n - at)
+      assertEq(f.toVector, start.take(at) ++ added)
+
+@test("a buffer and a deque take a withFilter and a sequence of the program's own over themselves")
+sequencesOverThemselves()
+  for n in Sizes
+    val start = (0..<n).toVector
+    val b = Buffer.from(start)
+    b ++= b.withFilter(x -> x rem 2 == 0)
+    assertEq(b.toVector, start ++ start.filter(x -> x rem 2 == 0))
+    val c = Buffer.from(start)
+    c ++= Backwards(c)
+    assertEq(c.toVector, start ++ start.reverse)
+    val e = Buffer.from(start)
+    e ++= e
+    assertEq(e.toVector, start ++ start)
+    val d = Deque.from(start)
+    d.addAll(d.withFilter(x -> x rem 2 == 0))
+    assertEq(d.toVector, start ++ start.filter(x -> x rem 2 == 0))
+    val f = Deque.from(start)
+    f.addAll(f)
+    assertEq(f.toVector, start ++ start)
+
+@test(
+  "elements computed from a collection by a function that asks it are those of the call's start"
+)
+functionsThatAsk()
+  val b = Buffer(1, 2, 2, 3)
+  b ++= [3, 4, 4].view().filter(x -> not b.contains(x))
+  assertEq(b.toVector, [1, 2, 2, 3, 4, 4])
+  val c = Buffer(5, 6)
+  c ++= [1, 1, 1].withFilter(x -> c.length == 2)
+  assertEq(c.toVector, [5, 6, 1, 1, 1])
+  val s = mutable.Set(1, 2)
+  s ++= (10..<14).view().map(x -> x * s.size)
+  assertEq(s.toVector, [1, 2, 20, 22, 24, 26])
+  val t = mutable.TreeSet(1, 2)
+  t ++= (10..<14).view().map(x -> x * t.size)
+  assertEq(t.toVector, [1, 2, 20, 22, 24, 26])
+
+@test("a range's prefix whose test asks the buffer it is added to is read first")
+rangePrefix()
+  val b = Buffer(1, 2, 3)
+  b ++= (0..<100).takeWhile(x -> x < b.length)
+  assertEq(b.toVector, [1, 2, 3, 0, 1, 2])
+
+@test(should_trap: "index out of range")
+readingThatEmptiesTheBufferTraps()
+  val b = Buffer(1, 2, 3)
+  emptied(x: int) -> int
+    b.clear()
+    x
+  b.insertAll(1, [7, 8].view().map(emptied))
+
+@test("a mutable set adds and removes what a lazy reading of itself gave when the call began")
+hashSets()
+  for n in Sizes, way in Lazily
+    val start = (0..<n).toVector
+    val given = way(start).toVector
+    val a = mutable.Set.from(start)
+    a ++= way(a)
+    assertEq(a.toVector, (start ++ given).distinct)
+    val b = mutable.Set.from(start)
+    b.addAll(way(b))
+    assertEq(b.toVector, (start ++ given).distinct)
+    val c = mutable.Set.from(start)
+    c --= way(c)
+    assertEq(c.toVector, start.filter(x -> not given.contains(x)))
+    val d = LinkedSet.from(start)
+    d ++= way(d)
+    assertEq(d.toVector, (start ++ given).distinct)
+    val e = LinkedSet.from(start)
+    e --= way(e)
+    assertEq(e.toVector, start.filter(x -> not given.contains(x)))
+
+@test("a mutable sorted set and a bit set add and remove what a lazy reading of themselves gave")
+orderedSets()
+  for n in Sizes, way in Lazily
+    val start = (0..<n).toVector
+    val given = way(start).toVector
+    val a = mutable.TreeSet.from(start)
+    a ++= way(a)
+    assertEq(a.toVector, (start ++ given).distinct.sorted)
+    val b = mutable.TreeSet.from(start)
+    b --= way(b)
+    assertEq(b.toVector, start.filter(x -> not given.contains(x)))
+    val c = mutable.BitSet.from(start)
+    c ++= way(c)
+    assertEq(c.toVector, (start ++ given).distinct.sorted)
+    val d = mutable.BitSet.from(start)
+    d --= way(d)
+    assertEq(d.toVector, start.filter(x -> not given.contains(x)))
+
+@test("a set takes a withFilter of itself, and itself")
+setsOverThemselves()
+  for n in Sizes
+    val start = (0..<n).toVector
+    val odd = start.filter(x -> x rem 2 == 1)
+    val a = mutable.Set.from(start)
+    a --= a.withFilter(x -> x rem 2 == 0)
+    assertEq(a.toVector, odd)
+    val b = mutable.TreeSet.from(start)
+    b --= b.withFilter(x -> x rem 2 == 0)
+    assertEq(b.toVector, odd)
+    val c = mutable.BitSet.from(start)
+    c --= c.withFilter(x -> x rem 2 == 0)
+    assertEq(c.toVector, odd)
+    val d = mutable.Set.from(start)
+    d ++= d
+    assertEq(d.toVector, start)
+    d --= d
+    assert(d.isEmpty)
+
+@test("a priority queue takes what a lazy reading of itself gave when the call began")
+priorityQueues()
+  for n in Sizes, way in Lazily
+    val a = PriorityQueue.from((0..<n).toVector)
+    val held = a.toVector
+    val given = way(held).toVector
+    a ++= way(a)
+    assertEq(a.toSortedVector(), (held ++ given).sorted.reverse)
+    val b = PriorityQueue.from((0..<n).toVector)
+    b.addAll(way(b))
+    assertEq(b.toSortedVector(), (held ++ given).sorted.reverse)
+  val c = PriorityQueue.from([1, 2, 3])
+  c ++= c
+  assertEq(c.toSortedVector(), [3, 3, 2, 2, 1, 1])
+
+private entries(n: int) -> Vector[(int, int)] = (0..<n).toVector.map(x -> (x, x))
+
+@test("a mutable map binds and unbinds what a lazy reading of itself gave when the call began")
+hashMaps()
+  for n in Sizes
+    val start = entries(n)
+    val moved = start.map(e -> (e.0 + n / 2, e.1 + 1000))
+    val expected = OrderedMap.from(start ++ moved).toVector
+    val a = mutable.Map.from(start)
+    a ++= a.view().map(e -> (e.0 + n / 2, e.1 + 1000))
+    assertEq(a.toVector, expected)
+    val b = LinkedMap.from(start)
+    b ++= b.view().map(e -> (e.0 + n / 2, e.1 + 1000))
+    assertEq(b.toVector, expected)
+    val c = mutable.TreeMap.from(start)
+    c ++= c.view().map(e -> (e.0 + n / 2, e.1 + 1000))
+    assertEq(c.toVector, expected)
+    val d = mutable.Map.from(start)
+    d.addAll(
+      d.view().filter(e -> e.0 rem 2 == 0).zip(d.keysIterator()).map(p -> (p.0.0 + 500, p.1))
+    )
+    val evens = start.filter(e -> e.0 rem 2 == 0).zipWithIndex.map(p -> (p.0.0 + 500, p.1))
+    assertEq(d.toVector, start ++ evens)
+
+@test("a mutable map unbinds the keys a lazy reading of itself gives, each once")
+mapsLessTheirKeys()
+  for n in Sizes
+    val start = entries(n)
+    val odd = start.filter(e -> e.0 rem 2 == 1)
+    val a = mutable.Map.from(start)
+    a --= a.keysIterator().filter(k -> k rem 2 == 0)
+    assertEq(a.toVector, odd)
+    a --= a.keysIterator()
+    assert(a.isEmpty)
+    val b = LinkedMap.from(start)
+    b --= b.keysIterator().filter(k -> k rem 2 == 0)
+    assertEq(b.toVector, odd)
+    b --= b.keysIterator().zip(b.valuesIterator()).map(p -> p.1)
+    assert(b.isEmpty)
+    val c = mutable.TreeMap.from(start)
+    c --= c.keysIterator().filter(k -> k rem 2 == 0)
+    assertEq(c.toVector, odd)
+    c --= c.keysIterator()
+    assert(c.isEmpty)
+    val d = mutable.Map.from(start)
+    d ++= d
+    assertEq(d.toVector, start)
+
+@test("filterInPlace tests every element before it takes any out")
+filterReadsTheWhole()
+  // Elements that occur once: the test reads the collection being filtered.
+  val given = [1, 1, 2, 3, 3, 3, 4]
+  val b = Buffer.from(given)
+  b.filterInPlace(x -> b.view().filter(y -> y == x).size == 1)
+  assertEq(b.toVector, [2, 4])
+  val d = Deque.from(given)
+  d.filterInPlace(x -> d.view().filter(y -> y == x).size == 1)
+  assertEq(d.toVector, [2, 4])
+  // Those with a neighbour below them, all of which are still there while the rest are tested.
+  val held = [1, 2, 3, 5, 6, 9]
+  val s = mutable.Set.from(held)
+  s.filterInPlace(x -> s.contains(x - 1))
+  assertEq(s.toVector, [2, 3, 6])
+  val l = LinkedSet.from(held)
+  l.filterInPlace(x -> l.contains(x - 1))
+  assertEq(l.toVector, [2, 3, 6])
+  val t = mutable.TreeSet.from(held)
+  t.filterInPlace(x -> t.contains(x - 1))
+  assertEq(t.toVector, [2, 3, 6])
+  val bits = mutable.BitSet.from(held)
+  bits.filterInPlace(x -> bits.contains(x - 1))
+  assertEq(bits.toVector, [2, 3, 6])
+  val m = mutable.Map.from(held.map(x -> (x, x)))
+  m.filterInPlace((k, _) -> m.contains(k - 1))
+  assertEq(m.keys, [2, 3, 6])
+
+@test("filterInPlace keeps the right elements either side of every sixty-fourth")
+filterSizes()
+  for n in [0, 1, 2, 63, 64, 65, 127, 128, 129, 1000]
+    val start = (0..<n).toVector
+    for p in Vector[(int) -> bool](
+      _ -> true,
+      _ -> false,
+      x -> x rem 3 == 0,
+      x -> x >= 63,
+      x -> x < 64,
+    )
+      val b = Buffer.from(start)
+      b.filterInPlace(p)
+      assertEq(b.toVector, start.filter(p))
+      b += 7
+      assertEq(b.last, 7)
+      val d = Deque.from(start.drop(n / 2))
+      d.prependAll(start.take(n / 2))
+      d.filterInPlace(p)
+      assertEq(d.toVector, start.filter(p))
+
+@test("a collection says whether it holds its elements")
+whichHoldTheirElements()
+  val held = Vector[Iterable[int]](
+    [1],
+    [1].toList,
+    List.empty[int](),
+    [1].toArraySeq,
+    [1].toArray(),
+    Buffer(1),
+    Deque(1),
+    Queue(1),
+    0..<3,
+    0..3,
+    HashSet(1),
+    OrderedSet(1),
+    TreeSet(1),
+    BitSet(1),
+    mutable.Set(1),
+    LinkedSet(1),
+    mutable.TreeSet(1),
+    mutable.BitSet(1),
+    PriorityQueue.from([1]),
+  )
+  for xs in held do assert(xs.holdsElements)
+  val maps = Vector[Iterable[(int, int)]](
+    HashMap((1, 1)),
+    OrderedMap((1, 1)),
+    TreeMap((1, 1)),
+    HashMap((1, 1)).withDefaultValue(0),
+    mutable.Map((1, 1)),
+    LinkedMap((1, 1)),
+    mutable.TreeMap((1, 1)),
+  )
+  for xs in maps do assert(xs.holdsElements)
+  assert((long(0)..<long(3)).holdsElements)
+  val computed = Vector[Iterable[int]](
+    [1].iterator(),
+    [1].view(),
+    [1].view().map(x -> x),
+    [1].withFilter(_ -> true),
+    [1].toLazyList(),
+    (0..<9).takeWhile(x -> x < 3),
+    Tenfold([1]),
+    Backwards(Buffer(1)),
+  )
+  for xs in computed do assert(not xs.holdsElements)
+
+@test("a queue answers each element by its index however its elements are split")
+queueIndexing()
+  for front in 0..6, back in 0..6
+    // `dequeue` leaves what was enqueued before it in the front.
+    var q = Queue(-1).enqueueAll((0..<front).toVector).dequeue.1
+    q = q.enqueueAll((front..<front + back).toVector)
+    assertEq(q.length, front + back)
+    for i in 0..<front + back do assertEq(q(i), i)
+
+@test(should_trap: "index out of range")
+queueIndexPastTheBackTraps()
+  val q = Queue(1).enqueue(2).enqueue(3)
+  q(3)
