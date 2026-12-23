@@ -266,8 +266,9 @@ true
   exponent, as written, beyond 9999 either way: `BigDecimal("1e1000000000")` is the number, and takes
   hundreds of megabytes for its twelve characters. `BigDecimal.parse(text, maxExponent = n)` sets
   another bound, `0` reading no exponent but zero, and a negative one trapping. Digits written out
-  may be any number, since a text that long is as large as the value. `BigDecimal(text)` and a
-  literal, which the program itself writes, have no such bound.
+  may be any number, since a text that long is as large as the value. `BigDecimal(text)`, for text the
+  program itself writes, has no such bound; a literal has
+  [the same one](#decimals-meet-a-type-that-takes-them).
 - **From a `real`, only explicitly.** A `real` never converts on its own: `d + r` and
   `BigDecimal(r)` are errors that name the two conversions. `BigDecimal.fromRealExact(x)` is the binary fraction `x` holds, every
   digit of it (`0.1` gives `0.1000000000000000055511151231257827021181583404541015625`), and
@@ -332,6 +333,12 @@ trait FromDecimal: FromInteger
   same way. An argument passed for a type parameter another argument decides is expected to be of
   that type, so `assertEq(total, 30.00)` with `total: BigDecimal` reads `30.00` as a `BigDecimal`,
   whichever is written first ([inference](/spec/generics/#inference)).
+- **The type decides which literals there are.** `val x: BigDecimal = 1e400` is that number, though no
+  `real` holds it. Where the literal is a `real` it is the nearest one, `0.0` for one too small
+  (`1e-400`), and one past the greatest `real` is a compile error, `not a number this machine can
+  hold`. For a type that takes decimals the exponent, as written, is at most 9999 either way, and one
+  past that is a compile error, since a few characters would make a number of gigabytes;
+  `BigDecimal.parse(text, maxExponent = n)` reads a larger one.
 - **A `BigInt` operand beside one is converted to it**, as `T.fromBigInt(n)`, under the operators,
   the comparisons and `==`, on either side, as an integer operand is for `FromInteger`. A type that
   takes integers alone takes no `BigInt`.

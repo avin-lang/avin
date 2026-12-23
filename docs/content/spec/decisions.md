@@ -6813,6 +6813,13 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   each number, as a period writes it (a period's parts may differ in sign); rounding finer digits
   (loses time silently); a comma before the fraction and a fraction of an hour or a minute (`PT1,5H`),
   which ISO allows and `parseTime` does not read.
+- Settled on the user's delegation 2026-12-22 (built on branch `decimal-literals`): **`parsePeriod` reads weeks**, `P2W` as fourteen
+  days, amending the 2026-11-11 entry above, which refused them. They stand between the months and
+  the days, each part with its own sign (`P1Y2W`, `P1W-1D`), and their days are added to the day
+  part's; a total beyond an `int` is `OutOfRange(text, "days")`. `toIsoString` goes on writing days.
+  *Why*: ISO 8601 has weeks, and `parseDuration`'s refusal of them sends the reader to a `Period`.
+  *Alternatives*: weeks alone, as ISO 8601's first editions had them (refuses `P1Y2W`, whose meaning
+  is plain); writing `P14D` back as `P2W` (a period holds days, and does not say which were weeks).
 
 - Settled on the user's delegation 2026-11-11 (built on branch `tls-refusal`): **why a certificate was refused**. `TlsError.Certificate`
   gains a second field, `why: TlsRefusal`, and `TlsError.refusal() -> Option[TlsRefusal]` answers it
@@ -9122,6 +9129,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   user.** Proposed: the bound is a second overload rather than a defaulted parameter, so
   `texts.map(BigDecimal.parse)` still passes a function of one string; a negative `maxExponent`
   traps, being the caller's mistake; the exponent is judged as written, so `0e10000` is `None`.
+- Settled on the user's delegation 2026-12-22 (built on branch `decimal-literals`): **a decimal literal's type decides its range, and one
+  given to a type that takes decimals has an exponent of at most 9999 either way.** `1e400` is a
+  `BigDecimal` where one is expected, its text reaching `fromDecimal` unread by any `real`; as a
+  `real` it is refused as before, now once, at the literal, and with the rest of the file still read.
+  An exponent past 9999, as written, is a compile error naming the bound and
+  `BigDecimal.parse(text, maxExponent = n)`; this amends the entry above, which left a literal
+  unbounded. WHY: the digits are exact, so a `real`'s range has no part in them; and `1e1000000000`
+  as a literal makes the program expand gigabytes, as the same text given to `parse` would.
+  ALTERNATIVES: no bound (a slip of the keyboard stops the program at run time); a bound only for
+  `BigDecimal` (a program's own type meets the same expansion). **Review with the user.** Proposed: a
+  literal too small for a `real` stays `0`, the nearest one, as it always was, and no warning is
+  given; a refused literal in a default argument is reported where it is declared, not at each call
+  that takes it; a `Rational` still takes no decimal literal, `1e400` included.
 
 **Deferred**
 

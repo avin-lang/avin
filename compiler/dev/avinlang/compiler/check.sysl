@@ -974,6 +974,8 @@ struct Checker
     /** The plain literals warned of as missing their `s`, by `"<unit>:<offset>"`, so a literal
      * checked more than once is warned of once. */
     stray_warned: Map[string, bool] = map()
+    /** The decimal literals refused by `refused_real`, by `"<unit>:<offset>"`. */
+    refused_reals: Map[string, bool] = map()
     /** The bounds reported missing on a type parameter, by `"<definition> <owner> <index> <trait>"`, so
      * a definition hears of each missing bound once, at its first use. */
     bound_reported: Map[string, bool] = map()
@@ -16346,6 +16348,9 @@ private narrowing_declared(c: *Checker, id: usize, base: &Type) -> bool
         c.note(a.unit, range.span, "`within` narrows an integer type, `char`, `real` or a distinct type of one; narrow a `string` with `where`")
         return false
     val root_name = type_name(root)
+    if real_root
+        val low_refused = bound_past_real(c, a.unit, lower)
+        if bound_past_real(c, a.unit, upper) || low_refused then return false
     val constant = s"a bound of `within` is a constant of `$root_name`: a literal, its negation or arithmetic, or `$root_name.MinValue` and `$root_name.MaxValue`"
     val lo = interval_constant(lower, root) match
         Some(v) -> v
@@ -25602,6 +25607,8 @@ private real_literal(c: *Checker, at: Span, value: real, spelling: string, negat
         if takes_decimals(c, t)
             val to = zonk(c, t)
             val digits = (if negative then "-" else "") + spelling.replace_all("_", "")
+            if exponent_past_bound(digits)
+                return refused_real(c, at, spelling, s"the exponent of a `${type_name(to)}` literal is at most 9999 either way, and `$digits` is past that; read a larger one with `BigDecimal.parse(text, maxExponent = n)`")
             var args: Buf[Argument] = buf()
             args.push(Argument(at, None, checked_slot(c, TExpr(at, Str, StrConst(digits))), false))
             return static_call(c, at, at, checked_slot(c, TExpr(at, to, TypeReceiver)), to, "fromDecimal", args, None, Some(to), false)
@@ -25612,7 +25619,50 @@ private real_literal(c: *Checker, at: Span, value: real, spelling: string, negat
             val write = if string_apply(c, to) then s"; write it as `$shown(\"$digits\")`" else ""
             c.note(unit_of(c), at, s"`$shown` takes no decimal literals, as it does not implement `FromDecimal`$write")
             return TExpr(at, ErrorType, UnitConst)
+    if value.is_infinite() then return refused_real(c, at, spelling, PastReal)
     TExpr(at, Real, RealConst(if negative then -value else value))
+
+/** What is said of a decimal literal that is a `real` and past the greatest one. */
+private const PastReal: string = "not a number this machine can hold"
+
+/** Whether the exponent of the decimal literal `digits` is, as written, past 9999 either way: a few
+ * characters would make a number of gigabytes, so no type that takes decimals is given one. */
+private exponent_past_bound(digits: string) -> bool
+    val text = digits.bytes
+    var i = 0usize
+    while i < text.len && (text[i] | 0x20) != u8('e') do i += 1
+    if i == text.len then return false
+    i += 1
+    if i < text.len && (text[i] == u8('-') || text[i] == u8('+')) then i += 1
+    while i < text.len && text[i] == u8('0') do i += 1
+    text.len - i > 4
+
+/** The decimal literal spelled `spelling` at `at`, refused with `message`. A literal checked more than
+ * once is reported once, and one a call takes from a default argument in another file, whose place is
+ * not in this one, is reported there. */
+private refused_real(c: *Checker, at: Span, spelling: string, message: string) -> &TExpr
+    val unit = unit_of(c)
+    val refused = TExpr(at, ErrorType, UnitConst)
+    if c.muted == 0 && c.derived_context is None
+        val src = c.units[unit].src
+        if at.end > src.bytes.len || !from_utf8_unchecked(src.text(at)).contains(spelling) then return refused
+        val key = s"$unit:${at.start}"
+        if c.refused_reals.get(key) is Some(_) then return refused
+        c.refused_reals.put(key, true)
+    c.note(unit, at, message)
+    refused
+
+/** Whether `e`, a bound of `within` on a `real` in file `unit`, holds a literal past the greatest
+ * `real`, which is reported at that literal. */
+private bound_past_real(c: *Checker, unit: usize, e: &Expr) -> bool = e.kind match
+    RealLit(value, _) ->
+        if value.is_infinite() then c.note(unit, e.span, PastReal)
+        value.is_infinite()
+    Unary(_, operand) -> bound_past_real(c, unit, operand)
+    Binary(_, left, right, _) ->
+        val before = bound_past_real(c, unit, left)
+        bound_past_real(c, unit, right) || before
+    _ -> false
 
 /** Whether `t` is a class or data type of a library or a program whose values include fractions (it
  * implements `Field`: `Rational`, `Complex[real]`) that takes no decimal literal: it does not
