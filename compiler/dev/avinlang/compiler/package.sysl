@@ -962,6 +962,9 @@ struct Fetching
     base: string
     /** Whether a package missing from the cache is fetched, rather than refused. */
     online: bool
+    /** The clones an earlier resolution of the same command held to their hashes, by directory:
+     * their files are not looked at again. */
+    held: Buf[string] = buf()
 
 /** Fetching into the machine's cache from each repository's own host. */
 default_fetching() -> Fetching
@@ -1014,7 +1017,11 @@ private find_sum(lines: Buf[SumLine], coordinate: string, version: string) -> Op
  * file's own SHA-256 in lowercase hexadecimal, two spaces and its path from the root, sorted by
  * path. A `.git` anywhere and the root's own `.avin` are left out: they are what fetching and building
  * leave, not the package. */
-tree_hash(root: string) -> Result[string, string]
+tree_hash(root: string) -> Result[string, string] = tree_hash_without(root, "")
+
+// The hash of the package tree at `root` as `tree_hash` makes it, every file named `left_out` left
+// out too.
+private tree_hash_without(root: string, left_out: string) -> Result[string, string]
     var paths: Buf[string] = buf()
     var walker = walk(root)
     loop
@@ -1028,6 +1035,7 @@ tree_hash(root: string) -> Result[string, string]
             if rel == ".avin" || rel == ".git" || rel.ends_with("/.git") then walker.skip_dir()
             continue
         if entry.is_link() then continue
+        if left_out != "" && (rel == left_out || rel.ends_with("/" + left_out)) then continue
         paths.push(rel)
     sort(paths.view_mut())
     var listing = str_builder()
@@ -1039,6 +1047,65 @@ tree_hash(root: string) -> Result[string, string]
 private digest(bytes: []const u8) -> string
     val d = sha256(bytes)
     hex_string(d[0..<32])
+
+/** What the name of a clone's record ends with: the hash its files were last held to, and their
+ * listing then. */
+const RecordSuffix: string = ".files"
+
+/** The file the system's file browser leaves in a directory it shows, which changes no package. */
+const BrowserFile: string = ".DS_Store"
+
+// The files `tree_hash` reads in the package tree at `root`, one line each: its size, when its
+// contents last changed and when the file itself did, in microseconds, and its path from the root,
+// sorted. No file is opened, and a file edited, added or removed changes the listing.
+private tree_listing(root: string) -> Result[string, string]
+    var lines: Buf[string] = buf()
+    var walker = walk(root)
+    loop
+        val entry = walker.next() match
+            Some(Ok(e)) -> e
+            Some(Err(e)) -> return Err(s"avin: $root: ${e.to_string()}")
+            None -> break
+        if entry.path.bytes.len <= root.bytes.len then continue
+        val rel = entry.path[root.bytes.len + 1..]
+        if entry.is_dir()
+            if rel == ".avin" || rel == ".git" || rel.ends_with("/.git") then walker.skip_dir()
+            continue
+        if entry.is_link() then continue
+        lines.push(s"${entry.meta.size} ${entry.meta.modified.us} ${entry.meta.changed.us} $rel\n")
+    sort(lines.view_mut())
+    var out = str_builder()
+    for l in lines
+        out.push(l)
+    Ok(out.finish())
+
+// Holds the files of the clone at `dir`, read as `shown`, to `hash`, the one recorded beside it. They
+// are hashed only where their listing is not the one they had when they last hashed to it, which the
+// clone's record keeps. A record that cannot be written costs the next build the hashing, no more.
+private hold_files(r: *Resolver, dir: string, hash: string, shown: string) -> Result[unit, string]
+    if contains(r.held, dir) then return Ok(())
+    val record = record_file(*r, dir)
+    // Listed before they are hashed, so an edit made meanwhile is seen by the next build.
+    val listed = hash + "\n" + tree_listing(dir)?
+    if read_text(record).unwrap_or("") != listed
+        val actual = tree_hash(dir)?
+        if actual != hash && tree_hash_without(dir, BrowserFile)? != hash
+            if r.vendored
+                return Err(s"avin: the copy of $shown in ${VendorName}/, $dir, hashes to $actual, and to $hash when it was vendored: its files were changed since. Run `avin vendor` to copy it again; to build with changes of your own, depend on a copy of the package by `path`")
+            return Err(s"avin: the cache's copy of $shown, $dir, hashes to $actual, and to $hash when it was fetched: it was changed after it was fetched. Remove that directory and build again to fetch it afresh; to build with changes of your own, depend on a copy of the package by `path`")
+        _ = make_dir_all(parent(record).unwrap_or("."))
+        _ = write_text_atomic(record, listed)
+    r.held.push(dir)
+    Ok(())
+
+// Where the record of the clone at `dir` is kept: beside it in the cache, and for one in `vendor/`,
+// which is committed and whose files' times are each machine's own, in the project's `.avin`.
+private record_file(r: Resolver, dir: string) -> string
+    if !r.vendored then return dir + RecordSuffix
+    vendor_record(r.fetching.cache, dir[r.fetching.cache.bytes.len + 1..])
+
+// The record of the entry `entry` of the vendor directory `vendor`.
+private vendor_record(vendor: string, entry: string) -> string = s"${parent(vendor).unwrap_or(".")}/.avin/$VendorName/$entry$RecordSuffix"
 
 // Resolution.
 
@@ -1061,6 +1128,11 @@ struct ResolvedPackage
     /** Whether its manifest takes anything by a condition: a dependency, a Sysl dependency, a C
      * library or a feature with an `if`. */
     conditional: bool
+    /** Where it came from: its coordinate at the version or commit chosen, its directory, or the
+     * workspace. */
+    origin: Origin
+    /** The directories of the packages it depends on itself, those its features take. */
+    direct: Buf[string]
 
 /** What resolving a package found: the packages, the one resolved first and then every package it
  * depends on, directly or through another; the sum file; the lines it holds; and a line for every
@@ -1075,6 +1147,8 @@ struct Resolution
     cloned: Buf[string]
     /** The machine it was resolved for. */
     target: string
+    /** The clones held to their hashes while resolving, by directory. */
+    held: Buf[string]
 
 private struct Selected
     coordinate: string
@@ -1102,6 +1176,8 @@ private struct Resolver
     /** The target of the machine the resolution is for: each manifest's entries are taken where their
      * condition holds on it. */
     target: string
+    /** The clones whose files were held to their hashes, by directory. */
+    held: Buf[string] = buf()
 
 // The manifest of the package at `dir`: a program of one file's header when `dir` is that file, and
 // otherwise the manifest in the directory.
@@ -1221,7 +1297,7 @@ private resolve_from(dir: string, fetching: Fetching, whole: bool, vendored: boo
     val vendor = sum_dir + "/" + VendorName
     val from_vendor = vendored && is_dir(vendor)
     val source = if from_vendor then Fetching(vendor, "", false) else fetching
-    var r = Resolver(source, ws, sums, buf(), buf(), buf(), false, from_vendor, buf(), buf(), buf(), None, "", choice.target)
+    var r = Resolver(source, ws, sums, buf(), buf(), buf(), false, from_vendor, buf(), buf(), buf(), None, "", choice.target, fetching.held)
     val all_roots = whole && (m.has_workspace || !m.has_package)
     // A whole workspace on a machine is the members that build for it.
     if all_roots
@@ -1265,15 +1341,15 @@ private walk_roots(r: *Resolver, roots: Buf[string], walked: Buf[string], sum_fi
         var seen: Buf[string] = buf()
         var reached: Buf[ResolvedPackage] = buf()
         for root in roots
-            visit(r, root, None, root, &seen, &reached)?
+            visit(r, root, Local(root), None, root, &seen, &reached)?
         if !r.changed then break
     var seen: Buf[string] = buf()
     var packages: Buf[ResolvedPackage] = buf()
     for root in walked
-        visit(r, root, None, root, &seen, &packages)?
+        visit(r, root, Local(root), None, root, &seen, &packages)?
     for p in packages
         if unmet_requirement(p.manifest.features, p.features) is Some(d) then return Err(d.render(p.manifest.src))
-    Ok(Resolution(packages, sum_file, r.sums, r.read, r.cloned, r.target))
+    Ok(Resolution(packages, sum_file, r.sums, r.read, r.cloned, r.target, r.held))
 
 /** Resolves the program of one file `file`, whose header `m` names its dependencies, as a package is
  * resolved: every package it depends on, fetching what the cache has not got, each fetched one held to
@@ -1290,9 +1366,9 @@ resolve_script(file: string, m: Manifest, fetching: Fetching) -> Result[Resoluti
     walked.push(file)
     walk_roots(&r, roots, walked, sum_file)
 
-// Visits the package at `dir`, which was fetched from `from` when that is given and whose feature
-// requests are made under `key`, and every package it depends on that its features take.
-private visit(r: *Resolver, dir: string, from: Option[Clone], key: string, seen: *Buf[string], out: *Buf[ResolvedPackage]) -> Result[unit, string]
+// Visits the package at `dir`, which came from `source`, was fetched from `from` when that is given and
+// whose feature requests are made under `key`, and every package it depends on that its features take.
+private visit(r: *Resolver, dir: string, source: Origin, from: Option[Clone], key: string, seen: *Buf[string], out: *Buf[ResolvedPackage]) -> Result[unit, string]
     if contains(*seen, dir) then return Ok(())
     seen.push(dir)
     val written = manifest_at(*r, dir)?
@@ -1309,7 +1385,8 @@ private visit(r: *Resolver, dir: string, from: Option[Clone], key: string, seen:
     var absent_dependencies: Buf[string] = buf()
     for d in written.dependencies
         if !condition_holds(d.condition, r.target) then absent_dependencies.push(d.label)
-    out.push(ResolvedPackage(m.name, dir, m, from is Some(_), on, buf(), buf(), absent_c, absent_dependencies, takes_by_condition(written)))
+    out.push(ResolvedPackage(m.name, dir, m, from is Some(_), on, buf(), buf(), absent_c, absent_dependencies, takes_by_condition(written), source, buf()))
+    var direct: Buf[string] = buf()
     var optional: Buf[string] = buf()
     var optional_dirs: Buf[string] = buf()
     for d in m.dependencies
@@ -1366,7 +1443,15 @@ private visit(r: *Resolver, dir: string, from: Option[Clone], key: string, seen:
         val taken = manifest_at(*r, reached.dir)?
         if reach_beyond(written.targets, d.condition, taken.targets) is Some(t)
             return Err(error(d.span, s"`${d.label}` builds for ${targets_listing(taken.targets)}, and `${m.name}` builds for $t too: take `${d.label}` only where it builds with `if`, or leave $t out of the `targets` of `${m.name}`").render(m.src))
-        visit(r, reached.dir, reached.clone, dep_key, seen, out)?
+        direct.push(reached.dir)
+        // What it is read at, which may be a higher version than this manifest asks for.
+        val source = origin match
+            Git(coordinate, _) -> Git(coordinate, selected_version(*r, coordinate))
+            Rev(coordinate, _) -> Rev(coordinate, pinned_sha(*r, coordinate))
+            Local(_) -> Local(reached.dir)
+            Member -> Member
+        visit(r, reached.dir, source, reached.clone, dep_key, seen, out)?
+    out[at].direct = direct
     out[at].optional = optional
     out[at].optional_dirs = optional_dirs
     Ok(())
@@ -1457,6 +1542,7 @@ private fetch_package(r: *Resolver, coordinate: string, version: string) -> Resu
         hash = read_text(hash_file) match
             Ok(t) -> t.trim()
             Err(_) -> return Err(s"avin: $dir holds $repository v$version and no record of what it hashed to, so $SumName cannot be checked against it; remove that directory and build again")
+        hold_files(r, dir, hash, s"$repository v$version")?
     elif !r.fetching.online
         return Err(not_fetched(*r, s"$coordinate v$version"))
     else
@@ -1511,7 +1597,7 @@ private pinned_sha(r: Resolver, coordinate: string) -> string
 private cached_commits(cache: string, coordinate: string, rev: string) -> Buf[string]
     var out: Buf[string] = buf()
     for name in entries(cache + "/" + coordinate).unwrap_or(buf())
-        if name.starts_with("@r" + rev) && !name.ends_with(".hash") then out.push(name[2..])
+        if name.starts_with("@r" + rev) && all_hex(name[2..]) then out.push(name[2..])
     out
 
 // A package at a commit, by a full or abbreviated id: from the cache when an entry's commit begins
@@ -1532,6 +1618,7 @@ private fetch_revision(r: *Resolver, coordinate: string, rev: string) -> Result[
         hash = read_text(dir + ".hash") match
             Ok(t) -> t.trim()
             Err(_) -> return Err(s"avin: $dir holds $repository at $sha and no record of what it hashed to, so $SumName cannot be checked against it; remove that directory and build again")
+        hold_files(r, dir, hash, s"$repository at $sha")?
     else
         val cloned = clone_revision(r.fetching, repository, rev, member_of(coordinate) == "")?
         sha = cloned.sha
@@ -1725,6 +1812,7 @@ vendor_with(dir: string, fetching: Fetching, choice: FeatureChoice, say: string 
         remove_dir_all(into + "/" + entry).map_err(e -> s"avin: $into/$entry: ${e.to_string()}")?
         if exists(into + "/" + entry + ".hash")
             remove_file(into + "/" + entry + ".hash").map_err(e -> s"avin: $into/$entry.hash: ${e.to_string()}")?
+        _ = remove_file(vendor_record(into, entry))
         remove_empty_parents(into, parent(into + "/" + entry).unwrap_or(into))
         say(s"removed ${entry_label(entry)}")
     val n = res.read.len()
@@ -1961,6 +2049,9 @@ struct LoadedProgram
      * (`package_info.sysl`): compiled with the program, and none of its files, so nothing that lists
      * the program's files, modules or packages sees them. */
     about: Buf[ProgramFile] = buf()
+    /** The imports no file of the program's own package may make, of packages its manifest does not
+     * name (`undeclared_fences`). Each file carries them too. */
+    undeclared: Buf[Fence] = buf()
 
 /** The files a compilation of `program` reads: the modules written for its packages, then its files. */
 program_sources(program: LoadedProgram) -> Buf[ProgramFile]
@@ -2264,7 +2355,7 @@ load_package_with(root: string, fetching: Fetching, choice: FeatureChoice, linki
     val res = resolve_with(root, fetching, false, choice)?
     record_sums(res)?
     val here = assembled(root, res, None, tests)?
-    var program = LoadedProgram(root, here.files, Some(res.packages[0].name), sysl_packages(res)?, linked_c_libraries(res, linking)?, res.target, buf(), program_resources(res), here.about)
+    var program = LoadedProgram(root, here.files, Some(res.packages[0].name), sysl_packages(res)?, linked_c_libraries(res, linking)?, res.target, buf(), program_resources(res), here.about, here.undeclared)
     // Where anything differs by machine, the package is read for each of its targets too: an import
     // is checked against every machine its file is read on, and `avin check` checks each.
     if here.varies
@@ -2273,7 +2364,7 @@ load_package_with(root: string, fetching: Fetching, choice: FeatureChoice, linki
             if t == res.target
                 views.push(MachineView(t, here.files, ""))
                 continue
-            val there = resolve_with(root, fetching, false, choice_for(choice, t)) match
+            val there = resolve_with(root, Fetching(fetching.cache, fetching.base, fetching.online, res.held), false, choice_for(choice, t)) match
                 Ok(r) -> r
                 Err(message) ->
                     views.push(MachineView(t, buf(), message))
@@ -2301,6 +2392,8 @@ private struct Assembled
     files: Buf[ProgramFile]
     about: Buf[ProgramFile]
     varies: bool
+    /** The first package's `undeclared_fences`. */
+    undeclared: Buf[Fence]
 
 /** The directory at a program's root that holds its tests, and the module it names. Only the
  * directory of that name at the root is the program's tests: one deeper is an ordinary module. */
@@ -2349,6 +2442,7 @@ private assembled(root: string, res: Resolution, own: Option[Buf[ProgramFile]], 
     var files: Buf[ProgramFile] = buf()
     var about: Buf[ProgramFile] = buf()
     var owners: Buf[string] = buf()
+    var undeclared: Buf[Fence] = buf()
     // Dependencies' modules first, then the package's own files.
     for step in 0..<res.packages.len()
         val i = if step + 1 == res.packages.len() then 0usize else step + 1
@@ -2363,9 +2457,13 @@ private assembled(root: string, res: Resolution, own: Option[Buf[ProgramFile]], 
         // one file is no package and has none. Its name is one no package's file can have.
         if !(i == 0 && own is Some(_))
             about.push(package_info_file(p.name, if i == 0 then root else p.dir, p.manifest.name, p.manifest.version, p.manifest.description))
+        val beyond = undeclared_fences(res, i, each_modules, own is Some(_))
+        if i == 0 then undeclared = beyond
         for f in each[i]
             var file = f
             file.fences = fences_of(p.manifest.features, f.module_name.unwrap_or(""), p.optional, optional_modules)
+            for fence in beyond
+                file.fences.push(fence)
             file.package = p.name
             files.push(file)
             owners.push(if i == 0 && own is Some(_) then root else p.name)
@@ -2381,7 +2479,75 @@ private assembled(root: string, res: Resolution, own: Option[Buf[ProgramFile]], 
             None ->
                 modules.push(module_name)
                 holders.push(owners[i])
-    Ok(Assembled(files, about, varies))
+    Ok(Assembled(files, about, varies, undeclared))
+
+// The imports the files of package `i` of the resolution `res` may not make: of each module, given by
+// package in `modules`, of a package it does not depend on itself, which is in the build only because
+// another package depends on it. `script` is whether the first package is a program of one file, whose
+// dependencies are in its header. A fetched package has none: whoever builds it cannot change it, and
+// its author's own build holds it to its manifest.
+private undeclared_fences(res: Resolution, i: usize, modules: Buf[Buf[string]], script: bool) -> Buf[Fence]
+    var out: Buf[Fence] = buf()
+    val p = res.packages[i]
+    if p.fetched then return out
+    for k in 0..<res.packages.len()
+        val q = res.packages[k]
+        if k == i || contains(p.direct, q.dir) || modules[k].len() == 0 then continue
+        val why = undeclared_reason(res, i, k, script && i == 0)
+        for m in modules[k]
+            out.push(Fence(m, s"`$m` is a module of the package `${q.name}`, $why", true))
+    out
+
+// Why package `i` of `res` may not import from package `k`, which it does not depend on, and what to
+// write so that it may, as the end of a sentence about a module of `k`.
+private undeclared_reason(res: Resolution, i: usize, k: usize, script: bool) -> string
+    val p = res.packages[i]
+    val q = res.packages[k]
+    val importer = if script then "this program" else s"`${p.name}`"
+    // An entry the manifest has, which this build does not take.
+    for d in p.manifest.dependencies
+        if d.optional && names_package(d, q) then return s"an optional dependency of $importer that no feature turns on in this build: import it from a module listed under a feature that enables `${d.label}`"
+    if contains(p.absent_dependencies, q.name) then return s"which $importer depends on only on other machines, by the `if` of its entry, and this build is for ${res.target}"
+    var by = ""
+    for other in res.packages
+        if contains(other.direct, q.dir)
+            by = s"it is in the build only because `${other.name}` depends on it; "
+            break
+    val entry = q.origin match
+        Git(c, v) -> s"{ git = \"${repository_of(c)}\"${member_field(c)}, version = \"$v\" }"
+        Rev(c, r) -> s"{ git = \"${repository_of(c)}\"${member_field(c)}, rev = \"$r\" }"
+        Local(d) -> s"{ path = \"${path_between(p.manifest.dir, d)}\" }"
+        Member -> "{ workspace = true }"
+    val written = s"`${q.name} $entry`"
+    val fix = if script then s"add $written to the `dependencies` of its header" else q.origin match
+        Git(c, v) -> s"run `avin add $c@$v`, or add $written to the `dependencies` of its $ManifestName"
+        Rev(c, r) -> s"run `avin add $c@$r`, or add $written to the `dependencies` of its $ManifestName"
+        _ -> s"add $written to the `dependencies` of its $ManifestName"
+    s"which $importer does not depend on: $by$fix"
+
+// Whether the dependency `d` is an entry for the package `q`, by its name or its coordinate.
+private names_package(d: Dependency, q: ResolvedPackage) -> bool
+    if d.label == q.name then return true
+    d.origin match
+        Git(c, _) -> q.origin is Git(c2, _) && c == c2
+        _ -> false
+
+// The `member` of the entry for the coordinate `c`, after its `git`, or nothing for a repository's root.
+private member_field(c: string) -> string = if member_of(c) == "" then "" else s", member = \"${member_of(c)}\""
+
+// The directory `to` as a path from the directory `from`, both absolute.
+private path_between(from: string, to: string) -> string
+    val a = normalize(from).split("/")
+    val b = normalize(to).split("/")
+    var same = 0usize
+    while same < a.len && same < b.len && a[same] == b[same]
+        same += 1
+    var out = ""
+    for k in same..<a.len
+        out = out + (if out == "" then ".." else "/..")
+    for k in same..<b.len
+        out = out + (if out == "" then b[k] else "/" + b[k])
+    if out == "" then "." else out
 
 /** Every package's C libraries in the resolution `res`, the program's own first, each with how the
  * program links it. The root package, the program, decides for all of them: a library its
