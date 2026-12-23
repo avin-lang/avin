@@ -121,6 +121,9 @@ struct Lwt
     stack_size: usize
     /** Where its stack's marker words are (`kept_base`), or 0 while it has no stack. */
     kept: usize
+    /** Where the program called the library that started the thread, or null where no call is known:
+     * the deadlock report's `started at`. Constant data, so it outlives the starting thread. */
+    started_at: *TrapSite
 
 @assert(offsetof(Lwt, context) == 0, "a lightweight thread's context is the start of its storage")
 @assert(offsetof(Lwt, run) == offsetof(Lwt, root) + sizeof(Frame), "a frame's slots follow its header")
@@ -307,7 +310,7 @@ take_record(fresh: *bool) -> *Lwt
         _ = records_reused.add(1)
         return p
     *fresh = true
-    val s: &Lwt = Lwt(new_context(), Frame(null, 2), null, null, null, fiber.Context.new(), None, null, null, None, Atomic(0), SleepLock.new(), null, 0, null, null, Atomic(PhasePooled), null, Atomic(0), Atomic(0), 0, null, 0, Atomic(0), Atomic(0), null, null, false, 0, 0)
+    val s: &Lwt = Lwt(new_context(), Frame(null, 2), null, null, null, fiber.Context.new(), None, null, null, None, Atomic(0), SleepLock.new(), null, 0, null, null, Atomic(PhasePooled), null, Atomic(0), Atomic(0), 0, null, 0, Atomic(0), Atomic(0), null, null, false, 0, 0, null)
     s.me = Some(s)
     _ = records_made.add(1)
     ptr_cast(&*s)
@@ -466,7 +469,8 @@ scheduler_quiet() -> bool
     quiet
 
 /** A line for each lightweight thread started and not yet ended, oldest first, saying what it is
- * doing: with how long it has waited where `timed`, and leaving idle workers out where not. */
+ * doing: with how long it has waited where `timed`; where not, with where the program waits and where
+ * it started the thread, and leaving idle workers out. */
 lightweight_lines(now: long, timed: bool) -> Buf[string]
     var lines: Buf[string] = buf()
     var ids: Buf[u64] = buf()
@@ -477,7 +481,7 @@ lightweight_lines(now: long, timed: bool) -> Buf[string]
         val waits = p.context.waits.load()
         if phase != PhasePooled && (timed || phase != PhaseParked || !idle_worker(waits))
             val pin = if p.pinned then ", pinned to the main thread" else ""
-            lines.push("  thread " + p.id.to_string() + pin + ": " + phase_text(p, phase, waits, now, timed) + "\n")
+            lines.push("  thread " + p.id.to_string() + pin + ": " + phase_text(p, phase, waits, now, timed) + (if timed then "" else thread_places(&p.context, p.started_at)) + "\n")
             ids.push(p.id)
         p = p.all_next
     roster.unlock_raw()
@@ -1281,12 +1285,26 @@ yield_now(ctx: *Context)
 // Lowers the `Yield` bit once no worker is asked to yield, so the other threads' polls stop calling
 // in. The monitor raises it again at its next tick where a thread still overruns.
 private settle_yield()
+    if !yield_asked() then _ = requested.and(~Yield)
+
+/** Whether the monitor is asking any worker to yield at its next poll. */
+yield_asked() -> bool
     var k = carrier_at(workers.load())
-    var wanted = false
     while k != null
-        if k.yield_wanted.load() != 0 then wanted = true
+        if k.yield_wanted.load() != 0 then return true
         k = k.worker_next
-    if !wanted then _ = requested.and(~Yield)
+    false
+
+// Withdraws every request to yield, for the monitor as it stops ticking: with no worker busy nothing
+// overruns, and a request it raised from a look taken just before the last threads finished would
+// otherwise outlast its rest, calling every poll into the scheduler and making the next thread a
+// worker takes yield at its first poll.
+private withdraw_yield()
+    var k = carrier_at(workers.load())
+    while k != null
+        k.yield_wanted.store(0)
+        k = k.worker_next
+    _ = requested.and(~Yield)
 
 // One thread waiting: on a lock, a condition, a join or a time. It lives in the waiting thread's
 // context, and is linked into the queue of what it waits on under that queue's guard, and into the
@@ -1654,6 +1672,7 @@ private monitor_loop(started: *Atomic[u64]) -> unit
             // A thread listed for its stack to be trimmed is seen the same way.
             monitor_resting.store(1)
             if !any_busy() && trims_listed.load() == 0
+                withdraw_yield()
                 val soonest = earliest()
                 if soonest > 0
                     val left = soonest - now_micros()

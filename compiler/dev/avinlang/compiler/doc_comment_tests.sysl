@@ -1,0 +1,126 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.fs.{exists, make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.path.parent
+
+// Doc comments: a line written `/// text`, read as `// text` by the documentation and written so by
+// `avin fmt`; the comment above a declaration with modifiers; and the functions only `avin test` runs,
+// which the documentation leaves out.
+
+private struct Ran
+    status: int
+    said: string
+    noted: string
+
+private avin_doc(args: []const string) -> Ran
+    var said = ""
+    var noted = ""
+    val status = run_cli(args, Some(repository_toolchain()), s -> said = said + s + "\n", s -> noted = noted + s + "\n")
+    Ran(status, said, noted)
+
+private lay(file: string, text: string)
+    make_dir_all(parent(file).unwrap()).unwrap()
+    write_text(file, text).unwrap()
+
+private page(dir: string, name: string) -> string = read_text(dir + "/out/" + name).unwrap_or("")
+
+private comment_above(text: string, declaration: string) -> string = doc_before(text.bytes, text.index_of(declaration).unwrap())
+
+// The text formatted, which formatting again leaves as it is.
+private tidied(name: string, text: string) -> string
+    val once = format_text(name, text) match
+        Ok(t) -> t
+        Err(why) -> panic(s"not formatted: $why")
+    assert_eq(format_text(name, once).unwrap(), once)
+    once
+
+// ---- `///` ----
+
+@test("a doc comment's line `/// text` reads as `// text`, and `///` alone as an empty line; `////`, `///text` and a slash later in the line stay")
+slashes_read()
+    assert_eq(comment_above("/// Twice a number.\n///\n///     code\nf() = 1\n", "f()"), "Twice a number.\n\n    code")
+    assert_eq(comment_above("// One.\n/// Two.\n@tailrec\nf() = 1\n", "f()"), "One.\nTwo.")
+    assert_eq(comment_above("//// Four.\nf() = 1\n", "f()"), "// Four.")
+    assert_eq(comment_above("///close\nf() = 1\n", "f()"), "/close")
+    assert_eq(comment_above("//////////\nf() = 1\n", "f()"), "////////")
+    assert_eq(comment_above("// a /// b\n// /// c\nf() = 1\n", "f()"), "a /// b\n/// c")
+    assert_eq(comment_above("  /// Inside.\r\n  f() = 1\n", "f()"), "Inside.")
+
+@test("fmt: `/// text` in the doc comment of every kind of declaration is written `// text`")
+slashes_formatted()
+    assert_eq(tidied("a.avin", "/// The module.\nmodule a\n"), "// The module.\nmodule a\n")
+    assert_eq(tidied("a.avin", "/// Twice.\n///\n///     code\n// Plain.\nf(n: int) -> int = n * 2\n"), "// Twice.\n//\n//     code\n// Plain.\nf(n: int) -> int = n * 2\n")
+    for declaration in ["f() -> int = 1", "def f() = 1", "private f() -> int = 1", "val x = 1", "var x = 1", "lazy val x = 1", "private val x = 1", "given x: int = 1", "type T = int", "opaque type T = int", "distinct type T = int", "data T(n: int)", "class C", "open class C", "abstract class C", "object O", "trait T", "@tailrec\nf(n: int) -> int = f(n)", "@test\nf() = ()"]
+        assert_eq(tidied("a.avin", s"/// A.\n$declaration\n"), s"// A.\n$declaration\n")
+    val nested = "class C(\n  /// A.\n  val n: int,\n)\n  /// B.\n  private var m = 1\n  /// C.\n  f() -> int = 1\n  /// D.\n  def g = 2\n  /// E.\n  private h() -> int\n    /// F.\n    val a = 1\n    /// G.\n    k(n: int) -> int = n\n    /// H.\n    def j() = 3\n    a + k(j())\n\n/// I.\ndata D\n  /// J.\n  One\n  /// K.\n  Two(n: int)\n"
+    var wanted = nested
+    for letter in ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K"]
+        wanted = wanted.replace_all("/// " + letter + ".", "// " + letter + ".")
+    assert_eq(tidied("a.avin", nested), wanted)
+
+@test("fmt: a comment that documents nothing, `////`, `///text` and a comment after code keep their slashes")
+slashes_kept()
+    for text in ["//// Four.\nf() = 1\n", "///close\nf() = 1\n", "//////////\nf() = 1\n",
+        "/// Apart.\n\nf() = 1\n",
+        "f() = 1 /// after\n",
+        "f()\n  /// A step.\n  println(1)\n",
+        "f()\n  println(1)\n  /// The end.\n",
+        "f(x: int) -> int = x match\n  /// An arm.\n  1 -> 2\n  _ -> 3\n",
+        "val xs = [\n  /// An element.\n  1,\n]\n",
+        "class C\n  /// A step.\n  println(1)\n",
+        "/// An import.\nimport avin.fs\n",
+        "f() = 1\n\n/// The file's end.\n"]
+        assert_eq(tidied("a.avin", text), text)
+    // The run directly above the declaration is its comment; the one apart from it is not.
+    assert_eq(tidied("a.avin", "/// Apart.\n\n/// Its own.\nf() = 1\n"), "/// Apart.\n\n// Its own.\nf() = 1\n")
+
+@test("fmt: in a literate file `/// text` is tidied in the program and kept in the prose, and its documentation reads it")
+slashes_literate()
+    val src = "# Title\n\n/// Prose, kept.\n\n    /// Twice.\n    f(n: int) -> int = n * 2\n"
+    assert_eq(tidied("a.lavin", src), "# Title\n\n/// Prose, kept.\n\n    // Twice.\n    f(n: int) -> int = n * 2\n")
+    val dir = make_temp_dir("avin-doc").unwrap()
+    defer _ = remove_dir_all(dir)
+    lay(dir + "/a.lavin", src)
+    assert_eq(avin_doc(["avin", "doc", dir + "/a.lavin", "-o", dir + "/out", "--std-url", "https://avin.example/std"]).status, 0)
+    assert(page(dir, "index.html").contains("<p>Twice.</p>"))
+    // The woven page sets the program as it is written.
+    assert_eq(highlight_avin("/// Twice.\n"), "<span class=\"hl-comment\">/// Twice.</span>\n")
+
+// ---- what the documentation shows ----
+
+@test("doc: a comment above a `def`, a `private` or an `override` method is its own, and a class's parameter on the class's line has none")
+modifiers_documented()
+    assert_eq(comment_above("// A.\ndef f() = 1\n", "f()"), "A.")
+    assert_eq(comment_above("  // A.\n  override f() = 1\n", "f()"), "A.")
+    assert_eq(comment_above("  // A.\n  private static def f() = 1\n", "f()"), "A.")
+    assert_eq(comment_above("// A.\nclass C(val x: int)\n", "val x"), "")
+    assert_eq(comment_above("// A.\ndefine f() = 1\n", "f()"), "")
+
+@test("doc: a test and a hook written beside a module's code are left out, a link to one says why, and a module of tests alone has no page")
+tests_left_out()
+    val dir = make_temp_dir("avin-doc").unwrap()
+    defer _ = remove_dir_all(dir)
+    lay(dir + "/p/avin.hocon", "package { name = \"p\", version = \"0.1.0\" }\n")
+    lay(dir + "/p/p/lib.avin", "module p\n\n/// Twice a number.\ntwice(n: int) -> int = n * 2\n\n@setup\nready() = ()\n\n// Checks [`twice`] and [`nowhere`].\n@test\ndoubles()\n  assertEq(twice(2), 4)\n\n@test(\"by name\")\nprivate inwards() = ()\n")
+    lay(dir + "/p/p/checks/checks.avin", "module p.checks\n\n@test\nalone() = ()\n")
+    val run = avin_doc(["avin", "doc", dir + "/p", "-o", dir + "/out", "--std-url", "https://avin.example/std"])
+    // The comment of a test is no documentation, so nothing wrong in it is reported.
+    assert_eq(run.noted, "")
+    assert_eq(run.status, 0)
+    val shown = page(dir, "p.html")
+    assert(shown.contains("id=\"twice\""))
+    assert(shown.contains("<p>Twice a number.</p>"))
+    assert(!shown.contains("doubles") && !shown.contains("ready") && !shown.contains("inwards"))
+    assert(!page(dir, "search.js").contains("doubles"))
+    assert(!exists(dir + "/out/p.checks.html"))
+    // A link to a test leads nowhere, and says that it is one, by each way to write it.
+    lay(dir + "/p/p/lib.avin", "module p\n\n// See [`doubles`], [it](p.doubles), [`ready`], [`alone`] and [`gone`].\ntwice(n: int) -> int = n * 2\n\n@setup\nready() = ()\n\n@test\ndoubles()\n  assertEq(twice(2), 4)\n")
+    val checked = avin_doc(["avin", "doc", dir + "/p", "--check"])
+    assert_eq(checked.status, 1)
+    val file = dir + "/p/p/lib.avin:3:"
+    val what = ": the doc comment of `twice` links to "
+    for (column, name) in [("8", "doubles"), ("21", "p.doubles"), ("38", "ready"), ("49", "alone")]
+        assert(checked.noted.contains(file + column + what + "`" + name + "`, which only `avin test` runs, so no page documents it\n"), checked.noted)
+    assert(checked.noted.contains(file + "63" + what + "`gone`, which names no declaration\n"), checked.noted)
+    assert(checked.noted.contains("avin: 5 documentation problems are reported above\n"), checked.noted)

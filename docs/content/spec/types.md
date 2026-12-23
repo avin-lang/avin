@@ -47,7 +47,12 @@ has no `wrap` form; `char(n)` traps on a value that
 is not a Unicode scalar. Conversions are written as a call of the target type, and these exist: between
 any two integer types; integers and `real` in both directions; an integer or `byte` to `byte` and
 `char`; `byte` and `char` to any integer type; `byte` to `real`. A conversion to the same type is
-allowed and does nothing.
+allowed and does nothing. Named without a call where a function is expected, a conversion is the
+function that converts, taking what is expected there: `marks.map(long)` is `marks.map(m -> long(m))`,
+and `xs.map(i8.wrap)` keeps low bits. So are a type parameter bounded by `Integer` and a
+[ranged, predicate or distinct type](/spec/contracts/#ranged-and-predicate-types), and an opaque type
+in its own module. Where no function type is expected, `val f = long`, the name is a type's and no
+value.
 
 **Limits.** Every integer type has its least and greatest value as constants, `MinValue` and `MaxValue`:
 `int.MaxValue`, `long.MinValue`, `i8.MaxValue`, `i1.MinValue`, `i257.MaxValue`, and `byte.MaxValue` (255)
@@ -683,6 +688,9 @@ A `char` has these methods, classifying by the Unicode Character Database:
 | `isDigit` | A decimal digit of any script (category `Nd`) |
 | `isLetter` | A letter of any script (categories `Lu`, `Ll`, `Lt`, `Lm`, `Lo`) |
 | `isLetterOrDigit` | `isLetter` or `isDigit` |
+| `isAscii` | U+0000 to U+007F |
+| `isAsciiDigit` | `0` to `9` |
+| `isAsciiLetter` | `a` to `z` or `A` to `Z` |
 | `isWhitespace` | A space separator other than the non-breaking ones (U+00A0, U+2007, U+202F), or U+0009 to U+000D, or U+001C to U+001F; this is not `strip`'s test, which is the `White_Space` property and so counts U+00A0 |
 | `isSpaceChar` | A character of category `Zs`, `Zl` or `Zp` |
 | `isUpper`, `isLower` | Cased and upper, cased and lower |
@@ -690,6 +698,9 @@ A `char` has these methods, classifying by the Unicode Character Database:
 | `displayWidth` | The columns of a terminal it takes drawn on its own: 2, 1, or 0 ([Display width](#display-width)) |
 | `toUpper`, `toLower` | The simple case mapping, one character for one: `'ß'.toUpper` is `'ß'` |
 | `asDigit` | The digit's value in radix 36: a decimal digit of any script gives its value, an ASCII or fullwidth letter, either case, gives 10 to 35; any other character gives -1 |
+
+`toInt` reads the digits `isAsciiDigit` accepts, not every digit `isDigit` does, so a program that
+collects digits to read as a number tests them with `isAsciiDigit`.
 
 ## string
 
@@ -701,7 +712,8 @@ bytes inline in one object; it gets its methods from the library through `impl s
 conforms to traits through `impl` (`Eq`, `Hash`, `Ord`, `Display`). A type pattern `s: string` on an
 `Any` matches it like any other type.
 
-- `s.byteLength` is O(1). Iteration is by `char` (`s.chars`) or by byte (`s.bytes`).
+- `s.byteLength` is O(1). Iteration is by `char` (`s.chars`), by byte (`s.bytes`), or by
+  user-perceived character (`s.graphemes`).
 - There is no `s(i)` returning a char by index, because that would be O(n) behind O(1) syntax.
   Slicing takes byte offsets and traps on an offset that is not a character boundary.
 - `+` concatenates two strings and nothing else. Other values reach text through interpolation
@@ -732,7 +744,7 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `byteLength` | The number of bytes, O(1) |
 | `charCount` | The number of characters, O(n) |
 | `isEmpty`, `nonEmpty` | Whether it has no bytes, or some |
-| `startsWith(p)`, `endsWith(p)`, `contains(p)` | Whether `p` occurs at the start, the end, anywhere; the empty string occurs in every string |
+| `startsWith(p)`, `endsWith(p)`, `contains(p)` | Whether `p`, a string or a `char`, occurs at the start, the end, anywhere; the empty string occurs in every string, and no `char` in the empty string. `"aeiou" contains c` asks whether `c` is a vowel |
 | `startsWith(p, at)` | Whether `p` occurs at byte offset `at`; false when it would reach outside the string, and the empty string occurs only where a character begins or at the end |
 | `byteAt(at)`, `charAt(at)` | The byte at offset `at`, and the character whose encoding begins there; each traps when `at` is outside the string, and `charAt` also when `at` is inside a character's encoding |
 | `slice(from, until)` | The bytes from byte offset `from` up to byte offset `until`; traps unless `0 <= from <= until <= byteLength()` and both offsets are character boundaries |
@@ -757,12 +769,14 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `center(w, c)` | At least `w` characters, `c` (default `' '`) repeated on both sides, the odd one after; `w` counts characters, and a string already that long is unchanged |
 | `truncate(w, e)` | At most `w` characters: the string itself when it is no longer, or else as many characters from the start as fit with the ellipsis `e` (default `"…"`) after them; an ellipsis longer than `w` is left off, and a `w` of 0 or less keeps nothing. `truncateWidth` counts columns instead |
 | `replaceFirst(old, new)` | The first occurrence of `old` replaced by `new`; unchanged when there is none or `old` is empty |
-| `count(p)` with a string | The number of occurrences of `p`, left to right and not overlapping (`"aaaa".count("aa")` is 2); 0 for an empty `p` |
+| `count(p)` with a string or a `char` | The number of occurrences of `p`, left to right and not overlapping (`"aaaa".count("aa")` is 2, `"banana".count('a')` is 3); 0 for an empty `p` |
 | `before(p)`, `after(p)` | `Some` of the text before, or after, the first `p`, or `None` when there is none; an empty `p` is found at the start. `"key=value".after("=")` is `Some("value")`, with no offset to get wrong |
 | `beforeLast(p)`, `afterLast(p)` | `Some` of the text before, or after, the last `p`, or `None`; an empty `p` is found at the end. `path.afterLast("/")` is a base name |
 | `splitOnce(sep)`, `splitOnceLast(sep)` | `Some` of the pair of texts either side of the first, or the last, `sep`, or `None` when there is none: `"a=b=c".splitOnce("=")` is `Some(("a", "b=c"))` |
 | `words` | The runs of characters that are not `White_Space`, as a `Vector[string]`; none is empty, so a blank string has none |
 | `chars` | The characters, in order, as a `Vector[char]` |
+| `graphemes` | The extended grapheme clusters, the characters a reader sees, in order, as a `Vector[string]`: `"👩🏽‍💻".graphemes` is one string of four characters ([Grapheme clusters](#grapheme-clusters)) |
+| `graphemeCount` | The number of extended grapheme clusters, O(n): `"e\u{301}"` holds one |
 | `bytes` | The bytes of the encoding, in order, as a `Vector[byte]` |
 | `utf8` | The bytes of the encoding in a new `Array[byte]`, `byteLength` of them, which the caller owns: each call makes another, so writing to one changes neither the string nor any other. It is what a file, a socket or a request body is written from, and `string.fromUtf8(s.utf8)` is `Ok(s)` |
 | `count(p)` with a function | The number of characters satisfying `p` |
@@ -778,13 +792,12 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `equalsIgnoreCase(o)` | Whether the two are equal after each character's simple lower-case mapping |
 | `take(n)`, `drop(n)` | The first `n` characters, all but the first `n`; `n` is a character count, not a byte offset, and is clamped to the string, so 0 or less takes none. The text before or from a search's answer is `sliceUntil`'s or `sliceFrom`'s |
 | `takeRight(n)`, `dropRight(n)` | The last `n` characters, all but the last `n`; `n` is a character count |
-| `toInt()`, `toLong()` | The number written in decimal: an optional `-` or `+`, then one or more ASCII digits and nothing else; a trap, `For input string: "…"`, otherwise or when it does not fit the type |
-| `toReal()` | The number written as a decimal fraction, correctly rounded: an optional sign, digits with an optional point, an optional exponent (`3.25`, `-.5`, `1e10`); a trap, as `toInt`'s, for anything else, including white space, `nan`, `inf`, hexadecimal, and a number too large to be finite |
-| `toIntOption()`, `toLongOption()`, `toRealOption()` | `Some` of the number `toInt`, `toLong` or `toReal` reads, and `None` where it would trap |
-| `toInt(radix)`, `toLong(radix)` | As `toInt()` and `toLong()` with digits of base `radix`, 2 to 36: `0`–`9`, then `a`–`z` in either case; the same trap for text that is not such a number or does not fit, and a trap for a `radix` outside 2 to 36 |
-| `toIntOption(radix)`, `toLongOption(radix)` | `Some` of the number the radix form reads, and `None` where its text would trap; a `radix` outside 2 to 36 still traps, being the caller's mistake and not the text's |
-| `toIntResult()`, `toLongResult()`, `toRealResult()`, `toIntResult(radix)`, `toLongResult(radix)` | `Ok` of the number the `Option` form reads, or `Err` of a `NumberError` saying why there is none: `NotANumber(text)` for a text that does not write such a number, `NumberOutOfRange(text)` for one that does and is too large for the type. `"hello".toRealResult()` is the first and `"1e9999".toRealResult()` the second; a number too small to tell from zero reads as zero |
-| `toBool()`, `toBoolOption()` | `true` for the text `true`, `false` for `false`, exactly (no other case, no white space); `toBool` traps, as `toInt` does, on any other text and `toBoolOption` answers `None` |
+| `toInt`, `toLong` | The number written in decimal: an optional `-` or `+`, then one or more ASCII digits and nothing else; a trap, `For input string: "…"`, otherwise or when it does not fit the type |
+| `toReal` | The number written as a decimal fraction, correctly rounded: an optional sign, digits with an optional point, an optional exponent (`3.25`, `-.5`, `1e10`); a trap, as `toInt`'s, for anything else, including white space, `nan`, `inf`, hexadecimal, and a number too large to be finite |
+| `toIntOption`, `toLongOption`, `toRealOption` | `Some` of the number `toInt`, `toLong` or `toReal` reads, and `None` where it would trap |
+| `parseInt(radix)`, `parseLong(radix)` | `Some` of the number written with digits of base `radix`, 2 to 36 (`0`–`9`, then `a`–`z` in either case) after an optional `-` or `+`, and `None` for text that is not such a number or does not fit the type; a `radix` outside 2 to 36 traps, being the caller's mistake and not the text's. `"ff".parseInt(16).get` traps where the text is no number |
+| `toIntResult`, `toLongResult`, `toRealResult` | `Ok` of the number the `Option` form reads, or `Err` of a `NumberError` saying why there is none: `NotANumber(text)` for a text that does not write such a number, `NumberOutOfRange(text)` for one that does and is too large for the type. `"hello".toRealResult` is the first and `"1e9999".toRealResult` the second; a number too small to tell from zero reads as zero |
+| `toBool`, `toBoolOption` | `true` for the text `true`, `false` for `false`, exactly (no other case, no white space); `toBool` traps, as `toInt` does, on any other text and `toBoolOption` answers `None` |
 | `map(f)`, `flatMap(f)` | A string of `f` applied to each character: `f` answers a `char` for `map` and a `string` for `flatMap`, and the results are joined in order |
 | `filter(p)`, `filterNot(p)` | The characters that do, or do not, satisfy `p`, in order |
 | `foreach(f)` | Calls `f` on each character, in order |
@@ -898,12 +911,14 @@ ideograph takes two columns and a combining accent none. A character on its own 
   where one moves the cursor is the terminal's business, not a width;
 - 1 otherwise, the East Asian Ambiguous characters and unassigned code points included.
 
-A string is measured cluster by cluster, as a modern terminal draws it. A cluster is a character with
-the zero-width characters after it, a skin-tone modifier after an emoji, and, when it is a
-pictograph, each pictograph a zero-width joiner joins to it. A cluster is as wide as its first
-character, except that a variation selector 16 after an emoji makes it 2 (`❤️`, the keycap `1️⃣`), a
-skin tone makes an emoji 2, and two regional indicators are one flag of 2. A control character is a
-cluster of its own. The table is the Unicode Character Database's, version 17.0.0.
+A string is measured cluster by cluster, as a modern terminal draws it, by the extended grapheme
+clusters `graphemes` gives ([Grapheme clusters](#grapheme-clusters)). A cluster is as wide as its
+first character, each character after it adding its own width, except that a variation selector 16
+after an emoji makes it 2 (`❤️`, the keycap `1️⃣`), a skin tone makes an emoji 2, two regional
+indicators are one flag of 2, and a pictograph a zero-width joiner joins adds nothing. A control
+character is a cluster of its own, but for a carriage return and the line feed after it, which are
+one. `truncateWidth` never cuts a cluster. The table is the Unicode Character Database's, version
+17.0.0.
 
 ```text
 "hello".displayWidth          // 5
@@ -916,6 +931,33 @@ cluster of its own. The table is the Unicode Character Database's, version 17.0.
 
 A formatted field's width counts these columns too, so `f"${name}%-10s"` lines up whatever `name`
 is written in ([Strings and formatting](/spec/strings-and-formatting/)).
+
+### Grapheme clusters
+
+A character a reader sees may be several `char`s: an `e` and a combining accent, an emoji with a
+skin tone, a family of pictographs joined by zero-width joiners, a flag of two regional indicators.
+`graphemes` gives each such unit, an **extended grapheme cluster** as Unicode's text segmentation
+(UAX #29) defines it, as a string of its own, and `graphemeCount` counts them. The rules are the
+ones a regular expression's `\X` matches by, from the same Unicode Character Database 17.0.0
+tables: a cluster also holds the jamo of one Hangul syllable, the spacing marks and conjunct
+consonants of the Indic scripts, and a carriage return with the line feed after it. Joined, the
+clusters are the string again.
+
+```text run
+main()
+  val coder = "👩🏽‍💻"
+  println(s"${coder.charCount} ${coder.graphemeCount} ${coder.displayWidth}")
+  println("e\u{301}🇫🇷x".graphemes.map(_.charCount))
+  println("a\r\nb".graphemeCount)
+  println("".graphemes)
+```
+
+```text output
+4 1 2
+[2, 2, 1]
+3
+[]
+```
 
 ## unit
 
@@ -982,6 +1024,45 @@ map.filter((k, _) -> k != "skip")
 - A lambda whose parameters are as many as neither the function's nor the tuple's elements is an
   error naming both shapes: `expected a function of 1 parameter, (int, int), but this lambda takes
   3: a lambda takes that tuple as one parameter or as 2 parameters, one for each element`.
+
+**A name takes the tuple apart too.** In the same place the name of a function, of a method
+(`obj.m`, `Type.m`), of a class or of a variant with exactly *n* parameters is the function that
+takes the tuple and calls it with the elements.
+
+```text run
+data Expr
+  Num(n: int)
+  Sum(a: Expr, b: Expr)
+
+add(a: int, b: int) -> int = a + b
+
+main()
+  println([1, 2].zip([3, 4]).map(add))
+  println([(Num(1), Num(2))].map(Sum))
+  println([1, 5].zip([4, 2]).map(max))
+```
+
+```text output
+[4, 6]
+[Sum(Num(1), Num(2))]
+[4, 5]
+```
+
+- Each element is passed as an argument of a call is: it may be of a narrower type than the
+  parameter, and a generic function's type arguments come from the elements. An inner tuple is one
+  element.
+- It applies only where the name does not fit as it is. Among the overloads of the name, and among
+  those of the function called, a reading that takes the tuple apart is chosen only where none fits
+  as written.
+- Parameters are counted as they are for the name where a function of *n* parameters is expected: a
+  default is not left out, a `using` section is filled where the value is made, and a
+  [repeated parameter](/spec/declarations/#repeated-parameters) takes the elements left for it. A
+  repeated parameter with none before it takes the tuple as one value where it can, so
+  `pairs.foreach(println)` prints each pair, while `pairs.map(max)` is the larger of each.
+- A value of a function type does not adapt, since its type says what it takes. For a function of
+  two parameters `f.tupled()` is the function of the pair, and the error says so:
+  ``expected `((int, int)) -> _`, found `(int, int) -> int`; `f.tupled()` takes the pair``. For
+  more, write the lambda, `(a, b, c) -> f(a, b, c)`.
 
 ### Patterns as lambda parameters
 
@@ -1137,7 +1218,8 @@ There is no arity limit.
 
 **Functions compose.** The core library adds to every function of one parameter `f.andThen(g)`, the
 function that runs `f` and then `g` on its result, and `f.compose(g)`, which runs `g` first; and to
-every function of two parameters `f.tupled()`, the function taking its two arguments as one pair. A
+every function of two parameters `f.tupled()`, the function taking its two arguments as one pair,
+which a function named where one of a pair is expected [needs not](#tuples). A
 function type is a trait, so they reach every value that is a function of that shape: a lambda, a
 reference to a function, a method value (of a method declared with a parameter list, one declared
 with an empty list `()` only where a function type is expected; a
@@ -1280,7 +1362,9 @@ adder(n: int) -> (int) -> int = _ + n
   is `xs.map(x -> scale(x, 2))`, and `apply2(scale(_, 2) + _)` is
   `apply2((a, b) -> scale(a, 2) + b)`. A lambda that would only call a named function with its
   parameters in order, `xs.map(double(_))`, is that function: it is an error saying to pass
-  `double`. A constructor's name is no function's, so `xs.map(Some(_))` is `x -> Some(x)`.
+  `double`, wherever `double` alone is accepted there. An object called through its `apply` is no
+  function by its name, so `xs.map(grid(_))`, and `xs.map(self(_))` in its class, are lambdas; and a
+  constructor's name is no function's, so `xs.map(Some(_))` is `x -> Some(x)`.
 - **A lambda, a block, an `if`, a `match`, a collection literal and an interpolation keep their
   own `_`**: none of them is searched from around it, so `xs.map(n -> n + _)` is an error, as is any
   `_` outside the places above, `val y = x + _`; only an `if`'s branches, a `match`'s arms and a

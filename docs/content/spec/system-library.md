@@ -944,7 +944,7 @@ import avin.io
 main()
   var total = 0
   for line in io.lines()
-    line.trim.toIntOption() match
+    line.trim.toIntOption match
       Some(n) -> total += n
       None -> eprintln(s"not a number: $line")
   println(total)
@@ -5951,8 +5951,21 @@ of its own. `HEAD`, an interim
 `1xx` (which is skipped for the answer after it), `204` and `304` have no body. A method is a token
 and a header's name one too, and a header's value holds no line break; a request where one does not
 traps as it is made, whether the header came to `Request`'s constructor, to a verb, or by
-`withHeader` or `withHeaders`, so nothing is sent. A request's timeout bounds each read and write on
-its connection. Its `connectTimeout`, 30 seconds unless `withConnectTimeout(d)` (or the constructor)
+`withHeader` or `withHeaders`, so nothing is sent.
+
+**A request's `timeout` bounds each read and write on its connection, 60 seconds unless
+`withTimeout(d)` (or the constructor) sets another**, so a server that takes the connection and says
+nothing does not hold its caller for ever. A wait that runs out fails with `Io` of kind `TimedOut`,
+the message saying which limit it was: `cannot read from 127.0.0.1:8080 within the request's timeout
+of 60s: timed out`. It bounds each wait and not the whole, so a long download is never cut while its
+bytes keep coming, for `stream` as for `send`. `withTimeout(Duration.Zero)`, or `timeout = None` in
+the constructor, takes the limit away, and a negative one traps as the request is made. **A long poll, or a
+stream of events that may rightly be silent for longer, sets a limit above the longest silence it
+expects, or none**: a server that sends a comment every 15 seconds, as `Response.events` does, keeps
+within the 60. A connection upgraded to another protocol, a WebSocket among them, has no limit once
+its handshake is done.
+
+A request's `connectTimeout`, 30 seconds unless `withConnectTimeout(d)` (or the constructor)
 sets another, bounds looking the host up, connecting and an `https` URL's TLS handshake together, on
 each connection the request makes, redirects included, failing with `Io` of kind `TimedOut`; zero
 takes the bound away, and a negative one traps as the request is made. Its `totalTimeout`, none

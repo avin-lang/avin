@@ -1,0 +1,69 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+// `self` in an import's braces, `import a.b.{self, X}`: how it parses, how it is formatted, what the
+// interactive session keeps of it, and where it is refused. What it binds is run and refused by the
+// programs `import_self` of the corpus, and what an editor shows for it by the language server's tests.
+
+private refusals(text: string) -> string
+    val src = source_of("test.avin", text)
+    unwrapped(parse(src).report.render(src))
+
+@test("`self` in an import's braces is the module before them, bound by its last segment or its alias, in any place of the list")
+import_self_parses()
+    val src = source_of("test.avin", "import a.b.{self, X}\nimport a.b.{Y, self as c}\nimport d.{self,}\n")
+    val parsed = parse(src)
+    if parsed.report.has_errors() then panic(parsed.report.render(src))
+    var shown = ""
+    for i in parsed.file.imports
+        shown = shown + s"${i.path} as ${i.binding} ${i.itself}\n"
+    assert_eq(shown, "a.b as b true\na.b.X as X false\na.b.Y as Y false\na.b as c true\nd as d true\n")
+    // The places are the word's own, and the alias's.
+    val first = parsed.file.imports[0]
+    assert_eq(first.name_span.start, 12usize)
+    assert_eq(first.name_span.end, 16usize)
+    assert_eq(first.binding_span.start, 12usize)
+    assert_eq(first.module_span.start, 7usize)
+    assert_eq(first.module_span.end, 10usize)
+    val renamed = parsed.file.imports[3]
+    assert_eq(renamed.binding_span.end - renamed.binding_span.start, 1usize)
+
+@test("a module whose last segment is a keyword needs an alias when it is imported by `self`, as when it is imported whole")
+import_self_keyword()
+    assert(refusals("import a.loop.{self}\n").contains("`loop` is a keyword and cannot name an import"))
+    assert_eq(refusals("import a.loop.{self as l}\n"), "")
+    assert(refusals("import a.b.{self as loop}\n").contains("`loop` is a keyword and cannot name an import"))
+
+@test("`self` is refused in an export, once, the export's other names kept, and outside an import's braces")
+import_self_refused()
+    val src = source_of("test.avin", "module m\nexport a.b.{self, X}\nexport a.b.{self as c}\n")
+    val parsed = parse(src)
+    val said = unwrapped(parsed.report.render(src))
+    assert_eq(said.split("error: ").len, 3usize)
+    assert(said.contains("`self` names the module `a.b` itself, and a module is not a declaration, so it cannot be exported: export its declarations by name"), said)
+    assert(said.contains("test.avin:2:13"), said)
+    assert_eq(parsed.file.exports.len(), 1usize)
+    assert_eq(parsed.file.exports[0].path, "a.b.X")
+    val bare = refusals("import a.b.self\n")
+    assert_eq(bare.split("error: ").len, 2usize)
+    assert(bare.contains("`self` names a module only in the braces of an import, `import a.b.{self}`; alone, the module is imported as `import a.b`"), bare)
+    assert(refusals("import a.b.self as c\n").contains("alone, the module is imported as `import a.b as c`"))
+
+@test("fmt: an import's `self` stays where it is written, spaced as a name is")
+import_self_formats()
+    val once = format_text("probe.avin", "import a.b.{ self,X }\nimport a.b.{Y,self  as c}\n").unwrap()
+    assert_eq(once, "import a.b.{self, X}\nimport a.b.{Y, self as c}\n")
+    assert_eq(format_text("probe.avin", once).unwrap(), once)
+
+@test("an import line keeps its `self` when the session leaves another of its names out")
+import_self_without()
+    var given: Buf[string] = buf()
+    given.push("max")
+    var none: Buf[string] = buf()
+    assert_eq(import_without("import avin.math.{self, max}", given, none), "import avin.math.{self}")
+    assert_eq(import_without("import avin.math.{self as m, max, min}", given, none), "import avin.math.{self as m}\nimport avin.math.min")
+    assert_eq(import_without("import avin.math.{self as max, min}", given, none), "import avin.math.min")
+    assert_eq(import_without("import avin.math.{self, min}", given, none), "import avin.math.{self, min}")

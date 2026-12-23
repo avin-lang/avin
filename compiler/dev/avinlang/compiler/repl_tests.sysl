@@ -64,6 +64,16 @@ types_open_blocks()
     assert(waits(["class A", "  val n = 1"]))
     assert(!waits(["class A", "  val n = 1", "   "]))
 
+@test("a type's declaration with type parameters opens a block, however its keyword meets the `[`")
+generic_types_open_blocks()
+    for t in ["impl[T: Ord] Span[T]", "impl[T] Show for Box[T]", "trait X[T]", "class C[T]", "class C[T](v: T)", "data D[T]", "data D[T](v: T)", "object O", "actor A[T]()", "machine M[T]", "open class B[T]", "abstract class C[T: Ord]", "private data D[T]", "sealed trait S[T]", "private impl[T] Box[T]"]
+        assert(declares_type(t), t)
+    for t in ["impl", "implies(x)", "classes[0]", "dataOf[int](x)", "objects[1]", "traits[T]"]
+        assert(!declares_type(t), t)
+    assert(waits(["impl[T: Ord] Span[T]"]))
+    assert(waits(["impl[T: Ord] Span[T]", "  holds(x: T) -> bool = low <= x <= high"]))
+    assert(!waits(["impl[T: Ord] Span[T]", "  holds(x: T) -> bool = low <= x <= high", ""]))
+
 @test("a line the parser finds unfinished opens a block, which an empty line ends; a finished one is entered at once")
 unfinished_opens_blocks()
     assert(unfinished_at_end("if x > 0"))
@@ -81,6 +91,92 @@ unfinished_opens_blocks()
     assert(!waits(["if x > 0", "  1", "else", "  2", ""]))
     assert(!waits(["1 + 2"]))
     assert(!waits([""]))
+
+@test("a line whose words hold a mistake no later line mends is complete at once, and gets its error")
+mistaken_words_complete()
+    // Number literals refused: none opens a continuation, alone or with more on the line.
+    for t in ["1_000_", "1__000", "0x_ff", "1_", "val n = 1_000_", "1_000_ + 2", "f(1__0)", "0b_1"]
+        assert(mistake_in_words(t), t)
+        assert(!waits([t]), t)
+    // A refused number with a bracket still open is complete too: its own error is the one to show.
+    assert(!waits(["f(1_000_,"]))
+    // An escape that is none, literals left open on their line, a character outside any name.
+    for t in ["\"a\\q\"", "\"abc", "'ab", "'a", "f(\"abc", "g('x", "x § y"]
+        assert(mistake_in_words(t), t)
+        assert(!waits([t]), t)
+    // What is still being typed is no mistake: a bracket open, an operator or `=` at the end, a block.
+    for t in ["f(1,", "1_000 +", "val x =", "if x > 0", "1_000", "0xff_ff", "\"a\\n\"", "'\\''"]
+        assert(!mistake_in_words(t), t)
+    assert(waits(["f(1_000,"]))
+    assert(waits(["val big = 1_000 +"]))
+    // A text block not yet closed and an interpolation's hole running on are still being typed.
+    assert(!mistake_in_words("val t = \"\"\"\n  line"))
+    assert(!mistake_in_words("println(s\"a ${f("))
+
+@test("a refused number literal ends its input: the lines after it are inputs of their own, numbered from 1")
+session_number_mistake_ends_input()
+    val said = transcript("1_000_\n1 + 1\n1__000\n0x_ff\n2 + 2\n")
+    assert_eq(said.split("a `_` goes between two digits").len, 4)
+    assert(!said.contains("not a digit"), said)
+    assert(said.contains("<input>:1:7"), said)
+    assert(said.contains("<input>:1:3"), said)
+    assert(!said.contains("<input>:2:"), said)
+    assert(!said.contains("<input>:3:"), said)
+    assert(said.contains("res0: int = 2\n"), said)
+    assert(said.ends_with("res1: int = 4\n"), said)
+    // A string left open, a bad escape and a character outside any name end theirs too.
+    val more = transcript("\"abc\n'ab\n\"a\\q\"\nx § y\n3 + 3\n")
+    assert(more.ends_with("res0: int = 6\n"), more)
+    assert(!more.contains("<input>:2:"), more)
+
+@test("a block opened by `=` or `->` and indented under it goes on until an empty line, whatever its first line declares")
+value_blocks_stay_open()
+    assert(indented_under_opener(lines_of(["val q =", "  val base = 21"])))
+    assert(indented_under_opener(lines_of(["val f = (n: int) ->", "  val d = n * 2"])))
+    assert(indented_under_opener(lines_of(["double(n: int) -> int =", "  var d = n", "  d * 2"])))
+    // Not under an opener: a line at the same indentation, a comparison, inside brackets, an empty line.
+    assert(!indented_under_opener(lines_of(["val q =", "1"])))
+    assert(!indented_under_opener(lines_of(["val b = a ==", "  b"])))
+    assert(!indented_under_opener(lines_of(["val b = a <=", "  b"])))
+    assert(!indented_under_opener(lines_of(["xs.map(x ->", "  val y = x", "  y)"])))
+    assert(!indented_under_opener(lines_of(["val q =", ""])))
+    assert(!indented_under_opener(lines_of(["val q = 1"])))
+    // `=`: the block stays open over a first `val`, `var` or local function, and two deep.
+    assert(waits(["val q =", "  val base = 21"]))
+    assert(waits(["val q =", "  val base = 21", "  base * 2"]))
+    assert(!waits(["val q =", "  val base = 21", "  base * 2", ""]))
+    assert(waits(["val q =", "  var base = 21", "  base * 2"]))
+    assert(waits(["val q =", "  twice(n: int) = n * 2", "  twice(21)"]))
+    assert(waits(["val q =", "  val r =", "    val b = 1", "    b + 1", "  r * 2"]))
+    assert(!waits(["val q =", "  val r =", "    val b = 1", "    b + 1", "  r * 2", ""]))
+    // `->`, `then`, `else` and `do`.
+    assert(waits(["val f = (n: int) ->", "  val d = n * 2", "  d + 1"]))
+    assert(waits(["val r = if true then", "  val a = 1", "  a + 1", "else", "  val b = 2", "  b"]))
+    assert(waits(["while i < 3 do", "  val step = 1", "  i += step"]))
+    assert(!waits(["while i < 3 do", "  val step = 1", "  i += step", ""]))
+    // A lambda's block inside brackets still ends with its closing bracket.
+    assert(!waits(["List(1, 2).map(x ->", "  val y = x * 2", "  y)"]))
+    // One line under `=` is a block as well, ended by an empty line.
+    assert(waits(["val q =", "  42"]))
+    assert(!waits(["val q =", "  42", ""]))
+
+// `lines` as a buffer, as the session holds them.
+private lines_of(lines: []const string) -> Buf[string]
+    var out: Buf[string] = buf()
+    for l in lines do out.push(l)
+    out
+
+@test("a value's block, a lambda's and the blocks of `then`, `else` and `do` run whole in a session, as in a file")
+session_value_blocks()
+    assert_eq(transcript("val q =\n  val base = 21\n  base * 2\n\nq\n"), "q: int = 42\nres0: int = 42\n")
+    assert_eq(transcript("val q =\n  var base = 20\n  base += 1\n  base * 2\n\n"), "q: int = 42\n")
+    assert_eq(transcript("val q =\n  twice(n: int) = n * 2\n  twice(21)\n\n"), "q: int = 42\n")
+    assert_eq(transcript("val q =\n  val r =\n    val b = 20\n    b + 1\n  r * 2\n\n"), "q: int = 42\n")
+    assert_eq(transcript("val f = (n: int) ->\n  val d = n * 2\n  d\n\nf(21)\n"), "f: (int) -> int = <function>\nres0: int = 42\n")
+    assert_eq(transcript("val r = if 1 > 0 then\n  val a = 41\n  a + 1\nelse\n  val b = 0\n  b\n\n"), "r: int = 42\n")
+    assert_eq(transcript("var i = 0\nwhile i < 3 do\n  val step = 1\n  i += step\n\ni\n"), "i: int = 0\nres0: int = 3\n")
+    // Without an empty line, the input ends where the script does.
+    assert_eq(transcript("val q =\n  val base = 21\n  base * 2\n"), "q: int = 42\n")
 
 @test("a local function's header with parameters opens a block; a call, and a header of no parameters, do not")
 function_headers_open_blocks()
@@ -127,6 +223,30 @@ private transcript(script: string) -> string
     val said = transcript_in(dir, script)
     _ = remove_dir_all(dir)
     said
+
+// `text` with each run of spaces and line breaks written as one space.
+private one_spaced(text: string) -> string
+    var out = ""
+    for line in text.lines()
+        val t = line.trim()
+        if t != "" then out = out + (if out == "" then "" else " ") + t
+    out
+
+@test("a `?` at the prompt is told there is no function there to return from, and one in a function or lambda what that yields")
+session_question_at_the_prompt()
+    val said = transcript("val r = \"4\".toIntResult\nr?\nval n = r? + 1\nval o = Some(3)\no?\nf() -> int = r?\nval g: () -> int = () -> r?\n")
+    val flat = one_spaced(said)
+    assert(flat.contains("`?` on `Result[int, NumberError]` returns the `Err` from the function it is written in, and at the prompt it is in none; take the value apart with `match` or `getOrElse`, or write the `?` in a function"), said)
+    assert(flat.contains("`?` on `Option[int]` returns `None` from the function it is written in, and at the prompt it is in none"), said)
+    assert(flat.contains("returns the `Err` from `f`, which yields `int`, not a Result"), said)
+    assert(flat.contains("returns the `Err` from this lambda, which yields `int`, not a Result"), said)
+    assert(!said.contains("`main`"), said)
+
+@test("an expression with an error in a lambda is reported for that error, not as a dropped Result too")
+session_error_is_no_discard()
+    val said = transcript("\"4x\".toIntResult.mapErr(_.message.size)\n")
+    assert(said.contains("has no member"), said)
+    assert(!said.contains("discarded"), said)
 
 // A session fed `script` as piped input is, with `echo` or not: what it wrote to standard output, then
 // a line `--` and what it wrote to standard error, then a line `status N` as `avin repl` would exit.
@@ -228,6 +348,13 @@ session_values()
     val said = transcript("1 + 2\nval x = 40\nx + res0\n\"hi\"\nprintln(\"out\")\n()\ndouble(n: int) = n * 2\ndouble(x)\n[1, 2, 3]\nSome(3)\n'é'\n\"世界\"\nvar v = -2147483648\nv\nres7.charCount\n")
     assert_eq(said, "res0: int = 3\nx: int = 40\nres1: int = 43\nres2: string = \"hi\"\nout\ndouble(n: int) -> int\nres3: int = 80\nres4: Vector[int] = [1, 2, 3]\nres5: Option[int] = Some(3)\nres6: char = 'é'\nres7: string = \"世界\"\nv: int = -2147483648\nres8: int = -2147483648\nres9: int = 2\n")
 
+@test("a call followed by `|` is an expression whose value is shown, not a function's header")
+session_call_then_bar()
+    assert(!heads_function("f(1) | 8"))
+    assert(!heads_function("f() | 8"))
+    assert(!waits(["f(1) | 8"]))
+    assert_eq(transcript("f(n: int) = n\nf(1) | 8\nval x = f(2) | f(4)\n"), "f(n: int) -> int\nres0: int = 9\nx: int = 6\n")
+
 @test("a destructuring val or var shows each name it binds, in source order; a wildcard shows nothing")
 session_destructure_echo()
     assert_eq(transcript("val qr = (3, 2)\nval q, r = qr\nq + r\n"), "qr: (int, int) = (3, 2)\nq: int = 3\nr: int = 2\nres0: int = 5\n")
@@ -273,7 +400,7 @@ session_hoisting()
 session_hoisting_shapes()
     val said = transcript("id[T](v: T) -> T = v\nfact(n: int) -> int = if n == 0 then 1 else n * fact(n - 1)\nfact(5)\ndata Box[T](v: T)\n\nwrap[T](v: T) -> Box[T] = Box(id(v))\nclass Uses\n  all() -> string = s\"${fact(3)} ${wrap(\"s\").v} ${res0}\"\n\nUses().all()\nval (a, b) = (1, 2)\nclass Pair\n  sum() -> int = a + b\n\n")
     // A destructured `val` stays code of `main`, which a class cannot reach.
-    assert(said.starts_with("id[T](v: T) -> T\nfact(n: int) -> int\nres0: int = 120\ndata Box(v: T)\nwrap[T](v: T) -> Box[T]\nclass Uses\nres1: string = \"6 s 120\"\na: int = 1\nb: int = 2\nerror: `a` is not defined\n"), said)
+    assert(said.starts_with("id[T](v: T) -> T\nfact(n: int) -> int\nres0: int = 120\ndata Box[T](v: T)\nwrap[T](v: T) -> Box[T]\nclass Uses\nres1: string = \"6 s 120\"\na: int = 1\nb: int = 2\nerror: `a` is not defined\n"), said)
 
 @test("a function or val that uses a local of main stays in main, where a class cannot reach it, and hides an earlier hoisted one there")
 session_capturing_stays_local()
@@ -289,6 +416,50 @@ session_impls()
     val said = transcript("data Pt(x: int, y: int)\n\nimpl Pt\n  sum() -> int = x + y\n\nPt(1, 2).sum()\ntrait Named\n  name() -> string\n\nimpl Named for Pt\n  name() -> string = \"pt\"\n\nPt(0, 0).name()\nimpl string\n  shout() -> string = self + \"!\"\n\n\"hey\".shout()\nclass Caller\n  go() -> string = \"a\".shout() + Pt(1, 1).name()\n\nCaller().go()\nlabel(n: int) = s\"#$n\"\nimpl Pt\n  tag() -> string = label(x)\n\nPt(7, 0).tag()\n")
     // An impl joining an earlier declaration reaches what was entered before the impl.
     assert_eq(said, "data Pt(x: int, y: int)\nres0: int = 3\ntrait Named\nres1: string = \"pt\"\nres2: string = \"hey!\"\nclass Caller\nres3: string = \"a!pt\"\nlabel(n: int) -> string\nres4: string = \"#7\"\n")
+
+@test("a declaration is echoed as typed: a record with its type parameters, bounds and derived traits, and every other kind of type with its own")
+session_echoes_generic_declarations()
+    val said = transcript("data Labelled[T](label: string, value: T)\n\ndata Span[T: Ord](low: T, high: T) derives Eq\n\ndata W[A, B: Ord](a: A, b: B) derives Eq, Hash\n\ndata U()\n\ndata Sh[T]\n  C(r: T)\n  E\n\nclass K[T: Ord](v: T)\n\ntrait Tr[T]\n  f() -> T\n\nobject O\n\npair[A, B](a: A, b: B) -> (A, B) = (a, b)\nSpan(1, 2) == Span(1, 2)\n")
+    assert_eq(said, "data Labelled[T](label: string, value: T)\ndata Span[T: Ord](low: T, high: T) derives Eq\ndata W[A, B: Ord](a: A, b: B) derives Eq, Hash\ndata U\ndata Sh[T]\n  C(r: T)\n  E\nclass K[T: Ord](v: T)\ntrait Tr[T]\nobject O\npair[A, B](a: A, b: B) -> (A, B)\nres0: bool = true\n")
+
+@test("a declaration echoes its members two columns in, as source is indented: a data type's variants, an enumeration's, and each other kind of type by its header")
+session_echoes_two_column_indent()
+    val said = transcript("data Size\n    Small\n    Large\n\ndata Shape\n  Circle(r: real)\n  Rect(w: real, h: real)\n\nclass Box(val v: int)\n  twice() -> int = v * 2\n\ntrait Named\n  name() -> string\n\nobject Registry\n  val count = 1\n\n")
+    assert_eq(said, "data Size\n  Small\n  Large\ndata Shape\n  Circle(r: real)\n  Rect(w: real, h: real)\nclass Box(val v: int)\ntrait Named\nobject Registry\n")
+
+@test("an echoed class value with no `Debug` of its own shows its constructor's `val` and `var` fields, nested classes alike, functions as `<function>` and a cycle cut as `…`")
+session_echoes_class_debug_form()
+    val said = transcript("class Light(var on: bool = false)\n\nval hall = Light()\nhall.on = true\nhall\nclass Lamp(val f: (int) -> int, val l: Light, plain: int, private val hidden: int, val label: string)\n\nLamp(x -> x, Light(), 1, 2, \"hi\")\nclass Cell(var peer: Any)\n\nval c = Cell(1)\nc.peer = c\nc\nclass Empty()\n\nEmpty()\nopen class Base(val a: int)\n\nclass Child(val b: int): Base(1)\n\nval x: Base = Child(2)\n")
+    assert_eq(said, "class Light(var on: bool)\nhall: Light = Light(on = false)\nres0: Light = Light(on = true)\nclass Lamp(val f: (int) -> int, val l: Light, plain: int, hidden: int, val label: string)\nres1: Lamp = Lamp(f = <function>, l = Light(on = false), label = \"hi\")\nclass Cell(var peer: Any)\nc: Cell = Cell(peer = 1)\nres2: Cell = Cell(peer = …)\nclass Empty\nres3: Empty = Empty\nopen class Base(val a: int)\nclass Child(val b: int): Base(…)\nx: Base = Child(b = 2)\n")
+    // A trait among the session's types adds no arm, and a class with its own `Debug` keeps it.
+    val more = transcript("trait Named\n  name() -> string\n\nclass Tag(val t: string)\n\nimpl Debug for Tag\n  debug(out: Writer, spec: FormatSpec) = out.write(\"#\" + t)\n\nTag(\"x\")\n1\n")
+    assert(more.ends_with("res0: Tag = #x\nres1: int = 1\n"), more)
+
+@test("an echoed instance of a generic class shows its fields, at each instance, with bounds and variance, inside another class, and cut at a cycle")
+session_echoes_generic_class_debug_form()
+    val said = transcript("class Cell[+T: Ord](val v: T)\n\nCell(1)\nval s = Cell(\"a\")\nclass Rack(val left: Cell[int], var n: int)\n\nRack(Cell(4), 2)\nclass Ring[T](val item: T, var next: Any)\n\nval r = Ring('x', 0)\nr.next = r\nr\nopen class Top[T](val t: T)\n\nclass Under(val u: int): Top[int](u)\n\nval t: Top[int] = Under(3)\n[Cell(1)]\n")
+    assert(said.contains("res0: Cell[int] = Cell(v = 1)\ns: Cell[string] = Cell(v = \"a\")\n"), said)
+    assert(said.contains("res1: Rack = Rack(left = Cell(v = 4), n = 2)\n"), said)
+    assert(said.contains("r: Ring[char] = Ring(item = 'x', next = 0)\nres2: Ring[char] = Ring(item = 'x', next = …)\n"), said)
+    // A subclass's instance seen at its generic superclass is written as what it is.
+    assert(said.contains("t: Top[int] = Under(u = 3)\n"), said)
+    assert(said.ends_with("res3: Vector[Cell[int]] = [Cell[int]]\n"), said)
+
+@test("the echo of class values stands beside any declaration: a name a later class or data type takes, a data type named `List`, a private class, a `Debug` derived or inherited")
+session_echoes_class_beside_declarations()
+    val said = transcript("class Light(var on: bool)\n\nval old = Light(true)\ndata Light(watts: int)\n\nLight(60)\nold\ndata List[T]\n  Cons(head: T, tail: List[T])\n  End\n\nCons(1, End)\nclass Bulb(val list: List[int])\n\nBulb(Cons(2, End))\n")
+    assert(said.contains("old: Light = Light(on = true)\n"), said)
+    assert(said.contains("res0: Light = Light(60)\nres1: Light = Light(on = true)\n"), said)
+    assert(said.ends_with("res2: List[int] = Cons(1, End)\nclass Bulb(val list: List[int])\nres3: Bulb = Bulb(list = Cons(2, End))\n"), said)
+    val more = transcript("private class Hidden(val x: int)\n\nclass Own(val x: int) derives Debug\n\nOwn(1)\nopen class Base(val a: int)\n\nimpl Debug for Base\n  debug(out: Writer, spec: FormatSpec) = out.write(\"base\")\n\nclass Child(val b: int): Base(1)\n\nChild(2)\nclass Purse(coins: int)\n\nPurse(3)\n")
+    assert(more.contains("res0: Own = Own(1)\n"), more)
+    assert(more.contains("res1: Child = base\n"), more)
+    assert(more.ends_with("res2: Purse = Purse\n"), more)
+
+@test("an impl, trait, class or data type whose keyword meets its type parameters takes the indented lines under it as its members")
+session_generic_headers_take_members()
+    val said = transcript("data Span[T: Ord](low: T, high: T)\n\nimpl[T: Ord] Span[T]\n  holds(x: T) -> bool = low <= x <= high\n\nSpan(1, 5).holds(3)\nSpan(\"b\", \"d\").holds(\"e\")\ntrait Sized[T]\n  size() -> int\n\nimpl[T] Sized[T] for Span[T]\n  size() -> int = 2\n\nSpan(1, 2).size()\nclass Cell[T](v: T)\n  get() -> T = v\n\nCell(7).get()\ndata Opt[T]\n  Has(v: T)\n  Gone\n\nHas(3)\n")
+    assert_eq(said, "data Span[T: Ord](low: T, high: T)\nres0: bool = true\nres1: bool = false\ntrait Sized[T]\nres2: int = 2\nclass Cell[T](v: T)\nres3: int = 7\ndata Opt[T]\n  Has(v: T)\n  Gone\nres4: Opt[int] = Has(3)\n")
 
 @test("a diagnostic in a declaration is placed in it as typed; one in an earlier module breaks nothing it does not reach")
 session_declaration_diagnostics()
@@ -319,6 +490,17 @@ session_threads_and_imports()
     assert(said.starts_with("no imports\nimport avin.threads.spawn\nt: Thread[int] = Thread[int]\nbetween\nres0: int = 42\nerror: "), said)
     assert(said.ends_with("import avin.threads.spawn\n"), said)
     assert(said.contains("avin.nothing"), said)
+
+@test("a channel is shown by its state and a future by its value, pending while there is none; one of a class with no `Debug` by the class's name")
+session_channel_and_future()
+    val said = transcript("import avin.threads.{Channel, Future, Promise}\nval c = Channel[int](2)\nc.send(1)\nc.send(2)\nc\nc.close()\nc\nFuture.successful(42)\nval p = Promise[string]()\np.future\np.complete(\"hi\")\np.future\nChannel[string]()\n")
+    assert_eq(said, "c: Channel[int] = Channel(0 of 2 waiting)\nres0: Channel[int] = Channel(2 of 2 waiting)\nres1: Channel[int] = Channel(closed, 2 waiting)\nres2: Future[int] = Future(42)\np: Promise[string] = Promise[string]\nres3: Future[string] = Future(pending)\nres4: Future[string] = Future(\"hi\")\nres5: Channel[string] = Channel(0 waiting)\n")
+    assert_eq(transcript("import avin.threads.Future\nclass Cat(): Sendable\n\nFuture.successful(Cat())\n"), "class Cat: Sendable\nres0: Future[Cat] = Future(Cat)\n")
+
+@test("an import of a module and names of it together, `self` in its braces, is kept and listed as entered")
+session_import_self()
+    val said = transcript("import avin.math.{self, max}\nimport avin.math.{self as m, min}\nmath.max(1, 2) + max(3, 4) + m.min(5, 6) + min(7, 8)\ntwice(n: int) -> int = max(n, n) + math.max(0, 0)\ntwice(4)\n:imports\n")
+    assert_eq(said, "res0: int = 18\ntwice(n: int) -> int\nres1: int = 4\nimport avin.math.{self, max}\nimport avin.math.{self as m, min}\n")
 
 @test("the session is the root module: an input with a module header or an export is refused and not kept, and `export` elsewhere is a name")
 session_root_module_inputs()
@@ -425,6 +607,26 @@ session_in_a_directory_that_does_not_load()
         Err(m) -> m
     assert(one.ends_with(s"holds source files (${dir}/check/ch02/fragments.avin), so the session is the program they make, and it does not load; start `avin repl` in an empty directory for a session of its own, or in the program's own directory"), one)
     _ = remove_dir_all(dir)
+    // Files with their headers that do not check fail the start too, each error said once, rather
+    // than after every input.
+    val typed = make_temp_dir("avin-repl-typed").unwrap()
+    make_dir_all(typed + "/probe").unwrap()
+    write_text(typed + "/probe/a.avin", "module probe\n\nanswer() -> int = \"forty-two\"\n").unwrap()
+    write_text(typed + "/probe/b.avin", "module probe\n\nother() -> int = missingName\n").unwrap()
+    val refused = repl_session(tc, typed) match
+        Ok(_) -> "loaded"
+        Err(m) -> m
+    assert(refused.starts_with("error: "), refused)
+    assert(refused.contains("a.avin") && refused.contains("b.avin"), refused)
+    assert(refused.contains("missingName"), refused)
+    // Two files, one error each: each headline once, however many lines show its source.
+    assert(refused.split("error: ").len == 3, refused)
+    assert(refused.ends_with(s"\navin repl: $typed holds source files (${typed}/probe/a.avin and 1 more), so the session is the program they make, and it does not load; start `avin repl` in an empty directory for a session of its own, or in the program's own directory"), refused)
+    // Mended, they start a session that reaches them.
+    write_text(typed + "/probe/a.avin", "module probe\n\nanswer() -> int = 42\n").unwrap()
+    write_text(typed + "/probe/b.avin", "module probe\n\nother() -> int = answer() + 1\n").unwrap()
+    assert_eq(transcript_in(typed, "import probe.other\nother()\n"), "res0: int = 43\n")
+    _ = remove_dir_all(typed)
     // A package that does not load is named as the package, from a directory inside it too.
     val pkg = make_temp_dir("avin-repl-broken").unwrap()
     make_dir_all(pkg + "/shapes").unwrap()
@@ -480,12 +682,43 @@ session_functions_inside_values()
     // A class with no `Debug` of its own is shown by its name inside a vector too.
     assert_eq(transcript("class Cat\n\n[Cat(), Cat()]\n"), "class Cat\nres0: Vector[Cat] = [Cat, Cat]\n")
 
+@test("a mutable collection's type is shown through its module, `mutable.Map`, alone, nested and in a function's header, however it was imported")
+session_mutable_collection_types()
+    val said = transcript("import avin.collections.mutable\nval m = mutable.Map[string, int]()\nval s = mutable.Set(1)\n[m]\n(m, Some(s))\nm.toMap\nf(x: mutable.Map[string, int]) = x\nf\n:type m\n")
+    assert_eq(said, "m: mutable.Map[string, int] = {}\ns: mutable.Set[int] = {1}\nres0: Vector[mutable.Map[string, int]] = [{}]\nres1: (mutable.Map[string, int], Option[mutable.Set[int]]) = ({}, Some({1}))\nres2: Map[string, int] = {}\nf(x: mutable.Map[string, int]) -> mutable.Map[string, int]\nres3: (mutable.Map[string, int]) -> mutable.Map[string, int] = <function>\nmutable.Map[string, int]\n")
+    assert_eq(transcript("import avin.collections.mutable.Set\nSet(1)\n"), "res0: mutable.Set[int] = {1}\n")
+    // A program's own class of the name is not one of them.
+    assert_eq(transcript("class Map(val n: int)\n\n[Map(1)]\n"), "class Map(val n: int)\nres0: Vector[Map] = [Map]\n")
+
+@test("an iterator of the library's is shown as the `Iterator` it is, whatever it goes over; a program's own keeps its name")
+session_iterators()
+    val said = transcript("import avin.collections.mutable\nval i = [1, 2].iterator()\ni.map(_ + 1)\n[1, 2].iterator().filter(_ > 1)\n{\"a\": 1}.iterator()\nmutable.Map[string, int]().iterator()\n(1..3).iterator()\n[1, 2].view()\n[1, 2].iterator().grouped(2)\nSome([\"a\"].iterator())\nprintln(i)\n")
+    assert_eq(said, "i: Iterator[int] = Iterator[int]\nres0: Iterator[int] = Iterator[int]\nres1: Iterator[int] = Iterator[int]\nres2: Iterator[(string, int)] = Iterator[(string, int)]\nres3: Iterator[(string, int)] = Iterator[(string, int)]\nres4: Iterator[int] = Iterator[int]\nres5: Iterator[int] = Iterator[int]\nres6: Iterator[Vector[int]] = Iterator[Vector[int]]\nres7: Option[Iterator[string]] = Some(Iterator[string])\nIterator[int]\n")
+    assert_eq(transcript("class Ones: Iterator[int]\n  override hasNext() = true\n  override next() = 1\n\nOnes()\n"), "class Ones: Iterator[int]\nres0: Ones = Ones\n")
+
 @test("a function's header is shown as declared: a variadic parameter with `*`, and a default after `=`")
 session_header_variadic_and_defaults()
     assert_eq(transcript("g(w: int, h: int = w, rest: string*) = w\n"), "g(w: int, h: int = w, rest: string*) -> int\n")
     assert_eq(transcript("greet(name: string = \"you\", times: int = 1 + 1) = name\n"), "greet(name: string = \"you\", times: int = 1 + 1) -> string\n")
     assert_eq(transcript("total(xs: int*) -> int = xs.sum\ntotal(1, 2)\n"), "total(xs: int*) -> int\nres0: int = 3\n")
     assert_eq(transcript("apply(fs: (int -> int)*) -> int = fs.length\n"), "apply(fs: ((int) -> int)*) -> int\n")
+    // A by-name parameter keeps its arrow, and type parameters keep their bounds.
+    assert_eq(transcript("later(x: -> int, s: string = \"a b\") -> int = x\npick[T: Ord & Display, U](a: T, b: U*) -> T = a\n"), "later(x: -> int, s: string = \"a b\") -> int\npick[T: Ord & Display, U](a: T, b: U*) -> T\n")
+
+@test("a function entered with the name of earlier ones and other parameter types overloads them; the same parameter types replace one")
+session_overloads()
+    val said = transcript("show(n: int) -> string = s\"int $n\"\nshow(s: string) -> string = s\nshow(1)\nshow(\"a\")\nshow(n: int) -> string = s\"again $n\"\nshow(2)\nshow(\"b\")\n")
+    assert_eq(said, "show(n: int) -> string\nshow(s: string) -> string\nres0: string = \"int 1\"\nres1: string = \"a\"\nshow(n: int) -> string\nres2: string = \"again 2\"\nres3: string = \"b\"\n")
+    // Taken as a value with no function type expected, the overloaded name is refused as in a file.
+    val value = transcript("show(n: int) = n\nshow(s: string) = s\nval g = show\n")
+    assert(value.contains("`show` is overloaded, so it is used as a value only where a function\n       type is expected, which chooses among `show(n: int)`,\n       `show(s: string)`\n --> <input>:1:9"), value)
+    // A function type expected chooses one, and an overload reaches a type declared after it.
+    assert_eq(transcript("show(n: int) = n + 1\nshow(s: string) = s.charCount\nval f: (string) -> int = show\nf(\"abc\")\nclass K\n  run() -> int = show(1) + show(\"xy\")\n\nK().run()\n"), "show(n: int) -> int\nshow(s: string) -> int\nf: (string) -> int = <function>\nres0: int = 3\nclass K\nres1: int = 4\n")
+    // A `val` of the name in between is hidden by the function, which overloads nothing before it.
+    assert_eq(transcript("show(n: int) = n\nval show = 5\nshow(s: string) = s\nshow(\"q\")\n"), "show(n: int) -> int\nshow: int = 5\nshow(s: string) -> string\nres0: string = \"q\"\n")
+    // A wrong overload is reported at the line it was typed on.
+    val wrong = transcript("show(n: int) = n\nshow(s: string) -> int = s\n")
+    assert(wrong.contains("`show` yields `string`, not `int`\n --> <input>:1:26"), wrong)
 
 // ---- the pieces of a file `:load` enters ----
 

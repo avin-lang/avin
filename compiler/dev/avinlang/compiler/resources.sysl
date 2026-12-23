@@ -45,7 +45,7 @@ struct Resources
 
 /** The resources `packages` embed, sorted by name, each file once; with `testing`, those of
  * `test-resources` too. What a manifest names that cannot be embedded is an error naming the entry
- * and its package. */
+ * and its package, at the entry. */
 resource_files(packages: Buf[PackageResources], testing: bool) -> Result[Buf[ResourceFile], string] = resource_files_within(packages, testing, ResourceLimit)
 
 /** `resource_files`, refusing a resource of more than `limit` bytes. */
@@ -59,18 +59,19 @@ resource_files_within(packages: Buf[PackageResources], testing: bool, limit: lon
         if testing
             for e in p.test
                 listed.push(e)
-        for written in listed
+        for i in 0..<listed.len()
+            val key = if i < p.entries.len() then "resources" else "test-resources"
             var here: Buf[string] = buf()
-            entry_files(p, written, &here)?
+            entry_files(p, listed[i], &here).map_err(why -> listed_error(p.src, p.listed, key, listed[i], why))?
             for rel in here
                 val name = p.package + "/" + rel
                 val file = p.dir + "/" + rel
                 if found.get(name) is Some(_) then continue
-                if !is_utf8(name.bytes) then return Err(s"error: the resource `${from_utf8_lossy(name.bytes)}` of package `${p.package}` has a name that is not valid UTF-8, and a resource is read by its name, a string: `${from_utf8_lossy(file.bytes)}`\n")
+                if !is_utf8(name.bytes) then return Err(listed_error(p.src, p.listed, key, listed[i], s"the resource `${from_utf8_lossy(rel.bytes)}` of package `${p.package}` has a name that is not valid UTF-8, and a resource is read by its name, a string"))
                 val size = link_metadata(file) match
                     Ok(m) -> m.size
-                    Err(e) -> return Err(s"avin: $file: ${e.to_string()}\n")
-                if size > limit then return Err(s"error: the resource `$rel` of package `${p.package}` has $size bytes, and a resource has at most $limit, the longest a `ByteBlock` can be: `$file`\n")
+                    Err(e) -> return Err(listed_error(p.src, p.listed, key, listed[i], unreadable(p, rel, e.to_string())))
+                if size > limit then return Err(listed_error(p.src, p.listed, key, listed[i], s"the resource `$rel` of package `${p.package}` has $size bytes, and a resource has at most $limit, the longest a `ByteBlock` can be"))
                 found.put(name, file)
                 names.push(name)
     sort(names.view_mut())
@@ -110,12 +111,14 @@ private stamp_of_resource(file: string) -> string = link_metadata(file) match
     Err(_) -> "-"
 
 // The files the entry `written` of `p` embeds, as paths from the package's directory, into `out`: a
-// file, every file under a directory, or what a pattern's matches embed so.
+// file, every file under a directory, or what a pattern's matches embed so. An error is what is
+// wrong, for the caller to report at the entry.
 private entry_files(p: PackageResources, written: string, out: *Buf[string]) -> Result[unit, string]
     var matched: Buf[string] = buf()
     expand_entry(p, written.split("/"), 0, "", &matched)?
     if matched.len() == 0
-        return Err(s"error: the resources `$written` of package `${p.package}` are not there: `${p.dir}/$written`\n")
+        // A path names one thing, and a pattern any number.
+        return Err(if written.contains("*") then s"the resources `$written` of package `${p.package}` are not there" else s"the resource `$written` of package `${p.package}` is not there")
     val before = out.len()
     for rel in matched
         val full = if rel == "" then p.dir else p.dir + "/" + rel
@@ -124,7 +127,7 @@ private entry_files(p: PackageResources, written: string, out: *Buf[string]) -> 
             Err(_) -> false
         if is_tree then tree_files(p, rel, out)? else out.push(rel)
     if out.len() == before
-        return Err(s"error: the resources `$written` of package `${p.package}` hold no file to embed: `${p.dir}/$written`\n")
+        return Err(s"the resources `$written` of package `${p.package}` hold no file to embed")
     Ok(())
 
 // What `segments` from `i` name below `at` (a path from the package's directory, "" for the directory
@@ -173,13 +176,13 @@ private step_entry(p: PackageResources, segments: []string, i: usize, next: stri
 // package.
 private tree_files(p: PackageResources, rel: string, out: *Buf[string]) -> Result[unit, string]
     val full = if rel == "" then p.dir else p.dir + "/" + rel
-    var names = entries(full).map_err(e -> s"avin: $full: ${e.to_string()}\n")?
+    var names = entries(full).map_err(e -> unreadable(p, rel, e.to_string()))?
     sort(names.view_mut())
     for name in names
         if name.starts_with(".") then continue
         val next = joined(rel, name)
         val file = p.dir + "/" + next
-        val meta = link_metadata(file).map_err(e -> s"avin: $file: ${e.to_string()}\n")?
+        val meta = link_metadata(file).map_err(e -> unreadable(p, next, e.to_string()))?
         if meta.is_link() then return Err(link_refused(p, next))
         if meta.is_dir()
             if exists(file + "/" + ManifestName) then continue
@@ -192,10 +195,12 @@ private tree_files(p: PackageResources, rel: string, out: *Buf[string]) -> Resul
 private joined(at: string, name: string) -> string = if at == "" then name else at + "/" + name
 
 private link_refused(p: PackageResources, rel: string) -> string =
-    s"error: the resource `$rel` of package `${p.package}` is a symbolic link, and a package embeds only files of its own: `${p.dir}/$rel`\n"
+    s"the resource `$rel` of package `${p.package}` is a symbolic link, and a package embeds only files of its own"
 
 private special_refused(p: PackageResources, rel: string) -> string =
-    s"error: the resource `$rel` of package `${p.package}` is neither a file nor a directory, and a package embeds only files: `${p.dir}/$rel`\n"
+    s"the resource `$rel` of package `${p.package}` is neither a file nor a directory, and a package embeds only files"
+
+private unreadable(p: PackageResources, rel: string, why: string) -> string = s"the resource `$rel` of package `${p.package}` cannot be read: $why"
 
 /** The object holding the resources of `packages`, assembled once into the toolchain's cache, or
  * taken from it where no resource's name or bytes have changed; none for a program with no

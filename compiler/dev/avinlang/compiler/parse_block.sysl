@@ -116,13 +116,41 @@ const BlockOfLambda: u8 = 2
  * do. Off a function's head, a clause-shaped line is still read as one, to report where it stands. */
 contract_keyword_ahead(p: *Parser) -> string
     val word = p.ahead(0)
-    if word != "require" && word != "ensure" then return ""
-    if !p.at_kind(Word) || p.toks.position + 1 >= p.toks.items.len() then return ""
-    val here = p.toks.items[p.toks.position]
-    val next = p.toks.items[p.toks.position + 1]
-    if next.span.start <= here.span.end then return ""
+    if (word == "require" || word == "ensure") && clause_begins(p, 0) then word else ""
+
+/** Whether an `invariant` clause begins `offset` tokens ahead, on the terms `require` does. */
+invariant_ahead(p: *Parser, offset: usize) -> bool = p.ahead(offset) == "invariant" && clause_begins(p, offset)
+
+/** Refuses the `invariant` clause at the parser's place, which is read whole so that nothing after
+ * it is misread. */
+refuse_invariant(p: *Parser)
+    val clause = parse_contract_clause(p, false)
+    p.report.add(error(clause.span, "invariants are not built yet; check the condition with `require` in each constructor and method"))
+
+/** Refuses the `invariant` clauses of an indented block that begins with one, under a data type of
+ * one line or a variant, where nothing else may stand. */
+refuse_invariant_block(p: *Parser)
+    if !p.at_kind(Indent) || !invariant_ahead(p, 1) then return
+    p.toks.advance()
+    loop
+        if p.toks.at_end() || p.accept_kind(Dedent) then break
+        if p.accept_kind(Newline) then continue
+        val reported = p.report.len()
+        if invariant_ahead(p, 0) then refuse_invariant(p)
+        if !p.toks.at_end() && !p.at_kind(Newline) && !p.at_kind(Dedent)
+            if p.report.len() == reported then p.report.add(error(p.toks.here(), "only `invariant` clauses stand in this block"))
+            skip_line(p)
+
+/** Whether the word `offset` tokens ahead is followed, on the same line after a space, by a token that
+ * begins an expression, as a contract clause's keyword is. */
+private clause_begins(p: *Parser, offset: usize) -> bool
+    val at = p.toks.position + offset
+    if at + 1 >= p.toks.items.len() || p.toks.items[at].value != Word then return false
+    val here = p.toks.items[at]
+    val next = p.toks.items[at + 1]
+    if next.span.start <= here.span.end then return false
     val text = p.spelling(next)
-    val begins = next.value match
+    next.value match
         Word -> !(text == "match" || text == "is" || text == "as" || text == "then" || text == "else" || text == "do" || text == "in" || text == "with" || word_operator_token(text) is Some(_))
         Number -> true
         RealNumber -> true
@@ -130,7 +158,6 @@ contract_keyword_ahead(p: *Parser) -> string
         Interpolated -> true
         CharQuoted -> true
         _ -> text == "(" || text == "["
-    if begins then word else ""
 
 /** Reads one contract clause: the keyword, the condition, and the message after a comma. */
 parse_contract_clause(p: *Parser, guarantee: bool) -> ContractClause
@@ -317,15 +344,16 @@ parse_lazy_binding(p: *Parser, at: Span) -> &Expr
 
 // The rest of a binding, from its `=`: `pattern` or `name` and the type `declared` are parsed.
 binding_value(p: *Parser, at: Span, mutable: bool, pattern: Option[&Pattern], name: string, declared: Option[&TypeExpr]) -> &Expr
+    p.documented.push(at.start)
     p.expect("=")
     val indented = p.at_kind(Indent)
     var value = parse_line_body(p, false)
     // A declared value's type is the function type a placeholder lambda takes its parameters from:
     // `val inc: (int) -> int = _ + 1`, or a type alias of one.
-    if pattern is None && declared is Some(d) && !(d.kind is Tuple(_)) then value = placeholder_scope(p, value)
+    if pattern is None && declared is Some(d) && !(d.kind is Tuple(_)) then value = placeholder_scope(value)
     // An undeclared value that is a partial application, `val add5 = add(5, _)`, is a lambda too:
     // each `_` takes its type from the parameter of the callee it stands for.
-    elif pattern is None && declared is None && partial_application(value) then value = placeholder_scope(p, value)
+    elif pattern is None && declared is None && partial_application(value) then value = placeholder_scope(value)
     optional_end(p, if mutable then "var" else "val", indented)
     pattern match
         Some(shape) -> Expr(at.to(value.span), Destructure(shape, declared, value, mutable))
@@ -371,6 +399,17 @@ parse_for(p: *Parser, at: Span) -> &Expr
             if p.toks.at_end() || p.accept_kind(Dedent) then break
             if p.accept_kind(Newline) then continue
             val before = p.toks.position
+            if clauses.len() > 0 && !p.at("if") && !clause_ahead(p)
+                if yield_after_block(p)
+                    // The body is where it belongs, so this line was meant as one more clause.
+                    p.report.add(error(p.toks.here(), "a line before `yield` is a generator, `pattern in source`, a definition, `pattern = value`, or a guard, `if condition`"))
+                    skip_clause_block(p)
+                    if following(p, "yield") && p.accept("yield") then parse_line_body(p, false)
+                    return Expr(at.to(p.ended()), Invalid)
+                p.report.add(error(p.toks.here(), "the body of a `for` needs `yield` or `do` before it")
+                    .with_note("after generators on lines of their own, `yield` and the body start a line at the `for`'s own indentation; for a loop with `do`, write the generators on the `for`'s line with commas between them"))
+                skip_clause_block(p)
+                return Expr(at.to(p.ended()), Invalid)
             if p.at("if") && clauses.len() > 0 then guards_after(p, &clauses) else clause(p, &clauses)
             if p.toks.position == before then break
         if clauses.len() == 0 then clause(p, &clauses)
@@ -475,6 +514,46 @@ private clause(p: *Parser, clauses: *Buf[Clause])
         p.expect("in")
         clauses.push(GeneratorClause(start, pattern, header_expression(p)))
     guards_after(p, clauses)
+
+// Whether the line ahead is a clause, holding its `in` or `=` outside every bracket.
+private clause_ahead(p: *Parser) -> bool
+    if p.at("yield") || p.at("do") || p.at("val") || p.at("var") then return false
+    var depth = 0
+    var i = 0usize
+    loop
+        val t = p.toks.peek_at(i) match
+            Some(t) -> t
+            None -> return false
+        if t.value == Newline || t.value == Indent || t.value == Dedent then return false
+        val word = p.spelling(t)
+        if word == "(" || word == "[" || word == "{" then depth += 1
+        elif word == ")" || word == "]" || word == "}" then depth -= 1
+        elif depth == 0 && (word == "in" || word == "=") then return true
+        i += 1
+
+// Whether `yield` starts the line after the block of clauses being read.
+private yield_after_block(p: *Parser) -> bool
+    var depth = 1
+    var i = 0usize
+    while depth > 0
+        val t = p.toks.peek_at(i) match
+            Some(t) -> t
+            None -> return false
+        if t.value == Indent then depth += 1
+        elif t.value == Dedent then depth -= 1
+        i += 1
+    if p.toks.peek_at(i) is Some(t) && t.value == Newline then i += 1
+    p.ahead(i) == "yield"
+
+// Steps over the rest of the block of clauses, whose `Indent` was taken, and its `Dedent`.
+private skip_clause_block(p: *Parser)
+    var depth = 1
+    while depth > 0
+        val t = p.toks.advance() match
+            Some(t) -> t
+            None -> return
+        if t.value == Indent then depth += 1
+        elif t.value == Dedent then depth -= 1
 
 private guards_after(p: *Parser, clauses: *Buf[Clause])
     while p.accept("if") do clauses.push(GuardClause(header_expression(p)))

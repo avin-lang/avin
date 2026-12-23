@@ -40,10 +40,14 @@ const ReplEnd: string = "\u{1E}avin-repl-end\u{1E}"
 const ReplInputName: string = "<input>"
 /** The function the program shows a value with. */
 const ReplShow: string = "avinReplShow"
+/** The function an echoed value is written by. */
+const ReplEcho: string = "avinReplEcho"
+/** What the function writing one class's debug form is named by, before the class's name. */
+const ReplDebug: string = "avinReplDebug"
 /** The name `:type` binds the expression it is asked about to. */
 const ReplTypeName: string = "avinReplType"
 
-const ReplHelp: string = "Enter a declaration, an import, a statement or an expression. An expression's value is shown with its type, as `res0: int = 42`, and a `val` or `var` by its own name.\nAn input that opens a block (`if`, `for`, a function's body, a type's declaration) goes on over the lines after it until an empty line.\nA function or a `val` that uses no local of the session's code can be called or read by the classes and functions entered after it.\nAt a terminal, Tab completes a name, and the arrow keys move through an input's lines and the inputs entered before.\n:type <expression>   show an expression's type without running it\n:imports             list the session's imports\n:load <file>         enter a file's imports and declarations, one at a time\n:reset               forget every input\n:help                show this\n:quit                end the session (so does Ctrl-D on an empty line)"
+const ReplHelp: string = "Enter a declaration, an import, a statement or an expression. An expression's value is shown with its type, as `res0: int = 42`, and a `val` or `var` by its own name.\nAn input that opens a block (`if`, `for`, a function's body, a value's body indented under `val q =`, a type's declaration) goes on over the lines after it until an empty line.\nA function or a `val` that uses no local of the session's code can be called or read by the classes and functions entered after it.\nAt a terminal, Tab completes a name, and the arrow keys move through an input's lines and the inputs entered before.\n:type <expression>   show an expression's type without running it\n:imports             list the session's imports\n:load <file>         enter a file's imports and declarations, one at a time\n:reset               forget every input\n:help                show this\n:quit                end the session (so does Ctrl-D on an empty line)"
 
 /** The name of the module the session's modules are under: `avinrepl.c3` is the third. */
 const ReplModule: string = "avinrepl"
@@ -220,11 +224,36 @@ repl_session(tc: Toolchain, dir: string) -> Result[ReplSession, string]
     val entry = build_cache(tc.builds, root)
     make_dir_all(entry).map_err(e -> s"avin: $entry: ${e.to_string()}")?
     val scratch = make_temp_dir("avin-repl").map_err(e -> s"avin: ${e.to_string()}")?
+    // The program's own files are checked once, as the session starts: one that does not check would
+    // fail every input with the same errors, so it fails the start, and they are said once.
+    if base.len() > 0
+        var trial = ReplSession(tc, scratch + "/repl.avin", scratch, base, package, sysl, c, buf(), buf(), 1, 0, buf(), false, resources, 0, None)
+        val errors = program_errors(&trial)
+        if errors != ""
+            _ = remove_dir_all(scratch)
+            return Err(errors.trim_end() + "\n" + taken_as_program(dir))
     val slot = take_slot(entry + "/" + ReplSlot)
     val home = slot match
         Some(s) -> s.dir
         None -> scratch
     Ok(ReplSession(tc, home + "/repl.avin", scratch, base, package, sysl, c, buf(), buf(), 1, 0, buf(), false, resources, 0, slot))
+
+/** The errors of the files of the program session `s` was started in, the session's own files left
+ * out, as `avin check` renders them; "" where they check. */
+private program_errors(s: *ReplSession) -> string
+    val program = repl_program(s, s.imports, s.cells, None, buf(), false, 0, FocusImports, 0)
+    val loaded = load_units(s.tc.library_dir(), repl_files(s, program), false, src -> src) match
+        Ok(l) -> l
+        Err(message) -> return s"avin: $message\n"
+    var out = str_builder()
+    if loaded.broken
+        for u in loaded.units
+            if u.report.has_errors() && !session_file(s, u.src.name) then out.push(u.report.render(u.src))
+        return out.finish()
+    val checked = check_program(loaded.units, loaded.root_module, false, true)
+    for u in checked.units
+        if u.report.has_errors() && !session_file(s, u.src.name) then out.push(u.report.render(u.src))
+    out.finish()
 
 /** Why a session started in `dir` read a program there, and how to start one of its own, said after
  * that program's errors: `dir` is in a package, or holds source files, which may be in directories
@@ -459,7 +488,11 @@ wants_more_at(lines: Buf[string], block: *bool) -> bool
     if *block then return last.trim() != ""
     val text = repl_joined(lines)
     if text.trim() == "" then return false
+    if mistake_in_words(text) then return false
     if open_brackets(text) > 0 then return true
+    if indented_under_opener(lines)
+        *block = true
+        return true
     if continues_line(text.trim_end()) then return true
     if n == 1 && declares_type(text.trim())
         *block = true
@@ -479,6 +512,36 @@ input_wants_more(lines: Buf[string]) -> bool
         so_far.push(l)
         more = wants_more_at(so_far, &block)
     more
+
+/** Whether a line of `lines` ending with `=` or `->` outside every bracket has a line indented under
+ * it: the block of a value or a function (`val q =` with `val base = 21` under it), which goes on
+ * until an empty line ends it, as an `if`'s does, whatever its first line declares. A comparison
+ * ending a line (`==`, `!=`, `<=`, `>=`) opens no block. */
+indented_under_opener(lines: Buf[string]) -> bool
+    var depth = 0
+    for i in 1..<lines.len()
+        val before = lines[i - 1]
+        depth += open_brackets(before)
+        if depth != 0 || lines[i].trim() == "" then continue
+        if leading_spaces(lines[i]) <= leading_spaces(before) then continue
+        val end = before.trim_end()
+        val compares = end.ends_with("==") || end.ends_with("!=") || end.ends_with("<=") || end.ends_with(">=")
+        if end.ends_with("->") || (end.ends_with("=") && !compares) then return true
+    false
+
+/** Whether the words of `text` hold a mistake no later line can mend: a number literal refused
+ * (`1_000_`), an escape that is none, a string or character literal left open on its line, a
+ * character outside any name. Such an input is complete, and is entered to get its error. A bracket
+ * left open, a text block not yet closed, an interpolation's hole running on over lines and a line
+ * indented short of its block are still being typed. */
+mistake_in_words(text: string) -> bool
+    val lexed = lex(source_of(ReplInputName, text))
+    for i in 0..<lexed.report.len()
+        val d = lexed.report.at(i)
+        if !d.is_error() then continue
+        if d.message == "unclosed delimiter" || d.message == "unterminated text block" || d.message == "unterminated interpolated string literal" || d.message == "indentation does not match an enclosing block" then continue
+        return true
+    false
 
 /** How many brackets `text` leaves open, outside its strings, characters and comments. */
 open_brackets(text: string) -> int
@@ -520,8 +583,9 @@ declares_type(line: string) -> bool
     var words = line
     for modifier in ["private ", "open ", "abstract ", "sealed "]
         if words.starts_with(modifier) then words = words[modifier.bytes.len..].trim()
-    for keyword in ["class ", "trait ", "data ", "object ", "impl ", "actor ", "machine "]
-        if words.starts_with(keyword) then return true
+    // The keyword is a whole word: a space or the `[` of its type parameters, as in `impl[T: Ord]`, ends it.
+    for keyword in ["class", "trait", "data", "object", "impl", "actor", "machine"]
+        if words.starts_with(keyword + " ") || words.starts_with(keyword + "[") then return true
     false
 
 /** Whether `text`, read as statements, stops at its end where the parser wanted more. */
@@ -831,12 +895,15 @@ private only_types(items: Buf[Item]) -> bool
 private item_names(items: Buf[Item]) -> Buf[string]
     var names: Buf[string] = buf()
     for item in items
-        item match
-            DataItem(d) -> names.push(d.name)
-            ClassItem(k) -> names.push(k.name)
-            AliasItem(a) -> names.push(a.name)
-            _ -> ()
+        if item_name(item) is Some(n) then names.push(n)
     names
+
+// The type an item declares, if it declares one.
+private item_name(item: Item) -> Option[string] = item match
+    DataItem(d) -> Some(d.name)
+    ClassItem(k) -> Some(k.name)
+    AliasItem(a) -> Some(a.name)
+    _ -> None
 
 /** Every public name the items declare, which the session's later modules and `main` import: types,
  * a data type's variants, and an actor's function. */
@@ -925,10 +992,17 @@ repl_declare(s: *ReplSession, text: string, items: Buf[Item], private_items: Buf
     var module_text = ""
     for m in program.modules
         if m.file == program.place.file then module_text = m.text
-    for n in item_names(items)
-        repl_declared(&checked, program.place.file, module_text, n) match
-            Some(detail) -> out(detail + "\n")
-            None -> out(s"defined $n\n")
+    for item in items
+        // A record is echoed from its declaration, which holds its type parameters and derived traits
+        // as typed; the variant the check records for its name has neither.
+        if item is DataItem(d)
+            if is_record(d)
+                out(record_header(d) + "\n")
+                continue
+        if item_name(item) is Some(n)
+            repl_declared(&checked, program.place.file, module_text, n) match
+                Some(detail) -> out(detail + "\n")
+                None -> out(s"defined $n\n")
     true
 
 // A copy of `cells`, which a change to does not reach the session's.
@@ -974,7 +1048,12 @@ private newest_types_cell(cells: Buf[ReplCell], name: string) -> Option[usize]
  * the next `resN`. Checked, then built and run; kept when it runs to its end. */
 repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
     val items = cell_items(text)
-    var code = text
+    // A function entered under the name of earlier ones with other parameter types is one more
+    // overload of them, as in a file: its block declares them again before it.
+    val earlier = earlier_overloads(s, text)
+    val skipped = count_lines(earlier) - 1
+    val entered = earlier + text
+    var code = entered
     var shows: Buf[string] = buf()
     var result = ""
     var found: Option[(Checked, ReplProgram)] = None
@@ -991,10 +1070,11 @@ repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
                     if t != "unit"
                         code = bound
                         result = name
-                        shows.push(repl_show_call(name, t))
+                        shows.push(repl_show_call(s.cells, name, t))
                         found = Some((c, tried))
     if result == ""
-        val program = repl_program(s, s.imports, s.cells, Some(text), buf(), false, 0, FocusCode, 0)
+        var program = repl_program(s, s.imports, s.cells, Some(entered), buf(), false, 0, FocusCode, 0)
+        program.place = past_overloads(program.place, skipped)
         var c = repl_check(s, program, out) match
             Some(checked) -> checked
             None -> return false
@@ -1004,9 +1084,9 @@ repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
                     var bound: Buf[string] = buf()
                     pattern_names(pattern, &bound)
                     for name in bound
-                        if repl_value_type(&c, s.file, program.text, name) is Some(t) then shows.push(repl_show_call(name, t))
+                        if repl_value_type(&c, s.file, program.text, name) is Some(t) then shows.push(repl_show_call(s.cells, name, t))
                     continue
-                repl_shown(&c, s.file, program.text, x) match
+                repl_shown(&c, s.cells, s.file, program.text, x) match
                     Some(line) -> shows.push(line)
                     None -> ()
         found = Some((c, program))
@@ -1016,6 +1096,8 @@ repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
     if result != ""
         val p = run.place
         run.place = if text.contains("\n") then ReplPlace(p.file, p.line + 1, p.count - 1, p.indent + 2, 0) else ReplPlace(p.file, p.line, p.count, p.indent, s"val $result = ".bytes.len)
+    else
+        run.place = past_overloads(run.place, skipped)
     if !repl_run(s, run, out) then return false
     if result != "" then s.results += 1
     found match
@@ -1024,6 +1106,88 @@ repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
             repl_keep(s, code, items, result, &checked, program)
         None -> ()
     true
+
+/** `place` moved past the `skipped` lines of earlier overloads written before an input. */
+private past_overloads(place: ReplPlace, skipped: usize) -> ReplPlace = ReplPlace(place.file, place.line + skipped, place.count - skipped, place.indent, place.first)
+
+/** One function of an input: its parameter types, as a key, and its text. */
+private struct ReplOverload
+    key: string
+    text: string
+
+/** The functions of the newest kept input that declares the name `text`'s functions have, written
+ * again before `text`, each followed by a newline: those of other parameter types than any of
+ * `text`'s, which are overloads of them; one with the same parameter types is replaced. Nothing when
+ * `text` is not functions of one name, or that input is not functions of it only. */
+earlier_overloads(s: *ReplSession, text: string) -> string
+    val (name, entered) = function_overloads(text) match
+        Some(found) -> found
+        None -> return ""
+    var k = s.cells.len()
+    while k > 0
+        k -= 1
+        if !has_name(s.cells[k].names, name) then continue
+        val (other, kept) = function_overloads(s.cells[k].texts[0]) match
+            Some(found) -> found
+            None -> return ""
+        if other != name then return ""
+        var out = str_builder()
+        for o in kept
+            var replaced = false
+            for e in entered
+                if e.key == o.key then replaced = true
+            if !replaced then out.push(o.text + "\n")
+        return out.finish()
+    ""
+
+/** The name and the functions of an input made of functions of one name only. */
+private function_overloads(text: string) -> Option[(string, Buf[ReplOverload])]
+    val items = cell_items(text) match
+        Some(xs) -> xs
+        None -> return None
+    // The text `cell_items` parsed, which the spans are in.
+    val source = "main()\n" + repl_indented(text, 2, 0)
+    var name = ""
+    var out: Buf[ReplOverload] = buf()
+    for x in items
+        x.kind match
+            LocalFunction(f) ->
+                if name != "" && f.name != name then return None
+                name = f.name
+                out.push(ReplOverload(parameter_key(source, f), unindented(source[x.span.start..<x.span.end])))
+            _ -> return None
+    if name == "" then None else Some((name, out))
+
+// A function's parameter types as written, spaces left out, with `*` after a repeated one and `->`
+// before one passed by name; a `using` parameter is no part of what tells overloads apart.
+private parameter_key(source: string, f: &Function) -> string
+    var key = str_builder()
+    for p in f.params
+        if p.contextual then continue
+        if p.by_name then key.push("->")
+        val written = source[p.ty.span.start..<p.ty.span.end]
+        var from = 0usize
+        var i = 0usize
+        for b in written.bytes
+            if b == u8(' ')
+                key.push(written[from..<i])
+                from = i + 1
+            i += 1
+        key.push(written[from..])
+        if p.variadic then key.push("*")
+        key.push(",")
+    key.finish()
+
+// A statement's text as `cell_items` read it, two columns further right after its first line, moved
+// back to the margin.
+private unindented(text: string) -> string
+    var out = str_builder()
+    var line = 0usize
+    for l in text.lines()
+        if line > 0 then out.push("\n")
+        out.push(if line > 0 && l.starts_with("  ") then l[2..] else l)
+        line += 1
+    out.finish()
 
 /** Keeps code that ran: hoisted to a module of its own when it is one function (its clauses
  * together) or one `val`, a result's among them, that uses no local of `main` and checks there; and
@@ -1175,11 +1339,11 @@ is_expression(e: &Expr) -> bool = e.kind match
 
 /** The call that shows a statement's value: a `val` or `var` by its name and type, and a local
  * function by its header, written as a string the program prints. */
-private repl_shown(c: *Checked, file: string, text: string, e: &Expr) -> Option[string]
+private repl_shown(c: *Checked, cells: Buf[ReplCell], file: string, text: string, e: &Expr) -> Option[string]
     e.kind match
         Binding(name, _, _, _) ->
             if name.starts_with("_") then return None
-            if repl_value_type(c, file, text, name) is Some(t) then return Some(repl_show_call(name, t))
+            if repl_value_type(c, file, text, name) is Some(t) then return Some(repl_show_call(cells, name, t))
         LazyBinding(name, _, _) ->
             if repl_value_type(c, file, text, name) is Some(t) then return Some(s"println(${avin_string(name + ": " + t + " = <lazy>")})")
         LocalFunction(f) ->
@@ -1187,8 +1351,38 @@ private repl_shown(c: *Checked, file: string, text: string, e: &Expr) -> Option[
         _ -> ()
     None
 
-// The statement showing the value `name` of type `ty`.
-private repl_show_call(name: string, ty: string) -> string = s"$ReplShow(${avin_string(name)}, ${avin_string(ty)}, $name)"
+// The statement showing the value `name` of type `ty`. One whose type is an instance of a generic
+// class the session declared, `Cell[int]`, is written by that class's own function, since no type
+// pattern names a generic class at every instance.
+private repl_show_call(cells: Buf[ReplCell], name: string, ty: string) -> string
+    var shown = s"$ReplEcho($name, _ -> false)"
+    if instance_head(ty) is Some(head)
+        var classes: Buf[Buf[EchoedClass]] = buf()
+        var declared = 0
+        for cell in cells
+            classes.push(echoed_classes(cell))
+            if has_name(cell.names, head) then declared += 1
+        // A type is shown by its bare name, so one the session declared twice may be either.
+        if declared == 1 && echoed_generic(cells, classes, cells.len(), head) is Some(k)
+            shown = s"${module_alias(cells[k].number)}.$ReplDebug$head($name, _ -> false, $ReplEcho)"
+    s"$ReplShow(${avin_string(name)}, ${avin_string(ty)}, $shown)"
+
+// The name heading `ty` where it is one instance of a generic type, `Cell` of `Cell[int]`, and not a
+// larger type that starts with one, `Cell[int] | string`.
+private instance_head(ty: string) -> Option[string]
+    var depth = 0
+    var head = ""
+    for i in 0..<ty.bytes.len
+        if ty.bytes[i] == u8('[')
+            if depth == 0
+                if head != "" then return None
+                head = ty[0..<i]
+            depth += 1
+        elif ty.bytes[i] == u8(']')
+            depth -= 1
+            if depth == 0 && i + 1 < ty.bytes.len then return None
+        elif depth == 0 && ty.bytes[i] == u8(' ') then return None
+    if head == "" then None else Some(head)
 
 /** `text` as an Avin string literal: a quote, a backslash, a line break and every other control
  * character escaped. */
@@ -1213,6 +1407,130 @@ private hex_digit(n: u32) -> char = if n < 10 then char(u32('0') + n) else char(
 
 // ---- the program a session is ----
 
+/** A class an echo shows by its fields: its name, its type parameters as a function would declare
+ * them, `[T: Ord]`, and as arguments, `[T]`, or "" for none, and its constructor's `val` and `var`
+ * fields with their types. */
+private struct EchoedClass
+    name: string
+    type_params: string
+    type_args: string
+    fields: Buf[string]
+    types: Buf[&TypeExpr]
+
+/** The classes `cell` declares that an echo shows by their fields. A class with no field to show is
+ * written by its name, as every type with no `Debug` is, and a class private to its module is no
+ * type `main` can name. */
+private echoed_classes(cell: ReplCell) -> Buf[EchoedClass]
+    var out: Buf[EchoedClass] = buf()
+    if cell.kind != CellTypes then return out
+    for text in cell.texts
+        val parsed = parse(source_of(ReplInputName, text))
+        if parsed.report.has_errors() then continue
+        for item in parsed.file.items
+            item match
+                ClassItem(d) ->
+                    val plain = d.modifier == "" || d.modifier == "open" || d.modifier == "abstract"
+                    if !plain || d.object || !has_name(cell.names, d.name) then continue
+                    var fields: Buf[string] = buf()
+                    var types: Buf[&TypeExpr] = buf()
+                    for p in d.params
+                        if !p.public then continue
+                        p.param.pattern.kind match
+                            Name(n) ->
+                                fields.push(n)
+                                types.push(p.param.ty)
+                            _ -> ()
+                    if fields.len() == 0 then continue
+                    var params = ""
+                    var args = ""
+                    for p in d.type_params
+                        val written = text[p.span.start..<p.span.end]
+                        // A function's type parameters have no variance.
+                        val bare = if written.starts_with("+") || written.starts_with("-") then written[1..<written.bytes.len] else written
+                        val lead = if params == "" then "" else ", "
+                        params = params + lead + bare
+                        args = args + lead + p.name
+                    if params != ""
+                        params = "[" + params + "]"
+                        args = "[" + args + "]"
+                    out.push(EchoedClass(d.name, params, args, fields, types))
+                _ -> ()
+    out
+
+/** Where the generic class `name` means to the code after the cells before `upto`: the cell, when
+ * the newest declaration of the name is a generic class an echo shows by its fields. */
+private echoed_generic(cells: Buf[ReplCell], classes: Buf[Buf[EchoedClass]], upto: usize, name: string) -> Option[usize]
+    var k = upto
+    while k > 0
+        k -= 1
+        if !has_name(cells[k].names, name) then continue
+        for d in classes[k]
+            if d.name == name && d.type_params != "" then return Some(k)
+        return None
+    None
+
+/** The functions of the session's module `k` that write its classes' debug forms,
+ * `ReplDebugLight(v, seen, echo)`: the class's name and each `val` or `var` of its constructor in
+ * order, `Light(on = false)`, each value written by `echo`, and `…` for an instance already being
+ * written further out, so a cycle ends. A value whose class has a `Debug` of its own, or is a
+ * subclass of the one named, is not written by its name there, and is left to `echo`. They stand in
+ * the class's module, where every name its declaration uses means what it meant there. */
+private echoed_class_functions(cells: Buf[ReplCell], classes: Buf[Buf[EchoedClass]], k: usize) -> string
+    var out = str_builder()
+    for d in classes[k]
+        val generic = d.type_params != ""
+        out.push(s"\n$ReplDebug${d.name}${d.type_params}(v: ${d.name}${d.type_args}, seen: (Any) -> bool, echo: (Any, (Any) -> bool) -> string) -> string =\n")
+        out.push("  val held: Any = v\n  if seen(held) then \"…\"\n")
+        // The root file's function hands a plain class's function only the class's own instances.
+        if generic
+            out.push("  elif not f\"${held}%?\"")
+            out.push(s".startsWith(\"${d.name}[\") then echo(held, seen)\n")
+        out.push("  else\n    val within = (a: Any) -> a === v or seen(a)\n")
+        out.push(s"    \"${d.name}(\"")
+        for i in 0..<d.fields.len()
+            val field = d.fields[i]
+            val lead = if i == 0 then "" else ", "
+            out.push(s" + \"$lead$field = \" + ")
+            out.push(generic_field_writer(cells, classes, k, d.types[i]) match
+                Some(writer) -> s"$writer(v.$field, within, echo)"
+                None -> s"echo(v.$field, within)")
+        out.push(" + \")\"\n")
+    out.finish()
+
+// The function that writes a field of the written type `t` in module `k`, where `t` is a generic class
+// an echo shows by its fields, which no type pattern names at every instance. Its arguments are bare
+// names, so that a class holding itself at an ever larger instance is written by its name.
+private generic_field_writer(cells: Buf[ReplCell], classes: Buf[Buf[EchoedClass]], k: usize, t: &TypeExpr) -> Option[string]
+    t.kind match
+        Named(path, args) ->
+            if args.len() == 0 then return None
+            for a in args
+                a.kind match
+                    Named(_, inner) -> if inner.len() > 0 then return None
+                    _ -> return None
+            if has_name(cells[k].names, path)
+                for d in classes[k]
+                    if d.name == path && d.type_params != "" then return Some(ReplDebug + path)
+                return None
+            if echoed_generic(cells, classes, cells[k].upto, path) is Some(j) then Some(s"${module_alias(cells[j].number)}.$ReplDebug$path") else None
+        _ -> None
+
+/** The function of the root file that writes a value of any type, `ReplEcho(value, seen)`: an
+ * instance of a class the session declared with no `Debug` of its own by its fields, and every other
+ * value by its `Debug`, a class value inside it included. A class is named by its module, so one
+ * whose name a later declaration took is still shown. */
+private repl_echo_function(cells: Buf[ReplCell], classes: Buf[Buf[EchoedClass]]) -> string
+    var out = str_builder()
+    out.push(s"private $ReplEcho(value: Any, seen: (Any) -> bool) -> string =\n")
+    out.push("  val shown = f\"${value}%?\"\n  value match\n")
+    for k in 0..<classes.len()
+        val m = module_alias(cells[k].number)
+        for d in classes[k]
+            if d.type_params != "" then continue
+            out.push(s"    v: $m.${d.name} if shown == \"${d.name}\" -> $m.$ReplDebug${d.name}(v, seen, $ReplEcho)\n")
+    out.push("    _ -> if seen(value) then \"…\" else shown\n\n")
+    out.finish()
+
 /** Which part of a program its diagnostics are placed in: the newest code, the newest declaration, or
  * the imports. */
 const FocusCode: u8 = 0
@@ -1226,6 +1544,9 @@ const FocusImports: u8 = 2
  * for a declaration), `first` columns of the code's first line being no part of what was typed. */
 repl_program(s: *ReplSession, imports: Buf[string], kept: Buf[ReplCell], code: Option[string], shows: Buf[string], marked: bool, first: usize, focus: u8, focus_cell: usize) -> ReplProgram
     val cells = written_cells(kept)
+    var classes: Buf[Buf[EchoedClass]] = buf()
+    for cell in cells
+        classes.push(echoed_classes(cell))
     var modules: Buf[ReplModuleFile] = buf()
     var place = ReplPlace(s.file, 1, imports.len(), 0, 0)
     for k in 0..<cells.len()
@@ -1244,11 +1565,13 @@ repl_program(s: *ReplSession, imports: Buf[string], kept: Buf[ReplCell], code: O
             if i > 0 then out.put("\n")
             if focus == FocusDecl && k == focus_cell && i + 1 == cell.texts.len() then place = ReplPlace(file, out.line, count_lines(t), 0, 0)
             out.put(t + "\n")
+        out.put(echoed_class_functions(cells, classes, k))
         modules.push(ReplModuleFile(file, cell_module(cell.number), out.finish()))
     var out = ReplText(buf(), 0, 1)
     var none: Buf[string] = buf()
     out.put(module_imports(imports, cells, cells.len(), none, true, cells.len()))
-    out.put("private " + ReplShow + "(name: string, type: string, value: Any) = println(name + \": \" + type + \" = \" + f\"${value}%?\")\n\n")
+    out.put(repl_echo_function(cells, classes))
+    out.put(s"private $ReplShow(name: string, type: string, shown: string) = println(name + \": \" + type + \" = \" + shown)\n\n")
     val main_start = out.at
     out.put("main()\n")
     var depth = 1usize
@@ -1342,7 +1665,9 @@ import_without(line: string, given: Buf[string], own: Buf[string]) -> string
         if !first then out.push("\n")
         first = false
         out.push("import " + i.path)
-        if !i.path.ends_with("." + i.binding) && i.path != i.binding then out.push(" as " + i.binding)
+        val renamed = !i.path.ends_with("." + i.binding) && i.path != i.binding
+        if i.itself then out.push(if renamed then s".{self as ${i.binding}}" else ".{self}")
+        elif renamed then out.push(" as " + i.binding)
     out.finish()
 
 /** The file the session's module `n` is written to, beside the session's own. */

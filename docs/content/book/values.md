@@ -205,14 +205,14 @@ true
 q
 ```
 
-Reading a number from text may fail, since not every text is a number. `toIntOption()` answers
+Reading a number from text may fail, since not every text is a number. `toIntOption` answers
 `Some` of the number, or `None` when there is none; [Data](/book/data/) shows what to do with the
 answer.
 
 ```text run
 main()
-  println("42".toIntOption())
-  println("forty-two".toIntOption())
+  println("42".toIntOption)
+  println("forty-two".toIntOption)
   println(42.toString() + "!")
 ```
 

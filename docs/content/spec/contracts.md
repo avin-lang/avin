@@ -138,7 +138,7 @@ readPercent(text: string) -> Result[Percent, string]
   ensure result match
     Ok(p) -> p.name == text.trim
     Err(_) -> true
-  val n = text.trim.toIntOption().okOr("not a number")?
+  val n = text.trim.toIntOption.okOr("not a number")?
   Percent.from(n).okOr("not between 0 and 100")
 ```
 
@@ -362,12 +362,15 @@ neither: `int` for `Percent` and for `Teen`, `string` for `Name`. Its operations
 ### A narrower type of the same values
 
 A ranged or predicate type is a **subtype of its base**: a `Percent` is an `int`, laid out as one,
-and passes wherever an `int` is expected with no conversion and no check. The other way is a check,
-made **where a value enters the narrower type**:
+and passes wherever an `int` is expected with no conversion and no check. That holds where the
+language itself asks for an integer too: a `Percent` is a range's bound, so `for i in 1..p` counts
+`int`s and `0..p` is a `Range`, whatever the interval of `p`; and where a type argument has to be an
+[`Integer`](/spec/types/), which a ranged type is not, it is taken as the root. The other way is a
+check, made **where a value enters the narrower type**:
 
 - **A binding with the type**: `val p: Percent = n`, and every assignment to a `var` of it.
-- **An argument** passed to a parameter of the type, a type argument's included: `add(n)` on a
-  `Buffer[Percent]` checks `n`.
+- **An argument** passed to a parameter of the type, a type argument's included: `addOne(n)` on
+  a `Buffer[Percent]` checks `n`.
 - **A return** from a function whose result is the type, and the value of a lambda expected to
   yield it.
 - **An assignment to a field** of the type, and a constructor's argument for one.
@@ -391,7 +394,9 @@ not checked again. A single value is narrowed, never a collection or a function 
   **`Percent.admit(n)`** `Ok(p)` or `Err` of the reason the trap would give (`"140 is out of range for
   Percent (0..100)"`), so a program meeting a value from outside asks without trapping. A value that
   may be out of range in a correct program is asked about this way; a binding that traps is for a
-  value the program's own logic keeps in range.
+  value the program's own logic keeps in range. Each may be called infix, `Percent contains n`, and
+  is a function where one is wanted, as the conversion is: `ns.map(Percent.from)`,
+  `ns.map(Percent)`.
 - **Widening needs nothing, and may be written**: `int(p)` converts a `Percent` to its root and
   never checks, and the ascription `(p: int)` says the same where only the type is wanted, as in
   choosing an overload.
@@ -432,7 +437,8 @@ it enters the `Percent` that `raise` answers.
   roots are.
 - **A compound assignment is an assignment**: `p += n` with `p` a `Percent` var is `p = p + n`, the sum
   computed in the root and checked as it enters `p`, whatever type `n` has. It never converts `n` alone,
-  which a negative step would fail. The same holds of a field, `item.discount -= 5`.
+  which a negative step would fail. The same holds of a field, `item.discount -= 5`. `p++` and `p--`
+  are `p += 1` and `p -= 1`, the new value checked as it enters, so `p++` traps at the interval's end.
 - A predicate type is the same: `e + 2` of an `Even` is an `int`, and `val f: Even = e + 2` checks the
   predicate.
 - Comparison, equality and hashing are the root's.
@@ -489,7 +495,49 @@ out of range
 - A pattern no admitted value matches is unreachable, and an error: `150 -> …` on a `Grade` says
   `` this pattern never matches: `150` is not a Grade (0..100) ``.
 - A predicate type adds nothing to coverage: a `match` on an `Even` is checked as one on an `int`,
-  since what a predicate admits is not known to the checker.
+  since what a predicate admits is not known to the checker; so does a precondition, but for the
+  simple forms below.
+
+**A simple precondition narrows the clauses' coverage.** A function defined by clauses checks its
+preconditions before its clauses are matched, so an argument a `require` refuses never reaches
+them, and the clauses need not take it. The checker reads a fixed set of forms over a parameter the
+clauses match:
+
+- `p.nonEmpty` or `not p.isEmpty` on a `List` or another sequence refuses the empty one, `[]`;
+- a comparison of an integer, `byte` or `char` parameter with a literal, `n >= 0`, `n != 0`,
+  `'a' <= c <= 'f'`, chained or not and with the literal on either side, refuses the values on its
+  other side, as a ranged type's interval does;
+- `and` joins any of these, and several `require` lines combine.
+
+```avin run
+maxOf(xs: List[int]) -> int
+  require xs.nonEmpty, "maxOf of an empty list"
+maxOf([x]) = x
+maxOf(h :: t) = if h > maxOf(t) then h else maxOf(t)
+
+digitName(n: int) -> string
+  require 0 <= n <= 2
+digitName(0) = "zero"
+digitName(1) = "one"
+digitName(2) = "two"
+
+main()
+  println(maxOf([3, 9, 4]))
+  println(digitName(1))
+```
+
+```text output
+9
+one
+```
+
+Every other condition refuses nothing coverage can see, exactly as if it were not there: a call,
+`or`, `not` around a form, a comparison with a named constant or with an expression of the
+parameter, a relation between two parameters, `xs.length > 0`, and every `ensure`. A string has no
+case for coverage to remove, so `s.nonEmpty` changes nothing for clauses over a `string`. The
+precondition still runs: `maxOf([])` stops the program with
+``requirement failed: maxOf of an empty list`` before any clause is tried. A `match` in a body is
+not narrowed by the function's preconditions.
 
 ### Generics, collections and unions
 
@@ -550,8 +598,8 @@ main()
 42
 ```
 
-`speed(Seconds(1500.0), run)` is refused: ``expected Meters for `d`, the first argument of `speed`,
-found Seconds``.
+`speed(Seconds(1500.0), run)` is refused: ``expected `Meters` for `d`, the first argument of
+`speed`, found `Seconds` ``.
 
 - **It is a type apart.** A `Meters` is not a `real` and a `real` is not a `Meters`; neither converts
   implicitly, in either direction, anywhere.
@@ -642,9 +690,12 @@ module sees. The two differ in what they share:
 
 An opaque type may carry `within` and `where`, having no arithmetic to pass through larger values,
 and then **`Name(r)` checks them** in the module
-that declares it: `opaque type Port = int within 1..65535` makes `Port(0)` trap there, so a module
-that hands out `Port`s cannot hand out a bad one by mistake. Nothing else about an opaque type
-changes.
+that declares it: with `opaque type Port = int within 1..65535`, `Port(n)` traps there where `n` is
+`0`, and `Port(0)`, a literal, is an error where it is written, so a module that hands out `Port`s
+cannot hand out a bad one by mistake. A generic opaque type's predicate is checked at each type
+argument, as in `opaque type NonEmpty[T] = Vector[T] where not self.isEmpty`. Nothing else about an
+opaque type changes: a `Port` is not an `int`, and has no `from`, `contains` or `admit` but what its
+module gives it.
 
 ## Invariants
 
@@ -977,7 +1028,7 @@ are [verification](/spec/verification/)'s.
 | Preconditions from two declarations | `` `push` takes preconditions from both `Stack` and `Queue`; a member takes them from one declaration at most `` |
 | `@tailrec` beside `ensure` | `` `sumTo` cannot be `@tailrec`: its `ensure` clause on line 3 is checked after each call returns; move the loop into a local function `` |
 | A literal out of range | `` `140` is not a Percent (0..100) `` |
-| A collection of the base where one of the narrower type is expected | `` expected Vector[Percent], found Vector[int]: a collection is not narrowed; write `v.map(n -> Percent(n))` `` |
+| A collection of the base where one of the narrower type is expected | `` expected `Vector[Percent]`, found `Vector[int]`: a collection is not narrowed; write `v.map(n -> Percent(n))` `` |
 | An empty interval | `` `within 10..1` admits no value `` |
 | An interval outside its base's | `` `Teen` must lie within Percent (0..100), and `within 13..190` does not `` |
 | A bound that is not a constant | `` a bound of `within` is a constant of `int`: a literal, its negation or arithmetic, or `int.MinValue` and `int.MaxValue` `` |

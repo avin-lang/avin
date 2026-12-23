@@ -20,7 +20,7 @@ import avin.resources
 
 main() =
   val font = resources.bytes("typeset/fonts/Body-Regular.otf")
-  val grammar = resources.text("typeset/grammar.json")
+  val grammar = resources.requireText("typeset/grammar.json")
   for name in resources.list("typeset/patterns/")
     println(name)
 ```
@@ -40,18 +40,27 @@ segment, so a package embeds only what it ships.
   whole tree. A pattern matches files and directories alike, and a directory it matches is embedded
   as a tree.
 - **A file named twice is embedded once.** A path that is not there, a pattern matching nothing and
-  a directory with no file under it are errors naming the entry, so a misspelt path is not an empty
+  a directory with no file under it are errors at the entry, so a misspelt path is not an empty
   program:
 
   ```text
-  error: the resources `font` of package `typeset` are not there: `/home/ana/typeset/font`
+  error: the resource `font` of package `typeset` is not there
+   --> typeset/avin.hocon:2:14
+    |
+  2 | resources = ["font"]
+    |              ^^^^^^
   ```
 - **A symbolic link is refused**, whether named or met in a tree, naming the link: what it points at
   may lie outside the package, and differs from one checkout to the next. So is anything that is
   neither a file nor a directory.
 
   ```text
-  error: the resource `fonts/current.otf` of package `typeset` is a symbolic link, and a package embeds only files of its own: `/home/ana/typeset/fonts/current.otf`
+  error: the resource `fonts/current.otf` of package `typeset` is a symbolic link, and a package
+         embeds only files of its own
+   --> typeset/avin.hocon:2:14
+    |
+  2 | resources = ["fonts"]
+    |              ^^^^^^^
   ```
 - **`resources` belongs to a package**: a workspace with no `package` block and a
   [program of one file](/spec/packages/#programs-of-one-file) have no name to keep them under, and
@@ -79,12 +88,15 @@ is refused.
 
 ## Reading them
 
-`avin.resources` has five functions. None of them stops the program for a name that is not there.
+`avin.resources` has seven functions. Only `requireText` and `requireBytes` stop the program for a
+name that is not there.
 
 | Function | Answers |
 |---|---|
 | `bytes(name: string) -> Option[ByteBlock]` | The resource's bytes, in place |
 | `text(name: string) -> Option[string]` | The resource as a string, when it is valid UTF-8 |
+| `requireBytes(name: string) -> ByteBlock` | The resource's bytes, in place, where it must be there |
+| `requireText(name: string) -> string` | The resource as a string, where it must be there |
 | `size(name: string) -> Option[int]` | How many bytes it has |
 | `exists(name: string) -> bool` | Whether there is one of that name |
 | `list(prefix: string = "") -> Vector[string]` | The names beginning with `prefix`, sorted |
@@ -108,6 +120,17 @@ is refused.
   names a pointer to `const` bytes.
 - **`text` answers `None` for a resource that is not valid UTF-8** as for one that is not there;
   `exists` tells the two apart. The string is a copy, a value like any string.
+- **`requireText` and `requireBytes` are for a file the program is built with and cannot do
+  without.** They answer the string or the block itself, and a name that is not there stops the
+  program at the call, naming it and, where one is close, the resource most likely meant: the name
+  but for the case of its letters, or within two edits of it, its package's name left out or not.
+
+  ```text
+  avin: trap: no resource `data/word.txt`; the nearest is `seek/data/word.txt` at main.avin:5:14
+  ```
+
+  `requireText` of bytes that are not valid UTF-8 stops it too, with ``the resource
+  `seek/data/logo.png` is not valid UTF-8``.
 - **`list` answers names in byte order**, which is the order the build embeds them in, the same on
   every machine. `list()` is every resource of the program; `list("typeset/")` is one package's;
   the prefix is a prefix of the name, not a pattern, and names no directory: `list("typeset/fo")`
@@ -142,8 +165,8 @@ links no such object and pays nothing.
   are.
 - **`avin check` and the language server read the manifest's entries and report what is wrong with
   them**, a path that is not there or a symbolic link, and embed nothing. Resource names are
-  strings: a name the program asks for and no package holds is `None` when it runs, not an error of
-  the build, since which packages are present is the program's to decide.
+  strings: a name the program asks for and no package holds is `None`, or a trap of `requireText` and
+  `requireBytes`, when it runs, not an error of the build, since which packages are present is the program's to decide.
 - **The build's log of its phases** has, for a program with resources, a line `phase=resources`
   with the number of files, their bytes, and whether the object was assembled or found
   (`files=12 bytes=3483921 assembled=0`).

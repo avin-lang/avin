@@ -11,7 +11,8 @@
  * does not watch a process that is not its parent. A program started any other way -- by a shell, by
  * any other program, or with the variable naming some other process -- watches nothing.
  *
- * On macOS the thread waits on a kqueue for the runner's exit; elsewhere it asks every tenth of a
+ * On macOS the thread waits on a kqueue for the runner's exit, opened before `main` begins so the
+ * program's descriptors are the same from its first line on; elsewhere it asks every tenth of a
  * second whether the program's parent is still the runner. The thread runs no Avin code and has every
  * signal blocked, so signals reach the program's own threads as they did before it.
  */
@@ -57,33 +58,35 @@ static void avin_runner_gone(void) {
     _exit(128 + SIGKILL);
 }
 
+/* The kqueue the runner's exit is registered on, or -1 where there is none and the thread asks. It is
+ * opened and the exit registered as the program starts, before `main`, so the descriptor is there from
+ * the first line of the program on: a thread that runs late, on a loaded machine, opens nothing behind
+ * the program's back. */
+static int avin_runner_queue = -1;
+
+/* How long the thread waits before it watches, in milliseconds: `AVIN_RUNNER_WATCH_PAUSE_MS`, read and
+ * taken out of the environment as the program starts. It holds the thread back as a loaded machine
+ * does, for the tests of what the program sees meanwhile. */
+static long avin_runner_pause = 0;
+
 static void *avin_runner_loop(void *unused) {
     (void)unused;
 
+    if (avin_runner_pause > 0) avin_runner_nap(avin_runner_pause);
 #if defined(__APPLE__)
-    {
-        int q = kqueue();
+    if (avin_runner_queue >= 0) {
+        struct kevent got;
 
-        if (q >= 0) {
-            struct kevent change;
-            struct kevent got;
+        /* The runner may have ended between the check at start and the registration. */
+        if (getppid() != avin_runner) avin_runner_gone();
+        for (;;) {
+            int n = kevent(avin_runner_queue, 0, 0, &got, 1, 0);
 
-            EV_SET(&change, avin_runner, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, 0);
-            if (kevent(q, &change, 1, 0, 0, 0) != 0) {
-                /* Refused because the runner has already gone. */
-                if (errno == ESRCH) avin_runner_gone();
-            } else {
-                /* The runner may have ended between the check at start and the registration. */
-                if (getppid() != avin_runner) avin_runner_gone();
-                for (;;) {
-                    int n = kevent(q, 0, 0, &got, 1, 0);
-
-                    if (n > 0) avin_runner_gone();
-                    if (n < 0 && errno != EINTR) break;
-                }
-            }
-            close(q);
+            if (n > 0) avin_runner_gone();
+            if (n < 0 && errno != EINTR) break;
         }
+        close(avin_runner_queue);
+        avin_runner_queue = -1;
     }
 #endif
 
@@ -107,7 +110,12 @@ void avin_rt_runner_watch_install(void) {
     int started;
 
     int valid;
+    const char *pause = getenv("AVIN_RUNNER_WATCH_PAUSE_MS");
 
+    if (pause != 0) {
+        avin_runner_pause = strtol(pause, 0, 10);
+        unsetenv("AVIN_RUNNER_WATCH_PAUSE_MS");
+    }
     if (named == 0) return;
     pid = strtol(named, &end, 10);
     valid = end != named && *end == 0 && pid > 1;
@@ -119,10 +127,29 @@ void avin_rt_runner_watch_install(void) {
         return;
     }
     avin_runner = (pid_t)pid;
+#if defined(__APPLE__)
+    avin_runner_queue = kqueue();
+    if (avin_runner_queue >= 0) {
+        struct kevent change;
+
+        EV_SET(&change, avin_runner, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, 0);
+        if (kevent(avin_runner_queue, &change, 1, 0, 0, 0) != 0) {
+            /* Refused because the runner has already gone. */
+            if (errno == ESRCH) avin_runner_gone();
+            close(avin_runner_queue);
+            avin_runner_queue = -1;
+        }
+    }
+#endif
 
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &before);
     started = pthread_create(&thread, 0, avin_runner_loop, 0);
     pthread_sigmask(SIG_SETMASK, &before, 0);
-    if (started == 0) pthread_detach(thread);
+    if (started == 0) {
+        pthread_detach(thread);
+    } else if (avin_runner_queue >= 0) {
+        close(avin_runner_queue);
+        avin_runner_queue = -1;
+    }
 }

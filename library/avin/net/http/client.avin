@@ -371,6 +371,7 @@ class Client(
     val c = lease(origin, request, kept) match
       Ok(c) -> c
       Err(e) -> return Finished(Err(e))
+    c.limit = request.timeout.getOrElse(Duration.Zero)
     var keep = false
     defer giveBack(c, keep)
     val head = begin(c, request, url, origin, not keepAlive, maxHeaderBytes) match
@@ -869,6 +870,12 @@ private isTimeout(e: HttpError) -> bool = e match
   Io(IoError(TimedOut, _, _)) -> true
   _ -> false
 
+// `e`, met by a wait of a request whose `timeout` is `limit`: one that ran out says it was that.
+private bounded(e: IoError, limit: Duration) -> IoError = e match
+  IoError(TimedOut, operation, subject) if not limit.isZero ->
+    IoError(TimedOut, operation, s"$subject within the request's timeout of $limit")
+  _ -> e
+
 // Whether a request of `method` may be sent again without its meaning changing (RFC 9110 section
 // 9.2.2).
 private isRepeatable(method: string) -> bool =
@@ -1051,10 +1058,12 @@ private begin(
     val all = Array.fill(head.length + request.body.length, byte(0))
     head.copyTo(all, 0)
     request.body.copyTo(all, head.length)
-    c.stream.write(all).mapErr(e -> Io(e))?
+    c.stream.write(all).mapErr(e -> Io(bounded(e, c.limit)))?
   else
-    c.stream.write(head).mapErr(e -> Io(e))?
-    if request.body.length > 0 then c.stream.write(request.body).mapErr(e -> Io(e))?
+    c.stream.write(head).mapErr(e -> Io(bounded(e, c.limit)))?
+    if request.body.length > 0 then c.stream.write(request.body).mapErr(
+      e -> Io(bounded(e, c.limit))
+    )?
   while true
     val response = readHead(c, limit)?
     if response.status < 100 or response.status >= 200 or response.status == 101 then return Ok(
@@ -1075,7 +1084,7 @@ private beginStreamed(
 ) -> Result[ResponseHead, HttpError]
   // The head, each chunk and the last one go as they are made, none held back to join the next.
   c.tcp.setNoDelay(true).mapErr(e -> Io(e))?
-  c.stream.write(head).mapErr(e -> Io(e))?
+  c.stream.write(head).mapErr(e -> Io(bounded(e, c.limit)))?
   val expects = request.header("Expect").exists(v -> v.trim.equalsIgnoreCase("100-continue"))
   val upload = Upload(c.stream, body, request.timeout.getOrElse(Duration.Zero), peer, expects)
   c.upload = Some(upload)
@@ -1204,7 +1213,7 @@ private statusLineOf(line: string) -> Result[(string, int, string), HttpError]
   if code.indexWhere(ch -> not ('0' <= ch <= '9')) >= 0 then return Err(bad)
   if line.byteLength > space + 4 and line.byteAt(space + 4) != byte(32) then return Err(bad)
   val reason = if line.byteLength > space + 5 then line.slice(space + 5, line.byteLength) else ""
-  Ok((line.slice(0, space), code.toInt(), reason))
+  Ok((line.slice(0, space), code.toInt, reason))
 
 // How the body of a response with `head`, to a request of `method`, ends: none for a `HEAD`, a `1xx`,
 // `204` or `304`; chunked where its last transfer coding is `chunked`; by the connection's close for
@@ -1309,6 +1318,8 @@ private class Conn(
   var since: Duration = born
   var uses = 1
   var received: long = 0
+  // How long each wait on it may last, the `timeout` of the request on it; zero is no limit.
+  var limit: Duration = Duration.Zero
   // The streamed body of the request on it, sent while the response is waited for.
   var upload: Option[Upload] = None
   // Whether it was switched to another protocol and is the client's no longer.
@@ -1346,7 +1357,7 @@ private class Conn(
       at += n
       return Ok(part)
     if upload is Some(u) then u.untilAnswered()?
-    val part = stream.read(max).mapErr(e -> Io(e))?
+    val part = stream.read(max).mapErr(e -> Io(bounded(e, limit)))?
     received += long(part.length)
     Ok(part)
 
@@ -1357,7 +1368,7 @@ private class Conn(
     while true
       if at >= ahead.length
         if upload is Some(u) then u.untilAnswered()?
-        val more = stream.read(8192).mapErr(e -> Io(e))?
+        val more = stream.read(8192).mapErr(e -> Io(bounded(e, self.limit)))?
         received += long(more.length)
         if more.length == 0
           return if out.length == 0 then Ok(None) else Err(

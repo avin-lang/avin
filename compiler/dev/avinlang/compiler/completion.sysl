@@ -173,7 +173,8 @@ completing_import(c: *Checker, unit: usize, i: Import) -> bool
     begin_site(c, ImportSite)
     val prefix = if i.path == marker then "" else i.path[0..<i.path.bytes.len - marker.bytes.len - 1]
     val own = c.files[unit].module_name
-    // Inside braces only declarations are named; after a dot, a module below too.
+    // Inside braces declarations are named, and the module itself as `self`; after a dot, a module
+    // below too.
     var braces = false
     val b = c.units[unit].src.bytes
     for k in i.span.start..<(if i.span.end > b.len then b.len else i.span.end)
@@ -197,6 +198,8 @@ completing_import(c: *Checker, unit: usize, i: Import) -> bool
             val full = if prefix == "" then segment else prefix + "." + segment
             add_candidate(c, Candidate(segment, 2, ModuleTarget(full), None, false, None, false))
     if prefix != "" && prefix != own then declaration_candidates(c, prefix, true, 1, false)
+    if braces && prefix != own && module_exists(c, prefix)
+        add_candidate(c, Candidate("self", 2, ModuleTarget(prefix), None, false, None, false))
     true
 
 // A bare name: what is in scope where it is written, nearest first.
@@ -276,11 +279,18 @@ private member_candidates_at(c: *Checker, t: &Type, group: usize, instance: bool
             Class(k, _, _) -> class_field_candidates(c, k, group)
             Data(id, _, args) ->
                 val d = c.data[id]
-                if d.variants.len() == 1 && d.decl.variants.len() == 1
-                    val fields = variant_fields(d, id, 0, args)
+                // The fields of a type's one variant, or those every variant of several shares.
+                if d.variants.len() > 0 && d.decl.variants.len() == d.variants.len()
+                    val one = d.variants.len() == 1
+                    val fields = if one then variant_fields(d, id, 0, args) else d.variants[0].fields
                     val names = d.variants[0].field_names
                     for i in 0..<names.len()
                         if i >= fields.len() || i >= d.decl.variants[0].fields.len() then break
+                        if !one
+                            if shared_field(c, id, names[i])
+                                val at = d.decl.variants[0].fields[i].span.start
+                                add_candidate(c, Candidate(names[i], group, ValueTarget("val ", names[i], shared_field_type(c, id, args, names[i]), FieldRole), Some((d.unit, at)), false, None, false))
+                            continue
                         add_candidate(c, Candidate(names[i], group, ValueTarget("val ", names[i], fields[i], FieldRole), Some((d.unit, d.decl.variants[0].fields[i].span.start)), false, None, false))
             TypeVar(_, _, _) ->
                 for b in bounds_of(c, ty)

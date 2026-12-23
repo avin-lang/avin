@@ -292,11 +292,17 @@ Each error is at the place a reader would change, and says what to write:
 - *no given*: "`insert` needs a `Transaction` for `tx`, and no given of that type is in scope:
   declare one (`given tx = …`), take one as `using`, import one, or pass `tx = …`". Where a module
   the file imports whole declares one, it adds: "`app.db` declares the given `current`, which this
-  file does not import: `import app.db.{current}`".
+  file does not import: `import app.db.{current}`". Otherwise it names up to three givens in scope of
+  a near type, a supertype of the one needed or one sharing a superclass or a trait of the program's
+  with it: "`log` (a `Log`) is in scope, but a `Log` is not a `Tagged`".
 - *two givens*: "two givens fit `tx: Transaction` of `insert` here: `primary` (a `PgTransaction`,
   line 4) and `replica` (a `LiteTransaction`, line 5); pass `tx = …`".
 - *a second given of one type*: "`replica` is a second given of type `Transaction` in this block,
-  beside `primary` (line 4)".
+  beside `primary` (line 4)". The second then fills no call, so a call the first fits is not also
+  reported for having two.
+- *a function of other modes*: "expected `(using Log) -> unit`, found `(Log) -> unit`; pass
+  `using log -> f(log)`", and the other way "pass `log -> f(using log)`", where the lambda is all
+  the function lacks.
 - *positional*: "`tx` is a contextual parameter of `insert`, passed by name: `tx = …`".
 - *a type parameter*: "`codec: Codec[T]` names the type parameter `T`; a contextual parameter's
   type is fixed where its function is declared, and what `T` needs is a bound: `[T: Codec]`".

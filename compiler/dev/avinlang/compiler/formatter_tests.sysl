@@ -229,6 +229,17 @@ fmt_unicode_names()
 fmt_number_dot()
     assert_eq(formatted("val a = 1.toString()\n"), "val a = 1.toString()\n")
 
+@test("fmt: a fieldless record is written `data NoTrumps`, its empty parameter list left out, generic or with derives")
+fmt_fieldless_record()
+    assert_eq(formatted("data NoTrumps()\n"), "data NoTrumps\n")
+    assert_eq(formatted("data NoTrumps\n"), "data NoTrumps\n")
+    assert_eq(formatted("data Marker[T]()\n"), "data Marker[T]\n")
+    assert_eq(formatted("data Marker[F[_]]() derives Eq\n"), "data Marker[F[_]] derives Eq\n")
+    assert_eq(formatted("data Lone() derives Eq, Debug\n\nmain() = println(Lone)\n"), "data Lone derives Eq, Debug\n\nmain() = println(Lone)\n")
+    // An empty list elsewhere stays: a call, a function's parameters, a record with fields.
+    assert_eq(formatted("data Point(x: int)\n\nf() = g()\n"), "data Point(x: int)\n\nf() = g()\n")
+    assert_eq(formatted("main()\n  val data = Some(1)\n  println(data)\n"), "main()\n  val data = Some(1)\n  println(data)\n")
+
 // ---- indentation ----
 
 @test("fmt: every block level is two columns, whatever the source used")
@@ -493,6 +504,17 @@ fmt_one_line_clauses()
     val generic = "private pick[T](o: Option[T], d: T) -> T\npick(Some(x), _) | true = x\npick(_, d) = d\n"
     assert_eq(formatted("private pick[T](o: Option[T], d: T) -> T\n\npick(Some(x), _) | true = x\n\npick(_, d) = d\n"), generic)
 
+@test("fmt: clauses stay with a signature whose indented block is its contract, and a body is still apart")
+fmt_contract_clauses()
+    val want = "maxOf(xs: List[int]) -> int\n  require xs.nonEmpty, \"empty\"\n  ensure result >= 0\nmaxOf([x]) = x\nmaxOf(h :: t) = h\n"
+    assert_eq(formatted(want), want)
+    assert_eq(formatted("maxOf(xs: List[int]) -> int\n    require xs.nonEmpty, \"empty\"\n    ensure result >= 0\n\nmaxOf([x]) = x\n\nmaxOf(h :: t) = h\n"), want)
+    // A clause spread over lines inside the contract, as an `ensure ... match`, is the contract's.
+    val arms = "f(n: int) -> int\n  ensure result match\n    0 -> true\n    _ -> true\nf(0) = 0\nf(n) = n\n"
+    assert_eq(formatted(arms), arms)
+    // A block holding anything but contract clauses is a body, so what follows is a declaration of its own.
+    assert_eq(formatted("half(n: int) -> int\n  require n >= 0\n  n / 2\nhalf(n: int, m: int) = n\n"), "half(n: int) -> int\n  require n >= 0\n  n / 2\n\nhalf(n: int, m: int) = n\n")
+
 @test("fmt: a multi-line clause stays with its signature and the clauses beside it, with no blank line anywhere between")
 fmt_multi_line_clauses()
     val want = "classify(n: int) -> string\nclassify(0) = \"zero\"\nclassify(n)\n  | n < 0 = \"negative\"\n  | _ = \"positive\"\nclassify(n) =\n  val s = \"never\"\n  s\n"
@@ -746,8 +768,251 @@ fmt_breaks_a_long_test_in_parentheses()
     assert_eq(reflowed_stable(s"main()\n  while $mixed\n    step()\n"), "main()\n  while (firstCondition(x) and secondCondition(y)\n      or thirdCondition(x) and fourthCondition(y)\n      or fifthCondition(x) and sixth(y))\n    step()\n")
     // A comment after the test stays after the closing parenthesis.
     assert_eq(reflowed_stable(s"main()\n  if $Chain // null\n    found()\n"), s"main()\n  if $broken // null\n    found()\n")
-    // A one-line `if … then` is not a header: its test gets no parentheses.
-    assert(!reflowed(s"main()\n  if $Chain then found()\n").contains("if ("))
+    // A one-line `if … then` too wide for its line goes in block form first, and its test then breaks
+    // as a header's does.
+    assert_eq(reflowed_stable(s"main()\n  if $Chain then found()\n"), s"main()\n  if $broken\n    found()\n")
+    assert_eq(reflowed_stable(s"main()\n  while $Chain do step()\n"), s"main()\n  while (${chain_broken(6)})\n    step()\n")
+
+// ---- one-line forms too wide for their line, in block form ----
+
+@test("fmt: a one-line `if … then` too wide for its line moves its body to the line under it before anything is broken")
+fmt_block_form_if()
+    val src = "f()\n  if columnName(col).displayWidth > w then w = columnName(col).displayWidth\n"
+    val block = "f()\n  if columnName(col).displayWidth > w\n    w = columnName(col).displayWidth\n"
+    assert_eq(formatted_at(72, src), block)
+    assert_eq(reflowed_stable(block), block)
+    // The layout an earlier formatter gave it, a lone argument on a line of its own, comes out the same.
+    assert_eq(formatted_at(72, "f()\n  if columnName(\n    col\n  ).displayWidth > w then w = columnName(col).displayWidth\n"), block)
+    // A line that fits keeps its one line.
+    assert_eq(formatted_at(76, src), src)
+    assert_eq(formatted("f()\n  if a then b else c\n"), "f()\n  if a then b else c\n")
+
+@test("fmt: every branch of a one-line `if` too wide for its line goes in block form, `elif` and `else` included")
+fmt_block_form_if_branches()
+    val src = "f()\n  if ready then first(1) elif steady then second(2) else third(3)\n"
+    assert_eq(formatted_at(40, src), "f()\n  if ready\n    first(1)\n  elif steady\n    second(2)\n  else\n    third(3)\n")
+    // An `elif … then` line and an `else` line after a block.
+    val lines = "f()\n  if a\n    b()\n  elif someLongCondition(x) then doSomething(x, y, z)\n  else doSomethingElseEntirely(x, y, z, w)\n"
+    assert_eq(formatted_at(40, lines), "f()\n  if a\n    b()\n  elif someLongCondition(x)\n    doSomething(x, y, z)\n  else\n    doSomethingElseEntirely(x, y, z, w)\n")
+    // An `if` that is a function's value means the same in block form.
+    val value = "f(a: bool) -> int\n  if a then compute(1, 2, 3) else compute(4, 5, 6)\n"
+    assert_eq(formatted_at(40, value), "f(a: bool) -> int\n  if a\n    compute(1, 2, 3)\n  else\n    compute(4, 5, 6)\n")
+
+@test("fmt: a one-line `while … do` or `for … do` too wide for its line goes in block form, its `else` too")
+fmt_block_form_loops()
+    assert_eq(formatted_at(40, "f()\n  while running(state) do state = step(state, input)\n"), "f()\n  while running(state)\n    state = step(state, input)\n")
+    assert_eq(formatted_at(40, "f()\n  for item in items do total = total + weigh(item)\n"), "f()\n  for item in items\n    total = total + weigh(item)\n")
+    assert_eq(formatted_at(40, "f()\n  while hasMore(reader) do consume(reader) else finish(reader)\n"), "f()\n  while hasMore(reader)\n    consume(reader)\n  else\n    finish(reader)\n")
+    assert_eq(formatted_at(40, "f()\n  for item in items do consume(item) else finish(reader)\n"), "f()\n  for item in items\n    consume(item)\n  else\n    finish(reader)\n")
+
+@test("fmt: a one-line body that is a one-line form of its own stays one line where it fits, and goes in block form in turn where it does not")
+fmt_block_form_nested()
+    val src = "f()\n  for x in xs do if wanted(x) then count += 1\n"
+    assert_eq(formatted_at(40, src), "f()\n  for x in xs\n    if wanted(x) then count += 1\n")
+    assert_eq(formatted_at(30, src), "f()\n  for x in xs\n    if wanted(x)\n      count += 1\n")
+    // An `else` after a nested `if` is the nested `if`'s, and stays with it.
+    val dangling = "f()\n  if ready then if steady then go(1, 2) else stop(3, 4)\n"
+    assert_eq(formatted_at(44, dangling), "f()\n  if ready\n    if steady then go(1, 2) else stop(3, 4)\n")
+    assert_eq(formatted_at(40, dangling), "f()\n  if ready\n    if steady\n      go(1, 2)\n    else\n      stop(3, 4)\n")
+    // An `else if` line with an `else` line under it, which goes on with the nested `if`, keeps its
+    // line: in block form the `else` would be another `if`'s.
+    val chained = "f(bits: int) -> int\n  if bits < 1 then 0\n  else if bits > maximumBitsAllowed then compute(bits, 1, 2, 3)\n  else 2\n"
+    val laid = format_reflowed_at(source_of("probe.avin", chained), 50) match
+        Ok(t) -> t
+        Err(why) -> panic(s"not reflowed: $why")
+    assert(laid.contains("\n  else if bits > maximumBitsAllowed then "))
+    assert(laid.ends_with("\n  else 2\n"))
+
+@test("fmt: an `else` line after a line holding a nested `if`, in a `match` arm, stays with that `if`")
+fmt_block_form_else_in_an_arm()
+    val head = "check(k: Key) -> Result[int, string] = k match\n  Rsa(bits) ->\n"
+    val under = "    if bits < MinRsaBits then Err(InvalidKey(s\"the RSA key has $bits bits, under the 2048 read\"))\n"
+    val tail = "    else Ok(RsaKey(bits))\n  Other -> Err(Unknown)\n"
+    val laid = head + under + "    else if bits > MaxRsaBits then Err(\n      InvalidKey(s\"the RSA key has $bits bits, over the 16384 read\")\n    )\n" + tail
+    assert_eq(formatted(laid), laid)
+    // Written on one line, too wide, the `else if` line breaks its list and keeps its line.
+    assert_eq(formatted(head + under + "    else if bits > MaxRsaBits then Err(InvalidKey(s\"the RSA key has $bits bits, over the 16384 read\"))\n" + tail), laid)
+    // Narrower, every line keeps its `else` with the `if` it goes on.
+    val narrow = formatted_at(60, laid)
+    assert(narrow.contains("\n    else if bits > MaxRsaBits then "))
+    assert(narrow.contains("\n    else Ok(RsaKey(bits))\n  Other -> Err(Unknown)\n"))
+    assert_eq(formatted_at(60, narrow), narrow)
+    // An `if` line too wide with an `else` line after it that opens a `match` goes in block form, and the
+    // `else` line keeps its arms.
+    val read = "readKey(der: Vector[byte]) -> Result[Key, Error] =\n  if der.isEmpty then Err(InvalidKey(\"there are no bytes to read a key from\"))\n  else nativeKey(der) match\n    Err(f) -> Err(unreadable(f))\n    Ok(key) -> parts(key)\n"
+    assert_eq(formatted_at(72, read), "readKey(der: Vector[byte]) -> Result[Key, Error] =\n  if der.isEmpty\n    Err(InvalidKey(\"there are no bytes to read a key from\"))\n  else nativeKey(der) match\n    Err(f) -> Err(unreadable(f))\n    Ok(key) -> parts(key)\n")
+
+@test("fmt: a head or body put in block form that fits its own line joins the lists the source broke")
+fmt_block_form_joins_lists()
+    val ret = "f()\n  if ready then return Hash(\n    hashes,\n    t.drop(hashes).trim,\n  )\n"
+    val joined = "f()\n  if ready\n    return Hash(hashes, t.drop(hashes).trim)\n"
+    assert_eq(formatted_at(50, ret), joined)
+    assert_eq(formatted_at(50, joined), joined)
+    // One item holding brackets, and an `else` branch.
+    assert_eq(formatted_at(40, "f()\n  if ready then Some(\n    (text.slice(a, b), b + n)\n  ) else None\n"), "f()\n  if ready\n    Some((text.slice(a, b), b + n))\n  else\n    None\n")
+    assert_eq(formatted_at(30, "f()\n  if a then g(x) else writeDigits(\n    written,\n    x,\n  )\n"), "f()\n  if a\n    g(x)\n  else\n    writeDigits(written, x)\n")
+    // An `elif` body that is an assignment.
+    val assigned = "f()\n  if a then b = 1\n  elif precision > digits.byteLength then digits = \"0\".repeat(\n    precision - digits.byteLength\n  ) + digits\n"
+    assert_eq(formatted_at(60, assigned), "f()\n  if a then b = 1\n  elif precision > digits.byteLength\n    digits = \"0\".repeat(precision - digits.byteLength) + digits\n")
+    // A test the source broke in its parentheses.
+    val parted = "f(p: Vec) -> Vec =\n  if (\n    floor(p.x) + floor(p.z)\n  ).toLong rem 2 == 0 then Vec(0.9, 0.9) else Vec(0.2, 0.2)\n"
+    assert_eq(formatted_at(50, parted), "f(p: Vec) -> Vec =\n  if (floor(p.x) + floor(p.z)).toLong rem 2 == 0\n    Vec(0.9, 0.9)\n  else\n    Vec(0.2, 0.2)\n")
+    // A body too wide for its own line even joined breaks its list.
+    val wide = "f()\n  if ready then return Hash(\n    someLongerName,\n    t.drop(hashes).trim,\n  )\n"
+    assert_eq(formatted_at(40, wide), "f()\n  if ready\n    return Hash(\n      someLongerName,\n      t.drop(hashes).trim,\n    )\n")
+
+@test("fmt: a clause too wide for its line puts its body on the line under it before any list is broken")
+fmt_body_below_clause()
+    val sig = "html(b: Block) -> string\n"
+    val src = sig + "html(Bullets(items)) = items.map(i -> s\"<li>${inline(i)}</li>\").mkString(\"<ul>\", \"\", \"</ul>\")\n"
+    val below = sig + "html(Bullets(items)) =\n  items.map(i -> s\"<li>${inline(i)}</li>\").mkString(\"<ul>\", \"\", \"</ul>\")\n"
+    assert_eq(formatted_at(80, src), below)
+    assert_eq(formatted_at(80, below), below)
+    // The layout an earlier formatter gave it is joined under the `=`.
+    assert_eq(formatted_at(80, sig + "html(Bullets(items)) = items.map(i -> s\"<li>${inline(i)}</li>\").mkString(\n  \"<ul>\", \"\", \"</ul>\"\n)\n"), below)
+    // A clause with a guard, and a member's clause in a class.
+    val guarded = sig + "html(Bullets(items)) | items.nonEmpty = items.map(i -> s\"<li>${inline(i)}</li>\").mkString(\"<ul>\")\n"
+    assert_eq(formatted_at(80, guarded), sig + "html(Bullets(items)) | items.nonEmpty =\n  items.map(i -> s\"<li>${inline(i)}</li>\").mkString(\"<ul>\")\n")
+    val member = "class A\n  size(n: int) -> int\n  size(0) = computeTheDefaultSizeOfTheThing(alphaValue, betaValue)\n"
+    assert_eq(formatted_at(60, member), "class A\n  size(n: int) -> int\n  size(0) =\n    computeTheDefaultSizeOfTheThing(alphaValue, betaValue)\n")
+    // Two element assignments in a row are no clauses.
+    val element = "f()\n  out(1) = digit(alpha, beta)\n  out(2) = digit(gamma, delta, epsilon)\n"
+    assert(!formatted_at(30, element).contains("=\n"))
+
+@test("fmt: an expression statement with nothing else to break breaks before its loosest operators")
+fmt_expression_breaks_at_operators()
+    val head = "f(c: char, spec: Spec) -> bool =\n  val c = spec.conversion\n"
+    val src = head + "  (c == 's' or c == 'd' or c == 'i') and spec.precision < 0 and not spec.zeroPad and not spec.plus\n"
+    val broken = head + "  (c == 's' or c == 'd' or c == 'i')\n    and spec.precision < 0\n    and not spec.zeroPad\n    and not spec.plus\n"
+    assert_eq(formatted_at(60, src), broken)
+    assert_eq(formatted_at(60, broken), broken)
+    // Continuation lines the source wrote are kept where the whole would fit, as a binding's are.
+    assert_eq(formatted_at(120, broken), broken)
+    // The body of a branch in block form breaks the same way.
+    val branch = "f(c: char) -> bool =\n  if ready then (c == 's' or c == 'd' or c == 'i') and precision < 0 and not zeroPad else false\n"
+    assert_eq(formatted_at(40, branch), "f(c: char) -> bool =\n  if ready\n    (c == 's' or c == 'd' or c == 'i')\n      and precision < 0\n      and not zeroPad\n  else\n    false\n")
+    // An assignment is no expression of its own: with nothing else to break, it stays long.
+    val assigned = "f()\n  total = (a + b) * (c + d) * (e + f)\n"
+    assert_eq(formatted_at(20, assigned), assigned)
+    // An expression with a list to break breaks the list, as before.
+    assert(!formatted_at(50, "f()\n  check(alphaValue, betaValue) and check(gammaValue, deltaValue)\n").contains("\n    and "))
+
+@test("fmt: block form keeps the line's comment, and a test still too wide breaks in parentheses")
+fmt_block_form_comment_and_test()
+    assert_eq(formatted_at(40, "f()\n  if ready then go(alpha, beta, gamma, delta) // why\n"), "f()\n  if ready\n    go(alpha, beta, gamma, delta) // why\n")
+    val src = "f()\n  if alphaValue > 1 and betaValue > 2 and gammaValue > 3 then go()\n"
+    assert_eq(formatted_at(40, src), "f()\n  if (alphaValue > 1\n      and betaValue > 2\n      and gammaValue > 3)\n    go()\n")
+
+@test("fmt: an `if` used as a value is never put in block form")
+fmt_block_form_not_for_values()
+    val src = "f()\n  val x = if ready then first(1) else second(2)\n"
+    assert_eq(formatted_at(40, src), src)
+    // Where the value fits on a line of its own it goes there, whole.
+    assert_eq(formatted_at(44, src), "f()\n  val x =\n    if ready then first(1) else second(2)\n")
+    val assigned = "f()\n  x = if ready then first(1) else second(2)\n"
+    assert_eq(formatted_at(36, assigned), assigned)
+    // A one-line form inside a lambda's block in brackets keeps its line.
+    val lambda = "f()\n  xs.each(x ->\n    if wanted(x) then count += 1)\n"
+    assert_eq(formatted_at(30, lambda), lambda)
+
+@test("fmt: a definition too wide for its line puts its body on the line under it before any list is broken")
+fmt_body_below_definition()
+    val flip = "flipVert(p: Painter) -> Painter = transform(p, (0.0, 1.0), (1.0, 1.0), (0.0, 0.0))\n"
+    assert_eq(formatted_at(72, flip), "flipVert(p: Painter) -> Painter =\n  transform(p, (0.0, 1.0), (1.0, 1.0), (0.0, 0.0))\n")
+    val cube = "cubeRoot(x: real) -> real = fixedPoint(averageDamp(y -> x / (y * y)), 1.0)\n"
+    assert_eq(formatted_at(72, cube), "cubeRoot(x: real) -> real =\n  fixedPoint(averageDamp(y -> x / (y * y)), 1.0)\n")
+    val calls = "calls(n: int) -> long = if n < 2 then 1 else calls(n - 1) + calls(n - 2) + 1\n"
+    assert_eq(formatted_at(72, calls), "calls(n: int) -> long =\n  if n < 2 then 1 else calls(n - 1) + calls(n - 2) + 1\n")
+    // A body too wide for its own line that is a one-line form goes in block form under the `=`.
+    assert_eq(formatted_at(40, calls), "calls(n: int) -> long =\n  if n < 2\n    1\n  else\n    calls(n - 1) + calls(n - 2) + 1\n")
+    val small = "smallest(xs: List[real]) -> real = xs.reduceOption(_ min _).getOrElse(0.0)\n"
+    assert_eq(formatted_at(72, small), "smallest(xs: List[real]) -> real =\n  xs.reduceOption(_ min _).getOrElse(0.0)\n")
+    // A member, and a local function in a block.
+    assert_eq(formatted_at(40, "class A\n  total -> int = first.count + second.count + 1\n"), "class A\n  total -> int =\n    first.count + second.count + 1\n")
+    // A parameter list the source wrote one per line keeps its lines.
+    val volume = "volume(\n    width: real,\n    height: real,\n    depth: real,\n) -> real = width * height * depth\n"
+    assert_eq(formatted_at(72, volume), volume)
+    // A body too wide for its own line, and no one-line form, breaks its lists as before.
+    val spread = "flipVert(p: Painter) -> Painter = transform(\n  p,\n  (0.0, 1.0),\n  (1.0, 1.0),\n  (0.0, 0.0),\n)\n"
+    assert_eq(formatted_at(49, flip), spread)
+    // The arguments an earlier formatter spread one to a line are joined where the body fits under the `=`.
+    assert_eq(formatted_at(72, spread), "flipVert(p: Painter) -> Painter =\n  transform(p, (0.0, 1.0), (1.0, 1.0), (0.0, 0.0))\n")
+
+@test("fmt: a binding's value too wide for its line goes on the line under it where it fits there and has no operator to break before")
+fmt_body_below_binding()
+    val src = "f()\n  val p = transform(p, (0.0, 1.0), (1.0, 1.0), (0.0, 0.0))\n"
+    assert_eq(formatted_at(54, src), "f()\n  val p =\n    transform(p, (0.0, 1.0), (1.0, 1.0), (0.0, 0.0))\n")
+    // An assignment is no binding: it keeps its `=` and value together.
+    val assign = "f()\n  p = transform(p, (0.0, 1.0), (1.0, 1.0), (0.0, 0.0))\n"
+    assert(!formatted_at(50, assign).contains("=\n"))
+    // Nor is an assignment to an element, though it reads like a definition's head.
+    val element = "f()\n  if ready then out(o + 2) = digit((v >> 6) & 63, url)\n"
+    assert_eq(formatted_at(40, element), "f()\n  if ready\n    out(o + 2) = digit(\n      (v >> 6) & 63,\n      url,\n    )\n")
+
+@test("fmt: a `match` arm too wide for its line puts its body on the line under it")
+fmt_body_below_arm()
+    val head = "myFilter(xs: List[int], keep: (int) -> bool) -> List[int] = xs match\n  Nil -> Nil\n"
+    val src = head + "  h :: t -> if keep(h) then h :: myFilter(t, keep) else myFilter(t, keep)\n"
+    val below = head + "  h :: t ->\n    if keep(h) then h :: myFilter(t, keep) else myFilter(t, keep)\n"
+    assert_eq(formatted_at(72, src), below)
+    assert_eq(formatted_at(72, below), below)
+    // An arm too wide for its line even under its `->` whose body is a one-line form goes in block form.
+    val short = "keepAll(xs: List[int]) -> List[int] = xs match\n  Nil -> Nil\n"
+    val arm = "  h :: t -> if keep(h) then h :: myFilter(t, keep) else myFilter(t, keep)\n"
+    assert_eq(formatted_at(50, short + arm), short + "  h :: t ->\n    if keep(h)\n      h :: myFilter(t, keep)\n    else\n      myFilter(t, keep)\n")
+
+@test("fmt: a `match` arm too wide under its `->` too breaks inside its body, and its pattern stays whole")
+fmt_arm_pattern_whole()
+    val head = "f(s: Shape) -> int = s match\n"
+    val pattern = "Rectangle(Point(left, top), Point(right, bottom))"
+    val broken = head + s"  $pattern -> area(\n    right - left,\n    bottom - top,\n    scaleOfTheDrawing,\n    unitsOfMeasure,\n  )\n"
+    assert_eq(formatted_at(62, head + s"  $pattern -> area(right - left, bottom - top, scaleOfTheDrawing, unitsOfMeasure)\n"), broken)
+    // An arm whose pattern an earlier layout broke comes out the same.
+    assert_eq(formatted_at(62, head + "  Rectangle(\n    Point(left, top),\n    Point(right, bottom),\n  ) -> area(right - left, bottom - top, scaleOfTheDrawing, unitsOfMeasure)\n"), broken)
+    // So does one whose body then fits the line under it, and a guard stays with the pattern.
+    assert_eq(formatted_at(62, head + "  Rectangle(\n    Point(left, top),\n    Point(right, bottom),\n  ) -> area(right - left, bottom - top)\n"), head + s"  $pattern ->\n    area(right - left, bottom - top)\n")
+    assert_eq(formatted_at(40, head + "  Circle(c, r) if inside(c, r) -> area(center, radius, scaleOfTheDrawing)\n"), head + "  Circle(c, r) if inside(c, r) -> area(\n    center,\n    radius,\n    scaleOfTheDrawing,\n  )\n")
+
+@test("fmt: a `match` arm with nothing to break in its body puts it under the `->`, and a pattern alone too wide is broken")
+fmt_arm_unbreakable_body()
+    val head = "f(s: Shape) -> string = s match\n"
+    val text = "\"a line of text too wide to fit even on a line of its own\""
+    assert_eq(formatted_at(40, head + s"  Pair(first, second) -> $text\n"), head + s"  Pair(first, second) ->\n    $text\n")
+    val laid = formatted_at(40, head + "  Rectangle(Point(left, top), Point(right, bottom)) -> \"r\"\n")
+    assert_eq(laid, head + "  Rectangle(\n    Point(left, top),\n    Point(right, bottom),\n  ) -> \"r\"\n")
+
+@test("fmt: a one-line `if` too wide for its line inside brackets takes a line for each branch, written on one line or several")
+fmt_if_argument()
+    val broken = "val cost = charge(\n  if weightOfParcel < 1000 then standardRate(weightOfParcel, zone)\n  else heavyRate(weightOfParcel, zone, surcharge),\n  currency,\n)\n"
+    assert_eq(formatted_at(72, broken), broken)
+    assert_eq(formatted_at(72, "val cost = charge(if weightOfParcel < 1000 then standardRate(weightOfParcel, zone) else heavyRate(weightOfParcel, zone, surcharge), currency)\n"), broken)
+    // One that fits stays on one line, or is joined to one, and never past the width.
+    assert_eq(formatted_at(40, "val cost = charge(\n  if light then 1\n  else 2,\n  currency,\n)\n"), "val cost = charge(\n  if light then 1 else 2,\n  currency,\n)\n")
+    // `elif`, and an `else` holding another `if`.
+    assert_eq(formatted_at(40, "val c = charge(\n  if light then standardRate(1) elif heavy then heavyRate(2) else 3,\n  currency,\n)\n"), "val c = charge(\n  if light then standardRate(1)\n  elif heavy then heavyRate(2)\n  else 3,\n  currency,\n)\n")
+    assert_eq(formatted_at(40, "val c = charge(\n  if light then standardRate(1) else if heavy then heavyRate(2) else 3,\n  currency,\n)\n"), "val c = charge(\n  if light then standardRate(1)\n  else if heavy then heavyRate(2) else 3,\n  currency,\n)\n")
+    // A named argument's value, a lambda's body, and a branch too wide by itself.
+    assert_eq(formatted_at(40, "val c = charge(\n  rate = if light then standardRate(1) else heavyRate(2),\n  currency,\n)\n"), "val c = charge(\n  rate = if light then standardRate(1)\n    else heavyRate(2),\n  currency,\n)\n")
+    assert_eq(formatted_at(40, "val c = parcels.map(p -> if light(p) then standardRate(p) else heavyRate(p))\n"), "val c = parcels.map(\n  p -> if light(p) then standardRate(p)\n    else heavyRate(p)\n)\n")
+    assert_eq(formatted_at(40, "val c = charge(\n  if light then standardRate(weightOfParcel, zone) else 3,\n  currency,\n)\n"), "val c = charge(\n  if light then standardRate(\n    weightOfParcel,\n    zone,\n  )\n  else 3,\n  currency,\n)\n")
+
+@test("fmt: a `?` and the type after it are written `x?: T`, and a method named `?:` keeps its spaces")
+fmt_question_ascription()
+    assert_eq(formatted("f(s: string) -> Option[int] = Some((g(s)? : int))\n"), "f(s: string) -> Option[int] = Some((g(s)?: int))\n")
+    assert_eq(formatted("f(s: string) -> Option[int] = Some((g(s)?: int))\n"), "f(s: string) -> Option[int] = Some((g(s)?: int))\n")
+    assert_eq(formatted("val x = a ?: b\n"), "val x = a ?: b\n")
+    assert_eq(formatted("val x = a?:b\n"), "val x = a ?: b\n")
+
+@test("fmt: brackets holding one short item are not broken, however the source wrote them")
+fmt_lone_short_item()
+    assert_eq(formatted("val y = f(\n  x\n)\n"), "val y = f(x)\n")
+    assert_eq(formatted("val y = f(\n  a + b\n)\n"), "val y = f(a + b)\n")
+    // A line with nothing else to break stays long rather than leave the item alone on a line.
+    assert_eq(formatted_at(20, "val y = columnName(col).displayWidth\n"), "val y = columnName(col).displayWidth\n")
+    // An item wider than a short one, or one holding brackets, is broken as any list is.
+    val wide = "val y = someFunction(aRatherLongArgumentNameThatIsWide)\n"
+    assert_eq(formatted_at(40, wide), "val y = someFunction(\n  aRatherLongArgumentNameThatIsWide\n)\n")
+    assert_eq(formatted_at(20, "val y = outer(inner(argument))\n"), "val y = outer(\n  inner(argument)\n)\n")
 
 @test("fmt: chains and tests inside a lambda's block break as they do anywhere")
 fmt_breaks_chains_in_a_lambda_body()
@@ -887,19 +1152,20 @@ fmt_packs_an_apply_of_numbers()
 fmt_packs_an_apply_of_literals_not_names()
     val literals = "val row = Vector('a', 1, \"two\", true, -3, 4.5, false, 0xff, +7, 1_000, -0.25, 'z', \"three\", \"four\", \"five\", \"six\", 42, 43, 44)\n"
     assert(fmt_width_of(literals) - 1 > 120)
-    assert_eq(formatted_at(120, literals), "val row = Vector(\n  'a', 1, \"two\", true, -3, 4.5, false, 0xff, +7, 1_000, -0.25, 'z', \"three\", \"four\", \"five\", \"six\", 42, 43, 44\n)\n")
+    // Where the value fits on a line of its own under the `=` it goes there first.
+    assert_eq(formatted_at(120, literals), "val row =\n  " + literals["val row = ".bytes.len..])
+    assert_eq(formatted_at(117, literals), "val row = Vector(\n  'a', 1, \"two\", true, -3, 4.5, false, 0xff, +7, 1_000, -0.25, 'z', \"three\", \"four\", \"five\", \"six\", 42, 43, 44\n)\n")
     val mixed = "val row = Vector(alpha, 1, 'a', \"two\", true, -3, beta, 4.5, gamma, 0xff, delta, epsilon, zeta, eta, theta, iota, kappa, mu)\n"
     assert_eq(fmt_width_of(mixed) - 1, 123)
     val oneEach = "val row = Vector(\n  alpha,\n  1,\n  'a',\n  \"two\",\n  true,\n  -3,\n  beta,\n  4.5,\n  gamma,\n  0xff,\n  delta,\n  epsilon,\n  zeta,\n  eta,\n  theta,\n  iota,\n  kappa,\n  mu,\n)\n"
-    assert_eq(formatted_at(120, mixed), oneEach)
+    assert_eq(formatted_at(114, mixed), oneEach)
     // The same items in a sequence literal are filled: names are simple items of a literal.
     val literal = "val row = [alpha, 1, 'a', \"two\", true, -3, beta, 4.5, gamma, 0xff, delta, epsilon, zeta, eta, theta, iota, kappa, mu, nu]\n"
     assert_eq(formatted_at(120, literal), "val row = [\n  alpha, 1, 'a', \"two\", true, -3, beta, 4.5, gamma, 0xff, delta, epsilon, zeta, eta, theta, iota, kappa, mu, nu\n]\n")
-    // A call broken only because the line before it is long fills its few literals onto one line,
-    // and keeps its few names one to a line.
+    // A call too wide only because the line before it is long goes whole on the line under the `=`.
     val head = "a".repeat(80)
-    assert_eq(formatted(s"val $head = header(\"Content-Type\", \"text/plain\")\n"), s"val $head = header(\n  \"Content-Type\", \"text/plain\"\n)\n")
-    assert_eq(formatted(s"val $head = find(body, blank, from)\n"), s"val $head = find(\n  body,\n  blank,\n  from,\n)\n")
+    assert_eq(formatted(s"val $head = header(\"Content-Type\", \"text/plain\")\n"), s"val $head =\n  header(\"Content-Type\", \"text/plain\")\n")
+    assert_eq(formatted(s"val $head = find(body, blank, from)\n"), s"val $head =\n  find(body, blank, from)\n")
     // A tuple of numbers fills the same way.
     val tuple = "val t = (1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 13000, 14000, 15000, 16000, 17000, 18000)\n"
     assert_eq(formatted_at(120, tuple), "val t = (\n  1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 13000, 14000, 15000, 16000, 17000, 18000\n)\n")
@@ -1058,7 +1324,10 @@ fmt_width_author_breaks()
     assert_eq(formatted_at(72, "val p = (alpha,\n  beta)\n"), "val p = (alpha, beta)\n")
     assert_eq(formatted_at(20, "val p = (alpha,\n  beta)\n"), "val p = (\n  alpha,\n  beta,\n)\n")
     // Parentheses of one item take no comma, which would make a one-item tuple.
-    assert_eq(formatted_at(20, "val p = f(somewhatLongArgument)\n"), "val p = f(\n  somewhatLongArgument\n)\n")
+    assert_eq(formatted_at(20, "val p = (aVeryMuchLongerArgumentNameThanThat)\n"), "val p = (\n  aVeryMuchLongerArgumentNameThanThat\n)\n")
+    // A sole argument of a call is not: it would sit alone on its line.
+    assert_eq(formatted_at(20, "val p = f(aVeryMuchLongerArgumentNameThanThat)\n"), "val p = f(aVeryMuchLongerArgumentNameThanThat)\n")
+    assert_eq(formatted_at(20, "val p = f(somewhatLongArgument)\n"), "val p = f(somewhatLongArgument)\n")
     // A comma written after the last item goes where the closing bracket follows it on the line.
     assert_eq(formatted_at(72, "val p = [alpha, beta,]\n"), "val p = [alpha, beta]\n")
     // A repeated parameter takes the comma too.
@@ -1142,7 +1411,7 @@ fmt_require_call_to_clause()
     assert_eq(formatted("f(n: int) -> int\n  require( n>0 , s\"$n is small\" )\n  ensure result > 0\n  require(n < 10)\n  n\n"), "f(n: int) -> int\n  require n > 0, s\"$n is small\"\n  ensure result > 0\n  require n < 10\n  n\n")
     // In a method, a local function and a bodiless declaration's contract.
     assert_eq(formatted("class A(k: int)\n  get(n: int) -> int\n    require(n >= k)\n    inner(m: int) -> int\n      require(m != 0)\n      m\n    inner(n)\n"), "class A(k: int)\n  get(n: int) -> int\n    require n >= k\n    inner(m: int) -> int\n      require m != 0\n      m\n    inner(n)\n")
-    assert_eq(formatted("fact(n: int) -> long\n  require(n >= 0)\nfact(0) = 1\nfact(n) = long(n) * fact(n - 1)\n"), "fact(n: int) -> long\n  require n >= 0\n\nfact(0) = 1\nfact(n) = long(n) * fact(n - 1)\n")
+    assert_eq(formatted("fact(n: int) -> long\n  require(n >= 0)\nfact(0) = 1\nfact(n) = long(n) * fact(n - 1)\n"), "fact(n: int) -> long\n  require n >= 0\nfact(0) = 1\nfact(n) = long(n) * fact(n - 1)\n")
     // A condition starting with a sign, or a part over several lines, keeps its parentheses.
     assert_eq(formatted("f(n: int) -> int\n  require(-n < 0)\n  n\n"), "f(n: int) -> int\n  require (-n < 0)\n  n\n")
     assert_eq(formatted("f(n: int) -> int\n  require(n > 0 and\n    n < 10, \"range\")\n  n\n"), "f(n: int) -> int\n  require (n > 0 and n < 10), \"range\"\n  n\n")
@@ -1293,12 +1562,23 @@ continued_lines_keep_their_lines()
     assert_eq(formatted("g(a: int) -> int\n    val t = a +\n        2\n    t\n"), "g(a: int) -> int\n  val t = a +\n      2\n  t\n")
     // Each line of the statement is laid out by itself: a list too long for its line is split, its
     // items measured from the line it opens on, and the operators beside it stay where they are.
-    val split = "main()\n  val same = (\n      a: Seq[int],\n      from: int,\n  ) -> a.length == from\n    and a.forall(\n      i -> i == from + 1\n    )\n  println(same)\n"
+    val listed = "main()\n  val same = first\n    and a.forall(\n      someName,\n      other,\n    )\n"
+    assert_eq(formatted_at(30, "main()\n  val same = first\n    and a.forall(someName, other)\n"), listed)
+    assert_eq(formatted_at(30, listed), listed)
+    // Brackets around one short item stay whole, on a continued line as on any other.
+    val split = "main()\n  val same = (\n      a: Seq[int],\n      from: int,\n  ) -> a.length == from\n    and a.forall(i -> i == from + 1)\n  println(same)\n"
     val narrow = format_text_at("t.avin", "main()\n  val same = (a: Seq[int], from: int) -> a.length == from\n    and a.forall(i -> i == from + 1)\n  println(same)\n", 30).unwrap()
     assert_eq(narrow, split)
     assert_eq(format_text_at("t.avin", narrow, 30).unwrap(), split)
     // A comment between the lines stands at the continuation's depth.
     assert_eq(formatted("g(a: bool) -> bool\n  a and\n    // why\n    true\n"), "g(a: bool) -> bool\n  a and\n    // why\n    true\n")
+
+@test("fmt: a statement too wide for its line and written over continued lines keeps those lines, its body or value never moved to a line of its own")
+wide_continued_statement_keeps_its_lines()
+    // Written on one line, each of these puts its body or value on the line under it at this width. A
+    // clause, a definition, a one-line `if`, a `val`, an assignment, a `match` arm and an expression.
+    for (src, laid) in [("f(n: int) -> int\nf(0) = someFunction(aLongArgument, another) +\n  1\nf(n) = n\n", "f(n: int) -> int\nf(0) = someFunction(\n  aLongArgument,\n  another,\n) +\n  1\nf(n) = n\n"), ("class A\n  total -> int = first.count + second.count + third.count\n    and fourth\n", "class A\n  total -> int = first.count + second.count + third.count\n    and fourth\n"), ("g(ready: bool) -> int\n  if ready then return firstValue + secondValue +\n    thirdValue\n  0\n", "g(ready: bool) -> int\n  if ready then return firstValue + secondValue +\n    thirdValue\n  0\n"), ("main()\n  val p = transform(first, 1.0, 2.0, 3.0) +\n    another\n  println(p)\n", "main()\n  val p = transform(\n    first,\n    1.0,\n    2.0,\n    3.0,\n  ) +\n    another\n  println(p)\n"), ("main()\n  p = transform(first, 1.0, 2.0, 3.0, 4.0) +\n    another\n", "main()\n  p = transform(\n    first,\n    1.0,\n    2.0,\n    3.0,\n    4.0,\n  ) +\n    another\n"), ("f(n: int) -> int\n  n match\n    1 -> someFunction(aLongArgument, another) +\n      1\n    _ -> 0\n", "f(n: int) -> int\n  n match\n    1 -> someFunction(\n      aLongArgument,\n      another,\n    ) +\n      1\n    _ -> 0\n"), ("main()\n  val x = 1 +\n    someFunction(aLongArgument, another, more)\n", "main()\n  val x = 1 +\n    someFunction(\n      aLongArgument,\n      another,\n      more,\n    )\n")]
+        assert_eq(formatted_at(40, src), laid)
 
 @test("fmt: every source file of the tests and the library that parses formats to the same program, once and for all")
 fmt_repository_sources()

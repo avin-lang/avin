@@ -355,6 +355,9 @@ and `@sysl`, stay its own and are not in shapes.
 type's module, `impl JsonEncoder for Order` whose body is the template's with `T` as `Order`, and
 whose `walk` and `build` are written for `Order`'s shape.
 
+- **`derives` ends the header, on the header's own line.** A header too long for one line breaks
+  inside its parentheses, and `derives` follows the `)`. On a line of its own, on a variant, an
+  object or a trait, `derives` is an error saying where it goes.
 - **Errors name the field.** Where a field's type misses the hook's bound, the error is at the
   `derives` entry: *`Order` cannot derive `JsonEncoder`: field `lines` has type `List[Line]`, which
   does not implement `JsonEncoder`* (here because `Line` does not). Deriving a trait the type also
@@ -732,7 +735,7 @@ derive Enumerable for T
   fields, so every build succeeds.
 
 What stays the compiler's is who may derive it: only a data type of no type parameters whose every
-variant has no fields, the single-line form included when it has none (`data Marker()`). A variant
+variant has no fields, the single-line form included when it has none (`data Marker`). A variant
 with fields, a type parameter and a class are each reported at the `derives` entry:
 *`Shape` cannot derive `Enumerable`: its variant `Circle` has fields, and an enumeration's values
 are variants without fields*; *`Tag` cannot derive `Enumerable`: it has type parameters, and an

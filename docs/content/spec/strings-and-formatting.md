@@ -10,7 +10,9 @@ are specified here. A string's methods, and the two kinds of number they take an
 offset (a place in the encoding, what a search answers and `slice`, `sliceFrom` and `sliceUntil`
 take) and a character count (what `take`, `drop`, `padStart` and `padEnd` take), are in
 [`string`](/spec/types/#string). A format's width is neither: it counts the columns of a terminal
-([below](#format-specifiers)).
+([below](#format-specifiers)), as `displayWidth` does. A character a reader sees may be several
+`char`s (`"👩🏽‍💻"` is four): `s.graphemes` gives each such extended grapheme cluster as a string and
+`s.graphemeCount` counts them ([Grapheme clusters](/spec/types/#grapheme-clusters)).
 
 | Form | Meaning |
 | --- | --- |
@@ -273,10 +275,17 @@ the trait itself declares. It does not convert to `Display` or `Debug` as a valu
 trait holds only objects whose types implement it. It renders through its own type's implementation, so a `Seq[int]` holding
 a vector prints `[1, 2, 3]`, as the vector would, and a `Vector[Seq[int]]` prints
 `[[1, 2, 3], [4]]`. A type with no `Display` (or no `Debug`) of its own renders as its name, `Cat` or
-`Box[int]`, and a function value as `<function>`, in the field the spec describes. The rule is for
+`Box[int]`, a function value as `<function>` and an iterator of the standard library's as the
+`Iterator` it is, `Iterator[int]`, in the field the spec describes. The rule is for
 values whose type is decided at run time only: a value whose static type is a class or a data type
-still needs that type's own `Display` to be interpolated, and a type parameter its bound's (`print`
-and `println` take their arguments as `Any`, so they show such a value by its name). No impl gives a trait a
+still needs that type's own `Display` to be interpolated (`print` and `println` take their arguments
+as `Any`, so they show such a value by its name). A value of a type parameter is shown as `println`
+shows it, by the type it has at run time, where no `Display` bound gives it a `display` of its own:
+`show[T](x: T) -> string = s"<$x>"` makes `show(Cat())` `<Cat>` and `show(Some(3))` `<Some(3)>`. That
+holds under no specifier, `%s` and `%?`, with a width or alignment as usual; a specifier that asks
+for a number (`%x`, `%d`, `%f`) still needs a bound that gives one, and `x.toString()` still needs a
+`Display` bound, since it is a method of the trait. A `Display` bound renders through the bound's own
+implementation. No impl gives a trait a
 `Display` of its own; its values are always shown by their own types.
 
 ```avin
@@ -352,7 +361,7 @@ writeDebugged[T: Debug](out: Writer, value: T, spec: FormatSpec)
   character of several bytes counts them all), and `isEmpty`, and `clear()` forgets everything
   written so it is as new; a text already taken is unchanged. A `StringWriter` is itself `Display`:
   it shows, interpolates and answers `toString()` as its `text`, padded to a field's width as a
-  string is. `StandardError` is the writer for standard error, which keeps no buffer.
+  string is; its `Debug` form is `StringWriter("text")`. `StandardError` is the writer for standard error, which keeps no buffer.
 - `print` and `println` are each one ordinary library function, `print(values: Any*)` and
   `println(values: Any*)`. `print` writes its arguments to standard output separated by `, ` (they
   are not a tuple), and `println` writes them and a new line: `println("total", 3, (1, 2))` writes

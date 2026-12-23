@@ -230,7 +230,8 @@ clamp.avin
 Tests are grouped by the file they are written in, in the order they are declared. A failing test
 shows why it failed, wrapped at spaces to fit 76 columns with no quoted value or backquoted span
 broken, then everything it printed, each line after `>` as it was printed; a passing test's output
-is not shown. The exit status is 1 when any test failed. A second argument keeps only the tests whose
+is not shown. The place of a failure names its file as the heading does, by its path from the
+program's root: `at seek/dates.avin:20:3` under `seek/dates.avin`. The exit status is 1 when any test failed. A second argument keeps only the tests whose
 name or file contains it. A program built for its tests need not have `main`, and `avin run` and
 `avin build` never run its tests.
 
@@ -309,7 +310,12 @@ the program's own; `avin run tool.avin -O0 -- data.json` keeps the usual rule, w
 
 `avin repl` starts a session: each declaration, import, statement or expression entered is checked,
 built and run at once. An expression's value is shown with its type and kept under the next name
-`res0`, `res1`, …; a `val` or `var` is shown by its own name, and a function by its header:
+`res0`, `res1`, …; a `val` or `var` is shown by its own name, and a function by its header. A
+value is shown by its `Debug`, and an instance of a class the session declared with no `Debug` of
+its own by its constructor's `val` and `var` fields, `hall: Light = Light(on = false)`, each field
+shown the same way, a function as `<function>`, and an instance already being shown further out as
+`…`; `println` and interpolation still need the class's `Display`. A declaration is echoed as it
+would be written, a data type's variants two columns in:
 
 ```text
 avin> 1 + 2
@@ -346,6 +352,21 @@ avin> Doubler().run(4)
 res0: int = 8
 ```
 
+A function entered with the name of the newest functions before it and other parameter types is one
+more overload of them, as it would be in a file; with the same parameter types it replaces the one it
+matches. An overloaded name is a value only where a function type is expected, as in a file:
+
+```text
+avin> show(n: int) -> string = s"int $n"
+show(n: int) -> string
+avin> show(s: string) -> string = s
+show(s: string) -> string
+avin> show(1) + " " + show("a")
+res0: string = "int 1 a"
+avin> val f: (string) -> string = show
+f: (string) -> string = <function>
+```
+
 A function or `val` that uses a `var` of the session's stays in its code, where declarations cannot
 reach it; and the session's code sees a type declared again in place of the earlier one, so a new
 declaration is refused where earlier code no longer checks against it. After each input the whole
@@ -356,9 +377,11 @@ afresh (a random number, the time) may differ from the one shown when it was ent
 does not check, traps, or ends the program is left out, and the session goes on without it; a
 diagnostic or a trap names its place in the input as it was typed.
 
-An input that opens a block (an `if`, a `for`, a function's body, a type's declaration with its
-members) goes on over the lines after it until an empty line; so does one with a bracket left open
-or ending with an operator. At a terminal the input is edited whole: Enter on an unfinished input
+An input that opens a block (an `if`, a `for`, a function's body, a value's body indented under
+`val q =`, a type's declaration with its members) goes on over the lines after it until an empty
+line, whatever the block's first line declares; so does one with a bracket left open or ending with
+an operator. An input whose words hold a mistake no later line mends, such as a number literal
+`1_000_`, is complete at once and gets its error. At a terminal the input is edited whole: Enter on an unfinished input
 begins a new line under a `|` prompt, indented for what the line above opened, and the arrow keys
 move through its lines and, past the first or the last, through the inputs entered before. Tab
 completes the name before the cursor (a local, a declaration, a member after a `.`, a module after
@@ -467,7 +490,8 @@ A file takes the width of the `avin.hocon` nearest above it, or 100 where there 
 none; `--width` overrides both. A width is a whole number above zero, and any other is refused.
 A sequence or set literal of short numbers, characters, strings, booleans or names is
 instead filled, as many items to a line as fit, so a table stays a table, and so are a call's
-arguments when they are all such literals, as in `Vector(0, 1, 2, …)`. Comments and blank lines stay where they are, at most one blank line in a row, except
+arguments when they are all such literals, as in `Vector(0, 1, 2, …)`. A line `/// text` of a
+[doc comment](/spec/declarations/#doc-comments) is written `// text`. Comments and blank lines stay where they are, at most one blank line in a row, except
 that a function's signature and its clauses stay together with no blank line among them. In a
 literate file only the program is formatted, inside its four-column margin. A file that does not
 parse is left alone and its errors are reported. The [decisions](/spec/decisions/) list the style
@@ -491,7 +515,8 @@ reader's system is, and fetch nothing from anywhere.
 
 - **The program is checked first**, as `avin check` checks it, with every feature on; one that does
   not check is refused with its diagnostics. A package, a directory of modules and one file are each
-  documented; a test module and a `private` declaration are not.
+  documented; a test module, a `private` declaration, and a test or a hook such as `@setup` written
+  beside a module's code are not.
 - **The pages go to `-o`**, or to `.avin/doc` beside the program, which a package's `.gitignore`
   already names. A directory is written only when it is new, empty, or one `avin doc` wrote before,
   whose old pages it replaces.

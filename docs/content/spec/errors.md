@@ -102,7 +102,9 @@ function yielding errors of `F`:
   `F` has none, a conformance `From[X]` with `E` an `X` serves, if exactly one is more specific
   than every other: an error of a subclass converts through its superclass's.
 - **No conformance is an error** naming the one missing, `From[E]`; several equally specific are an
-  error naming them.
+  error naming them. An impl belongs in the module of its type, so one can be written only where the
+  program declares `F`. For an `F` of the library or a built-in type, such as `string`, the ways on
+  are the union `F | E` below and converting the error first, `r.mapErr(e -> …)?`.
 - **A union of errors needs no wrapper type.** "`E` is an `F`" includes `E` being a member of a
   union `F`, or a union whose members are all members of `F`; where `F` is a union, the one member
   implementing `From[E]` converts it; where `E` is a union and `F` is not, each member converts on
@@ -119,13 +121,17 @@ so a whole program can use `?`: an `Err` reaching the end of `main` is written t
 
 `?` returns from the function it is written in; inside a lambda, from the lambda. That function's
 result type must be declared, or for a lambda known where it is written, as in
-`val f: (string) -> Option[int] = s -> Some(parse(s)? + 1)`. For a lambda, known in shape is
+`val f: (string) -> Option[int] = s -> Some(parse(s)? + 1)`, or by a type written on its body, as in
+`lines.map(s -> (Some(parse(s)? + 1): Option[int]))`. For a lambda, known in shape is
 enough: where the function expected yields an `Option`, or a `Result` whose error type is known,
 and the value's type is still to be inferred, as in a generic
 `transaction[T](f: (Tx) -> Result[T, DbError]) -> Result[T, DbError]`, `?` checks against that
 shape and the body decides the value's type, so `db.transaction(tx -> Ok(tx.execute(sql)? + 1))`
 takes `T = int`. `return` in such a lambda checks against the same shape. A `Result` whose error
-type is itself still unknown, and a result of any other shape, are not enough. A delayed argument
+type is itself still unknown, and a result of any other shape, are not enough. So
+`prices.map(p -> p.toIntResult?)` is an error, since `map` takes a function of any result: to stop
+at the first failure, `prices.traverse(p -> p.toIntResult)` maps with a function yielding the
+`Result` itself and gives one `Result` of all the values. A delayed argument
 and a class body cannot be left by `?`, as they cannot by `return`.
 
 ## A Result is not dropped
@@ -144,6 +150,11 @@ not, with nobody to read it. A value is thrown away where it is:
 save(text: string)
   fs.writeText("out.txt", text) // error: a `Result` is discarded here
 ```
+
+**A `Thread` whose body answers a `Result` or a `Future` is held to the same rule**, since the answer
+goes with it: `spawn(() -> fs.writeText("out.txt", text))` as a statement is an error. Join the thread
+and handle what it answers, or write `_ = spawn(…)`. A thread that answers anything else is started
+and left freely, one answering an `Option` among them, as an `Option` itself is dropped freely.
 
 A failure is handled with `?`, a `match`, or one of `Result`'s methods (`getOrElse`, `isOk`, …).
 **`_ = e` drops a value on purpose**: it evaluates `e` and keeps nothing, which says to a reader that
@@ -252,7 +263,7 @@ An `Option` also has `toRight[L](left: -> L) -> Either[L, T]` and `toLeft[R](rig
 Either[T, R]`, which put its value on one side of an [`Either`](#either) and the argument, evaluated
 only for `None`, on the other. It also has `okOr[E](error: E) -> Result[T, E]` and
 `okOrElse[E](f: () -> E) -> Result[T, E]`, giving `Ok` of the value or `Err` of the error, which
-`okOrElse` calls only for `None` (`Result`'s `ok` and `err` go the other way). It also has `iterator()` (one element or none) and `knownSize` (1 or 0), and a second `flatMap` taking a function that answers a collection, which answers a `Vector` (empty for `None`); every collection's `flatMap` takes a function answering an option, so `xs.flatMap(_.toIntOption())` keeps the numbers and a `for` comprehension draws from options and collections alike ([collections](/spec/collections/#operations-without-higher-kinded-types)). An
+`okOrElse` calls only for `None` (`Result`'s `ok` and `err` go the other way). It also has `iterator()` (one element or none) and `knownSize` (1 or 0), and a second `flatMap` taking a function that answers a collection, which answers a `Vector` (empty for `None`); every collection's `flatMap` takes a function answering an option, so `xs.flatMap(_.toIntOption)` keeps the numbers and a `for` comprehension draws from options and collections alike ([collections](/spec/collections/#operations-without-higher-kinded-types)). An
 `Option[(A, B)]` has `unzip` giving the two options, an `Option[Option[T]]` also has `flatten`, and an `Option` has `nonEmpty` beside `isDefined` and
 `isEmpty`. There is no `orNull`, since Avin has no null.
 
@@ -273,7 +284,11 @@ A default or an alternative is passed by name, so it is evaluated only when it i
 that takes in a value which may be wider than the one held takes it as a type with `T` (or `E`) as
 its [lower bound](/spec/generics/#lower-bounds), and the result widens to it: on an `Option[Cat]`,
 `getOrElse(dog)` is an `Animal`, `orElse(Some(dog))` an `Option[Animal]`, and `contains(animal)`
-compares the cat with an `Animal`. On an `Option[int]` the bound admits only `int`.
+compares the cat with an `Animal`. On an `Option[int]` the bound admits only `int`. A type that
+shares nothing with the one held is an error rather than an `Any`: `r.flatMap(f)` on a
+`Result[int, NumberError]`, with an `f` whose errors are strings, is refused. To keep either error,
+declare the union, `val q: Result[int, string | NumberError] = r.flatMap(f)`, or make the two agree
+first with `mapErr`.
 
 `None` with nothing to settle its type is an `Option[Nothing]`, and `Ok(1)` a `Result[int,
 Nothing]` (see [inference](/spec/generics/#inference)). No value has type `Nothing`, so either is an

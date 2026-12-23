@@ -1,0 +1,178 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// What the errors about givens say beyond the rule broken: a second given of one type is one error
+// and not another at each call after it, a call that finds no given names those in scope whose types
+// are near the one it needs, and a function whose modes are not those expected is shown the lambda
+// that makes it one that is.
+
+/** The diagnostics of `text`, or "" when it compiles, each wrapped headline joined onto one line. */
+private diagnostics_of(text: string) -> string = lower_source(repository_toolchain(), source_of("test.avin", text)) match
+    Ok(_) -> ""
+    Err(d) -> unwrapped(d)
+
+/** How many errors `rendered` holds. */
+private error_count(rendered: string) -> usize
+    var n = 0usize
+    for line in rendered.split("\n")
+        if line.starts_with("error: ") then n += 1
+    n
+
+private const Logs: string = "trait Log\n  tag() -> string\n\ndata Tagged(name: string)\n\nimpl Log for Tagged\n  tag() -> string = name\n\ndata Plain(name: string)\n\nimpl Log for Plain\n  tag() -> string = name\n\nnote(using log: Log) -> string = log.tag()\n\nneedT(using t: Tagged) -> string = t.name\n\n"
+
+private with_logs(rest: string) -> string = diagnostics_of(Logs + rest)
+
+@test("a second given of a type in a block is the only error of the calls after it")
+second_in_block_only_error()
+    val d = with_logs("main()\n  given a = Tagged(\"a\")\n  given b = Tagged(\"b\")\n  println(note())\n  println(needT())\n")
+    assert(d.contains("`b` is a second given of type `Tagged` in this block, beside `a` (line 19)"), d)
+    assert(error_count(d) == 1, d)
+
+@test("a third given of a type is reported as the second is, and the calls after them are not")
+third_in_block()
+    val d = with_logs("main()\n  given a = Tagged(\"a\")\n  given b = Tagged(\"b\")\n  given c = Tagged(\"c\")\n  println(note())\n")
+    assert(d.contains("`b` is a second given of type `Tagged`"), d)
+    assert(d.contains("`c` is a second given of type `Tagged`"), d)
+    assert(error_count(d) == 2, d)
+
+@test("a call of a function value and a nested call after a second given are not reported")
+second_in_block_function_values()
+    val d = with_logs("run(body: (using Log) -> string) -> string\n  given a = Tagged(\"a\")\n  given b = Tagged(\"b\")\n  if true then println(note())\n  val later = () -> note()\n  body() + later()\n\nmain() = println(run(note()))\n")
+    assert(d.contains("`b` is a second given of type `Tagged`"), d)
+    assert(error_count(d) == 1, d)
+
+@test("a second given at a module's top level is the only error of the calls it would fill")
+second_in_module_only_error()
+    val d = with_logs("given a = Tagged(\"a\")\ngiven b = Tagged(\"b\")\n\nmain()\n  println(note())\n  println(needT())\n")
+    assert(d.contains("`b` is a second given of type `Tagged` at this module's top level, beside `a`"), d)
+    assert(error_count(d) == 1, d)
+
+@test("a second given in an object's body is the only error of the calls it would fill")
+second_in_object_only_error()
+    val d = with_logs("object Holder\n  given a = Tagged(\"a\")\n  given b = Tagged(\"b\")\n  read() -> string = note() + needT()\n\nmain() = println(Holder.read())\n")
+    assert(d.contains("`b` is a second given of type `Tagged` in `Holder`, beside `a`"), d)
+    assert(error_count(d) == 1, d)
+
+@test("givens of two types that both fit are still an error beside a second of one of them")
+two_types_still_ambiguous()
+    val d = with_logs("main()\n  given a = Tagged(\"a\")\n  given b = Tagged(\"b\")\n  given p = Plain(\"p\")\n  println(note())\n")
+    assert(d.contains("`b` is a second given of type `Tagged`"), d)
+    assert(d.contains("two givens fit `log: Log` of `note` here: `a` (a `Tagged`, line 19) and `p` (a `Plain`, line 21); pass `log = …`"), d)
+    assert(error_count(d) == 2, d)
+
+@test("two contextual parameters of one type, which nothing else reports, are still two that fit")
+two_parameters_still_ambiguous()
+    val d = with_logs("both(using a: Tagged, b: Tagged) -> string = note()\n\nmain()\n  given t = Tagged(\"t\")\n  println(both())\n")
+    assert(d.contains("two givens fit `log: Log` of `note` here: `a` (a `Tagged`, line 18) and `b` (a `Tagged`, line 18)"), d)
+    assert(error_count(d) == 1, d)
+
+private const NoTagged: string = "`needT` needs a `Tagged` for `t`, and no given of that type is in scope: declare one (`given t = …`), take one as `using`, import one, or pass `t = …`"
+
+@test("a call that finds no given names one in scope of a supertype of the type it needs")
+supertype_in_scope()
+    val d = with_logs("main()\n  given log: Log = Tagged(\"main\")\n  println(needT())\n")
+    assert(d.contains(NoTagged + "; `log` (a `Log`) is in scope, but a `Log` is not a `Tagged`\n"), d)
+    assert(error_count(d) == 1, d)
+
+@test("a call that finds no given names one in scope that shares a trait of the program's")
+shared_trait_in_scope()
+    val d = with_logs("main()\n  given p = Plain(\"p\")\n  println(needT())\n")
+    assert(d.contains(NoTagged + "; `p` (a `Plain`) is in scope, but a `Plain` is not a `Tagged`\n"), d)
+
+@test("a call that finds no given names one in scope that shares a superclass")
+shared_superclass_in_scope()
+    val d = diagnostics_of("abstract class Sink\nclass FileSink: Sink\nclass NetSink: Sink\n\nsend(using sink: NetSink) = println(\"sent\")\n\nmain()\n  given file = FileSink()\n  send()\n")
+    assert(d.contains("or pass `sink = …`; `file` (a `FileSink`) is in scope, but a `FileSink` is not a `NetSink`\n"), d)
+
+@test("nothing is added where no given in scope is near, one sharing only a trait of the library's among them")
+nothing_near()
+    val d = with_logs("data Other(n: int) derives Eq, Display\n\nclass Handle: Sendable\n\nmain()\n  given o = Other(1)\n  given h = Handle()\n  println(needT())\n")
+    assert(d.contains(NoTagged + "\n"), d)
+    val none = with_logs("main() = println(needT())\n")
+    assert(none.contains(NoTagged + "\n"), none)
+
+@test("a near given that is out of scope is not named")
+near_out_of_scope()
+    val d = with_logs("main()\n  if true\n    given p = Plain(\"p\")\n    println(note())\n  println(needT())\n  given q = Plain(\"q\")\n  println(note())\n")
+    assert(d.contains(NoTagged + "\n"), d)
+
+@test("near givens are named from the nearest scope outward, each type once")
+near_of_every_level()
+    val d = with_logs("given outer: Log = Plain(\"m\")\n\nuse(using p: Plain) -> string\n  given log: Log = p\n  needT()\n\nmain() = println(use(p = Plain(\"p\")))\n")
+    assert(d.contains(NoTagged + "; `log` (a `Log`) is in scope, but a `Log` is not a `Tagged`; `p` (a `Plain`) is in scope, but a `Plain` is not a `Tagged`\n"), d)
+
+@test("at most three near givens are named")
+near_at_most_three()
+    val d = diagnostics_of("trait T\nclass A: T\nclass B: T\nclass C: T\nclass D: T\nclass E: T\n\nneed(using e: E) = println(\"e\")\n\nmain()\n  given a = A()\n  given b = B()\n  given c = C()\n  given d = D()\n  need()\n")
+    assert(d.contains("; `d` (a `D`) is in scope"), d)
+    assert(d.contains("; `b` (a `B`) is in scope"), d)
+    assert(!d.contains("`a` (an `A`) is in scope"), d)
+
+@test("a near given of an object's body, a constructor's section and a lambda's parameter are named")
+near_of_other_scopes()
+    val object_given = with_logs("object Holder\n  given p = Plain(\"p\")\n  read() -> string = needT()\n\nmain() = println(Holder.read())\n")
+    assert(object_given.contains(NoTagged + "; `p` (a `Plain`) is in scope"), object_given)
+    val field = with_logs("class Service(using log: Log)\n  read() -> string = needT()\n\nmain()\n  given p = Plain(\"p\")\n  println(Service().read())\n")
+    assert(field.contains(NoTagged + "; `log` (a `Log`) is in scope"), field)
+    val lambda = with_logs("run(body: (using Log) -> string) -> string = body(using Plain(\"p\"))\n\nmain() = println(run(using log -> needT()))\n")
+    assert(lambda.contains(NoTagged + "; `log` (a `Log`) is in scope"), lambda)
+
+@test("a call of a function value that finds no given names a near one too")
+near_for_function_value()
+    val d = with_logs("run(body: (using Tagged) -> string) -> string\n  given log: Log = Plain(\"p\")\n  body()\n\nmain() = println(run(needT()))\n")
+    assert(d.contains("or pass one after `using`, as in `(using …)`; `log` (a `Log`) is in scope, but a `Log` is not a `Tagged`\n"), d)
+
+@test("a function of a positional parameter where a contextual one is expected is shown the lambda to pass")
+positional_for_contextual()
+    val d = with_logs("run(body: (using Log) -> unit)\n  given log: Log = Plain(\"p\")\n  body()\n\nmain()\n  val f: (Log) -> unit = log -> println(log.tag())\n  run(f)\n")
+    assert(d.contains("found `(Log) -> unit`; pass `using log -> f(log)`\n"), d)
+    assert(error_count(d) == 1, d)
+
+@test("a declared function named where a contextual function type is expected is shown the lambda too")
+declared_for_contextual()
+    val d = with_logs("record(log: Log) = println(log.tag())\n\nmain()\n  val f: (using Log) -> unit = record\n  println(\"x\")\n")
+    assert(d.contains("expected `(using Log) -> unit`, found `(Log) -> unit`; pass `using log -> f(log)`\n"), d)
+
+@test("a contextual function where a positional one is expected is shown the lambda to pass")
+contextual_for_positional()
+    val d = with_logs("run(body: (Log) -> unit) = body(Plain(\"p\"))\n\nmain()\n  val f: (using Log) -> unit = println(note())\n  run(f)\n")
+    assert(d.contains("found `(using Log) -> unit`; pass `log -> f(using log)`\n"), d)
+
+@test("a function of several parameters is shown a lambda of them all, each named apart")
+several_parameters()
+    val d = with_logs("main()\n  val f: (int, int, Log) -> unit = (a, b, log) -> println(a + b)\n  val g: (int, int, using Log) -> unit = f\n  val h: (int, int, Log) -> unit = g\n  println(\"x\")\n")
+    assert(d.contains("found `(int, int, Log) -> unit`; pass `(x, x2, using log) -> f(x, x2, log)`\n"), d)
+    assert(d.contains("found `(int, int, using Log) -> unit`; pass `(x, x2, log) -> f(x, x2, using log)`\n"), d)
+
+@test("a function whose result is still to be inferred is shown the lambda")
+generic_result()
+    val d = with_logs("run[R](body: (using Log) -> R) -> R\n  given log: Log = Plain(\"p\")\n  body()\n\nmain()\n  val f: (Log) -> string = log -> log.tag()\n  println(run(f))\n")
+    assert(d.contains("; pass `using log -> f(log)`\n"), d)
+
+@test("a type named in capitals, and one whose name is a keyword in small letters, name the parameter")
+parameter_names()
+    val d = diagnostics_of("data DB(n: int)\ndata Val(n: int)\n\nmain()\n  val f: (DB) -> unit = d -> println(d.n)\n  val g: (using DB) -> unit = f\n  val h: (Val) -> unit = v -> println(v.n)\n  val i: (using Val) -> unit = h\n  println(\"x\")\n")
+    assert(d.contains("; pass `using db -> f(db)`\n"), d)
+    assert(d.contains("; pass `using val1 -> f(val1)`\n"), d)
+
+@test("functions that differ in more than their modes are shown no lambda")
+no_lambda_for_other_differences()
+    val types = with_logs("main()\n  val f: (Tagged) -> unit = t -> println(t.name)\n  val g: (using Plain) -> unit = f\n  println(\"x\")\n")
+    assert(types.contains("found `(Tagged) -> unit`\n"), types)
+    val result = with_logs("main()\n  val f: (Log) -> int = log -> 1\n  val g: (using Log) -> string = f\n  println(\"x\")\n")
+    assert(result.contains("found `(Log) -> int`\n"), result)
+    val count = with_logs("main()\n  val f: (Log, int) -> unit = (log, n) -> println(n)\n  val g: (using Log) -> unit = f\n  println(\"x\")\n")
+    assert(count.contains("found `(Log, int) -> unit`\n"), count)
+
+@test("a function of a supertype is shown the lambda, which passes it a value of the subtype")
+wider_parameter()
+    val d = with_logs("main()\n  val f: (Log) -> unit = log -> println(log.tag())\n  val g: (using Tagged) -> unit = f\n  println(\"x\")\n")
+    assert(d.contains("found `(Log) -> unit`; pass `using tagged -> f(tagged)`\n"), d)
+
+@test("a plain function where a sendable contextual one is expected is shown no lambda, which could not capture it")
+sendable_shown_no_lambda()
+    val d = with_logs("keep(f: (Tagged) -> unit)\n  val g: @sendable (using Tagged) -> unit = f\n  println(\"x\")\n\nmain() = keep(t -> println(t.name))\n")
+    assert(d.contains("expected `@sendable (using Tagged) -> unit`, found `(Tagged) -> unit`"), d)
+    assert(!d.contains("pass `using"), d)

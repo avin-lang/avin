@@ -23,8 +23,10 @@ Avin has Sysl's operator set and precedence. Operators are trait methods (`+` is
 
 Each method takes and yields the implementing type: `add(other: Self) -> Self`. `Ord` requires `Eq`;
 a type implements its `compare(other: Self) -> int`, negative, zero or positive, and inherits the
-four comparisons from it, implementing any of them as well where it can answer more directly. The
-built-in types implement the traits their operators have, so `int` is an `Add` and an `Ord`, and
+four comparisons from it, implementing any of them as well where it can answer more directly. It
+also inherits `max(other)` and `min(other)`, which answer the value itself where the two are equal,
+and `clamp(low, high)`, which traps where `high` orders before `low`: `"pear" max "apple"` is
+`"pear"`, `score.clamp(0, 100)` keeps a score in range. The built-in types implement the traits their operators have, so `int` is an `Add` and an `Ord`, and
 `string` is an `Add` (joining) and an `Ord`. Both operands of an operator reached through its trait
 are of one type, with one conversion: an integer beside a value of a type that implements
 `FromInteger`, such as `BigInt`, is converted to that type, on either side, so `big * i`, `1 + big`
@@ -75,7 +77,9 @@ impl Add for Point
 An operator is the longest run of the characters `+ - * / % < > = ! & | ^ ~ : ? #`, so a prefix
 operator written directly after another operator needs a space: `a = -1`, `x * -y`. A run stops
 before `//`, which begins a comment. The range operators `..` and `..<` are spelled with dots, which
-are not operator characters.
+are not operator characters. `?:` written against the operand before it and followed by a space is a
+`?` and the `:` of a type, `(x?: int)`; a method named `?:` is called with a space on both sides,
+`a ?: b`, or on neither.
 
 The logical and remainder operators are words, and keywords: `and`, `or`, `not`, `rem`, `mod` and
 `div` name no function, parameter or local. `rem` is the remainder of the quotient cut toward zero,
@@ -166,7 +170,8 @@ last parameter can: `w surround "!"` gives `surround(marks: string*)` one mark. 
 function is not called infix, and neither is a
 function `m(a, b)` declared outside the type: `a m b` never means `m(a, b)`. A method of two
 parameters is not called infix even with a tuple after its name: `a put (1, 2)` against
-`put(i: int, j: int)` is an error that says to write `a.put(1, 2)`.
+`put(i: int, j: int)` is an error that says to write `a.put(1, 2)`. A static member of one argument is
+called the same way on its type: `Percent contains n` is `Percent.contains(n)`.
 
 A word that keeps its meaning after an operand, such as `then`, `do`, `else`, `if`, `is` or
 `match`, is never read as a method's name, so `if a max b then c` and `n is int` read as before.
@@ -897,9 +902,16 @@ block and starts a line again, up to a last line that closes the brackets, which
 - named patterns (`whole @ Some(x)`);
 - `_`.
 
-Ranges and comparison patterns match integers, bytes and chars; `n + k` matches integers. Every
+Ranges match integers, bytes and chars; comparison patterns match those and reals; `n + k` matches
+integers. Every
 pattern form may appear wherever a pattern does, nested inside a constructor (`Some(n > 0)`) or in a
 function's [clauses](/spec/declarations/#clauses).
+
+An arm's guard is written `if` (`n if n > 0 ->`), while a [clause](/spec/declarations/#clauses)
+writes its guard with `|` (`f(n) | n > 0 = …`). A clause reads as a definition by cases: its guard
+sits between the head and `=`, and several stack on indented `|` lines under one head. An arm is
+part of an expression, and there a `|` after a pattern already means another alternative
+(`1 | 2 ->`), so its guard takes the word.
 
 A guard (`n if n > 0 ->`) is evaluated at most once per arm. Literals, ranges, comparison patterns
 and `n + k` count toward exhaustiveness by the values they leave out, so arms that together reach
@@ -912,7 +924,28 @@ bucket(n: int) -> string = n match
   n >= 10 -> "large"
 ```
 
-Guards do not count, since a guard may fail.
+Guards do not count, since a guard may fail. Nor do comparison patterns on a real: a NaN fails
+every comparison, so bounds that reach every number (`x < 0.0`, `x >= 0.0`) still need `_` or a
+name to cover it, and a NaN falls to that arm. `-0.0` equals `0.0`, and the infinities lie past every
+finite bound:
+
+```avin run
+sign(x: real) -> string = x match
+  x < 0.0 -> "negative"
+  x >= 0.0 -> "non-negative"
+  _ -> "NaN"
+
+main()
+  println(sign(-0.0))
+  println(sign(real.NegativeInfinity))
+  println(sign(real.NaN))
+```
+
+```text output
+non-negative
+negative
+NaN
+```
 
 An arm on a [refined variant](/spec/refined-variants/#refinement-in-a-match) learns the type
 equalities its result gives, and coverage counts only the variants possible at the type matched.
@@ -971,7 +1004,9 @@ The name tests and binds nothing, so the value is bound beside its type as `n: i
 `n @ int`, and `_: int | string` and `_: Dog | Bird` are two such alternatives. A generic type's
 name alone is an error, since a type pattern compares the type arguments: `x is Box` asks for
 `_: Box[int]` or whichever arguments are meant, and `_: Vector[int]` and `v: Vector[int]` stay as
-they are.
+they are. The name with its arguments and no `_` before it, `x is Box[int]`, is an error too, one
+asking for `_: Box[int]`: a type pattern with type arguments has one spelling. A variant's name with
+type arguments, `Some[int]`, is told to leave them out, since the value matched decides them.
 
 Because a type's name in a pattern always tests the type, it never names a value. A local, a
 parameter or a lambda's parameter named after a type in scope (`val Cell = 3`, `f(Dog: int)`) is an

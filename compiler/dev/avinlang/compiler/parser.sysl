@@ -58,6 +58,9 @@ struct Parser
      * that condition's continuation lines ends the condition and leaves the lines open, so the
      * clause's message follows it on the same line. */
     clause_condition: Option[usize]
+    /** Where each declaration read so far begins, its modifiers included: what a comment directly
+     * above documents. */
+    documented: Buf[usize] = buf()
 
     spelling(self, t: Spanned[Token]) -> string = from_utf8_unchecked(self.src.text(t.span))
 
@@ -144,6 +147,9 @@ struct Parser
         // follows the block's last line with no layout token of its own.
         elif self.open_lines == 0 || !after_dedent(self) then return None
         if starts_continuation(self, skipped) then Some(skipped) else None
+
+    /** Whether the token `offset` places ahead, the first of its line, continues the line above. */
+    continuation_at(self, offset: usize) -> bool = starts_continuation(self, offset)
 end Parser
 
 impl TokenStream for Parser
@@ -264,7 +270,7 @@ private operand_ended(p: *Parser) -> bool
         Word ->
             val w = p.spelling(last)
             !is_keyword(w) || w == "self" || w == "true" || w == "false"
-        Number | RealNumber | Quoted | Interpolated | CharQuoted | Unclosed | Postfix -> true
+        Number | RealNumber | BadNumber | Quoted | Interpolated | CharQuoted | Unclosed | Postfix -> true
         Dedent -> p.open_lines > 0
         _ ->
             val w = p.spelling(last)
@@ -306,7 +312,7 @@ private operand_follows(p: Parser, t: Spanned[Token], offset: usize) -> bool
         Word ->
             val w = p.spelling(next)
             !is_keyword(w) || w == "self" || w == "true" || w == "false"
-        Number | RealNumber | Quoted | Interpolated | CharQuoted | Unclosed -> true
+        Number | RealNumber | BadNumber | Quoted | Interpolated | CharQuoted | Unclosed -> true
         _ ->
             val w = p.spelling(next)
             w == "(" || w == "[" || w == "{"
@@ -590,15 +596,17 @@ private prefix(t: Spanned[Token], p: *Parser) -> &Expr
                 Ok(v) -> Expr(t.span, StringLit(v))
                 Err(_) -> Expr(t.span, Invalid)
         Interpolated -> interpolation(p, t)
-        Unclosed -> Expr(t.span, Invalid)
+        Unclosed | BadNumber -> Expr(t.span, Invalid)
         MatchKeyword -> match_function(p, t.span)
         Word -> word_prefix(t, text, p)
         SymbolOp ->
             // Only a name starting with a prefix operator can be two prefixes written together.
             val first = text.bytes[0]
             val joined = first == u8('-') || first == u8('+') || first == u8('~')
-            val tail = if text == "!" then "; a boolean is negated with `not`, as in `not done`" elif joined then ", and a prefix operator written right before another needs a space between them" else ""
-            p.report.add(error(t.span, s"`$text` is a method's name, called between its two operands; a symbol method has no prefix form$tail"))
+            val tail = if joined then ", and a prefix operator written right before another needs a space between them" else ""
+            // A prefix `!` is a negation the language writes as a word.
+            val message = if text == "!" then "avin writes `not`; `!` is not an operator" else s"`$text` is a method's name, called between its two operands; a symbol method has no prefix form$tail"
+            p.report.add(error(t.span, message))
             val operand = expression(p, PrefixBinding)
             Expr(t.span.to(operand.span), Invalid)
         _ ->
@@ -945,7 +953,7 @@ private symbol_call(left: &Expr, t: Spanned[Token], name: string, p: *Parser) ->
     val operand = if p.at_kind(Indent) then parse_body(p, false) else expression(p, if right then level - 1 else level)
     // The pipe's right operand is the function it calls, so a `_` in it makes that function:
     // `x |> _ * 2` is `x |> (a -> a * 2)`.
-    val arg = if name == "|>" then placeholder_scope(p, operand) elif groups_right(name) then operand else grouped_operand(p, operand)
+    val arg = if name == "|>" then placeholder_scope(operand) elif groups_right(name) then operand else grouped_operand(p, operand)
     if !right then return Expr(left.span.to(arg.span), InfixCall(left, name, t.span, arg))
     mixed_grouping(p, arg, right, level, t.span)
     if !groups_right(name) then return Expr(left.span.to(arg.span), InfixCall(left, name, t.span, arg))
@@ -1063,8 +1071,50 @@ private skip_change(p: *Parser)
         if word == ")" || word == "]" || word == "}" then depth -= 1
         p.toks.advance()
 
+// Steps over what brackets whose `[` was taken hold, through the `]` that closes them, and answers
+// the span of what they hold. An unclosed bracket stops at the closer of an outer one.
+private skip_bracketed(p: *Parser) -> Span
+    val start = p.toks.here()
+    var inner = start
+    var depth = 0
+    loop
+        if p.toks.at_end() then return inner
+        val word = p.ahead(0)
+        if word == ")" || word == "]" || word == "}"
+            if depth == 0
+                if word == "]" then p.toks.advance()
+                return inner
+            depth -= 1
+        if word == "(" || word == "[" || word == "{" then depth += 1
+        inner = start.to(p.toks.here())
+        p.toks.advance()
+
+// Reports brackets after a value `left` whose contents `inner` are no type, as `why` says: they were
+// most likely meant to index.
+private index_refused(left: &Expr, p: *Parser, at: Span, why: string, inner: Span) -> &Expr
+    val shown = left.kind match
+        Name(n) -> n
+        _ -> "xs"
+    p.report.add(error(at, s"brackets after a value hold type arguments, and $why; a sequence is indexed by calling it, as in `$shown(${from_utf8_unchecked(p.src.text(inner))})`"))
+    Expr(left.span.to(p.ended()), Invalid)
+
+// Whether an operator or a call stands where a type argument has ended.
+private value_goes_on(p: *Parser) -> bool
+    val t = p.toks.peek_at(0) match
+        Some(t) -> t
+        None -> return false
+    val word = p.spelling(t)
+    word == "(" || word == "rem" || word == "mod" || word == ".." || word == "..<" || is_operator_spelling(word) && word != "->" && word != "=>" && word != "="
+
 private type_application(left: &Expr, p: *Parser) -> &Expr
     var args: Buf[&TypeExpr] = buf()
+    val opened = p.toks.mark()
+    if !p.at("]") && !p.at("(") && !p.at("[") && !p.at("_") && !p.at("@") && !p.at_kind(Word)
+        // Brackets after a value hold type arguments; what stands here begins no type, so the
+        // brackets were most likely meant to index, which a sequence does by being called.
+        val at = p.toks.here()
+        val inner = skip_bracketed(p)
+        return index_refused(left, p, at, "a type cannot begin here", inner)
     if p.at("]") then p.report.add(error(p.toks.here(), "expected at least one type argument"))
     else
         loop
@@ -1075,6 +1125,12 @@ private type_application(left: &Expr, p: *Parser) -> &Expr
                 args.push(TypeExpr(hole, Hole))
             else args.push(parse_type(p))
             if !p.accept(",") || p.at("]") then break
+        // An operator or a call after what was read as a type, `xs[i + 1]`, makes it an expression.
+        if args.len() == 1 && value_goes_on(p)
+            val at = p.toks.here()
+            p.toks.reset(opened)
+            val inner = skip_bracketed(p)
+            return index_refused(left, p, at, s"`${from_utf8_unchecked(p.src.text(inner))}` is no type", inner)
     // Without its `]` the application ends at its last argument, so the token the bracket was
     // expected at stays outside it, as the next expression's part.
     val end = if p.at("]") then p.toks.here() else if args.len() > 0 then args[args.len() - 1].span else left.span
@@ -1117,7 +1173,7 @@ private call(left: &Expr, p: *Parser) -> &Expr
                 name = Some(p.spelling(p.toks.advance().unwrap()))
                 p.toks.advance()
             val reported = p.report.len()
-            val value = placeholder_scope(p, ascribed(p, expression(p, 0)))
+            val value = placeholder_scope(ascribed(p, expression(p, 0)))
             args.push(Argument(start.to(value.span), name, value, false))
             settle(p)
             if !p.at(",") && !p.at(")") && !p.toks.at_end()
@@ -1231,34 +1287,24 @@ private callee_name(callee: &Expr) -> string = callee.kind match
  * found through operators, member access, tuple parts, `is`, `with`'s base and a call's callee, and
  * through a call's argument that is `_` alone, which is left for the expression around that call:
  * `f(_, 2) + 1` is `x -> f(x, 2) + 1`. Every other argument and every lambda, block, `if` and
- * `match` keeps its own `_`. A value that is `_` alone is no lambda of its own. Where the lambda
- * would only call a named function with its parameters in order, `f(_)`, it is that function, which
- * is passed as `f`.
+ * `match` keeps its own `_`. A value that is `_` alone is no lambda of its own.
  *
  * A value whose result is another expression's passes the place on: each branch of an `if`, each
  * arm of a `match` and the last line of a block yielding its value is a place of its own, so
  * `if up then _ + 1 else _ - 1` is two lambdas, and the condition, subject, guards and earlier lines
  * keep their own `_`. */
-placeholder_scope(p: *Parser, value: &Expr) -> &Expr
-    var problems: Buf[Spanned[string]] = buf()
-    val scoped = scope_placeholders(value, &problems)
-    for d in problems
-        p.report.add(error(d.span, d.value))
-    scoped
-
-/** `placeholder_scope`'s lambda of `value`, with what it finds wrong added to `problems`. */
-scope_placeholders(value: &Expr, problems: *Buf[Spanned[string]]) -> &Expr
+placeholder_scope(value: &Expr) -> &Expr
     value.kind match
         If(condition, yes, no) ->
-            val then_part = scope_placeholders(yes, problems)
+            val then_part = placeholder_scope(yes)
             val else_part: Option[&Expr] = no match
-                Some(e) -> Some(scope_placeholders(e, problems))
+                Some(e) -> Some(placeholder_scope(e))
                 None -> None
             return Expr(value.span, If(condition, then_part, else_part))
         Match(subject, arms) ->
             var scoped: Buf[Arm] = buf()
             for a in arms
-                scoped.push(Arm(a.pattern, a.guard, scope_placeholders(a.body, problems)))
+                scoped.push(Arm(a.pattern, a.guard, placeholder_scope(a.body)))
             return Expr(value.span, Match(subject, scoped))
         Block(items, false) ->
             if items.len() == 0 then return value
@@ -1266,25 +1312,14 @@ scope_placeholders(value: &Expr, problems: *Buf[Spanned[string]]) -> &Expr
             var lines: Buf[&Expr] = buf()
             for i in 0..<last
                 lines.push(items[i])
-            lines.push(scope_placeholders(items[last], problems))
+            lines.push(placeholder_scope(items[last]))
             return Expr(value.span, Block(lines, false))
         _ -> ()
     if value.kind is Name("_") then return value
     var params: Buf[LambdaParam] = buf()
     val body = with_placeholders(value, &params)
     if params.len() == 0 then return value
-    placeholder_lambda_of(value.span, params, body, problems)
-
-/** The placeholder lambda of `params` and `body`, written at `at`; or, where it would only call a
- * named function with its parameters in order, an error saying to pass that function. */
-placeholder_lambda_of(at: Span, params: Buf[LambdaParam], body: &Expr, problems: *Buf[Spanned[string]]) -> &Expr
-    if forwarding_name(body, params.len()) is Some(name)
-        var blanks = "_"
-        for _ in 1..<params.len()
-            blanks = blanks + ", _"
-        problems.push(Spanned(s"`$name($blanks)` is the function `$name` itself; pass it as `$name`", at))
-        return Expr(at, Invalid)
-    Expr(at, Lambda(params, body))
+    Expr(value.span, Lambda(params, body))
 
 /** Whether `value` is a partial application: a call with an argument that is `_` alone,
  * `add(5, _)` or `s.substring(1, _)`. */
@@ -1296,9 +1331,10 @@ partial_application(value: &Expr) -> bool
             false
         _ -> false
 
-// The name of the function a placeholder lambda's body only calls, with all of its `count`
-// parameters as the arguments in order and nothing else: a lowercase name, as functions are named.
-private forwarding_name(body: &Expr, count: usize) -> Option[string]
+/** The name a placeholder lambda's body only calls, with all of its `count` parameters as the
+ * arguments in order and nothing else, `f(_)`: a lowercase name, as functions are named. Where the
+ * name alone is a function, the lambda is that function. */
+forwarding_name(body: &Expr, count: usize) -> Option[string]
     val (callee, args) = body.kind match
         Call(f, a) -> (f, a)
         _ -> return None
@@ -1469,7 +1505,7 @@ private infix_line_ahead(p: *Parser) -> bool
         None -> return false
     val single = operand.value match
         Word -> !is_keyword(p.spelling(operand))
-        Number | RealNumber | Quoted | Interpolated | CharQuoted | Unclosed -> true
+        Number | RealNumber | BadNumber | Quoted | Interpolated | CharQuoted | Unclosed -> true
         _ -> false
     if !single then return false
     p.toks.peek_at(3) match

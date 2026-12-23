@@ -23,7 +23,14 @@ data Result[+T, +E]
 `[T: Bound]` requires `T` to conform to `Bound`, which may be a trait or a class; `[T: A & B]` requires
 both, and `[T: A & B & C]` all three. A bound declared on a type applies everywhere that type's parameters appear. An unbounded `T`
 may be stored, passed and returned; using an operator, a method or a field on it needs the bound that
-provides it. Errors are reported at the generic definition, not at an instantiation.
+provides it, except for what every type has: `==` and `!=`, `equals` and `hash()` (so it meets an
+`Eq` or `Hash` bound, and is a set's element or a map's key), `print` and `println`, which show any
+value, interpolation under no specifier, `%s` or `%?`, which shows it as `println` does (see
+[formatting](/spec/strings-and-formatting/)), conversion to `Any`, and `is` and type patterns. It is
+not `Display` or `Debug` without the bound (no `toString()`, `display` or `debug`, and it meets no
+`Display` bound), and `===` needs a class type. Errors are reported at
+the generic definition, not at an instantiation, and a definition is told of each missing bound once,
+at its first use: `a <= b <= c` on an unbounded `T` is one error.
 
 ```text
 trait Ordered
@@ -58,7 +65,8 @@ class SortedPair[T: Ordered](first: T, second: T)
   argument, the expected type, an invariant position or a type written in a declaration that makes
   it the subclass is an error naming the superclass to give, and so is a type parameter bounded by
   an open class, which may be a subclass. A trait taking `Self` only as a parameter or as the
-  receiver, as `Ord` and `Display` do, holds of the subclass itself. A bound's type arguments are inferred from the argument, as `A` in
+  receiver, as `Display` does, holds of the subclass itself; `Ord` reads `Self` out of its `max`,
+  `min` and `clamp`, so a subclass meets it as the class that conforms. A bound's type arguments are inferred from the argument, as `A` in
   `drain[S: Source[A], A](s: S)` is from the source passed.
 - **A bound is a trait or a class**, and may name the declaration's other parameters. A trait whose
   methods mention `Self` is named only here, and in an impl's header. A function's or a method's own
@@ -126,7 +134,7 @@ trait FromPg
   static fromPg(text: string) -> Option[Self]
 
 impl FromPg for int
-  static fromPg(text: string) -> Option[int] = text.toIntOption()
+  static fromPg(text: string) -> Option[int] = text.toIntOption
 
 // `bytea`: the bytes themselves.
 impl FromPg for Vector[byte]
@@ -267,7 +275,7 @@ impl[A: Enc, B: Enc] Enc for (A, B)
   enc() -> string = s"<${self.0.enc()} ${self.1.enc()}>"
 
 impl[N: Integer] Dec for N
-  static dec(text: string) -> Option[N] = text.toLongOption().map(n -> N.wrap(n))
+  static dec(text: string) -> Option[N] = text.toLongOption.map(n -> N.wrap(n))
 
 put[A: Enc](a: A) -> string = a.enc()
 
@@ -320,9 +328,12 @@ impl[A] Chain[A]
 - **Inference starts from the bound**: the type argument is the join of the lower bound and the
   arguments a value is read from, so `cats.prepended(dog)` is a `Chain[Animal]`, `cats.prepended(cat)`
   stays a `Chain[Cat]`, and a literal takes the bound's type (`longs.prepended(3)` is a
-  `Chain[long]`). Where the bound and the arguments are references with no nearer common type, the
-  join is `Any`, the top: `cats.prepended("hello")` is a `Chain[Any]`. Two value types still have no
-  join. A delayed (by-name) argument widens it as any other argument does, so on a map of cats
+  `Chain[long]`). Where the bound and the arguments have no common type but `Any`, there is no join
+  and the call is an error: `cats.prepended("hello")` is refused, as an `if` with those two branches
+  is. `Any`, or a union, is what the type argument is only where it is asked for: written
+  (`cats.prepended[Cat | string]("hello")`), decided by the expected type
+  (`val any: Chain[Any] = cats.prepended("hello")`), or the type of an argument given. A delayed
+  (by-name) argument widens it as any other argument does, so on a map of cats
   `getOrElse(key, dog)` is an `Animal`. A written type argument is held to the bound. The expected
   type decides a type argument only where it admits the bound; otherwise the argument is inferred as
   if nothing were expected and the result then passed as any value is, so `m.getOrElse(k, "none")`
@@ -673,8 +684,8 @@ infer is.
 - A lambda whose parameter types are known takes part in the tiers above by what it yields, as any
   other argument does: one yielding a value with a type of its own is checked with the arguments
   that hold no literal, after them, so a number literal beside it takes the type it decides. For
-  `pick[T](read: (string) -> Option[T], absent: T)`, `pick(s -> s.toLongOption(), 0)` takes
-  `T = long`, whichever argument is written first, and `pick(s -> s.toRealOption(), 0)` takes
+  `pick[T](read: (string) -> Option[T], absent: T)`, `pick(s -> s.toLongOption, 0)` takes
+  `T = long`, whichever argument is written first, and `pick(s -> s.toRealOption, 0)` takes
   `real`. A lambda yielding a value built around a literal (`s -> Some(1)`) or a literal alone
   (`s -> 1`) is checked in that tier, after the other arguments of it, and takes their numbers:
   `yielding(s -> 1, long(5))` is a `long`. The value a lambda yields is the last item of its block,
@@ -738,7 +749,7 @@ pairUp[F[_]: Monad, A, B](fa: F[A], fb: F[B]) -> F[(A, B)] =
 
 data AgeError(text: string)
 
-age(text: string) -> Result[int, AgeError] = text.toIntOption() match
+age(text: string) -> Result[int, AgeError] = text.toIntOption match
   Some(n) -> Ok(n)
   None -> Err(AgeError(text))
 
@@ -968,7 +979,7 @@ Some((7, rest))
   `F` as `Option`; with nothing expected and no argument naming `F`, the call is an error asking for
   it, `wrap[Option](3)`.
 - A lambda's result decides a constructor as any type argument it yields does: in
-  `words.traverse(_.toIntOption())` the lambda yields an `Option[int]`, so `G` is `Option`.
+  `words.traverse(_.toIntOption)` the lambda yields an `Option[int]`, so `G` is `Option`.
 
 ### Impls over a constructor parameter
 
@@ -1339,6 +1350,7 @@ trait Foldable[+A]
 trait Applicative[A]: Functor[A]
   static pure[X](value: X) -> Self[X]
   map2[B, C](other: Self[B], f: (A, B) -> C) -> Self[C]
+  map2Lazy[B, C](other: -> Self[B], f: (A, B) -> C) -> Self[C] = map2(other, f)
 
 trait Monad[A]: Applicative[A]
   flatMap[B](f: (A) -> Self[B]) -> Self[B]
@@ -1402,10 +1414,12 @@ a constructor trait:
 - **A sequence's `map2` and `flatMap` pair every element with every element**, as a two-generator
   `for` does; `zip` still pairs them by position, and is no trait's.
 - **`traverse` and `sequence` answer the first `None`, `Err` or `Left`** where there is one, and
-  otherwise the applicative of all the results. A sequence's `traverse` gathers through `map2`, so
-  `f` is applied to every element, in order, and the first failure decides the result; it is the
-  result that stops at the first failure, never the evaluation. `flatten` keeps the values that are
-  present and drops the rest:
+  otherwise the applicative of all the results. `f` is applied to the elements in order and to none
+  after the first failure. A sequence's `traverse` gathers through `map2Lazy`, which is `map2` with
+  its second value delayed: `Option`, `Result` and `Either` leave that value alone where the first
+  has failed, and an applicative that overrides nothing has it evaluated always, so one that gathers
+  every error is given every element. `flatten` keeps the values that are present and drops the
+  rest:
 
 ```text run
 data Line(name: string, size: int)
@@ -1413,12 +1427,12 @@ data Line(name: string, size: int)
 data ParseError(line: string)
 
 parseLine(text: string) -> Result[Line, ParseError] = text.split(" ") match
-  [name, size] -> size.toIntOption().map(n -> Line(name, n)).okOr(ParseError(text))
+  [name, size] -> size.toIntOption.map(n -> Line(name, n)).okOr(ParseError(text))
   _ -> Err(ParseError(text))
 
 main()
-  println(["1", "2"].traverse(_.toIntOption()))
-  println(["1", "two", "x"].traverse(_.toIntOption()))
+  println(["1", "2"].traverse(_.toIntOption))
+  println(["1", "two", "x"].traverse(_.toIntOption))
   println([Some(1), None].sequence())
   println([Some(1), None].flatten)
   println(["a 1", "b 2"].traverse(parseLine))

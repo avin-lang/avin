@@ -2,7 +2,7 @@ module dev.avinlang.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
-import sysl.text.from_utf8_unchecked
+import sysl.text.{from_utf8_unchecked, str_builder, to_lower}
 
 struct Parsed
     file: SourceFile
@@ -13,6 +13,8 @@ struct Parsed
     /** The preconditions written as calls at the head of a body (`Parser.require_calls`), which
      * `avin fmt` rewrites to the clause. */
     require_calls: Buf[ContractClause]
+    /** Where each declaration begins (`Parser.documented`), whose doc comment `avin fmt` tidies. */
+    documented: Buf[usize] = buf()
 
 parse(src: Source) -> Parsed = parse_declared(src, buf())
 
@@ -29,6 +31,7 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
     var p = declared_parser_for(program, declared)
     val header = p.toks.here()
     if declares_ahead(&p, "module", 0)
+        p.documented.push(header.start)
         p.expect("module")
         file.module_name = qualified_name(&p)
         file.module_span = header.to(p.ended())
@@ -55,6 +58,9 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
             parse_import(&p, start, file.exports, "an export")
             if !p.toks.at_end() then p.expect_kind(Newline, "expected a new line after an export")
             continue
+        if p.at("derives")
+            refuse_derives(&p, derives_header(&p, file.items))
+            continue
         val reported = p.report.len()
         // A call where a declaration belongs is a statement outside any body; the lines of a run of
         // them are one mistake, reported once.
@@ -74,6 +80,7 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
         // A misplaced `@tests` was refused and left out; what follows it is read afresh.
         if annotated && annotations.len() == 0 then continue
         declared = true
+        p.documented.push(p.toks.here().start)
         val hidden = p.accept("private")
         skip_top_level_modifiers(&p)
         if hidden && export_ahead(&p)
@@ -160,7 +167,7 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
             skip_to_next_declaration(&p)
         if p.toks.position == before then p.toks.advance()
     file.tuple_widths = tuple_widths_seen(&p.tuple_widths)
-    Parsed(file, p.report, program, p.require_calls)
+    Parsed(file, p.report, program, p.require_calls, p.documented)
 end parse_declared
 
 /** The span of a top-level line that is a call, `name(arguments)` alone on its line, or `None` when
@@ -443,17 +450,10 @@ private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaqu
             last = p.toks.here()
             p.toks.advance()
         p.report.add(error(at.to(last), "a distinct type narrows through a ranged type over it: `distinct type Celsius = real` and `type BodyTemp = Celsius within 30.0..45.0`"))
-    elif opaque && (p.at("within") || p.at("where"))
-        val at = p.toks.here()
-        var last = at
-        while !p.at_line_end() && !p.toks.at_end()
-            last = p.toks.here()
-            p.toks.advance()
-        p.report.add(error(at.to(last), "an opaque type is not narrowed: a ranged or predicate type is a plain `type`, a subtype of its base, as in `type Percent = int within 0..100`"))
-    // `within` and `where` are keywords only here, after a plain `type`'s body.
+    // `within` and `where` are keywords only here, after a plain or an opaque `type`'s body.
     var within: Option[&Expr] = None
     var predicate: Option[&Expr] = None
-    if !opaque && p.at("within")
+    if !distinct && p.at("within")
         val at = p.toks.here()
         p.toks.advance()
         val first = p.toks.here()
@@ -463,13 +463,13 @@ private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaqu
         // The interval spans every token of it, so a bound written in parentheses is shown with them.
         if interval.kind is Range(_, _, _) then within = Some(Expr(first.to(p.ended()), interval.kind))
         else p.report.add(error(at.to(interval.span), "`within` takes an interval, `lo..hi` or `lo..<hi`"))
-    if !opaque && p.at("where")
+    if !distinct && p.at("where")
         p.toks.advance()
         val rule = expression(p, 0)
         predicate = Some(rule)
         if trailing_within(rule) is Some(at)
             p.report.add(error(at, "`within` comes before `where`: the interval is checked first, as in `type Port = int within 1..65535 where self != 0`"))
-    val narrowing = within is Some(_) || predicate is Some(_)
+    val narrowing = !opaque && (within is Some(_) || predicate is Some(_))
     if narrowing && type_params.len() > 0
         p.report.add(error(type_params[0].span.to(type_params[type_params.len() - 1].span), "a ranged or predicate type takes no type parameters: it narrows one type, its base"))
     if narrowing && p.at("derives")
@@ -482,7 +482,7 @@ private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaqu
     if narrowing
         for a in annotations
             p.report.add(error(a.span, "a ranged or predicate type takes no annotations"))
-        return AliasDecl(start.to(p.ended()), name_span, name, type_params, body, true, false, within, predicate)
+        return AliasDecl(start.to(p.ended()), name_span, name, type_params, body, true, false, true, within, predicate)
     if opaque && p.at("derives")
         val at = p.toks.here()
         var last = at
@@ -491,7 +491,7 @@ private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaqu
             p.toks.advance()
         val why = if distinct then "what it has, it has from its base, and an `impl` adds methods to it" else "an `impl` gives it a trait, written in its module against its representation"
         p.report.add(error(at.to(last), s"$kind derives nothing: $why"))
-    AliasDecl(start.to(p.ended()), name_span, name, type_params, body, opaque, distinct, None, None)
+    AliasDecl(start.to(p.ended()), name_span, name, type_params, body, opaque, distinct, false, within, predicate)
 
 /** Reports `lazy var`: a lazy value is computed once and never assigned. */
 reject_lazy_var(p: *Parser, at: Span, mutable: bool)
@@ -797,6 +797,16 @@ private parse_comparison_pattern(p: *Parser) -> &Pattern
         val amount = parse_pattern_atom(p)
         val k = bound_of(p, amount, "the amount in `n + k` is a positive integer literal")
         return Pattern(first.span.to(amount.span), Successor(bound_builtin(p, first), k))
+    // A pattern is a set its bounds give, and `!=` gives none: it is a guard's, said once, and the
+    // name still binds, so the arm's body hears of nothing more.
+    if p.at("!=") && binder(first)
+        val at = p.toks.here()
+        p.toks.advance()
+        val limit = parse_pattern_atom(p)
+        val name = from_utf8_unchecked(p.src.text(first.span))
+        val bound = from_utf8_unchecked(p.src.text(limit.span))
+        p.report.add(error(at, s"`!=` is not a pattern; write a guard, as in `$name if $name != $bound ->`, or `| $name != $bound` after a clause's head"))
+        return bound_builtin(p, first)
     if !at_comparison(p) then return first
     val at = p.toks.here()
     val op = p.ahead(0)
@@ -881,16 +891,26 @@ private parse_pattern_atom(p: *Parser) -> &Pattern
     // A variant pattern takes its type arguments from the value matched, so none are written:
     // `T[A].V` and `T.V[A]` are reported, naming the form without them, and read as `T.V`.
     var written = false
+    var groups = 0
+    var last = false
+    var type_args: Buf[&TypeExpr] = buf()
     loop
         if !p.accept("[") then break
         written = true
+        last = true
+        groups += 1
         if !p.at("]")
             loop
-                parse_type(p)
+                type_args.push(parse_type(p))
                 if !p.accept(",") || p.at("]") then break
         p.expect("]")
         if !p.accept(".") then break
+        last = false
         path = path + "." + qualified_name(p)
+    // A name with type arguments and nothing after them, `List[int]` or `shapes.Box[int]`, may name
+    // a type or a variant, which the checker knows: it says how to write the pattern meant.
+    if last && groups == 1 && !p.at("(") && type_args.len() > 0
+        return Pattern(start.to(p.ended()), Applied(path, type_args))
     if written
         p.report.add(error(start.to(p.ended()), s"a pattern takes its type arguments from the value it matches; write `$path`"))
     if !p.accept("(")
@@ -929,6 +949,7 @@ parse_params(p: *Parser, function: bool) -> Buf[Param]
     if !p.at(")")
         loop
             val start = p.toks.here()
+            p.documented.push(start.start)
             if using_ahead(p, 0)
                 if contextual then p.report.add(error(start, "`using` begins the contextual section once: every parameter after it is contextual already"))
                 elif !function then p.report.add(error(start, "a data variant's fields take no `using` section: each is given where the value is made"))
@@ -1088,9 +1109,134 @@ private clause_shaped(p: *Parser) -> bool
         i += 1
     false
 
+// At `(`: whether the list holds nothing but names starting with a small letter, `f(x, y)`, which
+// is a signature whose types were left out rather than a clause.
+private plain_names(p: *Parser) -> bool
+    var i = 1usize
+    loop
+        val token = p.toks.peek_at(i) match
+            Some(t) -> t
+            None -> return false
+        val text = p.spelling(token)
+        if token.value != Word || text.bytes.len == 0 || !(u8('a') <= text.bytes[0] <= u8('z')) then return false
+        val after = p.ahead(i + 1)
+        if after == ")" then return true
+        if after != "," then return false
+        i += 2
+
+/** The signature offered for clauses of `name` written with none, from the first clause at `(`: a
+ * parameter for each of its arguments, typed by the data type that declares an argument's variant
+ * where one in the file does (`p: Payment`), `T` otherwise, and the result's type where the clause's
+ * body is a lone literal, `R` otherwise. */
+private headless_signature(p: *Parser, name: string) -> string
+    var out = str_builder()
+    out.push(name)
+    out.push("(")
+    var used: Buf[string] = buf()
+    var depth = 0
+    var i = 0usize
+    var first = true
+    var close = 0usize
+    loop
+        val token = p.toks.peek_at(i) match
+            Some(t) -> t
+            None -> break
+        val text = p.spelling(token)
+        if text == "(" || text == "[" || text == "{"
+            depth += 1
+        elif text == ")" || text == "]" || text == "}"
+            depth -= 1
+            if depth == 0
+                close = i
+                break
+        if depth == 1 && (text == "(" && i == 0 || text == ",")
+            // The argument starts at the next token.
+            val ty = variant_owner(p, p.ahead(i + 1)).unwrap_or("T")
+            val base = if ty == "T" then "x" else to_lower(ty[0..<1])
+            var param = base
+            var n = 2
+            loop
+                var taken = false
+                for u in used
+                    if u == param then taken = true
+                if !taken then break
+                param = s"$base$n"
+                n += 1
+            used.push(param)
+            if !first then out.push(", ")
+            first = false
+            out.push(s"$param: $ty")
+        i += 1
+    out.push(") -> ")
+    var ends = true
+    if p.toks.peek_at(close + 3) is Some(after) then ends = after.value == Newline || after.value == Dedent
+    var result = "R"
+    if close > 0 && p.ahead(close + 1) == "=" && ends && p.toks.peek_at(close + 2) is Some(t)
+        val text = p.spelling(t)
+        if t.value == Number then result = "int"
+        elif t.value == RealNumber then result = "real"
+        elif t.value == Quoted then result = "string"
+        elif t.value == CharQuoted then result = "char"
+        elif text == "true" || text == "false" then result = "bool"
+    out.push(result)
+    out.finish()
+
+// The data type of the file that declares a variant named `variant`, with its type parameters as
+// written, `Payment` or `Tree[T]`; the core library's `Option`, `Result` and `Either` for theirs.
+private variant_owner(p: *Parser, variant: string) -> Option[string]
+    if variant == "Some" || variant == "None" then return Some("Option[T]")
+    if variant == "Ok" || variant == "Err" then return Some("Result[T, E]")
+    if variant == "Left" || variant == "Right" then return Some("Either[L, R]")
+    if variant.bytes.len == 0 || !(u8('A') <= variant.bytes[0] <= u8('Z')) then return None
+    val items = p.toks.items
+    for k in 0..<items.len()
+        if p.spelling(items[k]) != "data" || k + 1 >= items.len() then continue
+        if k > 0 && items[k - 1].value != Newline && items[k - 1].value != Indent && items[k - 1].value != Dedent && p.spelling(items[k - 1]) != "private" then continue
+        // The type's name and its type parameters as written.
+        var j = k + 1
+        var ty = p.spelling(items[j])
+        val owner = ty
+        j += 1
+        if j < items.len() && p.spelling(items[j]) == "["
+            var depth = 0
+            loop
+                if j >= items.len() then break
+                val text = p.spelling(items[j])
+                ty = ty + text + (if text == "," then " " else "")
+                if text == "[" then depth += 1
+                elif text == "]"
+                    depth -= 1
+                    if depth == 0
+                        j += 1
+                        break
+                j += 1
+        if owner == variant then return Some(ty)
+        // The variants: the words that start the lines of the block under the declaration.
+        while j < items.len() && items[j].value != Newline && items[j].value != Indent
+            j += 1
+        if j >= items.len() || items[j].value != Indent then continue
+        var depth = 0
+        var line_start = true
+        while j < items.len()
+            val t = items[j]
+            if t.value == Indent
+                depth += 1
+                line_start = true
+            elif t.value == Dedent
+                depth -= 1
+                if depth == 0 then break
+                line_start = true
+            elif t.value == Newline then line_start = true
+            else
+                if line_start && depth == 1 && p.spelling(t) == variant then return Some(ty)
+                line_start = false
+            j += 1
+    None
+
 /** Accepts `def`, reporting it written twice, and whether it was there. A `val`, `var` or `lazy val`
  * after it is reported too, and is then parsed as the value it declares. */
 accept_def(p: *Parser) -> bool
+    if p.at("def") then p.documented.push(p.toks.here().start)
     if !p.accept("def") then return false
     // `def def(…)` names a function `def`, which the name's own check reports.
     val after = p.ahead(1)
@@ -1109,6 +1255,7 @@ accept_def(p: *Parser) -> bool
 
 private parse_declared_function(p: *Parser, annotations: Buf[Annotation], defined: bool) -> &Function
     val start = p.toks.here()
+    p.documented.push(start.start)
     val symbol = operator_method_name(p.ahead(0))
     val name = if symbol then symbol_name(p) else declared_name(p, "a function")
     val name_span = start.to(p.ended())
@@ -1123,6 +1270,15 @@ private parse_declared_function(p: *Parser, annotations: Buf[Annotation], define
     if defined && p.at("(") && clause_shaped(p)
         p.report.add(error(start.to(p.ended()), s"`def` begins a function's signature, and its clauses are written without it, as in `$name(parameters) = body`"))
         skip_to_next_declaration(p)
+        return Function(annotations, start.to(p.ended()), name_span, name, type_params, buf(), None, None, buf(), false, buf())
+    if !defined && !symbol && p.at("(") && clause_shaped(p) && !plain_names(p)
+        // Clauses with no signature before them: one error, and the clauses that follow are part of it.
+        p.report.add(error(name_span, s"a function written as clauses starts with its signature, e.g. `${headless_signature(p, name)}`"))
+        skip_to_next_declaration(p)
+        loop
+            if !(p.at_kind(Newline) && p.ahead(1) == name && p.ahead(2) == "(") then break
+            p.toks.advance()
+            skip_to_next_declaration(p)
         return Function(annotations, start.to(p.ended()), name_span, name, type_params, buf(), None, None, buf(), false, buf())
     if parameterless && type_params.len() > 0
         p.report.add(error(name_span, s"`$name` has no parameter list, so it takes no type parameters: a call `$name[T]` would read as indexing its result; give it a parameter list, as in `$name[T]() -> body`"))
@@ -1157,7 +1313,7 @@ private parse_declared_function(p: *Parser, annotations: Buf[Annotation], define
         val raw = parse_line_body(p, !equals && result is None)
         end = raw.span
         if p.contract.len() > 0 && raw.kind is Block(items, _) && items.len() == 0 then contract_only = true
-        else body = Some(result_body(p, raw, scoped))
+        else body = Some(result_body(raw, scoped))
         optional_end(p, name, indented)
     val contract = p.contract
     p.contract = outer_contract
@@ -1165,13 +1321,14 @@ private parse_declared_function(p: *Parser, annotations: Buf[Annotation], define
         // A clause is a line that starts with the function's name and an argument list. After a
         // clause with an indented body, the next line follows the end of that block directly.
         loop
-            if p.at_kind(Newline) && p.ahead(1) == "def" && p.ahead(2) == name && p.ahead(3) == "(" && clause_ahead(p, 2)
+            val first = clauses.len() == 0
+            if p.at_kind(Newline) && p.ahead(1) == "def" && p.ahead(2) == name && p.ahead(3) == "(" && clause_ahead(p, 2, true)
                 // A clause written with `def` is reported and read as the clause it is.
                 p.toks.advance()
                 p.report.add(error(p.toks.here(), s"`def` begins a function's signature, and its clauses are written without it, as in `$name(parameters) = body`"))
                 p.toks.advance()
-            elif p.at_kind(Newline) && p.ahead(1) == name && p.ahead(2) == "(" && clause_ahead(p, 1) then p.toks.advance()
-            elif !(after_block(p) && p.at(name) && p.ahead(1) == "(" && clause_ahead(p, 0)) then break
+            elif p.at_kind(Newline) && p.ahead(1) == name && p.ahead(2) == "(" && clause_ahead(p, 1, first) then p.toks.advance()
+            elif !(after_block(p) && p.at(name) && p.ahead(1) == "(" && clause_ahead(p, 0, first)) then break
             val clause = parse_clause(p, scoped)
             end = clause.span
             clauses.push(clause)
@@ -1187,8 +1344,14 @@ private only_tailrec(annotations: Buf[Annotation]) -> bool
 // Whether the line whose name is `offset` tokens ahead is a clause: its argument list is followed by
 // `=`, a guard, or an indented block of guards. A line of the same name followed by `->` or by the
 // end of the line is another declaration, an overload without a body, as two abstract methods of one
-// name are.
-private clause_ahead(p: *Parser, offset: usize) -> bool
+// name are. `first` says the line right after the signature, which only a clause can be; after a
+// clause, a line inside a block may also be a call of the function, `f(1) | 8`, so there a guard is
+// known by its `=`. At the left margin no expression stands, so a guard with its `=` missing is
+// still read, and reported, as one.
+private clause_ahead(p: *Parser, offset: usize, first: bool) -> bool
+    val at_margin = p.toks.peek_at(offset) match
+        Some(t) -> p.src.locate(t.span.start).col == 1
+        None -> false
     var depth = 0
     var i = offset + 1
     loop
@@ -1204,7 +1367,40 @@ private clause_ahead(p: *Parser, offset: usize) -> bool
                 val after = p.toks.peek_at(i + 1) match
                     Some(t) -> t
                     None -> return false
-                return p.spelling(after) == "=" || p.spelling(after) == "|" || after.value == Indent
+                if first || at_margin then return p.spelling(after) == "=" || p.spelling(after) == "|" || after.value == Indent
+                return clause_body_at(p, i + 1)
+        i += 1
+    false
+
+// Whether the token `at` places ahead, the one after a parameter list or a clause's arguments, gives
+// the clause a body: `=`, a guard, or an indented block that does not continue the line above it, as
+// one starting with `| 8` or `.max(9)` does.
+private clause_body_at(p: *Parser, at: usize) -> bool
+    if p.ahead(at) == "=" then return true
+    if p.ahead(at) == "|" then return guard_at(p, at)
+    val token = p.toks.peek_at(at) match
+        Some(t) -> t
+        None -> return false
+    if token.value != Indent then return false
+    if p.ahead(at + 1) == "|" then guard_at(p, at + 1) else !p.continuation_at(at + 1)
+
+// Whether the `|` `at` places ahead begins a guard, not the right side of a `|` between two values:
+// a guard is followed by the `=` of its body, outside brackets and before any `->`, on its line or on
+// one that continues it. No expression has an `=` there.
+private guard_at(p: *Parser, at: usize) -> bool
+    var depth = 0
+    var i = at + 1
+    loop
+        val token = p.toks.peek_at(i) match
+            Some(t) -> t
+            None -> return false
+        if token.value == Newline || token.value == Dedent then return false
+        if token.value == Indent && !p.continuation_at(i + 1) then return false
+        val text = p.spelling(token)
+        if text == "(" || text == "[" || text == "{" then depth += 1
+        elif text == ")" || text == "]" || text == "}" then depth -= 1
+        elif depth == 0 && text == "=" then return true
+        elif depth == 0 && text == "->" then return false
         i += 1
     false
 
@@ -1230,8 +1426,8 @@ private parse_clause(p: *Parser, scoped: bool) -> Clause
         if line_start_guard(p, body) is Some(bar)
             p.report.add(error(bar, s"a guard on a line of its own continues the line above, not a second guard; write the guards in an indented block below the clause: `${from_utf8_unchecked(p.src.text(start))}(parameters)` then `    | condition = body` for each, ending with `| _ = body`"))
             body = Expr(body.span, Invalid)
-        bodies.push(GuardedBody(Some(guard), result_body(p, body, scoped)))
-    elif p.accept("=") then bodies.push(GuardedBody(None, result_body(p, parse_line_body(p, false), scoped)))
+        bodies.push(GuardedBody(Some(guard), result_body(body, scoped)))
+    elif p.accept("=") then bodies.push(GuardedBody(None, result_body(parse_line_body(p, false), scoped)))
     elif p.accept_kind(Indent)
         loop
             if p.toks.at_end() || p.accept_kind(Dedent) then break
@@ -1246,7 +1442,7 @@ private parse_clause(p: *Parser, scoped: bool) -> Clause
             if p.at("_") && p.ahead(1) == "=" then p.toks.advance()
             else guard = Some(expression(p, 3))
             p.expect("=")
-            bodies.push(GuardedBody(guard, result_body(p, parse_line_body(p, false), scoped)))
+            bodies.push(GuardedBody(guard, result_body(parse_line_body(p, false), scoped)))
             if p.toks.position == before then p.toks.advance()
     else p.report.add(error(p.toks.here(), "expected `=`, a guard, or indented guards after a clause's arguments"))
     val end = if bodies.len() > 0 then bodies[bodies.len() - 1].body.span else start
@@ -1254,7 +1450,7 @@ private parse_clause(p: *Parser, scoped: bool) -> Clause
 
 // A function's or clause's body, made a placeholder lambda where it holds one and `scoped` says the
 // written result type expects it.
-private result_body(p: *Parser, body: &Expr, scoped: bool) -> &Expr = if scoped then placeholder_scope(p, body) else body
+private result_body(body: &Expr, scoped: bool) -> &Expr = if scoped then placeholder_scope(body) else body
 
 // A one-line guard's body followed by a line that starts with `|` reads as the body continued, so
 // `| n < 0 = 1` then `| _ = 2` is `1 | _ = 2`, an assignment. The span of that `|` where the body is
@@ -1287,9 +1483,9 @@ skip_line(p: *Parser)
         if t.value == Dedent then depth -= 1
         p.toks.advance()
 
-// A local declaration has a parameter list followed by `=`, `->`, `|` or an indented body, or is a
-// signature with typed parameters followed by its clauses. A bare call or a type application stays
-// an expression.
+// A local declaration has a parameter list followed by `=`, `->`, a guard or an indented body, or is
+// a signature with typed parameters followed by its clauses. A call, alone or as the first operand of
+// an expression, on its line or continued on the next, and a type application stay expressions.
 local_function_ahead(p: *Parser) -> bool
     if !p.at_kind(Word) then return false
     // A keyword followed by parentheses starts a statement, as in `val (a, b) = pair`.
@@ -1298,6 +1494,7 @@ local_function_ahead(p: *Parser) -> bool
     val next = p.ahead(1)
     if next != "(" && next != "[" then return false
     var depth = 0
+    var brackets = 0
     var braces = 0
     var params = false
     var typed = false
@@ -1309,7 +1506,11 @@ local_function_ahead(p: *Parser) -> bool
             None -> return false
         val text = p.spelling(token)
         if token.value == Newline || token.value == Dedent then return false
-        if text == "("
+        if !params && text == "[" then brackets += 1
+        elif !params && text == "]" then brackets -= 1
+        // A type in the brackets may be a function type: `id[(int) -> int](g)`.
+        elif !params && brackets > 0 && (text == "(" || text == ")" || text == "->") then ()
+        elif text == "("
             depth += 1
             if !params then empty = p.ahead(i + 1) == ")"
             params = true
@@ -1329,10 +1530,16 @@ local_function_ahead(p: *Parser) -> bool
                 if after.value == Newline then return typed && p.ahead(i + 2) == p.ahead(0) && p.ahead(i + 3) == "(" && clause_follows(p, i + 3)
                 // `xs(i) = v` assigns an element, and `retry(3)` before an indented block passes the
                 // block as its last argument: a declaration's parameters are typed.
-                return (word == "=" || after.value == Indent) && (typed || empty) || word == "->" || word == "|"
+                // `f(1) | 8` is two values combined, where a guard has its body's `=`.
+                if word == "->" then return true
+                if word == "|" then return guard_at(p, i + 1)
+                // A block that opens with a prefix operator is a body: `helper()` and `-x` under it.
+                val under = p.ahead(i + 2)
+                if after.value == Indent && (under == "-" || under == "+" || under == "~") then return typed || empty
+                return (typed || empty) && clause_body_at(p, i + 1)
         // Before the parameters, a type parameter list: bounds joined by `&`, a lower bound, and a
         // constructor parameter's holes with their variance, `G[-_, +_]`.
-        elif !params && text != "[" && token.value != Word && text != "]" && text != "," && text != ":" && text != "&" && text != "+" && text != "-" && text != ">:" then return false
+        elif !params && text != "[" && token.value != Word && text != "," && text != ":" && text != "&" && text != "+" && text != "-" && text != ">:" then return false
         i += 1
     false
 
@@ -1352,17 +1559,15 @@ private clause_follows(p: *Parser, open: usize) -> bool
         elif text == ")"
             depth -= 1
             if depth == 0
-                val after = p.toks.peek_at(i + 1) match
-                    Some(t) -> t
-                    None -> return false
-                return p.spelling(after) == "=" || p.spelling(after) == "|" || after.value == Indent
+                return clause_body_at(p, i + 1)
         i += 1
 
 private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &DataDecl
     val name = declared_name(p, "a type")
     val type_params = parse_type_params(p)
     var variants: Buf[Variant] = buf()
-    // The one-line form declares a type with one variant, named after the type.
+    // The one-line form declares a type with one variant, named after the type; with no parameter
+    // list and no indented variants it is that variant with no fields, `data NoTrumps`.
     val one_line = p.at("(")
     if one_line
         val fields = parse_params(p, false)
@@ -1372,21 +1577,47 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
         loop
             derives.push(parse_type(p))
             if !p.accept(",") then break
-    if one_line then return DataDecl(annotations, start.to(p.ended()), name, type_params, variants, derives)
+    if one_line
+        val whole = start.to(p.ended())
+        refuse_indented_derives(p, DerivesHeader("data", name, true))
+        refuse_invariant_block(p)
+        return DataDecl(annotations, whole, name, type_params, variants, derives)
+    val header_end = p.ended()
+    // Between the header and its variants, `derives` at the header's own depth.
+    if p.at_kind(Newline) && p.ahead(1) == "derives"
+        p.toks.advance()
+        refuse_clause(p, DerivesHeader("data", name, false))
+    if !p.at_kind(Indent)
+        variants.push(Variant(start.to(header_end), name, buf(), buf(), buf(), None))
+        return DataDecl(annotations, start.to(header_end), name, type_params, variants, derives)
     p.expect_kind(Indent, "expected indented data variants")
     loop
         if p.toks.at_end() || p.accept_kind(Dedent) then break
         if p.accept_kind(Newline) then continue
         val before = p.toks.position
         val at = p.toks.here()
+        if p.at("derives")
+            refuse_derives(p, DerivesHeader("data", name, false))
+            continue
         if given_ahead(p)
             p.report.add(error(at, "a data type declares no givens: declare one in a block, at the module's top level or in an object"))
             skip_line(p)
             continue
+        if invariant_ahead(p, 0)
+            refuse_invariant(p)
+            continue
         val variant_annotations = parse_inline_annotations(p)
         // An annotation may stand on the line before its variant.
         if variant_annotations.len() > 0 then p.accept_kind(Newline)
+        // Its comment is above its annotation, or between the two.
+        p.documented.push(at.start)
+        p.documented.push(p.toks.here().start)
+        val reported = p.report.len()
         val variant = declared_name(p, "a variant")
+        // A line that names no variant is one mistake: the rest of it is not read as more.
+        if p.report.len() > reported
+            skip_line(p)
+            continue
         // A refined variant's own type parameters follow its name, and the instance it makes follows
         // its fields: `Pair[A, B](first: Expr[A], second: Expr[B]) -> Expr[(A, B)]`.
         val variant_params = parse_type_params(p)
@@ -1395,6 +1626,9 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
         var result: Option[&TypeExpr] = None
         if p.accept("->") then result = Some(parse_type(p))
         variants.push(Variant(at.to(p.ended()), variant, fields, variant_annotations, variant_params, result))
+        if p.at("derives") then refuse_derives(p, DerivesHeader("variant", name, false))
+        else refuse_indented_derives(p, DerivesHeader("variant", name, false))
+        refuse_invariant_block(p)
         if p.toks.position == before then p.toks.advance()
     DataDecl(annotations, start.to(p.ended()), name, type_params, variants, derives)
 
@@ -1423,8 +1657,79 @@ private parse_class(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &C
         loop
             derives.push(parse_type(p))
             if !p.accept(",") then break
-    val members = parse_class_body(p, name)
+    val members = parse_class_body(p, name, DerivesHeader("class", name, params.len() > 0))
     ClassDecl(annotations, start.to(p.ended()), name_span, name, modifier, modifier_span, type_params, params, parents, derives, members, false, private_constructor)
+
+/** The declaration a `derives` out of place comes after: `kind` is `data`, `class`, `object`, `trait`,
+ * or `variant`, whose `name` is its data type's, or "" for any other. `fields` says whether its header
+ * has a parameter list. */
+private struct DerivesHeader
+    kind: string
+    name: string
+    fields: bool
+
+/** The header a `derives` at the start of a top-level line was meant for: the declaration before it. */
+private derives_header(p: *Parser, items: Buf[Item]) -> DerivesHeader
+    val none = DerivesHeader("", "", false)
+    if items.len() == 0 then return none
+    val (at, header) = items[items.len() - 1] match
+        DataItem(d) ->
+            val fields = d.variants.len() == 1 && d.variants[0].name == d.name && d.variants[0].fields.len() > 0
+            (d.span, DerivesHeader("data", d.name, fields))
+        ClassItem(d) ->
+            val kind = if d.object then "object" elif d.modifier == "trait" then "trait" else "class"
+            (d.span, DerivesHeader(kind, d.name, d.params.len() > 0))
+        _ -> return none
+    // A machine or an actor is a class and a data type its declaration never writes.
+    if from_utf8_unchecked(p.src.text(at)).contains(s"${header.kind} ${header.name}") then header else none
+
+/** Reports the `derives` clause at hand, which no header takes where it stands, and skips it with any
+ * block indented under it. */
+private refuse_derives(p: *Parser, header: DerivesHeader)
+    refuse_clause(p, header)
+    if p.at_kind(Indent) then skip_block(p)
+
+/** Reports the `derives` clause at hand and skips it to its line's end. */
+private refuse_clause(p: *Parser, header: DerivesHeader)
+    val at = p.toks.here()
+    p.toks.advance()
+    loop
+        if p.toks.at_end() || p.at_kind(Newline) || p.at_kind(Indent) || p.at_kind(Dedent) then break
+        p.toks.advance()
+    val span = at.to(p.ended())
+    val clause = from_utf8_unchecked(p.src.text(span))
+    val name = header.name
+    val said = header.kind match
+        "variant" -> error(span, s"a variant derives nothing of its own: `derives` goes on the header's line, `data $name $clause`")
+        "object" -> error(span, "an object derives nothing: `derives` belongs to a data type or a class")
+        "trait" -> error(span, "a trait derives nothing: `derives` belongs to a data type or a class")
+        "" -> error(span, "`derives` belongs at the end of a data type's or a class's header, on the header's own line")
+        kind ->
+            val shown = if header.fields then name + "(…)" else name
+            val d = error(span, s"`derives` goes on the header's own line, `$kind $shown $clause`")
+            if header.fields then d.with_note("a header too long for one line breaks inside its parentheses, and `derives` follows the `)`") else d
+    p.report.add(said)
+
+/** Skips the indented block at hand, to just past its end. */
+private skip_block(p: *Parser)
+    var depth = 0
+    loop
+        val t = p.toks.advance() match
+            Some(t) -> t
+            None -> return
+        if t.value == Indent then depth += 1
+        elif t.value == Dedent
+            depth -= 1
+            if depth == 0 then return
+
+/** Reports a `derives` that begins an indented line after a complete header, which takes no block. */
+private refuse_indented_derives(p: *Parser, header: DerivesHeader)
+    if !p.at_kind(Indent) || p.ahead(1) != "derives" then return
+    p.toks.advance()
+    refuse_derives(p, header)
+    loop
+        if !p.accept_kind(Newline) then break
+    p.accept_kind(Dedent)
 
 // `object Name: Parent, Trait` and an optional indented body like a class's. An object is its one
 // instance, so it takes neither type parameters nor parameters.
@@ -1440,7 +1745,9 @@ private parse_object(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &
         p.report.add(error(p.toks.here(), "an object has one instance, made by its body, so it takes no parameters"))
         parse_class_params(p)
     val parents = parse_parents(p)
-    val members = parse_class_body(p, name)
+    val header = DerivesHeader("object", name, false)
+    if p.at("derives") then refuse_derives(p, header)
+    val members = parse_class_body(p, name, header)
     ClassDecl(annotations, start.to(p.ended()), name_span, name, "", start, buf(), buf(), parents, buf(), members, true, false)
 
 // `trait Name[+T]: Required, Other` and an optional indented body of methods, each with or without
@@ -1457,7 +1764,9 @@ private parse_trait(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &C
         p.report.add(error(p.toks.here(), "a trait has no constructor, so it takes no parameters"))
         parse_class_params(p)
     val parents = parse_parents(p)
-    val members = parse_class_body(p, name)
+    val header = DerivesHeader("trait", name, false)
+    if p.at("derives") then refuse_derives(p, header)
+    val members = parse_class_body(p, name, header)
     ClassDecl(annotations, start.to(p.ended()), name_span, name, "trait", modifier_span, type_params, buf(), parents, buf(), members, false, false)
 
 /** The private class of the values Sysl makes of the `@sysl` trait `t`, where it is one: a handle on
@@ -1572,14 +1881,18 @@ private parse_derive(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &
     val members = parse_class_body(p, name)
     ImplDecl(start.to(p.ended()), type_params, Some(trait_name), TypeExpr(name_at.to(name_at), Named(name, buf())), members, true, None)
 
-// The indented body of a class or an object: fields, methods and statements, one per line.
-private parse_class_body(p: *Parser, name: string) -> Buf[ClassMember]
+// The indented body of a class or an object: fields, methods and statements, one per line. `header` is
+// the declaration's, for a `derives` written in the body.
+private parse_class_body(p: *Parser, name: string, header: DerivesHeader = DerivesHeader("", "", false)) -> Buf[ClassMember]
     var members: Buf[ClassMember] = buf()
     val indented = p.accept_kind(Indent)
     if indented
         loop
             if p.toks.at_end() || p.accept_kind(Dedent) then break
             if p.accept_kind(Newline) then continue
+            if p.at("derives")
+                refuse_derives(p, header)
+                continue
             val before = p.toks.position
             val reported = p.report.len()
             // A member's annotations start with `@tests` only where it is misplaced: it is refused
@@ -1587,7 +1900,8 @@ private parse_class_body(p: *Parser, name: string) -> Buf[ClassMember]
             if p.at("@") && p.ahead(1) == "tests"
                 _ = parse_annotations(p, false)
                 continue
-            members.push(parse_class_member(p))
+            if invariant_ahead(p, 0) then refuse_invariant(p)
+            else members.push(parse_class_member(p))
             if p.toks.position == before then p.toks.advance()
             if !p.toks.at_end() && !p.at_kind(Newline) && !p.at_kind(Dedent) && !after_block(p)
                 if p.report.len() == reported then p.report.add(error(p.toks.here(), "expected a new line between class members"))
@@ -1681,6 +1995,7 @@ parse_field_params(p: *Parser, by_name: string) -> Buf[ClassParam]
     if !p.at(")")
         loop
             val start = p.toks.here()
+            p.documented.push(start.start)
             if using_ahead(p, 0)
                 if contextual then p.report.add(error(start, "`using` begins the contextual section once: every parameter after it is contextual already"))
                 p.toks.advance()
@@ -1734,6 +2049,9 @@ parse_class_member(p: *Parser) -> ClassMember
     val overrides = p.accept("override")
     if !static_member then static_member = p.accept("static")
     skip_member_modifiers(p)
+    // A statement the constructor runs is no declaration; a method with no modifier says so itself.
+    if p.toks.here().start != start.start || p.at("def") || p.at("val") || p.at("var") || lazy_ahead(p) || given_ahead(p) || member_export_ahead(p)
+        p.documented.push(start.start)
     if member_export_ahead(p)
         if annotations.len() > 0 then p.report.add(error(annotations[0].span, "an export takes no annotations"))
         if overrides then p.report.add(error(start, "an export is no method, so it takes no `override`"))
@@ -1938,7 +2256,8 @@ private member_name(p: *Parser) -> string
     required_name(p)
 
 // `import a.b.c`, `import a.b.c as d`, `import a.b.{c, d as e}`, and `export` written the same ways;
-// `what` names which it is in diagnostics.
+// `what` names which it is in diagnostics. In the braces of an import, `self` names the module before
+// them: `import a.b.{self, c}` binds `b` and `c`, and `{self as m}` binds the module as `m`.
 private parse_import(p: *Parser, at: Span, imports: Buf[Import], what: string)
     val first = p.toks.here()
     var path = required_name(p)
@@ -1947,19 +2266,37 @@ private parse_import(p: *Parser, at: Span, imports: Buf[Import], what: string)
     var module_span = segment
     loop
         if !p.accept(".") then break
+        if wildcard_ahead(p)
+            refuse_wildcard(p, path, what)
+            skip_line(p)
+            return
+        // A path that ends at its dot names nothing to import.
+        if !p.at("{") && !p.at_kind(Word)
+            p.report.add(error(p.ended(), "expected a name after the `.`"))
+            skip_line(p)
+            return
         if p.accept("{")
             val selected_from = first.to(segment)
             loop
+                if wildcard_ahead(p)
+                    refuse_wildcard(p, path, what)
+                    skip_line(p)
+                    return
                 val name_at = p.toks.here()
                 val name = required_name(p)
                 val name_span = name_at.to(p.ended())
                 var binding_span = name_span
                 val aliased = p.accept("as")
                 if aliased then binding_span = p.toks.here()
-                val binding = if aliased then declared_name(p, what) else name
+                val itself = name == "self"
+                val binding = if aliased then declared_name(p, what) elif itself then last_segment(path) else name
                 if aliased then binding_span = binding_span.to(p.ended())
-                if !aliased then reject_keyword(p, at, name, what)
-                imports.push(Import(at.to(p.ended()), path + "." + name, binding, selected_from, name_span, binding_span))
+                if itself && what == "an export"
+                    p.report.add(error(name_span, s"`self` names the module `$path` itself, and a module is not a declaration, so it cannot be exported: export its declarations by name"))
+                else
+                    if !aliased then reject_keyword(p, at, binding, what)
+                    val named = if itself then path else path + "." + name
+                    imports.push(Import(at.to(p.ended()), named, binding, itself, selected_from, name_span, binding_span))
                 if !p.accept(",") || p.at("}") then break
             p.expect("}")
             return
@@ -1973,8 +2310,22 @@ private parse_import(p: *Parser, at: Span, imports: Buf[Import], what: string)
     if aliased then binding_span = p.toks.here()
     val binding = if aliased then declared_name(p, what) else last_segment(path)
     if aliased then binding_span = binding_span.to(p.ended())
+    if what == "an import" && path.ends_with(".self")
+        val whole = path[0..<path.bytes.len - ".self".bytes.len]
+        val renamed = if aliased then " as " + binding else ""
+        p.report.add(error(name_span, s"`self` names a module only in the braces of an import, `import $whole.{self}`; alone, the module is imported as `import $whole$renamed`"))
+        return
     if !aliased then reject_keyword(p, at, binding, what)
-    imports.push(Import(at.to(p.ended()), path, binding, module_span, name_span, binding_span))
+    imports.push(Import(at.to(p.ended()), path, binding, false, module_span, name_span, binding_span))
+
+// Whether a `*` or a `_` stands where an import names a declaration.
+private wildcard_ahead(p: *Parser) -> bool = p.at("*") || p.at("_")
+
+// Reports the wildcard at hand, written for every declaration of the module `path`.
+private refuse_wildcard(p: *Parser, path: string, what: string)
+    val at = p.toks.here()
+    if what == "an export" then p.report.add(error(at, s"there is no wildcard export: name each declaration, `export $path.{A, B}`"))
+    else p.report.add(error(at, s"there is no wildcard import: name what is wanted, `import $path.{A, B}`, or import the module whole, `import $path`, and write `${last_segment(path)}.A`"))
 
 private last_segment(path: string) -> string
     var start = 0usize

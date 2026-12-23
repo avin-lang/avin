@@ -356,8 +356,11 @@ inside the function it is a `Vector[T]` of them, in the order written. The rules
   override, and a method implementing a trait's, repeats the same last parameter as the method it
   overrides, or neither does.
 - **As a value**, a function with a repeated parameter takes the vector itself:
-  `val f: (Vector[int]) -> int = total` is called `f([1, 2])`, since a function value is called with
-  all of its arguments by position.
+  `val f: (Vector[int]) -> int = total` is called `f([1, 2])`. Where the function type expected
+  passes anything else that a call takes, the value makes that call:
+  `val f: (int, int) -> int = total` is `(a, b) -> total(a, b)`, and `[1, 2].foreach(println)`
+  prints each element, as `x -> println(x)` does. With no function type expected it takes the
+  vector.
 - **Called infix**, a method whose parameters are a repeated one, or one required parameter and a
   repeated one, takes the one argument: `w surround "!"` calls `w.surround("!")`.
 - **`main`** takes no repeated parameter: its one parameter is `args: Vector[string]`.
@@ -396,6 +399,8 @@ A clause may be guarded:
 - `f(patterns)` followed by an indented block of `| condition = body` lines tries each guard in
   order; `| _ = body` always holds and ends the block.
 - When the patterns match but every guard fails, the next clause is tried.
+- A `match` arm writes its guard `if` instead, since a `|` after a pattern there is another
+  alternative; [the `match` section](/spec/operators-and-control-flow/#match) says why the two differ.
 - A `|` that starts a line continues the expression above it, so a second guard written on its own
   line after a one-line guard is not a guard; it is reported, and the guards belong in the
   indented block.
@@ -406,7 +411,14 @@ declares it.
 
 The clauses must cover every combination of arguments, as the arms of a `match` must. A guarded
 clause counts toward that only when one of its bodies has no guard, or `| _`, so the clauses above
-end with one that matches anything. A local function may be defined by clauses too.
+end with one that matches anything. A clause's patterns are any a `match` arm takes, comparison
+patterns on a `real` (`clamp(x < -1.0) = -1.0`) among them, and they count toward coverage as the
+arm's do, so comparisons on a real, which a NaN fails, still need a last clause with a name or `_`.
+The clauses need not take an argument a simple precondition
+refuses, such as the empty list under `require xs.nonEmpty` or the negative numbers under
+`require n >= 0`, since the preconditions are checked before the clauses are matched; the forms
+that count are listed under [types, patterns and coverage](/spec/contracts/#types-patterns-and-coverage).
+A local function may be defined by clauses too.
 
 A clause no argument can reach is an error, as an [unreachable arm](/spec/operators-and-control-flow/#match)
 is: one whose arguments the clauses before it already match, counting a clause only when one of its
@@ -527,8 +539,9 @@ needed once the callee has started:
   parameters or as its result; the call is made in its own frame, and so is a tail call such a
   function makes;
 - a call of a lambda or local function value that captures a local of the function it is written in
-  (not only its parameters): the closure's entry holds the local where the code can reach it, so each
-  such call adds the entry's frame.
+  (not only parameters: the function's own, and those of every lambda and local function it is
+  written inside, are captured as their values): the closure's entry holds the local where the code
+  can reach it, so each such call adds the entry's frame.
 
 A trap reports the place it happened as always, but the frames a tail call replaced are gone: a
 program stopped after a million tail calls was not a million calls deep.
@@ -583,12 +596,19 @@ data Shape
 
 data Point(x: int, y: int)
 
+data NoTrumps
+
 data Option[+T]
   Some(value: T)
   None
 ```
 
-The single-line form declares a one-variant type whose variant has the type's name. Variants are
+The single-line form declares a one-variant type whose variant has the type's name. With no field
+list and no indented variants, `data NoTrumps` declares a fieldless record: its one variant has the
+type's name and no fields, so the declaration reads as its use, the value `NoTrumps`. `data
+NoTrumps()` declares the same type, and `avin fmt` writes it `data NoTrumps`; a type parameter list
+may come first, `data Marker[T]`. A `data` line followed by an indented block declares the variants
+in the block, and a line there that is not a variant is an error at that line. Variants are
 constructors, not types: `Some(1)` has type `Option[int]`. A variant without fields is a value
 (`None`); one with fields, named and not called, is its constructor as a function value, as a
 class's name is: a function of all its fields, in order, to its data type or a refined variant's
@@ -692,6 +712,28 @@ derived one ([Display and Debug](/spec/equality-and-memory/#display-and-debug)).
 variants have no fields is an enumeration, and `derives Enumerable` gives it `values`, `ordinal`,
 `name` and `valueOf(name)` ([Enumerations](/spec/derivation/#enumerations)).
 
+A field of a data type with one variant is read with a dot, `p.x`. A field **every variant shares**
+is too: where each declared variant has a field of the name with one type, the type's own
+parameters standing for themselves, `e.name` reads it whichever variant `e` is.
+
+```avin
+data Entry
+  File(name: string, size: int)
+  Folder(name: string, entries: Vector[Entry])
+
+val e: Entry = Folder("docs", [File("a.txt", 3)])
+println(e.name) // docs
+```
+
+`value` of `Leaf(value: T)` and `Node(value: T, left: Tree[T], right: Tree[T])` is shared at every
+instance of `Tree[T]`, and so is a field of refined variants that all declare it with one type.
+A field some variants lack, `e.size`, or one the variants give different types, is reached by
+`match`, and the error names the variants without it or the types they give it; a variant whose
+fields hide a type parameter shares none. A shared field is not assigned, as no field of a data
+value is, a method may not take its name, and `with` stays refused on a type with several variants.
+It supplies a trait's `val` of the name, or its abstract method of no parameter list, as the field of
+a one-variant type does.
+
 ### Changing fields: `with`
 
 A data value never changes, so a changed one is a new value: `base with { f = v, … }` is a value of
@@ -785,6 +827,9 @@ class Savings(owner: string, balance: int, rate: real): Account(owner, balance),
   the initializers of the `val` and `var` fields declared in the body (`opened`). Methods are
   declarations and do not run.
 - The receiver is implicit. Members are in scope by their bare names, and `self` names the instance.
+  A method hides a function of its name, except in a bare call that no method of the name can take
+  by the number of arguments written and a function of the name can: in an `Ord` class, `max(a, b)`
+  is the free function and `max(other)` the method.
 - After `:` comes at most one superclass, with its constructor arguments, followed by any number of
   traits.
 - Classes are **final unless declared `open` or `abstract`**. Overriding requires `override`.
@@ -819,8 +864,9 @@ class Savings(owner: string, balance: int, rate: real): Account(owner, balance),
   the method, so a field holding a function is called by reading it first, `val f = x.name`;
   through the trait, or a type parameter it bounds, only the method is seen. Every
   other method of a field's name is an error at its declaration: a method of no trait, and a
-  method of no parameter list, which the field implements instead. The fields of a `data` type with
-  several variants are not read by name, so [a method may have the name of one](#impl).
+  method of no parameter list, which the field implements instead. A field some variants of a
+  `data` type lack is not read by name, so [a method may have the name of one](#impl); a field every
+  variant shares is, and takes no method's name.
 - Methods take the forms top-level functions take: a body after `=`, an indented body, or clauses,
   which match the arguments and not the receiver. A method may have type parameters of its own,
   after its class's.
@@ -836,12 +882,12 @@ class Savings(owner: string, balance: int, rate: real): Account(owner, balance),
   element of a `Vector[() -> int]` make the value; anywhere else, `println(c.bump)`,
   `s"${c.bump}"`, `c.bump == 0`, `val v = c.bump` with no type, `xs.iterator.next()`, or an
   argument whose parameter is a type parameter or `Any`, naming it without a call is an error
-  naming both fixes: "`bump` is called with `()`: write `c.bump()`, or `() -> c.bump()` for a
+  naming both fixes: "`bump` is declared with `()`, so call it as `c.bump()`, or `() -> c.bump()` for a
   function value". The fix is written on the receiver as the program named it: a local or a
   parameter by its name, `self`, a type for a static member, and nothing for the implicit `self` of
-  a bare name. A placeholder's is `_.toInt()` alone, since a `_` cannot stand in a lambda of its
-  own; any other receiver, `Some(1).iterator`, is not repeated, and the fix is `.iterator()`. Among overloads that include one of no
-  parameters, a bare name with no expected function type gets the same error. A missing `()` is
+  a bare name. A placeholder's is `_.charIterator()` alone, since a `_` cannot stand in a lambda of
+  its own; any other receiver, `Some(1).iterator`, is not repeated, and the fix is `.iterator()`.
+  Among overloads that include one of no parameters, a bare name with no expected function type gets the same error. A missing `()` is
   far likelier there than a wanted function, which would otherwise surface only as wrong output.
   A method with parameters, `acct.deposit`, is a value wherever it is named.
 - A field declared in the body without a type has its initializer's type. The body cannot
@@ -895,15 +941,15 @@ val f = () -> c.head
 - **The standard library declares every pure accessor without a parameter list**: a method of no
   parameters that answers from its receiver, or a static one from its type, changing nothing and
   handing out nothing to change or use up. `opt.isDefined`, `opt.get`, `r.isOk`, `e.swap`,
-  `s.trim`, `s.headOption`, `c.isDigit`, `n.abs`, `x.isNaN`, `d.toSeconds`, `date.year`,
-  `5.seconds`, `m.groupCount`, `err.message`, `json.keys`. What keeps `()` is what has an effect or
-  hands out a fresh mutable object or an iterator (`next()`, `iterator()`, `toBuffer()`,
-  `charIterator()`); what reaches a resource outside the program (a file, a socket, a child process,
-  a lock, a future, a signal); a constructor or factory (`Vector.empty[int]()`, `newBuilder()`); a
-  name that also has an overload with parameters (`s.toInt()` beside `s.toInt(16)`, and with it the
-  whole family `toLong()`, `toReal()`, `toBool()` and their `…Option()`; `stripMargin()` beside
-  `stripMargin('#')`); and the methods of the traits every type implements and derives produce,
-  `toString()`, `hash()`, `zero()`, `one()`, `negate()` and `shape()`.
+  `s.trim`, `s.headOption`, `s.toInt`, `s.toIntOption`, `c.isDigit`, `n.abs`, `x.isNaN`,
+  `d.toSeconds`, `date.year`, `5.seconds`, `m.groupCount`, `err.message`, `json.keys`. What keeps
+  `()` is what has an effect or hands out a fresh mutable object or an iterator (`next()`,
+  `iterator()`, `toBuffer()`, `charIterator()`); what reaches a resource outside the program (a
+  file, a socket, a child process, a lock, a future, a signal); a constructor or factory
+  (`Vector.empty[int]()`, `newBuilder()`); a name that also has an overload with parameters
+  (`stripMargin()` beside `stripMargin('#')`); and the methods of the traits every type implements
+  and derives produce, `toString()`, `hash()`, `zero()`, `one()`, `negate()` and `shape()`. Reading
+  in another base has a name of its own, so the conversions keep theirs bare: `s.parseInt(16)`.
 - **With `def`, the result type may be left to inference**: `def perimeter = 2.0 * (w + h)`. Without
   `def`, a name followed by `=` is an assignment.
 - It is not a field: `c.head = 3` is an error, and a class cannot declare a field and a method of
@@ -1189,7 +1235,8 @@ impl Named for Book
   trait's `val` is public, is never `var`, and shares its name with no other member of the trait.
 - **A conforming type supplies it with a public field of that name**: a class parameter marked `val`
   or `var`, a `val` or `var` of the class body, a field inherited from the superclass, or, through an
-  impl, a field of a `data` type with one variant. The field's type is the `val`'s or, where that is a
+  impl, a field every value of a `data` type has: one of its one variant, or one
+  [every variant shares](#data). The field's type is the `val`'s or, where that is a
   class or a trait, one conforming to it. A `var` field supplies a `val`: the class assigns it, and a
   read through the trait sees the current value. A method does not supply a `val`, and neither does a
   private field. A class that is not abstract supplies every `val` of its traits; an abstract class
@@ -1276,7 +1323,7 @@ value: `Add`'s `zero` and `Mul`'s `one` are the identities of their operators.
   `object BigInt`'s `apply`, unless the companion declares a member of that name itself, which
   `Name.member` then means.
 - **The name of a data type whose variant of its own name has no fields is also a value**, so
-  `Lone.hi()` of `data Lone()` calls the method `hi` of that value, as `val l = Lone; l.hi()` does,
+  `Lone.hi()` of `data Lone` calls the method `hi` of that value, as `val l = Lone; l.hi()` does,
   and `Lone.hi` without a call is a function value bound to it. Where the type has a static member
   of the name, `Lone.unit()`, the name is the type's and calls the static member; a value's method
   of that name is then called on a value.
@@ -1435,10 +1482,27 @@ to a trait whose members are all static is also no [variance](/spec/generics/#va
 a class or `data` type.
 
 A built-in type conforms to a trait only through an impl, and meets the trait as a bound: each
-instance of generic code calls the impl's method directly. A built-in value is not an object, so a
-trait's default bodies, which every conforming object shares, do not reach it: an impl for a
-built-in type implements every method of the trait, defaults included. A static member's default,
-which belongs to no value, reaches it as it reaches any type.
+instance of generic code calls the impl's method directly. A trait's default bodies reach it too:
+each impl for a built-in type (a `string`, every integer width, `real`, `char`, `bool`, `byte`,
+`unit` or a tuple) takes its own copy of every default body it does not implement, compiled for that
+type with `self` the value, the way a static member's default is compiled once per type. In a trait
+that mentions `Self`, `self` there is a value of the type itself; in one that does not, it is the
+value seen as the trait. The copy is what a call on the value runs (`"ab".describe()`), what a
+parameter bounded by the trait runs at that type, and what the value's table holds where it is seen
+as the trait. A default calling another default calls the type's copy of it, or the impl's own
+method where the impl gives one.
+
+```avin
+trait Sized
+  size -> int
+  describe() -> string = s"$size units"
+
+impl Sized for string
+  size -> int = charCount
+
+main()
+  println("héllo".describe())   // 5 units
+```
 
 - **An impl adds methods, never state.** Its body declares methods only: no fields and no
   statements. A method an impl in a class's or an object's module adds to it is one of its methods,
@@ -1446,12 +1510,15 @@ which belongs to no value, reaches it as it reaches any type.
   subclass may override it. A method with the name and parameter types of one the type already has
   is an error; one with other parameter types overloads it.
 - **Inside an impl's methods the receiver is implicit**, as in a class: `self` is the value, the
-  type's methods are in scope by bare name, and so are the fields of a `data` type with one variant,
-  the fields `self.name` reaches. A type with several variants takes `self` apart with `match`.
+  type's methods are in scope by bare name, and so are the fields `self.name`
+  reaches: those of a `data` type with one variant, and those every variant of a type with several
+  shares. Such a type reaches its other fields by taking `self` apart with `match`.
   A `private` method of an impl is callable only in the impl's module.
-- **A method may have the name of a field of a type with several variants**, whose fields are
+- **A method may have the name of a field some variants of a type with several lack**, which is
   reached by `match` alone, so that `radius()` can answer for every variant what
-  `Circle(radius: real)` holds. `s.radius()` calls the method, inside the type's methods the bare
+  `Circle(radius: real)` holds. A field every variant has with one type is read by name (see
+  [data](#data)), and a method of its name is an error, as for a type with one variant.
+  `s.radius()` calls the method, inside the type's methods the bare
   name is the method, and in a `match` arm a pattern's binding of the name hides it, as it hides any
   other. This holds for a type with several refined variants too, at every instance, and for a
   [`static lazy val`](#values-of-the-type-static-lazy-val). Where the type has
@@ -1604,7 +1671,7 @@ impl[A: Describe] Describe for Box[A]
   (`impl[T] Seq[T]`, `impl[A, B] (A, B)`), an impl for a type's instances at some type arguments
   (`impl Named for Box[int]`) or an extension, none of which has one type of its own to keep it for.
   Its name may not be another of the impl's values, one of the impl's methods, or a
-  field of a class or of a data type with one variant, which its methods read by the bare name.
+  field of a class or one every value of a data type has, which its methods read by the bare name.
 - **A value whose initializer needs its own value is a compile error** when the initializer's own
   code reads it by name, directly or through the initializers of the impl's other values it reads by
   name; the chain is reported from its earliest-declared member: ``the `static lazy val` `first`
@@ -1847,7 +1914,7 @@ type Parsed[T] = Result[T, ParseError]
 type Lookup = (Index, string) -> Parsed[int]
 
 serve(path: string, h: Handler) -> unit = …
-val log: (string) -> unit = println(_)
+val log: (string) -> unit = println
 ```
 
 A short type needs no alias, and a value with its own identity and named fields is a `data` type
@@ -1977,6 +2044,8 @@ representation is.
   one type twice, the opaque type or the representation, collapses to it.
 - An opaque type has no supertype (`opaque type X <: Y` is refused), no annotations and no
   `derives` clause.
+- An opaque type may carry `within` and `where`, which `Name(r)` checks in its module:
+  `opaque type Port = int within 1..65535` ([contracts](/spec/contracts/#distinct-and-opaque)).
 - Its name is a type's, under the rules for an alias's name; it is public unless marked `private`,
   and imported or reached through its module as any type is.
 
@@ -2054,9 +2123,11 @@ main() = println(s"${circleArea(Circle(2))}")
   are reported. The same name in different modules is no clash.
 - **Another module's declarations are imported, per file.** `import a.b.X` brings `X` into the file;
   `import a.b.{X, y as z}` brings several, and `as` names one differently. There is no wildcard
-  import. Importing a name the module does not declare, a private declaration, a name the file's own
-  module declares or one another import already brings in is an error; an import the file does not
-  use is not.
+  import: `import a.b.*` is an error that says to name what is wanted or to import the module whole.
+  An import that is an error is the one error reported: no use of the name it was to bring in is
+  reported beside it. Importing a name the module does not declare, a private declaration, a name
+  the file's own module declares or one another import already brings in is an error; an import the
+  file does not use is not.
 - **A module may be imported whole.** `import a.b` binds the module under its last segment and
   `import a.b as c` under `c`; `b.X` then reaches `a.b`'s public `X`, whatever it is: a type
   (`b.Point`, in type position too), function, value, object or variant (`b.Some(x)`, in patterns
@@ -2065,6 +2136,13 @@ main() = println(s"${circleArea(Circle(2))}")
   import, and a local, parameter or member of the enclosing class named like the module hides it.
   Importing `a.b` makes only `a.b` reachable, not its submodules; each module named in code is
   imported.
+- **`self` in an import's braces is the module itself**: `import a.b.{self, X}` binds the module as
+  `b` and its `X`, as `import a.b` and `import a.b.{X}` do together, and `import a.b.{self as c, X}`
+  binds the module as `c`. It stands anywhere in the list, and every rule of the two imports holds.
+  What stands before the braces must be a module; where a module `a` declares a `b` and there is a
+  module `a.b` too, `import a.b` names the declaration and `import a.b.{self}` the module. `self`
+  names a module nowhere else: `import a.b.self` is an error, and so is `self` in an `export`, since a
+  module is not a declaration.
 - **Importing a module, or any declaration of it, also brings in the methods its
   [extensions](#extensions) add**, so `"hey".shout()` works in every file that imports `words`.
 - **A module may export declarations of other modules**, presenting one surface over modules it
@@ -2128,7 +2206,9 @@ main() = println(s"${circleArea(Circle(2))}")
 
 **The comment directly above a declaration documents it**: the run of `//` lines with no blank line
 between them and the declaration, any annotations between skipped. The comment above a file's
-`module` line documents the module. Nothing else marks a doc comment: the language server's hover
+`module` line documents the module. Nothing else marks a doc comment. A line of one written
+`/// text`, or `///` alone, reads as `// text` and `//`, and `avin fmt` writes it so; a line of four
+slashes or more, and `///text` with no space, keep all they have. The language server's hover
 shows it under the declaration's header, and [`avin doc`](/getting-started/#api-documentation)
 writes it into the program's pages.
 
@@ -2156,7 +2236,7 @@ data Shape
   `avin.fs.File` or a module's name, then the prelude, then the one declaration of the program with
   that name. `[Name]` that names nothing is left as the text it is; `` [`Name`] `` that names nothing,
   and a destination that names neither a declaration nor a page of the documentation, are what
-  `avin doc --check` fails on.
+  `avin doc --check` fails on. Each problem is told with the file, line and column it is written at.
 
 ## Literate source
 

@@ -370,7 +370,8 @@ index_class_field(c: *Checker, unit: usize, at: Span, k: usize, index: usize)
     val ty: &Type = f.ty.unwrap_or(ErrorType)
     index_note(c, unit, at, home, name_in(c.units[home].src, f.span, f.name), f.span.start, ValueTarget(keyword, f.name, ty, FieldRole))
 
-/** A field of a data type with one variant, at the type the value it is read from gives it. */
+/** A field of a data type's one variant, or of its first where every variant shares the field, at the
+ * type the value it is read from gives it. */
 index_data_field(c: *Checker, unit: usize, at: Span, id: usize, index: usize, ty: &Type)
     if c.index is None then return
     val d = c.data[id]
@@ -543,10 +544,12 @@ index_import(c: *Checker, unit: usize, i: Import, whole: bool)
     ix.renaming = false
 
 private index_imported(c: *Checker, unit: usize, i: Import, whole: bool)
-    val at = last_name_in(c.units[unit].src, i.span, i.binding)
+    // The word `self` in `a.b.{self}` means the module, whose name is not written there again.
+    val at = if i.itself then i.binding_span else last_name_in(c.units[unit].src, i.span, i.binding)
     index_imported_at(c, unit, at, i, whole)
-    // `a.{f as g}` also writes the declaration's own name, which means the declaration too.
-    if !whole && i.name_span.end > i.name_span.start && (i.name_span.start != i.binding_span.start || i.name_span.end != i.binding_span.end)
+    // `a.{f as g}` also writes the declaration's own name, which means the declaration too, as `self`
+    // means the module in `a.{self as g}`.
+    if (!whole || i.itself) &&i.name_span.end > i.name_span.start && (i.name_span.start != i.binding_span.start || i.name_span.end != i.binding_span.end)
         index_imported_at(c, unit, i.name_span, i, whole)
 
 private index_imported_at(c: *Checker, unit: usize, at: Span, i: Import, whole: bool)
@@ -660,8 +663,31 @@ render_target(c: *Checker, target: Target) -> string = target match
     ModuleTarget(name) -> s"module $name"
     TypeParamTarget(name) -> s"type parameter $name"
 
-// A type as a reader sees it: solved, and a by-name parameter's type as the type it reads as.
-private shown_type(c: *Checker, ty: &Type) -> &Type = solve(c.vars, ty)
+// A type as a reader sees it: solved, a by-name parameter's type as the type it reads as, and each
+// mutable collection by the name that tells it from the immutable one, `mutable.Map`.
+private shown_type(c: *Checker, ty: &Type) -> &Type = mutable_named(c, solve(c.vars, ty))
+
+// `t` with each class of `avin.collections.mutable` in it named through its module.
+private mutable_named(c: *Checker, t: &Type) -> &Type = *t match
+    Tuple(items) -> Tuple(mutable_named_all(c, items))
+    Function(params, result, sendable) -> Function(mutable_named_all(c, params), mutable_named(c, result), sendable)
+    ByName(inner) -> ByName(mutable_named(c, inner))
+    Contextual(inner) -> Contextual(mutable_named(c, inner))
+    Data(id, name, args) -> Data(id, name, mutable_named_all(c, args))
+    Class(id, name, args) ->
+        val apart = c.classes[id].module_name == "avin.collections.mutable" && !name.contains(".")
+        Class(id, if apart then "mutable." + name else name, mutable_named_all(c, args))
+    Opaque(id, name, args, repr) -> Opaque(id, name, mutable_named_all(c, args), repr)
+    Union(members) -> Union(mutable_named_all(c, members))
+    Constructor(body, arity) -> Constructor(mutable_named(c, body), arity)
+    Applied(head, args) -> Applied(mutable_named(c, head), mutable_named_all(c, args))
+    _ -> t
+
+private mutable_named_all(c: *Checker, items: Buf[&Type]) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for item in items
+        out.push(mutable_named(c, item))
+    out
 
 /** A function's signature, as its declaration would be written: a method is named with the type it
  * belongs to, and a result of `unit` is left out, as a declaration leaves it out. */
@@ -787,7 +813,7 @@ private data_header(c: *Checker, id: usize) -> string
     var out = str_builder()
     out.push(data_head(d))
     for v in d.variants
-        out.push("\n    " + variant_header(v))
+        out.push("\n  " + variant_header(v))
     out.finish()
 
 /** A data type's first line as its declaration would be written: its name, type parameters and
@@ -795,6 +821,20 @@ private data_header(c: *Checker, id: usize) -> string
 data_head(d: &DataDecl) -> string
     var out = str_builder()
     out.push("data " + d.name + type_params_text(d.type_params))
+    for i in 0..<d.derives.len()
+        out.push((if i == 0 then " derives " else ", ") + show_type(d.derives[i]))
+    out.finish()
+
+/** Whether `d` is a record: one variant, named as the type is, written `data P[T](a: T)`. */
+is_record(d: &DataDecl) -> bool = d.variants.len() == 1 && d.variants[0].name == d.name
+
+/** A record's declaration as it would be written on one line: its name, type parameters with their
+ * bounds, fields and derived traits, `data Labelled[T: Ord](label: string, value: T) derives Eq`. */
+record_header(d: &DataDecl) -> string
+    val v = d.variants[0]
+    var out = str_builder()
+    out.push("data " + d.name + type_params_text(d.type_params))
+    out.push(variant_header(v)[v.name.bytes.len..])
     for i in 0..<d.derives.len()
         out.push((if i == 0 then " derives " else ", ") + show_type(d.derives[i]))
     out.finish()
@@ -866,14 +906,22 @@ member_span(src: Source, whole: Span, name: string) -> Span
 word_byte(c: u8) -> bool =
     c >= u8('a') && c <= u8('z') || c >= u8('A') && c <= u8('Z') || c >= u8('0') && c <= u8('9') || c == u8('_') || c >= 0x80
 
+/** A line of a doc comment as Avin writes it: `/// text`, and `///` alone, is `// text` with a slash
+ * too many, and any other comment is itself. */
+plain_comment(text: string) -> string =
+    if text == "///" || text.starts_with("/// ") then text[1..] else text
+
 /** The comment directly above a declaration beginning at `starts`, past any annotations between:
  * its `//` lines, or a `/** … */` block, as text. Empty when there is none. */
 doc_before(b: []const u8, starts: usize) -> string
-    var line_start = if starts > b.len then b.len else starts
+    val begins = if starts > b.len then b.len else starts
+    var line_start = begins
     while line_start > 0 && b[line_start - 1] != u8('\n')
         line_start -= 1
-        // A declaration after something else on its line, a class's parameter, has no comment of its own.
-        if b[line_start] != u8(' ') && b[line_start] != u8('\t') && line_start < starts then return ""
+    // A declaration after something else on its line, a class's parameter, has no comment of its own;
+    // its modifiers and its `def` are part of it.
+    for word in from_utf8_lossy(b[line_start..<begins]).fields()
+        if word != "def" && word != "private" && word != "override" && word != "static" then return ""
     var lines: Buf[string] = buf()
     var in_block = false
     while line_start > 0
@@ -891,7 +939,7 @@ doc_before(b: []const u8, starts: usize) -> string
             lines.push(text.trim_start_matches("*").trim())
             continue
         if text.starts_with("//")
-            val rest = text[2..]
+            val rest = plain_comment(text)[2..]
             lines.push(if rest.starts_with(" ") then rest[1..] else rest)
         elif text.ends_with("*/")
             val inner = text[0..<text.bytes.len - 2].trim()

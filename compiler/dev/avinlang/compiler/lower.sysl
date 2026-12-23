@@ -366,6 +366,8 @@ private struct Lowering
     /** The variants the program makes a value of at each instance of their type, by `made_key`: an
      * arm on a variant no code makes at the instance matched is not compiled (`unmade_pattern`). */
     made: Map[string, bool] = map()
+    /** How a trap names each unit's file, by the unit's index. */
+    trap_files: Buf[string] = buf()
 
 /** One pack of a variant with hidden type parameters at one instance of its type: the instance, the
  * hidden types, the layout of its fields at them, and its descriptor's index in `layout_made`'s
@@ -496,8 +498,9 @@ lower_program(program: TProgram) -> MirProgram = lower_program_cached(program, m
  * whose own key has an entry there is read back rather than lowered, and every instance lowered that
  * an entry can hold gets one, in the program's `key_inputs`. With `debug`, every function the source
  * declares carries where its code comes from and its variables, and the program each function's
- * `FunctionDebug`. */
-lower_program_cached(program: TProgram, cached: Map[string, string], caching: bool, debug: bool = false) -> MirProgram
+ * `FunctionDebug`. A trap names a file by its name alone, or as `files` does, by its unit's index,
+ * where that is not empty. */
+lower_program_cached(program: TProgram, cached: Map[string, string], caching: bool, debug: bool = false, files: Buf[string] = buf()) -> MirProgram
     var global_types: Buf[Option[MirType]] = buf()
     for g in 0..<program.globals.len()
         // A union with a scalar member keeps its tag and bits here, and its reference word apart.
@@ -525,6 +528,9 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
     var constant_globals: Buf[bool] = buf()
     val keyer = key_maker(program, ordinals, constant_globals, world)
     var l = Lowering(program, buf(), map(), buf(), map(), buf(), buf(), map(), buf(), buf(), map(), map(), map(), map(), buf(), map(), buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), 0, buf(), buf(), 0, map(), false, global_types, generic_base, buf(), map(), map(), map(), buf(), buf(), false, false, Span(0, 0), buf(), false, buf(), false, 0, buf(), plan, map(), buf(), map(), buf(), buf(), false, buf(), false, None, buf(), false, buf(), buf(), map(), conformance_memo(), map(), buf(), local, ordinals, map(), "", map(), false, buf(), keyer, buf(), cached, caching, buf(), buf(), false, 0, entry_writer(), 0, false, type_names(program), map(), map(), map(), map(), 0, map(), 0, map(), 0, map(), 0, global_names(program), buf(), buf(), debug, false, buf(), 0, buf(), false, false, map(), buf(), buf(), false, mir_signatures(), map(), map())
+    for i in 0..<program.sources.len()
+        val name = program.sources[i].name
+        l.trap_files.push(if i < files.len() then files[i] else file_name(name).unwrap_or(name))
     // Record 0 is for the objects no value of the program's types is: the boxes of captured
     // variables. A closure's record is its function type's.
     l.records.push(TypeRecord("a captured variable", buf(), None, None, None, None, false, buf(), 0))
@@ -1300,10 +1306,15 @@ private method_table(l: *Lowering, t: &Type) -> Buf[Option[usize]]
 // of `m`, or, for an option kept as a pointer, whose table only the object it stands for carries, one
 // that takes that object where the trait's method takes `Self` and calls `m` with the pointer. A
 // trait's default body takes the object itself.
-private table_entry(l: *Lowering, t: &Type, m: usize, type_args: Buf[&Type], position: usize) -> usize
+private table_entry(l: *Lowering, t: &Type, m: usize, given_args: Buf[&Type], position: usize) -> usize
+    // A built-in value's copy of a trait's default body is compiled for its type, and a boxed value's
+    // table reaches it through an entry that takes the value out of its box.
+    var type_args = given_args
+    val own_copy = builtin_default(l, l.program.symbols[m], t) && type_args.len() == l.program.symbols[m].type_params.len()
+    if own_copy then type_args = with_static_self(l, l.program.symbols[m], t, type_args)
     // A constructor trait's default body is compiled for the constructor `t` is an application of.
     val code = instance(l, m, with_constructor(l, m, t, type_args))
-    if is_trait_method(l, l.program.symbols[m]) then return code
+    if is_trait_method(l, l.program.symbols[m]) && !own_copy then return code
     if !pointer_option(l, t) && !value_boxed(l, t) then return code
     val key = s"adapter ${instance_key(m, type_args, false)}"
     if l.instance_index.get(key) is Some(index) then return index
@@ -1989,8 +2000,8 @@ private type_description(l: *Lowering, t: &Type) -> Option[Operand]
             name = n
             home = l.program.data[id].module_name
             parts = xs
-        Class(k, n, xs) ->
-            name = n
+        Class(k, _, xs) ->
+            name = l.program.classes[k].name
             home = l.program.classes[k].module_name
             parts = xs
         Opaque(a, n, xs, _) ->
@@ -2403,8 +2414,12 @@ private record_made(l: *Lowering, t: &Type) -> usize
     if *t is Tuple(items)
         for item in items
             parts.push(record_of(l, item))
-    // A class or data part is seen through what its declarations make it, as a reference both ways.
-    val part_view = if *t is Class(_, _, _) || *t is Data(_, _, _) then ancestors.len() elif object then 1 else 0
+    // A class or data part is seen through what its declarations make it, as a reference both ways;
+    // a ranged or predicate part through its chain of bases, laid out as it is.
+    val narrow = *t match
+        Opaque(id, _, _, _) -> narrows_alias(l, id)
+        _ -> false
+    val part_view = if *t is Class(_, _, _) || *t is Data(_, _, _) || narrow then ancestors.len() elif object then 1 else 0
     l.records[index] = TypeRecord(name, ancestors, None, None, None, None, keeps_owners(l, t), parts, part_view)
     index
 
@@ -2486,13 +2501,18 @@ private holds_handles(l: *Lowering, t: &Type, seen: *Buf[string], hidden: bool =
         TypeVar(_, _, _) -> hidden
         _ -> false
 
-/** The classes and traits `t` conforms to besides itself and `Any`, each once. A tuple's other
- * tuple types are tested through its parts' records, so they are not among them. */
+/** The classes and traits `t` conforms to besides itself and `Any`, each once, and for a ranged or
+ * predicate type each type down its chain of bases. A tuple's other tuple types are tested through
+ * its parts' records, so they are not among them. */
 private supertypes(l: *Lowering, t: &Type) -> Buf[&Type]
     var out: Buf[&Type] = buf()
     *t match
         Class(_, _, _) -> class_ancestors(l, t, &out)
         Data(_, _, _) -> class_ancestors(l, t, &out)
+        Opaque(id, _, _, base) ->
+            if narrows_alias(l, id)
+                out.push(base)
+                for up in supertypes(l, base) do out.push(up)
         _ -> ()
     out
 
@@ -2866,7 +2886,8 @@ private note_tested(l: *Lowering, index: usize)
 
 /** Whether only a value of exactly type `t` has type `t`: true of every type but an open or
  * abstract class, a trait, an instance of a type with a parameter that is not invariant, a function
- * type (whose parameters and result vary, and which a class may extend), and a tuple with a part of
+ * type (whose parameters and result vary, and which a class may extend), a ranged or predicate type
+ * and the root of one the program declares (a `Percent` is an `int`), and a tuple with a part of
  * one. */
 private exact(l: *Lowering, t: &Type) -> bool = *t match
     Class(k, _, _) -> l.program.classes[k].decl.modifier == "" && all_invariant(l.program.classes[k].decl.type_params)
@@ -2876,7 +2897,15 @@ private exact(l: *Lowering, t: &Type) -> bool = *t match
         for item in items
             if *item is AnyType || !exact(l, item) then return false
         true
-    _ -> true
+    Opaque(id, _, _, _) -> !narrows_alias(l, id)
+    _ -> !is_narrow_root(l, t)
+
+/** Whether `t` is the root of a ranged or predicate type of the program: the type its entry takes. */
+private is_narrow_root(l: *Lowering, t: &Type) -> bool
+    for entry in l.program.narrow_entries
+        if entry is Some(e)
+            if same_type(l.program.symbols[e].params[0], t) then return true
+    false
 
 private all_invariant(params: Buf[TypeParam]) -> bool
     for p in params
@@ -3015,7 +3044,11 @@ private option_pointer(l: *Lowering, t: &Type, object: Operand) -> Operand
 // Whether a value of static type `from` always has type `to`: `to` is `Any`, or `from` itself, or
 // a type a value of `from` is with no conversion: an ancestor, an instance of the same generic type
 // as variance allows, a tuple part by part.
-private always_is(l: *Lowering, from: &Type, to: &Type) -> bool = value_always_is(lowering_conformances(l), from, to)
+// A ranged or predicate type is a subtype of each type down its chain of bases, laid out as its root,
+// itself and as a covariant part of another type (`narrow_always_is`).
+private always_is(l: *Lowering, from: &Type, to: &Type) -> bool
+    if value_always_is(lowering_conformances(l), from, to) then return true
+    narrow_always_is(l, from, to)
 
 /** `always_is` as the conformances `f` of a finished program decide it. */
 value_always_is(f: Conformances, from: &Type, to: &Type) -> bool
@@ -3028,7 +3061,99 @@ value_always_is(f: Conformances, from: &Type, to: &Type) -> bool
 /** `always_is` of two types with their numbers, remembered. */
 private always_is_known(l: *Lowering, from: KnownType, to: KnownType) -> bool
     val f = lowering_conformances(l)
-    l.memo.always_is(f, from, to)
+    if l.memo.always_is(f, from, to) then return true
+    narrow_always_is(l, from.ty, to.ty)
+
+// Whether a value of type `from`, where `value_always_is` says no, still always has type `to` through a
+// ranged or predicate type in it: `from` is such a type and `to` is down its chain of bases, or `from`
+// seen as `to`'s class, data type or tuple has such a type at a covariant place where `to` has a type
+// down its chain. A `Percent` is an `int`, and a `Vector[Percent]` a `Vector[int]` and so a `Seq[int]`,
+// laid out alike with no conversion, as the checker sees them; a method table, a record's ancestors
+// and a type test must agree with it.
+private narrow_always_is(l: *Lowering, from: &Type, to: &Type) -> bool
+    if !names_narrow(l, from) then return false
+    val f = lowering_conformances(l)
+    val seen = narrow_widened(l, from, to).unwrap_or(from)
+    if !same_type(seen, from) && value_always_is(f, seen, to) then return true
+    if !is_reference(seen) then return false
+    narrow_widened(l, view_as(f, seen, to), to) match
+        Some(w) -> same_type(w, to)
+        None -> false
+
+/** Whether `t` names a ranged or predicate type anywhere in it. */
+private names_narrow(l: *Lowering, t: &Type) -> bool = *t match
+    Opaque(id, _, args, _) -> narrows_alias(l, id) || any_names_narrow(l, args)
+    Tuple(items) -> any_names_narrow(l, items)
+    Data(_, _, args) -> any_names_narrow(l, args)
+    Class(_, _, args) -> any_names_narrow(l, args)
+    _ -> false
+
+private any_names_narrow(l: *Lowering, items: Buf[&Type]) -> bool
+    for item in items
+        if names_narrow(l, item) then return true
+    false
+
+/** Whether alias `id`, which an `Opaque` type names, is a ranged or predicate type. */
+private narrows_alias(l: *Lowering, id: usize) -> bool = id < l.program.narrow_entries.len() && l.program.narrow_entries[id] is Some(_)
+
+/** Whether `t` is on the chain of bases of `from`, `from` itself included. */
+private on_narrow_chain(l: *Lowering, from: &Type, t: &Type) -> bool
+    if same_type(from, t) then return true
+    *from match
+        Opaque(id, _, _, base) -> narrows_alias(l, id) && on_narrow_chain(l, base, t)
+        _ -> false
+
+/** `from` with each ranged or predicate type in it that `to` names a type down its chain of bases at
+ * the same place taken as that type: `from` itself where it is such a type, a tuple's part, and a
+ * covariant type argument. A `Percent` is an `int` and a `Vector[Percent]` a `Vector[int]`, laid out
+ * alike, with no conversion; the checker sees them so, and a method table, a record's ancestors and a
+ * type test must agree with it. `None` where nothing is taken so. */
+private narrow_widened(l: *Lowering, from: &Type, to: &Type) -> Option[&Type]
+    if same_type(from, to) then return None
+    if *from is Opaque(id, _, _, base)
+        if narrows_alias(l, id) && on_narrow_chain(l, base, to) then return Some(to)
+        return None
+    *from match
+        Tuple(xs) -> *to match
+            Tuple(ys) ->
+                if xs.len() != ys.len() then return None
+                val parts = widened_parts(l, xs, ys, None)?
+                Some(Tuple(parts))
+            _ -> None
+        Data(d, name, xs) -> *to match
+            Data(e, _, ys) ->
+                if d != e then return None
+                val args = widened_args(l, l.program.data[d].decl.type_params, xs, ys)?
+                Some(Data(d, name, args))
+            _ -> None
+        Class(k, name, xs) -> *to match
+            Class(j, _, ys) ->
+                if k != j then return None
+                val args = widened_args(l, l.program.classes[k].decl.type_params, xs, ys)?
+                Some(Class(k, name, args))
+            _ -> None
+        _ -> None
+
+// The type arguments `xs` with each covariant one taken as its `ys` counterpart as `narrow_widened`
+// takes it; `None` where none is.
+private widened_args(l: *Lowering, params: Buf[TypeParam], xs: Buf[&Type], ys: Buf[&Type]) -> Option[Buf[&Type]]
+    if xs.len() != ys.len() || xs.len() != params.len() then return None
+    widened_parts(l, xs, ys, Some(params))
+
+private widened_parts(l: *Lowering, xs: Buf[&Type], ys: Buf[&Type], params: Option[Buf[TypeParam]]) -> Option[Buf[&Type]]
+    var out: Buf[&Type] = buf()
+    var changed = false
+    for i in 0..<xs.len()
+        val covariant = params match
+            Some(ps) -> ps[i].variance is Covariant
+            None -> true
+        val part = if covariant then narrow_widened(l, xs[i], ys[i]) else None
+        part match
+            Some(p) ->
+                out.push(p)
+                changed = true
+            None -> out.push(xs[i])
+    if changed then Some(out) else None
 
 /** `t` as an instance of the class or trait `target`, through the conformances that hold at its type
  * arguments, as `holding_ancestor` finds it, remembered. */
@@ -3379,19 +3504,21 @@ private union_rendering(l: *Lowering, function: usize, t: &Type, operands: Buf[O
 // value of the static type `receiver`: some type argument the parameter does not take the other way
 // is a number, a `char`, a `bool` or `unit` on one side and a different type on the other. A value of
 // such a type has no subtype but `Nothing` and is never boxed inside a container, so a `Vector[Any]`
-// or a `Vector[Shape]` is never a `Vector[int]`, and the reverse.
-private never_reaches(f: Conformances, head: usize, up: &Type, receiver: &Type) -> bool
+// or a `Vector[Shape]` is never a `Vector[int]`, and the reverse. A ranged or predicate type is the
+// exception: where the parameter is covariant, a `Vector[Percent]` is a `Vector[int]`.
+private never_reaches(l: *Lowering, head: usize, up: &Type, receiver: &Type) -> bool
     val xs = *up match
         Class(_, _, a) -> a
         _ -> return false
     val ys = *receiver match
         Class(_, _, a) -> a
         _ -> return false
-    val params = f.classes[head].decl.type_params
+    val params = l.program.classes[head].decl.type_params
     if xs.len() != ys.len() || xs.len() != params.len() then return false
     for i in 0..<xs.len()
         if params[i].variance is Contravariant then continue
         if same_type(xs[i], ys[i]) || *xs[i] is Nothing || *ys[i] is Nothing then continue
+        if params[i].variance is Covariant && narrow_widened(l, xs[i], ys[i]) is Some(_) then continue
         if is_plain_value(xs[i]) || is_plain_value(ys[i]) then return true
     false
 
@@ -3465,11 +3592,11 @@ private dispatch_sites(l: *Lowering) -> Buf[DispatchSite]
         for held in group
             val g = held.function
             if held.up is Some(up)
-                if never_reaches(f, head, up, call.receiver) then continue
+                if never_reaches(l, head, up, call.receiver) then continue
             single match
                 Some(s) -> if s != g then many = true
                 None -> single = Some(g)
-            if held.up is Some(_) && l.memo.always_is(f, types[held.descriptor], receiver) then guards.push(DispatchGuard(held.descriptor, g))
+            if held.up is Some(_) && always_is_known(l, types[held.descriptor], receiver) then guards.push(DispatchGuard(held.descriptor, g))
             // A call reaching more than one method through more guards than a guarded call tests
             // stays a call through the table, whatever else the descriptors hold.
             if many && guards.len() > MaxGuards then break
@@ -3519,6 +3646,11 @@ private direct_call_keeping(l: *Lowering, e: &TExpr, function: usize, args: Buf[
     // A static member's default body is compiled for each type taking it, which follows its type
     // arguments, so its `Self` is the type it is called on.
     if static_default(l, callee) && args.len() > 0
+        val operands = call_operands(l, callee, args, false, kept)?
+        return call_resolved(l, e, function, callee, args, operands, with_static_self(l, callee, args[0].ty, type_args))
+    // A trait's default body called on a built-in value is compiled for the value's type, its `Self`
+    // that type and `self` the value itself, with no box.
+    if args.len() > 0 && builtin_default(l, callee, args[0].ty) && type_args.len() == callee.type_params.len()
         val operands = call_operands(l, callee, args, false, kept)?
         return call_resolved(l, e, function, callee, args, operands, with_static_self(l, callee, args[0].ty, type_args))
     // A trait's default body called on a value of a type with a covariant or contravariant parameter
@@ -3612,6 +3744,19 @@ private static_default(l: *Lowering, symbol: FunctionSymbol) -> bool
         Some(k) -> l.program.classes[k].decl.modifier == "trait" && !l.program.classes[k].constructor_trait
         None -> false
 
+/** Whether `symbol` is a trait's default body for values, called on a value of type `receiver`, a
+ * built-in type, a tuple or a function: a type no object of which holds a method table of its own
+ * conformances' defaults, so each takes its own copy of the body. */
+private builtin_default(l: *Lowering, symbol: FunctionSymbol, receiver: &Type) -> bool
+    if symbol.static_member || is_abstract_method(symbol) || !is_trait_method(l, symbol) then return false
+    builtin_value_type(concrete(l, receiver))
+
+/** Whether values of `t` take a copy of a trait's default bodies for their type. */
+private builtin_value_type(t: &Type) -> bool = *t match
+    Tuple(_) -> true
+    Function(_, _, _) -> true
+    _ -> is_builtin(t)
+
 /** The type arguments of an instance of static default `symbol` for the type `receiver`: the
  * method's own, then the type, which `Self` stands for in it. */
 private with_static_self(l: *Lowering, symbol: FunctionSymbol, receiver: &Type, type_args: Buf[&Type]) -> Buf[&Type]
@@ -3658,7 +3803,7 @@ private call_operands(l: *Lowering, callee: FunctionSymbol, args: Buf[&TExpr], d
 // A local function also receives what it captures, from where the caller keeps it.
 private push_captures(l: *Lowering, callee: FunctionSymbol, operands: *Buf[Operand])
     for x in callee.captured_locals
-        if l.local_slots[x] is Some(p) then operands.push(p.address)
+        if l.local_slots[x] is Some(p) then operands.push(if captured_by_value(l, x) then load(l, Some(p)).unwrap() else p.address)
     for x in callee.captured_params
         if param_operand(l, x) is Some(v) then operands.push(v)
 
@@ -3933,6 +4078,13 @@ private local_place(l: *Lowering, x: usize) -> Option[Place]
     val box = load(l, Some(place)).unwrap()
     Some(Place(field_address(l, box, FieldSlot(0, t)), t))
 
+/** Whether local `x`, captured by a local function or lambda, is handed to it as a value rather than
+ * as its place: a parameter of an enclosing lambda or local function, which nothing assigns, is
+ * captured as a top-level parameter is. A closure's entry then needs no slot of its own to hand the
+ * value on from, so its call of the function is a tail call. */
+private captured_by_value(l: *Lowering, x: usize) -> bool =
+    !l.boxed[x] && contains_index(l.program.symbols[l.locals[x].owner].param_locals, x)
+
 /** Whether local `x` is the function being lowered's own, kept in a slot of its own. */
 private own_local(l: *Lowering, x: usize) -> bool
     if x >= l.local_slots.len() || l.function_index >= l.instances.len() then return false
@@ -4070,8 +4222,9 @@ private set_self(l: *Lowering, function: usize)
         Some(k) -> k
         None -> return
     // A static member's default body is given the type taking it the same way, and so is a default
-    // body compiled for the instance its receiver is seen as (`variant_view`).
-    val own_self = l.program.classes[k].decl.modifier == "trait" && !symbol.lambda && !symbol.static_member && !is_abstract_method(symbol) && takes_self(l, k)
+    // body compiled for the instance its receiver is seen as (`variant_view`), or for a built-in type
+    // (`builtin_default`): each is given one more type argument than the method has.
+    val own_self = l.program.classes[k].decl.modifier == "trait" && !symbol.lambda && !symbol.static_member && !is_abstract_method(symbol)
     if !(l.program.classes[k].constructor_trait || static_default(l, symbol) || own_self) || l.subst.len() <= symbol.type_params.len() then return
     l.self_owner = self_owner(k)
     var args: Buf[&Type] = buf()
@@ -4107,19 +4260,36 @@ private machine(l: *Lowering, t: &Type) -> Option[MirType] = mir_type(concrete(l
  * with no machine value, or a static member's receiver, which is a type. */
 private param_machine(l: *Lowering, symbol: FunctionSymbol, i: usize) -> Option[MirType]
     if symbol.static_member && i == 0 then return None
+    if i == 0
+        if boxed_self(l, symbol) is Some(t) then return machine(l, t)
     machine(l, symbol.params[i])
 
-// A local function takes its declared parameters, then the address of each local it captures,
-// then the value of each top-level parameter it captures.
+/** In a built-in value's copy of a trait's default body (see `builtin_default`), the value's type
+ * where a value of it is kept in a box as a trait's value: the copy takes the value itself, as a call
+ * on the value and the boxed value's table entry pass it, and boxes it once as `self`, whose type in
+ * the body is the trait where the trait does not mention `Self`. */
+private boxed_self(l: *Lowering, symbol: FunctionSymbol) -> Option[&Type]
+    if l.self_owner == 0 || l.self_args.len() == 0 || symbol.root is Some(_) || symbol.lambda || symbol.params.len() == 0 then return None
+    if symbol.static_member || is_abstract_method(symbol) || !is_trait_method(l, symbol) then return None
+    // In a trait mentioning `Self`, `self` is a `Self`, which is the value's own type here already.
+    if !(*concrete(l, symbol.params[0]) is Class(_, _, _)) then return None
+    val t = concrete(l, l.self_args[0])
+    if builtin_value_type(t) && value_boxed(l, t) then Some(t) else None
+
+// A local function takes its declared parameters, then each local it captures: the value of an
+// enclosing function's parameter (`captured_by_value`), the address of any other; then the value of
+// each top-level parameter it captures.
 private signature_of(l: *Lowering, f: TFunction) -> MirSignature
     val program = l.program
     val symbol = program.symbols[f.symbol]
     var params: Buf[MirType] = buf()
     for i in 0..<symbol.params.len()
         if param_machine(l, symbol, i) is Some(_)
-            params.push(signature_machine(l, symbol.params[i]).unwrap())
+            val written = if i == 0 then boxed_self(l, symbol).unwrap_or(symbol.params[i]) else symbol.params[i]
+            params.push(signature_machine(l, written).unwrap())
     for x in symbol.captured_locals
-        if machine(l, f.locals[x].ty) is Some(_) then params.push(MPtr)
+        if machine(l, f.locals[x].ty) is Some(_)
+            params.push(if captured_by_value(l, x) then signature_machine(l, f.locals[x].ty).unwrap() else MPtr)
     if symbol.root is Some(root)
         for x in symbol.captured_params
             if signature_machine(l, program.symbols[root].params[x]) is Some(t) then params.push(t)
@@ -4253,17 +4423,35 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
         None ->
             for i in 0..<symbol.params.len()
                 l.param_values.push(if param_machine(l, symbol, i) is Some(t) then Some(fresh(l, t)) else None)
+            // A built-in value's copy of a default body keeps `self` boxed in a slot, which the body
+            // reads where it reads the parameter.
+            if boxed_self(l, symbol) is Some(t)
+                val slot = machine_slot(l, MRef)
+                store(l, slot, box_value(l, t, l.param_values[0] match
+                    Some(v) -> Some(Value(v))
+                    None -> None))
+                l.param_slots.push(slot)
         Some(root) ->
             for i in 0..<symbol.params.len()
                 val value = if machine(l, symbol.params[i]) is Some(t) then Some(Value(fresh(l, t))) else None
                 bind_local(l, symbol.param_locals[i], value)
+            // A local captured as a value gets a slot of the function's own, which it is stored
+            // into once every parameter has its value.
+            var taken: Buf[usize] = buf()
+            var taken_values: Buf[Operand] = buf()
             for x in symbol.captured_locals
                 if machine(l, f.locals[x].ty) is Some(t)
-                    l.local_slots[x] = Some(Place(Value(fresh(l, MPtr)), if l.boxed[x] then MRef else t))
+                    if captured_by_value(l, x)
+                        taken.push(x)
+                        taken_values.push(Value(fresh(l, t)))
+                    else l.local_slots[x] = Some(Place(Value(fresh(l, MPtr)), if l.boxed[x] then MRef else t))
             for _ in l.program.symbols[root].params
                 l.param_values.push(None)
             for x in symbol.captured_params
                 if machine(l, l.program.symbols[root].params[x]) is Some(t) then l.param_values[x] = Some(fresh(l, t))
+            for k in 0..<taken.len()
+                l.local_slots[taken[k]] = new_slot(l, f.locals[taken[k]].ty)
+                store(l, l.local_slots[taken[k]], Some(taken_values[k]))
     l.contract_post = None
     l.contract_value = None
     l.contract_exit = None
@@ -4274,8 +4462,10 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
             // so it neither loops on itself nor returns a call's value as the call makes it.
             val guaranteed = f.contract.ensures.len() > 0
             take_caller_site(l, f.contract)
-            if !guaranteed && loops_on_itself(l, symbol, body) then start_loop(l, symbol)
-            if l.locating then declare_variables(l, symbol, f.symbol, f.locals)
+            if !guaranteed && boxed_self(l, symbol) is None && loops_on_itself(l, symbol, body) then start_loop(l, symbol)
+            // The tuple impls are written by the compiler, so none of their names is the program's.
+            val made = l.program.symbols[f.symbol].module_name == CoreModule && l.program.sources[l.unit].name == TupleImplsFile
+            if l.locating && !made then declare_variables(l, symbol, f.symbol, f.locals)
             enter_contract(l, f.contract)
             l.tail_calls = !guaranteed && !is_class_constructor(l.program, f.symbol)
             val result = lower_at(l, body, true)
@@ -4338,7 +4528,7 @@ private start_loop(l: *Lowering, symbol: FunctionSymbol)
 
 /** A `Variable` for each parameter and local of the function being lowered that lives in a slot of
  * its own or is a parameter's value: a local a closure shares lives in a box, and is left out, as
- * is one the compiler made, whose name no program can spell. A top-level function compiled as a
+ * is one the compiler made, whose name no program spells. A top-level function compiled as a
  * loop keeps its parameters in slots, which are then where they live. */
 private declare_variables(l: *Lowering, symbol: FunctionSymbol, function: usize, locals: Buf[TLocal])
     var args: Map[usize, usize] = map()
@@ -4360,11 +4550,14 @@ private declare_variables(l: *Lowering, symbol: FunctionSymbol, function: usize,
             if p.address is SlotAddress(_)
                 l.insts.push(Variable(local.name, type_name(concrete(l, local.ty)), p.address, args.get(x).unwrap_or(0)))
 
-/** Whether `name` is one a program can write: a local the compiler makes is named otherwise. */
-private spelled_name(name: string) -> bool
-    if name.len == 0 then return false
-    val c = name.bytes[0]
-    u8('a') <= c <= u8('z') || u8('A') <= c <= u8('Z') || c == u8('_')
+/** Whether `name` is one a program writes, a name from its first character to its last: a local the
+ * compiler makes holds a blank, a `$`, a `?` or a `<` (`for source 131`), or is one of a derived
+ * shape's. */
+spelled_name(name: string) -> bool
+    if !name_start_at(name.bytes, 0) || is_shape_value_name(name) then return false
+    for c in name.bytes
+        if !word_byte(c) then return false
+    true
 
 /** What the debugger is told of each function of the program, by instance: a function the source
  * declares is named as Avin spells it, its symbol without the prefix of the program's own module,
@@ -4457,8 +4650,10 @@ private tail_call(l: *Lowering, function: usize, args: Buf[&TExpr]) -> Option[Op
     None
 
 // A closure entry takes the closure and the function's parameters. It keeps each captured local
-// the closure holds in a slot of its own and calls the function with the slot's address, as a
-// direct caller passes the address of its own; captured parameters are passed as values.
+// the closure holds that the function takes by its place in a slot of its own and calls the function
+// with the slot's address, as a direct caller passes the address of its own; captured parameters,
+// top-level or of an enclosing function (`captured_by_value`), are passed as values, so an entry
+// with none of the former makes its call as a tail call.
 private lower_entry(l: *Lowering, inst: Instance) -> MirFunction
     val f = l.program.functions[inst.function]
     val direct = signature_of(l, f)
@@ -4478,9 +4673,11 @@ private lower_entry(l: *Lowering, inst: Instance) -> MirFunction
     for x in symbol.captured_locals
         if machine(l, l.locals[x].ty) is Some(_)
             val field = shape.fields[i]
-            val slot = machine_slot(l, value_machine(field.ty)).unwrap()
-            l.insts.push(Store(slot.address, load_field(l, closure, field)))
-            args.push(slot.address)
+            if captured_by_value(l, x) then args.push(load_field(l, closure, field))
+            else
+                val slot = machine_slot(l, value_machine(field.ty)).unwrap()
+                l.insts.push(Store(slot.address, load_field(l, closure, field)))
+                args.push(slot.address)
             i += 1
     while i < shape.fields.len()
         args.push(load_field(l, closure, shape.fields[i]))
@@ -7307,7 +7504,7 @@ private intrinsic_body(l: *Lowering, symbol: FunctionSymbol)
     // through the program's closure runner, since it calls with the C convention and the closure's
     // entry has the program's own; a scope's body run so that a cancellation returns to it, too, and
     // a body holding what other threads wait for.
-    if name == "thread_start" || name == "thread_start_acting" || name == "acting_guarded" || name == "thread_start_main" || name == "actor_guarded" || name == "exit_hooks" || name == "cancel_guarded" || name == "cancel_guarded_held"
+    if name == "thread_start" || name == "thread_start_acting" || name == "acting_guarded" || name == "thread_start_main" || name == "actor_guarded" || name == "exit_hooks" || name == "idle_actors" || name == "cancel_guarded" || name == "cancel_guarded_held"
         args.push(ClosureRunner)
         params.push(MPtr)
     val result = machine(l, found.2)
@@ -7795,7 +7992,7 @@ private trap_site_made(l: *Lowering, reason: string, at: Span) -> usize
     val position = src.locate(placed)
     val file = file_name(src.name).unwrap_or(src.name)
     val name = if made == "" then trap_name(l, reason, at, file) else s"$made+made:" + content_key(reason)[0..<12]
-    l.traps.push(TrapSite(name, intern(l, reason), intern(l, file), position.line, position.col))
+    l.traps.push(TrapSite(name, intern(l, reason), intern(l, l.trap_files[l.unit]), position.line, position.col))
     l.trap_index.put(key, l.traps.len() - 1)
     l.traps.len() - 1
 
@@ -9706,7 +9903,7 @@ private any_rendering(l: *Lowering, name: string, entry: usize) -> MirFunction
 // implementation of the trait that declares `name`; where that implementation asks of a type argument
 // what it lacks, by the implementation at `Any` in its place, which renders each element by its own
 // type; and otherwise as the type's name, or `<function>` for a function, a partial function among
-// them.
+// them, or `Iterator[int]` for an iterator of the standard library's.
 private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
     val params = rendering_params(l, name)
     var operands: Buf[Operand] = buf()
@@ -9725,7 +9922,7 @@ private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
             call_instance(l, index, args, None)
         None ->
             val function = *t is Function(_, _, _) || function_ancestor(l.program.classes, l.program.data, t) is Some(_)
-            val shown = if function then "<function>" else type_name(t)
+            val shown = if function then "<function>" else type_name(library_iterator(l, t).unwrap_or(t))
             var args: Buf[Operand] = buf()
             args.push(string_constant(l, shown))
             for i in 1..<operands.len()
@@ -9733,6 +9930,18 @@ private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
             call_instance(l, library_function(l, "renderTypeName"), args, None)
     finish(l, Return(None))
     MirFunction(s"avin.record.$name.${stable_type_key(l.program, t)}",mir_signature(params, None), l.values, l.slots, l.blocks)
+
+// The core `Iterator` type an iterator class of the standard library is of, `Iterator[int]` for the
+// class a vector's `iterator()` makes; `None` for a program's own class and for any other type.
+private library_iterator(l: *Lowering, t: &Type) -> Option[&Type]
+    val module_name = *t match
+        Class(k, _, _) -> l.program.classes[k].module_name
+        _ -> return None
+    if !(module_name == CoreModule || module_name.starts_with("avin.")) then return None
+    for k in 0..<l.program.classes.len()
+        if l.program.classes[k].name == "Iterator" && l.program.classes[k].module_name == CoreModule
+            return ancestor_type(l.program.classes, l.program.data, t, k)
+    None
 
 /** The implementation of the rendering method `m` for `t` with `Any` in place of each type argument
  * that is a reference and does not meet the trait declaring `m`, and the type it is for: a
@@ -9752,7 +9961,7 @@ private rendering_through_any(l: *Lowering, t: &Type, m: usize) -> Option[(usize
     var changed = false
     for a in args
         if is_reference(a) && !(*a is AnyType) && !meets_bound(f, a, bound)
-            replaced.push(AnyType)
+            replaced.push(rendered_in_place(l, a))
             changed = true
         else replaced.push(a)
     if !changed then return None
@@ -9763,6 +9972,18 @@ private rendering_through_any(l: *Lowering, t: &Type, m: usize) -> Option[(usize
     own_rendering(l, at, m) match
         Some(index) -> Some((index, at))
         None -> None
+
+/** The type a type argument `a` that does not meet a rendering trait is rendered as in its place:
+ * `Any`, whose object renders by its own type; but an option kept as a pointer has no object of its
+ * own, its `Some` being the value it holds, so it is rendered as an option of `Any`, which keeps
+ * `Some(…)` and `None` around the value. */
+private rendered_in_place(l: *Lowering, a: &Type) -> &Type
+    if pointer_option(l, a)
+        if *a is Data(id, name, _)
+            var any: Buf[&Type] = buf()
+            any.push(AnyType)
+            return Data(id, name, any)
+    AnyType
 
 /** The instance of type `t`'s own implementation of the rendering method `m`, where `t` conforms to
  * the trait declaring it. */
