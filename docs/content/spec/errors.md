@@ -272,8 +272,9 @@ ruled out. Where there is none it stops the program at the place of the call, wi
 `get of None` for an `Option`, and for a `Result` one that shows the error:
 
 ```text
-val port = readPort("port.txt").get
-// avin: trap: get of Err: cannot read port.txt: no such file or directory at main.avin:4:33
+main()
+  println(fs.readText("port.txt").get)
+// avin: trap: get of Err: cannot read port.txt: no such file or directory at main.avin:4:11
 ```
 
 The error is shown as [`println` shows it](/spec/strings-and-formatting/#rendering): by its
