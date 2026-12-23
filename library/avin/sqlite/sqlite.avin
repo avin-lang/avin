@@ -398,26 +398,46 @@ class Connection private (private val db: Db, val path: string, private val cach
       f: (Connection) -> Result[T, SqliteError]
   ) -> Result[T, SqliteError] = transaction(Deferred, f)
 
+  // Runs `f`, whose errors are the program's own, in a transaction: any `Err` it answers rolls back
+  // and is the answer, and a `BEGIN`, `COMMIT` or `ROLLBACK` that fails is a `SqliteError`. A body
+  // that uses `?` or `return` needs its types written: `db.transaction[Booking, Refusal](tx -> …)`.
+  transaction[T, E](
+      f: (Connection) -> Result[T, E]
+  ) -> Result[T, SqliteError | E] = transaction[T, E](Deferred, f)
+
   // Runs `f` in a transaction that takes its locks as `mode` says; inside another, `mode` is the
   // outer transaction's.
   transaction[T](
       mode: TransactionMode,
       f: (Connection) -> Result[T, SqliteError],
   ) -> Result[T, SqliteError] =
-    within(if depth == 0 then Some(mode) else None, f)
+    within[T, SqliteError](if depth == 0 then Some(mode) else None, f)
+
+  // Runs `f`, whose errors are the program's own, in a transaction that takes its locks as `mode`
+  // says.
+  transaction[T, E](
+      mode: TransactionMode,
+      f: (Connection) -> Result[T, E],
+  ) -> Result[T, SqliteError | E] =
+    within[T, E](if depth == 0 then Some(mode) else None, f)
 
   // Runs `f` under a savepoint, which a transaction or savepoint inside it may roll back to without
   // ending the whole: released where `f` answers `Ok`, rolled back to where it answers `Err`.
   // Outside a transaction a savepoint begins one, as `transaction` does.
   savepoint[T](
       f: (Connection) -> Result[T, SqliteError]
-  ) -> Result[T, SqliteError] = within(None, f)
+  ) -> Result[T, SqliteError] = within[T, SqliteError](None, f)
+
+  // Runs `f`, whose errors are the program's own, under a savepoint.
+  savepoint[T, E](
+      f: (Connection) -> Result[T, E]
+  ) -> Result[T, SqliteError | E] = within[T, E](None, f)
 
   // Runs `f` in a transaction begun with `mode`, or under a savepoint where `mode` is `None`.
-  private within[T](
+  private within[T, E](
       mode: Option[TransactionMode],
-      f: (Connection) -> Result[T, SqliteError],
-  ) -> Result[T, SqliteError]
+      f: (Connection) -> Result[T, E],
+  ) -> Result[T, SqliteError | E]
     usable()?
     val level = depth
     val name = s"avin_savepoint_$level"
@@ -448,7 +468,8 @@ class Connection private (private val db: Db, val path: string, private val cach
             _ = undo(mode, name)
             Err(e)
       Err(e) ->
-        _ = undo(mode, name)
+        // Where the work could not be undone, that is what the caller has to know.
+        undo(mode, name)?
         Err(e)
 
   // Rolls back the transaction, or to the savepoint `name` and releases it.

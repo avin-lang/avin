@@ -980,6 +980,9 @@ struct Checker
     /** The lambdas passed to the `map` of a value that also has `traverse`, by `span_key`: one using
      * `?` is told of `traverse`. */
     mapping_lambdas: Map[string, bool] = map()
+    /** The lambdas passed to a call that has yet to infer what they yield, by `span_key`: one using `?`
+     * or `return` is told that the call's type arguments, written, decide it. */
+    undecided_lambdas: Map[string, bool] = map()
     /** Each function's checked contract, by symbol, for the functions that have one. */
     contracts: Map[usize, TContract] = map()
     /** What contract expression is being checked: `ContractNone`, a `require` clause, an `ensure`
@@ -27736,7 +27739,7 @@ private return_expr(c: *Checker, e: &Expr, value: Option[&Expr]) -> &TExpr
                     if !(*r is Unit || *r is ErrorType)
                         c.note(unit, e.span, s"`return` needs a value, because ${described(c, symbol)} yields ${type_name_quoted(r)}")
         None ->
-            if symbol.lambda then c.note(unit, e.span, "this lambda uses `return`, so its result type must be known where it is written, as in `val f: (int) -> int = body`")
+            if symbol.lambda then c.note(unit, e.span, "this lambda uses `return`, so its result type must be known where it is written, as in `val f: (int) -> int = body`" + type_arguments_hint(c, symbol))
             else c.note(unit, e.span, s"`${symbol.name}` uses `return`, so it needs a declared result type")
             if value is Some(v) then typed = Some(check_expr(c, v, None))
     TExpr(e.span, Nothing, Return(typed))
@@ -27919,9 +27922,14 @@ private lambda_question_hint(c: *Checker, symbol: FunctionSymbol, ty: &Type, is_
     val example = if known then type_name(shape) elif is_option then "(string) -> Option[int]" else "(string) -> Result[int, string]"
     val success = if is_option then "a `Some`" else "an `Ok`"
     val text = s"this lambda uses `?`, so its result type must be known where it is written, as in `val f: $example = …`, whose body yields $success"
-    if c.mapping_lambdas.get(span_key(symbol.unit, symbol.decl.span)) is None then return text
+    if c.mapping_lambdas.get(span_key(symbol.unit, symbol.decl.span)) is None then return text + type_arguments_hint(c, symbol)
     val kind = if is_option then "`Option`" else "`Result`"
     s"$text; to stop at the first ${if is_option then "`None`" else "`Err`"}, use `traverse` in place of `map`: its function yields the $kind itself, with no `?`"
+
+/** The other way to give the lambda `symbol` its result type, where a call it is passed to infers it. */
+private type_arguments_hint(c: *Checker, symbol: FunctionSymbol) -> string
+    if c.undecided_lambdas.get(span_key(symbol.unit, symbol.decl.span)) is None then return ""
+    "; or write the type arguments of the call it is passed to"
 
 /** Whether a program declares the type `t` itself, and so can write an impl of a library trait for it. */
 private programs_own(c: *Checker, t: &Type) -> bool = *t match
@@ -33744,7 +33752,9 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
         val known = zonk(c, r)
         if !has_unknowns(known) then result = Some(known)
         elif question_shape(c, known) && exits_lambda(body) then result = Some(known)
-        elif !(*known is Var(_)) then hint = Some(known)
+        else
+            c.undecided_lambdas.put(span_key(unit, e.span), true)
+            if !(*known is Var(_)) then hint = Some(known)
     // A body written with its type, `p -> (Ok(read(p)?): Result[int, E])`, declares the lambda's
     // result as a function type expected of it does, so a `?` or a `return` in it checks against that.
     var ascribed = false
