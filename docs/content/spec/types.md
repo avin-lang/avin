@@ -663,7 +663,7 @@ value, and each value is exactly one of NaN, infinite or finite. `x.toInt` and `
 the bounds; `x.toIntOption` and `x.toLongOption` answer `Some` of the same number, or `None` where
 those trap, for numbers from outside the program. `x.toReal` is `x`. There is no implicit fused multiply-add. The square root, logarithms,
 trigonometry and the other elementary functions are in the module
-[`avin.math`](/spec/system-library/#avin-math): `math.sqrt(x)`.
+[`avin.math`](/spec/system-library/#avinmath): `math.sqrt(x)`.
 
 `x.toBits` is the IEEE 754 binary64 encoding of `x` as a `long`, sign bit highest, and
 `real.fromBits(bits)` the number of an encoding: `1.0.toBits` is `0x3FF0000000000000`, `(-0.0).toBits`
@@ -886,7 +886,7 @@ by the Unicode Character Database 17.0.0, the one `char`'s methods answer from:
 Hangul syllables compose and decompose by their algorithm; a code point unassigned in the database
 is left as it is. A string of ASCII characters only is in all four forms and is returned at once,
 unexamined. The compatibility forms discard distinctions, so they are for comparing and matching
-rather than for storing. [`avin.crypto.saslPrep`](/spec/system-library/#avin-crypto) applies NFKC
+rather than for storing. [`avin.crypto.saslPrep`](/spec/system-library/#avincrypto) applies NFKC
 as part of preparing a password.
 
 ```text run

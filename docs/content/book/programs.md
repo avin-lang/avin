@@ -56,7 +56,7 @@ Sorting by the tuple `(-n, w)` puts larger counts first, and breaks ties alphabe
 tuples compare part by part.
 
 To take it further: leave out words shorter than three letters, or read the text from a file with
-[`avin.fs`](/spec/system-library/#avin-fs) and `fs.readText(path)`, which answers a `Result`.
+[`avin.fs`](/spec/system-library/#avinfs) and `fs.readText(path)`, which answers a `Result`.
 
 ## A calculator
 

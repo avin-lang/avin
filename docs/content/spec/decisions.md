@@ -344,7 +344,7 @@ a decision changes, this page and the chapter change together.
   (and a map's `keysIteratorFrom` and `valuesIteratorFrom`), and `reverseIterator`, which the
   reference's sorted collections lack and which is kept; the tree is balanced by weight, each side
   at most three times the other.
-- Settled by the user 2026-11-04: the elementary functions are a module, `avin.math` ([system library](/spec/system-library/#avin-math)),
+- Settled by the user 2026-11-04: the elementary functions are a module, `avin.math` ([system library](/spec/system-library/#avinmath)),
   with the reference library's names, called as `math.sqrt(x)` after `import avin.math` or imported
   by name: `Pi` and `E`; `sqrt`, `cbrt`, `exp`, `expm1`, `log` (natural), `log10`, `log1p`, `pow`,
   `hypot`; `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `sinh`, `cosh`, `tanh`;
@@ -1301,7 +1301,7 @@ Settled by the user on 2026-11-04:
     Avin's own: a package missing from `vendor/` is **refused** rather than fetched into it, so a
     vendored build never touches the network; and `avin vendor` **removes** packages the resolution
     no longer reads, as `avin tidy` does for lines.
-  - **The standard library's modules** ([standard library](/spec/packages/#the-standard-library-s-modules)):
+  - **The standard library's modules** ([standard library](/spec/packages/#the-standard-librarys-modules)):
     the `avin` tree shipped with the compiler (`share/avin/library`, or `AVIN_ROOT/library`),
     versioned with it, never a dependency and never in `avin.sum`; `avin` is the prelude, seen
     without an import, and every module under it is imported by name like any module. A
@@ -1607,7 +1607,7 @@ Settled by the user on 2026-11-04:
   `b ++= b` on a `Buffer` or a `Deque` append the elements it held when the call began, once, and
   `s --= s` on a mutable `Set` empties it.
 - **Superseded 2026-11-05** by the [dates and times](/spec/time/) entry that follows; kept as it
-  was. Settled by the user 2026-11-04: [`avin.time`](/spec/system-library/#avin-time): `Duration`, `Instant` (monotonic) and `WallTime`
+  was. Settled by the user 2026-11-04: [`avin.time`](/spec/system-library/#avintime): `Duration`, `Instant` (monotonic) and `WallTime`
   (wall clock, a `Duration` since the 1970 epoch) are data types counting whole microseconds in a
   `long`, overflow trapping; the two clocks are distinct types so their readings never mix. A
   duration implements `Add`, `Sub`, `Neg`, and scales by a `long` with its methods `*` and `/`; a
@@ -1671,7 +1671,7 @@ Settled by the user on 2026-11-04:
     reference's `getLines` and `mkString` are `lines` and `readAll`, the names `avin.io` already uses.
     No new binding: it is written over `fs.readText` and standard input's buffer, with one runtime
     entry taking a character from that buffer for `chars()`. Not blocked.
-  - **[`avin.random`](/spec/system-library/#avin-random)**: a `Random` class (`Random(seed)`
+  - **[`avin.random`](/spec/system-library/#avinrandom)**: a `Random` class (`Random(seed)`
     reproducible, `Random()` seeded by the platform) with `nextInt`, `nextLong`, bounded forms,
     `between`, `nextReal`, `nextBoolean`, `nextGaussian`, `nextBytes`, `alphanumeric`, `shuffle` and
     `setSeed`; the companion's methods use one shared, locked generator. PCG32, written in Avin with
@@ -1679,7 +1679,7 @@ Settled by the user on 2026-11-04:
     function for the platform's seed over `sysl.posix.rand.seed_from_os`, since a `u64` above
     `long.MaxValue` traps at a binding's result; it answers the entropy's top 63 bits.
     `nextGaussian` uses `avin.math`'s `sqrt` and `log`.
-  - **[`avin.net`](/spec/system-library/#avin-net)**: `TcpStream` and `TcpListener`; `Url`, parsed
+  - **[`avin.net`](/spec/system-library/#avinnet)**: `TcpStream` and `TcpListener`; `Url`, parsed
     and percent-encoded, written in Avin; an HTTP/1.1 client (`get`, `post`, `send` with a `Request`)
     written in Avin over the TCP stream, a status never an error. `IoError` gains
     `ConnectionRefused`, `ConnectionReset` and `TimedOut`. Bindings: `sysl.net.resolve`, `socket`
@@ -1824,7 +1824,7 @@ Settled by the user on 2026-11-04:
   a `raw"""` block and `\\"""` does, as `raw"…"` does not end at `\"` and does at `\\"`.
 - Settled by the user 2026-11-04: **A block's first `"""` closes it** ([text blocks](/spec/strings-and-formatting/#text-blocks)),
   so `""""` is the end of the block and a stray quote; a block ending in a quote writes it `\"`.
-- Settled by the user 2026-11-04: **`avin.random`'s details** ([system library](/spec/system-library/#avin-random)), where the
+- Settled by the user 2026-11-04: **`avin.random`'s details** ([system library](/spec/system-library/#avinrandom)), where the
   chapter left them open, so that a seed's numbers are fixed:
   - Every generator uses PCG32's stream 54 (increment 109), the reference implementation's
     demonstration stream, so `Random(42).nextInt()` gives its published first output, `0xa15c02b7`
@@ -1992,7 +1992,7 @@ their words are reserved.
   class with object-private members by the type arguments in its header, or reading type
   arguments from the object at run time. **Review with the user:** this reverses an accepted
   recommendation.
-- Settled on the user's delegation 2026-11-05: Weighted choice in [`avin.random`](/spec/system-library/#avin-random), approved in kind by the user
+- Settled on the user's delegation 2026-11-05: Weighted choice in [`avin.random`](/spec/system-library/#avinrandom), approved in kind by the user
   2026-11-04, the names and details proposed:
   - `choose[T](items: Seq[T]) -> T` is uniform (one `nextInt(items.length())`) and traps on an empty
     sequence. `chooseWeighted(weights: Seq[real]) -> int` answers an index and
@@ -2057,7 +2057,7 @@ their words are reserved.
   the receiver's static type as a trait's added methods are, which keeps `:+(element: T)` but would
   make an added method on an open class behave unlike a method written in its body.
 - Settled on the user's delegation 2026-11-05 (built on branch `avin-net`): `avin.net`'s TCP and
-  HTTP details ([system library](/spec/system-library/#avin-net)),
+  HTTP details ([system library](/spec/system-library/#avinnet)),
   where the chapter left them open:
   - `write`, `writeText`, `setTimeout` and `shutdownOutput` answer `Result[unit, IoError]`, since
     each can fail; `readAll()` is added beside `read` and `readLine`, and `TcpListener` has `close()`.
@@ -2868,7 +2868,7 @@ their words are reserved.
   than a module of the standard library** ([User interfaces](/spec/ui/)). Why: no package may
   declare a module under `avin`, the standard library carries no Sysl dependencies, and a program
   that does not draw should neither build syslui nor link SDL3; a domain library is a package of
-  its own ([packages](/spec/packages/#the-standard-library-s-modules)). Alternatives weighed: `avin.ui`
+  its own ([packages](/spec/packages/#the-standard-librarys-modules)). Alternatives weighed: `avin.ui`
   in the standard library (needs the library to name Sysl packages and every program to link SDL3);
   a repository of its own (premature while the binding and the language move together). Built on
   `ui-binding`. Review with the user: the name `avin.ui` was the plan's, and only the standard
@@ -3888,7 +3888,7 @@ their words are reserved.
   references a kept handle brings with it.
 
 - Settled on the user's delegation 2026-11-05 (built on branch `c-bindings-fields`): **`as:` conversions and field accessors** (stage 13
-  step 4), the choices building them made where the [chapter](/spec/c-bindings/#handles-and-c-s-inheritance)
+  step 4), the choices building them made where the [chapter](/spec/c-bindings/#handles-and-cs-inheritance)
   is silent.
   - **An `as:` entry's right side is a C function's name or an expression in `self`**, as
     `release:`'s is, and `as:` is one string or a list. The C unit checks with
@@ -4053,7 +4053,7 @@ spelling is better, as each entry says.
     argument the event type, so machine code needs nothing written.
 
 - Settled on the user's delegation 2026-11-05 (built on branch `actor-state`): **`state` blocks in actors** (stage 12 step 8), the
-  choices building it made where the [chapter](/spec/actors/#an-actor-s-states) is silent.
+  choices building it made where the [chapter](/spec/actors/#an-actors-states) is silent.
   - **Only a transition runs `leave`**: an actor that stops, fails or restarts runs its `stopping`
     block, which reads `state()`, and not the current state's `leave`. *Why*: the chapter defines
     `leave` as running when the actor moves out of a state into another, and `stopping` is already
@@ -4902,7 +4902,7 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   they were called in. Alternatives: one `bothToFile(file)` (a second name for a pair of calls);
   `Stdio`-like values passed to one `withStreams`; `2>&1` read as the output at the point of the call.
 - Settled on the user's delegation 2026-11-06 (branch `process-control`): **Signals are watched in `avin.signal`, and a wait
-  looks every 20 ms** ([`avin.signal`](/spec/system-library/#avin-signal)). The platform's facility
+  looks every 20 ms** ([`avin.signal`](/spec/system-library/#avinsignal)). The platform's facility
   is a counted flag, so `wait()` parks its lightweight thread and looks again every 20 milliseconds,
   the latency bound; `take()` asks once. Constants are `val`s named for what they mean (`Terminate`,
   `Interrupt`, `Hangup`, `User1`...), the user ones numbered by the runtime for the platform; sending
@@ -4988,7 +4988,7 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   `Terminate`, `Interrupt` or `Hangup` watches it and calls `exit`, as tui already watches them.
   Why: running hooks on an unwatched signal needs a watcher thread in every program with a hook, and
   a library watch of its own would change what the signal does for the program, which
-  [`avin.signal`](/spec/system-library/#avin-signal) promises it does not. Alternatives: the runtime
+  [`avin.signal`](/spec/system-library/#avinsignal) promises it does not. Alternatives: the runtime
   watches `Terminate`, `Interrupt` and `Hangup` whenever a hook is registered and nothing else
   watches them, ending with `exit(128 + sig)` after the hooks; running hooks from the overflow
   handler on a fresh stack (the thread may have overflowed inside a lock). **Review with the
@@ -11836,7 +11836,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `io.Reader` (its failures would have to be `IoError`s, losing `FormError`'s statuses).
 
 - Settled on the user's delegation 2026-11-23 (branch `avin-log`): **`avin.log`, structured logging
-  in the standard library** ([system library](/spec/system-library/#avin-log)).
+  in the standard library** ([system library](/spec/system-library/#avinlog)).
   - **The central API: a `Sendable` class `Logger`, reached as a given.** The record functions
     `trace` … `error(message, fields)` are a logger's methods and also module functions taking
     `using logger: Logger = DefaultLogger`; a program declares a given at its module's top level, and
@@ -12066,7 +12066,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     wait, not a `Ticker`), so a slow reading never queues the next one behind it.
 
 - Settled on the user's delegation 2026-11-24 (branch `resilience`): **`avin.resilience`: retry,
-  circuit breaker, general rate limiter** ([system library](/spec/system-library/#avin-resilience)).
+  circuit breaker, general rate limiter** ([system library](/spec/system-library/#avinresilience)).
   - **A module of its own**, not `avin.threads`: none of it is a thread primitive, and a program
     reaching for retries should find them by name. Alternative: `avin.threads` beside `Semaphore`
     (the audit's heading), which would crowd the threads chapter with policy.
@@ -12112,7 +12112,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 - Settled on the user's delegation 2026-11-24 (branch `config-toml`): **`avin.toml`, TOML 1.0 in the
   standard library, and layered configuration on `avin.cli`** ([system
-  library](/spec/system-library/#avin-toml), [configuration
+  library](/spec/system-library/#avintoml), [configuration
   files](/spec/system-library/#configuration-files-and-the-environment)).
   - **Pure Avin, in the standard library.** The reader, the writer and the derivations are Avin,
     about 1,400 lines. Alternatives weighed: binding `sysl:toml` (another Sysl package every program
@@ -12521,7 +12521,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   wait.
 
 - **`avin.sqlite`, SQLite in the standard library** (branch `sqlite`, 2026-11-24;
-  [`avin.sqlite`](/spec/system-library/#avin-sqlite)). Each entry below is settled on the user's
+  [`avin.sqlite`](/spec/system-library/#avinsqlite)). Each entry below is settled on the user's
   delegation 2026-11-24.
   - **A module of the standard library, not a package.** The user's goal of 2026-11-23, that the
     standard library have everything a server needs, is the later word on what belongs there, and an
@@ -12706,7 +12706,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `Buildable`), a bound reading "may be missing"; `Missing` was weighed and refused, since
   `avin.net.http`'s `ParamError` has a variant `Missing` and `T: Missing` reads as a fact about `T`.
 - Settled on the user's delegation 2026-11-24 (branch `compression`): **compression, and HTTP's
-  content codings** ([system library](/spec/system-library/#avin-compress), and *Compression* under
+  content codings** ([system library](/spec/system-library/#avincompress), and *Compression* under
   [HTTP server](/spec/system-library/#http-server)).
   - **The codec is the system's zlib, reached through a Sysl package the library carries**,
     `library/sysl/zcodec` (module `avin.zcodec`), named in `library/library.hocon` by its path, so
@@ -12788,7 +12788,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     codings in the same negotiation.
 
 - Settled by the user 2026-11-26 (built on branch `frp-research`): **reactive values are a standard
-  library module, [`avin.reactive`](/spec/system-library/#avin-reactive)**: a `Graph` of atoms,
+  library module, [`avin.reactive`](/spec/system-library/#avinreactive)**: a `Graph` of atoms,
   derived values whose sources are tracked as they are read, and effects.
   - **The name is `avin.reactive`.** `avin.signal` is the module of the operating system's signals.
     *Alternatives*: `avin.atoms`, `avin.cells`, `avin.state`.
@@ -13365,7 +13365,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   chain returns to the reader, cheap on the slow path. **Review with the user:** it is liveness, not
   soundness, but it is the one way a lazy read can still hang.
 
-**The security primitives an API server needs** (branch `security`; [`avin.encoding`](/spec/system-library/#avin-encoding), [`avin.crypto`](/spec/system-library/#avin-crypto), [`avin.random`](/spec/system-library/#avin-random))
+**The security primitives an API server needs** (branch `security`; [`avin.encoding`](/spec/system-library/#avinencoding), [`avin.crypto`](/spec/system-library/#avincrypto), [`avin.random`](/spec/system-library/#avinrandom))
 
 - Settled on the user's delegation 2026-11-15: **a new module `avin.encoding` holds hexadecimal, base64 and base64url** (`toHex`,
   `fromHex`, `toBase64`, `fromBase64`, `toBase64Url`, `fromBase64Url`, `DecodeError`), and
@@ -15194,7 +15194,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 - Settled on the user's delegation 2026-11-15 (branch `real-bits-normalize`): **`saslPrep(text) ->
   Option[string]` in `avin.crypto`**, RFC 4013 over RFC 3454's tables B.1, C.1.2–C.9, A.1, D.1 and
-  D.2 ([system library](/spec/system-library/#avin-crypto)). It lives beside PBKDF2 and HMAC because
+  D.2 ([system library](/spec/system-library/#avincrypto)). It lives beside PBKDF2 and HMAC because
   its one use is preparing a SCRAM password. The tables are generated from the RFC's text by
   `scripts/stringprep_tables.avin` into `library/avin/crypto/stringprep_tables.avin` (8 KB of
   hexadecimal runs, decoded on first use into a sorted array searched by halves), since stringprep
@@ -15428,7 +15428,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the tree, which CBOR's keys of any type make awkward.
 - Settled on the user's delegation 2026-12-22 (branch `binary-nested-option`; the JSON package's
   branch `nested-option` has the same rule): **a field of an `Option[Option[A]]` tells an absent key
-  from null in CBOR and MessagePack** ([system library](/spec/system-library/#avin-cbor)). Absent it is
+  from null in CBOR and MessagePack** ([system library](/spec/system-library/#avincbor)). Absent it is
   `None`, or its default, null it is `Some(None)`, a value is `Some(Some(v))`; the encoder leaves the
   field out where it is `None`, marked `@CborOmitNone` or `@MsgpackOmitNone` or not, and the map's
   length does not count it. A plain `Option[A]` is as before, and an `Option` of a type with its own
@@ -15455,7 +15455,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     only a part of the invariant argument. *Alternative*: writing the type argument at every such call.
 - Settled on the user's delegation 2026-12-22 (branch `tag-anywhere`): **a derived CBOR or MessagePack
   decoder finds the discriminator wherever it stands in the map**
-  ([system library](/spec/system-library/#avin-cbor)), and deterministic output stays sorted, as RFC 8949
+  ([system library](/spec/system-library/#avincbor)), and deterministic output stays sorted, as RFC 8949
   section 4.2.1 asks. The discriminator first stays the fast path, read as the bytes come. *Why*: a
   deterministic encoding sorts a field `to` before the discriminator `kind`, so Avin refused what it had
   itself written, and other programs write a map's keys in any order. *Alternatives*: writing the
@@ -16570,7 +16570,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     value with the union in its type**, not declaring the type the call yields: an overload is chosen
     before the type expected is looked at, so the declaration would not help.
 - Settled on the user's delegation 2026-12-22 (built on branch `ch10-semantics`;
-  [`?`](/spec/errors/#propagation-with-)): **a lambda whose body is written with its type,
+  [`?`](/spec/errors/#the--operator)): **a lambda whose body is written with its type,
   `p -> (expr: T)`, yields `T`**, as one whose function type is declared does, so a `?` or a
   `return` in it checks against `T`. Where the function type expected already settles the result,
   that decides, and the ascription is held to it.
@@ -17620,7 +17620,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   cut too (it needs `SO_LINGER`, which Sysl's sockets do not offer, and it can destroy bytes already
   sent and not yet read). Review with the user: an HTTP/1.0 client over plain TCP still cannot tell.
 - Proposed 2026-12-15 (built on branch `certificates`;
-  [certificates](/spec/system-library/#avin-crypto-x509), [a key as JSON](/spec/system-library/#a-key-as-json)):
+  [certificates](/spec/system-library/#avincryptox509), [a key as JSON](/spec/system-library/#a-key-as-json)):
   **the library makes certificate requests and self-signed certificates, reads certificates, and gives a
   public key as a JWK with its thumbprint.** An ACME client needs all four, and a server that uses one must
   not write DER itself.
@@ -19124,7 +19124,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the language's rule that conversions are written). **Replaced 2026-12-19** (branch
   `ranged-arith`): the narrowing part, by checked entry at bindings, arguments, returns and fields;
   see the 2026-12-19 entries before [Open](#open).
-- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#arithmetic-stays-in-range)):
+- Settled on the user's delegation 2026-12-18 (branch `contracts-design`; [contracts](/spec/contracts/#arithmetic-yields-the-root)):
   **an operation on two values of one ranged type (or one and a literal) yields that type, checked
   after the base's own checks; with a base operand it is the base's, unchecked; a compound
   assignment to a ranged target checks the result whatever the operand's type; a predicate type has
@@ -20548,7 +20548,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the module (`p + 1` would mean two things on the two sides of a module's edge); core traits only
   (`Port + int` has two operand types, which `Add` cannot say). A built-in, tuple, function or
   ranged type is refused as before.
-- Settled on the user's delegation 2026-12-22 (branch `tour-ch13`; [actors](/spec/actors/#an-actor-s-states)):
+- Settled on the user's delegation 2026-12-22 (branch `tour-ch13`; [actors](/spec/actors/#an-actors-states)):
   **in an actor with states, the actor's own `stop()` is an arm's value** wherever `stay` is one: the
   arm's whole body, its last statement, and each branch of an `if` or a `match` in such a place. It
   stops the actor and keeps the current state, as `stop()` and then `stay` does: no `leave` or `enter`

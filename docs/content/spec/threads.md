@@ -193,7 +193,7 @@ otherwise, started as threads become ready. What a program can rely on:
   once hold no worker between them and all wake in about one sleep. Threads whose times run out
   together are made ready soonest first, two due at the same moment in the order they began to wait.
   A timed wait that its event ends first answers once, as woken, and its timer goes with it.
-  A thread waiting on a [connection](/spec/system-library/#avin-net), to accept, connect, read or
+  A thread waiting on a [connection](/spec/system-library/#avinnet), to accept, connect, read or
   write, parks the same way on the runtime's poller, one kernel readiness set for the whole program,
   and is made ready when the socket is; a connection's timeout parks it on a timer as well, and
   whichever comes first ends the wait. So
@@ -869,7 +869,7 @@ What a program can rely on:
   run is never sent. A `readable()` arm reads nothing and a `writable()` arm writes nothing,
   whether it runs or not.
 - **Streams.** A `readable()` arm's stream is any `Readiness` (`avin.threads`), which every
-  [connection](/spec/system-library/#avin-net), a `ByteStream`, is: TCP, Unix and TLS. It is ready
+  [connection](/spec/system-library/#avinnet), a `ByteStream`, is: TCP, Unix and TLS. It is ready
   where the stream's `readable()` answers `true` when the arm is tried: bytes already buffered, those
   a `readLine` read beyond its line or plaintext TLS has decrypted and not yet handed over, or bytes
   arrived on the socket, and also the other end having finished sending or reset the connection, or
@@ -1481,5 +1481,5 @@ socket`, or, for a pool's worker with no work, `idle, waiting for work`; a wait 
 and every wait says how long it has lasted, in milliseconds. Idle workers are listed here. A dump
 names no functions: a thread's frames do not record which function they belong to.
 
-A program that [watches](/spec/system-library/#avin-signal) the quit signal hears of it instead, and no
+A program that [watches](/spec/system-library/#avinsignal) the quit signal hears of it instead, and no
 dump is written while the watch lasts. A program started with the signal ignored keeps it ignored.

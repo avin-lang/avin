@@ -61,7 +61,7 @@ a shim would add a compile step, a cache and a Sysl dependency and check nothing
      driver reads without running it, so a build for another machine measures that machine;
    - **the glue**: a small C function for each thing that is a C *expression* rather than a function
      — a field read, a [`retain` or `release`](#handles) written as an expression, a
-     [conversion between handle types](#handles-and-c-s-inheritance), a [buffer's
+     [conversion between handle types](#handles-and-cs-inheritance), a [buffer's
      length](#buffers), a struct [passed by value](#structs-by-value), a macro.
 3. **Lower** gives each binding a body: convert the arguments, call the C symbol (or its glue),
    convert the result, as MIR the rest of the compiler already knows. **Emit** declares the C symbol
@@ -282,7 +282,7 @@ dependencies {
   are dropped; every other flag (`-framework`, `-pthread`) is kept.
 - **The system's own libraries stay dynamic.** A name none of the `-L` directories holds is one the
   linker finds by itself, in the system (libSystem and libz on macOS), and stays `-l<name>`, unless
-  the program names it in [`static-system`](#the-system-s-libraries).
+  the program names it in [`static-system`](#the-systems-libraries).
 - **A library `link` names is linked the same way**, from its library's `search` directories: each
   `-l<name>` whose `lib<name>.a` is in one of them becomes the archive's path, and a name none of them
   holds is the system's.

@@ -420,7 +420,7 @@ needs the union to meet its bound, as above.
 
 ## Errors and `?`
 
-A function may declare a union of errors, and [`?`](/spec/errors/#the-operator) passes each kind on
+A function may declare a union of errors, and [`?`](/spec/errors/#the--operator) passes each kind on
 without a wrapper type:
 
 ```text

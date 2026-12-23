@@ -133,7 +133,7 @@ function yielding errors of `F`:
   union `F`, or a union whose members are all members of `F`; where `F` is a union, the one member
   implementing `From[E]` converts it; where `E` is a union and `F` is not, each member converts on
   its own. So `load(path) -> Result[Config, IoError | ParseError]` may `?` a `Result[_, IoError]` and a
-  `Result[_, ParseError]`. The full rule is in [union types](/spec/unions/#errors-and).
+  `Result[_, ParseError]`. The full rule is in [union types](/spec/unions/#errors-and-).
 - **A type parameter converts through its bounds**: in
   `load[F: From[IoError] & From[ParseError]](path: string) -> Result[Doc, F]`, both errors convert,
   and each instance calls its type argument's `from`.

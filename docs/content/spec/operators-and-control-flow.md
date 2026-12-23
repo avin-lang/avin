@@ -1284,7 +1284,7 @@ A `defer` inside a deferred statement belongs to that statement's block and runs
 function's body), as a one-line branch (`if c then defer f()`), or in a class body, it is refused. Its
 statement's value is discarded, so `defer f.close()` on a `close` that answers a `Result` gives the
 `Result` up; a program that wants the `Err` closes on its success path first, which a resource's
-`close` allows, since [closing twice](/spec/system-library/#avin-io) does nothing.
+`close` allows, since [closing twice](/spec/system-library/#avinio) does nothing.
 
 **A deferred statement takes a call out of tail position.** A self-call while one is waiting to run,
 the value of a `return` included, is a real call, and `@tailrec` refuses it.
