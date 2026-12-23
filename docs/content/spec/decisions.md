@@ -20431,6 +20431,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed (branch `vector-iteration`): **`for` over a `Vector` stays a traversal through
+  `iterator()`, made fast by the compiler knowing the iterator**, not by a loop of its own. What a call
+  through a method table returns is followed wherever only one method can run, so the iterator is kept
+  as its fields in a program that has other sequences too, and the same holds for every collection. A
+  vector's iterator finds its next leaf when it takes the last element of one, so `hasNext` is one
+  comparison, which the read of the element shares. ALTERNATIVES: a loop over leaves written by the
+  compiler for a `Vector` alone (helps nothing else, and a second meaning of `for` to keep right for
+  `break`, `continue` and `else`); `for` as `foreach` (a closure, which the loop's jumps cannot leave).
 
 ## Open
 
