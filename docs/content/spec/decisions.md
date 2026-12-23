@@ -20232,16 +20232,6 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `ActorRef(Counter#3)`, where the bare type name was shown; `Display` stays the text. A regex shows
   its pattern alone, not its group names, step limit or being unanchored. ALTERNATIVES: `Debug` the
   same as `Display` (a regex in a `Vector` would look like a string without quotes).
-- Proposed 2026-12-22 (branch `union-advice`): **a type argument is decided only as what each type
-  given to it from inside an argument is seen as with no conversion**
-  ([generics](/spec/generics/)). An argument that is itself the type argument's value converts; an
-  element, a tuple's part or a function's result does not, as variance already says. Before, `one(x,
-  words)` with `x: int | string` and `words: Vector[string]`, `u ++ words` with `u: Vector[int |
-  string]`, and `made(any, f)` with `any: Any` and `f: () -> int` were taken and read the wrong
-  layout as they ran. ALTERNATIVES: rebuilding the argument where it is passed (a hidden copy of a
-  collection, and a function value replaced by another); a lambda or a tuple written there checked
-  against an `Any` already decided (it would no longer widen the type argument with the others, as
-  `[1]` beside a `Vector[Any]` does not).
 - Proposed 2026-12-22 (branch `union-advice`): **the error for two arguments that give a type
   argument types with nothing in common advises only what makes the call check**. A union of
   references: written as the type argument where one argument is its value (all of the call's type
