@@ -438,7 +438,7 @@ run_tests(built: Built, root: string, filter: string, prefix: bool, say: string 
             verdict = ran.reason
             if t.should_trap is Some(text)
                 if ran.status is Signalled(_)
-                    verdict = if text == "" || ran.everything.contains(text) then "" else s"trapped without printing \"$text\": ${ran.reason}"
+                    verdict = if text == "" || ran.everything.contains(text) || spaced_once(ran.reason).contains(spaced_once(text)) then "" else s"trapped without printing \"$text\": ${ran.reason}"
         elif t.teardown != ""
             teardown_failed = true
             if t.should_trap is Some(_) then verdict = "returned, and should have trapped"
@@ -522,11 +522,18 @@ private run_part(built: Built, i: usize, part: string, limit: int) -> Ran
     var ready = false
     var returned = false
     var trapped = false
-    for line in err.lines()
+    var lines: Buf[string] = buf()
+    for line in err.lines() do lines.push(line)
+    var read = 0usize
+    while read < lines.len()
+        val line = lines[read]
+        read += 1
         if line == TestReady then ready = true
         elif line == TestReturned then returned = true
-        elif !trapped && line.starts_with(TrapPrefix)
-            reason = line[TrapPrefix.len..]
+        elif !trapped && s"$line ".starts_with(TrapPrefix)
+            val (said, after) = trap_said(lines, read - 1)
+            reason = said
+            read = after
             trapped = true
         else printed.push(line)
     Ran(output.status, ready, returned, reason, printed, output.text + err)
@@ -626,6 +633,72 @@ private wrap_detail_line(line: string, pad: string, room: usize, lines: *Buf[str
 
 /** How the runtime begins its report of a trap on standard error. */
 private const TrapPrefix: string = "avin: trap: "
+
+/** What the trap report that begins at `lines[at]` says, and the index of the first line after it:
+ * the reason as the program gave it, the lines the runtime broke it into joined again, then each
+ * place on a line of its own, as `at main.avin:3:5`. A line break the reason holds itself is kept:
+ * the runtime breaks a line only where the next word did not fit on it. */
+trap_said(lines: Buf[string], at: usize) -> (string, usize)
+    val pad = " ".repeat(TrapPrefix.len)
+    val room = ReportWidth - TrapPrefix.len
+    var last = if lines[at].len > TrapPrefix.len then lines[at][TrapPrefix.len..] else ""
+    var out = str_builder()
+    out.push(last)
+    var i = at + 1
+    while i < lines.len()
+        // An empty line belongs to the reason only where more of the reason follows it.
+        var next = i
+        while next < lines.len() && lines[next] == "" do next += 1
+        if next >= lines.len() || !lines[next].starts_with(pad) then break
+        while i < next
+            out.push("\n")
+            last = ""
+            i += 1
+        val line = lines[i][pad.len..]
+        val word = first_word(line)
+        val broken = last != "" && columns_of(last.bytes, 0, last.len) + 1 + columns_of(word.bytes, 0, word.len) > room
+        out.push(if broken then " " else "\n")
+        out.push(line)
+        last = line
+        i += 1
+    while i < lines.len() && place_said(lines[i]) is Some(place)
+        out.push("\n")
+        out.push(place)
+        i += 1
+    val said = out.finish()
+    // With an empty reason, the first line is the place.
+    (if said.starts_with("\n") then said[1..] else said, i)
+
+// The place a line of a trap's report names, `at main.avin:3:5`, or `None` for any other line.
+private place_said(line: string) -> Option[string]
+    for label in ["  at ", "  called at ", "  returning at "]
+        if line.starts_with(label) then return Some(line[2..])
+    None
+
+// The text of `line` up to its first space outside a backquoted span, which a trap's report keeps
+// whole on one line.
+private first_word(line: string) -> string
+    val bytes = line.bytes
+    var i = 0usize
+    while i < bytes.len && bytes[i] != u8(' ')
+        if bytes[i] == u8('`')
+            var close = i + 1
+            while close < bytes.len && bytes[close] != u8('`') do close += 1
+            i = if close < bytes.len then close + 1 else i + 1
+        else i += 1
+    line[0..<i]
+
+// `text` with each run of spaces and line breaks made one space: a trap's text is the one a test
+// expects however its report was broken into lines.
+private spaced_once(text: string) -> string
+    var out: Buf[u8] = buf()
+    var spaced = false
+    for b in text.bytes
+        val space = b == u8(' ') || b == u8('\n')
+        if !space then out.push(b)
+        elif !spaced then out.push(u8(' '))
+        spaced = space
+    from_utf8_unchecked(out.view())
 
 /** A file as the report of a program's tests names it, over its tests and in a trap alike: its path
  * under the program's root directory, or for a program of one file, or a file outside the directory,

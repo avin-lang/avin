@@ -224,7 +224,8 @@ running 2 tests
 clamp.avin
   ok    clamps below the low bound  2ms
   FAIL  leavesInRange               1ms
-        assertion failed: four is left as it is at clamp.avin:10:3
+        assertion failed: four is left as it is
+        at clamp.avin:10:3
         > clamping 4
 
 1 passed, 1 failed — 4ms
@@ -232,10 +233,10 @@ clamp.avin
 
 Tests are grouped by the file they are written in, in the order they are declared. A failing test
 shows why it failed, wrapped at spaces to fit 76 columns with no quoted value or backquoted span
-broken, then everything it printed, each line after `>` as it was printed; a passing test's output
-is not shown. The place of a failure names its file as the heading does, by its path from the
-program's root: `at seek/dates.avin:20:3` under `seek/dates.avin`. The exit status is 1 when any test failed. A second argument keeps only the tests whose
-name or file contains it. A program built for its tests need not have `main`, and `avin run` and
+broken, with the place on a line of its own, then everything it printed, each line after `>` as it
+was printed; a passing test's output is not shown. The place names its file as the heading does, by
+its path from the program's root: `at seek/dates.avin:20:3` under `seek/dates.avin`. The exit status
+is 1 when any test failed. A second argument keeps only the tests whose name or file contains it. A program built for its tests need not have `main`, and `avin run` and
 `avin build` never run its tests.
 
 A test may answer with a `Result[unit, E]` instead, failing on an `Err`, and `@test` may say more

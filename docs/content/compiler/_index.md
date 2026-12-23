@@ -1220,10 +1220,12 @@ one frame, `@avin.roots`, laid out as a function's shadow-stack frame is, which 
 runtime before anything is stored in it; every collection walks it beside the threads' frames. A
 global of any other type is an LLVM global of its own. All start zero.
 
-A trap stops the program with one line on standard error naming what failed and where:
+A trap stops the program with a report on standard error naming what failed and, on the next line,
+where. The runtime lays it out (`runtime/avin/rt/report.sysl`), wrapping a long reason at 76 columns:
 
 ```text
-avin: trap: integer overflow at gcd.avin:12:9
+avin: trap: integer overflow
+  at gcd.avin:12:9
 ```
 
 The place is the operation's: the operator of an arithmetic operation, compound assignment or
@@ -1281,8 +1283,8 @@ from no frame where it stops the program, and the context keeps the reason, a ro
 collection, in their place (a trap is no collection point, so those frames may hold slots not yet
 stored to, which a collection made while the trap is reported or the exit hooks run must not read).
 Then it offers the trap to the return point: with a return point recorded and no region in doubt
-entered since, the runtime flushes standard output, reports `avin: trap in Counter#3: <reason> at
-<place>`, puts the recorded words back and returns to the turn (`_longjmp`), the reason, an Avin
+entered since, the runtime flushes standard output, reports `avin: trap in Counter#3: <reason>`
+and the place, puts the recorded words back and returns to the turn (`_longjmp`), the reason, an Avin
 string, stored in the array the library passed before anything is allocated. The regions in doubt
 are counted in the context: a lock held (`avin_rt_lock_acquire` to `avin_rt_lock_release`, so a
 `Mutex` and a `Once` body), a `lazy val` initializing, and an Avin function Sysl called; a trap

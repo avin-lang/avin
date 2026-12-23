@@ -18257,7 +18257,7 @@ private check_contract(c: *Checker, id: usize)
             c.body.visible.push(x)
             result_local = Some(x)
         c.contract_mode = if clause.guarantee then ContractEnsure else ContractRequire
-        val condition = check_expr(c, clause.condition, Some(Bool))
+        var condition = check_expr(c, clause.condition, Some(Bool))
         if !fits(c, condition.ty, Bool)
             c.note(clause_unit, clause.condition.span, s"expected `bool` for the condition of this `${if clause.guarantee then "ensure" else "require"}` clause, found ${type_name_quoted(condition.ty)}")
         var message: Option[&TExpr] = None
@@ -18266,6 +18266,8 @@ private check_contract(c: *Checker, id: usize)
             val typed = check_expr(c, m, Some(Str))
             if !fits(c, typed.ty, Str) then c.note(clause_unit, m.span, s"the message of a contract clause is a string, not ${type_name_quoted(typed.ty)}")
             message = Some(typed)
+        var shown: Buf[TShown] = buf()
+        if message is None then condition = compared_values(c, id, clause_unit, clause, condition, &shown)
         if inherited
             c.muted -= 1
             c.contract_names = outer_names
@@ -18275,7 +18277,7 @@ private check_contract(c: *Checker, id: usize)
             if c.muted_notes > muted_before
                 c.note(unit, decl.name_span, s"`${decl.name}` takes the clause `${clause.text}` of `${member_label(c, source)}`, which does not read the same from here; a clause a member is overridden under reads only what every implementation can reach")
                 continue
-        val checked = TCondition(clause.span, clause_unit, condition, message, clause.text, source)
+        val checked = TCondition(clause.span, clause_unit, condition, message, clause.text, source, shown)
         if clause.guarantee then ensures.push(checked) else requires.push(checked)
     c.contract_source = outer_source
     c.body.visible.truncate(mark)
@@ -18283,6 +18285,88 @@ private check_contract(c: *Checker, id: usize)
     c.contract_mode = outer_mode
     c.contract_olds = outer_olds
     c.contract_owner = outer_owner
+
+// A clause of function `id` with no message whose condition is a comparison: the condition with each
+// operand whose value its failure shows kept in a local as it is evaluated, so none is evaluated
+// twice; what the failure shows of them, `` `n` was -3 ``, goes to `shown`. An operand is shown where
+// it is a number, a `char` or a `bool` and is not a literal, so a trap never prints a string or a
+// structure that may be large or private. Any other condition is answered as it is.
+private compared_values(c: *Checker, id: usize, unit: usize, clause: ContractClause, condition: &TExpr, shown: *Buf[TShown]) -> &TExpr
+    var written: Buf[&Expr] = buf()
+    clause.condition.kind match
+        Compare(operands, _) -> written = operands
+        _ -> return condition
+    condition.kind match
+        Compare(operands, ops, methods) ->
+            if operands.len() != written.len() then return condition
+            for m in methods
+                if m is Some(_) then return condition
+            val at = condition.span
+            var kept: Buf[&TExpr] = buf()
+            // Each operand as the failing path reads it again.
+            var again: Buf[&TExpr] = buf()
+            // Whether every operand so far can be read again, so the values after it can be shown.
+            var showing = true
+            for i in 0..<operands.len()
+                val operand = operands[i]
+                val scalar = shown_scalar(c, operand)
+                // Past the first link, an operand was evaluated only where the link before held.
+                if i >= 2 && showing then shown.push(ShowWhile(link_again(at, again[i - 2], ops[i - 2], again[i - 1])))
+                if !scalar || is_number_literal(written[i]) || written[i].kind is CharLit(_) || written[i].kind is BoolLit(_)
+                    kept.push(operand)
+                    again.push(operand)
+                else
+                    val x = c.body.locals.len()
+                    c.body.locals.push(TLocal(s"operand $i", operand.ty, false, id))
+                    val read: &TExpr = TExpr(at, operand.ty, Local(x))
+                    var items: Buf[&TExpr] = buf()
+                    items.push(TExpr(operand.span, Unit, Let(x, operand)))
+                    items.push(read)
+                    kept.push(TExpr(operand.span, operand.ty, Block(items)))
+                    again.push(read)
+                    if showing || i < 2
+                        var first = true
+                        for step in shown
+                            if step is ShowValue(_, _) then first = false
+                        shown.push(ShowValue((if first then "; `" else ", `") + collapsed_text(c.units[unit].src, written[i].span) + "` was ", shown_value(c, read)))
+                if !scalar then showing = false
+            while shown.len() > 0 && shown[shown.len() - 1] is ShowWhile(_) do _ = shown.pop()
+            TExpr(at, condition.ty, Compare(kept, ops, methods))
+        _ -> condition
+
+// One link of a comparison chain, `left op right`, compared again from the values kept.
+private link_again(at: Span, left: &TExpr, op: CompareOp, right: &TExpr) -> &TExpr
+    var operands: Buf[&TExpr] = buf()
+    operands.push(left)
+    operands.push(right)
+    var ops: Buf[CompareOp] = buf()
+    ops.push(op)
+    var methods: Buf[Option[LinkMethod]] = buf()
+    methods.push(None)
+    TExpr(at, Bool, Compare(operands, ops, methods))
+
+// Whether the value of `x` is one a failed clause shows: a number, a `char` or a `bool`, or a value of
+// a ranged, predicate or distinct type of one.
+private shown_scalar(c: *Checker, x: &TExpr) -> bool
+    val root = zonk(c, scalar_root(c, x).ty)
+    *root is Int(_) || *root is Byte || *root is Real || *root is Char || *root is Bool
+
+// `x` as the built-in type it is laid out as, through every ranged, predicate and distinct type.
+private scalar_root(c: *Checker, x: &TExpr) -> &TExpr
+    var out = x
+    loop
+        val next = to_root(c, widened(c, out))
+        if same_type(zonk(c, next.ty), zonk(c, out.ty)) then return next
+        out = next
+
+// `value` as the runtime shows it: a `long`, a `real`, a `char` or a `bool`.
+private shown_value(c: *Checker, value: &TExpr) -> &TExpr
+    val held = scalar_root(c, value)
+    val wide = *zonk(c, held.ty) match
+        Int(bits) -> bits != 64
+        Byte -> true
+        _ -> false
+    if wide then TExpr(value.span, Int(64), Convert(held, false)) else held
 
 // `old(e)` in a postcondition: `e` is checked as it reads on entry, with no `result` and no other
 // `old`, and kept in a local of the function the entry fills.

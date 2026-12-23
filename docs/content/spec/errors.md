@@ -21,15 +21,15 @@ program with `message` at the place it is called, and has type `Nothing`, so it 
 of any type is expected:
 
 ```text
-val n: int = if ok then 1 else fail("no") // avin: trap: no at main.avin:2:36
+val n: int = if ok then 1 else fail("no") // traps with `no`, at main.avin:2:36
 ```
 
 What a function needs of its arguments is a [`require` clause](/spec/contracts/) at the head of its
 body, and what it promises an `ensure` clause. A broken one is the caller's bug or the function's,
 so it traps: `requirement failed` or `guarantee failed`, then the clause's message, which is built
-only when the clause fails, or the condition as written. A failed precondition is reported at the
-clause and at the call that broke it, a failed postcondition at the clause and at the way out it was
-broken on. `assert` (see [tests](/spec/declarations/#tests)) states what the program itself
+only when the clause fails, or the condition as written, with the values it compared. A failed
+precondition is reported at the clause and at the call that broke it, a failed postcondition at the
+clause and at the way out it was broken on. `assert` (see [tests](/spec/declarations/#tests)) states what the program itself
 guarantees as it goes; a contract states what a caller owes and what it is owed.
 
 **`todo()`** and **`todo(message)`** stand for code not yet written. They have type `Nothing`, as
@@ -41,11 +41,11 @@ half(n: int) -> int
   require n rem 2 == 0, s"$n is even"
   n / 2
 
-half(3) // avin: trap: requirement failed: 3 is even at main.avin:2:11, called at main.avin:5:1
+half(3) // `requirement failed: 3 is even`, at main.avin:2:11, called at main.avin:5:1
 
 area(s: Shape) -> real = s match
   Circle(r) -> r * r * 3.14159
-  Polygon(_) -> todo("polygons") // avin: trap: not implemented: polygons at main.avin:9:17
+  Polygon(_) -> todo("polygons") // `not implemented: polygons`, at main.avin:9:17
 ```
 
 **The location is in the program's own code.** A trap reached inside the core library, whether the
@@ -55,7 +55,7 @@ reports the place where the program last called into the library, with the libra
 ```text
 main()
   val b = Buffer[int]()
-  b.remove(0) // avin: trap: index out of range at main.avin:3:3
+  b.remove(0) // traps with `index out of range`, at main.avin:3:3
 ```
 
 That holds however deep in the library the trap is, and whether the program called the library
@@ -68,6 +68,30 @@ the library again reports that inner call, the nearest one the program wrote.
 its own, where no Avin code can run.
 It holds on the main thread, whose stack is the operating system's to size, and on every thread
 `spawn` starts, whose stack is 8 MiB unless `spawn` is asked for another size.
+
+## A trap's report
+
+The report goes to standard error: `avin: trap: ` and the reason, then the place on a line of its
+own. A trap in an actor names the actor, and a broken [contract](/spec/contracts/#a-violation) names
+a second place:
+
+```text
+avin: trap: integer overflow
+  at gcd.avin:12:9
+
+avin: trap in Counter#3: stopping Worker#7, which is not one of this actor's
+                         children: an actor that should end on request is sent
+                         a message saying so
+  at counter.avin:9:10
+
+avin: trap: requirement failed: `n >= 0`; `n` was -3
+  at main.avin:2:11
+  called at main.avin:9:3
+```
+
+A reason wider than 76 columns is wrapped at spaces, as a compile-time message is, each later line
+under the reason's first character and no backquoted span broken. A line break in the reason itself
+is kept. A place is never broken, whatever its width.
 
 ## The ? operator
 
