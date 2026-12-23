@@ -12506,9 +12506,40 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - **Transactions as `pg`'s**: `transaction(f)` commits on `Ok`, rolls back on `Err` or
     cancellation, and nests as savepoints; `transaction(mode, f)` takes `Deferred`, `Immediate` or
     `Exclusive`; `savepoint(f)` is a savepoint anywhere. A body answering `Ok` after SQLite rolled the
-    transaction back by itself answers an `Abort`. The body's error is a `SqliteError`, as `pg`'s is a
-    `PgError`. Alternatives: a body of any error type (then `BEGIN` and `COMMIT`'s own failures need
-    a conversion into it).
+    transaction back by itself answers an `Abort`.
+  - **A transaction's body may answer errors of its own** (settled on the user's delegation
+    2026-12-23, branch `transaction-errors`; Review with the user): any `Err` rolls back. A body
+    answering a refusal (`Err(TooFew(free))`) could not be written before, since the error was fixed
+    as `SqliteError`.
+  - Proposed (branch `transaction-errors`): **the form is an overload beside the first**,
+    `transaction[T, E](f: (Connection) -> Result[T, E]) -> Result[T, SqliteError | E]`, the same for
+    `transaction(mode, f)` and `savepoint(f)`. A body with only the database's errors calls the first
+    overload, the more specific, so its source, inference and messages stay as they were; `E` is any
+    type, a `string`, a number or a union among them; and the failures of `BEGIN`, `COMMIT` and
+    `ROLLBACK` need no conversion. What it costs: a body with errors of its own that uses `?` or
+    `return` writes the call's type arguments, `db.transaction[Booking, Refusal](tx -> …)`, since
+    [a lambda's `?` needs its error type known](/spec/errors/), and a function answering
+    `Result[Booking, Refusal]` passes the answer on with `?`. Alternatives, each tried in programs:
+    - one method, `transaction[T, E: From[SqliteError]](f: (Connection) -> Result[T, E]) ->
+      Result[T, E]`: it infers `Refusal` where the call is what a function yields, but the plain case
+      no longer compiles without types (nothing decides `E` for its `?`), and a `string`, a number or
+      a union can never be `E`, having no `From[SqliteError]`;
+    - one method, or an overload, whose body answers `Result[T, SqliteError | E]`: a single one
+      breaks the plain case in the same way, and as an overload neither is the more specific, so
+      `db.transaction(tx -> tx.execute(sql))` becomes ambiguous;
+    - a method of another name: two names for one act, and the same types to write.
+
+    Inferring `E` instead, from the type expected of the call or from a default written on the type
+    parameter (`E = SqliteError`), would be a change to the language, and would let one method serve
+    both.
+  - Proposed (branch `transaction-errors`): **a rollback that fails is the answer**, its
+    `SqliteError` in place of the body's error, since work the caller would believe undone may not be.
+    Alternatives: the body's error, the failed rollback unsaid (as before); both, in an error type of
+    their own, which every caller would have to take apart for a failure that is nearly always the
+    body ending the transaction itself.
+  - Proposed (branch `transaction-errors`): **the error for a `?` or `return` in a lambda whose
+    result a call has yet to infer also says to write the call's type arguments**, the only way that
+    fits a lambda passed straight to a call. Alternatives: leaving only the declared `val`.
 - Settled on the user's delegation 2026-11-24 (branch `sqlite`, a bug `avin.sqlite` met): **a
   collection literal given to an overloaded function is tried against each candidate's parameter
   where no candidate takes it as checked by itself.** `execute(sql, {":b": "x"})`, with overloads

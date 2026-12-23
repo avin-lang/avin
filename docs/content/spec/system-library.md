@@ -4274,19 +4274,24 @@ uses it again.
 | `l.acceptReady() -> Result[Option[TcpStream], IoError]` | The next connection where one is already queued, given `options.connections`, and `None` where there is none; it never waits, and passes over an ended connection as `accept` does. |
 | `l.close() -> Result[unit, IoError]` | Stops listening and answers `Ok`; closing again does nothing. |
 
-```text
+```text run
+import avin.io.IoError
 import avin.net.{TcpListener, TcpStream}
 import avin.threads.spawn
 
-main()
-  TcpListener.bind("127.0.0.1", 0) match
-    Ok(l) ->
-      val server = spawn(() -> l.accept().flatMap(s -> s.readLine()))
-      TcpStream.connect("127.0.0.1", l.port()).flatMap(c -> c.writeText("hello\n"))
-      server.join() match
-        Ok(Some(line)) -> println(line)
-        _ -> eprintln("no line")
-    Err(e) -> eprintln(e.message)
+main() -> Result[unit, IoError]
+  val l = TcpListener.bind("127.0.0.1", 0)?
+  // Read before the thread below takes the listener over.
+  val port = l.port()
+  val server = spawn(() -> l.accept().flatMap(s -> s.readLine()))
+  val c = TcpStream.connect("127.0.0.1", port)?
+  c.writeText("hello\n")?
+  println(server.join()?.getOrElse("no line"))
+  c.close()
+```
+
+```text output
+hello
 ```
 
 ### Socket options
@@ -4328,7 +4333,7 @@ the system, so what a read answers is what the socket has.
 - Options no socket can be given trap before anything is looked up. A closed or split connection,
   and a closed listener, answers each option's read and change with an error.
 
-```text
+```text run
 import avin.net.{KeepAlive, ListenOptions, TcpListener, TcpOptions, TcpStream}
 import avin.time.seconds
 
@@ -4339,6 +4344,10 @@ main()
   println(c.noDelay(), c.keepAlive().map(k -> k.map(a -> a.idle)))
   _ = c.close()
   _ = l.close()
+```
+
+```text output
+Ok(true), Ok(Some(30s))
 ```
 
 ### Unix domain sockets
@@ -4594,7 +4603,7 @@ parks a lightweight thread on the runtime's poller, ended by a cancellation like
 | `u.readable()`, `u.readinessDescriptor()`, `u.writable()`, `u.writabilityDescriptor()` | As a TCP connection's, for a [`select`](/spec/threads/#select)'s `u.readable()` and `u.writable()` arms. |
 | `u.close() -> Result[unit, IoError]` | Closes it and answers `Ok`; closing again does nothing, and every other operation afterwards answers an `Err`. |
 
-```text
+```text run
 import avin.io.IoError
 import avin.net.{IpAddress, UdpSocket}
 import avin.threads.spawn
@@ -4609,6 +4618,10 @@ main() -> Result[unit, IoError]
   val reply = client.receiveFrom(1500)?
   println(s"${string.fromUtf8Lossy(reply.bytes)} from ${reply.sender}")
   echo.join()
+```
+
+```text output
+ping from 127.0.0.1
 ```
 
 ### TLS
@@ -4878,7 +4891,7 @@ import avin.net.TcpServer
 main()
   val server = TcpServer.start("0.0.0.0", 7000, (s, _) ->
     while s.readLine() is Ok(Some(line))
-      s.writeText(line + "\n")).ok.get
+      _ = s.writeText(line + "\n")).ok.get
   server.join()
 ```
 
@@ -5523,7 +5536,7 @@ not counted. A fault is named where it is read, so a body with two may be refuse
 `parse` names; a source that fails is `FormError.BodyUnreadable(IoError)` (`400`); every read after a
 fault fails alike; and a delimiter's line may carry at most 1024 spaces and tabs after its boundary.
 
-```avin
+```avin run
 import avin.net.http
 import avin.net.http.{Response, ServerRequest, ToResponse, fromResult}
 
@@ -5548,6 +5561,10 @@ main()
       println("serving")
       server.shutdown()
     Err(e) -> println(e.message)
+```
+
+```text output
+serving
 ```
 
 A connection waiting for a first request waits `readTimeout` or `headerTimeout`, whichever is
@@ -5577,7 +5594,7 @@ by the socket buffers, not by the server. A request refused is answered and its 
 the drain after it half a second in all. A connection's memory is what its one request holds:
 requests kept alive one after another leave none behind.
 
-```avin
+```avin run
 import avin.net.http
 import avin.net.http.Response
 import avin.time.{millis, seconds}
@@ -5593,8 +5610,14 @@ main()
     maxHeaders = 50
   )
   server match
-    Ok(s) -> s.shutdown()
+    Ok(s) ->
+      println("serving")
+      s.shutdown()
     Err(e) -> println(e.message)
+```
+
+```text output
+serving
 ```
 
 **Upgrades.** `Response.upgrade(protocol, take)` answers `101 Switching Protocols` with `Upgrade:
@@ -6213,7 +6236,7 @@ The handler's thread keeps both directions moving: it hands the request's body o
 whatever else it waits for. An upstream that breaks off is an `Err` from `r.body.read`, passed on by
 `abort`; a client that breaks off is an `Err` from its `BodyReader`, passed on through the channel.
 
-```avin
+```avin run
 import avin.io.{ChannelReader, IoError}
 import avin.net.http
 import avin.net.http.{BodyReader, BodyWriter, Client, HttpError, Request, Response, ServerRequest, StreamedBody}
@@ -6289,6 +6312,10 @@ main()
   println(http.post(s"http://127.0.0.1:${front.port()}/", "passed through", "text/plain").map(r -> r.text))
   front.shutdown()
   upstream.shutdown()
+```
+
+```text output
+Ok(PASSED THROUGH)
 ```
 
 **Streamed responses.** `StreamedResponse` has the `status`, `reason`, `headers` and `header(name)`
@@ -6704,6 +6731,13 @@ main() -> Result[unit, SqliteError]
     tx.queryValue[long]("select count(*) from notes")
   )?
   println(s"$kept notes after the transaction")
+  // An error of the program's own rolls back too.
+  val fourth = db.transaction[long, SqliteError | string](tx ->
+    val id = tx.execute("insert into notes (body) values ('fourth')")?.lastInsertRowid
+    if id > 3 then return Err("three notes are enough")
+    Ok(id)
+  )
+  println(fourth)
   for note in db.queryAs[Note]("select id, body, stars from notes order by id")?
     println(note)
   Ok(())
@@ -6713,6 +6747,7 @@ main() -> Result[unit, SqliteError]
 added row 2
 refused: true, UNIQUE constraint failed: notes.body
 3 notes after the transaction
+Err(three notes are enough)
 Note(1, first, Some(3))
 Note(2, second, None)
 Note(3, third, None)
@@ -6773,6 +6808,28 @@ answering what `f` answered. `transaction(mode, f)` begins it `Deferred` (the de
 undoes its own work and keeps the outer transaction's, and the outer one's rollback undoes everything.
 Where SQLite has rolled a transaction back by itself (a full disk), a body answering `Ok` is an
 `Abort`, since nothing was committed. `inTransaction` sees the program's own `BEGIN` too.
+
+A body may answer **errors of its own**, a refusal that has nothing to do with the database, and any
+`Err` rolls back. `transaction[T, E](f)` runs an `f` answering `Result[T, E]` and answers
+`Result[T, SqliteError | E]`, since beginning, committing and rolling back can fail whatever `E` is;
+`transaction[T, E](mode, f)` and `savepoint[T, E](f)` are the same. `E` is any type: an error type, a
+`string`, a union. A body that uses `?` or `return` needs the two types written, as above, and its `?`
+passes a `SqliteError` on as in any function, so `E` is a union holding `SqliteError` or a type that
+implements `From[SqliteError]`. With such a type the `?` after the call converts what is left:
+
+```text
+book(db: Connection, seats: int) -> Result[Booking, Refusal]
+  val booking = db.transaction[Booking, Refusal](tx ->
+    val free = tx.queryValue[int]("select free from flight")?
+    if free < seats then return Err(TooFew(free))
+    tx.execute("update flight set free = free - ?", seats)?
+    Ok(Booking(seats))
+  )?
+  Ok(booking)
+```
+
+Where the rollback itself fails, as after a body that ended the transaction and began another, the
+answer is that `SqliteError` in place of the body's error, since the work may not be undone.
 
 **Prepared statements.** Each statement `execute` and the queries run is prepared once and kept, by
 its text, in the connection's cache, up to `statementCacheSize`, the least recently used finalized
