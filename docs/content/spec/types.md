@@ -704,6 +704,7 @@ A `char` has these methods, classifying by the Unicode Character Database:
 | `isUpper`, `isLower` | Cased and upper, cased and lower |
 | `isControl` | U+0000 to U+001F and U+007F to U+009F |
 | `displayWidth` | The columns of a terminal it takes drawn on its own: 2, 1, or 0 ([Display width](#display-width)) |
+| `byteLength` | The number of bytes UTF-8 encodes it in, 1 to 4: what it adds to a string's `byteLength`, and how far the next character is in one |
 | `toUpper`, `toLower` | The simple case mapping, one character for one: `'ß'.toUpper` is `'ß'` |
 | `asDigit` | The digit's value in radix 36: a decimal digit of any script gives its value, an ASCII or fullwidth letter, either case, gives 10 to 35; any other character gives -1 |
 
@@ -757,7 +758,7 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `byteAt(at)`, `charAt(at)` | The byte at offset `at`, and the character whose encoding begins there; each traps when `at` is outside the string, and `charAt` also when `at` is inside a character's encoding |
 | `slice(from, until)` | The bytes from byte offset `from` up to byte offset `until`; traps unless `0 <= from <= until <= byteLength()` and both offsets are character boundaries |
 | `sliceFrom(from)`, `sliceUntil(until)` | The text from byte offset `from` to the end, and before byte offset `until`: `slice(from, byteLength)` and `slice(0, until)`, trapping as `slice` does, a search's -1 included. `s.sliceFrom(s.indexOf(x))` is the text from the first `x` |
-| `toUpper`, `toLower` | Each character's simple case mapping, one character for one, as `char`'s methods of the same names map it: `"straße".toUpper` is `STRAßE` |
+| `toUpper`, `toLower` | Each character's simple case mapping, one character for one, as `char`'s methods of the same names map it: `"straße".toUpper` is `STRAßE`. The full mappings, by which it is `STRASSE` and a final sigma is `ς`, and title case are [`avin.unicode`'s](/spec/system-library/#full-case-mapping-and-folding) `upperCase`, `lowerCase` and `titleCase` |
 | `normalize(form)`, `isNormalized(form)` | The string in a Unicode normalization form, `Nfc`, `Nfd`, `Nfkc` or `Nfkd`, and whether it is in it already ([Normalization](#normalization)) |
 | `strip`, `stripLeading`, `stripTrailing` | Without the Unicode `White_Space` characters at both ends, the start, the end |
 | `trim` | Without the characters up to U+0020, the ASCII controls and the space, at both ends |
@@ -797,7 +798,7 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `displayWidth` | The columns of a terminal it takes, cluster by cluster ([Display width](#display-width)) |
 | `padStartWidth(w, c)`, `padEndWidth(w, c)` | At least `w` columns of a terminal wide, `c` (default `' '`) repeated before, after as often as it fits, and a space for a column a wide `c` leaves over; a string already that wide is unchanged, and a `c` that takes no column traps when padding is needed |
 | `truncateWidth(w, e)` | At most `w` columns wide: the string itself when it fits, or else as many whole clusters from the start as fit with the ellipsis `e` (default `"…"`) after them; an ellipsis wider than `w` is left off, and a `w` of 0 or less keeps nothing |
-| `equalsIgnoreCase(o)` | Whether the two are equal after each character's simple lower-case mapping |
+| `equalsIgnoreCase(o)` | Whether the two are equal after each character's simple lower-case mapping. [`avin.unicode`'s](/spec/system-library/#full-case-mapping-and-folding) `equalsFolded` compares by full case folding, by which `Straße` equals `STRASSE` |
 | `take(n)`, `drop(n)` | The first `n` characters, all but the first `n`; `n` is a character count, not a byte offset, and is clamped to the string, so 0 or less takes none. The text before or from a search's answer is `sliceUntil`'s or `sliceFrom`'s |
 | `takeRight(n)`, `dropRight(n)` | The last `n` characters, all but the last `n`; `n` is a character count |
 | `toInt`, `toLong` | The number written in decimal: an optional `-` or `+`, then one or more ASCII digits and nothing else; a trap otherwise, `For input string: "…"`, and for a number that does not fit the type, which the trap says: `"99999999999" is outside int's range, -2147483648 to 2147483647` |

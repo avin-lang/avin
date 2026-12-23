@@ -3260,6 +3260,72 @@ false
 true
 ```
 
+### Full case mapping and folding
+
+`string.toUpper` and `toLower` map one character to one. These map a whole text by Unicode 17.0.0's
+full mappings, which look at the characters around each one and may give more characters than they
+take:
+
+| Function | Result |
+| --- | --- |
+| `upperCase(text, language)` | The upper case: `ß` gives `SS`, `ﬁ` gives `FI` |
+| `lowerCase(text, language)` | The lower case: `İ` gives `i` and U+0307, and a `Σ` that ends a word gives `ς`, any other `σ` |
+| `titleCase(text, language)` | The first letter with cases of each word in title case, the rest of the word in lower case: `don't STOP` is `Don't Stop`. Title case is upper case but for a few characters: `ǆ` gives `ǅ`, `ß` gives `Ss` |
+| `foldCase(text, language)` | The text with differences of case taken out, for comparing and looking up rather than showing: `Straße` and `STRASSE` both give `strasse`, and `σ`, `ς` and `Σ` give `σ` |
+| `equalsFolded(a, b, language)` | Whether `foldCase` gives the same for both |
+| `compareFolded(a, b, language)` | Negative, zero or positive, as `foldCase(a)` is before, equal to or after `foldCase(b)` by code point |
+| `wordEnd(text, from)` | The byte offset at which the word that starts at byte offset `from` ends, by the default word boundaries of UAX #29. Every character is in a word: a run of letters, digits and what joins them (`don't`, `3.14`, `snake_case`), a run of spaces, an emoji, or a punctuation mark on its own |
+
+A `Σ` ends a word when a letter with cases is before it and none is after it, the characters Unicode
+calls case-ignorable passed over: marks, apostrophes, full stops, the soft hyphen. So the sigma of
+`ΟΔΟΣ.` is final, and that of `Σ` alone is not.
+
+`language` is a `CaseLanguage`, `AnyLanguage` when it is left out. The mappings never ask the machine
+which language it is set to; a program whose text is in one with rules of its own says so:
+
+| `CaseLanguage` | Rules |
+| --- | --- |
+| `AnyLanguage` | Those for text in any language |
+| `Turkic` | Turkish and Azeri: `I` and `ı` are one letter's two cases, `İ` and `i` another's, in folding too |
+| `Lithuanian` | A lower-case `i`, `j` or `į` under a further accent keeps its dot, written as U+0307, and the upper and title case drop it. Folding is as for `AnyLanguage` |
+
+Title case follows the words' boundaries and knows nothing of a language's small words: `the end of
+it` is `The End Of It`. A dot above the letter it capitalizes is mapped with that letter.
+
+**Folding does not normalize.** `É` as one character and as `E` with U+0301 fold to different texts,
+as they are different to `==`. Text that may hold both is put in one
+[normalization form](/spec/types/#normalization) first: `foldCase(s.normalize(Nfd)).normalize(Nfd)`
+is alike for any two texts that differ only in case and in how their accents are written. Folded text
+sorts by code point, so `ä` comes after `z`; the order of a language's dictionary is a collation,
+which this is not.
+
+```text run
+import avin.unicode.{Turkic, equalsFolded, foldCase, lowerCase, titleCase, upperCase, wordEnd}
+
+main()
+  println(lowerCase("ΟΔΟΣ"))
+  println(upperCase("Straße"))
+  println(upperCase("izmir", Turkic))
+  println(titleCase("the well-read o'neill"))
+  println(foldCase("Straße"))
+  println(equalsFolded("ΣΟΦΟΣ", "σοφος"))
+  println(equalsFolded("É", "e\u{301}"))
+  println(equalsFolded("É".normalize(Nfd), "e\u{301}"))
+  println(wordEnd("don't stop", 0))
+```
+
+```text output
+οδος
+STRASSE
+İZMİR
+The Well-Read O'neill
+strasse
+true
+false
+true
+5
+```
+
 ## `avin.html`
 
 Text made safe to stand in HTML, and markup built from templates that escape every value they are

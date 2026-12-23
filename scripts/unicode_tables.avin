@@ -1,13 +1,15 @@
 // Writes `library/avin/regex/unicode_tables.avin`, the Unicode data `avin.regex` matches scripts,
-// blocks and binary properties with, and `library/avin/unicode/grapheme_table.avin`, the one
-// `avin.unicode` finds grapheme clusters with, from the files of the Unicode Character Database:
+// blocks and binary properties with, and `library/avin/unicode/grapheme_table.avin` and
+// `library/avin/unicode/case_tables.avin`, the ones `avin.unicode` finds grapheme clusters with and
+// maps case with, from the files of the Unicode Character Database:
 //
 //     avin run scripts/unicode_tables.avin -- <ucd directory> library/avin
 //
 // The directory holds, side by side, `Scripts.txt`, `Blocks.txt`, `PropList.txt`,
 // `DerivedCoreProperties.txt`, `PropertyValueAliases.txt`, `emoji-data.txt` (from the database's
-// `emoji/` directory) and `GraphemeBreakProperty.txt` (from `auxiliary/`), all of the version the
-// general categories come from: the one `sysl.unicode` answers with, 17.0.0, at
+// `emoji/` directory), `GraphemeBreakProperty.txt` and `WordBreakProperty.txt` (from `auxiliary/`),
+// `UnicodeData.txt`, `SpecialCasing.txt` and `CaseFolding.txt`, all of the version the general
+// categories come from: the one `sysl.unicode` answers with, 17.0.0, at
 // `https://www.unicode.org/Public/17.0.0/ucd/`.
 //
 // A table is a run of code points per value: each value of a property is given to every code point
@@ -30,7 +32,11 @@ hexValue(text: string) -> int
   var n = 0
   for ch in text.chars
     val c = int(ch)
-    val d = if '0' <= ch <= '9' then c - int('0') elif 'A' <= ch <= 'F' then c - int('A') + 10 elif 'a' <= ch <= 'f' then c - int('a') + 10 else -1
+    val d = if '0' <= ch <= '9' then c - int(
+      '0'
+    ) elif 'A' <= ch <= 'F' then c - int(
+      'A'
+    ) + 10 elif 'a' <= ch <= 'f' then c - int('a') + 10 else -1
     if d < 0
       eprintln("not a hexadecimal number: " + text)
       process.exit(1)
@@ -221,6 +227,83 @@ graphemes(dir: string, out: StringWriter)
   out.write("// 64 or 96 added.\n")
   out.write("private val GraphemeRuns: string = " + literal(encodeMap(values)) + "\n")
 
+// The numbers of a mapping: the code point of each character in `chars`, then for each text it maps
+// to how many code points the text has and which.
+encodeMappings(chars: Buffer[(int, Vector[string])]) -> string
+  val out = StringWriter()
+  for (code, texts) in chars.toVector.sortBy(m -> m.0)
+    encodeNumber(out, code)
+    for text in texts
+      val codes = if text.isEmpty then [] else text.split(" ")
+      encodeNumber(out, codes.length)
+      for c in codes do encodeNumber(out, hexValue(c))
+  out.text
+
+// The mappings of `SpecialCasing.txt` that hold in every language and context, and of
+// `CaseFolding.txt` those of status `F`; what the conditions of the other mappings ask of a
+// character; and the word breaks title case capitalizes by.
+caseTables(dir: string, out: StringWriter)
+  val specials = Buffer[(int, Vector[string])]()
+  for f in dataLines(dir, "SpecialCasing.txt")
+    if f.length < 5 or f(4).isEmpty then specials.addOne((hexValue(f(0)), [f(1), f(2), f(3)]))
+  out.write(
+    "// The characters whose full lower, title or upper case is not their simple one: each code point,\n"
+  )
+  out.write("// then for each of the three how many code points it is and which.\n")
+  out.write("private val SpecialMappings: string = " + literal(encodeMappings(specials)) + "\n\n")
+  val folds = Buffer[(int, Vector[string])]()
+  for f in dataLines(dir, "CaseFolding.txt")
+    if f(1) == "F" then folds.addOne((hexValue(f(0)), [f(2)]))
+  out.write(
+    "// The characters that fold to more than one: each code point, then how many it folds to\n"
+  )
+  out.write("// and which.\n")
+  out.write("private val FoldMappings: string = " + literal(encodeMappings(folds)) + "\n\n")
+  val contexts = Array.fill(Limit, 0)
+  addProperty(contexts, 1, binary(dir, "DerivedCoreProperties.txt", "Cased"))
+  addProperty(contexts, 2, binary(dir, "DerivedCoreProperties.txt", "Case_Ignorable"))
+  addProperty(contexts, 4, binary(dir, "PropList.txt", "Soft_Dotted"))
+  for f in dataLines(dir, "UnicodeData.txt")
+    val c = hexValue(f(0))
+    if f(3) == "230" then contexts(c) = contexts(c) + 16
+    elif f(3) != "0" then contexts(c) = contexts(c) + 8
+  out.write(
+    "// What the context of a mapping asks of every code point: 1 for `Cased`, 2 for `Case_Ignorable`,\n"
+  )
+  out.write(
+    "// 4 for `Soft_Dotted`, 16 for the combining class 230 and 8 for any other but 0, added up.\n"
+  )
+  out.write("private val CaseContextRuns: string = " + literal(encodeMap(contexts)) + "\n\n")
+  val kinds: Vector[string] = [
+    "Other", "CR", "LF", "Newline", "Extend", "ZWJ", "Format", "Regional_Indicator", "Katakana",
+    "Hebrew_Letter", "ALetter", "Single_Quote", "Double_Quote", "MidNumLet", "MidLetter", "MidNum",
+    "Numeric", "ExtendNumLet", "WSegSpace"
+  ]
+  val breaks = Array.fill(Limit, 0)
+  for e in entries(dir, "WordBreakProperty.txt")
+    val kind = kinds.indexOf(e.fields(0))
+    if kind < 0
+      eprintln("unknown word break value " + e.fields(0))
+      process.exit(1)
+    for c in e.first..e.last do breaks(c) = kind
+  addProperty(breaks, 32, binary(dir, "emoji-data.txt", "Extended_Pictographic"))
+  out.write(
+    "// The word break property of every code point: `Other`, `CR`, `LF`, `Newline`, `Extend`, `ZWJ`,\n"
+  )
+  out.write(
+    "// `Format`, `Regional_Indicator`, `Katakana`, `Hebrew_Letter`, `ALetter`, `Single_Quote`,\n"
+  )
+  out.write(
+    "// `Double_Quote`, `MidNumLet`, `MidLetter`, `MidNum`, `Numeric`, `ExtendNumLet`, `WSegSpace` as 0 to\n"
+  )
+  out.write("// 18, and 32 added for `Extended_Pictographic`.\n")
+  out.write("private val WordBreakRuns: string = " + literal(encodeMap(breaks)) + "\n")
+
+// Adds `bit` to the value of every code point that has `property`.
+addProperty(values: Array[int], bit: int, property: Array[int])
+  for c in 0..<Limit
+    if property(c) == 1 then values(c) = values(c) + bit
+
 writeFile(name: string, text: string)
   fs.writeText(name, text) match
     Ok(_) -> ()
@@ -242,6 +325,16 @@ main(args: Vector[string]) -> int
     "// `scripts/unicode_tables.avin`, which says how it is encoded. Do not edit: run the script again.\n\n"
   )
   graphemes(dir, table)
+  val casing = StringWriter()
+  casing.write("module avin.unicode\n\n")
+  casing.write(
+    "// The Unicode Character Database 17.0.0's case mappings and word break property, written by\n"
+  )
+  casing.write(
+    "// `scripts/unicode_tables.avin`, which says how they are encoded. Do not edit: run the script again.\n\n"
+  )
+  caseTables(dir, casing)
+  writeFile(args(1) + "/unicode/case_tables.avin", casing.text)
   val out = StringWriter()
   out.write("module avin.regex\n\n")
   out.write(
