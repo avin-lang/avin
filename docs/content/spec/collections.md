@@ -287,8 +287,8 @@ the empty one, which is 0) and a program's own `Iterable` that has not overridde
 `size` then counts. Both are overridable members, so the answer through `Iterable[T]` is the
 collection's own. `xs.sizeCompare(n)` is negative, zero or positive as the count is less than, equal to
 or greater than `n` (`-1`, `0` or `1`), reading at most `n` elements of an iterable whose count is not
-known. A class that implements `Iterable` cannot have a member named `size`, `knownSize` or
-`sizeCompare` of its own other than as an `override`.
+known. A class that implements `Iterable` cannot have a member named `size`, `knownSize`,
+`sizeCompare` or `holdsElements` (below) of its own other than as an `override`.
 
 **A view is an iterator.** `xs.view()`, on every collection, is `xs.iterator()` taken as the start of
 a lazy pipeline: nothing is computed until the view is read, each element is computed once as it is
@@ -300,6 +300,36 @@ source as it goes, so a mutable source changed before the view is read is seen c
 (1..1000000000).view().filter(isPrime).map(x -> x * x).take(3).toList   // reads up to 5
 map.view().filter(e -> e.1 > 0).map(e -> e.0).toVector                     // a map's entries as pairs
 ```
+
+**A mutable collection changed by the elements of an `Iterable` takes them as they were when the call
+began.** That holds for every method of a `Buffer`, a `Deque`, a `PriorityQueue` and the mutable maps
+and sets that is given one (`++=`, `--=`, `addAll`, `appendAll`, `prependAll`, `insertAll`,
+`patchInPlace`, `enqueue`), so the elements may be computed from the collection itself, however
+indirectly: by a view of it, a `withFilter`, a `zip`, or an `Iterable` of the program's own.
+
+```avin run
+main()
+  val b = Buffer(1, 2, 3)
+  b ++= b.view().map(x -> x * 10)
+  println(b)
+  b.filterInPlace(x -> x * 10 <= b.last)
+  println(b)
+```
+
+```output
+[1, 2, 3, 10, 20, 30]
+[1, 2, 3]
+```
+
+Elements that could be computed from the collection are all read
+before it changes, into a sequence of their own; an iterator without end is therefore read for ever.
+Those of a collection that holds its elements go straight in. `xs.holdsElements` says which `xs` is:
+it is `true` for the library's own collections and ranges, and `false` where a function may compute the
+elements as they are reached (an iterator, a view, a `LazyList`, a range's `takeWhile`, the result of
+`withFilter`) and for a program's own `Iterable` that has not overridden it. A
+class whose `iterator()` only steps through what it holds may override it to answer `true`, which
+saves the copy. Likewise `filterInPlace(p)` tests every element before it takes any out, so `p` may
+read the collection.
 
 ## Methods every Seq has
 
@@ -1166,8 +1196,9 @@ Literals always build the library's types, even when a user type named `Vector` 
 `b ++= xs` appends each in turn, `prepend(x)` and `prependAll(xs)` put elements in front,
 `insert(i, x)`, `insertAll(i, xs)` and `remove(i)` work at any index, `sizeHint(n)` makes room for
 `n` elements at once, and `clear()` empties it. A buffer given itself to add or insert, `b ++= b`,
-places the elements it held when the call began, once. `b(i)` and `b(i) = v` read and replace an element, and an index outside `0..<length` traps
-at the caller's line. Its elements live in an array with spare capacity, which never holds a value
+places the elements it held when the call began, once, and so does
+[a view of it](#methods-every-iterable-has). `b(i)` and `b(i) = v` read and replace an element, and
+an index outside `0..<length` traps at the caller's line. Its elements live in an array with spare capacity, which never holds a value
 that is read before one is written, so a buffer needs no value to fill it with.
 
 A buffer changes in place beyond adding and removing one element: `remove(i, n)` takes out `n`
@@ -1179,7 +1210,8 @@ of `other` (read before any change, so `b.patchInPlace(i, b, n)` is well defined
 element equal to `x` and answers whether there was one. A range or count outside the buffer traps at
 the call (`n = 0` is always fine at `0..<length` and at `length`). A predicate or function given
 to `filterInPlace` or `mapInPlace` must not change the buffer: the call traps once it returns to a
-buffer whose length changed.
+buffer whose length changed. Either may read it, and the function given to `mapInPlace` then finds
+the elements before the one it was given already replaced.
 
 ## Vector
 
@@ -1346,7 +1378,9 @@ queue of the rest as a pair, trapping on an empty queue, `q.dequeueOption` answe
 and `q.front` and `q.frontOption` read the front. Each leaves `q` as it was, so any earlier
 version stays usable. The elements are held in two lists, the front in order and the back reversed;
 when the front runs out the back is turned around into it. `enqueue`, `dequeue`, `front` and `isEmpty`
-take amortized constant time, and `q(i)` takes time proportional to `i`.
+take amortized constant time. `q(i)` steps through the front to its element, and for one in the back
+through the whole front and then the back from the queue's last element: never more steps than the
+queue has elements, and no list is made.
 
 A queue is a `Seq`, front first, so it has every sequence method, compares and hashes as any sequence
 does (equal to a `Vector` or `List` of the same elements, however its two lists are split),
