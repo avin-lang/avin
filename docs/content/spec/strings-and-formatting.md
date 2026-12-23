@@ -17,11 +17,30 @@ take) and a character count (what `take`, `drop`, `padStart` and `padEnd` take),
 | Form | Meaning |
 | --- | --- |
 | `"…"` | Ordinary string with escapes. Every one-quote form ends on the line it begins on, though a `${…}` hole may run on over lines; a literal left unclosed is one error, at its opening |
-| `raw"…"` | Raw string, with no escape processing: a backslash is an ordinary character (`raw"C:\dir"`), though `\"` does not end the literal |
+| `raw"…"` | Raw string, with no escape processing: a backslash is an ordinary character (`raw"C:\dir"`), though `\"` does not end the literal. Holes, `$$` and `$"` are read as in `s"…"`, so a regular expression ending in `$` is `raw"\s*$$"` |
 | `"""…"""` | Text block: a literal over several lines, its incidental indentation dropped ([below](#text-blocks)); every prefix composes with it, `s"""…"""` and `raw"""…"""` included |
 | `s"…"` | Interpolation: `$name`, `${expression}`, `$$` for a dollar sign, `$"` for a double quote |
 | `f"…"` | Formatted interpolation: a specifier after a hole (`${x}%08.3f`) |
-| `name"…"` | Any interpolator: a call of the method `name` on a `StringContext` |
+| `name"…"` | Any interpolator: a call of the method `name` on a `StringContext`. Holes, `$$` and `$"` are read as in `s"…"` |
+
+A literal with a prefix does not end at `$"`, which is a double quote in its text. One that is to end
+with a dollar sign doubles the dollar:
+
+```text run
+main()
+  println(raw"\s*$$")
+  println(s"it costs 5$$")
+  println(raw"say $"hi$"")
+```
+
+```text output
+\s*$
+it costs 5$
+say "hi"
+```
+
+Written `raw"\s*$"`, the first is unterminated. Where the rest of the line reads as code after the
+`$"`, the error is at the `$"` and says so.
 
 ## Text blocks
 
@@ -194,8 +213,8 @@ StringContext(["text ", " and ", ""]).p(a, b + 1)
 - The call is checked like any other call: the holes must suit the method's parameters, which may be
   a fixed list or variadic (`args: Display*`), and the method's result is the expression's value, of
   whatever type it declares.
-- Holes are written the same way for every interpolator: `$name`, `${expression}`, and `$$` for a
-  dollar sign. Each hole is evaluated once, left to right.
+- Holes are written the same way for every interpolator: `$name`, `${expression}`, with `$$` for a
+  dollar sign and `$"` for a double quote. Each hole is evaluated once, left to right.
 - `s`, `f` and `raw` are ordinary methods of `StringContext` in the core library. `s` and `f`
   process escapes and render each hole; `raw` keeps the parts as written. A program may call them
   directly, as `StringContext(parts).s(x)`. Called directly, `f` reads each specifier from the start
