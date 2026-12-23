@@ -20253,6 +20253,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   out where the lambda would not compile: another parameter or result type, or a function that is not
   `@sendable` where one is expected. ALTERNATIVES: converting it silently (the modes are part of the
   type).
+- Proposed 2026-12-23 (branch `given-unnamed`): **a given named for a type in scope is a given written
+  without a name**, `given Logger = …` and `given Logger: Log = …` as much as `given Logger(…)` and
+  `given Box[int] = …`, at a module's top level, in a block and in an object's body. The error shows
+  the line to write, its name the type's with small leading capitals (`ioError` for an `IOError`). The
+  given still fills the calls it was meant for, in its own module; a call in another module that it
+  would have filled is not reported either. Where the type is one no given may have (`given Id = …`,
+  `Id` being an `int`), only that is said. WHY: one mistake is one error, and the reader wrote the type
+  where the name goes. ALTERNATIVES: refusing every capitalized name of a given (`given Default = …`
+  is as good a name as a `val`'s); accepting such a given in an object's body, where a field may be
+  named for a type (the reader meant the type, and the given would hide it in the body).
 - Proposed 2026-12-22 (branch `ch14-messages`): **an import that fails is the only error about its
   name.** No use of the name is reported, as a value, a type, a parent, a pattern or the first part of
   a dotted name; nor is a member that a class whose parent failed to import seems to lack, nor a call

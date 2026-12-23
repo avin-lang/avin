@@ -1327,12 +1327,15 @@ private failed_parent(c: *Checker, k: usize) -> bool
             None -> return false
     false
 
-/** Whether no given fits `want` because the import of one that does failed: it names a given private
- * to its module. */
+/** Whether no given fits `want` because the import of one that does failed, naming a given private to
+ * its module, or because one of another module that does was declared without a name of its own, which
+ * is reported there and leaves nothing to import. */
 private failed_given(c: *Checker, want: &Type) -> bool
     val unit = unit_of(c)
     if unit >= c.files.len() then return false
     var found: Buf[GivenCandidate] = buf()
+    for g in 0..<c.globals.len()
+        if is_unnamed_given(c.globals[g].name) then given_global_fits(c, g, c.globals[g].name, want, false, &found)
     for (binding, target) in c.files[unit].failed
         if c.global_names.get(target) is Some(g)
             if c.globals[g].given then given_global_fits(c, g, binding, want, false, &found)
@@ -4629,7 +4632,8 @@ private declare_fields(c: *Checker, unit: usize)
         var state: Buf[TraitState] = buf()
         for m in d.members
             if m is FieldMember(f)
-                if field_named(fields, f.name) is Some(_) then c.note(unit, f.span, s"the field `${f.name}` is declared more than once")
+                val field_name = member_field_name(c, unit, f)
+                if !is_unnamed_given(field_name) && field_named(fields, f.name) is Some(_) then c.note(unit, f.span, s"the field `${f.name}` is declared more than once")
                 var ty: Option[&Type] = None
                 if f.declared is Some(t) then ty = Some(resolve_type(c, unit, t))
                 // A trait's field is stored by each class conforming to it; the trait reads it
@@ -4642,7 +4646,7 @@ private declare_fields(c: *Checker, unit: usize)
                         if seen then c.note(unit, f.span, s"the field `${f.name}` is declared more than once")
                         else state.push(TraitState(FieldSymbol(f.name, f.span, ty, f.mutable, true, false, id, false, false), f, 0, None, 0))
                     continue
-                fields.push(FieldSymbol(f.name, f.span, ty, f.mutable, f.public, false, id, f.lazy, false))
+                fields.push(FieldSymbol(field_name, f.span, ty, f.mutable, f.public, false, id, f.lazy, false))
                 if f.lazy
                     fields.push(FieldSymbol(s"<state of ${f.name}>", f.span, Some(Int(64)), false, false, false, id, false, false))
                     fields.push(FieldSymbol(s"<initializer of ${f.name}>", f.span, lazy_initializer_type(ty), false, false, false, id, false, false))
@@ -6630,16 +6634,22 @@ private declare_globals(c: *Checker, unit: usize)
         val key = qualified(file.module_name, item_name(file.items[i]))
         file.items[i] match
             ValueItem(v) ->
-                if v.name == "_" || global_name_taken(c, unit, v.name, v.span, false) then continue
+                if v.name == "_" then continue
+                // A given named for a type fills the calls it was meant for, and `check_givens` reports
+                // it. Its key is its own, so it hides neither the type nor another such given.
+                val unnamed = v.given && names_a_type(c, unit, v.name)
+                if !unnamed && global_name_taken(c, unit, v.name, v.span, false) then continue
                 val f = sysl_constant_init(v)
                 val init = c.symbols.len()
                 c.symbols.push(signature(c, unit, file.module_name, f, init, buf(), false, None))
                 c.states.push(0)
                 c.bodies.push(None)
                 c.locals.push(buf())
-                if file.private_items[i] then c.private_names.put(key, true)
-                c.global_names.put(key, c.globals.len())
-                c.globals.push(GlobalSymbol(unit, file.module_name, v.name, v.span, v.mutable, init, None, v.lazy, v.given))
+                if unnamed then c.global_names.put(s"$key given ${c.globals.len()}", c.globals.len())
+                else
+                    if file.private_items[i] then c.private_names.put(key, true)
+                    c.global_names.put(key, c.globals.len())
+                c.globals.push(GlobalSymbol(unit, file.module_name, if unnamed then UnnamedGiven + v.name else v.name, v.span, v.mutable, init, None, v.lazy, v.given))
             ClassItem(d) ->
                 if !d.object then continue
                 // A second object of one name has no class, and was reported.
@@ -22495,6 +22505,31 @@ private check_exposure(c: *Checker)
         if a.decl.opaque || a.state != 2 || declared_private(c, a.module_name, a.decl.name) then continue
         note_exposure(c, a.unit, a.decl.name_span, a.decl.name, "its body", a.body, s"`${a.decl.name}` private")
 
+/** What the name of a given declared under a type's name, `given Logger = …`, begins with where it is
+ * kept: `given Logger`, which no name in a program is, so it hides nothing and a message reads right. */
+private const UnnamedGiven: string = "given "
+
+private is_unnamed_given(name: string) -> bool = name.starts_with(UnnamedGiven)
+
+/** The name the field `f` declares in a body is kept under: its own, but for a given named for a type. */
+private member_field_name(c: *Checker, unit: usize, f: FieldDecl) -> string =
+    if f.given && names_a_type(c, unit, f.name) then UnnamedGiven + f.name else f.name
+
+/** Why a given declared as `name`, the name of a type, is refused: it was written without a name of
+ * its own, and the line to write gives it one. A given that could not be of the type it says, or of
+ * the type `name` where it says none, is told that instead. `ty` is the type of its value. */
+private unnamed_given_problem(c: *Checker, unit: usize, name: string, at: Span, declared: Option[&TypeExpr], ty: &Type) -> string
+    var written = name
+    if declared is Some(d)
+        val problem = given_type_problem(c, ty, "a given")
+        if problem != "" then return problem
+        written = show_type(d)
+    elif type_params_named(c, unit, name).unwrap_or(0) > 0 then written = name + "[…]"
+    else
+        val problem = given_type_problem(c, resolve_type(c, unit, TypeExpr(at, Named(name, buf()))), "a given")
+        if problem != "" then return problem
+    s"every given has a name, which a call passes it explicitly by and another file imports it by, and `$name` is a type: `given ${value_name_for(name)}: $written = …`"
+
 /** The givens of modules and objects, once every value's type is known: each of a type a given may
  * have, and at most one of each type at a module's top level (all its files together) and in an
  * object's body. A class, trait or actor body declares none: its context comes as `using` parameters
@@ -22504,6 +22539,9 @@ private check_givens(c: *Checker)
         val g = c.globals[i]
         if !g.given then continue
         val ty = zonk(c, c.symbols[g.init].result.unwrap_or(ErrorType))
+        if is_unnamed_given(g.name)
+            c.note(g.unit, g.span, unnamed_given_problem(c, g.unit, g.name[UnnamedGiven.bytes.len..], g.span, c.symbols[g.init].decl.result, ty))
+            continue
         val problem = given_type_problem(c, ty, "a given")
         if problem != ""
             c.note(g.unit, g.span, problem)
@@ -22530,10 +22568,14 @@ private check_givens(c: *Checker)
                         c.note(cls.unit, f.span, "a class or an actor declares no givens in its body: it takes its context as `using` parameters of its constructor, which are givens in its body")
                         continue
                     var ty: &Type = ErrorType
+                    val field_name = member_field_name(c, cls.unit, f)
                     for field in cls.fields
-                        if field.owner == k && field.name == f.name
+                        if field.owner == k && field.name == field_name
                             ty = zonk(c, field.ty.unwrap_or(ErrorType))
                             break
+                    if is_unnamed_given(field_name)
+                        c.note(cls.unit, f.span, unnamed_given_problem(c, cls.unit, f.name, f.span, f.declared, ty))
+                        continue
                     val problem = given_type_problem(c, ty, "a given")
                     if problem != ""
                         c.note(cls.unit, f.span, problem)
@@ -22614,18 +22656,20 @@ private given_binding_expr(c: *Checker, e: &Expr, name: string, declared: Option
         if !fits(c, typed.ty, w) then c.note(unit, yield_site(value), expected_found(c, w, typed.ty))
         ty = w
     ty = zonk(c, ty)
-    val problem = given_type_problem(c, ty, "a given")
+    // A given named for a type fills the calls after it, so its missing name is the one error.
+    val unnamed = names_a_type(c, unit, name)
+    val problem = if unnamed then unnamed_given_problem(c, unit, name, e.span, declared, ty) else given_type_problem(c, ty, "a given")
     var repeated = false
     if problem != "" then c.note(unit, e.span, problem)
-    else
+    if problem == "" || unnamed
         for g in c.body.givens
             if !local_in_block(c, g.local) then continue
             val other = c.body.locals[g.local]
             if same_type(zonk(c, other.ty), ty)
-                c.note(unit, e.span, s"`$name` is a second given of type `${type_name(ty)}` in this block, beside `${other.name}` (${line_label(c, unit, g.span.start)})")
+                if !unnamed then c.note(unit, e.span, s"`$name` is a second given of type `${type_name(ty)}` in this block, beside `${other.name}` (${line_label(c, unit, g.span.start)})")
                 repeated = true
                 break
-    val index = declare_local(c, e.span, name, ty, false)
+    val index = if unnamed then add_local(c, e.span, UnnamedGiven + name, ty, false) else declare_local(c, e.span, name, ty, false)
     c.body.givens.push(GivenLocal(index, e.span, c.body.block_start, repeated))
     TExpr(e.span, if *typed.ty is Nothing then Nothing else Unit, Let(index, typed))
 
@@ -22851,7 +22895,7 @@ private add_local_shown(c: *Checker, at: Span, name: string, ty: &Type, mutable:
         if in_actor(c) then c.note(unit_of(c), at, "`self` names the actor's reference; it cannot be declared")
         else c.note(unit_of(c), at, "`self` names the instance a method works on; it cannot be declared")
     for i in c.body.block_start..<c.body.visible.len()
-        if name != "_" && c.body.locals[c.body.visible[i]].name == name
+        if name != "_" && !is_unnamed_given(name) && c.body.locals[c.body.visible[i]].name == name
             c.note(unit_of(c), at, s"`$name` is already defined in this block")
     val index = c.body.locals.len()
     c.body.locals.push(TLocal(name, ty, mutable, c.current))
@@ -31700,7 +31744,7 @@ private givens_in_scope(c: *Checker, at: Span, want: &Type, near: bool) -> Buf[G
                     FieldMember(f) -> f
                     _ -> continue
                 if !f.given then continue
-                val i = class_field(c, k, f.name) match
+                val i = class_field(c, k, member_field_name(c, cls.unit, f)) match
                     Some(i) -> i
                     None -> continue
                 // In the object's body, a given is in scope from its declaration on.
@@ -31793,7 +31837,7 @@ private given_import_hint(c: *Checker, want: &Type) -> string
         var offered: Buf[(usize, string)] = buf()
         for g in 0..<c.globals.len()
             val global = c.globals[g]
-            if global.given && global.module_name == module_path && exported(c, qualified(global.module_name, global.name))
+            if global.given && !is_unnamed_given(global.name) && global.module_name == module_path && exported(c, qualified(global.module_name, global.name))
                 offered.push((g, global.name))
         for u in c.units
             if u.file.module_name != module_path then continue
@@ -34503,24 +34547,15 @@ private sectioned(names: Buf[string], plain: usize) -> string
     out
 
 /** A name for a parameter of type `t` in an example, unlike those of `taken`: a named type's own with
- * a small first letter, `log` for a `Log`, or all in small letters where it has no others, `db` for a
- * `DB`; and `x` for any other type. */
+ * small leading capitals (`value_name_for`), `log` for a `Log`; and `x` for any other type. */
 private parameter_name_for(t: &Type, taken: Buf[string]) -> string
     val of_type = *t match
         Class(_, name, _) -> name
         Data(_, name, _) -> name
         Opaque(_, name, _, _) -> name
         _ -> "x"
-    var capitals = true
-    for ch in chars_of(of_type.bytes)
-        if is_lower_char(ch) then capitals = false
-    var out = str_builder()
-    var first = true
-    for ch in chars_of(of_type.bytes)
-        out.push_char(if first || capitals then lower_char(ch) else ch)
-        first = false
-    var base = out.finish()
-    if is_keyword(base) || base == "using" || base == "given" || base == "f" then base = base + "1"
+    var base = value_name_for(of_type)
+    if base == "f" then base = "f1"
     var name = base
     var n = 2
     while contains_name(taken, name)

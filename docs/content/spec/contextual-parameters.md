@@ -81,8 +81,12 @@ mutable context is an object whose own state changes.
 - **`given` is a keyword only where it begins a given**: at the start of a statement in a block, and
   where a declaration starts at a module's top level or in an object's body, before a name and its
   `:` or `=`. Elsewhere it is an ordinary name, so `args.given("out")`, `given = 3`, a function
-  `given(x)` and a field named `given` are unaffected. `given` before `val`, `var` or a capitalized
-  name (`given Logger(…)`) is reported as a given written without a name of its own or as a `var`.
+  `given(x)` and a field named `given` are unaffected. `given` before `val` or `var` is reported as
+  one, and before a type (`given Logger(…)`, `given Box[int] = …`) as a given written without a name
+  of its own.
+- **A given is not named for a type.** `given Logger = …` and `given Logger: Log = …`, where
+  `Logger` is a type in scope, are the same mistake, a given without a name of its own. A
+  capitalized name that is no type's (`given Default = …`) names a given as any name does.
 
 ## `using` parameters
 
@@ -295,6 +299,10 @@ Each error is at the place a reader would change, and says what to write:
   file does not import: `import app.db.{current}`". Otherwise it names up to three givens in scope of
   a near type, a supertype of the one needed or one sharing a superclass or a trait of the program's
   with it: "`log` (a `Log`) is in scope, but a `Log` is not a `Tagged`".
+- *a given without a name*: "every given has a name, which a call passes it explicitly by and another
+  file imports it by: `given logger = Logger(…)`", and where a type stands for the name, "…, and
+  `Logger` is a type: `given logger: Logger = …`". The line shown is the one to write. The given
+  still fills the calls it was meant for, so none of them is reported for having no given.
 - *two givens*: "two givens fit `tx: Transaction` of `insert` here: `primary` (a `PgTransaction`,
   line 4) and `replica` (a `LiteTransaction`, line 5); pass `tx = …`".
 - *a second given of one type*: "`replica` is a second given of type `Transaction` in this block,
