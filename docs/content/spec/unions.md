@@ -402,7 +402,7 @@ type the branches of an `if` yielding each member agree on, and in the traits th
 
 ```text
 pet(a: Dog | Cat) -> string = a.name()        // Dog and Cat join to Animal, which has `name`
-shown(v: int | string) -> string = v.toString()     // Display
+shown(v: int | string) -> string = v.toString     // Display
 v.charCount
 // error: `int | string` has no member `charCount`: its members share no type that has one; take it
 // apart with a `match` or `is` first

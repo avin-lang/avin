@@ -8642,12 +8642,16 @@ private override_static_matches(c: *Checker, id: usize, trait_type: &Type, m: us
 
 /** What separates the parameter-list shapes of `m` and `target`, the method it overrides or
  * implements, if they differ: one declared with no parameter list and the other with `()`. The
- * shape is part of the signature, since it decides how a call is written. */
+ * shape is part of the signature, since it decides how a call is written. The declaration to write is
+ * given with `m`'s own result type. */
 private shape_mismatch(c: *Checker, m: usize, target: usize) -> Option[string]
     val mine = is_parameterless(c, m)
     if mine == is_parameterless(c, target) then return None
     val name = c.symbols[m].decl.name
-    if mine then Some(s"which is declared with a parameter list, `$name()`; declare this one `$name() -> body` too") else Some(s"which is declared without a parameter list; declare this one `$name -> body` too")
+    val shown = c.symbols[m].result match
+        Some(t) -> if *zonk(c, t) is ErrorType then "body" else type_name(zonk(c, t))
+        None -> "body"
+    if mine then Some(s"which is declared with a parameter list, `$name()`; declare this one `$name() -> $shown` too") else Some(s"which is declared without a parameter list; declare this one `$name -> $shown` too")
 
 // A method an impl adds to an `open` or `abstract` class whose parameters, or the bounds of whose own
 // type parameters, name a covariant or contravariant parameter of the class where its variance forbids
@@ -21663,6 +21667,8 @@ private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: 
                 for v in d.variants
                     for field in v.field_names
                         if field == name then a_field = true
+                if !a_field
+                    if common_read(c, e.span, value, ty, name, expected) is Some(read) then return read
                 if a_field then c.note(unit, e.span, unshared_field(c, id, ty, name))
                 else no_member(c, e.span, value.span, ty, name, s"`${type_name(ty)}` has no member `$name`")
                 return TExpr(e.span, ErrorType, UnitConst)
@@ -21672,19 +21678,34 @@ private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: 
                     if names[i] == name
                         if refines_type(d, 0) && c.derived_context is None then return refined_field(c, e, value, id, i)
                         return TExpr(e.span, variant_fields(d, id, 0, args)[i], Field(value, i))
+            if common_read(c, e.span, value, ty, name, expected) is Some(read) then return read
             no_member(c, e.span, value.span, ty, name, s"`${type_name(ty)}` has no field `$name`")
         Class(k, _, _) -> return class_member_value(c, e.span, value, k, name, expected)
         TypeVar(_, _, _) -> return bound_member_value(c, e.span, value, ty, name, expected)
         Applied(_, _) -> if bounded_receiver(ty) then return bound_member_value(c, e.span, value, ty, name, expected)
         ErrorType -> ()
         Nothing -> return value
-        Union(_) -> c.note(unit, e.span, union_no_member(ty, name))
+        Union(_) ->
+            if common_read(c, e.span, value, ty, name, expected) is Some(read) then return read
+            c.note(unit, e.span, union_no_member(ty, name))
         _ ->
+            if common_read(c, e.span, value, ty, name, expected) is Some(read) then return read
             val hint = s"${string_length_hint(ty, name)}${tuple_part_hint(ty, name)}"
             // A tuple's parts are its fields; any other type's members are its methods.
             val said = s"${type_name_quoted(ty)} has no ${if *ty is Tuple(_) then "field" else "member"} `$name`"
             if hint == "" then no_member(c, e.span, value.span, ty, name, said) else c.note(unit, e.span, said + hint)
     TExpr(e.span, ErrorType, UnitConst)
+
+/** `value.name` where no member of `ty`'s own has the name, and it is one declared without a parameter
+ * list that every value has, `Hash`'s `hash`, or that every value shown at run time has, `Display`'s
+ * `toString` on an `Any` or a trait. */
+private common_read(c: *Checker, at: Span, value: &TExpr, ty: &Type, name: string, expected: Option[&Type]) -> Option[&TExpr]
+    if *ty is ErrorType then return None
+    if c.core.method_named(name) is Some(m)
+        if is_universal(c, m) && is_parameterless(c, m) then return Some(member_method_value(c, at, value, m, None, expected))
+    val rendering = rendering_methods(c, ty, name)
+    if rendering.len() == 1 && is_parameterless(c, rendering[0]) then return Some(member_method_value(c, at, value, rendering[0], None, expected))
+    None
 
 // A field of a refined type's one variant, read by name: every value of the instance is the
 // variant's, so the field has its type at what the instance says the variant's parameters are. An
@@ -21866,6 +21887,7 @@ private bound_member_value(c: *Checker, at: Span, value: &TExpr, ty: &Type, name
     val ms = with_trait_methods(c, ty, name, bound_methods(c, ty, name))
     if ms.len() > 1 then return overloaded_method_value(c, at, value, name, ms, None, expected)
     if ms.len() > 0 then return member_method_value(c, at, value, ms[0], None, expected)
+    if common_read(c, at, value, ty, name, expected) is Some(read) then return read
     no_bound_member(c, at, ty, name)
     TExpr(at, ErrorType, UnitConst)
 
@@ -21928,6 +21950,7 @@ private class_member_value(c: *Checker, at: Span, object: &TExpr, k: usize, name
     if method_named(c, k, name) is Some(m) then return member_method_value(c, at, object, m, None, expected)
     if ms.len() == 1 then return member_method_value(c, at, object, ms[0], None, expected)
     if forward_read(c, at, object, name, expected) is Some(read) then return read
+    if common_read(c, at, object, object.ty, name, expected) is Some(read) then return read
     if !failed_parent(c, k)
         val said = s"`${shown_class_name(cls)}` has no member `$name`"
         val hint = actor_value_hint(c, object, k, name, member_name_note(c, object.ty, name) != "")
@@ -30669,8 +30692,8 @@ private param_type_text(t: &Type, repeated: bool) -> string
     val element = repeated_element(t)
     if *element is ErrorType then type_name(t) else type_name(element) + "*"
 
-// The type `target` names where it is the receiver of a call, as `int` in `int.zero()`, `T` in
-// `T.zero()` and `Box[int]` in `Box[int].zero()`; `None` where it is a value, a value of the name
+// The type `target` names where it is the receiver of a call, as `int` in `int.zero`, `T` in
+// `T.zero` and `Box[int]` in `Box[int].zero`; `None` where it is a value, a value of the name
 // hiding the type. A trait names no type with static members of its own, which is reported.
 /** Whether trait `k` has a static member `name` of its own, through an impl stating its own
  * conformance to a trait whose members are all static: `impl[A] Buildable[A] for Set[A]`. */
@@ -30710,10 +30733,12 @@ static_receiver(c: *Checker, target: &Expr, member: string) -> Option[&Type]
     if c.types.get(key) is Some(_) then names_type = true
     if c.class_types.get(key) is Some(k)
         if is_trait(c, k) && !owns_static(c, k, member)
+            val declared = methods_named(c, k, member)
+            val bare = declared.len() > 0 && is_parameterless(c, declared[0])
             if is_constructor_trait(c, k)
-                c.note(unit, target.span, s"`$name` is a trait, which has no static members of its own: call one on a constructor implementing it, as in `F.$member(…)` with `F[${hole_marks(c.classes[k].decl.type_params.len())}]: $name`")
+                c.note(unit, target.span, s"`$name` is a trait, which has no static members of its own: call one on a constructor implementing it, as in `F.$member${if bare then "" else "(…)"}` with `F[${hole_marks(c.classes[k].decl.type_params.len())}]: $name`")
                 return Some(ErrorType)
-            c.note(unit, target.span, s"`$name` is a trait, which has no static members of its own: call one on a type implementing it, as in `T.$member()` with `T: $name`")
+            c.note(unit, target.span, s"`$name` is a trait, which has no static members of its own: call one on a type implementing it, as in `T.$member${if bare then "" else "()"}` with `T: $name`")
             return Some(ErrorType)
         names_type = true
     // A ranged or predicate type's name receives its static members, `Percent.from(n)`.
@@ -30785,7 +30810,7 @@ private members_of_type(c: *Checker, t: &Type, name: string) -> Buf[usize] = *t 
         with_static_defaults(c, t, name, if scalar_builtin(t) then with_trait_methods(c, t, name, own) else own)
 
 // A built-in type's members named `name`, with the default bodies of the static members of that name
-// its conformances take, which no impl of its declares: `int.whenMissing()` of `impl Missable for int`.
+// its conformances take, which no impl of its declares: `int.whenMissing` of `impl Missable for int`.
 private with_static_defaults(c: *Checker, t: &Type, name: string, found: Buf[usize]) -> Buf[usize]
     for m in found
         if c.symbols[m].static_member then return found
@@ -30811,6 +30836,9 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
             val shown = written_path(callee).unwrap_or(name)
             c.note(unit_of(c), at, s"`$shown` converts any integer type, so it is a function only where a function type is expected; write a lambda, as in `(n: long) -> $shown(n)`")
             return Some(TExpr(at, ErrorType, UnitConst))
+    // In an impl made from a template, `T.shape` is the deriving type's shape.
+    if target.kind is Name(n)
+        if name == "shape" && derived_alias(c, n) then return Some(shaped_call(c, at, at, name, buf(), expected))
     val ty = static_receiver(c, target, name)?
     val t = zonk(c, ty)
     // Through a type parameter, `T.values` reads the bound's static member declared without a
@@ -30842,7 +30870,8 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
         if found.len() == 1 then return Some(method_value(c, at, TExpr(target.span, t, TypeReceiver), found[0], None, expected))
         if found.len() > 1 then c.note(unit_of(c), at, s"`${type_name(t)}.$name` has several overloads, and nothing here says which is meant")
         return Some(TExpr(at, ErrorType, UnitConst))
-    if *t is ErrorType then return None
+    // The receiver is already reported, so its name is not read again as a value.
+    if *t is ErrorType then return Some(TExpr(at, ErrorType, UnitConst))
     if narrow_id(c, t) is Some(id)
         if narrow_static_attribute(c, at, id, t, name) is Some(answer) then return Some(answer)
         if narrow_static_value(c, at, target, ty, name, expected) is Some(answer) then return Some(answer)
@@ -30858,6 +30887,7 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
         return Some(TExpr(at, ErrorType, UnitConst))
     if refuse_statics_of_two_traits(c, at, t, statics, name) then return Some(TExpr(at, ErrorType, UnitConst))
     val receiver = TExpr(target.span, t, TypeReceiver)
+    if *t is Int(1) && name == "one" then return Some(no_one(c, at, at))
     if statics.len() == 1 then return Some(method_value(c, at, receiver, statics[0], None, expected))
     if expected is Some(want)
         if *zonk(c, want) is Function(ps, _, _)
@@ -30933,8 +30963,17 @@ private no_static_member(c: *Checker, at: Span, t: &Type, name: string, instance
         c.note_with(unit, at, s"`$name` is a $instance of a value of `$shown`, not of the type; $how", static_member_note(c, t, name))
         return
     if scalar_builtin(t) && refuse_private_trait_method(c, at, t, name) then return
-    val said = if call then s"`$shown` has no static member `$name`" else s"`$shown` has no member `$name`"
+    val said = if call || reads_trait_static(c, name) then s"`$shown` has no static member `$name`" else s"`$shown` has no member `$name`"
     c.note_with(unit, at, said, static_member_note(c, t, name))
+
+/** Whether some trait declares a static member `name` without a parameter list, as `Add` does `zero`:
+ * naming one on a type is how it is called, so a type lacking it is told so in a call's words. */
+private reads_trait_static(c: *Checker, name: string) -> bool
+    for k in 0..<c.classes.len()
+        if !is_trait(c, k) then continue
+        for m in c.classes[k].methods
+            if c.symbols[m].decl.name == name && c.symbols[m].static_member && is_parameterless(c, m) then return true
+    false
 
 /** What a value of type `t` has named `name`: "method" where it has methods of the name (`methods`),
  * "field" where it has a field, "" where neither. */
@@ -30967,18 +31006,30 @@ private bound_static_value(c: *Checker, at: Span, receiver: &TExpr, name: string
                     return TExpr(at, ErrorType, UnitConst)
     overloaded_method_value(c, at, receiver, name, ms, None, expected)
 
+/** Reports `i1.one` at `where`. The width `i1` holds 0 and -1 only, so it has no `1` for `one` to give,
+ * as `val x: i1 = 1` has no value. Reached through a generic, `one` at `i1` traps instead. */
+private no_one(c: *Checker, at: Span, where: Span) -> &TExpr
+    c.note(unit_of(c), where, "`i1` has no `1`, so `i1.one` does not exist")
+    TExpr(at, ErrorType, UnitConst)
+
 // `bare` is a read of a member declared without a parameter list, `T.values`, where no parentheses
 // were written.
 private static_call(c: *Checker, at: Span, name_span: Span, target: &Expr, ty: &Type, name: string, args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], bare: bool) -> &TExpr
     // In an impl made from a template, `T`'s shape and the code over its fields are written here,
     // for the deriving type.
     if target.kind is Name(n)
-        if derived_alias(c, n) && is_shaped_member(name) then return shaped_call(c, at, name_span, name, args, expected)
+        if derived_alias(c, n) && is_shaped_member(name)
+            if name == "shape" && !bare
+                called_parameterless(c, at, name_span, name)
+                for a in args
+                    check_ignored(c, a.value)
+                return TExpr(at, ErrorType, UnitConst)
+            return shaped_call(c, at, name_span, name, args, expected)
     val unit = unit_of(c)
     val t = zonk(c, ty)
     // A ranged or predicate type's static members are its root's, where an impl of its own gives it
     // none of the name: an answer of the root's type is the root's value, which enters the type and is
-    // checked on the way out, so `Month.zero()` with `Month` within 1..12 traps.
+    // checked on the way out, so `Month.zero` with `Month` within 1..12 traps.
     if narrow_id(c, t) is Some(_)
         if !has_static(c, members_of_type(c, t, name))
             val root = narrow_root(c, t)
@@ -30998,7 +31049,10 @@ private static_call(c: *Checker, at: Span, name_span: Span, target: &Expr, ty: &
             // static member's default body, for each type taking it, so there `Self` is that type.
             if c.self_trait is Some(k)
                 if owner == self_owner(k) && !is_constructor_trait(c, k) && !in_static(c)
-                    c.note(unit, target.span, s"`Self.$name()` cannot be called in a trait's default body, which every type implementing the trait shares; a function bounded by the trait calls it, as `T.$name()`")
+                    val declared = methods_named(c, k, name)
+                    val listless = bare || (declared.len() > 0 && is_parameterless(c, declared[0]))
+                    val shown = if listless then name else name + "()"
+                    c.note(unit, target.span, s"`Self.$shown` cannot be called in a trait's default body, which every type implementing the trait shares; a function bounded by the trait calls it, as `T.$shown`")
                     reported = true
             if !reported then ms = bound_methods(c, t, name)
             if !reported && ms.len() == 0 && constructor_param_arity(c, t) > 0
@@ -31020,11 +31074,7 @@ private static_call(c: *Checker, at: Span, name_span: Span, target: &Expr, ty: &
         for a in args
             check_ignored(c, a.value)
         return TExpr(at, ErrorType, UnitConst)
-    // The width `i1` holds 0 and -1 only, so it has no `1` for `one()` to give, as `val x: i1 = 1`
-    // has no value. Reached through a generic, `one()` at `i1` traps instead.
-    if *t is Int(1) && name == "one" && args.len() == 0
-        c.note(unit, name_span, "`i1` has no `1`, so `i1.one()` does not exist")
-        return TExpr(at, ErrorType, UnitConst)
+    if *t is Int(1) && name == "one" && args.len() == 0 then return no_one(c, at, name_span)
     if *t is TypeVar(_, _, _) && statics.len() == 1 && explicit is None
         if c.symbols[statics[0]].owner_class is Some(k)
             if implemented_several_times(c, k) && c.symbols[statics[0]].decl.type_params.len() == 0
@@ -31066,7 +31116,7 @@ private refuse_statics_of_two_traits(c: *Checker, at: Span, t: &Type, given: Buf
                 Some(x) -> x
                 None -> continue
             if a != b && same_params_seen(c, t, statics[i], statics[j])
-                c.note(unit_of(c), at, s"`$name` is ambiguous on `${type_name(t)}`: impls of `${c.classes[a].name}` and of `${c.classes[b].name}` each give it with the same parameter types; call it through a type parameter bounded by the trait meant, as `T.$name()`")
+                c.note(unit_of(c), at, s"`$name` is ambiguous on `${type_name(t)}`: impls of `${c.classes[a].name}` and of `${c.classes[b].name}` each give it with the same parameter types; call it through a type parameter bounded by the trait meant, as `T.$name${if is_parameterless(c, statics[i]) then "" else "()"}`")
                 return true
     false
 
@@ -31208,11 +31258,12 @@ private refuse_static_on_value(c: *Checker, at: Span, receiver: &TExpr, m: usize
     if *zonk(c, receiver.ty) is ErrorType then return true
     // A value of `F[X]` is an application of a constructor, whose static members are called on the
     // constructor, `F.pure(…)`.
+    val bare = is_parameterless(c, m)
     if *zonk(c, receiver.ty) is Applied(head, _)
-        c.note(unit_of(c), at, s"`${target.decl.name}` is static: it belongs to the constructor, so it is called on it, as in `${type_name(head)}.${target.decl.name}(…)`, not on a value")
+        c.note(unit_of(c), at, s"`${target.decl.name}` is static: it belongs to the constructor, so it is called on it, as in `${type_name(head)}.${target.decl.name}${if bare then "" else "(…)"}`, not on a value")
         return true
     val shown = type_name(zonk(c, receiver.ty))
-    c.note(unit_of(c), at, s"`${target.decl.name}` is static: it belongs to the type, so it is called on the type, as in `$shown.${target.decl.name}()`, not on a value")
+    c.note(unit_of(c), at, s"`${target.decl.name}` is static: it belongs to the type, so it is called on the type, as in `$shown.${target.decl.name}${if bare then "" else "()"}`, not on a value")
     true
 
 // The data type `target` names where it is the bare name of the type's variant of its own name with
@@ -31233,7 +31284,7 @@ private names_fieldless_value(c: *Checker, target: &Expr) -> Option[usize]
 
 // Whether `Name.member`, where `name` names a class or a data type and its companion object both,
 // means the type's static member `member`: the companion declares no member of that name and the
-// type has a static one, as `BigInt.zero()` calls `Add`'s `zero` beside `object BigInt`'s `apply`.
+// type has a static one, as `BigInt.zero` calls `Add`'s `zero` beside `object BigInt`'s `apply`.
 private companion_leaves_static(c: *Checker, name: string, member: string) -> bool
     val key = resolve_name(c, unit_of(c), name)
     if c.class_types.get(key) is Some(k)
@@ -31913,6 +31964,18 @@ private call_method(c: *Checker, at: Span, name_span: Span, receiver: &TExpr, na
         Some(m) -> method_call(c, at, name_span, receiver, m, args, explicit, expected, direct, choice.typed)
         None -> TExpr(at, ErrorType, UnitConst)
 
+/** Reports the parentheses after `name`, a function or member declared without a parameter list, where
+ * what it yields takes no call. */
+private called_parameterless(c: *Checker, at: Span, name_span: Span, name: string)
+    c.note(unit_of(c), Span(name_span.start, at.end), s"`$name` takes no parameter list, so it is called without parentheses: write `$name`, not `$name()`")
+
+/** Whether parentheses holding `given` arguments after a function or member declared without a parameter
+ * list call what it yields, of type `t`. Empty ones call only a function of no parameters: after one
+ * that takes some, as `f.tupled()`, they are the mistaken call of the member. */
+private yields_call(c: *Checker, t: &Type, given: usize) -> bool = *t match
+    Function(ps, _, _) -> given > 0 || ps.len() == 0
+    _ -> given > 0 && apply_methods(c, t).len() > 0
+
 /** Whether method `m` was declared with no parameter list, so that naming it calls it. */
 is_parameterless(c: *Checker, m: usize) -> bool = c.symbols[m].decl.parameterless
 
@@ -31927,8 +31990,8 @@ private parameterless_called(c: *Checker, at: Span, name_span: Span, receiver: &
         for a in args
             check_ignored(c, a.value)
         return TExpr(at, ty, UnitConst)
-    if *ty is Function(_, _, _) || (args.len() > 0 && apply_methods(c, ty).len() > 0) then return call_checked(c, at, name_span, value, args)
-    c.note(unit_of(c), Span(name_span.start, at.end), s"`$name` takes no parameter list, so it is called without parentheses: write `$name`, not `$name()`")
+    if yields_call(c, ty, args.len()) then return call_checked(c, at, name_span, value, args)
+    called_parameterless(c, at, name_span, name)
     for a in args
         check_ignored(c, a.value)
     TExpr(at, ErrorType, UnitConst)
@@ -34179,8 +34242,8 @@ private parameterless_function_called(c: *Checker, at: Span, name_span: Span, id
         for a in args
             check_ignored(c, a.value)
         return TExpr(at, ty, UnitConst)
-    if *ty is Function(_, _, _) || (args.len() > 0 && apply_methods(c, ty).len() > 0) then return call_checked(c, at, name_span, value, args)
-    c.note(unit_of(c), Span(name_span.start, at.end), s"`$name` takes no parameter list, so it is called without parentheses: write `$name`, not `$name()`")
+    if yields_call(c, ty, args.len()) then return call_checked(c, at, name_span, value, args)
+    called_parameterless(c, at, name_span, name)
     for a in args
         check_ignored(c, a.value)
     TExpr(at, ErrorType, UnitConst)
@@ -35169,7 +35232,7 @@ private value_hint(c: *Checker, value: &Expr, wanted: &Type, found: &Type) -> st
     val src = c.units[unit_of(c)].src
     val text = from_utf8_unchecked(src.text(value.span))
     val named = names_function(value) && text.len <= 40 && !text.contains("\n")
-    if qs.len() == 2 then return if named then s"; `$text.tupled()` takes the pair" else "; its `tupled()` takes the pair"
+    if qs.len() == 2 then return if named then s"; `$text.tupled` takes the pair" else "; its `tupled` takes the pair"
     var names = ""
     for i in 0..<qs.len()
         if i > 0 then names = names + ", "

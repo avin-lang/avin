@@ -959,9 +959,11 @@ val f = () -> c.head
   `iterator()`, `toBuffer()`, `charIterator()`); what reaches a resource outside the program (a
   file, a socket, a child process, a lock, a future, a signal); a constructor or factory
   (`Vector.empty[int]()`, `newBuilder()`); a name that also has an overload with parameters
-  (`stripMargin()` beside `stripMargin('#')`); and the methods of the traits every type implements
-  and derives produce, `toString()`, `hash()`, `zero()`, `one()`, `negate()` and `shape()`. Reading
-  in another base has a name of its own, so the conversions keep theirs bare: `s.parseInt(16)`.
+  (`stripMargin()` beside `stripMargin('#')`). Reading in another base has a name of its own, so the
+  conversions keep theirs bare: `s.parseInt(16)`. The members of the traits every type implements and
+  derives produce follow the same rule and have no parameter list: `x.toString`, `x.hash`, `x.negate`,
+  `T.zero`, `T.one`, `T.shape` and `T.whenMissing`. An impl declares them so, `toString -> string`, and
+  one written `toString() -> string` is an error naming that.
 - **With `def`, the result type may be left to inference**: `def perimeter = 2.0 * (w + h)`. Without
   `def`, a name followed by `=` is an assignment.
 - It is not a field: `c.head = 3` is an error, and a class cannot declare a field and a method of
@@ -1311,27 +1313,27 @@ p.pos = None
 ```text
 trait Add
   add(other: Self) -> Self
-  static zero() -> Self
+  static zero -> Self
 
 impl Add for Point
   add(other: Point) -> Point = Point(x + other.x, y + other.y)
-  static zero() -> Point = Point(0, 0)
+  static zero -> Point = Point(0, 0)
 
-total[T: Add](a: T, b: T) -> T = T.zero() + a + b
+total[T: Add](a: T, b: T) -> T = T.zero + a + b
 
-val origin = Point.zero()
+val origin = Point.zero
 ```
 
 A trait may declare **`static` members**, which belong to the implementing type rather than to a
 value: `Add`'s `zero` and `Mul`'s `one` are the identities of their operators.
 
-- **A static member is called on a type**: a type's name (`int.zero()`, `Point.zero()`,
-  `Pair[int, string].zero()`) or a type parameter whose bounds have it (`T.zero()` with `T: Add`).
+- **A static member is called on a type**: a type's name (`int.zero`, `Point.zero`,
+  `Pair[int, string].zero`) or a type parameter whose bounds have it (`T.zero` with `T: Add`).
   Through a bound each instance calls its type argument's own directly, an open class's included,
   since no object is involved. Calling one on a value is an error, and so is calling a value's method
   on a type. A local, a parameter, a member or a module value of the name hides the type; a built-in
   type's name [names no value](/spec/operators-and-control-flow/#match), so its type is never hidden. A
-  companion object does not: `BigInt.zero()` calls the type's static member beside
+  companion object does not: `BigInt.zero` calls the type's static member beside
   `object BigInt`'s `apply`, unless the companion declares a member of that name itself, which
   `Name.member` then means.
 - **The name of a data type whose variant of its own name has no fields is also a value**, so
@@ -1340,7 +1342,7 @@ value: `Add`'s `zero` and `Mul`'s `one` are the identities of their operators.
   of the name, `Lone.unit()`, the name is the type's and calls the static member; a value's method
   of that name is then called on a value.
 - **In a trait a static member may have a default body**, which is compiled separately for each
-  conforming type that gives none of its own, with `Self` that type: `static whenMissing() ->
+  conforming type that gives none of its own, with `Self` that type: `static whenMissing ->
   Option[Self] = None`. A static member is each type's own, so its default is no shared code, as a
   method's default is, but one copy per type, as a [derive template](/spec/derivation/)'s body is.
   `Self` in its signature is the implementing type, as in a method's. A static default body may call
@@ -1371,8 +1373,10 @@ value: `Add`'s `zero` and `Mul`'s `one` are the identities of their operators.
   the trait's type would have no type to give the member.
 - **A trait has no static members of its own**, except those of an impl stating its own conformance
   to a trait ([impl](#impl)): `Set[int].newBuilder()`.
-- **A static member named without a call is a function value** of its parameters, as a method of a
-  value is: `xs.map(string.fromUtf8Lossy)`, `val zero = Point.zero`. Where the member is overloaded,
+- **A static member with a parameter list, named without a call, is a function value** of its
+  parameters, as a method of a value is: `xs.map(string.fromUtf8Lossy)`, `val decode =
+  string.fromUtf8Lossy`. One without a parameter list is called by being named, so `Point.zero` is
+  the value and `() -> Point.zero` the function. Where the member is overloaded,
   the function type expected says which, and without one the value is an error. Through a type
   parameter's bound it is the same: `xs.map(T.parse)` in `f[T: Parse]`, each instance making it of
   its type argument's member: the type's own body, or the trait's default compiled for that type

@@ -8174,7 +8174,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `stripMargin(c)`. (2) The core traits' members every type implements or derives —
   `toString()`, `hash()`, `zero()`, `one()`, `negate()`, `shape()`, Codec's `whenMissing()` and
   `jsonKey()` — and so Duration's and Period's `zero()`/`negate()`, since changing these changes
-  every program's own impls and derives; **review with the user**, as a wave of its own. (3)
+  every program's own impls and derives (**superseded** by the entry "Settled by the user 2026-12-22
+  (built on branch `parameterless-core`)": they take no parameter list). (3)
   Reads of shared or outside state: a `Mutex`'s and a UI state's `get()`, a signal's `read()`,
   a future's `isCompleted()`/`value()`/`peek()`, an executor's `isShutdown()`, an actor mailbox's
   `isEmpty()`, and every method of a file, socket, listener, child process or command's handle
@@ -8194,6 +8195,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   spelling alone); converting `toString()` and `hash()` now (every class's impls change with them).
   A trap to know: `opt.get()` where `opt: Option[() -> T]` now calls the function the option holds;
   the library's one such site was rewritten to `opt.get`.
+
+- Settled by the user 2026-12-22 (built on branch `parameterless-core`): **the core traits' members
+  `toString`, `hash`, `zero`, `one` and `negate` are declared and read without a parameter list**:
+  `x.toString`, `x.hash`, `T.zero`, `T.one`, `x.negate`, and in an impl `toString -> string`,
+  `static zero -> Money`. This closes group (2) of "Kept with `()`" in the entry above; `Duration`'s,
+  `Period`'s and `CpuTime`'s follow, being the same members. WHY: each answers from its receiver or its
+  type and changes nothing, which is the library's rule for a member without parentheses, and they were
+  the members read most often against it. Groups (3) to (6) keep `()`.
+  - Settled on the user's delegation 2026-12-22, **Review with the user**: `Shaped`'s `shape` and
+    `Missable`'s `whenMissing` follow, being the rest of that group, and so does `tupled` on a function
+    of two parameters, so `f.tupled((2, 3))` calls the function it yields. `Shaped`'s `typeOf()` keeps
+    `()`, being outside the group as it was listed.
+  - Settled on the user's delegation 2026-12-23: an implementation or an override whose parameter-list
+    shape is not its trait's is told the declaration to write with its own result type, "declare this
+    one `toString -> string` too", in place of the general `toString -> body`.
 
 - Settled on the user's delegation 2026-11-12 (built on branch `bare-method-ref`): **a method declared with an empty parameter list,
   `m()`, named without a call is a function value only where a function type is expected.** Anywhere

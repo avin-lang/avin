@@ -35,15 +35,15 @@ and `big < n` read as they would on integers ([types](/spec/types/#integers-meet
 [methods](#methods-named-by-symbols) of those names.
 
 `Add` and `Mul` also name their identities, as [static members](/spec/declarations/#static-members) of
-the implementing type: `static zero() -> Self`, which `add` leaves a value unchanged by, and
-`static one() -> Self`, which `multiply` does. Every implementation gives them: the integers' are `0`
-and `1` at each width but `i1`, which holds 0 and -1 and has no `1`: `i1.one()` is a compile error, and
-`one()` reached at `i1` through a generic traps; `real`'s `0.0` and `1.0`, and `string`'s `zero` is the empty string. Generic
+the implementing type: `static zero -> Self`, which `add` leaves a value unchanged by, and
+`static one -> Self`, which `multiply` does. Every implementation gives them: the integers' are `0`
+and `1` at each width but `i1`, which holds 0 and -1 and has no `1`: `i1.one` is a compile error, and
+`one` reached at `i1` through a generic traps; `real`'s `0.0` and `1.0`, and `string`'s `zero` is the empty string. Generic
 code reaches them through the bound:
 
 ```text
 total[T: Add](items: Vector[T]) -> T
-  var sum = T.zero()
+  var sum = T.zero
   for x in items
     sum = sum + x
   sum
@@ -52,7 +52,7 @@ data Point(x: int, y: int)
 
 impl Add for Point
   add(other: Point) -> Point = Point(x + other.x, y + other.y)
-  static zero() -> Point = Point(0, 0)
+  static zero -> Point = Point(0, 0)
 ```
 
 | Family | Operators |

@@ -1078,10 +1078,10 @@ can lay out more types, so lowering repeats until no record lacks them.
 
 Two **rendering entries** follow (offsets 24 and 32): `display` and `debug` on an object of the type,
 a writer and a spec, through the type's own implementation where it conforms, or writing the type's
-name in the spec's field where it does not. A call of `display`, `debug` or `toString()` through a
+name in the spec's field where it does not. A call of `display`, `debug` or `toString` through a
 table on a receiver of `Any`, or of a trait that does not require the method's trait, does not use
 the table, which may have no such position for the object's type: `display` and `debug` call a
-generated function that loads the object's record and calls its entry, and `toString()` calls the
+generated function that loads the object's record and calls its entry, and `toString` calls the
 core library's `displayString` at `Any`, which does the same through `display`. A receiver of
 `Display`, `Debug` or a trait requiring them keeps the table, since every object it holds conforms.
 The `display` entries are made like the equality entries, once a program shows such a value at all,
@@ -1151,7 +1151,7 @@ them), and a bound or interpolation that then fails names the field in its diagn
 Lowering compiles a data type's trait implementations only when called, and fills a method table
 position only once some call goes through it: each new position is filled in every table made so
 far, which may make instances to compile, until no position is new. So a program that never shows a
-value carries no `Display` or `Debug` code, and one calling `toString()` through `Display` carries it
+value carries no `Display` or `Debug` code, and one calling `toString` through `Display` carries it
 only for the types it makes. A call records its receiver's static type at the position
 (`slot_receivers`; a generic method's slot carries it too), and a table is filled there only where
 its type always is one of those types; a call lowering makes with no static receiver, an equality
@@ -1200,8 +1200,8 @@ calls on `Self` values dispatch.
 
 A static member is declared as a method is, its first parameter standing for the receiver, so
 implementations line up with the trait's member, take its table position and are compared with it
-exactly as methods are; the symbol is marked `static_member`. A call on a type (`int.zero()`,
-`T.zero()`) is a method call whose receiver is a `TypeReceiver`, an expression with the type and no
+exactly as methods are; the symbol is marked `static_member`. A call on a type (`int.zero`,
+`T.zero`) is a method call whose receiver is a `TypeReceiver`, an expression with the type and no
 value: on a known type it is a `Call` of that type's member, and on a type parameter a `BoundCall`.
 Lowering passes nothing for the receiver and gives the function no parameter for it, and a
 `BoundCall` on a type takes the implementation from the type's own table even for an open class,
@@ -1579,7 +1579,7 @@ directly.
 **Rendering an interpolation.** `s"…"` is checked into a join of its pieces with `+`. A hole of a
 built-in type becomes a `Render` node, lowered to the runtime's rendering of the value (a constant
 for `bool` and `unit`); a hole of any other type, a type parameter's included, becomes a call of its
-`toString()`, which needs the type to implement `Display`.
+`toString`, which needs the type to implement `Display`.
 
 A built-in type's impl may declare a method as an intrinsic; its declared type takes the receiver
 first. `impl string` in `library/avin/string.avin` does so for the string operations that read the
