@@ -14,7 +14,9 @@ import avin.{Map as ImmutableMap, Set as ImmutableSet}
 // full; a removal leaves its entry empty and moves later index slots of the same run back, so no
 // index slot is ever marked deleted. When the arrays are full they are rebuilt with the empty entries
 // left out, at the size the entries that remain need.
-class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
+class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
+  // What `apply` answers for a key the map does not hold, where it has a default.
+  private var default: Option[(K) -> V] = None
   // The index has `mask + 1` slots, a power of two; a slot holds 0 or one more than the position of
   // an entry. Entry `e`, for `e` below `used`, holds a key when `hashes(e)` is not 0, the key and its
   // value at `e` in `entryKeys` and `entryValues`. The arrays have one element more than the entries
@@ -43,11 +45,27 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
     val e = find(key, slotHash(key))
     if e < 0 then None else Some(entryValues(e))
 
-  // The value bound to `key`, which traps when there is none.
+  // The value bound to `key`; when there is none, the map's default of it, and a trap where the map
+  // has no default (see `withDefault`).
   apply(key: K) -> V
     val e = find(key, slotHash(key))
-    if e < 0 then fail("key not found in the map")
-    entryValues(e)
+    if e >= 0 then entryValues(e) else default match
+      Some(f) -> f(key)
+      None -> fail("key not found in the map")
+
+  // A new map of the same entries with a default: its `apply` of a key it does not hold answers `f`
+  // of the key, where this map's own traps, so `counts(k) += 1` counts from it. The default is not
+  // stored: `get`, `contains`, `getOrElse`, `size` and iteration see only the entries. `copy`,
+  // `filter` and `filterKeys` keep the default; the maps `map`, `mapValues` and `transform` make have
+  // none.
+  withDefault(f: (K) -> V) -> Map[K, V]
+    val result = copy()
+    result.default = Some(f)
+    result
+
+  // A new map of the same entries with `value` as the default of every key it does not hold, as
+  // `withDefault(k -> value)` makes.
+  withDefaultValue(value: V) -> Map[K, V] = withDefault(_ -> value)
 
   // The value bound to `key`, or `default`, which is evaluated only when there is none.
   getOrElse(key: K, default: -> V) -> V
@@ -228,14 +246,29 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
   // A new map of the entries whose key and value satisfy `p`.
   filter(p: (K, V) -> bool) -> Map[K, V]
     val result = Map[K, V]()
+    result.default = default
     foreach((k, v) -> if p(k, v) then result(k) = v)
     result
+
+  // A new map of the entries that satisfy `p`, a function of the entry as one pair.
+  filter(p: ((K, V)) -> bool) -> Map[K, V] = filter((k, v) -> p((k, v)))
 
   // A new map of the same entries.
   copy() -> Map[K, V]
     val result = Map[K, V]()
+    result.default = default
     foreach((k, v) -> result(k) = v)
     result
+
+  override erasedSize() -> int = count
+
+  override erasedGet(key: Any) -> Option[Any] = key match
+    k: K -> get(k) match
+      Some(v) -> Some(v)
+      None -> None
+    _ -> None
+
+  override erasedIterator() -> Iterator[(Any, Any)] = iterator().map(entry -> (entry.0, entry.1))
 
   // An immutable map of the same entries.
   toMap -> ImmutableMap[K, V]

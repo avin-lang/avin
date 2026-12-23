@@ -8756,10 +8756,11 @@ private check_class_variance(c: *Checker, id: usize)
     // An instance of a final class or a trait whose fields are all immutable holds nothing a method
     // could store a value into, and the methods its impls add are called directly, receiving the
     // value as whichever instance it is seen as, so they are not positions, as a `data` type's are
-    // not. An open or abstract class's added methods sit in its method table and run the copy for
+    // not. A field the class fills itself is written only by its own code, so it counts as
+    // immutable here. An open or abstract class's added methods sit in its method table and run the copy for
     // the object's own type arguments, so they are positions like every other method.
     for f in k.fields
-        if f.mutable then immutable = false
+        if f.mutable && !f.unset then immutable = false
     val extensible = k.decl.modifier == "open" || k.decl.modifier == "abstract"
     val exempt = immutable && !extensible
     for m in k.methods
@@ -25829,7 +25830,25 @@ private equality_link(c: *Checker, at: Span, spelling: string, x: &Type, y: &Typ
     if seq_element(c, x) is Some(a)
         if seq_element(c, y) is Some(b)
             if same_type(zonk(c, a), zonk(c, b)) then return
+    // Two maps of one key and value type compare by their entries, and two sets of one element type by
+    // their elements, whichever kinds they are.
+    for kind in ["ErasedMap", "ErasedSet"]
+        if erased_element(c, x, kind) is Some(a)
+            if erased_element(c, y, kind) is Some(b)
+                if same_type(zonk(c, a), zonk(c, b)) then return
     c.note(unit_of(c), at, s"`$spelling` cannot compare ${apart_with(c, x, y)}")
+
+/** The element type of a map (its pairs) or a set, `kind` naming the core trait every collection of
+ * that sort conforms to, `ErasedMap` or `ErasedSet`. `None` for any other type. */
+private erased_element(c: *Checker, t: &Type, kind: string) -> Option[&Type]
+    if !(*t is Class(_, _, _) || *t is Data(_, _, _)) then return None
+    val erased = c.class_types.get(qualified(CoreModule, kind))?
+    val iterable = c.class_types.get(qualified(CoreModule, "Iterable"))?
+    holding_ancestor(conformances(c), t, erased)?
+    val up = holding_ancestor(conformances(c), t, iterable)?
+    *up match
+        Class(_, _, args) -> if args.len() == 1 then Some(args[0]) else None
+        _ -> None
 
 // `<`, `<=`, `>` and `>=` are `Ord`'s: the numbers, chars, bytes, bools (`false < true`) and strings
 // have them, and a type parameter, a data type or a class through `Ord`.
@@ -26368,8 +26387,27 @@ private shared_traits(c: *Checker, a: &Type, b: &Type) -> Buf[&Type]
             for j in 0..<shared.len()
                 if j != i
                     if ancestor_type(c.classes, c.data, shared[j], k) is Some(_) then wider = true
-        if !wider then nearest.push(shared[i])
+        if !wider && !incidental_trait(c, a, b, shared[i]) then nearest.push(shared[i])
     nearest
+
+/** Whether the trait `t`, which `a` and `b` share, is no type to see them both as: one through which
+ * the library compares collections of different kinds, or, where either is a collection, `Eq` or
+ * `Hash`, which every type has. */
+private incidental_trait(c: *Checker, a: &Type, b: &Type, t: &Type) -> bool
+    val k = *t match
+        Class(k, _, _) -> k
+        _ -> return false
+    for name in ["ErasedSeq", "ErasedMap", "ErasedSet", "ErasedLazyList"]
+        if c.class_types.get(qualified(CoreModule, name)) is Some(e)
+            if k == e then return true
+    val iterable = c.class_types.get(qualified(CoreModule, "Iterable")) match
+        Some(i) -> i
+        None -> return false
+    if ancestor_type(c.classes, c.data, a, iterable) is None && ancestor_type(c.classes, c.data, b, iterable) is None then return false
+    for name in ["Eq", "Hash"]
+        if c.core.trait_named(name) is Some(e)
+            if k == e then return true
+    false
 
 // The instance of one generic type that two of its instances agree on: equal invariant arguments,
 // and covariant arguments that are references agreeing on a type.
@@ -32593,11 +32631,12 @@ private check_arguments(c: *Checker, args: Buf[Argument], wanted: Buf[Option[&Ty
 // The tier of `check_arguments` a call's argument `value` is checked in: values built around literals
 // take what the plain arguments decide; expressions of literals alone, integer or decimal, take that
 // too, or what the built values decide. A shared variant name goes with the literals, after what
-// decides its type. Lambdas and `match` functions are last, with a named function that has a repeated
-// parameter, whose type as a value is what the function type expected passes, and one that may take
-// apart a tuple the others decide.
+// decides its type, and so does an empty collection literal, or one holding an empty one. Lambdas and
+// `match` functions are last, with a named function that has a repeated parameter, whose type as a
+// value is what the function type expected passes, and one that may take apart a tuple the others
+// decide.
 private argument_rank(c: *Checker, value: &Expr, param: Option[&Type]) -> i32 =
-    if takes_parameter_type(value) || names_variadic(c, value) || awaits_tuple(c, value, param) then 3 elif number_expression(value) || shared_variant_owners(c, value).len() > 0 then 2 elif holds_literal(value) || holds_decimal(value) then 1 else 0
+    if takes_parameter_type(value) || names_variadic(c, value) || awaits_tuple(c, value, param) then 3 elif empty_literal(value) || number_expression(value) || shared_variant_owners(c, value).len() > 0 then 2 elif holds_literal(value) || holds_decimal(value) then 1 else 0
 
 /** Whether `value` names a function of two parameters or more given for `param`, a function of one whose
  * type nothing has decided yet: it fits only a tuple, which the other arguments may decide. */
@@ -32688,7 +32727,7 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                 if i < checked.len() && checked[i] is Some(_) then continue
                 val param = if i < wanted.len() then wanted[i] else None
                 if argument_rank(c, args[i].value, param) != pass then continue
-                if (pass == 0 && holds_collection_literal(args[i].value)) != later then continue
+                if ((pass == 0 && holds_collection_literal(args[i].value)) || empty_literal(args[i].value)) != later then continue
                 early[i] = Some(call_argument(c, args[i], param, open, place_of(places, i)))
         // Then the lambdas whose results belong to this tier, each once its parameter types are known.
         var progress = true
@@ -33726,15 +33765,43 @@ private partial_match(c: *Checker, e: &Expr, arms: Buf[Arm], from: &Type, to: &T
 // where it is decided for good, so `Some(dog)` after a `cat` is an `Option[Dog]`, which widens the
 // type argument, rather than an `Option[Cat]` it cannot be.
 private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *Buf[usize], place: string) -> &TExpr
+    if !empty_literal(arg.value) then return checked_argument(c, arg, param, open, place)
+    val unit = unit_of(c)
+    val first_unknown = c.unknowns.len()
+    val reports = c.units[unit].report.len()
+    val before: &Type = param match
+        Some(p) -> zonk(c, strict(p))
+        None -> ErrorType
+    val typed = checked_argument(c, arg, param, open, place)
+    if param is Some(p)
+        if *strict(p) is Var(i)
+            conclude_empty_literal(c, i, before, first_unknown, c.units[unit].report.len() > reports)
+    typed
+
+/** After an empty collection literal is checked for the type argument `i`, which the other arguments
+ * had decided as `before`: where it was `refused` there, or shares only `Any` with `before` while
+ * nothing settles its element types (the unknowns from `first_unknown` on), the one error is that,
+ * reported here in the second case. The type argument is then the error type, and so are the
+ * elements, so that neither they nor what the call yields report anything more. */
+private conclude_empty_literal(c: *Checker, i: usize, before: &Type, first_unknown: usize, refused: bool)
+    if *before is Var(_) || *before is AnyType || *before is ErrorType then return
+    if !refused && !(*zonk(c, Var(i)) is AnyType) then return
+    var unsettled = refused
+    for k in first_unknown..<c.unknowns.len()
+        val u = c.unknowns[k]
+        if u.covariant then continue
+        if *zonk(c, Var(u.var_id)) is Var(v)
+            if !refused then c.note(u.unit, u.at, u.message)
+            c.vars[v] = Some(ErrorType)
+            unsettled = true
+    if unsettled then settle(c, i, ErrorType)
+
+/** `call_argument`, but for what an empty collection literal leaves unsettled. */
+private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *Buf[usize], place: string) -> &TExpr
     val unit = unit_of(c)
     var wanted: Option[&Type] = None
     if param is Some(p)
-        // A value built around a number literal takes the numbers the other arguments decided, even
-        // where they sit inside a reference type a later argument may still widen; so does a lambda
-        // whose result is such a value or a literal, `s -> Some(1)`.
-        val tier = if takes_parameter_type(arg.value) then lambda_tier(arg.value) else 3
-        val literals = (!is_literal(arg.value) && (holds_literal(arg.value) || holds_decimal(arg.value))) || tier == 1 || tier == 2 || asks_other_collection(c, arg.value, p)
-        val known = loosen_for(c, p, open, true, literals)
+        val known = expected_argument(c, arg.value, p, open)
         if !(*known is Var(_)) then wanted = Some(known)
         // An expression of number literals alone takes the type the other arguments decided where that
         // type takes integers or decimals, `BigDecimal` or a type of the program's own, as the other
@@ -33763,7 +33830,7 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
             // A delayed argument widens an open type argument as any other does: `getOrElse(k, dog)`
             // on a map of cats takes `W >: Cat` as `Animal`.
             val raw = if *p is ByName(r) then r else inner
-            val loose = loosen(c, raw, open, true)
+            val loose = expected_argument(c, arg.value, raw, open)
             if same_type(zonk(c, loose), inner)
                 // What the delayed expression yields decides the unknowns `inner` still has, as a strict
                 // argument's type does: `byName(Box(x))` for `byName[U >: T, F](o: -> Box[Result[U, F]])`
@@ -33848,6 +33915,16 @@ private tupled_hint(c: *Checker, value: &Expr, wanted: &Type, found: &Type) -> s
         if i > 0 then names = names + ", "
         names = names + "abcdefghijklmnopqrstuvwxyz"[i..<i + 1]
     s"; a lambda takes the tuple apart, as in `($names) -> ${if named then text else "f"}($names)`"
+
+/** What argument `value` is checked against where its parameter has the type `p`: `p` solved, with
+ * what a later argument may still widen left open, as `loosen` leaves it. A value built around a
+ * number literal takes the numbers the other arguments decided, even where they sit inside a
+ * reference type a later argument may still widen; so does a lambda whose result is such a value or
+ * a literal, `s -> Some(1)`, and a collection literal takes the collection. */
+private expected_argument(c: *Checker, value: &Expr, p: &Type, open: *Buf[usize]) -> &Type
+    val tier = if takes_parameter_type(value) then lambda_tier(value) else 3
+    val literals = (!is_literal(value) && (holds_literal(value) || holds_decimal(value))) || tier == 1 || tier == 2 || asks_other_collection(c, value, p)
+    loosen_for(c, p, open, true, literals)
 
 // Where two arguments give one type argument types that agree on none, the union to write as the
 // type argument where both are wanted, since inference never forms one.

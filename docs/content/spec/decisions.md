@@ -20232,6 +20232,43 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `ActorRef(Counter#3)`, where the bare type name was shown; `Display` stays the text. A regex shows
   its pattern alone, not its group names, step limit or being unanchored. ALTERNATIVES: `Debug` the
   same as `Display` (a regex in a `Vector` would look like a string without quotes).
+- Settled by the user 2026-12-22 (built on branch `ch9-library`;
+  [LazyList](/spec/collections/#lazylist)): **two lazy lists are equal when their elements are, in
+  order**, which forces both lists, and comparing two endless lists that never differ does not
+  finish. Proposed with it: the comparison stops, answering `true`, as soon as both sides have come
+  to one list object, at the start or at a shared tail, so `xs == xs` answers on an endless list;
+  equal lists hash alike, by the hash a sequence of the elements has; lists seen at different element
+  types are compared element by element as `Any` values are. ALTERNATIVES: identity alone (two lists
+  of the same elements unequal, unlike every other collection); comparing without the shortcut (an
+  endless list compared with itself never finishes, for an answer already known).
+- Proposed (branch `ch9-library`; [maps and sets](/spec/collections/#maps-and-sets)): **`==` compares
+  maps of any two kinds by their entries and sets of any two kinds by their elements**, mutable ones
+  included, where the key and value types, or the element types, are the same; equal ones hash alike.
+  WHY: the chapter promised it, and sequences compare so. The comparison is the one two `Any`s
+  holding them have. A message saying what two collections share leaves out `Eq`, `Hash` and the
+  traits the library compares them through. ALTERNATIVES: refuse a mutable against an immutable collection (sequences do
+  not).
+- Proposed (branch `ch9-library`): **`withDefault` and `withDefaultValue` on every mutable map answer
+  a new map of its own kind, a copy with the default**, not a view of the receiver. The default
+  takes the map's own value type and any function. `copy`, `filter`, `filterKeys` and a tree map's
+  ranges keep it; `map`, `mapValues` and `transform` do not. WHY: the result is a `mutable.Map` like
+  any other, so it goes wherever one is wanted, and `counts(k) += 1` counts from it. ALTERNATIVES: a
+  wrapper class sharing the receiver's entries (another type, taken by no function over
+  `mutable.Map`); setting the default on the receiver (a method named `with…` that changes it).
+- Proposed (branch `ch9-library`): **every companion has `from(xs)`**, `Map`, `Set` and the sorted
+  and ordered traits included, which build their default kinds, and `Array` and `Deque`.
+  `LazyList.from` stays the endless count, `toLazyList()` converting. Every collection also has
+  **`toOrderedSet` and `toOrderedMap`**, beside `toSortedSet` and `toSortedMap`.
+- Proposed (branch `ch9-library`): **a map's `filter` taking the entry as one pair answers a map of
+  its kind**, as the form taking the key and the value does, for immutable and mutable maps.
+- Proposed (branch `ch9-library`): **`Iterator` has `nextOption()`**, `Some` of the next element,
+  moving past it, or `None`. It is written with parentheses, as `next()` is, since it changes the
+  iterator. `headOption`, which every `Iterable` has, already does the same on an iterator.
+- Proposed (branch `ch9-library`; [literals](/spec/collections/#literals)): **a collection literal
+  given for a by-name parameter takes the collection its type argument was decided as**, as one given
+  for a strict parameter does: `x.getOrElse({})` with `x: Option[TreeSet[int]]`. An empty literal
+  whose element types nothing settles, beside a value it shares no collection with, is reported
+  once, and what the call yields reports nothing more.
 
 ## Open
 
