@@ -472,7 +472,9 @@ literal, one item to a line, a step in, a comma after the last item and the clos
 line of its own; an item still too long is broken the same way in turn. A string is never broken
 inside, and a line that cannot be made to fit, a long name or string, is left as it is. A list
 written one item per line, its opening bracket ending a line and its closing one starting one,
-stays that way though it would fit, and a list written on one line that fits stays on it.
+stays that way though it would fit, and a list written on one line that fits stays on it. A comma
+after the last item is left out where the closing bracket follows it on the same line, except in a
+tuple of one item, `(x,)`, which the comma makes.
 
 The width is the package's to choose, in its `avin.hocon`, and `--width` chooses it for one run:
 

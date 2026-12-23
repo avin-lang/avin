@@ -12,8 +12,8 @@ import sysl.text.{StrBuilder, chars_of, from_utf8_unchecked, str_builder}
 // two tokens on a line, each line's indentation, the blank lines, and where a line too long for
 // the width (`FormatWidth` columns unless the package's `fmt { width = … }` or `avin fmt --width`
 // says otherwise) is broken. The tokens themselves come out in the order and spelling they went
-// in, but for the comma the formatter puts after the last item of a list it lays out one item per
-// line.
+// in, but for the comma after a list's last item: the formatter puts one in a list it lays out one
+// item per line, and leaves out one whose closing bracket stands on the same line.
 //
 // **Indentation follows the lexer's own layout.** The formatter runs the same `Layout` the lexer
 // does over the file's columns, so it knows which lines open a block, which continue one and which
@@ -50,9 +50,10 @@ import sysl.text.{StrBuilder, chars_of, from_utf8_unchecked, str_builder}
 // without positions, and its tokens must be the old one's; where re-breaking lines would change
 // either, the file is formatted again keeping every line break, and where even that would, the file
 // is refused. A block of one item is compared as that item, and `then` and `do` are left out of the
-// tokens compared, so block form is no change. A file that does not parse is refused with its diagnostics. A comma before a closing
-// bracket is left out of the tokens compared, so the one the formatter adds is no change, while a
-// comma that would change the tree (`(x,)`, a tuple) still is.
+// tokens compared, so block form is no change. A file that does not parse is refused with its
+// diagnostics. A comma before a closing bracket is left out of the tokens compared, so one the
+// formatter adds or drops is no change, while a comma that would change the tree (`(x,)`, a tuple)
+// still is.
 
 /** The widest a formatted line is by default, in characters, before the formatter breaks it. A
  * package sets its own with `fmt { width = … }` in its avin.hocon, and `avin fmt --width` overrides
@@ -132,6 +133,9 @@ private struct Fmt
     lines: Buf[FmtLine]
     /** For an opening bracket, the index of its closing one. */
     partner: Buf[usize]
+    /** For each token, whether it is a comma before a closing bracket that adds nothing, left out
+     * where the bracket closes on the comma's line. */
+    idle_comma: Buf[bool]
     /** For each token, whether a space goes before it when it shares a line with the one before. */
     space: Buf[bool]
     margin: usize
@@ -515,9 +519,13 @@ private fmt_scan(doc: Source, program: Source, margin: usize, width: usize) -> R
         elif is_closer(toks[k].text)
             if open.pop() is Some(o) then partner[o] = k
     fmt_measure(&lines, toks, n, lexed.argument_blocks, lexed.closing_commas, lexed.continued_lines)?
-    var f = Fmt(toks, lines, partner, buf(), margin, width)
+    var f = Fmt(toks, lines, partner, buf(), buf(), margin, width)
     for k in 0..<f.toks.len()
         f.space.push(k > 0 && fmt_space(f, k))
+        f.idle_comma.push(false)
+    for o in 0..<f.toks.len()
+        val c = f.partner[o]
+        if c > o + 1 && f.toks[c - 1].text == "," && !fmt_one_item_tuple(f, o, c) then f.idle_comma[c - 1] = true
     Ok(f)
 end fmt_scan
 
@@ -782,6 +790,8 @@ private fmt_wanted_space(f: Fmt, k: usize) -> Option[bool]
     // `mod(n: int)` starting a line declares a method and `mod (n)` continues the line above, so what
     // is written there is kept.
     if fmt_starts_head(f, k - 1) && (a.text == "mod" || a.text == "rem" || a.text == "div") && (b.text == "(" || b.text == "[") then return None
+    // `not()` is the method, declared or called by its name, and `not (a and b)` the operator.
+    if a.text == "not" && b.text == "(" && k + 1 < f.toks.len() && f.toks[k + 1].text == ")" then return Some(false)
     if fmt_prefix(f, k - 1) || fmt_splice(f, k) then return Some(false)
     if fmt_range_operator(f, k - 1) then return Some(fmt_range_spaced(f, k - 1))
     if fmt_range_operator(f, k) then return Some(fmt_range_spaced(f, k))
@@ -841,10 +851,28 @@ private fmt_spaces(n: usize) -> string
         out.push(" ")
     out.finish()
 
-// Tokens `a` to `b` on one line.
+// Whether the brackets `o` to `c`, a comma before the closing one, may be a tuple of one item, which
+// only the comma tells from a value in parentheses: parentheses holding one item and not written
+// against the operand before them, as a call's arguments and a declaration's parameters are.
+private fmt_one_item_tuple(f: Fmt, o: usize, c: usize) -> bool
+    if f.toks[o].text != "(" then return false
+    if o > 0 && !f.space[o] && fmt_operand_end(f.toks[o - 1]) then return false
+    !fmt_has_comma(f, o + 1, c - 1)
+
+// Whether a comma stands between tokens `a` and `b` outside every bracket opened there.
+private fmt_has_comma(f: Fmt, a: usize, b: usize) -> bool
+    var k = a
+    while k < b
+        if f.toks[k].text == "," then return true
+        if is_opener(f.toks[k].text) then k = f.partner[k]
+        k += 1
+    false
+
+// Tokens `a` to `b` on one line, without a comma that adds nothing before a closing bracket there.
 private fmt_flat(f: Fmt, a: usize, b: usize) -> string
     var out = str_builder()
     for k in a..<b
+        if k + 1 < b && f.idle_comma[k] then continue
         if k > a && f.space[k] then out.push(" ")
         out.push(f.toks[k].text)
     out.finish()
@@ -998,7 +1026,7 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
                 if forced is None && broken then forced = Some(k)
                 // A list is broken only where the line up to it fits: breaking one whose opening
                 // bracket is past the limit would leave the long line long and the list split.
-                val inside = fmt_width(fmt_flat(f, k + 1, c))
+                val inside = fmt_width(fmt_flat(f, k, c + 1))
                 val fits = indent + lead + fmt_width(fmt_flat(f, a, k + 1)) <= f.width
                 if fits && (longest is None || inside > widest)
                     longest = Some(k)
@@ -1096,22 +1124,30 @@ private fmt_lone_short_item(f: Fmt, o: usize, c: usize) -> bool
 
 /** Tokens `a` to `b` broken before their loosest operators, each operand on a continuation line two
  * columns in, where the tokens may go on in continuation lines (see `fmt_render`); false, writing
- * nothing, where no operator may take a break. */
+ * nothing, where no operator may take a break. An operator inside a list the tokens hold takes none,
+ * the list being broken one item per line instead, but one in parentheses around the whole of them
+ * does. */
 private fmt_break_operators(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, value_from: usize, out: *Buf[string]) -> bool
     val from = if nested then a + 1 else value_from
     if from == 0 || from >= b then return false
+    // The brackets open at `from`: those the first token opens, unless they are a group around all
+    // the tokens or close after them.
+    var outer = 0usize
+    if nested && is_opener(f.toks[a].text) && f.partner[a] < b
+        val group = f.toks[a].text == "(" && f.partner[a] == b - 1 && !fmt_has_comma(f, a + 1, b - 1)
+        if !group then outer = 1
     // A one-line `if`'s tests and every branch but its last stay on one line: the indented line
     // after a test is the `if`'s block, and a continuation line goes on only to the line's end, so
     // a break is wanted only after the last `then`, `elif` or `else` of the line's own depth.
-    var settled = from
-    var depth = 0usize
+    var settled = if nested then a else from
+    var depth = outer
     for i in from..<b
         val t = f.toks[i]
         if is_opener(t.text) then depth += 1
         elif is_closer(t.text) && depth > 0 then depth -= 1
         elif depth == 0 && (t.text == "then" || t.text == "elif" || t.text == "else") then settled = i
     var loosest = 0usize
-    depth = 0
+    depth = outer
     for i in from..<b
         val t = f.toks[i]
         if is_opener(t.text) then depth += 1
@@ -1121,7 +1157,7 @@ private fmt_break_operators(f: Fmt, a: usize, b: usize, indent: usize, nested: b
             if level > 0 && (loosest == 0 || level < loosest) then loosest = level
     if loosest == 0 then return false
     var start = a
-    depth = 0
+    depth = outer
     for i in from..<b
         val t = f.toks[i]
         if is_opener(t.text) then depth += 1

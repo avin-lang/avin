@@ -963,7 +963,8 @@ Settled by the user on 2026-11-04:
   binding's or `match` arm's body goes on the line under its `=` or `->` before any list is broken,
   and brackets holding one short item are never broken (Proposed, under [Proposed](#proposed)). A comma
   is added after the last item of a list broken one item per line (not a filled one, and not in
-  parentheses holding one item); the formatter keeps every other token and
+  parentheses holding one item), and one before a closing bracket on the same line is left out but
+  in a tuple of one item, `(x,)`; the formatter keeps every other token and
   refuses a file that does not parse; its result parses to the same syntax tree.
 
 - **`compareAndSet` on a value without identity** — a data value, tuple, string, `Option` or `Any` —
@@ -16378,8 +16379,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   argument, too wide breaks before its loosest operators first. Nothing breaks inside a string or an
   interpolation, and a line that cannot be made to fit stays long. A list the source wrote one item
   per line stays so though it fits, with or without the comma; a list on one line that fits stays
-  on it, a comma after its last item kept. The comma is not added in parentheses holding one item
-  (`(x,)` is a one-item tuple), nor to a filled literal, which keeps the source's. The parser now
+  on it, a comma after its last item left out (kept until branch `fmt-tuple-comma`, 2026-12-22).
+  The comma is not added in parentheses holding one item (`(x,)` is a one-item tuple), nor to a
+  filled literal, which keeps the source's. The parser now
   takes a comma after a repeated parameter, the last in its list (`f(xs: int*,)`), which it refused,
   so a parameter list ending in one can be broken. Two instabilities a narrower width exposed are
   fixed, both where a source-broken list sat inside an expression too wide for one line: such a
@@ -20431,6 +20433,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Settled on the user's delegation 2026-12-22 (built on branch `fmt-tuple-comma`): **`avin fmt`
+  lays out a tuple whose item must break at an operator as it does a call's arguments**, one item
+  per line and the closing bracket on its own line, and so any list that begins an argument; before,
+  the item broke inside the tuple while its first item stayed on the opening line. **A comma after
+  the last item is written only where the closing bracket is on its own line**; one the source has
+  before a bracket closing on the same line is left out, in every bracketed list. A value in
+  parentheses, `(a + b)`, is no list and still breaks before its operators.
+  Settled on the user's delegation 2026-12-23: the comma of `(x,)` is kept wherever parentheses holding one item are not a call's
+  arguments or a declaration's parameters, so in a type, `(int,)`, and a lambda's `(x,) -> …` too,
+  since the tokens do not tell those from a tuple or its pattern; and an argument breaks before its
+  first operator also where one name or literal stands before it, which was left too long.
+  With it, an infix call's name may follow the `)` of a receiver whose parentheses span lines,
+  `(` … `) orElse b`, which was refused as not on its receiver's line though it was, and which the
+  formatter writes where such a receiver is too long for a line.
+  WHY: `,)` reads as a slip, and the comma earns its place only where the next item would be added
+  on a new line. ALTERNATIVES: keep the source's comma on a list that fits (the style then depends
+  on who wrote it); a comma that asks for the list to be broken (a one-character change would
+  re-lay a whole call, and a break after the opening bracket asks for it already).
 
 ## Open
 
