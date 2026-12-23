@@ -97,10 +97,6 @@ data Datagram(bytes: Array[byte], sender: IpAddress, senderPort: int, truncated:
 private endpointText(address: IpAddress, port: int) -> string =
   if address.isIpv6 then s"[$address]:$port" else s"$address:$port"
 
-// Stops the program where `port` is not a port.
-private checkPort(port: int)
-  if port < 0 or port > 65535 then fail(s"port $port is outside 0 to 65535")
-
 // A socket sending and receiving datagrams, made by `UdpSocket.bind`. A receive, or a send that has
 // to wait for room, waits without a limit until `setTimeout` gives it one. A socket for one version of
 // the protocol sends only to addresses of that version.
@@ -134,11 +130,11 @@ class UdpSocket private (
 
   // Sends `bytes` as one datagram to `port` at `to`, an address of the socket's own version; an empty
   // datagram is a datagram. One longer than the socket's version carries (`DatagramMostIpv4`,
-  // `DatagramMostIpv6`) fails without being sent; a port outside 0 to 65535 traps.
+  // `DatagramMostIpv6`) fails without being sent, as does one to a port outside 0 to 65535.
   sendTo(bytes: Array[byte], to: IpAddress, port: int) -> Result[unit, IoError]
     mine()
-    checkPort(port)
     val there = endpointText(to, port)
+    if notPort(port, "send to", there) is Some(e) then return Err(e)
     if closed then return Err(closedError("send to", there))
     if to.isIpv6 != at.isIpv6 then return Err(otherVersion(to, there, "send to"))
     if tooLong(bytes.length, at.isIpv6, there) is Some(e) then return Err(e)
@@ -183,11 +179,12 @@ class UdpSocket private (
       Err(e) -> Err(failed("receive on", here)(e))
 
   // Points the socket at `port` on `to`: `send` goes there without naming it, and only datagrams from
-  // there arrive. Connecting again points it elsewhere.
+  // there arrive. Connecting again points it elsewhere; a connect that fails, as one to a port
+  // outside 0 to 65535 does, leaves it pointing where it did.
   connect(to: IpAddress, port: int) -> Result[unit, IoError]
     mine()
-    checkPort(port)
     val there = endpointText(to, port)
+    if notPort(port, "connect to", there) is Some(e) then return Err(e)
     if closed then return Err(closedError("connect to", there))
     if to.isIpv6 != at.isIpv6 then return Err(otherVersion(to, there, "connect to"))
     sock.connect(socketAddress(to, port)).mapErr(failed("connect to", there))?
@@ -274,7 +271,7 @@ class UdpSocket private (
 
   // The first of `host`'s addresses of the socket's version, or the error `operation` fails with.
   private addressFor(host: string, port: int, operation: string) -> Result[IpAddress, IoError]
-    checkPort(port)
+    if notPort(port, operation, s"$host:$port") is Some(e) then return Err(e)
     val found = lookup(host)?
     found.find(a -> a.isIpv6 == at.isIpv6) match
       Some(a) -> Ok(a)
@@ -296,16 +293,19 @@ object UdpSocket
   // A socket bound to `port` on the first of `host`'s addresses: `127.0.0.1` or `::1` for this
   // machine alone, `0.0.0.0` or `::` for every address it answers on. Port `0` lets the platform
   // choose, and `port()` says which. With `reusePort`, several sockets may bind one port, each set so
-  // before binding, and the platform shares the datagrams that arrive among them.
+  // before binding, and the platform shares the datagrams that arrive among them. A port outside 0
+  // to 65535 is an `Err` of kind `Other`, as a port that is taken is an `Err`.
   bind(host: string, port: int, reusePort: bool = false) -> Result[UdpSocket, IoError]
-    checkPort(port)
+    val here = s"$host:$port"
+    if notPort(port, "bind to", here) is Some(e) then return Err(e)
     val addresses = addressesOf(host, port, 0)?
-    bound(ipOf(addresses(0)), port, reusePort, s"$host:$port")
+    bound(ipOf(addresses(0)), port, reusePort, here)
 
   // A socket bound to `port` on `address`, as `bind` with a host's name binds.
   bind(address: IpAddress, port: int, reusePort: bool = false) -> Result[UdpSocket, IoError]
-    checkPort(port)
-    bound(address, port, reusePort, endpointText(address, port))
+    val here = endpointText(address, port)
+    if notPort(port, "bind to", here) is Some(e) then return Err(e)
+    bound(address, port, reusePort, here)
 
   private bound(
       address: IpAddress,

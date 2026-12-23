@@ -2047,8 +2047,18 @@ their words are reserved.
   - A read, write or `accept` after `close()` answers `Other("the connection is closed")` (or "the
     listener is closed") rather than trapping, as a closed handle's method does.
   - A host that resolves to no address is `HostNotFound` (`cannot resolve <host>: no address found
-    for the name`), the kind `lookup` answers too, not `NotFound`, whose message speaks of files. A port outside 0 to 65535, and `read(max)` with `max` below one,
-    trap at the call, as a `Url`'s `withPort` does with a port it cannot hold.
+    for the name`), the kind `lookup` answers too, not `NotFound`, whose message speaks of files. `read(max)` with `max` below one
+    traps at the call.
+  - Settled on the user's delegation 2026-12-22 (built on branch `port-result`): a call that takes a
+    port and answers a `Result` answers `Err` for a port outside 0 to 65535, of the kind `Other`
+    (`cannot listen on 127.0.0.1:99999: port 99999 is outside 0 to 65535`), before anything is looked
+    up: `TcpStream.connect`, `TcpListener.bind`, `UdpSocket`'s `bind`, `connect` and `sendTo`, and
+    all that is built on them, `TcpServer.start`, `http.serve` and `TlsStream.connect` among them. A
+    port usually comes from a command line, and the same calls already answer an `Err` for a port that
+    is taken. A call that answers no `Result`, `Url.withPort`, traps, having no other way to say it.
+    *Alternative*: a trap in every call, a port out of range being a mistake in the program; it makes
+    each program check a number it was given before passing it on. Review with the user: a wrong
+    constant in the program is now an `Err` rather than a trap at its line.
   - `ConnectionReset` also covers a write to a connection the other end has closed (`EPIPE`).
   - `setTimeout` sets the read and the write limit together, in whole milliseconds rounded up; zero
     or less takes the limit away.
