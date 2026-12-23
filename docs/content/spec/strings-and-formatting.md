@@ -270,7 +270,7 @@ applies to the whole rendered value.
 
 A value whose static type is `Any` or a trait is shown by the type it has when the program runs.
 `Any` and every trait meet `Display` and `Debug`, as every type meets `Eq`: such a value meets a
-`Display` or `Debug` bound, has `display`, `debug` and `toString()`, and may be interpolated, whatever
+`Display` or `Debug` bound, has `display`, `debug` and `toString`, and may be interpolated, whatever
 the trait itself declares. It does not convert to `Display` or `Debug` as a value: a value of either
 trait holds only objects whose types implement it. It renders through its own type's implementation, so a `Seq[int]` holding
 a vector prints `[1, 2, 3]`, as the vector would, and a `Vector[Seq[int]]` prints
@@ -283,7 +283,7 @@ as `Any`, so they show such a value by its name). A value of a type parameter is
 shows it, by the type it has at run time, where no `Display` bound gives it a `display` of its own:
 `show[T](x: T) -> string = s"<$x>"` makes `show(Cat())` `<Cat>` and `show(Some(3))` `<Some(3)>`. That
 holds under no specifier, `%s` and `%?`, with a width or alignment as usual; a specifier that asks
-for a number (`%x`, `%d`, `%f`) still needs a bound that gives one, and `x.toString()` still needs a
+for a number (`%x`, `%d`, `%f`) still needs a bound that gives one, and `x.toString` still needs a
 `Display` bound, since it is a method of the trait. A `Display` bound renders through the bound's own
 implementation. No impl gives a trait a
 `Display` of its own; its values are always shown by their own types.
@@ -328,7 +328,7 @@ data FormatSpec(
 
 trait Display
   display(out: Writer, spec: FormatSpec)
-  toString() -> string = …
+  toString -> string = …
 
 trait Debug
   debug(out: Writer, spec: FormatSpec)
@@ -355,12 +355,12 @@ writeDebugged[T: Debug](out: Writer, value: T, spec: FormatSpec)
   `withPrecision` set a count as a specifier's hole does.
   `writeField` writes a text in the field a spec describes, padded with spaces, which is how most
   `display` methods end.
-- `toString()` renders into a `StringWriter`, a writer building a string, and returns its `text`.
+- `toString` renders into a `StringWriter`, a writer building a string, and returns its `text`.
   `StandardOutput` is the writer for standard output; it writes an integer's digits without making
   a string of them. A `StringWriter` also answers `length`, the number of bytes written so far (a
   character of several bytes counts them all), and `isEmpty`, and `clear()` forgets everything
   written so it is as new; a text already taken is unchanged. A `StringWriter` is itself `Display`:
-  it shows, interpolates and answers `toString()` as its `text`, padded to a field's width as a
+  it shows, interpolates and answers `toString` as its `text`, padded to a field's width as a
   string is; its `Debug` form is `StringWriter("text")`. `StandardError` is the writer for standard error, which keeps no buffer.
 - `print` and `println` are each one ordinary library function, `print(values: Any*)` and
   `println(values: Any*)`. `print` writes its arguments to standard output separated by `, ` (they

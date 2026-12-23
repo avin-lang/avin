@@ -23,11 +23,11 @@ data Result[+T, +E]
 `[T: Bound]` requires `T` to conform to `Bound`, which may be a trait or a class; `[T: A & B]` requires
 both, and `[T: A & B & C]` all three. A bound declared on a type applies everywhere that type's parameters appear. An unbounded `T`
 may be stored, passed and returned; using an operator, a method or a field on it needs the bound that
-provides it, except for what every type has: `==` and `!=`, `equals` and `hash()` (so it meets an
+provides it, except for what every type has: `==` and `!=`, `equals` and `hash` (so it meets an
 `Eq` or `Hash` bound, and is a set's element or a map's key), `print` and `println`, which show any
 value, interpolation under no specifier, `%s` or `%?`, which shows it as `println` does (see
 [formatting](/spec/strings-and-formatting/)), conversion to `Any`, and `is` and type patterns. It is
-not `Display` or `Debug` without the bound (no `toString()`, `display` or `debug`, and it meets no
+not `Display` or `Debug` without the bound (no `toString`, `display` or `debug`, and it meets no
 `Display` bound), and `===` needs a class type. Errors are reported at
 the generic definition, not at an instantiation, and a definition is told of each missing bound once,
 at its first use: `a <= b <= c` on an unbounded `T` is one error.
@@ -204,7 +204,7 @@ Some([1, 2, 3])
 - **`Numeric` is the numbers' bound**: every integer width and `real` meet it, the integers
   because `Integer` requires it. It requires `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Ord`,
   `Display` and `Debug`, so `[T: Numeric]` has the five arithmetic operators, negation, the
-  comparisons, both text forms and the identities `T.zero()` and `T.one()`; and it declares
+  comparisons, both text forms and the identities `T.zero` and `T.one`; and it declares
   `toReal -> real`, the value as a `real` (exact for an integer up to 2⁵³ in magnitude, the nearest
   `real` beyond). In each instance an operator is the instance's own: integer overflow and integer
   division by zero trap, a `real` divides by zero to an infinity. A `T` bounded only by `Numeric` has
@@ -1097,8 +1097,8 @@ The order may matter: `"ab".combine("cd")` is `"abcd"`. The instances:
 | `Map[K, V]`, `HashMap[K, V]`, `TreeMap[K, V]`, for `V: Semigroup` | by key; a key both hold takes its values combined, the left's first | the empty map |
 | `Option[A]`, for `A: Semigroup` | the values held combined; `None` on either side gives the other | `None` |
 | tuples of two to four semigroups | position by position | the tuple of the parts' `empty`, where every part is a monoid |
-| `Sum[A]`, for `A: Add` | `+` | `A.zero()` |
-| `Product[A]`, for `A: Mul` | `*` | `A.one()` |
+| `Sum[A]`, for `A: Add` | `+` | `A.zero` |
+| `Product[A]`, for `A: Mul` | `*` | `A.one` |
 | `Min[A]`, `Max[A]`, for `A: Ord` | the lesser, the greater; the left of equal ones | none: semigroups only |
 
 - **A number is no monoid by itself.** It combines lawfully two ways, adding from zero and
@@ -1227,28 +1227,28 @@ trait DivisionRing: Ring, Div
 trait Field: CommutativeRing, DivisionRing
 ```
 
-`Add` is the additive monoid, its identity `T.zero()`, and `Mul` the multiplicative one, its
-identity `T.one()`. The structures above them carry no members but the Euclidean ring's and the
+`Add` is the additive monoid, its identity `T.zero`, and `Mul` the multiplicative one, its
+identity `T.one`. The structures above them carry no members but the Euclidean ring's and the
 division ring's; implementing one is a promise that its operators keep its laws. A field is a
 division ring that commutes, so its `reciprocal` is written in its `DivisionRing` impl and its
 `Field` impl is empty. The laws, which the compiler cannot check:
 
 | Trait | Laws, for all `a`, `b`, `c` |
 | --- | --- |
-| `Add` | `(a + b) + c == a + (b + c)`; `a + T.zero() == T.zero() + a == a` |
-| `Mul` | `(a * b) * c == a * (b * c)`; `a * T.one() == T.one() * a == a` |
-| `Semiring` | `Add`'s and `Mul`'s; `a + b == b + a`; `a * (b + c) == a * b + a * c` and `(a + b) * c == a * c + b * c`; `a * T.zero() == T.zero() * a == T.zero()` |
-| `Ring` | `Semiring`'s; `a + -a == T.zero()`; `a - b == a + -b` |
+| `Add` | `(a + b) + c == a + (b + c)`; `a + T.zero == T.zero + a == a` |
+| `Mul` | `(a * b) * c == a * (b * c)`; `a * T.one == T.one * a == a` |
+| `Semiring` | `Add`'s and `Mul`'s; `a + b == b + a`; `a * (b + c) == a * b + a * c` and `(a + b) * c == a * c + b * c`; `a * T.zero == T.zero * a == T.zero` |
+| `Ring` | `Semiring`'s; `a + -a == T.zero`; `a - b == a + -b` |
 | `CommutativeRing` | `Ring`'s; `a * b == b * a` |
 | `EuclideanRing` | `CommutativeRing`'s; for `b` not zero, `a == (a div b) * b + a mod b`, and `a mod b` is zero or has a smaller `euclideanNorm` than `b`; `a.euclideanNorm <= (a * b).euclideanNorm` for `a`, `b` not zero; the norm is zero only for zero; `a.normalized` is an associate of `a` (each divides the other) and `a.normalized.normalized == a.normalized` |
-| `DivisionRing` | `Ring`'s; `T.zero() != T.one()`; for `a` not zero, `a * a.reciprocal == a.reciprocal * a == T.one()`; for `b` not zero, `a / b == a * b.reciprocal`, so `(a / b) * b == a`: `/` divides on the right, and where `*` does not commute the left quotient is `b.reciprocal * a` |
+| `DivisionRing` | `Ring`'s; `T.zero != T.one`; for `a` not zero, `a * a.reciprocal == a.reciprocal * a == T.one`; for `b` not zero, `a / b == a * b.reciprocal`, so `(a / b) * b == a`: `/` divides on the right, and where `*` does not commute the left quotient is `b.reciprocal * a` |
 | `Field` | `CommutativeRing`'s and `DivisionRing`'s |
 
 The core library's members:
 
 | Type | Structure | Notes |
 | --- | --- | --- |
-| every integer width | `EuclideanRing` | the laws hold wherever nothing overflows, an overflow trapping; `div` rounds the quotient down and `mod` takes the divisor's sign; the norm is the magnitude as a `BigInt` and `normalized` is `abs`; `i1`, which holds no 1, traps for `i1.one()` |
+| every integer width | `EuclideanRing` | the laws hold wherever nothing overflows, an overflow trapping; `div` rounds the quotient down and `mod` takes the divisor's sign; the norm is the magnitude as a `BigInt` and `normalized` is `abs`; `i1`, which holds no 1, traps for `i1.one` |
 | `BigInt` | `EuclideanRing` | exactly |
 | `Rational` | `Field` | exactly |
 | `real` | `Field` | within rounding: each result is the nearest `real`, so `(0.1 + 0.2) + 0.3` is not `0.1 + (0.2 + 0.3)`, and `0.0.reciprocal` is an infinity, not a trap |
@@ -1264,7 +1264,7 @@ laws to lean on as well as its operators. A distinct type of a number keeps `Add
 Generic code needs only its bound. A Euclidean ring has a greatest common divisor, which Euclid's
 algorithm finds by `mod` alone; `avin.math` has it as `gcd`, `lcm` and `extendedGcd` for every
 Euclidean ring, `power` for every multiplicative monoid, and every collection of a semiring's
-values has `sum` and `product`, an empty one `T.zero()` and `T.one()`. A program's own type joins a
+values has `sum` and `product`, an empty one `T.zero` and `T.one`. A program's own type joins a
 structure with an impl of it beside the operator traits, and `avin.testing`'s checkers test its
 laws on sample values ([testing](/spec/system-library/#avintesting)):
 
@@ -1278,17 +1278,17 @@ mod7(n: int) -> Mod7 = Mod7(n mod 7)
 
 impl Add for Mod7
   add(other: Mod7) -> Mod7 = mod7(value + other.value)
-  static zero() -> Mod7 = Mod7(0)
+  static zero -> Mod7 = Mod7(0)
 
 impl Sub for Mod7
   subtract(other: Mod7) -> Mod7 = mod7(value - other.value)
 
 impl Neg for Mod7
-  negate() -> Mod7 = mod7(-value)
+  negate -> Mod7 = mod7(-value)
 
 impl Mul for Mod7
   multiply(other: Mod7) -> Mod7 = mod7(value * other.value)
-  static one() -> Mod7 = Mod7(1)
+  static one -> Mod7 = Mod7(1)
 
 impl Div for Mod7
   divide(other: Mod7) -> Mod7 = self * other.reciprocal
@@ -1307,10 +1307,10 @@ impl Field for Mod7
 
 // A polynomial's value by Horner's rule, over any semiring.
 horner[T: Semiring](coefficients: Vector[T], x: T) -> T =
-  coefficients.reverse.foldLeft(T.zero(), (acc, c) -> acc * x + c)
+  coefficients.reverse.foldLeft(T.zero, (acc, c) -> acc * x + c)
 
 // The mean of two values of any field.
-midpoint[T: Field](a: T, b: T) -> T = (a + b) / (T.one() + T.one())
+midpoint[T: Field](a: T, b: T) -> T = (a + b) / (T.one + T.one)
 
 main()
   println(horner([1, 2, 3], 10))

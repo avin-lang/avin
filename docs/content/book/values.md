@@ -213,7 +213,7 @@ answer.
 main()
   println("42".toIntOption)
   println("forty-two".toIntOption)
-  println(42.toString() + "!")
+  println(42.toString + "!")
 ```
 
 ```text output

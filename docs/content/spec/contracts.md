@@ -551,7 +551,7 @@ not narrowed by the function's preconditions.
 - **It conforms to every trait its base conforms to, through the base's impls**, and takes no trait
   impl of its own, since a value tested as its base must behave as its base. A trait member that
   answers `Self` answers the base's value, which is checked against the narrower type on the way out:
-  `Month.zero()` with `type Month = int within 1..12` traps, since `int`'s zero is `0`. A trait that
+  `Month.zero` with `type Month = int within 1..12` traps, since `int`'s zero is `0`. A trait that
   writes `Self` inside another type, as `static fromText(s: string) -> Option[Self]` does, would hand
   out the base's values unchecked, so the type does not conform to it, nor to a trait requiring it;
   such a static member called on the type itself answers the root's type. An

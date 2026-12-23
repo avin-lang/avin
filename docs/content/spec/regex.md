@@ -209,7 +209,7 @@ is repeated or tried more than once:
 | `tryMatches(s)`, `tryFindFirstIn(s)`, `tryFindFirstMatchIn(s)`, `tryFindPrefixOf(s)`, `tryFindPrefixMatchOf(s)` | The [checked](#matching) searches: `Result[T, MatchError]`, `T` what the plain search answers |
 | `tryFindAllIn(s)`, `tryFindAllMatchIn(s)` | Every match, gathered: `Result[Vector[string], MatchError]` and `Result[Vector[Match], MatchError]` |
 | `tryReplaceAllIn(s, …)`, `tryReplaceFirstIn(s, r)`, `tryReplaceSomeIn(s, f)`, `trySplit(s)` | The replacing and splitting searches, checked: `Result[string, MatchError]` and `Result[Array[string], MatchError]`; `Pattern` has `trySplit(s, limit = 0)` |
-| `regex`, `toString()`, `pattern` | The pattern as written; `pattern` is a `Pattern`, with `pattern`, `groupCount` and `split` |
+| `regex`, `toString`, `pattern` | The pattern as written; `pattern` is a `Pattern`, with `pattern`, `groupCount` and `split` |
 | `debug(r)` | The pattern as a string literal, `Regex("\\d+")`, which is how the REPL and a failed `assertEq` show a regex; a `Pattern` and a `Match` likewise, `Match("42")` |
 | `Regex.quote(text)` | A pattern matching `text` literally: `\Q`, the text, `\E`, each `\E` in the text written so it does not end the quotation |
 | `Regex.quoteReplacement(text)` | A replacement writing `text` literally: each `\` and `$` with a backslash before it |
