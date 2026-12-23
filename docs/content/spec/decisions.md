@@ -6791,6 +6791,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   companion (unlike the chapter's other readers); accepting only the canonical form (refuses
   `P12M`, which means one exact period); ISO's weeks (`P2W`, fourteen days, which `toIsoString`
   never writes).
+- Settled on the user's delegation 2026-12-22 (built on branch `value-text`): **`d.toIsoString` and `parseDuration(text)`**, a
+  duration's ISO 8601 text and its reader, named and shaped as a `Period`'s are and answering the
+  same `TimeParseError`. Written: hours, minutes and seconds with their fraction, each where it is
+  not zero, `PT0S` for none. Read: also a day part of 24 hours (`P1DT2H`) and numbers past their
+  unit (`PT90M`); a part or a total beyond a duration is `OutOfRange(text, "duration")`; years,
+  months and weeks are refused by a message naming `Period`. *Why*: a duration went to other systems
+  only as a count or as `1.5s`, which none of them reads.
+  Proposed: a negative duration is written with one sign before the whole, `-PT1H30M`, which more
+  readers take than a sign on each number, and which suffices since a duration's parts share one
+  sign; both forms are read, a leading `+` too, and the two together multiply. Proposed: the hours
+  are never gathered into days (`PT36H`), since to a calendar a day is not always 24 hours.
+  Proposed: a seventh digit of fraction is `OutOfRange(text, "fraction")`, even a `0`, as in every
+  parse of the chapter; only the seconds take a fraction, after a point. *Alternatives*: a sign on
+  each number, as a period writes it (a period's parts may differ in sign); rounding finer digits
+  (loses time silently); a comma before the fraction and a fraction of an hour or a minute (`PT1,5H`),
+  which ISO allows and `parseTime` does not read.
 
 - Settled on the user's delegation 2026-11-11 (built on branch `tls-refusal`): **why a certificate was refused**. `TlsError.Certificate`
   gains a second field, `why: TlsRefusal`, and `TlsError.refusal() -> Option[TlsRefusal]` answers it
@@ -9083,6 +9099,23 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `%` (different from every other `%` in the language); traps for fractional `toLong` (the whole part
   is what conversions take elsewhere); `Option` from the `real` conversions (NaN is a programming
   error, not data); a `%f` default of 6 places (loses digits a decimal holds exactly).
+- Settled on the user's delegation 2026-12-22 (built on branch `value-text`): **`BigDecimal.parse` and `Rational.parse` answer `None`
+  for an exponent beyond 9999 either way**, as it is written, and beyond `n` as
+  `parse(text, maxExponent = n)`; this amends (7) above for `parse`. WHY: `1e1000000000` is twelve
+  characters and hundreds of megabytes, so a program reading numbers from outside could be stopped
+  by one of them; 9999 is the bound the `json` package reads by. Digits written out may be any
+  number, since the text is as large as the value. `BigDecimal(text)` and `Rational(text)` are for
+  text the program itself writes and are not bounded, nor is a literal: a decimal literal past a
+  `real`'s range is an error where it is read, and below it a literal costs only its scale, both at
+  compile time and at run time. The library's other readers make no `BigDecimal`: `avin.toml`,
+  `avin.cbor`, `avin.msgpack`, `avin.sqlite`, `avin.net.redis`, `avin.cli` and `avin.net.http` read
+  fractions as `real`s, whose size is fixed; `BigInt.parse` takes no exponent; and CBOR's
+  decimal-fraction and bigfloat tags (4 and 5) stay a `Tagged` array of integers. ALTERNATIVES: no
+  bound, with a warning in the documentation (every reader of outside text has to remember it); a
+  bound on `BigDecimal(text)` too (a program's own large number would trap). **Review with the
+  user.** Proposed: the bound is a second overload rather than a defaulted parameter, so
+  `texts.map(BigDecimal.parse)` still passes a function of one string; a negative `maxExponent`
+  traps, being the caller's mistake; the exponent is judged as written, so `0e10000` is `None`.
 
 **Deferred**
 

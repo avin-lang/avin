@@ -2132,7 +2132,9 @@ main()
 `Rational.parse(text)` reads a fraction (`"3/4"`, `"-6/8"`), a whole number or an exact decimal
 (`"1.25"`, `"2.5e-3"`) and answers an `Option[Rational]` in lowest terms; `Rational(text)` traps
 on text that is none of these. White space, a signed or zero denominator and a second slash are
-refused, as is a decimal over a slash. [`Rational`](/spec/types/#rational) has the rest.
+refused, as is a decimal over a slash, and `Rational.parse` refuses an exponent beyond 9999 either
+way (`maxExponent = n` sets another bound), so that short text never becomes a number of gigabytes.
+[`Rational`](/spec/types/#rational) has the rest.
 
 ```text run
 import avin.math.Rational
