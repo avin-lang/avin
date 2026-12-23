@@ -19205,6 +19205,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   mark that can arrive late makes the file's first lines lie. ALTERNATIVES: accepting it anywhere at
   the top level (the old behaviour); requiring it on the line right after `module` (refuses a header
   with comments or imports before the mark, which nothing gains from).
+- Proposed 2026-12-22 (built on branch `tests-import`; [declarations](/spec/declarations/#tests)):
+  **an import of what a `@tests` file declares is allowed in any file, and each use of the name is
+  judged where it stands; an export of one from an ordinary file is still refused, once.** The
+  chapter let a test in any file name a `@tests` file's declarations, while the import that would
+  bring the name in was itself refused, so a test in another module could reach a helper only through
+  the module's name (`shapes.three()`). WHY: an import makes a name reachable in a file that holds
+  tests and ordinary code alike, and only the use says which of them wants it. An export is different:
+  it makes the name part of what the module offers to the program. Ordinary code is also refused what
+  it uses without naming, a given filled into its call or a method of an impl in the `@tests` file, and
+  a type alias, which was let through before. ALTERNATIVES: refusing the import unless some test in
+  the file uses the name (an unused import is no error elsewhere, and removing the last use would
+  break the import); an import form of its own for tests (a second way to write one thing); leaving a
+  given or impl out of ordinary code's sight (the code would change meaning silently, with the error
+  naming neither).
 - Settled 2026-12-19 on the user's rulings (built on branch `range-spacing`; 2026-12-18: *"Normally we
   don't put spaces around .. but it should be allowed"*): **spaces around `..` and `..<` are
   allowed and change nothing (`1 .. 10` is `1..10`); `avin fmt` always writes ranges unspaced,
