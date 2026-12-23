@@ -32673,6 +32673,8 @@ private decimal_first(value: &Expr) -> bool = decimal_expression(value) || (!num
 // `check_arguments`, unifying each of `later_declared` with its `later_wanted` where the arguments
 // other than lambdas leave it unknown, before the lambdas, which may need it for their parameters.
 private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Option[&Type]], checked: Buf[Option[&TExpr]], open: *Buf[usize], later_declared: *Buf[&Type], later_wanted: *Buf[&Type], places: Buf[string]) -> Buf[&TExpr]
+    val reported = c.reported_count
+    val muted = c.muted_notes
     var early: Buf[Option[&TExpr]] = buf()
     for _ in args
         early.push(None)
@@ -32755,10 +32757,75 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
             if k != pick then rest.push(waiting[k])
         waiting = rest
         early[i] = Some(call_argument(c, args[i], if i < wanted.len() then wanted[i] else None, open, place_of(places, i)))
+    val sound = c.reported_count == reported && c.muted_notes == muted
     var typed: Buf[&TExpr] = buf()
-    for t in early
-        typed.push(t.unwrap())
+    for i in 0..<early.len()
+        var t = early[i].unwrap()
+        if sound && i < wanted.len()
+            if wanted[i] is Some(p)
+                t = as_decided(c, t, p)
+                if other_layout_inside(c, p, t.ty) then c.note(unit_of(c), args[i].value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i)))
+        typed.push(t)
     typed
+
+/** `value`, passed for a parameter whose whole type `p` is a type argument, as a value of the type
+ * all the arguments decided: `"z" :: list` with `list: List[int | string]` puts the `"z"` in the
+ * union, and `1 :: list` with `list: List[Any]` boxes the `1`, though each was checked before the
+ * list said so. A value sharing the type's layout is left as it is. */
+private as_decided(c: *Checker, value: &TExpr, p: &Type) -> &TExpr
+    if !(*p is Var(_)) then return value
+    val t = zonk(c, value.ty)
+    val w = zonk(c, p)
+    if same_type(t, w) || *t is Var(_) || *t is Nothing || *t is ErrorType then return value
+    if *w is Union(_) && !is_reference(w) then return inject(c, value, w)
+    if is_reference(t) && !(*t is Tuple(_)) then return value
+    if *w is AnyType then return to_any(c, value)
+    to_trait(c, value, w)
+
+/** Whether an argument of type `t`, passed for a parameter of type `p`, holds inside it a value laid
+ * out otherwise than `p` says once every argument has decided `p`: a `Vector[string]` for a
+ * `Vector[int | string]`, or an `(int, int)` for an `(Any, int)`. Only a value itself converts, where
+ * it is passed. */
+private other_layout_inside(c: *Checker, p: &Type, t: &Type) -> bool
+    val w = zonk(c, p)
+    val v = zonk(c, t)
+    *w match
+        Tuple(xs) -> *v match
+            Tuple(ys) -> other_layout_among(c, None, xs, ys)
+            _ -> false
+        Function(_, r, _) -> *v match
+            Function(_, q, _) -> other_layout(c, r, q)
+            _ -> false
+        Data(d, _, xs) -> *v match
+            Data(e, _, ys) if d == e -> other_layout_among(c, Some(c.data[d].decl.type_params), xs, ys)
+            _ -> false
+        Class(k, _, xs) -> ancestor_type(c.classes, c.data, v, k) match
+            Some(up) -> *up match
+                Class(_, _, ys) -> other_layout_among(c, Some(c.classes[k].decl.type_params), xs, ys)
+                _ -> false
+            None -> false
+        _ -> false
+
+// Whether one of the types `ys` is laid out otherwise than the one of `xs` in its place. A type
+// argument whose parameter is contravariant is a type taken, not one held.
+private other_layout_among(c: *Checker, params: Option[Buf[TypeParam]], xs: Buf[&Type], ys: Buf[&Type]) -> bool
+    if xs.len() != ys.len() then return false
+    for i in 0..<xs.len()
+        if params is Some(ps)
+            if i < ps.len() && ps[i].variance is Contravariant then continue
+        if other_layout(c, xs[i], ys[i]) then return true
+    false
+
+private other_layout(c: *Checker, x: &Type, y: &Type) -> bool
+    val w = zonk(c, x)
+    val v = zonk(c, y)
+    if same_type(w, v) || !lays_out(w) || !lays_out(v) then return false
+    if *w is Union(_) && !is_reference(w) then return true
+    is_reference(w) != is_reference(v) || other_layout_inside(c, w, v)
+
+// Whether `t` says by itself how its values are laid out: a type still unknown and a type parameter
+// do not, and `Nothing` has no values.
+private lays_out(t: &Type) -> bool = !(*t is Var(_) || *t is TypeVar(_, _, _) || *t is Nothing || *t is ErrorType || *t is ByName(_))
 
 private place_of(places: Buf[string], i: usize) -> string = if i < places.len() then places[i] else ""
 

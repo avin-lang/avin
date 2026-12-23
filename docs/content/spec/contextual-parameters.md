@@ -300,7 +300,7 @@ Each error is at the place a reader would change, and says what to write:
 - *a second given of one type*: "`replica` is a second given of type `Transaction` in this block,
   beside `primary` (line 4)". The second then fills no call, so a call the first fits is not also
   reported for having two.
-- *a function of other modes*: "expected (using Log) -> unit, found (Log) -> unit; pass
+- *a function of other modes*: "expected `(using Log) -> unit`, found `(Log) -> unit`; pass
   `using log -> f(log)`", and the other way "pass `log -> f(using log)`", where the lambda is all
   the function lacks.
 - *positional*: "`tx` is a contextual parameter of `insert`, passed by name: `tx = …`".

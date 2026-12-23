@@ -598,8 +598,8 @@ main()
 42
 ```
 
-`speed(Seconds(1500.0), run)` is refused: ``expected Meters for `d`, the first argument of `speed`,
-found Seconds``.
+`speed(Seconds(1500.0), run)` is refused: ``expected `Meters` for `d`, the first argument of
+`speed`, found `Seconds` ``.
 
 - **It is a type apart.** A `Meters` is not a `real` and a `real` is not a `Meters`; neither converts
   implicitly, in either direction, anywhere.
@@ -1028,7 +1028,7 @@ are [verification](/spec/verification/)'s.
 | Preconditions from two declarations | `` `push` takes preconditions from both `Stack` and `Queue`; a member takes them from one declaration at most `` |
 | `@tailrec` beside `ensure` | `` `sumTo` cannot be `@tailrec`: its `ensure` clause on line 3 is checked after each call returns; move the loop into a local function `` |
 | A literal out of range | `` `140` is not a Percent (0..100) `` |
-| A collection of the base where one of the narrower type is expected | `` expected Vector[Percent], found Vector[int]: a collection is not narrowed; write `v.map(n -> Percent(n))` `` |
+| A collection of the base where one of the narrower type is expected | `` expected `Vector[Percent]`, found `Vector[int]`: a collection is not narrowed; write `v.map(n -> Percent(n))` `` |
 | An empty interval | `` `within 10..1` admits no value `` |
 | An interval outside its base's | `` `Teen` must lie within Percent (0..100), and `within 13..190` does not `` |
 | A bound that is not a constant | `` a bound of `within` is a constant of `int`: a literal, its negation or arithmetic, or `int.MinValue` and `int.MaxValue` `` |

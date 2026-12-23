@@ -1061,8 +1061,8 @@ main()
   `pairs.foreach(println)` prints each pair, while `pairs.map(max)` is the larger of each.
 - A value of a function type does not adapt, since its type says what it takes. For a function of
   two parameters `f.tupled()` is the function of the pair, and the error says so:
-  ``expected ((int, int)) -> _, found (int, int) -> int; `f.tupled()` takes the pair``. For more,
-  write the lambda, `(a, b, c) -> f(a, b, c)`.
+  ``expected `((int, int)) -> _`, found `(int, int) -> int`; `f.tupled()` takes the pair``. For
+  more, write the lambda, `(a, b, c) -> f(a, b, c)`.
 
 ### Patterns as lambda parameters
 

@@ -641,7 +641,7 @@ is proved, the check is gone anyway.
 | A pure function writing a field | `` `size` is pure and cannot assign `count` `` |
 | A pure function calling one that is not | `` `size` is pure and cannot call `refresh`, which is not `` |
 | A loop with no variant in a pure or ghost function | `` `count` is pure, so it must stop: this `while` needs a `variant` `` |
-| A variant that is not an integer or a tuple of integers | `` a variant is an integer, or a tuple of integers compared in order; found string `` |
+| A variant that is not an integer or a tuple of integers | `` a variant is an integer, or a tuple of integers compared in order; found `string` `` |
 | Variants of different shapes around a recursion | `` `even` and `odd` call each other, so their variants must have the same shape: one integer, or tuples of one length `` |
 | A variant with a message | `` a variant takes no message; its failure says how it failed `` |
 | A loop clause after a statement | `` an `invariant` stands at the head of the loop's body, before any statement `` |
