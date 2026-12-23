@@ -17557,6 +17557,27 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   here: a request with no body was its head without the connection's values, so `onFailed` on any
   bodiless request (every GET) registered nothing, and `tests/run/http_request_failed.avin` failed.
   Tests: `tests/run/http_request_error_page.avin`.
+- Settled on the user's delegation 2026-12-22 (branch `refusal-reason`): **the HTTP server's own
+  refusals say why: `ErrorPage` is `@sendable (int, string) -> Response`, the status and a short
+  reason.** A bare `Bad Request` left the client's developer to guess, and no page could say more.
+  `plainError(status, reason = "")` writes `Bad Request: <reason>`; `rendered` takes the reason too. A
+  reason repeats only the one byte that was wrong, escaped where it is not printable ASCII, and a
+  trap's `500` has none. Source-breaking for a page written `(status) -> …`. Review with the user: the
+  break, and how much a refusal should say.
+  - Proposed: `RequestErrorPage` is `(int, string, ServerRequest)`, the reason second, so the two pages
+    begin alike. An absent reason is `""` and not an `Option`, since every page would only turn `None`
+    into no text. Limits are named with their numbers, which a client could find by trying.
+- Settled on the user's delegation 2026-12-22 (branch `refusal-reason`): **bytes at 0x80 and above in a
+  request's target are accepted where they are UTF-8 and read as if percent-encoded; others are `400`.**
+  Clients send them raw. ASCII that RFC 3986 does not allow stays `400`. Review with the user.
+  - Proposed: `request.target` and `query` hold the encoded form, not the bytes as sent, so a redirect,
+    a proxied request or a log line made from them is ASCII, and a target has one form whichever way it
+    was sent. The alternative, keeping the raw text, would put bytes in a header that clients read
+    differently. A `ServerRequest` a program makes does the same. The characters `Url.parse` refuses
+    beyond ASCII (a no-break space, U+0085) are accepted, as their escapes are.
+- Proposed 2026-12-22 (branch `refusal-reason`): **a wait that runs out in a TLS handshake or a proxy's
+  tunnel names the request's `timeout`, unless `connectTimeout` is what ran out**, where the message
+  stays as it was.
 - Proposed 2026-12-13 (branch `gc-parallel`): **a collection's mark is shared by the threads its
   stop has parked, up to `AVIN_GC_MARKERS`; the default is one marker until gc marks a chain-shaped
   heap no slower in parallel, and eight or the processors where there are fewer after that.**
