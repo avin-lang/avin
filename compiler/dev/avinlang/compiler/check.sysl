@@ -7423,12 +7423,49 @@ private displaced_default(c: *Checker, m: usize, base: usize, conformed: Buf[usi
     val t = c.symbols[base].owner_class.unwrap()
     if of == t || requires_trait(c, t, of, 0) || is_constructor_trait(c, t) || is_trait_field(c, base) then return None
     if !is_abstract_method(c.symbols[base]) then return Some(t)
-    // A trait requiring `base`'s may give the abstract method a default.
+    overriding_default(c, base, conformed, buf())
+
+/** The trait of `conformed`, none of `except`, that requires trait method `base`'s trait and gives the
+ * method a default of its own. */
+private overriding_default(c: *Checker, base: usize, conformed: Buf[usize], except: Buf[usize]) -> Option[usize]
     for k in conformed
+        if contains_id(except, k) then continue
         for x in c.classes[k].methods
             if is_abstract_method(c.symbols[x]) || !is_trait_override(c, x) then continue
             if trait_slot(c, x) == trait_slot(c, base) then return Some(k)
     None
+
+/** The trait whose default body a class's method `m` would take the place of, at the position of
+ * trait method `base` of a trait its superclass conforms to: the default the superclass's table holds
+ * there, `kept`, or one of a trait the class newly conforms to (one of `conformed` and not of
+ * `inherited`). A method the superclass or its impls wrote is no default. */
+private displaced_inherited(c: *Checker, m: usize, base: usize, kept: Option[usize], conformed: Buf[usize], inherited: Buf[usize]) -> Option[usize]
+    val of = c.method_impl_trait.get(m) match
+        Some(of) -> of
+        None -> return None
+    val t = c.symbols[base].owner_class.unwrap()
+    if of == t || requires_trait(c, t, of, 0) || is_constructor_trait(c, t) || is_trait_field(c, base) then return None
+    if kept is Some(d)
+        val holder = c.symbols[d].owner_class.unwrap()
+        if is_trait(c, holder) && !is_abstract_method(c.symbols[d]) then return Some(holder)
+    overriding_default(c, base, conformed, inherited)
+
+/** The error for method `m`, which an impl of another trait gives class `id`, standing where trait
+ * `holder`'s default body would be, inherited from the highest superclass conforming to `holder`. */
+private displaced_inherited_message(c: *Checker, m: usize, holder: usize, id: usize, conformed: Buf[Buf[usize]]) -> string
+    val name = c.symbols[m].decl.name
+    val of = c.classes[c.method_impl_trait.get(m).unwrap()].name
+    var from = id
+    loop
+        val sup = c.classes[from].superclass match
+            Some(sup) -> sup
+            None -> break
+        *sup match
+            Class(s, _, _) ->
+                if !contains_id(conformed[s], holder) then break
+                from = s
+            _ -> break
+    s"`$name` is already a method of `${c.classes[id].name}` with the same parameter types, inherited from `${c.classes[from].name}` as `${c.classes[holder].name}`'s default, so its impl of `$of` cannot declare one too; a method's overloads differ in their parameter types"
 
 /** The error for method `m`, which an impl of another trait gives type `name_of`, standing where trait
  * `holder`'s default body would be. */
@@ -8456,15 +8493,27 @@ private build_table(c: *Checker, id: usize, conformed: Buf[Buf[usize]])
         for m in k.methods
             if own is None && same_method(c, self_type, m, held) && !stated_for_other_trait(c, m, position_trait)
                 if c.symbols[m].public then own = Some(m)
-        if own is Some(m) && is_trait(c, position_trait) && !contains_id(inherited_traits, position_trait)
-            if displaced_default(c, m, listed, conformed[id]) is Some(holder)
+        if own is Some(m) && is_trait(c, position_trait)
+            val inherits = contains_id(inherited_traits, position_trait)
+            val kept = if inherits && i < sup_table.len() then sup_table[i] else None
+            val displaced = if inherits then displaced_inherited(c, m, listed, kept, conformed[id], inherited_traits) else displaced_default(c, m, listed, conformed[id])
+            if displaced is Some(holder)
                 if !contains_name(reported, key)
                     reported.push(key)
-                    val text = displaced_message(c, m, holder, k.name)
-                    conformance_impl(c, self_type, holder) match
-                        Some(x) -> c.note(c.impls[x].unit, c.impls[x].decl.target.span, text)
-                        None -> c.note(k.unit, k.decl.name_span, text)
-                // The default serves, so nothing is reported of the method against its trait.
+                    if contains_id(inherited_traits, holder)
+                        val of = c.method_impl_trait.get(m).unwrap()
+                        val at = conformance_impl(c, self_type, of).unwrap()
+                        c.note(c.impls[at].unit, c.impls[at].decl.target.span, displaced_inherited_message(c, m, holder, id, conformed))
+                    else
+                        val text = displaced_message(c, m, holder, k.name)
+                        conformance_impl(c, self_type, holder) match
+                            Some(x) -> c.note(c.impls[x].unit, c.impls[x].decl.target.span, text)
+                            None -> c.note(k.unit, k.decl.name_span, text)
+                // Where the method would fit, it holds the position, so that a subclass inherits one
+                // implementation and is not refused for this clash too. Otherwise the default serves,
+                // and nothing is reported of the method against its trait.
+                if shape_mismatch(c, m, listed) is None && result_mismatch(c, self_type, m, listed) is None then table[i] = Some(m)
+                elif kept is Some(_) then table[i] = kept
                 continue
         for entry in table
             if entry is Some(m)
