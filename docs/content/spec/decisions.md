@@ -20428,8 +20428,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the reader can act on.
 - Proposed (branch `tour-ch13`): **an actor's message type that is not sendable is reported at the
   actor's declaration alone**, and not again where `avin.actors` takes the type (`spawn`, a router). A
-  type no actor of the program declares is still reported where it is used. ALTERNATIVE: a report at
-  each `spawn` too, one mistake told many times.
+  type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
+  written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
+  `spawn` too, one mistake told many times.
 
 ## Open
 
