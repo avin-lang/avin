@@ -877,33 +877,6 @@ private fmt_flat(f: Fmt, a: usize, b: usize) -> string
         out.push(f.toks[k].text)
     out.finish()
 
-// Tokens `a` to `b` on one line, the lists the source broke one item per line joined: a comma before a
-// closing bracket on a line of its own, which such a list takes, is left out (but in parentheses
-// holding one item, where it makes a tuple).
-private fmt_flat_joined(f: Fmt, a: usize, b: usize) -> string
-    var out = str_builder()
-    for k in a..<b
-        val t = f.toks[k]
-        if t.text == "," && k + 1 < b && is_closer(f.toks[k + 1].text) && f.toks[k + 1].line > t.line && !fmt_tuple_comma(f, k) then continue
-        if k > a && f.space[k] then out.push(" ")
-        out.push(t.text)
-    out.finish()
-
-// Whether the comma `k`, before a closing bracket, is the one comma of parentheses holding one item.
-private fmt_tuple_comma(f: Fmt, k: usize) -> bool
-    if f.toks[k + 1].text != ")" then return false
-    var depth = 0usize
-    var i = k
-    while i > 0
-        i -= 1
-        val t = f.toks[i].text
-        if is_closer(t) then depth += 1
-        elif is_opener(t)
-            if depth == 0 then return true
-            depth -= 1
-        elif t == "," && depth == 0 then return false
-    false
-
 private fmt_width(text: string) -> usize
     var n = 0usize
     for b in text.bytes
@@ -1034,7 +1007,7 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
             k = c + 1
         else
             k += 1
-    val text = fmt_flat_joined(f, a, b)
+    val text = fmt_flat(f, a, b)
     if forced is None && indent + lead + fmt_width(text) <= f.width
         out.push(fmt_spaces(indent) + text)
         return
@@ -1115,12 +1088,14 @@ private fmt_render_nested_branches(f: Fmt, a: usize, b: usize, indent: usize, ou
 
 /** Whether the brackets `o` to `c` hold one short item: no comma and no brackets inside them, and no
  * wider than `FormatPackedItem`. Such brackets are never broken, however the source wrote them: the
- * item would sit alone on its line and the line it leaves would be hardly shorter. */
+ * item would sit alone on its line and the line it leaves would be hardly shorter. A comma left out
+ * before the closing bracket on its line counts for nothing. */
 private fmt_lone_short_item(f: Fmt, o: usize, c: usize) -> bool
-    for k in o + 1..<c
+    val end = if f.idle_comma[c - 1] && f.toks[c - 1].line == f.toks[c].line then c - 1 else c
+    for k in o + 1..<end
         val t = f.toks[k].text
         if t == "," || is_opener(t) || is_closer(t) then return false
-    fmt_width(fmt_flat(f, o + 1, c)) <= FormatPackedItem
+    fmt_width(fmt_flat(f, o + 1, end)) <= FormatPackedItem
 
 /** Tokens `a` to `b` broken before their loosest operators, each operand on a continuation line two
  * columns in, where the tokens may go on in continuation lines (see `fmt_render`); false, writing
@@ -1297,12 +1272,12 @@ private fmt_render_block_form(f: Fmt, branches: Buf[FmtBranch], indent: usize, o
     // list broken only for want of room on the line it shared is joined again.
     for br in branches.view()
         val word = f.toks[br.head].text
-        val head = fmt_flat_joined(f, br.head, br.head_end)
+        val head = fmt_flat(f, br.head, br.head_end)
         if indent + fmt_width(head) <= f.width then out.push(fmt_spaces(indent) + head)
         elif word == "if" || word == "elif" || word == "while"
             fmt_render_test(f, br.head, br.head + 1, br.head_end, indent, out)
         else fmt_render(f, br.head, br.head_end, indent, false, 0, out)
-        val body = fmt_flat_joined(f, br.body, br.body_end)
+        val body = fmt_flat(f, br.body, br.body_end)
         if indent + FormatIndent + fmt_width(body) <= f.width then out.push(fmt_spaces(indent + FormatIndent) + body)
         else fmt_render_statement(f, br.body, br.body_end, indent + FormatIndent, out)
 
@@ -1442,7 +1417,7 @@ private fmt_render_body_below(f: Fmt, l: usize, clause: bool, out: *Buf[string])
     if indent + fmt_width(fmt_flat(f, a, b)) <= f.width then return false
     // An arm's pattern is one line wherever it fits one (see `fmt_render_arm`), a list in it joined.
     val arm = fmt_in_match_block(f, l)
-    val head = if arm then fmt_flat_joined(f, a, s) else fmt_flat(f, a, s)
+    val head = fmt_flat(f, a, s)
     if indent + fmt_width(head) > f.width || !arm && fmt_has_broken_list(f, a, s) then return false
     val value_from = fmt_value_start(f, l)
     if value_from > 0
@@ -1451,12 +1426,12 @@ private fmt_render_body_below(f: Fmt, l: usize, clause: bool, out: *Buf[string])
             for line in broken.view()
                 out.push(line)
             return true
-    val fits = indent + FormatIndent + fmt_width(fmt_flat_joined(f, s, b)) <= f.width
+    val fits = indent + FormatIndent + fmt_width(fmt_flat(f, s, b)) <= f.width
     if !fits && (value_from > 0 || fmt_one_line_branches(f, s, b).len() == 0) then return false
     out.push(fmt_spaces(indent) + head)
     // A body that fits its own line takes it whole, though the source broke a list in it: a list
     // broken only for want of room on the line it shared is joined again.
-    if fits then out.push(fmt_spaces(indent + FormatIndent) + fmt_flat_joined(f, s, b))
+    if fits then out.push(fmt_spaces(indent + FormatIndent) + fmt_flat(f, s, b))
     else fmt_render_statement(f, s, b, indent + FormatIndent, out)
     true
 
@@ -1468,8 +1443,8 @@ private fmt_render_arm(f: Fmt, l: usize, out: *Buf[string]) -> bool
     if !fmt_in_match_block(f, l) then return false
     val ln = f.lines[l]
     val s = fmt_body_start(f, l, false)
-    if s == 0 || ln.indent + fmt_width(fmt_flat_joined(f, ln.first, ln.end)) <= f.width then return false
-    val head = fmt_flat_joined(f, ln.first, s)
+    if s == 0 || ln.indent + fmt_width(fmt_flat(f, ln.first, ln.end)) <= f.width then return false
+    val head = fmt_flat(f, ln.first, s)
     if ln.indent + fmt_width(head) > f.width then return false
     var laid: Buf[string] = buf()
     fmt_render(f, s, ln.end, ln.indent, false, 0, &laid, fmt_width(head) + 1)
