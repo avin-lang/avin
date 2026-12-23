@@ -12717,7 +12717,7 @@ private dispatch_targets(c: *Checker, g: *ReachGraph, out: *Buf[usize], f: usize
             return
         *t match
             Data(d, _, _) ->
-                val own = slot_method(c, c.data[d].table, slot, name)
+                val own = data_method(c, g, d, slot, name, of)
                 if own is Some(m) then add_node(out, reach_node(c, g, m, receiver_env(c, m, t)))
                 elif is_universal(c, f) then compared_targets(c, g, out, f, slot, t)
                 instance_targets(c, g, out, slot, name, of, Some(t))
@@ -12729,7 +12729,7 @@ private dispatch_targets(c: *Checker, g: *ReachGraph, out: *Buf[usize], f: usize
             Class(k, _, _) ->
                 if !is_trait(c, k)
                     for kk in 0..<c.classes.len()
-                        if !descends(c, kk, k) then continue
+                        if !descends(c, kk, k) || !candidate_class(c, g, kk, of) then continue
                         if slot_method(c, c.classes[kk].table, slot, name) is Some(m) then add_node(out, reach_node(c, g, m, receiver_env(c, m, t)))
                     instance_targets(c, g, out, slot, name, of, Some(t))
                     return
@@ -12740,7 +12740,8 @@ private dispatch_targets(c: *Checker, g: *ReachGraph, out: *Buf[usize], f: usize
             if slot_method(c, c.classes[kk].table, slot, name) is Some(m) then add_node(out, reach_node(c, g, m, no_reach_env()))
         return
     // Every type compares and hashes, one with no method for it by its fields' own, so a bound says
-    // nothing of the types whose methods run.
+    // nothing of the types whose methods run, except `Integer`, which only the integer widths meet.
+    if is_universal(c, f) && integer_bounded(c, receiver) then return
     val need = if is_universal(c, f) then of else joined_ids(of, required_of(c, receiver))
     for kk in 0..<c.classes.len()
         if !candidate_class(c, g, kk, need) then continue
@@ -12751,6 +12752,23 @@ private dispatch_targets(c: *Checker, g: *ReachGraph, out: *Buf[usize], f: usize
     for i in 0..<c.builtins.len()
         builtin_target(c, g, out, i, slot, name, of)
     instance_targets(c, g, out, slot, name, of, None)
+
+/** The method named `name` in place `slot` of data type `d`'s table, where `d` conforms to `of`, whose
+ * method it then is: a type holding another trait's method of the name there has none of its own. */
+private data_method(c: *Checker, g: *ReachGraph, d: usize, slot: usize, name: string, of: Buf[usize]) -> Option[usize]
+    if !meets_traits(g.data_traits[d], of) then return None
+    val m = slot_method(c, c.data[d].table, slot, name)?
+    if c.bodies[m] is Some(_) then Some(m) else None
+
+/** Whether `receiver` is a type parameter's value whose type is one of the integer widths. */
+private integer_bounded(c: *Checker, receiver: Option[&Type]) -> bool
+    val t = receiver match
+        Some(t) -> t
+        None -> return false
+    val k = c.core.trait_named("Integer") match
+        Some(k) -> k
+        None -> return false
+    *t is TypeVar(_, _, _) && contains_id(required_traits(c, t), k)
 
 /** The method named `name` in place `slot` of `table`. */
 private slot_method(c: *Checker, table: Buf[Option[usize]], slot: usize, name: string) -> Option[usize]
@@ -12784,16 +12802,18 @@ private instance_targets(c: *Checker, g: *ReachGraph, out: *Buf[usize], slot: us
 private compared_targets(c: *Checker, g: *ReachGraph, out: *Buf[usize], f: usize, slot: usize, t: &Type)
     var parts: Buf[&Type] = buf()
     var seen: Map[string, bool] = map()
-    compared_parts(c, c.symbols[f].decl.name, slot, t, &seen, &parts)
+    var of: Buf[usize] = buf()
+    if c.symbols[f].owner_class is Some(o) then of.push(o)
+    compared_parts(c, g, c.symbols[f].decl.name, slot, of, t, &seen, &parts)
     for p in parts
         dispatch_targets(c, g, out, f, slot, Some(p))
 
 /** How many types `compared_parts` takes apart before it says any type may be among them. */
 private const ComparedTypeLimit: usize = 200
 
-/** The types whose own `equals` or `hash` (`name`, at `slot`) decides that of a value of type `t`:
- * `t` itself, or those of its fields where it is a tuple or a data type with no such method. */
-private compared_parts(c: *Checker, name: string, slot: usize, t: &Type, seen: *Map[string, bool], out: *Buf[&Type])
+/** The types whose own `equals` or `hash` (`name`, at `slot`, of trait `of`) decides that of a value of
+ * type `t`: `t` itself, or those of its fields where it is a tuple or a data type with no such method. */
+private compared_parts(c: *Checker, g: *ReachGraph, name: string, slot: usize, of: Buf[usize], t: &Type, seen: *Map[string, bool], out: *Buf[&Type])
     if builtin_scalar(t) then return
     val key = type_key(t)
     if seen.get(key) is Some(_) then return
@@ -12804,14 +12824,14 @@ private compared_parts(c: *Checker, name: string, slot: usize, t: &Type, seen: *
     *t match
         Tuple(items) ->
             for x in items
-                compared_parts(c, name, slot, zonk(c, x), seen, out)
+                compared_parts(c, g, name, slot, of, zonk(c, x), seen, out)
         Data(d, _, args) ->
-            if slot_method(c, c.data[d].table, slot, name) is Some(_)
+            if data_method(c, g, d, slot, name, of) is Some(_)
                 out.push(t)
                 return
             for v in c.data[d].variants
                 for field in v.fields
-                    compared_parts(c, name, slot, substitute(zonk(c, field), data_owner(d), args), seen, out)
+                    compared_parts(c, g, name, slot, of, zonk(c, substitute(zonk(c, field), data_owner(d), args)), seen, out)
         _ -> out.push(t)
 
 /** The traits a receiver of type `receiver` is known to conform to. */
@@ -12827,7 +12847,7 @@ private candidate_class(c: *Checker, g: *ReachGraph, k: usize, need: Buf[usize])
 // An operator calls the core trait method `name` of its operand's type through that type's table:
 // nothing on a built-in scalar, whose operators are the machine's own.
 private operator_targets(c: *Checker, g: *ReachGraph, out: *Buf[usize], name: string, t: &Type)
-    if builtin_scalar(t) then return
+    if builtin_scalar(t) || integer_bounded(c, Some(t)) then return
     if c.core.method_named(name) is Some(m) then dispatch_targets(c, g, out, m, trait_slot(c, m), Some(t))
 
 private forbidden_global(c: *Checker, u: Uses, k: usize) -> Option[usize]
