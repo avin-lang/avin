@@ -1036,6 +1036,7 @@ out names one, such as `[_, _, _*]` for every length from two on.
 A bare key is a string even where a variable has its name: with `val item = "tea"`, `{item: 4}` is
 `{"item": 4}`. There the literal is warned of, since a reader cannot tell which was meant; write
 `{"item": 4}` for the string, or `{(item): 4}` for the variable's value, neither of which warns.
+Nor does `{item: item}`, which gives the entry named `item` the variable's value.
 
 **A literal builds the collection its expected type asks for.** With no expected collection type,
 or one the default satisfies (`Seq[int]`, `Iterable[int]`), a sequence literal is a `Vector`, a set

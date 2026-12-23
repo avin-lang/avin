@@ -20005,8 +20005,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   keeps its meaning. A value is a local, a parameter, a field or a module's `val`; a function's name does
   not count. WHY: the literal compiled either way and the wrong map showed only when it was read.
   ALTERNATIVES: say nothing; make the bare name mean the variable (the shorthand is for string keys,
-  which most map literals have). Review with the user: `{name: name}`, a common way to fill a map from
-  variables of the same names, warns too.
+  which most map literals have). `{name: name}`, a common way to fill a map from variables of the same
+  names, does not warn: its key can only mean the string.
 - Proposed (branch `ch9-messages`): **an iterator of the standard library's, shown by its run-time type,
   is shown as the `Iterator` it is**, `Iterator[int]`, by `println` and the REPL alike; a program's own
   iterator class keeps its name. WHY: it showed `VectorIterator[int]`, a class a reader never wrote, as
@@ -20094,8 +20094,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   on its type, since an infix call is resolved as the dotted call is. ALTERNATIVES: the three queries
   alone (a rule with a list of names).
 - Settled on the user's delegation 2026-12-22 (branch `ch11-contracts`): **until invariants are built,
-  each `invariant` clause of a type is one error saying to check the condition with `require`**, and the
-  clause is read whole so that nothing after it is misread.
+  each `invariant` clause of a type is one error saying what to check the condition with**, `assert(…)`
+  in a class's body, which takes no `require`, and `require` in each method; for a data type, `require`
+  in each method and in the function that makes the value. The clause is read whole so that nothing
+  after it is misread.
 - Proposed (branch `ch12-language`; [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)): **a
   ranged or predicate value serves wherever the language itself asks for an integer.** (1) A range's
   bound of such a type is a value of its root, so `1..n` counts `int`s and the literal beside `n` need

@@ -11080,14 +11080,33 @@ private hold_to_sendable(c: *Checker, unit: usize, at: Span, context: string, t:
 
 // `hold_to_sendable` for the argument of a type parameter `owner` declares. One of `avin.actors`,
 // as `spawn`'s, takes the message type of an actor, which is refused where the actor is declared
-// and so not again at each use.
-private hold_argument_to_sendable(c: *Checker, unit: usize, at: Span, context: string, owner: usize, t: &Type, k: usize)
+// and so not again at each use. `index` is the type parameter's place among those `owner` declares.
+private hold_argument_to_sendable(c: *Checker, unit: usize, at: Span, context: string, owner: usize, index: usize, t: &Type, k: usize)
+    if passed_in_behaviour(c, owner, index) then return
     val arg = zonk(c, t)
     sendability(conformances(c), arg, k) match
         CannotSend(why) ->
             if !refused_as_message(c, owner, arg, k) then c.note(unit, at, s"${type_name_quoted(arg)} does not conform to `Sendable`, $context: $why")
         NotYetKnown -> c.late_sendables.push(LateSendable(unit, at, context, arg, c.generic, "", Some(owner)))
         CanSend -> ()
+
+/** Whether the type parameter at `index` of `owner`, a function of `avin.actors`, is the message type
+ * of a behaviour or a reference the function takes, as `spawn`'s is. A `Behaviour` or an `ActorRef`
+ * of a message type that is not sendable is refused where its type is written or its value made, so
+ * the call it is passed to says nothing more. */
+private passed_in_behaviour(c: *Checker, owner: usize, index: usize) -> bool
+    // A class's own parameters are held wherever its type is written, with no argument passed.
+    for i in 0..<c.classes.len()
+        if class_owner(i) == owner then return false
+    for s in c.symbols
+        if s.type_owner != owner || s.module_name != ActorsModule then continue
+        for p in s.params
+            if *p is Class(k, _, args)
+                if c.classes[k].module_name != ActorsModule then continue
+                for a in args
+                    if *a is TypeVar(o, j, _)
+                        if o == owner && j == index then return true
+    false
 
 /** Whether `t`, given for a type parameter `owner` declares in `avin.actors`, is the message type of
  * an actor of the program that is not sendable: the actor's declaration says so. */
@@ -13031,7 +13050,7 @@ private hold_to_bounds_except(c: *Checker, unit: usize, at: Span, what: string, 
                         c.actor_messages_held.put(key, true)
                         hold_to_sendable(c, unit, at, s"so the actor `${site.name}` cannot receive it", args[i], k)
                     continue
-                hold_argument_to_sendable(c, unit, at, s"the bound of `${params[i].name}` in $what", owner, args[i], k)
+                hold_argument_to_sendable(c, unit, at, s"the bound of `${params[i].name}` in $what", owner, i, args[i], k)
                 continue
             if !conforms_to_bound(c, args[i], bound)
                 val arg = zonk(c, args[i])
@@ -19684,9 +19703,10 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
     ListLit(items) -> collection_literal(c, e, "sequence", items, buf(), expected)
     SetLit(items) -> collection_literal(c, e, "set", items, buf(), expected)
     MapLit(keys, values) ->
-        for key in keys
-            key.kind match
-                StringLit(name) -> warn_bare_key(c, key.span, name)
+        for i in 0..<keys.len()
+            keys[i].kind match
+                // `{name: name}` fills an entry from the value of the same name: the key is meant.
+                StringLit(name) -> if !(values[i].kind is Name(value) && value == name) then warn_bare_key(c, keys[i].span, name)
                 _ -> ()
         collection_literal(c, e, "map", keys, values, expected)
     Break(value) -> break_expr(c, e, value)
