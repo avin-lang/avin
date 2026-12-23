@@ -731,8 +731,8 @@ private fmt_splice(f: Fmt, k: usize) -> bool
     if f.toks[k].text != "*" then return false
     if k + 1 >= f.toks.len() then return true
     // A `*` that ends its line with the next line continuing the expression multiplies.
-    if f.toks[k + 1].line != f.toks[k].line && f.lines[f.toks[k + 1].line].statement > 0 then return false
-    if f.toks[k + 1].line != f.toks[k].line then return true
+    val below = f.lines[f.toks[k + 1].line]
+    if f.toks[k + 1].line != f.toks[k].line && below.head then return below.statement == 0
     val next = f.toks[k + 1].text
     next == ")" || next == "]" || next == ","
 
@@ -741,14 +741,38 @@ private fmt_binary(f: Fmt, k: usize) -> bool
     val t = f.toks[k]
     if t.text == "->" || t.text == "=>" || t.kind == AssignOp then return false
     if t.kind == Word && word_operator_token(t.text) is Some(_) then return k > 0 && fmt_operand_end(f.toks[k - 1])
-    if !fmt_operator_kind(t) then return false
+    val steps = fmt_steps(t.text)
+    if !steps && !fmt_operator_kind(t) then return false
     if k == 0 || !fmt_operand_end(f.toks[k - 1]) then return false
+    // `xs ++ ys`: `++` stands between two operands where one begins after it, and otherwise belongs to
+    // the operand beside it, `i++`. One that starts a statement stands before its operand or names a
+    // method.
+    if steps then return fmt_operand_follows(f, k) && !fmt_infix_name(f, k - 1) && (!fmt_starts_head(f, k) || f.lines[t.line].statement > 0)
     // `by -4` and `in -1..1`: a sign written against its operand after a word reads as a prefix,
     // and is kept one.
-    if (t.text == "-" || t.text == "+" || t.text == "~") && t.spaced && k + 1 < f.toks.len()
+    if (t.text == "-" || t.text == "+" || t.text == "~") && k + 1 < f.toks.len() && (t.spaced || t.line != f.toks[k - 1].line && fmt_infix_name(f, k - 1))
         val next = f.toks[k + 1]
         if next.line == t.line && !next.spaced then return false
     !fmt_splice(f, k)
+
+private fmt_steps(text: string) -> bool = text == "++" || text == "--"
+
+// Whether an operand begins right after the `++` or `--` at `k`, as the parser reads one: on its line,
+// or on a line that goes on with its statement.
+private fmt_operand_follows(f: Fmt, k: usize) -> bool
+    if k + 1 >= f.toks.len() then return false
+    val next = f.toks[k + 1]
+    if next.line != f.toks[k].line && f.lines[next.line].statement == 0 then return false
+    next.kind match
+        Word -> !is_keyword(next.text) || next.text == "self" || next.text == "true" || next.text == "false"
+        Number | RealNumber | Quoted | Interpolated | CharQuoted -> true
+        _ -> is_opener(next.text)
+
+// Whether token `k` is a method's name between two operands, `a max b`: a name after an operand that
+// is no such name itself.
+private fmt_infix_name(f: Fmt, k: usize) -> bool
+    if k == 0 || f.toks[k].kind != Word || is_keyword(f.toks[k].text) || fmt_starts_head(f, k) then return false
+    fmt_operand_end(f.toks[k - 1]) && !fmt_infix_name(f, k - 1)
 
 private fmt_prefix(f: Fmt, k: usize) -> bool
     val t = f.toks[k].text
@@ -765,10 +789,24 @@ private fmt_starts_head(f: Fmt, k: usize) -> bool
     l.head && l.first == k
 
 private fmt_space(f: Fmt, k: usize) -> bool
-    val space = fmt_wanted_space(f, k).unwrap_or(f.toks[k].spaced)
+    val space = fmt_wanted_space(f, k).unwrap_or(fmt_given_space(f, k))
     // `x?: T`: the `:` of a type is read apart from the `?` it is written against.
     if f.toks[k - 1].text == "?" && f.toks[k].text == ":" then return false
     space || fmt_would_join(f.toks[k - 1].text, f.toks[k].text)
+
+// The space the source has between tokens `k - 1` and `k`. A line break inside brackets says nothing of
+// one, so there it is the space the two are usually written with: none before a call's arguments or an
+// index, one after a keyword, a method's name between two operands or a postfix operator.
+private fmt_given_space(f: Fmt, k: usize) -> bool
+    val a = f.toks[k - 1]
+    val b = f.toks[k]
+    if a.line == b.line then return b.spaced
+    val word = a.kind == Word || a.kind == IsKeyword || a.kind == MatchKeyword
+    if b.text == "(" || b.text == "[" || fmt_steps(b.text) || fmt_prefix(f, k)
+        return word && (!fmt_operand_end(a) || a.text == "using" || fmt_infix_name(f, k - 1))
+    val postfix = a.kind == Postfix && k >= 2 && fmt_operand_end(f.toks[k - 2])
+    if b.text == "{" then return word || postfix || is_closer(a.text)
+    postfix && fmt_word_like(b)
 
 // The space the style asks for between tokens `k - 1` and `k`, or None where it keeps the source's.
 private fmt_wanted_space(f: Fmt, k: usize) -> Option[bool]
@@ -805,7 +843,10 @@ private fmt_wanted_space(f: Fmt, k: usize) -> Option[bool]
     if a.text == "++" || a.text == "--" || b.text == "++" || b.text == "--" then return None
     // `[]int`: the element type of a vector type is written against its brackets. A keyword after
     // an empty list pattern (`[] if ok -> …`) keeps its space.
-    if a.text == "]" && k >= 2 && f.toks[k - 2].text == "[" && b.kind == Word && !fmt_follows_empty_brackets(b.text) then return Some(false)
+    if a.text == "]" && k >= 2 && f.toks[k - 2].text == "[" && b.kind == Word && !fmt_follows_empty_brackets(b.text)
+        // `[] concat xs`: a method's name between the empty list and an operand.
+        val called = !is_keyword(b.text) && k + 1 < f.toks.len() && f.toks[k + 1].line == b.line && f.toks[k + 1].spaced && fmt_operand_follows(f, k)
+        return Some(called)
     if fmt_word_like(a) && fmt_word_like(b) then return Some(true)
     None
 
@@ -920,6 +961,8 @@ private fmt_level(t: FmtToken) -> usize = t.kind match
         Some(AndOp) -> 2
         Some(_) -> 10
         None -> 0
+    // Between two operands, `++` and `--` bind as `+` does.
+    Postfix -> if fmt_steps(t.text) then 9 else 0
     _ -> 0
 
 // Whether tokens `a` to `b` are one short, simple item of a packed literal: a number, a character,
