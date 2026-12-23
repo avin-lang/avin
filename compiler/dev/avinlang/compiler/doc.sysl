@@ -33,7 +33,7 @@ import sysl.text.{StrBuilder, from_utf8_lossy, str_builder}
 /** The file `avin doc` writes in every directory it writes, which it alone may write into again. */
 const DocMarker: string = ".avin-doc"
 
-doc_usage() -> string = "usage: avin doc [<program>] [-o <dir>] [--check] [--std-url <url>] [<features>]\n       avin doc --std [-o <dir>] [--check]"
+doc_usage() -> string = "usage: avin doc [<program>] [-o <dir>] [--check [--workspace]] [--std-url <url>] [<features>]\n       avin doc --std [-o <dir>] [--check]"
 
 /** One documented declaration, or one `impl` block. */
 struct DocEntry
@@ -131,13 +131,15 @@ struct DocSite
 /** `avin doc [<program>] [-o <dir>] [--check] [--std-url <url>] [<features>]` and `avin doc --std`:
  * the program's API documentation written to `-o` (`.avin/doc` beside the program by default), or with
  * `--check` only checked: a link in a doc comment that leads nowhere and an Avin block that does not
- * parse fail it. */
+ * parse fail it. `--check` goes over every member of a workspace, given its root or `--workspace`. */
 doc_command(here: string, args: []const string, tc: Option[Toolchain], say: string -> unit, note: string -> unit) -> int
     var target: Option[string] = None
     var output: Option[string] = None
     var std_url: Option[string] = None
     var std = false
     var check = false
+    var whole = false
+    var path_at = 0usize
     var flags = FeatureFlags(false, false, false, buf())
     var i = 2usize
     while i < args.len
@@ -156,12 +158,15 @@ doc_command(here: string, args: []const string, tc: Option[Toolchain], say: stri
             continue
         if a == "--std" && !std then std = true
         elif a == "--check" && !check then check = true
-        elif !a.starts_with("-") && target is None then target = Some(a)
+        elif a == WorkspaceFlag && !whole then whole = true
+        elif !a.starts_with("-") && target is None
+            target = Some(a)
+            path_at = i
         else
             note(doc_usage())
             return 2
         i += 1
-    if std && (target is Some(_) || flags.given || std_url is Some(_))
+    if std && (target is Some(_) || flags.given || std_url is Some(_)) || whole && (std || !check)
         note(doc_usage())
         return 2
     val toolchain = tc match
@@ -177,8 +182,17 @@ doc_command(here: string, args: []const string, tc: Option[Toolchain], say: stri
     var home = here
     if !std
         val path = target.unwrap_or(here)
-        if target is None && is_dir(path) && !holds_program(path)
-            note(s"avin: no Avin program here: $path holds no ${ManifestName} and no `.avin` or `.lavin` files")
+        if check
+            // A workspace's documentation is checked a member at a time.
+            workspace_asked(path, whole) match
+                Ok(Some(ws)) ->
+                    return run_members(ws, args, path_at, path, flags, host_target(), "", say, note, (member, _) -> doc_command(here, member.view(), tc, say, note))
+                Ok(None) -> ()
+                Err(message) ->
+                    note(message.trim_end())
+                    return 1
+        if holds_nothing(path)
+            note(no_program_at(path))
             return 1
         val program = load_program_with(path, default_fetching(), flags.choice(true)) match
             Ok(p) -> p

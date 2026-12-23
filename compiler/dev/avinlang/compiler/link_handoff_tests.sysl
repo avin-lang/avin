@@ -463,6 +463,39 @@ repl_runs_piped_input()
     assert_eq(quit_status, Exited(0))
     assert_eq(quit_said, "res0: int = 2\n")
 
+@test("the executable's test over a workspace hands each member's link on and goes on with the next, naming each once")
+executable_tests_a_workspace()
+    val b = bench()
+    defer _ = remove_dir_all(b.dir)
+    val ws = b.dir + "/ws"
+    for (name, holds) in [("a", "true"), ("b", "false"), ("c", "true")]
+        make_dir_all(s"$ws/$name/tests").unwrap()
+        write_text(s"$ws/$name/avin.hocon", s"package {\n  name = \"$name\"\n  version = \"0.1.0\"\n}\n").unwrap()
+        write_text(s"$ws/$name/tests/$name.avin", s"@test(\"in $name\")\ninside()\n  assert($holds)\n").unwrap()
+    write_text(ws + "/avin.hocon", "workspace = [\"a\", \"b\", \"c\"]\n").unwrap()
+    // The first run builds every member, and the second finds each built: they say the same.
+    for built in [true, false]
+        val run = avin(b, ["test", ws, "--no-times", "-O0"])
+        assert_eq(run.status, Exited(1), run.text + run.err.unwrap_or(""))
+        var at = 0usize
+        for (name, line) in [("a", "ok    in a"), ("b", "FAIL  in b"), ("c", "ok    in c")]
+            val parts = run.text.split(s"== $ws/$name ==\n")
+            assert_eq(parts.len, 2usize, run.text)
+            assert(parts[1].contains(line), run.text)
+            assert(parts[0].len > at || name == "a", run.text)
+            at = parts[0].len
+        assert(run.err.unwrap_or("").contains(s"workspace: 2 passed, 1 failed ($ws/b)"), run.err.unwrap_or(""))
+        // The log holds every member's build, each handed on once.
+        var handed = 0
+        for n in logged_phases(b)
+            if n == "handoff" then handed += 1
+        assert_eq(handed, if built then 3 else 0)
+        assert_eq(handoffs_left(b), 0)
+    // A filter only the last member has a test for.
+    val one = avin(b, ["test", ws, "in c", "--no-times", "-O2"])
+    assert_eq(one.status, Exited(0), one.text + one.err.unwrap_or(""))
+    assert(one.text.ends_with("workspace: 1 passed, 2 without a matching test\n"), one.text)
+
 @test("avin repl piped: a failed input is reported on standard error, the session goes on with the lines after it, and the status is 1")
 repl_piped_input_recovers_from_errors()
     val b = bench()
