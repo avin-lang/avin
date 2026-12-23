@@ -368,6 +368,11 @@ private struct Lowering
     made: Map[string, bool] = map()
     /** How a trap names each unit's file, by the unit's index. */
     trap_files: Buf[string] = buf()
+    /** The flags of the profile the program is built with, or `NotProfiled`; the trap site naming each
+     * function it counts, and each function's place among them by its site (`profile_row`). */
+    profile: int = NotProfiled
+    profile_rows: Buf[usize] = buf()
+    profile_index: Map[usize, usize] = map()
 
 /** One pack of a variant with hidden type parameters at one instance of its type: the instance, the
  * hidden types, the layout of its fields at them, and its descriptor's index in `layout_made`'s
@@ -498,9 +503,10 @@ lower_program(program: TProgram) -> MirProgram = lower_program_cached(program, m
  * whose own key has an entry there is read back rather than lowered, and every instance lowered that
  * an entry can hold gets one, in the program's `key_inputs`. With `debug`, every function the source
  * declares carries where its code comes from and its variables, and the program each function's
- * `FunctionDebug`. A trap names a file by its name alone, or as `files` does, by its unit's index,
+ * `FunctionDebug`. With `profile` other than `NotProfiled`, the program counts and times the calls of
+ * its own functions (`profile.sysl`). A trap names a file by its name alone, or as `files` does, by its unit's index,
  * where that is not empty. */
-lower_program_cached(program: TProgram, cached: Map[string, string], caching: bool, debug: bool = false, files: Buf[string] = buf()) -> MirProgram
+lower_program_cached(program: TProgram, cached: Map[string, string], caching: bool, debug: bool = false, files: Buf[string] = buf(), profile: int = NotProfiled) -> MirProgram
     var global_types: Buf[Option[MirType]] = buf()
     for g in 0..<program.globals.len()
         // A union with a scalar member keeps its tag and bits here, and its reference word apart.
@@ -531,6 +537,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
     for i in 0..<program.sources.len()
         val name = program.sources[i].name
         l.trap_files.push(if i < files.len() then files[i] else file_name(name).unwrap_or(name))
+    l.profile = profile
     // Record 0 is for the objects no value of the program's types is: the boxes of captured
     // variables. A closure's record is its function type's.
     l.records.push(TypeRecord("a captured variable", buf(), None, None, None, None, false, buf(), 0))
@@ -644,6 +651,11 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         if !relower_stale(&l, &functions) then break
     l.dispatches = dispatches_in_order(l.dispatches, functions.len())
     add_variant_ancestors(&l)
+    if profile != NotProfiled
+        var rows: Buf[Option[usize]] = buf()
+        for k in 0..<functions.len()
+            rows.push(profile_row(&l, k))
+        profile_functions(&functions, rows, &l.signatures)
     // A union with a scalar member crosses every call as its words.
     functions = union_words(functions, &l.descriptors)
     var devirt_facts: Buf[string] = buf()
@@ -667,7 +679,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         l.stored.push("")
         l.reused.push(false)
     val inputs = KeyInputs(keyed, l.local_ordinals, l.instance_facts, devirt_facts, scalar_facts, constant_globals, world, l.own_keys, bodies_fingerprinted(l.keyer))
-    var mir = MirProgram(functions,l.strings, l.descriptors, l.records, l.closures, l.constants, l.traps, l.global_types, entry, init, l.bound, l.handles, tests, program.testing, entry_arguments, entry_answer, strings, l.c_handles, l.trampolines, l.global_list, string_names(l.strings), inputs, buf(), l.stored, l.reused, if debug then functions_debug(&l) else buf())
+    var mir = MirProgram(functions,l.strings, l.descriptors, l.records, l.closures, l.constants, l.traps, l.global_types, entry, init, l.bound, l.handles, tests, program.testing, entry_arguments, entry_answer, strings, l.c_handles, l.trampolines, l.global_list, string_names(l.strings), inputs, buf(), l.stored, l.reused, if debug then functions_debug(&l) else buf(), profile, l.profile_rows)
     mir
 
 // Lowers again each instance whose code was compiled for fewer packs of a variant than the program
@@ -4586,6 +4598,32 @@ private functions_debug(l: *Lowering) -> Buf[FunctionDebug]
         out.push(FunctionDebug(name, file, at.line, at.col, true))
     out
 
+/** The row of the profile that counts instance `k`, or `None` where nothing does: the program is built
+ * without one, or the instance is the library's, or no source spells a call of it. Every instance of a
+ * generic function has the one row. A row is a trap site, whose reason is the name shown: a local
+ * function's after the name of the function it is in, and a lambda's as that function's lambda. */
+private profile_row(l: *Lowering, k: usize) -> Option[usize]
+    if l.profile == NotProfiled || k >= l.instances.len() then return None
+    val inst = l.instances[k]
+    if inst.entry || library_instance(l, k) then return None
+    val symbol = l.program.symbols[l.program.functions[inst.function].symbol]
+    val at = symbol.decl.name_span
+    if symbol.delayed || symbol.default_param is Some(_) || at.start == at.end then return None
+    val name = symbol.root match
+        Some(root) ->
+            val outer = l.program.symbols[root].name
+            if symbol.lambda then "lambda in " + outer else outer + "." + symbol.name
+        None -> symbol.name
+    val unit = l.unit
+    l.unit = symbol.unit
+    val site = trap_site_made(l, name, at)
+    l.unit = unit
+    if l.profile_index.get(site) is Some(row) then return Some(row)
+    val row = l.profile_rows.len()
+    l.profile_rows.push(site)
+    l.profile_index.put(site, row)
+    Some(row)
+
 /** How the symbol of a function of the program's own module begins. */
 private const ProgramModulePrefix: string = "<program>."
 
@@ -4646,6 +4684,7 @@ private tail_call(l: *Lowering, function: usize, args: Buf[&TExpr]) -> Option[Op
         elif i < l.param_slots.len() then store(l, l.param_slots[i], operands[i])
     // The next pass's preconditions are owed by this call.
     store(l, l.contract_caller, Some(TrapSiteAddress(trap_site(l, "", l.here))))
+    if profile_row(l, l.function_index) is Some(row) then l.insts.push(profile_again(&l.signatures, row))
     leave(l, Jump(l.tail_head.unwrap()))
     None
 

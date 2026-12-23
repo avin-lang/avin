@@ -79,18 +79,21 @@ private path_key(full: string, target: string) -> string
  * `testing` the executable that runs its tests, at `optimization` (`-O0` or `-O2`). It is taken from
  * the cache when one there was built from the same inputs, and otherwise built and kept there. An
  * error is the program's diagnostics, rendered, or a message saying why it could not be built. A
- * build that compiles tells `warn` the warnings of the program's own files, before it links. */
-cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], resources: Buf[PackageResources] = buf(), warn: string -> unit = _ -> ()) -> Result[Built, string]
+ * build that compiles tells `warn` the warnings of the program's own files, before it links. With
+ * `profile` other than `NotProfiled` it is the program with that profile built in, kept beside the one
+ * without. */
+cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], resources: Buf[PackageResources] = buf(), warn: string -> unit = _ -> (), profile: int = NotProfiled) -> Result[Built, string]
     val cache = build_cache_for(tc.builds, program, tc.target)
     // Touched before anything in it is read, so a sweep of the cache sees it in use (`cache.sysl`).
     _ = touch_entry(cache)
-    val kind = if testing then "-tests" else ""
+    val kind = if testing then "-tests" elif profile != NotProfiled then s"-profile$profile" else ""
     // A program named `.` is named by the directory it is.
     val name = stem(canonicalize(program).unwrap_or(program)).unwrap_or("program")
     val binary = cache + "/" + name + kind + optimization
     val record = binary + ".key"
     // A program's resources are part of what it is built from: each one's file, size and time.
-    val built_from = build_key(tc, files, testing, optimization, sysl, c)
+    val plain = build_key(tc, files, testing, optimization, sysl, c)
+    val built_from = if profile == NotProfiled then plain else content_key(plain + s"\nprofile $profile")
     val key = if resources.len() == 0 then built_from else content_key(built_from + "\n" + resource_stamps(resources, testing))
     if exists(binary)
         // Named before its stamp is read, so what is run is what the record was compared with.
@@ -105,7 +108,7 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     // It read the sources before this one did, so what it compiled is taken only for the same key.
     val compiled = handed_compilation(key) match
         Some(handed) -> handed
-        None -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program)
+        None -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile)
     if compiled.diagnostics != "" then return Err(compiled.diagnostics)
     if compiled.warnings != "" then warn(compiled.warnings)
     make_dir_all(cache).map_err(e -> s"avin: $cache: ${e.to_string()}")?
@@ -113,7 +116,7 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     // Linked under a name of this build's own, so its stamp is this executable's and no other's.
     val linked = pending_name(binary)
     defer _ = remove_file(linked)
-    link_compiled(tc, compiled, () -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program), linked, optimization).map_err(message -> "avin: " + message)?
+    link_compiled(tc, compiled, () -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile), linked, optimization).map_err(message -> "avin: " + message)?
     val stamp = executable_stamp(linked)
     var made = run_as_own(linked, binary)
     made.tests = compiled.tests
