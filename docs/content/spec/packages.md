@@ -281,6 +281,27 @@ bindings](/spec/c-bindings/#how-a-program-links-its-c-libraries)).
 `geometry/` and `geometry/solid/` gives its users the modules `geometry` and `geometry.solid`, imported
 exactly as the package's own documentation shows them. Nothing in an import names a package.
 
+**A package imports only from the packages its own manifest names.** A dependency's own dependencies
+are in the build too, but an import of one of their modules is refused, since it would stop compiling
+the day the dependency no longer needed them. The error names the package and the entry to add, with
+the version in use:
+
+```text
+error: `table` is a module of the package `table`, which `app` does not depend on: it is in the
+       build only because `shapes` depends on it; run `avin add github.com/owner/table@0.4.0`, or
+       add `table { git = "github.com/owner/table", version = "0.4.0" }` to the `dependencies` of
+       its avin.hocon
+```
+
+- An `export` of such a module's declaration is refused as an import is.
+- **What a dependency exports is the dependency's.** Where `shapes` writes `export table.Table`, its
+  users import `shapes.Table` and need no entry for `table`. A value whose type is `table`'s is used
+  without one too, since only an import names a package's module.
+- Each package is held to its own manifest: a workspace's members each to theirs, a path
+  dependency's files to that dependency's, and a program of one file to its header.
+- A fetched package's files are not held to this in its users' builds, for a user cannot change them;
+  they are in the package's own.
+
 **Its root directory's files and its `tests` directory stay its own.** Its root module and its `main`
 are what it runs as a program, and its tests are what `avin test` runs in it; neither is compiled into
 a package that uses it, so a program can be depended on for its modules. `avin test` runs the tests
@@ -323,7 +344,10 @@ dependency cannot silently upgrade an unrelated one, and upgrading is an edit to
 
 A fetched package is cloned at its tag into the machine's cache,
 `<cache>/avin/pkg/<coordinate>/@v<version>/`, shared by every project on the machine, with its history
-removed. A build fetches what the cache has not got; the language server never fetches.
+removed. A build fetches what the cache has not got; the language server never fetches. `<cache>` is
+the user's cache directory: `~/Library/Caches` on macOS, `$XDG_CACHE_HOME` or `~/.cache` elsewhere.
+`AVIN_CACHE` does not move the fetched packages: it names the directory of builds alone, so a build
+given a cache of its own fetches nothing again.
 
 `avin.sum` sits beside the manifest and **should be committed**. It has a line for every fetched
 package and version the project has read:
@@ -345,6 +369,16 @@ fetched, so a package another project fetched first is checked too.
 cannot describe: a tag moved, a repository rewritten, a mirror serving something else. The first
 time a package is seen it is trusted and recorded; reviewing the line that appears is a person's
 part. A path or workspace dependency gets no line, since a directory beside you is expected to change.
+
+**A fetched package whose files were changed since is refused too**, in the cache and in `vendor/`,
+by every command that reads the package, naming the package, its directory and what to do: remove
+the cache's copy and build again, or run `avin vendor`. To build with changes of your own, depend on a
+copy of the package by `path`. Every build compares the sizes and times of the package's files with
+those they had when they last hashed as recorded, and hashes them again only where these differ, so
+a file merely written again or copied is no change. That record is `@v<version>.files` beside a cache
+entry, and for a vendored package a file under the project's `.avin/vendor/`, never in `vendor/`
+itself. A `.DS_Store`, which a file browser leaves behind, changes nothing, and neither does a
+symbolic link, which is no part of the hash.
 
 **A build only adds lines.** `avin tidy` rewrites the file to exactly the packages the project's
 resolution reads, keeping each line that stays where it was and saying what it removed, and

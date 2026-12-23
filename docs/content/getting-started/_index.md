@@ -26,7 +26,9 @@ itself, through any symbolic link to it. It never writes there: the runtime arch
 shims it builds are kept in `~/Library/Caches/avin/<version>` (`$XDG_CACHE_HOME/avin` or
 `~/.cache/avin` elsewhere; `AVIN_CACHE` names another directory), and so are a program's executables
 and what its builds keep for the next, in a directory of the program's own under `build/` there.
-Nothing is written beside the program.
+Nothing is written beside the program. The packages a program depends on are fetched into `avin/pkg` in
+the user's cache directory whatever `AVIN_CACHE` says: it names the directory of builds only
+([fetched packages](/spec/packages/#fetched-packages-and-avinsum)).
 
 What an installed `avin` runs:
 
