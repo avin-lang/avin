@@ -1,14 +1,17 @@
-// Writes `library/avin/regex/unicode_tables.avin`, the Unicode data `avin.regex` matches scripts,
-// blocks and binary properties with, and `library/avin/unicode/grapheme_table.avin`, the one
-// `avin.unicode` finds grapheme clusters with, from the files of the Unicode Character Database:
+// Writes `library/avin/regex/unicode_tables.avin`, the Unicode data `avin.regex` matches blocks and
+// binary properties with, `library/avin/unicode/grapheme_table.avin`, the one `avin.unicode` finds
+// grapheme clusters with, and `library/avin/unicode/property_tables.avin`, the character properties
+// `avin.unicode` answers, from the files of the Unicode Character Database:
 //
 //     avin run scripts/unicode_tables.avin -- <ucd directory> library/avin
 //
-// The directory holds, side by side, `Scripts.txt`, `Blocks.txt`, `PropList.txt`,
-// `DerivedCoreProperties.txt`, `PropertyValueAliases.txt`, `emoji-data.txt` (from the database's
-// `emoji/` directory) and `GraphemeBreakProperty.txt` (from `auxiliary/`), all of the version the
-// general categories come from: the one `sysl.unicode` answers with, 17.0.0, at
-// `https://www.unicode.org/Public/17.0.0/ucd/`.
+// The directory holds, side by side, `Scripts.txt`, `ScriptExtensions.txt`, `Blocks.txt`,
+// `PropList.txt`, `DerivedCoreProperties.txt`, `PropertyValueAliases.txt`, `BidiMirroring.txt`,
+// `BidiBrackets.txt`, `emoji-data.txt` (from the database's `emoji/` directory),
+// `GraphemeBreakProperty.txt` (from `auxiliary/`), and `DerivedBidiClass.txt`,
+// `DerivedCombiningClass.txt`, `DerivedJoiningType.txt` and `DerivedLineBreak.txt` (from
+// `extracted/`), all of the version the general categories come from: the one `sysl.unicode` answers
+// with, 17.0.0, at `https://www.unicode.org/Public/17.0.0/ucd/`.
 //
 // A table is a run of code points per value: each value of a property is given to every code point
 // from 0 to 0x10FFFF, neighbours with the same value are merged into a run, and the runs' lengths
@@ -129,32 +132,6 @@ aliases(dir: string, key: string) -> Vector[Vector[string]]
     if fields(0) == key then found.addOne(fields.drop(1))
   found.toVector
 
-// The scripts `Scripts.txt` names, in the order of their long names, with `Unknown` for every code
-// point it does not list; each script's names, upper-cased, joined by `|`.
-scripts(dir: string, out: StringWriter)
-  val names = aliases(dir, "sc")
-  val listed = Buffer[string]()
-  for e in entries(dir, "Scripts.txt")
-    if not listed.contains(e.fields(0)) then listed.addOne(e.fields(0))
-  listed.addOne("Unknown")
-  listed.sortInPlace()
-  val values = Array.fill(Limit, listed.indexOf("Unknown"))
-  for e in entries(dir, "Scripts.txt")
-    val index = listed.indexOf(e.fields(0))
-    for c in e.first..e.last do values(c) = index
-  val joined = Buffer[string]()
-  for script in listed
-    var forms: Vector[string] = [script]
-    for alias in names
-      if alias.contains(script) then forms = alias
-    joined.addOne(forms.map(f -> f.toUpper).mkString("|"))
-  out.write(
-    "// Each script's names, upper-cased, `|` between the names and `;` between the scripts.\n"
-  )
-  out.write("private val ScriptNames: string = " + literal(joined.mkString(";")) + "\n\n")
-  out.write("// The script of every code point, as runs of an index into `ScriptNames`.\n")
-  out.write("private val ScriptRuns: string = " + literal(encodeMap(values)) + "\n\n")
-
 // The blocks of `Blocks.txt` in order: each by its name, that name without its spaces, and every name
 // `PropertyValueAliases.txt` gives it, upper-cased; a code point outside every block has 0, the
 // first block 1.
@@ -221,6 +198,172 @@ graphemes(dir: string, out: StringWriter)
   out.write("// 64 or 96 added.\n")
   out.write("private val GraphemeRuns: string = " + literal(encodeMap(values)) + "\n")
 
+// The character properties of `avin.unicode`. A property of named values is an enumeration whose
+// variants are the values' long names without their underscores, the names of each variant, and the
+// runs of the code points' values, each a variant's position.
+
+// The values a file gives code points it does not list, from its `# @missing: first..last; value`
+// lines, a later line over an earlier one.
+missing(dir: string, name: string) -> Vector[Entry]
+  val mark = "# @missing: "
+  val found = Buffer[Entry]()
+  for line in readFile(dir, name).lines
+    if line.startsWith(mark)
+      val fields = line.slice(mark.byteLength, line.byteLength).split(";").map(f -> f.trim)
+      val dots = fields(0).indexOf("..")
+      found.addOne(
+        Entry(
+          hexValue(fields(0).slice(0, dots)),
+          hexValue(fields(0).slice(dots + 2, fields(0).byteLength)),
+          fields.drop(1),
+        )
+      )
+  found.toVector
+
+// The position of the value with the name `name` among `names`.
+position(names: Vector[Vector[string]], name: string) -> int
+  for k in 0..<names.length
+    if names(k).contains(name) then return k
+  eprintln("no value " + name)
+  process.exit(1)
+
+// The position in `names` of the value a file gives each code point, listed or missing.
+positions(dir: string, name: string, names: Vector[Vector[string]]) -> Array[int]
+  val values = Array.fill(Limit, -1)
+  for e in missing(dir, name) ++ entries(dir, name)
+    val value = position(names, e.fields(0))
+    for c in e.first..e.last do values(c) = value
+  if values.contains(-1)
+    eprintln("a code point with no value in " + name)
+    process.exit(1)
+  values
+
+// The enumeration `name` of the values `names`, and `names` as the text `<name>Names`.
+enumeration(out: StringWriter, name: string, comment: string, names: Vector[Vector[string]])
+  out.write(comment)
+  out.write("data " + name + " derives Enumerable\n")
+  for forms in names do out.write("  " + forms(1).replace("_", "") + "\n")
+  out.write("\nprivate val " + name + "Names: string = ")
+  out.write(literal(names.map(forms -> forms.mkString("|")).mkString(";")) + "\n\n")
+
+runs(out: StringWriter, name: string, file: string, values: Array[int])
+  out.write("// From `" + file + "`.\n")
+  out.write("private val " + name + ": string = " + literal(encodeMap(values)) + "\n\n")
+
+// A signed number as one that is not negative: 0, -1, 1, -2 … as 0, 1, 2, 3 ….
+zigzag(n: int) -> int = if n >= 0 then 2 * n else -2 * n - 1
+
+// The code points `file` pairs with another, in ascending order: each one's distance from the one
+// before it, the first's from 0, and the zigzag of its partner's distance from it, which for a
+// bracket is doubled, with 1 added for a closing one.
+pairs(dir: string, out: StringWriter, name: string, file: string, brackets: bool)
+  val text = StringWriter()
+  var before = 0
+  for e in entries(dir, file).sortBy(e -> e.first)
+    val offset = zigzag(hexValue(e.fields(0)) - e.first)
+    encodeNumber(text, e.first - before)
+    encodeNumber(
+      text,
+      if brackets then 2 * offset + (if e.fields(1) == "c" then 1 else 0) else offset,
+    )
+    before = e.first
+  out.write("// From `" + file + "`.\n")
+  out.write("private val " + name + ": string = " + literal(text.text) + "\n\n")
+
+// The sets of scripts `ScriptExtensions.txt` gives, each as its scripts' positions, `|` between the
+// scripts and `;` between the sets, and the runs of 1 + the index of a code point's set, 0 where the
+// file has none and the set is the code point's own script.
+extensions(dir: string, out: StringWriter, names: Vector[Vector[string]])
+  val sets = Buffer[string]()
+  val values = Array.fill(Limit, 0)
+  for e in entries(dir, "ScriptExtensions.txt")
+    val set = e.fields(0).split(" ").map(s -> position(names, s)).sorted.mkString("|")
+    if not sets.contains(set) then sets.addOne(set)
+    for c in e.first..e.last do values(c) = sets.indexOf(set) + 1
+  out.write("private val ScriptSets: string = " + literal(sets.mkString(";")) + "\n\n")
+  runs(out, "ScriptSetRuns", "ScriptExtensions.txt", values)
+
+// The scripts `Scripts.txt` gives and `Unknown`, by their names, in the order of the long ones.
+scriptNames(dir: string) -> Vector[Vector[string]]
+  val listed = Buffer[string]()
+  for e in missing(dir, "Scripts.txt") ++ entries(dir, "Scripts.txt")
+    if not listed.contains(e.fields(0)) then listed.addOne(e.fields(0))
+  aliases(dir, "sc").filter(forms -> listed.contains(forms(1))).sortBy(forms -> forms(1))
+
+properties(dir: string, out: StringWriter)
+  // The categories in `sysl.unicode`'s order.
+  val categories = aliases(dir, "gc")
+  val order = "Cn Lu Ll Lt Lm Lo Mn Mc Me Nd Nl No Pc Pd Ps Pe Pi Pf Po Sm Sc Sk So Zs Zl Zp Cc Cf Cs Co"
+  enumeration(
+    out,
+    "GeneralCategory",
+    "// What kind of character a code point is, its `General_Category`: a letter, mark, number,\n// punctuation, symbol, separator or other, of one of the sorts below.\n",
+    order.split(" ").map(code -> categories(position(categories, code))),
+  )
+  val scripts = scriptNames(dir)
+  enumeration(
+    out,
+    "Script",
+    "// The writing system a code point belongs to, its `Script`: `Common` for one that many share,\n// `Inherited` for a mark that takes its base's, and `Unknown` for an unassigned, surrogate or private\n// use code point.\n",
+    scripts,
+  )
+  runs(out, "ScriptRuns", "Scripts.txt", positions(dir, "Scripts.txt", scripts))
+  extensions(dir, out, scripts)
+  val bidi = aliases(dir, "bc")
+  enumeration(
+    out,
+    "BidiClass",
+    "// The part a code point plays in the bidirectional algorithm of UAX #9, its `Bidi_Class`.\n",
+    bidi,
+  )
+  runs(out, "BidiClassRuns", "DerivedBidiClass.txt", positions(dir, "DerivedBidiClass.txt", bidi))
+  pairs(dir, out, "MirroredPairs", "BidiMirroring.txt", false)
+  pairs(dir, out, "BracketPairs", "BidiBrackets.txt", true)
+  val classes = Array.fill(Limit, 0)
+  for e in entries(dir, "DerivedCombiningClass.txt")
+    val value = e.fields(0).toInt
+    for c in e.first..e.last do classes(c) = value
+  runs(out, "CombiningClassRuns", "DerivedCombiningClass.txt", classes)
+  val breaks = aliases(dir, "lb")
+  enumeration(
+    out,
+    "LineBreakClass",
+    "// The part a code point plays in the line breaking algorithm of UAX #14, its `Line_Break`.\n",
+    breaks,
+  )
+  runs(
+    out,
+    "LineBreakClassRuns",
+    "DerivedLineBreak.txt",
+    positions(dir, "DerivedLineBreak.txt", breaks),
+  )
+  val joining = aliases(dir, "jt")
+  enumeration(
+    out,
+    "JoiningType",
+    "// How a code point joins its neighbours in a cursive script such as Arabic, its `Joining_Type`.\n",
+    joining,
+  )
+  runs(
+    out,
+    "JoiningTypeRuns",
+    "DerivedJoiningType.txt",
+    positions(dir, "DerivedJoiningType.txt", joining),
+  )
+
+// The notice the Unicode License asks each copy of the data to carry.
+val Notice: Vector[string] = [
+  "© Unicode, Inc., under the Unicode License v3 (https://www.unicode.org/license.txt): Permission",
+  "is hereby granted, free of charge, to any person obtaining a copy of data files and any associated",
+  "documentation (the \"Data Files\") or software and any associated documentation (the \"Software\") to",
+  "deal in the Data Files or Software without restriction, including without limitation the rights to",
+  "use, copy, modify, merge, publish, distribute, and/or sell copies of the Data Files or Software,",
+  "and to permit persons to whom the Data Files or Software are furnished to do so, provided that",
+  "either (a) this copyright and permission notice appear with all copies of the Data Files or",
+  "Software, or (b) this copyright and permission notice appear in associated Documentation. THE DATA",
+  "FILES AND SOFTWARE ARE PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND.",
+]
+
 writeFile(name: string, text: string)
   fs.writeText(name, text) match
     Ok(_) -> ()
@@ -242,15 +385,23 @@ main(args: Vector[string]) -> int
     "// `scripts/unicode_tables.avin`, which says how it is encoded. Do not edit: run the script again.\n\n"
   )
   graphemes(dir, table)
+  val characters = StringWriter()
+  characters.write("module avin.unicode\n\n")
+  characters.write(
+    "// The character properties of the Unicode Character Database 17.0.0, written by\n"
+  )
+  characters.write(
+    "// `scripts/unicode_tables.avin`, which says how they are encoded. Do not edit: run the script again.\n//\n"
+  )
+  for line in Notice do characters.write("// " + line + "\n")
+  characters.write("\n")
+  properties(dir, characters)
   val out = StringWriter()
   out.write("module avin.regex\n\n")
-  out.write(
-    "// The Unicode Character Database 17.0.0's scripts, blocks and binary properties, written by\n"
-  )
+  out.write("// The Unicode Character Database 17.0.0's blocks and binary properties, written by\n")
   out.write(
     "// `scripts/unicode_tables.avin`, which says how they are encoded. Do not edit: run the script again.\n\n"
   )
-  scripts(dir, out)
   blocks(dir, out)
   set(
     out,
@@ -309,4 +460,5 @@ main(args: Vector[string]) -> int
   )
   writeFile(args(1) + "/regex/unicode_tables.avin", out.text.stripTrailing + "\n")
   writeFile(args(1) + "/unicode/grapheme_table.avin", table.text)
+  writeFile(args(1) + "/unicode/property_tables.avin", characters.text.stripTrailing + "\n")
   0
