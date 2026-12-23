@@ -749,7 +749,7 @@ val same: [T] -> (T) -> T = [T] -> (x: T) -> x
 
 both(f: [T] -> (T) -> T) -> (int, string) = (f(1), f("one"))
 
-larger = [T: Ord] -> (x: T, y: T) -> if x < y then y else x
+val larger = [T: Ord] -> (x: T, y: T) -> if x < y then y else x
 ```
 
 `both` calls `f` at two types that whoever made `f` did not know. A parameter of type `(T) -> T`
