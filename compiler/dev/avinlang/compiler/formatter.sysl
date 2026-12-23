@@ -911,9 +911,14 @@ private fmt_one_item_tuple(f: Fmt, o: usize, c: usize) -> bool
 // Whether a comma stands between tokens `a` and `b` outside every bracket opened there.
 private fmt_has_comma(f: Fmt, a: usize, b: usize) -> bool
     var k = a
+    // The commas between a `for`'s generators, up to its `yield` or `do`, separate no items.
+    var generators = false
     while k < b
-        if f.toks[k].text == "," then return true
-        if is_opener(f.toks[k].text) then k = f.partner[k]
+        val t = f.toks[k].text
+        if t == "for" then generators = true
+        elif t == "yield" || t == "do" then generators = false
+        if t == "," && !generators then return true
+        if is_opener(t) then k = f.partner[k]
         k += 1
     false
 
@@ -1080,7 +1085,10 @@ private fmt_render_list(f: Fmt, a: usize, o: usize, b: usize, indent: usize, nes
     var comma_last = false
     while e < c
         var to = e
-        while to < c && f.toks[to].text != ","
+        var generators = false
+        while to < c && (generators || f.toks[to].text != ",")
+            if f.toks[to].text == "for" then generators = true
+            elif f.toks[to].text == "yield" || f.toks[to].text == "do" then generators = false
             if is_opener(f.toks[to].text) then to = f.partner[to]
             to += 1
         if to > e
@@ -1184,9 +1192,7 @@ private fmt_first_break(f: Fmt, o: usize) -> usize
 private fmt_holds_one(f: Fmt, o: usize) -> bool
     val c = f.partner[o]
     if f.toks[o].text != "(" || c <= o + 1 then return false
-    // The commas of a `for … yield` are between its generators.
-    if f.toks[o + 1].text == "for" then return true
-    if fmt_definition_list(f, o, c) then return false
+    if f.toks[o + 1].text != "for" && fmt_definition_list(f, o, c) then return false
     !fmt_has_comma(f, o + 1, c) || f.idle_comma[c - 1] && !fmt_has_comma(f, o + 1, c - 1)
 
 // The parts of the sole argument in the parentheses opened at `o`: `value` is where it starts, after
@@ -1289,7 +1295,11 @@ private fmt_render_argument(f: Fmt, a: usize, o: usize, b: usize, indent: usize,
 private fmt_render_operands(f: Fmt, a: usize, from: usize, b: usize, indent: usize, under: usize, out: *Buf[string], lead: usize)
     val cuts = fmt_operator_cuts(f, from, b)
     if cuts.len() == 0 || indent + lead + fmt_width(fmt_flat(f, a, b)) <= f.width
-        fmt_render_from(f, a, b, indent, under, false, out, lead)
+        // A list that closes before the operand is no part of it: its lines are measured from the
+        // first line, as they are where no operator follows.
+        var after = under
+        if fmt_pick(f, a, b, a, indent + lead) is Some(o) && f.partner[o] < from then after = indent
+        fmt_render_from(f, a, b, indent, after, false, out, lead)
         return
     val step = under + FormatCallIndent
     fmt_render_operands(f, a, from, cuts[0], indent, step, out, lead)
@@ -1395,10 +1405,18 @@ private fmt_break_operators(f: Fmt, a: usize, b: usize, indent: usize, nested: b
     if !nested && value_from == 0 then return false
     val cuts = fmt_operator_cuts(f, if nested then a else value_from, b, nested)
     if cuts.len() == 0 then return false
+    if value_from == a && !nested && fmt_reads_as_signature(f, a, cuts[0]) then return false
     fmt_render(f, a, cuts[0], indent, nested, 0, out)
     for i in 0..<cuts.len()
         fmt_render(f, cuts[i], if i + 1 < cuts.len() then cuts[i + 1] else b, indent + FormatCallIndent, nested, 0, out)
     true
+
+// Whether tokens `a` to `b`, a statement's first line, would declare a function with the lines under
+// them as its body: `size()` or `size[T]()`, a name and an empty parameter list.
+private fmt_reads_as_signature(f: Fmt, a: usize, b: usize) -> bool
+    if f.toks[a].kind != Word || a + 3 > b then return false
+    val o = if f.toks[a + 1].text == "[" then f.partner[a + 1] + 1 else a + 1
+    o + 2 == b && f.toks[o].text == "(" && f.toks[o + 1].text == ")"
 
 // The loosest operators of tokens `from` to `b` outside every bracket there, the places the tokens
 // break before; none where they hold no operator. What follows a bracket that closes one opened before
@@ -1630,14 +1648,21 @@ private fmt_block_form_line(f: Fmt, l: usize) -> bool
     // An `else` or `elif` line after it may go on with a form nested in its last branch
     // (`else if a then b` and an `else` line under it): block form would give that line to another
     // form, so such a line keeps its own.
-    if ln.end < f.toks.len() && (f.toks[ln.end].text == "else" || f.toks[ln.end].text == "elif")
-        var depth = 0usize
-        for k in ln.first + 1..<ln.end
-            val t = f.toks[k].text
-            if is_opener(t) then depth += 1
-            elif is_closer(t) && depth > 0 then depth -= 1
-            elif depth == 0 && (t == "if" || t == "while" || t == "for") then return false
-    true
+    !fmt_else_below(f, l)
+
+// Whether the line after the head line `l` starts with an `else` or `elif` that may go with a form
+// inside `l`, past its first token: `val x = if a then b` and an `else` line under it. Such a line
+// ends where it does, its value not moved to a line of its own.
+private fmt_else_below(f: Fmt, l: usize) -> bool
+    val ln = f.lines[l]
+    if ln.end >= f.toks.len() || (f.toks[ln.end].text != "else" && f.toks[ln.end].text != "elif") then return false
+    var depth = 0usize
+    for k in ln.first + 1..<ln.end
+        val t = f.toks[k].text
+        if is_opener(t) then depth += 1
+        elif is_closer(t) && depth > 0 then depth -= 1
+        elif depth == 0 && (t == "if" || t == "while" || t == "for") then return true
+    false
 
 // The index of the first token of the body of the head line `l` when it is a statement whose body may
 // go on the lines under it: a function or member defined with `=`, a `val`, `var` or `given` binding,
@@ -1646,7 +1671,7 @@ private fmt_block_form_line(f: Fmt, l: usize) -> bool
 // patterns carry no types.
 private fmt_body_start(f: Fmt, l: usize, clause: bool) -> usize
     val ln = f.lines[l]
-    if ln.continues || ln.brackets > 0 || ln.next_level > ln.level then return 0
+    if ln.continues || ln.brackets > 0 || ln.next_level > ln.level || fmt_else_below(f, l) then return 0
     var k = ln.first
     while k < ln.end && (f.toks[k].text == "private" || f.toks[k].text == "static" || f.toks[k].text == "override" || f.toks[k].text == "def" || f.toks[k].text == "lazy")
         k += 1
@@ -1746,6 +1771,27 @@ private fmt_render_arm(f: Fmt, l: usize, out: *Buf[string]) -> bool
         out.push(if i == 0 then fmt_spaces(ln.indent) + head + " " + laid[0][ln.indent..] else laid[i])
     true
 
+/** The head line `l`, a clause of a lambda (`(Some(x)) -> x`) too wide for its line: its patterns and
+ * guard whole, since a clause is known by its parenthesized group on one line, and its body broken
+ * where it starts. False, writing nothing, for any other line. */
+private fmt_render_clause(f: Fmt, l: usize, out: *Buf[string]) -> bool
+    val ln = f.lines[l]
+    if ln.continues || ln.level == 0 || f.toks[ln.first].text != "(" then return false
+    if ln.indent + fmt_width(fmt_flat(f, ln.first, ln.end)) <= f.width then return false
+    var s = f.partner[ln.first] + 1
+    if s >= ln.end || (f.toks[s].text != "->" && f.toks[s].text != "|") then return false
+    while s < ln.end && f.toks[s].text != "->"
+        s = if is_opener(f.toks[s].text) then f.partner[s] + 1 else s + 1
+    if s + 1 >= ln.end
+        out.push(fmt_spaces(ln.indent) + fmt_flat(f, ln.first, ln.end))
+        return true
+    val head = fmt_flat(f, ln.first, s + 1)
+    var laid: Buf[string] = buf()
+    fmt_render(f, s + 1, ln.end, ln.indent, false, 0, &laid, fmt_width(head) + 1)
+    for i in 0..<laid.len()
+        out.push(if i == 0 then fmt_spaces(ln.indent) + head + " " + laid[0][ln.indent..] else laid[i])
+    true
+
 /** Whether the line after the head line `l`'s tokens goes on with its statement outside brackets. */
 private fmt_goes_on(f: Fmt, l: usize) -> bool
     val end = f.lines[l].end
@@ -1755,7 +1801,7 @@ private fmt_goes_on(f: Fmt, l: usize) -> bool
 // continuation lines: no block follows it, and no line goes on with it already.
 private fmt_value_start(f: Fmt, l: usize) -> usize
     val ln = f.lines[l]
-    if ln.next_level > ln.level || fmt_goes_on(f, l) then return 0
+    if ln.next_level > ln.level || fmt_goes_on(f, l) || fmt_else_below(f, l) then return 0
     fmt_value_in(f, ln.first, ln.end)
 
 // Where the value of the `val`, `var` or `return` statement `a` to `b` starts, or 0.
@@ -1994,9 +2040,9 @@ private fmt_render_head(f: Fmt, l: usize, clause: bool, out: *Buf[string])
         fmt_render(f, ln.first, ln.end, ln.indent, false, 0, out)
     elif fmt_block_form_line(f, l)
         fmt_render_statement(f, ln.first, ln.end, ln.indent, out)
-    elif !fmt_render_body_below(f, l, clause, out) && !fmt_render_arm(f, l, out)
+    elif !fmt_render_body_below(f, l, clause, out) && !fmt_render_arm(f, l, out) && !fmt_render_clause(f, l, out)
         // Deeper lines that start with an operator, `+` say, go on with the value and are no block.
-        if ln.next_level > ln.level && !fmt_operator_kind(f.toks[ln.end])
+        if ln.next_level > ln.level && !fmt_operator_kind(f.toks[ln.end]) && !fmt_binary(f, ln.end)
             fmt_render_header(f, ln.first, ln.end, ln.indent, out)
         elif ln.next_level > ln.level
             fmt_render(f, ln.first, ln.end, ln.indent, false, 0, out)
