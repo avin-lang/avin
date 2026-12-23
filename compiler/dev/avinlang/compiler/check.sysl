@@ -12219,7 +12219,13 @@ private uncalled_functions(c: *Checker, g: *ReachGraph, r: *ProgramReach, entere
         val own = id < g.raw.len() && !c.units[s.unit].foreign && !entered[id]
         waiting.push(own && (s.root is Some(_) || s.type_params.len() > 0) && g.raw[id] is Some(_))
     for n in 0..<r.seen.len()
-        if r.seen[n] then waiting[g.nodes[n].function] = false
+        if !r.seen[n] then continue
+        val f = g.nodes[n].function
+        waiting[f] = false
+        // An open class's body run for a subclass is followed there: that nothing makes an object of the
+        // class itself leaves none of its code unfollowed.
+        if c.symbols[f].owner_class is Some(k)
+            if c.classes[k].initializer == f then waiting[c.classes[k].constructor] = false
     // A local function belongs to the function it is written in, which makes or calls it.
     var called: Buf[bool] = buf()
     var groups: Buf[usize] = buf()
@@ -12853,7 +12859,7 @@ private add_node(out: *Buf[usize], n: usize)
 private site_env(c: *Checker, site: CallSite, env: ReachEnv) -> ReachEnv
     val s = c.symbols[site.function]
     if site.type_args.len() > 0
-        if site.type_args.len() != s.type_params.len() then return no_reach_env()
+        if site.type_args.len() != s.type_params.len() || seen_narrower(c, s) then return no_reach_env()
         var args: Buf[&Type] = buf()
         for t in site.type_args
             args.push(in_env(c, t, env))
@@ -12864,14 +12870,48 @@ private site_env(c: *Checker, site: CallSite, env: ReachEnv) -> ReachEnv
         Some(t) -> receiver_env(c, site.function, in_env(c, t, env))
         None -> no_reach_env()
 
-/** The instance method `m` runs in, called on a receiver of type `t`: the type's arguments, where `m`
- * belongs to that type and takes no type parameters of its own. */
+/** Whether `s` is a method called on a value whose type may name a narrower type argument than the value
+ * was made at: an instance method of a type with a contravariant parameter. What such a method does with
+ * the values its object holds is not told by the type it is called at. */
+private seen_narrower(c: *Checker, s: FunctionSymbol) -> bool
+    if s.constructor || s.static_member then return false
+    val params = s.owner_class match
+        Some(k) -> c.classes[k].decl.type_params
+        None ->
+            s.receiver match
+                Some(t) ->
+                    *t match
+                        Data(d, _, _) -> c.data[d].decl.type_params
+                        Class(k, _, _) -> c.classes[k].decl.type_params
+                        _ -> return false
+                None -> return false
+    for p in params
+        if p.variance is Contravariant then return true
+    false
+
+/** The instance method `m` runs in, called on a receiver of type `t`: the type's arguments, or those its
+ * superclass has there, where `m` belongs to that type or superclass and takes no type parameters of its
+ * own. */
 private receiver_env(c: *Checker, m: usize, t: &Type) -> ReachEnv
     val s = c.symbols[m]
-    val (owner, args) = *t match
+    if seen_narrower(c, s) then return no_reach_env()
+    var (owner, args) = *t match
         Data(d, _, xs) -> (data_owner(d), xs)
         Class(k, _, xs) -> (class_owner(k), xs)
         _ -> return no_reach_env()
+    if *t is Class(k, _, _)
+        var at = k
+        for _ in 0..<c.classes.len()
+            if owner == s.type_owner then break
+            val up = c.classes[at].superclass match
+                Some(sup) -> substitute(sup, owner, args)
+                None -> break
+            *up match
+                Class(j, _, xs) ->
+                    at = j
+                    owner = class_owner(j)
+                    args = xs
+                _ -> break
     if s.type_owner == owner && s.type_params.len() == args.len() then ReachEnv(owner, args, true) else no_reach_env()
 
 /** Whether values of type `t` are built-in scalars, whose operators and methods are the machine's own
