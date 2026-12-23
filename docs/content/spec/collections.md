@@ -1181,7 +1181,9 @@ set, and beside a sequence, which a set literal cannot build, it is still a set.
 with nothing else to say what it holds takes its type from a later use, as `None` does, and is
 otherwise an error asking for an annotation: `if c then {} else {}` and `[{}, {}]` are. A literal compared with `==`, `!=` or an ordering takes the other
 operand's type as its expected type, so `xs == [1, 2]` compares a `List` with a `List` when `xs` is
-one. That type is only suggested to it: where it is one no literal builds, such as a `Range`, the
+one. So does a literal inside a value, on either side: with `held: Option[List[int]]`,
+`held == Some([1, 2])` and `Some([1, 2]) == held` compare two `Option[List[int]]`s, and a number is
+taken as the other side has it, `far == Some(5)` with `far: Option[long]`. That type is only suggested to it: where it is one no literal builds, such as a `Range`, the
 literal is its default, so `(1..3) == [1, 2, 3]`
 compares the range with a `Vector`, as any two sequences compare. Only a type demanded of the
 literal, by a declaration, a parameter, a result or an ascription, is an error there:

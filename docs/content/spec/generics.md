@@ -675,6 +675,12 @@ infer is.
   literal takes the type the other arguments decide, and so does one inside a value built around
   it, a collection literal, a tuple or a call such as `Some(1)`, wherever it is written: with
   `f() -> Vector[long]`, `assertEq(f(), [1, 2])` and `assertEq(Some(1), someLong())` are well typed.
+  A call holds a literal in this sense only where the literal's type takes part in the call's own:
+  `Some(1)` does, and `two("a", 7)` with `two(s: string, n: int) -> W` does not. It is a `W`
+  whatever the `7` is, and so decides for a literal beside it: with
+  `W = Result[int, List[string]]`, `same(two("a", 7), Err(["a"]))` builds a `List`, in either
+  order. The same holds for a call of a method, of a static or of a function value, and for a
+  generic function whose result does not name the type parameter the literal is given for.
   Only the numbers are taken; the classes in the decided type are still widened by such an argument,
   so `same(dogs, [Cat(2)])` is a `Vector[Animal]`; an invariant part of it, such as an `Array`'s
   element, is taken whole. An expression of literals alone (`1_000_000_000_000 + 2001`, `-(4 * 5)`,
