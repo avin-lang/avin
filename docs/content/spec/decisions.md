@@ -2734,7 +2734,7 @@ their words are reserved.
     sendable like any object with no field; only the collections themselves are mutable.
     Review with the user: whether the `Annotation` promise is wanted, and whether the trait and
     operator over-approximation rejects too much in practice.
-  - Proposed (branch `sendable-reach`): **library code is held to the rule only where the program
+  - Settled on the user's delegation 2026-12-23 (branch `sendable-reach`): **library code is held to the rule only where the program
     may run it.** Every function of the program's own files is checked, called or not. Code of the
     standard library or of a dependency is refused only where some function of the program's own
     leads to it, or it runs as every program starts (the initializer of a module-level value), and
@@ -2748,7 +2748,7 @@ their words are reserved.
     *Alternatives*: starting from `main`, the tests and the hooks (an unused function's fault appears
     only when something calls it, and a library package has no start); no change but narrower printing
     (an unused import still refuses a stateful `Eq`, `Hash` or `Iterator`).
-  - Proposed (branch `sendable-reach`): **what a call prints reaches the types of its arguments.**
+  - Settled on the user's delegation 2026-12-23 (branch `sendable-reach`): **what a call prints reaches the types of its arguments.**
     A function's `Vector[Any]` parameter, as a repeated `Any*` is, carries at each call the types the
     arguments have before they are converted, through functions that pass it on whole, and the
     elements it reads from the parameter reach those types' methods alone; a value converted to `Any`
@@ -2758,10 +2758,10 @@ their words are reserved.
     actor that prints a string was refused for a type only `main` prints. *Alternative*: the types the
     whole program converts to `Any` (unsound for a value that arrives from elsewhere, and still
     refuses what `main` alone prints).
-  - Proposed (branch `sendable-reach`): **a contract's clauses count as its function's code**, for
+  - Settled on the user's delegation 2026-12-23 (branch `sendable-reach`): **a contract's clauses count as its function's code**, for
     this rule and for the order module-level values are computed in: `require n > total` runs on the
     calling thread, and a value whose initializer calls the function needs `total` first.
-  - Proposed (branch `init-reach`): **the order of the module-level values follows the same calls as the
+  - Settled on the user's delegation 2026-12-23 (branch `init-reach`): **the order of the module-level values follows the same calls as the
     thread rule.** One graph of the program's calls answers both: a call through a method table, a bound
     or an operator reaches the methods of types conforming to that method's own trait, and generic code
     is followed at its type arguments. The order used to count every method of the name at the same
@@ -20658,6 +20658,27 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   on the line then closes. A `$"` that closes a pair (`s"say $"hi$"`) is not taken for the end, and a
   text block keeps its own message. The rest of the line is read as code, so nothing else is reported.
   ALTERNATIVE: ending the literal at a `$"` that ends the line, which would give one text two meanings.
+- Settled on the user's delegation 2026-12-23 (branch `fmt-lone-argument`; the user's rule): **`avin fmt` never leaves a
+  call's sole argument alone on a line between the call's brackets.** The argument starts right after
+  the opening bracket and the closing one follows its end, however the source wrote them. A binding,
+  definition or arm still goes under its `=` or `->` first where it then fits. Otherwise the break is
+  inside the argument, the lines after the first two columns in from the call's:
+  - a lambda breaks after its `->` (the last of `a -> b -> …`) where its body then fits a line or has
+    an operator or `if` of its own to break at;
+  - an `if` breaks before each `elif` and `else`, and a branch still too wide goes on two columns
+    deeper, before the loosest operators of its test, and before its `then` where both parts then fit;
+  - a `for … yield` breaks before its `yield`, never among its generators;
+  - an expression breaks before its loosest operators, a tighter one, where needed, two columns deeper;
+  - a call, literal or tuple breaks in its own list, `f(g(` … `))`.
+
+  An argument of at most 32 columns holding no list is never split, and where nothing breaks the line
+  stays long. The same holds for an index, a constructor and a value in parentheses. In a line
+  whose block follows, an `if` test say, the lines go four columns in and none ends at a `->`, whose
+  body would stand where the block does. Several arguments keep one line each; a lone parameter
+  with a type, a one-item tuple and a one-item `[…]` or `{…}` keep the form of a list.
+  WHY: a line holding only `(`'s one item costs two lines and says nothing. ALTERNATIVES: align the
+  later lines with the argument (they drift right with the call's name); keep the argument on its own
+  line when nothing inside it breaks (the form the rule is against).
 
 ## Open
 
