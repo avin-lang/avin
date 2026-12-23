@@ -102,21 +102,36 @@ is each object, archive or record under `units/`, `runtime/`, `shims/`, `cunit/`
 time is its last use, since every build touches what it takes from the cache, a program's directory
 when its build starts and again before each test `avin test` runs. Every command that builds sweeps
 the cache at most once in ten minutes, whichever process does it (a `last-sweep` stamp in the
-cache): it evicts entries least recently used first until the cache is within `AVIN_CACHE_LIMIT`
-(`5G` unless it is set; `500M`, `20G`, a number of bytes, or `off` for no limit), never one used
-within the last hour, and renames an entry aside and looks at it again before removing it, putting
-it back if a build touched it in between, so nothing a running build uses goes; a shim archive and
+cache). A sweep first evicts the directories of programs that are no longer there, such as those of a
+worktree that has been removed, however recent. Then, until the cache is within `AVIN_CACHE_LIMIT`
+(`5G` unless it is set; `500M`, `20G`, a number of bytes, or `off` for no limit), it evicts programs
+of one file in a temporary directory (under `TMPDIR`, or any directory named `tmp`), then what no
+build used within the last hour, each least recently used first. What was used within the hour is
+spared while the cache is within twice its limit, and past that it goes too, least recently used
+first. When the disk itself is short of space, with less than a tenth of it or 50G free, whichever
+is less, nothing is spared for being recent, and the sweep goes on below the limit for as long as
+the disk is short, down to half of it.
+
+Nothing in use is ever evicted, whatever the limit and the disk. A program's directory holds a file,
+`program.lock`, that names the program, and every build of the program, and every run or test of what
+was built, keeps a shared lock on it until it ends; a sweep takes a directory only with that lock,
+and those of the running executables and sessions beside it, to itself. The locks go with the
+process, however it ends. An object or archive has no lock, and one used within the last ten minutes
+is taken to be in use. A sweep renames an entry aside and looks at it again before removing it,
+putting it back if a build touched it in between; a shim archive and
 the record of what it links beside it are one entry. An entry gone from under a build anyway, the
 cache emptied by hand while it ran, is a miss: the link looks again at what it takes from the cache,
 and the build compiles once more, which builds the entry anew, rather than handing clang a path to
 nothing. The same sweep
 removes what interrupted builds left (anything whose name holds `.pending-`, an hour after the last
 write to it), the temporary directories a killed build worked in (`avin-link…`, `avin-shims…`,
-`avin-c-unit…` in `TMPDIR`, a day after the last write), and the caches of other versions of Avin
+`avin-c-unit…`, `avin-handoff…` in `TMPDIR`, a day after the last write), and the caches of other versions of Avin
 three days after their last use. Fetched packages are not counted against the limit and a sweep
 never evicts one. `avin cache info` shows each kind's size, the limit, the oldest and newest use,
-debris, the packages and other versions' caches; `avin cache trim` sweeps now; `avin cache clean`
-removes all of it, `--older-than 30m`/`12h`/`7d` only what no build has used for that long, and
+debris, the packages, other versions' caches and the five largest programs' directories, each with its
+program, and where the cache is over its limit, why: how much is in use, how much is recent and how
+much the next sweep takes. `avin cache trim` sweeps now; `avin cache clean`
+removes all of it that is not in use, `--older-than 30m`/`12h`/`7d` only what no build has used for that long, and
 `--packages` the fetched packages too, and `--target <target>` only the entries built for that
 machine. **Every entry is named by the machine it was built for**: `<target>-<key>` under `units/`,
 `shims/`, `cunit/`, `csources/` and `resources/`, `libavinrt-<target>-<key>.a` under `runtime/`, and
@@ -288,9 +303,10 @@ its entries misses, and the build writes it again. A file the build read whole i
 than written. The manifest naming the module files of the build is written last, the same way. No
 lock is taken: whichever manifest is published last names files the other build left in place. The
 executables `run` and `test` keep beside it, and their records, are published by rename too. A
-build trims the module files that its manifest does not name and that no build used in the last
-hour, and any temporary file left that long, as the unit cache spares what is fresh; there is no
-size limit.
+build trims the module files that its manifest does not name: all that no build used in the last hour,
+and of the rest all but the newest, up to 32 MB of them, so an edit undone or a second compiler finds
+a small program's files again and a large one's do not pile up. A temporary file is trimmed once an
+hour old. A build that finds a file trimmed under it writes it again.
 
 **On by default.** Every command that builds a program reads and writes the instance cache: `avin
 build`, `avin run`, `avin test` and `avin emit-llvm`. It is kept in
@@ -311,7 +327,7 @@ the commands that build.
 
 A cache needs no care. Another compiler (a newer release, or the same one built again, since the
 compiler's executable and its time are in every key) finds no entry it can use, builds as from
-nothing and writes its own; the files it does not name are trimmed an hour after their last use. A
+nothing and writes its own; the files it does not name are trimmed as above. A
 module file that is short, damaged or missing, and a manifest naming anything but a module file of
 its own directory, are passed over and written again. Deleting a build cache, with `avin clean` or
 by hand, is always safe. Its size

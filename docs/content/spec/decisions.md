@@ -14032,6 +14032,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `--packages` the fetched packages too. `avin clean` keeps its meaning (one program's builds, or
   `--all` every program's). Why: the user sees what the cache holds and can empty it without
   knowing its layout. Alternatives: folding these into `avin clean` (whose argument is a program).
+- Proposed 2026-12-23 (branch `cache-limit`): **the build cache's limit holds under load**, which
+  replaces "nothing used within the hour is evicted" above. The cache had reached 31G against its
+  limit of 5G, nearly all of it used within the hour. (1) A program's instance cache keeps, of the
+  module files its last build does not name, only the newest up to 32 MB; before, each edit left
+  the old file for an hour, and one large test program held at least six files of the library, over 200 MB each.
+  They save a build only when an edit is undone or two compilers take turns. (2) What is in use is
+  known by a lock rather than by its age: a program's directory holds `program.lock`, which names the
+  program and is held shared by every build and run of it, and no sweep or `avin cache clean` takes a
+  directory another process holds. Sysl's library has `flock` now, which it had not when the hour was
+  chosen. An object or archive, read only for as long as a link takes, is instead spared for ten
+  minutes after its last use. (3) A directory whose program is no longer there goes at every sweep,
+  and past the limit, programs of one file in temporary directories go first. (4) Use within the hour
+  protects an entry only while the cache is within twice its limit. (5) With less than a tenth of the
+  disk or 50G free, whichever is less, nothing is spared for being recent and the sweep goes on below
+  the limit, to half of it at most. (6) `avin cache info` names the five largest directories by their
+  programs and says why a cache is over its limit. Alternatives: a hard limit with no allowance for
+  recent use (a day's work over several large programs would rebuild each of them at every turn); a
+  shorter hour (the same growth, only sooner over); emptying the cache on a short disk (every program
+  then builds from nothing, which writes it all again); compressing the module files (they shrink to a
+  tenth, but Sysl's library has no compressor, and the bound removes most of the size).
 - Settled on the user's delegation 2026-11-15: **a marked parameter survives a function becoming a value only through its type**
   (branch `fix-fn-value-marks`): a function, constructor or method whose parameter is `@sendable`,
   `@isolating` or `@isolated` is a value only where the value's type gives that parameter a sendable
