@@ -1013,8 +1013,6 @@ struct Checker
     /** While set, a function's name is tried against a function type as it is written only: it takes no
      * tuple apart (see `apart_passing`), so that a candidate that needs it to is taken after the others. */
     whole_names: bool = false
-    /** What the type arguments of the calls being checked hold inside another type: see `HeldPart`. */
-    parts: Buf[HeldPart] = buf()
     /** The call whose arguments are being checked, for the advice a refused one gives. */
     advised: Option[AdvisedCall] = None
 
@@ -1037,20 +1035,16 @@ struct Checker
         self.units[unit].report.add(if extra == "" then d else d.with_note(extra))
 end Checker
 
-/** A type `ty` that inference variable `id` was given from inside another type: a lower bound, or a
- * covariant argument, a tuple's part or a function's result of an argument. The value that holds it is
- * passed as it is, so whatever `id` is settled as, `ty` must be seen as that with no conversion. */
-struct HeldPart
-    id: usize
-    ty: &Type
-
-/** A call whose arguments are being checked: its receiver's type, the type it yields, and its own type
- * parameters' names with the type arguments they are given. */
+/** A call whose arguments are being checked: its receiver's type, the type it yields, its own type
+ * parameters' names with the type arguments they are given, and, for each argument checked so far, its
+ * parameter's type and its own. */
 struct AdvisedCall
     receiver: Option[&Type]
     result: &Type
     names: Buf[string]
     type_args: Buf[&Type]
+    params: Buf[&Type]
+    given: Buf[&Type]
 
 /** An inference variable `id` of a type argument whose parameter a type parameter bounds, and `upper`,
  * the type the call gives the bounding parameter. */
@@ -28865,7 +28859,6 @@ private most_specific_of(c: *Checker, owners: Buf[usize], counts: Buf[usize], co
 // literals and lambdas, by what their parameter types allow.
 private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], reach: int) -> bool
     val saved = save_vars(c)
-    val held = c.parts.len()
     var type_args: Buf[&Type] = buf()
     for i in 0..<s.type_params.len()
         type_args.push(if i < s.known.len() then s.known[i] else fresh_var(c))
@@ -28920,7 +28913,6 @@ private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argumen
                     None -> ok = false
     while c.late_sendables.len() > sendables
         c.late_sendables.pop()
-    c.parts.truncate(held)
     restore_vars(c, saved)
     ok
 
@@ -29193,7 +29185,6 @@ private apart_expected(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
     for i in 0..<written.len()
         unify(c, type_args[s.known.len() + i], written[i])
     var open = open_type_args(c, type_args, s.known.len())
-    val held = c.parts.len()
     val params = substitute_all(s.params, s.owner, type_args)
     for i in 0..<args.len()
         if i != j
@@ -29211,7 +29202,6 @@ private apart_expected(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
                 if fits(c, strict(t.ty), declared)
                     if *zonk(c, t.ty) is Function(taken, _, _)
                         if !has_unknowns(taken[0]) then wanted = Some(taken[0])
-    c.parts.truncate(held)
     restore_vars(c, saved)
     while c.late_sendables.len() > sendables
         c.late_sendables.pop()
@@ -31807,7 +31797,6 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
                 later_declared.clear()
                 later_wanted.clear()
     var open = open_type_args(c, type_args, known.len())
-    val held = c.parts.len()
     constrain_lowers(c, owner, type_params, known.len(), type_args, &open)
     note_bounded_vars(c, owner, type_params, known.len(), type_args, &open)
     // Binding has placed, or reported, each spliced sequence, which is checked as the sequence it is.
@@ -31834,7 +31823,6 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
     c.advised = Some(advised_call(s, declared, type_args))
     var typed = check_arguments_after(c, passed_args, targets, checked, &open, &later_declared, &later_wanted, places)
     c.advised = outer_advised
-    c.parts.truncate(held)
     val refused = c.reported_count > reported
     if name == "fold" && typed.len() == 2 && c.units[unit].report.len() > before_arguments then hint_fold_shape(c, unit, callee, passed_args, typed[0], before_arguments)
     c.sendable_args = outer_sendable
@@ -32263,8 +32251,7 @@ private constrain_lowers(c: *Checker, owner: usize, type_params: Buf[TypeParam],
         if *type_args[i] is Var(v)
             if open_index(open, v) is Some(_)
                 c.widening.push(v)
-                val lower = substitute(l, owner, type_args)
-                if constrain(c, type_args[i], lower, open, true) then c.parts.push(HeldPart(v, lower))
+                constrain(c, type_args[i], substitute(l, owner, type_args), open, true)
 
 // A type argument the arguments decided only where a value is read out, which a subclass meets only
 // as the superclass that conforms to a trait reading `Self` out (`meets_bound`), is that superclass:
@@ -32764,7 +32751,9 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
         if sound && i < wanted.len()
             if wanted[i] is Some(p)
                 t = as_decided(c, t, p)
-                if other_layout_inside(c, p, t.ty) then c.note(unit_of(c), args[i].value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i)))
+                if other_layout_inside(c, p, t.ty)
+                    val hint = if widened_clash(c, p, t.ty) is Some(clash) then clash_hint(c, p, t.ty, clash, "", "") else ""
+                    c.note(unit_of(c), args[i].value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i)) + hint)
         typed.push(t)
     typed
 
@@ -33129,18 +33118,15 @@ private apart_passing(c: *Checker, params: Buf[&Type], variadic: bool, type_args
     if params.len() != elements.len() then return None
     val saved = save_vars(c)
     var open = open_type_args(c, type_args, 0)
-    val held = c.parts.len()
     var out: Buf[&Type] = buf()
     for i in 0..<params.len()
         val given = zonk(c, elements[i])
         val p = strict(params[i])
         val taken = if has_unknowns(given) then unify(c, given, p) elif mentions_open(p, &open) then constrain(c, p, given, &open, true) else fits(c, given, p) || boxes_to(c, given, p)
         if !taken
-            c.parts.truncate(held)
             restore_vars(c, saved)
             return None
         out.push(if has_unknowns(given) then p else given)
-    c.parts.truncate(held)
     Some(Passing(one_type(Tuple(out)), elements.len(), variadic))
 
 private one_type(t: &Type) -> Buf[&Type]
@@ -33868,6 +33854,11 @@ private call_argument(c: *Checker, arg: Argument, param: Option[&Type], open: *B
                 if !read_as_number then hint = type_argument_union_hint(c, v, value.ty, &undecided, place)
             else hint = widened_union_hint(c, p, value.ty, &undecided)
             c.note(unit, arg.value.span, mismatch_for(c, decided, value.ty, place) + hint + tupled_hint(c, arg.value, p, value.ty))
+        elif c.advised is Some(call)
+            var seen = call
+            seen.params.push(p)
+            seen.given.push(value.ty)
+            c.advised = Some(seen)
     value
 
 // Where function value `value`, of type `found`, takes the elements of the one tuple the function type
@@ -33911,7 +33902,7 @@ private type_argument_union_hint(c: *Checker, i: usize, b: &Type, undecided: *Bu
     both.push(y)
     both.push(x)
     val union = union_of(both)
-    if parts_seen_as(c, i, union)
+    if takes_union(c, i, union)
         // An operator has nowhere to write a type argument.
         if place != "" then return s"; a type argument is never inferred as a union: to take either, write it, as in `[${written_with(c, i, union)}]`"
         if !yields_argument(c, i) then return ""
@@ -33920,6 +33911,21 @@ private type_argument_union_hint(c: *Checker, i: usize, b: &Type, undecided: *Bu
         Some(form) -> s"call it on `$form`"
         None -> s"give it values rebuilt with `${type_name(union)}` in their types"
     s"; a type argument is never inferred as a union, and ${rebuilding(union)}: to take either, $how"
+
+/** Whether type argument `i` of the call being checked may be `union`: its lower bound is seen as that,
+ * as a reference is, and no argument checked so far holds inside it a value laid out otherwise. */
+private takes_union(c: *Checker, i: usize, union: &Type) -> bool
+    if contains_id(c.widening, i) && !is_reference(union) then return false
+    val call = c.advised match
+        Some(call) -> call
+        None -> return true
+    val saved = save_vars(c)
+    settle(c, i, union)
+    var takes = true
+    for k in 0..<call.params.len()
+        if other_layout_inside(c, call.params[k], call.given[k]) then takes = false
+    restore_vars(c, saved)
+    takes
 
 /** Why a value inside another type is not one of `union`, a union that is not laid out as a reference. */
 private rebuilding(union: &Type) -> string
@@ -34045,7 +34051,6 @@ private unrelated_hint(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
     val saved = save_vars(c)
     val widening = c.widening.len()
     val capped = c.capped.len()
-    val parts = c.parts.len()
     var type_args: Buf[&Type] = buf()
     for i in 0..<s.type_params.len()
         type_args.push(if i < s.known.len() then s.known[i] else fresh_var(c))
@@ -34066,7 +34071,6 @@ private unrelated_hint(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
                 refused = true
                 if widened_clash(c, p, strict(t.ty)) is Some(clash) then hint = clash_hint(c, p, strict(t.ty), clash, "call it on a value with", "in its type")
     c.advised = outer_advised
-    c.parts.truncate(parts)
     c.widening.truncate(widening)
     c.capped.truncate(capped)
     restore_vars(c, saved)
@@ -34079,7 +34083,7 @@ private advised_call(s: Signature, result: &Type, type_args: Buf[&Type]) -> Advi
     for i in s.known.len()..<type_args.len()
         names.push(s.type_params[i].name)
         own.push(type_args[i])
-    AdvisedCall(if s.receiver is Some(r) then Some(r.ty) else None, result, names, own)
+    AdvisedCall(if s.receiver is Some(r) then Some(r.ty) else None, result, names, own, buf(), buf())
 
 /** A type argument with a lower bound, the inference variable `id`, that is `held` so far where an
  * argument gives it `given`, a part of the argument's part `holder`: None where that is the whole
@@ -34099,7 +34103,7 @@ private widened_clash(c: *Checker, p: &Type, actual: &Type) -> Option[WidenedCla
         val held = zonk(c, p)
         if !contains_id(c.widening, i) || has_unknowns(held) || has_unknowns(given) || holds_error(held) || holds_error(given) then return None
         val apart = !fits(c, given, held) && !fits(c, held, given)
-        val laid_apart = tagged_union(held) && !part_seen_as(c, given, held) || tagged_union(given) && !part_seen_as(c, held, given)
+        val laid_apart = !same_type(held, given) && (tagged_union(held) || tagged_union(given))
         return if apart || laid_apart then Some(WidenedClash(i, held, given, None, 0)) else None
     *p match
         Function(_, r, _) -> *given match
@@ -34385,7 +34389,7 @@ private sendable_hint(c: *Checker, wanted: &Type, found: &Type) -> string
     val adapted = section_adapter(c, w, f)
     if adapted != "" then return s"; pass `$adapted`"
     if scalar_union_inside(c, w, f) is Some(u)
-        return s"; `${type_name(u)}` has a scalar member, so a value inside another type becomes one of it only when rebuilt, as by `r.mapErr(e -> e)` or `xs.map(x -> x)`, whose lambda injects"
+        return s"; `${type_name(u)}` has a scalar member, so a value inside another type becomes one of it only when rebuilt, as by `r.mapErr[${type_name(u)}](e -> e)` or `xs.map[${type_name(u)}](x -> x)`, whose lambda injects"
     val plain: &Type = *w match
         Function(ps, r, true) -> Function(ps, r, false)
         _ -> return ""
@@ -34550,28 +34554,20 @@ private any_open(types: Buf[&Type], open: *Buf[usize]) -> bool
 // `Animal`. Named anywhere else (an invariant or contravariant argument, a function's parameter) it
 // is decided for good and leaves `open`, and every later argument must be an instance of it.
 private constrain(c: *Checker, p: &Type, actual: &Type, open: *Buf[usize], covariant: bool) -> bool
-    if *p is Var(i)
-        if open_index(open, i) is Some(_) then return lower_bound(c, i, zonk(c, actual), open, covariant, false)
-    constrain_part(c, p, actual, open, covariant)
-
-/** `constrain`, where a type argument named in `p` is given a type from inside `actual`: the value that
- * holds it is passed as it is, so what the type argument is decided as must be seen from it with no
- * conversion, where an argument that is itself the type argument's value converts by itself. */
-private constrain_part(c: *Checker, p: &Type, actual: &Type, open: *Buf[usize], covariant: bool) -> bool
     // A delayed argument is a function of no parameters the callee calls at each read, so it is held
     // to a by-name parameter as such a function is to a function type: what it yields may be a
     // subtype of what the parameter yields, `-> Option[Dog]` given for `-> Option[Animal]`.
     if *zonk(c, p) is ByName(pi)
-        if *zonk(c, actual) is ByName(ai) then return constrain_part(c, Function(buf(), pi, false), Function(buf(), ai, false), open, covariant)
+        if *zonk(c, actual) is ByName(ai) then return constrain(c, Function(buf(), pi, false), Function(buf(), ai, false), open, covariant)
     if !mentions_open(p, open) then return unify(c, p, held_as(c, actual, p, covariant))
     val v = zonk(c, actual)
     *p match
-        Var(i) -> return lower_bound(c, i, v, open, covariant, true)
+        Var(i) -> return lower_bound(c, i, v, open, covariant)
         Tuple(xs) -> *v match
             Tuple(ys) ->
                 if xs.len() != ys.len() then return false
                 for k in 0..<xs.len()
-                    if !constrain_part(c, xs[k], ys[k], open, covariant) then return false
+                    if !constrain(c, xs[k], ys[k], open, covariant) then return false
                 return true
             _ -> ()
         Function(xs, r, _) -> *v match
@@ -34579,7 +34575,7 @@ private constrain_part(c: *Checker, p: &Type, actual: &Type, open: *Buf[usize], 
                 if xs.len() != ys.len() then return false
                 for k in 0..<xs.len()
                     if !constrain_contra(c, xs[k], ys[k], open) then return false
-                return constrain_part(c, r, q, open, covariant)
+                return constrain(c, r, q, open, covariant)
             _ -> ()
         Data(d, _, xs) -> *v match
             Data(e, _, ys) -> if d == e then return constrain_args(c, c.data[d].decl.type_params, xs, ys, open, covariant)
@@ -34608,7 +34604,7 @@ private constrain_part(c: *Checker, p: &Type, actual: &Type, open: *Buf[usize], 
                             if !constrain_contra(c, xs[k], ys[k], open) then return false
                             continue
                         val reads = covariant && hole_variance(conformances(c), head, k) is Covariant && is_reference(y)
-                        if !constrain_part(c, xs[k], ys[k], open, reads) then return false
+                        if !constrain(c, xs[k], ys[k], open, reads) then return false
                     return true
         _ -> ()
     unify(c, p, held_as(c, actual, p, covariant))
@@ -34648,7 +34644,7 @@ private constrain_args(c: *Checker, params: Buf[TypeParam], xs: Buf[&Type], ys: 
             // An argument built here, `Some(n)`, was checked against `p` and decided it already.
             if !same_type(given, y) && *xs[i] is Var(v)
                 if narrow_base(c, zonk(c, xs[i])) is Some(_) && open_index(open, v) is Some(_) then settle(c, v, given)
-        if !constrain_part(c, xs[i], given, open, reads) then return false
+        if !constrain(c, xs[i], given, open, reads) then return false
     true
 
 // Holds `actual` to `p` where the two are a contravariant argument of a generic type or a function
@@ -34660,15 +34656,13 @@ private constrain_args(c: *Checker, params: Buf[TypeParam], xs: Buf[&Type], ys: 
 private constrain_contra(c: *Checker, p: &Type, actual: &Type, open: *Buf[usize]) -> bool
     val v = zonk(c, actual)
     if !mentions_open(p, open) then return unify(c, p, view_contra(conformances(c), v, zonk(c, p)))
-    if *p is Var(i) then return lower_bound(c, i, v, open, false, true)
-    constrain_part(c, p, actual, open, false)
+    if *p is Var(i) then return lower_bound(c, i, v, open, false)
+    constrain(c, p, actual, open, false)
 
 // One argument's type `v` given to the type argument `i`. Where `i` is open and a value is read out,
 // `v` widens it to their join; elsewhere `i` is decided as `v`, or as what it already is when `v` is
 // an instance of that, and an open `i` whose lower bounds are all instances of `v` is decided as `v`.
-// `part` says that `v` comes from inside the argument's type, and what `i` is decided as must then be
-// seen from it, and from each type given so before it, with no conversion (`HeldPart`).
-private lower_bound(c: *Checker, i: usize, v: &Type, open: *Buf[usize], covariant: bool, part: bool) -> bool
+private lower_bound(c: *Checker, i: usize, v: &Type, open: *Buf[usize], covariant: bool) -> bool
     val p: &Type = Var(i)
     val at = open_index(open, i) match
         Some(n) -> n
@@ -34684,25 +34678,16 @@ private lower_bound(c: *Checker, i: usize, v: &Type, open: *Buf[usize], covarian
         val given = capped_at(c, i, v)
         if !(*now is Var(_)) && !has_unknowns(now) && !has_unknowns(given) && !same_type(now, given)
             if conforms(upcast(c, now, given), given)
-                if !parts_seen_as(c, i, given) then return false
                 settle(c, i, given)
                 return true
         return unify(c, p, given)
-    if *now is Var(_)
-        if part then c.parts.push(HeldPart(i, v))
-        return unify(c, p, v)
-    if !has_unknowns(now) && conforms(upcast(c, v, now), now)
-        if part
-            if !part_seen_as(c, v, now) then return false
-            c.parts.push(HeldPart(i, v))
-        return true
+    if *now is Var(_) then return unify(c, p, v)
+    if !has_unknowns(now) && conforms(upcast(c, v, now), now) then return true
     // A bound holding the type of an expression that already failed says nothing new: its error is
     // reported once, where it was found, and not again as two bounds that do not join.
     if holds_error(zonk(c, now)) || holds_error(v) then return true
     join(c, now, v) match
         Some(t) ->
-            if part then c.parts.push(HeldPart(i, v))
-            if !parts_seen_as(c, i, zonk(c, t)) then return false
             settle(c, i, zonk(c, t))
             true
         None ->
@@ -34715,22 +34700,6 @@ private lower_bound(c: *Checker, i: usize, v: &Type, open: *Buf[usize], covarian
             c.views.push(TypeView(one_part(now), one_part(given)))
             settle(c, i, given)
             true
-
-/** Whether every type inference variable `i` was given from inside another is seen as `t` with no
- * conversion. */
-private parts_seen_as(c: *Checker, i: usize, t: &Type) -> bool
-    for k in 0..<c.parts.len()
-        if c.parts[k].id == i && !part_seen_as(c, c.parts[k].ty, t) then return false
-    true
-
-/** Whether a value of type `x` inside another is one of type `t` there, with no conversion: a string is
- * no `int | string`, laid out by its tag, and an `int` no `Any`, though either converts by itself. One
- * with an unknown is held to it once the unknown is settled. */
-private part_seen_as(c: *Checker, x: &Type, t: &Type) -> bool
-    val from = zonk(c, x)
-    val to = zonk(c, t)
-    if has_unknowns(from) || has_unknowns(to) || holds_error(from) || holds_error(to) then return true
-    seen_as_part(c, from, to) || on_narrow_chain(c, from, to) || through_lowers(c, from, to) || same_type(refined_type(c, from), refined_type(c, to))
 
 /** Whether inference variable `i` is a type argument bounded by a type parameter. */
 private is_capped(c: *Checker, i: usize) -> bool
