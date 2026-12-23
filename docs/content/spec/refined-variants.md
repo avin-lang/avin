@@ -273,7 +273,7 @@ Ok(ada)
 `request(account, Balance)` is a `Future[Result[long, AskError]]`, and a reply of any other type is
 an error in `Account`, not a surprise in its caller: in the `Ask` arm `R` is a fresh type, the same
 for `query` and `replyTo`, so `replyTo.tell(answer(query))` is well typed and `replyTo.tell(balance)`
-is not (``expected R for `message`, the first argument of `ActorRef.tell`, found long``).
+is not (``expected `R` for `message`, the first argument of `ActorRef.tell`, found `long` ``).
 
 - **In the arm a hidden parameter is a fresh type**, with the bounds its declaration gives it and no
   other knowledge, distinct from every other type; nested patterns may refine it, as `answer`'s
