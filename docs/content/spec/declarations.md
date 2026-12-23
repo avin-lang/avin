@@ -1543,6 +1543,12 @@ main()
   to, as a class's does; a `data`
   type's method implementing a trait's method is declared in an impl of that trait. An impl of a
   trait with no body states a conformance the type's methods already satisfy.
+- **A method an impl of one trait declares never replaces another trait's default body**, unless its
+  trait requires that one. Where `Tell` gives `describe` a default and `impl Describe for int`
+  declares a `describe`, `impl Tell for int` is an error, whether it leaves `describe` out or writes
+  it: a type has one method of a name and parameter types. A method the type itself declares does
+  replace the default. An impl for every integer width keeps its methods apart from one width's, so
+  there the trait's default serves.
 - **A `data` value of a type that conforms to a trait is a value of the trait's type.** Its calls
   through the trait dispatch as a class instance's do, a variant without fields included; a call on
   the data type itself is direct.

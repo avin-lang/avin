@@ -20431,6 +20431,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed (branch `default-clash`; [impl](/spec/declarations/#impl)): **a method an impl of one trait
+  declares never replaces an unrelated trait's default body**; the impl that would take the default is
+  refused, as one writing the method out is, and the message names the trait whose impl has the
+  method. WHY: the type has one method of a name and parameter types, and the second trait's bodies
+  ran the first trait's method with nothing said, though its default was written for it. What still
+  serves both traits: a method the type itself declares, one an impl of a trait requiring the
+  default's declares, and any method at a place a trait leaves abstract, where the impl would
+  otherwise be incomplete. A constructor trait's defaults give way to the type's methods that meet
+  them, as before. Between an impl for every integer width and one width's, which may each write the
+  method, the trait keeps its default. ALTERNATIVES: each trait keeping its own method (a change to
+  the one-method rule); a warning (the program still runs the wrong method).
 
 ## Open
 
