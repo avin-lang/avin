@@ -3200,7 +3200,7 @@ expression's `\X` and `\b{g}` share. A program with a string wants
 import avin.unicode.{graphemeEnd, isGraphemeBoundary}
 
 main()
-  val codes = "e\u{301}x".chars.map(c -> int(c)).toArray
+  val codes = "e\u{301}x".chars.map(c -> int(c)).toArray()
   println(graphemeEnd(codes, 0, codes.length))
   println(isGraphemeBoundary(codes, 1, codes.length))
   println(isGraphemeBoundary(codes, 2, codes.length))
