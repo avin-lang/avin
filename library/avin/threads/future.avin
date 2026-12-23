@@ -193,10 +193,13 @@ private startOn[T: Sendable](p: WorkerPool, @sendable body: () -> T) -> Future[T
 // A cell of a sendable value may be shared between threads, as the future holding it is.
 impl[T: Sendable] Sendable for Cell[T]
 
-// Where a future's value is left, once, and what is to run with it.
+// Where a future's value is left, once, and what is to run with it. The handles its value and its
+// waiting functions reach are in transit from the moment it is given them, so what is handed over
+// stops at it, however many functions wait on it.
 @trusted_sendable(
   "its value, and its waiting functions, which its future makes of sendable values, are read and written only while its lock is held"
 )
+@keeps_owners
 private class Cell[T]()
   private val lock = Lock()
   private val done = Condition(lock, FutureWait)
@@ -265,6 +268,25 @@ private class Cell[T]()
     lock.release()
     endWait(counted)
     v
+
+// The values of `n` futures as they come, each put in its place by the thread that completes its
+// future; the last one completes `whole` with them all. The futures' functions share it, so what is
+// handed over with one of them stops here, and each value's handles are put in transit as it comes.
+@keeps_owners
+private class Gathering[T](n: int, private val whole: Cell[Vector[T]])
+  private val slots = Array.fill[Option[T]](n, None)
+  private val left = Atomic(n)
+
+  put(i: int, v: T)
+    handOver(v, currentOwner(), inTransit)
+    slots(i) = Some(v)
+    if left.sub(1) == 0
+      val b = Vector.newBuilder[T]()
+      for s in slots
+        s match
+          Some(x) -> b.addOne(x)
+          None -> fail("a future of all has a value missing")
+      _ = whole.complete(b.result())
 
 // A future of a sendable value may be handed to another thread: completing and awaiting it are
 // synchronized.
@@ -411,19 +433,8 @@ object Future
     if n == 0
       cell.complete([])
       return Future(cell, pool)
-    val slots = Array.fill[Option[T]](n, None)
-    val left = Atomic(n)
-    for (f, i) in futures.zipWithIndex
-      f.cell.whenDone(v ->
-        slots(i) = Some(v)
-        if left.sub(1) == 0
-          val b = Vector.newBuilder[T]()
-          for s in slots
-            s match
-              Some(x) -> b.addOne(x)
-              None -> fail("a future of all has a value missing")
-          cell.complete(b.result())
-          ())
+    val gathering = Gathering(n, cell)
+    for (f, i) in futures.zipWithIndex do f.cell.whenDone(v -> gathering.put(i, v))
     Future(cell, pool)
 
   // The future of the value of whichever of `fs` is complete first; traps where `fs` is empty.

@@ -30998,6 +30998,14 @@ private refuse_unmet_conformance(c: *Checker, at: Span, receiver_type: &Type, m:
         true
     None -> false
 
+// What to write in place of `method` where it is `sequence` and `t` is a collection of futures, and
+// nothing otherwise.
+private futures_reason(c: *Checker, t: &Type, method: string) -> string
+    if method != "sequence" then return ""
+    iterated_by(c, t) match
+        Some(element) -> if is_future(c, element) then "; `Future` has no `Applicative`, so for the future of every value, write `Future.all(xs)`" else ""
+        None -> ""
+
 // Why method `m` is not one a receiver of type `receiver_type` has, as `refuse_unmet_conformance`
 // reports it; `None` where the receiver has it.
 private unmet_conformance(c: *Checker, receiver_type: &Type, m: usize) -> Option[string]
@@ -31008,7 +31016,7 @@ private unmet_conformance(c: *Checker, receiver_type: &Type, m: usize) -> Option
     if trait_method_of(c, m) is Some(tm)
         // One an impl adds to a type built from its parameters needs the receiver to match it.
         if added_args(c, t, tm) is None
-            return Some(s"`${symbol.decl.name}` is for ${added_target_phrase(c, tm)}; this is `${type_name(t)}`${unmatched_constructor_reason(c, t, tm)}")
+            return Some(s"`${symbol.decl.name}` is for ${added_target_phrase(c, tm)}; this is `${type_name(t)}`${unmatched_constructor_reason(c, t, tm)}${futures_reason(c, t, symbol.decl.name)}")
         val known = receiver_type_args(c, t, m)
         val f = conformances(c)
         for i in 0..<tm.impl_params
@@ -31999,6 +32007,26 @@ private hint_fold_shape(c: *Checker, unit: usize, callee: string, args: Buf[Argu
     if d.note != "" || !(within(d.span, args[0].value.span) || d.message.starts_with("expected (")) then return
     c.units[unit].report.items[from] = d.with_note(note)
 
+// Adds to the first error a call of `traverse` on `receiver`, a collection, reported for its function
+// `f`, from position `from` of the unit's report, a note naming the call that traverses with futures,
+// where `f` makes them: `Future` has no `Applicative`.
+private hint_future_traverse(c: *Checker, unit: usize, receiver: &Type, f: &TExpr, from: usize)
+    if *zonk(c, f.ty) is Function(_, result, _)
+        if !is_future(c, result) || iterated_by(c, receiver) is None then return
+        val d = c.units[unit].report.at(from)
+        if d.note == "" then c.units[unit].report.items[from] = d.with_note("`Future` has no `Applicative`; for the future of every value, write `Future.traverse(xs, f)`")
+
+// Whether `t` is the standard library's `Future`.
+private is_future(c: *Checker, t: &Type) -> bool
+    if *zonk(c, t) is Class(k, _, _) then return c.classes[k].module_name == "avin.threads" && c.classes[k].name == "Future"
+    false
+
+// The type of the elements a collection of type `t` yields, where it is an `Iterable`.
+private iterated_by(c: *Checker, t: &Type) -> Option[&Type]
+    val iterable = c.class_types.get(qualified(CoreModule, "Iterable"))?
+    if ancestor_type(c.classes, c.data, zonk(c, t), iterable)? is Class(_, _, args) then return Some(args[0])
+    None
+
 private within(inner: Span, outer: Span) -> bool = outer.start <= inner.start && inner.end <= outer.end
 
 // Checks a call against a signature: binds its arguments to the parameters, solves the type
@@ -32109,6 +32137,8 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
     var typed = check_arguments_after(c, passed_args, targets, checked, &open, &later_declared, &later_wanted, places)
     val refused = c.reported_count > reported
     if name == "fold" && typed.len() == 2 && c.units[unit].report.len() > before_arguments then hint_fold_shape(c, unit, callee, passed_args, typed[0], before_arguments)
+    if name == "traverse" && typed.len() == 1 && c.units[unit].report.len() > before_arguments
+        if s.receiver is Some(r) then hint_future_traverse(c, unit, r.ty, typed[0], before_arguments)
     c.sendable_args = outer_sendable
     val sent_matches = sendable_match_args(c, type_params, known.len(), type_args, sendable_args, targets, typed)
     // A type argument the arguments settled settles those its bounds name: `[S: Source[A], A]`

@@ -96,3 +96,51 @@ shared_types_are_apart()
     for line in lines
         if line.starts_with("@\"avin.type:<program>.Conn") && line.contains(", i64 1, i64 0, i64 ") then none_other = false
     assert(none_other)
+
+// Each value is made, so each type has a record.
+private const Shapes: string = "import avin.net.TcpStream\n\ndata Plain(n: int, s: string, v: Vector[int], o: Option[real])\ndata Conn(c: TcpStream)\ndata Tree\n    Leaf\n    Node(l: Tree, r: Tree, n: int)\ndata ConnTree\n    CLeaf(c: Option[TcpStream])\n    CNode(l: ConnTree, r: ConnTree)\ndata Fn(f: (int) -> int)\ndata Anything(a: Any)\ndata Either2(u: int | string)\ndata Grown[T]\n    End\n    Next(value: T, rest: Grown[(T, T)])\ntrait Shape\nclass Round(val r: int): Shape\ndata Drawing(s: Shape)\nopen class Base(val n: int)\nclass Kept(val b: Base)\nclass Counter()\n    var n = 0\n\nshow(a: Any) = println(a is int)\n\nmain()\n    show(Plain(1, \"a\", [1], None))\n    show([Leaf])\n    show([1])\n    show([(1, \"a\")])\n    show(Array.fill[Option[int]](2, None))\n    show(Array.fill[Option[Conn]](2, None))\n    show([None: Option[ConnTree]])\n    show(Fn(x -> x))\n    show(Anything(1))\n    show(Either2(1))\n    show(Next(1, End))\n    show(Round(1))\n    show(Drawing(Round(1)))\n    show(Base(1))\n    show(Kept(Base(1)))\n    show(Counter())\n"
+
+private shape_lines(source: string) -> Buf[string]
+    val program = lower_source(repository_toolchain(), source_of("shapes.avin", source)) match
+        Ok(p) -> p
+        Err(d) -> panic(d)
+    var out: Buf[string] = buf()
+    for line in emit_llvm(program).split("\n")
+        if line.starts_with("@\"avin.type:") then out.push(line)
+    out
+
+@test("a hand-over stops at a type none of whose fields can hold a handle: scalars, strings, data types, tuples, classes, collections of them")
+types_without_handles_are_apart()
+    val lines = shape_lines(Shapes)
+    assert_eq(apart(lines, "<program>.Plain"), Some(true))
+    assert_eq(apart(lines, "<program>.Tree"), Some(true))
+    assert_eq(apart(lines, "<program>.Either2"), Some(true))
+    assert_eq(apart(lines, "class <program>.Round"), Some(true))
+    assert_eq(apart(lines, "class <program>.Counter"), Some(true))
+    // An object of the open class itself has the fields that class declares and no more.
+    assert_eq(apart(lines, "class <program>.Base"), Some(true))
+    assert_eq(apart(lines, "class avin.Array[avin.Option[int]]"), Some(true))
+    assert_eq(apart(lines, "class avin.Vector[int]"), Some(true))
+
+@test("a hand-over goes on through a type that may hold a handle: directly, in a recursive type, or hidden by a function, an `Any`, a trait or an open class")
+types_with_handles_are_not_apart()
+    val lines = shape_lines(Shapes)
+    assert_eq(apart(lines, "<program>.Conn"), Some(false))
+    assert_eq(apart(lines, "<program>.ConnTree"), Some(false))
+    assert_eq(apart(lines, "class avin.Array[avin.Option[<program>.Conn]]"), Some(false))
+    assert_eq(apart(lines, "<program>.Fn"), Some(false))
+    assert_eq(apart(lines, "<program>.Anything"), Some(false))
+    assert_eq(apart(lines, "<program>.Drawing"), Some(false))
+    assert_eq(apart(lines, "class <program>.Kept"), Some(false))
+
+@test("a type whose fields' types grow without end is decided, as one that may hold a handle")
+growing_type_is_decided()
+    assert_eq(apart(shape_lines(Shapes), "<program>.Grown[int]"), Some(false))
+
+@test("where the program extends `Vector`, a vector held may be the program's, and hold a handle")
+extended_vector_is_not_apart()
+    val held = "import avin.net.TcpStream\n\ndata Held(v: Vector[int])\n"
+    val used = "\nmain()\n    val h: Any = Held([1])\n    println(h is int)\n"
+    assert_eq(apart(shape_lines(held + used), "<program>.Held"), Some(true))
+    val mine = "class Mine(val c: TcpStream): Vector[int]\n    override length -> int = 0\n    override apply(index: int) -> int = 0\n"
+    assert_eq(apart(shape_lines(held + mine + used), "<program>.Held"), Some(false))

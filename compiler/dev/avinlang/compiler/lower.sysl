@@ -2420,7 +2420,7 @@ private record_made(l: *Lowering, t: &Type) -> usize
         Opaque(id, _, _, _) -> narrows_alias(l, id)
         _ -> false
     val part_view = if *t is Class(_, _, _) || *t is Data(_, _, _) || narrow then ancestors.len() elif object then 1 else 0
-    l.records[index] = TypeRecord(name, ancestors, None, None, None, None, keeps_owners(l, t), parts, part_view)
+    l.records[index] = TypeRecord(name, ancestors, None, None, None, None, keeps_owners(l, t) || reaches_no_handle(l, t), parts, part_view)
     index
 
 /** The record of `t` as the type of some object: one whose equality and rendering entries a value
@@ -2500,6 +2500,72 @@ private holds_handles(l: *Lowering, t: &Type, seen: *Buf[string], hidden: bool =
         Union(_) -> hidden
         TypeVar(_, _, _) -> hidden
         _ -> false
+
+/** Whether an object whose type is `t` itself, no subtype of it, reaches no Sysl or C handle, so that
+ * handing over a value that reaches one stops there. Every field the object has is looked at, a
+ * library class's own structure included, and a field whose type may hide what it holds may reach a
+ * handle. `holds_handles` answers for a message, judging a collection by its type arguments alone. */
+private reaches_no_handle(l: *Lowering, t: &Type) -> bool
+    var seen: Buf[string] = buf()
+    !may_reach_handle(l, t, &seen, 0)
+
+/** How deep `may_reach_handle` follows a type's fields. A type whose fields' types grow without end
+ * passes any depth, and one deeper than this is taken to reach a handle, which costs only a walk. */
+const HandleSearchDepth: usize = 12
+
+// Whether an object of type `t` may reach a handle. `depth` is zero for the object whose type is `t`
+// exactly; a field of an open or abstract class or of a trait may hold any subtype, so it may reach
+// one. `seen` holds the types being decided.
+private may_reach_handle(l: *Lowering, t: &Type, seen: *Buf[string], depth: usize) -> bool
+    if depth > HandleSearchDepth then return true
+    *t match
+        Tuple(items) -> any_reaches_handle(l, items, seen, depth)
+        Union(items) -> any_reaches_handle(l, items, seen, depth)
+        Opaque(_, _, _, repr) -> may_reach_handle(l, repr, seen, depth)
+        Data(id, _, args) ->
+            if seen_before(seen, t) then return false
+            val d = l.program.data[id]
+            for v in 0..<d.variants.len()
+                // A variant hiding types may hold anything its packs do.
+                if hides(l, id, v) then return true
+                if any_reaches_handle(l, variant_fields_at(d, id, v, args).unwrap_or(buf()), seen, depth) then return true
+            false
+        Class(id, _, args) ->
+            val k = l.program.classes[id]
+            if handle_target(k.decl) is Some(_) || c_handle_type(k.decl) is Some(_) then return true
+            if c_memory_class(l.program.classes, id) is Some(_) then return true
+            if keeps_owners(l, t) then return false
+            // An array's elements are no field of its class. A vector's nodes are arrays of its
+            // elements, whichever of the library's vector classes it is.
+            if is_array_class(k) || (is_vector_class(k) && !vector_extended(l, id)) then return any_reaches_handle(l, args, seen, depth)
+            if depth > 0 && (k.decl.modifier == "trait" || k.decl.modifier == "open" || k.decl.modifier == "abstract") then return true
+            if seen_before(seen, t) then return false
+            var fields: Buf[&Type] = buf()
+            for f in k.fields
+                fields.push(substitute(f.ty.unwrap_or(ErrorType), class_owner(id), args))
+            any_reaches_handle(l, fields, seen, depth)
+        Unit | Nothing | Bool | Char | Real | Str | Byte | Int(_) -> false
+        _ -> true
+
+private any_reaches_handle(l: *Lowering, types: Buf[&Type], seen: *Buf[string], depth: usize) -> bool
+    for t in types
+        if may_reach_handle(l, t, seen, depth + 1) then return true
+    false
+
+// Whether `t` is among the types `seen`, to which it is added where it is not.
+private seen_before(seen: *Buf[string], t: &Type) -> bool
+    val key = type_key(t)
+    for s in *seen
+        if s == key then return true
+    seen.push(key)
+    false
+
+// Whether a class outside the core library extends `vector`, whose fields may hold anything.
+private vector_extended(l: *Lowering, vector: usize) -> bool
+    for k in l.program.classes
+        if k.module_name != CoreModule && k.superclass is Some(up)
+            if *up is Class(id, _, _) && id == vector then return true
+    false
 
 /** The classes and traits `t` conforms to besides itself and `Any`, each once, and for a ranged or
  * predicate type each type down its chain of bases. A tuple's other tuple types are tested through

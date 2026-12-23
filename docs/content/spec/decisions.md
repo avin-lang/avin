@@ -20431,6 +20431,23 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed (branch `future-all`; [threads](/spec/threads/#what-is-shared)): **handing a value over
+  stops at an object whose type can hold no handle**, besides one shared between owners. The compiler
+  decides it for each type and marks the type's record, from every field the object has: a function,
+  an `Any`, or a field of a trait or an open or abstract class may hide a handle, so such a type is
+  still looked into. WHY: a future's or a thread's body is a function, whose type shows nothing of its
+  captures, so each start looked through all it captured: futures that each read one vector cost the
+  square of its length. ALTERNATIVES: judging a collection's fields by its type arguments, as a send
+  judges its message (misses a handle an iterator holds behind a trait); a walk that remembers what it
+  visited from one hand-over to the next (another thread may have changed it).
+- Proposed (branch `future-all`): **what `Future.all` gathers and where a future's value is left are
+  shared between owners**, so handing over a function that waits on them stops there. Each value's
+  handles are put in transit as it is gathered. WHY: registering each function looked through all the
+  values gathered so far. ALTERNATIVE: the rule above alone (still the square for futures of
+  connections, functions or a trait's objects).
+- Proposed (branch `future-all`): **`xs.traverse(f)` and `xs.sequence()` with futures are refused by
+  naming `Future.traverse(xs, f)` and `Future.all(xs)`**, on a collection only. ALTERNATIVE: an
+  `Applicative` for `Future`, which its `Sendable` bounds rule out.
 
 ## Open
 
