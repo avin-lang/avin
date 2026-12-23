@@ -16379,7 +16379,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   interpolation, and a line that cannot be made to fit stays long. A list the source wrote one item
   per line stays so though it fits, with or without the comma; a list on one line that fits stays
   on it, a comma after its last item kept. The comma is not added in parentheses holding one item
-  (`(x,)` is a one-item tuple), nor to a filled literal, which keeps the source's. The parser now
+  (`(x,)` is refused), nor to a filled literal, which keeps the source's. The parser now
   takes a comma after a repeated parameter, the last in its list (`f(xs: int*,)`), which it refused,
   so a parameter list ending in one can be broken. Two instabilities a narrower width exposed are
   fixed, both where a source-broken list sat inside an expression too wide for one line: such a
@@ -16509,6 +16509,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed (branch `named-tuples`; [tuples](/spec/types/#tuples)): **a tuple has two parts or more,
+  and a comma after the only part in parentheses is refused**, in a value, a type and a pattern.
+  `(3,)` made a tuple whose type could not be written (`(int,)` read as `int`), which had no
+  `Display` and which `(n,)` did not match. A function type of one parameter and a call still take
+  a comma after their last. WHY: one part alone says nothing the part does not, and a comma that
+  changes a value's type is easy to miss. ALTERNATIVES: a one-part type written `(int,)`, with its
+  own impls (a type for one spelling, and a comma left over from an edit changes a program's
+  meaning); reading `(3,)` as `3` (hides a part left out).
 - Proposed (branch `cps-tail`; [tail calls](/spec/declarations/#tail-calls)): **a parameter of a
   lambda or local function, captured by a lambda or local function written inside it, is captured
   as its value, as a top-level function's parameter is**, so continuation passing whose inner

@@ -985,6 +985,9 @@ tuples with an [impl](/spec/declarations/#impl) naming a tuple type built from i
 `impl[A, B] (A, B)` or `impl[A] (A, A)`, and a module implements a trait of its own for every tuple
 of an arity, `impl[A: Enc, B: Enc] Enc for (A, B)` ([Bounds](generics.md#bounds)).
 
+A tuple has two parts or more. Parentheses around one value, type or pattern are that value, type or
+pattern, and a comma after it, `(x,)`, is an error saying to leave it out.
+
 Where a value fills the rest of a line, a tuple needs no parentheses: after `=` in a function, clause
 or binding, after `return`, after `->` in a `match` arm, and as a line of a block, including its
 last. Inside brackets and in the body of a one-line `if` or `while`, a comma separates other things,
