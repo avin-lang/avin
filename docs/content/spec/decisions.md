@@ -525,7 +525,7 @@ a decision changes, this page and the chapter change together.
   every element only after checking every index, which would need a check of its own from each type
   with an `update`. Built on the branch `indexed-places`. Review with the user: the order is visible
   where an index is one of the places.
-- Proposed (branch `indexed-places`): a compound multiple assignment of elements combines by the
+- Settled on the user's delegation 2026-12-23 (branch `indexed-places`): a compound multiple assignment of elements combines by the
   operator alone, as one of fields does, and never calls an element's own `op=` method, so
   `rows(0), rows(1) += x, y` is not `rows(0) += x` and `rows(1) += y` where a row has `+=`. An `update`
   that takes its value by name is given one already evaluated with the right side.
@@ -9150,7 +9150,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   unbounded. WHY: the digits are exact, so a `real`'s range has no part in them; and `1e1000000000`
   as a literal makes the program expand gigabytes, as the same text given to `parse` would.
   ALTERNATIVES: no bound (a slip of the keyboard stops the program at run time); a bound only for
-  `BigDecimal` (a program's own type meets the same expansion). **Review with the user.** Proposed: a
+  `BigDecimal` (a program's own type meets the same expansion). **Review with the user.** Settled on
+  the user's delegation 2026-12-23: a
   literal too small for a `real` stays `0`, the nearest one, as it always was, and no warning is
   given; a refused literal in a default argument is reported where it is declared, not at each call
   that takes it; a `Rational` still takes no decimal literal, `1e400` included.
@@ -20483,6 +20484,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   on a new line. ALTERNATIVES: keep the source's comma on a list that fits (the style then depends
   on who wrote it); a comma that asks for the list to be broken (a one-character change would
   re-lay a whole call, and a break after the opening bracket asks for it already).
+- Settled on the user's delegation 2026-12-23 (branch `union-advice`): **the error for two arguments that give a type
+  argument types with nothing in common advises only what makes the call check**. A union of
+  references: written as the type argument where one argument is its value (all of the call's type
+  arguments, where it has several), otherwise by declaring the type the call yields, or, for an
+  overloaded method, a receiver holding the union. A union with a scalar member: the receiver and the
+  argument rebuilt, spelled for a `Result`, an `Option`, an `Either`, a map and a collection, and in
+  words for any other type. Nothing is advised where an invariant position, a written type argument or
+  the type expected of the call decided the type argument. ALTERNATIVES: making the expected type
+  decide it for a scalar union too (no `Result[int, string]` is a `Result[int, bool | string]`
+  without being rebuilt); one general sentence for every case (it leaves the reader to find the form
+  that checks).
+- Settled on the user's delegation 2026-12-23 (branch `union-advice`): **a named function with a union parameter decides a
+  type argument still open there, by its own type**: `keep(5, describe)` for
+  `keep[T](a: T, f: (T) -> string) -> string` and `describe(x: int | string)` takes `T` as
+  `int | string`. Where the parameter is known it is still made a function of the member, as before.
+  ALTERNATIVES: the literal deciding first, so that `T` is `int` (every other argument is asked
+  before a literal is).
+- Settled on the user's delegation 2026-12-23 (branch `union-advice`): **a value shown by its type's name shows a union in it
+  with its members in the order of the normal form**, `Holder[int | string]` for a
+  `Holder[string | int]` with no `Display` of its own. The two spellings are one type with one
+  rendering, and following whichever was lowered first made a build that reused the instance cache
+  name a string it did not define, which failed in clang. `type_of` still describes a type as it was
+  written. ALTERNATIVES: the spelling in the instance's cache key (every instance over a union made
+  once per spelling).
 
 ## Open
 

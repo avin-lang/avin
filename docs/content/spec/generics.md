@@ -338,6 +338,14 @@ impl[A] Chain[A]
   type decides a type argument only where it admits the bound; otherwise the argument is inferred as
   if nothing were expected and the result then passed as any value is, so `m.getOrElse(k, "none")`
   on a map of strings, passed where a `Display` is expected, takes `W` as `string`.
+- **A union is asked for where it holds**: the expected type decides a type argument as a union that
+  admits the bound, which a union of references does, so
+  `val q: Result[int, Colour | string] = r.flatMap(f)` checks for an `r: Result[int, string]` and an
+  `f` whose errors are `Colour`s. A union with a [scalar member](/spec/unions/#representation) is laid
+  out by its tag, so no `Result[int, string]` is a `Result[int, bool | string]` and neither the
+  expected type nor a written type argument makes the call one: both sides are rebuilt, as in
+  `r.mapErr[bool | string](e -> e).flatMap(x -> f(x).mapErr[bool | string](e -> e))`. The error for
+  two types with nothing in common advises whichever of these the call takes.
 - **An override writes the overridden method's lower bound, or none**: it may assume no more of its
   type arguments than the method it overrides does. Calls through a trait dispatch as any generic
   trait method's do.
@@ -644,6 +652,12 @@ infer is.
   (the whole parameter, a covariant argument of a generic type, a tuple part, a function's result)
   is a lower bound, so with nothing expected `cat :: dogs` is a `List[Animal]`, `pair(cat, dog)`
   for `pair[T](a: T, b: T)` takes `Animal`, and `firstOf(Some(cat), Some(dog))` takes it too. An
+  argument that is itself the type argument's value converts to what is decided, and one that holds
+  such a value inside it (an element, a tuple's part, a function's result) is passed as it is, so what
+  is decided must be seen from the type it holds with no conversion, as [variance](#variance)
+  requires, whatever order the arguments come in: with `x: int | string` and `words: Vector[string]`,
+  `one(x, words)` for `one[T](a: T, held: Vector[T])` is an error, and so is `made(any, number)` for
+  `made[T](a: T, f: () -> T)`, `any: Any` and `number: () -> int`. An
   expected type decides the type argument before the arguments do, except where the result names it
   as a contravariant argument of a generic type: there the expected type bounds it only from below
   (a `Sink[T]` is a `Sink[Nothing]` whatever `T` is), so the arguments decide it, and the expected

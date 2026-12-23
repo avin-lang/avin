@@ -1023,6 +1023,8 @@ struct Checker
     /** While set, a function's name is tried against a function type as it is written only: it takes no
      * tuple apart (see `apart_passing`), so that a candidate that needs it to is taken after the others. */
     whole_names: bool = false
+    /** The call whose arguments are being checked, for the advice a refused one gives. */
+    advised: Option[AdvisedCall] = None
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, self.chain_note)
 
@@ -1042,6 +1044,17 @@ struct Checker
         val d = error(shown_at(self.shown, at), message)
         self.units[unit].report.add(if extra == "" then d else d.with_note(extra))
 end Checker
+
+/** A call whose arguments are being checked: its receiver's type, the type it yields, its own type
+ * parameters' names with the type arguments they are given, and, for each argument checked so far, its
+ * parameter's type and its own. */
+struct AdvisedCall
+    receiver: Option[&Type]
+    result: &Type
+    names: Buf[string]
+    type_args: Buf[&Type]
+    params: Buf[&Type]
+    given: Buf[&Type]
 
 /** An inference variable `id` of a type argument whose parameter a type parameter bounds, and `upper`,
  * the type the call gives the bounding parameter. */
@@ -19876,6 +19889,10 @@ private adapted_function(c: *Checker, at: Span, name: string, id: usize, expecte
     for i in 0..<ps.len()
         val declared = zonk(c, symbol.params[i])
         if *declared is Union(_) && !same_type(declared, zonk(c, ps[i])) then adapts = true
+    // Where a parameter's type is still unknown, as in `keep(5, describe)` for
+    // `keep[T](a: T, f: (T) -> string)`, the function's own type decides it.
+    for p in ps
+        if *zonk(c, p) is Var(_) then adapts = false
     // The lambda is held to the rules for a `@sendable` function where one is expected, as a lambda
     // written there is, so the function is taken as one.
     if !adapts && widens_results(c, Function(symbol.params, result_of(c, id, at), is_sendable_function(want)), want) then adapts = true
@@ -32424,7 +32441,10 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
             c.mapping_lambdas.put(span_key(unit, argument_value(args[0]).span), true)
     val before_arguments = c.units[unit].report.len()
     val reported = c.reported_count
+    val outer_advised = c.advised
+    c.advised = Some(advised_call(s, declared, type_args))
     var typed = check_arguments_after(c, passed_args, targets, checked, &open, &later_declared, &later_wanted, places)
+    c.advised = outer_advised
     val refused = c.reported_count > reported
     if name == "fold" && typed.len() == 2 && c.units[unit].report.len() > before_arguments then hint_fold_shape(c, unit, callee, passed_args, typed[0], before_arguments)
     c.sendable_args = outer_sendable
@@ -33354,7 +33374,9 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
         if sound && i < wanted.len()
             if wanted[i] is Some(p)
                 t = as_decided(c, t, p)
-                if other_layout_inside(c, p, t.ty) then c.note(unit_of(c), args[i].value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i)))
+                if other_layout_inside(c, p, t.ty)
+                    val hint = if widened_clash(c, p, t.ty) is Some(clash) then clash_hint(c, p, t.ty, clash, "", "") else ""
+                    c.note(unit_of(c), args[i].value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i)) + hint)
         typed.push(t)
     typed
 
@@ -34434,10 +34456,18 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
                         c.bodies[id] = Some(TExpr(body.span, raw, NoneAs(body)))
                         c.symbols[id].result = Some(raw)
                         return TExpr(delayed.span, ByName(raw), delayed.kind)
+                var undecided: Buf[usize] = buf()
+                for v in *open
+                    undecided.push(v)
                 if !(*yields is Nothing) && !constrain(c, raw, yields, open, true)
-                    val hint = if *raw is Var(_) then type_argument_union_hint(c, zonk(c, raw), yields) else widened_union_hint(c, raw, yields)
+                    val hint = if *raw is Var(v) then type_argument_union_hint(c, v, yields, &undecided, place) else widened_union_hint(c, raw, yields, &undecided)
                     c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place) + hint)
             return delayed
+    // Holding the argument to its parameter may decide a type argument for good, and what a refusal
+    // advises is about those the arguments before it left open.
+    var undecided: Buf[usize] = buf()
+    for v in *open
+        undecided.push(v)
     // A `match` function so passed where a `PartialFunction` is expected makes its two lambdas as
     // `@sendable` functions, checked where they are made as a lambda passed there is.
     val outer_match = c.sendable_match
@@ -34470,8 +34500,16 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
             // written, since it is read at that type and no union is what was meant.
             val decided = zonk(c, p)
             val read_as_number = number_expression(arg.value) && (*decided is Int(_) || *decided is Real || *decided is Byte || takes_integers(c, decided) || takes_decimals(c, decided))
-            val hint = if !(*p is Var(_)) then widened_union_hint(c, p, value.ty) elif !read_as_number then type_argument_union_hint(c, decided, value.ty) else ""
+            var hint = ""
+            if *p is Var(v)
+                if !read_as_number then hint = type_argument_union_hint(c, v, value.ty, &undecided, place)
+            else hint = widened_union_hint(c, p, value.ty, &undecided)
             c.note(unit, arg.value.span, mismatch_for(c, decided, value.ty, place) + hint + tupled_hint(c, arg.value, p, value.ty))
+        elif c.advised is Some(call)
+            var seen = call
+            seen.params.push(p)
+            seen.given.push(value.ty)
+            c.advised = Some(seen)
     value
 
 // Where function value `value`, of type `found`, takes the elements of the one tuple the function type
@@ -34510,32 +34548,160 @@ private expected_argument(c: *Checker, value: &Expr, p: &Type, open: *Buf[usize]
     val literals = (!is_literal(value) && (holds_literal(value) || holds_decimal(value))) || tier == 1 || tier == 2 || asks_other_collection(c, value, p)
     loosen_for(c, p, open, true, literals)
 
-// Where two arguments give one type argument types that agree on none, the union to write as the
-// type argument where both are wanted, since inference never forms one.
-private type_argument_union_hint(c: *Checker, a: &Type, b: &Type) -> string
-    val x = zonk(c, a)
+// Where an argument of type `b` does not fit the type argument `i`, which the arguments before it, or a
+// lower bound, decided so far: how to take either type, since inference never forms a union. Written as
+// the type argument, the union takes a value that is itself the type argument's, and one inside another
+// type only where it is laid out as the union is; otherwise the value that holds it has to be rebuilt.
+// Nothing is advised of a type argument that is not in `undecided`: what was written, what the call is
+// expected to yield, or an invariant position decided it, and no union written here would agree.
+private type_argument_union_hint(c: *Checker, i: usize, b: &Type, undecided: *Buf[usize], place: string) -> string
+    if open_index(undecided, i) is None then return ""
+    val x = zonk(c, Var(i))
     val y = zonk(c, b)
     if !union_member_type(x) || !union_member_type(y) || shared_traits(c, x, y).len() >= 2 then return ""
     var both: Buf[&Type] = buf()
     both.push(y)
     both.push(x)
-    s"; a type argument is never inferred as a union: to take either, write it, as in `[${type_name(union_of(both))}]`"
+    val union = union_of(both)
+    if takes_union(c, i, union)
+        // An operator has nowhere to write a type argument.
+        if place != "" then return s"; a type argument is never inferred as a union: to take either, write it, as in `[${written_with(c, i, union)}]`"
+        if !yields_argument(c, i) then return ""
+        return s"; a type argument is never inferred as a union: to take either, declare the type this call yields, with `${type_name(union)}` in it"
+    val how = rebuilt_receiver(c, i, x, union) match
+        Some(form) -> s"call it on `$form`"
+        None -> s"give it values rebuilt with `${type_name(union)}` in their types"
+    s"; a type argument is never inferred as a union, and ${rebuilding(union)}: to take either, $how"
+
+/** Whether type argument `i` of the call being checked may be `union`: its lower bound is seen as that,
+ * as a reference is, and no argument checked so far holds inside it a value laid out otherwise. */
+private takes_union(c: *Checker, i: usize, union: &Type) -> bool
+    if contains_id(c.widening, i) && !is_reference(union) then return false
+    val call = c.advised match
+        Some(call) -> call
+        None -> return true
+    val saved = save_vars(c)
+    settle(c, i, union)
+    var takes = true
+    for k in 0..<call.params.len()
+        if other_layout_inside(c, call.params[k], call.given[k]) then takes = false
+    restore_vars(c, saved)
+    takes
+
+/** Why a value inside another type is not one of `union`, a union that is not laid out as a reference. */
+private rebuilding(union: &Type) -> string
+    val has = if has_type_params(union) then "may have" else "has"
+    s"a value inside another type becomes one of `${type_name(union)}`, which $has a scalar member, only when rebuilt"
+
+/** The type arguments to write at the call being checked for its type argument `i` to be `t`: the
+ * others as decided so far, or by their parameters' names. */
+private written_with(c: *Checker, i: usize, t: &Type) -> string
+    val call = c.advised match
+        Some(call) -> call
+        None -> return type_name(t)
+    var out = ""
+    for k in 0..<call.type_args.len()
+        val given = zonk(c, call.type_args[k])
+        var shown = if has_unknowns(given) then call.names[k] else type_name(given)
+        if *call.type_args[k] is Var(v)
+            if v == i then shown = type_name(t)
+        out = if out == "" then shown else s"$out, $shown"
+    if out == "" then type_name(t) else out
+
+/** Whether the type the call being checked yields names its type argument `i`, so that declaring that
+ * type decides it. */
+private yields_argument(c: *Checker, i: usize) -> bool
+    val call = c.advised match
+        Some(call) -> call
+        None -> return false
+    var one: Buf[usize] = buf()
+    one.push(i)
+    mentions_open(call.result, &one)
+
+/** The receiver of the call being checked rebuilt to hold `union` where it holds `held`, the lower
+ * bound of type argument `i`. */
+private rebuilt_receiver(c: *Checker, i: usize, held: &Type, union: &Type) -> Option[string]
+    if !contains_id(c.widening, i) then return None
+    val receiver = zonk(c, c.advised?.receiver?)
+    val name = if core_type_named(c, receiver, "Result") then "r" elif core_type_named(c, receiver, "Option") then "o" elif core_type_named(c, receiver, "Either") then "e" elif is_core_map(c, receiver) then "m" else "xs"
+    rebuilt(c, name, receiver, held, union)
+
+/** The call that rebuilds `subject`, a value of type `t`, to hold `union` where it holds `held`; None
+ * where `t` is no type of the core library that has one. */
+private rebuilt(c: *Checker, subject: string, t: &Type, held: &Type, union: &Type) -> Option[string]
+    val args = *t match
+        Data(_, _, args) -> args
+        Class(_, _, args) -> args
+        _ -> return None
+    val u = type_name(union)
+    val last = args.len() > 0 && same_type(zonk(c, args[args.len() - 1]), held)
+    val first = args.len() > 0 && same_type(zonk(c, args[0]), held)
+    if core_type_named(c, t, "Result") then return if last then Some(s"$subject.mapErr[$u](e -> e)") elif first then Some(s"$subject.map[$u](x -> x)") else None
+    if core_type_named(c, t, "Either") then return if last then Some(s"$subject.map[$u](x -> x)") elif first then Some(s"$subject.swap.map[$u](x -> x).swap") else None
+    if !last then return None
+    if core_type_named(c, t, "Option") then return Some(s"$subject.map[$u](x -> x)")
+    if is_core_map(c, t) then return Some(s"$subject.mapValues[$u](x -> x)")
+    val iterable = core_class(c, "Iterable")?
+    if args.len() == 1 && ancestor_type(c.classes, c.data, t, iterable) is Some(_) then Some(s"$subject.map[$u](x -> x)") else None
+
+/** Whether `t` is a map of the core library's: a `Map`, or a type conforming to it. */
+private is_core_map(c: *Checker, t: &Type) -> bool = core_class(c, "Map") match
+    Some(k) -> ancestor_type(c.classes, c.data, t, k) is Some(_)
+    None -> false
 
 // Where `actual` does not fit parameter type `p` because a type argument with a lower bound inside it
 // has no common type with what `actual` gives it, as the `string` errors of a function given to
-// `Result.flatMap` on a `Result[int, NumberError]`: the union to write in the type wanted.
-private widened_union_hint(c: *Checker, p: &Type, actual: &Type) -> string = widened_hint(c, p, actual, "declare the type this call yields, with", "in it")
-
-// `widened_union_hint` advising to keep both types by `before`, the union, then `after`.
-private widened_hint(c: *Checker, p: &Type, actual: &Type, before: string, after: string) -> string
-    val (held, given) = widened_clash(c, p, actual) match
-        Some(pair) -> pair
+// `Result.flatMap` on a `Result[int, NumberError]`: how to keep both. As in `type_argument_union_hint`,
+// only a type argument in `undecided` is decided by the type the call is declared to yield.
+private widened_union_hint(c: *Checker, p: &Type, actual: &Type, undecided: *Buf[usize]) -> string
+    val clash = widened_clash(c, p, actual) match
+        Some(clash) -> clash
         None -> return ""
+    if open_index(undecided, clash.id) is None then return ""
+    val declare = if yields_argument(c, clash.id) then "declare the type this call yields, with" else ""
+    clash_hint(c, p, actual, clash, declare, "in it")
+
+// The hint for `clash`, met in giving `actual` for `p`. A union of references is kept by `before`, the
+// union, then `after`, where `before` is not empty. One with a scalar member is laid out by its tag, so
+// whatever holds a value of either type has to be rebuilt.
+private clash_hint(c: *Checker, p: &Type, actual: &Type, clash: WidenedClash, before: string, after: string) -> string
+    val (held, given) = (clash.held, clash.given)
     if !union_member_type(held) || !union_member_type(given) || shared_traits(c, held, given).len() >= 2 then return ""
     var both: Buf[&Type] = buf()
     both.push(given)
     both.push(held)
-    s"; `${type_name(held)}` and `${type_name(given)}` have no common type, and a type argument is never inferred as a union: to keep either, $before `${type_name(union_of(both))}` $after"
+    val union = union_of(both)
+    val u = type_name(union)
+    val apart = s"; `${type_name(held)}` and `${type_name(given)}` have no common type"
+    if is_reference(union)
+        if same_type(union, held) || same_type(union, given) then return ""
+        if before == "" then return s"$apart, and a type argument is never inferred as a union"
+        return s"$apart, and a type argument is never inferred as a union: to keep either, $before `$u` $after"
+    val receiver = rebuilt_receiver(c, clash.id, held, union)
+    val argument = rebuilt_argument(c, p, clash, union)
+    if same_type(union, held)
+        // The mismatch itself says how where the argument is an instance of the parameter's type.
+        if scalar_union_inside(c, strict(zonk(c, p)), strict(zonk(c, actual))) is Some(_) then return ""
+        val how = if argument is Some(form) then s": give it `$form`" else ""
+        return s"; ${rebuilding(union)}$how"
+    if same_type(union, given)
+        val how = if receiver is Some(form) then s": call it on `$form`" else ""
+        return s"; ${rebuilding(union)}$how"
+    var how = s"rebuild both with `$u` in their types"
+    if receiver is Some(r)
+        if argument is Some(a) then how = s"call it on `$r`, given `$a`"
+    s"$apart, a type argument is never inferred as a union, and ${rebuilding(union)}: to keep either, $how"
+
+/** The argument that met `clash` rebuilt to hold `union`: a function by calling it, anything else by
+ * itself. */
+private rebuilt_argument(c: *Checker, p: &Type, clash: WidenedClash, union: &Type) -> Option[string]
+    val holder = clash.holder?
+    val collection = !(core_type_named(c, holder, "Result") || core_type_named(c, holder, "Option") || core_type_named(c, holder, "Either") || is_core_map(c, holder))
+    val subject = *strict(zonk(c, p)) match
+        Function(ps, _, _) -> if ps.len() == 1 then "f(x)" else return None
+        _ -> if collection then "ys" else "other"
+    val form = rebuilt(c, subject, holder, clash.given, union)?
+    Some(if subject == "f(x)" then s"x -> $form" else form)
 
 // The hint of `widened_union_hint` for the first typed argument that candidate `s` of an overloaded
 // method refuses, where that is what keeps the candidate from the call; empty otherwise. An overload
@@ -34554,6 +34720,8 @@ private unrelated_hint(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
     var open = open_type_args(c, type_args, s.known.len())
     constrain_lowers(c, s.owner, s.type_params, s.known.len(), type_args, &open)
     val params = substitute_all(s.params, s.owner, type_args)
+    val outer_advised = c.advised
+    c.advised = Some(advised_call(s, substitute(s.result, s.owner, type_args), type_args))
     var hint = ""
     var refused = false
     for j in 0..<args.len()
@@ -34562,20 +34730,42 @@ private unrelated_hint(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
             val p = strict(argument_type(c, s, params, binding, args, j).unwrap())
             if !(*t.ty is Nothing) && mentions_open(p, &open) && !constrain(c, p, strict(t.ty), &open, true)
                 refused = true
-                hint = widened_hint(c, p, strict(t.ty), "call it on a value with", "in its type")
+                if widened_clash(c, p, strict(t.ty)) is Some(clash) then hint = clash_hint(c, p, strict(t.ty), clash, "call it on a value with", "in its type")
+    c.advised = outer_advised
     c.widening.truncate(widening)
     c.capped.truncate(capped)
     restore_vars(c, saved)
     hint
 
+/** The call of `s` being checked, yielding `result`, as its advice needs it. */
+private advised_call(s: Signature, result: &Type, type_args: Buf[&Type]) -> AdvisedCall
+    var names: Buf[string] = buf()
+    var own: Buf[&Type] = buf()
+    for i in s.known.len()..<type_args.len()
+        names.push(s.type_params[i].name)
+        own.push(type_args[i])
+    AdvisedCall(if s.receiver is Some(r) then Some(r.ty) else None, result, names, own, buf(), buf())
+
+/** A type argument with a lower bound, the inference variable `id`, that is `held` so far where an
+ * argument gives it `given`, a part of the argument's part `holder`: None where that is the whole
+ * argument, or is inside another type itself. */
+private struct WidenedClash
+    id: usize
+    held: &Type
+    given: &Type
+    holder: Option[&Type]
+    depth: usize
+
 /** What a type argument with a lower bound inside `p` is so far and what `actual` gives it there,
- * where neither is an instance of the other. */
-private widened_clash(c: *Checker, p: &Type, actual: &Type) -> Option[(&Type, &Type)]
+ * where neither is seen as the other with no conversion. */
+private widened_clash(c: *Checker, p: &Type, actual: &Type) -> Option[WidenedClash]
     val given = zonk(c, actual)
     if *p is Var(i)
         val held = zonk(c, p)
         if !contains_id(c.widening, i) || has_unknowns(held) || has_unknowns(given) || holds_error(held) || holds_error(given) then return None
-        return if fits(c, given, held) || fits(c, held, given) then None else Some((held, given))
+        val apart = !fits(c, given, held) && !fits(c, held, given)
+        val laid_apart = !same_type(held, given) && (tagged_union(held) || tagged_union(given))
+        return if apart || laid_apart then Some(WidenedClash(i, held, given, None, 0)) else None
     *p match
         Function(_, r, _) -> *given match
             Function(_, q, _) -> widened_clash(c, r, q)
@@ -34585,17 +34775,25 @@ private widened_clash(c: *Checker, p: &Type, actual: &Type) -> Option[(&Type, &T
             Tuple(ys) -> widened_clash_among(c, xs, ys)
             _ -> None
         Data(d, _, xs) -> *given match
-            Data(e, _, ys) if d == e -> widened_clash_among(c, xs, ys)
+            Data(e, _, ys) if d == e -> held_by(given, widened_clash_among(c, xs, ys))
             _ -> None
         // A collection given for an `Iterable[W]` is seen as the `Iterable` it is.
         Class(k, _, xs) -> ancestor_type(c.classes, c.data, given, k) match
             Some(up) -> *up match
-                Class(_, _, ys) -> widened_clash_among(c, xs, ys)
+                Class(_, _, ys) -> held_by(given, widened_clash_among(c, xs, ys))
                 _ -> None
             None -> None
         _ -> None
 
-private widened_clash_among(c: *Checker, xs: Buf[&Type], ys: Buf[&Type]) -> Option[(&Type, &Type)]
+/** `clash` met inside `holder`. */
+private held_by(holder: &Type, clash: Option[WidenedClash]) -> Option[WidenedClash]
+    val inner = clash?
+    Some(WidenedClash(inner.id, inner.held, inner.given, if inner.depth == 0 then Some(holder) else None, inner.depth + 1))
+
+/** Whether `t` is a union laid out by its tag, having a member that is no reference. */
+private tagged_union(t: &Type) -> bool = *t is Union(_) && !is_reference(t)
+
+private widened_clash_among(c: *Checker, xs: Buf[&Type], ys: Buf[&Type]) -> Option[WidenedClash]
     if xs.len() != ys.len() then return None
     for i in 0..<xs.len()
         val clash = widened_clash(c, xs[i], ys[i])
@@ -34612,6 +34810,7 @@ private mismatch_for(c: *Checker, wanted: &Type, found: &Type, place: string) ->
     val text = expected_found_for(c, wanted, found, place)
     // The advice for a collection of a narrower type says what to write; a common type would not help.
     if narrowed_inside(c, zonk(c, wanted), zonk(c, found)) is Some(_) then return text
+    if scalar_union_inside(c, zonk(c, wanted), zonk(c, found)) is Some(_) then return text
     val traits = shared_traits(c, wanted, zonk(c, found))
     if traits.len() < 2 then return text
     var names = ""
@@ -34852,7 +35051,7 @@ private sendable_hint(c: *Checker, wanted: &Type, found: &Type) -> string
     val adapted = section_adapter(c, w, f)
     if adapted != "" then return s"; pass `$adapted`"
     if scalar_union_inside(c, w, f) is Some(u)
-        return s"; `${type_name(u)}` has a scalar member, so a value inside another type becomes one of it only when rebuilt, as by `r.mapErr(e -> e)` or `xs.map(x -> x)`, whose lambda injects"
+        return s"; `${type_name(u)}` has a scalar member, so a value inside another type becomes one of it only when rebuilt, as by `r.mapErr[${type_name(u)}](e -> e)` or `xs.map[${type_name(u)}](x -> x)`, whose lambda injects"
     val plain: &Type = *w match
         Function(ps, r, true) -> Function(ps, r, false)
         _ -> return ""
