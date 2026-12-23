@@ -457,7 +457,8 @@ doubt, and the runtime can contain it:
   stopping any other actor is an error: an actor that should end on request is sent a message
   saying so.
 - **Children end first.** An ending actor stops each child, and waits for their ends, before it ends
-  itself; an actor's tree of children is torn down from the leaves.
+  itself; an actor's tree of children is torn down from the leaves. Siblings are stopped in no
+  particular order.
 - **`stopping`** is a block in the actor's body that runs whenever the actor ends or restarts, the
   place to close handles and tell others. It runs after a failure too, on state the trap may have
   left half changed, so it does only what is safe on any state. A trap inside it is reported and the
