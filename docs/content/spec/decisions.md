@@ -20249,6 +20249,13 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `int | string`. Where the parameter is known it is still made a function of the member, as before.
   ALTERNATIVES: the literal deciding first, so that `T` is `int` (every other argument is asked
   before a literal is).
+- Proposed 2026-12-22 (branch `union-advice`): **a value shown by its type's name shows a union in it
+  with its members in the order of the normal form**, `Holder[int | string]` for a
+  `Holder[string | int]` with no `Display` of its own. The two spellings are one type with one
+  rendering, and following whichever was lowered first made a build that reused the instance cache
+  name a string it did not define, which failed in clang. `type_of` still describes a type as it was
+  written. ALTERNATIVES: the spelling in the instance's cache key (every instance over a union made
+  once per spelling).
 
 ## Open
 
