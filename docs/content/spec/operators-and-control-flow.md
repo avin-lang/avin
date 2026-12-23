@@ -799,7 +799,7 @@ main()
   println(a)
 ```
 
-```output
+```text output
 [1, 3, 5, 8]
 3 [9, 3, 5, 8]
 [17, 3, 5, 17]

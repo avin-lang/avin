@@ -316,7 +316,7 @@ main()
   println(b)
 ```
 
-```output
+```text output
 [1, 2, 3, 10, 20, 30]
 [1, 2, 3]
 ```
