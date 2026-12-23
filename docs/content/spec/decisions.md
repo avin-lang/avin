@@ -9124,7 +9124,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 **Deferred**
 
-- Path-dependent and intersection types; inferred unions; implicit parameters; macros.
+- Path-dependent and intersection types; inferred unions; implicit parameters; macros (a design is
+  [proposed](/spec/metaprogramming/)).
 - Settled by the user 2026-11-13: **Avin has higher-kinded types and a standard Functor, Monad and
   Traverse family**, reversing their deferral; the design's choices are under
   [Proposed](#proposed) (branch `hkt-design`), and the guiding rule the user gave with it is that
@@ -20431,6 +20432,36 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed 2026-12-22 (branch `metaprogramming`, a design with nothing built;
+  [compile-time metaprogramming](/spec/metaprogramming/)). **Review with the user** before any of it
+  is built.
+  - **Types are checked first and evaluation comes second**: an interpreter in the compiler runs
+    ordinary Avin on the checked program, and no type, overload or declaration depends on what it
+    answers. WHY: errors stay where the mistake is, and the language server types a program without
+    running any of it. ALTERNATIVES: macros over the syntax tree checked after expansion (an author's
+    mistake reported to each caller); plugins, or constants compiled and run natively (a
+    dependency's code with the builder's rights, and wrong for another machine).
+  - **Five stages, each worth having alone**: `const val`; contracts decided at calls whose arguments
+    are known; `const require` and `static const val` in derive templates; `inline` functions with
+    `const` parameters; `Code[T]` and `quote:`. Recommended: build the first three, the fourth after
+    them, and the fifth only when a second library needs it. WHY: derivation covers code for a type's
+    fields already, and most of what the packages lack is a mistake reported early.
+  - **A constant is asked for by `const val`, and may call any function that turns out only to
+    compute.** ALTERNATIVES: evaluating every `val` where possible (builds slow, and values move, by
+    edits that show neither); only functions declared `pure` (refuses a parser that keeps its
+    position in a field); a mark on every such function (spreads over the core library, though it
+    would keep one package's change from breaking another's constant).
+  - **A call certain to break its `require` is an error**, except in a test that expects the trap,
+    and one that cannot be decided is checked at run time as now; **`const require` is checked only
+    while compiling**, for a function that handles the bad value itself. ALTERNATIVES: a warning; a
+    hook for interpolators alone (serves no ordinary call).
+  - **The evaluator reaches no file, network, environment, clock or binding, with no setting to allow
+    it, and stops by counted steps, memory and depth.** WHY: a dependency can do nothing by being
+    compiled, and a program builds on every machine or on none. ALTERNATIVE: reading the package's
+    embedded resources (left as a question: large files would pass through the compiler).
+  - **Code is built only of quotes checked where they are written, with hygiene that has no
+    exception, and never declares anything.** ALTERNATIVES: text or tokens as code; annotations that
+    rewrite a declaration (what a module declares would no longer be what it says).
 
 ## Open
 

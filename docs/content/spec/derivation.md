@@ -20,8 +20,8 @@ that streams. The [worked example](#a-json-library) below is that library's core
 
 Generic code over a type's fields needs, for each field, a call at that field's own type, so that
 `string` fields encode as strings and `int` fields as numbers, each call direct. Avin has no
-type-level lists, and macros are deferred, so the question is who writes
-those calls.
+type-level lists, and code that builds code is only
+[proposed](/spec/metaprogramming/), so the question is who writes those calls.
 
 | Approach | What it needs | Verdict |
 | --- | --- | --- |
@@ -760,4 +760,4 @@ reported as any such pair is.
   shape: a nested type is described through the walk, at its own type.
 - **No compile-time evaluation of library code.** A template cannot reject a misuse of its
   annotations while compiling, such as `@JsonOmit` on a field with no default; that failure shows
-  when a value is decoded.
+  when a value is decoded. A way to is [proposed](/spec/metaprogramming/#derivations-that-check-and-precompute).
