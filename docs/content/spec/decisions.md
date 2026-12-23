@@ -20431,6 +20431,36 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed (branch `generic-lambdas`; [generics](/spec/generics/#generic-function-values)): **a
+  generic function is a value**, written `[T] -> (x: T) -> x`, of type `[T] -> (T) -> T`. The feature
+  was asked for by the user; this replaces the rule that a generic function is only declared. WHY this
+  spelling: the list is the one a declaration has, and `[T] ->` cannot begin anything else where an
+  expression or a type begins. ALTERNATIVES: `[T](x: T) -> x` (in a type, `[T](T) -> T` is one token
+  from the vector type `[](T) -> T`, and a list literal followed by parentheses is a call of the
+  list); a keyword (a word for something the punctuation already says).
+- Proposed (branch `generic-lambdas`): **a generic function type is a trait with one generic method,
+  and a value of it an object of a class made for the function**. The compiler makes one trait for each
+  shape: the type with its parameters numbered and each largest part that names none of them taken out
+  as a parameter of the trait, covariant, contravariant or invariant as it stands in the type. So
+  equality up to names, subtyping, type patterns, reification, method tables, copies by instance and
+  the polymorphic-recursion check are those of traits, with no second mechanism. WHY it is sound: a
+  call through a trait's generic method already has a copy for each implementation and each list of
+  type arguments the whole program calls it at. COST: that product of copies, and a refusal of any
+  lambda calling a value of its own type at a larger instance. ALTERNATIVES: one copy of the code over
+  boxed values (needs a run-time representation Avin does not have, and boxes every `int`); values that
+  exist only while compiling, inlined where they are called (cannot be stored in a field or a list);
+  copies found by following each value from where it is made to where it is called (fewer copies, but
+  a value stored in a list is lost to it, so it is an optimization and never the rule).
+- Proposed (branch `generic-lambdas`): **parts of the type that name its own parameter are
+  invariant**. ALTERNATIVE: `[T] -> (T) -> Vector[T]` seen as `[T] -> (T) -> Iterable[T]`, which
+  needs a wrapping object at the conversion, a cost and a change of identity nothing on the page
+  shows; the lambda that does it is short.
+- Proposed (branch `generic-lambdas`): **no generic function type is inferred**, not even for `x -> x`
+  where one is expected. WHY: what a lambda without a list means would depend on the expected type,
+  and its errors would name type parameters nobody wrote. ALTERNATIVE: taking the list from the
+  expected type, which can be added later and breaks nothing.
+- Proposed (branch `generic-lambdas`): **`@sendable` and `using` are refused in a generic function
+  type**. ALTERNATIVE: allowing them once a program needs them; neither changes what is accepted now.
 
 ## Open
 

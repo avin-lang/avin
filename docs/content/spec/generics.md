@@ -733,10 +733,115 @@ infer is.
   `Either[int, Nothing]` an `Either[int, string]`, with no conversion, in a declared type, an
   argument, a branch, and a type pattern alike.
 - Nothing is generalized implicitly: a local `val f = (x) -> x` with no use that settles `x` is an
-  error. Polymorphic functions are declared with type parameters.
+  error. A generic function is written with its type parameters, as a declaration or as a
+  [generic lambda](#generic-function-values).
 
 Explicit type arguments may always be given: `parse[int](text)`, `Map.empty[string, int]`, or a
 leading prefix with the rest inferred.
+
+## Generic function values
+
+A value may be a function that is still generic. Its type is a type parameter list, `->` and a
+function type, and a **generic lambda** is a type parameter list, `->` and a lambda:
+
+```avin
+val same: [T] -> (T) -> T = [T] -> (x: T) -> x
+
+both(f: [T] -> (T) -> T) -> (int, string) = (f(1), f("one"))
+
+larger = [T: Ord] -> (x: T, y: T) -> if x < y then y else x
+```
+
+`both` calls `f` at two types that whoever made `f` did not know. A parameter of type `(T) -> T`
+cannot do that: there the caller of `both` chooses one `T` for the whole call.
+
+### Writing one
+
+- The list is a function's own type parameter list: bounds (`[T: Ord & Show]`), a bound by an
+  earlier parameter, lower bounds and constructor parameters (`[F[_]: Functor, A]`). It names at
+  least one parameter, and a variance mark in it is an error, as it is on a function's.
+- What follows a type's list is a function type with its parameters in parentheses; what follows a
+  value's list is a lambda in any of its forms, one with a block or clauses for a body included.
+  `->` associates to the right, so a result may be generic itself: `(int) -> [T] -> (T) -> T`. In a
+  union the type is written in parentheses.
+- A generic lambda's parameters have their types written, unless the generic function type expected
+  gives them: `val same: [T] -> (T) -> T = [A] -> x -> x`. The two lists then agree in length, in
+  order and in bounds; their names are free.
+- **It is never confused with a list or with type arguments.** A list literal is not followed by
+  `->`, so `[`, the parameters, `]` and `->` where an expression begins are a generic lambda. After
+  an expression `[` still begins type arguments: `f[int]`. In the head of a `match` arm `[x] -> …`
+  is the sequence pattern it has always been, and the `->` that ends an arm's guard is never taken
+  into a lambda, so `x if x == [y] -> …` compares with a list. `[]T` in a type is still a vector.
+
+### Calling one
+
+A call infers the type arguments from the arguments and the expected type, as a call of a declared
+function does, or takes them written: `f(1)`, `f[long](1)`, a leading prefix with the rest inferred.
+Bounds are checked at the call. Arguments are given by position, as to any function value.
+
+Where a plain function type is expected, a generic function value is taken at the type arguments that
+make it one, as a named generic function is: `xs.map(same)`, or `same[int]` with them written.
+
+### Where a value comes from
+
+A generic function type is given a value by:
+
+- a generic lambda;
+- a value of the same type, or of a subtype;
+- the **name of a function**, a method value included, that can be called as the type says: with the
+  type's parameters standing for unknown types that have only their bounds, some instance of the
+  function takes those parameters and yields that result. So `identity` is an `[T] -> (T) -> T`, a
+  function requiring `T: Ord` is an `[T: Ord] -> (T, T) -> T` and not an `[T] -> (T, T) -> T`, and
+  `describe(x: Any) -> string` is an `[T] -> (T) -> string`. Of overloaded functions the one that
+  fits is taken, and it is an error where none or several do.
+
+**No generic function type is inferred.** `x -> x` where one is expected is an error that shows the
+type parameters to write, and `val f = identity` still asks for its type arguments: only a written
+list makes a value generic.
+
+### Subtyping
+
+Two generic function types are the same type where they differ only in the names of their parameters.
+The order of the parameters and their bounds count. The parts of the type that name none of its own
+parameters vary as a function type's do, covariant in the result and contravariant in the parameters:
+an `[T] -> (T, Animal) -> Dog` is an `[T] -> (T, Dog) -> Animal`. A part that names one is compared
+exactly, so an `[T] -> (T) -> Vector[T]` is not an `[T] -> (T) -> Iterable[T]`; the lambda
+`[T] -> (x: T) -> f(x)` makes one from the other.
+
+A generic function value is an `Any` and a reference. It may be stored in a field, a `var`, a list or
+a map, passed, returned, captured and given to itself as an argument, and a type pattern finds it by
+its type. It captures what a lambda captures, and may use the type parameters of the function around
+it, which are then fixed when it is made.
+
+### What it costs
+
+Avin has no code that works at every type: each instance of a generic function is its own code. What
+makes a value called at types its maker never saw possible is that the whole program is compiled at
+once. A generic function type is a trait with one generic method, and each generic function value is
+an object with that method, so what [reification](#reification) says of generic methods on traits
+holds here:
+
+- a call goes through the object's method table to the copy for its type arguments. It boxes nothing,
+  so an `int` is passed as an `int`;
+- **the number of copies is a product**: every function made into a value of the type is compiled at
+  every list of type arguments that any value of the type is called at, whether or not the two ever
+  meet. A declared generic function has copies only for the calls made to it, so it is the better
+  choice where the caller can name it;
+- a call through a value may reach any function of the type. A generic lambda that calls a value of
+  its own type at a larger instance of its own parameter, as `[T] -> (x: T) -> f(Box(x)).value`
+  does, is therefore [polymorphic recursion](#polymorphic-recursion) and an error, even where `f`
+  would never lead back to it.
+
+### What is refused
+
+Each of these is an error that says so:
+
+| Written | Why |
+|---|---|
+| `@sendable [T] -> …`, or a generic function value where a sendable value is needed | what its copies capture and call is not known where it is sent |
+| a generic function type crossing a `@sysl` or C binding | the other side cannot ask for a copy |
+| `using` in a generic function type or lambda | a given is found at a call by its type, which such a call may not know |
+| a function with a `@threaded` or a repeated parameter, by name | its call does more than pass arguments; a lambda that calls it is a value |
 
 ## Higher-kinded types
 
