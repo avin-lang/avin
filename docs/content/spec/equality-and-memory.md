@@ -46,6 +46,38 @@ or a class's, hold for the type arguments that implement the trait: `data Pair[A
 derives Display` displays a `Pair[int, string]`, and a `Pair[Plain, int]` is still made but does not
 display.
 
+**`compare` is a total order, `real`'s too.** The operators on reals are IEEE 754's, so `<`, `<=`,
+`>`, `>=` and `==` are false where either side is NaN, and `!=` is true; the methods they are written
+with, `less` to `greaterOrEqual` and `equals`, answer the same, and so does generic code over a
+`T: Ord` that writes an operator. `compare` orders the reals by value with **NaN after every other,
+the infinity included, and equal to itself**, whatever its sign and payload; `-0.0` and `0.0` are
+equal, as `==` has them and their hash agrees. What puts values in order goes by `compare`, and so
+works with a NaN among them:
+
+- the sorts put NaN last, a descending one first; `search` finds it there; a priority queue takes it
+  out first;
+- a `TreeMap` or a `TreeSet` holds one NaN, its greatest key. A `HashMap` or a `HashSet` finds keys by
+  `==`, so a NaN put in one is never found again and a second is one more: keys that may be NaN want
+  the sorted kind;
+- `maxBy` and `minBy` compare keys by `compare`, so a NaN key is the greatest, and the least only where
+  every key is NaN;
+- a tuple, an `Option`, a sequence, a `Reverse` and a type that derives `Ord` compare what they hold by
+  `compare`, and their own operators follow: `(real.NaN, 1) < (real.NaN, 2)`, while `==` on them is
+  still false, their parts not being equal.
+
+`max` and `min` are arithmetic, as `math.max` is: NaN where any value is NaN, wherever it stands,
+whether written `a max b`, `max(a, b, c)` or `xs.max`. `x.clamp(low, high)` leaves a NaN `x` as it is,
+traps on a NaN `low`, which orders after every other `high`, and takes a NaN `high` for no upper bound.
+Code of your own that needs an order over a `T: Ord`, rather than an operator, calls `compare`.
+
+```text
+val xs = [2.0, real.NaN, 1.0]
+xs.sorted                          // [1, 2, NaN]
+xs.max                             // NaN
+real.NaN.compare(1.0)              // 1
+real.NaN < 1.0 or real.NaN >= 1.0  // false
+```
+
 All five derivations are [derive templates](/spec/derivation/#the-built-in-derivations) in the core
 library, written against the type's shape as any library's are; what is the language's own is only
 when they apply.

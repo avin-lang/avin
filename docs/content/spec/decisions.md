@@ -20431,6 +20431,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Settled on the user's delegation 2026-12-23 (branch `real-order`): **`real`'s `compare` is a total
+  order, with NaN equal to itself and after every other real; the operators `<`, `<=`, `>`, `>=` and
+  `==` on reals stay IEEE 754's** ([equality](/spec/equality-and-memory/)). WHY: with NaN equal to
+  every number, `compare` was no order: a sort left its input half sorted, `search` found a NaN at any
+  index, and a sorted map or set with a NaN key lost others. ALTERNATIVES: refuse `Ord` to `real`,
+  which takes `sorted` from every program for a value few hold; trap on a NaN; NaN before every other.
+  **Review with the user**: `compare` and `<` now differ on NaN.
+- Proposed (branch `real-order`): **the choices that follow from it.** (1) `-0.0` and `0.0` are equal
+  under `compare`, so `compare` is zero wherever `==` holds, the hashes agree, and a `TreeSet` holds
+  what a `HashSet` does. ALTERNATIVE: `-0.0` first, as IEEE 754's own total order has it, which makes a
+  sorted set and a hash set of the same numbers differ. (2) Every NaN is one value under `compare`,
+  its sign and payload ignored. (3) `less`, `lessOrEqual`, `greater`, `greaterOrEqual` and `equals` on
+  a `real` are the operators, so `x.less(y)` is `x < y`, and an operator means the same in generic code
+  as out of it. What puts values in order, in the library and in a program's generic code, calls
+  `compare`. ALTERNATIVE: generic code's `<` as `compare(…) < 0`, which gives one expression two
+  meanings by where it is written. (4) `max` and `min` over a collection, the free functions and the
+  `Max` and `Min` semigroups combine by the elements' own `max` and `min`, so all are NaN when any
+  value is, as `math.max` is, where the answer depended on the NaN's place. ALTERNATIVE: by `compare`,
+  so that `xs.min` passes over a NaN while `a min b` does not. (5) `maxBy` and `minBy`
+  choose an element by its key's `compare`: a NaN key is the greatest. (6) `clamp` checks its bounds by
+  `compare`, so a NaN lower bound traps where it passed silently, a NaN upper bound is none, and a NaN
+  value stays NaN. (7) A NaN key in a `HashMap` or a `HashSet` is never found, as `==` says;
+  a sorted map or set holds and finds one. ALTERNATIVE: hashed keys compared by an equality of their
+  own, a second meaning of "equal" that every key type would have to define.
 
 ## Open
 
