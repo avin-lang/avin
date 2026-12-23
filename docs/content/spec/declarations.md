@@ -188,7 +188,9 @@ their parameter types differ. A call chooses among them by its arguments:
 - A number literal reaches for a type in steps, and the first step at which some candidate fits
   decides the call. First it takes the built-in numbers it can be, `int`, `long`, `byte` or `real`
   and the traits they implement, and a type parameter whose bounds its own type (`int`, `long` or
-  `real`) meets. Where no candidate fits so, it also takes a type that takes its kind of literal and
+  `real`) meets. Where no candidate fits so, it takes a
+  [ranged or predicate type](/spec/contracts/#ranged-and-predicate-types) of one whose interval
+  admits it, alone or as a union's member. Next it takes a type that takes its kind of literal and
   no wider kind, an integer literal a type that [takes integers](/spec/types/#integers-meet-a-type-that-takes-them)
   and not decimals (`BigInt`), a decimal literal a type that
   [takes decimals](/spec/types/#decimals-meet-a-type-that-takes-them) (`BigDecimal`), and any type
