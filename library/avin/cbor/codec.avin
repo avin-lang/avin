@@ -94,13 +94,11 @@ private decodeAll[A: CborDecoder](r: CborReader) -> Result[A, CborError]
 
 private keyOf(f: FieldShape) -> string = f.annotation[CborKey]().map(k -> k.name).getOrElse(f.name)
 
-private nameOf(
-    v: VariantShape
-) -> string = v.annotation[CborKey]().map(k -> k.name).getOrElse(v.name)
+private nameOf(v: VariantShape) -> string =
+  v.annotation[CborKey]().map(k -> k.name).getOrElse(v.name)
 
-private tagOf(t: TypeShape) -> string = t.annotation[CborTag]().map(
-  tag -> tag.key
-).getOrElse("type")
+private tagOf(t: TypeShape) -> string =
+  t.annotation[CborTag]().map(tag -> tag.key).getOrElse("type")
 
 // The built-in types: a `bool`, the integers, a `real` at its shortest width, a string as a text
 // string, a byte array as a byte string, a `Cbor` as itself.
@@ -199,9 +197,8 @@ impl[A: CborEncoder] CborEncoder for List[A]
       a.encode(out)
 
 impl[A: CborDecoder] CborDecoder for List[A]
-  static decode(r: CborReader) -> Result[List[A], CborError] = decodeElements[A](r).map(
-    items -> items.toList
-  )
+  static decode(r: CborReader) -> Result[List[A], CborError] =
+    decodeElements[A](r).map(items -> items.toList)
 
 // A map, a `HashMap` or a `TreeMap`, is a CBOR map of its entries in the map's own order, a key of any
 // type the program can encode; a key written twice in the input keeps its last value.
@@ -209,19 +206,15 @@ impl[K: CborEncoder, A: CborEncoder] CborEncoder for HashMap[K, A]
   encode(out: CborWriter) = encodeEntries(out, self.size, self.iterator())
 
 impl[K: CborDecoder, A: CborDecoder] CborDecoder for HashMap[K, A]
-  static decode(r: CborReader) -> Result[HashMap[K, A], CborError] = decodeEntries(
-    r,
-    HashMap.newBuilder[K, A](),
-  )
+  static decode(r: CborReader) -> Result[HashMap[K, A], CborError] =
+    decodeEntries(r, HashMap.newBuilder[K, A]())
 
 impl[K: CborEncoder, A: CborEncoder] CborEncoder for TreeMap[K, A]
   encode(out: CborWriter) = encodeEntries(out, self.size, self.iterator())
 
 impl[K: CborDecoder, A: CborDecoder] CborDecoder for TreeMap[K, A]
-  static decode(r: CborReader) -> Result[TreeMap[K, A], CborError] = decodeEntries(
-    r,
-    TreeMap.newBuilder[K, A](),
-  )
+  static decode(r: CborReader) -> Result[TreeMap[K, A], CborError] =
+    decodeEntries(r, TreeMap.newBuilder[K, A]())
 
 private encodeEntries[K: CborEncoder, A: CborEncoder](
     out: CborWriter,
@@ -262,10 +255,8 @@ private isWritten[F: CborEncoder](f: FieldShape, value: F) -> bool =
 private data FieldCounter(shape: TypeShape, count: int)
 
 impl ShapeVisitor for FieldCounter
-  variant(v: VariantShape) -> FieldCounter = FieldCounter(
-    shape,
-    if shape.variantCount > 1 then 1 else 0,
-  )
+  variant(v: VariantShape) -> FieldCounter =
+    FieldCounter(shape, if shape.variantCount > 1 then 1 else 0)
 
 impl FieldCounter
   field[F: CborEncoder](f: FieldShape, value: F) -> FieldCounter =
@@ -288,40 +279,56 @@ impl FieldWriter
       value.encode(out)
     self
 
-// The derived decoder reads as the bytes come: the discriminator first, where the type has several
-// variants, then each key, decoding its value at that field's type. A key no field has is skipped, a
-// key written twice is an error, and a field absent from the input takes its default, or its type's
-// `whenMissing`, or is an error naming it. The deriving type keeps `Missable`'s default, `None`, unless
-// it implements `Missable` itself.
+// The derived decoder reads as the bytes come: the discriminator, where the type has several
+// variants, then each key, decoding its value at that field's type. A discriminator that is not the
+// first key is looked for further on in the map, and the reader comes back to the first. A key no
+// field has is skipped, a key written twice is an error, the discriminator among them, and a field
+// absent from the input takes its default, or its type's `whenMissing`, or is an error naming it. The
+// deriving type keeps `Missable`'s default, `None`, unless it implements `Missable` itself.
 derive CborDecoder for T
   static decode(r: CborReader) -> Result[T, CborError] = T.build(FieldReader(r))
 
-private data FieldReader(r: CborReader)
+private class FieldReader(r: CborReader)
+  // The discriminator, None for a type of one variant, and the offset after its key where the key was
+  // not the map's first, else 0.
+  var tag: Option[string] = None
+  var tagEnd: long = 0
 
 impl ShapeBuilder[CborError] for FieldReader
   variant(t: TypeShape) -> Result[int, CborError]
     r.beginMap()?
     if t.variantCount == 1 then return Ok(0)
-    val tag = tagOf(t)
-    if r.nextKey()? != Some(tag) then return Err(
-      r.error(s"expected \"$tag\" first, naming the variant")
-    )
-    val name = r.readText().mapErr(e -> e.inField(tag))?
+    val key = tagOf(t)
+    tag = Some(key)
+    r.keep()
+    val name = r.nextKey()? match
+      Some(first) if first == key ->
+        r.letGo()
+        r.readText().mapErr(e -> e.inField(key))?
+      Some(first) -> r.nameAhead(key, first)? match
+        Some(ahead) ->
+          tagEnd = ahead.keyEnd
+          ahead.name
+        None -> return Err(unnamed(key))
+      None -> return Err(unnamed(key))
     t.variants.find(v -> nameOf(v) == name) match
       Some(v) -> Ok(v.index)
-      None -> Err(r.error(s"unknown variant \"$name\"").inField(tag))
+      None -> Err(r.error(s"unknown variant \"$name\"").inField(key))
 
   next(v: VariantShape) -> Result[Option[int], CborError]
     while r.nextKey()? is Some(key)
-      if v.fields.find(
-        f -> not f.has(CborOmit) and keyOf(f) == key
-      ) is Some(f) then return Ok(Some(f.index))
+      if tagEnd == 0 or r.offset() != tagEnd
+        if v.fields.find(f -> not f.has(CborOmit) and keyOf(f) == key) is Some(f)
+          return Ok(Some(f.index))
+        if tag == Some(key) then return Err(r.error(s"duplicate field \"$key\""))
       r.skipValue()?
     Ok(None)
 
   duplicate(f: FieldShape) -> CborError = r.error(s"duplicate field \"${keyOf(f)}\"")
 
 impl FieldReader
+  private unnamed(key: string) -> CborError = r.error(s"missing \"$key\", naming the variant")
+
   field[F: CborDecoder](f: FieldShape) -> Result[F, CborError] =
     F.decodeCborField(r).mapErr(e -> e.inField(keyOf(f)))
 

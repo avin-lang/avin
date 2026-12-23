@@ -1,0 +1,492 @@
+// The discriminator of a type of several variants in `avin.cbor` and `avin.msgpack`: it is written
+// first, but deterministic encoding sorts the keys and another program writes them in any order, so a
+// derived decoder finds it wherever it stands in the map, from bytes and from a `Reader`. What it costs
+// to look, how far it looks, and the errors of a map that names no variant, two, or an unknown one.
+import avin.cbor
+
+import avin.cbor.{
+  Cbor, CborDecoder, CborEncoder, CborError, CborOmit, CborOptions, CborReader, CborTag
+}
+
+import avin.msgpack
+
+import avin.msgpack.{
+  Msgpack, MsgpackDecoder, MsgpackEncoder, MsgpackError, MsgpackOmit, MsgpackOptions, MsgpackTag
+}
+
+import avin.time.monotonic
+
+// `library/tests` is one module, so the names here are prefixed `Ta`; `hexArray` and `SlowReader` are
+// in `binary_helpers.avin`.
+
+// `kind` sorts after `to`, being longer, and before `amount`.
+@CborTag("kind")
+@MsgpackTag("kind")
+data TaMove derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+  TaGo(to: string, amount: int, note: Option[Option[string]])
+  TaStay
+  TaSay(kind: string, z: int)
+  TaHide(a: int, @CborOmit @ MsgpackOmit secret: int = 7)
+
+data TaExpr derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+  TaNeg(e: TaExpr)
+  TaAdd(l: TaExpr, zright: TaExpr)
+  TaItems(e: Vector[int])
+
+data TaTrip(
+    name: string,
+    moves: Vector[TaMove],
+) derives CborEncoder, CborDecoder, MsgpackEncoder, MsgpackDecoder
+
+private val taGo = TaGo("Oslo", 3, Some(Some("by train")))
+
+private taCborEntries(value: TaMove) -> Vector[(Cbor, Cbor)] = cbor.toTree(value) match
+  cbor.Dict(entries) -> entries
+  other -> fail(s"$other is not a map")
+
+private taMsgpackEntries(value: TaMove) -> Vector[(Msgpack, Msgpack)] = msgpack.toTree(value) match
+  msgpack.Dict(entries) -> entries
+  other -> fail(s"$other is not a map")
+
+// The entries as a map of indefinite length.
+private taIndefinite(entries: Vector[(Cbor, Cbor)]) -> Array[byte]
+  val out = Buffer[byte]()
+  out.addOne(byte(0xBF))
+  for (k, v) in entries
+    for b in cbor.encodeTree(k) do out.addOne(b)
+    for b in cbor.encodeTree(v) do out.addOne(b)
+  out.addOne(byte(0xFF))
+  out.toArray()
+
+private taCborError[A](result: Result[A, CborError]) -> string = result match
+  Ok(_) -> "no error"
+  Err(e) -> e.toString()
+
+private taMsgpackError[A](result: Result[A, MsgpackError]) -> string = result match
+  Ok(_) -> "no error"
+  Err(e) -> e.toString()
+
+@test("a CBOR variant reads with its keys in every order, of either length, whole or by the byte")
+taCborOrders()
+  for value in [taGo, TaGo("", -1, Some(None))]
+    var orders = 0
+    for order in taCborEntries(value).permutations()
+      orders += 1
+      val bytes = cbor.encodeTree(cbor.Dict(order))
+      assertEq(cbor.decode[TaMove](bytes), Ok(value))
+      assertEq(cbor.decode[TaMove](SlowReader(bytes, 1)), Ok(value))
+      assertEq(cbor.decode[TaMove](cbor.Dict(order)), Ok(value))
+      val open = taIndefinite(order)
+      assertEq(cbor.decode[TaMove](open), Ok(value))
+      assertEq(cbor.decode[TaMove](SlowReader(open, 1)), Ok(value))
+    assertEq(orders, 24)
+  // an absent field of an `Option` of an `Option`, which is left out of the map
+  for order in taCborEntries(TaGo("x", 1, None)).permutations()
+    assertEq(cbor.decode[TaMove](cbor.encodeTree(cbor.Dict(order))), Ok(TaGo("x", 1, None)))
+
+@test("a MessagePack variant reads with its keys in every order, whole or by the byte")
+taMsgpackOrders()
+  for value in [taGo, TaGo("", -1, Some(None))]
+    var orders = 0
+    for order in taMsgpackEntries(value).permutations()
+      orders += 1
+      val bytes = msgpack.encodeTree(msgpack.Dict(order))
+      assertEq(msgpack.decode[TaMove](bytes), Ok(value))
+      assertEq(msgpack.decode[TaMove](SlowReader(bytes, 1)), Ok(value))
+      assertEq(msgpack.decode[TaMove](msgpack.Dict(order)), Ok(value))
+    assertEq(orders, 24)
+  for order in taMsgpackEntries(TaGo("x", 1, None)).permutations()
+    assertEq(
+      msgpack.decode[TaMove](msgpack.encodeTree(msgpack.Dict(order))),
+      Ok(TaGo("x", 1, None)),
+    )
+
+@test("deterministic bytes, their keys sorted, read back, under strict reading too")
+taDeterministic()
+  val trip = TaTrip("north", [taGo, TaStay, TaGo("b", 0, None), TaHide(4)])
+  val c = cbor.encode(trip, deterministic = true)
+  val m = msgpack.encode(trip, deterministic = true)
+  assertEq(cbor.decode[TaTrip](c), Ok(trip))
+  assertEq(cbor.decode[TaTrip](c, CborOptions(strict = true)), Ok(trip))
+  assertEq(cbor.decode[TaTrip](SlowReader(c, 3), CborOptions(strict = true)), Ok(trip))
+  assertEq(msgpack.decode[TaTrip](m), Ok(trip))
+  assertEq(msgpack.decode[TaTrip](m, MsgpackOptions(strict = true)), Ok(trip))
+  assertEq(msgpack.decode[TaTrip](SlowReader(m, 3), MsgpackOptions(strict = true)), Ok(trip))
+  // sorted, `to` stands before `kind`: {"to": "b", "kind": "TaGo", "amount": 0}
+  assertEq(
+    hexOf(cbor.encode(TaGo("b", 0, None), deterministic = true)),
+    "a362746f6162646b696e64645461476f66616d6f756e7400",
+  )
+
+@test("strict reading refuses unsorted keys and long forms before a late discriminator")
+taStrict()
+  val strict = CborOptions(strict = true)
+  // {"to": "b", "amount": 0, "kind": "TaGo"}
+  assertEq(
+    taCborError(
+      cbor.decode[TaMove](hexArray("a362746f616266616d6f756e7400646b696e64645461476f"), strict)
+    ),
+    "map keys are not in sorted order, without repeats at byte 14",
+  )
+  // {"a": 24 in two bytes too many, "kind": "TaHide"}, and an indefinite array there
+  assertEq(
+    taCborError(cbor.decode[TaMove](hexArray("a26161190018646b696e6466546148696465"), strict)),
+    "a: an argument is not in its shortest form at byte 3",
+  )
+  assertEq(
+    taCborError(cbor.decode[TaMove](hexArray("a261619fff646b696e6466546148696465"), strict)),
+    "a: an indefinite length is not deterministic at byte 3",
+  )
+  assertEq(
+    taCborError(cbor.decode[TaMove](hexArray("a261617f6162ff646b696e6466546148696465"), strict)),
+    "a: an indefinite length is not deterministic at byte 3",
+  )
+  assertEq(
+    taMsgpackError(
+      msgpack.decode[TaMove](
+        hexArray("83a2746fa162a6616d6f756e7400a46b696e64a45461476f"),
+        MsgpackOptions(strict = true),
+      )
+    ),
+    "map keys are not in sorted order, without repeats at byte 14",
+  )
+
+@test("recursive variants, each named late, read back in both formats")
+taNested()
+  val tree = TaAdd(TaNeg(TaAdd(TaItems([1, 2]), TaNeg(TaItems([])))), TaNeg(TaNeg(TaItems([3]))))
+  val c = cbor.encode(tree, deterministic = true)
+  val m = msgpack.encode(tree, deterministic = true)
+  assertEq(cbor.decode[TaExpr](c), Ok(tree))
+  assertEq(cbor.decode[TaExpr](SlowReader(c, 1)), Ok(tree))
+  assertEq(
+    cbor.decode[Vector[TaExpr]](cbor.encode([tree, tree], deterministic = true)),
+    Ok([tree, tree]),
+  )
+  assertEq(msgpack.decode[TaExpr](m), Ok(tree))
+  assertEq(msgpack.decode[TaExpr](SlowReader(m, 1)), Ok(tree))
+  // items on both sides of the length from which an item read ahead is held
+  for n in 55..75
+    val e = TaNeg(TaAdd(TaNeg(TaItems(Vector.fill(n, 1))), TaItems(Vector.fill(n, 2))))
+    assertEq(cbor.decode[TaExpr](cbor.encode(e, deterministic = true)), Ok(e))
+    assertEq(msgpack.decode[TaExpr](msgpack.encode(e, deterministic = true)), Ok(e))
+
+@test("every kind of CBOR item is passed on the way to the discriminator")
+taCborItems()
+  // each the value of the unknown key "x", before {"kind": "TaStay"}
+  for item in [
+    "00",
+    "1903e8",
+    "3863",
+    "1bffffffffffffffff",
+    "43010203",
+    "5f41014102ff",
+    "5fff",
+    "6161",
+    "7f61616162ff",
+    "7fff",
+    "80",
+    "8301820203a0",
+    "9f019fffff",
+    "a0",
+    "a1616181f6",
+    "bf0102ff",
+    "c11a514b67b0",
+    "d9d9f7c18100",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f0",
+    "f8ff",
+    "f93c00",
+    "fa47c35000",
+    "fb3ff199999999999a",
+  ]
+    val bytes = hexArray(s"a26178${item}646b696e6466546153746179")
+    assertEq(cbor.decode[TaMove](bytes), Ok(TaStay))
+    assertEq(cbor.decode[TaMove](SlowReader(bytes, 1)), Ok(TaStay))
+  for (item, message) in [
+    ("ff", "x: expected a value, found a break at byte 3"),
+    ("1c", "x: the additional information 28 is reserved at byte 3"),
+    ("5f6161ff", "x: expected a definite byte string chunk, found a text string at byte 4"),
+    ("7f7f6161ffff", "x: expected a definite text string chunk, found a text string at byte 4"),
+    (
+      "9a7fffffff",
+      "x: a collection of 2147483647 items is longer than the limit of 1048576 at byte 3",
+    ),
+    ("7a7fffffff", "x: a text string of 2147483647 is longer than the limit of 16777216 at byte 3"),
+  ]
+    assertEq(
+      taCborError(cbor.decode[TaMove](hexArray(s"a26178${item}646b696e6466546153746179"))),
+      message,
+    )
+
+@test("every kind of MessagePack item is passed on the way to the discriminator")
+taMsgpackItems()
+  for item in [
+    "00",
+    "e0",
+    "cd03e8",
+    "d3ffffffffffffffff",
+    "c403010203",
+    "a0",
+    "a161",
+    "d90161",
+    "90",
+    "93019202c0",
+    "dc000101",
+    "80",
+    "81a16191c0",
+    "de0001a16101",
+    "c70301aabbcc",
+    "d401aa",
+    "d6ff514b67b0",
+    "c0",
+    "c2",
+    "c3",
+    "ca47c35000",
+    "cb3ff199999999999a",
+  ]
+    val bytes = hexArray(s"82a178${item}a46b696e64a6546153746179")
+    assertEq(msgpack.decode[TaMove](bytes), Ok(TaStay))
+    assertEq(msgpack.decode[TaMove](SlowReader(bytes, 1)), Ok(TaStay))
+  for (item, message) in [
+    ("c1", "x: the format byte 0xC1 is never used at byte 3"),
+    (
+      "dd7fffffff",
+      "x: a collection of 2147483647 items is longer than the limit of 1048576 at byte 3",
+    ),
+    ("db7fffffff", "x: a string of 2147483647 is longer than the limit of 16777216 at byte 3"),
+  ]
+    assertEq(
+      taMsgpackError(msgpack.decode[TaMove](hexArray(s"82a178${item}a46b696e64a6546153746179"))),
+      message,
+    )
+
+@test("a CBOR map that names no variant, two or an unknown one is an error with its path")
+taCborErrors()
+  error(text: string) -> string = taCborError(cbor.decode[Vector[TaMove]](hexArray(text)))
+  // [{}], [{"a": 1}], the same of indefinite length
+  assertEq(error("81a0"), "[0]: missing \"kind\", naming the variant at byte 2")
+  assertEq(error("81a1616101"), "[0]: missing \"kind\", naming the variant at byte 5")
+  assertEq(error("81bf616101ff"), "[0]: missing \"kind\", naming the variant at byte 6")
+  // [{"kind": "TaStay"}, {"a": 1, "kind": "x"}], [{"kind": "x"}]
+  assertEq(
+    error("82a1646b696e6466546153746179a2616101646b696e646178"),
+    "[1].kind: unknown variant \"x\" at byte 17",
+  )
+  assertEq(error("81a1646b696e646178"), "[0].kind: unknown variant \"x\" at byte 9")
+  // the name an integer: after another key, and first
+  assertEq(
+    error("81a2616101646b696e6401"),
+    "[0].kind: expected a text string, found an integer at byte 10",
+  )
+  assertEq(
+    error("81a1646b696e6401"),
+    "[0].kind: expected a text string, found an integer at byte 7",
+  )
+  // named twice: first and last, both late, at once, and with two names
+  val stay = "646b696e6466546153746179"
+  assertEq(error(s"81a3${stay}616101${stay}"), "[0]: duplicate field \"kind\" at byte 22")
+  assertEq(error(s"81a3616101${stay}${stay}"), "[0]: duplicate field \"kind\" at byte 22")
+  assertEq(error(s"81a2${stay}${stay}"), "[0]: duplicate field \"kind\" at byte 19")
+  assertEq(error(s"81a3616101${stay}646b696e646178"), "[0]: duplicate field \"kind\" at byte 22")
+  // a field written twice: both before the name, and one on each side
+  val hide = "646b696e6466546148696465"
+  assertEq(error(s"81a3616101616102${hide}"), "[0]: duplicate field \"a\" at byte 7")
+  assertEq(error(s"81a3616101${hide}616102"), "[0]: duplicate field \"a\" at byte 19")
+  // a field's own error, before the name and after it, and a missing field's
+  assertEq(
+    error(s"81a261616178${hide}"),
+    "[0].a: expected an integer, found a text string at byte 4",
+  )
+  assertEq(
+    error(s"81a3617801${hide}61616178"),
+    "[0].a: expected an integer, found a text string at byte 19",
+  )
+  assertEq(error(s"81a2617801${hide}"), "[0]: missing field \"a\" at byte 17")
+  // a key that is not text, and input that ends before the name, in it and after it
+  assertEq(error("81a261610101"), "[0]:expected a text string, found an integer at byte 5")
+  assertEq(error("81bf616118"), "[0].a: the input ends inside an item at byte 5")
+  assertEq(error("81bf61618201"), "[0].a: the input ends inside an item at byte 6")
+  assertEq(error("81bf616101"), "[0]: the input ends inside an item at byte 5")
+  assertEq(error("81bf616101646b696e6466"), "[0].kind: the input ends inside an item at byte 11")
+  assertEq(error(s"81bf616101${hide}"), "[0]: the input ends inside an item at byte 17")
+
+@test("a MessagePack map that names no variant, two or an unknown one is an error with its path")
+taMsgpackErrors()
+  error(text: string) -> string = taMsgpackError(msgpack.decode[Vector[TaMove]](hexArray(text)))
+  assertEq(error("9180"), "[0]: missing \"kind\", naming the variant at byte 2")
+  assertEq(error("9181a16101"), "[0]: missing \"kind\", naming the variant at byte 5")
+  assertEq(error("9182a16101a46b696e64a178"), "[0].kind: unknown variant \"x\" at byte 12")
+  assertEq(
+    error("9182a16101a46b696e6401"),
+    "[0].kind: expected a string, found an integer at byte 10",
+  )
+  val stay = "a46b696e64a6546153746179"
+  assertEq(error(s"9183${stay}a16101${stay}"), "[0]: duplicate field \"kind\" at byte 22")
+  assertEq(error(s"9183a16101${stay}${stay}"), "[0]: duplicate field \"kind\" at byte 22")
+  val hide = "a46b696e64a6546148696465"
+  assertEq(error(s"9183a16101a16102${hide}"), "[0]: duplicate field \"a\" at byte 7")
+  assertEq(error(s"9183a16101${hide}a16102"), "[0]: duplicate field \"a\" at byte 19")
+  assertEq(error(s"9182a161a178${hide}"), "[0].a: expected an integer, found a string at byte 4")
+  assertEq(error(s"9182a17801${hide}"), "[0]: missing field \"a\" at byte 17")
+  assertEq(error("9182a1619201"), "[0].a: the input ends inside an item at byte 6")
+
+@test("a field under the discriminator's own key takes the entry that did not name the variant")
+taFieldUnderTag()
+  // written, the map has the key twice: {"kind": "TaSay", "kind": "loud", "z": 1}
+  assertEq(cbor.decode[TaMove](cbor.encode(TaSay("loud", 1))), Ok(TaSay("loud", 1)))
+  assertEq(msgpack.decode[TaMove](msgpack.encode(TaSay("loud", 1))), Ok(TaSay("loud", 1)))
+  // the first of the two names the variant wherever they stand
+  val named = (cbor.Text("kind"), cbor.Text("TaSay"))
+  val said = (cbor.Text("kind"), cbor.Text("loud"))
+  val z = (cbor.Text("z"), cbor.Num(1))
+  for order in [[z, named, said], [named, z, said]]
+    assertEq(cbor.decode[TaMove](cbor.Dict(order)), Ok(TaSay("loud", 1)))
+  assertEq(
+    cbor.decode[TaMove](cbor.encode(TaSay("loud", 1), deterministic = true)),
+    Ok(TaSay("loud", 1)),
+  )
+  assertEq(
+    msgpack.decode[TaMove](msgpack.encode(TaSay("loud", 1), deterministic = true)),
+    Ok(TaSay("loud", 1)),
+  )
+
+@test("a stream holds what stands before a late discriminator, wherever its pieces end")
+taStream()
+  val much = "é".repeat(100000)
+  val trip = TaTrip(
+    "n".repeat(70000),
+    [TaGo("a", 1, None), TaGo(much, 2, Some(Some(much))), TaGo("b", 3, None)],
+  )
+  val c = cbor.encode(trip, deterministic = true)
+  val m = msgpack.encode(trip, deterministic = true)
+  for step in [1000, 65535, 65536, 1000000]
+    assertEq(cbor.decode[TaTrip](SlowReader(c, step)), Ok(trip))
+    assertEq(msgpack.decode[TaTrip](SlowReader(m, step)), Ok(trip))
+  // an error after going back has the offset it has in bytes in hand
+  val bad = c.slice(0, c.length - 1)
+  assertEq(
+    taCborError(cbor.decode[TaTrip](SlowReader(bad, 1000))),
+    taCborError(cbor.decode[TaTrip](bad)),
+  )
+
+@test(
+  "a stream is held for a late discriminator no further than `maxBytes`, bytes in hand to the end"
+)
+taStreamLimit()
+  // {"x": [0, 0, …], "kind": "TaStay"}: from the map's first key, 2 + 2 + n bytes before the name's key
+  cborBytes(n: int) -> Array[byte] = cbor.encodeTree(
+    cbor.Dict(
+      [
+        (cbor.Text("x"), cbor.Arr(Vector.fill(n, cbor.Num(0)))),
+        (cbor.Text("kind"), cbor.Text("TaStay")),
+      ]
+    )
+  )
+  val c = CborOptions(maxBytes = 100)
+  assertEq(cbor.decode[TaMove](SlowReader(cborBytes(97), 1), c), Ok(TaStay))
+  assertEq(cbor.decode[TaMove](cborBytes(5000), c), Ok(TaStay))
+  for step in [1, 7, 100000]
+    assertEq(
+      taCborError(cbor.decode[TaMove](SlowReader(cborBytes(98), step), c)),
+      "the variant is not named in the first 100 bytes of its map at byte 1",
+    )
+  // the map's place in the document is the error's path
+  assertEq(
+    taCborError(
+      cbor.decode[Vector[TaMove]](
+        SlowReader(hexArray("81" + hexOf(cborBytes(5000))), 100000),
+        c,
+      )
+    ),
+    "[0]: the variant is not named in the first 100 bytes of its map at byte 2",
+  )
+  // the bytes of strings count
+  assertEq(
+    taCborError(
+      cbor.decode[TaMove](
+        SlowReader(cbor.encode(TaGo("t".repeat(60), 1, None), deterministic = true), 9),
+        CborOptions(maxBytes = 60),
+      )
+    ),
+    "the variant is not named in the first 60 bytes of its map at byte 1",
+  )
+  msgpackBytes(n: int) -> Array[byte] = msgpack.encodeTree(
+    msgpack.Dict(
+      [
+        (msgpack.Str("x"), msgpack.Arr(Vector.fill(n, msgpack.Num(0)))),
+        (msgpack.Str("kind"), msgpack.Str("TaStay")),
+      ]
+    )
+  )
+  val m = MsgpackOptions(maxBytes = 100)
+  assertEq(msgpack.decode[TaMove](msgpackBytes(5000), m), Ok(TaStay))
+  assertEq(msgpack.decode[TaMove](SlowReader(msgpackBytes(90), 1), m), Ok(TaStay))
+  assertEq(
+    taMsgpackError(msgpack.decode[TaMove](SlowReader(msgpackBytes(5000), 100000), m)),
+    "the variant is not named in the first 100 bytes of its map at byte 1",
+  )
+
+@test("the limits on depth and size hold before a late discriminator")
+taLimits()
+  // {"x": [[…]], "kind": "TaStay"}, the arrays `n` deep inside the map
+  cborBytes(n: int) -> Array[byte] =
+    hexArray("a26178" + "81".repeat(n - 1) + "80" + "646b696e6466546153746179")
+  assertEq(cbor.decode[TaMove](cborBytes(127)), Ok(TaStay))
+  assertEq(
+    taCborError(cbor.decode[TaMove](cborBytes(128))),
+    "x: nesting is deeper than the limit of 128 at byte 130",
+  )
+  assertEq(
+    taCborError(cbor.decode[TaMove](cborBytes(1000000))),
+    "x: nesting is deeper than the limit of 128 at byte 130",
+  )
+  // tags count as they do everywhere
+  assertEq(
+    taCborError(
+      cbor.decode[TaMove](hexArray("a26178" + "c1".repeat(128) + "00" + "646b696e6466546153746179"))
+    ),
+    "x: nesting is deeper than the limit of 128 at byte 130",
+  )
+  assertEq(
+    taCborError(cbor.decode[TaMove](cborBytes(100), CborOptions(maxSize = 50))),
+    "x: the document is longer than the limit of 50 bytes at byte 50",
+  )
+  msgpackBytes(n: int) -> Array[byte] =
+    hexArray("82a178" + "91".repeat(n - 1) + "90" + "a46b696e64a6546153746179")
+  assertEq(msgpack.decode[TaMove](msgpackBytes(127)), Ok(TaStay))
+  assertEq(
+    taMsgpackError(msgpack.decode[TaMove](msgpackBytes(1000000))),
+    "x: nesting is deeper than the limit of 128 at byte 130",
+  )
+
+// The microseconds `body` takes, the least of five runs, so another program's load counts little.
+private taTime(body: () -> unit) -> long
+  var best: long = 9223372036854775807
+  for _ in 0..<5
+    val start = monotonic()
+    body()
+    val took = (monotonic() - start).micros
+    if took < best then best = took
+  best
+
+@test("variants nested a hundred deep, each named after all it holds, cost a few times one alone")
+taLinear()
+  // Looking past the innermost items at each level would be a hundred times the work of one level.
+  var deep: TaExpr = TaItems(Vector.fill(300000, 1))
+  val shallow = TaNeg(deep)
+  for _ in 0..<100 do deep = TaNeg(deep)
+  val c1 = cbor.encode(shallow, deterministic = true)
+  val c100 = cbor.encode(deep, deterministic = true)
+  assertEq(cbor.decode[TaExpr](c100), Ok(deep))
+  val cborOne = taTime(() -> assert(cbor.decode[TaExpr](c1).isOk))
+  val cborDeep = taTime(() -> assert(cbor.decode[TaExpr](c100).isOk))
+  assert(cborDeep < cborOne * 10, s"CBOR: $cborDeep us against $cborOne us")
+  val m1 = msgpack.encode(shallow, deterministic = true)
+  val m100 = msgpack.encode(deep, deterministic = true)
+  assertEq(msgpack.decode[TaExpr](m100), Ok(deep))
+  val msgpackOne = taTime(() -> assert(msgpack.decode[TaExpr](m1).isOk))
+  val msgpackDeep = taTime(() -> assert(msgpack.decode[TaExpr](m100).isOk))
+  assert(msgpackDeep < msgpackOne * 10, s"MessagePack: $msgpackDeep us against $msgpackOne us")

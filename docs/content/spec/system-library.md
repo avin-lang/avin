@@ -3050,6 +3050,14 @@ is skipped, a key written twice is an error. `Vector`, `List`, `HashMap` and `Tr
 that encodes), `Array[byte]` (a byte string), `Cbor` and the integers, `real`, `bool` and `string` have
 instances.
 
+**The variant's name is read wherever it stands in the map**, since `deterministic` sorts the keys and
+another program writes them in an order of its own. Where it is the first key, as `encode` writes it, the
+map is read as it comes. Where it is not, the decoder looks ahead for it and comes back to the first
+key, and the time stays in proportion to the document's length however deep such maps nest. Over bytes in
+memory the name may stand anywhere; from a `Reader` what stands before it is held, so it is looked for
+in the map's first `maxBytes` bytes, 16 MiB by default, and a map that does not name its variant by then
+is an `Err`. A map without the key, with a name no variant has, or with the key twice is an `Err` too.
+
 **A field of an `Option[Option[A]]` tells an absent key from `null`**: absent it is `None`, or its
 default where it has one, `null` it is `Some(None)`, and a value `v` is `Some(Some(v))`, so it is the
 type of a patch's field. It is written the same way: `None` is left out, marked `@CborOmitNone` or
@@ -3127,7 +3135,8 @@ main()
 
 A derived type is written and read as in `avin.cbor`, with `@MsgpackKey`, `@MsgpackTag`, `@MsgpackOmit`
 and `@MsgpackOmitNone`, and nil where CBOR has `null`: a field of an `Option[Option[A]]` is `None`
-where the key is absent and `Some(None)` where it is nil, and is left out where it is `None`.
+where the key is absent and `Some(None)` where it is nil, and is left out where it is `None`. The
+variant's name is read wherever it stands in the map, within the same limit from a `Reader`.
 
 The limits are those of `avin.cbor` (`MsgpackOptions`: `maxDepth` 128, `maxItems` 1,048,576, `maxBytes`
 16 MiB, `maxSize` 64 MiB), and a length beyond the input is as much an `Err` before any allocation. With

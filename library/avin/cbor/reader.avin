@@ -20,6 +20,50 @@ private class Frame(var remaining: long)
   var lastKey: Array[byte] = Array.empty[byte]()
   var hasKey = false
 
+// The items of a stretch of the document read ahead of the decoder, from offset `from` on: where each
+// that takes long to pass begins and ends, in order, so a map inside the stretch that is itself read
+// ahead passes them in one step. Without it, maps nested in one another would each pass all that the
+// ones inside them hold.
+private class Passed(val from: long)
+  // The offset the stretch ends at, -1 while it is being read.
+  var until: long = -1
+  // Each item's start and end, counted from `from`, in the high and the low half of a `long`.
+  private val spans = Buffer[long]()
+
+  // Holds a place for the item at `start`, to be given its end by `close`; -1 where the stretch was
+  // read before, and holds the items worth holding.
+  open(start: long) -> int
+    if until >= 0 then return -1
+    spans.addOne((start - from) << 32)
+    spans.length - 1
+
+  // Gives the item at `slot` its end. A short one is dropped with its place, the last: anything held
+  // after it would be inside it, and longer.
+  close(slot: int, end: long)
+    if slot < 0 then return
+    val start = spans(slot) >> 32
+    if end - from - start < shortestHeld
+      spans.remove(slot)
+    else
+      spans(slot) = spans(slot) | (end - from)
+
+  // The offset after the item at `start`, -1 where it is not held.
+  after(start: long) -> long
+    if until < 0 or not (from <= start < until) then return -1
+    val at = start - from
+    var low = 0
+    var high = spans.length
+    while low < high
+      val mid = low + (high - low) / 2
+      if (spans(mid) >> 32) < at then low = mid + 1 else high = mid
+    if low < spans.length and (spans(low) >> 32) == at then from + (spans(low) & 0x7FFFFFFF) else -1
+
+// The bytes an item takes from which `Passed` holds it.
+private val shortestHeld: long = 64
+
+// The name of a variant read ahead, and the offset after the key it stands at.
+private data NameAhead(name: string, keyEnd: long)
+
 // Reads CBOR from a source an item at a time, as a decoder written for a type does. Each `read` takes
 // a whole scalar; `beginArray` and `beginMap` open a collection, and `nextElement`, `nextEntry` or
 // `nextKey` say whether it has another and close it where it has not, so definite and indefinite
@@ -41,6 +85,9 @@ class CborReader(
   private val frames = Buffer[Frame]()
   // Tags the item being read is inside, counted with the open collections against `maxDepth`.
   private var tags = 0
+  // The first byte in `chunk` to keep although it has been read, or -1; and what was read ahead last.
+  private var kept = -1
+  private var passed: Option[Passed] = None
 
   // How many bytes have been read, the offset of the next one.
   offset() -> long = base + long(pos)
@@ -65,15 +112,17 @@ class CborReader(
 
   private pull() -> Result[unit, CborError]
     if chunk.length - end < readChunkSize
-      val live = end - pos
+      val first = if kept >= 0 then kept else pos
+      val live = end - first
       val grown = Array.fill(
         if live * 2 > live + readChunkSize then live * 2 else live + readChunkSize,
         byte(0),
       )
-      chunk.copyTo(grown, 0, pos, live)
+      chunk.copyTo(grown, 0, first, live)
       chunk = grown
-      base += long(pos)
-      pos = 0
+      base += long(first)
+      pos -= first
+      if kept >= 0 then kept = 0
       end = live
     val got = source.read(readChunkSize)
     got match
@@ -109,9 +158,8 @@ class CborReader(
       v = (v << 8) | long(int(chunk(pos + i)))
     pos += width
     if major == 7
-      if info == 24 and v < 32 then return Err(
-        errorAt(start, s"the simple value $v is written in two bytes")
-      )
+      if info == 24 and v < 32
+        return Err(errorAt(start, s"the simple value $v is written in two bytes"))
     elif options.strict and not shortest(info, v)
       return Err(errorAt(start, "an argument is not in its shortest form"))
     Ok(Head(major, info, v, start))
@@ -129,12 +177,18 @@ class CborReader(
     4 -> "an array"
     5 -> "a map"
     6 -> "a tag"
-    _ -> if h.info == 31 then "a break" elif 20 <= h.info <= 23 then "a simple value" elif 25 <= h.info <= 27 then "a float" else "a simple value"
+    _ ->
+      if h.info == 31
+        "a break"
+      elif 20 <= h.info <= 23
+        "a simple value"
+      elif 25 <= h.info <= 27
+        "a float"
+      else
+        "a simple value"
 
-  private expected(what: string, h: Head) -> CborError = errorAt(
-    h.start,
-    s"expected $what, found ${describe(h)}",
-  )
+  private expected(what: string, h: Head) -> CborError =
+    errorAt(h.start, s"expected $what, found ${describe(h)}")
 
   // A definite length of at most `limit`, within what the input can still hold where it is all in
   // hand: the length is checked before anything is allocated for it.
@@ -196,9 +250,8 @@ class CborReader(
     if frames.length + tags >= options.maxDepth
       return Err(errorAt(h.start, s"nesting is deeper than the limit of ${options.maxDepth}"))
     if h.info == 31
-      if options.strict then return Err(
-        errorAt(h.start, "an indefinite length is not deterministic")
-      )
+      if options.strict
+        return Err(errorAt(h.start, "an indefinite length is not deterministic"))
       frames.addOne(Frame(-1))
       return Ok(())
     if h.arg < 0 or h.arg > long(options.maxItems)
@@ -273,13 +326,15 @@ class CborReader(
 
   private longFrom(h: Head) -> Result[long, CborError]
     if h.major == 0
-      if h.arg >= 0 then Ok(h.arg) else Err(
-        errorAt(h.start, s"the integer ${showUnsigned(h.arg)} is beyond a long")
-      )
+      if h.arg >= 0
+        Ok(h.arg)
+      else
+        Err(errorAt(h.start, s"the integer ${showUnsigned(h.arg)} is beyond a long"))
     elif h.major == 1
-      if h.arg >= 0 then Ok(-1 - h.arg) else Err(
-        errorAt(h.start, s"the integer -1 - ${showUnsigned(h.arg)} is beyond a long")
-      )
+      if h.arg >= 0
+        Ok(-1 - h.arg)
+      else
+        Err(errorAt(h.start, s"the integer -1 - ${showUnsigned(h.arg)} is beyond a long"))
     else
       Err(expected("an integer", h))
 
@@ -288,9 +343,10 @@ class CborReader(
   readInt() -> Result[int, CborError]
     val h = head()?
     val n = longFrom(h)?
-    if long(-2147483647) - 1 <= n <= 2147483647 then Ok(int(n)) else Err(
-      errorAt(h.start, s"the integer $n is beyond an int")
-    )
+    if long(-2147483647) - 1 <= n <= 2147483647
+      Ok(int(n))
+    else
+      Err(errorAt(h.start, s"the integer $n is beyond an int"))
 
   private floatFrom(h: Head) -> Result[Cbor, CborError]
     if h.info == 25
@@ -300,14 +356,12 @@ class CborReader(
       return Ok(Half(halfToReal(bits)))
     if h.info == 26
       val x = real.fromBits32(int.wrap(h.arg))
-      if options.strict and floatWidth(x) != 4 then return Err(
-        errorAt(h.start, "a float is not in its shortest form")
-      )
+      if options.strict and floatWidth(x) != 4
+        return Err(errorAt(h.start, "a float is not in its shortest form"))
       return Ok(Single(x))
     val x = real.fromBits(h.arg)
-    if options.strict and floatWidth(x) != 8 then return Err(
-      errorAt(h.start, "a float is not in its shortest form")
-    )
+    if options.strict and floatWidth(x) != 8
+      return Err(errorAt(h.start, "a float is not in its shortest form"))
     Ok(Double(x))
 
   // A float of any width, or an integer as the `real` nearest it.
@@ -384,6 +438,99 @@ class CborReader(
     readValue()?
     Ok(())
 
+  // Keeps what is read from here on, until `letGo` or `nameAhead`, which goes back to it.
+  private keep() = kept = pos
+
+  private letGo() = kept = -1
+
+  // The text at `key` further on in the open map, the reader then back at the map's first entry, or
+  // None where the map has no such key. `keep` was called at the first entry, whose key, `first`, is all
+  // that has been read of it. From a `Reader`, `key` is looked for in the map's first `maxBytes`
+  // bytes, since they are held until it is found.
+  private nameAhead(key: string, first: string) -> Result[Option[NameAhead], CborError]
+    val f = frames(frames.length - 1)
+    val remaining = if f.remaining < 0 then f.remaining else f.remaining + 1
+    val from = base + long(kept)
+    // a document in hand is held already
+    val limit = if source is NoInput then 9223372036854775807 else from + long(options.maxBytes)
+    val ahead = passed match
+      Some(p) if p.from <= from < p.until -> p
+      _ -> Passed(from)
+    passed = Some(ahead)
+    var at = first
+    while true
+      // the limit's error is about the map, at its first entry; any other is about the value of `at`
+      pass(ahead, from, limit).mapErr(e -> if e.offset == from then e else e.inField(at))?
+      nextKey()? match
+        None ->
+          letGo()
+          return Ok(None)
+        Some(k) if k == key ->
+          val keyEnd = offset()
+          val name = readText().mapErr(e -> e.inField(key))?
+          if ahead.until < 0 then ahead.until = offset()
+          pos = kept
+          letGo()
+          f.remaining = remaining
+          f.lastKey = Array.empty[byte]()
+          f.hasKey = false
+          return Ok(Some(NameAhead(name, keyEnd)))
+        Some(k) -> at = k
+    Ok(None)
+
+  // Moves past the next item, holding none of it: its lengths and nesting are checked, and the rest when
+  // it is decoded. The map being read ahead began at `from`, and is read no further than `limit`.
+  private pass(ahead: Passed, from: long, limit: long) -> Result[unit, CborError]
+    val start = offset()
+    if start > limit then return Err(unnamed(from))
+    val h = head()?
+    if h.major <= 1 then return Ok(())
+    if h.major == 7
+      return if h.info == 31 then Err(expected("a value", h)) else Ok(())
+    if h.major == 6
+      if frames.length + tags >= options.maxDepth
+        return Err(errorAt(h.start, s"nesting is deeper than the limit of ${options.maxDepth}"))
+      tags += 1
+      pass(ahead, from, limit)?
+      tags -= 1
+      return Ok(())
+    val what = if h.major == 2 then "byte string" else "text string"
+    if h.major <= 3 and h.info != 31
+      return passBytes(bound(h, options.maxBytes, what)?, from, limit)
+    val after = ahead.after(start)
+    if after >= 0
+      pos += int(after - offset())
+      return Ok(())
+    val slot = ahead.open(start)
+    if h.major <= 3
+      if options.strict
+        return Err(errorAt(h.start, "an indefinite length is not deterministic"))
+      var total = 0
+      while peekByte()? != 0xFF
+        val c = head()?
+        if c.major != h.major or c.info == 31
+          return Err(expected(s"a definite $what chunk", c))
+        val n = bound(c, options.maxBytes - total, what)?
+        total += n
+        passBytes(n, from, limit)?
+      pos += 1
+    else
+      open(h)?
+      while nextElement()?
+        pass(ahead, from, limit)?
+        if h.major == 5 then pass(ahead, from, limit)?
+    ahead.close(slot, offset())
+    Ok(())
+
+  private passBytes(n: int, from: long, limit: long) -> Result[unit, CborError]
+    if limit - offset() < long(n) then return Err(unnamed(from))
+    need(n)?
+    pos += n
+    Ok(())
+
+  private unnamed(from: long) -> CborError =
+    errorAt(from, s"the variant is not named in the first ${options.maxBytes} bytes of its map")
+
   // Whether the document has more bytes.
   hasMore() -> Result[bool, CborError]
     while end - pos < 1 and not ended
@@ -406,6 +553,5 @@ object CborReader
     CborReader(NoInput, options, bytes, bytes.length, true)
 
 // An unsigned 64-bit number written as the decimal digits it holds.
-private showUnsigned(
-    bits: long
-) -> string = if bits >= 0 then s"$bits" else s"${BigInt(bits) + BigInt("18446744073709551616")}"
+private showUnsigned(bits: long) -> string =
+  if bits >= 0 then s"$bits" else s"${BigInt(bits) + BigInt("18446744073709551616")}"

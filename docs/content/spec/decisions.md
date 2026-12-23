@@ -15282,6 +15282,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `assertEq(m, Maybe(Some(None)))` is well typed, as `val m: Maybe[Option[int]] = Maybe(Some(None))`
     is. The chapter already says a use as an argument settles an unknown; joining refused one that was
     only a part of the invariant argument. *Alternative*: writing the type argument at every such call.
+- Settled on the user's delegation 2026-12-22 (branch `tag-anywhere`): **a derived CBOR or MessagePack
+  decoder finds the discriminator wherever it stands in the map**
+  ([system library](/spec/system-library/#avin-cbor)), and deterministic output stays sorted, as RFC 8949
+  section 4.2.1 asks. The discriminator first stays the fast path, read as the bytes come. *Why*: a
+  deterministic encoding sorts a field `to` before the discriminator `kind`, so Avin refused what it had
+  itself written, and other programs write a map's keys in any order. *Alternatives*: writing the
+  discriminator first in deterministic output too, which is then not the RFC's; decoding from a tree,
+  which costs every such map a second representation. Review with the user.
+  - Proposed: **from a `Reader`, the discriminator is looked for in the map's first `maxBytes` bytes**
+    (16 MiB by default), since they are held until it is found; bytes in memory are held already, and
+    have no limit but `maxSize`. `maxBytes` is already the most a reader holds for one item, and a
+    program reading an endless stream raises `maxSize`, which would then bound nothing. *Alternatives*:
+    `maxSize`; an option of its own.
+  - Proposed: **what is read ahead is remembered**: where each array, map and indefinite-length string of
+    at least 64 bytes ends, 8 bytes for each, so a map inside it that names its variant late passes
+    them in one step and the time stays linear in the document. Without it, variants nested to the
+    depth limit would each pass all they hold again. *Alternative*: leaving `maxDepth` as the bound, 128
+    times the work on input chosen for it.
+  - Proposed: **a discriminator written twice is an error**, `duplicate field "kind"`, wherever the two
+    stand; the second was skipped as an unknown key. With keys in any order neither is the one meant. A
+    field that has the discriminator's own key takes the second, as before. *Alternative*: the first
+    counts and the rest are skipped, as the JSON package does.
+  - Proposed: **a map without it says `missing "kind", naming the variant`**, as TOML's decoder does, in
+    place of `expected "kind" first, naming the variant`.
 - Settled on the user's delegation 2026-11-23 (branch `http-static`): **static files are served by
   `FileServer` in `avin.net.http`, mounted by `server.at(prefix)`, a `GET` route of the new last
   pattern segment `*name`.** `*name` binds the rest of the path joined by `/`; the server itself
