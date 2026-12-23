@@ -3260,6 +3260,71 @@ false
 true
 ```
 
+### Character properties
+
+What the Unicode Character Database, version 17.0.0, says of a character: for shaping text, laying it
+out in both directions and breaking it into lines.
+
+| Function | Answers | Its name in the database |
+| --- | --- | --- |
+| `generalCategory(c)` | a `GeneralCategory`: `UppercaseLetter`, `NonspacingMark`, `DecimalNumber` … | `General_Category` |
+| `script(c)` | a `Script`: `Latin`, `Arabic`, `Common`, `Inherited`, `Unknown` … | `Script` |
+| `scriptExtensions(c)` | a `Vector[Script]`: every script `c` is used in | `Script_Extensions` |
+| `bidiClass(c)` | a `BidiClass`: `LeftToRight`, `ArabicLetter`, `EuropeanNumber` … | `Bidi_Class` |
+| `mirrored(c)` | an `Option[char]`: the character whose glyph mirrors `c`'s | `Bidi_Mirroring_Glyph` |
+| `pairedBracket(c)` | an `Option[PairedBracket]`: `OpeningBracket(other)` or `ClosingBracket(other)` | `Bidi_Paired_Bracket`, `Bidi_Paired_Bracket_Type` |
+| `combiningClass(c)` | an `int` from 0 to 254 | `Canonical_Combining_Class` |
+| `lineBreakClass(c)` | a `LineBreakClass`: `Alphabetic`, `Glue`, `Ideographic` … | `Line_Break` |
+| `joiningType(c)` | a `JoiningType`: `DualJoining`, `RightJoining`, `Transparent` … | `Joining_Type` |
+
+```text run
+import avin.unicode.{Script, bidiClass, generalCategory, mirrored, script, scriptExtensions}
+
+main()
+  println(script('ب'))
+  println(script('ب') == Script.Arabic)
+  println(scriptExtensions('ー'))
+  println(bidiClass('ب').shortName)
+  println(mirrored('('))
+  println(generalCategory('\u{301}').isMark)
+  println(Script.named("Grek").map(s -> s.longName))
+```
+
+```text output
+Arabic
+true
+[Hiragana, Katakana]
+AL
+Some())
+true
+Some(Greek)
+```
+
+- **Each takes a `char` or a code point as an `int`**, so code points kept in an array need no
+  conversion. Every number has an answer. A surrogate is a `Surrogate` of the script `Unknown`. An
+  unassigned code point has the values the database gives it, which for some ranges are not the
+  usual ones: one set aside for a script written right to left has that direction. A number that is
+  not a code point is answered as an unassigned one in no such range.
+- **`GeneralCategory`, `Script`, `BidiClass`, `LineBreakClass` and `JoiningType` are
+  [enumerations](/spec/derivation/#enumerations)**. A variant's name is the value's long name in the
+  database without its underscores: `Old_Italic` is `Script.OldItalic`.
+- **`shortName` and `longName` are the database's own names** of a value, `Ital` and `Old_Italic`,
+  and `Script.named(name)` is the value of either, ignoring case, or `None`; the other four
+  enumerations have the same three.
+- **A `GeneralCategory` says which group it is in**: exactly one of `isLetter`, `isMark`,
+  `isNumber`, `isPunctuation`, `isSymbol`, `isSeparator` and `isOther` is true of it, and
+  `isCasedLetter` is true of upper, lower and title case letters.
+- **`scriptExtensions(c)` is in the order of `Script.values`**, and is `script(c)` alone for a
+  character no scripts share.
+- **`mirrored(c)` is `None` for a character no other is the mirror image of**, which includes some
+  that text running right to left does mirror, such as `∛`: a font has to supply those.
+- **`lineBreakClass(c)` is the class alone**, not where a line may be broken. The algorithm of UAX
+  #14 starts by giving other classes to the characters of `Ambiguous`, `ComplexContext`,
+  `ConditionalJapaneseStarter`, `Surrogate` and `Unknown`; these are the classes before that.
+
+A property's table is decoded the first time the property is asked for, once for all the program's
+threads. A program that does not import `avin.unicode` carries none of this.
+
 ## `avin.html`
 
 Text made safe to stand in HTML, and markup built from templates that escape every value they are

@@ -19842,6 +19842,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   reaches it**: a string or an object made at compile time for a module-level `val` that nothing reads
   is left out of the program's text, so a table in a module costs a program that does not use it
   nothing. ALTERNATIVE: leave it to the optimizer, which has to be handed the text first.
+- Proposed (branch `unicode-properties`): **a character's Unicode properties are functions of
+  [`avin.unicode`](/spec/system-library/#character-properties)**, `script(c)`, `bidiClass(c)` and the
+  rest, each of a `char` or of an `int` code point. WHY: text layout works on arrays of code points,
+  and `char`'s own members stay the few every program wants. ALTERNATIVES: members of `char` (a dozen
+  names on a built-in type, loaded by every program); an extension of `char` (nothing for an `int`);
+  `Script.of(c)` on each enumeration (no such home for the combining class or the mirrored character).
+- Proposed (branch `unicode-properties`): **a property of named values is an enumeration whose
+  variants are the database's long names without underscores**, with `shortName`, `longName` and
+  `named(name)` for the database's own. WHY: the names are the ones the standard's reader knows, and
+  need no table of ours. ALTERNATIVES: the short names as variants (`Script.Zinh`, `BidiClass.NSM`
+  say little at a use); friendlier names of our own for a few (`EmojiBase` for `EBase`). `named`
+  ignores case only, as a regular expression's `\p{sc=…}` does; ignoring spaces, hyphens and
+  underscores too, as the standard allows, would accept patterns refused now.
+- Proposed (branch `unicode-properties`): **a number that is not a code point has the properties of
+  an unassigned one** rather than trapping or answering `None`: every caller would otherwise test what
+  its text can never hold, and a regular expression already answers so.
+- Proposed (branch `unicode-properties`): **`avin.unicode` is three modules**: `avin.unicode.graphemes`,
+  the cluster rules, which module `avin` imports; `avin.unicode.tables`, the properties as numbers,
+  which `avin.regex` imports in place of tables of its own; and `avin.unicode`, which has the
+  enumerations and exports the cluster rules. WHY: every program loads what module `avin` imports,
+  and an enumeration is described in the program whether or not it is used: with one module, a
+  program that prints a line grew from 579 to 740 kilobytes and took twice as long to check. It now
+  loads as many files as before, and a program using `avin.regex` grows by 3 kilobytes.
+  ALTERNATIVE: one module, once the compiler leaves out the descriptions nothing reads.
 - Proposed (branch `repl-graphemes`): **a number literal with an `_` out of place (`1__000`,
   `1_000_`, `0x_ff`) is refused as "a `_` goes between two digits"**, at the place the digit after the
   `_` was wanted, and the literal's remaining letters, digits and separators are part of the one
