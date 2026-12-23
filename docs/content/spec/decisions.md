@@ -16517,6 +16517,29 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   changes a value's type is easy to miss. ALTERNATIVES: a one-part type written `(int,)`, with its
   own impls (a type for one spelling, and a comma left over from an edit changes a program's
   meaning); reading `(3,)` as `3` (hides a part left out).
+- Proposed (branch `named-tuples`; [named tuples](/spec/types/#named-tuples)): **a tuple's parts may
+  have names, `(name: string, age: int)`, which are part of its type and not of its value.**
+  - **Names and order are in the type, and a named tuple is a subtype of the tuple without them.**
+    WHY: names that did not count would let a `(first, last)` pass for a `(last, first)`, the
+    mistake they are there to catch. ALTERNATIVES: names as documentation only; names without an
+    order (the layout would need one of its own, and `.0` would mean nothing).
+  - **A written tuple takes the names expected; one already made does not.** WHY: the literal's
+    parts stand beside the type they fill, while a value from elsewhere is the case a swap hides
+    in. ALTERNATIVE: converting any tuple of the right types, which can still be allowed later,
+    where the reverse would break programs.
+  - **Names are erased once a program is checked.** WHY: the conversion to the plain tuple is then
+    free at any depth, a generic function is compiled once, and `Any` holds one kind of pair.
+    COST: a value held as `Any` has no names, it displays as `(Ada, 36)` (a data value displays its
+    fields without names too), and a codec reached through a type argument (`encode(rows)`) sees a
+    tuple, so it writes an array; only a named tuple that is a field of a `data` type or class shows
+    its names, through the field's declared type. ALTERNATIVE: names in the instance and in the run-time type record,
+    which lets `encode(rows)` write objects, and makes the conversion to a plain tuple a copy or a
+    second record for one value. Review with the user: rows written as objects may be wanted enough
+    to pay for that.
+  - **A part's name comes before a method's**, as a data field's does. ALTERNATIVE: refusing names
+    a tuple's methods have (an extension imported later would break a type).
+  - **A pattern with names may leave parts out; one without may not.** WHY: naming the parts says
+    which are meant. ALTERNATIVE: every part always, `age = _` for the rest.
 - Proposed (branch `cps-tail`; [tail calls](/spec/declarations/#tail-calls)): **a parameter of a
   lambda or local function, captured by a lambda or local function written inside it, is captured
   as its value, as a top-level function's parameter is**, so continuation passing whose inner
