@@ -20953,6 +20953,8 @@ private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: 
                 for v in d.variants
                     for field in v.field_names
                         if field == name then a_field = true
+                if !a_field
+                    if common_read(c, e.span, value, ty, name, expected) is Some(read) then return read
                 if a_field then c.note(unit, e.span, unshared_field(c, id, ty, name))
                 else no_member(c, e.span, value.span, ty, name, s"`${type_name(ty)}` has no member `$name`")
                 return TExpr(e.span, ErrorType, UnitConst)
@@ -20962,19 +20964,34 @@ private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: 
                     if names[i] == name
                         if refines_type(d, 0) && c.derived_context is None then return refined_field(c, e, value, id, i)
                         return TExpr(e.span, variant_fields(d, id, 0, args)[i], Field(value, i))
+            if common_read(c, e.span, value, ty, name, expected) is Some(read) then return read
             no_member(c, e.span, value.span, ty, name, s"`${type_name(ty)}` has no field `$name`")
         Class(k, _, _) -> return class_member_value(c, e.span, value, k, name, expected)
         TypeVar(_, _, _) -> return bound_member_value(c, e.span, value, ty, name, expected)
         Applied(_, _) -> if bounded_receiver(ty) then return bound_member_value(c, e.span, value, ty, name, expected)
         ErrorType -> ()
         Nothing -> return value
-        Union(_) -> c.note(unit, e.span, union_no_member(ty, name))
+        Union(_) ->
+            if common_read(c, e.span, value, ty, name, expected) is Some(read) then return read
+            c.note(unit, e.span, union_no_member(ty, name))
         _ ->
+            if common_read(c, e.span, value, ty, name, expected) is Some(read) then return read
             val hint = s"${string_length_hint(ty, name)}${tuple_part_hint(ty, name)}"
             // A tuple's parts are its fields; any other type's members are its methods.
             val said = s"${type_name_quoted(ty)} has no ${if *ty is Tuple(_) then "field" else "member"} `$name`"
             if hint == "" then no_member(c, e.span, value.span, ty, name, said) else c.note(unit, e.span, said + hint)
     TExpr(e.span, ErrorType, UnitConst)
+
+/** `value.name` where no member of `ty`'s own has the name, and it is one declared without a parameter
+ * list that every value has, `Hash`'s `hash`, or that every value shown at run time has, `Display`'s
+ * `toString` on an `Any` or a trait. */
+private common_read(c: *Checker, at: Span, value: &TExpr, ty: &Type, name: string, expected: Option[&Type]) -> Option[&TExpr]
+    if *ty is ErrorType then return None
+    if c.core.method_named(name) is Some(m)
+        if is_universal(c, m) && is_parameterless(c, m) then return Some(member_method_value(c, at, value, m, None, expected))
+    val rendering = rendering_methods(c, ty, name)
+    if rendering.len() == 1 && is_parameterless(c, rendering[0]) then return Some(member_method_value(c, at, value, rendering[0], None, expected))
+    None
 
 // A field of a refined type's one variant, read by name: every value of the instance is the
 // variant's, so the field has its type at what the instance says the variant's parameters are. An
@@ -21156,6 +21173,7 @@ private bound_member_value(c: *Checker, at: Span, value: &TExpr, ty: &Type, name
     val ms = with_trait_methods(c, ty, name, bound_methods(c, ty, name))
     if ms.len() > 1 then return overloaded_method_value(c, at, value, name, ms, None, expected)
     if ms.len() > 0 then return member_method_value(c, at, value, ms[0], None, expected)
+    if common_read(c, at, value, ty, name, expected) is Some(read) then return read
     no_bound_member(c, at, ty, name)
     TExpr(at, ErrorType, UnitConst)
 
@@ -21218,6 +21236,7 @@ private class_member_value(c: *Checker, at: Span, object: &TExpr, k: usize, name
     if method_named(c, k, name) is Some(m) then return member_method_value(c, at, object, m, None, expected)
     if ms.len() == 1 then return member_method_value(c, at, object, ms[0], None, expected)
     if forward_read(c, at, object, name, expected) is Some(read) then return read
+    if common_read(c, at, object, object.ty, name, expected) is Some(read) then return read
     if !failed_parent(c, k)
         val said = s"`${shown_class_name(cls)}` has no member `$name`"
         val hint = actor_value_hint(c, object, k, name, member_name_note(c, object.ty, name) != "")
@@ -30966,6 +30985,13 @@ private call_method(c: *Checker, at: Span, name_span: Span, receiver: &TExpr, na
 private called_parameterless(c: *Checker, at: Span, name_span: Span, name: string)
     c.note(unit_of(c), Span(name_span.start, at.end), s"`$name` takes no parameter list, so it is called without parentheses: write `$name`, not `$name()`")
 
+/** Whether parentheses holding `given` arguments after a function or member declared without a parameter
+ * list call what it yields, of type `t`. Empty ones call only a function of no parameters: after one
+ * that takes some, as `f.tupled()`, they are the mistaken call of the member. */
+private yields_call(c: *Checker, t: &Type, given: usize) -> bool = *t match
+    Function(ps, _, _) -> given > 0 || ps.len() == 0
+    _ -> given > 0 && apply_methods(c, t).len() > 0
+
 /** Whether method `m` was declared with no parameter list, so that naming it calls it. */
 is_parameterless(c: *Checker, m: usize) -> bool = c.symbols[m].decl.parameterless
 
@@ -30980,7 +31006,7 @@ private parameterless_called(c: *Checker, at: Span, name_span: Span, receiver: &
         for a in args
             check_ignored(c, a.value)
         return TExpr(at, ty, UnitConst)
-    if *ty is Function(_, _, _) || (args.len() > 0 && apply_methods(c, ty).len() > 0) then return call_checked(c, at, name_span, value, args)
+    if yields_call(c, ty, args.len()) then return call_checked(c, at, name_span, value, args)
     called_parameterless(c, at, name_span, name)
     for a in args
         check_ignored(c, a.value)
@@ -33227,7 +33253,7 @@ private parameterless_function_called(c: *Checker, at: Span, name_span: Span, id
         for a in args
             check_ignored(c, a.value)
         return TExpr(at, ty, UnitConst)
-    if *ty is Function(_, _, _) || (args.len() > 0 && apply_methods(c, ty).len() > 0) then return call_checked(c, at, name_span, value, args)
+    if yields_call(c, ty, args.len()) then return call_checked(c, at, name_span, value, args)
     called_parameterless(c, at, name_span, name)
     for a in args
         check_ignored(c, a.value)
