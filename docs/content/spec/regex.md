@@ -22,6 +22,22 @@ main()
   println(Regex("a+b").matches("aab")) // true
 ```
 
+A pattern is easiest to read in a `raw` literal, where a backslash is written once. `raw` still reads
+holes, `$$` as a dollar sign and `$"` as a double quote, so a pattern ending in `$` is written with
+`$$`:
+
+```text run
+import avin.regex.Regex
+
+main()
+  val trailing = Regex(raw"\s*$$")
+  println(trailing.replaceFirstIn("name   ", "") + "|")
+```
+
+```text output
+name|
+```
+
 ## Text, characters and offsets
 
 Matching goes **character by character**: `.` matches one Unicode scalar value however many bytes

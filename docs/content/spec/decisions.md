@@ -20431,6 +20431,13 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed (branch `dollar-quote-end`): **a one-line interpolated literal its writer ended at `$"` is
+  reported at the `$"`**, saying that it is a double quote there and that `$$` writes the dollar sign.
+  The rule that `$"` is a double quote in every interpolator is unchanged. It applies where reading
+  the line as written leaves a literal unclosed, code can follow the `$"`, and every literal after it
+  on the line then closes. A `$"` that closes a pair (`s"say $"hi$"`) is not taken for the end, and a
+  text block keeps its own message. The rest of the line is read as code, so nothing else is reported.
+  ALTERNATIVE: ending the literal at a `$"` that ends the line, which would give one text two meanings.
 
 ## Open
 
