@@ -7758,6 +7758,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (rebuilding the tuple at the pattern's layout where a scalar part would need a box, an allocation
   hidden in a `match`). Review with the user: a union-of-references part tests the object, while a
   class part tests the type the tuple was made with.
+- Proposed 2026-12-22: **An argument is held to the layout every argument of the call decides.** A
+  value passed for a type argument that another argument decides as a union with a scalar member, or
+  as `Any`, is converted where it is passed: `"z" :: list` with `list: List[int | string]`, `1 :: list`
+  with `list: List[Any]`. One that holds a value of another layout inside it, a `Vector[string]` where
+  the call decided `Vector[int | string]`, an `(int, int)` for an `(Any, int)`, a `() -> string` for a
+  `() -> int | string`, is refused as it is where the type is written. *Why*: only a value itself
+  converts, and such a call read the one layout as the other. *Alternatives*: refusing the value
+  itself too (a number at the head of a `List[Any]` is what `::` is for); rebuilding the collection (an
+  allocation and a copy nothing in the source shows).
 
 - Settled on the user's delegation 2026-11-11 (built on branch `incremental-default`): **The instance cache is on by default** for
   every command that builds: `avin build`, `run`, `test` and `emit-llvm`. `AVIN_INCREMENTAL=off`
