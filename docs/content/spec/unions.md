@@ -115,6 +115,70 @@ the union back: `data Node(kids: Vector[Node | string])`.
 Compiler messages print a union with its aliases expanded and its members flattened, in the order
 they were written: `int | long | string`.
 
+## Literal types
+
+A literal written where a type is written is the type whose one value it is, and a union of literals
+is a small closed set of values, checked while compiling:
+
+```avin run
+type Method = "GET" | "POST" | "PUT"
+
+send(method: Method, path: string) -> string = s"$method $path"
+
+safe(method: Method) -> bool = method match
+  "GET" -> true
+  "POST" | "PUT" -> false
+
+known(s: string) -> string = s match
+  m: Method -> send(m, "/known")
+  _ -> s"no method $s"
+
+main()
+  println(send("GET", "/"))
+  println(safe("PUT"))
+  println(known("POST"))
+  println(Method.values)
+  println(Method.from("PATCH"))
+```
+
+```text output
+GET /
+false
+POST /known
+[GET, POST, PUT]
+None
+```
+
+- **The literals** are a string without interpolation, an integer with its sign, a `char`, `true` and
+  `false`. An integer literal type is an `int`, or a `long` where the literal is too large for one. A
+  `real` is not one, since equal reals need not be one value.
+- **The literals of one root in a union are one type**, whatever their order and wherever they come
+  from: `Method | "DELETE"` holds four strings. `true | false` is `bool`. Beside other types the set is
+  one member: `"auto" | int` has two.
+- **A literal type is a subtype of its root** (`string`, `int`, `long`, `char` or `bool`) and of every
+  literal type that holds its values. It is laid out as its root, so a union of string literals costs
+  what a string does, a `Vector[Method]` is a `Vector[string]` with no conversion, and `"GET" | string`
+  is `string`, an error naming the type to write. It has its root's members, traits and operators, and
+  an operation yields the root, as on a [ranged or predicate
+  type](/spec/contracts/#ranged-and-predicate-types).
+- **A literal has a literal type only where one is expected.** `val m = "GET"` is a `string`, and so is
+  the element type of `["GET", "POST"]`; `val m: Method = "GET"` and `val ms: Vector[Method] = ["GET"]`
+  are checked against the set. A `var` of a literal type takes only its values. Where a value of a
+  literal type and a literal agree on a type nothing declares, that type is the root.
+- **No other value enters without a test.** A `string` given where a `Method` is expected is an error,
+  since nothing says which string it is. A `match` or `is` with a type pattern tests it, as `known`
+  does above. A literal outside the set is an error listing the set, with the value it most likely
+  misspells: `` `"PSOT"` is not `"GET" | "POST"`; did you mean `"POST"`? ``. So is comparing a value of
+  the type with such a literal by `==` or `!=`.
+- **An alias of a literal type names its queries**: `Method.values` is every value, in the order
+  written; `Method.from(s)` an `Option[Method]`, `Method.contains(s)` a `bool`, `Method.admit(s)` `Ok` or
+  the reason, and `Method(s)` a conversion that stops the program on any other value.
+- **A `match` is covered by the values**, and one left out is named. A pattern for a value outside the
+  set never matches, and an arm after every value is taken is unreachable; both are errors. A type
+  pattern for part of the set, `m: ("GET" | "POST")`, counts as those values.
+- Written as a type argument in an expression, a literal is an index, `m["GET"]`; name the type by an
+  alias there, `parse[Method](s)`.
+
 ## Unions are written, never inferred
 
 Inference never forms a union from values of different types. The branches of an `if` and the arms

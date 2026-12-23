@@ -30,6 +30,8 @@ struct CoverageNarrowing
     bounded: bool
     low: string
     high: string
+    /** The values of a literal type, as `literal_key` writes them; none for any other type. */
+    literals: Buf[string]
 
 /** Whether the clauses of a function cover every combination of arguments of the parameter
  * types; a clause counts when one of its bodies has no guard. */
@@ -90,6 +92,13 @@ private enum Case
     VariantCase(index: usize, fields: Buf[&Type], binds: Buf[Equality])
     /** A member of a union: a union is covered when each of its members is. */
     MemberCase(member: &Type)
+    /** A value of a literal type over `string`: such a type is covered when each of its values is. */
+    TextCase(text: string)
+
+/** The values of the literal type `t`, or none where it is no literal type. */
+private literals_of(t: &Type, data: CoverageTypes) -> Buf[string] = *t match
+    Opaque(id, _, _, _) -> if id < data.narrowings.len() then data.narrowings[id].literals else buf()
+    _ -> buf()
 
 // The cases of a column of type `t`, the other columns being `rest`. A data type with refined
 // variants has only the variants possible at its instance: those whose result's equalities with it
@@ -98,6 +107,15 @@ private enum Case
 // where it may leave other variants impossible: the equalities of a row travel along it.
 private cases_of(t: &Type, rest: Buf[&Type], data: CoverageTypes) -> Buf[Case]
     var out: Buf[Case] = buf()
+    // A literal type over `string` or `bool` has a case for each of its values; one over an ordered
+    // type is covered by its values as a ranged type is (`domain_of`).
+    val literals = literals_of(t, data)
+    if literals.len() > 0
+        val root = unnarrowed(t, data)
+        for v in literals
+            if *root is Str then out.push(TextCase(v))
+            elif *root is Bool then out.push(BoolCase(v == "true"))
+        return out
     // A predicate type adds nothing to coverage: its cases are its base's.
     if narrowed_base(t, data) is Some(base) then return cases_of(base, rest, data)
     *t match
@@ -282,6 +300,11 @@ private matches_case(p: &TPattern, case: Case) -> bool = case match
         PVariant(i, _, _) -> i == index
         _ -> false
     MemberCase(member) -> member_part(p, member) is Some(_)
+    TextCase(text) -> p.kind match
+        PLiteral(constant) -> constant.kind match
+            StrConst(s) -> s == text
+            _ -> false
+        _ -> false
 
 // The part of a pattern on a union that applies to `member`.
 private member_part(p: &TPattern, member: &Type) -> Option[&TPattern] = p.kind match
@@ -306,6 +329,7 @@ private specialize(row: Row, case: Case) -> Row
                 for t in fields
                     items.push(TPattern(Span(0, 0), t, PWildcard))
         BoolCase(_) -> ()
+        TextCase(_) -> ()
     for i in 1..<row.items.len()
         items.push(row.items[i])
     Row(items)
@@ -327,6 +351,15 @@ private domain_of(t: &Type, data: CoverageTypes) -> Buf[Interval]
         Opaque(id, _, _, repr) ->
             if id >= data.narrowings.len() || !data.narrowings[id].narrows then return out
             val n = data.narrowings[id]
+            if n.literals.len() > 0
+                val root = unnarrowed(t, data)
+                if !(*root is Int(_) || *root is Char) then return out
+                for v in n.literals
+                    var at = out.len()
+                    while at > 0 && compare_signed(v, out[at - 1].low) < 0
+                        at -= 1
+                    out.insert(at, Interval(v, v))
+                return out
             val whole = domain_of(repr, data)
             if !n.bounded then return whole
             if whole.len() == 0 then out.push(Interval(n.low, n.high))
@@ -420,6 +453,10 @@ private printable_in(low: string, high: string) -> string
     if compare_signed(low, "126") <= 0 && compare_signed("32", high) <= 0
         return if compare_signed(low, "32") < 0 then "32" else low
     low
+
+/** A literal type's value `key`, as `literal_key` writes it, over `root`, spelled as the program writes
+ * it. */
+spell_literal(root: &Type, key: string) -> string = if *root is Str then show_expr(Expr(Span(0, 0), StringLit(key))) else spell_value(root, key)
 
 // A value of an ordered scalar type written as a literal pattern.
 private spell_value(t: &Type, value: string) -> string
@@ -684,6 +721,7 @@ private spell_case(t: &Type, case: Case, parts: Buf[string], data: CoverageTypes
         inner = inner + parts[i]
     val head = case match
         BoolCase(value) -> if value then "true" else "false"
+        TextCase(text) -> spell_literal(Str, text)
         // A member none of whose values is matched is named by a type pattern.
         MemberCase(member) -> if parts[0] == "_" then s"_: ${spell_member(member)}" else parts[0]
         VariantCase(index, _, _) -> *t match
@@ -965,6 +1003,7 @@ private case_fields(case: Case) -> Buf[&Type]
                 columns.push(t)
         MemberCase(member) -> columns.push(member)
         BoolCase(_) -> ()
+        TextCase(_) -> ()
     columns
 
 // An ordered column: the values `q` matches are cut, with every row's, into pieces each row matches

@@ -20431,6 +20431,23 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed (branch `literal-types`; [union types](/spec/unions/#literal-types)): **a literal written as a
+  type is the type of its one value, and the literals of one root in a union are one type, a set of
+  values laid out as the root.** The set is a predicate type the checker declares, so it has what those
+  have: its root's traits and members, a test at run time, checked fields in `build`.
+  - **Which**: strings, `int`, `long` where too large for `int`, `char`, `bool`. ALTERNATIVES: reals
+    (`NaN` and `-0.0` make "the same value" unclear); a suffix for other integer widths.
+  - **A literal keeps a literal type only where one is expected**; `val m = "GET"` is a `string`. WHY:
+    inference stays as it is, and no program without literal types changes. ALTERNATIVE: a literal type
+    for every literal, widened at a `var` or a type argument, which puts such types in every message.
+  - **A value of the root never enters unproved**: it is an error, not a check at run time as for a
+    ranged type. WHY: the point of the type is that a wrong value is found while compiling.
+    ALTERNATIVE: the trap a ranged type has. `Method(s)` asks for it where it is wanted.
+  - **`match` and `is` with a type pattern narrow; `==` does not**, as nothing in the language narrows
+    by flow. `==` with a literal outside the set is an error.
+  - **An alias of one answers `values`, `from`, `contains`, `admit` and converts**, though another
+    alias of a union names no members. ALTERNATIVE: a declaration form of its own.
+  Review with the user: the rule that a `string` is refused rather than checked as it enters.
 
 ## Open
 

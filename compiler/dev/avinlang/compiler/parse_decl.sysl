@@ -623,6 +623,7 @@ private parse_type_operand(p: *Parser) -> &TypeExpr
         if items.len() == 1 then return type_tail(p, start, items[0])
         saw_tuple(p, items.len())
         return type_tail(p, start, TypeExpr(start.to(p.ended()), Tuple(items)))
+    if literal_type(p) is Some(t) then return type_tail(p, start, t)
     if !p.at("[") && !p.at_kind(Word)
         p.report.add(expected(start, "a type", found_at(p.src, start)))
         p.toks.advance()
@@ -646,6 +647,29 @@ private type_tail(p: *Parser, start: Span, head: &TypeExpr) -> &TypeExpr
     params.push(FunctionTypeParam(t, false, false))
     val result = parse_type(p)
     TypeExpr(start.to(result.span), Function(params, result, false))
+
+// A literal written where a type is, the type whose one value it is: a string without interpolation,
+// an integer with its sign, a `char`, `true` or `false`. `None`, with nothing taken, where none is
+// ahead. A real number is refused, since equal reals need not be one value.
+private literal_type(p: *Parser) -> Option[&TypeExpr]
+    val token = p.toks.peek()?
+    val text = p.spelling(token)
+    if token.value == Word && (text == "true" || text == "false")
+        p.toks.advance()
+        return Some(TypeExpr(token.span, LiteralType(Expr(token.span, BoolLit(text == "true")))))
+    if token.value == Interpolated || token.value == RealNumber
+        val why = if token.value == Interpolated then "a literal type's string has no interpolation: write the text itself, as in `\"GET\"`"
+        else "a `real` literal is no type; a literal type is a string, an integer, a `char` or a `bool`"
+        p.report.add(error(token.span, why))
+        p.toks.advance()
+        return Some(TypeExpr(token.span, InvalidType))
+    val signed = p.at("-")
+    if !signed && !(token.value == Number || token.value == Quoted || token.value == CharQuoted) then return None
+    if signed
+        val after = p.toks.position + 1
+        if after >= p.toks.items.len() || p.toks.items[after].value != Number then return None
+    val value = expression(p, 70)
+    Some(TypeExpr(value.span, LiteralType(value)))
 
 // Whether the `|` ahead begins a clause's guard rather than a union's next member: a name followed by
 // an operator no type is followed by, as in `-> int | n > 0 = n`.
@@ -690,6 +714,7 @@ private parse_pattern_type(p: *Parser) -> &TypeExpr
     val start = p.toks.here()
     if p.at("[") then return slice_type(p, start)
     if !p.accept("(")
+        if literal_type(p) is Some(t) then return t
         if p.at_kind(Word) then return named_type(p, start)
         p.report.add(expected(start, "a type", found_at(p.src, start)))
         return TypeExpr(start, InvalidType)
