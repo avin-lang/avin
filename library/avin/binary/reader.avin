@@ -18,8 +18,7 @@ class BinaryReader(
     private val source: Array[byte],
     from: int = 0,
     until: int = source.length,
-    // The order of the bytes of a number, for the reads from here on. A section starts with its reader's.
-    var order: ByteOrder = BigEndian,
+    order: ByteOrder = BigEndian,
 )
   if not (0 <= from <= until <= source.length) then fail("range out of range")
 
@@ -27,12 +26,28 @@ class BinaryReader(
   // `start` and `next` to `end`, so that no read of a failed reader finds a byte.
   private var start = from
   private var next = from
+  // Whether the byte order is big-endian, which every read asks.
+  private var big = order == BigEndian
   private val end = until
   // How far a failure moved `start`.
   private var moved = 0
   // The reader this one is a section of, the outermost, which holds the first failure of them all.
   private var head: Option[BinaryReader] = None
-  private var failure: Option[BinaryError] = None
+  // The first failure: where in `source` it was, and why, or how many bytes were wanted there and how
+  // many were left. The message is made when `error` asks, so that a read makes no object, and one that
+  // may fail costs no more than one that cannot.
+  private var lostAt: Option[long] = None
+  private var reason: Option[string] = None
+  private var wanted: long = 0
+  private var left: long = 0
+
+  // The order the bytes of a number are read in.
+  byteOrder -> ByteOrder = if big then BigEndian else LittleEndian
+
+  // Reads numbers in `order` from here on, for data that says itself which it is in. A section starts
+  // with the order its reader has when it is taken.
+  setByteOrder(order: ByteOrder)
+    big = order == BigEndian
 
   // The offset of the next byte to be read. A failed reader's is its length.
   position -> int = next - start + moved
@@ -57,27 +72,42 @@ class BinaryReader(
     Some(h) -> h.failure
     None -> failure
 
+  // The first failure, where this reader holds it.
+  private failure -> Option[BinaryError] = lostAt match
+    None -> None
+    Some(at) ->
+      val message = reason.getOrElse(
+        s"$wanted ${if wanted == 1 then "byte" else "bytes"} wanted, $left left"
+      )
+      Some(BinaryError(message, at))
+
   // That failure as an `Err`, or `Ok` where none of them has failed.
   check() -> Result[unit, BinaryError] = error match
     Some(e) -> Err(e)
     None -> Ok(())
 
   // Fails the reader for what the data holds, at the byte to be read next: `reject("not a font")`.
-  reject(message: string) = failAt(long(position), message)
+  reject(message: string) = failAt(long(position), Some(message), 0)
 
-  // Fails the reader at the offset `at`, keeping the first failure of all.
-  private failAt(at: long, message: string)
-    val holder = head.getOrElse(self)
-    if holder.failure.isEmpty
-      holder.failure = Some(BinaryError(message, long(start - moved) +| at))
-    moved += end - start
+  // Fails the reader at the offset `at`, for `why` or for `width` bytes wanted there, keeping the first
+  // failure of all.
+  private failAt(at: long, why: Option[string], width: long)
+    val holder = head match
+      Some(h) -> h
+      None -> self
+    val size = long(end -% start)
+    if holder.lostAt.isEmpty
+      holder.lostAt = Some(long(start -% moved) +| at)
+      holder.reason = why
+      holder.wanted = width
+      holder.left = if 0 <= at <= size then size - at else 0
+    moved = moved +% (end -% start)
     start = end
     next = end
 
   // Fails the reader for `width` bytes wanted at the offset `at` and not there, and answers -1.
   private tooShort(at: long, width: long) -> int
-    val left = if 0 <= at <= long(end - start) then long(end - start) - at else 0
-    failAt(at, s"$width ${if width == 1 then "byte" else "bytes"} wanted, $left left")
+    failAt(at, None, width)
     -1
 
   // Fails the reader for its next `width` bytes, which are not all there, and answers the zero it reads.
@@ -110,34 +140,34 @@ class BinaryReader(
   // The number whose bytes begin at `i` in `source`.
   private load16(i: int) -> int
     val a = int(source(i))
-    val b = int(source(i + 1))
-    if order == BigEndian then (a << 8) | b else (b << 8) | a
+    val b = int(source(i +% 1))
+    if big then (a << 8) | b else (b << 8) | a
 
   private load24(i: int) -> int
     val a = int(source(i))
-    val b = int(source(i + 1))
-    val c = int(source(i + 2))
-    if order == BigEndian then (a << 16) | (b << 8) | c else (c << 16) | (b << 8) | a
+    val b = int(source(i +% 1))
+    val c = int(source(i +% 2))
+    if big then (a << 16) | (b << 8) | c else (c << 16) | (b << 8) | a
 
   private load32(i: int) -> int
     val a = int(source(i))
-    val b = int(source(i + 1))
-    val c = int(source(i + 2))
-    val d = int(source(i + 3))
-    if order == BigEndian
+    val b = int(source(i +% 1))
+    val c = int(source(i +% 2))
+    val d = int(source(i +% 3))
+    if big
       (a << 24) | (b << 16) | (c << 8) | d
     else
       (d << 24) | (c << 16) | (b << 8) | a
 
   private load64(i: int) -> long
     val a = unsigned32(load32(i))
-    val b = unsigned32(load32(i + 4))
-    if order == BigEndian then (a << 32) | b else (b << 32) | a
+    val b = unsigned32(load32(i +% 4))
+    if big then (a << 32) | b else (b << 32) | a
 
   // `bits`, read at the offset `at`, as an unsigned number.
   private unsigned64(bits: long, at: long) -> long
     if bits >= 0 then return bits
-    failAt(at, "an unsigned number past the greatest long")
+    failAt(at, Some("an unsigned number past the greatest long"), 0)
     0
 
   // The next byte as a number, 0 to 255.
@@ -255,27 +285,34 @@ class BinaryReader(
     val i = place(long(at), long(count))
     if i < 0 then Array.empty[byte]() else source.slice(i, i + int(count))
 
+  // The next `count` bytes as UTF-8 text, a sequence that is not UTF-8 read as U+FFFD: a table's
+  // four-letter name, `text(4)`. Where there are not so many the reader fails, and the text is empty.
+  text[N: Integer](count: N) -> string = string.fromUtf8Lossy(bytes(count))
+
   // The next `count` unsigned numbers of 2 bytes. Where there are not so many the reader fails, before
   // room is made for them, and the array is empty.
   u16s[N: Integer](count: N) -> Array[int]
     val i = takeAll(long(count), 2)
-    if i < 0 then Array.empty[int]() else Array.tabulate(int(count), k -> load16(i + k * 2))
+    if i < 0 then return Array.empty[int]()
+    val numbers = Array.fill(int(count), 0)
+    for k in 0..<numbers.length do numbers(k) = load16(i + k * 2)
+    numbers
 
   // The next `count` signed numbers of 2 bytes, as `u16s` reads unsigned ones.
   i16s[N: Integer](count: N) -> Array[int]
     val i = takeAll(long(count), 2)
-    if i < 0
-      Array.empty[int]()
-    else
-      Array.tabulate(int(count), k -> signed(load16(i + k * 2), 16))
+    if i < 0 then return Array.empty[int]()
+    val numbers = Array.fill(int(count), 0)
+    for k in 0..<numbers.length do numbers(k) = signed(load16(i + k * 2), 16)
+    numbers
 
   // The next `count` unsigned numbers of 4 bytes, as `u16s` reads those of 2.
   u32s[N: Integer](count: N) -> Array[long]
     val i = takeAll(long(count), 4)
-    if i < 0
-      Array.empty[long]()
-    else
-      Array.tabulate(int(count), k -> unsigned32(load32(i + k * 4)))
+    if i < 0 then return Array.empty[long]()
+    val numbers = Array.fill(int(count), long(0))
+    for k in 0..<numbers.length do numbers(k) = unsigned32(load32(i + k * 4))
+    numbers
 
   // Moves to the offset `to`, which may be `length`, the end. One outside the data fails the reader.
   seek[N: Integer](to: N) = moveTo(long(to))
@@ -287,7 +324,7 @@ class BinaryReader(
     if 0 <= to <= long(end - start)
       next = start + int(to)
     else
-      failAt(long(position), s"a move to $to, outside the ${end - start} bytes,")
+      failAt(long(position), Some(s"a move to offset $to of $length"), 0)
 
   // Moves on to the next offset that is a multiple of `width`, staying at one that is.
   align(width: int)
@@ -314,7 +351,7 @@ class BinaryReader(
     if i < 0 then part(end, end) else part(i, next)
 
   private part(from: int, until: int) -> BinaryReader
-    val r = BinaryReader(source, from, until, order)
+    val r = BinaryReader(source, from, until, byteOrder)
     r.head = Some(head.getOrElse(self))
     r
 

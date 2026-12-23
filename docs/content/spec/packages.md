@@ -967,14 +967,15 @@ source checkout. Its version is the compiler's. It is never a dependency: no man
 
 ```text
 error: the standard library has no module `avin.regx`; the modules under
-       `avin` are `avin.actors`, `avin.c`, `avin.cache`, `avin.cbor`,
-       `avin.cli`, `avin.collections`, `avin.compress`, `avin.crypto`,
-       `avin.diff`, `avin.encoding`, `avin.fs`, `avin.html`, `avin.io`,
-       `avin.log`, `avin.math`, `avin.metrics`, `avin.msgpack`, `avin.net`,
-       `avin.package`, `avin.process`, `avin.random`, `avin.reactive`,
-       `avin.regex`, `avin.resilience`, `avin.resources`, `avin.signal`,
-       `avin.sqlite`, `avin.target`, `avin.testing`, `avin.threads`,
-       `avin.time`, `avin.toml`, `avin.unicode`, `avin.uuid`
+       `avin` are `avin.actors`, `avin.binary`, `avin.c`, `avin.cache`,
+       `avin.cbor`, `avin.cli`, `avin.collections`, `avin.compress`,
+       `avin.crypto`, `avin.diff`, `avin.encoding`, `avin.fs`, `avin.html`,
+       `avin.io`, `avin.log`, `avin.math`, `avin.metrics`, `avin.msgpack`,
+       `avin.net`, `avin.package`, `avin.process`, `avin.random`,
+       `avin.reactive`, `avin.regex`, `avin.resilience`, `avin.resources`,
+       `avin.signal`, `avin.sqlite`, `avin.target`, `avin.testing`,
+       `avin.threads`, `avin.time`, `avin.toml`, `avin.unicode`,
+       `avin.uuid`
  --> app/main.avin:1:8
 ```
 
