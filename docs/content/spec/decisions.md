@@ -20252,6 +20252,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `ActorRef(Counter#3)`, where the bare type name was shown; `Display` stays the text. A regex shows
   its pattern alone, not its group names, step limit or being unanchored. ALTERNATIVES: `Debug` the
   same as `Display` (a regex in a `Vector` would look like a string without quotes).
+- Proposed 2026-12-23 (branch `fmt-lone-argument`; the user's rule): **`avin fmt` never leaves a
+  call's sole argument alone on a line between the call's brackets.** The argument starts right after
+  the opening bracket and the closing one follows its end, however the source wrote them. A binding,
+  definition or arm still goes under its `=` or `->` first where it then fits. Otherwise the break is
+  inside the argument, the lines after the first two columns in from the call's:
+  - a lambda breaks after its `->` (the last of `a -> b -> …`) where its body then fits a line or has
+    an operator or `if` of its own to break at;
+  - an `if` breaks before each `elif` and `else`, and a branch still too wide goes on two columns
+    deeper, before the loosest operators of its test, and before its `then` where both parts then fit;
+  - an expression breaks before its loosest operators, a tighter one, where needed, two columns deeper;
+  - a call, literal or tuple breaks in its own list, `f(g(` … `))`.
+
+  An argument of at most 32 columns holding no list is never split, and where nothing breaks the line
+  stays long. The same holds for an index, a constructor and a value in parentheses. In a line
+  whose block follows, an `if` test say, the lines go four columns in and none ends at a `->`, whose
+  body would stand where the block does. Several arguments keep one line each; a lone parameter
+  with a type, a one-item tuple and a one-item `[…]` or `{…}` keep the form of a list.
+  WHY: a line holding only `(`'s one item costs two lines and says nothing. ALTERNATIVES: align the
+  later lines with the argument (they drift right with the call's name); keep the argument on its own
+  line when nothing inside it breaks (the form the rule is against).
 
 ## Open
 

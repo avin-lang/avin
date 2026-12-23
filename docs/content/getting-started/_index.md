@@ -469,7 +469,10 @@ Each block level is two spaces in, and a line is broken only past the width, 100
 the package says otherwise, its indentation counted and a comment after its code not. The bracket
 broken is the outermost on the line: a call's arguments, a parameter list, a tuple or a collection
 literal, one item to a line, a step in, a comma after the last item and the closing bracket on a
-line of its own; an item still too long is broken the same way in turn. A string is never broken
+line of its own; an item still too long is broken the same way in turn. The only argument of a call
+never stands alone between its brackets: it starts right after the opening one, the closing one
+follows its end, and the break is inside it, after a lambda's `->`, before an `else` or an operator,
+or in a list of its own. A string is never broken
 inside, and a line that cannot be made to fit, a long name or string, is left as it is. A list
 written one item per line, its opening bracket ending a line and its closing one starting one,
 stays that way though it would fit, and a list written on one line that fits stays on it. A comma
