@@ -20279,6 +20279,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   error like any other (it hid every misplaced call and every type error until it was fixed);
   checking its condition where it stands (names such as `result` mean nothing there, so one mistake
   would be reported as several).
+- Proposed 2026-12-22 (branch `opaque-operators`): **an opaque type's operators are the methods and the
+  core traits its impls give it, as a data type's are** ([opaque types](/spec/declarations/#opaque-types)):
+  every operator a data type may name a method by, in any module's impl, called wherever the value
+  is, and `impl Add`, `impl Neg` and the others where it has no method. The representation's operator
+  is never tried, in the declaring module either. WHY: the type has the methods its impls give it, and
+  an operator is a method; the refusal said `+` was the language's on a type that had none.
+  `==` stays `Eq`'s, a method `<` stands beside `impl Ord` as on a data type, and an opaque type
+  implementing `FromInteger` or `FromDecimal` meets numbers as any type implementing it does, since
+  writing the impl is the module's own choice to. ALTERNATIVES: the representation's operators inside
+  the module (`p + 1` would mean two things on the two sides of a module's edge); core traits only
+  (`Port + int` has two operand types, which `Add` cannot say). A built-in, tuple, function or
+  ranged type is refused as before.
 
 ## Open
 

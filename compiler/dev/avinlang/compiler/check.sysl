@@ -3281,10 +3281,10 @@ private declare_trait_method(c: *Checker, i: usize, f: &Function, public: bool, 
         val message = if !block.on_trait && block.instance is None && f.params.len() == 1 then scalar_left_message(f.name, target) else s"`${f.name}` is the language's operator on ${type_name_quoted(target)}, and no method can redefine it"
         c.note(unit, f.name_span, message)
         return
-    // So are the arithmetic and orderings of every built-in type: only a data type, a class or a trait
-    // has methods of those names, and an impl for every type would reach the built-in ones.
-    if (arithmetic_method_name(f.name) || prefix_method_name(f.name, f.params.len())) && !(*target is Data(_, _, _) || *target is Class(_, _, _) || *target is Applied(_, _)) && !scalar_left
-        if *target is TypeVar(_, _, _) then c.note(unit, f.name_span, s"`${f.name}` names a method only of a data type, a class or a trait, and an impl for every type would redefine the built-in types' operator")
+    // So are the arithmetic and orderings of every built-in type: only a data type, a class, a trait or
+    // an opaque type has methods of those names, and an impl for every type would reach the built-in ones.
+    if (arithmetic_method_name(f.name) || prefix_method_name(f.name, f.params.len())) && !(*target is Data(_, _, _) || *target is Class(_, _, _) || *target is Applied(_, _) || opaque_apart(c, target)) && !scalar_left
+        if *target is TypeVar(_, _, _) then c.note(unit, f.name_span, s"`${f.name}` names a method only of a data type, a class, a trait or an opaque type, and an impl for every type would redefine the built-in types' operator")
         elif !block.on_trait && block.instance is None && f.params.len() == 1 && scalar_builtin(target) && arithmetic_method_name(f.name) then c.note(unit, f.name_span, scalar_left_refusal(c, f.name, target, symbol.params))
         else c.note(unit, f.name_span, builtin_operator_message(f.name, f.params.len(), target))
         return
@@ -6001,7 +6001,7 @@ private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, o
         c.note(unit, f.name_span, distinct_answered_message(c, f.name, target, true))
         return
     val maybe_distinct = maybe_distinct_prefix || (distinct_base(c, target) is Some(_) && f.params.len() == 1 && (arithmetic_method_name(f.name) || bitwise_method_name(f.name)))
-    if (arithmetic_method_name(f.name) || prefix_method_name(f.name, f.params.len())) && !(*target is Data(_, _, _)) && !maybe_scalar_left && !maybe_distinct
+    if (arithmetic_method_name(f.name) || prefix_method_name(f.name, f.params.len())) && !(*target is Data(_, _, _) || opaque_apart(c, target)) && !maybe_scalar_left && !maybe_distinct
         c.note(unit, f.name_span, builtin_operator_message(f.name, f.params.len(), target))
         return
     if trait_id is Some(_) || overrides then refuse_override_defaults(c, unit, f)
@@ -16012,6 +16012,12 @@ private opaque_named(c: *Checker, unit: usize, name: string) -> Option[usize]
  * its representation. */
 private inside_opaque(c: *Checker, id: usize) -> bool = !narrows(c.aliases[id].decl) && (c.aliases[id].decl.distinct || c.units[unit_of(c)].file.module_name == c.aliases[id].module_name)
 
+/** Whether `t` is an opaque type, neither a distinct type nor a ranged or predicate one: a type whose
+ * operators are the methods and traits its impls give it, and none of them its representation's. */
+private opaque_apart(c: *Checker, t: &Type) -> bool = *t match
+    Opaque(id, _, _, _) -> !c.aliases[id].decl.distinct && !narrows(c.aliases[id].decl)
+    _ -> false
+
 /** The base of `t` where it is a distinct type, its representation at its type arguments. */
 private distinct_base(c: *Checker, t: &Type) -> Option[&Type] = *t match
     Opaque(id, _, _, repr) -> if c.aliases[id].decl.distinct then Some(repr) else None
@@ -24775,7 +24781,7 @@ private unary_expr(c: *Checker, e: &Expr, op: UnaryOp, operand: &Expr, wanted: O
         return integer_literal(c, e.span, spelling, true, literal_hint(c, expected))
     if op is Negate && operand.kind is RealLit(value, spelling) then return real_literal(c, e.span, value, spelling, true, literal_hint(c, expected))
     val x = refined_operand(c, check_expr(c, operand, expected))
-    // On a data type, a class, a type parameter or a distinct type with a method `-`, `+` or `~`
+    // On a data type, a class, a type parameter, an opaque or a distinct type with a method `-`, `+` or `~`
     // taking no argument, `-a`, `+a` or `~a` calls it; a distinct type has one only where its table
     // has no such operator.
     val by_method = prefix_method_call(c, e.span, op, x, wanted)
@@ -24793,7 +24799,7 @@ private unary_expr(c: *Checker, e: &Expr, op: UnaryOp, operand: &Expr, wanted: O
             _ -> inner
         return from_root(c, result, zonk(c, x.ty))
     // Otherwise `-` is `Neg`'s `negate` there.
-    if op is Negate && has_operator_traits(zonk(c, x.ty))
+    if op is Negate && has_operator_traits(c, zonk(c, x.ty))
         if !operator_conforms(c, e.span, "-", zonk(c, x.ty), "Neg") then return TExpr(e.span, ErrorType, UnitConst)
         return TExpr(e.span, zonk(c, x.ty), Negate(x))
     // `-` and `+` apply to integers and reals, `~` to integers and bytes.
@@ -24816,7 +24822,7 @@ private unary_expr(c: *Checker, e: &Expr, op: UnaryOp, operand: &Expr, wanted: O
 private builtin_operator_message(name: string, arity: usize, target: &Type) -> string
     if arithmetic_method_name(name) && !(arity == 0 && name == "+")
         return s"`$name` is the language's operator on ${type_name_quoted(target)}, and no method can redefine it"
-    s"a prefix `$name` on ${type_name_quoted(target)} is the language's own, and no method can define it; only a data type, a class or a trait has a method `$name` taking no argument"
+    s"a prefix `$name` on ${type_name_quoted(target)} is the language's own, and no method can define it; only a data type, a class, a trait, an opaque type or a distinct type has a method `$name` taking no argument"
 
 /** Whether a method `name` with parameters `params`, the receiver first, that an impl of no trait adds
  * to the built-in type `target`, is an operator with a built-in value on its left: a binary
@@ -24911,12 +24917,12 @@ private scalar_left_method(c: *Checker, name: string, l: &Type, r: &Type) -> boo
             if same_head(zonk(c, s.params[1]), y) then return true
     false
 
-// A prefix operator on a data type, a class, a type parameter or a distinct type with a method of its
-// name taking no argument is a call of that method, whatever it yields: `-a` is `a.-()`, `!a` is
-// `a.!()`. Where the type has none, `None`, and the operator keeps its own meaning.
+// A prefix operator on a data type, a class, a type parameter, an opaque or a distinct type with a
+// method of its name taking no argument is a call of that method, whatever it yields: `-a` is
+// `a.-()`, `!a` is `a.!()`. Where the type has none, `None`, and the operator keeps its own meaning.
 private prefix_method_call(c: *Checker, at: Span, op: UnaryOp, x: &TExpr, wanted: Option[&Type]) -> Option[&TExpr]
     val known = zonk(c, x.ty)
-    if !(has_operator_traits(known) || distinct_base(c, known) is Some(_)) || !settled(known) then return None
+    if !(has_operator_traits(c, known) || distinct_base(c, known) is Some(_)) || !settled(known) then return None
     val name = unary_spelling(op)
     val ms = methods_of(c, known, name)
     if !takes_no_argument(c, ms) then return None
@@ -25001,9 +25007,9 @@ private shift_operator(op: BinaryOp) -> bool = op is ShiftLeft || op is ShiftRig
 
 /** Whether `a op b` with `a` of type `t` calls `a`'s method named `op`. `op` is `&`, `^`, `|`, `<<`,
  * `>>` or `>>>`, and `t` is not an integer or a byte, whose bitwise and shift operators are the machine's, but
- * has such a method; or `op` is `+`, `-`, `*`, `/`, `mod` or `rem`, and `t` is a data type, a class or a type
- * parameter with a method of that name taking one argument. Where it has none, the operator is its
- * core trait's. */
+ * has such a method; or `op` is `+`, `-`, `*`, `/`, `mod` or `rem`, and `t` is a data type, a class, an
+ * opaque type or a type parameter with a method of that name taking one argument. Where it has none,
+ * the operator is its core trait's. */
 private operator_method(c: *Checker, op: BinaryOp, t: &Type) -> bool
     val known = zonk(c, t)
     if !settled(known) then return false
@@ -25011,7 +25017,7 @@ private operator_method(c: *Checker, op: BinaryOp, t: &Type) -> bool
     if op is BitAnd || op is BitOr || op is BitXor || shift_operator(op)
         if *known is Int(_) || *known is Byte then return false
         return methods_of(c, known, name).len() > 0 || forwards_operator(c, known, name)
-    if !arithmetic_method_name(name) || !has_operator_traits(known) then return false
+    if !arithmetic_method_name(name) || !has_operator_traits(c, known) then return false
     takes_one_argument(c, methods_of(c, known, name)) || forwards_operator(c, known, name)
 
 // `a | b` on a type with a method `|` is the call `a.|(b)`, as a symbol method's infix call is, and
@@ -25278,8 +25284,9 @@ private operate(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: stri
         if into_string && displays(c, other) then c.note_with(unit_of(c), at, message, mixed_string_note(*l.ty is Str)) else c.note(unit_of(c), at, message)
         return TExpr(at, ErrorType, UnitConst)
     val numeric = *l.ty is Int(_) || *l.ty is Real || *l.ty is Byte
-    // On a type parameter, a data type or a class, an arithmetic operator is its core trait's method.
-    if !numeric && has_operator_traits(zonk(c, l.ty))
+    // On a type parameter, a data type, a class or an opaque type, an arithmetic operator is its core
+    // trait's method.
+    if !numeric && has_operator_traits(c, zonk(c, l.ty))
         if binary_operator_method(op) is Some(om)
             if !same_type(zonk(c, l.ty), zonk(c, r.ty))
                 val what = s"`$spelling` needs two values of one type, not ${apart_and(c, l.ty, r.ty)}"
@@ -25327,7 +25334,7 @@ private operate(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: stri
  * is a `t`, and an integer operand beside a `t` is converted to one. */
 private takes_integers(c: *Checker, t: &Type) -> bool
     val k = zonk(c, t)
-    if !settled(k) || !has_operator_traits(k) || integer_type(c, k) then return false
+    if !settled(k) || !has_operator_traits(c, k) || integer_type(c, k) then return false
     core_trait_type(c, "FromInteger") match
         Some(b) -> conforms_to_bound(c, k, b)
         None -> false
@@ -25343,7 +25350,7 @@ private from_integer(c: *Checker, value: &TExpr, to: &Type) -> &TExpr
  * exactly, and a `BigInt` operand beside a `t` is converted to one. */
 private takes_decimals(c: *Checker, t: &Type) -> bool
     val k = zonk(c, t)
-    if !settled(k) || !has_operator_traits(k) || integer_type(c, k) then return false
+    if !settled(k) || !has_operator_traits(c, k) || integer_type(c, k) then return false
     core_trait_type(c, "FromDecimal") match
         Some(b) -> conforms_to_bound(c, k, b)
         None -> false
@@ -25541,12 +25548,12 @@ private wrapping_or_saturating(op: BinaryOp) -> bool = op match
     _ -> false
 
 /** Whether a value of type `t` takes its operators from the core traits rather than the machine: a
- * type parameter, a data type or a class. */
-private has_operator_traits(t: &Type) -> bool = *t match
+ * type parameter, a data type, a class or an opaque type. */
+private has_operator_traits(c: *Checker, t: &Type) -> bool = *t match
     TypeVar(_, _, _) -> true
     Data(_, _, _) -> true
     Class(_, _, _) -> true
-    _ -> false
+    _ -> opaque_apart(c, t)
 
 // Whether `e` is a bare variant name, or a call of one, that several data types share, or that
 // hides a farther variant of its name, so that the type it makes is the one its context expects.
@@ -25715,11 +25722,11 @@ private link_method(c: *Checker, op: CompareOp, left: &TExpr, right: &TExpr) -> 
     LinkMethod(l, r, call)
 
 /** Whether `a op b` with `a` of type `t` calls `a`'s method named `op`: `op` is `<`, `<=`, `>` or
- * `>=`, and `t` is a data type, a class or a type parameter with a method of that name taking one
- * argument. Where it has none, the comparison is `Ord`'s. */
+ * `>=`, and `t` is a data type, a class, an opaque type or a type parameter with a method of that
+ * name taking one argument. Where it has none, the comparison is `Ord`'s. */
 private ordering_method(c: *Checker, op: CompareOp, t: &Type) -> bool
     val known = zonk(c, t)
-    settled(known) && has_operator_traits(known) && (takes_one_argument(c, methods_of(c, known, compare_spelling(op))) || forwards_operator(c, known, compare_spelling(op)))
+    settled(known) && has_operator_traits(c, known) && (takes_one_argument(c, methods_of(c, known, compare_spelling(op))) || forwards_operator(c, known, compare_spelling(op)))
 
 private is_trait_type(c: *Checker, t: &Type) -> bool = *t match
     Class(id, _, _) -> is_trait(c, id)

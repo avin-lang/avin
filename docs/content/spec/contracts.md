@@ -686,11 +686,11 @@ module sees. The two differ in what they share:
 | Mixes with the base | never | never |
 | `Name(r)` and `x.repr` | in every module | in the declaring module only |
 | The base's traits | kept | none; its impls give it its traits |
-| The base's arithmetic | what keeps the quantity | none |
+| The base's arithmetic | what keeps the quantity | none; its impls give it its operators |
 | `within` and `where` | on a ranged or predicate type over it | allowed |
 
-An opaque type may carry `within` and `where`, having no arithmetic to pass through larger values,
-and then **`Name(r)` checks them** in the module
+An opaque type may carry `within` and `where`, since every value of it is made by `Name(r)`, one its
+operator methods yield included, and then **`Name(r)` checks them** in the module
 that declares it: with `opaque type Port = int within 1..65535`, `Port(n)` traps there where `n` is
 `0`, and `Port(0)`, a literal, is an error where it is written, so a module that hands out `Port`s
 cannot hand out a bad one by mistake. A generic opaque type's predicate is checked at each type
