@@ -29764,10 +29764,12 @@ static_receiver(c: *Checker, target: &Expr, member: string) -> Option[&Type]
     if c.types.get(key) is Some(_) then names_type = true
     if c.class_types.get(key) is Some(k)
         if is_trait(c, k) && !owns_static(c, k, member)
+            val declared = methods_named(c, k, member)
+            val bare = declared.len() > 0 && is_parameterless(c, declared[0])
             if is_constructor_trait(c, k)
-                c.note(unit, target.span, s"`$name` is a trait, which has no static members of its own: call one on a constructor implementing it, as in `F.$member(…)` with `F[${hole_marks(c.classes[k].decl.type_params.len())}]: $name`")
+                c.note(unit, target.span, s"`$name` is a trait, which has no static members of its own: call one on a constructor implementing it, as in `F.$member${if bare then "" else "(…)"}` with `F[${hole_marks(c.classes[k].decl.type_params.len())}]: $name`")
                 return Some(ErrorType)
-            c.note(unit, target.span, s"`$name` is a trait, which has no static members of its own: call one on a type implementing it, as in `T.$member()` with `T: $name`")
+            c.note(unit, target.span, s"`$name` is a trait, which has no static members of its own: call one on a type implementing it, as in `T.$member${if bare then "" else "()"}` with `T: $name`")
             return Some(ErrorType)
         names_type = true
     // A ranged or predicate type's name receives its static members, `Percent.from(n)`.
@@ -29899,7 +29901,8 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
         if found.len() == 1 then return Some(method_value(c, at, TExpr(target.span, t, TypeReceiver), found[0], None, expected))
         if found.len() > 1 then c.note(unit_of(c), at, s"`${type_name(t)}.$name` has several overloads, and nothing here says which is meant")
         return Some(TExpr(at, ErrorType, UnitConst))
-    if *t is ErrorType then return None
+    // The receiver is already reported, so its name is not read again as a value.
+    if *t is ErrorType then return Some(TExpr(at, ErrorType, UnitConst))
     if narrow_id(c, t) is Some(id)
         if narrow_static_attribute(c, at, id, t, name) is Some(answer) then return Some(answer)
         if narrow_static_value(c, at, target, ty, name, expected) is Some(answer) then return Some(answer)
@@ -29991,8 +29994,17 @@ private no_static_member(c: *Checker, at: Span, t: &Type, name: string, instance
         c.note_with(unit, at, s"`$name` is a $instance of a value of `$shown`, not of the type; $how", static_member_note(c, t, name))
         return
     if scalar_builtin(t) && refuse_private_trait_method(c, at, t, name) then return
-    val said = if call then s"`$shown` has no static member `$name`" else s"`$shown` has no member `$name`"
+    val said = if call || reads_trait_static(c, name) then s"`$shown` has no static member `$name`" else s"`$shown` has no member `$name`"
     c.note_with(unit, at, said, static_member_note(c, t, name))
+
+/** Whether some trait declares a static member `name` without a parameter list, as `Add` does `zero`:
+ * naming one on a type is how it is called, so a type lacking it is told so in a call's words. */
+private reads_trait_static(c: *Checker, name: string) -> bool
+    for k in 0..<c.classes.len()
+        if !is_trait(c, k) then continue
+        for m in c.classes[k].methods
+            if c.symbols[m].decl.name == name && c.symbols[m].static_member && is_parameterless(c, m) then return true
+    false
 
 /** What a value of type `t` has named `name`: "method" where it has methods of the name (`methods`),
  * "field" where it has a field, "" where neither. */
@@ -30068,7 +30080,9 @@ private static_call(c: *Checker, at: Span, name_span: Span, target: &Expr, ty: &
             // static member's default body, for each type taking it, so there `Self` is that type.
             if c.self_trait is Some(k)
                 if owner == self_owner(k) && !is_constructor_trait(c, k) && !in_static(c)
-                    val shown = if bare then name else name + "()"
+                    val declared = methods_named(c, k, name)
+                    val listless = bare || (declared.len() > 0 && is_parameterless(c, declared[0]))
+                    val shown = if listless then name else name + "()"
                     c.note(unit, target.span, s"`Self.$shown` cannot be called in a trait's default body, which every type implementing the trait shares; a function bounded by the trait calls it, as `T.$shown`")
                     reported = true
             if !reported then ms = bound_methods(c, t, name)
@@ -30133,7 +30147,7 @@ private refuse_statics_of_two_traits(c: *Checker, at: Span, t: &Type, given: Buf
                 Some(x) -> x
                 None -> continue
             if a != b && same_params_seen(c, t, statics[i], statics[j])
-                c.note(unit_of(c), at, s"`$name` is ambiguous on `${type_name(t)}`: impls of `${c.classes[a].name}` and of `${c.classes[b].name}` each give it with the same parameter types; call it through a type parameter bounded by the trait meant, as `T.$name()`")
+                c.note(unit_of(c), at, s"`$name` is ambiguous on `${type_name(t)}`: impls of `${c.classes[a].name}` and of `${c.classes[b].name}` each give it with the same parameter types; call it through a type parameter bounded by the trait meant, as `T.$name${if is_parameterless(c, statics[i]) then "" else "()"}`")
                 return true
     false
 
@@ -30275,11 +30289,12 @@ private refuse_static_on_value(c: *Checker, at: Span, receiver: &TExpr, m: usize
     if *zonk(c, receiver.ty) is ErrorType then return true
     // A value of `F[X]` is an application of a constructor, whose static members are called on the
     // constructor, `F.pure(…)`.
+    val bare = is_parameterless(c, m)
     if *zonk(c, receiver.ty) is Applied(head, _)
-        c.note(unit_of(c), at, s"`${target.decl.name}` is static: it belongs to the constructor, so it is called on it, as in `${type_name(head)}.${target.decl.name}(…)`, not on a value")
+        c.note(unit_of(c), at, s"`${target.decl.name}` is static: it belongs to the constructor, so it is called on it, as in `${type_name(head)}.${target.decl.name}${if bare then "" else "(…)"}`, not on a value")
         return true
     val shown = type_name(zonk(c, receiver.ty))
-    c.note(unit_of(c), at, s"`${target.decl.name}` is static: it belongs to the type, so it is called on the type, as in `$shown.${target.decl.name}()`, not on a value")
+    c.note(unit_of(c), at, s"`${target.decl.name}` is static: it belongs to the type, so it is called on the type, as in `$shown.${target.decl.name}${if bare then "" else "()"}`, not on a value")
     true
 
 // The data type `target` names where it is the bare name of the type's variant of its own name with
