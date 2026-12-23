@@ -1183,7 +1183,10 @@ private fmt_first_break(f: Fmt, o: usize) -> usize
 // a call's sole argument, a constructor's or an index, or a value in parentheses.
 private fmt_holds_one(f: Fmt, o: usize) -> bool
     val c = f.partner[o]
-    if f.toks[o].text != "(" || c <= o + 1 || fmt_definition_list(f, o, c) then return false
+    if f.toks[o].text != "(" || c <= o + 1 then return false
+    // The commas of a `for … yield` are between its generators.
+    if f.toks[o + 1].text == "for" then return true
+    if fmt_definition_list(f, o, c) then return false
     !fmt_has_comma(f, o + 1, c) || f.idle_comma[c - 1] && !fmt_has_comma(f, o + 1, c - 1)
 
 // The parts of the sole argument in the parentheses opened at `o`: `value` is where it starts, after
@@ -1297,7 +1300,8 @@ private fmt_render_operands(f: Fmt, a: usize, from: usize, b: usize, indent: usi
 private fmt_render_header(f: Fmt, a: usize, b: usize, indent: usize, out: *Buf[string])
     val wide = indent + fmt_width(fmt_flat(f, a, b)) > f.width
     if wide && fmt_pick(f, a, b, a, indent) is Some(o) && fmt_holds_one(f, o)
-        if fmt_render_argument(f, a, o, b, indent, true, out, 0) then return
+        if !fmt_render_argument(f, a, o, b, indent, true, out, 0) then out.push(fmt_spaces(indent) + fmt_flat(f, a, b))
+        return
     fmt_render(f, a, b, indent, false, 0, out)
 
 /** Tokens `a` to `b` with the first line at `indent` and those after it measured from `under`. */
@@ -1389,7 +1393,7 @@ private fmt_lone_short_item(f: Fmt, o: usize, c: usize) -> bool
  * the list being broken one item per line instead. */
 private fmt_break_operators(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, value_from: usize, out: *Buf[string]) -> bool
     if !nested && value_from == 0 then return false
-    val cuts = fmt_operator_cuts(f, if nested then a else value_from, b)
+    val cuts = fmt_operator_cuts(f, if nested then a else value_from, b, nested)
     if cuts.len() == 0 then return false
     fmt_render(f, a, cuts[0], indent, nested, 0, out)
     for i in 0..<cuts.len()
@@ -1399,9 +1403,13 @@ private fmt_break_operators(f: Fmt, a: usize, b: usize, indent: usize, nested: b
 // The loosest operators of tokens `from` to `b` outside every bracket there, the places the tokens
 // break before; none where they hold no operator. What follows a bracket that closes one opened before
 // `from` is not theirs.
-private fmt_operator_cuts(f: Fmt, from: usize, b: usize) -> Buf[usize]
+//
+// A `for` takes no break among its generators and guards. One with a `yield` is broken before that
+// where the tokens are `inside` brackets, and any other only in what follows its `yield` or `do`.
+private fmt_operator_cuts(f: Fmt, from: usize, b: usize, inside: bool = true) -> Buf[usize]
     val end = fmt_reach(f, from, b)
     var cuts: Buf[usize] = buf()
+    var generators = false
     // A one-line `if`'s tests and every branch but its last take no break here: outside brackets the
     // indented line after a test is the `if`'s block, and a continuation line goes on only to the
     // line's end, so a break is wanted only after the last `then`, `elif` or `else` of the tokens'
@@ -1413,11 +1421,20 @@ private fmt_operator_cuts(f: Fmt, from: usize, b: usize) -> Buf[usize]
         val t = f.toks[i]
         if is_opener(t.text) then depth += 1
         elif is_closer(t.text) && depth > 0 then depth -= 1
-        elif depth == 0 && (t.text == "then" || t.text == "elif" || t.text == "else")
-            settled = i
+        elif depth == 0 && inside && i > from && t.text == "yield" && f.toks[from].text == "for"
+            cuts.clear()
+            cuts.push(i)
+            return cuts
+        elif depth == 0 && t.text == "for"
+            generators = true
             loosest = 0
             cuts.clear()
-        elif depth == 0 && i > settled && fmt_binary(f, i)
+        elif depth == 0 && (t.text == "then" || t.text == "elif" || t.text == "else" || t.text == "yield" || t.text == "do")
+            settled = i
+            generators = false
+            loosest = 0
+            cuts.clear()
+        elif depth == 0 && !generators && i > settled && fmt_binary(f, i)
             val level = fmt_level(t)
             if level > 0 && (loosest == 0 || level < loosest)
                 loosest = level

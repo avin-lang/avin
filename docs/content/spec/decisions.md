@@ -20261,6 +20261,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     an operator or `if` of its own to break at;
   - an `if` breaks before each `elif` and `else`, and a branch still too wide goes on two columns
     deeper, before the loosest operators of its test, and before its `then` where both parts then fit;
+  - a `for … yield` breaks before its `yield`, never among its generators;
   - an expression breaks before its loosest operators, a tighter one, where needed, two columns deeper;
   - a call, literal or tuple breaks in its own list, `f(g(` … `))`.
 
