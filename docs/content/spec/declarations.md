@@ -2600,6 +2600,25 @@ Anything else is refused where the name is written:
 `unitSquare` is declared in a `@tests` file, so only `avin test` builds it: a `@test` function, a test hook or another `@tests` file may name it, and nothing else
 ```
 
+An `import` of what a `@tests` file declares is not a use of it. Any file may write one, so its tests
+reach another module's helpers by their bare names, and each use is then judged where it stands:
+
+```text
+import shapes.unitSquare
+
+@test
+theUnitSquareIsSquare()
+  assertEq(unitSquare().perimeter(), 4)   // a test may name it
+
+main()
+  println(unitSquare().perimeter())       // refused here, not at the import
+```
+
+A use need not be written out: ordinary code that calls a method an impl in the `@tests` file adds, or
+whose call is filled with a [given](/spec/contextual-parameters/) the file declares, is refused at that
+call. An `export` is a use, since it presents the name to other modules as the program's own: an
+ordinary file may not export what a `@tests` file declares, and another `@tests` file may.
+
 An impl in a `@tests` file is for a type or of a trait that file declares: an impl of anything else
 would make a type behave one way while the tests run and another in the program that ships. And a
 program does not start in a `@tests` file: `main` is declared in an ordinary one.
