@@ -262,6 +262,12 @@ true
   digits after the point less the exponent, and 0 where that is below 0, so `"1.50"` is scale 2 and
   `"1.5e3"` is `1500`. Nothing else is read, no white space or separators; other text traps, and
   `BigDecimal.parse(text)` answers `None` instead, as it does for a scale beyond an `int`.
+- **Text from outside the program** is read by `BigDecimal.parse`, which also answers `None` for an
+  exponent, as written, beyond 9999 either way: `BigDecimal("1e1000000000")` is the number, and takes
+  hundreds of megabytes for its twelve characters. `BigDecimal.parse(text, maxExponent = n)` sets
+  another bound, `0` reading no exponent but zero, and a negative one trapping. Digits written out
+  may be any number, since a text that long is as large as the value. `BigDecimal(text)` and a
+  literal, which the program itself writes, have no such bound.
 - **From a `real`, only explicitly.** A `real` never converts on its own: `d + r` and
   `BigDecimal(r)` are errors that name the two conversions. `BigDecimal.fromRealExact(x)` is the binary fraction `x` holds, every
   digit of it (`0.1` gives `0.1000000000000000055511151231257827021181583404541015625`), and
@@ -378,13 +384,15 @@ println(Rational(1, 3).toReal)          // 0.3333333333333333
 - **Reading text.** `Rational(text)` reads a fraction `n/d`, an optional sign and digits over
   digits that are not all zero, or a whole number or decimal as `BigDecimal(text)` reads one,
   exactly and with its exponent, and reduces it; text that is none of these traps, as `BigInt(text)`
-  does. `Rational.parse(text)` answers `None` instead. No white space is read, and the denominator
-  takes no sign, point or second slash.
+  does. `Rational.parse(text)` answers `None` instead, and for an exponent beyond 9999 either way, or
+  beyond `n` as `Rational.parse(text, maxExponent = n)`, as `BigDecimal.parse` does. No white space
+  is read, and the denominator takes no sign, point or second slash.
 
   ```text
   println(Rational.parse("6/8"))        // Some(3/4)
   println(Rational.parse("-1.25"))      // Some(-5/4)
   println(Rational.parse("2.5e-3"))     // Some(1/400)
+  println(Rational.parse("1e10000"))    // None
   println(Rational.parse("3/0"))        // None
   println(Rational.parse("3/-4"))       // None
   println(Rational.parse(" 3/4"))       // None

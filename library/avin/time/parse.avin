@@ -7,7 +7,7 @@ module avin.time
 // is checked against its range. Digits are ASCII only.
 //
 // Every display of a `Date`, a `Time`, a `DateTime`, an `Instant` and a `Zoned` reads back equal,
-// and so does every period's `toIsoString()`.
+// and so does the `toIsoString` of every `Period` and every `Duration`.
 
 // Why a text is not the value it was read as. `at` is a byte offset into `text`.
 data TimeParseError
@@ -290,3 +290,94 @@ parsePeriod(text: string) -> Result[Period, TimeParseError]
   ) then return Err(OutOfRange(text, "months"))
   if not (long(int.MinValue) <= days <= long(int.MaxValue)) then return Err(OutOfRange(text, "days"))
   Ok(Period(int(months), int(days)))
+
+// The seconds in the greatest duration, and in the least without its sign.
+private val MostSeconds: long = 9223372036854
+
+// What the letter of a duration's part may be: `D` before the `T`, and once `next` of `H`, `M` and `S`
+// have been passed after it, one of the rest.
+private durationLetters(next: int) -> string = next match
+  0 -> "'H', 'M' or 'S'"
+  1 -> "'M' or 'S'"
+  _ -> "'S'"
+
+// A duration as `toIsoString` writes it, `PT1H30M` or `-PT1.5S`, and as other systems do: an optional
+// `-` or `+` for the whole, `P`, a number of days `D`, then `T` and a number of hours `H`, of minutes
+// `M` and of seconds `S`, in that order, at least one part in all and at least one after a `T`. A day
+// is 24 hours. Each number may have a `-` of its own, `PT-1H-30M`, and the seconds a fraction of one
+// to six digits, a seventh being out of range. A part of more seconds than a duration holds, or a
+// total beyond one, is out of range. Years, months and weeks are a `Period`'s, not a duration's.
+parseDuration(text: string) -> Result[Duration, TimeParseError]
+  val c = TimeCursor(text)
+  val minus = c.skip('-')
+  if not minus then c.skip('+')
+  if not c.skip('P') then return Err(c.bad(if c.at == 0 then "'P' or a sign" else "'P'"))
+  var seconds: long = 0
+  var micros: long = 0
+  var fraction = 0
+  var tooLong = false
+  // How many of `D`, `H`, `M` and `S` have been passed, and whether the `T` has.
+  var next = 0
+  var clock = c.skip('T')
+  if clock then next = 1
+  while next < 4 and (c.isDigit() or c.code() == int('-'))
+    val negative = c.skip('-') != minus
+    val start = c.at
+    var value: long = 0
+    while c.isDigit()
+      if value <= MostSeconds then value = value * 10 + long(c.code() - int('0'))
+      c.at += 1
+    if c.at == start then return Err(c.bad("a digit"))
+    var part: long = 0
+    var digits = 0
+    if clock and c.skip('.')
+      while c.isDigit()
+        if digits < 6 then part = part * 10 + long(c.code() - int('0'))
+        digits += 1
+        c.at += 1
+      if digits == 0 then return Err(c.bad("a digit of the fraction"))
+      if c.code() != int('S') then return Err(c.bad("'S'"))
+    val letter = c.code()
+    var size: long = 1
+    if not clock
+      if letter == int('Y') or letter == int('M') or letter == int('W')
+        return Err(c.bad("'D' (years, months and weeks are for a Period)"))
+      if letter != int('D') then return Err(c.bad("'D'"))
+      size = 86400
+      next = 1
+    elif letter == int('H') and next == 1
+      size = 3600
+      next = 2
+    elif letter == int('M') and next <= 2
+      size = 60
+      next = 3
+    elif letter == int('S') then next = 4
+    else return Err(c.bad(durationLetters(next - 1)))
+    c.at += 1
+    if value > MostSeconds / size then tooLong = true
+    else seconds += if negative then -(value * size) else value * size
+    if digits > 0
+      fraction = digits
+      while digits < 6
+        part *= 10
+        digits += 1
+      micros = if negative then -part else part
+    if not clock
+      clock = c.skip('T')
+      if not clock then next = 4
+      elif not c.isDigit() and c.code() != int('-') then return Err(c.bad("a number"))
+  if next == 0 then return Err(c.bad("a number or 'T'"))
+  if next == 1 then return Err(c.bad("a number"))
+  if not c.atEnd() then return Err(Trailing(text, c.at))
+  if fraction > 6 then return Err(OutOfRange(text, "fraction"))
+  if tooLong then return Err(OutOfRange(text, "duration"))
+  // One sign for both, so that the seconds alone are never past a duration the two together are in.
+  if seconds < 0 and micros > 0
+    seconds += 1
+    micros -= MicrosPerSecond
+  elif seconds > 0 and micros < 0
+    seconds -= 1
+    micros += MicrosPerSecond
+  secondsOption(seconds).flatMap(d -> d.addOption(Duration(micros))) match
+    Some(d) -> Ok(d)
+    None -> Err(OutOfRange(text, "duration"))
