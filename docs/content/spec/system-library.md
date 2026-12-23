@@ -2105,7 +2105,7 @@ functions above as methods: `x.sqrt`, `y.atan2(x)`, `x.hypot(y)`, `x.pow(y)`, `e
 `log1p`, `sin`, `cos`, `tan`, `atan`, `sinh`, `cosh`, `tanh`, `abs`, `copySign(s)` and `signBit`,
 beside `real`'s own `isNaN`, `isInfinite` and `isFinite`. It builds its constants with
 `T.fromReal(x)`, `T.pi()`, `T.infinity()` and `T.nan()`, and it is a `Numeric` and a `Field`, so
-`T.zero()`, `T.one()`, the operators, `/` and `reciprocal` come with it. Each method is the function of the same name, with the same special
+`T.zero`, `T.one`, the operators, `/` and `reciprocal` come with it. Each method is the function of the same name, with the same special
 values. `real` implements it, and once `avin.math` is imported its methods are a `real`'s: `2.0.sqrt`.
 [`Complex`](/spec/types/#complex) bounds its elementary functions by it, and
 [`Quaternion`](/spec/types/#quaternion) its elementary functions and rotations.
@@ -2192,7 +2192,7 @@ integer widths, `BigInt`, `Rational`, `real`, and a program's own.
 | `gcd[T: EuclideanRing](a, b)` | The greatest common divisor by Euclid's algorithm, normalized: on the integers never negative. `gcd(a, 0)` is `a.normalized`, and `gcd(0, 0)` zero. |
 | `lcm[T: EuclideanRing](a, b)` | The least common multiple, normalized; zero when either is zero. |
 | `extendedGcd[T: EuclideanRing](a, b)` | `(g, x, y)`, `g` the `gcd` and `a * x + b * y == g`: `extendedGcd(240, 46)` is `(2, -9, 47)`. |
-| `power[T: Mul](base, n)` | `base` multiplied by itself `n` times by repeated squaring, `T.one()` for `n` of zero; a negative `n` traps. |
+| `power[T: Mul](base, n)` | `base` multiplied by itself `n` times by repeated squaring, `T.one` for `n` of zero; a negative `n` traps. |
 | `combineN[T: Monoid](value, n)` | `value` combined with itself `n` times by repeated squaring, `T.empty()` for none; a negative `n` traps. |
 
 ```text run
@@ -2224,14 +2224,14 @@ them on values its author chooses:
 
 | Function | Checks |
 | --- | --- |
-| `checkSemiringLaws(samples)` | `+` and `*` associative, `+` commutative, `T.zero()` and `T.one()` identities, both distributive laws, zero annihilating |
-| `checkRingLaws(samples)` | the semiring laws, `a + -a == T.zero()`, `-(-a) == a`, `a - b == a + -b` |
+| `checkSemiringLaws(samples)` | `+` and `*` associative, `+` commutative, `T.zero` and `T.one` identities, both distributive laws, zero annihilating |
+| `checkRingLaws(samples)` | the semiring laws, `a + -a == T.zero`, `-(-a) == a`, `a - b == a + -b` |
 | `checkCommutativeRingLaws(samples)` | the ring laws and `a * b == b * a` |
 | `checkEuclideanRingLaws(samples)` | the commutative ring laws, and for every divisor but zero `a == (a div b) * b + a mod b`, the remainder zero or of a smaller `euclideanNorm`, a product's norm no less than a factor's, and `normalized` an associate, once |
-| `checkDivisionRingLaws(samples)` | the ring laws, `T.zero() != T.one()`, `a * a.reciprocal == T.one()` and `a.reciprocal * a == T.one()`, `a.reciprocal.reciprocal == a`, `a / b == a * b.reciprocal` and `(a / b) * b == a` |
+| `checkDivisionRingLaws(samples)` | the ring laws, `T.zero != T.one`, `a * a.reciprocal == T.one` and `a.reciprocal * a == T.one`, `a.reciprocal.reciprocal == a`, `a / b == a * b.reciprocal` and `(a / b) * b == a` |
 | `checkFieldLaws(samples)` | the division ring laws and `a * b == b * a` |
 
-Each runs every law on every pair and triple of the samples with `T.zero()` and `T.one()` added, so
+Each runs every law on every pair and triple of the samples with `T.zero` and `T.one` added, so
 the work grows as the cube of their number and a handful of values does. The first law broken stops
 the test, naming the law and the values: `the law a * a.reciprocal == 1 fails for BadInverse(2.0)`.
 Every check but the Euclidean one has an overload taking the equality to compare by, for a type
@@ -2985,7 +2985,7 @@ import avin.uuid.Uuid
 main()
   val id = Uuid.random()
   println(id)
-  assertEq(Uuid.parse(id.toString()), Some(id))
+  assertEq(Uuid.parse(id.toString), Some(id))
   val first = Uuid.v7()
   val second = Uuid.v7()
   assert(first < second)
@@ -3005,7 +3005,7 @@ main()
 | `Uuid.parse(text) -> Option[Uuid]` | The canonical 8-4-4-4-12 form in either case; `None` for anything else (braces, a `urn:uuid:` prefix, missing hyphens and white space are not accepted). |
 | `Uuid.fromBytes(bytes) -> Option[Uuid]` | Sixteen bytes, the first most significant; `None` for any other length. |
 | `Uuid.Nil`, `Uuid.Max` | All zero bits and all one bits. |
-| `bytes()`, `toString()` | The sixteen bytes, and the lower-case canonical text. |
+| `bytes()`, `toString` | The sixteen bytes, and the lower-case canonical text. |
 | `version()`, `variant()` | The version (0 to 15), and the variant: 2 for RFC 9562's layout, 0, 6 and 7 for the reserved ones. |
 
 A `Uuid` implements `FromParam` in [`avin.net.http`](#http), so `paramAs[Uuid]` and

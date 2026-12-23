@@ -168,7 +168,7 @@ fizzBuzz(n: int) -> string = (n rem 3, n rem 5) match
   (0, 0) -> "FizzBuzz"
   (0, _) -> "Fizz"
   (_, 0) -> "Buzz"
-  _ -> n.toString()
+  _ -> n.toString
 
 main()
   println((1..15).map(fizzBuzz).mkString(" "))

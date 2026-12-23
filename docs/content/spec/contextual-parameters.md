@@ -273,7 +273,7 @@ saveAll(db: Db, rows: Vector[Row])
 A call with a `using` section inside a generic function resolves it where the generic function is
 written, once, since the section's type names no type parameter; each instance passes the same
 given. The bounds of the generic function's type parameters are untouched by givens, and a bounded
-call such as `T.zero()` finds its member through the bound, as always. Errors are reported at the
+call such as `T.zero` finds its member through the bound, as always. Errors are reported at the
 generic definition, not at an instantiation.
 
 ## Threads and actors

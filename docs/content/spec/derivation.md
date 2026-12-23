@@ -112,7 +112,7 @@ members, written once for a type named after `for`.
 ```text
 derive JsonEncoder for T
   encode(out: JsonWriter) =
-    T.walk(self, FieldWriter(out, T.shape()))
+    T.walk(self, FieldWriter(out, T.shape))
     out.endObject()
 ```
 
@@ -136,18 +136,18 @@ derive JsonEncoder for T
 - **A template keeps what it computes once for a type** with a
   [`static lazy val`](/spec/declarations/#values-of-the-type-static-lazy-val), as any impl does: each
   deriving type keeps its own, and a generic one one for each of its type arguments, computed on its
-  first read. A decoder keeps its table from a key to a field there, built from `T.shape()` the first
+  first read. A decoder keeps its table from a key to a field there, built from `T.shape` the first
   time the type is decoded, and every later decode finds a key with one lookup:
 
 ```text
 derive FromPairs for T
-  static lazy val tables: Vector[Map[string, int]] = T.shape().variants.map(fieldTable)
+  static lazy val tables: Vector[Map[string, int]] = T.shape.variants.map(fieldTable)
   static fromPairs(pairs: Vector[(string, string)]) -> Result[T, string] = T.build(PairReader(pairs, tables))
 ```
 
 ```text
 trait Shaped
-  static shape() -> TypeShape
+  static shape -> TypeShape
   static typeOf() -> FieldType
   static variantOf(value: Self) -> VariantShape
   static walk[V: ShapeVisitor](value: Self, visitor: V) -> V
@@ -188,7 +188,7 @@ variants). A class's fields are read from the object, plain private parameters i
 `v.variants(T.variantOf(a), T.variantOf(b))`, and, where the two are the same variant, `v.field(f, x,
 y)` per field with both values' fields; where they differ, the visitor `variants` returned is the
 result. `T.variantOf(x)` is the shape of the variant `x` is, a class's one variant for a class, and
-`T.shape()` the type's.
+`T.shape` the type's.
 
 ```text
 trait ShapePairVisitor
@@ -252,7 +252,7 @@ Code that wants only data reads it from the shape, with no hook: `f.fieldType.na
 ### Which instance: `typeOf`
 
 `T.typeOf()` is the instance the impl is compiled for, as a `FieldType`: its name, its module, and
-its type arguments, each in turn the instance's own type with its own arguments. Where `T.shape()`
+its type arguments, each in turn the instance's own type with its own arguments. Where `T.shape`
 is one for every `Box`, `typeOf` in `Box[Option[int]]` is `Box` of `app` with the argument
 `Option` of `avin`, whose argument is `int`.
 
@@ -381,7 +381,7 @@ module sees it without an import, as it sees the core's other traits.
 
 ```text
 trait Missable
-  static whenMissing() -> Option[Self] = None
+  static whenMissing -> Option[Self] = None
 ```
 
 - **`None` is no value**: a decoder reports the absent field as an error naming it. `Some(v)` is
@@ -406,7 +406,7 @@ import avin.toml.{TomlDecoder, TomlEncoder}
 data Port(number: int) derives TomlEncoder, TomlDecoder, CborEncoder, CborDecoder
 
 impl Missable for Port
-  static whenMissing() -> Option[Port] = Some(Port(80))
+  static whenMissing -> Option[Port] = Some(Port(80))
 
 data Server(name: string, port: Port, nick: Option[string]) derives TomlDecoder, CborDecoder
 
@@ -529,7 +529,7 @@ The encoder's derivation. A sum type writes its discriminator first:
 ```text
 derive JsonEncoder for T
   encode(out: JsonWriter) =
-    T.walk(self, FieldWriter(out, T.shape()))
+    T.walk(self, FieldWriter(out, T.shape))
     out.endObject()
 
 data FieldWriter(out: JsonWriter, shape: TypeShape)
@@ -583,7 +583,7 @@ impl FieldReader
     F.decode(r).mapErr(e -> e.inField(keyOf(f)))
 
   missing[F: JsonDecoder](f: FieldShape) -> Result[F, JsonError] =
-    F.whenMissing() match
+    F.whenMissing match
       Some(v) -> Ok(v)
       None -> Err(r.error(s"missing field \"${keyOf(f)}\""))
 ```
@@ -624,7 +624,7 @@ trait's own file of the core library, compiled for each deriving type as any lib
 
 ```text
 derive Hash for T
-  hash() -> long = T.walk(self, hashFrom).h
+  hash -> long = T.walk(self, hashFrom).h
 
 private data HashFields(h: long)
 private val hashFrom = HashFields(0)
@@ -633,7 +633,7 @@ impl ShapeVisitor for HashFields
   variant(v: VariantShape) -> HashFields = if v.index == 0 then self else HashFields(long(v.index))
 
 impl HashFields
-  field[F: Hash](f: FieldShape, value: F) -> HashFields = HashFields(h *% 31 +% value.hash())
+  field[F: Hash](f: FieldShape, value: F) -> HashFields = HashFields(h *% 31 +% value.hash)
 
 derive Ord for T
   compare(other: T) -> int = T.walkPair(self, other, orderedSoFar).result
@@ -721,11 +721,11 @@ trait Enumerable
   static valueOf(name: string) -> Option[Self]
 
 derive Enumerable for T
-  static values() -> Vector[T] = Vector.tabulate(T.shape().variantCount, i -> T.build(ChooseVariant(i)).ok.get)
+  static values() -> Vector[T] = Vector.tabulate(T.shape.variantCount, i -> T.build(ChooseVariant(i)).ok.get)
   ordinal() -> int = T.variantOf(self).index
   name() -> string = T.variantOf(self).name
   static valueOf(name: string) -> Option[T] =
-    for v in T.shape().variants
+    for v in T.shape.variants
       if v.name == name then return T.build(ChooseVariant(v.index)).ok
     None
 ```
