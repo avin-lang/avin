@@ -8161,9 +8161,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Settled on the user's delegation 2026-11-12 (built on branch `lazylist-perf`): **A lazy list's cell is one object of three words,
   filled in place by the one function that evaluates it.** `LazyList[+T]` holds `pending` (the
   evaluating function until it has run, a constant trapping function while it runs, then `None`),
-  `first` and `rest`; an empty cell is one whose `rest` is itself, and a cell evaluated as another
-  list's first cell whose rest would be itself points at that other cell instead (the same element,
-  then itself again), so a list that is its own tail still repeats. Making a cell allocates the cell
+  `first` and `rest`; an empty cell is one whose `rest` is `None` (branch `lazy-list-cycles`), so a
+  list that is its own tail is a cell whose rest is itself. Making a cell allocates the cell
   and the function that evaluates it, and evaluating it allocates only the cells after it and the
   elements; a cell is read with a test of `pending` and no lock, since a lazy list is not sendable.
   To keep the element and the rest in a covariant class, the core library gains the intrinsic
@@ -20431,6 +20430,35 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed (branch `lazy-list-cycles`; [LazyList](/spec/collections/#lazylist)): **a lazy list that goes
+  round is shown with each element once and then `↻`**, by `Display` and `Debug`: `[1, ↻]`,
+  `[0, 1, 2, ↻]`, in constant memory and evaluating nothing. The mark comes once the circle's closing
+  cell is evaluated; before that the end is `…`. The elements counted when the showing begins are the
+  ones shown, whatever the elements' own text evaluates. WHY: `…` says there is more not yet
+  computed, and here everything is computed, so the two ends need different marks. ALTERNATIVES: `…`
+  for both (says something false); brackets round the elements that repeat, `[0, (1, 2)…]` (says where
+  the circle begins, but looks like a list of a tuple); the word `again` (reads as an element of a list of
+  strings); each cell once (the closing cell is a copy of the first, so a circle of one would show
+  `[1, 1, ↻]`).
+- Proposed (branch `lazy-list-cycles`): **`x +: xs` puts a cell of its own between `x` and `xs`'s
+  second cell**, a copy of `xs`'s first evaluated when it is read, where the cell of `x` was followed by
+  `xs` itself. Two cells then have the same rest only where one is a copy of the other, which is how a
+  circle's first element is told exactly without comparing elements. Comparing `(1 +: xs)` with
+  `(1 +: xs)` evaluates the first cell of `xs`, and nothing after it. ALTERNATIVES: a flag in every cell
+  (a fourth word); comparing elements (runs a program's `==` while printing).
+- Proposed (branch `lazy-list-cycles`): **`==` of two circles made apart that never differ does not
+  end, and neither does the hash of a circle**; two lists on one circle are equal when they come to
+  the same cell. ALTERNATIVE: `==` that notices the pair of cells coming round again (it could answer
+  `true`, but a hash that agreed with it would have to give circles of the same elements and
+  different lengths one value).
+- Proposed (branch `lazy-list-cycles`): **every method of a lazy list that answers a sequence of
+  elements is lazy**: `scanLeft`, `collect`, `withFilter`, `tapEach`, `concat`, `zip` with any
+  collection, `partition`, `partitionMap` and `span` answer lazy lists where they built vectors, so
+  each works on an endless list and a guarded comprehension over one is one. The functions given are
+  called once for each element. `grouped` and `sliding` stay iterators, already lazy; `groupBy`,
+  `groupMap`, the conversions and the folds need every element. `flatten` still makes a vector: an impl
+  adding it to `LazyList[Iterable[T]]` is ambiguous with the one adding it to `Iterable[Iterable[T]]`.
+  ALTERNATIVE: `scanLeft` alone (leaves `for n in naturals if p(n) yield n` never ending).
 
 ## Open
 

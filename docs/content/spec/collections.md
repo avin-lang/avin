@@ -933,10 +933,26 @@ are first read; made from an iterator, the list takes the iterator over.
 
 **Lazy methods** evaluate nothing when called; each makes a list whose cells read the source's cells
 as they are themselves read: `map`, `filter`, `filterNot`, `take`, `drop`, `takeWhile`, `dropWhile`,
-`zip` (with another lazy list), `zipWithIndex`, `flatMap` (`f` yielding any `Iterable`, read through
-its iterator) and `++`, whose right operand is by name and evaluated only when the cell after the
-left's last is first read. `take(n)` never reads the cell after its `n`th; `takeWhile` reads the
-element that ends it and nothing after.
+`zip` (with another lazy list or any collection), `zipWithIndex`, `flatMap` (`f` yielding any
+`Iterable`, read through its iterator, or an `Option`) and `++`, whose right operand is by name and
+evaluated only when the cell after the left's last is first read. `take(n)` never reads the cell after
+its `n`th; `takeWhile` reads the element that ends it and nothing after.
+
+So are these, which on other collections make vectors:
+
+| Method on `LazyList[T]` | Result |
+|---|---|
+| `scanLeft(initial, f)` | `LazyList[B]`: `initial`, whose cell reads nothing of the source, then each partial fold, one call of `f` a cell |
+| `collect(pf)` | `LazyList[B]`: `pf` of each element it is defined at |
+| `withFilter(p)` | `filter(p)`, so a guarded comprehension over a lazy list is a lazy list |
+| `tapEach(f)` | `LazyList[T]`: the elements, `f` called with each when its cell is first read, and not again |
+| `concat(other)` | `LazyList[W]`: the elements, then those of any collection, whose iterator is asked for when they are reached |
+| `partition(p)`, `partitionMap(f)` | two lazy lists; the function is called once for each element, when either list first needs to know |
+| `span(p)` | two lazy lists, the elements before the first that fails `p`, and the rest; `p` is called once for each element and not after it first fails |
+
+`LazyList.from(1).scanLeft(0, _ + _).take(4).toList` is `[0, 1, 3, 6]`. `grouped` and `sliding` are
+iterators, as on every collection, that read the list as they are read. `flatten` makes a vector and
+so forces the list; `flatMap(xs -> xs)` joins a lazy list of collections, or of options, lazily.
 
 **Forcing methods** evaluate the cells they need: `head`, `tail` and `headOption` the first
 cell, `isEmpty` and `nonEmpty` the first cell, `apply(i)` and `lift(i)` the cells up to `i` (none
@@ -969,14 +985,32 @@ so `val fibs = 0 #:: fibs` is an error naming `fibs` as needed by its own initia
 
 **Display.** A lazy list's `Display` and `Debug` show the elements evaluated so far, in brackets,
 and evaluate nothing: `[0, 1, 4, 9]` when every cell has been evaluated, `[0, 1, …]` when the cell
-after 1 has not, `[…]` when nothing has.
+after 1 has not, `[…]` when nothing has. A list that goes round, its last cell followed by an earlier
+one, is shown with each element once and then `↻` in place of the elements that come again:
+
+```text
+lazy val ones: LazyList[int] = 1 #:: ones
+lazy val turns: LazyList[string] = "left" #:: "right" #:: turns
+
+println(ones)                         // […]
+println(ones.take(3).toList)          // [1, 1, 1]
+println(ones)                         // [1, ↻]
+println(turns.take(3).toList)         // [left, right, left]
+println(turns.tail)                   // [right, left, ↻]
+```
+
+The mark comes once the whole circle has been evaluated; until then the end is `…`, as in any other
+list. Elements before the circle are shown first: 0 and then 1 and 2 for ever is `[0, 1, 2, ↻]`. A
+list made from a circle, `ones.map(f)`, has new cells for ever and does not go round.
 
 **Equality.** Two lazy lists are equal when they have the same elements in the same order. Comparing
 them evaluates the cells of both up to the first difference or the end of one, so comparing equal
 lists forces both whole, and comparing two endless lists that never differ does not finish. A list
 is equal to itself at once, evaluating nothing, and two lists that come to share a tail,
-`(1 +: xs) == (1 +: xs)`, are equal without evaluating it. Equal lists hash alike, and a hash forces the
-whole list.
+`(1 +: xs) == (1 +: xs)`, are equal evaluating no more than its first cell. So two lists that go
+round one circle are equal once both are at the same cell of it, `ones == ones.tail`; two circles made
+apart that never differ are compared for ever, like any two endless lists. Equal lists hash alike, and
+a hash forces the whole list, so the hash of a circle does not end.
 
 `LazyList` is an `Iterable` and not a `Seq`, and `::` and list patterns are `List`'s: there is no
 `head #:: tail` pattern, since a pattern names an extractor by a word and only `::` is written between
