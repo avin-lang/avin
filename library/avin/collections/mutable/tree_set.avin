@@ -2,14 +2,32 @@ module avin.collections.mutable
 
 import avin.{TreeSet as ImmutableTreeSet}
 
-// A mutable set kept in the order of its elements' `compare`, so any `Ord` type can be an element.
-// It holds an immutable `TreeSet` and replaces it at every update: an update, a lookup and each
-// ordered query take time in the logarithm of the size, and `toTreeSet()` hands out the current tree
-// in constant time, a snapshot that later updates do not reach. Iteration visits the elements in
-// ascending order, and an iterator made before an update goes on over the elements as they were
-// then. A set is the predicate of membership, `(A) -> bool`.
+// A mutable set kept in the order of its elements, by their `compare`, so any `Ord` type can be an
+// element. It is best where the order matters: the least or the greatest element, the one nearest
+// to a value, or the elements of a range. [Set] is faster where it does not.
+//
+// Finding, adding and removing an element, `head`, `last`, `minAfter` and `maxBefore`, and the
+// ranges (`range`, `rangeFrom`, `rangeTo`, `rangeUntil`) each take time in the logarithm of the
+// size. A range is a new set, not a view: changing it does not change this one. `toTreeSet()` and
+// `copy()` take constant time.
+//
+// Iteration visits the elements in ascending order. The set may be changed while a loop goes
+// through it: an element removed before it is reached is not given, one that stays is given exactly
+// once, and one added is not given. A set is the predicate of
+// membership, `(A) -> bool`.
+//
+// ```
+// val marks = TreeSet(50, 10, 30)
+// println(marks)              // prints {10, 30, 50}
+// println(marks minAfter 31)  // prints Some(50)
+// println(marks maxBefore 30) // prints Some(10)
+// println(marks rangeTo 30)   // prints {10, 30}
+// ```
 class TreeSet[A: Ord]: Iterable[A], (A) -> bool, ErasedSet
+  // Every update replaces the tree, so the set shares it with each snapshot, copy and iterator.
   private var tree = ImmutableTreeSet.empty[A]()
+  // How often `tree` has been replaced, by which a walk sees that the set has changed.
+  private var changes = 0
 
   // The number of elements.
   override size -> int = tree.size
@@ -19,10 +37,13 @@ class TreeSet[A: Ord]: Iterable[A], (A) -> bool, ErasedSet
 
   override holdsElements -> bool = true
 
+  // Whether the set holds no elements.
   isEmpty -> bool = tree.isEmpty
 
+  // Whether the set holds at least one element.
   nonEmpty -> bool = tree.nonEmpty
 
+  // Whether an element equal to `element` is in the set.
   contains(element: A) -> bool = tree.contains(element)
 
   // Whether `element` is in the set: `s(x)` is `s.contains(x)`.
@@ -31,30 +52,30 @@ class TreeSet[A: Ord]: Iterable[A], (A) -> bool, ErasedSet
   // Adds `element`, answering whether it was absent.
   add(element: A) -> bool
     if tree.contains(element) then return false
-    tree = tree.incl(element)
+    replace(tree.incl(element))
     true
 
   // Removes `element`, answering whether it was present.
   remove(element: A) -> bool
     if not tree.contains(element) then return false
-    tree = tree.excl(element)
+    replace(tree.excl(element))
     true
 
   // Removes every element.
   clear()
-    tree = ImmutableTreeSet.empty[A]()
+    replace(ImmutableTreeSet.empty[A]())
 
   // Adds every element of `elements`, those it had when the call began.
   addAll(elements: Iterable[A])
-    for x in settled(elements, elements === self) do tree = tree.incl(x)
+    for x in settled(elements, elements === self) do replace(tree.incl(x))
 
   // Adds `element`: `s += x`, which needs no `var`.
   +=(element: A)
-    tree = tree.incl(element)
+    replace(tree.incl(element))
 
   // Removes `element` if it is present: `s -= x`.
   -=(element: A)
-    tree = tree.excl(element)
+    replace(tree.excl(element))
 
   // Adds every element of `elements`: `s ++= xs`.
   ++=(elements: Iterable[A]) = addAll(elements)
@@ -63,11 +84,18 @@ class TreeSet[A: Ord]: Iterable[A], (A) -> bool, ErasedSet
   // when the call began, so a set with itself, or a view of itself, removed is empty.
   --=(elements: Iterable[A])
     if elements === self then return clear()
-    for x in settled(elements, false) do tree = tree.excl(x)
+    for x in settled(elements, false) do replace(tree.excl(x))
 
   // Removes every element that does not satisfy `p`.
   filterInPlace(p: (A) -> bool)
-    tree = tree.filter(p)
+    val before = changes
+    val doomed = Buffer[A]()
+    test(x: A) -> bool
+      val stays = p(x)
+      if not stays then doomed.addOne(x)
+      stays
+    val stay = kept(test)
+    if changes == before then replace(stay) else for x in doomed do replace(tree.excl(x))
 
   // A new set of the elements in this set, in `other`, or in both.
   union(other: TreeSet[A]) -> TreeSet[A] = fromTree(tree ++ other)
@@ -81,15 +109,21 @@ class TreeSet[A: Ord]: Iterable[A], (A) -> bool, ErasedSet
   // Whether every element of this set is in `other`.
   subsetOf(other: TreeSet[A]) -> bool
     if size > other.size then return false
-    for x in tree
+    for x in iterator()
       if not other.contains(x) then return false
     true
 
   // A new set of `f` of each element; elements that `f` maps alike become one.
-  map[B: Ord](f: (A) -> B) -> TreeSet[B] = TreeSet.fromTree(tree.map(f))
+  map[B: Ord](f: (A) -> B) -> TreeSet[B]
+    val result = TreeSet[B]()
+    for x in iterator() do result += f(x)
+    result
 
   // A new set of the elements of the collections `f` makes of each element.
-  flatMap[B: Ord](f: (A) -> Iterable[B]) -> TreeSet[B] = TreeSet.fromTree(tree.flatMap(f))
+  flatMap[B: Ord](f: (A) -> Iterable[B]) -> TreeSet[B]
+    val result = TreeSet[B]()
+    for x in iterator() do result.addAll(f(x))
+    result
 
   // A new set of the values of the options `f` makes of each element, those that hold one.
   flatMap[B: Ord](f: (A) -> Option[B]) -> TreeSet[B]
@@ -103,29 +137,29 @@ class TreeSet[A: Ord]: Iterable[A], (A) -> bool, ErasedSet
 
   // Calls `f` with each element, in ascending order.
   foreach(f: (A) -> unit)
-    for x in tree do f(x)
+    for x in iterator() do f(x)
 
   override erasedSize() -> int = tree.size
 
   override erasedContains(element: Any) -> bool = tree.erasedContains(element)
 
-  override erasedIterator() -> Iterator[Any] = tree.erasedIterator()
+  override erasedIterator() -> Iterator[Any] = iterator().map[Any](x -> x)
 
   // A new set of the elements that satisfy `p`.
-  filter(p: (A) -> bool) -> TreeSet[A] = fromTree(tree.filter(p))
+  filter(p: (A) -> bool) -> TreeSet[A] = fromTree(kept(p))
 
-  // A new set of the same elements.
+  // A new set of the same elements, made in constant time.
   copy() -> TreeSet[A] = fromTree(tree)
 
-  // The immutable tree set of the elements now in this one, in constant time.
+  // The elements now in this set as an immutable tree set, in constant time. It is a snapshot:
+  // later changes to this set do not reach it.
   toTreeSet() -> ImmutableTreeSet[A] = tree
 
-  // The elements in ascending order. The iterator goes over the elements as they are when it is
-  // made.
-  override iterator() -> Iterator[A] = tree.iterator()
+  // The elements in ascending order.
+  override iterator() -> Iterator[A] = TreeSetElements(self, tree.iterator())
 
   // The elements in descending order.
-  reverseIterator() -> Iterator[A] = tree.reverseIterator()
+  reverseIterator() -> Iterator[A] = TreeSetElements(self, tree.reverseIterator())
 
   // The least element, or `None` when the set is empty.
   override headOption -> Option[A] = tree.headOption
@@ -152,25 +186,25 @@ class TreeSet[A: Ord]: Iterable[A], (A) -> bool, ErasedSet
   // Removes the least element, answering it; traps when the set is empty.
   removeFirst() -> A
     val x = head
-    tree = tree.excl(x)
+    replace(tree.excl(x))
     x
 
   // Removes the greatest element, answering it; traps when the set is empty.
   removeLast() -> A
     val x = last
-    tree = tree.excl(x)
+    replace(tree.excl(x))
     x
 
   // Removes the least element, answering it, or `None` when the set is empty.
   removeFirstOption() -> Option[A]
     val x = tree.headOption
-    if x is Some(e) then tree = tree.excl(e)
+    if x is Some(e) then replace(tree.excl(e))
     x
 
   // Removes the greatest element, answering it, or `None` when the set is empty.
   removeLastOption() -> Option[A]
     val x = tree.lastOption
-    if x is Some(e) then tree = tree.excl(e)
+    if x is Some(e) then replace(tree.excl(e))
     x
 
   // The least element at least `x`, or `None` when every element is less.
@@ -192,7 +226,44 @@ class TreeSet[A: Ord]: Iterable[A], (A) -> bool, ErasedSet
   // than `low`.
   range(low: A, high: A) -> TreeSet[A] = fromTree(tree.range(low, high))
 
+  // Every change of the set comes here.
+  private replace(t: ImmutableTreeSet[A])
+    tree = t
+    changes = changes +% 1
+
+  // The elements that satisfy `p`. From a change that `p` makes on, each is first looked for in the
+  // set, and one that is gone is left out.
+  private kept(p: (A) -> bool) -> ImmutableTreeSet[A]
+    val before = changes
+    tree.filter(x -> (changes == before or tree.contains(x)) and p(x))
+
   private fromTree(t: ImmutableTreeSet[A]) -> TreeSet[A] = TreeSet.fromTree(t)
+
+// Steps through the elements a tree set had when the iterator was made, which `source` gives. Once
+// the set has changed each is looked for in it first, so one removed meanwhile is passed over; one
+// added meanwhile is not given.
+private class TreeSetElements[A: Ord](set: TreeSet[A], source: TreeSetIterator[A]): Iterator[A]
+  private val before = set.changes
+  // The element `hasNext()` found in a changed set, for `next()`.
+  private var held: Option[A] = None
+
+  override hasNext() -> bool = if set.changes == before then source.hasNext() else settle()
+
+  override next() -> A = if set.changes == before then source.next() else take()
+
+  private take() -> A
+    if not settle() then fail("next on an exhausted iterator")
+    val x = held.get
+    held = None
+    x
+
+  // Holds the next element that is in the set as it is now; whether there is one.
+  private settle() -> bool
+    if held is Some(x) and not set.contains(x) then held = None
+    while held is None and source.hasNext()
+      val x = source.next()
+      if set.contains(x) then held = Some(x)
+    held is Some(_)
 
 // A mutable tree set seen through a test, which a guard of a `for` with `yield` makes: each element
 // is tested just before the call after it would use it, in ascending order. What it makes is a new
@@ -254,11 +325,12 @@ impl[A: Debug] Debug for TreeSet[A]
 impl[A: Ord] Buildable[A] for TreeSet[A]
   static newBuilder() -> Builder[A, TreeSet[A]] = TreeSet.newBuilder[A]()
 
+// Makes mutable tree sets: empty, or of the elements given.
 object TreeSet
   // A new, empty set.
   empty[A: Ord]() -> TreeSet[A] = TreeSet[A]()
 
-  // A new set of the elements given.
+  // A new set of the elements given, each equal one once: `TreeSet(3, 1, 2)`.
   apply[A: Ord](elements: A*) -> TreeSet[A]
     val result = TreeSet[A]()
     for x in elements do result.add(x)
@@ -270,7 +342,8 @@ object TreeSet
     for x in elements do result.add(x)
     result
 
-  // A new set holding the elements of an immutable tree set.
+  // A new set holding the elements of an immutable tree set, made in constant time. Changing it
+  // does not change `t`.
   fromTree[A: Ord](t: ImmutableTreeSet[A]) -> TreeSet[A]
     val result = TreeSet[A]()
     result.tree = t
@@ -280,7 +353,8 @@ object TreeSet
   // `Builder` of sets, so a literal where a `TreeSet[A]` is expected gives the call its `A`.
   newBuilder[A: Ord]() -> Builder[A, TreeSet[A]] = TreeSetBuilder[A]()
 
-// Builds a mutable tree set by adding to it.
+// The builder `TreeSet.newBuilder` makes: `addOne` and `addAll` take elements, and `result()` hands
+// over the set once. Adding to it after that traps, until `clear()` starts a new set.
 class TreeSetBuilder[A: Ord]: Builder[A, TreeSet[A]]
   private var set = TreeSet[A]()
   private var spent = false

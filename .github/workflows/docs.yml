@@ -8,6 +8,12 @@
 # the pages under `docs/content/`. It is built by the juicer release named below, whose Linux package is
 # for Arm, so the build runs on an Arm machine.
 #
+# The pages of `/library/` are not in the repository: `avin doc --std --markdown` writes them from the
+# comments of `library/`. Avin runs on macOS, so a macOS machine makes them and hands them to the build.
+# It builds the compiler from the checkout, so that the library is read by the compiler it is written
+# for, and keeps it: a push that leaves `compiler/` alone builds none. Sysl and the one Sysl package the
+# compiler takes from a directory beside the repository are the versions named below.
+#
 # The address the site is built for comes from the repository variable `DOCS_BASE_URL` (Settings →
 # Secrets and variables → Actions → Variables), set to `https://avinlang.dev/`, the site's custom
 # domain (Settings → Pages); the Pages address redirects there.
@@ -19,11 +25,15 @@ on:
     branches: ["dev"]
     paths:
       - "docs/**"
+      - "library/**"
+      - "compiler/**"
       - ".github/workflows/docs.yml"
   pull_request:
     branches: ["dev"]
     paths:
       - "docs/**"
+      - "library/**"
+      - "compiler/**"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
@@ -37,7 +47,55 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  library:
+    runs-on: macos-26
+    env:
+      SYSL_VERSION: "0.23.2"
+      SYSL_SHA256: cdac9c748de0540e5ae6690d100bdf102868e4394e800e4829edcb88732bdb20
+      PARSING_COMMIT: f97dc076a788b07e5a0c49eba1539b942d99ccf0
+    steps:
+      - name: Check out avin
+        uses: actions/checkout@v6
+
+      - name: Find the compiler built before
+        id: compiler
+        uses: actions/cache@v6
+        with:
+          path: compiler/avin
+          key: avin-${{ runner.os }}-${{ runner.arch }}-sysl-${{ env.SYSL_VERSION }}-${{ env.PARSING_COMMIT }}-${{ hashFiles('compiler/**') }}
+
+      - name: Install Sysl
+        if: steps.compiler.outputs.cache-hit != 'true'
+        run: |
+          brew install --quiet llvm
+          curl -fsSL -o sysl.tar.gz "https://github.com/sysl-lang/sysl/releases/download/v$SYSL_VERSION/sysl-$SYSL_VERSION-darwin-arm64.tar.gz"
+          echo "$SYSL_SHA256  sysl.tar.gz" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/sysl"
+          tar -xzf sysl.tar.gz -C "$RUNNER_TEMP/sysl"
+          rm sysl.tar.gz
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/sysl/bin" >> "$GITHUB_PATH"
+
+      - name: Build the compiler
+        if: steps.compiler.outputs.cache-hit != 'true'
+        run: |
+          git init -q ../../sysl-lang/parsing
+          git -C ../../sysl-lang/parsing fetch -q --depth 1 https://github.com/sysl-lang/parsing "$PARSING_COMMIT"
+          git -C ../../sysl-lang/parsing checkout -q FETCH_HEAD
+          sysl build compiler -o compiler/avin
+
+      - name: Write the library's pages
+        run: compiler/avin doc --std --markdown -o "$RUNNER_TEMP/library"
+
+      - name: Hand over the pages
+        uses: actions/upload-artifact@v7
+        with:
+          name: library
+          path: ${{ runner.temp }}/library
+          if-no-files-found: error
+
   build:
+    needs: library
     runs-on: ubuntu-26.04-arm
     env:
       BASE_URL: ${{ vars.DOCS_BASE_URL || 'https://avinlang.dev/' }}
@@ -55,6 +113,12 @@ jobs:
           echo "$JUICER_SHA256  juicer.tar.gz" | sha256sum -c -
           sudo tar -xzf juicer.tar.gz -C /usr/local --strip-components=1
           rm juicer.tar.gz
+
+      - name: Take the library's pages
+        uses: actions/download-artifact@v8
+        with:
+          name: library
+          path: docs/content/library
 
       - name: Build the site
         run: juicer build -s docs -d _site -b "$BASE_URL"

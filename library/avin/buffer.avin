@@ -7,6 +7,24 @@ module avin
 // The elements are the first `count` of `items`. The array's later elements are spare capacity:
 // each is zero bytes, never read before an element is written to it, so the buffer needs no value
 // to fill them with. When the array is full it is replaced by one twice as long.
+
+// A mutable sequence that grows: the one to collect elements in when their number is not known.
+// `Buffer[int]()` is a new, empty one.
+//
+// ```
+// val b = Buffer[int]()
+// b += 1
+// b ++= [2, 3]
+// b(0) = 10
+// println(b)           // prints [10, 2, 3]
+// println(b.remove(1)) // prints 2
+// println(b.toVector)  // prints [10, 3]
+// ```
+//
+// `b(i)`, `b(i) = v` and `length` take constant time, and `addOne`, also written `append` or `+=`,
+// constant time on average. `prepend`, `insert` and `remove` move every element after the place, so
+// they take time in proportion to the number of those; a `Deque` is quick at both ends. An index
+// outside `0 ..< length` traps. A buffer belongs to one thread at a time.
 class Buffer[T](): Seq[T]
   private var items: Array[T] = newArray[T](0)
   private var count = 0
@@ -15,23 +33,24 @@ class Buffer[T](): Seq[T]
 
   override holdsElements -> bool = true
 
-  // The element at `index`.
+  // The element at `index`; traps when there is none.
   override apply(index: int) -> T
     if index < 0 or index >= count then fail("index out of range")
     items(index)
 
-  // Replaces the element at `index` with `value`.
+  // Replaces the element at `index` with `value`: `b(index) = value`. Traps when there is no
+  // element there.
   update(index: int, value: T)
     if index < 0 or index >= count then fail("index out of range")
     items(index) = value
 
-  // Appends `element`.
+  // Puts `element` at the end, in constant time on average.
   addOne(element: T)
     if count == items.length then grow()
     items(count) = element
     count += 1
 
-  // Appends `element`, as `addOne` does.
+  // Puts `element` at the end, as `addOne` does.
   append(element: T) = addOne(element)
 
   // Appends every element of `elements`, in order. The elements are those `elements` had when the call
@@ -42,7 +61,7 @@ class Buffer[T](): Seq[T]
   // Appends every element of `elements`, in order, as `addAll` does.
   appendAll(elements: Iterable[T]) = addAll(elements)
 
-  // Puts `element` in front of the others.
+  // Puts `element` in front of the others, moving every one of them.
   prepend(element: T) = insert(0, element)
 
   // Puts every element of `elements` in front of the others, in their order.
@@ -191,21 +210,29 @@ class Buffer[T](): Seq[T]
   // A new buffer of `f` of each element, in order.
   map[U](f: (T) -> U) -> Buffer[U]
     val out = Buffer[U]()
-    for i in 0..<count do out.addOne(f(items(i)))
+    var i = 0
+    while i < count
+      out.addOne(f(items(i)))
+      i += 1
     out
 
   // A new buffer of `pf` of each element it is defined at, in order.
   collect[U](pf: PartialFunction[T, U]) -> Buffer[U]
     val f = pf.lift()
     val out = Buffer[U]()
-    for i in 0..<count
+    var i = 0
+    while i < count
       if f(items(i)) is Some(u) then out.addOne(u)
+      i += 1
     out
 
   // A new buffer of the elements of the collections `f` makes of each element, joined in order.
   flatMap[U](f: (T) -> Iterable[U]) -> Buffer[U]
     val out = Buffer[U]()
-    for i in 0..<count do out.addAll(f(items(i)))
+    var i = 0
+    while i < count
+      out.addAll(f(items(i)))
+      i += 1
     out
 
   // A new buffer of the values of the options `f` makes of each element, those that hold one.
@@ -221,12 +248,19 @@ class Buffer[T](): Seq[T]
   withFilter(p: (T) -> bool) -> FilteredBuffer[T] = FilteredBuffer(self, p)
 
   // Reorders the elements in place by `compare`, which is negative, zero or positive as its first
-  // argument orders before, with or after its second. The sort is stable.
-  sortInPlaceWith(compare: (T, T) -> int) = sortElements(items, count, compare)
+  // argument orders before, with or after its second. The sort is stable. It must not change the
+  // buffer: one it adds elements to or takes them out of is left as it left it, not sorted.
+  sortInPlaceWith(compare: (T, T) -> int)
+    val sorted = items.slice(0, count)
+    sortElements(sorted, sorted.length, compare)
+    if count == sorted.length then copyElements(sorted, 0, items, 0, count)
 
   // Reorders the elements in place by their keys, `key` being computed once for each element. The
-  // sort is stable.
-  sortInPlaceBy[K: Ord](key: (T) -> K) = sortElementsBy(items, count, key)
+  // sort is stable. `key` must not change the buffer, as `sortInPlaceWith` says.
+  sortInPlaceBy[K: Ord](key: (T) -> K)
+    val sorted = items.slice(0, count)
+    sortElementsBy(sorted, sorted.length, key)
+    if count == sorted.length then copyElements(sorted, 0, items, 0, count)
 
   // Replaces the array with one twice as long, or of eight elements when it is empty.
   private grow()
@@ -238,9 +272,12 @@ class Buffer[T](): Seq[T]
     publish(larger)
     items = larger
 
-// A buffer of ordered elements sorts in place, ascending or descending; the sort is stable.
+// A buffer of ordered elements sorts in place.
 impl[T: Ord] Buffer[T]
+  // Puts the elements in ascending order. The sort is stable: equal elements keep their order.
   sortInPlace() = sortInPlaceWith((x, y) -> x.compare(y))
+
+  // Puts the elements in descending order. The sort is stable: equal elements keep their order.
   sortInPlaceDescending() = sortInPlaceWith((x, y) -> y.compare(x))
 
 // A buffer of displayable elements displays its elements as they are now, as `[1, 2, 3]`. A field
@@ -253,9 +290,11 @@ impl[T: Display] Display for Buffer[T]
       out.writeField(text.text, spec)
       return
     out.write("[")
-    for i in 0..<count
+    var i = 0
+    while i < count
       if i > 0 then out.write(", ")
       items(i).display(out, FormatSpec())
+      i += 1
     out.write("]")
 
 // A buffer's diagnostic form is its elements' diagnostic forms in brackets: `["a", "b"]`.
@@ -267,9 +306,11 @@ impl[T: Debug] Debug for Buffer[T]
       out.writeField(text.text, spec)
       return
     out.write("[")
-    for i in 0..<count
+    var i = 0
+    while i < count
       if i > 0 then out.write(", ")
       items(i).debug(out, FormatSpec())
+      i += 1
     out.write("]")
 
 // A buffer of comparable elements can take one out by value.
@@ -285,6 +326,7 @@ impl[T: Eq] Buffer[T]
 impl[T] Buildable[T] for Buffer[T]
   static newBuilder() -> BufferBuilder[T] = Buffer.newBuilder[T]()
 
+// Makes buffers.
 object Buffer
   // A new, empty buffer.
   empty[T]() -> Buffer[T] = Buffer[T]()
@@ -301,7 +343,8 @@ object Buffer
   // A builder of a buffer: the elements it is given, in order.
   newBuilder[T]() -> BufferBuilder[T] = BufferBuilder(Buffer[T](), false)
 
-// Builds a buffer by adding to it.
+// Builds a buffer from the elements given to it. `Buffer.newBuilder[T]()` makes one. A program that
+// wants a buffer adds to one directly; this serves literals and generic code.
 class BufferBuilder[T](
     private var buffer: Buffer[T],
     private var spent: bool,

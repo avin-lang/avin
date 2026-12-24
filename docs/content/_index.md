@@ -73,6 +73,7 @@ main()
 
 - [The AVIN philosophy](/spec/philosophy/): Abstraction, Versatility, Intuition and Naturalness
 - [The specification](/spec/), starting with its [design choices](/spec/design/)
+- [The standard library](/library/), every module and declaration of it
 - [The compiler architecture](/compiler/) and [roadmap](/compiler/roadmap/)
 - [Getting started](/getting-started/)
 - [The Avin Book](/book/), which teaches Avin through programs, from hello world to complete ones

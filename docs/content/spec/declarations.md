@@ -188,7 +188,9 @@ their parameter types differ. A call chooses among them by its arguments:
 - A number literal reaches for a type in steps, and the first step at which some candidate fits
   decides the call. First it takes the built-in numbers it can be, `int`, `long`, `byte` or `real`
   and the traits they implement, and a type parameter whose bounds its own type (`int`, `long` or
-  `real`) meets. Where no candidate fits so, it also takes a type that takes its kind of literal and
+  `real`) meets. Where no candidate fits so, it takes a
+  [ranged or predicate type](/spec/contracts/#ranged-and-predicate-types) of one whose interval
+  admits it, alone or as a union's member. Next it takes a type that takes its kind of literal and
   no wider kind, an integer literal a type that [takes integers](/spec/types/#integers-meet-a-type-that-takes-them)
   and not decimals (`BigInt`), a decimal literal a type that
   [takes decimals](/spec/types/#decimals-meet-a-type-that-takes-them) (`BigDecimal`), and any type
@@ -571,7 +573,9 @@ main(args: Vector[string]) -> Result[unit, IoError | ParseError]
 - **`Result[unit, E]` or `Result[int, E]`**, so that `?` can be used in `main`. `Ok(())` exits with 0, and
   `Ok(n)` exits with `n`. `Ok` may hold any integer type, and `Nothing` for a `main` that only
   answers `Err`, such as `main() = Err("nothing to do")`. **`Err(e)` writes `error: ` and `e`'s
-  `Display` to standard error as one line, and exits with status 1.** It does this after whatever
+  `Display` to standard error as one line, and exits with status 1.** Its characters that would move
+  a terminal are written escaped, as in a [trap's report](/spec/errors/#a-traps-report); a line break
+  or a tab it holds stays. It does this after whatever
   `main` wrote to standard output and before the exit hooks run. `E` must implement `Display`;
   an error type with no `Display`, even one with `Debug`, is refused. A union of errors, `IoError |
   ParseError`, is shown by the `Display` of the member it holds, so every member must have one. An
@@ -1578,9 +1582,13 @@ main()
   the data type itself is direct.
 - **A generic impl names the type's parameters**, in order: `impl[T] Show for Box[T]`,
   `impl[K, V] Map[K, V]`. The names are the impl's own and need not be the declaration's. An impl
-  of a trait always does: a conformance holds for every instance of a type, so an impl of a trait
-  for particular type arguments (`impl Show for Box[int]`) or for a type built from its parameters
-  (`impl[T] Show for Box[List[T]]`) is an error, and no two conformances of one type can overlap.
+  of a trait may instead be for particular type arguments (`impl Show for Box[int]`) or for a type
+  built from its parameters (`impl[T] Show for Box[List[T]]`), and then only those instances
+  conform: beside `impl Show for Box[int]` alone, a `Box[string]` is no `Show`. Several may stand
+  side by side, `impl Show for Box[int]` and `impl Show for Box[string]`, as long as no instance
+  matches two: an impl for `Box[int]` beside `impl[T] Show for Box[T]` is an error, and beside
+  `impl[T: Show] Show for Box[T]` it is one unless `int` is no `Show`.
+  [Generics](/spec/generics/#bounds) has the whole rule, and the traits it leaves out.
   An impl of a [constructor trait](/spec/generics/#implementing-a-constructor-trait) names them too,
   and gives the trait the ones it leaves open (`impl[T, E] Monad[T] for Result[T, E]`), or leaves
   both off where they are all open, in order (`impl Monad for Option`).
@@ -2296,11 +2304,31 @@ data Shape
   Rect(width: real, height: real)
 ````
 
+- **A comment above a constructor parameter documents the field it declares**, in a class's list, a
+  data type's and a variant's:
+
+  ```avin
+  // A point on the plane.
+  class Point(
+      // How far across.
+      val x: int,
+      // How far up.
+      val y: int,
+  )
+  ```
+
+  The parameter begins its own line; one written after another on a line, or on the declaration's
+  line, has no comment of its own, and a comment after a parameter on its line documents nothing. The
+  pages show the comments of a class's public `val` and `var` parameters, of a data type's fields
+  and of a variant's fields that have one. A private or plain parameter, a `using` one and a
+  function's are on no page; hover shows the comment above each.
 - **It is Markdown**, with GitHub's extensions. Each line loses its `//` and one space after it;
   what is left keeps its indentation, so a code block indented in the comment stays one.
-- **A block with no language, or marked `avin`, is Avin code**, coloured as Avin; `avin doc --check`
-  fails on one that parses neither as declarations nor as the statements of a function's body. A
-  block of anything else names its language (`text`, `sh`).
+- **A block that is indented, or fenced with no language or `avin`, is Avin code**, coloured as Avin
+  wherever the comment is shown; `avin doc --check` fails on a fenced one that parses neither as
+  declarations nor as the statements of a function's body, and does not parse an indented one, which
+  may show a part, such as the arms of a `match`. A block of anything else is fenced and names its
+  language (`text`, `sh`).
 - **A link to a declaration** is written with its path as the destination, `[the map](Vector.map)`,
   or as `[Name]` or `` [`Name`] `` alone. The path is found from the declaration the comment
   documents: a member of its type, then a declaration of its module, then a full path such as

@@ -93,6 +93,26 @@ A reason wider than 76 columns is wrapped at spaces, as a compile-time message i
 under the reason's first character and no backquoted span broken. A line break in the reason itself
 is kept. A place is never broken, whatever its width.
 
+**No character of a report moves the terminal it is read in.** A reason, or an actor's name, may hold
+text from outside the program, so these characters are written as a string literal writes them, `\r`,
+`\0`, `\u{1b}`, `\u{202e}`:
+
+- every control character (`char.isControl`) but the line break and the tab, which stay as they are;
+- the line and paragraph separators, U+2028 and U+2029;
+- the controls of text direction, U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069.
+
+```text
+fail("no route for /\u{1b}[2J\r") // avin: trap: no route for /\u{1b}[2J\r
+```
+
+Every other character, a backslash among them, is written as it is, and a line's width is that of the
+text written. Only the report changes: an actor's `Failed` reason and the text a test's `should_trap`
+names are the reason as the program gave it. The same holds for what the
+[deadlock report](/spec/threads/#diagnostics) and an actor's restart say, for the error
+[`main`](/spec/declarations/#main) answers, and for the `report` of a
+[command-line mistake](/spec/system-library/#avincli). A program that wants color in
+its errors prints them itself.
+
 ## The ? operator
 
 `expr?` unwraps `Ok(v)` or `Some(v)` to `v`. On `Err(e)` or `None` it returns from the enclosing
@@ -280,7 +300,7 @@ Their methods:
 | `contains[T1 >: T](x: T1) -> bool` | `orElse[U >: T, F](f: (E) -> Result[U, F]) -> Result[U, F]` |
 | `toList -> List[T]`, `toVector -> Vector[T]` | `toList -> List[T]` |
 | `zip[T1 >: T, U](other: Option[U]) -> Option[(T1, U)]` | |
-| `get -> T`, trapping on `None` | |
+| `get -> T`, trapping on `None` | `get -> T`, trapping on `Err` |
 | `filterNot(p: (T) -> bool) -> Option[T]` | |
 
 An `Option` also has `toRight[L](left: -> L) -> Either[L, T]` and `toLeft[R](right: -> R) ->
@@ -290,6 +310,24 @@ only for `None`, on the other. It also has `okOr[E](error: E) -> Result[T, E]` a
 `okOrElse` calls only for `None` (`Result`'s `ok` and `err` go the other way). It also has `iterator()` (one element or none) and `knownSize` (1 or 0), and a second `flatMap` taking a function that answers a collection, which answers a `Vector` (empty for `None`); every collection's `flatMap` takes a function answering an option, so `xs.flatMap(_.toIntOption)` keeps the numbers and a `for` comprehension draws from options and collections alike ([collections](/spec/collections/#operations-without-higher-kinded-types)). An
 `Option[(A, B)]` has `unzip` giving the two options, an `Option[Option[T]]` also has `flatten`, and an `Option` has `nonEmpty` beside `isDefined` and
 `isEmpty`. There is no `orNull`, since Avin has no null.
+
+**`get` is for a value that must be there**: a test, a script, or a case the program has already
+ruled out. Where there is none it stops the program at the place of the call, with the trap
+`get of None` for an `Option`, and for a `Result` one that shows the error:
+
+```text
+main()
+  println(fs.readText("port.txt").get)
+// avin: trap: get of Err: cannot read port.txt: no such file or directory
+//   at main.avin:4:11
+```
+
+The error is shown as [`println` shows it](/spec/strings-and-formatting/#rendering): by its
+`Display`, on as many lines as that takes, and by its type's name where it has none. A trap in that
+`Display` is the one reported. An `Ok` shows nothing, whatever its error type. Each `get` of a nested
+`Result` stands for one level, so `r.get` on a `Result[Result[T, E], F]` is a `Result[T, E]`, and a
+statement may not [drop](#a-result-is-not-dropped) it. A failure the program should survive is
+handled with `?`, a `match` or `getOrElse` instead.
 
 The companion makes an option from a condition: `Option.when(condition, value)` is `Some(value)`
 where `condition` holds and `None` where it does not, and `Option.unless(condition, value)` the other

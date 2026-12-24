@@ -1,0 +1,129 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// A given written without a name of its own, in each form it is written in and each place a given
+// stands: one error, which shows the line to write, and none at the calls the given was meant for.
+
+private unnamed_diagnostics(text: string) -> string = lower_source(repository_toolchain(), source_of("test.avin", text)) match
+    Ok(_) -> ""
+    Err(d) -> unwrapped(d)
+
+private errors_in(rendered: string) -> usize
+    var n = 0usize
+    for line in rendered.split("\n")
+        if line.starts_with("error: ") then n += 1
+    n
+
+private const Reason: string = "every given has a name, which a call passes it explicitly by and another file imports it by"
+
+private const Tracers: string = "open class Tracer\n  hi() -> string = \"hi\"\n\nclass Loud: Tracer\n\ndata Box[T](value: T)\n\ngreet(using t: Tracer) -> string = t.hi()\n\nopen_box(using b: Box[int]) -> int = b.value\n\n"
+
+/** `rest`, after the types and functions it uses, has one error: a given without a name, for which
+ * `line` is to be written. */
+private assert_unnamed(rest: string, why: string, line: string)
+    val d = unnamed_diagnostics(Tracers + rest)
+    assert(d.contains(s"$Reason$why: `$line`"), d)
+    assert(errors_in(d) == 1, d)
+
+private const NamesTracer: string = ", and `Tracer` is a type"
+
+@test("a given named for its type at a module's top level is one error, with the line to write")
+unnamed_in_module()
+    assert_unnamed("given Tracer = Tracer()\n\nmain() = println(greet())\n", NamesTracer, "given tracer: Tracer = …")
+    assert_unnamed("private given Tracer = Loud()\n\nmain() = println(greet())\n", NamesTracer, "given tracer: Tracer = …")
+    assert_unnamed("given Tracer: Tracer = Loud()\n\nmain() = println(greet())\n", NamesTracer, "given tracer: Tracer = …")
+    assert_unnamed("given Loud: Tracer = Loud()\n\nmain() = println(greet())\n", ", and `Loud` is a type", "given loud: Tracer = …")
+
+@test("a given named for its type in a block is one error, with the line to write")
+unnamed_in_block()
+    assert_unnamed("main()\n  given Tracer = Tracer()\n  println(greet())\n", NamesTracer, "given tracer: Tracer = …")
+    assert_unnamed("main()\n  given Tracer: Tracer = Loud()\n  println(greet())\n", NamesTracer, "given tracer: Tracer = …")
+    // The type is not hidden from what follows.
+    assert_unnamed("main()\n  given Tracer = Tracer()\n  println(Tracer().hi() + greet())\n", NamesTracer, "given tracer: Tracer = …")
+
+@test("a given named for its type in an object's body is one error, with the line to write")
+unnamed_in_object()
+    assert_unnamed("object App\n  given Tracer = Tracer()\n  run() -> string = greet()\n\nmain() = println(App.run())\n", NamesTracer, "given tracer: Tracer = …")
+    assert_unnamed("object App\n  given Tracer: Tracer = Loud()\n  run() -> string = Tracer().hi() + greet()\n\nmain() = println(App.run())\n", NamesTracer, "given tracer: Tracer = …")
+
+@test("a class's body, which declares no givens, says only that of one named for its type")
+unnamed_in_class()
+    val d = unnamed_diagnostics(Tracers + "class App()\n  given Tracer = Tracer()\n  run() -> string = \"ran\"\n\nmain() = println(App().run())\n")
+    assert(d.contains("a class or an actor declares no givens in its body"), d)
+    assert(errors_in(d) == 1, d)
+
+@test("a given that is only a value is one error, with the value named")
+unnamed_value()
+    assert_unnamed("given Tracer()\n\nmain() = println(greet())\n", "", "given tracer = Tracer(…)")
+    assert_unnamed("main()\n  given Tracer()\n  println(greet())\n", "", "given tracer = Tracer(…)")
+    assert_unnamed("object App\n  given Tracer()\n  run() -> string = greet()\n\nmain() = println(App.run())\n", "", "given tracer = Tracer(…)")
+    assert_unnamed("main()\n  given Box[int](1)\n  println(open_box())\n", "", "given box = Box[int](…)")
+    assert_unnamed("main()\n  given Tracer\n  println(greet())\n", "", "given tracer: Tracer = …")
+
+@test("a given named for a type with its arguments is one error, with the line to write")
+unnamed_generic()
+    assert_unnamed("given Box[int] = Box(1)\n\nmain() = println(open_box())\n", "", "given box: Box[int] = …")
+    assert_unnamed("main()\n  given Box[int] = Box(1)\n  println(open_box())\n", "", "given box: Box[int] = …")
+    assert_unnamed("main()\n  given Box[Box[int]] =\n    Box(Box(1))\n  println(2)\n", "", "given box: Box[Box[int]] = …")
+    assert_unnamed("main()\n  given Box[int]: Box[int] = Box(1)\n  println(open_box())\n", "", "given box: Box[int] = …")
+    // The generic type's name alone names no instance, so the line leaves its arguments to write.
+    assert_unnamed("main()\n  given Box = Box(1)\n  println(open_box())\n", ", and `Box` is a type", "given box: Box[…] = …")
+    assert_unnamed("given Box: Box[int] = Box(1)\n\nmain() = println(open_box())\n", ", and `Box` is a type", "given box: Box[int] = …")
+
+@test("a given named for a type another module declares is the same one error, dotted or bare")
+unnamed_of_another_module()
+    val import_random = "import avin.random.Random\n\nroll(using r: Random) -> int = 1\n\n"
+    val at_top = unnamed_diagnostics(import_random + "given Random = Random(1)\n\nmain() = println(roll())\n")
+    assert(at_top.contains(s"$Reason, and `Random` is a type: `given random: Random = …`"), at_top)
+    assert(errors_in(at_top) == 1, at_top)
+    val in_block = unnamed_diagnostics(import_random + "main()\n  given Random = Random(1)\n  println(roll())\n")
+    assert(in_block.contains(s"$Reason, and `Random` is a type: `given random: Random = …`"), in_block)
+    assert(errors_in(in_block) == 1, in_block)
+    val dotted = unnamed_diagnostics("import avin.random\n\nmain()\n  given random.Random = random.Random(1)\n  println(1)\n")
+    assert(dotted.contains(s"$Reason: `given random: random.Random = …`"), dotted)
+    assert(errors_in(dotted) == 1, dotted)
+
+@test("each given without a name is reported, and a given of the type beside one is a second")
+unnamed_twice()
+    val twice = "  given Tracer = Tracer()\n  given Tracer = Tracer()\n"
+    val d = unnamed_diagnostics(Tracers + "main()\n" + twice + "  println(greet())\n")
+    assert(errors_in(d) == 2 && !d.contains("already") && !d.contains("two givens"), d)
+    val top = unnamed_diagnostics(Tracers + "given Tracer = Tracer()\ngiven Tracer = Tracer()\n\nmain() = println(greet())\n")
+    assert(errors_in(top) == 2 && !top.contains("more than once") && !top.contains("two givens"), top)
+    val beside = unnamed_diagnostics(Tracers + "main()\n  given Tracer = Tracer()\n  given t = Tracer()\n  println(greet())\n")
+    assert(beside.contains("`t` is a second given of type `Tracer` in this block, beside `given Tracer` (line 13)"), beside)
+    assert(errors_in(beside) == 2, beside)
+
+@test("a given whose type no given may have is told that, not to name it")
+unnamed_of_no_given_type()
+    val alias = unnamed_diagnostics("type Id = int\n\nmain()\n  given Id = 3\n  println(1)\n")
+    assert(alias.contains("`int` would be given wherever an `int` is asked for"), alias)
+    assert(errors_in(alias) == 1, alias)
+    val parameter = unnamed_diagnostics("f[T](x: T) -> int\n  given T = x\n  1\n\nmain() = println(f(2))\n")
+    assert(!parameter.contains("every given has a name"), parameter)
+    assert(errors_in(parameter) == 1, parameter)
+    val builtin = unnamed_diagnostics("main()\n  given int = 3\n  println(1)\n")
+    assert(builtin.contains("`int` is a built-in type, so it cannot name a given"), builtin)
+    assert(errors_in(builtin) == 1, builtin)
+
+@test("a capitalized name that is no type's names a given")
+capitalized_given()
+    assert_eq(unnamed_diagnostics(Tracers + "given Default = Tracer()\n\nmain() = println(greet())\n"), "")
+    assert_eq(unnamed_diagnostics(Tracers + "main()\n  given Main: Tracer = Loud()\n  println(greet())\n"), "")
+    assert_eq(unnamed_diagnostics(Tracers + "object App\n  given Default = Tracer()\n  run() -> string = greet()\n\nmain() = println(App.run())\n"), "")
+
+@test("the name suggested for a value of a type is its own with small leading capitals")
+suggested_names()
+    assert_eq(value_name_for("Tracer"), "tracer")
+    assert_eq(value_name_for("DB"), "db")
+    assert_eq(value_name_for("IOError"), "ioError")
+    assert_eq(value_name_for("HttpClient"), "httpClient")
+    assert_eq(value_name_for("T"), "t")
+    assert_eq(value_name_for("Vec2D"), "vec2D")
+    assert_eq(value_name_for("Ärger"), "ärger")
+    assert_eq(value_name_for("Match"), "match1")
+    assert_eq(value_name_for("Int"), "int1")
+    assert_eq(value_name_for("Given"), "given1")
+    assert_eq(value_name_for(""), "")

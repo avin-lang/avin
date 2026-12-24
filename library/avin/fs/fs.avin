@@ -1,3 +1,33 @@
+// Files, directories and paths. A path is a `string`, and every operation that can fail answers a
+// `Result` whose [`IoError`](avin.io.IoError) names what was being done and the path:
+// `cannot read app.conf: no such file or directory`.
+//
+// For a whole file at once, use [`readText`](readText), [`readLines`](readLines) and
+// [`writeText`](writeText), or [`writeTextAtomic`](writeTextAtomic) where a reader must never see
+// half of it. [`lines`](lines) reads a large file a line at a time, and [`open`](open) and
+// [`create`](create) give a [`File`](File) to read and write piece by piece. [`list`](list) reads a
+// directory, [`find`](find) and [`walk`](walk) a whole tree. [`join`](join), [`parent`](parent),
+// [`extension`](extension) and their neighbours take paths apart and put them together without
+// touching the disk. There are also copies of whole trees ([`copyAll`](copyAll)), file locks
+// ([`lock`](lock)), mapped files ([`mapFile`](mapFile)) and watching for changes
+// ([`watch`](watch)).
+//
+// ```
+// import avin.fs
+// import avin.io.IoError
+//
+// notes() -> Result[unit, IoError]
+//   val dir = fs.tempDir("notes")?
+//   defer _ = dir.close()
+//   val file = fs.join(dir.path, "todo.txt")
+//   fs.writeText(file, "milk\nbread\n")?
+//   fs.appendText(file, "tea\n")?
+//   println(fs.readLines(file)?)  // prints [milk, bread, tea]
+//   println(fs.listDir(dir.path)?)  // prints [todo.txt]
+//   Ok(())
+//
+// main() = println(notes())  // prints Ok(())
+// ```
 module avin.fs
 
 // Files and directories: whole files read and written at once, and the directories that hold them.
@@ -289,6 +319,7 @@ private syslSetOwner(file: string, owner: long, group: long) -> Result[unit, Sys
 data FileKind
   // A file holding bytes: what `isFile` asks about.
   Regular
+  // A directory: what `isDir` asks about.
   Directory
   // A symbolic link itself, which only `linkMetadata` reports; `metadata` follows it.
   Symlink
@@ -525,6 +556,22 @@ private lineText(bytes: Array[byte], from: int, until: int) -> string
 // again. It is closed by `close` or, if the program forgot, when the collector frees it; every call
 // on a closed file is an `Err`. It is an `io.Reader` by its `read`, and an `io.ByteWriter` by its
 // `write`.
+//
+// ```
+// import avin.fs
+// import avin.io.IoError
+//
+// secondWord() -> Result[string, IoError]
+//   val dir = fs.tempDir("records")?
+//   defer _ = dir.close()
+//   val f = fs.createUpdate(fs.join(dir.path, "data.txt"))?
+//   defer _ = f.close()
+//   f.writeText("one two")?
+//   f.seek(4)?
+//   f.readText()
+//
+// main() = println(secondWord())  // prints Ok(two)
+// ```
 @trusted_sendable("it belongs to one thread at a time: handing it over moves its handles, and every call first checks its owner, so the code that handed it over traps")
 class File private (
     private val name: string,
@@ -675,10 +722,11 @@ class File private (
       ))
     val got = Buffer[byte]()
     while got.length < max
-      val part = kept(handle.readAt(
-        offset + long(got.length),
-        Array.fill(max - got.length, byte(0)),
-      ).mapErr(failed("read", name)))?
+      val part = kept(
+        handle
+          .readAt(offset + long(got.length), Array.fill(max - got.length, byte(0)))
+          .mapErr(failed("read", name))
+      )?
       if part.length == 0 then break
       got.addAll(part)
     Ok(got.toArray())
@@ -697,10 +745,11 @@ class File private (
     if appending then known = false
     var done = 0
     while done < bytes.length
-      val put = kept(handle.writeAt(
-        offset + long(done),
-        bytes.slice(done, bytes.length),
-      ).mapErr(failed("write", name)))?
+      val put = kept(
+        handle
+          .writeAt(offset + long(done), bytes.slice(done, bytes.length))
+          .mapErr(failed("write", name))
+      )?
       done += int(put)
     Ok(())
 
@@ -990,6 +1039,8 @@ class Lines(
     private var held: Option[Result[string, IoError]],
     private var finished: bool,
 ): Iterator[Result[string, IoError]], io.Close
+  // Whether there is another line, or the `Err` that stopped the reading. Reads the file as far as
+  // the end of the next line, and closes it once there is no more.
   override hasNext() -> bool
     if held.isDefined then return true
     if finished then return false
@@ -1004,6 +1055,8 @@ class Lines(
         _ = source.close()
     held.isDefined
 
+  // The next line without its terminator, or the `Err` that stopped the reading; traps where
+  // `hasNext()` is false.
   override next() -> Result[string, IoError]
     hasNext()
     held match
