@@ -8,7 +8,7 @@ A variant of a generic `data` type may say which instance of the type it makes. 
 takes such a variant apart then knows the instance, and the code in the arm is checked with that
 knowledge:
 
-```text run
+```avin run
 data Expr[T]
   IntLit(value: int) -> Expr[int]
   BoolLit(value: bool) -> Expr[bool]
@@ -109,7 +109,7 @@ result name, in order: a parameter of the type a refined variant names nowhere, 
 is none of them, so `IntLit` takes no type argument. Written on the type, `Expr[(int, bool)].Pair(…)`,
 they are the instance the value makes, and the variant's own parameters are inferred from it.
 
-```text
+```avin
 val ok: Expr[bool] = Eq(IntLit(1), IntLit(2))
 val bad: Expr[bool] = IntLit(1)
 // error: `IntLit(1)` is an `Expr[int]`, and an `Expr[bool]` is expected here
@@ -201,7 +201,7 @@ type promises. An instance's invariant argument is exact: a value of `Expr[T]` w
 upper bound: a value of `Box[Animal]` may have been made as a `Box[Dog]`. An equality learned from a
 covariant place would be false. With
 
-```text
+```avin
 data Box[+T]
   Holds(value: T)
   DogBox(dog: Dog) -> Box[Dog] // error: `Box` is covariant in `T`, so a variant cannot fix `T`:
@@ -229,7 +229,7 @@ A variant parameter that its fields name and its result does not is **hidden**: 
 say what it is, so each value carries its own. A typed protocol needs one, since a request and the
 address of its reply must agree on a type that the message type does not mention:
 
-```text run
+```avin run
 import avin.actors.{ActorRef, AskError, spawn}
 import avin.threads.Future
 import avin.time
@@ -334,7 +334,7 @@ A `match` is checked for coverage over the variants **possible at the type match
 result's equalities with that instance have a solution. On an `Expr[int]` that is `IntLit`, `Add`,
 `If` and `First`, so
 
-```text
+```avin
 total(e: Expr[int]) -> int = e match
   IntLit(n) -> n
   Add(a, b) -> total(a) + total(b)
@@ -356,7 +356,7 @@ variant but `IntLit`, `BoolLit`, `Add` and `Eq`.
 - **An arm no value can reach because its equalities contradict is an error**, as every unreachable
   arm is, and the message says which equality fails:
 
-  ```text
+  ```avin
   isZero(e: Expr[int]) -> bool = e match
     IntLit(n) -> n == 0
     Eq(_, _) -> false
@@ -437,7 +437,7 @@ A [state machine](/spec/actors/#state-machines) accepts any event in any state a
 Where the order of events is itself the contract, a refined type states it, and a plan that breaks
 it is a type error before the machine sees an event:
 
-```text
+```avin
 data DoorShut
 data DoorOpen
 data DoorLocked
@@ -479,7 +479,7 @@ the steps between; `Then`'s `Mid` is hidden, chained from one step to the next. 
 The same shape gives a type equality a value can carry: `data Same[A, B]` with `Refl -> Same[A, A]`,
 and a function that turns an `A` into a `B` given a proof:
 
-```text
+```avin
 cast[A, B](proof: Same[A, B], x: A) -> B
 cast(Refl, x) = x
 ```

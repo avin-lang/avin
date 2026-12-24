@@ -6,7 +6,7 @@ weight: 1
 
 Here is a whole Avin program:
 
-```text run
+```avin run
 main()
   println("Hello, Avin!")
 ```
@@ -35,7 +35,7 @@ indentation comes back. Two spaces a level is the house style, and `avin fmt` ke
 `println` writes a line of text to standard output and ends it with a line break. `print` writes
 without the break, so several `print`s build up one line:
 
-```text run
+```avin run
 main()
   print("one, ")
   print("two, ")
@@ -50,7 +50,7 @@ and a line of its own
 
 A `//` starts a comment, which runs to the end of the line:
 
-```text run
+```avin run
 // A program that prints a greeting.
 main()
   println("Hi!") // the only thing it does
@@ -66,7 +66,7 @@ A string written with an `s` in front, `s"…"`, is an **interpolated** string: 
 replaced by the value of `name`, and `${…}` by the value of any expression. A `val` gives a value a
 name, which the next chapter covers in full.
 
-```text run
+```avin run
 main()
   val name = "Avin"
   val year = 2026
@@ -84,7 +84,7 @@ Next year is 2027.
 A dollar sign that is meant as text is written twice, `$$`. Ordinary escapes work in every string:
 `\"` for a double quote, `\t` for a tab and `\n` for a line break.
 
-```text run
+```avin run
 main()
   val price = 5
   println(s"It costs $$$price.")
@@ -103,7 +103,7 @@ An `f"…"` string is interpolated too, and a hole in it may be followed by a **
 which says how the value is laid out: `%.2f` writes a number with two decimals, `%5d` an integer
 right-aligned in five columns, and `%-8s` text left-aligned in eight.
 
-```text run
+```avin run
 main()
   val pi = 3.14159265
   println(f"pi is about ${pi}%.2f")
@@ -122,7 +122,7 @@ pi is about 3.14
 A text that runs over several lines is a **text block**, written between `"""` marks. Its content
 starts on the line after the opening marks, and the indentation the lines share is dropped:
 
-```text run
+```avin run
 main()
   val poem = """
     Roses are red,
