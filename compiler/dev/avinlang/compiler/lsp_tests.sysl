@@ -525,6 +525,24 @@ lsp_hover()
     assert_eq(lsp_one(&o.server, lsp_request(8, "textDocument/hover", lsp_test_at(uri, 4, 0))), lsp_reply(8, "null"))
     remove_dir_all(o.dir).unwrap_or(())
 
+@test("lsp: hover on a member with no comment shows that of the member it implements, with a link to it, for a data type's and a built-in type's impl; a rename there follows the trait")
+lsp_hover_inherited()
+    var o = lsp_renaming()
+    val text = "trait Greet\n  // Says hello.\n  hello() -> string\n\ndata Pair(a: int, b: int)\n\nimpl Greet for Pair\n  hello() -> string = \"hi\"\n\nimpl Greet for int\n  hello() -> string = \"one\"\n\nmain()\n  println(Pair(1, 2).hello())\n  println(3.hello())\n"
+    assert_eq(lsp_one(&o.server, lsp_change(o.uri, text)), lsp_publish_of(o.uri, ""))
+    val doc = s"Says hello.\n\nFrom [`Greet.hello`](${o.uri}#L3)"
+    assert_eq(lsp_one(&o.server, lsp_request(2, "textDocument/hover", lsp_test_at(o.uri, 7, 3))),
+        lsp_hover_of(2, "Pair.hello() -> string", doc, 7, 2, 7, 7))
+    assert_eq(lsp_one(&o.server, lsp_request(3, "textDocument/hover", lsp_test_at(o.uri, 13, 22))),
+        lsp_hover_of(3, "Pair.hello() -> string", doc, 13, 21, 13, 26))
+    assert_eq(lsp_one(&o.server, lsp_request(4, "textDocument/hover", lsp_test_at(o.uri, 10, 3))),
+        lsp_hover_of(4, "int.hello() -> string", doc, 10, 2, 10, 7))
+    assert_eq(lsp_one(&o.server, lsp_request(5, "textDocument/hover", lsp_test_at(o.uri, 2, 3))),
+        lsp_hover_of(5, "Greet.hello() -> string", "Says hello.", 2, 2, 2, 7))
+    assert_eq(lsp_rename_at(&o, 6, 10, 3, "greet"),
+        lsp_changes(6, o.uri, s"${lsp_edit(2, 2, 2, 7, "greet")},${lsp_edit(7, 2, 7, 7, "greet")},${lsp_edit(10, 2, 10, 7, "greet")},${lsp_edit(13, 21, 13, 26, "greet")},${lsp_edit(14, 12, 14, 17, "greet")}"))
+    remove_dir_all(o.dir).unwrap_or(())
+
 @test("lsp: hover reads a comment line `/// text` as `// text`, and finds the comment above a `def` and above a method with modifiers")
 lsp_hover_slashes_and_modifiers()
     val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
@@ -539,6 +557,22 @@ lsp_hover_slashes_and_modifiers()
     assert_eq(lsp_one(&server, lsp_request(4, "textDocument/hover", lsp_test_at(uri, 15, 44))),
         lsp_hover_of(4, "B.size() -> int", "Always one.", 15, 43, 15, 47))
     remove_dir_all(dir).unwrap_or(())
+
+@test("lsp: hover and completion show an indented block of a comment, and one fenced with no language, as fenced blocks of Avin, an inherited comment's too, and a text fence as written")
+lsp_hover_indented_code()
+    var o = lsp_renaming()
+    val text = "trait Greet\n  // Says:\n  //\n  //     hello()\n  hello() -> string\n\ndata Pair(a: int, b: int)\n\nimpl Greet for Pair\n  hello() -> string = \"hi\"\n\n// - Use:\n//\n//       twice(2)\n//\n// ```\n// twice(3)\n// ```\n//\n// ```text\n// 4\n// ```\ntwice(n: int) -> int = n * 2\n\nmain() = println(twice(1))\n"
+    assert_eq(lsp_one(&o.server, lsp_change(o.uri, text)), lsp_publish_of(o.uri, ""))
+    assert_eq(lsp_one(&o.server, lsp_request(2, "textDocument/hover", lsp_test_at(o.uri, 9, 3))),
+        lsp_hover_of(2, "Pair.hello() -> string", s"Says:\n\n```avin\nhello()\n```\n\nFrom [`Greet.hello`](${o.uri}#L5)", 9, 2, 9, 7))
+    assert_eq(lsp_one(&o.server, lsp_request(3, "textDocument/hover", lsp_test_at(o.uri, 4, 3))),
+        lsp_hover_of(3, "Greet.hello() -> string", "Says:\n\n```avin\nhello()\n```", 4, 2, 4, 7))
+    val shown = "- Use:\n\n  ```avin\n  twice(2)\n  ```\n\n```avin\ntwice(3)\n```\n\n```text\n4\n```"
+    assert_eq(lsp_one(&o.server, lsp_request(4, "textDocument/hover", lsp_test_at(o.uri, 24, 18))),
+        lsp_hover_of(4, "twice(n: int) -> int", shown, 24, 17, 24, 22))
+    val offered = lsp_one(&o.server, lsp_request(5, "textDocument/completion", lsp_test_at(o.uri, 24, 20)))
+    assert(offered.contains(json_quote(shown)), offered)
+    remove_dir_all(o.dir).unwrap_or(())
 
 @test("lsp: a local `lazy val` is shown with its value's type, where it is read and declared, and its definition is its name")
 lsp_hover_lazy_local()
@@ -859,9 +893,13 @@ lsp_library_file()
     val uri = lsp_file_uri(file)
     var server = lsp_ready()
     assert_eq(lsp_one(&server, lsp_open(uri, read_text(file).unwrap())), lsp_publish_of(uri, ""))
-    // `data Option[+T]` is on line 3.
-    assert_eq(lsp_one(&server, lsp_request(2, "textDocument/definition", lsp_test_at(uri, 3, 6))),
-        lsp_location_of(2, uri, 3, 5, 3, 11))
+    val text = read_text(file).unwrap()
+    var line = 0
+    for l in text.split("\n")
+        if l.starts_with("data Option[+T]") then break
+        line += 1
+    assert_eq(lsp_one(&server, lsp_request(2, "textDocument/definition", lsp_test_at(uri, line, 6))),
+        lsp_location_of(2, uri, line, 5, line, 11))
 
 // ---- references, highlights, semantic tokens ----
 
@@ -1192,7 +1230,7 @@ lsp_core_members()
     var server = lsp_ready()
     val text = "data P(x: int)\n\nimpl Add for P\n  add(other: P) -> P = other\n  static zero -> P = P(0)\n\nmain() = println(P.zero)\n"
     assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
-    lsp_hovers(&server, uri, 2, 6, 20, "P.zero -> P", 19, 23)
+    lsp_hovers_described(&server, uri, 2, 6, 20, "P.zero -> P", 19, 23)
     remove_dir_all(dir).unwrap_or(())
 
 @test("lsp: completion on a Vector offers its own methods and those impls add to its traits")
@@ -2237,10 +2275,8 @@ lsp_union_and_enumerable()
         lsp_hover_of(2, "v: int | string", "", 11, 9, 11, 10))
     assert_eq(lsp_one(&server, lsp_request(3, "textDocument/hover", lsp_test_at(uri, 19, 8))),
         lsp_hover_of(3, "val u: int | string", "", 19, 8, 19, 9))
-    assert_eq(lsp_one(&server, lsp_request(4, "textDocument/hover", lsp_test_at(uri, 16, 15))),
-        lsp_hover_of(4, "Color.ordinal -> int", "", 16, 14, 16, 21))
-    assert_eq(lsp_one(&server, lsp_request(5, "textDocument/hover", lsp_test_at(uri, 20, 18))),
-        lsp_hover_of(5, "Color.values -> Vector[Color]", "", 20, 16, 20, 22))
+    lsp_hovers_described(&server, uri, 4, 16, 15, "Color.ordinal -> int", 14, 21)
+    lsp_hovers_described(&server, uri, 5, 20, 18, "Color.values -> Vector[Color]", 16, 22)
     remove_dir_all(dir).unwrap_or(())
 
 @test("lsp: completion offers the members derives Enumerable gives: values and valueOf on the type, ordinal and name on a value")
@@ -2391,6 +2427,14 @@ private lsp_pointed_text() -> string =
 private lsp_hovers(server: *LspServer, uri: string, id: int, line: int, character: int, code: string, c0: int, c1: int)
     assert_eq(lsp_one(server, lsp_request(id, "textDocument/hover", lsp_test_at(uri, line, character))), lsp_hover_of(id, code, "", line, c0, line, c1))
 
+// A hover on a member the library declares: its signature, then the library's own description of it,
+// whose wording is not held here.
+private lsp_hovers_described(server: *LspServer, uri: string, id: int, line: int, character: int, code: string, c0: int, c1: int)
+    val answer = lsp_one(server, lsp_request(id, "textDocument/hover", lsp_test_at(uri, line, character)))
+    val quoted = json_quote(s"```avin\n$code\n```\n\n")
+    assert(answer.contains("\"value\":" + quoted[..<quoted.bytes.len - 1]), answer)
+    assert(answer.contains(s"\"range\":${lsp_test_range(line, c0, line, c1)}"), answer)
+
 @test("lsp: hover on a constructor's members shows the bound trait's method, and a constructor parameter is shown with its holes and bounds")
 lsp_hover_constructor_members()
     val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
@@ -2398,14 +2442,14 @@ lsp_hover_constructor_members()
     var server = lsp_ready()
     assert_eq(lsp_one(&server, lsp_open(uri, lsp_constructor_text())), lsp_publish_of(uri, ""))
     // A member of a value of `F[int]` is the bound's method, an inherited one named by the bound.
-    lsp_hovers(&server, uri, 2, 13, 47, "Monad.map[B](f: (A) -> B) -> Self[B]", 46, 49)
+    lsp_hovers_described(&server, uri, 2, 13, 47, "Monad.map[B](f: (A) -> B) -> Self[B]", 46, 49)
     lsp_hovers(&server, uri, 3, 13, 44, "fa: F[int]", 43, 45)
     // A function's signature keeps its constructor parameter's holes.
     lsp_hovers(&server, uri, 4, 13, 1, "twice[F[_]: Monad](fa: F[int]) -> F[int]", 0, 5)
     lsp_hovers(&server, uri, 5, 13, 7, "type parameter F[_]: Monad", 6, 7)
     // `F.pure`: the parameter as a receiver, and the static member its bound declares.
     lsp_hovers(&server, uri, 6, 15, 38, "type parameter F[_]: Applicative", 38, 39)
-    lsp_hovers(&server, uri, 7, 15, 41, "Applicative.pure[X](value: X) -> Self[X]", 40, 44)
+    lsp_hovers_described(&server, uri, 7, 15, 41, "Applicative.pure[X](value: X) -> Self[X]", 40, 44)
     // A method an impl over a constructor parameter adds, called on a type that conforms.
     lsp_hovers(&server, uri, 8, 17, 35, "F[A].again() -> F[A]", 34, 39)
     // Inside that impl: the parameter, its bound's static member and the receiver's own method.

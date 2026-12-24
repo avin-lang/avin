@@ -538,13 +538,16 @@ public declaration with its header and its [doc comment](/spec/declarations/#doc
 index of the modules with a box that searches every name. A type named in a signature links to its
 declaration, in another module, a dependency or the standard library, whose pages the program reads
 are written beside its own. The pages are plain HTML with one stylesheet, light or dark as the
-reader's system is, and fetch nothing from anywhere.
+reader's system is, and fetch nothing from anywhere. The standard library's pages are on this site:
+[Standard library](/library/).
 
 ```sh
 ./compiler/avin doc hello
 ./compiler/avin doc hello -o site
 ./compiler/avin doc hello --check
+./compiler/avin doc hello --check --complete
 ./compiler/avin doc --std -o std
+./compiler/avin doc --std --markdown -o docs/content/library
 ```
 
 - **The program is checked first**, as `avin check` checks it, with every feature on; one that does
@@ -554,12 +557,28 @@ reader's system is, and fetch nothing from anywhere.
 - **The pages go to `-o`**, or to `.avin/doc` beside the program, which a package's `.gitignore`
   already names. A directory is written only when it is new, empty, or one `avin doc` wrote before,
   whose old pages it replaces.
-- **`--check` writes nothing**, and fails on a doc comment's link that leads nowhere and on an Avin
-  block in one that does not parse, for a build or a commit hook. Without it the same problems are
-  warnings.
+- **A block of code in a doc comment is Avin**, and is coloured as Avin in the pages and in the
+  language server's hover: an indented block, and a fenced one with no language or `avin`. Fence
+  anything else, such as what a program prints or a file's contents, with ```` ```text ````.
+- **`--check` writes nothing**, and fails on a doc comment's link that leads nowhere and on a fenced
+  block of Avin in one that does not parse, for a build or a commit hook. Without it the same problems
+  are warnings. An indented block is not parsed, so it can show a part of a program, such as the arms
+  of a `match`.
+- **`--complete`**, beside `--check`, also fails on a public declaration that has no description and
+  on a module that has no introduction, each told with the file, line and column it is declared at. An
+  `impl` and an `export` need none, and a field written in the parentheses after a type's name is
+  described by the type's comment.
+- **A member without a comment of its own shows that of the member it implements or overrides**, a
+  trait's or a class's, followed by the name of that member, which links to it. `--complete` counts
+  it as described, and the language server's hover shows it too.
+- **`--markdown`** writes the same pages as Markdown, for a site made with
+  [juicer](https://github.com/sysl-lang/juicer) and its `juicerapi` theme: a page per module,
+  `avin-random.md` for `avin.random`, and `_index.md` listing them. Written into a directory of the
+  site's `content/`, they are pages of the site like any other, with its header, colours and search.
 - **`--std-url <url>`** links the standard library's names to its pages published at that URL
-  instead of writing them beside the program's. **`avin doc --std`** documents the whole standard
-  library.
+  instead of writing them beside the program's: `https://avinlang.dev/library` for the pages on this
+  site, or wherever the HTML pages of **`avin doc --std`**, which documents the whole standard
+  library, are published.
 
 ## The compiler's tests
 

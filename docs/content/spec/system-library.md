@@ -572,7 +572,7 @@ an ordinary value: built once at the top of a module, or in a function.
 | --- | --- |
 | `parse(args) -> Result[Args, ArgsError]` | The arguments read, or why not. |
 | `parseOrExit(args) -> Args` | As `parse`, and where it gives no `Args` the program ends: the error's `report`, the help or the version to standard output and status 0, a mistake to standard error, as the name and the reason, the usage line and where the help is, and status 2. |
-| `e.report -> string`, `e.exitCode -> int` | For an `ArgsError`, the whole text `parseOrExit` writes, each line ending in a newline, and the status it exits with. |
+| `e.report -> string`, `e.exitCode -> int` | For an `ArgsError`, the whole text `parseOrExit` writes, each line ending in a newline, and the status it exits with. A mistake's report may quote what the user typed, so the characters that move a terminal are written escaped in it, as in a [trap's report](/spec/errors/#a-traps-report); `e.message` holds them as given. |
 | `usage -> string`, `help -> string` | The usage line, and the whole help: usage, `about`, the arguments, then the options in the order declared, each with its help, its default where it has one, and whether it is required or may be repeated. |
 | `a.flag(name) -> bool`, `a.count(name) -> int` | Whether the flag was given, and how many times: 3 for `-vvv`. |
 | `a.string(name)`, `a.int(name)`, `a.real(name)` | The option's last value, else its default; the text of a choice or of a positional argument (empty where an optional one was left off). |
@@ -3099,8 +3099,9 @@ value or the whole document has only `null` to read: it is `None`, the outermost
 `Some(None)` are both written `null` there, and `Some(None)` reads back as `None`.
 
 **Limits.** `CborOptions` bounds what a reader accepts: `maxDepth` 128 (arrays, maps and tags nested),
-`maxItems` 1,048,576 (elements or entries in one array or map), `maxBytes` 16 MiB (one string, and the
-chunks of an indefinite one together) and `maxSize` 64 MiB (the whole document). A length that
+`maxItems` 1,048,576 (elements or entries in one array or map, of
+definite or indefinite length), `maxBytes` 16 MiB (one string, and the chunks of an indefinite one
+together) and `maxSize` 64 MiB (the whole document). A length that
 promises more than the input holds is an `Err` before anything is allocated for it, and a reader of a
 `Reader` holds only the bytes that have arrived. Text that is not UTF-8 is an `Err` naming its offset;
 in an indefinite-length text string each chunk must be UTF-8 on its own.
@@ -6612,7 +6613,7 @@ with its offset in the stream), which is final. Streamed strings and aggregates 
 | `RespLimits(…)` | Default | Bounds |
 | --- | --- | --- |
 | `maxBulkBytes` | 536870912 (512 MiB, a Redis string's most) | one blob string, blob error, verbatim string, or a streamed string's chunks together |
-| `maxDepth` | 64 | how deep aggregates nest; a top-level array's items are at depth one |
+| `maxDepth` | 64 | how deep aggregates nest; a top-level array's items are at depth one, and attributes directly after attributes are one deeper than those |
 | `maxAggregateLength` | 16777216 | the items of an array, set or push, or the pairs of a map or attributes |
 | `maxLineBytes` | 1048576 (1 MiB) | a simple string's or error's line, a number's, a length's |
 
@@ -6830,10 +6831,13 @@ the writer do not wait for one another), `busyTimeout` (5 seconds: how long a st
 lock another connection holds before failing with `Busy`), `foreignKeys` (`true`: the schema's
 foreign keys are enforced), `statementCacheSize` (64) and `uri` (`false`: read the path as a `file:`
 URI with its parameters). A negative cache size or busy timeout is a `Misuse`. `close()` closes the
-connection; closing again does nothing, and any other use after it is a `Misuse`.
+connection; closing again does nothing, and any other use after it that answers a `Result` is a
+`Misuse`. `changes`, `totalChanges` and `lastInsertRowid` answer plain numbers, so on a closed
+connection each traps.
 
 **Statements.** `execute(sql, params…)` runs one statement and answers `Changes(rows,
-lastInsertRowid)`: the rows it inserted, updated or deleted (0 for one that only reads) and the
+lastInsertRowid)`: the rows it inserted, updated or deleted (0 for any other statement, `create table`
+as much as `select`), without those its triggers and foreign keys changed, and the
 rowid of the last row inserted on the connection; a statement returning rows, `INSERT … RETURNING`
 among them, is run to its end. `query` answers every row, `queryOne` the first or `None`, `queryAs[T]`
 each row as a `T`, `queryValue[T]` the first column of the first row (no row is a `Mismatch`), and

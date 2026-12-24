@@ -188,7 +188,9 @@ their parameter types differ. A call chooses among them by its arguments:
 - A number literal reaches for a type in steps, and the first step at which some candidate fits
   decides the call. First it takes the built-in numbers it can be, `int`, `long`, `byte` or `real`
   and the traits they implement, and a type parameter whose bounds its own type (`int`, `long` or
-  `real`) meets. Where no candidate fits so, it also takes a type that takes its kind of literal and
+  `real`) meets. Where no candidate fits so, it takes a
+  [ranged or predicate type](/spec/contracts/#ranged-and-predicate-types) of one whose interval
+  admits it, alone or as a union's member. Next it takes a type that takes its kind of literal and
   no wider kind, an integer literal a type that [takes integers](/spec/types/#integers-meet-a-type-that-takes-them)
   and not decimals (`BigInt`), a decimal literal a type that
   [takes decimals](/spec/types/#decimals-meet-a-type-that-takes-them) (`BigDecimal`), and any type
@@ -571,7 +573,9 @@ main(args: Vector[string]) -> Result[unit, IoError | ParseError]
 - **`Result[unit, E]` or `Result[int, E]`**, so that `?` can be used in `main`. `Ok(())` exits with 0, and
   `Ok(n)` exits with `n`. `Ok` may hold any integer type, and `Nothing` for a `main` that only
   answers `Err`, such as `main() = Err("nothing to do")`. **`Err(e)` writes `error: ` and `e`'s
-  `Display` to standard error as one line, and exits with status 1.** It does this after whatever
+  `Display` to standard error as one line, and exits with status 1.** Its characters that would move
+  a terminal are written escaped, as in a [trap's report](/spec/errors/#a-traps-report); a line break
+  or a tab it holds stays. It does this after whatever
   `main` wrote to standard output and before the exit hooks run. `E` must implement `Display`;
   an error type with no `Display`, even one with `Debug`, is refused. A union of errors, `IoError |
   ParseError`, is shown by the `Display` of the member it holds, so every member must have one. An
@@ -2298,9 +2302,11 @@ data Shape
 
 - **It is Markdown**, with GitHub's extensions. Each line loses its `//` and one space after it;
   what is left keeps its indentation, so a code block indented in the comment stays one.
-- **A block with no language, or marked `avin`, is Avin code**, coloured as Avin; `avin doc --check`
-  fails on one that parses neither as declarations nor as the statements of a function's body. A
-  block of anything else names its language (`text`, `sh`).
+- **A block that is indented, or fenced with no language or `avin`, is Avin code**, coloured as Avin
+  wherever the comment is shown; `avin doc --check` fails on a fenced one that parses neither as
+  declarations nor as the statements of a function's body, and does not parse an indented one, which
+  may show a part, such as the arms of a `match`. A block of anything else is fenced and names its
+  language (`text`, `sh`).
 - **A link to a declaration** is written with its path as the destination, `[the map](Vector.map)`,
   or as `[Name]` or `` [`Name`] `` alone. The path is found from the declaration the comment
   documents: a member of its type, then a declaration of its module, then a full path such as

@@ -5,7 +5,8 @@ module avin
 // uses. Both render into a `Writer` with a `FormatSpec`, so a value is written where it is going
 // without an intermediate string.
 
-// Where rendered text goes: standard output, or a string being built.
+// Where rendered text goes: [`StandardOutput`], [`StandardError`], or a string being built, a
+// [`StringWriter`]. A type of its own is a writer once it implements `write`; the rest follow from it.
 trait Writer
   // Writes `text`.
   write(text: string)
@@ -35,23 +36,38 @@ trait Writer
       write(" ")
       i += 1
 
-// How a value is laid out: the `width` of the field it fills, where 0 asks for no padding, padded on
-// the left, or on the right when `left`; and a `precision`, -1 for none, which a renderer that takes
-// one reads in its own terms. The rest is what an `f"…"` specifier writes: `zeroPad` for the `0`
-// flag, `plus` for `+`, `space` for a space, `alternate` for `#`, the `conversion` letter, `s`
-// when none is written, and `grouping` for `,`, which writes an integer's decimal digits, or the
-// digits before a number's point, in groups of three separated by commas. A renderer reads the
+// How a value is laid out: what the specifier after a hole of an `f"…"` literal says, `%-8.2f` for
+// one. `FormatSpec()` asks for nothing: the value's own form with no padding. A renderer reads the
 // conversions its type takes and renders its own form under any other.
+//
+// ```
+// println(f"[${255}%x] [${5}%08b] [${1234567}%,d]")    // prints [ff] [00000101] [1,234,567]
+// println(f"[${3.14159}%.2f] [${"ab"}%5s] [${"ab"}%-5s]")   // prints [3.14] [   ab] [ab   ]
+// ```
 data FormatSpec(
-    width: int = 0,
-    precision: int = -1,
-    left: bool = false,
-    zeroPad: bool = false,
-    plus: bool = false,
-    space: bool = false,
-    alternate: bool = false,
-    conversion: char = 's',
-    grouping: bool = false,
+  // The columns of the field the value fills, padded to them with spaces; 0 asks for no padding.
+  // Text wider than the field is written whole.
+  width: int = 0,
+  // The number written after the point, or -1 for none: the digits after the point under `%f`, the
+  // least digits of an integer, the most characters under `%s`.
+  precision: int = -1,
+  // Whether the padding goes on the right, so the value is at the left: the `-` flag.
+  left: bool = false,
+  // Whether a number fills its field with zeros rather than spaces: the `0` flag.
+  zeroPad: bool = false,
+  // Whether a number that is not negative is written with a `+`: the `+` flag.
+  plus: bool = false,
+  // Whether a number that is not negative is written with a space before it: the space flag.
+  space: bool = false,
+  // Whether an integer in another base is written with its prefix, `0x` or `0b`, or a leading `0` in
+  // octal: the `#` flag. A `real` then keeps its point.
+  alternate: bool = false,
+  // The conversion letter: `d`, `x`, `X`, `o` and `b` for integers, `f`, `e`, `E`, `g` and `G` for
+  // numbers with a fraction, and `s`, when none is written, for a value's own form.
+  conversion: char = 's',
+  // Whether the decimal digits of an integer, or those before a number's point, are written in
+  // groups of three separated by commas: the `,` flag.
+  grouping: bool = false,
 )
 
 impl FormatSpec
@@ -99,18 +115,38 @@ private clampedCount[T: Integer](n: T) -> int
   if T(wide) != n then return if n < T(0) then -2147483647 else 2147483647
   if wide > 2147483647 then 2147483647 elif wide < -2147483647 then -2147483647 else int(wide)
 
-// A value's human form. `display` renders it into `out`, in the field `spec` describes.
+// The types with a human form: what `println`, a string's `$` holes and `toString` write. Every data
+// type has one without asking, its name and its fields, `Point(1, 2)`; a type that should read
+// otherwise implements `display`:
+//
+// ```
+// data Money(cents: long)
+//
+// impl Display for Money
+//   display(out: Writer, spec: FormatSpec) =
+//     out.writeField(f"${cents / 100}%d.${cents rem 100}%02d", spec)
+//
+// main()
+//   println(Money(1905))              // prints 19.05
+//   println(f"[${Money(1905)}%8s]")   // prints [   19.05]
+// ```
 trait Display
+  // Writes the value's human form to `out`, laid out as `spec` asks. `out.writeField(text, spec)` is
+  // the way to write a form that is one piece of text, padded to the field's width.
   display(out: Writer, spec: FormatSpec)
 
-  // The value rendered as a string.
+  // The value's human form as a string: what `display` writes with no padding.
   toString -> string
     val out = StringWriter()
     display(out, FormatSpec())
     out.text
 
-// A value's diagnostic form, which shows what the value is: a string is quoted and escaped.
+// The types with a diagnostic form, which shows what a value is: a string or a `char` is quoted and
+// escaped, so `"1"` and `1` look different. `debug(x)` gives it as a string, the `%?` conversion writes
+// it in an `f"…"` literal, and `assertEq` shows it when it fails. Every data type has one without
+// asking.
 trait Debug
+  // Writes the value's diagnostic form to `out`, laid out as `spec` asks.
   debug(out: Writer, spec: FormatSpec)
 
 // A value of `Any` or of a trait is shown by the type it has when the program runs. A type with no
@@ -118,10 +154,11 @@ trait Debug
 private renderTypeName(name: string, out: Writer, spec: FormatSpec)
   out.writeField(name, spec)
 
-// A formatted hole: `value` rendered into `out` in the field `spec` describes, whatever its type's
-// `display` does with the spec. Under `%s` the field is the formatter's: a precision makes the value
-// render with no width and no precision and keeps its first `spec.precision` characters, and a width
-// pads whatever the value rendered, handed the whole spec, to the field. Under every other
+// Writes `value` to `out` as a hole of an `f"…"` literal with the specifier `spec`: in the field `spec`
+// describes, whatever its type's `display` does with the spec. An interpolator of a program's own
+// uses it to treat its holes as `f"…"` does. Under `%s` the field is the formatter's: a precision makes
+// the value render with no width and no precision and keeps its first `spec.precision` characters, and
+// a width pads whatever the value rendered, handed the whole spec, to the field. Under every other
 // conversion the renderer reads the spec itself.
 writeDisplayed[T: Display](out: Writer, value: T, spec: FormatSpec)
   if spec.conversion != 's' or (spec.precision < 0 and spec.width <= 0)
@@ -135,8 +172,8 @@ writeDisplayed[T: Display](out: Writer, value: T, spec: FormatSpec)
     value.display(text, unbounded(spec))
     out.writeField(text.text.take(spec.precision), spec)
 
-// A formatted hole under `%?`, its `Debug` form padded and cut as `writeDisplayed` pads and cuts a
-// `Display` form.
+// Writes `value` to `out` as a hole of an `f"…"` literal under `%?`: its `Debug` form, padded and cut
+// as `writeDisplayed` pads and cuts a `Display` form.
 writeDebugged[T: Debug](out: Writer, value: T, spec: FormatSpec)
   if spec.precision < 0 and spec.width <= 0
     value.debug(out, spec)
@@ -214,7 +251,9 @@ impl DebugFields
     value.debug(out, FormatSpec())
     self
 
-// Standard output as a writer.
+// Standard output as a writer: where `print` and `println` write. Text is held back and sent on its way
+// when enough has gathered, when standard input is read, when standard error is written to, when the
+// program ends, and on `flush()`. Each write is one piece, which no other thread's output lands inside.
 object StandardOutput: Writer
   override write(text: string) = writeOut(text)
 
@@ -234,7 +273,16 @@ object StandardError: Writer
   flush() = flushOut()
 
 // A writer that builds a string: `text`, and its `Display` form and `toString`, are everything
-// written to it so far.
+// written to it so far. Building a long text this way takes time proportional to its length, where
+// joining pieces with `+` copies the text so far each time. It is for one thread to use.
+//
+// ```
+// val out = StringWriter()
+// out.write("n = ")
+// out.writeInt(42)
+// println(out.text)     // prints n = 42
+// println(out.length)   // prints 6
+// ```
 class StringWriter: Writer, Display
   // The text is the first `used` bytes of `store`, which grows by doubling and is filled in place.
   private var store = ""
@@ -249,7 +297,7 @@ class StringWriter: Writer, Display
 
   override toString -> string = text
 
-  // Everything written so far.
+  // Everything written so far, as a new string each time: read it once, when the text is complete.
   text -> string = textTake(store, used)
 
   // The number of bytes written so far: a character of several bytes counts them all.
@@ -287,6 +335,8 @@ private joined[T: Display](items: Iterator[T], start: string, sep: string, end: 
 // between, rather than taking the default body, which renders through a `StringWriter`.
 
 impl[T: Integer] Display for T
+  // Writes the number in decimal, with a `-` when negative, or as an integer conversion asks: `%d`,
+  // `%x` and `%X` in base 16, `%o` in 8 and `%b` in 2, a precision being the least number of digits.
   display(out: Writer, spec: FormatSpec) = writeInteger(out, self, spec)
   toString -> string
     val n = long.wrap(self)
@@ -297,6 +347,9 @@ impl Display for byte
   toString -> string = renderInt(long(int(self)))
 
 impl Display for real
+  // Writes the number in the fewest digits that read back as the same value, a whole one with no point:
+  // `0.1`, `100`, `1e21`. `%f` writes it with the precision's digits after the point, `%e` with an
+  // exponent and `%g` in the shorter of the two.
   display(out: Writer, spec: FormatSpec) = writeReal(out, self, spec)
   toString -> string = renderReal(self)
 
@@ -378,6 +431,8 @@ private zeroFilled(sign: string, body: string, spec: FormatSpec) -> string
   if spec.zeroPad and not spec.left and pad > 0 then sign + "0".repeat(pad) + body else sign + body
 
 impl Debug for char
+  // Writes the character as its literal: in single quotes, a quote, a backslash or a control character
+  // escaped.
   debug(out: Writer, spec: FormatSpec) = out.writeField(quoteChar(self), spec)
 
 impl Debug for bool
@@ -387,6 +442,8 @@ impl Debug for unit
   debug(out: Writer, spec: FormatSpec) = out.writeField("()", spec)
 
 impl Debug for string
+  // Writes the text as its literal: in double quotes, with each quote, backslash and control character
+  // escaped.
   debug(out: Writer, spec: FormatSpec) = out.writeField(quoteText(self), spec)
 
 // An integer of any width renders through `long` wherever its value fits, which at a width of 64 bits

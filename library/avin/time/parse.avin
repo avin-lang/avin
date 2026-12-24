@@ -1,15 +1,18 @@
 module avin.time
 
-// Reading ISO 8601 text back into values. Each `parse…` answers the value its text writes, or a
-// `TimeParseError` saying why the text is none: where it stops having the expected shape and what was
-// expected there, which field holds a number the calendar or the clock does not have, or where a
-// complete value ends with more text after it. The whole text is read for its shape before any field
-// is checked against its range. Digits are ASCII only.
+// Why a text is not the value it was read as. Each of this module's `parse` functions answers one
+// in the `Err` of its `Result`. `text` is the whole text that was read, and `at` is a byte offset
+// into it.
 //
-// Every display of a `Date`, a `Time`, a `DateTime`, an `Instant` and a `Zoned` reads back equal,
-// and so does the `toIsoString` of every `Period` and every `Duration`.
-
-// Why a text is not the value it was read as. `at` is a byte offset into `text`.
+// The shape of the whole text is read before any field is checked against its range, so a text with
+// both faults reports the shape. Digits are ASCII only.
+//
+// ```
+// println(parseDate("2026-13-01").fold(e -> e.message, d -> d.toString))
+// // prints cannot read "2026-13-01": month is out of range
+// println(parseTime("9:30").fold(e -> e.message, t -> t.toString))
+// // prints cannot read "9:30": expected two digits of the hour at byte 1
+// ```
 data TimeParseError
   // At `at` the text stops having the shape expected there, which `expected` names.
   BadShape(text: string, at: int, expected: string)
@@ -189,29 +192,34 @@ private instantAt(dt: DateTime, offset: Duration) -> Option[Instant]
     val base = day * MicrosPerDay
     if rest > long.MaxValue - base then None else Some(Instant(base + rest))
 
-// The date `YYYY-MM-DD`, with a sign and more digits for a year outside `0` to `9999`.
+// The date `YYYY-MM-DD`, with a sign and four digits or more for a year outside `0` to `9999`. It
+// reads back what a `Date` displays.
 parseDate(text: string) -> Result[Date, TimeParseError]
   val c = TimeCursor(text)
   val written = readDate(c)?
   if not c.atEnd() then return Err(Trailing(text, c.at))
   checkedDate(text, written)
 
-// The time of day `hh:mm`, `hh:mm:ss` or `hh:mm:ss.f` with one to six digits of fraction.
+// The time of day `hh:mm`, `hh:mm:ss` or `hh:mm:ss.f` with one to six digits of fraction. The hour
+// has two digits, and `24:00` is out of range. It reads back what a `Time` displays.
 parseTime(text: string) -> Result[Time, TimeParseError]
   val c = TimeCursor(text)
   val written = readTime(c)?
   if not c.atEnd() then return Err(Trailing(text, c.at))
   checkedTime(text, written)
 
-// A wall reading: a date and a time joined by `T` or one space.
+// The wall reading written as a date and a time joined by `T` or one space, `2026-03-27T09:30`. A
+// text with an offset or a zone after it is refused; `parseTimestamp` and `parseZoned` read those.
+// It reads back what a `DateTime` displays.
 parseDateTime(text: string) -> Result[DateTime, TimeParseError]
   val c = TimeCursor(text)
   val written = readReading(c)?
   if not c.atEnd() then return Err(Trailing(text, c.at))
   checkedReading(text, written)
 
-// The instant a wall reading and its offset name: `Z`, `±hh:mm` or `±hhmm`. A reading with no offset
-// is refused, since defaulting one would invent it.
+// The instant a wall reading and its offset name, `2026-03-27T09:30:00-04:00`, the offset written
+// `Z`, `±hh:mm` or `±hhmm`. A reading with no offset is refused, since nothing says which instant
+// it is. It reads back what an `Instant` displays.
 parseTimestamp(text: string) -> Result[Instant, TimeParseError]
   val c = TimeCursor(text)
   val reading = readReading(c)?
@@ -223,9 +231,10 @@ parseTimestamp(text: string) -> Result[Instant, TimeParseError]
     Some(t) -> Ok(t)
     None -> Err(OutOfRange(text, "instant"))
 
-// A reading in a zone: a timestamp and, optionally, a zone's name in brackets. Without a name the
-// zone is the offset's fixed zone, `utc` for `Z`; with one, the offset must be the one the zone's
-// clocks show at that instant, so the text cannot name a reading the zone never shows.
+// A reading in a zone: a timestamp and, optionally, a zone's name in brackets,
+// `2026-07-01T09:30:00-04:00[America/Toronto]`. Without a name the zone is the offset's fixed zone,
+// `utc` for `Z`. With one, the offset must be the one the zone's clocks show at that instant, and a
+// different one is `OutOfRange` naming the offset. It reads back what a `Zoned` displays.
 parseZoned(text: string) -> Result[Zoned, TimeParseError]
   val c = TimeCursor(text)
   val reading = readReading(c)?
@@ -261,11 +270,10 @@ private designatorsFrom(next: int) -> string = next match
 // for a part written with more digits than any period has.
 private val TooLongPart: long = 1000000000000
 
-// A period as `toIsoString()` writes it: `P`, then a number of years, of months and of days, each
-// followed by its letter `Y`, `M` or `D`, in that order, at least one of them, and each with its own
-// `-` where it is negative: `P1Y2M3D`, `P0D`, `P-1Y-2M`, `P1M-3D`. A number of weeks `W` is read too,
-// between the months and the days: `P2W`, `P1Y2W`. Years are twelve months each and weeks seven days
-// each, and a total of months or of days beyond an `int` is out of range.
+// A period in ISO 8601's form, `P1Y2M3D`, as `Period.toIsoString` writes it: `P`, then a number of
+// years `Y`, of months `M`, of weeks `W` and of days `D`, in that order, at least one of them, and
+// each with its own `-` where it is negative: `P2W`, `P-1Y-2M`, `P1M-3D`. Years are twelve months
+// each and weeks seven days each. A total of months or of days beyond an `int` is out of range.
 parsePeriod(text: string) -> Result[Period, TimeParseError]
   val c = TimeCursor(text)
   if not c.skip('P') then return Err(c.bad("'P'"))
@@ -315,12 +323,19 @@ private durationLetters(next: int) -> string = next match
   1 -> "'M' or 'S'"
   _ -> "'S'"
 
-// A duration as `toIsoString` writes it, `PT1H30M` or `-PT1.5S`, and as other systems do: an optional
-// `-` or `+` for the whole, `P`, a number of days `D`, then `T` and a number of hours `H`, of minutes
-// `M` and of seconds `S`, in that order, at least one part in all and at least one after a `T`. A day
-// is 24 hours. Each number may have a `-` of its own, `PT-1H-30M`, and the seconds a fraction of one
-// to six digits, a seventh being out of range. A part of more seconds than a duration holds, or a
-// total beyond one, is out of range. Years, months and weeks are a `Period`'s, not a duration's.
+// A duration in ISO 8601's form, `PT1H30M` or `-PT1.5S`, as `Duration.toIsoString` writes it: an
+// optional `-` or `+` for the whole, `P`, a number of days `D`, then `T` and a number of hours `H`,
+// of minutes `M` and of seconds `S`, in that order, at least one part in all and at least one after
+// a `T`. A day is 24 hours.
+//
+// Each number may have a `-` of its own, `PT-1H-30M`, and the seconds a fraction of one to six
+// digits. A seventh digit is out of range, and so is a total beyond a `Duration`. Years, months and
+// weeks are refused: `parsePeriod` reads those.
+//
+// ```
+// println(parseDuration("PT1H30M")) // prints Ok(5400s)
+// println(parseDuration("P1DT12H").map(d -> d.toHours)) // prints Ok(36)
+// ```
 parseDuration(text: string) -> Result[Duration, TimeParseError]
   val c = TimeCursor(text)
   val minus = c.skip('-')
