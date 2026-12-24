@@ -20585,9 +20585,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `withDefault` makes a map that keeps a function. The map such a field holds stops the search
   itself, so only a collection of many of them costs its length. WHY: a future's or a thread's body
   is a function, whose type shows nothing of its captures, so each start looked through all it
-  captured: futures that each read one vector cost the square of its length. ALTERNATIVES: judging a collection's fields by its type arguments, as a send
-  judges its message (misses a handle an iterator holds behind a trait); a walk that remembers what it
-  visited from one hand-over to the next (another thread may have changed it).
+  captured: futures that each read one vector cost the square of its length. ALTERNATIVES: judging a
+  collection's fields by its type arguments, as a send judges its message (misses a handle an
+  iterator holds behind a trait); a walk that remembers what it visited from one hand-over to the
+  next (another thread may have changed it).
 - Proposed (branch `future-all`): **what `Future.all` gathers and where a future's value is left are
   shared between owners**, so handing over a function that waits on them stops there. Each value's
   handles are put in transit as it is gathered. WHY: registering each function looked through all the
