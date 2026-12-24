@@ -1,18 +1,24 @@
+// Universally unique identifiers (RFC 9562): names of 128 bits that any computer can make without asking
+// another, written like `123e4567-e89b-12d3-a456-426614174000`.
+//
+// `Uuid.random()` makes one that nobody can guess. `Uuid.v7()` makes one that begins with the time, so
+// identifiers sort in the order they were made; that is the kind to use as a database key. `Uuid.parse`
+// reads one from text, and `toString` writes it.
+//
+// A [Uuid] is a value: it compares, orders and hashes by its bits, so it is a key of a `Map` or an
+// element of a `Set` as it stands, and it may be handed to another thread.
+//
+// ```
+// import avin.uuid.Uuid
+//
+// main()
+//   val id = Uuid.random()
+//   println(id.version())                       // prints 4
+//   println(Uuid.parse(id.toString) == Some(id)) // prints true
+//   println(Uuid.parse("not one"))              // prints None
+//   println(Uuid.v7() < Uuid.v7())              // prints true
+// ```
 module avin.uuid
-
-// Universally unique identifiers (RFC 9562): 128 bits, written as 32 hexadecimal digits in the
-// groups 8-4-4-4-12.
-//
-//     val id = Uuid.random()
-//     println(id)
-//     assertEq(Uuid.parse(id.toString), Some(id))
-//
-// A `Uuid` is a value: it compares and hashes by its 128 bits, orders by them taken as sixteen
-// unsigned bytes, the first the most significant, and may be handed to another thread, so it is
-// a key of a `Map` or a `Set` as it stands. `Uuid.random()` makes a version 4 identifier from
-// `SecureRandom`; one that arrives as text is read with `Uuid.parse`, which answers `None` for text
-// that is not one rather than trapping, since the text came from outside. `Uuid.v7()` makes a version 7
-// identifier, stamped with the clock and ordered as made, the kind to use as a database key.
 
 import avin.encoding.toHex
 import avin.random.SecureRandom
@@ -20,7 +26,12 @@ import avin.random.SecureRandom
 import avin.threads.Atomic
 import avin.time.{Instant, epochMillis, now}
 
-// The sixteen bytes as two words, the first eight in `high`, the most significant byte uppermost.
+// A universally unique identifier: 128 bits in two words. `high` holds the first eight bytes and `low`
+// the last eight, the first byte of each uppermost. Use `Uuid.random()`, `Uuid.v7()` or `Uuid.parse` to
+// make one.
+//
+// Identifiers are ordered by their sixteen bytes, each unsigned, the first the most significant. That is
+// the order of their text too.
 data Uuid(high: long, low: long)
 
 // The 48 bits a version 7 identifier keeps its Unix milliseconds in.
@@ -34,15 +45,30 @@ private val CounterBits: long = 12
 // 12-bit counter in one number.
 private v7High(stamp: long) -> long = ((stamp >> 12) << 16) | 0x7000 | (stamp & 0xFFF)
 
-// Version 7 identifiers that sort in the order they are made, from one thread or many (RFC 9562
-// section 6.2, method 1: a 12-bit counter in `rand_a`, started at a random value for each new
-// millisecond, with the 62 bits of `rand_b` random). The last stamp, milliseconds and counter in one
-// number, is held in one `Atomic` and advanced by compare-and-set, so there is no lock. Where the clock
-// shows the same millisecond as the last identifier, or an earlier one, the stamp is incremented
-// instead: the counter counts up, and a counter that overflows carries into the milliseconds. So an
-// identifier is always above the one before it; when the clock steps back, the timestamp bits stay at
-// the last value until the clock catches up.
+// A source of version 7 identifiers, each above the one before it, whatever the clock does and from
+// however many threads. `Uuid.v7()` draws from one the whole program shares, which is enough for nearly
+// every program; make another for a sequence of its own, or to give the instants in a test.
+//
+// Identifiers made in the same millisecond, or after the clock has stepped back, still go up: the
+// generator counts on from its last one, and the time in them stays at the latest the clock had shown.
+//
+// ```
+// import avin.time.epochMillis
+// import avin.uuid.UuidGenerator
+//
+// main()
+//   val ids = UuidGenerator()
+//   val first = ids.next(epochMillis(1000))
+//   val second = ids.next(epochMillis(400))
+//   println(first < second)   // prints true
+//   println(first.timestamp() == second.timestamp()) // prints true
+// ```
 class UuidGenerator
+  // RFC 9562 section 6.2, method 1: a 12-bit counter in `rand_a`, started at a random value for each new
+  // millisecond, with the 62 bits of `rand_b` random. The last stamp, milliseconds and counter in one
+  // number, is held in one `Atomic` and advanced by compare-and-set, so there is no lock. Where the clock
+  // shows the same millisecond as the last identifier, or an earlier one, the stamp is incremented
+  // instead: the counter counts up, and a counter that overflows carries into the milliseconds.
   private val last = Atomic[long](0)
 
   // The next identifier, given the clock's reading `at`; it is above every identifier this generator
@@ -82,9 +108,11 @@ private variantOf(top: int) -> int = if top < 4 then 0 elif top < 6 then 2 else 
 // The sequence `Uuid.v7()` draws from.
 private val shared: UuidGenerator = UuidGenerator()
 
+// Makes identifiers: random, stamped with the time, or from bytes or text.
 object Uuid
-  // The identifier of all zero bits, and the one of all one bits.
+  // The identifier of all zero bits, less than any other. It often stands for no identifier.
   val Nil: Uuid = Uuid(0, 0)
+  // The identifier of all one bits, greater than any other.
   val Max: Uuid = Uuid(-1, -1)
 
   // A new random (version 4) identifier: 122 random bits from the operating system's generator, with
@@ -118,9 +146,9 @@ object Uuid
   fromBytes(bytes: Vector[byte]) -> Option[Uuid] =
     if bytes.length == 16 then Some(Uuid(word(bytes, 0), word(bytes, 8))) else None
 
-  // The identifier `text` writes in the canonical form, 32 hexadecimal digits in groups of 8, 4, 4, 4
-  // and 12 apart by hyphens, either case; `None` for anything else. Surrounding braces, a `urn:uuid:`
-  // prefix, missing hyphens and white space are not accepted.
+  // The identifier that `text` writes, or `None` where it is not one. The form is 32 hexadecimal digits,
+  // in either case, in groups of 8, 4, 4, 4 and 12 with a hyphen between groups. Braces, a `urn:uuid:`
+  // prefix, missing hyphens and white space are not accepted. The version and variant are not checked.
   parse(text: string) -> Option[Uuid]
     val b = text.bytes
     if b.length != 36 then return None

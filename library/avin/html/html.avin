@@ -1,29 +1,38 @@
+// HTML built from values that are not trusted, without letting them add markup of their own.
+//
+// Start with the `html"…"` interpolator. It writes a template's own text as it is and each value in it
+// escaped for the place where the value stands, and it answers an [Html], which another template takes
+// as markup. A value in a place where no escaping would make it safe traps; `Html.render` answers that
+// as an `Err` instead.
+//
+// The functions escape text by hand, each for one place: [escapeHtml] for the text of an element and
+// the value of a quoted attribute, [escapeAttribute] for the value of any attribute, [safeUrl] for a URL
+// that a page will follow, and [escapeJs] and [jsString] for a script.
+//
+// ```
+// import avin.html.{Html, escapeHtml}
+//
+// main()
+//   val name = "<b>Ann</b>"
+//   println(escapeHtml(name)) // prints &lt;b&gt;Ann&lt;/b&gt;
+//   val greeting = html"<p>Hello, $name</p>"
+//   println(greeting)         // prints <p>Hello, &lt;b&gt;Ann&lt;/b&gt;</p>
+//   println(html"<div>$greeting</div>")
+//   // prints <div><p>Hello, &lt;b&gt;Ann&lt;/b&gt;</p></div>
+// ```
 module avin.html
 
-// Text made safe to stand in HTML, and markup built from templates that escape every value they are
-// given.
+// Markup trusted to be HTML as it stands, which `text` holds. It is written by the program, or built by
+// `html"…"` from values it escaped. It displays as `text`.
 //
-//     import avin.html.{Html, escapeHtml}
-//
-//     val name = "<b>Ann</b>"
-//     println(escapeHtml(name))
-//     println(html"<p title=\"$name\">Hello, $name</p>")
-//
-// Each escaper answers text for one context: `escapeHtml` for an element's text and a quoted
-// attribute's value, `escapeAttribute` for any attribute's value, quoted or not, `safeUrl` for a URL
-// a page will follow, and `escapeJs` and `jsString` for a script. An `Html` is markup trusted as it
-// stands. The `html"…"` interpolator reads its template as the browser will, and writes each hole
-// escaped for the place it stands in, an `Html` in an element's text as it is; a hole where no
-// escaping would make it safe traps.
-
-// Markup trusted to be HTML as it stands: written by the program, or built by `html"…"` from values
-// it escaped. Making one from other text is a statement that the text is safe, so `Html(text)`
-// should be written only of text the program wrote itself, or that an escaper made.
+// Making one from other text is a statement that the text is safe, so write `Html(text)` only of text
+// the program wrote itself, or that an escaper made. `Html.escaped` is for any other text.
 data Html(text: string)
 
 impl Display for Html
   display(out: Writer, spec: FormatSpec) = out.writeField(text, spec)
 
+// Makes markup: empty, from text, by joining pieces, or from a template.
 object Html
   // No markup at all.
   empty -> Html = Html("")
@@ -31,12 +40,23 @@ object Html
   // `text` escaped by `escapeHtml`, as markup that shows it as it is.
   escaped(text: string) -> Html = Html(escapeHtml(text))
 
-  // The markup of each of `items` in order, with `separator`'s between them.
+  // The markup of each of `items` in order, with `separator` between one and the next.
+  //
+  // ```
+  // val items = ["tea", "<milk>"].map(x -> html"<li>$x</li>")
+  // println(Html.join(items)) // prints <li>tea</li><li>&lt;milk&gt;</li>
+  // ```
   join(items: Vector[Html], separator: Html = Html("")) -> Html =
     Html(items.map(h -> h.text).mkString(separator.text))
 
-  // The template `parts`, as written in an `html"…"` literal, with `args` in its holes, each written
-  // as `html"…"` writes it; or, where `html"…"` would trap, why. See `HtmlInterpolation`.
+  // What `html"…"` makes of a template: `parts` is the text around the holes, as written in the literal,
+  // and `args` the values in them, one fewer than the parts. It answers an `Err` with the reason where
+  // `html"…"` would trap, or where the numbers do not match. See [HtmlInterpolation] for the rules.
+  //
+  // ```
+  // println(Html.render(["<p>", "</p>"], ["1 < 2"]))    // prints Ok(<p>1 &lt; 2</p>)
+  // println(Html.render(["<p ", ">"], ["x"]) is Err(_)) // prints true
+  // ```
   render(parts: Vector[string], args: Vector[Display]) -> Result[Html, string]
     if args.length != parts.length - 1
       return Err(s"an interpolator was given ${args.length} arguments for ${parts.length} parts")
@@ -53,8 +73,8 @@ object Html
     scanner.finish()
     if scanner.error != "" then Err(scanner.error) else Ok(Html(out.text))
 
-// `html"…"`: markup from a template, with each hole written for the place it stands in, as the
-// browser will read the template:
+// The `html"…"` interpolator: markup from a template, with each value written for the place it stands
+// in, as the browser will read the template:
 //
 // - in an element's text, `<textarea>`'s and `<title>`'s included, an `Html` as it is and any other
 //   value escaped by `escapeHtml`;
@@ -62,15 +82,22 @@ object Html
 //   `src`, passed through `safeUrl` first when it begins the value, or percent-encoded when it
 //   follows text of the value;
 // - in a `<script>` element or an event handler attribute such as `onclick`, as `jsString` writes
-//   it, a whole string literal; a hole written just inside quotes there, or an `Html` there, traps;
+//   it, a whole string literal; a value written just inside quotes there, or an `Html` there, traps;
 // - anywhere else, which no escaping makes safe, it traps: in a tag's or an attribute's name, as an
 //   unquoted attribute value, in a comment or a declaration, in a `style` or `srcdoc` attribute, and
 //   in `<style>` and the other elements of raw text.
 //
 // A template whose script holds `<!--`, or that ends anywhere but in an element's text, traps too,
-// so markup made by `html"…"` can always be joined to more. `Html.render` answers the same markup,
-// or the reason as an `Err` where `html"…"` traps.
+// so markup made by `html"…"` can always be joined to more.
+//
+// ```
+// val link = "javascript:alert(1)"
+// println(html"<a href='$link'>x</a>") // prints <a href='about:invalid#unsafe-url'>x</a>
+// val term = "a&b c"
+// println(html"<a href='/find?q=$term'>x</a>") // prints <a href='/find?q=a%26b%20c'>x</a>
+// ```
 trait HtmlInterpolation
+  // The markup of the template, with `args` in its holes in order. An `html"…"` literal calls it.
   html(args: Display*) -> Html
 
 impl HtmlInterpolation for StringContext
@@ -148,7 +175,11 @@ escapeJs(text: string) -> string
       unicodeEscape(out, 0xdc00 + ((n - 0x10000) & 0x3ff))
   out.text
 
-// `text` as a script's string literal: `escapeJs(text)` in double quotes.
+// `text` as a string literal of a script, its double quotes included: `escapeJs(text)` between them.
+//
+// ```
+// println(jsString("a'b")) // prints "a\x27b"
+// ```
 jsString(text: string) -> string = s"\"${escapeJs(text)}\""
 
 private unicodeEscape(out: Writer, n: int)

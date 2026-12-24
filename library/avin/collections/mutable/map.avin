@@ -1,20 +1,74 @@
+// Collections that change in place: maps, sets, bit sets and a priority queue.
+//
+// The collections of `avin` itself are values: an update makes a new one and leaves the old one as it
+// was. The ones here are objects: `m(key) = value` changes the map that everybody who holds `m` sees.
+// Use one to build up a result step by step, to count, or to keep state. When it is ready, `toMap`,
+// `toSet`, `toTreeMap` or `toTreeSet()` gives a value of the same contents. Start with [Map] and [Set].
+//
+// | Type | Best at | Finding, adding, removing |
+// | --- | --- | --- |
+// | [Map], [Set] | general use; goes in insertion order | constant time |
+// | [LinkedMap], [LinkedSet] | taking the oldest or the newest, moving an entry to the end | constant time |
+// | [TreeMap], [TreeSet] | sorted order, ranges, the nearest key | logarithmic time |
+// | [BitSet] | many small non-negative `int`s | constant time |
+// | [PriorityQueue] | taking the greatest element again and again | logarithmic time |
+//
+// The names `Map`, `Set`, `TreeMap`, `TreeSet` and `BitSet` are also names of immutable collections of
+// `avin`. An import of the mutable one hides the other in that file; import it under another name,
+// `import avin.collections.mutable.{Map as MutableMap}`, where a file needs both. None of these
+// collections may be used by two threads at once; a `Mutex` of `avin.threads` shares one.
+//
+// ```
+// import avin.collections.mutable.{Map, Set}
+//
+// main()
+//   val counts = Map[string, int]().withDefaultValue(0)
+//   for word in "the cat saw the dog".split(" ") do counts(word) += 1
+//   println(counts)          // prints {the: 2, cat: 1, saw: 1, dog: 1}
+//   val seen = Set[int]()
+//   println(seen.add(7))     // prints true
+//   println(seen.add(7))     // prints false
+//   println(seen contains 7) // prints true
+// ```
 module avin.collections.mutable
 
 import avin.{Map as ImmutableMap, Set as ImmutableSet}
 
-// A mutable map from keys to values, each key present at most once, found by its hash and compared
-// with `==`. `m(key) = value` binds a key and `remove` unbinds one, in place. Iteration, display and
-// every method that visits the entries go in insertion order: a new key goes after every key already
-// there, binding a key that is there keeps its place, and a key removed and bound again goes last. A
-// map is the function `(K) -> V` from its keys to their values, its `apply`.
+// A mutable hash map: each key is bound to one value. A key is found by its hash and compared with
+// `==`. This is the map to use unless its order must be sorted ([TreeMap]) or it must give up its
+// oldest entry ([LinkedMap]).
 //
-// The entries sit in insertion order in three parallel arrays, and an open-addressed index of
-// positions in them, probed linearly from the slot the key's spread hash picks, finds a key. The
-// index has room for half as many entries again as the arrays, so it is never more than two thirds
-// full; a removal leaves its entry empty and moves later index slots of the same run back, so no
-// index slot is ever marked deleted. When the arrays are full they are rebuilt with the empty entries
-// left out, at the size the entries that remain need.
+// `m(key) = value` binds a key, `m(key)` reads one that must be there, `get` reads one that may be
+// missing, and `remove` unbinds one. Each takes constant time on average, however large the map is; now
+// and then a new key makes the map grow, which takes time in proportion to its size. A method that goes
+// through the entries, or makes a new map of them, takes time in proportion to their number.
+//
+// Iteration, display and every method that visits the entries go in insertion order: a new key goes
+// after every key already there, binding a key that is there keeps its place, and a key removed and
+// bound again goes last. A map is the function `(K) -> V` from its keys to their values, its `apply`.
+//
+// While a loop, an iterator or `foreach` goes through the map, the loop may replace the value of a key
+// that is bound and may remove the entry it has just been given. It must not add a key or remove
+// another one: `filterInPlace` removes many entries at once, and `keys` is a snapshot to loop over.
+//
+// A key must not change while it is in the map in a way that changes its hash or what it is equal to.
+//
+// ```
+// val ages: Map[string, int] = {"Ann": 41, "Bo": 7}
+// ages("Cy") = 30
+// println(ages("Ann"))    // prints 41
+// println(ages get "Dee") // prints None
+// ages.remove("Bo")
+// println(ages)           // prints {Ann: 41, Cy: 30}
+// ```
 class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
+  // The entries sit in insertion order in three parallel arrays, and an open-addressed index of
+  // positions in them, probed linearly from the slot the key's spread hash picks, finds a key. The
+  // index has room for half as many entries again as the arrays, so it is never more than two thirds
+  // full; a removal leaves its entry empty and moves later index slots of the same run back, so no
+  // index slot is ever marked deleted. When the arrays are full they are rebuilt with the empty entries
+  // left out, at the size the entries that remain need.
+
   // What `apply` answers for a key the map does not hold, where it has a default.
   private var default: Option[(K) -> V] = None
   // The index has `mask + 1` slots, a power of two; a slot holds 0 or one more than the position of
@@ -38,8 +92,10 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
 
   override holdsElements -> bool = true
 
+  // Whether the map holds no entries.
   isEmpty -> bool = count == 0
 
+  // Whether the map holds at least one entry.
   nonEmpty -> bool = count != 0
 
   // The value bound to `key`, or `None` when there is none.
@@ -60,6 +116,11 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
   // stored: `get`, `contains`, `getOrElse`, `size` and iteration see only the entries. `copy`,
   // `filter` and `filterKeys` keep the default; the maps `map`, `mapValues` and `transform` make have
   // none.
+  // ```
+  // val lengths = Map[string, int]().withDefault(word -> word.charCount)
+  // println(lengths("four")) // prints 4
+  // println(lengths.size)    // prints 0
+  // ```
   withDefault(f: (K) -> V) -> Map[K, V]
     val result = copy()
     result.default = Some(f)
@@ -74,6 +135,7 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     val e = find(key, slotHash(key))
     if e < 0 then default else entryValues(e)
 
+  // Whether `key` is bound. A default (see `withDefault`) does not count.
   contains(key: K) -> bool = find(key, slotHash(key)) >= 0
 
   // Binds `key` to `value`, replacing the value it had and keeping its place; a new key goes last.
@@ -94,6 +156,12 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
 
   // The value bound to `key`; when there is none, `default` is evaluated, bound to `key` and
   // returned.
+  // ```
+  // val groups = Map[int, Buffer[string]]()
+  // for word in ["to", "be", "or", "not"] do
+  //   groups.getOrElseUpdate(word.charCount, Buffer[string]()) += word
+  // println(groups) // prints {2: [to, be, or], 3: [not]}
+  // ```
   getOrElseUpdate(key: K, default: -> V) -> V
     val e = find(key, slotHash(key))
     if e >= 0 then return entryValues(e)
@@ -125,7 +193,8 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     while used > 0 and hashes(used - 1) == 0 do used -= 1
     Some(removed)
 
-  // Removes every entry, keeping the map's capacity.
+  // Removes every entry. The map keeps the memory it has grown to, so filling it again does not grow
+  // it again; it takes time in proportion to that memory.
   clear()
     for e in 0..<used
       if hashes(e) != 0 then vacate(e)
@@ -179,6 +248,15 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
 
   // Replaces the value of `key` by what `f` makes of the value it has now, or of `None` when it has
   // none: `Some(v)` binds `key` to `v` and `None` leaves it unbound. Answers the new binding.
+  // ```
+  // val stock: Map[string, int] = {"pen": 1, "ink": 5}
+  // takeOne(n: Option[int]) -> Option[int] = n match
+  //   Some(k) if k > 1 -> Some(k - 1)
+  //   _ -> None
+  // stock.updateWith("ink", takeOne)
+  // stock.updateWith("pen", takeOne)
+  // println(stock) // prints {ink: 4}
+  // ```
   updateWith(key: K, f: (Option[V]) -> Option[V]) -> Option[V]
     val updated = f(get(key))
     updated match
@@ -522,12 +600,14 @@ private fail(reason: string) -> Nothing
 impl[K: Eq & Hash, V] Buildable[(K, V)] for Map[K, V]
   static newBuilder() -> Builder[(K, V), Map[K, V]] = Map.newBuilder[K, V]()
 
+// Makes mutable maps: empty, or of the pairs given.
 object Map
   // A new, empty map.
   empty[K: Eq & Hash, V]() -> Map[K, V] = Map[K, V]()
 
   // A new map of the pairs given, a later pair's value replacing an earlier one's for the same key:
-  // `Map(1 -> "a", 2 -> "b")`.
+  // `Map((1, "a"), (2, "b"))`, which the literal `{1: "a", 2: "b"}` also makes where a
+  // mutable `Map` is expected.
   apply[K: Eq & Hash, V](pairs: (K, V)*) -> Map[K, V] = from(pairs)
 
   // A new map of the pairs of `pairs`, a later pair's value replacing an earlier one's for the same
@@ -542,7 +622,8 @@ object Map
   // expected gives the call its `K` and `V`.
   newBuilder[K, V]() -> Builder[(K, V), Map[K, V]] = MapBuilder[K, V]()
 
-// Builds a mutable map by storing each pair in it.
+// The builder `Map.newBuilder` makes: `addOne` and `addAll` take elements, and `result()` hands over
+// the map once. Adding to it after that traps, until `clear()` starts a new map.
 class MapBuilder[K: Eq & Hash, V]: Builder[(K, V), Map[K, V]]
   private var map = Map[K, V]()
   private var spent = false
