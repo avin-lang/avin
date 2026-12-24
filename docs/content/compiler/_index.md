@@ -211,8 +211,11 @@ that moved keeps its entry and its sites report their new lines. Only the progra
 with bodies get lowered entries: closure entries, bindings and the functions lowering makes are small
 and lowered every build. Its **text entry**, under its finished key and the facts emission reads of
 the whole program for it (for each call, the callee's symbol and signature, whether it may collect
-and whether the call may close a cycle of the call graph; a shim's extensions), holds its LLVM text
-and the declarations the text needs.
+and whether the call may close a cycle of the call graph; a shim's extensions; the name of each trap
+site its code uses), holds its LLVM text and the declarations the text needs. The sites' names count
+for a binding above all, which has no body to give its key a place: the members of a `@sysl` trait
+that a handle conforms to are declared once for both, so their sites are named by their offset in the
+file, and lines added above the trait emit those members again.
 
 **The instance key.** An instance's text is reused only while everything it was made from is the
 same. The key is a hash over:
