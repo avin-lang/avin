@@ -20710,6 +20710,38 @@ param_index(c: *Checker, name: string) -> Option[usize]
         if symbol.param_names[i] == name then return Some(i)
     None
 
+/** What is said of the declared function `name`, taken as a value where the function type expected
+ * takes by position what the function takes after `using`: the lambda that passes it by name,
+ * `log -> note(log = log)`. The section of a function taken as a value is filled where it is taken,
+ * so its type there never has those parameters. `None` where anything else is wanted. */
+private positional_section(c: *Checker, name: string, id: usize, expected: Option[&Type]) -> Option[string]
+    val want = zonk(c, expected?)
+    val ps = *want match
+        Function(ps, _, _) -> ps
+        _ -> return None
+    val symbol = c.symbols[id]
+    val section = section_size(symbol.decl)
+    if section == 0 || contextual_count(ps) > 0 || symbol.type_params.len() > 0 then return None
+    if symbol.params.len() != ps.len() || symbol.param_names.len() != ps.len() || lookup_functions(c, name).len() != 1 then return None
+    val plain = ps.len() - section
+    var used: Buf[string] = buf()
+    used.push(name)
+    var names: Buf[string] = buf()
+    var passed = ""
+    for i in 0..<ps.len()
+        val given = zonk(c, ps[i])
+        val taken = uncontextual(zonk(c, symbol.params[i]))
+        if has_unknowns(given) || holds_error(given) || holds_error(taken) || !fits(c, given, taken) then return None
+        val shown = parameter_name_for(given, used)
+        used.push(shown)
+        names.push(shown)
+        if i > 0 then passed = passed + ", "
+        passed = passed + (if i < plain then shown else s"${symbol.param_names[i]} = $shown")
+    val params = sectioned(names, names.len())
+    val lambda = s"${if names.len() == 1 then params else s"($params)"} -> $name($passed)"
+    val which = if section == 1 then s"`${symbol.param_names[plain]}`" else s"its last $section parameters"
+    Some(s"expected `${type_name(want)}`, but `$name` takes $which after `using`; pass `$lambda`")
+
 // A named function with a union parameter, written where a function type is expected whose parameter
 // there is one of the union's members (or a smaller union), is made at that site as a lambda calling
 // it, so each argument is injected as a call's would be: `val f: (int) -> string = describe` for
@@ -20868,6 +20900,9 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
         if parameterless_function(c, name) is Some(f) then return parameterless_function_read(c, at, f, expected)
         if abstract_constructor(c, id, at, expected, false) then return TExpr(at, ErrorType, UnitConst)
         if adapted_function(c, at, name, id, expected) is Some(lambda) then return lambda
+        if positional_section(c, name, id, expected) is Some(message)
+            c.note(symbol.unit, at, message)
+            return TExpr(at, ErrorType, UnitConst)
         return named_function_value(c, at, name, None, expected)
     val (chosen, is_variant) = choose_variant(c, at, name, made_type(c, expected))
     if chosen is Some(v)
