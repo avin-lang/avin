@@ -1,25 +1,49 @@
+// Cryptography: digests, message authentication, encryption, signatures, key derivation and one-time
+// passwords. Digests, keys, signatures and sealed messages are `Vector[byte]`, and text is always
+// taken as its UTF-8 bytes. Start from the job to be done:
+//
+// | To | Use |
+// | --- | --- |
+// | name content, or check that it did not change by accident | [`sha256`], or [`Sha256`] for input in pieces |
+// | show that a message comes from a holder of a shared key | [`hmacSha256`], checked with [`constantTimeEquals`] |
+// | keep a message secret, and detect any change to it | `Aes256Gcm.generateKey()`, then [`seal`](AeadKey.seal) and [`open`](AeadKey.open) |
+// | let anybody check who made a message | `generatePrivateKey(Ed25519Key)`, then [`sign`](PrivateKey.sign) and [`verify`](PublicKey.verify) |
+// | make several keys from one random secret | [`hkdfSha256`] |
+// | store a user's password | [`hashPassword`](avin.crypto.password.hashPassword), in `avin.crypto.password` |
+// | check a code from an authenticator app | [`verifyTotp`] |
+//
+// Four rules keep these sound:
+//
+// - Compare a secret that somebody sent with `constantTimeEquals`, never with `==`.
+// - Never seal two messages with one key and one nonce. `seal` takes care of this by itself;
+//   `sealWithNonce` leaves it to the caller.
+// - Never store a password as a plain digest: a digest is fast, so it is fast to guess against.
+// - Never use `sha1` or `md5` to sign, to authenticate or to name untrusted content. Two inputs with
+//   one digest can be made for both. They are here for formats that already use them.
+//
+// ```
+// import avin.crypto.{Aes256Gcm, constantTimeEquals, hmacSha256, sha256, toHex}
+//
+// main()
+//   println(toHex(sha256("abc")).slice(0, 16))  // prints ba7816bf8f01cfea
+//
+//   val tag = hmacSha256("shared key", "the message")
+//   println(constantTimeEquals(tag, hmacSha256("shared key", "the message")))  // prints true
+//
+//   val key = Aes256Gcm.generateKey()
+//   val sealed = key.seal("attack at dawn")
+//   println(key.open(sealed) == Ok("attack at dawn".bytes))  // prints true
+// ```
 module avin.crypto
-
-// Content digests and keyed digests: SHA-256, SHA-512, SHA-1 and MD5, HMAC over the first two, PBKDF2
-// key derivation over HMAC-SHA-256 and HMAC-SHA-512,
-// comparison of secrets in constant time, and hexadecimal text for any digest; SHA-224, SHA-384, more
-// HMACs and HKDF in `digests.avin`, signatures and keys in `signing.avin`, authenticated encryption
-// in `aead.avin`. A digest is a
-// `Vector[byte]`, the bytes the standard defines, so it can be compared, stored or used as a key;
-// `toHex`, which this module offers from `avin.encoding`, writes it as text.
-//
-//     println(toHex(sha256("abc")))
-//
-// Text is hashed as its UTF-8 bytes. A hasher takes its input in pieces, so a large file is hashed
-// without being held whole: `update` as often as needed, then `finish`.
-//
-// `sha1` and `md5` are broken for security: people can make two inputs with one digest. They are here
-// for formats that already use them (a checksum in a file listing, a cache key nobody attacks), never
-// to sign, to authenticate or to name untrusted content. Use `sha256` or `sha512` for those.
 
 export avin.encoding.toHex
 
-// SHA-256 of `bytes`, 32 bytes.
+// The SHA-256 digest of `bytes`, 32 bytes. This is the digest to choose unless a format names
+// another. For input that is too large to hold whole, use [`Sha256`].
+//
+// ```
+// println(toHex(sha256("abc")).slice(0, 16))  // prints ba7816bf8f01cfea
+// ```
 @sysl("avin.rt.digest_sha256")
 sha256(bytes: Vector[byte]) -> Vector[byte]
 
@@ -33,28 +57,41 @@ sha512(bytes: Vector[byte]) -> Vector[byte]
 // SHA-512 of the UTF-8 bytes of `text`.
 sha512(text: string) -> Vector[byte] = sha512(text.bytes)
 
-// SHA-1 of `bytes`, 20 bytes. Broken for security; see the note at the top of the module.
+// SHA-1 of `bytes`, 20 bytes. **Broken for security**: two inputs with one digest can be made. Use it
+// only for a format that already names it, and `sha256` for everything else.
 @sysl("avin.rt.digest_sha1")
 sha1(bytes: Vector[byte]) -> Vector[byte]
 
 // SHA-1 of the UTF-8 bytes of `text`. Broken for security.
 sha1(text: string) -> Vector[byte] = sha1(text.bytes)
 
-// MD5 of `bytes`, 16 bytes. Broken for security; see the note at the top of the module.
+// MD5 of `bytes`, 16 bytes. **Broken for security**: two inputs with one digest can be made. Use it
+// only for a format that already names it, and `sha256` for everything else.
 @sysl("avin.rt.digest_md5")
 md5(bytes: Vector[byte]) -> Vector[byte]
 
 // MD5 of the UTF-8 bytes of `text`. Broken for security.
 md5(text: string) -> Vector[byte] = md5(text.bytes)
 
-// HMAC-SHA-256 of `message` under `key`, 32 bytes. A key of any length, empty included, is allowed.
+// The HMAC-SHA-256 (RFC 2104) of `message` under `key`, 32 bytes: a tag that only a holder of the key
+// can make. The sender sends it beside the message; the receiver, who has the same key, computes it
+// again and compares the two with [`constantTimeEquals`], never with `==`. This is the HMAC to choose
+// unless a protocol names another. A key of any length, empty included, is allowed.
+//
+// ```
+// val key = "a shared key".bytes
+// val sent = hmacSha256(key, "pay 10".bytes)
+// println(constantTimeEquals(sent, hmacSha256(key, "pay 10".bytes)))  // prints true
+// println(constantTimeEquals(sent, hmacSha256(key, "pay 99".bytes)))  // prints false
+// ```
 @sysl("avin.rt.digest_hmac_sha256")
 hmacSha256(key: Vector[byte], message: Vector[byte]) -> Vector[byte]
 
 // HMAC-SHA-256 of the UTF-8 bytes of `message` under the UTF-8 bytes of `key`.
 hmacSha256(key: string, message: string) -> Vector[byte] = hmacSha256(key.bytes, message.bytes)
 
-// HMAC-SHA-512 of `message` under `key`, 64 bytes.
+// HMAC-SHA-512 of `message` under `key`, 64 bytes. It works as `hmacSha256` does, and its tag is
+// compared with `constantTimeEquals` too.
 @sysl("avin.rt.digest_hmac_sha512")
 hmacSha512(key: Vector[byte], message: Vector[byte]) -> Vector[byte]
 
@@ -90,6 +127,10 @@ private checkDerivation(name: string, iterations: int, length: int, digestSize: 
 // buys the cost of guessing a password, nothing else. A password and a salt of any length, empty
 // included, are allowed. `iterations` and `length` below 1, or a `length` over 8160 (255 digests),
 // trap.
+//
+// It is for protocols that name PBKDF2. To store a user's password, use
+// [`hashPassword`](avin.crypto.password.hashPassword), which also makes the salt and keeps the costs
+// beside the hash. For a secret that is random already, `hkdfSha256` is enough and is fast.
 pbkdf2HmacSha256(
     password: Vector[byte],
     salt: Vector[byte],
@@ -125,7 +166,7 @@ private verify(a: Vector[byte], b: Vector[byte]) -> bool
 // read and the answer is decided once, at the end. Compare a secret someone sent (a MAC tag, a bearer
 // token, a password digest) with the one expected this way, never with `==`, which stops at the first
 // difference and so tells a patient attacker how much of a guess was right. Different lengths answer
-// `false` at once: a length is not the secret.
+// `false` at once: a length is not the secret. For two digests of public data, `==` is fine.
 constantTimeEquals(a: Vector[byte], b: Vector[byte]) -> bool = verify(a, b)
 
 // Whether `a` and `b` are the same text, compared as their UTF-8 bytes in constant time.
@@ -204,39 +245,48 @@ private published(result: Result[unit, Fault], out: Array[byte]) -> Vector[byte]
   Ok(_) -> out.toVector
   Err(_) -> fail("a hasher's digest buffer is sized from the hasher itself")
 
-// A SHA-256 hash in progress. `update` adds input in pieces, as many as needed; `finish` gives the
-// digest of everything added, and gives the same digest again if asked again. Adding input after
-// `finish` traps. A hasher belongs to the thread that made it.
+// A SHA-256 hash in progress, for input that arrives in pieces or is too large to hold whole, such as
+// a file. `update` adds input, as many times as needed; `finish` gives the digest of everything added,
+// the same digest that `sha256` gives for the whole. A hasher belongs to the thread that made it.
 //
-//     val h = Sha256()
-//     h.update("ab")
-//     h.update("c")
-//     println(toHex(h.finish()))
+// ```
+// val h = Sha256()
+// h.update("ab")
+// h.update("c")
+// println(h.finish() == sha256("abc"))  // prints true
+// ```
 class Sha256()
   private val raw = newRawSha256()
   private var done: Option[Vector[byte]] = None
 
+  // Adds `bytes` to the input. Every `update` traps once `finish` has been called.
   update(bytes: Vector[byte])
     if done is Some(_) then fail("Sha256.update: the hasher is finished")
     raw.update(bytes)
 
+  // Adds the UTF-8 bytes of `text` to the input.
   update(text: string) = update(text.bytes)
 
   // Adds the bytes of an array, read in place and not copied. The array may be written after the call
-  // returns without changing what was hashed.
+  // returns without changing what was hashed, so one buffer serves for reading a whole file.
   update(bytes: Array[byte]) = update(bytes, 0, bytes.length)
 
-  // Adds `bytes[from ..< until]`. A range outside `0 ..< bytes.length`, or with `from > until`, traps.
+  // Adds the bytes at `from ..< until`. A range outside `0 ..< bytes.length`, or with `from > until`,
+  // traps.
   update(bytes: Vector[byte], from: int, until: int)
     if done is Some(_) then fail("Sha256.update: the hasher is finished")
     checkRange("Sha256.update", bytes.length, from, until)
     rawUpdate(raw, bytes, from, until)
 
+  // Adds the bytes of an array at `from ..< until`, read in place and not copied: the part of a buffer
+  // that a read filled. A range outside `0 ..< bytes.length`, or with `from > until`, traps.
   update(bytes: Array[byte], from: int, until: int)
     if done is Some(_) then fail("Sha256.update: the hasher is finished")
     checkRange("Sha256.update", bytes.length, from, until)
     rawUpdate(raw, bytes, from, until)
 
+  // The digest of everything added, 32 bytes; with nothing added, the digest of no bytes. Asked again,
+  // it gives the same digest. No input can be added after it.
   finish() -> Vector[byte] = done match
     Some(d) -> d
     None ->
@@ -250,24 +300,33 @@ class Sha512()
   private val raw = newRawSha512()
   private var done: Option[Vector[byte]] = None
 
+  // Adds `bytes` to the input. Every `update` traps once `finish` has been called.
   update(bytes: Vector[byte])
     if done is Some(_) then fail("Sha512.update: the hasher is finished")
     raw.update(bytes)
 
+  // Adds the UTF-8 bytes of `text` to the input.
   update(text: string) = update(text.bytes)
 
+  // Adds the bytes of an array, read in place and not copied.
   update(bytes: Array[byte]) = update(bytes, 0, bytes.length)
 
+  // Adds the bytes at `from ..< until`. A range outside `0 ..< bytes.length`, or with `from > until`,
+  // traps.
   update(bytes: Vector[byte], from: int, until: int)
     if done is Some(_) then fail("Sha512.update: the hasher is finished")
     checkRange("Sha512.update", bytes.length, from, until)
     rawUpdate(raw, bytes, from, until)
 
+  // Adds the bytes of an array at `from ..< until`, read in place and not copied. A range outside
+  // `0 ..< bytes.length`, or with `from > until`, traps.
   update(bytes: Array[byte], from: int, until: int)
     if done is Some(_) then fail("Sha512.update: the hasher is finished")
     checkRange("Sha512.update", bytes.length, from, until)
     rawUpdate(raw, bytes, from, until)
 
+  // The digest of everything added, 64 bytes. Asked again, it gives the same digest. No input can be
+  // added after it.
   finish() -> Vector[byte] = done match
     Some(d) -> d
     None ->
@@ -276,30 +335,39 @@ class Sha512()
       done = Some(d)
       d
 
-// A SHA-1 hash in progress, with a 20-byte digest. Broken for security; see the note at the top of the
-// module.
+// A SHA-1 hash in progress; it works as `Sha256` does, with a 20-byte digest. **Broken for security**,
+// as `sha1` is: use it only for a format that already names SHA-1.
 class Sha1()
   private val raw = newRawSha1()
   private var done: Option[Vector[byte]] = None
 
+  // Adds `bytes` to the input. Every `update` traps once `finish` has been called.
   update(bytes: Vector[byte])
     if done is Some(_) then fail("Sha1.update: the hasher is finished")
     raw.update(bytes)
 
+  // Adds the UTF-8 bytes of `text` to the input.
   update(text: string) = update(text.bytes)
 
+  // Adds the bytes of an array, read in place and not copied.
   update(bytes: Array[byte]) = update(bytes, 0, bytes.length)
 
+  // Adds the bytes at `from ..< until`. A range outside `0 ..< bytes.length`, or with `from > until`,
+  // traps.
   update(bytes: Vector[byte], from: int, until: int)
     if done is Some(_) then fail("Sha1.update: the hasher is finished")
     checkRange("Sha1.update", bytes.length, from, until)
     rawUpdate(raw, bytes, from, until)
 
+  // Adds the bytes of an array at `from ..< until`, read in place and not copied. A range outside
+  // `0 ..< bytes.length`, or with `from > until`, traps.
   update(bytes: Array[byte], from: int, until: int)
     if done is Some(_) then fail("Sha1.update: the hasher is finished")
     checkRange("Sha1.update", bytes.length, from, until)
     rawUpdate(raw, bytes, from, until)
 
+  // The digest of everything added, 20 bytes. Asked again, it gives the same digest. No input can be
+  // added after it.
   finish() -> Vector[byte] = done match
     Some(d) -> d
     None ->
@@ -308,30 +376,39 @@ class Sha1()
       done = Some(d)
       d
 
-// An MD5 hash in progress, with a 16-byte digest. Broken for security; see the note at the top of the
-// module.
+// An MD5 hash in progress; it works as `Sha256` does, with a 16-byte digest. **Broken for security**,
+// as `md5` is: use it only for a format that already names MD5.
 class Md5()
   private val raw = newRawMd5()
   private var done: Option[Vector[byte]] = None
 
+  // Adds `bytes` to the input. Every `update` traps once `finish` has been called.
   update(bytes: Vector[byte])
     if done is Some(_) then fail("Md5.update: the hasher is finished")
     raw.update(bytes)
 
+  // Adds the UTF-8 bytes of `text` to the input.
   update(text: string) = update(text.bytes)
 
+  // Adds the bytes of an array, read in place and not copied.
   update(bytes: Array[byte]) = update(bytes, 0, bytes.length)
 
+  // Adds the bytes at `from ..< until`. A range outside `0 ..< bytes.length`, or with `from > until`,
+  // traps.
   update(bytes: Vector[byte], from: int, until: int)
     if done is Some(_) then fail("Md5.update: the hasher is finished")
     checkRange("Md5.update", bytes.length, from, until)
     rawUpdate(raw, bytes, from, until)
 
+  // Adds the bytes of an array at `from ..< until`, read in place and not copied. A range outside
+  // `0 ..< bytes.length`, or with `from > until`, traps.
   update(bytes: Array[byte], from: int, until: int)
     if done is Some(_) then fail("Md5.update: the hasher is finished")
     checkRange("Md5.update", bytes.length, from, until)
     rawUpdate(raw, bytes, from, until)
 
+  // The digest of everything added, 16 bytes. Asked again, it gives the same digest. No input can be
+  // added after it.
   finish() -> Vector[byte] = done match
     Some(d) -> d
     None ->
