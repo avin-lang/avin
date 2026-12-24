@@ -16748,10 +16748,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - Its definition is each type written with those names, or each value where no type is; its
     references are every place naming it; and a rename changes them all. WHY: the names are the type,
     declared nowhere, and a value goes from any such tuple to any other, so a rename of some would
-    break the program. COST: `x` of two unrelated `(x: int, y: int)`s is renamed in both; a type alias
-    or a `data` type keeps them apart no better, since an alias is seen through, but the latter does.
-    ALTERNATIVE: following each value to the type it came from, which finds one type to go to, and
-    leaves a rename to guess which tuples meet.
+    break the program. COST: `x` of two unrelated `(x: int, y: int)`s is renamed in both, under type
+    aliases too, since an alias is seen through; a `data` type keeps them apart. ALTERNATIVE:
+    following each value to the type it came from, which finds one type to go to, and leaves a rename
+    to guess which tuples meet.
   - Hover shows `age: int  // a part of (name: string, age: int)`, and a comment above a part on a
     line of its own in the type is its documentation. A part is coloured as a field is.
   - A rename that would give a tuple the names another of the program has is refused, since the two
