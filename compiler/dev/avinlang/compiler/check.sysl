@@ -15797,11 +15797,15 @@ private check_crossings(c: *Checker, unit: usize, f: &Function, params: Buf[&Typ
         elif has_union(t) then c.note(unit, p.ty.span, union_crossing_message(t))
         elif *t is Function(ps, r, _) then check_callback_crossing(c, unit, p, ps, r)
         elif is_handle(c, t) || is_handle_collection(c, t) || is_handle_option(c, t) then ()
+        elif is_view(c, t) then ()
+        elif holds_memory(c, t) then c.note(unit, p.ty.span, s"`${type_name(t)}` cannot cross to Sysl: ${memory_parameter(c, t)}")
         elif holds_handle(c, t) then c.note(unit, p.ty.span, s"`${type_name(t)}` cannot cross to Sysl: a Sysl handle goes back into Sysl by itself, as a parameter or the receiver of its own methods, as the elements of an `Array` or a `Vector` that is a parameter, or in an `Option` that is a parameter")
         elif !crosses_to_sysl(c, t) then c.note(unit, p.ty.span, s"`${type_name(t)}` cannot cross to Sysl; ${boundary_types(c, t)}")
     if result is Some(r)
         if has_union(r)
             c.note(unit, if f.result is Some(t) then t.span else f.name_span, union_crossing_message(r))
+        elif holds_memory(c, r)
+            c.note(unit, if f.result is Some(t) then t.span else f.name_span, s"`${type_name(r)}` cannot cross out of Sysl: bytes Sysl answers are copied, into an `Array[byte]`")
         elif !crosses_out_of_sysl(c, narrow_root(c, zonk(c, r)))
             val at = if f.result is Some(t) then t.span else f.name_span
             if holds_narrow(c, r) then c.note(unit, at, s"`${type_name(r)}` cannot cross out of Sysl: ${NarrowCrossing}")
@@ -15814,12 +15818,47 @@ private check_crossings(c: *Checker, unit: usize, f: &Function, params: Buf[&Typ
 private check_callback_crossing(c: *Checker, unit: usize, p: Param, ps: Buf[&Type], r: &Type)
     for q in ps
         if *q is Function(_, _, _) then c.note(unit, p.ty.span, s"`${type_name(q)}` cannot be a callback's parameter: a function crosses to Sysl only as a binding's own parameter")
+        elif holds_memory(c, q) then c.note(unit, p.ty.span, s"`${type_name(q)}` cannot be a callback's parameter: bytes Sysl gives a callback are copied, into an `Array[byte]`")
         elif holds_narrow(c, q) then c.note(unit, p.ty.span, s"`${type_name(q)}` cannot be a callback's parameter, which Sysl gives it: ${NarrowCrossing}")
         elif !crosses_out_of_sysl(c, q) then c.note(unit, p.ty.span, s"`${type_name(q)}` cannot be a callback's parameter, which Sysl gives it; ${boundary_types(c, q)}")
     if *r is Function(_, _, _) then c.note(unit, p.ty.span, s"`${type_name(r)}` cannot be a callback's result: a function crosses to Sysl only as a binding's own parameter")
     elif is_handle(c, r) then ()
+    elif holds_memory(c, r) then c.note(unit, p.ty.span, s"`${type_name(r)}` cannot be a callback's result: bytes a callback answers are copied into Sysl, from an `Array[byte]`, which a view's `copy()` makes")
     elif holds_handle(c, r) then c.note(unit, p.ty.span, s"`${type_name(r)}` cannot be a callback's result: a Sysl handle goes back into Sysl only by itself")
     elif !crosses_to_sysl(c, r) then c.note(unit, p.ty.span, s"`${type_name(r)}` cannot be a callback's result, which goes into Sysl; ${boundary_types(c, r)}")
+
+/** Where a view goes into Sysl, said where one is held in another type. */
+const LentAlone: string = "a `ByteView` is lent to Sysl only by itself, as a binding's own parameter; anywhere else bytes cross as an `Array[byte]`, which a view's `copy()` makes"
+
+// Whether `t` is `avin.c.ByteView`, whose bytes a binding's parameter lends Sysl for the call.
+private is_view(c: *Checker, t: &Type) -> bool = *t match
+    Class(k, _, _) -> c_memory_class(c.classes, k) is Some(MemView)
+    _ -> false
+
+// Whether `t` is one of `avin.c`'s views and blocks, or holds one.
+private holds_memory(c: *Checker, t: &Type) -> bool = *t match
+    Class(k, _, args) ->
+        if c_memory_class(c.classes, k) is Some(_) then return true
+        for a in args
+            if holds_memory(c, a) then return true
+        false
+    Data(_, _, args) ->
+        for a in args
+            if holds_memory(c, a) then return true
+        false
+    Tuple(items) ->
+        for item in items
+            if holds_memory(c, item) then return true
+        false
+    _ -> false
+
+// Why the parameter type `t`, which is or holds a view or a block, does not cross, and what does.
+private memory_parameter(c: *Checker, t: &Type) -> string
+    if *t is Class(k, _, _)
+        if c_memory_class(c.classes, k) is Some(_) then return "Sysl only reads the bytes it is lent, so the parameter is a `ByteView`, which takes any view or block"
+    if *t is Data(d, _, args)
+        if is_option_data(c, d) && args.len() == 1 && holds_memory(c, args[0]) then return "a `ByteView` is lent to Sysl by itself; where there are no bytes, pass an empty one, `ByteView()`"
+    LentAlone
 
 /** What a ranged or predicate type coming out of Sysl or C anywhere but as a whole result is told. */
 const NarrowCrossing: string = "a ranged or predicate type comes back from Sysl or C only as a binding's whole result, which is checked as it crosses back; a value inside another, or one Sysl or C gives a callback, is not narrowed, so bind the root and admit the value"
@@ -16648,6 +16687,8 @@ private check_mirror(c: *Checker, id: usize)
             if has_union(t) then c.note(d.unit, at, union_crossing_message(t))
             elif holds_handle(c, t)
                 c.note(d.unit, at, s"`${type_name(t)}` cannot be a Sysl mirror's field: a Sysl handle is one only by itself")
+            elif holds_memory(c, t)
+                c.note(d.unit, at, s"`${type_name(t)}` cannot be a Sysl mirror's field: ${LentAlone}")
             elif holds_narrow(c, t)
                 c.note(d.unit, at, s"`${type_name(t)}` cannot be a Sysl mirror's field: ${NarrowCrossing}")
             elif !crosses_to_sysl(c, t)

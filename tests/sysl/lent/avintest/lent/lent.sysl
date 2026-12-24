@@ -1,0 +1,94 @@
+module avintest.lent
+
+import sysl.buf.{Buf, buf}
+import sysl.slices.as_ptr
+import sysl.sync.Atomic
+import sysl.time.{millis, sleep}
+
+/** The sum of the bytes. */
+sum(b: []const u8) -> u64
+    var total = 0u64
+    for x in b do total += u64(x)
+    total
+
+/** The address the slice reads from, as a number. */
+address(b: []const u8) -> i64 = i64(usize(as_ptr(b)))
+
+/** How many elements there are, of any type. */
+count[T](b: []const T) -> usize = b.len
+
+/** The first byte, what `f` does, then the first byte again, as the slice reads it then. */
+around(b: []const u8, f: &Fn() -> unit) -> (u8, u8)
+    val before = b[0]
+    f()
+    (before, b[0])
+
+/** Writes the sum of `b` into the first byte of `into`, and answers `text` with how many there were. */
+into_first(text: string, b: []const u8, into: []u8, by: u32) -> string
+    into[0] = u8(sum(b) * u64(by))
+    text + b.len.to_string()
+
+/** All but the first byte, a view of the same bytes. */
+rest(b: []const u8) -> []const u8 = b[1usize..]
+
+/** Whether both slices read the same bytes from the same place. */
+same(a: []const u8, b: []const u8) -> bool = as_ptr(a) == as_ptr(b) && a.len == b.len
+
+// A gate one thread waits at until another opens it.
+private var gate_open: Atomic[i32] = Atomic(0)
+private var gate_waiters: Atomic[i32] = Atomic(0)
+
+/** The sum of the bytes, read only once the gate opens. */
+sum_after_gate(b: []const u8) -> u64
+    gate_waiters.add(1)
+    while gate_open.load() == 0 do sleep(millis(1))
+    gate_waiters.sub(1)
+    sum(b)
+
+/** How many threads wait at the gate. */
+waiting() -> i32 = gate_waiters.load()
+
+/** Opens the gate, and shuts it. */
+open_gate() = gate_open.store(1)
+shut_gate() = gate_open.store(0)
+
+/** A picture holding a copy of its bytes. */
+struct Picture
+    bytes: Buf[u8]
+
+    /** Adds a copy of `b`. */
+    add(*self, b: []const u8) = self.bytes.extend(b)
+
+    /** The sum of the picture's bytes and `b`'s. */
+    with(*self, b: []const u8) -> u64 = sum(self.bytes.view()) + sum(b)
+
+/** A picture of a copy of `b`. */
+picture(b: []const u8) -> &Picture
+    var bytes: Buf[u8] = buf()
+    bytes.extend(b)
+    Picture(bytes)
+
+// What keeps the slice it is given: in module storage, in a closure, in its answer and in the value a
+// method is called on; and what would write into it.
+private var kept: Buf[[]const u8] = buf()
+private var later: Buf[&Fn() -> usize] = buf()
+
+keep(n: i64, b: []const u8) -> i64
+    kept.push(b)
+    n
+
+keep_in_closure(b: []const u8)
+    later.push(() -> b.len)
+
+/** A window on bytes it does not own. */
+struct Window
+    bytes: []const u8
+
+    /** Looks at `b` instead. */
+    look_at(*self, b: []const u8)
+        self.bytes = b
+
+window(b: []const u8) -> &Window = Window(b)
+
+blank(b: []u8)
+    for i in 0..<b.len do b[i] = 0

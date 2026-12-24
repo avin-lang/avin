@@ -223,6 +223,10 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
         if b.blocking then blocks = true
         if b.blocking && !(b.reach is TopLevel) && b.result.form is Bytes then owns_bytes = true
     if blocks then put(&w, "import avin.rt.{enter_safe, leave_safe}\n")
+    var lends = false
+    for b in bindings
+        if lends_views(b) then lends = true
+    if lends then put(&w, "import avin.rt.{view_count, view_give_back, view_lend}\n")
     if calls_back then put(&w, "import avin.rt.{Callback, callback_enter, callback_layouts, callback_leave, callback_pin, callback_pin_threaded}\n")
     var collects = false
     for c in w.ins
@@ -285,7 +289,11 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
         // same value, so a method of the value's own type of the same name is never reached.
         if b.reach is Method(_, Some(_))
             put(&w, s"// The receiver of `${b.name}` as the trait whose member it is.\nprivate as_trait_$i(r: &${sysl_type(&w, b.params[0])}) -> &bound_$i = r\n\n")
-        put(&w, s"// ${b.name}\n@export(\"${b.shim}\")\nshim_$i(ctx: *Context")
+        // A binding given a view is a function of its own, which the exported one calls with the bytes
+        // lent (`lending_lines`).
+        val lending = lends_views(b)
+        if lending then put(&w, s"// ${b.name}\nprivate run_$i(ctx: *Context")
+        else put(&w, s"// ${b.name}\n@export(\"${b.shim}\")\nshim_$i(ctx: *Context")
         var args: Buf[string] = buf()
         var lists: Buf[string] = buf()
         var handles: Buf[PassedHandle] = buf()
@@ -305,7 +313,7 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
                 args.push("()")
                 lists.push("")
                 continue
-            put(&w, s", a$k: ${crossing_c_side(p)}")
+            if p.form is View then put(&w, s", a$k: *const u8, n$k: usize") else put(&w, s", a$k: ${crossing_c_side(p)}")
             if by_value && k == 0
                 value_receiver = into_expr(&w, p, "a0", "ep0", 0)
                 continue
@@ -336,6 +344,8 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
             // parks the thread, which may resume on another worker. Any other array the function may
             // fill is passed as a slice of its own, read back after.
             elif p.form is Bytes then args.push(s"array_elements(a$k)[0..<n$k]")
+            // A view's bytes are lent where they are, the slice made at the call for the same reason.
+            elif p.form is View then args.push(s"a$k[0..<n$k]")
             elif filled(p) then args.push(s"s$k")
             // A string passed to a call that parks the thread is held by an atomic count, since the
             // thread may resume on another worker and let go of it there.
@@ -465,6 +475,7 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
                 put(&w, s"\n// `${b.name}`'s parameter $n, converted into the integer the Sysl parameter is.\nprivate param_${i}_$k[T: Integer](ctx: *Context, x: ${sysl_side(b.params[k].ty)}) -> T = $check(ctx, x)\n")
         for h in handles
             site_helpers(&w, h)
+        if lending then lending_lines(&w, b, i, receiver is Some(_))
         last.push(w.line - 1)
     var k = 0usize
     while k < w.ins.len()
@@ -1036,12 +1047,81 @@ private number_parameters(bounds: Buf[string]) -> string
         out = out + s"S$i: ${bounds[i]}"
     out + "]"
 
-// Whether a binding passes or returns an array of bytes, which no data type's conversion holds.
+// Whether a binding takes a view, whose bytes it lends Sysl for the call.
+private lends_views(b: &MirBinding) -> bool
+    for p in b.params
+        if p.form is View then return true
+    false
+
+// The exported function of the binding `i`, `b`, which takes a view: it lends Sysl the bytes, keeps
+// the view on the thread's stack for the call, and so what lent it, and takes the bytes back after.
+// It calls the binding's own part, `run_<i>`, as a trait's method, since such a method borrows what it
+// is handed and Sysl holds its body to that: a Sysl function that keeps the bytes, in a structure, a
+// closure or its answer, is refused where the shim is built. Every other argument is handed over as a
+// plain number, or Sysl would hold it to the same.
+private lending_lines(w: *ShimWriter, b: &MirBinding, i: usize, method: bool)
+    var names: Buf[string] = buf()
+    var types: Buf[string] = buf()
+    names.push("ctx")
+    types.push("*Context")
+    var views: Buf[usize] = buf()
+    for k in 0..<b.params.len()
+        val p = b.params[k]
+        if *p.ty is Unit then continue
+        if p.form is View then views.push(k)
+        names.push(s"a$k")
+        types.push(if method && k == 0 then "*u8" else crossing_c_side(p))
+    for k in 0..<b.params.len()
+        for j in 0..<passed_layouts(b.params[k])
+            names.push(s"e${k}_$j")
+            types.push("*u8")
+    for k in 0..<b.result.layouts
+        names.push(s"d$k")
+        types.push("*u8")
+    val answers = !(*b.result.ty is Unit)
+    val result = if answers then " -> " + crossing_c_side(b.result) else ""
+    var given: Buf[string] = buf()
+    var taken: Buf[string] = buf()
+    var passed: Buf[string] = buf()
+    var plain: Buf[string] = buf()
+    for j in 0..<names.len()
+        val name = names[j]
+        plain.push(s"$name: ${types[j]}")
+        var viewed = false
+        for k in views
+            if name == s"a$k"
+                viewed = true
+                given.push(s"$name: *const u8")
+                given.push(s"n$k: usize")
+                taken.push(name)
+                taken.push(s"n$k")
+                passed.push(s"v$k")
+                passed.push(s"view_count($name)")
+        if viewed then continue
+        val address = types[j].starts_with("*")
+        given.push(s"$name: " + (if address then "usize" else types[j]))
+        taken.push(if address then s"ptr_cast($name)" else name)
+        passed.push(if address then s"usize($name)" else name)
+    put(w, s"\n// `${b.name}`'s call, which borrows the bytes lent to it.\nprivate trait Lending_$i\n    run(*self, ${comma_list(given)})$result\n")
+    put(w, s"\nprivate struct Lender_$i\n    nothing: u8\n")
+    put(w, s"\nimpl Lending_$i for Lender_$i\n    run(*self, ${comma_list(given)})$result\n        run_$i(${comma_list(taken)})\n")
+    put(w, s"\n@export(\"${b.shim}\")\nshim_$i(${comma_list(plain)})$result\n")
+    for k in views
+        put(w, s"    val v$k = view_lend(ctx, a$k)\n    var root$k = Root(Frame(ctx.top, 1usize), a$k)\n    ctx.top = ptr_cast(&root$k)\n")
+    put(w, s"    var lender = Lender_$i(0u8)\n    val lending: *Lending_$i = &lender\n")
+    put(w, (if answers then "    val made = " else "    ") + s"lending.run(${comma_list(passed)})\n")
+    put(w, s"    ctx.top = root${views[0]}.frame.prev\n")
+    for k in views
+        put(w, s"    view_give_back(a$k)\n")
+    if answers then put(w, "    made\n")
+
+// Whether a binding passes or returns an array of bytes or takes a view, which no data type's
+// conversion holds.
 private uses_bytes(bindings: Buf[MirBinding]) -> bool
     for b in bindings
         if b.result.form is Bytes then return true
         for p in b.params
-            if p.form is Bytes then return true
+            if p.form is Bytes || p.form is View then return true
             if p.form is Callback(params, result, _, _, _)
                 if result.form is Bytes then return true
                 for q in params
@@ -1084,7 +1164,7 @@ private gather(w: *ShimWriter, c: &Crossing, out: bool)
             gather(w, p, true)
         gather(w, result, false)
         return
-    if c.form is Plain || c.form is Bytes then return
+    if c.form is Plain || c.form is Bytes || c.form is View then return
     // A handle goes into Sysl by itself, a parameter, a receiver or a mirror's field, which the shim
     // reads through the handle's own helpers rather than a conversion.
     if c.form is Handle(_) && !out then return
@@ -2115,6 +2195,13 @@ shim_diagnostics(output: string, shim: ShimSource, bindings: Buf[MirBinding], un
                     // binding's parameter has to say.
                     if message.contains("shared between two domains") && (message.contains("avin.rt.Callback") || message.contains("'&Callback'"))
                         message = "Sysl may call the function it is given from another thread, so the parameter that takes it is marked `@threaded`"
+                    // A view's bytes are only lent, and Sysl says of the binding's own part which it keeps.
+                    if kept_parameter(message) is Some(k)
+                        val n = if b.reach is TopLevel then k + 1 else k
+                        message = s"Sysl keeps its parameter $n past the call, and a `ByteView` is lent only until the call returns: pass a copy for Sysl to keep, as a `Vector[byte]`"
+                    // A slice of bytes by itself that Sysl may only read is a view's: an array's may be written.
+                    if lends_views(b) && read_only_refusal(message.trim()) is Some(wanted)
+                        if wanted == "[]byte" then message = "a `ByteView` is lent to Sysl as a `[]const u8`, which it only reads, and this parameter is a `[]byte`, which it may write: bind it with an `Array[byte]`, which Sysl fills"
                     message = count_message(site_message(nested_integer_message(listed_message(callback_parameter_message(message)))), None)
                     var r = report()
                     val what = if b.constant then "constant" else "binding"
@@ -2124,6 +2211,18 @@ shim_diagnostics(output: string, shim: ShimSource, bindings: Buf[MirBinding], un
         message = ""
     if unplaced || rendered == "" then return "avin: Sysl could not build the bindings' shims:\n" + output
     rendered
+
+// The binding's parameter `a<k>`, a view, that Sysl's diagnostic `message` says its call keeps:
+// `'avin.shims.Lender_0.run' keeps what it is passed as 'a1', but a method of …`.
+private kept_parameter(message: string) -> Option[usize]
+    val marker = ".run' keeps what it is passed as 'a"
+    val at = message.index_of(marker)?
+    if !message.contains("Lender_") then return None
+    var n = 0usize
+    for b in message.bytes[at + marker.bytes.len..]
+        if b < u8('0') || b > u8('9') then break
+        n = n * 10 + usize(b - u8('0'))
+    Some(n)
 
 /** The Sysl type named where Sysl's `message` says a variant of the enum `mirror` mirrors is no
  * variant of it, as a value of another type converted into the mirror makes it say:
