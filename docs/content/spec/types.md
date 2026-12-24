@@ -808,12 +808,12 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `equalsIgnoreCase(o)` | Whether the two are equal after each character's simple lower-case mapping. [`avin.unicode`'s](/spec/system-library/#full-case-mapping-and-folding) `equalsFolded` compares by full case folding, by which `Straße` equals `STRASSE` |
 | `take(n)`, `drop(n)` | The first `n` characters, all but the first `n`; `n` is a character count, not a byte offset, and is clamped to the string, so 0 or less takes none. The text before or from a search's answer is `sliceUntil`'s or `sliceFrom`'s |
 | `takeRight(n)`, `dropRight(n)` | The last `n` characters, all but the last `n`; `n` is a character count |
-| `toInt`, `toLong` | The number written in decimal: an optional `-` or `+`, then one or more ASCII digits and nothing else; a trap otherwise, `For input string: "…"`, and for a number that does not fit the type, which the trap says: `"99999999999" is outside int's range, -2147483648 to 2147483647` |
+| `toInt`, `toLong` | The number written in decimal: an optional `-` or `+`, then one or more ASCII digits and nothing else; a trap otherwise, whose reason is the `message` of the `NumberError` the `Result` form answers: `"4x" is not a number`, or, for a number that does not fit the type, `"99999999999" is outside int's range, -2147483648 to 2147483647` |
 | `toReal` | The number written as a decimal fraction, correctly rounded: an optional sign, digits with an optional point, an optional exponent (`3.25`, `-.5`, `1e10`); a trap, as `toInt`'s, for anything else, including white space, `nan`, `inf`, hexadecimal, and a number too large to be finite |
 | `toIntOption`, `toLongOption`, `toRealOption` | `Some` of the number `toInt`, `toLong` or `toReal` reads, and `None` where it would trap |
 | `parseInt(radix)`, `parseLong(radix)` | `Some` of the number written with digits of base `radix`, 2 to 36 (`0`–`9`, then `a`–`z` in either case) after an optional `-` or `+`, and `None` for text that is not such a number or does not fit the type; a `radix` outside 2 to 36 traps, being the caller's mistake and not the text's. `"ff".parseInt(16).get` traps where the text is no number |
-| `toIntResult`, `toLongResult`, `toRealResult` | `Ok` of the number the `Option` form reads, or `Err` of a `NumberError` saying why there is none: `NotANumber(text)` for a text that does not write such a number, `NumberOutOfRange(text)` for one that does and is too large for the type. `"hello".toRealResult` is the first and `"1e9999".toRealResult` the second; a number too small to tell from zero reads as zero |
-| `toBool`, `toBoolOption` | `true` for the text `true`, `false` for `false`, exactly (no other case, no white space); `toBool` traps, as `toInt` does, on any other text and `toBoolOption` answers `None` |
+| `toIntResult`, `toLongResult`, `toRealResult` | `Ok` of the number the `Option` form reads, or `Err` of a `NumberError` saying why there is none: `NotANumber(text)` for a text that does not write such a number, `NumberOutOfRange(text, target)` for one that does and is too large for the type `target` names (`"int"`, `"long"` or `"real"`). Its `message` is the reason the reading that traps gives: `"4x" is not a number`, `"3000000000" is outside int's range, -2147483648 to 2147483647` (`long`'s likewise), `"1e400" is outside real's range`. `"hello".toRealResult` is the first and `"1e9999".toRealResult` the second; a number too small to tell from zero reads as zero |
+| `toBool`, `toBoolOption` | `true` for the text `true`, `false` for `false`, exactly (no other case, no white space); `toBool` traps on any other text, `"True" is not true or false`, and `toBoolOption` answers `None` |
 | `map(f)`, `flatMap(f)` | A string of `f` applied to each character: `f` answers a `char` for `map` and a `string` for `flatMap`, and the results are joined in order |
 | `filter(p)`, `filterNot(p)` | The characters that do, or do not, satisfy `p`, in order |
 | `foreach(f)` | Calls `f` on each character, in order |
@@ -1486,8 +1486,9 @@ value's type, and with it the other comparisons that type has.
 
 `Nothing` is the bottom type: the type of `return`, `break`, `continue` and a call to a function that
 never returns. It is a subtype of every type, and an expression of type `Nothing` never produces a
-value. An empty collection literal or `None` does **not** have a `Nothing` type argument; its type
-comes from context (see [inference](/spec/generics/#inference)).
+value. An empty collection literal or `None` takes its type argument from context; where nothing
+gives one, `[]` is a `Vector[Nothing]` and `None` an `Option[Nothing]`, while `{}`, whose type
+argument is invariant, is an error asking for a type (see [inference](/spec/generics/#inference)).
 
 A function's result is a covariant position, so a function whose result is `Nothing` is a function
 of every result type: a named function, a lambda, a method value or any other value of type
