@@ -364,7 +364,8 @@ workspace = ["app", "libs/*"]
 Each member is an ordinary package with its own manifest. The workspace adds three things:
 
 - **one version selection** over every member's dependencies, so no two members are built against two
-  versions of one package;
+  versions of one package; on each machine it is over the members that build for it, so a member for
+  Linux alone does not keep the others from building on macOS;
 - **one `avin.sum`**, at the workspace's root;
 - **members depending on each other by name**, `geometry { workspace = true }`, with no fetch and no
   line in `avin.sum`.

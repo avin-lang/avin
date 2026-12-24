@@ -20454,6 +20454,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - Proposed: **a member that does not build for the machine is skipped, saying so**, and is no
     failure, as resolving a whole workspace leaves it out. ALTERNATIVE: its refusal counted as a
     failure, which would fail every run over a workspace with one Linux-only member on macOS.
+  - Proposed: **one member's build on a machine selects versions over the members that build for that
+    machine**, as resolving the whole workspace does. Before, a member that did not build for it
+    refused every other member's build. ALTERNATIVE: that member's dependencies still counted in the
+    selection, which would give a machine another version in one member's build than `avin tidy`
+    records for it.
   - Proposed: **`avin fmt` formats the files in no member too**, after the members, each file once
     with the innermost member it is in, and says everything but `--check`'s list of files on standard
     error. ALTERNATIVE: the members' files alone, which would silently leave out scripts at the root
