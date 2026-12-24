@@ -25,9 +25,23 @@ extern void avin_rt_profile_interrupted(void);
 
 static int avin_profile_pipe[2] = {-1, -1};
 
+/* Nanoseconds from some fixed moment, first read before the program starts a thread. An arm64 machine's counter is read directly, which costs a
+ * fraction of a call of the system's clock; `avin_profile_scale` is the nanoseconds of one tick, in
+ * 2^-32 parts. */
+static uint64_t avin_profile_scale = 0;
+
 uint64_t avin_rt_profile_clock(void) {
-#if defined(__APPLE__)
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#if defined(__aarch64__)
+    uint64_t ticks;
+
+    if (avin_profile_scale == 0) {
+        uint64_t rate;
+
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(rate));
+        avin_profile_scale = (uint64_t)(((unsigned __int128)1000000000u << 32) / rate);
+    }
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+    return (uint64_t)(((unsigned __int128)ticks * avin_profile_scale) >> 32);
 #else
     struct timespec t;
 
