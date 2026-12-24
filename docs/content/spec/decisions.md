@@ -20942,6 +20942,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   name a string it did not define, which failed in clang. `type_of` still describes a type as it was
   written. ALTERNATIVES: the spelling in the instance's cache key (every instance over a union made
   once per spelling).
+- Proposed 2026-12-23 (branch `arm-type-advice`): **arms or clauses that each yield what a type
+  parameter is there are said to agree on no type, and the result to declare is named**, `-> T` or a
+  type built of it such as `-> Option[T]`, where every arm yields it and the `match` is what the
+  function yields ([diagnostics](/spec/refined-variants/#diagnostics)). The error is reported once
+  every arm is checked. WHY: "declare `int | bool`" was advised of `IntLit(n) -> n` and
+  `BoolLit(b) -> b`, a type no caller wants. ALTERNATIVES: inferring `T` (an arm yields its own type
+  as written, and a signature that others read is worth writing).
+- Proposed 2026-12-23 (branch `arm-type-advice`): **a value whose type holds a member where a union
+  with a scalar member is expected is answered with one call, first**: ``write `xs.map(x -> x)` ``, of
+  the program's own expression, the union written as its type argument only where a call infers it.
+  The unrelated traits two types share are named only where a common type was looked for, never where
+  a type was expected, and without those that are only bounds (`Ord`, `Monoid`), those private to
+  another module, and `Display`, `Debug`, `Hash` and `Sendable`. With none left, the union to declare
+  or write is advised, as for two types that share nothing. ALTERNATIVES: always writing the type
+  argument (longer, and needed only in a generic call); naming every shared trait (most cannot be
+  written as a type).
 - Settled on the user's delegation 2026-12-23 (branch `lazy-list-cycles`; [LazyList](/spec/collections/#lazylist)): **a lazy list that goes
   round is shown with each element once and then `↻`**, by `Display` and `Debug`: `[1, ↻]`,
   `[0, 1, 2, ↻]`, in constant memory and evaluating nothing. The mark comes once the circle's closing
