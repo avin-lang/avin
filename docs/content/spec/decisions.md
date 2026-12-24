@@ -20583,6 +20583,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   two forms the pages have (the site's address alone would still give links that lead nowhere); the
   site's form for every address (whoever publishes the HTML pages could no longer be linked to); a
   final `/` that means directories (easily left out, with nothing to tell of it).
+- Proposed 2026-12-24 (branch `param-comments`; [doc comments](/spec/declarations/#doc-comments)):
+  **a comment above a constructor parameter that begins its line is its field's**: hover and completion
+  show it wherever they show the parameter, and a page for a class's public `val` and `var` ones and a data type's
+  fields. A variant's field is listed under its variant only where it has a comment, since the
+  variant's header shows them all. `--complete` counts the comment, and still asks for none where the type
+  has a description: a type's comment often says what its fields are. A function's parameters stay
+  off the pages. ALTERNATIVES: a private or plain parameter on the page (no other module can name
+  it); every variant's field an entry (most would repeat the header); `--complete` asking for each
+  field's own (every small record would need three comments for one).
+- Proposed 2026-12-24 (branch `param-comments`): **a parameter list with comments has the layout it has
+  without them**: one parameter per line four columns in, a comma after the last, the closing bracket
+  on its own line, a parameter too wide for its line broken as any is. A comment stays above or after
+  the parameter it was at, one after the last parameter stands with the parameters, and a blank line
+  beside a comment stays, so that a comment never becomes a parameter's by formatting. A comment
+  inside a parameter, in its default say, keeps the statement's line breaks, with the same four columns.
+  ALTERNATIVE: keep the line breaks of every commented list and only indent it by four (a list closed on
+  its last parameter's line, or a parameter too wide, would be laid out otherwise for having a
+  comment).
 - Proposed 2026-12-22 (branch `ch14-tools`): **a trap in a program built for its tests names its file
   by the path from the program's root**, the form the report's headings have: an assertion, a trap
   the compiler places, and a contract's `called at`. A file outside the root (a dependency's, the
