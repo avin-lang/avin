@@ -312,7 +312,7 @@ a decision changes, this page and the chapter change together.
   `long`); `toReal` is correctly rounded, takes decimal only, and refuses white space, `nan`, `inf`,
   hexadecimal and a value too large to be finite. Revised 2026-11-04 by the user to the reference
   library's: `toInt`, `toLong` and `toReal` answer the number and trap on a refusal with
-  `For input string: "…"`, and `toIntOption`, `toLongOption` and `toRealOption` answer `None` for it.
+  `"4x" is not a number` (the wording of `trap-wording`, Proposed below), and `toIntOption`, `toLongOption` and `toRealOption` answer `None` for it.
   Proposed (branch `tour-ch13`): a text that does write a number, one the type does not hold, traps
   with `"99999999999" is outside int's range, -2147483648 to 2147483647` (`long`'s likewise, and
   `"1e400" is outside real's range`). *Why:* the text is a number, so "for input string" sent the
@@ -7157,8 +7157,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 - Settled on the user's delegation 2026-11-11 (built on branch `stdlib-string`): **String
   character-wise and parsing methods.** Choices the spec did not settle, in [`types.md`](/spec/types/#string):
-  - **`toBool` is exact.** Only `"true"` and `"false"`; `toBool` traps with the number-parse
-    message (`For input string: "…"`) on anything else, `toBoolOption` answers `None`. *Why:* a
+  - **`toBool` is exact.** Only `"true"` and `"false"`; `toBool` traps with `"…" is not true or false`
+    (the wording of `trap-wording`, Proposed below) on anything else, `toBoolOption` answers `None`. *Why:* a
     parse that accepts `"True"`, `"1"` or `"yes"` hides data errors, and the exact form is the one
     every program can state. *Alternatives:* case-insensitive; also `"1"`/`"0"`.
   - **A `radix` outside 2 to 36 traps, in the `Option` forms too.** *Why:* a bad radix is the
@@ -8898,7 +8898,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   that trap and `toLongOption`/`toIntOption` that answer `None`.** Made by `BigInt(n)` from any
   integer width (a non-generic `apply(n: long)` beside the generic one, so a literal as large as a
   `long` is accepted), `BigInt(text)`/`BigInt(text, radix)` that trap on bad text as `toLong` does
-  (`For input string: "…"`), and `BigInt.parse(text[, radix])` answering `Option`. A zero divisor
+  (`"…" is not a number`), and `BigInt.parse(text[, radix])` answering `Option`. A zero divisor
   traps with `division by zero`. *Why*: one vocabulary for whole numbers, so code moves between
   `long` and `BigInt` by changing a type; the trapping and `Option` pairs follow `string.toLong` /
   `toLongOption`. *Alternatives*: `toString(radix)` instead of `toRadix` (the integer types already
@@ -20775,6 +20775,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   until its first harmless call. ALTERNATIVES: checking an uncalled one only for what it reaches
   whatever its types are (nothing said of a type of the same package that breaks it); checking every
   one at its bounds, called or not (a type of the program that is never used with it refuses it).
+- Proposed (branch `trap-wording`; [types](/spec/types/#string)): **a read of text that traps gives
+  as its reason the sentence its `Result` form answers.** `"4x".toInt` traps with `"4x" is not a
+  number`, as `BigInt`, `BigDecimal` and `Rational` of a text do (`BigInt(text, radix)` adds `in base
+  7` where the radix is not 10); a number too large says the type and, for an integer, its limits in
+  both forms. `NumberError.NumberOutOfRange(text)` becomes `NumberOutOfRange(text, target)`, `target`
+  being `"int"`, `"long"` or `"real"`, since the message cannot name a type the value does not hold.
+  `"yes".toBool` traps with `"yes" is not true or false`. WHY: one failure, one sentence. ALTERNATIVES:
+  both say `"…" is out of range` and `NumberError` keeps its shape (the trap no longer says which
+  type or how far it reaches). **Review with the user:** the added field changes a public shape.
+- Proposed (branch `trap-wording`; [threads](/spec/threads/#diagnostics)): **the deadlock report and
+  the thread dump are laid out as a trap's report is**: a thread's line wraps at 76 columns under its
+  first character, as does the line of idle actors, and in the deadlock report `at` and `started at`
+  each take a line of their own, two columns further in than the thread. The thread dump names no
+  places, as before. ALTERNATIVES: places at the threads' own indent (a place reads as another
+  thread).
 
 ## Open
 
