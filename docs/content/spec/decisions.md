@@ -21367,6 +21367,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   written with it. `uri` and `encode` give the whole. ALTERNATIVE: every field with the secret starred
   out, longer, and wrong to read as the constructor call it looks like.
 
+- Proposed 2026-12-24 (branch `stale-trap-names`; [the instance cache](/compiler/#incremental-builds)):
+  **a function's cached text is reused only while the trap sites its code names have the names they
+  had.** The emission facts, part of a text entry's key, list them. A binding has no body, so its
+  key held no place, and where a `@sysl` trait's member is shared by the trait and the handles
+  conforming to it, its sites are named by their offset in the file: a line added above the trait
+  moved the names, and the old text named sites the build no longer defined. WHY: the text's own
+  names are compared, so no place lowering stops at, in a binding or in a function it generates, has
+  to be remembered by the key as well. An edit above such a trait emits its members again and nothing
+  else that only moved. ALTERNATIVES: the place of the name in every function's key, which lowers again
+  what has no such site and leaves the generated functions out; naming the shared sites by the trait
+  and the offset in it, which would keep the members' texts too but changes the names and needs an
+  owner chosen among the declarations sharing a member, whose set depends on the program.
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is

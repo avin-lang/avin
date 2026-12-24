@@ -1,0 +1,305 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.fs.{current_dir, entries, make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.path.parent
+import sysl.process.capture
+import sysl.slices.sort
+import sysl.text.{from_utf8_unchecked, str_builder}
+
+// Declarations that move without being edited: lines added or taken away above them, or the whole
+// declaration put in another file. A build after such an edit, with the cache of the build before it,
+// is held to a clean build's text, which holds every trap site's name and every place it reports: a
+// text naming a site the build does not define, and a site at a place the code has left, both differ
+// from it. The code of a binding has no body to read a place from, so most of these are bindings.
+
+/** A file of a program by its module, "" for the program's own, and its text. */
+private file_of(dir: string, name: string, text: string) -> ProgramFile
+    val module_name: Option[string] = if text.starts_with("module ") then Some(text[7..<first_break(text)]) else None
+    ProgramFile(source_of(dir + "/" + name, text), module_name, false, buf(), "")
+
+private first_break(text: string) -> usize
+    for i in 0..<text.bytes.len
+        if text.bytes[i] == u8('\n') then return i
+    text.bytes.len
+
+/** The files `(name, text)` of a program under `dir`. */
+private files_of(dir: string, files: []const (string, string)) -> Buf[ProgramFile]
+    var out: Buf[ProgramFile] = buf()
+    for (name, text) in files
+        out.push(file_of(dir, name, text))
+    out
+
+private clean_text(files: Buf[ProgramFile]) -> string
+    var sysl: Buf[SyslPackage] = buf()
+    sysl.push(SyslPackage("widgets", Local(current_dir().unwrap() + "/tests/sysl/widgets")))
+    val compiled = compile_program(repository_toolchain(), files, false, sysl, buf())
+    assert_eq(compiled.diagnostics, "")
+    compiled.llvm.unwrap()
+
+private warm_build(files: Buf[ProgramFile], cache: string) -> CachedLowering = cached_lowering(repository_toolchain(), files, cache) match
+    Ok(c) -> c
+    Err(d) -> panic(d)
+
+/** How many of the functions of a warm build of `files` had their text made again, the build being
+ * held to a clean build's text. */
+private made_again(files: Buf[ProgramFile], cache: string) -> usize
+    val warm = warm_build(files, cache)
+    assert_eq(first_difference(warm.llvm, clean_text(files)), "")
+    warm.program.functions.len() - warm.texts_reused
+
+/** Builds `before`, then `after` with its cache, then `before` again with the cache of that: the text
+ * is a clean build's each time. Answers how many functions' text the build of `after` made again. */
+private there_and_back(before: []const (string, string), after: []const (string, string)) -> usize
+    val dir = make_temp_dir("avin-moved").unwrap()
+    defer _ = remove_dir_all(dir)
+    val cache = dir + "/cache"
+    _ = made_again(files_of(dir, before), cache)
+    val again = made_again(files_of(dir, after), cache)
+    _ = made_again(files_of(dir, before), cache)
+    again
+
+private const Comment: string = "// a line\n// and another\n"
+
+// A Sysl trait and two handles conforming to it. The trait's members are each handle's too, so three
+// methods share each member's declaration and no one of them can name its trap sites.
+private const Widgets: string = "@sysl(\"avintest.widgets.Widget\")\ntrait Widget\n  label() -> string\n  padded(top: int = 7, bottom: int = 8) -> string\n  @sysl(\"padded\", named)\n  paddedBelow(bottom: int = 9) -> string\n  boxed(n: int = 2) -> string = padded(n, n)\n\n@sysl(\"avintest.widgets.Editor\")\nclass Editor: Widget\n  contents() -> string\n\n@sysl(\"avintest.widgets.Editor\")\nclass Pane: Widget\n  override padded(top: int, bottom: int) -> string\n\n@sysl(\"avintest.widgets.editor\")\neditor(text: string, cursor: int) -> Editor\n\n@sysl(\"avintest.widgets.editor\")\npane(text: string, cursor: int) -> Pane\n\n@sysl(\"avintest.widgets.plain\")\nplain(s: string) -> Widget\n\n@sysl(\"avintest.widgets.labels\")\nlabels(children: Vector[Widget]) -> string\n"
+
+private const WidgetUses: string = "through(w: Widget) -> string = s\"${w.label()} ${w.padded()} ${w.paddedBelow()} ${w.boxed()}\"\n\nmain()\n  val e = editor(\"a\", 0)\n  println(e.contents())\n  println(through(e))\n  println(through(pane(\"b\", 1)))\n  println(plain(\"c\").padded(1))\n  println(labels([e]))\n"
+
+@test("lines added above and removed from above a bound trait and its handles leave each member's stops where the build puts them")
+bound_trait_moved()
+    there_and_back([("main.avin", Widgets + "\n" + WidgetUses)], [("main.avin", Comment + Widgets + "\n" + WidgetUses)])
+
+@test("a line added inside a bound trait leaves the members below it the stops the build defines")
+line_inside_bound_trait()
+    val after = Widgets.replace_all("  padded(top: int = 7", "  // How far.\n  padded(top: int = 7")
+    there_and_back([("main.avin", Widgets + "\n" + WidgetUses)], [("main.avin", after + "\n" + WidgetUses)])
+
+@test("lines added above a bound trait make the text of its members again, and of no function that moved with them")
+bound_trait_moved_makes_only_its_members()
+    val moved = there_and_back([("main.avin", Widgets + "\n" + WidgetUses)], [("main.avin", Comment + Widgets + "\n" + WidgetUses)])
+    // `label`, `padded` and `paddedBelow` of the trait's Sysl-made value, of `Editor` and of `Pane`.
+    assert(moved > 0 && moved <= 9, moved.to_string())
+    // Nothing is made again for lines added below them all.
+    assert_eq(there_and_back([("main.avin", Widgets + "\n" + WidgetUses)], [("main.avin", Widgets + "\n" + WidgetUses + Comment)]), 0)
+
+@test("a bound trait moved below another declaration and into another file of the program")
+bound_trait_moved_to_another_file()
+    val uses = "class Card(val title: string)\n\n" + WidgetUses
+    there_and_back([("main.avin", Widgets + "\n" + uses)], [("main.avin", uses + "\n" + Widgets)])
+    there_and_back([("main.avin", Widgets + "\n" + uses)], [("main.avin", uses), ("widgets.avin", Widgets)])
+    there_and_back([("main.avin", uses), ("widgets.avin", Widgets)], [("main.avin", uses), ("other.avin", Comment + Widgets)])
+
+// Members of one length: with a comment of that length taken away above them, each is where the one
+// before it was, so a text kept from before names a stop the build does define, another member's.
+private const EvenMembers: string = "@sysl(\"avintest.widgets.Widget\")\ntrait Widget\n  @sysl(\"padded\")\n  aa(top: int, bottom: int) -> string\n  @sysl(\"padded\")\n  bb(top: int, bottom: int) -> string\n  @sysl(\"padded\")\n  cc(top: int, bottom: int) -> string\n\n@sysl(\"avintest.widgets.plain\")\nplain(s: string) -> Widget\n\n"
+
+@test("a bound trait's member moved to where another was keeps its own stops, never the other's")
+bound_member_in_anothers_place()
+    val uses = "main()\n  println(plain(\"p\").bb(1, 2))\n  println(plain(\"q\").cc(3, 4))\n"
+    val member = "  @sysl(\"padded\")\n  bb(top: int, bottom: int) -> string\n"
+    val above = "//" + "-".repeat(member.len - 3) + "\n"
+    there_and_back([("main.avin", above + EvenMembers + uses)], [("main.avin", EvenMembers + uses)])
+
+@test("a bound trait of another module moved in its file, the module using it unchanged")
+bound_trait_of_another_module_moved()
+    val names = "import widgets.{Widget, editor, pane, plain, labels}\n\n"
+    there_and_back([("main.avin", names + WidgetUses), ("widgets/widgets.avin", "module widgets\n\n" + Widgets)], [("main.avin", names + WidgetUses), ("widgets/widgets.avin", "module widgets\n\n" + Comment + Widgets)])
+
+// Bound functions, a handle's methods and close, a mirror's fields, a callback, and contracts.
+private const Bound: string = "@sysl(\"sysl.text.repeat\")\nrepeat(s: string, times: int) -> string\n  require times >= 0\n  ensure result.byteLength == s.byteLength * times\n\n@sysl(\"sysl.text.to_upper\")\nupper(s: string) -> string\n\n@sysl(\"sysl.checksum.Crc32\")\nclass Crc32\n  update(bytes: Array[byte])\n  finish() -> long\n\n@sysl(\"sysl.checksum.new_crc32\")\nnewCrc32() -> Crc32\n"
+
+private const BoundUses: string = "main()\n  println(repeat(\"ab\", 3))\n  println(upper(\"x\"))\n  val c = newCrc32()\n  println(c.finish())\n  c.close()\n"
+
+@test("bound functions, a handle's methods and contracts on a binding, moved down and up")
+bound_functions_moved()
+    there_and_back([("main.avin", Bound + "\n" + BoundUses)], [("main.avin", Comment + Bound + "\n" + BoundUses)])
+    there_and_back([("main.avin", Bound + "\n" + BoundUses)], [("main.avin", BoundUses), ("bound.avin", Bound)])
+
+@test("a line added between a binding's annotation and its name moves its stops within its declaration")
+bound_function_name_moved_within_declaration()
+    val after = Bound.replace_all("\")\n", "\")\n// Bound.\n")
+    there_and_back([("main.avin", Bound + "\n" + BoundUses)], [("main.avin", after + "\n" + BoundUses)])
+
+@test("default arguments moved in the file that declares them, or with the callers they are given to")
+default_arguments_moved()
+    val shapes = "module shapes\n\nvar sides = 0\n\nside(n: int) -> int\n  require n > 0\n  n\n\nbox(w: int, h: int = side(3) / side(1), name: string = \"b\") -> string = s\"$name $w $h\"\n"
+    val main = "import shapes.box\n\nclass Crate(val w: int, val h: int = 6 / w)\n\nmain()\n  println(box(2))\n  println(box(2, 4))\n  println(Crate(2).h)\n"
+    val lower = shapes.replace_all("side(n", Comment + "side(n")
+    there_and_back([("main.avin", main), ("shapes/shapes.avin", shapes)], [("main.avin", main), ("shapes/shapes.avin", lower)])
+    there_and_back([("main.avin", main), ("shapes/shapes.avin", shapes)], [("main.avin", main.replace_all("class Crate", Comment + "class Crate")), ("shapes/shapes.avin", shapes)])
+    there_and_back([("main.avin", main), ("shapes/shapes.avin", shapes)], [("main.avin", main.replace_all("class Crate", Comment + "class Crate")), ("shapes/shapes.avin", lower)])
+
+@test("contract clauses inherited from a declaration that moved, in its own file or another's")
+inherited_clauses_moved()
+    val queue = "trait Queue\n  def size -> int\n  push(x: int)\n    require x > 0\n    ensure size == old(size) + 1\n\nabstract class Shape\n  scale(by: real) -> real\n    require by > 0.0, \"by\"\n"
+    val stack = "class Stack(private var items: List[int]): Queue\n  override def size -> int = items.length\n  override push(x: int)\n    items = x :: items\n\nclass Square(side: real): Shape\n  override scale(factor: real) -> real\n    ensure result >= 0.0\n    side * factor\n\nmain()\n  val q: Queue = Stack(List.empty())\n  q.push(1)\n  println(q.size)\n  println(Square(2.0).scale(3.0))\n"
+    there_and_back([("main.avin", queue + "\n" + stack)], [("main.avin", Comment + queue + "\n" + stack)])
+    there_and_back([("main.avin", queue + "\n" + stack)], [("main.avin", queue + "\n" + Comment + stack)])
+    there_and_back([("main.avin", stack), ("queue.avin", queue)], [("main.avin", stack), ("queue.avin", Comment + queue)])
+    there_and_back([("main.avin", queue + "\n" + stack)], [("main.avin", stack), ("queue.avin", queue)])
+
+@test("a derive template and the types it is copied into, moved, each copy's stops where the template is now")
+derived_methods_moved()
+    val template = "trait Tagged\n  static tag() -> string\n  static part(n: int) -> int\n\nderive Tagged for T\n  static tag() -> string = T.shape.name\n  static part(n: int) -> int = 12 / n\n"
+    val types = "data P(x: int) derives Tagged\n\ndata Q(y: int) derives Tagged\n\nmain()\n  println(P.tag())\n  println(Q.part(3) + P.part(4))\n  println(P(1) == P(1))\n"
+    there_and_back([("main.avin", template + "\n" + types)], [("main.avin", Comment + template + "\n" + types)])
+    there_and_back([("main.avin", template + "\n" + types)], [("main.avin", template + "\n" + Comment + types)])
+    there_and_back([("main.avin", template + "\n" + types)], [("main.avin", types), ("tagged.avin", template)])
+
+@test("a function's last value, a constant, moved below its contract is where the broken postcondition says it returned")
+way_out_moved()
+    val head = "low(n: int) -> int\n  ensure result > 0\n"
+    val rest = "  1\n\npick(b: bool) -> int\n  ensure result > 0\n  if b then return 2\n  3\n\nmain()\n  println(low(1) + pick(true))\n"
+    there_and_back([("main.avin", head + rest)], [("main.avin", head + "\n  // a line\n" + rest)])
+    there_and_back([("main.avin", head + rest)], [("main.avin", head + rest.replace_all("  3\n", "\n  // a line\n  3\n"))])
+
+@test("a closed handle whose class moved stops the program, built warm at both levels, at the line the call is on now")
+moved_handle_reports_its_line()
+    val dir = make_temp_dir("avin-moved").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = repository_toolchain()
+    val before = "import shapes.fetch\n\n" + Bound + "\nmain()\n  val c = newCrc32()\n  println(repeat(\"a\", fetch()))\n  c.close()\n  println(c.finish())\n"
+    val shapes = "module shapes\n\nfetch(n: int = 4 / 2) -> int = n\n"
+    for level in ["-O0", "-O2"]
+        val cache = dir + "/cache" + level
+        for (text, line) in [(before, "23"), (Comment + before, "25"), (before, "23")]
+            open_incremental(cache, IncrementalOn)
+            val compiled = compile_program(tc, files_of(dir, [("main.avin", text), ("shapes/shapes.avin", shapes)]), false, buf(), buf())
+            close_incremental()
+            assert_eq(compiled.diagnostics, "")
+            val exe = dir + "/run" + level
+            link(tc, compiled.llvm.unwrap(), compiled.archive, exe, level, compiled.c_link).unwrap()
+            val ran = capture(exe, [], stderr = true, timeout = 60000).unwrap()
+            val said = ran.text + ran.err.unwrap_or("")
+            assert(said.contains(s"`Crc32` is closed\n  at main.avin:$line:"), said)
+
+// --- a dependency's files --------------------------------------------------------------------------
+
+private write_at(file: string, text: string)
+    make_dir_all(parent(file).unwrap()).unwrap()
+    write_text(file, text).unwrap()
+
+private package_text(name: string, version: string, rest: string) -> string = s"package { name = \"$name\", version = \"$version\" }\n$rest"
+
+/** Builds the package at `dir`, with every package it depends on, warm from `cache`, and links it, so
+ * the shims its bindings need are made; answers the functions whose text the cache gave. */
+private package_build(dir: string, cache: string) -> string
+    val fetching = default_fetching()
+    val p = load_program(dir, Fetching(fetching.cache, fetching.base, false)).unwrap()
+    val tc = repository_toolchain()
+    val clean = compile_program(tc, p.files, false, p.sysl, p.c)
+    assert_eq(clean.diagnostics, "")
+    open_incremental(cache, IncrementalOn)
+    val warm = compile_program(tc, p.files, false, p.sysl, p.c)
+    close_incremental()
+    assert_eq(warm.diagnostics, "")
+    assert_eq(first_difference(warm.llvm.unwrap(), clean.llvm.unwrap()), "")
+    link(tc, warm.llvm.unwrap(), warm.archive, dir + "/run", "-O0", warm.c_link).unwrap()
+    capture(dir + "/run", [], timeout = 60000).unwrap().text
+
+@test("a dependency's bound trait moved in its own file, then the dependency taken at another version, each with a warm cache")
+dependency_moved_and_updated()
+    val dir = make_temp_dir("avin-moved").unwrap()
+    defer _ = remove_dir_all(dir)
+    val widgets = "sysl-dependencies { widgets { path = \"" + current_dir().unwrap() + "/tests/sysl/widgets\" } }\n"
+    val declared = "module controls\n\n" + Widgets
+    write_at(dir + "/controls-0.1.0/avin.hocon", package_text("controls", "0.1.0", widgets))
+    write_at(dir + "/controls-0.1.0/controls/controls.avin", declared)
+    // The later version documents a member at more length and gives one a parameter with a default.
+    write_at(dir + "/controls-0.2.0/avin.hocon", package_text("controls", "0.2.0", widgets))
+    write_at(dir + "/controls-0.2.0/controls/controls.avin", declared.replace_all("  label() -> string\n", "  // The text the widget shows,\n  // whatever it is.\n  label() -> string\n").replace_all("boxed(n: int = 2) -> string", "boxed(n: int = 2, m: int = 0) -> string"))
+    write_at(dir + "/app/main.avin", "import controls.{Widget, editor, pane, plain, labels}\n\n" + WidgetUses)
+    val cache = dir + "/cache"
+    write_at(dir + "/app/avin.hocon", package_text("app", "0.1.0", "dependencies { controls { path = \"../controls-0.1.0\" } }\n"))
+    val printed = package_build(dir + "/app", cache)
+    // Its file changes.
+    write_at(dir + "/controls-0.1.0/controls/controls.avin", "module controls\n\n" + Comment + Widgets)
+    assert_eq(package_build(dir + "/app", cache), printed)
+    // Another version of it.
+    write_at(dir + "/app/avin.hocon", package_text("app", "0.1.0", "dependencies { controls { path = \"../controls-0.2.0\" } }\n"))
+    assert_eq(package_build(dir + "/app", cache), printed)
+    write_at(dir + "/app/avin.hocon", package_text("app", "0.1.0", "dependencies { controls { path = \"../controls-0.1.0\" } }\n"))
+    assert_eq(package_build(dir + "/app", cache), printed)
+
+// --- the corpus ------------------------------------------------------------------------------------
+
+/** `files` with a comment above everything in each of the program's own files that can take one, and
+ * one more after each blank line a declaration follows, so each declaration moves further than the
+ * one before it. */
+private lines_above(files: Buf[ProgramFile]) -> Buf[ProgramFile]
+    var out: Buf[ProgramFile] = buf()
+    for f in files
+        if f.dependency || is_literate(f.src.name) then out.push(f)
+        else out.push(ProgramFile(source_of(f.src.name, "// a line\n" + spread(from_utf8_unchecked(f.src.bytes))), f.module_name, f.dependency, f.fences, f.package))
+    out
+
+private spread(text: string) -> string
+    var out = str_builder()
+    var from = 0usize
+    for i in 2..<text.bytes.len
+        val next = text.bytes[i]
+        if text.bytes[i - 1] != u8('\n') || text.bytes[i - 2] != u8('\n') || next == u8('\n') || next == u8(' ') then continue
+        out.push(text[from..<i] + "// a line\n")
+        from = i
+    out.push(text[from..])
+    out.finish()
+
+/** Builds each corpus program `names` holds, then warm with lines above its declarations, and
+ * holds the text to a clean build's. */
+private corpus_moved(tc: Toolchain, dir: string, names: Buf[string])
+    val fetching = default_fetching()
+    for name in names
+        val p = load_program(current_dir().unwrap() + "/tests/programs/run/" + name, Fetching(fetching.cache, fetching.base, false)).unwrap()
+        val files = lines_above(p.files)
+        val clean = compile_program(tc, files, false, p.sysl, p.c)
+        assert_eq(clean.diagnostics, "", name)
+        open_incremental(dir + "/cache-" + name, IncrementalOn)
+        val cold = compile_program(tc, p.files, false, p.sysl, p.c)
+        assert_eq(cold.diagnostics, "", name)
+        val warm = compile_program(tc, files, false, p.sysl, p.c)
+        close_incremental()
+        assert_eq(first_difference(warm.llvm.unwrap(), clean.llvm.unwrap()), "", name)
+
+@test("the corpus's programs that bind a Sysl trait, with lines added above their declarations, build warm to a clean build's text")
+corpus_traits_moved()
+    val dir = make_temp_dir("avin-moved").unwrap()
+    defer _ = remove_dir_all(dir)
+    var names: Buf[string] = buf()
+    for name in entries("tests/programs/run").unwrap()
+        if name.starts_with("sysl_trait_") && !name.contains(".") then names.push(name)
+    assert(names.len() >= 5, names.len().to_string())
+    corpus_moved(repository_toolchain(), dir, names)
+
+@test("C bindings, their fields, callbacks and finalizers, with lines added above their declarations, build warm to a clean build's text")
+corpus_c_bindings_moved()
+    val dir = make_temp_dir("avin-moved").unwrap()
+    defer _ = remove_dir_all(dir)
+    var names: Buf[string] = buf()
+    for name in ["c_view_field_closed_trap", "c_field_mirror_collects", "c_callback_body_trap", "c_callback_finalizers"]
+        names.push(name)
+    corpus_moved(fixture_toolchain(repository_toolchain(), dir), dir, names)
+
+@test("a sample of the corpus, with lines added above its declarations, builds warm to a clean build's text")
+corpus_sample_moved()
+    val dir = make_temp_dir("avin-moved").unwrap()
+    defer _ = remove_dir_all(dir)
+    var names: Buf[string] = buf()
+    for name in entries("tests/run").unwrap()
+        if name.ends_with(".avin") && !name.starts_with(".") then names.push(name)
+    val sorted = names.view_mut()
+    sort(sorted)
+    var i = SampleFrom
+    while i < sorted.len
+        val name = sorted[i]
+        i += SampleStep
+        val files = single_file(source_of(name, read_text("tests/run/" + name).unwrap()))
+        _ = made_again(files, dir + "/" + name)
+        _ = made_again(lines_above(files), dir + "/" + name)
+
+private const SampleFrom: usize = 11
+
+private const SampleStep: usize = 61
