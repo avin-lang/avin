@@ -645,8 +645,11 @@ of them it is written: with `same[T](a: T, b: T)`, both `same(w, Normal)` and `s
 the same way. A `match` is checked for coverage over the matched type's own variants. Where nothing expected decides it, the use is an error that names the types and
 the qualified forms:
 
-```text
+```avin
 val a = Normal
+```
+
+```text
 error: `Normal` is a variant of `Slant` and `Weight`, and nothing here expects one of those types: write `Slant.Normal` or `Weight.Normal`
 ```
 
@@ -706,10 +709,13 @@ variant was meant: the core library's trait `Ord`, or a class, a function or ano
 Where a value or a pattern of a type with a variant of that name stands, the error says what the
 name is there and the ways of writing the variant that work in that file:
 
-```text
+```avin
 import maths.MathClass // has a variant Ord
 
 ordinary(c: MathClass) = c != Ord
+```
+
+```text
 error: `Ord` here is a trait, but `MathClass` has a variant of that name: write `MathClass.Ord`, or import the variant, `import maths.Ord`, which hides the trait in this file
 ```
 
@@ -2310,7 +2316,7 @@ kind of file it is: an `.avin` file is never read this way, whatever its indenta
 file with no prose in it is an `.avin` file indented four spaces. There is no other marker: no name
 on a block, no directive that opens one, and no way to say that a block ends.
 
-````text
+````lavin
 # Halving
 
 This program explains itself. Everything at the margin is prose, and the compiler never

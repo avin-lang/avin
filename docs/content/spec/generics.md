@@ -1477,7 +1477,7 @@ Err(ParseError(b))
 
 ## Scope of the type system
 
-The type system stays small: generics with bounds, constructor parameters bounded by constructor
+The type system has generics with bounds, constructor parameters bounded by constructor
 traits, subtyping with declaration-site variance, traits implemented through `impl`,
 [union types](/spec/unions/) written in annotations,
 [opaque types](/spec/declarations/#opaque-types), new types laid out as an existing one, and

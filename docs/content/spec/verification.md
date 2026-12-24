@@ -475,7 +475,7 @@ fails.
 
 ## `avin prove`
 
-```text
+```sh
 avin prove
 avin prove app/search.avin
 avin prove binarySearch "Account.*"

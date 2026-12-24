@@ -11,8 +11,8 @@ a decision changes, this page and the chapter change together.
 
 **Identity and direction**
 
-- Avin is a natively compiled, garbage-collected application language with a deliberately small
-  type system, a rich standard library and ergonomic syntax.
+- Avin is a natively compiled, garbage-collected application language with a rich type
+  system, a rich standard library and ergonomic syntax.
 - Its type system, runtime and library are designed together: see [design choices](/spec/design/).
 - Syntax stays very close to Sysl. Where Sysl has no form, this specification defines one in the
   same style.

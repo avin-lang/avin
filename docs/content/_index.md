@@ -2,7 +2,7 @@
 title: Avin
 heroTitle: Expressive, typed, compiled natively
 heroHighlight: in clean, indented code
-summary: A natively compiled, garbage-collected language with a small, expressive type system and a light, indentation-based syntax.
+summary: A natively compiled, garbage-collected language with a rich, expressive type system and a light, indentation-based syntax.
 ---
 
 Avin is for writing applications: algebraic data, pattern matching, closures, classes and traits
