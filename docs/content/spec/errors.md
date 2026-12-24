@@ -172,7 +172,8 @@ and the value's type is still to be inferred, as in a generic
 `transaction[T](f: (Tx) -> Result[T, DbError]) -> Result[T, DbError]`, `?` checks against that
 shape and the body decides the value's type, so `db.transaction(tx -> Ok(tx.execute(sql)? + 1))`
 takes `T = int`. `return` in such a lambda checks against the same shape. A `Result` whose error
-type is itself still unknown, and a result of any other shape, are not enough. So
+type is itself still unknown, and a result of any other shape, are not enough: the call's type
+arguments, written, then give them, as in `db.transaction[Booking, Refusal](tx -> …)`. So
 `prices.map(p -> p.toIntResult?)` is an error, since `map` takes a function of any result: to stop
 at the first failure, `prices.traverse(p -> p.toIntResult)` maps with a function yielding the
 `Result` itself and gives one `Result` of all the values. A delayed argument

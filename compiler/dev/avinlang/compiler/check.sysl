@@ -993,6 +993,9 @@ struct Checker
     /** The lambdas passed to the `map` of a value that also has `traverse`, by `span_key`: one using
      * `?` is told of `traverse`. */
     mapping_lambdas: Map[string, bool] = map()
+    /** The lambdas passed to a call that has yet to infer what they yield, by `span_key`: one using `?`
+     * or `return` is told that the call's type arguments, written, decide it. */
+    undecided_lambdas: Map[string, bool] = map()
     /** The type parameters in scope where each lambda in generic code is written, which a generic local
      * function adds its own to. */
     lambda_scopes: Map[usize, GenericScope] = map()
@@ -29292,7 +29295,7 @@ private return_expr(c: *Checker, e: &Expr, value: Option[&Expr]) -> &TExpr
                     if !(*r is Unit || *r is ErrorType)
                         c.note(unit, e.span, s"`return` needs a value, because ${described(c, symbol)} yields ${type_name_quoted(r)}")
         None ->
-            if symbol.lambda then c.note(unit, e.span, "this lambda uses `return`, so its result type must be known where it is written, as in `val f: (int) -> int = body`")
+            if symbol.lambda then c.note(unit, e.span, "this lambda uses `return`, so its result type must be known where it is written, as in `val f: (int) -> int = body`" + type_arguments_hint(c, symbol))
             else c.note(unit, e.span, s"`${symbol.name}` uses `return`, so it needs a declared result type")
             if value is Some(v) then typed = Some(check_expr(c, v, None))
     TExpr(e.span, Nothing, Return(typed))
@@ -29475,9 +29478,14 @@ private lambda_question_hint(c: *Checker, symbol: FunctionSymbol, ty: &Type, is_
     val example = if known then type_name(shape) elif is_option then "(string) -> Option[int]" else "(string) -> Result[int, string]"
     val success = if is_option then "a `Some`" else "an `Ok`"
     val text = s"this lambda uses `?`, so its result type must be known where it is written, as in `val f: $example = …`, whose body yields $success"
-    if c.mapping_lambdas.get(span_key(symbol.unit, symbol.decl.span)) is None then return text
+    if c.mapping_lambdas.get(span_key(symbol.unit, symbol.decl.span)) is None then return text + type_arguments_hint(c, symbol)
     val kind = if is_option then "`Option`" else "`Result`"
     s"$text; to stop at the first ${if is_option then "`None`" else "`Err`"}, use `traverse` in place of `map`: its function yields the $kind itself, with no `?`"
+
+/** The other way to give the lambda `symbol` its result type, where a call it is passed to infers it. */
+private type_arguments_hint(c: *Checker, symbol: FunctionSymbol) -> string
+    if c.undecided_lambdas.get(span_key(symbol.unit, symbol.decl.span)) is None then return ""
+    "; or write the type arguments of the call it is passed to"
 
 /** Whether a program declares the type `t` itself, and so can write an impl of a library trait for it. */
 private programs_own(c: *Checker, t: &Type) -> bool = *t match
@@ -29922,6 +29930,7 @@ private taking_function(c: *Checker, at: Span, name_span: Span, name: string, id
             ty = call_function(c, at, name_span, id, args, explicit, None, choice.typed).ty
     c.muted = c.muted - 1
     val took = if c.muted_notes == before && !(*zonk(c, ty) is ErrorType) then chosen else None
+    c.muted_notes = before
     restore_vars(c, saved)
     while c.late_sendables.len() > sendables
         c.late_sendables.pop()
@@ -30980,6 +30989,9 @@ private muted_check(c: *Checker, e: &Expr, expected: Option[&Type]) -> Option[&T
     val t = check_expr(c, e, expected)
     c.muted = c.muted - 1
     if c.muted_notes == before then return Some(t)
+    // What failed here is only this trial, not the one it may be part of: a call inside a lambda being
+    // tried against an overload tries its own arguments so.
+    c.muted_notes = before
     restore_vars(c, saved)
     while c.late_sendables.len() > sendables
         c.late_sendables.pop()
@@ -35395,7 +35407,9 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
         val known = zonk(c, r)
         if !has_unknowns(known) then result = Some(known)
         elif question_shape(c, known) && exits_lambda(body) then result = Some(known)
-        elif !(*known is Var(_)) then hint = Some(known)
+        else
+            if may_be_left(c, known) then c.undecided_lambdas.put(span_key(unit, e.span), true)
+            if !(*known is Var(_)) then hint = Some(known)
     // A body written with its type, `p -> (Ok(read(p)?): Result[int, E])`, declares the lambda's
     // result as a function type expected of it does, so a `?` or a `return` in it checks against that.
     var ascribed = false
@@ -35488,6 +35502,16 @@ private question_shape(c: *Checker, t: &Type) -> bool = *t match
             for i in 1..<args.len()
                 if has_unknowns(zonk(c, args[i])) then return false
             true
+        else false
+    _ -> false
+
+/** Whether a `?` could leave a lambda yielding `t`, once what is unknown of it is decided: an `Option`,
+ * a `Result`, or a type nothing is known of yet. */
+private may_be_left(c: *Checker, t: &Type) -> bool = *t match
+    Var(_) -> true
+    Data(id, _, _) ->
+        if core_data(c, "Option") is Some(o) && id == o then true
+        elif core_data(c, "Result") is Some(r) && id == r then true
         else false
     _ -> false
 
@@ -39123,7 +39147,9 @@ private extractor_type(c: *Checker, target: &Expr) -> Option[&Type]
         val typed = check_expr(c, target, None)
         found = Some(zonk(c, typed.ty))
     c.muted = c.muted - 1
-    if c.muted_notes != before then return None
+    val failed = c.muted_notes != before
+    c.muted_notes = before
+    if failed then return None
     if found is Some(t)
         if *t is ErrorType then return None
     found
