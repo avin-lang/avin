@@ -20431,6 +20431,37 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed (branch `profiler`): **`--profile` belongs to `avin run` and `avin build`**, the executable
+  built with it reporting each time it runs. `avin test` has none: its tests are a process each.
+  ALTERNATIVE: a report for each test, or one summed over them, once somebody asks for it.
+- Proposed (branch `profiler`): **a profile counts and times calls by code built into the program**, put
+  in before anything is inlined, so the counts are exact and the same at `-O0` and `-O2`, and a program
+  built without it is unchanged. The cost is some tens of nanoseconds a call, which makes a small
+  function called very often look slower than it is; the page says so. ALTERNATIVE: sampling the
+  running program (far cheaper, but with no counts, and different at every run).
+- Proposed (branch `profiler`): **a row is a function the program itself declares**, its packages'
+  included: every instance of a generic function in one row, each overload in its own, a local function
+  as `outer.inner`, a lambda as `lambda in outer`, an actor's handler as `Actor.receive`. The standard
+  library's functions are not shown, and what they cost is their caller's; so is an argument passed by
+  name or a default argument's own code. ALTERNATIVES: a row for each instance (one function told in
+  parts); the library's functions shown too (a beginner's report full of names the program never
+  wrote).
+- Proposed (branch `profiler`): **the report has calls, self time, total time and the memory
+  allocated**, sorted by self time, or by calls with `--no-times`, which leaves the times out and makes
+  the report the same on every run. 20 functions are shown, `--profile=all` showing every one. It goes
+  to standard error once the program has ended, no line wider than 72 columns. There is no form for
+  another program to read. ALTERNATIVES: sorting by total time (`main` is always first); a file named
+  on the command line (`2>` does it).
+- Proposed (branch `profiler`): **time a thread spends waiting is not counted**, for a lock, a channel, a
+  sleep, a join, a socket or standard input, nor time a lightweight thread is ready and not running. A
+  function running on several threads has the sum of their times, which can exceed the time the program
+  took. ALTERNATIVE: the time on the clock, which would put every sleeping function first.
+- Proposed (branch `profiler`): **a tail call of another function the program declares stays one under a
+  profile; any other tail call, of a function value, through a method table or of the library, returns
+  to its caller first**, since only a function that is itself counted can say the caller is over. Such
+  calls nested very deeply can overflow a profiled program's stack where the plain program's does not.
+  ALTERNATIVE: counting the library's functions too, unshown, at a cost to every call.
+  **Review with the user**: it is the one way a profiled program can behave differently.
 
 ## Open
 

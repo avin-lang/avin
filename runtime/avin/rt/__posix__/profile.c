@@ -25,9 +25,9 @@ extern void avin_rt_profile_interrupted(void);
 
 static int avin_profile_pipe[2] = {-1, -1};
 
-/* Nanoseconds from some fixed moment, first read before the program starts a thread. An arm64 machine's counter is read directly, which costs a
- * fraction of a call of the system's clock; `avin_profile_scale` is the nanoseconds of one tick, in
- * 2^-32 parts. */
+/* Nanoseconds from some fixed moment, first read before the program starts a thread. An arm64
+ * machine's counter is read directly, which costs a fraction of a call of the system's clock;
+ * `avin_profile_scale` is the nanoseconds of one tick, in 2^-32 parts. */
 static uint64_t avin_profile_scale = 0;
 
 uint64_t avin_rt_profile_clock(void) {
