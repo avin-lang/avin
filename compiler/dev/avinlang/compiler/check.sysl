@@ -1696,6 +1696,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         declare_impl_methods(&c, i)
     for i in 0..<c.trait_impls.len()
         declare_trait_methods(&c, i)
+    name_added_apart(&c)
     for i in 0..<c.impls.len()
         declare_type_values(&c, i)
     refuse_unkept_type_values(&c)
@@ -3519,6 +3520,10 @@ private declare_trait_method(c: *Checker, i: usize, f: &Function, public: bool, 
         Some(n) -> c.instances[n].own
         None -> false
     c.trait_methods.push(TraitMethod(id, k, impl_params, block.on_trait, target, block.extension, own))
+    // The method of an impl for one instance is its trait's, as any impl's is; one of a trait type's
+    // own impl is reached through that trait type alone.
+    if block.instance is Some(n) && !own
+        if stated_trait_id(Some(c.instances[n].trait_type)) is Some(t) then c.impl_trait.put(id, t)
     if block.instance is Some(n)
         var methods = c.instances[n].methods
         methods.push(id)
@@ -3543,6 +3548,33 @@ private declare_trait_method(c: *Checker, i: usize, f: &Function, public: bool, 
         if clash
             c.note(unit, f.name_span, s"`${f.name}` is already a method of `$owner_name` with the same parameter types, which a call always finds first; an extension adds methods the type does not have")
             return
+
+/** Gives each method an extension or an impl for one instance adds a name of its own in the object
+ * file where its module gives the type another of the name and parameter types: one of a trait's
+ * impl, which a call tells apart from it. */
+private name_added_apart(c: *Checker)
+    for i in 0..<c.trait_methods.len()
+        val tm = c.trait_methods[i]
+        if tm.on_trait || *tm.target is Applied(_, _) then continue
+        val s = c.symbols[tm.function]
+        val of = c.impl_trait.get(tm.function)
+        var others = *tm.target match
+            Class(t, _, _) -> methods_named(c, t, s.decl.name)
+            _ -> receiver_methods(c, tm.target, s.decl.name)
+        if of is Some(_)
+            for j in 0..<i
+                if c.symbols[c.trait_methods[j].function].decl.name == s.decl.name then others.push(c.trait_methods[j].function)
+        var shared = false
+        for o in others
+            val x = c.symbols[o]
+            if o != tm.function && x.module_name == s.module_name && x.name == s.name && x.overload == s.overload then shared = true
+        if !shared then continue
+        val text = overload_params(c, tm.function) + (of match
+            Some(t) -> " as " + qualified(c.classes[t].module_name, c.classes[t].name)
+            None -> " added")
+        c.symbols[tm.function].overload = text
+        for d in s.defaults
+            if d is Some(default) then c.symbols[default].overload = text
 
 /** The name of the type `t` is an instance of, as a diagnostic names it: `Option` for
  * `Option[Option[T]]`. */
@@ -6523,9 +6555,13 @@ private with_trait_methods(c: *Checker, t: &Type, name: string, all_own: Buf[usi
             var one: Buf[usize] = buf()
             one.push(m)
             offered = one
+    // The methods of impls of a trait for one instance are chosen among the others as any impl's are.
+    var of_instance = false
     for m in offered
-        if !hidden_by_nearer_trait(c, t, m, offered) then out.push(m)
-    out
+        if hidden_by_nearer_trait(c, t, m, offered) then continue
+        out.push(m)
+        if c.impl_trait.get(m) is Some(_) then of_instance = true
+    if of_instance then seen_methods(c, t, out) else out
 
 /** The trait whose member method `m` is a type's: the one whose impl declares it, or for a default
  * body the trait declaring it. `None` for a method of the type's own, or one added to it. */
@@ -6638,7 +6674,8 @@ private seen_methods(c: *Checker, t: &Type, ms: Buf[usize]) -> Buf[usize]
                 if !apart_by_trait(c, behind, other, c.symbols[m].decl.name) || !same_params_seen(c, x, o, m) then continue
                 other match
                     Some(j) -> if trait_in_reach(c, j) && !trait_in_reach(c, k) then hidden = true
-                    None -> hidden = true
+                    // An extension is no method of the type's own.
+                    None -> if trait_method_of(c, o) is None then hidden = true
         if !hidden then out.push(m)
     out
 
@@ -6716,7 +6753,10 @@ private without_instance_hidden(c: *Checker, t: &Type, name: string, own: Buf[us
     for o in own
         var hidden = false
         for m in replacing
-            if c.symbols[m].static_member == c.symbols[o].static_member && same_params_seen(c, t, o, m) then hidden = true
+            if c.symbols[m].static_member != c.symbols[o].static_member || !same_params_seen(c, t, o, m) then continue
+            // Another trait's method, or the type's own, is not the impl's to replace.
+            if c.impl_trait.get(m) is Some(_) && apart_by_trait(c, trait_behind(c, m), trait_behind(c, o), name) then continue
+            hidden = true
         if !hidden then out.push(o)
     out
 
