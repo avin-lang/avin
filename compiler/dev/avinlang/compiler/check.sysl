@@ -1719,6 +1719,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         if c.symbols[init].owner_class is Some(owner) && owner == k then check_function(&c, init)
     for id in 0..<c.symbols.len()
         check_function(&c, id)
+    declare_literal_entries(&c)
     for id in 0..<c.classes.len()
         settle_inherited_fields(&c, id)
         check_override_results(&c, id)
@@ -1819,7 +1820,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     var narrow_entries: Buf[Option[usize]] = buf()
     var literals: Buf[(Buf[string], &Type)] = buf()
     for a in c.aliases
-        opaques.push(qualified(a.module_name, a.decl.name))
+        opaques.push(qualified(a.module_name, alias_symbol(a)))
         narrow_entries.push(a.entry)
         literals.push((a.literals, a.body))
     var sites: Buf[RefineSite] = buf()
@@ -16074,7 +16075,7 @@ private expand_alias(c: *Checker, unit: usize, at: Span, path: string, id: usize
         return Opaque(id, c.aliases[id].decl.name, resolved, substitute(body, alias_owner(id), resolved))
     if params.len() == 0 then return body
     hold_alias_body(c, unit, at, body, alias_owner(id), resolved)
-    substitute(body, alias_owner(id), resolved)
+    literals_settled(c, unit, at, substitute(body, alias_owner(id), resolved))
 
 // The expansion of alias `id`, resolved the first time it is asked for, in the alias's own file with
 // its type parameters in scope and no other: an alias is declared at the top level, so it sees no
@@ -16311,11 +16312,15 @@ private narrowed_constant_pattern(c: *Checker, p: &Pattern, t: &Type, id: usize,
     val typed = check_pattern_kind(c, p, root, no_bind)
     if *typed.ty is ErrorType then return typed
     if typed.kind is PBounds(Some(x), _, _) then c.body.locals[x].ty = t
-    if typed.kind is PLiteral(constant) && literal_values(c, t) is Some(values)
-        if literal_key(constant) is Some(key)
-            if !contains_name(values, key)
-                c.note(unit_of(c), p.span, s"this pattern never matches: ${not_a_literal(c, t, key)}")
+    if c.aliases[id].literals.len() > 0
+        val key: Option[string] = typed.kind match
+            PLiteral(constant) -> literal_key(constant)
+            _ -> None
+        if key is Some(k)
+            if !contains_name(c.aliases[id].literals, k)
+                c.note(unit_of(c), p.span, s"this pattern never matches: ${not_a_literal(c, t, k)}")
                 return TPattern(p.span, ErrorType, PWildcard)
+        return typed
     val v = c.aliases[id].interval match
         Some(v) -> v
         None -> return typed
@@ -16455,7 +16460,7 @@ private entry_function(c: *Checker, id: usize, base: &Type) -> usize
     var defaults: Buf[Option[usize]] = buf()
     defaults.push(None)
     val f = c.symbols.len()
-    c.symbols.push(FunctionSymbol(a.unit, a.module_name, a.decl.name + ".entry", decl, params, names, Some(opaque_at(c, id, buf())), None, None, buf(), buf(), buf(), false, false, false, defaults, None, f, buf(), None, false, false, "", None, false))
+    c.symbols.push(FunctionSymbol(a.unit, a.module_name, alias_symbol(a) + ".entry", decl, params, names, Some(opaque_at(c, id, buf())), None, None, buf(), buf(), buf(), false, false, false, defaults, None, f, buf(), None, false, false, "", None, false))
     c.states.push(0)
     c.bodies.push(None)
     c.locals.push(buf())
@@ -16865,6 +16870,15 @@ private literals_within(c: *Checker, a: &Type, b: &Type) -> bool
         if !contains_name(ys, x) then return false
     true
 
+/** Whether a value of `m`, of the literal type `t`'s root, may be one of `t`'s values. */
+private literals_meet(c: *Checker, m: &Type, t: &Type) -> bool
+    val held = literal_values(c, m) match
+        Some(held) -> held
+        None -> return true
+    for v in literal_values(c, t).unwrap_or(buf())
+        if contains_name(held, v) then return true
+    false
+
 /** The constant `x` as a literal type names its values: a string's text, an integer's decimal digits
  * with its sign, a `char`'s code and `true` or `false`; `None` for anything else. */
 private literal_key(x: &TExpr) -> Option[string] = x.kind match
@@ -16962,15 +16976,53 @@ private literal_type_of(c: *Checker, unit: usize, at: Span, root: &Type, keys: B
     val decl = AliasDecl(at, at, name, buf(), TypeExpr(at, InvalidType), true, false, true, None, None)
     c.aliases.push(AliasSymbol(unit, CoreModule, decl, root, 2, None, None, None, keys))
     c.alias_names.put(qualified(CoreModule, name), id)
-    val entry = entry_function(c, id, root)
-    c.aliases[id].entry = Some(entry)
     if c.narrow_declared
         val first = c.builtins.len()
         declare_narrow_conformance(c, id, first)
-        if c.tables_built
-            if c.builtins.len() > first then build_narrow_table(c, first, trait_ids(c, opaque_own_type(c, id)))
-            check_function(c, entry)
+        if c.tables_built && c.builtins.len() > first then build_narrow_table(c, first, trait_ids(c, opaque_own_type(c, id)))
     Opaque(id, shown, no_args, root)
+
+/** The name of alias `a` in the symbols of a compiled program: its own, and for a literal type its
+ * values with every byte but a letter or a digit written `%xx`, since a symbol is quoted. */
+private alias_symbol(a: AliasSymbol) -> string
+    if a.literals.len() == 0 then return a.decl.name
+    val digits = "0123456789abcdef"
+    var out = "literal "
+    for b in a.decl.name.bytes
+        val plain = b >= u8('a') && b <= u8('z') || b >= u8('A') && b <= u8('Z') || b >= u8('0') && b <= u8('9')
+        if plain then out = out + char(b).to_string()
+        else
+            val high = usize(b >> 4)
+            val low = usize(b & 15)
+            out = out + "%" + digits[high..<high + 1] + digits[low..<low + 1]
+    out
+
+/** `t` with the literal types that came together in each union in it, through an alias's type
+ * arguments, made one, as they are where a union is written. */
+private literals_settled(c: *Checker, unit: usize, at: Span, t: &Type) -> &Type
+    if !has_union(t) then return t
+    *t match
+        Union(members) -> union_of(literals_joined(c, unit, at, literals_settled_in(c, unit, at, members)))
+        Tuple(items) -> Tuple(literals_settled_in(c, unit, at, items))
+        Function(params, result, sendable) -> Function(literals_settled_in(c, unit, at, params), literals_settled(c, unit, at, result), sendable)
+        Data(id, name, args) -> Data(id, name, literals_settled_in(c, unit, at, args))
+        Class(id, name, args) -> Class(id, name, literals_settled_in(c, unit, at, args))
+        _ -> t
+
+private literals_settled_in(c: *Checker, unit: usize, at: Span, items: Buf[&Type]) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for item in items
+        out.push(literals_settled(c, unit, at, item))
+    out
+
+/** Declares and checks the entry of each literal type, once every type of the program is resolved: a
+ * type may be resolved while a function's place among the symbols is taken and not yet filled. */
+private declare_literal_entries(c: *Checker)
+    for id in 0..<c.aliases.len()
+        if c.aliases[id].literals.len() == 0 || c.aliases[id].entry is Some(_) then continue
+        val entry = entry_function(c, id, c.aliases[id].body)
+        c.aliases[id].entry = Some(entry)
+        check_function(c, entry)
 
 /** `members` with the literal types of each root among them brought together as one, where the first
  * of them stands. */
@@ -17028,6 +17080,18 @@ private literal_type_member(c: *Checker, e: &Expr, members: Buf[&Type]) -> Optio
         val t = narrow_root(c, zonk(c, m))
         if literal_values(c, zonk(c, m)) is None && (if number then *t is Int(_) || *t is Real || *t is Byte else same_type(t, root)) then return None
     found
+
+/** The literal `x`, compared with a value of `other`, as the literal type among the union `other`'s
+ * members that holds it, where one does; any other value as it is. */
+private literal_beside_union(c: *Checker, x: &TExpr, other: &Type) -> &TExpr
+    if !(*other is Union(_)) || x.kind is Reveal(_) then return x
+    val key = literal_key(x) match
+        Some(key) -> key
+        None -> return x
+    for m in members_of(other)
+        val t = zonk(c, m)
+        if same_type(zonk(c, x.ty), narrow_root(c, t)) && contains_name(literal_values(c, t).unwrap_or(buf()), key) then return TExpr(x.span, t, Reveal(x))
+    x
 
 /** The literal type the plain alias `name` stands for in `unit`, where it does: such an alias answers
  * `Method.from(s)` and converts, `Method(s)`, as a predicate type's name does. */
@@ -26151,6 +26215,9 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
     // value first, so both are compared as values of the union.
     for i in 0..<ops.len()
         if ops[i] is Equal || ops[i] is NotEqual
+            // A literal beside a union with a literal type holding it is a value of that type.
+            typed[i + 1] = literal_beside_union(c, typed[i + 1], zonk(c, typed[i].ty))
+            typed[i] = literal_beside_union(c, typed[i], zonk(c, typed[i + 1].ty))
             val x = zonk(c, typed[i].ty)
             val y = zonk(c, typed[i + 1].ty)
             if !same_type(x, y)
@@ -36248,6 +36315,11 @@ private union_pattern(c: *Checker, p: &Pattern, union: &Type, members: Buf[&Type
         for m in members
             if *target is AnyType || fits(c, m, target) || boxes_to(c, m, target)
                 parts.push(TPattern(p.span, m, PType(target, local, false)))
+            elif literal_values(c, target) is Some(_) && fits(c, m, narrow_root(c, target))
+                // A literal type taking some of a member's values is that member's literals.
+                if literals_meet(c, m, target)
+                    parts.push(admits_pattern(c, p, m, target, narrow_id(c, target).unwrap(), local))
+                whole = false
             elif may_match(c, m, target)
                 c.type_tests.push(TypeView(m, target))
                 parts.push(TPattern(p.span, m, PType(target, local, true)))
@@ -36272,7 +36344,8 @@ private union_pattern(c: *Checker, p: &Pattern, union: &Type, members: Buf[&Type
     val part = check_pattern(c, p, candidates[0], no_bind)
     if *part.ty is ErrorType then return failed
     var parts: Buf[&TPattern] = buf()
-    parts.push(part)
+    // A constant is matched as the member's root, laid out alike, and stands for the member itself.
+    parts.push(if narrow_id(c, zonk(c, candidates[0])) is Some(_) then TPattern(part.span, candidates[0], part.kind) else part)
     TPattern(p.span, union, PUnion(parts))
 
 // The members a pattern other than a type pattern can match, by its form: a literal or a bound the
@@ -36281,7 +36354,8 @@ private union_pattern(c: *Checker, p: &Pattern, union: &Type, members: Buf[&Type
 private pattern_members(c: *Checker, p: &Pattern, members: Buf[&Type]) -> Buf[&Type]
     var out: Buf[&Type] = buf()
     for m in members
-        val z = zonk(c, m)
+        // A member of a ranged, predicate or literal type takes the patterns its root takes.
+        val z = narrow_root(c, zonk(c, m))
         val fits = p.kind match
             Literal(value) -> constant_member(value, z)
             Range(lower, _, _) -> constant_member(lower, z)
