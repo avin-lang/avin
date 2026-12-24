@@ -20790,6 +20790,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   each take a line of their own, two columns further in than the thread. The thread dump names no
   places, as before. ALTERNATIVES: places at the threads' own indent (a place reads as another
   thread).
+- Proposed (branch `report-control-chars`; [errors](/spec/errors/#a-traps-report)): **a report on
+  standard error writes no character raw that moves a terminal, splits a line or reorders text**: a
+  trap's reason, the name of an actor in it, in its restart line and in the deadlock report, the
+  error `main` answers, and the `report` of a command-line mistake. The characters are those
+  `avin.log` escapes, but for the line break and the tab, which stay, since a reason may have several
+  lines; each is written as a string literal writes it. A backslash stays as it is, so a reason that
+  already shows a quoted value is not escaped twice, at the cost that a text holding the six
+  characters `\u{1b}` reads the same as one holding U+001B. The reason a program reads is unchanged,
+  and `avin test` looks for the text of `should_trap` as the report writes it. WHY: these texts often
+  hold a request's or a user's own, which could otherwise clear the reader's screen or hide part of
+  the report. One function of the runtime does it for all of them. ALTERNATIVES: escaping when a
+  reason is made (a program would read the escaped text); keeping U+001B so that an error may hold
+  color (nothing tells the program's own from a request's); escaping only where standard error is a
+  terminal (a log file is read in one later).
 
 ## Open
 
