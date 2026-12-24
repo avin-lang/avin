@@ -62,24 +62,24 @@ devirtualize(functions: Buf[MirFunction], descriptors: Buf[Descriptor], sites: B
     var summaries: Buf[DevirtSummary] = buf()
     var owned: Buf[Buf[DispatchSite]] = buf()
     var s = 0usize
+    var nothing: Buf[usize] = buf()
+    for _ in 0..<n do nothing.push(Unknown)
     for i in 0..<n
         var own: Buf[DispatchSite] = buf()
         while s < sites.len() && sites[s].function == i
             own.push(sites[s])
             s += 1
-        summaries.push(devirt_summary(functions[i], table_calls(functions[i], own), descriptors))
+        summaries.push(devirt_summary(functions[i], table_calls(functions[i], own), descriptors, nothing))
         owned.push(own)
-    // What each function returns, from what the functions it calls return, until nothing changes.
-    var returns: Buf[usize] = buf()
-    for _ in 0..<n do returns.push(Undetermined)
-    var changed = true
-    while changed
-        changed = false
-        for i in 0..<n
-            val r = atoms_state(summaries[i].returns, returns)
-            if r != returns[i]
-                returns[i] = r
-                changed = true
+    var returns = returned_states(summaries)
+    // A receiver that a function's result is may be of one descriptor, known only now, and what the
+    // method it runs returns with it: the summaries of the functions with such a call are found again.
+    var again = false
+    for i in 0..<n
+        if receives_result(summaries[i], returns)
+            summaries[i] = devirt_summary(functions[i], table_calls(functions[i], owned[i]), descriptors, returns)
+            again = true
+    if again then returns = returned_states(summaries)
     val callees = callees_of(functions)
     var out: Buf[MirFunction] = buf()
     for i in 0..<n
@@ -93,16 +93,39 @@ devirtualize(functions: Buf[MirFunction], descriptors: Buf[Descriptor], sites: B
         facts.push(decided)
     out
 
+/** What each function returns, from what the functions it calls return, until nothing changes. */
+private returned_states(summaries: Buf[DevirtSummary]) -> Buf[usize]
+    var returns: Buf[usize] = buf()
+    for _ in 0..<summaries.len() do returns.push(Undetermined)
+    var changed = true
+    while changed
+        changed = false
+        for i in 0..<summaries.len()
+            val r = atoms_state(summaries[i].returns, returns)
+            if r != returns[i]
+                returns[i] = r
+                changed = true
+    returns
+
+/** Whether the object of some call through a table in `s` is of one descriptor only as `returns` shows
+ * it, being what a function returns. */
+private receives_result(s: DevirtSummary, returns: Buf[usize]) -> bool
+    for atoms in s.receivers
+        if atoms_state(atoms, returns) >= Known
+            for a in atoms
+                if a % 2 == 1 then return true
+    false
+
 // What is known of a value's object, as the function alone shows it: the meet of a set of atoms, each
 // an object of one descriptor, what one function returns, or unknown. An empty set is not yet
 // determined. A parameter is unknown; an allocation is its descriptor's object; a call's result is
 // what its callee returns, and so is the result of a call through a table when one method is all it can
-// run (every receiver it admits holds that method, or the receiver is an object of one descriptor made
-// in the function); a slot is followed only while its address is used for nothing but loading
+// run (every receiver it admits holds that method, or the receiver is of one descriptor); a slot is followed only while its address is used for nothing but loading
 // and storing it (an address passed on lets another function store to it), and a value loaded from it
 // is whatever was stored there; anything else is unknown. Given what every function returns, the
-// meet of a value's set is what is known of it; so a function's summary is found once, and the whole
-// program's fixed point is found over the summaries.
+// meet of a value's set is what is known of it; so the whole program's fixed point is found over the
+// summaries, and a function's summary is found once, or twice where a receiver of its calls through
+// tables is what a function returns.
 
 /** The atom of what is unknown. */
 private const UnknownAtom: usize = 1
@@ -187,23 +210,26 @@ private table_calls(f: MirFunction, sites: Buf[DispatchSite]) -> TableCalls
     for site in sites do calls.single[site.code] = site.single
     calls
 
-/** What a call of the code value `code` returns, given the atoms found so far: what the one method it
- * can run returns, nothing yet while its receiver is undetermined, or unknown. */
-private table_result(calls: TableCalls, code: usize, atoms: Buf[Buf[usize]], descriptors: Buf[Descriptor]) -> Buf[usize]
+/** What a call of the code value `code` returns, given the atoms found so far and what is `known` of each
+ * function's result: what the one method it can run returns, nothing yet while its receiver is
+ * undetermined, or unknown. */
+private table_result(calls: TableCalls, code: usize, atoms: Buf[Buf[usize]], descriptors: Buf[Descriptor], known: Buf[usize]) -> Buf[usize]
     if code >= calls.single.len() then return atom_set(UnknownAtom)
     if calls.single[code] is Some(g) then return atom_set(returned_atom(g))
     if calls.entry[code] is Some(entry)
         val object = operand_atoms(atoms, entry.object)
         if object.len() == 0 then return object
-        if object.len() == 1 && object[0] % 2 == 0
-            val methods = descriptors[(object[0] - 2) / 2].methods
+        val state = atoms_state(object, known)
+        if state >= Known
+            val methods = descriptors[state - Known].methods
             if entry.position < methods.len()
                 if methods[entry.position] is Some(g) then return atom_set(returned_atom(g))
     atom_set(UnknownAtom)
 
-/** `f`'s summary: what it returns and the objects of its calls through tables, as atoms. */
-private devirt_summary(f: MirFunction, calls: TableCalls, descriptors: Buf[Descriptor]) -> DevirtSummary
-    val atoms = value_atoms(f, false, calls, descriptors)
+/** `f`'s summary: what it returns and the objects of its calls through tables, as atoms, given what is
+ * `known` of each function's result. */
+private devirt_summary(f: MirFunction, calls: TableCalls, descriptors: Buf[Descriptor], known: Buf[usize]) -> DevirtSummary
+    val atoms = value_atoms(f, false, calls, descriptors, known)
     var returned: Buf[usize] = buf()
     var receivers: Buf[Buf[usize]] = buf()
     for block in f.blocks
@@ -214,7 +240,7 @@ private devirt_summary(f: MirFunction, calls: TableCalls, descriptors: Buf[Descr
 
 /** Each value's atoms in `f`, found until nothing changes. With `skip_null`, a null stored to a slot
  * adds nothing: whatever is then done with an object read from the slot, it is one of the others. */
-private value_atoms(f: MirFunction, skip_null: bool, calls: TableCalls, descriptors: Buf[Descriptor]) -> Buf[Buf[usize]]
+private value_atoms(f: MirFunction, skip_null: bool, calls: TableCalls, descriptors: Buf[Descriptor], known: Buf[usize]) ->Buf[Buf[usize]]
     var atoms: Buf[Buf[usize]] = buf()
     for _ in 0..<f.value_types.len() do atoms.push(buf())
     for i in 0..<f.signature.params.len()
@@ -250,7 +276,7 @@ private value_atoms(f: MirFunction, skip_null: bool, calls: TableCalls, descript
                     Alloc(_, d) -> atom_set(descriptor_atom(d))
                     StackObject(_, d) -> atom_set(descriptor_atom(d))
                     Call(_, Direct(g), _) -> atom_set(returned_atom(g))
-                    Call(_, Indirect(Value(c), _), _) -> table_result(calls, c, atoms, descriptors)
+                    Call(_, Indirect(Value(c), _), _) -> table_result(calls, c, atoms, descriptors, known)
                     Load(_, SlotAddress(x)) -> slots[x]
                     _ -> atom_set(UnknownAtom)
                 var set = atoms[dest]
@@ -275,7 +301,7 @@ direct_closure_calls(f: MirFunction, descriptors: Buf[Descriptor], functions: Bu
                 StackObject(_, _) -> makes_object = true
                 _ -> ()
     if !calls_value || !makes_object then return f
-    val atoms = value_atoms(f, true, no_table_calls(), descriptors)
+    val atoms = value_atoms(f, true, no_table_calls(), descriptors, buf())
     var blocks: Buf[MirBlock] = buf()
     for block in f.blocks
         var insts: Buf[Inst] = buf()

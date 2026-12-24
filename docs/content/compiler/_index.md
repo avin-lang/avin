@@ -778,8 +778,8 @@ open classes, impl-added methods and trait defaults keep their meaning:
   back from a local slot whose every store is an object of that one descriptor (a slot whose address
   is passed on is never followed), or returned by a function whose every `return` yields an object of
   one descriptor. A call through a table counts as a call of one function here when it can run only
-  one: its receivers all hold the same method (the next rule), or its receiver is an object of one
-  descriptor made in the function. Function results are solved together, from "undetermined" down through "one
+  one: its receivers all hold the same method (the next rule), or its receiver is of one known
+  descriptor. Function results are solved together, from "undetermined" down through "one
   descriptor" to "unknown", until nothing changes. So `val s: Shape = Rect(2, 3); s.area()` is direct,
   and so are `hasNext` and `next` on the iterator a sequence's `iterator()` makes: `for` keeps its
   settled meaning, a traversal through `iterator()`, and its calls become direct and inlinable.
