@@ -4,19 +4,34 @@ module avin
 // never matters: `a.combine(b).combine(c)` is `a.combine(b.combine(c))`. The order may matter:
 // `"ab".combine("cd")` is `"abcd"`, not `"cdab"`.
 trait Semigroup
+  // The value and `other` made into one, the value first.
   combine(other: Self) -> Self
 
 // A monoid is a semigroup with an identity, `T.empty()`, which `combine` leaves every value
 // unchanged by on either side: `T.empty().combine(a)` and `a.combine(T.empty())` are both `a`. With
 // it, any number of values combine into one, none of them included: `xs.combineAll` is `T.empty()`
 // on an empty collection.
+//
+// Strings, sequences and sets are monoids by joining, maps by combining the values of a key both
+// hold, and numbers by way of [`Sum`] and [`Product`]:
+//
+// ```
+// println(["a", "b"].combineAll)                                 // prints ab
+// println([Sum(2), Sum(3)].combineAll)                           // prints Sum(5)
+// println(["to", "be"].foldMap(w -> Sum(w.charCount)).value)     // prints 4
+//
+// val counts = {"a": Sum(1)} combine {"a": Sum(2), "b": Sum(3)}
+// println(counts("a").value, counts("b").value)                  // prints 3, 3
+// ```
 trait Monoid: Semigroup
+  // The identity: the value that combining with changes nothing.
   static empty() -> Self
 
 // A group is a monoid whose every value has an inverse, which combines with it into the identity on
 // either side: `a.combine(a.inverse())` and `a.inverse().combine(a)` are both `T.empty()`. The
 // numbers under addition are one, as `Sum`: `Sum(5).inverse()` is `Sum(-5)`.
 trait Group: Monoid
+  // The value that undoes this one: the two combine into `T.empty()`, whichever comes first.
   inverse() -> Self
 
 // Strings concatenate, the empty string their identity.
@@ -154,9 +169,9 @@ impl[A: Semigroup, B: Semigroup, C: Semigroup, D: Semigroup] Semigroup for (A, B
 impl[A: Monoid, B: Monoid, C: Monoid, D: Monoid] Monoid for (A, B, C, D)
   static empty() -> (A, B, C, D) = (A.empty(), B.empty(), C.empty(), D.empty())
 
-// Numbers combine lawfully in two ways, adding with identity zero and multiplying with identity one,
-// so a number is no monoid by itself: the wrapper says which. `Sum(2).combine(Sum(3))` is `Sum(5)`,
-// `Product(2).combine(Product(3))` is `Product(6)`. Overflow traps as `+` and `*` do.
+// A number, its `value`, that combines by adding: `Sum(2) combine Sum(3)` is `Sum(5)`, and the
+// identity is `Sum` of zero. Numbers combine lawfully in two ways, adding and multiplying, so a number
+// is no monoid by itself: this wrapper and [`Product`] say which. Overflow traps as `+` does.
 data Sum[A: Add](value: A)
 
 impl[A: Add] Semigroup for Sum[A]
@@ -169,6 +184,8 @@ impl[A: Add] Monoid for Sum[A]
 impl[A: Add & Neg] Group for Sum[A]
   inverse() -> Sum[A] = Sum(-value)
 
+// A number, its `value`, that combines by multiplying: `Product(2) combine Product(3)` is
+// `Product(6)`, and the identity is `Product` of one. Overflow traps as `*` does.
 data Product[A: Mul](value: A)
 
 impl[A: Mul] Semigroup for Product[A]
@@ -177,22 +194,25 @@ impl[A: Mul] Semigroup for Product[A]
 impl[A: Mul] Monoid for Product[A]
   static empty() -> Product[A] = Product(A.one)
 
-// The lesser and the greater of two ordered values, the left of equal ones. They are semigroups and
-// not monoids, for a type need have no least or greatest value: a collection of them combines with
-// `combineAllOption`, which is `None` where there are none.
+// An ordered value, its `value`, that combines into the lesser of two, the left of equal ones:
+// `Min(3) combine Min(7)` is `Min(3)`. It is a semigroup and not a monoid, for a type need have no
+// greatest value to be the identity: a collection of them combines with `combineAllOption`, which is
+// `None` where there are none.
 data Min[A: Ord](value: A)
 
 impl[A: Ord] Semigroup for Min[A]
   combine(other: Min[A]) -> Min[A] = if other.value < value then other else self
 
+// An ordered value, its `value`, that combines into the greater of two, the left of equal ones:
+// `Max(3) combine Max(7)` is `Max(7)`. It is a semigroup and not a monoid, as [`Min`] is.
 data Max[A: Ord](value: A)
 
 impl[A: Ord] Semigroup for Max[A]
   combine(other: Max[A]) -> Max[A] = if other.value > value then other else self
 
-// A collection of semigroup values combines into one, left to right, or `None` when it is empty.
-// Traversing an iterator consumes it.
 impl[T: Semigroup] Iterable[T]
+  // `Some` of the elements combined into one, left to right, or `None` when there are none:
+  // `[Max(3), Max(7)].combineAllOption` is `Some(Max(7))`. Called on an iterator, it consumes it.
   combineAllOption -> Option[T]
     val it = iterator()
     if not it.hasNext() then return None
@@ -200,10 +220,10 @@ impl[T: Semigroup] Iterable[T]
     while it.hasNext() do total = total.combine(it.next())
     Some(total)
 
-// A collection of monoid values combines into one, left to right, an empty one into `T.empty()`.
-// Traversing an iterator consumes it.
 impl[T: Monoid] Iterable[T]
-  combineAll -> T
+  // The elements combined into one, left to right, or `T.empty()` when there are none:
+  // `["a", "b"].combineAll` is `"ab"`. Called on an iterator, it consumes it.
+  combineAll-> T
     var total = T.empty()
     val it = iterator()
     while it.hasNext() do total = total.combine(it.next())
@@ -211,7 +231,8 @@ impl[T: Monoid] Iterable[T]
 
 impl[T] Iterable[T]
   // Each element mapped by `f` into a monoid and the results combined, left to right, an empty
-  // collection into `M.empty()`: `words.foldMap(w -> Sum(w.size))` totals their sizes.
+  // collection into `M.empty()`: `words.foldMap(w -> Sum(w.charCount))` totals their
+  // lengths.
   foldMap[M: Monoid](f: (T) -> M) -> M
     var total = M.empty()
     val it = iterator()
