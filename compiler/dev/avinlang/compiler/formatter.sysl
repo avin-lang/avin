@@ -12,8 +12,9 @@ import sysl.text.{StrBuilder, chars_of, from_utf8_unchecked, str_builder}
 // two tokens on a line, each line's indentation, the blank lines, and where a line too long for
 // the width (`FormatWidth` columns unless the package's `fmt { width = … }` or `avin fmt --width`
 // says otherwise) is broken. The tokens themselves come out in the order and spelling they went
-// in, but for the comma after a list's last item: the formatter puts one in a list it lays out one
-// item per line, and leaves out one whose closing bracket stands on the same line.
+// in, but for the comma after a list's last item, which the formatter puts in a list it lays out one
+// item per line and leaves out where the closing bracket stands on the same line, and the `elif` it
+// writes for an `else if` in a chain it puts in block form.
 //
 // **Indentation follows the lexer's own layout.** The formatter runs the same `Layout` the lexer
 // does over the file's columns, so it knows which lines open a block, which continue one and which
@@ -33,19 +34,23 @@ import sysl.text.{StrBuilder, chars_of, from_utf8_unchecked, str_builder}
 // but its lines are filled, as many items to a line as fit, however the source spread them; a call's
 // arguments or a tuple's items that are all short literals (names excluded) are filled the same way
 // where they are too long for the line, and otherwise keep the lines the source gave them. A binding's value too long
-// for a line and holding no list is broken before its loosest operators, as continuation lines. A
+// for a line and holding no list is broken before its loosest operators, as continuation lines. A chain
+// of calls too wide for its line breaks at its dots, one call per line, before any call's arguments
+// are opened, unless opening its last call's is enough (see `fmt_chain`). A
 // line holding a comment inside its brackets, or a block opened inside them, keeps its line breaks
 // and is only re-indented. Brackets holding one short item are never broken: the item would sit
-// alone on its line. Nor does a call's only argument, however long, stand between its brackets on a
-// line of its own: the break is inside it (see `fmt_render_argument`).
+// alone on its line. The break in a call's only argument is inside it (see `fmt_render_argument`); it
+// stands between its brackets on a line of its own only where no such break makes the lines fit, or
+// where a chain after a lambda's call would hang off the lambda's body (see `fmt_render_alone`).
 //
 // **A one-line form too wide for its line goes in block form first.** A statement `if t then x`, with
 // its `elif … then …` and `else …` branches, `while t do x`, `for x in xs do y`, either with an
 // `else`, and an `elif … then …` or `else …` line after a block, is written with each body on the
 // lines under its header, a block level in, and without the `then` or `do`; only a header or a body
-// still too wide is broken further. An `if` used as a value (`val x = if a then b else c`) keeps its
-// one line. In the same way, a definition's, a binding's or a `match` arm's body goes on the lines
-// under its `=` or `->` before any list on the line is broken (`fmt_render_body_below`).
+// still too wide is broken further. An `if` that is all an `else` holds goes on with the chain at its
+// depth, written `elif` (`fmt_flat_chain`). In the same way, a definition's, a binding's or a `match`
+// arm's body goes on the lines under its `=` or `->` before any list on the line is broken, in block
+// form where it is an `if` still too wide there (`fmt_render_body_below`).
 //
 // **The result is checked before it is given back.** The new text is parsed, and its syntax tree,
 // without positions, and its tokens must be the old one's; where re-breaking lines would change
@@ -143,6 +148,12 @@ private struct Fmt
     width: usize
     /** Whether a line may end at the `->` of a sole lambda argument, its body a block on the next. */
     opens: bool
+    /** Whether a line may end at a lambda's `->` though a chain follows the lambda's call. */
+    hangs: bool
+    /** Whether a line that no break inside it makes fit may have a sole argument on a line of its own. */
+    alone: bool
+    /** Whether a list the source broke one item per line is the one to break in a line too wide. */
+    written: bool
 
 /** A source file formatted, or why it is not: its diagnostics where it does not parse. */
 format_source(doc: Source) -> Result[string, string] = fmt_checked(doc, true, FormatWidth)
@@ -315,7 +326,9 @@ private fmt_shape(file: SourceFile, program: Source) -> string
     for i in 0..<texts.len()
         if dropped[i] then continue
         out.push("\n")
-        out.push(texts[i])
+        // An `else if` put in block form with the `if` it follows is written `elif`; the tree shows an
+        // `if` in the `else` either way.
+        out.push(if texts[i] == "elif" then "else\nif" else texts[i])
     out.finish()
 
 // The tree `shown` by `show_file` with every block of one item shown as that item alone: a one-line
@@ -521,7 +534,7 @@ private fmt_scan(doc: Source, program: Source, margin: usize, width: usize) -> R
         elif is_closer(toks[k].text)
             if open.pop() is Some(o) then partner[o] = k
     fmt_measure(&lines, toks, n, lexed.argument_blocks, lexed.closing_commas, lexed.continued_lines)?
-    var f = Fmt(toks, lines, partner, buf(), buf(), margin, width, true)
+    var f = Fmt(toks, lines, partner, buf(), buf(), margin, width, true, false, true, true)
     for k in 0..<f.toks.len()
         f.space.push(k > 0 && fmt_space(f, k))
         f.idle_comma.push(false)
@@ -1049,14 +1062,183 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
     // breaking at the operators is what a first run did with them on one line, so a second run
     // gives the same.
     if fmt_break_operators(f, a, b, indent, nested, value_from, out) then return
+    if fmt_break_chain(f, a, b, indent, nested, value_from, out, lead) then return
     if fmt_pick(f, a, b, a, indent + lead) is Some(o)
         if !fmt_holds_one(f, o)
             fmt_render_list(f, a, o, b, indent, nested, true, out)
             return
-        if fmt_render_argument(f, a, o, b, indent, false, out, lead) then return
+        var laid: Buf[string] = buf()
+        // Which break makes the lines fit is chosen from the tokens alone: a list broken in the layout
+        // chosen would otherwise count for another one when that is read back.
+        var g = f
+        g.written = false
+        var broken = fmt_render_argument(g, a, o, b, indent, false, &laid, lead)
+        val settled = broken && (!f.alone || fmt_lines_fit(f, laid, lead))
+        val brackets = fmt_sole_brackets(f, a, b)
+        if !settled && fmt_render_alone(f, a, b, brackets, indent, nested, true, out, lead) then return
+        if !settled
+            // An argument that is a chain to break at its dots stands alone with its first call.
+            var chains: Buf[usize] = buf()
+            for k in brackets.view()
+                val held = fmt_argument_of(f, k)
+                if held.arrow == 0 && fmt_chain_cuts(f, held.value, held.end, a, indent + lead).len() > 0 then chains.push(k)
+            if fmt_render_alone(f, a, b, chains, indent, nested, false, out, lead) then return
+            if fmt_render_alone(f, a, b, brackets, indent, nested, false, out, lead) then return
+        if !broken
+            // The body of a lambda whose call a chain goes on from is moved down only here, where every
+            // other layout leaves a line too wide.
+            g.hangs = true
+            broken = fmt_render_argument(g, a, o, b, indent, false, &laid, lead)
+        if broken
+            for line in laid.view()
+                out.push(line)
+            return
+    elif f.alone && fmt_render_alone(f, a, b, fmt_sole_brackets(f, a, b), indent, nested, true, out, lead) then return
     // Nothing may be broken: the line stays long.
     out.push(fmt_spaces(indent) + text)
 end fmt_render
+
+// Whether every one of `lines` is within the width, the first with `lead` columns before it. The comma
+// after a list's item is not counted, as it is not where the item is laid out.
+private fmt_lines_fit(f: Fmt, lines: Buf[string], lead: usize) -> bool
+    for i in 0..<lines.len()
+        val comma = if lines[i].ends_with(",") then 1usize else 0usize
+        if fmt_width(lines[i]) + (if i == 0 then lead else 0usize) > f.width + comma then return false
+    true
+
+/** Tokens `a` to `b` with one sole argument on lines of its own between its brackets, a step in: the
+ * layout of a line too wide that no break inside an argument makes fit. The brackets are, of
+ * `brackets`, the outermost whose argument then fits one line whole, with what follows it on the
+ * next; or, where `whole` is false, the innermost that leave every line within the width once the argument is broken
+ * in turn. An argument of at most `FormatPackedItem` columns stands alone only where it is a lambda
+ * with a chain following its call. False, writing nothing, where there are no such brackets. */
+private fmt_render_alone(f: Fmt, a: usize, b: usize, brackets: Buf[usize], indent: usize, nested: bool, whole: bool, out: *Buf[string], lead: usize) -> bool
+    val under = indent + FormatCallIndent
+    for i in 0..<brackets.len()
+        val o = if whole then brackets[i] else brackets[brackets.len() - 1 - i]
+        val end = fmt_argument_of(f, o).end
+        val argument = fmt_width(fmt_flat(f, o + 1, end))
+        val lambda = fmt_argument_of(f, o).arrow > 0 && fmt_chain_follows(f, f.partner[o], b)
+        if argument <= FormatPackedItem && !lambda || indent + lead + fmt_width(fmt_flat(f, a, o + 1)) > f.width then continue
+        if whole && (under + argument > f.width || indent + fmt_width(fmt_flat(f, f.partner[o], b)) > f.width) then continue
+        var laid: Buf[string] = buf()
+        laid.push(fmt_spaces(indent) + fmt_flat(f, a, o + 1))
+        fmt_render_link(f, o + 1, end, under, true, &laid, 0)
+        fmt_render_link(f, f.partner[o], b, indent, nested, &laid, 0)
+        if !whole && !fmt_lines_fit(f, laid, lead) then continue
+        for line in laid.view()
+            out.push(line)
+        return true
+    false
+
+// The parentheses among tokens `a` to `b` that hold a sole argument and stand in no list, each before
+// those inside it.
+private fmt_sole_brackets(f: Fmt, a: usize, b: usize) -> Buf[usize]
+    var found: Buf[usize] = buf()
+    var k = a
+    while k < b
+        if is_opener(f.toks[k].text) && f.partner[k] < b
+            if fmt_holds_one(f, k) then found.push(k) else k = f.partner[k]
+        k += 1
+    found
+
+/** Tokens `a` to `b`, which hold a chain of calls that is to break at its dots, with each call on a
+ * line of its own a step in. The chain is the value that starts at `value_from`, or inside brackets
+ * the whole item, after a named argument's `=`, a lambda's `->` or an operator that starts it. False,
+ * writing nothing, where they are no such chain or it opens its last call's arguments instead. */
+private fmt_break_chain(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, value_from: usize, out: *Buf[string], lead: usize) -> bool
+    if !nested && value_from == 0 || indent + lead + fmt_width(fmt_flat(f, a, b)) <= f.width then return false
+    val cuts = fmt_chain_cuts(f, if nested then fmt_item_value(f, a, b) else value_from, b, a, indent + lead)
+    if cuts.len() == 0 then return false
+    var g = f
+    // The lines under the first are a block's as far as a lambda's body before them is concerned.
+    if !nested then g.opens = false
+    fmt_render_link(g, a, cuts[0], indent, nested, out, lead)
+    for i in 0..<cuts.len()
+        fmt_render_link(f, cuts[i], if i + 1 < cuts.len() then cuts[i + 1] else b, indent + FormatCallIndent, nested, out, 0)
+    true
+
+// Tokens `a` to `b`, moved to a line of their own by a chain broken at its dots or an argument that
+// stands alone: whole where they fit it, though the source broke a list in them, which wanted room
+// only on the line they shared.
+private fmt_render_link(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, out: *Buf[string], lead: usize)
+    val text = fmt_flat(f, a, b)
+    if indent + lead + fmt_width(text) <= f.width then out.push(fmt_spaces(indent) + text)
+    else fmt_render(f, a, b, indent, nested, 0, out, lead)
+
+// Where the value of the item `a` to `b` of a bracketed list starts: after the last `=` or `->` outside
+// its brackets, or after a binary operator that starts it.
+private fmt_item_value(f: Fmt, a: usize, b: usize) -> usize
+    var start = if a + 1 < b && fmt_binary(f, a) then a + 1 else a
+    var k = start
+    while k < b && !is_closer(f.toks[k].text)
+        val t = f.toks[k].text
+        if (t == "=" || t == "->") && k + 1 < b then start = k + 1
+        k = if is_opener(t) then f.partner[k] + 1 else k + 1
+    start
+
+// How a chain of calls too wide for its line is broken: before each of the dots `cuts`, or, where
+// `last` is not 0, inside the brackets that open there, its last call's. Neither where the tokens are
+// no such chain.
+private struct FmtChain
+    cuts: Buf[usize]
+    last: usize
+
+private fmt_chain_cuts(f: Fmt, from: usize, b: usize, a: usize, used: usize) -> Buf[usize] = fmt_chain(f, from, b, a, used).cuts
+
+// The chain of several calls with arguments that tokens `from` to `b` are, on a line that starts at
+// token `a`, `used` columns in. It breaks at each dot from the first call's on, but that a call on a
+// type (`Parser.of(x)`, `cli.Parser(x)`) stays with its name. Its last call is opened instead where
+// nothing of the chain follows it and everything before its arguments fits the line, whatever lists
+// the source broke. Where what comes before the first dot is too wide itself it is neither: that call
+// is opened in any case, and the chain goes on after it.
+private fmt_chain(f: Fmt, start: usize, b: usize, a: usize, used: usize) -> FmtChain
+    val none = FmtChain(buf(), 0)
+    val from = if start < b && f.toks[start].text == "return" then start + 1 else start
+    val end = fmt_reach(f, from, b)
+    var cuts: Buf[usize] = buf()
+    var calls = 0usize
+    var last = 0usize
+    var called = false
+    var k = from
+    while k < end
+        val t = f.toks[k]
+        // Only an operand and what is written against it: no operator, no infix call, no keyword.
+        if k > from && f.space[k] || t.kind == Word && is_keyword(t.text) && t.text != "self" && t.text != "super" then return none
+        if t.text == "." && k > from && k + 1 < end
+            val name = f.toks[k + 1].text
+            val open = if k + 2 < end && f.toks[k + 2].text == "[" then f.partner[k + 2] + 1 else k + 2
+            val call = open < end && f.toks[open].text == "("
+            val typed = !called && (fmt_type_name(name) || fmt_type_name(f.toks[k - 1].text))
+            if cuts.len() > 0 || call && !typed then cuts.push(k)
+            called = called || call
+        elif is_opener(t.text)
+            if t.text == "(" && f.partner[k] > k + 1
+                calls += 1
+                last = k
+            if t.text == "(" then called = true
+            k = f.partner[k]
+        elif t.kind == SymbolOp || t.text == "->" || t.text == "=" || t.text == ":" then return none
+        k += 1
+    if calls < 2 || cuts.len() == 0 then return none
+    if used + fmt_width(fmt_flat(f, a, cuts[0])) > f.width then return none
+    // A short sole argument holds a list of its own, which is no argument list of the chain's.
+    val opens = fmt_breakable(f, last) && (!fmt_holds_one(f, last) || fmt_width(fmt_flat(f, last + 1, f.partner[last])) > FormatPackedItem)
+    // The choice is one for every layout tried, so it is made as if a line may end at a `->`.
+    var g = f
+    g.opens = true
+    if cuts[cuts.len() - 1] < last && opens && used + fmt_width(fmt_flat(f, a, fmt_first_break(g, last))) <= f.width then return FmtChain(buf(), last)
+    FmtChain(cuts, 0)
+
+private fmt_type_name(text: string) -> bool = text.bytes.len > 0 && u8('A') <= text.bytes[0] <= u8('Z')
+
+// Whether a chain goes on, `.name`, after the call whose brackets close at `c`, or after one that ends
+// where it does: `f(g(x -> y).z)` and `f(g(x -> y)).z`, but not `f(g(x -> y))`.
+private fmt_chain_follows(f: Fmt, c: usize, b: usize) -> bool
+    var k = c
+    while k < b && (is_closer(f.toks[k].text) || f.toks[k].text == "?")
+        k += 1
+    k < b && f.toks[k].text == "."
 
 /** Tokens `a` to `b` with the list opened at `o` broken, one item per line or filled, and its closing
  * bracket starting the line the tokens after it stand on. `overflows` says the tokens are too wide for
@@ -1117,10 +1299,14 @@ private fmt_written_broken(f: Fmt, o: usize) -> bool
     c > o + 1 && f.toks[o + 1].line > f.toks[o].line && f.toks[c].line > f.toks[c - 1].line
 
 // The brackets to break in tokens `from` to `to` of a line that starts at token `a`, `used` columns
-// in: the first list the source broke, or else the widest brackets something may be broken in, of
-// those outside every other. Only brackets the line up to them fits before are chosen for their
+// in: the first list the source broke, where `f.written`, or else the widest brackets something may
+// be broken in, of those outside every other. Only brackets the line up to them fits before are chosen for their
 // width: breaking those that open past the limit would leave the long line long and the list split.
+// Of a chain that opens its last call's, those (see `fmt_chain`).
 private fmt_pick(f: Fmt, from: usize, to: usize, a: usize, used: usize) -> Option[usize]
+    val value = fmt_item_value(f, from, to)
+    val chain = fmt_chain(f, value, to, a, used)
+    if chain.last > 0 && fmt_broken_list(f, from, value) is None then return Some(chain.last)
     var written: Option[usize] = None
     var longest: Option[usize] = None
     var reached: Option[usize] = None
@@ -1130,7 +1316,7 @@ private fmt_pick(f: Fmt, from: usize, to: usize, a: usize, used: usize) -> Optio
         if is_opener(f.toks[k].text) && f.partner[k] < to
             val c = f.partner[k]
             if fmt_breakable(f, k)
-                if written is None && !fmt_holds_one(f, k) && fmt_written_broken(f, k) then written = Some(k)
+                if f.written && written is None && !fmt_holds_one(f, k) && fmt_written_broken(f, k) then written = Some(k)
                 val inside = fmt_width(fmt_flat(f, k, c + 1))
                 // A sole argument's first line runs to the first break inside it.
                 val fits = used + fmt_width(fmt_flat(f, a, fmt_first_break(f, k))) <= f.width
@@ -1246,7 +1432,9 @@ private fmt_is_primary(f: Fmt, a: usize, b: usize) -> bool =
  * the first a step in from it: a lambda after its `->`, where its body then fits a line or has an
  * operator or an `if` of its own to break at; an `if` before each `elif` and `else`; an expression
  * before its loosest operators; and any other inside the brackets it holds, whose closing one then
- * stands right before the argument's. False, writing nothing, where none of them is possible.
+ * stands right before the argument's. False, writing nothing, where none of them is possible, and where
+ * a lambda's body would go under its `->` with a chain following its call or the argument is a chain to
+ * break at its dots, unless `f.hangs`.
  *
  * `header` says a block follows the tokens: the lines after the first are then a parameter's four columns
  * in, clear of the block's two, and no line ends at a lambda's `->`, whose body would stand where the
@@ -1258,7 +1446,10 @@ private fmt_render_argument(f: Fmt, a: usize, o: usize, b: usize, indent: usize,
     if g.arrow > 0 && !header && f.opens
         val opens = indent + lead + fmt_width(fmt_flat(f, a, from)) <= f.width
         val fits = under + fmt_width(fmt_flat(f, from, b)) <= f.width
-        if opens && (fits || !fmt_is_primary(f, from, g.end) || fmt_pick(f, from, g.end, a, indent + lead) is None)
+        val chain = fmt_chain_cuts(f, from, g.end, from, under).len() > 0
+        if opens && (fits || chain || !fmt_is_primary(f, from, g.end) || fmt_pick(f, from, g.end, a, indent + lead) is None)
+            // What follows the call would hang off the end of the body.
+            if !f.hangs && fmt_chain_follows(f, f.partner[o], b) then return false
             out.push(fmt_spaces(indent) + fmt_flat(f, a, from))
             if fits then out.push(fmt_spaces(under) + fmt_flat(f, from, b))
             else fmt_render(f, from, b, under, true, 0, out)
@@ -1275,6 +1466,7 @@ private fmt_render_argument(f: Fmt, a: usize, o: usize, b: usize, indent: usize,
             for i in 0..<cuts.len()
                 fmt_render(f, cuts[i], if i + 1 < cuts.len() then cuts[i + 1] else b, under, true, 0, out)
             return true
+    if !header && !f.hangs && g.arrow == 0 && fmt_chain_cuts(f, from, g.end, a, indent + lead).len() > 0 then return false
     if fmt_pick(f, from, g.end, a, indent + lead) is Some(inner)
         if fmt_holds_one(f, inner) then return fmt_render_argument(f, a, inner, b, indent, header, out, lead)
         fmt_render_list(f, a, inner, b, indent, false, true, out)
@@ -1301,7 +1493,8 @@ private fmt_render_header(f: Fmt, a: usize, b: usize, indent: usize, out: *Buf[s
     var g = f
     g.opens = false
     if wide && fmt_pick(g, a, b, a, indent) is Some(o) && fmt_holds_one(g, o)
-        if !fmt_render_argument(g, a, o, b, indent, true, out, 0) then out.push(fmt_spaces(indent) + fmt_flat(f, a, b))
+        if !fmt_render_argument(g, a, o, b, indent, true, out, 0) && !fmt_render_alone(g, a, b, fmt_sole_brackets(g, a, b), indent, false, true, out, 0)
+            out.push(fmt_spaces(indent) + fmt_flat(f, a, b))
         return
     fmt_render(g, a, b, indent, false, 0, out)
 
@@ -1457,21 +1650,23 @@ private fmt_operator_cuts(f: Fmt, from: usize, b: usize, inside: bool = true) ->
             if level > 0 && level == loosest then cuts.push(i)
     cuts
 
-// The index of the test of the head line `l` when it is an `if`, `elif` or `while` header whose block
+// The index of the test of the head line `l` when it is an `if`, `elif`, `else if` or `while` header whose block
 // follows on the lines below, and 0 otherwise. Such a test takes no continuation lines of its own.
 private fmt_test_start(f: Fmt, l: usize) -> usize
     val ln = f.lines[l]
     if ln.next_level <= ln.level || ln.first + 1 >= ln.end then return 0
-    if !fmt_test_word(f.toks[ln.first].text) then return 0
+    val chained = f.toks[ln.first].text == "else" && f.toks[ln.first + 1].text == "if" && ln.first + 2 < ln.end
+    if !chained && !fmt_test_word(f.toks[ln.first].text) then return 0
+    val test = if chained then ln.first + 2 else ln.first + 1
     var depth = 0usize
-    for k in ln.first + 1..<ln.end
+    for k in test..<ln.end
         val t = f.toks[k].text
         if is_opener(t) then depth += 1
         elif is_closer(t) && depth > 0 then depth -= 1
         elif depth == 0 && (t == "then" || t == "do") then return 0
-    ln.first + 1
+    test
 
-/** The header `a` to `b` of an `if`, `elif` or `while` whose test starts at `t`. A test too long for
+/** The header `a` to `b` of an `if`, `elif`, `else if` or `while` whose test starts at `t`. A test too long for
  * the line goes in parentheses, where it has none around it whole, and breaks inside them before its
  * loosest operators, each operand on a continuation line four columns in, clear of the block's two;
  * the closing parenthesis ends the last. */
@@ -1570,7 +1765,8 @@ private fmt_one_line_branches(f: Fmt, a: usize, b: usize) -> Buf[FmtBranch]
             val t = f.toks[i].text
             if is_opener(t) then depth += 1
             elif is_closer(t) && depth > 0 then depth -= 1
-            elif depth == 0 && fmt_claims_rest(t) then break
+            // A lambda's body ends before an `else` that no `if` in it takes.
+            elif depth == 0 && t != "->" && fmt_claims_rest(t) then break
             elif depth == 0 && (t == "else" || (conditional && t == "elif")) then next = i
             elif depth == 0 && t == "elif" then return buf()
             i += 1
@@ -1582,18 +1778,50 @@ private fmt_one_line_branches(f: Fmt, a: usize, b: usize) -> Buf[FmtBranch]
 /** The one-line form `a` to `b` in block form, each header at `indent` and each body on the lines
  * under it, a block level in, broken in turn where it is too wide. */
 private fmt_render_block_form(f: Fmt, branches: Buf[FmtBranch], indent: usize, out: *Buf[string])
+    var g = f
+    val chain = fmt_flat_chain(&g, branches)
     // A head or body that fits its own line takes it whole, though the source broke a list in it: a
     // list broken only for want of room on the line it shared is joined again.
-    for br in branches.view()
-        val word = f.toks[br.head].text
-        val head = fmt_flat(f, br.head, br.head_end)
+    for br in chain.view()
+        val word = g.toks[br.head].text
+        val head = fmt_flat(g, br.head, br.head_end)
         if indent + fmt_width(head) <= f.width then out.push(fmt_spaces(indent) + head)
-        elif word == "if" || word == "elif" || word == "while"
-            fmt_render_test(f, br.head, br.head + 1, br.head_end, indent, out)
-        else fmt_render_header(f, br.head, br.head_end, indent, out)
-        val body = fmt_flat(f, br.body, br.body_end)
+        elif fmt_test_word(word)
+            fmt_render_test(g, br.head, br.head + 1, br.head_end, indent, out)
+        elif word == "else"
+            fmt_render_test(g, br.head, br.head + 2, br.head_end, indent, out)
+        else fmt_render_header(g, br.head, br.head_end, indent, out)
+        val body = fmt_flat(g, br.body, br.body_end)
         if indent + FormatIndent + fmt_width(body) <= f.width then out.push(fmt_spaces(indent + FormatIndent) + body)
-        else fmt_render_statement(f, br.body, br.body_end, indent + FormatIndent, out)
+        else fmt_render_statement(g, br.body, br.body_end, indent + FormatIndent, out)
+
+/** The branches of a one-line form with those of an `if` that is all its `else` holds in place of that
+ * `else`, and so on through the chain, so its block form stands at one depth. Under an `if` or an
+ * `elif` the word is `elif`, written into `f`'s tokens; under a `while` or a `for`, whose `else` it is,
+ * and on a line that starts with the `else`, whose form is on the lines above, it stays `else if`. */
+private fmt_flat_chain(f: *Fmt, branches: Buf[FmtBranch]) -> Buf[FmtBranch]
+    var chain: Buf[FmtBranch] = buf()
+    for br in branches.view()
+        chain.push(br)
+    loop
+        val last = chain[chain.len() - 1]
+        if f.toks[last.head].text != "else" || last.body != last.head + 1 || f.toks[last.body].text != "if" then return chain
+        val inner = fmt_one_line_branches(*f, last.body, last.body_end)
+        if inner.len() == 0 then return chain
+        val _ = chain.pop()
+        val above = if chain.len() > 0 then f.toks[chain[chain.len() - 1].head].text else ""
+        if above == "if" || above == "elif"
+            // The tokens are copied: the caller lays the same ones out in other ways too.
+            var toks: Buf[FmtToken] = buf()
+            for t in f.toks.view()
+                toks.push(t)
+            toks[last.body].text = "elif"
+            f.toks = toks
+            chain.push(inner[0])
+        else
+            chain.push(FmtBranch(last.head, inner[0].head_end, inner[0].body, inner[0].body_end))
+        for i in 1..<inner.len()
+            chain.push(inner[i])
 
 /** The statement `a` to `b` at `indent`: in block form where it is a one-line form too wide for the
  * line, and broken by `fmt_render` otherwise. */
@@ -1609,17 +1837,29 @@ private fmt_render_statement(f: Fmt, a: usize, b: usize, indent: usize, out: *Bu
  * where that leaves one line too wide and the statement is an expression of its own, it breaks
  * before its loosest operators as a binding's value does. */
 private fmt_render_expression(f: Fmt, a: usize, b: usize, indent: usize, value_from: usize, out: *Buf[string])
-    var laid: Buf[string] = buf()
-    fmt_render(f, a, b, indent, false, value_from, &laid)
-    if value_from == 0 && laid.len() == 1 && fmt_width(laid[0]) > f.width
-        val e = fmt_expression_in(f, a, b)
-        var broken: Buf[string] = buf()
-        if e > 0 && fmt_break_operators(f, a, b, indent, false, e, &broken)
-            for line in broken.view()
-                out.push(line)
-            return
-    for line in laid.view()
-        out.push(line)
+    val e = if value_from == 0 then fmt_expression_in(f, a, b) else 0usize
+    val chain = if value_from > 0 then value_from elif e > 0 then e else fmt_assigned(f, a, b)
+    if chain > 0 && fmt_break_chain(f, a, b, indent, false, chain, out, 0) then return
+    if e > 0 && indent + fmt_width(fmt_flat(f, a, b)) > f.width && fmt_operator_cuts(f, e, b, false).len() > 0
+        // An operand's sole argument goes on a line of its own only where the operators don't break.
+        var g = f
+        g.alone = false
+        var laid: Buf[string] = buf()
+        fmt_render(g, a, b, indent, false, 0, &laid)
+        if laid.len() == 1 && fmt_width(laid[0]) > f.width && fmt_break_operators(f, a, b, indent, false, e, out) then return
+    fmt_render(f, a, b, indent, false, value_from, out)
+
+// Where the value of the assignment `a` to `b` starts, `x = value` or `xs(i) = value`, or 0 where the
+// tokens are none.
+private fmt_assigned(f: Fmt, a: usize, b: usize) -> usize
+    if a >= b || is_keyword(f.toks[a].text) && f.toks[a].text != "self" then return 0
+    var k = a
+    while k < b
+        val t = f.toks[k].text
+        if t == "=" then return if k + 1 < b then k + 1 else 0
+        if t == "->" || t == ":" || is_closer(t) then return 0
+        k = if is_opener(t) then f.partner[k] + 1 else k + 1
+    0
 
 // Where the statement `a` to `b` starts when it is an expression of its own, whose line may go on in
 // continuation lines: no keyword starts it, and no `=`, `->`, `:` or assignment operator stands
@@ -1715,8 +1955,8 @@ private fmt_in_match_block(f: Fmt, l: usize) -> bool
 /** The head line `l` with its body on the lines under it, a block level in, where the line is too wide
  * and that keeps every list whole: the line up to the body (through its `=` or `->`) fits and holds
  * no list the source broke one item per line, and the body fits on a line of its own, or is a one-line
- * form that goes in block form (not for a binding's value). A binding's value with operators to break
- * before breaks there, as continuation lines, first. False, writing nothing, otherwise. */
+ * form that goes in block form. Any other value of a binding with operators to break before breaks
+ * there, as continuation lines, first. False, writing nothing, otherwise. */
 private fmt_render_body_below(f: Fmt, l: usize, clause: bool, out: *Buf[string]) -> bool
     val ln = f.lines[l]
     val s = fmt_body_start(f, l, clause)
@@ -1732,14 +1972,18 @@ private fmt_render_body_below(f: Fmt, l: usize, clause: bool, out: *Buf[string])
     val head = fmt_flat(f, a, s)
     if indent + fmt_width(head) > f.width || !arm && fmt_broken_list(f, a, s) is Some(_) then return false
     val value_from = fmt_value_start(f, l)
-    if value_from > 0
+    val forms = fmt_one_line_branches(f, s, b).len() > 0
+    if value_from > 0 && !forms
         var broken: Buf[string] = buf()
         if fmt_break_operators(f, a, b, indent, false, value_from, &broken)
             for line in broken.view()
                 out.push(line)
             return true
     val fits = indent + FormatIndent + fmt_width(fmt_flat(f, s, b)) <= f.width
-    if !fits && (value_from > 0 || fmt_one_line_branches(f, s, b).len() == 0) then return false
+    // A chain broken at its dots stands so too, but a binding's starts on the `=`'s line.
+    // One that would open its last call's arguments beside the `=` or `->` stays there.
+    val chain = !fits && value_from == 0 && fmt_chain_cuts(f, s, b, a, indent).len() > 0
+    if !fits && !forms && !chain then return false
     out.push(fmt_spaces(indent) + head)
     // A body that fits its own line takes it whole, though the source broke a list in it: a list
     // broken only for want of room on the line it shared is joined again.
@@ -2039,7 +2283,12 @@ private fmt_render_head(f: Fmt, l: usize, clause: bool, out: *Buf[string])
         fmt_render_statement(f, ln.first, ln.end, ln.indent, out)
     elif !fmt_render_body_below(f, l, clause, out) && !fmt_render_arm(f, l, out) && !fmt_render_clause(f, l, out)
         // Deeper lines that start with an operator, `+` say, go on with the value and are no block.
-        if ln.next_level > ln.level && !fmt_operator_kind(f.toks[ln.end]) && !fmt_binary(f, ln.end)
+        // So do lines that start with a `.`; a lambda's body before them stays off the lines under it.
+        if ln.next_level > ln.level && f.toks[ln.end].text == "."
+            var g = f
+            g.opens = false
+            fmt_render(g, ln.first, ln.end, ln.indent, false, 0, out)
+        elif ln.next_level > ln.level && !fmt_operator_kind(f.toks[ln.end]) && !fmt_binary(f, ln.end)
             fmt_render_header(f, ln.first, ln.end, ln.indent, out)
         elif ln.next_level > ln.level
             fmt_render(f, ln.first, ln.end, ln.indent, false, 0, out)

@@ -7,23 +7,51 @@ module avin.toml
 
 import avin.time.{Date, DateTime, Instant, Time, Zoned, utc}
 
-// A value that writes itself as TOML. `isTomlNone` is whether the value is an `Option`'s `None`: TOML
-// has no null, so a field holding `None` is left out, and a `None` anywhere else is an error.
+// A value that writes itself as TOML. `derives TomlEncoder` writes the implementation for a data
+// type or a class: a table of its fields by name. A type of several variants also writes its
+// variant's name, first, under the key `"type"`. The names change with `@TomlKey` and `@TomlTag`,
+// and a field marked `@TomlOmit` is left out. TOML has no null, so a field holding `None` is left
+// out too, and a `None` anywhere else is an error.
+//
+// `bool`, `int`, `long`, `real`, `string`, [`Toml`], `Option`, `Vector`, `List`, a `HashMap` and a
+// `TreeMap` whose keys are a [`TomlMapKey`], and `Zoned`, `Instant`, `DateTime`, `Date` and `Time`
+// of `avin.time` have it already.
+//
+// ```
+// @TomlTag("kind")
+// data Shape derives TomlEncoder, TomlDecoder
+//   Circle(radius: real)
+//   @TomlKey("box")
+//   Rect(@TomlKey("w") width: real, height: real)
+//
+// main()
+//   println(toTree(Shape.Rect(2.0, 3.0)).map(tree -> tree.keys)) // prints Ok([kind, w, height])
+// ```
 trait TomlEncoder
+  // The value as a tree, or why it cannot be one. A program calls `encode(value)` for text or
+  // `toTree(value)` for a tree, which call this.
   encode() -> Result[Toml, TomlError]
+  // Whether the value is an `Option`'s `None`, which is left out where it is a field's or a map's
+  // entry.
   isTomlNone() -> bool = false
 
-// A value read from TOML. The value of a field absent from the input is the core's `Missable`
-// answer for its type, the one every format's decoder shares: `Some(None)` for an `Option`, and
-// otherwise `None`, an absence that is an error.
+// A type whose values are read from TOML. `derives TomlDecoder` writes the implementation for a
+// data type or a class, reading the table that `TomlEncoder` writes. A key that no field has is
+// skipped. A field absent from the input takes its default. Without one, an `Option` is `None`, and
+// a field of any other type is an error that names it, unless the type implements `Missable` to say
+// otherwise.
 trait TomlDecoder: Missable
+  // Reads `value` as a value of the type, or answers what is wrong with it. A program calls
+  // `decode[A](text)`, which calls this.
   static decode(value: Toml) -> Result[Self, TomlError]
 
-// A field's or a variant's name in TOML, in place of its name in the program.
+// Marks a field or a variant with `name`, its name in TOML in place of its name in the program:
+// `@TomlKey("w") width: real`.
 data TomlKey(name: string)
 impl Annotation for TomlKey
 
-// The discriminator key of a type of several variants, in place of `"type"`.
+// Marks a type of several variants with `key`, the key its variant's name is written under in place
+// of `"type"`: `@TomlTag("kind")` above the type.
 data TomlTag(key: string)
 impl Annotation for TomlTag
 
@@ -31,19 +59,32 @@ impl Annotation for TomlTag
 // default.
 object TomlOmit: Annotation
 
-// `value` as a TOML document, or why it cannot be one: a value that is not a table, a `None` that is
-// not a field's, or a date TOML cannot write. The error's path names the value at fault.
+// `value` as the text of a TOML document, or why it cannot be one: a value that is not a table, a
+// `None` that is not a field's, or a date TOML cannot write. The error's path names the value at
+// fault.
+//
+// ```
+// data Server(host: string, port: int = 8080) derives TomlEncoder
+//
+// main()
+//   println(encode(Server("localhost")))
+//   // prints Ok(host = "localhost"
+//   // port = 8080
+//   // )
+// ```
 encode[A: TomlEncoder](value: A) -> Result[string, TomlError]
   val tree = toTree(value)?
   if not tree.isTable
     return Err(valueError(s"a TOML document is a table, and this value is ${tree.kind}"))
   Ok(tree.render)
 
-// The `Toml` value that `encode` writes `value` as.
+// The tree that `encode` writes as text, or why there is none. Unlike a document, it may be of any
+// kind: a number's is an `Integer`.
 toTree[A: TomlEncoder](value: A) -> Result[Toml, TomlError] = value.encode()
 
 // The value of type `A` that the document `text` holds, or the first thing wrong with it: a parse
-// error with its line and column, or a decoding error whose path names the key at fault.
+// error with its line and column, or a decoding error whose path names the key at fault. `maxDepth`
+// is how deep tables and arrays may nest, as for `parse`.
 decode[A: TomlDecoder](text: string, maxDepth: int = defaultMaxDepth) -> Result[A, TomlError] =
   A.decode(parse(text, maxDepth)?)
 
@@ -220,10 +261,14 @@ private decodeElements[A: TomlDecoder](value: Toml) -> Result[Vector[A], TomlErr
     out.addOne(A.decode(item).mapErr(e -> e.atIndex(out.length))?)
   Ok(out.toVector)
 
-// A type whose values are a table's keys: a string as itself, and an `int` or a `long` as its decimal
-// digits, read back only from exactly what `toLongOption` reads.
+// A type whose values are a table's keys, so that a `HashMap` or a `TreeMap` with keys of the type
+// is written as a table. A `string` is itself, and an `int` or a `long` is its decimal digits.
+// Implement it for a key type of the program's own.
 trait TomlMapKey
+  // The value as a key.
   tomlKey() -> string
+  // The value that `key` stands for, or `None` where it stands for none, which makes decoding the
+  // table an error.
   static fromTomlKey(key: string) -> Option[Self]
 
 impl TomlMapKey for string

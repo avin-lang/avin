@@ -2,23 +2,40 @@ module avin.collections.mutable
 
 import avin.{Map as ImmutableMap, Set as ImmutableSet}
 
-// A mutable map that remembers the order its keys were first bound in: iteration, `keys`, `values`
-// and the display visit the entries oldest first. Binding a key that is already bound replaces its
-// value and leaves it where it was; `putLast` and `moveToEnd` make it the newest. A key that is removed
-// and bound again is new. `removeFirst()` and `removeLast()` take the oldest and the newest entry, so
-// the map serves as a least-recently-used cache. The entries sit in a buffer in insertion order, a
-// removed one leaving a gap that the buffer drops when it is the last and the next insertion squeezes
-// out once the gaps are half the buffer, and a `Map` finds each key's position, so every operation is
-// amortized constant time. A map is the function `(K) -> V` from its keys to their values.
+// A mutable map whose entries stand in a line, oldest first, which the program can take from and
+// reorder. It is best for a cache that drops the entry used least recently, and for a queue whose
+// entries are also found by key.
 //
-// Removing entries during an iteration is safe: an entry removed before the iterator reaches it is not
-// visited. Binding new keys during an iteration never traps, but whether the iterator visits them is
-// not defined.
+// It has everything [Map] has. Beyond that, `removeFirst()` and `removeLast()` take the oldest and
+// the newest entry, `headOption` and `lastOption` look at them, and `putLast` and `moveToEnd` make
+// an entry the newest. Binding a key that is already bound replaces its value and leaves it where
+// it was; a key that is removed and bound again is new. Finding, binding, moving and removing an
+// entry each take constant time on average.
+//
+// Iteration, `keys`, `values` and the display visit the entries oldest first. The map may be
+// changed while a loop goes through it: an entry removed before it is reached is not given, one
+// that stays in its place is given exactly once, and one added or moved to the end may be given or
+// not. A loop that moves each entry it is given to the end still ends. A map is the function `(K)
+// -> V` from its keys to their values.
+//
+// ```
+// val recent = LinkedMap(("a", 1), ("b", 2), ("c", 3))
+// recent.moveToEnd("a")
+// println(recent)               // prints {b: 2, c: 3, a: 1}
+// println(recent.removeFirst()) // prints (b, 2)
+// println(recent.lastOption)    // prints Some((a, 1))
+// ```
 class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
+  // The entries sit in a buffer in insertion order, a removed one leaving a gap that the buffer
+  // drops when it is the last and the next insertion squeezes out once the gaps are half the
+  // buffer, and a `Map` finds each key's position, so every operation is amortized constant time.
+
   // What `apply` answers for a key the map does not hold, where it has a default.
   private var default: Option[(K) -> V] = None
   private val index = Map[K, int]()
   private var slots = Buffer[Option[LinkedEntry[K, V]]]()
+  // The buffer as an iterator knows it: `squeeze` leaves in it the way to the one that follows.
+  private var line = LinkedLine(slots)
   // Every position before `start` is a gap.
   private var start = 0
 
@@ -30,8 +47,10 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
 
   override holdsElements -> bool = true
 
+  // Whether the map holds no entries.
   isEmpty -> bool = index.isEmpty
 
+  // Whether the map holds at least one entry.
   nonEmpty -> bool = index.nonEmpty
 
   // The value bound to `key`, or `None` when there is none.
@@ -49,11 +68,11 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
         Some(f) -> f(key)
         None -> fail("key not found in the map")
 
-  // A new map of the same entries, in this map's order, with a default: its `apply` of a key it does
-  // not hold answers `f` of the key, where this map's own traps, so `counts(k) += 1` counts from it.
-  // The default is not stored: `get`, `contains`, `getOrElse`, `size` and iteration see only the
-  // entries. `copy`, `filter` and `filterKeys` keep the default; the maps `map`, `mapValues` and
-  // `transform` make have none.
+  // A new map of the same entries, in this map's order, with a default: its `apply` of a key it
+  // does not hold answers `f` of the key, where this map's own traps, so `counts(k) += 1` counts
+  // from it. The default is not stored: `get`, `contains`, `getOrElse`, `size` and iteration see
+  // only the entries. `copy`, `filter` and `filterKeys` keep the default; the maps `map`,
+  // `mapValues` and `transform` make have none.
   withDefault(f: (K) -> V) -> LinkedMap[K, V]
     val result = copy()
     result.default = Some(f)
@@ -69,6 +88,7 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
       Some(i) -> entryAt(i).value
       None -> default
 
+  // Whether `key` is bound. A default (see `withDefault`) does not count.
   contains(key: K) -> bool = index.contains(key)
 
   // Binds `key` to `value`, replacing the value it had without moving it; a new key becomes the
@@ -138,10 +158,10 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     for (k, v) in settled(entries, entries === self) do update(k, v)
 
   // The keys, oldest first.
-  keysIterator() -> Iterator[K] = LinkedKeys(slots)
+  keysIterator() -> Iterator[K] = LinkedKeys(line.walk())
 
   // The values, in the order of the keys.
-  valuesIterator() -> Iterator[V] = LinkedValues(slots)
+  valuesIterator() -> Iterator[V] = LinkedValues(line.walk())
 
   // The keys oldest first, as a vector snapshot.
   keys -> Vector[K] = keysIterator().toVector
@@ -221,7 +241,8 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     for (k, v) in iterator() do b.addOne(f(k, v))
     b.result()
 
-  // A new map of the pairs `f` makes of each entry, given as a pair, as a `for` with `yield` gives it.
+  // A new map of the pairs `f` makes of each entry, given as a pair, as a `for` with `yield` gives
+  // it.
   map[L, W](f: ((K, V)) -> (L, W)) -> LinkedMap[L, W]
     val result = LinkedMap[L, W]()
     for entry in iterator() do result += f(entry)
@@ -278,7 +299,7 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     result
 
   // The entries as `(key, value)` pairs, oldest first.
-  override iterator() -> Iterator[(K, V)] = LinkedEntries(slots)
+  override iterator() -> Iterator[(K, V)] = LinkedEntries(line.walk(), 0, slots.length)
 
   private entryAt(i: int) -> LinkedEntry[K, V]
     slots(i) match
@@ -302,7 +323,8 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     vacate(i)
     (e.key, e.value)
 
-  // Turns position `i` into a gap, answering the value it held, and drops the gaps that end the buffer.
+  // Turns position `i` into a gap, answering the value it held, and drops the gaps that end the
+  // buffer.
   private vacate(i: int) -> V
     val e = entryAt(i)
     slots(i) = None
@@ -314,8 +336,8 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
   private skipGaps()
     while start < slots.length and slots(start) is None do start += 1
 
-  // Moves the live entries to the front of a new buffer, leaving the old one to any iterator still
-  // stepping through it.
+  // Moves the live entries to the front of a new buffer, leaving the old one as it is for any
+  // iterator still in it to find its place in the new one by.
   private squeeze()
     val old = slots
     slots = Buffer[Option[LinkedEntry[K, V]]]()
@@ -327,12 +349,16 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
           index(e.key) = slots.length
           slots.addOne(slot)
         None -> ()
+    val next = LinkedLine(slots)
+    line.leadTo(next)
+    line = next
 
 // One entry of a linked map; its value is replaced in place.
 private class LinkedEntry[K, V](val key: K, var value: V)
 
-// A linked map seen through a test of its entries, which a guard of a `for` with `yield` makes: each
-// entry is tested just before the call after it would use it. What it makes is a new linked map.
+// A linked map seen through a test of its entries, which a guard of a `for` with `yield` makes:
+// each entry is tested just before the call after it would use it. What it makes is a new linked
+// map.
 class FilteredLinkedMap[K: Eq & Hash, V](
     private val source: LinkedMap[K, V],
     private val p: ((K, V)) -> bool,
@@ -396,8 +422,8 @@ class FilteredLinkedMap[K: Eq & Hash, V](
     for entry in source
       if p(entry) then f(entry)
 
-// Two linked maps are equal when they hold the same keys bound to equal values at the moment they are
-// compared, whatever order the keys were bound in; `===` tells two maps apart.
+// Two linked maps are equal when they hold the same keys bound to equal values at the moment they
+// are compared, whatever order the keys were bound in; `===` tells two maps apart.
 impl[K, V: Eq] Eq for LinkedMap[K, V]
   equals(other: LinkedMap[K, V]) -> bool
     if size != other.size then return false
@@ -432,31 +458,110 @@ impl[K: Debug, V: Debug] Debug for LinkedMap[K, V]
       entry.1.debug(w, FormatSpec())
     writeBraced(out, spec, iterator(), writeEntry)
 
-// Steps through the live entries of a linked map's buffer, skipping gaps as it reaches them.
-private class LinkedEntries[K, V](slots: Buffer[Option[LinkedEntry[K, V]]]): Iterator[(K, V)]
-  private var at = 0
+// A linked map's buffer of entries between two squeezes, and the line that follows. The map holds
+// only its present one. As with a `Map`'s layout, a squeeze empties the buffer an iterator reads,
+// which brings the iterator to its end, where it looks for the line that follows.
+private class LinkedLine[K, V](val slots: Buffer[Option[LinkedEntry[K, V]]])
+  // Whether an iterator may be in this line, or come to it from an older one.
+  var walked = false
+  // The line that replaced this one, and what `slots` held then.
+  var next: Option[LinkedLine[K, V]] = None
+  var last = slots
 
-  override hasNext() -> bool
-    while at < slots.length and slots(at) is None do at += 1
-    at < slots.length
+  // This line, for an iterator to begin in.
+  walk() -> LinkedLine[K, V]
+    walked = true
+    self
+
+  // Leaves the way to `line`, which replaces this one and has the same entries in the same order
+  // without the gaps between them.
+  leadTo(line: LinkedLine[K, V])
+    if walked
+      last = Buffer.from(slots)
+      slots.clear()
+      line.walked = true
+      next = Some(line)
+
+// A place in a linked map's buffer: where an iterator goes on from, and where it stops.
+private class LinkedPlace[K, V](val line: LinkedLine[K, V], val at: int, val end: int)
+
+// The place in the map's present line of an iterator that was at `at`, stopping before `end`, in
+// `from` when that was replaced; an entry is at the place, unless none is left.
+private presentPlace[K, V](from: LinkedLine[K, V], at: int, end: int) -> LinkedPlace[K, V]
+  var line = from
+  var start = at
+  var stop = end
+  while line.next is Some(newer)
+    var before = 0
+    var all = 0
+    for i in 0..<(stop min line.last.length)
+      if line.last(i) is Some(_)
+        all += 1
+        if i < start then before += 1
+    start = before
+    stop = all
+    line = newer
+  LinkedPlace(line, nextLive(line.slots, start, stop), stop)
+
+// Steps through the live entries of a linked map's buffer from `at` up to `end`, passing over the
+// gaps. The end is where the buffer ended when the iterator was made: an entry added, or moved to
+// the end, after that lies past it, so a loop that moves each entry it is given still ends.
+private class LinkedEntries[K, V](
+    private var line: LinkedLine[K, V],
+    private var at: int,
+    private var end: int,
+): Iterator[(K, V)]
+  private var slots = line.slots
+
+  override hasNext() -> bool = live(slots, at, end) or settle()
 
   override next() -> (K, V)
     if not hasNext() then fail("next on an exhausted iterator")
-    slots(at) match
-      Some(e) ->
-        at += 1
-        (e.key, e.value)
-      None -> fail("the map's index names a gap")
+    val i = at
+    at = i + 1
+    pairIn(slots, i)
 
-private class LinkedKeys[K, V](slots: Buffer[Option[LinkedEntry[K, V]]]): Iterator[K]
-  private val entries = LinkedEntries(slots)
+  // Finds the next live entry where there is none at `at`; whether there is one.
+  private settle() -> bool
+    val i = nextLive(slots, at, end)
+    if i < end
+      at = i
+      return true
+    line.next is Some(_) and move()
+
+  // Goes to the map's present buffer; whether it holds a next entry.
+  private move() -> bool
+    val place = presentPlace(line, at, end)
+    line = place.line
+    slots = line.slots
+    at = place.at
+    end = place.end
+    at < end
+
+// Whether the entry at `i` is before `end` and live.
+private live[K, V](slots: Buffer[Option[LinkedEntry[K, V]]], i: int, end: int) -> bool =
+  i < end and i < slots.length and slots(i) is Some(_)
+
+// The first live entry at or after `from`, or `end` when there is none before it.
+private nextLive[K, V](slots: Buffer[Option[LinkedEntry[K, V]]], from: int, end: int) -> int
+  val stop = end min slots.length
+  var i = from
+  while i < stop and slots(i) is None do i += 1
+  if i < stop then i else end
+
+private pairIn[K, V](slots: Buffer[Option[LinkedEntry[K, V]]], i: int) -> (K, V) = slots(i) match
+  Some(e) -> (e.key, e.value)
+  None -> fail("the map's index names a gap")
+
+private class LinkedKeys[K, V](line: LinkedLine[K, V]): Iterator[K]
+  private val entries = LinkedEntries(line, 0, line.slots.length)
 
   override hasNext() -> bool = entries.hasNext()
 
   override next() -> K = entries.next().0
 
-private class LinkedValues[K, V](slots: Buffer[Option[LinkedEntry[K, V]]]): Iterator[V]
-  private val entries = LinkedEntries(slots)
+private class LinkedValues[K, V](line: LinkedLine[K, V]): Iterator[V]
+  private val entries = LinkedEntries(line, 0, line.slots.length)
 
   override hasNext() -> bool = entries.hasNext()
 
@@ -465,6 +570,7 @@ private class LinkedValues[K, V](slots: Buffer[Option[LinkedEntry[K, V]]]): Iter
 impl[K: Eq & Hash, V] Buildable[(K, V)] for LinkedMap[K, V]
   static newBuilder() -> Builder[(K, V), LinkedMap[K, V]] = LinkedMap.newBuilder[K, V]()
 
+// Makes linked maps: empty, or of the pairs given.
 object LinkedMap
   // A new, empty linked map.
   empty[K: Eq & Hash, V]() -> LinkedMap[K, V] = LinkedMap[K, V]()
@@ -484,7 +590,8 @@ object LinkedMap
   // earlier one's for the same key.
   newBuilder[K, V]() -> Builder[(K, V), LinkedMap[K, V]] = LinkedMapBuilder[K, V]()
 
-// Builds a linked map by storing each pair in it.
+// The builder `LinkedMap.newBuilder` makes: `addOne` and `addAll` take elements, and `result()`
+// hands over the map once. Adding to it after that traps, until `clear()` starts a new map.
 class LinkedMapBuilder[K: Eq & Hash, V]: Builder[(K, V), LinkedMap[K, V]]
   private var map = LinkedMap[K, V]()
   private var spent = false

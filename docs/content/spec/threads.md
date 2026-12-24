@@ -483,7 +483,9 @@ it when it starts, and are in transit, for the next code to use them, once it re
 future's value is published, so its awaiter may use them at once; an actor
 will own its handles across every message, whichever thread runs it. A value sent on a channel has
 its handles in transit from the send, for the receiver, and a lock's value has them in transit
-between its bodies (below).
+between its bodies (below). Finding the handles a body reaches costs time that grows with what it
+reaches, but an object whose type can hold no handle is not looked into: a body that reads a vector
+of a million numbers or strings starts as fast as one that reads none.
 
 ## Synchronization
 
@@ -1276,7 +1278,10 @@ main() -> int
   order given, and `Future.first(fs)` of the value of whichever completes first; the first of no
   futures traps. `Future.traverse(xs, f)` is `Future.all` of `f` of each element: `f` is called for
   the elements in turn on the calling thread, so their futures start in that order, and the values
-  come back in it however the futures finish.
+  come back in it however the futures finish. Gathering takes time that grows with the number of
+  futures, tens of thousands of them included. A collection's own `traverse` and `sequence` are for an
+  `Applicative`, which `Future` is not; calling one with futures is an error that names the call to
+  write.
 - **A future carries no failure.** A computation that can fail returns `Future[Result[T, E]]`, and
   such a future also has `mapOk(f)` and `flatMapOk(f)`, which go on from an `Ok` and pass an `Err`
   through unchanged, `mapErr(f)`, which turns one failure into another, and `orElse(other)`, which

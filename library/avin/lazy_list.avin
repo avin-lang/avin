@@ -1,34 +1,34 @@
 module avin
 
-// An immutable sequence whose elements are computed when they are first needed and then kept. A
-// lazy list is a chain of cells, each either empty or an element and the lazy list of the rest; a
-// cell is evaluated the first time something reads it, at most once, and every later read gives the
-// cell kept. `x #:: rest`, which is `LazyList.cons(x, rest)`, makes a list whose `rest` is not
-// evaluated until the cell after `x` is wanted, so a list may be endless, and may be defined by
-// reference to itself:
-//
-//     lazy val fibs: LazyList[long] = 0 #:: 1 #:: fibs.zip(fibs.tail).map((a, b) -> a + b)
-//
-// `map`, `filter`, `take`, `drop`, `takeWhile`, `dropWhile`, `zip`, `scanLeft`, `++`, `flatMap` and
-// every other method that answers a lazy list evaluate nothing when they are called: each makes a new
-// lazy list whose cells read the cells of the source as they are themselves read. `length`, `apply`, `toVector`, `foreach`,
-// `foldLeft` and the other methods every `Iterable` has evaluate the cells they need, and on an
-// endless list a method that needs them all does not return.
-//
-// Evaluating cells is a loop, never a recursion over the list: a list of any length is walked,
-// counted and converted without deepening the stack, and a `filter` or `dropWhile` skipping any
-// number of elements does so in one loop. Only a pipeline adds depth, one frame for each of its
-// stages, when a cell of the last stage is first read.
-//
-// A cell is evaluated once, so a cell whose evaluation reads that same cell traps there. A lazy list
-// is not sendable, since the cells not yet evaluated are functions that may hold anything. Once a
-// cell is evaluated, the expression that computed it is dropped, along with everything it held, so a
-// list holds only the elements evaluated and the expressions for the cells not yet evaluated. A list
-// whose head nothing holds is collected cell by cell as a `for` loop or an iterator walks it.
-//
 // Each cell is one object: the function that evaluates it until it has been, then its element and
 // the list after it, which the function stores into the cell. A list is read by the thread that made
 // it, so evaluating a cell takes no lock.
+
+// An immutable sequence whose elements are computed when they are first needed, and then kept. It may
+// be endless, and it may be defined by reference to itself. `x #:: rest`, which is
+// `LazyList.cons(x, rest)`, is a list of `x` and then `rest`, which is not evaluated until something
+// reads past `x`.
+//
+// ```
+// lazy val fibs: LazyList[long] = 0 #:: 1 #:: fibs.zip(fibs.tail).map((a, b) -> a + b)
+// println(fibs.take(10).toList) // prints [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]
+// println(fibs(50))             // prints 12586269025
+// ```
+//
+// The list is a chain of cells, and the methods below speak of them: a cell holds one element and the
+// list after it, or marks the end. Reading a cell for the first time evaluates it.
+//
+// Each element is computed at most once, however often it is read; an iterator computes its own each
+// time it is made and keeps none. `map`, `filter`, `take`, `drop`, `zip`, `++`, `flatMap` and every
+// other method that answers a lazy list evaluate nothing when they are called. `length`, `toVector`,
+// `foreach`, `foldLeft` and the like evaluate the elements they need, and one that needs them all does
+// not return on an endless list. `xs(i)` steps from the front, so it takes time in proportion to
+// `i`.
+//
+// The list keeps the elements computed so far for as long as something holds its front. Where nothing
+// does, a `for` loop over a long list frees each element after it is used. A list may be of any
+// length: no method uses more stack for a longer one. An element whose computation needs that same
+// element traps. A lazy list belongs to one thread: it is not sendable.
 class LazyList[+T]: Iterable[T], ErasedLazyList
   // The function that evaluates the cell, given the cell to store its element and rest into; while
   // it runs, one that traps, since a read then is the cell needing itself; once it has run, `None`,
@@ -280,6 +280,8 @@ class LazyList[+T]: Iterable[T], ErasedLazyList
 // has at the start and two lists sharing a tail have a cell after it begins, the rest is equal without
 // evaluating it. Two lists that go round, never differ and never come to one cell do not finish.
 impl[T: Eq] Eq for LazyList[T]
+  // Whether both lists have equal elements in the same order. It evaluates elements of both up to
+  // the first difference, so for two endless lists that never differ it may not return.
   equals(other: LazyList[T]) -> bool
     var xs = self
     var ys = other
@@ -290,8 +292,8 @@ impl[T: Eq] Eq for LazyList[T]
       ys = ys.tail
     true
 
-// A lazy list seen without its element type: how two held as `Any`, or seen at different element
-// types, are compared by their elements. Every `LazyList` is one.
+// A lazy list seen without its element type, which is how two lists held as `Any` are compared by
+// their elements. Every `LazyList` is one, and no other type needs to be.
 trait ErasedLazyList
   // The first element and the list after it, or `None` on the empty list; it evaluates the first cell.
   erasedCell() -> Option[(Any, ErasedLazyList)]
@@ -316,6 +318,8 @@ private erasedLazyListEquals(x: ErasedLazyList, y: ErasedLazyList) -> bool
 // The hash a sequence of the same elements has, so equal lists hash alike. It evaluates every cell,
 // and on an endless list it does not return.
 impl[T: Hash] Hash for LazyList[T]
+  // The hash of a sequence of the same elements. It evaluates every element, so on an endless list
+  // it does not return.
   hash -> long
     var h: long = 1
     for x in self do h = h *% 31 +% x.hash
@@ -338,6 +342,8 @@ private class LazyListIterator[T](private var rest: LazyList[T]): Iterator[T]
 // has not, and `[…]` when nothing has. Of a list that goes round, each element is shown once and then
 // `↻`: `[0, 1, 2, ↻]` for 0 and then 1 and 2 for ever. A field width pads the whole.
 impl[T: Display] Display for LazyList[T]
+  // Writes the elements evaluated so far and evaluates none: `[1, 2, …]` where more may follow, and
+  // `[1, 2]` once the end has been reached.
   display(out: Writer, spec: FormatSpec)
     if spec.width > 0
       val text = StringWriter()
@@ -356,8 +362,8 @@ impl[T: Debug] Debug for LazyList[T]
       out.writeField(text.text, spec)
     else writeEvaluated(out, x -> x.debug(out, FormatSpec()))
 
-// Lazy lists made from a value, a function or a collection. Each evaluates nothing when it is made;
-// the names and argument orders are `Iterator`'s.
+// Makes lazy lists from a value, a function or a collection. None evaluates anything when it is
+// made.
 object LazyList
   // The empty lazy list.
   empty[T]() -> LazyList[T] = lazily(list -> markEmpty(list))
@@ -554,7 +560,7 @@ object LazyList
   private prepended[T](element: T, source: LazyList[T]) -> LazyList[T] =
     lazily(list -> store(list, element, lazily(after -> copy(after, source))))
 
-// Every collection and iterator converts to a lazy list.
+// A collection or an iterator converts to a lazy list.
 impl[T] Iterable[T]
   // A lazy list of the elements, read from one iterator as the cells are first read. From an
   // iterator, the list takes the iterator over: the iterator must not be read on its own after.

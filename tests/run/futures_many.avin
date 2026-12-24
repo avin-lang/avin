@@ -1,0 +1,47 @@
+// expect: exit 0
+// Sixty-four thousand futures are gathered in time that grows with their number, not its square:
+// `Future.all` of futures on the pool, `Future.traverse`, `all` of promises completed afterwards,
+// one future that many wait on, and futures that each capture one large vector. A future whose
+// computation fails yields its `Err` in its place and holds up nothing, and a thread cancelled while
+// it waits for `all` leaves the gathering to finish. The limit on the time is far above what the
+// whole program takes, and far below what a walk of all the values for each of them does.
+import avin.threads.{Future, Promise, scope, sleep}
+import avin.time.{millis, monotonic}
+
+half(n: int) -> Result[int, string] = if n == 40000 then Err(s"$n fails") else Ok(n / 2)
+
+data Point(x: int, name: string)
+
+main() -> int
+  val n = 64000
+  val start = monotonic()
+  val all = Future.all((1..n).toVector.map(x -> Future(long(x) + 1))).await()
+  println(s"all ${all.length} ${all.sum} ${all(0)} ${all(n - 1)}")
+  val squares = Future.traverse(1..n, x -> Future(long(x) * long(x))).await()
+  println(s"traverse ${squares.length} ${squares(n - 1)}")
+
+  val results = Future.all((1..n).toVector.map(x -> Future(half(x)))).await()
+  println(s"failed ${results.count(r -> r is Err(_))} ${results(39999)} ${results(40000)}")
+
+  val gates = (0..<n).toVector.map(_ -> Promise[int]())
+  val gathered = Future.all(gates.map(g -> g.future))
+  for i in 0..<n / 2 do gates(i).complete(i)
+  scope(s ->
+    s.spawn(() -> gathered.await())
+    sleep(millis(5))
+    s.cancel())
+  println(s"cancelled ${gathered.isCompleted()}")
+  for i in n / 2..<n do gates(n / 2 + n - 1 - i).complete(i)
+  val values = gathered.await()
+  println(s"after ${values.length} ${values(0)} ${values(n / 2)} ${values(n - 1)}")
+
+  val one = Promise[int]()
+  val waiting = (0..<n).toVector.map(i -> one.future.map(v -> v + i))
+  one.complete(1)
+  println(s"on one ${Future.all(waiting).await()(n - 1)}")
+
+  val points = (0..<n).toVector.map(i -> Point(i, "p"))
+  val seen = Future.all((0..<n).toVector.map(i -> Future(points(i).x))).await()
+  println(s"captured ${seen(n - 1)}")
+  println(s"in time ${monotonic() - start < millis(60000)}")
+  0

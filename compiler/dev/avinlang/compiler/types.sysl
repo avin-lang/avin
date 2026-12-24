@@ -24,6 +24,10 @@ enum Type
     /** A signed integer of a fixed width; `int` is `Int(32)`. */
     Int(bits: u32)
     Tuple(items: Buf[&Type])
+    /** A tuple whose parts have names, `(name: string, age: int)`: `tuple` is the tuple of the parts'
+     * types, always a `Tuple`, and `names` has a name for each part. It is a subtype of `tuple`, and
+     * only the checker tells the two apart: `unlabeled` gives the type a program is compiled with. */
+    Labeled(names: Buf[string], tuple: &Type)
     /** A function type; `sendable` is set for `@sendable (A) -> B`, whose values capture only
      * sendable values and reach no module-level state a thread may not, so they may run on any
      * thread. */
@@ -74,6 +78,86 @@ end Type
 representation(t: &Type) -> &Type = *t match
     Opaque(_, _, _, repr) -> representation(repr)
     _ -> t
+
+/** `t` as the plain tuple it is where it is a tuple with named parts, the names of types inside it
+ * left alone. */
+plain(t: &Type) -> &Type = *t match
+    Labeled(_, tuple) -> tuple
+    _ -> t
+
+/** Whether `t` is a tuple, its parts named or not. */
+is_tuple(t: &Type) -> bool = *plain(t) is Tuple(_)
+
+/** The parts of a tuple type, its parts named or not. */
+tuple_parts(t: &Type) -> Option[Buf[&Type]] = *plain(t) match
+    Tuple(parts) -> Some(parts)
+    _ -> None
+
+/** The names of a tuple type's parts, none where they have none. */
+part_names(t: &Type) -> Option[Buf[string]] = *t match
+    Labeled(names, _) -> Some(names)
+    _ -> None
+
+/** The position of the part named `name` in the tuple type `t`. */
+part_named(t: &Type, name: string) -> Option[usize]
+    *t match
+        Labeled(names, _) ->
+            for i in 0..<names.len()
+                if names[i] == name then return Some(i)
+            None
+        _ -> None
+
+/** Whether two tuples' parts have the same names in the same order. */
+same_names(xs: Buf[string], ys: Buf[string]) -> bool
+    if xs.len() != ys.len() then return false
+    for i in 0..<xs.len()
+        if xs[i] != ys[i] then return false
+    true
+
+/** Whether `t` has a tuple with named parts anywhere in it. */
+has_labels(t: &Type) -> bool = *t match
+    Labeled(_, _) -> true
+    Tuple(items) -> any_labels(items)
+    Function(params, result, _) -> any_labels(params) || has_labels(result)
+    ByName(inner) -> has_labels(inner)
+    Contextual(inner) -> has_labels(inner)
+    Data(_, _, args) -> any_labels(args)
+    Class(_, _, args) -> any_labels(args)
+    Union(members) -> any_labels(members)
+    Opaque(_, _, args, repr) -> any_labels(args) || has_labels(repr)
+    Constructor(body, _) -> has_labels(body)
+    Applied(head, args) -> has_labels(head) || any_labels(args)
+    _ -> false
+
+private any_labels(items: Buf[&Type]) -> bool
+    for item in items
+        if has_labels(item) then return true
+    false
+
+/** `t` with the names of tuples' parts forgotten at every depth: the type its values are compiled
+ * with, one for tuples that differ only in names. */
+unlabeled(t: &Type) -> &Type = if has_labels(t) then without_labels(t) else t
+
+private without_labels(t: &Type) -> &Type = *t match
+    Labeled(_, tuple) -> without_labels(tuple)
+    Tuple(items) -> Tuple(all_unlabeled(items))
+    Function(params, result, sendable) -> Function(all_unlabeled(params), unlabeled(result), sendable)
+    ByName(inner) -> ByName(unlabeled(inner))
+    Contextual(inner) -> Contextual(unlabeled(inner))
+    Data(id, name, args) -> Data(id, name, all_unlabeled(args))
+    Class(id, name, args) -> Class(id, name, all_unlabeled(args))
+    Union(members) -> union_of(all_unlabeled(members))
+    Opaque(id, name, args, repr) -> Opaque(id, name, all_unlabeled(args), unlabeled(repr))
+    Constructor(body, arity) -> Constructor(unlabeled(body), arity)
+    Applied(head, args) -> Applied(unlabeled(head), all_unlabeled(args))
+    _ -> t
+
+/** `unlabeled` of each type of a list. */
+all_unlabeled(items: Buf[&Type]) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for item in items
+        out.push(unlabeled(item))
+    out
 
 /** The owner of the holes of a `Constructor`'s body. */
 hole_owner() -> usize = 1usize << 44
@@ -133,6 +217,7 @@ members_of(t: &Type) -> Buf[&Type] = *t match
  * converted to an `Any`, a scalar member in a box. */
 erase_unions(t: &Type) -> &Type = *t match
     Union(_) -> AnyType
+    Labeled(names, tuple) -> Labeled(names, erase_unions(tuple))
     Tuple(items) -> Tuple(erase_all(items))
     Function(params, result, sendable) -> Function(erase_all(params), erase_unions(result), sendable)
     ByName(inner) -> ByName(erase_unions(inner))
@@ -150,7 +235,8 @@ private erase_all(items: Buf[&Type]) -> Buf[&Type]
 
 /** `t` with every union whose members are all references replaced by `Any`, at any depth, since such
  * a union is laid out as an `Any` holding its member. A union with a scalar member has a layout of
- * its own, a tag and a payload, so it stays, its members erased the same way. */
+ * its own, a tag and a payload, so it stays, its members erased the same way. A tuple's names are
+ * forgotten too, since its layout has none. */
 erase_reference_unions(t: &Type) -> &Type = *t match
     Union(members) ->
         val inner = erase_reference_all(members)
@@ -158,6 +244,7 @@ erase_reference_unions(t: &Type) -> &Type = *t match
         for m in inner
             if is_scalar_member(m) then scalar = true
         if scalar then union_of(inner) else AnyType
+    Labeled(_, tuple) -> erase_reference_unions(tuple)
     Tuple(items) -> Tuple(erase_reference_all(items))
     Function(params, result, sendable) -> Function(erase_reference_all(params), erase_reference_unions(result), sendable)
     ByName(inner) -> ByName(erase_reference_unions(inner))
@@ -217,6 +304,7 @@ union_holds_reference(t: &Type) -> bool
 /** Whether `t` names a union anywhere in it. */
 has_union(t: &Type) -> bool = *t match
     Union(_) -> true
+    Labeled(_, tuple) -> has_union(tuple)
     Tuple(items) -> any_union(items)
     Function(params, result, _) -> any_union(params) || has_union(result)
     ByName(inner) -> has_union(inner)
@@ -294,6 +382,7 @@ is_pattern_owner(owner: usize) -> bool = owner >= (1usize << 43) && owner < (1us
 /** Whether `t` names a type of a refining pattern's. */
 names_pattern_type(t: &Type) -> bool = *t match
     TypeVar(owner, _, _) -> is_pattern_owner(owner)
+    Labeled(_, tuple) -> names_pattern_type(tuple)
     Tuple(items) -> any_pattern_type(items)
     Function(params, result, _) -> any_pattern_type(params) || names_pattern_type(result)
     ByName(inner) -> names_pattern_type(inner)
@@ -316,6 +405,7 @@ is_alias_owner(owner: usize) -> bool = owner >= (1usize << 45) && owner < (1usiz
 /** Whether `t` names a type alias's type parameter. */
 names_alias_param(t: &Type) -> bool = *t match
     TypeVar(owner, _, _) -> is_alias_owner(owner)
+    Labeled(_, tuple) -> names_alias_param(tuple)
     Tuple(items) -> any_alias_param(items)
     Function(params, result, _) -> any_alias_param(params) || names_alias_param(result)
     ByName(inner) -> names_alias_param(inner)
@@ -331,6 +421,7 @@ names_alias_param(t: &Type) -> bool = *t match
 /** Whether `t` names type parameter `index` of `owner`. */
 names_type_var(t: &Type, owner: usize, index: usize) -> bool = *t match
     TypeVar(o, i, _) -> o == owner && i == index
+    Labeled(_, tuple) -> names_type_var(tuple, owner, index)
     Tuple(items) -> any_names_type_var(items, owner, index)
     Function(params, result, _) -> any_names_type_var(params, owner, index) || names_type_var(result, owner, index)
     ByName(inner) -> names_type_var(inner, owner, index)
@@ -407,7 +498,7 @@ private covers_tuple(stated: &Type, t: &Type) -> bool
     val own = *stated match
         Tuple(own) -> own.len()
         _ -> return false
-    *t match
+    *plain(t) match
         Tuple(parts) -> parts.len() == own
         _ -> false
 
@@ -428,6 +519,9 @@ same_type(a: &Type, b: &Type) -> bool = *a match
         _ -> false
     Tuple(xs) -> *b match
         Tuple(ys) -> same_types(xs, ys)
+        _ -> false
+    Labeled(xs, t) -> *b match
+        Labeled(ys, u) -> same_names(xs, ys) && same_type(t, u)
         _ -> false
     Function(xs, r, m) -> *b match
         Function(ys, s, n) -> m == n && same_types(xs, ys) && same_type(r, s)
@@ -480,8 +574,13 @@ private same_types(xs: Buf[&Type], ys: Buf[&Type]) -> bool
     true
 
 /** Whether a value of type `from` may be used where `to` is expected: a `@sendable` function type
- * is one of the plain function type with the same parameters and result. */
-conforms(from: &Type, to: &Type) -> bool = *from is Nothing || alike(from, to) || forgets_sendable(from, to)
+ * is one of the plain function type with the same parameters and result, and a tuple with named parts
+ * one of the tuple without the names. */
+conforms(from: &Type, to: &Type) -> bool = *from is Nothing || alike(from, to) || forgets_sendable(from, to) || forgets_names(from, to)
+
+private forgets_names(from: &Type, to: &Type) -> bool = *from match
+    Labeled(_, tuple) -> alike(tuple, to)
+    _ -> false
 
 /** Whether `from` is a `@sendable` function type and `to` the plain one it is a subtype of. */
 forgets_sendable(from: &Type, to: &Type) -> bool = *from match
@@ -523,6 +622,9 @@ private alike(a: &Type, b: &Type) -> bool
     *a match
         Tuple(xs) -> *b match
             Tuple(ys) -> all_alike(xs, ys)
+            _ -> false
+        Labeled(xs, t) -> *b match
+            Labeled(ys, u) -> same_names(xs, ys) && alike(t, u)
             _ -> false
         Function(xs, r, m) -> *b match
             Function(ys, s, n) -> m == n && all_alike(xs, ys) && alike(r, s)
@@ -596,6 +698,7 @@ type_name(t: &Type) -> string = *t match
     Byte -> "byte"
     Int(bits) -> if bits == IntBits then "int" elif bits == 64 then "long" else s"i$bits"
     Tuple(items) -> "(" + type_list(items) + ")"
+    Labeled(names, tuple) -> labeled_name(names, tuple)
     Function(params, result, sendable) -> (if sendable then "@sendable (" else "(") + type_list(params) + ") -> " + type_name(result)
     ByName(inner) -> "-> " + type_name(inner)
     Contextual(inner) -> "using " + type_name(inner)
@@ -607,6 +710,19 @@ type_name(t: &Type) -> string = *t match
     Union(members) -> union_name(members)
     Constructor(body, arity) -> if leaves_all_open(body, arity) then constructor_head_name(body) else type_name(body)
     Applied(head, args) -> type_name(head) + "[" + type_list(args) + "]"
+
+private labeled_name(names: Buf[string], tuple: &Type) -> string = *tuple match
+    Tuple(items) ->
+        var out = str_builder()
+        out.push("(")
+        for i in 0..<items.len()
+            if i > 0 then out.push(", ")
+            out.push(names[i])
+            out.push(": ")
+            out.push(type_name(items[i]))
+        out.push(")")
+        out.finish()
+    _ -> type_name(tuple)
 
 /** Whether a constructor's body leaves every argument open, in order, so the constructor is written
  * as its type's bare name: `Option`, not `Option[_]`. */
@@ -655,6 +771,15 @@ private type_list(items: Buf[&Type]) -> string
  * under several names (`ActorContext` and the core library's `avin::actors.ActorContext`). */
 type_key(t: &Type) -> string = *t match
     Tuple(items) -> "(" + key_list(items) + ")"
+    Labeled(names, tuple) ->
+        var out = str_builder()
+        out.push("<")
+        for i in 0..<names.len()
+            if i > 0 then out.push(", ")
+            out.push(names[i])
+        out.push(">")
+        out.push(type_key(tuple))
+        out.finish()
     Function(params, result, sendable) -> (if sendable then "@sendable (" else "(") + key_list(params) + ") -> " + type_key(result)
     ByName(inner) -> "-> " + type_key(inner)
     Contextual(inner) -> "using " + type_key(inner)
@@ -698,6 +823,7 @@ closed_type_key(t: &Type) -> Option[string] = if is_closed(t) then Some(type_key
 is_closed(t: &Type) -> bool = *t match
     TypeVar(_, _, _) -> false
     Var(_) -> false
+    Labeled(_, tuple) -> is_closed(tuple)
     Tuple(items) -> all_closed(items)
     Function(params, result, _) -> all_closed(params) && is_closed(result)
     ByName(inner) -> is_closed(inner)
@@ -770,6 +896,7 @@ builtin_name_pattern(p: &Pattern) -> Option[string] = p.kind match
 /** Whether `t` still names an unknown the checker has not solved. */
 has_unknowns(t: &Type) -> bool = *t match
     Var(_) -> true
+    Labeled(_, tuple) -> has_unknowns(tuple)
     Tuple(items) -> any_unknowns(items)
     Function(params, result, _) -> any_unknowns(params) || has_unknowns(result)
     ByName(inner) -> has_unknowns(inner)
@@ -791,6 +918,7 @@ private any_unknowns(items: Buf[&Type]) -> bool
  * check, whose error is already reported. */
 holds_error(t: &Type) -> bool = *t match
     ErrorType -> true
+    Labeled(_, tuple) -> holds_error(tuple)
     Tuple(items) -> any_holds_error(items)
     Function(params, result, _) -> any_holds_error(params) || holds_error(result)
     ByName(inner) -> holds_error(inner)
@@ -803,7 +931,8 @@ holds_error(t: &Type) -> bool = *t match
     Applied(head, args) -> holds_error(head) || any_holds_error(args)
     _ -> false
 
-private any_holds_error(items: Buf[&Type]) -> bool
+/** Whether one of `items` holds an error, as `holds_error` finds it. */
+any_holds_error(items: Buf[&Type]) -> bool
     for item in items
         if holds_error(item) then return true
     false
@@ -811,6 +940,7 @@ private any_holds_error(items: Buf[&Type]) -> bool
 /** `t` with the type parameters of function `owner` replaced by `args`. */
 substitute(t: &Type, owner: usize, args: Buf[&Type]) -> &Type = *t match
     TypeVar(o, index, _) -> if o == owner && index < args.len() then args[index] else t
+    Labeled(names, tuple) -> Labeled(names, substitute(tuple, owner, args))
     Tuple(items) -> Tuple(substitute_all(items, owner, args))
     Function(params, result, sendable) -> Function(substitute_all(params, owner, args), substitute(result, owner, args), sendable)
     ByName(inner) -> ByName(substitute(inner, owner, args))
@@ -835,6 +965,7 @@ solve(vars: Buf[Option[&Type]], t: &Type) -> &Type = *t match
     Var(id) -> vars[id] match
         Some(bound) -> solve(vars, bound)
         None -> t
+    Labeled(names, tuple) -> Labeled(names, solve(vars, tuple))
     Tuple(items) -> Tuple(solve_all(vars, items))
     Function(params, result, sendable) -> Function(solve_all(vars, params), solve(vars, result), sendable)
     ByName(inner) -> ByName(solve(vars, inner))

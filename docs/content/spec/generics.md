@@ -120,8 +120,9 @@ class SortedPair[T: Ordered](first: T, second: T)
   other, so the type has no automatic one at its other instances.
 - **Two impls of one trait never both hold of a type**: there is no "more specific wins". An
   instance impl beside the type's own impl of the trait is allowed only where the instance misses
-  that impl's bounds, and two instance impls only where no instance matches both. A missed bound
-  counts only if it is missed for good: where some module other than the impl's own and the core
+  that impl's bounds, and two instance impls only where no instance matches both: `impl Show for
+  Box[int]` stands beside `impl Show for Box[string]`, but not beside `impl[T] Show for Box[T]`, and
+  `impl Show for Box[List[int]]` not beside `impl[T] Show for Box[List[T]]`. A missed bound counts only if it is missed for good: where some module other than the impl's own and the core
   library could still write the impl meeting it (one able to name the bound and the type without
   importing a module that imports it), the two impls overlap. The error names both impls, and the
   module where one could arise. `Integer` is closed, so a type that is not an integer misses it for
