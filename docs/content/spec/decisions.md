@@ -21423,6 +21423,41 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   written with it. `uri` and `encode` give the whole. ALTERNATIVE: every field with the secret starred
   out, longer, and wrong to read as the constructor call it looks like.
 
+- Proposed 2026-12-24 (branch `net-secrets`; [`Url`](/spec/system-library/#url)): **a `Url` displays,
+  and shows in `debug`, with `***` for its user information; `href` is the whole URL, which
+  `Url.parse` reads back.** `unicodeText`, text for a person, hides it as well, and the traps of
+  `Url(text)`, `withUserInfo`, `withHost` and `withScheme` do. This replaces "a `Url` displays as the
+  text it was read from". WHY: a URL is logged, put in a message and compared in tests far more often
+  than its text is needed for sending, and a password shown by mistake cannot be taken back, while a
+  program that sent `***` is refused by the server at once and is fixed by one word. The library's own
+  HTTP and WebSocket clients build what they send from the components, so what is sent is unchanged.
+  - **All of the user information is hidden, the user as well as the password.** WHY: a token is often
+    written as the user, `https://TOKEN@host/` or `https://TOKEN:@host/`, and nothing tells it from a
+    name. ALTERNATIVE: `user:***@`, which says more and gives such a token away.
+  - **A mark stays where it was**, so a reader sees that there was some. ALTERNATIVES: leaving it out,
+    which reads as a URL without any and is sent as one; a mark no URL may hold, `<hidden>@`, which
+    makes parsing the shown text an error rather than another URL (stronger, but it reads as a broken
+    URL in every log).
+  - **`Debug` alone hiding it, `Display` keeping the round trip**, was the other choice: it breaks no
+    program that sends `s"$url"`, but a log line and a message are written with `Display`, which is
+    where the password is seen.
+  - **`Url.redact(text)` does the same for a URL held as text**, as `Request.url` and a `Proxy`'s are.
+    Text that is not a URL is hidden up to its last `@`, since a password holding a `/`, a `#` or a
+    space is a common reason for its not being one. ALTERNATIVE: leaving such text out of the message,
+    which takes away what a person looks for in it.
+  Review with the user: a program that sends or stores a `Url`'s displayed text must take `href`.
+
+- Proposed 2026-12-24 (branch `net-secrets`): **the other types of `avin.net` that hold a secret show
+  what identifies them: a `TlsIdentity` its certificate's subject (`TlsIdentity(CN=client)`), a
+  `Cookie` its name, a `StoredCookie` its name, domain and path**, in `Display` and `Debug` both, as an
+  `OtpUri` does. `pem` and `header` give the whole. A certificate that cannot be read is said to be
+  so, and nothing of it shown, since a key put there by mistake is one. Errors follow: an `HttpError`
+  names a URL as `Url.redact` gives it, and a line sent where a header belongs by its first word, since
+  the rest may be a `Set-Cookie`'s value. WHY: a displayed `TlsIdentity` was a private key in the log.
+  ALTERNATIVES: a count of the certificates in place of the subject, which needs no certificate read
+  and identifies nothing; a digest of a cookie's value, to tell two apart in a log, which lets a short
+  value be guessed.
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is

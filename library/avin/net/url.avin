@@ -45,8 +45,12 @@ impl Error for UrlError
 // An absolute URL. `host` is `None` where the URL has no authority (`mailto:a@b`) and `Some("")`
 // where the authority is empty (`file:///etc`); an IPv6 host keeps its brackets. The scheme and host
 // are held in lower case, and a port that is the scheme's default is held as `None`, so two URLs that
-// differ only in those are equal, and a `Url` displays as the text it was read from with exactly those
-// differences.
+// differ only in those are equal, and `href` is the text a `Url` was read from with exactly those
+// differences, which `Url.parse` reads back as the same URL.
+//
+// User information is often a password or a token, so a `Url` displays, and shows in `debug`, with
+// `***` in its place: `https://***@example.com/`. That text is for a person or a log; a program that
+// sends or stores a URL takes `href`. The other components are shown whole, a secret in a query too.
 //
 // - `scheme`: The scheme in lower case, without its colon: `https`.
 // - `userInfo`: What stands before the `@`, as written with its escapes, such as `user:password`;
@@ -109,7 +113,7 @@ impl Url
   // The URL with another scheme, held in lower case. A scheme that is not one traps.
   withScheme(s: string) -> Url
     if s.isEmpty then fail("no scheme")
-    checked(s, checkScheme(s))
+    checked(hiddenFrom(s, 0), checkScheme(s))
     made(s, userInfo, host, port, path, query, fragment)
 
   // The URL with user information, as written with its escapes, or with none. User information
@@ -118,8 +122,8 @@ impl Url
     u match
       Some(t) ->
         if host.isEmpty then fail("user information without a host")
-        checked(t, checkComponent(t, 0, t.byteLength, UserInfoPart))
-        checked(t, decodeRange(t, 0, t.byteLength, false).map(d -> ()))
+        checked("the user information", checkComponent(t, 0, t.byteLength, UserInfoPart))
+        checked("the user information", decodeRange(t, 0, t.byteLength, false).map(d -> ()))
       None -> ()
     made(scheme, u, host, port, path, query, fragment)
 
@@ -134,7 +138,7 @@ impl Url
   withHost(h: Option[string]) -> Url
     h match
       Some(t) ->
-        checked(t, checkHost(t, 0, t.byteLength))
+        checked(hiddenFrom(t, 0), checkHost(t, 0, t.byteLength))
         if path.nonEmpty and not path.startsWith("/")
           fail("a path beside an authority must begin with /")
       None ->
@@ -202,21 +206,29 @@ impl Url
   // reads is never a name the URL does not reach.
   unicodeHost -> Option[string] = host.map(h -> unicodeName(h))
 
-  // The URL written out as `display` writes it, with the host as `unicodeHost` gives it:
-  // `Url("http://Bücher.example/").unicodeText` is `http://bücher.example/`, where the URL itself
-  // displays as `http://xn--bcher-kva.example/`.
-  unicodeText -> string = written(unicodeHost)
+  // The URL written out as `display` writes it, for a person to read, with the host as `unicodeHost`
+  // gives it: `Url("http://Bücher.example/").unicodeText` is `http://bücher.example/`, where the URL
+  // itself displays as `http://xn--bcher-kva.example/`. User information is `***` here too.
+  unicodeText -> string = written(unicodeHost, shownUserInfo)
+
+  // The whole URL as text, its user information included, as it is sent and stored:
+  // `Url("HTTP://me:pw@Example.COM/").href` is `http://me:pw@example.com/`. `Url.parse` reads it back
+  // as the same URL. It may hold a password, which displaying the URL hides.
+  href -> string = written(host, userInfo)
+
+  // The user information as it is displayed: `***` for any but an empty one.
+  private shownUserInfo -> Option[string] = userInfo.map(u -> if u.isEmpty then u else Hidden)
 
   // The URL written out: `scheme:`, then `//`, the user information and `@`, the host and `:port`
   // where there is an authority, then the path, `?query` and `#fragment`.
-  private written(hostText: Option[string]) -> string
+  private written(hostText: Option[string], user: Option[string]) -> string
     val out = StringWriter()
     out.write(scheme)
     out.write(":")
     hostText match
       Some(h) ->
         out.write("//")
-        userInfo match
+        user match
           Some(u) ->
             out.write(u)
             out.write("@")
@@ -242,14 +254,42 @@ impl Url
     out.text
 
 impl Display for Url
-  display(out: Writer, spec: FormatSpec) = out.writeField(written(host), spec)
+  // Writes the URL with `***` for its user information, `https://***@example.com/`, so that one in a
+  // log line gives no password away; `href` is the whole URL.
+  display(out: Writer, spec: FormatSpec) = out.writeField(written(host, shownUserInfo), spec)
+
+impl Debug for Url
+  // Writes what `Display` does, so the message of a failed `assertEq` hides the password too.
+  debug(out: Writer, spec: FormatSpec) = out.writeField(written(host, shownUserInfo), spec)
+
+// What stands for user information where a URL is shown.
+private val Hidden = "***"
 
 // Reading a URL from text, and encoding text for one.
 object Url
-  // The text read as a URL; text that is not one traps with the error's message and the text.
+  // The text read as a URL; text that is not one traps with the error's message and the text, as
+  // `Url.redact` gives it.
   apply(text: string) -> Url = Url.parse(text) match
     Ok(u) -> u
-    Err(e) -> fail(s"${e.message}: $text")
+    Err(e) -> fail(s"${e.message}: ${Url.redact(text)}")
+
+  // `text` with `***` for the user information of the URL it is, as displaying a `Url` hides it, and
+  // otherwise as it was written: for a log or a message about a URL held as text, such as
+  // `Request.url`. In text that is not a URL, everything up to the last `@` is hidden but a scheme
+  // and its `//`, since a password with a character it may not hold is a common reason for that.
+  redact(text: string) -> string = Url.parse(text) match
+    Ok(u) -> u.userInfo match
+      Some(info) if info.nonEmpty ->
+        val start = text.indexOf("//") + 2
+        text.slice(0, start) + Hidden + rest(text, start + info.byteLength)
+      _ -> text
+    Err(_) ->
+      val slashes = text.indexOf("//")
+      val schemed = slashes == 0
+        or (slashes > 1
+          and code(text, slashes - 1) == int(':')
+          and checkScheme(text.slice(0, slashes - 1)).isOk)
+      hiddenFrom(text, if schemed then slashes + 2 else 0)
 
   // The text read as a URL, or what is wrong with it. The text must begin with a scheme; each
   // component's percent-escapes must decode to UTF-8.
@@ -349,7 +389,12 @@ private defaultPort(scheme: string) -> Option[int] = scheme match
   "wss" -> Some(443)
   _ -> None
 
-// Traps with the error's message and the text it was found in.
+// `text` with `***` for what stands from `start` up to its last `@`, where there is anything.
+private hiddenFrom(text: string, start: int) -> string
+  val at = text.lastIndexOf("@")
+  if at <= start then text else text.slice(0, start) + Hidden + rest(text, at)
+
+// Traps with the error's message and `text`, which shows or names what it was found in.
 private checked(text: string, r: Result[unit, UrlError])
   r match
     Ok(_) -> ()
