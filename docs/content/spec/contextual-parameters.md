@@ -10,7 +10,7 @@ Every function on the way down needs to pass them on, and most of those function
 with them. A **contextual parameter** is such a value. A function declares it after `using`, a
 caller declares a **`given`** of its type, and each call finds it without its being written:
 
-```text
+```avin
 import app.db.{Db, Row, Transaction}
 
 insert(row: Row, using tx: Transaction) = tx.execute("insert into rows values (?, ?)", row.values)
@@ -56,7 +56,7 @@ surrounding work.
 
 ## Declaring a given
 
-```text
+```avin
 given tx = db.begin()
 given log: Logger = FileLogger("app.log")
 ```
@@ -86,7 +86,7 @@ mutable context is an object whose own state changes.
 
 ## `using` parameters
 
-```text
+```avin
 log(message: string, level: Level = Level.Info, using logger: Logger) = logger.write(level, message)
 
 class OrderService(using db: Db, logger: Logger)
@@ -207,7 +207,7 @@ takes a `Tx` from the givens where it is called, `(Row, using Tx) -> unit` a `Ro
 then a `Tx`, and `(using Tx, Log) -> R` two. `using` marks every parameter after it, and holds only
 types: a function type has no names and no defaults. `@sendable (using Tx) -> R` is one too.
 
-```text
+```avin
 transaction[R](db: Db, body: (using Tx) -> R) -> R
   given tx = db.begin()
   val result = body()

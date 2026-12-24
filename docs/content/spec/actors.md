@@ -18,7 +18,7 @@ library is `avin.actors`.
 
 ## Declaring an actor
 
-```text
+```avin
 import avin.actors.{ActorRef, spawn}
 
 data CounterMsg
@@ -53,7 +53,7 @@ actor Counter(start: int) receives CounterMsg
   a timer's handler, a callback) does so in a statement after the last field. Where it keeps the
   handle it is given, that goes in a `var` assigned there:
 
-  ```text
+  ```avin
   actor Sensor(sink: ActorRef[int]) receives int
     val g = Graph()
     val reading = g.atom(0)
@@ -106,7 +106,7 @@ main()
 
 ## Starting, telling and asking
 
-```text
+```avin
 import avin.actors.{spawn, AskError}
 import avin.time
 
@@ -338,7 +338,7 @@ connection, and a large buffer filled by one actor goes to the next.
 - **A mutable object graph moves inside an `Isolated[T]`.** `isolate(body)` runs its body, a by-name
   argument written in place or as a trailing block, and wraps what it returns:
 
-  ```text
+  ```avin
   val chunk = isolate
     val b = Buffer[byte]()
     for i in 0..<size do b.append(byte.wrap(i))
@@ -381,7 +381,7 @@ connection, and a large buffer filled by one actor goes to the next.
   and moves the array again after. An array taken back by the code that moved it is that code's
   again, through the references it kept:
 
-  ```text
+  ```avin
   val chunk = conn.read(16384)?
   writer.send(Isolated.move(chunk))      // chunk(0) here traps
   val again = done.receive().get.take()  // the same array, ours again: again === chunk
@@ -696,7 +696,7 @@ Log#1: two
 
 **`machine`** declares a type whose objects move between declared **states**, driven by **events**:
 
-```text
+```avin
 data DoorEvent
   Open
   Close
@@ -769,7 +769,7 @@ The actor's own `stop()` is an arm's value too, wherever `stay` is one: the acto
 [stops](#lifecycle) and has no next state to name, so it keeps the one it is in, as `stop()` and
 then `stay` does:
 
-```text
+```avin
 data ConnMsg
   Connect(host: string)
   Connected(socket: Socket)
