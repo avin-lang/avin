@@ -20810,6 +20810,33 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Settled on the user's delegation 2026-12-23 (branch `phantom-display`): **the fields decide which
+  type parameters a derived trait is conditional on**, for the automatic `Display` and `Debug`, for
+  `derives Ord`, `Display` and `Debug` on a class or a data type, and for every trait a template
+  derives. A parameter is bounded only where a field has the trait only if the parameter does, so
+  `data Door[S](name: string)` displays at every `S`. The answer is the least set of bounds under
+  which every field conforms, worked out over all derived impls together, so recursive and mutually
+  recursive types ask nothing by holding each other. `Eq` and `Hash` hold of every type and are
+  unchanged, as are `Sendable` and `Boundary`, which already follow the structure. WHY: the chapter
+  said a data type displays wherever its fields do, and a parameter that only marks a state could not
+  be shown in generic code. A value of such an instance held as an `Any` now meets a `Display` test
+  it failed before, and prints as its fields do. ALTERNATIVES: bound every parameter, as before (refuses
+  what the fields allow); drop only a parameter no field names (`data House[S](doors: List[Door[S]])`
+  would still ask); have the program mark the parameter (a second way to say what the fields say).
+  Review with the user: adding a field that needs the trait of a parameter now narrows where the type
+  has it, seen at the uses.
+- Proposed 2026-12-23 (branch `phantom-display`): **a type that derives a trait and also implements it
+  for one instance of itself keeps every parameter bounded.** WHY: the two are written together only
+  because the instance's argument lacks the trait; without the bound both would hold of it, and a
+  program that compiles would be refused. ALTERNATIVE: report the overlap and have the program drop
+  one.
+- Proposed 2026-12-23 (branch `phantom-display`): **the fields are asked for the derived trait, also under
+  a template whose hook asks another trait of them, and where a field lacks it at any arguments each
+  parameter a field names stays bounded.** WHY: the hook's bound is known only from the template's
+  body, checked after every conformance is known. So `data Labelled[A: FromText](value: A) derives
+  FromPairs` still holds only where `A` is a `FromPairs` too, as before. ALTERNATIVE: have a template
+  state its hook's bound in its header, which would free such a parameter and is a syntax of its own.
+  Review with the user.
 - Settled on the user's delegation 2026-12-23 (branch `package-imports`): **a package imports only from
   the packages its own manifest names** ([packages](/spec/packages/#what-a-dependency-brings-in)). A
   module of a package that only a dependency names is refused, the error naming the package and the

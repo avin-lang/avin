@@ -366,11 +366,25 @@ whose `walk` and `build` are written for `Order`'s shape.
   checked, so `data Tree(label: string, children: List[Tree]) derives JsonEncoder` holds through
   `List`'s bounded impl and its own; the calls recurse at run time as hand-written ones would.
 - **Generic types derive conditionally**, as the derived `Ord`, `Display` and `Debug` do: `data
-  Box[A](item: A) derives JsonEncoder` is `impl[A: JsonEncoder] JsonEncoder for Box[A]`, each
-  parameter bounded by the trait, so a `Box[int]` encodes and a `Box` of a type without an encoder
-  does not. Where the hook's bound is another trait, the type bounds its parameter by it itself,
-  `data Labelled[A: FromText](value: A) derives FromPairs`, and the error at the `derives` entry says
-  so.
+  Box[A](item: A) derives JsonEncoder` is `impl[A: JsonEncoder] JsonEncoder for Box[A]`, so a
+  `Box[int]` encodes and a `Box` of a type without an encoder does not. Where the hook's bound is
+  another trait, the type bounds its parameter by it itself, `data Labelled[A: FromText](value: A)
+  derives FromPairs`, and the error at the `derives` entry says so.
+- **The fields decide which parameters are bounded.** A parameter is bounded by the trait only where
+  some field has the trait only if the parameter does. Held outright, or under a type that needs it
+  of its argument, as `Option[A]` and `List[A]` do, it is bounded; in no field, or only where another
+  type asks nothing of it, it is not. With `data Id[S](n: long) derives JsonEncoder` and `data
+  Entry[S, A](id: Id[S], value: A) derives JsonEncoder`, an `Id` encodes whatever `S` is, and an
+  `Entry` wherever `A` does. A type that holds itself, or another type that holds it, asks nothing by
+  that alone: `data Chain[S]` with `Link(n: int, next: Chain[S])` bounds no parameter. It is the
+  derived trait the fields are asked for, also where the hook's bound is another trait, so
+  `Labelled`'s `A` is bounded by both. In three cases more is bounded:
+  - where a field lacks the derived trait whatever the parameters are, every parameter a field names
+    is;
+  - a trait that requires another bounds what the type's conformance to that one needs;
+  - a type that also implements the trait for one instance of itself, `impl JsonEncoder for
+    Id[Draft]` beside `derives JsonEncoder`, bounds every parameter, so that the two hold of
+    different types.
 - **Static members are derived too.** A template's `static decode` becomes `Order.decode`, called
   through a bound as `A.decode(r)`.
 
