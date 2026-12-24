@@ -1,15 +1,24 @@
-module avin.cbor
-
 // CBOR (RFC 8949): a binary data format of integers, byte and text strings, arrays, maps, tags, floats
-// and simple values. A value is a `Cbor` tree; bytes are read into one with `parse` and written from
-// one with `encode`; a program's own types go to and from bytes through `derives CborEncoder,
-// CborDecoder`, as in `encode(person)` and `decode[Person](bytes)`. `CborReader` and `CborWriter` do
-// the same a piece at a time over an `avin.io.Reader` and an `avin.io.ByteWriter`.
+// and simple values. Start with `encode` and `decode`: a type that `derives CborEncoder, CborDecoder`
+// goes to bytes and back, as a map of its fields by name. Data whose shape is not known beforehand is
+// read into a [`Cbor`] tree with `parse`, and a tree is written with `encodeTree`. [`CborReader`] and
+// [`CborWriter`] do the same an item at a time, over an `avin.io.Reader` and an `avin.io.ByteWriter`.
 //
-// Everything that arrives from outside is checked against `CborOptions`: how deep arrays, maps and
+// Everything that arrives from outside is checked against [`CborOptions`]: how deep arrays, maps and
 // tags nest, how many elements a collection holds, how long a string is and how many bytes a document
-// may take altogether. A length that promises more than the input holds is an error before anything
-// is allocated for it.
+// may take altogether. A length beyond its limit is an error before anything is allocated for it.
+//
+// ```
+// import avin.cbor.{CborDecoder, CborEncoder, decode, encode}
+//
+// data Person(name: string, age: int) derives CborEncoder, CborDecoder
+//
+// main()
+//   val bytes = encode(Person("Ada", 36))
+//   println(bytes.length) // prints 16
+//   println(decode[Person](bytes)) // prints Ok(Person(Ada, 36))
+// ```
+module avin.cbor
 
 import avin.encoding.fromHex
 import avin.encoding.toHex
@@ -22,29 +31,50 @@ import avin.io.Reader
 // same 64 bits. Simple values other than false, true, null and undefined are `Simple(n)` for `n` in
 // 0..19 or 32..255.
 data Cbor
+  // An integer that fits a `long`.
   Num(value: long)
+  // An integer from 2^63 to 2^64 - 1: `bits` read as an unsigned number.
   BigUnsigned(bits: long)
+  // An integer below a `long`'s least, down to -2^64: -1 minus `bits` read as an unsigned number.
   BigNegative(bits: long)
+  // A byte string.
   Bytes(value: Array[byte])
+  // A text string.
   Text(value: string)
+  // An array of any values.
   Arr(items: Vector[Cbor])
+  // A map: its entries, each a key and a value, in the order of the document. A key may be any value,
+  // and one written twice is here twice.
   Dict(entries: Vector[(Cbor, Cbor)])
+  // A value with a tag number, which says how to understand it: tag 0 is a date and time as text.
   Tagged(tag: long, value: Cbor)
+  // A simple value without a name of its own, by its number.
   Simple(value: int)
+  // `true` or `false`.
   Bool(value: bool)
+  // The value `null`.
   Null
+  // The value `undefined`.
   Undefined
+  // A half-precision float, of 16 bits.
   Half(value: real)
+  // A single-precision float, of 32 bits.
   Single(value: real)
+  // A double-precision float, of 64 bits.
   Double(value: real)
 
 // One step of the path to a value at fault: a map's text key, or an array's index.
 data PathStep
+  // The value of the map's entry whose key is `name`.
   Key(name: string)
+  // The array's element at `at`, counted from 0; in a map that is read as a `HashMap` or a `TreeMap`,
+  // the entry at `at`.
   Index(at: int)
 
-// What is wrong with the bytes, and the offset of the first byte it concerns; a derived decoder adds
-// the path of the value at fault, outermost step first.
+// Why bytes could not be read. `message` says what is wrong, for a person. `offset` is the offset,
+// from 0, of the first byte it concerns. `path` leads to the value at fault, outermost step first; a
+// derived decoder fills it in, and `parse` leaves it empty. The error displays as all three:
+// `items[2].name: expected a text string, found an integer at byte 30`.
 data CborError(message: string, offset: long, path: List[PathStep] = [])
 
 impl CborError
@@ -79,6 +109,12 @@ impl Display for CborError
 // `strict`, the reader accepts only the deterministic encoding of RFC 8949 section 4.2: shortest
 // integer and length forms, shortest floats, definite lengths only, and map keys sorted without
 // repeats (for a tree, and for the text keys a derived decoder reads).
+//
+// `maxDepth` is how many arrays, maps and tags may be open inside one another; `maxItems` the most
+// elements of an array, or entries of a map, whose length is written before it (one of indefinite
+// length is bounded by `maxSize` alone); `maxBytes` the most
+// bytes of one byte or text string; `maxSize` the most bytes of the whole document. Whatever passes a
+// limit is a `CborError`. Change one by its name: `CborOptions(maxItems = 1000)`.
 data CborOptions(
     maxDepth: int = 128,
     maxItems: int = 1048576,
@@ -87,21 +123,23 @@ data CborOptions(
     strict: bool = false,
 )
 
-// The bytes of a document read as a tree, or the first thing wrong with them, with nothing after it.
+// The document that `bytes` hold as a tree, or the first thing wrong with them. The bytes hold one
+// value and nothing after it: more bytes, or none at all, are an error.
 parse(bytes: Array[byte], options: CborOptions = CborOptions()) -> Result[Cbor, CborError]
   val r = CborReader.fromBytes(bytes, options)
   val value = r.readValue()?
   r.finish()?
   Ok(value)
 
-// As `parse(bytes)`, read a piece at a time from `source`.
+// As `parse(bytes)`, read a piece at a time from `source`, to its end; a failure to read it is an
+// error too.
 parse(source: Reader, options: CborOptions = CborOptions()) -> Result[Cbor, CborError]
   val r = CborReader.fromReader(source, options)
   val value = r.readValue()?
   r.finish()?
   Ok(value)
 
-// The tree as bytes, as `encode` writes it. Every integer and length takes its shortest form and every array and map is of
+// The tree as bytes. Every integer and length takes its shortest form and every array and map is of
 // definite length. With `deterministic`, a float takes the shortest width that holds it exactly and a
 // map's entries are sorted by their encoded keys (RFC 8949 section 4.2.1), so equal trees give equal
 // bytes.
@@ -110,8 +148,10 @@ encodeTree(value: Cbor, deterministic: bool = false) -> Array[byte]
   w.value(value)
   w.toArray()
 
+// Makes values that are written with a tag: dates, times and integers of any size.
 object Cbor
-  // A tag 0 value: a date and time as RFC 3339 text.
+  // A tag 0 value: a date and time as RFC 3339 text, such as `2024-06-01T12:00:00Z`. The text is not
+  // checked.
   dateTime(text: string) -> Cbor = Tagged(0, Text(text))
 
   // A tag 1 value: seconds since the Unix epoch.
@@ -132,20 +172,22 @@ object Cbor
     Tagged(if negative then 3 else 2, Bytes(raw))
 
 impl Cbor
+  // The boolean, or `None` where this is another kind of value.
   asBool -> Option[bool] = self match
     Bool(b) -> Some(b)
     _ -> None
 
+  // Whether this is `Null`; `Undefined` is not.
   isNull -> bool = self match
     Null -> true
     _ -> false
 
-  // The integer, where it fits a `long`.
+  // The integer, or `None` where it does not fit a `long` or this is another kind of value.
   asLong -> Option[long] = self match
     Num(n) -> Some(n)
     _ -> None
 
-  // The integer as a `BigInt`: any integer, and a tag 2 or 3 bignum.
+  // The integer as a `BigInt`: any integer, and a tag 2 or 3 bignum; `None` for any other value.
   asInteger -> Option[BigInt] = self match
     Num(n) -> Some(BigInt(n))
     BigUnsigned(bits) -> Some(unsignedBig(bits))
@@ -154,7 +196,8 @@ impl Cbor
     Tagged(3, Bytes(raw)) -> Some(BigInt(-1) - bigOfBytes(raw))
     _ -> None
 
-  // The number as a `real`: a float, or an integer rounded to the nearest.
+  // The number as a `real`: a float, or a `Num` rounded to the nearest; `None` for any other value, a
+  // `BigUnsigned`, a `BigNegative` and a bignum among them.
   asReal -> Option[real] = self match
     Half(x) -> Some(x)
     Single(x) -> Some(x)
@@ -162,23 +205,29 @@ impl Cbor
     Num(n) -> Some(real(n))
     _ -> None
 
+  // The text of a text string, or `None` where this is another kind of value.
   asText -> Option[string] = self match
     Text(s) -> Some(s)
     _ -> None
 
+  // The bytes of a byte string, or `None` where this is another kind of value.
   asBytes -> Option[Array[byte]] = self match
     Bytes(b) -> Some(b)
     _ -> None
 
+  // The elements of an array, or `None` where this is another kind of value.
   asVector -> Option[Vector[Cbor]] = self match
     Arr(items) -> Some(items)
     _ -> None
 
+  // The entries of a map, each a key and a value, in the order of the document; `None` where this is
+  // another kind of value.
   asEntries -> Option[Vector[(Cbor, Cbor)]] = self match
     Dict(entries) -> Some(entries)
     _ -> None
 
   // The value of a map's entry whose key is the text `key`, the last where there are several.
+  // `None` where there is no such entry or this is not a map. The entries are searched one by one.
   get(key: string) -> Option[Cbor] = self match
     Dict(entries) ->
       var k = entries.length - 1
@@ -188,12 +237,13 @@ impl Cbor
       None
     _ -> None
 
-  // An array's element at `index`.
+  // An array's element at `index`, counted from 0; `None` where it is outside the array or this is
+  // not an array.
   get(index: int) -> Option[Cbor] = self match
     Arr(items) -> if 0 <= index < items.length then Some(items(index)) else None
     _ -> None
 
-  // The seconds since the Unix epoch of a tag 1 value.
+  // The seconds since the Unix epoch of a tag 1 value; `None` for any other value.
   asEpoch -> Option[real] = self match
     Tagged(1, Num(n)) -> Some(real(n))
     Tagged(1, Half(x)) -> Some(x)
@@ -201,7 +251,7 @@ impl Cbor
     Tagged(1, Double(x)) -> Some(x)
     _ -> None
 
-  // The RFC 3339 text of a tag 0 value.
+  // The text of a tag 0 value, as it was written; `None` for any other value.
   asDateTime -> Option[string] = self match
     Tagged(0, Text(s)) -> Some(s)
     _ -> None

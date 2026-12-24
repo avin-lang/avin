@@ -1,41 +1,70 @@
-module avin.msgpack
-
-// MessagePack: a binary data format of integers, floats, strings, binary data, arrays, maps and
-// extensions. A value is a `Msgpack` tree; bytes are read into one with `parse` and written from one
-// with `encodeTree`; a program's own types go to and from bytes through `derives MsgpackEncoder,
-// MsgpackDecoder`, as in `encode(person)` and `decode[Person](bytes)`. `MsgpackReader` and
-// `MsgpackWriter` do the same a piece at a time over an `avin.io.Reader` and an `avin.io.ByteWriter`.
+// MessagePack: a compact binary data format of integers, floats, strings, binary data, arrays, maps
+// and extensions. Start with `encode` and `decode`: a type that `derives MsgpackEncoder,
+// MsgpackDecoder` goes to bytes and back, as a map of its fields by name. Data whose shape is not
+// known beforehand is read into a [`Msgpack`] tree with `parse`, and a tree is written with
+// `encodeTree`. [`MsgpackReader`] and [`MsgpackWriter`] do the same an item at a time, over an
+// `avin.io.Reader` and an `avin.io.ByteWriter`.
 //
-// Everything that arrives from outside is checked against `MsgpackOptions`: how deep arrays and maps
-// nest, how many elements a collection holds, how long a string is and how many bytes a document may
-// take altogether. A length that promises more than the input holds is an error before anything is
-// allocated for it.
+// Everything that arrives from outside is checked against [`MsgpackOptions`]: how deep arrays and
+// maps nest, how many elements a collection holds, how long a string is and how many bytes a
+// document may take altogether. A length beyond its limit is an error before anything is allocated
+// for it.
+//
+// ```
+// import avin.msgpack.{MsgpackDecoder, MsgpackEncoder, decode, encode}
+//
+// data Person(name: string, age: int) derives MsgpackEncoder, MsgpackDecoder
+//
+// main()
+//   val bytes = encode(Person("Ada", 36))
+//   println(bytes.length) // prints 15
+//   println(decode[Person](bytes)) // prints Ok(Person(Ada, 36))
+// ```
+module avin.msgpack
 
 import avin.io.Reader
 
-// A MessagePack value. An integer that fits a `long` is a `Num`; one from 2^63 to 2^64 - 1 is
-// `BigUint`, holding the same 64 bits. A float keeps the width it was read at. An extension is its
-// type, -128..127, and its bytes; type -1 is the timestamp (`Msgpack.timestamp`, `asTimestamp`).
+// A MessagePack value. An integer that fits a `long` is a `Num`; one from 2^63 to 2^64 - 1 is a
+// `BigUint`. A float keeps the width it was read at: `Single` or `Double`. A timestamp is an
+// extension of type -1, made by `Msgpack.timestamp` and read by `asTimestamp`.
 data Msgpack
+  // The value nil, which stands for nothing.
   Nil
+  // `true` or `false`.
   Bool(value: bool)
+  // An integer that fits a `long`.
   Num(value: long)
+  // An integer from 2^63 to 2^64 - 1: `bits` read as an unsigned number.
   BigUint(bits: long)
+  // A single-precision float, of 32 bits.
   Single(value: real)
+  // A double-precision float, of 64 bits.
   Double(value: real)
+  // A string of text.
   Str(value: string)
+  // Binary data: a string of bytes.
   Bin(value: Array[byte])
+  // An array of any values.
   Arr(items: Vector[Msgpack])
+  // A map: its entries, each a key and a value, in the order of the document. A key may be any
+  // value, and one written twice is here twice.
   Dict(entries: Vector[(Msgpack, Msgpack)])
+  // An extension: `kind` is its type, -128..127, which says what the bytes `data` mean. The types
+  // below 0 belong to MessagePack itself, and the others to the programs that use them.
   Ext(kind: int, data: Array[byte])
 
 // One step of the path to a value at fault: a map's text key, or an array's index.
 data PathStep
+  // The value of the map's entry whose key is `name`.
   Key(name: string)
+  // The array's element at `at`, counted from 0; in a map that is read as a `HashMap` or a
+  // `TreeMap`, the entry at `at`.
   Index(at: int)
 
-// What is wrong with the bytes, and the offset of the first byte it concerns; a derived decoder adds
-// the path of the value at fault, outermost step first.
+// Why bytes could not be read. `message` says what is wrong, for a person. `offset` is the offset,
+// from 0, of the first byte it concerns. `path` leads to the value at fault, outermost step first;
+// a derived decoder fills it in, and `parse` leaves it empty. The error displays as all three:
+// `items[2].name: expected a string, found an integer at byte 30`.
 data MsgpackError(message: string, offset: long, path: List[PathStep] = [])
 
 impl MsgpackError
@@ -65,11 +94,16 @@ impl Display for MsgpackError
     val place = if path.isEmpty then "" else s"${pathText()}: "
     out.writeField(s"$place$message at byte $offset", spec)
 
-// The limits on what is read. The defaults suit a server reading a request: a document of up to 64 MiB
-// nested 128 deep, no collection of more than a million elements, no string of more than 16 MiB. With
-// `strict`, the reader accepts only the shortest form of every integer and length, floats at their
-// shortest exact width, and map keys sorted without repeats (for a tree, and for the text keys a
-// derived decoder reads).
+// The limits on what is read. The defaults suit a server reading a request: a document of up to 64
+// MiB nested 128 deep, no collection of more than a million elements, no string of more than 16
+// MiB. With `strict`, the reader accepts only the shortest form of every integer and length, floats
+// at their shortest exact width, and map keys sorted without repeats (for a tree, and for the text
+// keys a derived decoder reads).
+//
+// `maxDepth` is how many arrays and maps may be open inside one another; `maxItems` the most
+// elements of an array, or entries of a map; `maxBytes` the most bytes of one string, binary or
+// extension; `maxSize` the most bytes of the whole document. Whatever passes a limit is a
+// `MsgpackError`. Change one by its name: `MsgpackOptions(maxItems = 1000)`.
 data MsgpackOptions(
     maxDepth: int = 128,
     maxItems: int = 1048576,
@@ -78,7 +112,8 @@ data MsgpackOptions(
     strict: bool = false,
 )
 
-// The bytes of a document read as a tree, or the first thing wrong with them, with nothing after it.
+// The document that `bytes` hold as a tree, or the first thing wrong with them. The bytes hold one
+// value and nothing after it: more bytes, or none at all, are an error.
 parse(
     bytes: Array[byte],
     options: MsgpackOptions = MsgpackOptions(),
@@ -88,7 +123,8 @@ parse(
   r.finish()?
   Ok(value)
 
-// As `parse(bytes)`, read a piece at a time from `source`.
+// As `parse(bytes)`, read a piece at a time from `source`, to its end; a failure to read it is an
+// error too.
 parse(source: Reader, options: MsgpackOptions = MsgpackOptions()) -> Result[Msgpack, MsgpackError]
   val r = MsgpackReader.fromReader(source, options)
   val value = r.readValue()?
@@ -103,6 +139,7 @@ encodeTree(value: Msgpack, deterministic: bool = false) -> Array[byte]
   w.value(value)
   w.toArray()
 
+// Makes values that are written as an extension of MessagePack's own.
 object Msgpack
   // The timestamp extension of `seconds` since the Unix epoch and `nanos` of a second after them,
   // 0..999999999, in the shortest of its three forms: 4 bytes where `nanos` is 0 and the seconds fit
@@ -120,49 +157,58 @@ object Msgpack
     Ext(-1, Array.tabulate(12, i -> if i < 4 then head(i) else tail(i - 4)))
 
 impl Msgpack
+  // The boolean, or `None` where this is another kind of value.
   asBool -> Option[bool] = self match
     Bool(b) -> Some(b)
     _ -> None
 
+  // Whether this is `Nil`.
   isNil -> bool = self match
     Nil -> true
     _ -> false
 
-  // The integer, where it fits a `long`.
+  // The integer, or `None` where it does not fit a `long` or this is another kind of value.
   asLong -> Option[long] = self match
     Num(n) -> Some(n)
     _ -> None
 
-  // The integer as a `BigInt`.
+  // The integer as a `BigInt`, of any size; `None` for any other value, a float among them.
   asInteger -> Option[BigInt] = self match
     Num(n) -> Some(BigInt(n))
     BigUint(bits) -> Some(BigInt(bits) + BigInt("18446744073709551616"))
     _ -> None
 
-  // The number as a `real`: a float, or an integer rounded to the nearest.
+  // The number as a `real`: a float, or a `Num` rounded to the nearest; `None` for any other value,
+  // a `BigUint` among them.
   asReal -> Option[real] = self match
     Single(x) -> Some(x)
     Double(x) -> Some(x)
     Num(n) -> Some(real(n))
     _ -> None
 
+  // The text of a string, or `None` where this is another kind of value.
   asText -> Option[string] = self match
     Str(s) -> Some(s)
     _ -> None
 
+  // The bytes of binary data, or `None` where this is another kind of value.
   asBytes -> Option[Array[byte]] = self match
     Bin(b) -> Some(b)
     _ -> None
 
+  // The elements of an array, or `None` where this is another kind of value.
   asVector -> Option[Vector[Msgpack]] = self match
     Arr(items) -> Some(items)
     _ -> None
 
+  // The entries of a map, each a key and a value, in the order of the document; `None` where this
+  // is another kind of value.
   asEntries -> Option[Vector[(Msgpack, Msgpack)]] = self match
     Dict(entries) -> Some(entries)
     _ -> None
 
   // The value of a map's entry whose key is the string `key`, the last where there are several.
+  // `None` where there is no such entry or this is not a map. The entries are searched one by one.
   get(key: string) -> Option[Msgpack] = self match
     Dict(entries) ->
       var k = entries.length - 1
@@ -172,7 +218,8 @@ impl Msgpack
       None
     _ -> None
 
-  // An array's element at `index`.
+  // An array's element at `index`, counted from 0; `None` where it is outside the array or this is
+  // not an array.
   get(index: int) -> Option[Msgpack] = self match
     Arr(items) -> if 0 <= index < items.length then Some(items(index)) else None
     _ -> None
