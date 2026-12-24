@@ -1,0 +1,164 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// Lines whose sole argument stands between its brackets on a line of its own, and `if`s too wide for
+// their line used as values and in `else if` chains.
+
+// `given` laid out at `width` without falling back to the source's breaks, the same when laid out
+// again there and at the widths programs are most often written to.
+private laid(width: usize, given: string) -> string
+    for w in [40usize, 50usize, 72usize, 100usize, width]
+        val once = format_reflowed_at(source_of("probe.avin", given), w) match
+            Ok(t) -> t
+            Err(why) -> panic(s"not formatted: $why")
+        assert_eq(format_text_at("probe.avin", once, w).unwrap(), once)
+    format_text_at("probe.avin", given, width).unwrap()
+
+// Each of `sources` laid out at `width` is `wanted`.
+private all_laid(width: usize, sources: []const string, wanted: string)
+    for src in sources
+        assert_eq(laid(width, src), wanted)
+
+@test("fmt: the argument stands alone where a chain follows a lambda's call, rather than hang off the lambda's body")
+fmt_argument_alone_before_a_chain()
+    val flat = "weigh(xs: Vector[string]) =\n  Weighted(xs.zipWithIndex.map((w, i) -> (w, 1.0 / real(i + 1))).toVector)\n"
+    val alone = "weigh(xs: Vector[string]) =\n  Weighted(\n    xs.zipWithIndex.map((w, i) -> (w, 1.0 / real(i + 1))).toVector\n  )\n"
+    val hanging = "weigh(xs: Vector[string]) =\n  Weighted(xs.zipWithIndex.map((w, i) ->\n    (w, 1.0 / real(i + 1))).toVector)\n"
+    all_laid(72, [flat, alone, hanging], alone)
+    // On one line wherever it fits.
+    assert_eq(laid(74, alone), flat)
+    // Too wide alone, the lambda is the argument that stands so.
+    assert_eq(laid(50, flat), "weigh(xs: Vector[string]) =\n  Weighted(xs.zipWithIndex.map(\n    (w, i) -> (w, 1.0 / real(i + 1))\n  ).toVector)\n")
+
+@test("fmt: with no call around it, a lambda with a chain after its call stands alone in the call's brackets")
+fmt_lambda_alone_before_a_chain()
+    val flat = "f()\n  use(1)\n  total = orders.filter(order -> order.customer == wanted).length\n"
+    all_laid(56, [flat], "f()\n  use(1)\n  total = orders.filter(\n    order -> order.customer == wanted\n  ).length\n")
+    // Through a `?`.
+    assert_eq(laid(56, "f()\n  total = orders.traverse(order -> priceOf(order, zone))?.length\n"), "f()\n  total = orders.traverse(\n    order -> priceOf(order, zone)\n  )?.length\n")
+
+@test("fmt: a lambda's body moves under its `->` where nothing of a chain follows its call")
+fmt_lambda_body_below_without_a_chain()
+    assert_eq(laid(56, "f()\n  total = orders.filter(order -> order.customer == wanted)\n"), "f()\n  total = orders.filter(order ->\n    order.customer == wanted)\n")
+    // The chain before the call is no matter, nor are brackets closing after it.
+    assert_eq(laid(56, "f()\n  show(orders.reverse.filter(order -> order.customer == wanted))\n"), "f()\n  show(orders.reverse.filter(order ->\n    order.customer == wanted))\n")
+
+@test("fmt: a call whose joined line is too wide keeps its argument on a line of its own, and is given one, where that fits")
+fmt_string_argument_alone()
+    val text = "f\"${name}%-20s ${amount}%10.2f ${tax}%10.2f ${total}%10.2f\""
+    val alone = s"main()\n  println(\n    $text\n  )\n"
+    val flat = s"main()\n  println($text)\n"
+    all_laid(72, [flat, alone], alone)
+    all_laid(100, [flat, alone], flat)
+    // Where neither form fits, the line stays long.
+    all_laid(60, [flat, alone], flat)
+
+@test("fmt: an argument stands alone at exactly the width, not one column past it, and never where it is short")
+fmt_argument_alone_boundaries()
+    val text = "\"" + "s".repeat(38) + "\""
+    assert_eq(laid(44, s"f()\n  report($text)\n"), s"f()\n  report(\n    $text\n  )\n")
+    assert_eq(laid(43, s"f()\n  report($text)\n"), s"f()\n  report($text)\n")
+    assert_eq(laid(50, s"f()\n  report($text)\n"), s"f()\n  report($text)\n")
+    val short = "\"" + "s".repeat(30) + "\""
+    assert_eq(laid(38, s"f()\n  report($short)\n"), s"f()\n  report($short)\n")
+
+@test("fmt: of nested calls the outermost whose argument fits a line has it alone")
+fmt_nested_argument_alone()
+    val text = "\"" + "s".repeat(38) + "\""
+    assert_eq(laid(68, s"f()\n  report(fromTheCentralOffice($text))\n"), s"f()\n  report(\n    fromTheCentralOffice($text)\n  )\n")
+    assert_eq(laid(50, s"f()\n  report(fromTheCentralOffice($text))\n"), s"f()\n  report(fromTheCentralOffice(\n    $text\n  ))\n")
+
+@test("fmt: an argument stands alone in a binding, an arm, a branch, a list's item and an `if`'s test")
+fmt_argument_alone_everywhere()
+    val text = "\"" + "s".repeat(38) + "\""
+    // A value goes under its `=` first where it fits there.
+    assert_eq(laid(54, s"f()\n  val answer = report($text)\n"), s"f()\n  val answer =\n    report($text)\n")
+    assert_eq(laid(50, s"f()\n  val answer = report($text)\n"), s"f()\n  val answer = report(\n    $text\n  )\n")
+    assert_eq(laid(50, s"f(o: Option[int]) = o match\n  Some(n) -> report($text)\n  None -> 0\n"), s"f(o: Option[int]) = o match\n  Some(n) -> report(\n    $text\n  )\n  None -> 0\n")
+    assert_eq(laid(50, s"f()\n  if ready then report($text)\n"), s"f()\n  if ready\n    report(\n      $text\n    )\n")
+    assert_eq(laid(50, s"f()\n  show(report($text), 1 + 2)\n"), s"f()\n  show(\n    report(\n      $text\n    ),\n    1 + 2,\n  )\n")
+    assert_eq(laid(50, s"f()\n  if matches($text)\n    go()\n"), s"f()\n  if matches(\n    $text\n  )\n    go()\n")
+    // Operators break before an operand's argument stands alone.
+    assert_eq(laid(54, s"f() =\n  report($text) + tail(x)\n"), s"f() =\n  report($text)\n    + tail(x)\n")
+
+@test("fmt: an argument the source wrote alone is joined where the line fits")
+fmt_argument_joined_where_it_fits()
+    val text = "\"" + "s".repeat(38) + "\""
+    assert_eq(laid(72, s"f()\n  report(\n    $text\n  )\n"), s"f()\n  report($text)\n")
+    assert_eq(laid(72, s"f()\n  report(\n    $text,\n  )\n"), s"f()\n  report($text)\n")
+
+@test("fmt: a chain that is a call's argument breaks at its dots, one call per line, before any call's own arguments are opened")
+fmt_chain_argument()
+    val calls = [".get(\"/café\", _ -> Response.text(200, \"coffee\"))", ".get(\"/one/:part\", r -> Response.text(200, r.param(\"part\")))", ".get(\"/users\", _ -> Response.text(200, \"users\"))"]
+    val wanted = s"f()\n  val table = compiled(\n    router()\n      ${calls[0]}\n      ${calls[1]}\n      ${calls[2]}\n  )\n"
+    val opened = s"f()\n  val table = compiled(\n    router()${calls[0]}${calls[1]}.get(\n      \"/users\",\n      _ -> Response.text(200, \"users\")\n    )\n  )\n"
+    val flat = s"f()\n  val table = compiled(router()${calls[0]}${calls[1]}${calls[2]})\n"
+    all_laid(100, [opened, flat, wanted], wanted)
+
+@test("fmt: a chain too wide for its line breaks at its dots in a binding, an assignment, a `return`, a statement, a definition and an arm")
+fmt_chain_at_its_dots()
+    val chain = "lines.filter(line -> line.nonEmpty).map(line -> line.trim).distinct"
+    val calls = "    .filter(line -> line.nonEmpty)\n    .map(line -> line.trim)\n    .distinct\n"
+    for start in ["val words = ", "words = ", "return ", ""]
+        assert_eq(laid(60, s"f() =\n  $start$chain\n"), s"f() =\n  ${start}lines\n$calls")
+    assert_eq(laid(60, s"words(lines: Lines) = $chain\n"), s"words(lines: Lines) =\n  lines\n$calls")
+    assert_eq(laid(60, s"f(o: Option[Lines]) = o match\n  Some(lines) -> $chain\n  None -> 0\n"), "f(o: Option[Lines]) = o match\n  Some(lines) ->\n    lines\n  " + calls.replace("\n    ", "\n      ") + "  None -> 0\n")
+    // Whole wherever it fits, under the `=` too.
+    assert_eq(laid(72, s"f() =\n  val words = $chain\n"), s"f() =\n  val words =\n    $chain\n")
+
+@test("fmt: a chain opens its last call's arguments where everything before them fits, and a call on a type stays with its name")
+fmt_chain_last_call_and_head()
+    val src = "f()\n  val p = cli.Parser(\"dusage\").int(\"depth\", short = 'd').flag(\"all\", short = 'a')\n"
+    assert_eq(laid(72, src), "f()\n  val p = cli.Parser(\"dusage\").int(\"depth\", short = 'd').flag(\n    \"all\",\n    short = 'a',\n  )\n")
+    assert_eq(laid(60, src), "f()\n  val p = cli.Parser(\"dusage\")\n    .int(\"depth\", short = 'd')\n    .flag(\"all\", short = 'a')\n")
+    // One call with arguments is no chain to break.
+    assert_eq(laid(40, "f()\n  val n = orders.slice(firstOfThem, lastOfThem).length\n"), "f()\n  val n = orders.slice(\n    firstOfThem,\n    lastOfThem,\n  ).length\n")
+
+@test("fmt: a binding's `if` too wide for its line goes under the `=`, whole where it fits there and in block form where not")
+fmt_value_if_broken()
+    val src = "f()\n  val answer = if celsius > boilingPoint then \"gas\" else \"liquid\"\n"
+    assert_eq(laid(60, src), "f()\n  val answer =\n    if celsius > boilingPoint then \"gas\" else \"liquid\"\n")
+    val block = "f()\n  val answer =\n    if celsius > boilingPoint\n      \"gas\"\n    else\n      \"liquid\"\n"
+    assert_eq(laid(50, src), block)
+    assert_eq(laid(50, block), block)
+    assert_eq(laid(100, src), src)
+    for word in ["var", "lazy val"]
+        assert_eq(laid(50, src.replace("val", word)), block.replace("val", word))
+    // A declared type, and an operator in the last branch, which breaks only where that is too wide.
+    assert_eq(laid(50, "f()\n  val n: int = if celsius > boilingPoint then first else second + third\n"), "f()\n  val n: int =\n    if celsius > boilingPoint\n      first\n    else\n      second + third\n")
+
+@test("fmt: an `else if` chain too wide for its line is written flat, `elif` and `else` under the `if`")
+fmt_else_if_chain_flat()
+    val block = "    if a > limitOfAll\n      \"gas\"\n    elif b > limitOfAll\n      \"solid\"\n    elif c > limitOfAll\n      \"other\"\n    else\n      \"liquid\"\n"
+    val chain = "if a > limitOfAll then \"gas\" else if b > limitOfAll then \"solid\" else if c > limitOfAll then \"other\" else \"liquid\""
+    val value = s"f()\n  val answer = $chain\n"
+    assert_eq(laid(72, value), "f()\n  val answer =\n" + block)
+    // The same with `elif`s, or a mixture, on one line.
+    assert_eq(laid(72, value.replace("else if", "elif")), "f()\n  val answer =\n" + block)
+    // A statement and a definition's body.
+    val outer = block.replace("\n  ", "\n")[2..]
+    assert_eq(laid(72, s"f()\n  $chain\n"), "f()\n" + outer)
+    assert_eq(laid(72, s"f() = $chain\n"), "f() =\n" + outer)
+    // A chain that fits its line keeps its words.
+    val fits = "f()\n  if a then b else if c then d else e\n"
+    assert_eq(laid(72, fits), fits)
+    // With no last `else`.
+    assert_eq(laid(40, "f()\n  if alphaValue then first(1) else if betaValue then second(2)\n"), "f()\n  if alphaValue\n    first(1)\n  elif betaValue\n    second(2)\n")
+
+@test("fmt: an `else if` on its own line, or after a `while` or `for`, stays `else if` in block form")
+fmt_else_if_kept()
+    val line = "f()\n  if a\n    b()\n  else if someLongCondition(x) then doSomething(x, y) else other(x)\n"
+    assert_eq(laid(50, line), "f()\n  if a\n    b()\n  else if someLongCondition(x)\n    doSomething(x, y)\n  else\n    other(x)\n")
+    val loop_else = "f()\n  while alpha do step(1) else if beta then second(2) else third(3)\n"
+    assert_eq(laid(40, loop_else), "f()\n  while alpha\n    step(1)\n  else if beta\n    second(2)\n  else\n    third(3)\n")
+    // An `if` that is the body of the `else if` is its own.
+    assert_eq(laid(40, "f()\n  while alpha do step(1) else if beta then if gamma then third(3)\n"), "f()\n  while alpha\n    step(1)\n  else if beta\n    if gamma then third(3)\n")
+    // Its test too long for the line breaks in parentheses, as an `if`'s does.
+    assert_eq(laid(40, "f()\n  if a\n    b()\n  else if firstCondition(x) and secondCondition(y)\n    c()\n"), "f()\n  if a\n    b()\n  else if (firstCondition(x)\n      and secondCondition(y))\n    c()\n")
+
+@test("fmt: an `if` nested under a block `else` in the source keeps its depth")
+fmt_nested_if_kept()
+    val nested = "f()\n  if alpha\n    first(1)\n  else\n    if beta\n      second(2)\n    else\n      third(3)\n"
+    assert_eq(laid(72, nested), nested)
