@@ -20435,7 +20435,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   stops at an object whose type can hold no handle**, besides one shared between owners. The compiler
   decides it for each type and marks the type's record, from every field the object has: a function,
   an `Any`, or a field of a trait or an open or abstract class may hide a handle, so such a type is
-  still looked into. WHY: a future's or a thread's body is a function, whose type shows nothing of its
+  still looked into. A field typed as one of the library's collections (`Set`, `Queue`) is judged by
+  every type of the program that implements it; one typed `Map` or `Seq` is always looked into, since
+  `withDefault` makes a map that keeps a function. The map such a field holds stops the search
+  itself, so only a collection of many of them costs its length. WHY: a future's or a thread's body is a function, whose type shows nothing of its
   captures, so each start looked through all it captured: futures that each read one vector cost the
   square of its length. ALTERNATIVES: judging a collection's fields by its type arguments, as a send
   judges its message (misses a handle an iterator holds behind a trait); a walk that remembers what it
