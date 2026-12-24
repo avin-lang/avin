@@ -214,10 +214,10 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     for (k, v) in settled(entries, entries === self) do update(k, v)
 
   // The keys, in iteration order.
-  keysIterator() -> Iterator[K] = TableKeys(layout, used)
+  keysIterator() -> Iterator[K] = TableKeys(layout.walk(), 0, used)
 
   // The values, in iteration order.
-  valuesIterator() -> Iterator[V] = TableValues(layout, used)
+  valuesIterator() -> Iterator[V] = TableValues(layout.walk(), 0, used)
 
   // The keys in iteration order, as a vector snapshot.
   keys -> Vector[K] = keysIterator().toVector
@@ -234,11 +234,18 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
 
   // Calls `f` with each key and its value, in insertion order.
   foreach(f: (K, V) -> unit)
-    val walk = TableWalk(layout, used)
-    while walk.reach()
-      val e = walk.position
-      walk.position = e + 1
-      f(walk.keys(e), walk.values(e))
+    val began = layout.walk()
+    val end = used
+    val hs = hashes
+    val ks = entryKeys
+    val vs = entryValues
+    for e in 0..<end
+      if hs(e) != 0
+        f(ks(e), vs(e))
+        if layout !== began
+          val place = presentPlace(began, e + 1, end)
+          for (k, v) in TableEntries(place.layout, place.index, place.end) do f(k, v)
+          return
 
   // Binds `key` to `value`: `m += (key, value)`, which needs no `var`.
   +=(entry: (K, V))
@@ -367,7 +374,7 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     result
 
   // The entries as `(key, value)` pairs, in insertion order.
-  override iterator() -> Iterator[(K, V)] = TableEntries(layout, used)
+  override iterator() -> Iterator[(K, V)] = TableEntries(layout.walk(), 0, used)
 
   // The position of `key`'s entry, or -1 when it has none.
   private find(key: K, h: long) -> int
@@ -546,86 +553,180 @@ private writeBraced[T](out: Writer, spec: FormatSpec, items: Iterator[T], item: 
     first = false
   out.write("}")
 
-// The arrays of a map between two rebuilds. A rebuild leaves the old arrays as they are and in their
-// layout the one that replaced them, so an iterator that began in the old ones finds its place in the
-// new. The map holds only its present layout: an old one lives as long as an iterator is still at it.
+// The arrays of a map between two rebuilds, and the layout that follows. The map holds only its
+// present layout, so an old one lives as long as an iterator is still in it.
+//
+// An iterator looks for its next entry when it is asked for it, so an entry removed before that is
+// passed over with no more than the test that passes over any empty one. A rebuild empties the
+// `hashes` that an iterator reads, which brings the iterator to its end with nothing more to give;
+// there, and only there, it looks for a layout that follows, and finds its place in that.
 private class TableLayout[K, V](
     val hashes: Array[long],
     var keys: Array[K],
     var values: Array[V],
 )
+  // Whether an iterator may be in this layout, or come to it from an older one.
+  var walked = false
+  // The layout that replaced this one, and what `hashes` held then.
   var next: Option[TableLayout[K, V]] = None
+  var last = hashes
 
-  // Records that `layout` replaced this one, whose keys and values nobody will ask it for again.
+  // This layout, for an iterator to begin in.
+  walk() -> TableLayout[K, V]
+    walked = true
+    self
+
+  // Leaves the way to `layout`, which replaces this one and has the same entries in the same order
+  // without the empty ones between them.
   leadTo(layout: TableLayout[K, V])
-    next = Some(layout)
-    keys = Array.empty[K]()
-    values = Array.empty[V]()
+    if walked
+      last = hashes.slice(0, hashes.length)
+      for e in 0..<hashes.length do hashes(e) = 0
+      keys = Array.empty[K]()
+      values = Array.empty[V]()
+      layout.walked = true
+      next = Some(layout)
 
-// A place among the first `end` entries of a map, in order. The map may change between two steps: an
-// entry is looked for when the walk goes on, not before, so one removed meanwhile is passed over, and
-// a rebuild, which only leaves out the empty entries, moves the place and the end back by the empty
-// entries before each.
-private open class TableWalk[K, V](private var layout: TableLayout[K, V], private var end: int)
-  var hashes = layout.hashes
-  var keys = layout.keys
-  var values = layout.values
-  var position = 0
+// A place in a map's arrays: the entry an iterator goes on from, and the one it stops before.
+private class TablePlace[K, V](val layout: TableLayout[K, V], val index: int, val end: int)
 
-  // Moves on to the first entry at or after the place that holds a key; whether there is one.
-  reach() -> bool
-    if layout.next is Some(_) then follow()
-    while position < end and hashes(position) == 0 do position += 1
-    position < end
+// The place in the map's present layout of an iterator that was at `index`, stopping before `end`, in
+// `from` when that was replaced; an entry is at the place, unless none is left.
+private presentPlace[K, V](from: TableLayout[K, V], index: int, end: int) -> TablePlace[K, V]
+  var layout = from
+  var start = index
+  var stop = end
+  while layout.next is Some(newer)
+    var before = 0
+    var all = 0
+    for e in 0..<stop
+      if layout.last(e) != 0
+        all += 1
+        if e < start then before += 1
+    start = before
+    stop = all
+    layout = newer
+  TablePlace(layout, nextOccupied(layout.hashes, start, stop), stop)
 
-  // As `reach`, for `next`: the place of the entry to give, which the walk moves past.
-  step() -> int
-    if not reach() then fail("next on an exhausted iterator")
-    val e = position
-    position = e + 1
-    e
-
-  // Goes from the arrays the walk is in to the map's present ones, through each rebuild since.
-  private follow()
-    while layout.next is Some(newer)
-      var before = 0
-      for e in 0..<position
-        if hashes(e) != 0 then before += 1
-      var all = before
-      for e in position..<end
-        if hashes(e) != 0 then all += 1
-      position = before
-      end = all
-      layout = newer
-      hashes = newer.hashes
-    keys = layout.keys
-    values = layout.values
-
+// Steps through the entries of a map from `index` up to `end`, in order, passing over the empty ones.
+//
+// The compiler keeps an iterator that never leaves a loop in registers, where its methods are small
+// and hand it to no other function: so what is seldom done is in `presentPlace`, which is given what
+// it needs and not the iterator.
 private class TableEntries[K, V](
-    layout: TableLayout[K, V],
-    end: int,
-): TableWalk[K, V](layout, end), Iterator[(K, V)]
-  override hasNext() -> bool = reach()
+    private var layout: TableLayout[K, V],
+    private var index: int,
+    private var end: int,
+): Iterator[(K, V)]
+  private var hashes = layout.hashes
+  private var keys = layout.keys
+  private var values = layout.values
+
+  override hasNext() -> bool = occupied(hashes, index, end) or settle()
 
   override next() -> (K, V)
-    val e = step()
-    (keys(e), values(e))
+    if not hasNext() then fail("next on an exhausted iterator")
+    val e = index
+    index = e + 1
+    pairAt(keys, values, e)
+
+  // Finds the next entry where there is none at `index`; whether there is one.
+  private settle() -> bool
+    val e = nextOccupied(hashes, index, end)
+    if e < end
+      index = e
+      return true
+    layout.next is Some(_) and move()
+
+  // Goes to the arrays of the map's present layout; whether they hold a next entry.
+  private move() -> bool
+    val place = presentPlace(layout, index, end)
+    layout = place.layout
+    hashes = layout.hashes
+    keys = layout.keys
+    values = layout.values
+    index = place.index
+    end = place.end
+    index < end
 
 private class TableKeys[K, V](
-    layout: TableLayout[K, V],
-    end: int,
-): TableWalk[K, V](layout, end), Iterator[K]
-  override hasNext() -> bool = reach()
+    private var layout: TableLayout[K, V],
+    private var index: int,
+    private var end: int,
+): Iterator[K]
+  private var hashes = layout.hashes
+  private var keys = layout.keys
 
-  override next() -> K = keys(step())
+  override hasNext() -> bool = occupied(hashes, index, end) or settle()
+
+  override next() -> K
+    if not hasNext() then fail("next on an exhausted iterator")
+    val e = index
+    index = e + 1
+    keys(e)
+
+  // Finds the next entry where there is none at `index`; whether there is one.
+  private settle() -> bool
+    val e = nextOccupied(hashes, index, end)
+    if e < end
+      index = e
+      return true
+    layout.next is Some(_) and move()
+
+  // Goes to the arrays of the map's present layout; whether they hold a next entry.
+  private move() -> bool
+    val place = presentPlace(layout, index, end)
+    layout = place.layout
+    hashes = layout.hashes
+    keys = layout.keys
+    index = place.index
+    end = place.end
+    index < end
 
 private class TableValues[K, V](
-    layout: TableLayout[K, V],
-    end: int,
-): TableWalk[K, V](layout, end), Iterator[V]
-  override hasNext() -> bool = reach()
+    private var layout: TableLayout[K, V],
+    private var index: int,
+    private var end: int,
+): Iterator[V]
+  private var hashes = layout.hashes
+  private var values = layout.values
 
-  override next() -> V = values(step())
+  override hasNext() -> bool = occupied(hashes, index, end) or settle()
+
+  override next() -> V
+    if not hasNext() then fail("next on an exhausted iterator")
+    val e = index
+    index = e + 1
+    values(e)
+
+  // Finds the next entry where there is none at `index`; whether there is one.
+  private settle() -> bool
+    val e = nextOccupied(hashes, index, end)
+    if e < end
+      index = e
+      return true
+    layout.next is Some(_) and move()
+
+  // Goes to the arrays of the map's present layout; whether they hold a next entry.
+  private move() -> bool
+    val place = presentPlace(layout, index, end)
+    layout = place.layout
+    hashes = layout.hashes
+    values = layout.values
+    index = place.index
+    end = place.end
+    index < end
+
+private pairAt[K, V](keys: Array[K], values: Array[V], e: int) -> (K, V) = (keys(e), values(e))
+
+// Whether entry `e` is before `end` and holds a key.
+private occupied(hashes: Array[long], e: int, end: int) -> bool = e < end and hashes(e) != 0
+
+// The first entry holding a key at or after `from`, or `end` when there is none before it.
+private nextOccupied(hashes: Array[long], from: int, end: int) -> int
+  var i = from
+  while i < end and hashes(i) == 0 do i += 1
+  i
 
 // The hash a map stores for `key`: its spread hash, with 0, which marks an empty entry, moved to 1.
 private slotHash[K: Hash](key: K) -> long
