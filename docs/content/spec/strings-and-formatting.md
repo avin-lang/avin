@@ -271,7 +271,8 @@ expression's `$` and its replacement's `${name}`, a password hash's `$argon2i$`.
 or a clause's parameter is matched as written and cannot interpolate, so it is not warned of; a
 literal inside another literal's hole is an expression and is. A warning never fails a build:
 `avin check`, `build`, `run` and `test` print the warnings of the program's own files to standard
-error and go on (a dependency's and the core library's are their own); a program that fails to compile
+error and go on, every time, a program found already built included (a dependency's and the core
+library's are their own); `avin repl` shows an input's once, as it is entered; a program that fails to compile
 reports a file's warnings beside that file's errors. An editor shows them as warnings.
 
 ## Rendering

@@ -32,8 +32,9 @@ not a whole program stays an unmarked `avin` fence.
 `spec/` says what the language **is**, never what the compiler happens to do today. Implementation
 status belongs only on `compiler/roadmap.md`. `spec/decisions.md` is the single list of decisions.
 
-The `juicerdocs` and `juicercommon` themes are vendored from the local
-`~/dev/juicer/docs/themes/` checkout, with its ISC license in `themes/LICENSE`.
+The `juicerdocs` and `juicercommon` themes are copies of `themes/` in
+[juicer](https://github.com/sysl-lang/juicer) 0.5.0, to be copied again when juicer's change, with
+its ISC license in `themes/LICENSE`.
 They include prebuilt CSS and JavaScript, so the installed native Juicer command
 can build the site without an asset toolchain. Make site-specific overrides
 outside the vendored themes.

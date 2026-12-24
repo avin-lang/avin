@@ -312,7 +312,7 @@ a decision changes, this page and the chapter change together.
   `long`); `toReal` is correctly rounded, takes decimal only, and refuses white space, `nan`, `inf`,
   hexadecimal and a value too large to be finite. Revised 2026-11-04 by the user to the reference
   library's: `toInt`, `toLong` and `toReal` answer the number and trap on a refusal with
-  `For input string: "…"`, and `toIntOption`, `toLongOption` and `toRealOption` answer `None` for it.
+  `"4x" is not a number` (the wording of `trap-wording`, below), and `toIntOption`, `toLongOption` and `toRealOption` answer `None` for it.
   Proposed (branch `tour-ch13`): a text that does write a number, one the type does not hold, traps
   with `"99999999999" is outside int's range, -2147483648 to 2147483647` (`long`'s likewise, and
   `"1e400" is outside real's range`). *Why:* the text is a number, so "for input string" sent the
@@ -3959,9 +3959,10 @@ spelling is better, as each entry says.
 - **Choosing an instant for a skipped or repeated reading.** `dt.atZone(z)` answers
   `Result[Zoned, ZoneTimeError]` (`Skipped`, `Repeated`), and `atZoneEarlier(z)`/`atZoneLater(z)`,
   Sysl's `at_earlier`/`at_later`, always answer: the earlier or later instant of a repeated hour, and
-  in a skipped hour both push the reading past the gap by its length. A period on a `Zoned`, a
-  `with…` and `startOfDay` push past a gap and, in a repeated hour, keep the offset the reading had
-  where it is one of the two and otherwise take the earlier. *Why*: what the binding gives, and the
+  in a skipped hour both push the reading past the gap by its length. A period on a `Zoned` and a
+  `with…` push past a gap and, in a repeated hour, keep the offset the reading had
+  where it is one of the two and otherwise take the earlier (`startOfDay` did too, until the entry
+  "A `Zoned`'s start is never after its reading" below). *Why*: what the binding gives, and the
   established rule. *Alternatives*: slate's string choice (`"earlier" | "later" | "after"`), a
   `Pick` enum argument.
 - **A `Zoned`'s equality and order.** `==` needs the same instant in the same zone; `Ord` orders by
@@ -6865,6 +6866,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   each number, as a period writes it (a period's parts may differ in sign); rounding finer digits
   (loses time silently); a comma before the fraction and a fraction of an hour or a minute (`PT1,5H`),
   which ISO allows and `parseTime` does not read.
+- Settled on the user's delegation 2026-12-24 (branch `zoned-time`): **`d.atStartOfDay(z)` answers the instant the clocks go
+  forward where they skip midnight**, not midnight pushed on by the gap's length: Toronto's
+  1919-03-31 began at 00:30, its clocks having gone from 23:30 to 00:30, where the push gives 01:00.
+  The two agree wherever the gap begins at midnight. *Why*: the chapter's promise is the first
+  instant of the day, and an instant half an hour into it is not that. *Alternatives*: the push,
+  one rule for every skipped reading.
+- Settled on the user's delegation 2026-12-23 (built on branch `zoned-time`): **A `Zoned`'s start is
+  never after its reading.** `startOfDay`, `startOfWeek`, `startOfMonth` and `startOfYear` are the first
+  instant of the day they name, `date.atStartOfDay(zone)` of that date, so two readings of one day have
+  one start. *Why*: a start is what readings are grouped by and compared with. *Alternatives*: settled
+  as a period does, the rule until now, which gave the second of two midnights to a reading after both,
+  and 01:00 to Toronto's 1919-03-31T00:45, a start after its reading.
+  Settled on the user's delegation 2026-12-24, **Review with the user**: `startOfHour`, `startOfMinute` and `startOfSecond` keep the reading's offset where the start
+  is repeated, so the second pass of an hour starts in the second pass, and where the clocks skip the
+  start they answer the instant the clocks go forward, the hour's first (00:30 for that 00:45, 01:01 for
+  01:30 in St. John's on 2007-03-11, 02:30 for 02:45 on Lord Howe Island on 2026-10-04).
+  *Alternatives*: pushed by the gap's length, which is later than the reading in the first two; the last
+  whole hour shown before the gap, in another hour than the reading's. `endOfMonth` settles as a period
+  does.
+- Settled on the user's delegation 2026-12-24 (branch `zoned-time`): **a reading outside the instants' range traps naming
+  it** (`the reading +302026-01-31T09:00:00 is outside Instant.Min to Instant.Max`), as a date outside
+  the dates does; a duration past the range traps as an integer overflow, as on an `Instant`.
+  `ZoneTimeError` is for a reading the clocks skip or repeat. *Alternatives*: a third variant,
+  `OutOfRange`, which every caller would then have to handle for readings 290,000 years away.
 - Settled on the user's delegation 2026-12-22 (built on branch `decimal-literals`): **`parsePeriod` reads weeks**, `P2W` as fourteen
   days, amending the 2026-11-11 entry above, which refused them. They stand between the months and
   the days, each part with its own sign (`P1Y2W`, `P1W-1D`), and their days are added to the day
@@ -7157,8 +7182,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 - Settled on the user's delegation 2026-11-11 (built on branch `stdlib-string`): **String
   character-wise and parsing methods.** Choices the spec did not settle, in [`types.md`](/spec/types/#string):
-  - **`toBool` is exact.** Only `"true"` and `"false"`; `toBool` traps with the number-parse
-    message (`For input string: "…"`) on anything else, `toBoolOption` answers `None`. *Why:* a
+  - **`toBool` is exact.** Only `"true"` and `"false"`; `toBool` traps with `"…" is not true or false`
+    (the wording of `trap-wording`, below) on anything else, `toBoolOption` answers `None`. *Why:* a
     parse that accepts `"True"`, `"1"` or `"yes"` hides data errors, and the exact form is the one
     every program can state. *Alternatives:* case-insensitive; also `"1"`/`"0"`.
   - **A `radix` outside 2 to 36 traps, in the `Option` forms too.** *Why:* a bad radix is the
@@ -8898,7 +8923,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   that trap and `toLongOption`/`toIntOption` that answer `None`.** Made by `BigInt(n)` from any
   integer width (a non-generic `apply(n: long)` beside the generic one, so a literal as large as a
   `long` is accepted), `BigInt(text)`/`BigInt(text, radix)` that trap on bad text as `toLong` does
-  (`For input string: "…"`), and `BigInt.parse(text[, radix])` answering `Option`. A zero divisor
+  (`"…" is not a number`), and `BigInt.parse(text[, radix])` answering `Option`. A zero divisor
   traps with `division by zero`. *Why*: one vocabulary for whole numbers, so code moves between
   `long` and `BigInt` by changing a type; the trapping and `Option` pairs follow `string.toLong` /
   `toLongOption`. *Alternatives*: `toString(radix)` instead of `toRadix` (the integer types already
@@ -20427,7 +20452,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (`Eq`, `Display` and `Close` make almost any two types near); naming every given in scope (noise).
 - Proposed (branch `tour-ch8`): **a function whose parameters differ from the type expected only in
   which are contextual is shown the lambda that converts it**, `using log -> f(log)` or
-  `log -> f(using log)`, its parameters named for their types and the function called `f`. It is left
+  `log -> f(using log)`, its parameters named for their types and the function `f` by the name it was
+  passed by (branch `message-names`, below). It is left
   out where the lambda would not compile: another parameter or result type, or a function that is not
   `@sendable` where one is expected. ALTERNATIVES: converting it silently (the modes are part of the
   type).
@@ -20827,6 +20853,64 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   until its first harmless call. ALTERNATIVES: checking an uncalled one only for what it reaches
   whatever its types are (nothing said of a type of the same package that breaks it); checking every
   one at its bounds, called or not (a type of the program that is never used with it refuses it).
+- Settled on the user's delegation 2026-12-24 (branch `trap-wording`; [types](/spec/types/#string)): **a read of text that traps gives
+  as its reason the sentence its `Result` form answers.** `"4x".toInt` traps with `"4x" is not a
+  number`, as `BigInt`, `BigDecimal` and `Rational` of a text do (`BigInt(text, radix)` adds `in base
+  7` where the radix is not 10); a number too large says the type and, for an integer, its limits in
+  both forms. `NumberError.NumberOutOfRange(text)` becomes `NumberOutOfRange(text, target)`, `target`
+  being `"int"`, `"long"` or `"real"`, since the message cannot name a type the value does not hold.
+  `"yes".toBool` traps with `"yes" is not true or false`. WHY: one failure, one sentence. ALTERNATIVES:
+  both say `"…" is out of range` and `NumberError` keeps its shape (the trap no longer says which
+  type or how far it reaches). **Review with the user:** the added field changes a public shape.
+- Settled on the user's delegation 2026-12-24 (branch `trap-wording`; [threads](/spec/threads/#diagnostics)): **the deadlock report and
+  the thread dump are laid out as a trap's report is**: a thread's line wraps at 76 columns under its
+  first character, as does the line of idle actors, and in the deadlock report `at` and `started at`
+  each take a line of their own, two columns further in than the thread. The thread dump names no
+  places, as before. ALTERNATIVES: places at the threads' own indent (a place reads as another
+  thread).
+- Settled on the user's delegation 2026-12-24 (branch `log-control-chars`): **`avin.log` writes no character raw that moves a terminal,
+  ends a line or reorders what is shown**, in a text line and a JSON line alike
+  ([system library](/spec/system-library/)): every control character (U+0000 to U+001F, U+007F to
+  U+009F), U+2028, U+2029, and the direction controls U+061C, U+200E, U+200F, U+202A to U+202E and
+  U+2066 to U+2069, each as `\uXXXX` or JSON's short form, and a text key or value holding one is
+  quoted. WHY: what a program logs often holds text from a request, which could otherwise move the
+  reader's terminal (U+009B), split a record in two (U+0085, U+2028) or show it in another order than
+  it was written. A JSON reader gets the same string from the escape. The cost is that right-to-left
+  text carrying explicit marks shows them as escapes. ALTERNATIVES: escaping only the C0 controls and
+  DEL, as strict JSON asks (leaves the fault); escaping every character outside ASCII (letters of
+  most languages become unreadable); escaping every invisible format character (breaks emoji and
+  scripts that need joiners); escaping in text lines only (a JSON log is read in a terminal too).
+- Settled on the user's delegation 2026-12-24 (branch `repl-warnings`; [the interactive session](/getting-started/#the-interactive-session)):
+  **warnings are shown wherever code is compiled.** An input of `avin repl` shows its own, once, before
+  its value or beside its errors, and none for an earlier input, for the lines the session writes around
+  one, or for the modules of the program it was started in. In piped input they go to standard error
+  and are no failure; in a transcript (`--echo`) they stand under the input. `:type` shows none, since
+  the input that uses the expression will. **`avin run` and `avin test` write a program's warnings every
+  time**, from the record beside the cached executable where nothing is compiled. WHY: a warning
+  shown only by the run that compiled is gone before it is read. ALTERNATIVES: checking the program again
+  on a cached run (the time the cache saves); warnings on standard output in piped input (they would
+  mix with the values a script reads).
+- Settled on the user's delegation 2026-12-24 (branch `message-names`; [contextual parameters](/spec/contextual-parameters/)): **the
+  lambda shown for a function of other modes calls the function by the name it was passed by**,
+  `using log -> greet(log)`, its parameter named apart from that name; a function written as anything
+  but a name, or longer than 40 bytes, is told to be named first. WHY: the advice is to be pasted,
+  and a program has no `f`. ALTERNATIVE: calling the expression in the lambda,
+  `using log -> make()(log)` (computes it again at every call).
+- Settled on the user's delegation 2026-12-24 (branch `message-names`; [match](/spec/operators-and-control-flow/)): **a value left out is
+  written with a string or a real no arm takes where the arms test one**: `"other"`, then `"other2"`,
+  and `0.0`, `1.0`, `-1.0` or a number between or beyond the arms' own. Where the arms take every
+  number, only `NaN` is left, which no pattern writes, and `_` stands for it. WHY: `Address(_, _)`
+  under arms for `"UK"` and `"IE"` said that every address was missing. ALTERNATIVES: `""` (reads as
+  the empty string being the case forgotten); "any other string" in words (is no pattern to paste).
+- Settled on the user's delegation 2026-12-24 (branch `message-names`): **a call that misses a bound names the type argument that misses
+  it**, "`sqrt` needs `T: Float`, which `int` does not meet" on a `Complex[int]`, and calls a type
+  parameter of the code around the call one ("which the type parameter `T` here does not meet"),
+  since the bound's own parameter often has that name. ALTERNATIVE: naming the receiver beside it
+  (longer, and the receiver is what the reader wrote).
+- Settled on the user's delegation 2026-12-24 (branch `message-names`): **an error that would name a type already in error is not
+  shown**, since what made the type fail has been reported, and an operator whose operand holds such
+  a type yields one. WHY: one mistake is one error, and `<error>` is no type a program writes.
+  ALTERNATIVE: a check at each message (one more place to forget in each new message).
 
 ## Open
 

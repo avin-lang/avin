@@ -91,7 +91,7 @@ main()
     (n)
       | n < 0 -> "negative"
       | _ -> "positive"
-  println([-4, 0, 9].map(sign))
+  println([-4, 0, 9] map sign)
 ```
 
 ```text output
