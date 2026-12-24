@@ -709,8 +709,8 @@ infer is.
 - Two classes join to their nearest common superclass. Where they have none, they join to the trait
   they both conform to that every other trait they share is a parent of: a `Parrot` and a
   `Goldfish` that are both `Pet: Named` join to `Pet`. Where they share several unrelated traits,
-  no one of them is chosen: the join is an error that names them, and the type is written, or
-  given by the expected type. Two instances of one generic type join at a contravariant argument
+  no one of them is chosen: the join is an error that names them, less those that are only bounds or
+  that nearly every type has, and the type is written, or given by the expected type. Two instances of one generic type join at a contravariant argument
   to the meet of the two arguments, where one is a subtype of the other ([Variance](#variance)).
 - Two tuples of as many parts join part by part, since a tuple's parts are read out: with `x: long`,
   `same((dog, x), (cat, x))` takes `(Animal, long)`, as do `if c then (dog, x) else (cat, x)` and
