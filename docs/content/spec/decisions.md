@@ -20775,6 +20775,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   until its first harmless call. ALTERNATIVES: checking an uncalled one only for what it reaches
   whatever its types are (nothing said of a type of the same package that breaks it); checking every
   one at its bounds, called or not (a type of the program that is never used with it refuses it).
+- Proposed (branch `repl-warnings`; [the interactive session](/getting-started/#the-interactive-session)):
+  **warnings are shown wherever code is compiled.** An input of `avin repl` shows its own, once, before
+  its value or beside its errors, and none for an earlier input, for the lines the session writes around
+  one, or for the modules of the program it was started in. In piped input they go to standard error
+  and are no failure; in a transcript (`--echo`) they stand under the input. `:type` shows none, since
+  the input that uses the expression will. **`avin run` and `avin test` write a program's warnings every
+  time**, from the record beside the cached executable where nothing is compiled. WHY: a warning
+  shown only by the run that compiled is gone before it is read. ALTERNATIVES: checking the program again
+  on a cached run (the time the cache saves); warnings on standard output in piped input (they would
+  mix with the values a script reads).
 
 ## Open
 

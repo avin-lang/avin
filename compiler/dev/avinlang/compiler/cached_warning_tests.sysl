@@ -1,0 +1,79 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.Stdio
+
+// A program's warnings on every `avin run`, `avin test` and `avin build` of it, whether the command
+// compiled it or found it built.
+
+private struct Told
+    status: int
+    noted: string
+    out: string
+
+private command(dir: string, args: []const string) -> Told
+    var noted = ""
+    val out = dir + "/told.out"
+    write_text(out, "").unwrap()
+    val status = run_cli_in(".", args, Some(repository_toolchain()), _ -> (), s -> noted = noted + s + "\n", Stdio.ToPath(out), Stdio.ToPath("/dev/null"))
+    Told(status, noted, read_text(out).unwrap_or(""))
+
+// How many warnings `text` holds.
+private warnings_in(text: string) -> int = int(text.split("warning: ").len) - 1
+
+// The line warned of holds a tab, a backslash and characters past ASCII, which the cache keeps too.
+private const Warned: string = "main()\n  val item = \"tea\"\n  println({item: \"a\\\\b 漢é\"}.size) //\ta note\n\n@test\npasses()\n  assert(true)\n"
+
+@test("every `avin run` of an unchanged program writes its warnings, the same each time, and runs it")
+cached_run_warns()
+    val dir = make_temp_dir("avin-warned").unwrap()
+    defer _ = remove_dir_all(dir)
+    val source = dir + "/warned.avin"
+    write_text(source, Warned).unwrap()
+    for level in ["-O0", "-O2"]
+        val first = command(dir, ["avin", "run", source, level])
+        assert_eq(first.status, 0, first.noted)
+        assert_eq(warnings_in(first.noted), 1, first.noted)
+        assert(first.noted.contains(source + ":3:12\n"), first.noted)
+        assert(first.noted.contains("漢é"), first.noted)
+        for _ in 0..<2
+            val again = command(dir, ["avin", "run", source, level])
+            assert_eq(again.noted, first.noted)
+            assert_eq(again.out, "1\n")
+            assert_eq(again.status, 0)
+    // Mended, it has none, built or found built.
+    write_text(source, "main()\n  val item = \"tea\"\n  println({(item): 1}.size)\n").unwrap()
+    for _ in 0..<2
+        val mended = command(dir, ["avin", "run", source, "-O0"])
+        assert_eq(mended.noted, "")
+        assert_eq(mended.out, "1\n")
+
+@test("every `avin test` and every `avin build` of an unchanged program writes its warnings")
+cached_test_and_build_warn()
+    val dir = make_temp_dir("avin-warned").unwrap()
+    defer _ = remove_dir_all(dir)
+    val source = dir + "/warned.avin"
+    write_text(source, Warned).unwrap()
+    for args in [["avin", "test", source, "-O0"], ["avin", "build", source, "-O0", "-o", dir + "/made"]]
+        val first = command(dir, args)
+        assert_eq(first.status, 0, first.noted)
+        assert_eq(warnings_in(first.noted), 1, first.noted)
+        val again = command(dir, args)
+        assert_eq(again.status, 0)
+        assert_eq(again.noted, first.noted)
+
+@test("the record beside a cached executable keeps its program's warnings exactly, beside its tests, and one without their line is read as damaged")
+record_keeps_warnings()
+    var tests: Buf[TestEntry] = buf()
+    tests.push(TestEntry("one", "one", "a.avin", 3, "m", None, None, None, "", "", "", ""))
+    var none: Buf[TestEntry] = buf()
+    for warnings in ["", "warning: a\n --> a.avin:1:1\n", "a\ttab, a \\ and \\n\n漢é\n\n"]
+        for kept in [tests, none]
+            val text = tests_record("key", kept, warnings)
+            assert_eq(warnings_of_record(text, "key").unwrap(), warnings)
+            assert_eq(tests_of_record(text, "key").unwrap().len(), kept.len())
+            assert(warnings_of_record(text, "other") is None)
+    assert(warnings_of_record("key\n", "key") is None)
+    assert(warnings_of_record("key\n3\ta.avin\tm\t\t\t\t\t\t\t\tone\tone\n", "key") is None)
