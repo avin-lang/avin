@@ -8,7 +8,7 @@ JSON is **the package `dev.avinlang.json`**, written in Avin in its own reposito
 `github.com/avin-lang/json`, and not a module of the standard library. A program adds it to its
 dependencies, and its module's import binds `json`:
 
-```text
+```hocon
 dependencies {
   json { git = "github.com/avin-lang/json", version = "0.0.1" }
 }

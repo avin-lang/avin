@@ -13,7 +13,10 @@ module avin.net.http
 import avin.actors
 import avin.compress.Format
 import avin.io.{IoError, TimedOut}
-import avin.net.{ByteStream, KeepAlive, ListenOptions, TcpOptions, TcpServer, TcpStream, Url}
+
+import avin.net.{
+  ByteStream, KeepAlive, ListenOptions, TcpOptions, TcpServer, TcpStream, Url, UrlError
+}
 
 import avin.net.tls.{
   ClientHello, Present, ReloadableTlsServer, TlsChoice, TlsServer, TlsSource, TlsStream
@@ -22,7 +25,8 @@ import avin.net.tls.{
 import avin.threads.{Atomic, Mutex, spawn}
 import avin.time.{Duration, Instant, micros, millis, monotonic, now, seconds}
 
-// A request as a server read it: its method, its target as the request line gave it, its headers in
+// A request as a server read it: its method, its target as the request line gave it but for a
+// character beyond ASCII, which is held as its percent-escapes (`/café` as `/caf%C3%A9`), its headers in
 // order, its body, its version (`HTTP/1.1` or `HTTP/1.0`) and the parameters its route bound. A
 // target is a path beginning with `/`, with an optional query, or an absolute `http` URL; any other
 // traps where a request is made with it. A request a server read knows its server, so a handler can
@@ -45,7 +49,7 @@ object ServerRequest
       route: Option[string] = None,
   ) -> ServerRequest = ServerRequest(
     method,
-    target,
+    escapedTarget(target),
     headers,
     body,
     version,
@@ -75,8 +79,8 @@ class ServerRequest private (
   private val parts: Target = read match
     Some(t) -> t
     None -> targetOf(target) match
-      Some(t) -> t
-      None -> fail(s"`$target` is not a request target")
+      Ok(t) -> t
+      Err(_) -> fail(s"`$target` is not a request target")
 
   // The path with its escapes decoded: a target of `/caf%C3%A9?x=1` has the path `/café`.
   val path: string = parts.path
@@ -153,8 +157,8 @@ class ServerRequest private (
   // sent, and is answered with nothing. Like an `onFailed` registration, the page is the request's,
   // whichever copy the call is made on; for a request made without a server, `answer` runs as it is.
   //
-  // The page is a `RequestErrorPage`, given the request with the status: the request as the server
-  // read it, as a failure observer is shown it, with its method, target, headers, version and
+  // The page is a `RequestErrorPage`, given the status, the reason and the request: the request as the
+  // server read it, as a failure observer is shown it, with its method, target, headers, version and
   // `remote` and without its body, its server or the values handed on with it. The page is given
   // the request rather than capturing it because the `500` of a trap is rendered after the code
   // serving the connection has ended, from what the server holds for the request where every
@@ -162,7 +166,7 @@ class ServerRequest private (
   //
   //     json(next: Handler) -> Handler = request ->
   //       request.withErrorPage(
-  //         (status, r) -> Response.json(status, s"{\"status\": $status, \"path\": \"${r.path}\"}"),
+  //         (status, _, r) -> Response.json(status, s"{\"status\": $status, \"path\": \"${r.path}\"}"),
   //         () -> next(request)
   //       )
   withErrorPage[T](page: RequestErrorPage, answer: () -> T) -> T
@@ -205,18 +209,15 @@ class ServerRequest private (
 
   // The route's parameter `name` read as a `T`, or `Invalid` where its text is not one; traps where
   // the route has no such parameter, as `param` does.
-  paramAs[T: FromParam](name: string) -> Result[T, ParamError] = parsed[T](
-    "route parameter",
-    name,
-    param(name),
-  )
+  paramAs[T: FromParam](name: string) -> Result[T, ParamError] =
+    parsed[T]("route parameter", name, param(name))
 
   // The query parameter `name`, its first where it is given more than once, read as a `T`, and
   // `Invalid` where its text is not one. Where the query has none of that name it is `Missing`, unless
   // `T` has an answer for that (`Missable`), as an `Option` has `None`.
   queryAs[T: FromParam](name: string) -> Result[T, ParamError] = queryOption[T](name).flatMap(v -> v match
     Some(x) -> Ok(x)
-    None -> T.whenMissing().okOr(Missing("query parameter", name)))
+    None -> T.whenMissing.okOr(Missing("query parameter", name)))
 
   // As `queryAs(name)`, answering `default` where the query has no parameter of that name.
   queryAs[T: FromParam](name: string, default: T) -> Result[T, ParamError] =
@@ -283,9 +284,8 @@ class ServerRequest private (
     copy(headers = kept :+ (name, value))
 
   // The request without its headers of `name`, compared without regard to case.
-  withoutHeader(name: string) -> ServerRequest = copy(
-    headers = headers.filter(h -> not h.0.equalsIgnoreCase(name))
-  )
+  withoutHeader(name: string) -> ServerRequest =
+    copy(headers = headers.filter(h -> not h.0.equalsIgnoreCase(name)))
 
   // The request with `bytes` for its body, held: what a middleware that rewrites the body hands
   // on. A streamed request becomes a buffered one, its body no longer read from the connection, and
@@ -353,26 +353,72 @@ private class Carried[T](val value: T)
 // A target read: the URL it is part of, its path decoded, and the path's segments decoded.
 private data Target(url: Url, path: string, segments: Vector[string])
 
-// The parts of a request target, or `None` where it is not one: neither a path beginning with `/`
-// nor an absolute `http` or `https` URL, holding a fragment, or holding escapes that are not UTF-8.
-private targetOf(target: string) -> Option[Target]
-  if plainTarget(target) is Some(t) then return Some(t)
+// The parts of a request target, or the reason it is not one: neither a path beginning with `/` nor an
+// absolute `http` or `https` URL, holding a fragment, a character a URL may not, or escapes that are
+// not UTF-8. The target is ASCII, as `escapedTarget` makes one.
+private targetOf(target: string) -> Result[Target, string] = plainTarget(target) match
+  Some(t) -> Ok(t)
+  None -> decodedTarget(target)
+
+// `target` read as `targetOf` reads one that `plainTarget` does not.
+private decodedTarget(target: string) -> Result[Target, string]
   val absolute = target.startsWith("http://") or target.startsWith("https://")
-  if not absolute and not target.startsWith("/") then return None
-  val url = Url.parse(if absolute then target else "http://h" + target) match
+  if not absolute and not target.startsWith("/")
+    return Err("the target is neither a path beginning with '/' nor an http or https URL")
+  if target.indexOf('#') >= 0 then return Err("the target holds '#', and a fragment is never sent")
+  val whole = if absolute then target else "http://h" + target
+  val url = Url.parse(whole) match
     Ok(u) -> u
-    Err(_) -> return None
-  if url.fragment.isDefined then return None
+    Err(e) -> return Err(targetFault(whole, e))
   val raw = if url.path.isEmpty then "/" else url.path
   val path = Url.decode(raw) match
     Ok(p) -> p
-    Err(_) -> return None
+    Err(_) -> return Err("the target's path holds percent-escapes that are not UTF-8")
   val segments = Buffer[string]()
   for piece in raw.split("/").drop(1)
     Url.decode(piece) match
       Ok(p) -> segments.addOne(p)
-      Err(_) -> return None
-  Some(Target(url, path, segments.toVector))
+      Err(_) -> return Err("the target's path holds percent-escapes that are not UTF-8")
+  Ok(Target(url, path, segments.toVector))
+
+// Why `url`, a target written as a whole URL, was not read, `e` saying what was found where.
+private targetFault(url: string, e: UrlError) -> string
+  val host = url.indexOf("//") + 2
+  val slash = url.indexOf('/', host)
+  val mark = url.indexOf('?', host)
+  val query = if mark < 0 then url.byteLength else mark
+  val path = if 0 <= slash < query then slash else query
+  // The part the byte at `at` is in, where it is not in the host.
+  val part = (at: int) -> if at >= query then "query" else "path"
+  e match
+    UrlError.BadCharacter(at) if path <= at < url.byteLength ->
+      s"the target's ${part(at)} holds ${shownByte(url.byteAt(at))}, which must be percent-encoded"
+    UrlError.BadPercent(at) if at >= path ->
+      s"the target's ${part(at)} holds '%' without two hexadecimal digits after it"
+    UrlError.InvalidUtf8(at) if at >= path ->
+      s"the target's ${part(at)} holds percent-escapes that are not UTF-8"
+    UrlError.BadPort(_) -> "the target's port is not a number from 0 to 65535"
+    _ -> "the target's host is neither a name nor an address"
+
+// `target` with each character beyond ASCII written as the percent-escapes of its UTF-8, which is how
+// one sent as it is, as many clients send one, is read. A target in ASCII is itself.
+private escapedTarget(target: string) -> string
+  val n = target.byteLength
+  var i = 0
+  while i < n and (int(target.byteAt(i)) & 0x80) == 0 do i += 1
+  if i == n then return target
+  val out = StringWriter()
+  var kept = 0
+  while i < n
+    if (int(target.byteAt(i)) & 0x80) == 0 then i += 1
+    else
+      out.write(target.slice(kept, i))
+      kept = i
+      while i < n and (int(target.byteAt(i)) & 0x80) != 0 do i += 1
+      out.write(Url.encode(target.slice(kept, i)))
+      kept = i
+  out.write(target.slice(kept, n))
+  out.text
 
 // The parts of a target with nothing in it to decode: a path beginning with `/` and holding only the
 // characters RFC 3986 lets a path hold as they are, and an optional query holding those and `?`. Its
@@ -417,30 +463,41 @@ private isPlain(b: int) -> bool =
 type Handler = @sendable (ServerRequest) -> Response
 
 // What renders the response a router or a server makes itself for an error status: given the
-// status, it answers the headers and body to send, the status itself staying the one given. A page
-// that traps where the server renders it, or answers a header the server cannot write, is reported
-// as a handler's trap is and passed over: a request's own page for the server's `errors`, and that
-// for `plainError`.
-type ErrorPage = @sendable (int) -> Response
+// status and a short reason for it, a phrase for the client's developer to read such as `an HTTP/1.1
+// request must have a Host header`, it answers the headers and body to send, the status itself staying
+// the one given. The reason is empty where there is none to give, as for the `500` of a trap, which
+// tells the client nothing of the trap. The server's own reasons are printable ASCII, and may hold a
+// quote or a `<` the client sent, so a page writing HTML or JSON escapes the reason as it does any
+// text. A page that traps where the server renders it, or answers a header the server cannot write, is
+// reported as a handler's trap is and passed over: a request's own page for the server's `errors`, and
+// that for `plainError`.
+type ErrorPage = @sendable (int, string) -> Response
 
 // What renders the responses the server makes itself for one request, given by `withErrorPage`:
-// given the status and the request as the server read it, it answers the headers and body to send,
-// the status itself staying the one given. It is `@sendable`, as an `ErrorPage` is, since the
-// server may render it after the code serving the request has trapped; what it needs of the
-// request it reads from the request it is given.
-type RequestErrorPage = @sendable (int, ServerRequest) -> Response
+// given the status and the reason, as an `ErrorPage` is, and the request as the server read it, it
+// answers the headers and body to send, the status itself staying the one given. It is `@sendable`, as
+// an `ErrorPage` is, since the server may render it after the code serving the request has trapped;
+// what it needs of the request it reads from the request it is given.
+type RequestErrorPage = @sendable (int, string, ServerRequest) -> Response
 
 // The error page a router and a server use unless given another: the status's reason phrase as
-// plain text.
-plainError(status: int) -> Response = Response.text(status, s"${reasonPhrase(status)}\n")
+// plain text, then `: ` and the reason where there is one.
+//
+//     plainError(404)                         // the body `Not Found`
+//     plainError(400, "the id is no number")  // the body `Bad Request: the id is no number`
+plainError(status: int, reason: string = "") -> Response =
+  Response.text(
+    status,
+    if reason.isEmpty then s"${reasonPhrase(status)}\n" else s"${reasonPhrase(status)}: $reason\n",
+  )
 
-// `page`'s rendering of `status`, carrying that status and its reason phrase whatever `page`
-// answered: the headers and the body are the page's. A router and a server render their own answers
-// by it, and a framework that answers for an error status of its own does the same.
+// `page`'s rendering of `status`, for `reason`, carrying that status and its reason phrase whatever
+// `page` answered: the headers and the body are the page's. A router and a server render their own
+// answers by it, and a framework that answers for an error status of its own does the same.
 //
 //     rendered(plainError, 404)    // 404 Not Found, the body `Not Found`
-rendered(page: ErrorPage, status: int) -> Response
-  val r = page(status)
+rendered(page: ErrorPage, status: int, reason: string = "") -> Response
+  val r = page(status, reason)
   Response(status, reasonPhrase(status), r.headers, r.body, r.streamed)
 
 // The pages to render an error status by, in the order they are tried: `page` for the request read
@@ -451,26 +508,35 @@ private pagesFor(
     errors: ErrorPage,
 ) -> Vector[ErrorPage] =
   (page, head) match
-    (Some(p), Some(h)) -> [status -> p(status, asRead(h)), errors]
+    (Some(p), Some(h)) -> [(status, reason) -> p(status, reason, asRead(h)), errors]
     _ -> [errors]
 
-// `status` rendered by the first of `pages` that neither traps nor answers what the server cannot
-// write, by `plainError` where each does. A page is a program's code and runs where the connection
-// still owes its client an answer, so each runs in an actor of its own, whose trap is reported and
-// ends nothing else. The actors are started by a thread of their own, so they are no children of the
-// connection's actor, which may be ending.
-private renderedApart(pages: Vector[ErrorPage], status: int) -> Decided
+// `status`, for `reason`, rendered by the first of `pages` that neither traps nor answers what the
+// server cannot write, by `plainError` where each does. The `500` of a trap has no reason here: what a
+// trap says is for the server's log, never for the client. A page is a program's code and runs where
+// the connection still owes its client an answer, so each runs in an actor of its own, whose trap is
+// reported and ends nothing else. The actors are started by a thread of their own, so they are no
+// children of the connection's actor, which may be ending.
+private renderedApart(pages: Vector[ErrorPage], status: int, reason: string = "") -> Decided
   val answer: Atomic[Option[Decided]] = Atomic(None)
   spawn(() ->
     var i = 0
     while i < pages.length and answer.load().isEmpty
-      actors.spawn(Rendering(pages(i), status, answer), onFailure = actors.Stop).ended().await()
+      actors.spawn(
+        Rendering(pages(i), status, reason, answer),
+        onFailure = actors.Stop,
+      ).ended().await()
       i += 1).join()
-  answer.load().getOrElse(decidedOf(rendered(plainError, status)))
+  answer.load().getOrElse(decidedOf(rendered(plainError, status, reason)))
 
-// Renders `status` by `page` into `answer`.
-private actor Rendering(page: ErrorPage, status: int, answer: Atomic[Option[Decided]]) receives unit
-  answer.store(Some(decidedOf(rendered(page, status))))
+// Renders `status`, for `reason`, by `page` into `answer`.
+private actor Rendering(
+    page: ErrorPage,
+    status: int,
+    reason: string,
+    answer: Atomic[Option[Decided]],
+) receives unit
+  answer.store(Some(decidedOf(rendered(page, status, reason))))
   stop()
   receive
     _ -> ()
@@ -603,9 +669,8 @@ serve(
     maxHeaders,
     metrics,
   )
-  if handshakeTimeout.isNegative then fail(
-    s"a handshake timeout of $handshakeTimeout: it is at least zero"
-  )
+  if handshakeTimeout.isNegative
+    fail(s"a handshake timeout of $handshakeTimeout: it is at least zero")
   tls match
     None -> TcpServer.start(
       host,
@@ -692,9 +757,8 @@ private checkedSettings(
 ) -> Settings
   if maxHeaderBytes < 1 then fail(s"a header limit of $maxHeaderBytes bytes: it is at least one")
   if maxBodyBytes < 0 then fail(s"a body limit of $maxBodyBytes bytes: it is at least zero")
-  if requestTimeout.isNegative then fail(
-    s"a request timeout of $requestTimeout: it is at least zero"
-  )
+  if requestTimeout.isNegative
+    fail(s"a request timeout of $requestTimeout: it is at least zero")
   if headerTimeout.isNegative then fail(s"a header timeout of $headerTimeout: it is at least zero")
   if maxHeaders < 1 then fail(s"a limit of $maxHeaders headers: it is at least one")
   Settings(
@@ -718,9 +782,8 @@ private checkedSettings(
 // connection sending every write at once, since a response is written in pieces a client waits on
 // whole, and probed once idle for a minute, so one whose client vanished, a stream of events or a
 // WebSocket above all, which no idle timeout ends, is found out within two minutes.
-val ServerListen: ListenOptions = ListenOptions(
-  connections = TcpOptions(noDelay = true, keepAlive = Some(KeepAlive()))
-)
+val ServerListen: ListenOptions =
+  ListenOptions(connections = TcpOptions(noDelay = true, keepAlive = Some(KeepAlive())))
 
 // A connection served over TLS: the handshake, under the settings `identity` holds as it begins and
 // done within `handshake` in all, then its requests as `converse` serves them.
@@ -800,9 +863,14 @@ private class Answering(): Sendable
   // Holds `flight` for the request the connection `key`, whose watch is `number`, is answering.
   fly(key: ByteStream, number: long, flight: InFlight) = held.with(h ->
     val all = h.requests.getOrElse(key, Vector.empty[HeldRequest]())
-    val mine = all.find(r -> r.number == number).getOrElse(
-      HeldRequest(number, None, None, Vector.empty[FailureObserver](), false, None)
-    )
+    val mine = all.find(r -> r.number == number).getOrElse(HeldRequest(
+      number,
+      None,
+      None,
+      Vector.empty[FailureObserver](),
+      false,
+      None,
+    ))
     h.requests = h.requests.updated(
       key,
       all.filter(r -> r.number != number) :+ HeldRequest(
@@ -818,9 +886,14 @@ private class Answering(): Sendable
   // Holds `observer` for that request, whose head as the server read it is `head`.
   observe(key: ByteStream, number: long, head: ReadHead, observer: FailureObserver) = held.with(h ->
     val all = h.requests.getOrElse(key, Vector.empty[HeldRequest]())
-    val mine = all.find(r -> r.number == number).getOrElse(
-      HeldRequest(number, None, None, Vector.empty[FailureObserver](), false, None)
-    )
+    val mine = all.find(r -> r.number == number).getOrElse(HeldRequest(
+      number,
+      None,
+      None,
+      Vector.empty[FailureObserver](),
+      false,
+      None,
+    ))
     h.requests = h.requests.updated(
       key,
       all.filter(r -> r.number != number) :+ HeldRequest(
@@ -837,9 +910,14 @@ private class Answering(): Sendable
   // request's head as the server read it, `head`, which the page is given.
   render(key: ByteStream, number: long, head: ReadHead, page: Option[RequestErrorPage]) = held.with(h ->
     val all = h.requests.getOrElse(key, Vector.empty[HeldRequest]())
-    val mine = all.find(r -> r.number == number).getOrElse(
-      HeldRequest(number, None, None, Vector.empty[FailureObserver](), false, None)
-    )
+    val mine = all.find(r -> r.number == number).getOrElse(HeldRequest(
+      number,
+      None,
+      None,
+      Vector.empty[FailureObserver](),
+      false,
+      None,
+    ))
     h.requests = h.requests.updated(
       key,
       all.filter(r -> r.number != number) :+ HeldRequest(
@@ -935,10 +1013,15 @@ private class Watch(private val answering: Answering, private val key: ByteStrea
   // The error page in effect for the request, where one is.
   errorPage -> Option[RequestErrorPage] = page
 
-  // `status` rendered for the request by `page`, by the server's `errors` where it is `None` or
-  // traps.
-  answer(page: Option[RequestErrorPage], status: int, errors: ErrorPage) -> Response =
-    responseOf(renderedApart(pagesFor(page, Some(head()), errors), status))
+  // `status`, for `reason`, rendered for the request by `page`, by the server's `errors` where it is
+  // `None` or traps.
+  answer(
+      page: Option[RequestErrorPage],
+      status: int,
+      reason: string,
+      errors: ErrorPage,
+  ) -> Response =
+    responseOf(renderedApart(pagesFor(page, Some(head()), errors), status, reason))
 
   // Puts `next` in effect as the request's error page, none where it is `None`, and answers the one
   // that was.
@@ -1005,14 +1088,8 @@ private requestsFailed(
   for r in left
     val first = heldRendered(r, 500, s)
     val decided = r.head match
-      Some(head) if not r.observers.isEmpty -> observed(
-        r.observers,
-        head,
-        reason,
-        answerable,
-        r.streaming,
-        first,
-      )
+      Some(head) if not r.observers.isEmpty ->
+        observed(r.observers, head, reason, answerable, r.streaming, first)
       _ -> first
     if r.flight is Some(f) then _ = f.finish(if answerable then decided.status else 500)
     if not r.observers.isEmpty or r.page.isDefined then last = Some(decided)
@@ -1049,12 +1126,8 @@ private decidedOf(response: Response) -> Decided
   checkWritable(response)
   Decided(response.status, response.reason, response.headers, response.body.toVector)
 
-private responseOf(d: Decided) -> Response = Response(
-  d.status,
-  d.reason,
-  d.headers,
-  d.body.toArray(),
-)
+private responseOf(d: Decided) -> Response =
+  Response(d.status, d.reason, d.headers, d.body.toArray())
 
 // Where a request's observers have got to: the index of the next to run, less than zero once all
 // have, and the response decided so far.
@@ -1155,10 +1228,11 @@ private class Streaming(): Sendable
 private class Held()
   var counts = HashMap.empty[ByteStream, int]()
 
-// Why a request is not served: the connection is closed quietly, or answered with a status first.
+// Why a request is not served: the connection is closed quietly, or answered first, with a status and
+// the reason its error page is given.
 private data Refusal
   Quietly
-  Answer(status: int)
+  Answer(status: int, reason: string)
 
 // One connection's requests, read and answered in turn until it is not kept alive, its peer ends it,
 // or it waits for a request longer than its limit. Where `marks`, a connection streaming a response
@@ -1174,7 +1248,7 @@ private converse(
     key: ByteStream,
     marks: bool = true,
 ) -> bool
-  val input = Incoming(stream)
+  val input = Incoming(stream, s.maxHeaderBytes)
   val watch = Watch(s.answering, key)
   val carried: Vector[Any] = [watch]
   // A new connection's first request, its line and headers, is due `headerTimeout` after the
@@ -1190,26 +1264,26 @@ private converse(
     val (request, source) = readRequest(input, stream, server, s, watch, carried) match
       Ok(r) -> r
       Err(Quietly) -> return true
-      Err(Answer(status)) ->
+      Err(Answer(status, reason)) ->
         if s.metrics is Some(m) then m.rejected(status)
-        refuse(stream, status, s)
+        refuse(stream, status, reason, s)
         return true
     watch.begin(request)
     val flight = s.metrics.map(m -> m.started(request.method))
     if flight is Some(f) then watch.fly(f)
     if server.isStopping()
       landed(flight, watch, 503)
-      refuse(stream, 503, s)
+      refuse(stream, 503, "the server is stopping", s)
       return true
     val response = handler(request)
     // A streamed body that failed is answered as a buffered one is, in place of the handler's answer,
     // rendered by the error page in effect where its read failed.
     if source is Some(b)
       b.refusal match
-        Some(Answer(status)) ->
+        Some(Answer(status, reason)) ->
           abandonUpgrade(response)
           landed(flight, watch, status)
-          answered(stream, watch.answer(b.page, status, s.errors), s)
+          answered(stream, watch.answer(b.page, status, reason, s.errors), s)
           return true
         Some(Quietly) ->
           // The body broke off, so no answer can be read: counted as the client's fault.
@@ -1263,13 +1337,8 @@ private converse(
         sent match
           Ok(going) -> going
           Err(why) ->
-            if why is Failed(reason) then requestsFailed(
-              s.answering.abandon(key),
-              reason,
-              stream,
-              false,
-              s,
-            )
+            if why is Failed(reason)
+              requestsFailed(s.answering.abandon(key), reason, stream, false, s)
             landed(flight, watch, response.status)
             return false
     landed(flight, watch, response.status)
@@ -1314,9 +1383,7 @@ private upgradedOut(
   out.write(s"Upgrade: ${upgrade.protocol}\r\nConnection: Upgrade\r\n")
   for (name, value) in response.headers
     val own = name.equalsIgnoreCase("Content-Length")
-      or name.equalsIgnoreCase(
-        "Transfer-Encoding"
-      )
+      or name.equalsIgnoreCase("Transfer-Encoding")
       or name.equalsIgnoreCase("Connection")
       or name.equalsIgnoreCase("Upgrade")
     if not own then out.write(s"$name: $value\r\n")
@@ -1370,12 +1437,12 @@ private isWord(text: string, start: int, stop: int, word: string) -> bool
     if b != int(word.byteAt(i - start)) then return false
   true
 
-// Answers `status` and closes the connection gently: the server's side is shut, then what the client
-// still sends is read and dropped for a moment, half a second in all, so the answer is not lost to a
-// reset and a client still trickling bytes does not hold the connection. The answer is rendered by
-// the server's `errors`, by `plainError` where that traps.
-private refuse(stream: ByteStream, status: int, s: Settings) =
-  answered(stream, responseOf(renderedApart([s.errors], status)), s)
+// Answers `status`, for `reason`, and closes the connection gently: the server's side is shut, then
+// what the client still sends is read and dropped for a moment, half a second in all, so the answer is
+// not lost to a reset and a client still trickling bytes does not hold the connection. The answer is
+// rendered by the server's `errors`, by `plainError` where that traps.
+private refuse(stream: ByteStream, status: int, reason: string, s: Settings) =
+  answered(stream, responseOf(renderedApart([s.errors], status, reason)), s)
 
 // Answers `response`, an error status, and closes the connection gently, as `refuse` does.
 private answered(stream: ByteStream, response: Response, s: Settings)
@@ -1421,9 +1488,15 @@ private written(
   if not stream.setTimeout(limit).isOk then return false
   // A small body goes out in the head's array, a large one after it, uncopied.
   if sent > InlineBody
-    stream.write(
-      laidOut(response, length, false, keep, version, date, 0)
-    ).isOk and stream.write(response.body).isOk
+    stream.write(laidOut(
+      response,
+      length,
+      false,
+      keep,
+      version,
+      date,
+      0,
+    )).isOk and stream.write(response.body).isOk
   else stream.write(laidOut(response, length, false, keep, version, date, sent)).isOk
 
 // The largest body `written` sends in the same array as the head.
@@ -1455,10 +1528,9 @@ private streamedOut(
     Sized(n) -> n
     _ -> long(-1)
   val chunked = not bodiless and framing == Chunked
-  if not (
-    stream.setTimeout(limit).isOk
-      and stream.write(laidOut(response, length, chunked, going, version, date, 0)).isOk
-  ) then return Err(Gone)
+  if not (stream.setTimeout(limit).isOk
+      and stream.write(laidOut(response, length, chunked, going, version, date, 0)).isOk)
+    return Err(Gone)
   if headOnly or bodiless then return Ok(going)
   val writer = BodyWriter(Wire(stream), Some(server), framing, limit)
   body.write(writer)
@@ -1481,10 +1553,8 @@ private laidOut(
     sent: int,
 ) -> Array[byte]
   checkWritable(response)
-  val dateLine = if date is Some(d) and headerIn(
-    response.headers,
-    "Date",
-  ).isEmpty then date else None
+  val dateLine =
+    if date is Some(d) and headerIn(response.headers, "Date").isEmpty then date else None
   val out = Layout()
   headInto(out, response, length, chunked, keep, version, dateLine, sent)
   out.begin()
@@ -1494,21 +1564,17 @@ private laidOut(
 // Traps where the server could not write `response`: a status outside 200 to 599, or a reason or
 // header the head cannot carry.
 private checkWritable(response: Response)
-  if not (200 <= response.status <= 599) then fail(
-    s"a response of status ${response.status}: a handler answers 200 to 599"
-  )
-  if response.reason.indexWhere(c -> c == '\r' or c == '\n') >= 0 then fail(
-    s"the reason `${response.reason}` holds a line break"
-  )
+  if not (200 <= response.status <= 599)
+    fail(s"a response of status ${response.status}: a handler answers 200 to 599")
+  if response.reason.indexWhere(c -> c == '\r' or c == '\n') >= 0
+    fail(s"the reason `${response.reason}` holds a line break")
   var i = 0
   while i < response.headers.length
     val (name, value) = response.headers(i)
-    if name.isEmpty or name.indexWhere(c -> not isTokenChar(c)) >= 0 then fail(
-      s"`$name` is not a header name"
-    )
-    if value.indexWhere(c -> c == '\r' or c == '\n') >= 0 then fail(
-      s"the value of the header `$name` holds a line break"
-    )
+    if name.isEmpty or name.indexWhere(c -> not isTokenChar(c)) >= 0
+      fail(s"`$name` is not a header name")
+    if value.indexWhere(c -> c == '\r' or c == '\n') >= 0
+      fail(s"the value of the header `$name` holds a line break")
     i += 1
 
 // Puts the head `laidOut` describes, and the first `sent` bytes of the body, into `out`.
@@ -1531,9 +1597,7 @@ private headInto(
   while i < response.headers.length
     val (name, value) = response.headers(i)
     val own = name.equalsIgnoreCase("Content-Length")
-      or name.equalsIgnoreCase(
-        "Transfer-Encoding"
-      )
+      or name.equalsIgnoreCase("Transfer-Encoding")
       or name.equalsIgnoreCase("Connection")
     if not own
       out.put(name)
@@ -1600,10 +1664,22 @@ private class Layout()
 
   bytes() -> Array[byte] = out
 
-// The bytes of a connection, read ahead in pieces and handed out as lines and counted runs.
-private class Incoming(private val stream: ByteStream)
+// The lines of a request, each with its own limit and its own answer when it is longer: the request's
+// line, a header's, a chunk's size, the end of a chunk's bytes, and a trailer's.
+private data Line
+  RequestLine
+  HeaderLine
+  SizeLine
+  ChunkEnd
+  TrailerLine
+
+// The bytes of a connection, read ahead in pieces and handed out as lines and counted runs, for a
+// server whose request line and headers may hold `headerBytes`.
+private class Incoming(private val stream: ByteStream, private val headerBytes: int)
   private var ahead: Array[byte] = Array.empty[byte]()
   private var at = 0
+  // The bytes of the line read last, without its terminator.
+  var last: Array[byte] = Array.empty[byte]()
   // When the request being read began, on the monotonic clock, and how long it may take in all;
   // and when its line and headers are due, `Duration.Zero` once they are read or where there is no
   // such limit. A zero budget is no limit.
@@ -1649,12 +1725,12 @@ private class Incoming(private val stream: ByteStream)
       Err(_) -> false
 
   // The next line without its terminator, `\r\n`, holding at most `room` bytes: a longer one is
-  // answered `tooLong`. A line ended by a bare `\n`, or holding a control character other than a
-  // tab (a NUL, a bare `\r`, DEL among them), is answered `400`, as RFC 9112 lets a server do, so
-  // no two readers of one request can frame it differently.
+  // refused as `overlong` refuses one of its `kind`. A line ended by a bare `\n`, or holding a control
+  // character other than a tab (a NUL, a bare `\r`, DEL among them), is answered `400`, as RFC 9112
+  // lets a server do, so no two readers of one request can frame it differently.
   // A line within one piece read is made from that piece; only one that runs across pieces is
-  // gathered.
-  line(limit: Duration, room: int, tooLong: int) -> Result[string, Refusal]
+  // gathered. The bytes it was read from are `last` until the next line is read.
+  line(limit: Duration, room: int, kind: Line) -> Result[string, Refusal]
     // The line's bytes from earlier pieces, where it began in one.
     var carried: Option[Buffer[byte]] = None
     var length = 0
@@ -1666,21 +1742,25 @@ private class Incoming(private val stream: ByteStream)
         at += 1
         val code = int(b) & 255
         if code == int('\n')
-          if not cr then return Err(Answer(400))
+          if not cr
+            return Err(Answer(400, "a line ends in a line feed with no carriage return before it"))
           // The `\r` is the byte before, or the last of the piece before.
           val end = if at - 2 > start then at - 2 else start
           val here = ahead.slice(start, end)
-          return Ok(carried match
-            None -> string.fromUtf8Lossy(here)
+          last = carried match
+            None -> here
             Some(c) ->
               c.addAll(here)
-              string.fromUtf8Lossy(c.toArray()))
-        if cr or code == 127 or (code < 32 and code != int('\t') and code != int('\r'))
-          return Err(Answer(400))
+              c.toArray()
+          return Ok(string.fromUtf8Lossy(last))
+        if cr
+          return Err(Answer(400, "a line holds a carriage return with no line feed after it"))
+        if code == 127 or (code < 32 and code != int('\t') and code != int('\r'))
+          return Err(Answer(400, s"a line holds the control character ${shownByte(b)}"))
         if code == int('\r')
           cr = true
         else
-          if length >= room then return Err(Answer(tooLong))
+          if length >= room then return Err(overlong(kind, headerBytes))
           length += 1
       // The piece ends inside the line: its bytes so far, without a `\r` that ends the piece, are kept.
       val kept = carried match
@@ -1752,11 +1832,11 @@ private class Incoming(private val stream: ByteStream)
     val clock = monotonic()
     if budget > Duration.Zero
       val left = budget - (clock - started)
-      if left <= Duration.Zero then return Err(Answer(408))
+      if left <= Duration.Zero then return Err(tooSlow())
       wait = soonest(wait, left)
     if headersDue > Duration.Zero
       val left = headersDue - clock
-      if left <= Duration.Zero then return Err(Answer(408))
+      if left <= Duration.Zero then return Err(tooSlow())
       wait = soonest(wait, left)
     if stream.setTimeout(wait).isErr then return Err(Quietly)
     stream.read(8192) match
@@ -1765,8 +1845,11 @@ private class Incoming(private val stream: ByteStream)
         ahead = got
         at = 0
         Ok(())
-      Err(IoError(TimedOut, _, _)) -> Err(Answer(408))
+      Err(IoError(TimedOut, _, _)) -> Err(tooSlow())
       Err(_) -> Err(Quietly)
+
+// The refusal of a request that took longer to arrive than one of the server's limits lets it.
+private tooSlow() -> Refusal = Answer(408, "the request did not arrive in the time allowed")
 
 // The nearer of two time limits, where zero or less is none.
 private soonest(a: Duration, b: Duration) -> Duration =
@@ -1784,54 +1867,95 @@ private readRequest(
     carried: Vector[Any],
 ) -> Result[(ServerRequest, Option[BodySource]), Refusal]
   var room = s.maxHeaderBytes
-  var first = input.line(s.readTimeout, room, 414)?
+  var first = input.line(s.readTimeout, room, RequestLine)?
   // Empty lines before a request line are passed over, counted against the limit.
   while first.isEmpty
     room -= 2
-    if room <= 0 then return Err(Answer(400))
-    first = input.line(s.readTimeout, room, 414)?
+    if room <= 0
+      return Err(Answer(400, "there are only empty lines where a request line was due"))
+    first = input.line(s.readTimeout, room, RequestLine)?
   room -= first.byteLength + 2
-  if first.indexOf('\t') >= 0 then return Err(Answer(400))
+  if first.indexOf('\t') >= 0 then return Err(Answer(400, "the request line holds a tab"))
   // Three words, between exactly two spaces.
   val gap = first.indexOf(' ')
   val second = if gap < 0 then -1 else first.indexOf(' ', gap + 1)
-  if second < 0 or first.indexOf(' ', second + 1) >= 0 then return Err(Answer(400))
+  if second < 0 or first.indexOf(' ', second + 1) >= 0
+    return Err(Answer(
+      400,
+      "the request line is not a method, a target and a version with one space between them",
+    ))
   val method = word(first, 0, gap)
-  val target = word(first, gap + 1, second)
+  var target = word(first, gap + 1, second)
   val version = word(first, second + 1, first.byteLength)
-  if method.isEmpty or method.indexWhere(c -> not isTokenChar(c)) >= 0 then return Err(Answer(400))
-  if not isVersion(version) then return Err(Answer(400))
-  if version != "HTTP/1.1" and version != "HTTP/1.0" then return Err(Answer(505))
-  val parsed = targetOf(target) match
+  if method.isEmpty then return Err(Answer(400, "the request line has no method"))
+  val wrong = method.indexWhere(c -> not isTokenChar(c))
+  if wrong >= 0
+    return Err(Answer(
+      400,
+      s"the method holds ${shownByte(input.last(wrong))}, which no method may",
+    ))
+  if not isVersion(version)
+    return Err(Answer(400, "the request line does not end in a version such as HTTP/1.1"))
+  if version != "HTTP/1.1" and version != "HTTP/1.0"
+    return Err(Answer(505, "HTTP/1.1 and HTTP/1.0 are the versions served"))
+  val parsed = plainTarget(target) match
     Some(t) -> t
-    None -> return Err(Answer(400))
+    None ->
+      val encoded = escapedTarget(target)
+      // The line was read as text, any byte that is not UTF-8 replaced: where the target has more than
+      // ASCII, what was sent says whether one was. The method and the version are ASCII, so it is the
+      // target's.
+      if encoded.byteLength != target.byteLength
+        string.fromUtf8(input.last) match
+          Ok(_) -> ()
+          Err(e) -> return Err(Answer(
+            400,
+            s"the target holds ${shownByte(input.last(int(e.offset)))}, which is not UTF-8",
+          ))
+        target = encoded
+      decodedTarget(target) match
+        Ok(t) -> t
+        Err(why) -> return Err(Answer(400, why))
   val headers = Buffer[(string, string)]()
   // The `Host` and `Transfer-Encoding` headers, counted as they are read.
   var hosts = 0
   var codings = 0
   loop
-    if room < 0 then return Err(Answer(431))
-    val line = input.line(s.readTimeout, room, 431)?
+    if room < 0 then return Err(overlong(HeaderLine, s.maxHeaderBytes))
+    val line = input.line(s.readTimeout, room, HeaderLine)?
     room -= line.byteLength + 2
     if line.isEmpty then break
     // A header folded onto a second line is refused, as RFC 9112 allows.
     val lead = int(line.byteAt(0))
-    if lead == int(' ') or lead == int('\t') then return Err(Answer(400))
+    if lead == int(' ') or lead == int('\t')
+      return Err(Answer(400, "a header line begins with a space or a tab"))
     val colon = line.indexOf(':')
-    if colon <= 0 then return Err(Answer(400))
+    if colon < 0 then return Err(Answer(400, "a header line has no ':'"))
+    if colon == 0 then return Err(Answer(400, "a header line has no name before its ':'"))
     val name = line.slice(0, colon)
-    if name.indexWhere(c -> not isTokenChar(c)) >= 0 then return Err(Answer(400))
-    if headers.length >= s.maxHeaders then return Err(Answer(431))
+    val wrong = name.indexWhere(c -> not isTokenChar(c))
+    if wrong >= 0
+      return Err(Answer(
+        400,
+        s"a header's name holds ${shownByte(input.last(wrong))}, which no name may",
+      ))
+    if headers.length >= s.maxHeaders
+      return Err(Answer(431, s"there are more header lines than the limit of ${s.maxHeaders}"))
     if name.equalsIgnoreCase("Host") then hosts += 1
     else if name.equalsIgnoreCase("Transfer-Encoding") then codings += 1
     headers.addOne((name, trimmedFrom(line, colon + 1)))
   input.headersRead()
   val all = headers.toVector
-  if hosts > 1 or (version == "HTTP/1.1" and hosts == 0) then return Err(Answer(400))
+  if hosts > 1 then return Err(Answer(400, "the request has more than one Host header"))
+  if hosts == 0 and version == "HTTP/1.1"
+    return Err(Answer(400, "an HTTP/1.1 request must have a Host header"))
   // A body's framing read two ways is how one request is smuggled inside another: a
   // `Transfer-Encoding` in HTTP/1.0, which knows none, or in two field lines, of which a reader
   // taking only one would see another coding, is refused (RFC 9112 section 6.1).
-  if codings > 1 or (codings == 1 and version == "HTTP/1.0") then return Err(Answer(400))
+  if codings > 1
+    return Err(Answer(400, "the request has more than one Transfer-Encoding header"))
+  if codings == 1 and version == "HTTP/1.0"
+    return Err(Answer(400, "an HTTP/1.0 request may not have a Transfer-Encoding"))
   val framing = framingOf(all)?
   val continues = headerIn(all, "Expect").isDefined and version == "HTTP/1.1"
   val head = ServerRequest(
@@ -1861,22 +1985,20 @@ private readRequest(
   // A request with no body is its head as it is.
   if framing == NoBody then return Ok((head, None))
   val body = readBody(input, stream, framing, continues, s)?
-  Ok(
-    (
-      ServerRequest(
-        method,
-        target,
-        all,
-        body,
-        version,
-        remote = stream.remoteAddress,
-        server = Some(server),
-        values = carried,
-        read = Some(parsed),
-      ),
-      None,
-    )
-  )
+  Ok((
+    ServerRequest(
+      method,
+      target,
+      all,
+      body,
+      version,
+      remote = stream.remoteAddress,
+      server = Some(server),
+      values = carried,
+      read = Some(parsed),
+    ),
+    None,
+  ))
 
 // The word of the request line from `from` up to `until`: the method, target and version most
 // requests send are the constants, and any other a new string.
@@ -1900,9 +2022,11 @@ private trimmedFrom(line: string, from: int) -> string
 
 // `HTTP/` and a digit, a dot and a digit.
 private isVersion(text: string) -> bool =
-  text.byteLength == 8 and text.startsWith("HTTP/") and isDigit(
-    text.byteAt(5)
-  ) and text.byteAt(6) == '.' and isDigit(text.byteAt(7))
+  text.byteLength == 8
+    and text.startsWith("HTTP/")
+    and isDigit(text.byteAt(5))
+    and text.byteAt(6) == '.'
+    and isDigit(text.byteAt(7))
 
 private isDigit(b: byte) -> bool = int('0') <= int(b) <= int('9')
 
@@ -1911,28 +2035,33 @@ private isDigit(b: byte) -> bool = int('0') <= int(b) <= int('9')
 // and an expectation other than `100-continue` `417`.
 private framingOf(headers: Vector[(string, string)]) -> Result[BodyFraming, Refusal]
   val expect = headerIn(headers, "Expect")
-  if expect is Some(e) and not e.equalsIgnoreCase("100-continue") then return Err(Answer(417))
+  if expect is Some(e) and not e.equalsIgnoreCase("100-continue")
+    return Err(Answer(417, "100-continue is the only expectation met"))
   // Every `Content-Length` must give the same length; -1 where there is none, -2 where one does not
-  // read or two differ.
+  // read, -3 where two differ.
   var length: long = -1
   var i = 0
   while i < headers.length
     val (name, value) = headers(i)
     if name.equalsIgnoreCase("Content-Length")
       val n = lengthOf(value).getOrElse(-2)
-      length = if length == -1 or length == n then n else -2
+      length = if length == -1 or length == n or n == -2 then n else if length == -2 then -2 else -3
     i += 1
   headerIn(headers, "Transfer-Encoding") match
     Some(encoding) ->
       // A length beside a coding could be read two ways, so the request is refused.
-      if length != -1 then return Err(Answer(400))
+      if length != -1
+        return Err(Answer(400, "the request has both a Content-Length and a Transfer-Encoding"))
       val codings = encoding.split(",").map(c -> c.trim.toLower)
-      if codings(codings.length - 1) != "chunked" then return Err(Answer(400))
-      if codings.length > 1 then return Err(Answer(501))
+      if codings(codings.length - 1) != "chunked"
+        return Err(Answer(400, "the Transfer-Encoding does not end in chunked"))
+      if codings.length > 1 then return Err(Answer(501, "chunked is the only transfer coding read"))
       Ok(ChunkCoded)
     None ->
       if length == -1 then return Ok(NoBody)
-      if length < 0 then return Err(Answer(400))
+      if length == -2 then return Err(Answer(400, "the Content-Length is not a number of bytes"))
+      if length == -3
+        return Err(Answer(400, "the request has two Content-Lengths that differ"))
       Ok(if length == 0 then NoBody else Announced(length))
 
 // The body `framing` announces, read whole. Where `continues`, the client's `Expect: 100-continue`
@@ -1947,7 +2076,7 @@ private readBody(
   framing match
     NoBody -> Ok(Array.empty[byte]())
     Announced(n) ->
-      if n > long(s.maxBodyBytes) then return Err(Answer(413))
+      if n > long(s.maxBodyBytes) then return Err(bodyTooLong(long(s.maxBodyBytes)))
       if continues then sayContinue(stream, s)?
       input.bytes(int(n), s.readTimeout)
     ChunkCoded ->
@@ -1973,23 +2102,48 @@ private lengthOf(text: string) -> Option[long]
 private readChunked(input: Incoming, s: Settings) -> Result[Array[byte], Refusal]
   val out = Buffer[byte]()
   loop
-    val line = input.line(s.readTimeout, 1024, 400)?
+    val line = input.line(s.readTimeout, 1024, SizeLine)?
     val semicolon = line.indexOf(';')
     val size = chunkSize((if semicolon >= 0 then line.slice(0, semicolon) else line).trim) match
       Some(n) -> n
-      None -> return Err(Answer(400))
+      None -> return Err(badChunkSize())
     if size == 0
       var room = s.maxHeaderBytes
       loop
-        val trailer = input.line(s.readTimeout, room, 431)?
+        val trailer = input.line(s.readTimeout, room, TrailerLine)?
         if trailer.isEmpty then return Ok(out.toArray())
         room -= trailer.byteLength + 2
-        if room <= 0 then return Err(Answer(431))
-    if long(out.length) + size > long(s.maxBodyBytes) then return Err(Answer(413))
+        if room <= 0 then return Err(overlong(TrailerLine, s.maxHeaderBytes))
+    if long(out.length) + size > long(s.maxBodyBytes)
+      return Err(bodyTooLong(long(s.maxBodyBytes)))
     out.addAll(input.bytes(int(size), s.readTimeout)?)
-    val end = input.line(s.readTimeout, 1, 400)?
-    if not end.isEmpty then return Err(Answer(400))
+    val end = input.line(s.readTimeout, 1, ChunkEnd)?
+    if not end.isEmpty then return Err(overlong(ChunkEnd, 0))
   Ok(out.toArray())
+
+// The refusal of a chunk whose size line does not begin with a hexadecimal number.
+private badChunkSize() -> Refusal = Answer(400, "a chunk's size is not a hexadecimal number")
+
+// The refusal of a body longer than `limit`.
+private bodyTooLong(limit: long) -> Refusal =
+  Answer(413, s"the body is over the limit of $limit bytes")
+
+// The refusal of a line of the kind `line` with more in it than it may have, where the request's
+// headers, or a body's trailers, may hold `limit` bytes.
+private overlong(line: Line, limit: int) -> Refusal = line match
+  RequestLine -> Answer(414, s"the request line is over the limit of $limit bytes")
+  HeaderLine -> Answer(431, s"the request line and headers are over the limit of $limit bytes")
+  SizeLine -> Answer(400, "a chunk's size line is over 1024 bytes")
+  ChunkEnd -> Answer(400, "a chunk's bytes are not followed by a line end")
+  TrailerLine -> Answer(431, s"the body's trailers are over the limit of $limit bytes")
+
+// The byte `b` as a refusal's reason shows it: itself, in quotes, where it is a printable ASCII
+// character, and otherwise `\x` and its two hexadecimal digits, so a reason is always printable ASCII.
+private shownByte(b: byte) -> string
+  val code = int(b) & 255
+  if 0x20 <= code <= 0x7e then return s"'${char(code)}'"
+  val digits = "0123456789ABCDEF"
+  s"'\\x${digits.slice(code >> 4, (code >> 4) + 1)}${digits.slice(code & 15, (code & 15) + 1)}'"
 
 // The value of hexadecimal digits, `None` for none or for any other character; a value past any
 // limit is held at 16^13.

@@ -24,9 +24,9 @@ equal when their elements are equal in order whatever their classes (`Any` holdi
 `List(1, 2)`), with hashes that agree. An array compares as a sequence, by its contents, as
 elsewhere in Avin.
 
-`==` is `Eq`'s `equals(other: Self) -> bool` and the hash is `Hash`'s `hash() -> long`. Every type
+`==` is `Eq`'s `equals(other: Self) -> bool` and the hash is `Hash`'s `hash -> long`. Every type
 conforms to both without declaring it, so `[K: Eq & Hash]` admits any key type, and `x.equals(y)`
-and `x.hash()` may be called on any value. A type that implements `Eq` in an impl, or in a class's
+and `x.hash` may be called on any value. A type that implements `Eq` in an impl, or in a class's
 header, compares by its own `equals` wherever it is compared: written directly, through a bound, as a
 field of a data value or a part of a tuple, and as an `Any`.
 
@@ -76,7 +76,7 @@ reason the program can see. The message suggests `==`, or a class type for one s
 ## Display and Debug
 
 Text rendering comes from two traits. `Display` is the human form, used by `println`,
-interpolation and `toString()`. `Debug` is the diagnostic form, used by `debug(x)`, where strings are
+interpolation and `toString`. `Debug` is the diagnostic form, used by `debug(x)`, where strings are
 quoted and escaped. Both render into a `Writer` with a `FormatSpec`, so formatting a value needs no
 intermediate string. `data` types and tuples derive both; classes declare them. Nothing has a default
 that prints an address.

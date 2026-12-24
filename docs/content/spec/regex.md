@@ -9,7 +9,7 @@ compiled into a program of matching operations, and run by a backtracking matche
 characters. It is imported like any module: `import avin.regex.{Regex, Match}` for the types, and
 `import avin.regex` for the string method `r`.
 
-```text
+```avin
 import avin.regex
 import avin.regex.Regex
 
@@ -20,6 +20,22 @@ main()
     None -> println("no date")
   println("[a-z]+".r().findAllIn("one, two").toList) // [one, two]
   println(Regex("a+b").matches("aab")) // true
+```
+
+A pattern is easiest to read in a `raw` literal, where a backslash is written once. `raw` still reads
+holes, `$$` as a dollar sign and `$"` as a double quote, so a pattern ending in `$` is written with
+`$$`:
+
+```avin run
+import avin.regex.Regex
+
+main()
+  val trailing = Regex(raw"\s*$$")
+  println(trailing.replaceFirstIn("name   ", "") + "|")
+```
+
+```text output
+name|
 ```
 
 ## Text, characters and offsets
@@ -153,7 +169,7 @@ input, past its budget of 10000000 steps; make a repetition possessive or atomic
 answers a `Result` instead: `Ok` with what the plain search gives, or `Err` with a `MatchError`. A
 program searching text or with patterns from outside it uses the checked forms, and goes on:
 
-```text
+```avin
 grep(r: Regex, lines: Vector[string]) -> Result[int, MatchError]
   var n = 0
   for line in lines
@@ -210,7 +226,7 @@ is repeated or tried more than once:
 | `tryMatches(s)`, `tryFindFirstIn(s)`, `tryFindFirstMatchIn(s)`, `tryFindPrefixOf(s)`, `tryFindPrefixMatchOf(s)` | The [checked](#matching) searches: `Result[T, MatchError]`, `T` what the plain search answers |
 | `tryFindAllIn(s)`, `tryFindAllMatchIn(s)` | Every match, gathered: `Result[Vector[string], MatchError]` and `Result[Vector[Match], MatchError]` |
 | `tryReplaceAllIn(s, …)`, `tryReplaceFirstIn(s, r)`, `tryReplaceSomeIn(s, f)`, `trySplit(s)` | The replacing and splitting searches, checked: `Result[string, MatchError]` and `Result[Array[string], MatchError]`; `Pattern` has `trySplit(s, limit = 0)` |
-| `regex`, `toString()`, `pattern` | The pattern as written; `pattern` is a `Pattern`, with `pattern`, `groupCount` and `split` |
+| `regex`, `toString`, `pattern` | The pattern as written; `pattern` is a `Pattern`, with `pattern`, `groupCount` and `split` |
 | `debug(r)` | The pattern as a string literal, `Regex("\\d+")`, which is how the REPL and a failed `assertEq` show a regex; a `Pattern` and a `Match` likewise, `Match("42")` |
 | `Regex.quote(text)` | A pattern matching `text` literally: `\Q`, the text, `\E`, each `\E` in the text written so it does not end the quotation |
 | `Regex.quoteReplacement(text)` | A replacement writing `text` literally: each `\` and `$` with a backslash before it |
@@ -239,7 +255,7 @@ for each group, or `rest*` for those left. A group that took no part gives the e
 regex with no groups is a test, written `word()`. `Groups`, imported from `avin.regex`, a
 `SeqExtractor[Match, List[string]]`, takes apart a `Match` found by any regex the same way, and does not match a match of a pattern with no groups.
 
-```text
+```avin
 val date = Regex("(\\d{4})-(\\d\\d)-(\\d\\d)")
 
 describe(s: string) -> string = s match
