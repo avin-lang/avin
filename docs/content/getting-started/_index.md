@@ -116,6 +116,8 @@ that is not a command name is the program to run. Options with no program before
 `emit-llvm`, `run` and `test` likewise take the current directory when no program is named (`avin
 build`, `avin check`, `avin test`); `tangle` and `weave` always name their file. A directory with no
 `avin.hocon` above it and no `.avin` or `.lavin` files is not a program, and `avin` there says so.
+Leaving the program out always means what naming `.` does. At the root of a workspace, `check`,
+`test`, `fmt` and `doc --check` go over [every member](/spec/packages/#commands-over-a-workspace).
 
 A command name is always the command. A file or directory named like one is reached by a path that
 is not the bare word: `avin ./test`, or `avin run test`. A first argument that is neither a command

@@ -1387,7 +1387,8 @@ Settled by the user on 2026-11-04:
     refused; a build only adds lines; `avin tidy [--check]` rewrites it to what the whole resolution
     reads.
   - **Workspaces**: Sysl's: members listed by directory with `*` within a name, a root with a
-    `package` block a member, a root without one taking no dependencies and refused as a program.
+    `package` block a member, a root without one taking no dependencies and refused as a program
+    (`check`, `test`, `fmt` and `doc --check` go over its members, decided 2026-12-23).
   - **Finding the package**: every command walks up from the path it is given to the nearest
     manifest with a `package` block, a workspace root without one being passed over. Sysl looks only
     beside the path; walking up is what lets a file, a test directory or an editor's open file name
@@ -20714,6 +20715,42 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed (branch `future-all`): **`xs.traverse(f)` and `xs.sequence()` with futures are refused by
   naming `Future.traverse(xs, f)` and `Future.all(xs)`**, on a collection only. ALTERNATIVE: an
   `Applicative` for `Future`, which its `Sendable` bounds rule out.
+- Settled on the user's delegation 2026-12-23 (branch `workspace-commands`;
+  [workspaces](/spec/packages/#commands-over-a-workspace)): **at the root of a workspace that is no
+  package, `avin check`, `avin test`, `avin doc --check` and `avin fmt` go over every member**, in the
+  workspace's order, each named before its output, going on after one that fails, with one summary at
+  the end and a non-zero exit if any failed. The commands that make or run one program stay refused
+  there, listing the members. WHY: these four ask a question whose answer for a workspace is its
+  members' together. ALTERNATIVE: refusing every command there, as before, which leaves each project
+  to write the loop. Review with the user.
+  - Proposed: **`--workspace` asks for every member** at a root that is a package too, and from
+    anywhere inside a workspace; those four commands take it and no other. ALTERNATIVES: the root's
+    own command going over every member (a package's command would mean more once it gained a
+    `workspace` list); the flag at a package's root alone (from inside a member the way to ask would
+    be a path of `..`s).
+  - Proposed: **a filter that finds no test in a member is no failure of that member**, and fails the
+    command only when no member has one. ALTERNATIVE: each member's own rule, under which a filter
+    for one test could never pass over a workspace.
+  - Proposed: **`--features` gives each member the names it declares**, and a name no member declares
+    is refused, as `avin vendor` does for a whole workspace. ALTERNATIVE: every name to every member,
+    which fails unless all of them declare it.
+  - Proposed: **a member that does not build for the machine is skipped, saying so**, and is no
+    failure, as resolving a whole workspace leaves it out. ALTERNATIVE: its refusal counted as a
+    failure, which would fail every run over a workspace with one Linux-only member on macOS.
+  - Proposed: **one member's build on a machine selects versions over the members that build for that
+    machine**, as resolving the whole workspace does. Before, a member that did not build for it
+    refused every other member's build. ALTERNATIVE: that member's dependencies still counted in the
+    selection, which would give a machine another version in one member's build than `avin tidy`
+    records for it.
+  - Proposed: **`avin fmt` formats the files in no member too**, after the members, each file once
+    with the innermost member it is in, and says everything but `--check`'s list of files on standard
+    error. ALTERNATIVE: the members' files alone, which would silently leave out scripts at the root
+    that `avin fmt` there formatted before.
+  - Proposed: **a workspace with no members is an error** for these commands. ALTERNATIVE: success,
+    which hides a pattern that matches nothing.
+- Proposed (branch `workspace-commands`): **a command given no path answers as it does given `.`**, a
+  directory with nothing in it being refused in the same words named or not. ALTERNATIVE: none
+  weighed; the two differed by accident.
 - Settled on the user's delegation 2026-12-22 (built on branch `fmt-tuple-comma`): **`avin fmt`
   lays out a tuple whose item must break at an operator as it does a call's arguments**, one item
   per line and the closing bracket on its own line, and so any list that begins an argument; before,

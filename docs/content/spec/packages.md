@@ -364,14 +364,55 @@ workspace = ["app", "libs/*"]
 Each member is an ordinary package with its own manifest. The workspace adds three things:
 
 - **one version selection** over every member's dependencies, so no two members are built against two
-  versions of one package;
+  versions of one package; on each machine it is over the members that build for it, so a member for
+  Linux alone does not keep the others from building on macOS;
 - **one `avin.sum`**, at the workspace's root;
 - **members depending on each other by name**, `geometry { workspace = true }`, with no fetch and no
   line in `avin.sum`.
 
 A root with a `package` block is a member too, the first. A root without one compiles nothing of its
-own and so takes no dependencies; a command given it is refused, listing its members. An entry with
-no `*` must name a directory holding a manifest.
+own and so takes no dependencies. An entry with no `*` must name a directory holding a manifest.
+
+### Commands over a workspace
+
+At the root of a workspace that is no package itself, **`avin check`, `avin test`, `avin doc --check`
+and `avin fmt` (with and without `--check`) go over every member**, whether the root is the current
+directory or named:
+
+```text
+$ avin check
+== app ==
+checked app
+== libs/geometry ==
+checked libs/geometry
+workspace: 2 passed
+```
+
+- **The members run in the workspace's order**: its list's, and by name where `*` stands for several.
+  Each is named before its output, and is run as the command given that member runs it.
+- **A member that fails does not stop the rest.** The last line counts how the members came out and
+  names those that failed, `workspace: 2 passed, 1 failed (libs/geometry)`, and the command then
+  exits with 1.
+- **Options and the filter of `avin test` are every member's.** A filter need find a test in one
+  member only: a member with none says `running 0 of 4 tests` and is counted apart, and the command
+  fails when no member has one. `--features` gives each member the names it declares, and a name no
+  member declares is refused.
+- **A member that does not build for the machine is skipped**, saying which it builds for: the machine
+  the command runs on, or the one `avin check --target` names. `avin fmt` skips none.
+- **`avin fmt` formats each file once**, with the innermost member it is in, and after the members the
+  files under the root that are in none of them, as `files in no member`. The names and the last line
+  go to standard error, so `avin fmt --check` still writes nothing but files to standard output.
+- **A workspace with no members is an error**, and so is one whose list or whose members' manifests
+  cannot be read, reported once.
+
+**`--workspace` asks for every member** where the command would otherwise be for one program: at a
+root that is a package itself, whose own command keeps its meaning, and anywhere inside a workspace.
+A path beside it is a directory in the workspace meant. Outside a workspace it is refused, and only
+these four commands take it.
+
+Every other command that compiles a program (`avin build`, `run`, `parse`, `emit-llvm`, `avin doc`
+without `--check`, and `avin check --snippet`) is refused at a root with no `package` block, listing
+its members.
 
 ## Features
 
