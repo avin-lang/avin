@@ -20707,9 +20707,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     argument of `Weighted` stands alone where it fits a line, and the lambda in `map`'s brackets
     where it does not.
 
-  An argument of at most 32 columns holding no list still never stands alone, and operators, lists
+  An argument of at most 32 columns still never stands alone unless it is such a lambda, and operators, lists
   and the line under an `=` or `->` still come first. WHY: a line stays too long only where no layout
-  makes it fit. ALTERNATIVES: break a chain before each `.` (a new layout for every long chain).
+  makes it fit. ALTERNATIVES: leave the body under the `->` with the chain after it (what follows
+  the call is easy to miss).
+- Proposed 2026-12-23 (branch `fmt-short-forms`): **a chain of calls too wide for its line breaks at its dots,
+  one call per line, two columns in, before any call's own arguments are opened**, and where it is a
+  call's sole argument it then starts on a line of its own. A chain here has two calls or more with
+  arguments; the first line holds what comes before the first call (`xs`, `router()`), or a call on a
+  type whole (`cli.Parser("grep")`). Opening the arguments of the last call alone stays the layout
+  where everything before them fits and nothing of the chain follows, and a first call too wide for a
+  line of its own is opened with the chain going on after its `)`. WHY: each step of the chain
+  reads alike. ALTERNATIVES: the first call beside the name (`xs.map(f)`, then `.filter(g)`: the
+  steps stand at two depths); break only a chain of three calls (two long ones split one's arguments).
 - Proposed 2026-12-23 (branch `fmt-short-forms`): **a binding's value that is a one-line `if` goes under
   the `=`, whole where it fits a line there and in block form where not**, as a definition's body
   does, and before an operator in its last branch is broken. An assignment keeps its `=` and value
