@@ -8,7 +8,7 @@ weight: 14
 
 Functions, `data`, classes, traits and `impl`s take type parameters in square brackets:
 
-```text
+```avin
 largest[T: Ord](xs: List[T]) -> Option[T] = …
 
 class Cache[K: Hash, V](capacity: int)
@@ -32,7 +32,7 @@ not `Display` or `Debug` without the bound (no `toString`, `display` or `debug`,
 the generic definition, not at an instantiation, and a definition is told of each missing bound once,
 at its first use: `a <= b <= c` on an unbounded `T` is one error.
 
-```text
+```avin
 trait Ordered
   less(other: Self) -> bool
   greater(other: Self) -> bool = other.less(self)
@@ -213,11 +213,11 @@ Some([1, 2, 3])
   `Integer` it is open: a type of a program's own that implements the traits it requires and
   `toReal` is a number too, as a rational type is.
 
-```text
+```avin
 mean[T: Numeric](xs: Vector[T]) -> real = xs.sum.toReal / real(xs.length)
 ```
 
-```text
+```avin
 digits[T: Integer](x: T) -> int
   var n = 1
   var rest = x / T(10)
@@ -302,7 +302,7 @@ i5, i7, <i1 <sa i2>>
 takes a value of its own parameter in: a `Map[K, +V]` cannot have `updated(key: K, value: V)`, since
 `V` would sit where a value is passed in, but it can have
 
-```text
+```avin
 trait Bag[K, +V]
   put[W >: V](key: K, value: W) -> Bag[K, W]
 
@@ -358,7 +358,7 @@ covariant type take a value of its parameter in, `[J: I]` lets a contravariant o
 it reads. A `Rule[-I: Reader, +T]` reads any `I`; joined with a rule that reads only an `Input`, the
 join reads an `Input`:
 
-```text
+```avin
 abstract class Reader(val length: int)
   var offset = 0
 
@@ -765,7 +765,7 @@ A type parameter may stand for a **type constructor**: a generic type not yet gi
 `F` is in scope. Bounded by one of the [standard traits](#functor-applicative-monad-traverse), one
 function serves options, results, sequences and a program's own types alike:
 
-```text run
+```avin run
 pairUp[F[_]: Monad, A, B](fa: F[A], fb: F[B]) -> F[(A, B)] =
   for a in fa, b in fb yield (a, b)
 
@@ -850,7 +850,7 @@ What a parameter `F[_]` takes, written or inferred:
 
 ### Constructor traits
 
-```text
+```avin
 trait Functor[A]
   map[B](f: (A) -> B) -> Self[B]
 ```
@@ -901,7 +901,7 @@ is a `Self[A]`, `self` among them.
 
 ### Implementing a constructor trait
 
-```text
+```avin
 impl[T, E] Monad[T] for Result[T, E]
   static pure[X](value: X) -> Result[X, E] = Ok(value)
 
@@ -942,7 +942,7 @@ impl Monad for Option
 A program's own type implements the family by giving `pure` and `flatMap`; `map` and `map2` come
 from `Monad`'s defaults:
 
-```text run
+```avin run
 data Parser[A](run: (string) -> Option[(A, string)])
 
 impl Monad for Parser
@@ -1091,7 +1091,7 @@ A **semigroup** is a type whose values combine, two into one of the same type, w
 never matters. A **monoid** is a semigroup with an identity: a value that combining leaves every
 value unchanged by, on either side. The core library declares both in module `avin`:
 
-```text
+```avin
 trait Semigroup
   combine(other: Self) -> Self
 
@@ -1139,7 +1139,7 @@ Every collection of semigroup values has `combineAllOption`, every collection of
 `combineAll`, and every collection `foldMap`, which maps each element into a monoid and combines the
 results; all three go left to right, and on an iterator they consume it:
 
-```text
+```avin
 impl[T: Semigroup] Iterable[T]
   combineAllOption -> Option[T]
 
@@ -1153,7 +1153,7 @@ impl[T] Iterable[T]
 A program's own type becomes a monoid with one impl, which gives `combine` and `empty` together and
 makes the type a `Semigroup` as well, and then works everywhere a core monoid does:
 
-```text run
+```avin run
 // The smallest interval covering both; the empty interval, from the greatest `int` down to the
 // least, covers nothing.
 data Interval(lo: int, hi: int)
@@ -1200,7 +1200,7 @@ true
 A generic type is a semigroup or a monoid where its parts are, with an impl of each, the first
 bounded by `Semigroup` and the second by `Monoid`, as the core's tuples and `Option` are written:
 
-```text
+```avin
 data Pair[A](first: A, second: A)
 
 impl[A: Semigroup] Semigroup for Pair[A]
@@ -1217,7 +1217,7 @@ builder reads, with no way to hand the builder the fields a walk combined.
 A **group** is a monoid whose every value has an inverse, which combines with it into the identity
 on either side:
 
-```text
+```avin
 trait Group: Monoid
   inverse() -> Self
 ```
@@ -1232,7 +1232,7 @@ The arithmetic operators are trait methods ([operators](/spec/operators-and-cont
 the core library names the structures they form in module `avin`, each one trait built on the
 operator traits, so that a function bounded by a structure writes its operators as operators:
 
-```text
+```avin
 trait Semiring: Add, Mul
 trait Ring: Semiring, Sub, Neg
 trait CommutativeRing: Ring
@@ -1288,7 +1288,7 @@ values has `sum` and `product`, an empty one `T.zero` and `T.one`. A program's o
 structure with an impl of it beside the operator traits, and `avin.testing`'s checkers test its
 laws on sample values ([testing](/spec/system-library/#avintesting)):
 
-```text run
+```avin run
 import avin.math.{Rational, gcd, extendedGcd, power}
 
 // The integers modulo 7, a field.
@@ -1362,7 +1362,7 @@ A bound names the structure it needs and no more: `/` on a `T: Ring` is an error
 The core library declares the standard constructor traits, in module `avin`, and `Foldable`, a
 trait for types that bounds constructors as well, since its method never writes `Self`:
 
-```text
+```avin
 trait Functor[A]
   map[B](f: (A) -> B) -> Self[B]
 
@@ -1394,7 +1394,7 @@ A value that crosses to another thread is `Sendable`, and a function run on anot
 `@sendable`, so a constructor whose combinators run on a pool thread, as `Future`'s do, meets the
 sendable pair instead, whose holes and functions carry those marks:
 
-```text
+```avin
 trait SendableFunctor[A: Sendable]
   map[B: Sendable](@sendable f: (A) -> B) -> Self[B]
 
@@ -1443,7 +1443,7 @@ a constructor trait:
   every error is given every element. `flatten` keeps the values that are present and drops the
   rest:
 
-```text run
+```avin run
 data Line(name: string, size: int)
 
 data ParseError(line: string)
@@ -1483,7 +1483,7 @@ Err(ParseError(b))
 
 ## Scope of the type system
 
-The type system stays small: generics with bounds, constructor parameters bounded by constructor
+The type system has generics with bounds, constructor parameters bounded by constructor
 traits, subtyping with declaration-site variance, traits implemented through `impl`,
 [union types](/spec/unions/) written in annotations,
 [opaque types](/spec/declarations/#opaque-types), new types laid out as an existing one, and

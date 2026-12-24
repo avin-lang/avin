@@ -9,7 +9,7 @@ compiled into a program of matching operations, and run by a backtracking matche
 characters. It is imported like any module: `import avin.regex.{Regex, Match}` for the types, and
 `import avin.regex` for the string method `r`.
 
-```text
+```avin
 import avin.regex
 import avin.regex.Regex
 
@@ -26,7 +26,7 @@ A pattern is easiest to read in a `raw` literal, where a backslash is written on
 holes, `$$` as a dollar sign and `$"` as a double quote, so a pattern ending in `$` is written with
 `$$`:
 
-```text run
+```avin run
 import avin.regex.Regex
 
 main()
@@ -168,7 +168,7 @@ input, past its budget of 10000000 steps; make a repetition possessive or atomic
 answers a `Result` instead: `Ok` with what the plain search gives, or `Err` with a `MatchError`. A
 program searching text or with patterns from outside it uses the checked forms, and goes on:
 
-```text
+```avin
 grep(r: Regex, lines: Vector[string]) -> Result[int, MatchError]
   var n = 0
   for line in lines
@@ -254,7 +254,7 @@ for each group, or `rest*` for those left. A group that took no part gives the e
 regex with no groups is a test, written `word()`. `Groups`, imported from `avin.regex`, a
 `SeqExtractor[Match, List[string]]`, takes apart a `Match` found by any regex the same way, and does not match a match of a pattern with no groups.
 
-```text
+```avin
 val date = Regex("(\\d{4})-(\\d\\d)-(\\d\\d)")
 
 describe(s: string) -> string = s match

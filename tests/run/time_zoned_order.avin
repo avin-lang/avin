@@ -1,0 +1,88 @@
+// expect: exit 0
+// A zoned reading's equality, hash and order, and its use in other features: 09:00 in Toronto and 22:00
+// in Tokyo are one instant and two readings, so they are not equal, neither is before the other, and
+// both are kept as keys; `Ord` orders by instant, then by wall reading, then by the zone's name.
+import avin.threads.{Channel, spawn}
+
+import avin.time.{
+  Zone, Zoned, dateTime, epochSeconds, fixedZone, hours, minutes, seconds, utc, zone
+}
+
+named(name: string) -> Zone = zone(name).getOrElse(fail(s"no zone $name"))
+
+data Meeting(title: string, at: Zoned)
+
+class Diary(var next: Zoned)
+  postpone() = next = next.plusDays(1)
+
+// The least of a non-empty vector, for any ordered type.
+least[T: Ord](items: Vector[T]) -> T
+  var best = items(0)
+  for x in items do if x < best then best = x
+  best
+
+main()
+  val toronto = named("America/Toronto")
+  val tokyo = named("Asia/Tokyo")
+  val here = dateTime(2026, 8, 28, 9, 0).atZoneEarlier(toronto)
+  val there = dateTime(2026, 8, 28, 22, 0).atZoneEarlier(tokyo)
+
+  println(s"${here == there} ${here.isSameInstant(there)} ${here.isBefore(there)} ${here.isAfter(there)}")
+  println(s"${here < there} ${there < here} ${here.compare(there) == 0} ${here.compare(here) == 0}")
+  println(s"${there.atZone(toronto) == here} ${there.atZone(toronto).hash == here.hash}")
+
+  // The instant decides before the reading: 21:59 in Tokyo is earlier than 09:00 in Toronto.
+  println(s"${there - minutes(1) < here} ${here < there + seconds(1)} ${max(here, there)}")
+
+  // One instant and one reading in two zones: the name decides, and the two are not equal.
+  val newYork = here.atZone(named("America/New_York"))
+  println(s"${newYork == here} ${newYork < here} ${here > newYork}")
+  println(here.atZone(fixedZone(hours(-4))) == here)
+
+  // The two readings of a repeated hour are ordered by their instants.
+  val first = dateTime(2026, 11, 1, 1, 30).atZoneEarlier(toronto)
+  val second = dateTime(2026, 11, 1, 1, 30).atZoneLater(toronto)
+  println(s"${first == second} ${first < second} ${first.dateTime == second.dateTime}")
+
+  // Keys and sorting.
+  val tree = TreeMap(
+    (there, "Tokyo"),
+    (here, "Toronto"),
+    (here - hours(1), "before"),
+    (there.atZone(toronto), "again"),
+  )
+  println(tree)
+  val hashed = HashMap((here, 1), (there, 2), (there.atZone(toronto), 3))
+  println(s"${hashed.size} ${hashed.get(here)} ${hashed.get(there)} ${hashed.get(newYork)}")
+  println(Set(first, second, first).size)
+  println([second, there, here, first].sorted)
+  println(least([second, there, first]))
+
+  // In a data type, a class, a closure, a format, and through a channel to another thread.
+  println(Meeting("review", here))
+  println(Meeting("review", here) == Meeting("review", there))
+  val diary = Diary(here)
+  diary.postpone()
+  println(diary.next)
+  val later = (n: int) -> here.plusDays(n)
+  println([1, 2].map(later))
+  println(s"[${here.dateTime.atZoneEarlier(utc)}]")
+  println(f"[${here.atZone(utc)}%-24s]")
+  println(debug(here))
+  val ch = Channel[Zoned](2)
+  val worker = spawn(() ->
+    var out = ""
+    for z in ch do out = out + s"${z.plusDays(1)} "
+    out)
+  ch.send(here)
+  ch.send(there)
+  ch.close()
+  println(worker.join())
+
+  // A zone held while much is allocated around it.
+  var at = epochSeconds(1767225600).atZone(toronto)
+  var text = 0
+  for _ in 0..<200
+    at = at.plusDays(1).plusDays(-1) + minutes(30)
+    text += s"$at".byteLength
+  println(s"$at ${text > 0} ${at.zone == toronto} ${at.abbreviation}")

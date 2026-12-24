@@ -230,7 +230,7 @@ main thread** waits without blocking it: `spawnOnMain(body)` starts `body` on a 
 that runs on the main thread only, on a scheduler of the main thread's own, and parks as any
 lightweight thread does. So a handler that has to wait for something hands the waiting to one:
 
-```text
+```avin
 import avin.threads.{Future, spawnOnMain}
 import dev.avinlang.ui.state
 
@@ -283,8 +283,11 @@ spawnOnMain(() ->
 
   ```text
   avin: trap: deadlock: all threads are waiting
-    main: waiting for a thread to end at window.avin:11:11
-    thread 1, pinned to the main thread: waiting to receive from a channel at window.avin:9:29, started at window.avin:9:11
+    main: waiting for a thread to end
+      at window.avin:11:11
+    thread 1, pinned to the main thread: waiting to receive from a channel
+      at window.avin:9:29
+      started at window.avin:9:11
   ```
 
 ## What is shared
@@ -453,7 +456,7 @@ sendable type is initialized once whichever threads read it. A local `lazy val` 
 brings its initializer along, so what that initializer captures and reaches is held to these rules
 too. The error names the module-level item and the functions it is reached through:
 
-```text
+```avin
 var hits = 0
 
 record() = hits += 1
@@ -1415,9 +1418,14 @@ what each waits on and where, and where it was started:
 
 ```
 avin: trap: deadlock: all threads are waiting
-  main: waiting for a thread to end at locks.avin:23:11
-  thread 1: waiting for a lock at locks.avin:16:7, started at locks.avin:12:15
-  thread 2: waiting for a lock at locks.avin:21:7, started at locks.avin:17:16
+  main: waiting for a thread to end
+    at locks.avin:23:11
+  thread 1: waiting for a lock
+    at locks.avin:16:7
+    started at locks.avin:12:15
+  thread 2: waiting for a lock
+    at locks.avin:21:7
+    started at locks.avin:17:16
 ```
 
 The program is deadlocked when `main` waits without a limit (for a lock, a condition, a join, a
@@ -1446,9 +1454,9 @@ which counts its arms that name a channel. A select with an `after` is a wait wi
 timer can always end it, so it is never part of a deadlock. The report goes to standard error after what the
 program had printed is flushed, the exit hooks run after it, and the program ends as a trap ends it.
 
-After what a thread waits on comes where the program waits, the call into the library that has not
-returned, and, but for `main`, where the program started the thread. A wait inside a library function
-is placed at the program's call of that function.
+Under each thread, a line each, comes where the program waits, `at`, the call into the library that
+has not returned, and, but for `main`, `started at`, where the program started the thread. A wait
+inside a library function is placed at the program's call of that function.
 
 A channel only an actor could fill is a common cause, and an actor waiting for mail has no thread to
 list, so the report ends with the live [actors](/spec/actors/) that are idle, by the names their
@@ -1478,7 +1486,9 @@ avin: thread dump
 Each thread is `running` (`running, in a blocking call` while it is in one), `ready` for a worker,
 `ending`, or waiting, with what it waits on as in the deadlock report, `sleeping`, `waiting on a
 socket`, or, for a pool's worker with no work, `idle, waiting for work`; a wait with a limit says so,
-and every wait says how long it has lasted, in milliseconds. Idle workers are listed here. A dump
+and every wait says how long it has lasted, in milliseconds. A line longer than 76 columns, here or
+in the deadlock report, wraps as a [trap's reason](/spec/errors/#a-traps-report) does, under its
+first character. Idle workers are listed here. A dump
 names no functions: a thread's frames do not record which function they belong to.
 
 A program that [watches](/spec/system-library/#avinsignal) the quit signal hears of it instead, and no
