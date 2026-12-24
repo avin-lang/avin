@@ -14,9 +14,10 @@ private object NoInput: Reader
 // began at. Additional information 31 is an indefinite length, or a break.
 private data Head(major: int, info: int, arg: long, start: long)
 
-// An array or map the reader is inside: the elements or entries still to come, -1 for an indefinite
-// length, and for a map read by `nextKey` under `strict` the last key's encoding.
-private class Frame(var remaining: long)
+// An array or map the reader is inside: the elements or entries still to come, or for an indefinite
+// length how many more `maxItems` allows, and for a map read by `nextKey` under `strict` the last key's
+// encoding.
+private class Frame(var remaining: long, val indefinite: bool)
   var lastKey: Array[byte] = Array.empty[byte]()
   var hasKey = false
 
@@ -158,9 +159,8 @@ class CborReader(
       v = (v << 8) | long(int(chunk(pos + i)))
     pos += width
     if major == 7
-      if info == 24 and v < 32 then return Err(
-        errorAt(start, s"the simple value $v is written in two bytes")
-      )
+      if info == 24 and v < 32
+        return Err(errorAt(start, s"the simple value $v is written in two bytes"))
     elif options.strict and not shortest(info, v)
       return Err(errorAt(start, "an argument is not in its shortest form"))
     Ok(Head(major, info, v, start))
@@ -178,20 +178,27 @@ class CborReader(
     4 -> "an array"
     5 -> "a map"
     6 -> "a tag"
-    _ -> if h.info == 31 then "a break" elif 20 <= h.info <= 23 then "a simple value" elif 25 <= h.info <= 27 then "a float" else "a simple value"
+    _ ->
+      if h.info == 31
+        "a break"
+      elif 20 <= h.info <= 23
+        "a simple value"
+      elif 25 <= h.info <= 27
+        "a float"
+      else
+        "a simple value"
 
-  private expected(what: string, h: Head) -> CborError = errorAt(
-    h.start,
-    s"expected $what, found ${describe(h)}",
-  )
+  private expected(what: string, h: Head) -> CborError =
+    errorAt(h.start, s"expected $what, found ${describe(h)}")
 
   // A definite length of at most `limit`, within what the input can still hold where it is all in
   // hand: the length is checked before anything is allocated for it.
   private bound(h: Head, limit: int, what: string) -> Result[int, CborError]
     if h.arg < 0 or h.arg > long(limit)
-      return Err(
-        errorAt(h.start, s"a $what of ${showUnsigned(h.arg)} is longer than the limit of $limit")
-      )
+      return Err(errorAt(
+        h.start,
+        s"a $what of ${showUnsigned(h.arg)} is longer than the limit of $limit",
+      ))
     Ok(int(h.arg))
 
   private piece(n: int) -> Result[Array[byte], CborError]
@@ -245,23 +252,20 @@ class CborReader(
     if frames.length + tags >= options.maxDepth
       return Err(errorAt(h.start, s"nesting is deeper than the limit of ${options.maxDepth}"))
     if h.info == 31
-      if options.strict then return Err(
-        errorAt(h.start, "an indefinite length is not deterministic")
-      )
-      frames.addOne(Frame(-1))
+      if options.strict
+        return Err(errorAt(h.start, "an indefinite length is not deterministic"))
+      frames.addOne(Frame(long(options.maxItems), true))
       return Ok(())
     if h.arg < 0 or h.arg > long(options.maxItems)
-      return Err(
-        errorAt(
-          h.start,
-          s"a collection of ${showUnsigned(h.arg)} items is longer than the limit of ${options.maxItems}",
-        )
-      )
+      return Err(errorAt(
+        h.start,
+        s"a collection of ${showUnsigned(h.arg)} items is longer than the limit of ${options.maxItems}",
+      ))
     // every element is at least a byte, every entry at least two
     val least = if h.major == 5 then h.arg * 2 else h.arg
     if ended and long(end - pos) < least
       return Err(errorAt(h.start, "a collection is longer than the input that remains"))
-    frames.addOne(Frame(h.arg))
+    frames.addOne(Frame(h.arg, false))
     Ok(())
 
   beginArray() -> Result[unit, CborError]
@@ -278,13 +282,14 @@ class CborReader(
   nextElement() -> Result[bool, CborError]
     if frames.isEmpty then return Err(error("no array or map is open"))
     val f = frames(frames.length - 1)
-    if f.remaining < 0
+    if f.indefinite
       if peekByte()? == 0xFF
         pos += 1
         frames.remove(frames.length - 1)
         return Ok(false)
-      return Ok(true)
-    if f.remaining == 0
+      if f.remaining <= 0
+        return Err(error(s"a collection is longer than the limit of ${options.maxItems} items"))
+    elif f.remaining == 0
       frames.remove(frames.length - 1)
       return Ok(false)
     f.remaining -= 1
@@ -322,13 +327,15 @@ class CborReader(
 
   private longFrom(h: Head) -> Result[long, CborError]
     if h.major == 0
-      if h.arg >= 0 then Ok(h.arg) else Err(
-        errorAt(h.start, s"the integer ${showUnsigned(h.arg)} is beyond a long")
-      )
+      if h.arg >= 0
+        Ok(h.arg)
+      else
+        Err(errorAt(h.start, s"the integer ${showUnsigned(h.arg)} is beyond a long"))
     elif h.major == 1
-      if h.arg >= 0 then Ok(-1 - h.arg) else Err(
-        errorAt(h.start, s"the integer -1 - ${showUnsigned(h.arg)} is beyond a long")
-      )
+      if h.arg >= 0
+        Ok(-1 - h.arg)
+      else
+        Err(errorAt(h.start, s"the integer -1 - ${showUnsigned(h.arg)} is beyond a long"))
     else
       Err(expected("an integer", h))
 
@@ -337,9 +344,10 @@ class CborReader(
   readInt() -> Result[int, CborError]
     val h = head()?
     val n = longFrom(h)?
-    if long(-2147483647) - 1 <= n <= 2147483647 then Ok(int(n)) else Err(
-      errorAt(h.start, s"the integer $n is beyond an int")
-    )
+    if long(-2147483647) - 1 <= n <= 2147483647
+      Ok(int(n))
+    else
+      Err(errorAt(h.start, s"the integer $n is beyond an int"))
 
   private floatFrom(h: Head) -> Result[Cbor, CborError]
     if h.info == 25
@@ -349,14 +357,12 @@ class CborReader(
       return Ok(Half(halfToReal(bits)))
     if h.info == 26
       val x = real.fromBits32(int.wrap(h.arg))
-      if options.strict and floatWidth(x) != 4 then return Err(
-        errorAt(h.start, "a float is not in its shortest form")
-      )
+      if options.strict and floatWidth(x) != 4
+        return Err(errorAt(h.start, "a float is not in its shortest form"))
       return Ok(Single(x))
     val x = real.fromBits(h.arg)
-    if options.strict and floatWidth(x) != 8 then return Err(
-      errorAt(h.start, "a float is not in its shortest form")
-    )
+    if options.strict and floatWidth(x) != 8
+      return Err(errorAt(h.start, "a float is not in its shortest form"))
     Ok(Double(x))
 
   // A float of any width, or an integer as the `real` nearest it.
@@ -444,7 +450,7 @@ class CborReader(
   // bytes, since they are held until it is found.
   private nameAhead(key: string, first: string) -> Result[Option[NameAhead], CborError]
     val f = frames(frames.length - 1)
-    val remaining = if f.remaining < 0 then f.remaining else f.remaining + 1
+    val remaining = f.remaining + 1
     val from = base + long(kept)
     // a document in hand is held already
     val limit = if source is NoInput then 9223372036854775807 else from + long(options.maxBytes)
@@ -549,6 +555,5 @@ object CborReader
     CborReader(NoInput, options, bytes, bytes.length, true)
 
 // An unsigned 64-bit number written as the decimal digits it holds.
-private showUnsigned(
-    bits: long
-) -> string = if bits >= 0 then s"$bits" else s"${BigInt(bits) + BigInt("18446744073709551616")}"
+private showUnsigned(bits: long) -> string =
+  if bits >= 0 then s"$bits" else s"${BigInt(bits) + BigInt("18446744073709551616")}"

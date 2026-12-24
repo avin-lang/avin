@@ -102,21 +102,36 @@ is each object, archive or record under `units/`, `runtime/`, `shims/`, `cunit/`
 time is its last use, since every build touches what it takes from the cache, a program's directory
 when its build starts and again before each test `avin test` runs. Every command that builds sweeps
 the cache at most once in ten minutes, whichever process does it (a `last-sweep` stamp in the
-cache): it evicts entries least recently used first until the cache is within `AVIN_CACHE_LIMIT`
-(`5G` unless it is set; `500M`, `20G`, a number of bytes, or `off` for no limit), never one used
-within the last hour, and renames an entry aside and looks at it again before removing it, putting
-it back if a build touched it in between, so nothing a running build uses goes; a shim archive and
+cache). A sweep first evicts the directories of programs that are no longer there, such as those of a
+worktree that has been removed, however recent. Then, until the cache is within `AVIN_CACHE_LIMIT`
+(`5G` unless it is set; `500M`, `20G`, a number of bytes, or `off` for no limit), it evicts programs
+of one file in a temporary directory (under `TMPDIR`, or any directory named `tmp`), then what no
+build used within the last hour, each least recently used first. What was used within the hour is
+spared while the cache is within twice its limit, and past that it goes too, least recently used
+first. When the disk itself is short of space, with less than a tenth of it or 50G free, whichever
+is less, nothing is spared for being recent, and the sweep goes on below the limit for as long as
+the disk is short, down to half of it.
+
+Nothing in use is ever evicted, whatever the limit and the disk. A program's directory holds a file,
+`program.lock`, that names the program, and every build of the program, and every run or test of what
+was built, keeps a shared lock on it until it ends; a sweep takes a directory only with that lock,
+and those of the running executables and sessions beside it, to itself. The locks go with the
+process, however it ends. An object or archive has no lock, and one used within the last ten minutes
+is taken to be in use. A sweep renames an entry aside and looks at it again before removing it,
+putting it back if a build touched it in between; a shim archive and
 the record of what it links beside it are one entry. An entry gone from under a build anyway, the
 cache emptied by hand while it ran, is a miss: the link looks again at what it takes from the cache,
 and the build compiles once more, which builds the entry anew, rather than handing clang a path to
 nothing. The same sweep
 removes what interrupted builds left (anything whose name holds `.pending-`, an hour after the last
 write to it), the temporary directories a killed build worked in (`avin-link…`, `avin-shims…`,
-`avin-c-unit…` in `TMPDIR`, a day after the last write), and the caches of other versions of Avin
+`avin-c-unit…`, `avin-handoff…` in `TMPDIR`, a day after the last write), and the caches of other versions of Avin
 three days after their last use. Fetched packages are not counted against the limit and a sweep
 never evicts one. `avin cache info` shows each kind's size, the limit, the oldest and newest use,
-debris, the packages and other versions' caches; `avin cache trim` sweeps now; `avin cache clean`
-removes all of it, `--older-than 30m`/`12h`/`7d` only what no build has used for that long, and
+debris, the packages, other versions' caches and the five largest programs' directories, each with its
+program, and where the cache is over its limit, why: how much is in use, how much is recent and how
+much the next sweep takes. `avin cache trim` sweeps now; `avin cache clean`
+removes all of it that is not in use, `--older-than 30m`/`12h`/`7d` only what no build has used for that long, and
 `--packages` the fetched packages too, and `--target <target>` only the entries built for that
 machine. **Every entry is named by the machine it was built for**: `<target>-<key>` under `units/`,
 `shims/`, `cunit/`, `csources/` and `resources/`, `libavinrt-<target>-<key>.a` under `runtime/`, and
@@ -133,7 +148,8 @@ compiler's version and its executable's modification time, the kind of build and
 the runtime's sources, the standard library's and the program's. A run whose key matches the record
 starts the cached executable without compiling anything. `avin run` runs it with the program's
 arguments and the terminal's own output, and exits with its status, or 128 and the signal's number
-for a program a trap stopped.
+for a program a trap stopped. The record keeps the warnings of the program's own files too, as they
+were written when it was compiled, and a run that finds the executable there writes them again.
 
 **A test is checked at its annotation.** The checker collects every top-level function marked
 `@test`, in declaration order, and holds it to taking no parameters, having no type parameters and
@@ -288,9 +304,10 @@ its entries misses, and the build writes it again. A file the build read whole i
 than written. The manifest naming the module files of the build is written last, the same way. No
 lock is taken: whichever manifest is published last names files the other build left in place. The
 executables `run` and `test` keep beside it, and their records, are published by rename too. A
-build trims the module files that its manifest does not name and that no build used in the last
-hour, and any temporary file left that long, as the unit cache spares what is fresh; there is no
-size limit.
+build trims the module files that its manifest does not name: all that no build used in the last hour,
+and of the rest all but the newest, up to 32 MB of them, so an edit undone or a second compiler finds
+a small program's files again and a large one's do not pile up. A temporary file is trimmed once an
+hour old. A build that finds a file trimmed under it writes it again.
 
 **On by default.** Every command that builds a program reads and writes the instance cache: `avin
 build`, `avin run`, `avin test` and `avin emit-llvm`. It is kept in
@@ -311,7 +328,7 @@ the commands that build.
 
 A cache needs no care. Another compiler (a newer release, or the same one built again, since the
 compiler's executable and its time are in every key) finds no entry it can use, builds as from
-nothing and writes its own; the files it does not name are trimmed an hour after their last use. A
+nothing and writes its own; the files it does not name are trimmed as above. A
 module file that is short, damaged or missing, and a manifest naming anything but a module file of
 its own directory, are passed over and written again. Deleting a build cache, with `avin clean` or
 by hand, is always safe. Its size
@@ -398,7 +415,7 @@ and a build without it carries no debug information at all.
   lowered with a `Locate` instruction before each run of instructions that comes from one place:
   the line and column, counted from 1, where the innermost expression being lowered begins. The
   places are the document's, so a literate program's are the lines of its `.lavin` file, the code
-  margin included ([positions are the document's](/spec/declarations/#positions-are-the-document-s)).
+  margin included ([positions are the document's](/spec/declarations/#positions-are-the-documents)).
   A `Locate` never comes between a call and the words of its result. The code before the body's first
   expression, which takes the parameters in, is placed nowhere, so a debugger that stops at a
   function's first line finds its parameters already there. A `Variable` instruction names each
@@ -1062,10 +1079,10 @@ can lay out more types, so lowering repeats until no record lacks them.
 
 Two **rendering entries** follow (offsets 24 and 32): `display` and `debug` on an object of the type,
 a writer and a spec, through the type's own implementation where it conforms, or writing the type's
-name in the spec's field where it does not. A call of `display`, `debug` or `toString()` through a
+name in the spec's field where it does not. A call of `display`, `debug` or `toString` through a
 table on a receiver of `Any`, or of a trait that does not require the method's trait, does not use
 the table, which may have no such position for the object's type: `display` and `debug` call a
-generated function that loads the object's record and calls its entry, and `toString()` calls the
+generated function that loads the object's record and calls its entry, and `toString` calls the
 core library's `displayString` at `Any`, which does the same through `display`. A receiver of
 `Display`, `Debug` or a trait requiring them keeps the table, since every object it holds conforms.
 The `display` entries are made like the equality entries, once a program shows such a value at all,
@@ -1135,7 +1152,7 @@ them), and a bound or interpolation that then fails names the field in its diagn
 Lowering compiles a data type's trait implementations only when called, and fills a method table
 position only once some call goes through it: each new position is filled in every table made so
 far, which may make instances to compile, until no position is new. So a program that never shows a
-value carries no `Display` or `Debug` code, and one calling `toString()` through `Display` carries it
+value carries no `Display` or `Debug` code, and one calling `toString` through `Display` carries it
 only for the types it makes. A call records its receiver's static type at the position
 (`slot_receivers`; a generic method's slot carries it too), and a table is filled there only where
 its type always is one of those types; a call lowering makes with no static receiver, an equality
@@ -1184,8 +1201,8 @@ calls on `Self` values dispatch.
 
 A static member is declared as a method is, its first parameter standing for the receiver, so
 implementations line up with the trait's member, take its table position and are compared with it
-exactly as methods are; the symbol is marked `static_member`. A call on a type (`int.zero()`,
-`T.zero()`) is a method call whose receiver is a `TypeReceiver`, an expression with the type and no
+exactly as methods are; the symbol is marked `static_member`. A call on a type (`int.zero`,
+`T.zero`) is a method call whose receiver is a `TypeReceiver`, an expression with the type and no
 value: on a known type it is a `Call` of that type's member, and on a type parameter a `BoundCall`.
 Lowering passes nothing for the receiver and gives the function no parameter for it, and a
 `BoundCall` on a type takes the implementation from the type's own table even for an open class,
@@ -1204,10 +1221,12 @@ one frame, `@avin.roots`, laid out as a function's shadow-stack frame is, which 
 runtime before anything is stored in it; every collection walks it beside the threads' frames. A
 global of any other type is an LLVM global of its own. All start zero.
 
-A trap stops the program with one line on standard error naming what failed and where:
+A trap stops the program with a report on standard error naming what failed and, on the next line,
+where. The runtime lays it out (`runtime/avin/rt/report.sysl`), wrapping a long reason at 76 columns:
 
 ```text
-avin: trap: integer overflow at gcd.avin:12:9
+avin: trap: integer overflow
+  at gcd.avin:12:9
 ```
 
 The place is the operation's: the operator of an arithmetic operation, compound assignment or
@@ -1265,8 +1284,8 @@ from no frame where it stops the program, and the context keeps the reason, a ro
 collection, in their place (a trap is no collection point, so those frames may hold slots not yet
 stored to, which a collection made while the trap is reported or the exit hooks run must not read).
 Then it offers the trap to the return point: with a return point recorded and no region in doubt
-entered since, the runtime flushes standard output, reports `avin: trap in Counter#3: <reason> at
-<place>`, puts the recorded words back and returns to the turn (`_longjmp`), the reason, an Avin
+entered since, the runtime flushes standard output, reports `avin: trap in Counter#3: <reason>`
+and the place, puts the recorded words back and returns to the turn (`_longjmp`), the reason, an Avin
 string, stored in the array the library passed before anything is allocated. The regions in doubt
 are counted in the context: a lock held (`avin_rt_lock_acquire` to `avin_rt_lock_release`, so a
 `Mutex` and a `Once` body), a `lazy val` initializing, and an Avin function Sysl called; a trap
@@ -1579,7 +1598,7 @@ directly.
 **Rendering an interpolation.** `s"…"` is checked into a join of its pieces with `+`. A hole of a
 built-in type becomes a `Render` node, lowered to the runtime's rendering of the value (a constant
 for `bool` and `unit`); a hole of any other type, a type parameter's included, becomes a call of its
-`toString()`, which needs the type to implement `Display`.
+`toString`, which needs the type to implement `Display`.
 
 A built-in type's impl may declare a method as an intrinsic; its declared type takes the receiver
 first. `impl string` in `library/avin/string.avin` does so for the string operations that read the

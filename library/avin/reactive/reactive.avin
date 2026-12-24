@@ -1,39 +1,38 @@
+// Values that keep each other up to date. A program writes **atoms**; **derived values** are
+// computed from them; **effects** are code that runs again whenever something it read has changed,
+// to redraw a screen or send a message. Start with [Graph], which makes all three.
+//
+// A computation is given a [Get] and reads with it: `get(node)` answers the node's value and
+// records that the computation depends on it. The graph sees to the rest:
+//
+// - A computation depends on exactly what its last run read.
+// - No effect sees some values old and some new. Effects run when a write, or a whole `batch` of
+//   writes, is complete, and a derived value is brought up to date when it is read.
+// - A write of an equal value changes nothing, and a derived value that comes out equal to its last
+//   one does not wake its readers.
+// - An effect may write. Its writes take effect at once, and the effects they reach run after it
+//   returns. The computation of a derived value must not write: that traps.
+// - Every effect has an owner that disposes it: the graph, a [Scope], or the run of the effect that
+//   made it. A derived value needs none; it goes when the program lets go of it.
+//
+// One thread or one actor owns a graph, and the compiler does not let it be handed to another.
+// Another thread writes to an atom through a [Port].
+//
+// ```
+// import avin.reactive.Graph
+//
+// main()
+//   val g = Graph()
+//   val width = g.atom(3)
+//   val height = g.atom(4)
+//   val area = g.derived(get -> get(width) * get(height))
+//   _ = g.effect(get -> println(s"area ${get(area)}")) // prints area 12
+//   g.batch(() ->
+//     width.set(5)
+//     height.set(6))
+//   // prints area 30
+// ```
 module avin.reactive
-
-// Reactive values: atoms a program writes, derived values computed from them, and effects that run
-// whenever what they read changes. A `Graph` holds them, and one execution owns it: a thread, the
-// main thread's event loop, or an actor, which keeps its graph in its state.
-//
-//     val g = Graph()
-//     val width = g.atom(3)
-//     val height = g.atom(4)
-//     val area = g.derived(get -> get(width) * get(height))
-//     val shown = g.effect(get -> println(s"area ${get(area)}"))
-//     g.batch(() ->
-//       width.set(5)
-//       height.set(6))
-//
-// prints `area 12` when the effect is made, and `area 30` once, after the batch.
-//
-// - **Reads are tracked as they run.** A derived value's computation and an effect's body are given a
-//   `Get`; `get(node)` reads a node and records it as a source, so the sources are whatever the last
-//   run read, and a computation that reads different nodes on different runs depends on exactly the
-//   ones it read last.
-// - **No observer sees a mix of old and new values.** A derived value is computed when it is read,
-//   after its sources have been brought up to date, never while a write is under way; effects run
-//   only once a write, or a batch of them, is complete.
-// - **A write to an equal value changes nothing.** `set` compares with `==`, and a derived value
-//   whose computation gives a value equal to the last one leaves its readers alone.
-// - **Writes made by an effect are queued**: they take effect at once, and the effects they reach run
-//   after the effect that wrote returns, in the same flush. A derived value's computation may not
-//   write at all, and doing so traps.
-// - **Every effect has an owner** that disposes it: the graph, a `Scope`, or the run of an effect
-//   that made it, which disposes it before running again. Only effects keep nodes in the graph: a
-//   derived value nobody observes is referred to by nothing in the graph, so it is collected once
-//   the program lets go of it.
-// - **A graph is mutable, so it is not sendable**, and the compiler keeps it with its owner. Another
-//   thread writes to an atom through a `Port`, which is sendable; the owner applies what has arrived
-//   with `drain` or `awaitWrites`.
 
 import avin.actors.failure
 import avin.collections.mutable.LinkedSet
@@ -75,9 +74,8 @@ private class Core()
 
   // Traps where a write is not allowed now.
   writable()
-    if computing > 0 then fail(
-      "a derived value's computation writes to its graph; write from an effect instead"
-    )
+    if computing > 0
+      fail("a derived value's computation writes to its graph; write from an effect instead")
     if disposed then fail("a write to a graph that has been disposed")
 
   // Runs the effects waiting, unless a batch or a flush will.
@@ -96,35 +94,43 @@ private class Core()
     settle()
     r
 
-// What a node is to the graph: it counts its changes in `version`, and knows the nodes observing it.
-// Only an effect, or a derived value an effect observes, observes anything. It is public because
-// `Readable` and `Effect`, which programs hold, extend it; its members are the graph's own.
+// A part of a graph: an [Atom], a [Derived] or an [Effect]. It is public because those types, which
+// programs hold, extend it. Its members are for the graph itself; a program has no need to call
+// them, and changing one from outside breaks the graph.
 abstract class Node
+  // Only an effect, or a derived value an effect observes, observes anything.
+
+  // How many times the node's value has changed.
   var version: long = 0
+  // The nodes that observe this one, which are told when it changes.
   val targets = LinkedSet[Node]()
 
   // Brings the node up to date with every write so far.
   refresh() -> unit
 
-  // A source of this node has changed.
+  // Tells the node that something it depends on has changed.
   stale() -> unit
 
-  // The first observer has arrived, or the last has left.
+  // Tells the node that its first observer has arrived.
   mounted() -> unit
+  // Tells the node that its last observer has left.
   unmounted() -> unit
 
-  // A trap stopped its computation part-way.
+  // Tells the node that a trap stopped its computation part-way.
   unwound() -> unit
 
+  // Makes `target` an observer of this node, once however often it is called.
   observe(target: Node)
     val first = targets.isEmpty
     if targets.add(target) and first then mounted()
 
+  // Makes `target` an observer of this node no longer.
   unobserve(target: Node)
     if targets.remove(target) and targets.isEmpty then unmounted()
 
-// What an owner disposes.
+// Something with an owner and an end: an [Effect] or a [Scope].
 trait Disposable
+  // Ends it. Ending it again does nothing.
   dispose() -> unit
 
 // The effects and scopes an owner has made, disposed newest first.
@@ -179,21 +185,34 @@ private runCleanups(cleanups: Buffer[() -> unit])
     cleanups(i)()
     i -= 1
 
-// A node whose value may be read: an `Atom` or a `Derived`.
+// A node with a value to read: an [Atom] or a [Derived]. In a computation or an effect, read it
+// with `get(node)`, which records it as a source; elsewhere, or to read without depending on it,
+// call its `get()`.
 abstract class Readable[T]: Node
-  // The value now, brought up to date, read without being recorded as a source.
+  // The value now, brought up to date. The read is not recorded: a computation that calls this does
+  // not run again when the value changes.
   get() -> T
 
-  // How many effects and observed derived values observe this node now.
+  // How many effects, and derived values that effects depend on, observe this node now.
   observers() -> int = targets.size
 
-  // The derived value of `f` of this node's value.
+  // A derived value: `f` of this node's value, kept up to date.
   map[U](f: (T) -> U) -> Derived[U]
 
-  // The value, once `refresh` has run.
+  // The value as last computed, which may be out of date; for the graph itself. Programs call
+  // `get()`.
   current() -> T
 
-// A value the program writes. Made by `Graph.atom`.
+// A value that the program writes, made by `Graph.atom`. What is computed from it follows each
+// write.
+//
+// ```
+// val g = Graph()
+// val count = g.atom(1)
+// val doubled = count.map(n -> n * 2)
+// count.update(n -> n + 1)
+// println(doubled.get()) // prints 4
+// ```
 class Atom[T] private (private val core: Core, private var value: T): Readable[T]
   override refresh() = ()
   override stale() = ()
@@ -204,9 +223,10 @@ class Atom[T] private (private val core: Core, private var value: T): Readable[T
   override get() -> T = value
   override map[U](f: (T) -> U) -> Derived[U] = Derived(core, get -> f(get(self)))
 
-  // Writes `v`. Where it equals the value already held nothing changes; otherwise the effects that
-  // read this atom, directly or through derived values, run once the write is complete: at once, at
-  // the end of the batch it is in, or after the effect that wrote it.
+  // Writes `v`. Where it equals the value already held, nothing changes. Otherwise the effects that
+  // read this atom, directly or through derived values, run before `set` returns; inside a batch
+  // they run at its end, and inside an effect after that effect returns. Traps in the computation
+  // of a derived value, and after the graph has been disposed.
   set(v: T)
     core.writable()
     if v == value then return
@@ -216,11 +236,12 @@ class Atom[T] private (private val core: Core, private var value: T): Readable[T
     for t in targets do t.stale()
     core.settle()
 
-  // Writes `f` of the value held.
+  // Writes `f` of the value held, as `set` does.
   update(f: (T) -> T) = set(f(value))
 
-// A value computed from other nodes, which `Graph.derived` makes. It is computed when it is read and
-// a source has changed since the last computation, and not otherwise.
+// A value computed from other nodes, made by `Graph.derived` or `Readable.map`. It is computed when
+// it is read for the first time, and again when it is read after a source has changed; between
+// those, a read answers the value it has. A computation that reads the value it is computing traps.
 class Derived[T] private (private val core: Core, private val compute: (Get) -> T): Readable[T]
   private var value: Option[T] = None
   private var sources = Buffer[Node]()
@@ -232,7 +253,7 @@ class Derived[T] private (private val core: Core, private val compute: (Get) -> 
   private var running = false
   private var computations: long = 0
 
-  // How many times it has been computed.
+  // How many times it has been computed, to test or to measure a program.
   computed() -> long = computations
 
   override current() -> T = value match
@@ -289,28 +310,43 @@ class Derived[T] private (private val core: Core, private val compute: (Get) -> 
   override unwound()
     running = false
 
-// What a computation or an effect's body reads with: `get(node)` is the node's value, recorded as a
-// source. In an effect's body it also registers what to do before the next run (`onCleanup`) and makes
-// effects and scopes that the run owns, disposed before the next run.
+// What a computation or the body of an effect reads with: `get(node)` is the value of `node`,
+// recorded as a source. In the body of an effect it also registers what to do before the next run
+// (`onCleanup`) and makes effects and scopes that end with the run. It is good only until the
+// computation it was given to returns; using it later traps.
+//
+// ```
+// val g = Graph()
+// val user = g.atom("Ann")
+// _ = g.effect(get ->
+//   val name = get(user)
+//   println(s"open $name") // prints open Ann, then open Bo
+//   get.onCleanup(() -> println(s"close $name")))
+// user.set("Bo") // prints close Ann, before open Bo
+// ```
 class Get private (private val reads: Reads, private val run: Option[EffectRun])
   // The value of `node`, brought up to date, recorded as a source of the computation.
   apply[T](node: Readable[T]) -> T
-    if not reads.open then fail("a `Get` is used after the computation it was given to has returned")
+    if not reads.open
+      fail("a `Get` is used after the computation it was given to has returned")
     node.refresh()
     reads.record(node)
     node.current()
 
-  // Runs `f` before the effect runs again and when it is disposed; traps outside an effect's body.
+  // Runs `f` once, before the effect runs again or when it is disposed. Several run newest first.
+  // Traps in the computation of a derived value.
   onCleanup(f: () -> unit) = within("onCleanup").cleanups.append(f)
 
-  // An effect that this run owns: it is disposed before the effect running now runs again.
+  // A new effect that ends with this run: it is disposed before the effect running now runs again.
+  // Traps in the computation of a derived value.
   effect(body: (Get) -> unit) -> Effect = makeEffect(reads.core, body, within("effect").children)
 
-  // A scope that this run owns.
+  // A new scope that ends with this run. Traps in the computation of a derived value.
   scope() -> Scope = makeScope(reads.core, within("scope").children)
 
   private within(what: string) -> EffectRun
-    if not reads.open then fail("a `Get` is used after the computation it was given to has returned")
+    if not reads.open
+      fail("a `Get` is used after the computation it was given to has returned")
     run match
       Some(r) -> r
       None -> fail(s"`$what` is called in a derived value's computation, which may only read")
@@ -337,8 +373,11 @@ private makeScope(core: Core, owner: Children) -> Scope
   owner.adopt(s)
   s
 
-// Code that runs once when it is made and again whenever a node it read changes. Made by
-// `Graph.effect`, `Scope.effect` or `Get.effect`.
+// Code that runs once when it is made and again whenever something it read has changed. Made by
+// `Graph.effect`, `Scope.effect` or `Get.effect`, and it runs until it, or its owner, is disposed.
+//
+// An effect may write to atoms. One that keeps changing what it reads would never end, so an effect
+// that runs more than 100 times in one flush traps.
 class Effect private (
     private val core: Core,
     private val body: (Get) -> unit,
@@ -355,7 +394,7 @@ class Effect private (
   private var inFlush: int = 0
   private var last: Option[EffectRun] = None
 
-  // How many times the body has run.
+  // How many times the body has run, to test or to measure a program.
   runs() -> long = runCount
 
   // Whether it has been disposed.
@@ -372,7 +411,8 @@ class Effect private (
     queued = true
     core.queue.append(self)
 
-  // Taken from the queue by a flush: runs the body where it has never run or a source has changed.
+  // Runs the body if it has never run or something it read has changed. The graph calls it as it
+  // runs the waiting effects; a program has no need to.
   settle()
     queued = false
     if disposed then return
@@ -384,9 +424,8 @@ class Effect private (
       flushSeen = core.flushes
       inFlush = 0
     inFlush += 1
-    if inFlush > RerunLimit then fail(
-      s"an effect ran $RerunLimit times in one flush: it writes what it reads, directly or through other effects"
-    )
+    if inFlush > RerunLimit
+      fail(s"an effect ran $RerunLimit times in one flush: it writes what it reads, directly or through other effects")
     endRun()
     val reads = Reads(core)
     val thisRun = EffectRun()
@@ -426,23 +465,35 @@ class Effect private (
     _ = owner.items.remove(self)
     if not running then endRun()
 
-// An owner of effects and of other scopes, disposed together. Made by `Graph.scope`, `Scope.scope`
-// or `Get.scope`.
+// An owner of effects, ports and other scopes, which ends them together: one for each window or
+// connection, say. Made by `Graph.scope`, `Scope.scope` or `Get.scope`. Making anything in a scope
+// that has been disposed traps.
+//
+// ```
+// val g = Graph()
+// val n = g.atom(1)
+// val panel = g.scope()
+// _ = panel.effect(get -> println(get(n))) // prints 1
+// panel.onDispose(() -> println("closed"))
+// panel.dispose()                          // prints closed
+// n.set(2)
+// ```
 class Scope private (private val core: Core, private val owner: Children): Disposable
   private val children = Children()
   private val cleanups = Buffer[() -> unit]()
   private var disposed = false
 
-  // An effect this scope owns.
+  // A new effect this scope owns, run once now (or at the end of the batch or flush under way).
   effect(body: (Get) -> unit) -> Effect = makeEffect(core, body, children)
 
-  // A scope this scope owns.
+  // A new scope this scope owns, disposed with it if not before.
   scope() -> Scope = makeScope(core, children)
 
   // A port through which any thread writes to `atom`, closed when this scope is disposed.
   port[T: Sendable](atom: Atom[T]) -> Port[T] = makePort(core, atom, children)
 
-  // Runs `f` when the scope is disposed, after what it owns is disposed.
+  // Runs `f` when the scope is disposed, after what it owns is disposed. Traps where the scope has
+  // been disposed already.
   onDispose(f: () -> unit)
     if disposed then fail("`onDispose` on a scope that has been disposed")
     cleanups.append(f)
@@ -488,19 +539,36 @@ private class PortLink[T: Sendable](
     _ = owner.items.remove(self)
     _ = core.ports.remove(self)
 
-// A sendable way to write to an atom from any thread, made by `Scope.port` or `Graph.port`. A port
-// holds the latest value written and not yet applied: the graph's owner applies it with
-// `Graph.drain` or `Graph.awaitWrites`, so a fast writer never makes the owner fall behind, and the
-// owner sees each atom's latest value, all of them applied in one batch.
+// A way to write to an atom from any thread, made by `Graph.port` or `Scope.port`. Hand the port to
+// the other thread; the owner of the graph applies what has been written with `Graph.drain` or
+// `Graph.awaitWrites`.
+//
+// A port holds only the latest value written and not yet applied, so a fast writer never makes the
+// owner fall behind, and values written between two drains are never seen.
+//
+// ```
+// import avin.reactive.Graph
+// import avin.threads.spawn
+// import avin.time.seconds
+//
+// main()
+//   val g = Graph()
+//   val level = g.atom(0)
+//   val port = g.port(level)
+//   _ = spawn(() -> port.set(7))
+//   _ = g.awaitWrites(seconds(5))
+//   println(level.get()) // prints 7
+// ```
 class Port[T: Sendable](
     private val slot: Mutex[Buffer[T]],
     private val closed: Atomic[bool],
     private val wake: Channel[unit],
 )
-  // Writes `v`, to be applied by the graph's owner; answers `false`, writing nothing, where the port
-  // has been closed because its scope was disposed. The wake is offered after the value is in place,
-  // so an owner woken always finds it.
+  // Writes `v`, for the graph's owner to apply, in place of any value still waiting. Answers
+  // `false`, writing nothing, where the port has been closed because its owner was disposed. Any
+  // thread may call it, and it does not wait for the owner.
   set(v: T) -> bool
+    // The wake is offered after the value is in place, so an owner woken always finds it.
     if closed.load() then return false
     slot.with(held ->
       held.clear()
@@ -508,10 +576,11 @@ class Port[T: Sendable](
     _ = wake.trySend(())
     true
 
-  // Whether the port has been closed.
+  // Whether the port has been closed, so that what is written is no longer applied.
   isClosed() -> bool = closed.load()
 
-  // The value written and not yet applied, taken.
+  // Takes out the value written and not yet applied, or `None` where there is none. The graph calls
+  // it to drain the port; a value a program takes never reaches the atom.
   take() -> Option[T] = slot.with(held ->
     if held.isEmpty then None
     else
@@ -519,16 +588,40 @@ class Port[T: Sendable](
       held.clear()
       Some(v))
 
+  // Closes the port: each later `set` answers `false`. Disposing its owner does this.
   close() = closed.store(true)
 
-// The steps of a `Machine`: the event, and the states before and after it.
+// One step of a [Machine]: the step's `number`, counted from 1, the `event` handled, and the states
+// before (`from`) and after (`to`), which are the same where the machine stayed.
 data Step[E, S](number: long, event: E, from: S, to: S)
 
-// A state machine driven by events through the graph, made by `Graph.machine` from the machine's
-// `handle` and its first state. Every event fired is handled exactly once, in the order fired: one
-// fired while another is handled, from a machine's `enter` or `leave` block or from a step's
-// listener, waits for it. Each event is handled in a batch with the writes of its state and its
-// step, so effects see the two agree.
+// A state machine whose state is part of a graph, made by `Graph.machine`. Effects and derived
+// values read its `state()` like any other node.
+//
+// Every event fired is handled exactly once, in the order fired. One fired while another is being
+// handled, from an `enter` or `leave` block of the machine or from a listener, waits for it. The
+// state and the last step are written in one batch, so effects always see the two agree.
+//
+// ```
+// import avin.reactive.Graph
+//
+// data Push
+//   Press
+//
+// machine Lamp receives Push
+//   state Off
+//     Press -> On
+//   state On
+//     Press -> Off
+//
+// main()
+//   val g = Graph()
+//   val lamp = Lamp()
+//   val m = g.machine(lamp.handle, lamp.state())
+//   _ = g.effect(get -> println(s"lamp is ${get(m.state())}")) // prints lamp is Off
+//   m.fire(Press)      // prints lamp is On
+//   println(m.steps()) // prints 1
+// ```
 class Machine[E, S] private (
     private val core: Core,
     private val handle: (E) -> S,
@@ -540,7 +633,7 @@ class Machine[E, S] private (
   private var handling = false
   private var count: long = 0
 
-  // The state the machine is in.
+  // The state the machine is in, as a node to read or to depend on.
   state() -> Readable[S] = stateAtom
 
   // The last step taken, if any: it changes with every event, so a state that stays or moves to
@@ -554,7 +647,9 @@ class Machine[E, S] private (
   // sees every step, where an effect sees the state after the last write of a batch.
   onStep(f: (Step[E, S]) -> unit) = listeners.append(f)
 
-  // Hands `event` to the machine, after any events already waiting.
+  // Hands `event` to the machine, after any events already waiting. Unless the machine is handling
+  // an event now, it is handled before `fire` returns. Traps in the computation of a derived value,
+  // and after the graph has been disposed.
   fire(event: E)
     core.writable()
     pending.append(event)
@@ -572,8 +667,19 @@ class Machine[E, S] private (
         for f in listeners do f(step))
     handling = false
 
-// A graph of atoms, derived values and effects, owned by one execution. Its effects run on that
-// execution, inside the call that wrote: a `set` outside any batch, the end of a `batch`, a `drain`.
+// A graph of atoms, derived values and effects: what everything in this module is made with. One
+// thread or actor owns it. Its effects run there, inside the call that wrote: a `set` outside any
+// batch, the end of a `batch`, or a `drain`.
+//
+// ```
+// val g = Graph()
+// val first = g.atom("Ann")
+// val last = g.atom("Lee")
+// val full = g.derived(get -> s"${get(first)} ${get(last)}")
+// println(full.get()) // prints Ann Lee
+// last.set("Moe")
+// println(full.get()) // prints Ann Moe
+// ```
 class Graph()
   private val core = Core()
   private val root = Children()
@@ -581,14 +687,15 @@ class Graph()
   // A new atom holding `initial`.
   atom[T](initial: T) -> Atom[T] = Atom(core, initial)
 
-  // A new derived value, computed by `compute` when first read.
+  // A new derived value, computed by `compute` when it is read, and again only after something
+  // `compute` read has changed.
   derived[T](compute: (Get) -> T) -> Derived[T] = Derived(core, compute)
 
-  // An effect the graph owns, run once now (or at the end of the batch or flush under way) and again
-  // whenever a node it read changes.
+  // A new effect the graph owns, run once now (or at the end of the batch or flush under way) and
+  // again whenever a node it read changes.
   effect(body: (Get) -> unit) -> Effect = makeEffect(core, body, root)
 
-  // A scope the graph owns.
+  // A new scope the graph owns, to end some effects before the graph itself ends.
   scope() -> Scope = makeScope(core, root)
 
   // A port the graph owns, for writing to `atom` from any thread.
@@ -596,15 +703,11 @@ class Graph()
 
   // A machine driven by `fire`, in state `initial`, whose events `handle` applies and answers the
   // next state of: for a `machine` declaration, its `handle` method and its `state()`.
-  machine[E, S](handle: (E) -> S, initial: S) -> Machine[E, S] = Machine(
-    core,
-    handle,
-    Atom(core, initial),
-    Atom(core, None),
-  )
+  machine[E, S](handle: (E) -> S, initial: S) -> Machine[E, S] =
+    Machine(core, handle, Atom(core, initial), Atom(core, None))
 
-  // Runs `body` with the effects its writes reach held back until it returns, then runs them once
-  // each; batches nest, and only the outermost one runs them.
+  // Runs `body` and answers what it answers. The effects its writes reach are held back until it
+  // returns, and then each runs once. Batches nest, and only the outermost one runs the effects.
   batch[R](body: () -> R) -> R = core.batch(body)
 
   // Applies, in one batch, the latest value of each port written since the last drain, and answers
@@ -615,12 +718,14 @@ class Graph()
       for link in core.ports.toVector do if link.drain() then n += 1)
     n
 
-  // Waits at most `timeout` for a port to be written, then drains: answers how many ports had a value.
+  // Waits at most `timeout` for a port to be written, then drains, and answers how many ports had a
+  // value: 0 where the time ran out.
   awaitWrites(timeout: Duration) -> int
     _ = core.wake.receive(timeout)
     drain()
 
-  // How many flushes of effects have run.
+  // How many times the graph has set out to run its waiting effects, to test or to measure a
+  // program. Every write that changes a value outside a batch counts, and every outermost batch.
   flushes() -> long = core.flushes
 
   // Whether effects are running now.
@@ -632,7 +737,8 @@ class Graph()
   //
   // In an actor's `stopping` block after a trap (`avin.actors.failure()` answers the reason), the
   // computations the trap stopped part-way are taken to have ended: an effect whose body trapped is
-  // disposed as any other, its cleanups run, and a flush or a batch the trap left under way is over.
+  // disposed as any other, its cleanups run, and a flush or a batch the trap left under way is
+  // over.
   dispose()
     if core.disposed then return
     core.disposed = true

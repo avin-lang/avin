@@ -1,0 +1,124 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+// Which code a module-level value's initializer is held to reach: every implementation a call in it may
+// run, and no method that only shares a name with one.
+
+private const Shown: string = "trait Shown\n  shown() -> string\n\nshow[T: Shown](x: T) -> string = x.shown()\nshowAny(x: Shown) -> string = x.shown()\nshowDisplay[T: Display](x: T) -> string = s\"$x\"\nrun(f: int -> string) -> string = f(1)\nhashOf[T: Hash](x: T) -> long = x.hash\n\nimpl StringContext\n  shout(args: Display*) -> string = s(args*) + \"!\"\n\n"
+
+/** One program: a value `name`, the declarations its initializer reaches it through, and both. */
+private struct SelfReach
+    name: string
+    declared: string
+    ty: string
+    init: string
+
+private init_reach_errors(text: string) -> string = lower_source(repository_toolchain(), source_of("probe.avin", text)) match
+    Ok(_) -> ""
+    Err(d) -> unwrapped(d)
+
+private self_reaches() -> Buf[SelfReach]
+    var out: Buf[SelfReach] = buf()
+    out.push(SelfReach("byS", "data InS(n: int)\n\nimpl Display for InS\n  display(out: Writer, spec: FormatSpec) = out.write(byS)\n", "string", "s\"a${InS(1)}\""))
+    out.push(SelfReach("byRaw", "data InRaw(n: int)\n\nimpl Display for InRaw\n  display(out: Writer, spec: FormatSpec) = out.write(byRaw)\n", "string", "raw\"a${InRaw(1)}\""))
+    out.push(SelfReach("byF", "data InF(n: int)\n\nimpl Display for InF\n  display(out: Writer, spec: FormatSpec) = out.write(byF)\n", "string", "f\"a${InF(1)}%s\""))
+    out.push(SelfReach("byOwn", "data InOwn(n: int)\n\nimpl Display for InOwn\n  display(out: Writer, spec: FormatSpec) = out.write(byOwn)\n", "string", "shout\"a${InOwn(1)}\""))
+    out.push(SelfReach("inVector", "data Item(n: int)\n\nimpl Display for Item\n  display(out: Writer, spec: FormatSpec) = out.write(inVector)\n", "string", "s\"${[Item(1)]}\""))
+    out.push(SelfReach("inTuple", "data Part(n: int)\n\nimpl Display for Part\n  display(out: Writer, spec: FormatSpec) = out.write(inTuple)\n", "string", "s\"${(1, Part(1))}\""))
+    out.push(SelfReach("inField", "data Inner(n: int)\n\nimpl Display for Inner\n  display(out: Writer, spec: FormatSpec) = out.write(inField)\n\ndata Outer(inner: Inner)\n", "string", "s\"${Outer(Inner(1))}\""))
+    out.push(SelfReach("generic", "data Boxed(n: int)\n\nimpl Display for Boxed\n  display(out: Writer, spec: FormatSpec) = out.write(generic)\n", "string", "showDisplay(Boxed(1))"))
+    out.push(SelfReach("byTrait", "class Impl: Shown\n  override shown() -> string = byTrait\n", "string", "showAny(Impl())"))
+    out.push(SelfReach("byBound", "data Bound(n: int)\n\nimpl Shown for Bound\n  shown() = byBound\n", "string", "show(Bound(1))"))
+    out.push(SelfReach("byObject", "object Single: Shown\n  override shown() -> string = byObject\n", "string", "showAny(Single)"))
+    out.push(SelfReach("byInt", "impl Shown for int\n  shown() = byInt\n", "string", "show(1)"))
+    out.push(SelfReach("byLong", "impl Shown for long\n  shown() = byLong\n", "string", "showAny(long(1))"))
+    out.push(SelfReach("byInstance", "impl Shown for Vector[int]\n  shown() = byInstance\n", "string", "show([1])"))
+    out.push(SelfReach("byPair", "impl[A, B] Shown for (A, B)\n  shown() = byPair\n", "string", "show((1, 2))"))
+    out.push(SelfReach("byClosure", "", "string", "run(n -> s\"$n$byClosure\")"))
+    out.push(SelfReach("byFunction", "data Adder(n: int)\n\nimpl int -> string for Adder\n  apply(m: int) -> string = byFunction\n", "string", "run(Adder(1))"))
+    out.push(SelfReach("byClassFunction", "class Twice: int -> string\n  apply(m: int) -> string = byClassFunction\n", "string", "run(Twice())"))
+    out.push(SelfReach("byHash", "data Key(n: int)\n\nimpl Eq for Key\n  equals(other: Key) -> bool = n == other.n\n\nimpl Hash for Key\n  hash -> long = byHash\n\ndata Holding(key: Key)\n", "long", "hashOf(Holding(Key(1)))"))
+    out.push(SelfReach("byKeys", "data Name(n: int)\n\nimpl Eq for Name\n  equals(other: Name) -> bool = n == other.n\n\nimpl Hash for Name\n  hash -> long = long(byKeys)\n", "int", "{Some((Name(1), 1)): 1}.size"))
+    out.push(SelfReach("byEquals", "data Same(n: int)\n\nimpl Eq for Same\n  equals(other: Same) -> bool = byEquals\n\nimpl Hash for Same\n  hash -> long = long(n)\n", "bool", "(1, Some(Same(1))) == (1, Some(Same(2)))"))
+    out.push(SelfReach("bySorted", "data Rank(n: int)\n\nimpl Ord for Rank\n  compare(other: Rank) -> int = bySorted\n", "int", "[Rank(2), Rank(1)].sorted.length"))
+    out.push(SelfReach("byLess", "data Order(n: int)\n\nimpl Ord for Order\n  compare(other: Order) -> int = if byLess then 1 else 0\n", "bool", "(Order(1), 1) < (Order(2), 1)"))
+    out.push(SelfReach("byGeneric", "trait Holder[T]\n  keep(x: T) -> string\n\nclass Kept[T]: Holder[T]\n  override keep(x: T) -> string = byGeneric\n\nkeepIn[T](h: Holder[T], x: T) -> string = h.keep(x)\n", "string", "keepIn(Kept[int](), 1)"))
+    out
+
+@test("a value whose initializer can read it is refused, however the read is reached, eager or lazy")
+init_reach_itself()
+    for x in self_reaches()
+        val head = Shown + x.declared + (if x.declared == "" then "" else "\n")
+        val eager = init_reach_errors(head + "val " + x.name + ": " + x.ty + " = " + x.init + "\n\nmain() = ()\n")
+        assert(eager.contains("`" + x.name + "` is needed by its own initializer, directly or through the functions it calls"), x.name + ": " + eager)
+        // A function the initializer makes may run after it returns, so a lazy value may name itself in one.
+        if x.name.contains("Closure") || x.name.contains("Function") then continue
+        val lazy = init_reach_errors(head + "lazy val " + x.name + ": " + x.ty + " = " + x.init + "\n\nmain() = println(" + x.name + ")\n")
+        assert(lazy.contains("the `lazy val` `" + x.name + "` needs its own value to initialize: `" + x.name + "` → `" + x.name + "`"), x.name + ": " + lazy)
+
+@test("with the read taken out, or moved to a type the initializer never calls, each is accepted")
+init_reach_others()
+    for x in self_reaches()
+        if x.declared == "" then continue
+        val head = Shown + x.declared + "\n"
+        val other = x.ty match
+            "string" -> "s\"${1}\" + raw\"${2}\""
+            "bool" -> "(1, Some(\"a\")) == (2, Some(\"b\"))"
+            "int" -> "\"a b\".words.length"
+            _ -> "hashOf((1, Some(\"a\")))"
+        val said = init_reach_errors(head + "val " + x.name + ": " + x.ty + " = " + other + "\n\nmain() = ()\n")
+        assert(said == "", x.name + ": " + said)
+
+/** A thread's body `code` after the declarations `declared`, which read the `var` `total`. */
+private struct ThreadReach
+    declared: string
+    code: string
+
+private const ThreadHead: string = "import avin.threads.spawn\n\nvar total = 0\n\ntrait Shown\n  shown() -> string\n\nshow[T: Shown](x: T) -> string = x.shown()\nshowAny(x: Shown) -> string = x.shown()\nsame[T](x: T, y: T) -> bool = x.equals(y)\nhashOf[T: Hash](x: T) -> long = x.hash\nrun(f: int -> int) -> int = f(1)\n\n"
+
+private const ReadingKey: string = "data Key(n: int)\n\nimpl Eq for Key\n  equals(other: Key) -> bool = n + total == other.n\n\nimpl Hash for Key\n  hash -> long = long(n + total)\n\ndata Holding[A](key: A)\n\n"
+
+@test("a thread's body reaches impls for built-in types and for some instances, and what compares and hashes field by field")
+init_reach_threads()
+    var cases: Buf[ThreadReach] = buf()
+    cases.push(ThreadReach("impl Shown for int\n  shown() = s\"$self $total\"\n\n", "show(1)"))
+    cases.push(ThreadReach("impl Shown for int\n  shown() = s\"$self $total\"\n\n", "showAny(1)"))
+    cases.push(ThreadReach("impl[N: Integer] Shown for N\n  shown() = s\"$total\"\n\n", "show(long(1))"))
+    cases.push(ThreadReach("impl Shown for Vector[int]\n  shown() = s\"$total\"\n\n", "show([1])"))
+    cases.push(ThreadReach("impl[A, B] Shown for (A, B)\n  shown() = s\"$total\"\n\n", "show((1, 2))"))
+    cases.push(ThreadReach(ReadingKey, "same(Holding(Key(1)), Holding(Key(2)))"))
+    cases.push(ThreadReach(ReadingKey, "same((Key(1), 1), (Key(2), 1))"))
+    cases.push(ThreadReach(ReadingKey, "Holding(Key(1)) == Holding(Key(2))"))
+    cases.push(ThreadReach(ReadingKey, "hashOf(Holding(Some(Key(1))))"))
+    cases.push(ThreadReach("data Adder(n: int)\n\nimpl int -> int for Adder\n  apply(m: int) -> int = m + n + total\n\n", "run(Adder(1))"))
+    for x in cases
+        val said = init_reach_errors(ThreadHead + x.declared + "main() = println(spawn(() -> " + x.code + ").join())\n")
+        assert(said.contains("it reaches `total`"), x.code + ": " + said)
+
+@test("a thread's body reaches no method that only shares its name with one the body calls")
+init_reach_threads_names()
+    val names = "trait Notes\n  add() -> string\n  write() -> string\n  append() -> string\n  length() -> int\n  apply() -> string\n  equals() -> string\n  less() -> string\n\nclass Reading: Notes\n  override add() -> string = s\"$total\"\n  override write() -> string = s\"$total\"\n  override append() -> string = s\"$total\"\n  override length() -> int = total\n  override apply() -> string = s\"$total\"\n  override equals() -> string = s\"$total\"\n  override less() -> string = s\"$total\"\n\n"
+    var codes: Buf[string] = buf()
+    codes.push("raw\"a${1}\"")
+    codes.push("s\"a${1}\" + f\"${2.5}%.1f\"")
+    codes.push("{(1, \"a\"): 1}.size")
+    codes.push("[3, 1, 2].sorted.length")
+    codes.push("(1, Some(2)) == (1, None)")
+    codes.push("(1, 2) < (2, 1)")
+    for code in codes
+        val said = init_reach_errors(ThreadHead + names + "main() = println(spawn(() -> " + code + ").join(), Reading().add())\n")
+        assert(said == "", code + ": " + said)
+    // The methods of a type the body never makes or names are not reached through its fields either.
+    val said = init_reach_errors(ThreadHead + ReadingKey + "main() = println(spawn(() -> hashOf(Holding(Some(1)))).join(), Key(1))\n")
+    assert(said == "", said)
+
+@test("a `lazy val` field given to a call is read only in the classes the call may reach")
+init_reach_lazy_fields()
+    val head = "trait Sink\n  add(x: Node) -> int\n\ntrait Other\n  add(x: Node) -> int\n\nclass Quiet: Sink\n  override add(x: Node) -> int = 1\n\nclass Reading: Other\n  override add(x: Node) -> int = x.weight\n\nclass Node(sink: Sink, other: Other)\n  lazy val weight: int = "
+    val fine = init_reach_errors(head + "sink.add(self)\n\nmain() = println(Node(Quiet(), Reading()).weight)\n")
+    assert(fine == "", fine)
+    val read = init_reach_errors(head + "other.add(self)\n\nmain() = println(Node(Quiet(), Reading()).weight)\n")
+    assert(read.contains("needs its own value to initialize"), read)

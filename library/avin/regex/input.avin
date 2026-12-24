@@ -1,0 +1,96 @@
+module avin.regex
+
+// A text to search from many places. `MatchInput(text)` reads the text's characters once, and every
+// search through it starts from those, so a tokenizer that tries a regex at each place of a long text
+// takes time in proportion to the text and not to its square.
+//
+// A position is a byte offset into the text where a character begins, or where the text ends. The text
+// before a position is still there for `^`, `\b`, `\B` and a lookbehind to see. A position past the end,
+// below 0 or inside a character traps.
+//
+// An input belongs to one thread: the searches through it share the room they work in. Any number of
+// regexes may search it, in any order, a `MatchIterator` among them.
+class MatchInput private (
+  // The whole text, whatever `end` is.
+  val source: string,
+  private val decoded: Decoded,
+  // The character index searches end at.
+  private val to: int,
+  private val room: SearchRoom,
+)
+  // Where searches end: the text's length, or the offset `until` was given.
+  end -> int = decoded.offsets(to)
+
+  // The same text for searches that end at `end`, as if the text ended there: `$`, `\z`, `\b` and a
+  // lookahead see nothing after it. Offsets stay those of the whole text, and nothing is copied.
+  until(end: int) -> MatchInput = MatchInput(source, decoded, indexOf(end), room)
+
+  // Where the character that begins at `at` ends, which is where the next one begins: the way on
+  // where nothing, or only the empty text, matches at `at`. It traps at the end, where no character
+  // begins.
+  characterEnd(at: int) -> int
+    val i = indexOf(at)
+    if i == to then fail(s"no character begins at $at, the end of the text")
+    decoded.offsets(i + 1)
+
+  // The index of the character that begins at byte offset `at`, `to` for the end.
+  private indexOf(at: int) -> int
+    if at < 0 or at > end
+      fail(s"position $at is outside the text, whose positions are 0 to $end")
+    val offsets = decoded.offsets
+    // Each character one byte long: the offsets are the indices.
+    if offsets.length == source.byteLength + 1 then return at
+    var low = 0
+    var high = to
+    while low < high
+      val middle = (low + high) / 2
+      if offsets(middle) < at then low = middle + 1 else high = middle
+    if offsets(low) != at then fail(s"position $at is inside a character")
+    low
+
+  // The index of the place `lastEnd` gives `\G`, -1 for nowhere, `start` being the index of `from`.
+  private lastIndex(from: int, start: int, lastEnd: int) -> int =
+    if lastEnd == from then start elif lastEnd == -1 then -1 else indexOf(lastEnd)
+
+object MatchInput
+  // `source`, its characters read, for searches from any place in it.
+  apply(source: string) -> MatchInput
+    val decoded = decode(source)
+    MatchInput(source, decoded, decoded.codes.length, SearchRoom())
+
+// The characters of a text as code points, and the byte offset each starts at, with the text's length
+// after the last.
+private class Decoded(val codes: Array[int], val offsets: Array[int])
+
+private decode(s: string) -> Decoded
+  val codes = Buffer[int]()
+  val offsets = Buffer[int]()
+  val n = s.byteLength
+  var i = 0
+  while i < n
+    offsets.addOne(i)
+    val c = int(s.charAt(i))
+    codes.addOne(c)
+    i += charWidth(c)
+  offsets.addOne(n)
+  Decoded(codes.toArray(), offsets.toArray())
+
+// What the searches of one input use in turn, so that starting one makes nothing the size of the text.
+// A search runs to its end before another begins, so none sees another's.
+private class SearchRoom
+  // The backtrack stack, empty between searches.
+  var stack: Array[int] = Array.fill(64, 0)
+  // For each remembering loop of the program searching, the search in which a repetition last failed at
+  // each index. A mark counts only in the search that made it, and no two searches have one number, so
+  // starting a search forgets every mark at once. Made when the first mark is.
+  var failures: Array[int] = Array.empty[int]()
+  // The number of the latest search.
+  var latest = 0
+
+  // The number of a new search.
+  begin() -> int
+    if latest == int.MaxValue
+      failures = Array.empty[int]()
+      latest = 0
+    latest += 1
+    latest
