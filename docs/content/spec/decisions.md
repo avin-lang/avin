@@ -21592,6 +21592,28 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the field's overload is; a builder written before still compiles until a type with invariants
   derives through it. ALTERNATIVES: reporting every broken invariant (a later one may rest on an
   earlier); trapping where the hook is missing (a decoder its input could stop).
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#on-classes)): **how a class's invariants are
+  read and checked, where the chapter was silent.** (1) Traits and objects take invariants as classes do.
+  A trait with one is implemented only by classes, and by every instance of a generic class or none, an
+  error at the impl. WHY: a data or built-in value is made with no call of the trait's check after it, so
+  it would be promised a rule nothing holds it to. ALTERNATIVES: checking a data type's values against
+  its traits' clauses as they are made (possible, since a data value never changes; worth adding once a
+  program wants it). (2) Clauses are checked the superclass's first, then those of the traits a class
+  adds, then its own, each once, and a failure names the type that declares the clause, which is where to
+  read it. (3) The second place is `made at` for construction, `after Account.lower at` for a call and
+  `after assigning Account.limit at` for a field; a method is named by the type the call sees.
+  ALTERNATIVES: naming the object's own class there (known only at run time). (4) A call the core library
+  makes on the object is a boundary, reported at the library's own line. (5) `val s = self; s.m()` and a
+  method value `other.m` are from outside, since the receiver as written decides, and reading a field
+  through a trait is not a call. (6) A multiple assignment is one assignment, so two related fields can be
+  changed together from outside. ALTERNATIVES: a check after each store (`(p.low, p.high) = (7, 9)` would
+  trap half-way). (7) A trap or a cancellation that leaves a check ends it: the deferred statements,
+  exit hooks and messages that follow are checked. (8) A handle on a Sysl or C type takes no invariant.
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#cost)): **a check goes through the object's
+  type record only where the type the call sees may have a subclass held to more; otherwise it is a direct
+  call.** The record holds the check only in a program that asks for it, so a program whose classes have no
+  invariants compiles to the same module as before. ALTERNATIVES: a position in every method table (paid
+  for by every program).
 
 ## Open
 

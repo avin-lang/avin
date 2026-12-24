@@ -792,6 +792,55 @@ through an update. A callback that sees a half-done update is a bug the trap nam
 Calls made while an invariant is being checked are not checked themselves, so an invariant may call
 the object's own methods: `invariant items.length <= capacity()`.
 
+```avin run
+open class Tank(val capacity: int)
+  private var level = 0
+  invariant 0 <= level <= capacity
+
+  // Passes through a level the tank cannot hold, which only the code inside sees.
+  move(taken: int, added: int) -> int
+    level += added
+    level -= taken
+    level
+
+class Heated(capacity: int, var degrees: int): Tank(capacity)
+  invariant degrees < 90, s"$degrees degrees is too hot"
+
+fill(tank: Tank) = println(tank.move(0, 60))
+
+main()
+  val tank = Heated(100, 20)
+  fill(tank)
+  println(tank.move(80, 90))
+  tank.degrees = 85
+  fill(tank)
+```
+
+```text output
+60
+70
+avin: trap: invariant of Tank failed: `0 <= level <= capacity`; `level` was
+            130, `capacity` was 100
+  at main.avin:3:13
+  after Tank.move at main.avin:14:28
+```
+
+- An `object` and a trait take invariants as a class does. A trait's reads the trait's own members, and
+  holds of the objects of every class with the trait. Its values must be objects, so a trait with
+  invariants is implemented by classes only, and for every instance of a generic class or none.
+- An object is held to its superclass's clauses first, then to those of the traits it adds, then to its
+  own, each list top to bottom and each clause once. A failure names the type that declares the clause.
+- The object's own type decides what is checked, whatever type the call sees it as: `fill` above checks
+  the clauses of `Heated`.
+- A read of a field is not a boundary, nor is a static member, which has no object. A call the core
+  library makes on the object is one, reported at the library's own line.
+- `val s = self` gives the object another name, and a call on `s` is from outside. A lambda, a local
+  function or a by-name argument written in a method still calls on `self`.
+- A multiple assignment, `(a.low, a.high) = (3, 9)`, is one assignment: each object it writes is checked
+  once, after the last store.
+- A handle on a Sysl or C type takes no invariant, since its objects are made and changed by the code it
+  is a handle on.
+
 ### On actors
 
 An actor's invariant is checked when the actor has started and **after every message it handles**,
@@ -945,7 +994,8 @@ avin: trap: requirement failed: `n >= 0`; `n` was -3
   type with such a field, an error at the `derives` entry naming the field. A data type's invariants,
   once the value is made, are reported through `invalid(v: VariantShape, reason: string) -> E`, with the
   first one broken as the reason. A builder without that hook cannot build a type with invariants, an
-  error at the `derives` entry.
+  error at the `derives` entry. A class with invariants derives no `build` yet, the same error: its
+  constructor would stop the program.
 
 ## Bindings
 
@@ -1085,4 +1135,9 @@ are [verification](/spec/verification/)'s.
 | An invariant on a variant with no fields | `` `Empty` has no fields, so an invariant on it says nothing `` |
 | An invariant on a mirror | `` a mirror's values are made by the code it mirrors, which checks no invariant of Avin's; check the condition with `require` in the functions that take one `` |
 | A derived `build` of a type with invariants, by a builder that cannot report one | `` `Span` cannot derive `Decode`: it has invariants, which `build` checks, and the builder `Reader` declares no method `invalid(v: VariantShape, reason: string) -> E` to report a value that breaks one `` |
+| A derived `build` of a class with invariants | `` `Built` cannot derive `Make`: it is a class with invariants, and a derived `build` cannot yet report one that a value read from outside breaks; write the impl, checking the values before it makes the object `` |
+| An invariant on a handle | `` a handle's objects are made by the code it is a handle on, which checks no invariant of Avin's; check the condition with `require` in the methods that rely on it `` |
+| An invariant in an impl | `` an impl declares no invariant: it stands in the body of the type itself, whose values it is true of `` |
+| A trait with invariants implemented for a type that is no class | `` `Sized` has invariants, which only the objects of a class are held to; `Point` cannot conform to it `` |
+| …or for some instances of a class | `` `Sized` has invariants, which every object of a class is held to, so an impl of it has no bounds of its own `` |
 | A lambda with a contract | `` a lambda takes no contract: declare a local function and pass it `` |
