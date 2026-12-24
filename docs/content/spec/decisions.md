@@ -16651,6 +16651,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (`|0\r\n|0\r\n…`) nested the parser and the value it answers without any limit, so a server could
   end a client with a stack overflow. ALTERNATIVES: refusing attributes after attributes (RESP does
   not forbid them); counting every value after attributes as deeper (refuses replies read before).
+- Proposed (branch `named-field-patterns`;
+  [fields named in a pattern](/spec/operators-and-control-flow/#fields-named-in-a-pattern)): **a
+  variant's pattern may name its fields, `Shipped(carrier = c, id = n)`, as its construction does.**
+  - **Named patterns follow those by position and go in any order.** WHY: a call's arguments do, and a
+    pattern reads as the construction it takes apart.
+  - **Fields left out are ignored with no mark, once one is named.** WHY: naming the fields says which
+    are meant, a bare `Shipped` already ignores them all, and a field added to a variant should not
+    touch the patterns that do not want it, which is what the form is for. A pattern with no names
+    still counts every field, so a forgotten `_` stays an error. A named tuple's pattern follows the
+    same rule. ALTERNATIVES: a mark for the rest, `Shipped(id = n, _*)` (a word in every such pattern
+    that says nothing the names do not, and `_*` is a sequence's); every field always (no shorter than
+    the `_`s).
+  - **The pattern is the one with `_` for each field left out**: fields are tested in the order they
+    are declared, and coverage's examples are written by position. ALTERNATIVE: testing in the order
+    written, which only an extractor with an effect could show.
+  - **An extractor's patterns take no names.** Its answer is a value or a tuple, with no fields.
+  - **In a union, the fields named choose among members with a variant of that name**, as type
+    patterns inside the variant's already do.
 - Proposed (branch `cps-tail`; [tail calls](/spec/declarations/#tail-calls)): **a parameter of a
   lambda or local function, captured by a lambda or local function written inside it, is captured
   as its value, as a top-level function's parameter is**, so continuation passing whose inner
