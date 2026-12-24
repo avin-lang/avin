@@ -1,0 +1,330 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.{Exited, Signalled, Status, capture, spawn}
+import sysl.signal
+import sysl.text.{parse_long, str_builder}
+import sysl.time.{millis, monotonic, sleep}
+
+// Programs built with `--profile`, run, and the report each writes to standard error. The counts are
+// exact, and with `--no-times` the whole report is the same at both optimization levels.
+
+private struct Profiled
+    out: string
+    report: string
+    status: Status
+
+// `text`, as `p.avin`, built with `flags` at `level` and run.
+private profiled_at(text: string, level: string, flags: []const string) -> Profiled
+    val dir = make_temp_dir("avin-profile").unwrap()
+    defer _ = remove_dir_all(dir)
+    val source = dir + "/p.avin"
+    write_text(source, text).unwrap()
+    var args: Buf[string] = buf()
+    for a in ["avin", "build", source, level, "-o", dir + "/p"] do args.push(a)
+    for f in flags do args.push(f)
+    var noted = ""
+    val built = run_cli(args.view(), Some(repository_toolchain()), s -> (), s -> noted = noted + s + "\n")
+    assert_eq(noted, "")
+    assert_eq(built, 0)
+    val run = capture("/bin/sh", ["-c", "exec \"$0\" 2>\"$0.err\"", dir + "/p"], timeout = 60000).unwrap()
+    Profiled(run.text, read_text(dir + "/p.err").unwrap(), run.status)
+
+// A run with the times left out, whose report is the same at `-O0` and `-O2`; with `threads`, all but
+// the memory, which may depend on which of two threads comes first.
+private counted(text: string, threads: bool = false) -> Profiled
+    val plain = profiled_at(text, "-O0", ["--profile", "--no-times"])
+    val optimized = profiled_at(text, "-O2", ["--profile", "--no-times"])
+    assert_eq(rows_of(optimized.report), rows_of(plain.report))
+    if !threads then assert_eq(optimized.report, plain.report)
+    assert_eq(optimized.out, plain.out)
+    for line in plain.report.lines() do assert(line.bytes.len <= 72, line)
+    plain
+
+// Where `c` first is in `text`, or its length.
+private place_of(text: string, c: char) -> usize
+    for i in 0..<text.bytes.len
+        if text.bytes[i] == u8(c) then return i
+    text.bytes.len
+
+// The report's function lines as `calls name place`, without the column names, the memory and
+// whatever the program wrote to standard error itself.
+private rows_of(report: string) -> string
+    var out = str_builder()
+    var inside = false
+    for line in report.lines()
+        if line.starts_with("avin: profile: ")
+            inside = true
+            continue
+        if !inside || line.trim_start().starts_with("calls ") then continue
+        val t = line.trim_start()
+        val calls = place_of(t, ' ')
+        val rest = t[calls..].trim_start()
+        val memory = place_of(rest, ' ')
+        out.push(t[0..<calls] + " " + rest[memory..].trim_start() + "\n")
+    out.finish()
+
+@test("a profile counts recursion, mutual recursion, a loop made of tail calls, closures, methods, generics and overloads exactly")
+profile_counts()
+    val text = """
+fib(n: int) -> int = if n < 2 then n else fib(n - 1) + fib(n - 2)
+
+isEven(n: int) -> bool = if n == 0 then true else isOdd(n - 1)
+isOdd(n: int) -> bool = if n == 0 then false else isEven(n - 1)
+
+sumTo(n: int, acc: int) -> int = if n == 0 then acc else sumTo(n - 1, acc + n)
+
+same[T](x: T) -> T = x
+
+twice(x: int) -> int = x * 2
+twice(s: string) -> string = s + s
+
+class Counter
+  var n = 0
+  bump() = n += 1
+
+main()
+  println(fib(10))
+  println(isEven(1000))
+  println(sumTo(100, 0))
+  println(same(1))
+  println(same("a"))
+  println(twice(2))
+  println(twice("b"))
+  println((0..<10).map(x -> x + 1).sum)
+  val c = Counter()
+  for _ in 0..<5 do c.bump()
+  add3(x: int) -> int = x + 3
+  println(add3(add3(c.n)))
+"""
+    val p = counted(text)
+    assert_eq(p.out, "55\ntrue\n5050\n1\na\n4\nbb\n55\n11\n")
+    assert(p.report.starts_with("avin: profile: 12 functions called\ncalls  memory  function\n"), p.report)
+    assert_eq(rows_of(p.report), "501 isEven p.avin:3\n500 isOdd p.avin:4\n177 fib p.avin:1\n101 sumTo p.avin:6\n10 lambda in main p.avin:25\n5 Counter.bump p.avin:15\n2 same p.avin:8\n2 main.add3 p.avin:28\n1 main p.avin:17\n1 twice p.avin:11\n1 twice p.avin:10\n1 Counter p.avin:13\n")
+
+@test("what no source names is its caller's: a default argument, an argument by name, the library, an `==`")
+profile_unnamed()
+    val p = counted("""
+data Pair(a: int, b: int)
+
+base() -> int = 5
+grow(n: int, by: int = base()) -> int = n + by
+unless(c: bool, x: -> int) -> int = if c then 0 else x
+
+main()
+  println(grow(1))
+  println(unless(false, base() + 1))
+  println(Pair(1, 2) == Pair(1, 2))
+  println([3, 1, 2].sorted)
+""")
+    assert_eq(p.out, "6\n6\ntrue\n[1, 2, 3]\n")
+    assert_eq(rows_of(p.report), "2 base p.avin:3\n1 main p.avin:7\n1 grow p.avin:4\n1 unless p.avin:5\n")
+
+@test("a chain of tail calls a million long runs in constant stack under a profile, and ends with its caller")
+profile_tail_chain()
+    val p = counted("""
+isEven(n: int) -> bool = if n == 0 then true else isOdd(n - 1)
+isOdd(n: int) -> bool = if n == 0 then false else isEven(n - 1)
+after() -> int = 1
+
+main()
+  println(isEven(1000000))
+  println(after())
+""")
+    assert_eq(p.out, "true\n1\n")
+    assert_eq(rows_of(p.report), "500,001 isEven p.avin:1\n500,000 isOdd p.avin:2\n1 main p.avin:5\n1 after p.avin:3\n")
+
+@test("a profile counts the calls of every thread")
+profile_threads()
+    val p = counted("""
+import avin.threads.spawn
+
+work(n: int) -> int = if n == 0 then 0 else 1 + work(n - 1)
+
+main()
+  val all = (0..<40).map(_ -> spawn(() -> work(99))).toVector
+  println(all.map(t -> t.join()).sum)
+""", threads = true)
+    assert_eq(p.out, "3960\n")
+    assert_eq(rows_of(p.report), "4,000 work p.avin:3\n40 lambda in main p.avin:6\n40 lambda in main p.avin:6\n40 lambda in main p.avin:7\n1 main p.avin:5\n")
+
+@test("a program that traps, calls `exit` or answers a status still reports, after its own output")
+profile_endings()
+    val trapped = counted("""
+half(n: int) -> int = 10 / n
+
+main()
+  println(half(2))
+  println(half(0))
+""")
+    assert_eq(trapped.out, "5\n")
+    assert(trapped.report.starts_with("avin: trap: division by zero\n  at p.avin:1:26\navin: profile: "), trapped.report)
+    assert(trapped.status is Signalled(_))
+    assert_eq(rows_of(trapped.report), "2 half p.avin:1\n1 main p.avin:3\n")
+    val left = counted("""
+import avin.process.exit
+
+leave(n: int) -> unit = if n == 0 then exit(7) else leave(n - 1)
+
+main() = leave(3)
+""")
+    assert(left.status == Exited(7))
+    assert_eq(rows_of(left.report), "4 leave p.avin:3\n1 main p.avin:5\n")
+    val answered = counted("main() -> int = 3\n")
+    assert(answered.status == Exited(3))
+    assert_eq(answered.report, "avin: profile: 1 function called\ncalls  memory  function\n    1       0  main p.avin:1\n")
+
+@test("calls a contained trap or a cancellation drops are over, and those after it are counted on")
+profile_dropped_calls()
+    val failed = counted("""
+import avin.actors.{Stop, spawn}
+
+dig(n: int) -> int = if n == 0 then 10 / n else 1 + dig(n - 1)
+after(n: int) -> int = if n == 0 then 2 else 0 + after(n - 1)
+
+actor Digger receives int
+  receive
+    n -> println(dig(n))
+
+main()
+  val d = spawn(Digger(), Stop)
+  d.tell(3)
+  d.ended().await()
+  println(after(1))
+""", threads = true)
+    assert_eq(failed.out,"2\n")
+    assert_eq(rows_of(failed.report), "4 dig p.avin:3\n2 after p.avin:4\n1 main p.avin:10\n1 Digger.receive p.avin:7\n1 Digger p.avin:6\n")
+    val p = counted("""
+import avin.threads.{sleep, withTimeout}
+import avin.time
+
+deep(n: int) -> int = if n == 0 then forever() + 1 else 1 + deep(n - 1)
+
+forever() -> int
+  sleep(time.seconds(100))
+  1
+
+after() -> int = 2
+
+main()
+  println(withTimeout(time.millis(50), _ -> deep(5)))
+  println(after())
+""", threads = true)
+    assert_eq(p.out, "None\n2\n")
+    assert_eq(rows_of(p.report), "6 deep p.avin:4\n1 main p.avin:12\n1 forever p.avin:6\n1 after p.avin:10\n1 lambda in main p.avin:13\n")
+
+// A time as the report writes it, in microseconds.
+private micros(cell: string) -> long
+    val units = ["ns", "us", "ms", "s"]
+    for u in 0..<4
+        if !cell.ends_with(units[u]) then continue
+        val number = cell[0..<cell.bytes.len - units[u].bytes.len]
+        val dot = place_of(number, '.')
+        val whole = parse_long(number[0..<dot]).unwrap()
+        val scale: long = if u == 0 then 0 elif u == 1 then 1 elif u == 2 then 1000 else 1000000
+        var part: long = 0
+        if dot < number.bytes.len
+            val digits = number[dot + 1..]
+            part = parse_long(digits).unwrap() * scale / (if digits.bytes.len == 1 then 10 else 100)
+        return whole * scale + part
+    -1
+
+// The self and total times of the function `name`, in microseconds.
+private times_of(report: string, name: string) -> (long, long)
+    for line in report.lines()
+        var cells: Buf[string] = buf()
+        for c in line.split(" ")
+            if c != "" then cells.push(c)
+        if cells.len() >= 6 && cells[4] == name then return (micros(cells[1]), micros(cells[2]))
+    panic("no line for " + name + " in " + report)
+
+@test("times leave out waiting, take a recursive function's total once, and run on through a tail call")
+profile_times()
+    val p = profiled_at("""
+import avin.threads.sleep
+import avin.time
+
+burn(n: long) -> long
+  var x: long = 1
+  var i: long = 0
+  while i < n
+    x = (x * 31 + i) rem 1000003
+    i += 1
+  x
+
+nap() = sleep(time.millis(400))
+
+nest(n: int) -> long = if n == 0 then burn(60000000) else nest(n - 1) + 1
+
+handed() -> long = burn(60000000)
+
+main()
+  nap()
+  println(nest(20) > 0)
+  println(handed() > 0)
+""", "-O2", ["--profile"])
+    assert_eq(p.out, "true\ntrue\n")
+    val (_, napped) = times_of(p.report, "nap")
+    assert(napped < 200000, p.report)
+    val (burned, burning) = times_of(p.report, "burn")
+    assert(burned > 10000, p.report)
+    val (nested, nesting) = times_of(p.report, "nest")
+    assert(nested < nesting, p.report)
+    // Twenty-one calls deep, and still no more than the time all of `burn` took and its own.
+    assert(nesting <= burning + nested + burning / 50, p.report)
+    val (own, through) = times_of(p.report, "handed")
+    assert(own < through / 10, p.report)
+    val (_, whole) = times_of(p.report, "main")
+    assert(whole >= nesting && whole >= through, p.report)
+    assert(p.report.lines()[0].contains(" functions called, "), p.report)
+
+@test("the report shows 20 functions, and all of them with `--profile=all`")
+profile_rows()
+    var text = str_builder()
+    for i in 0..<24 do text.push(s"f$i() -> int = $i\n")
+    text.push("main() = println(0")
+    for i in 0..<24 do text.push(s" + f$i()")
+    text.push(")\n")
+    val source = text.finish()
+    val some = counted(source)
+    assert_eq(some.report.lines().len, 23)
+    assert(some.report.ends_with("\nand 5 more: --profile=all shows every function\n"), some.report)
+    val all = profiled_at(source, "-O0", ["--profile=all", "--no-times"])
+    assert_eq(all.report.lines().len, 27)
+
+@test("an endless program stopped with Ctrl-C writes its report and ends by the signal")
+profile_interrupted_program()
+    val dir = make_temp_dir("avin-profile").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_text(dir + "/p.avin", "spin(n: int) -> int = if n < 0 then n else spin((n + 1) rem 1000)\n\nstart()\n  eprintln(\"ready\")\n\nmain()\n  start()\n  println(spin(0))\n").unwrap()
+    assert_eq(run_cli(["avin", "build", dir + "/p.avin", "--profile", "-o", dir + "/p"], Some(repository_toolchain()), s -> (), s -> ()), 0)
+    var child = spawn("/bin/sh", ["-c", "exec \"$0\" 2>\"$0.err\"", dir + "/p"]).unwrap()
+    val began = monotonic().us
+    while !read_text(dir + "/p.err").unwrap_or("").contains("ready") && monotonic().us - began < 30000000 do sleep(millis(20))
+    child.kill(signal.INT).unwrap()
+    assert_eq(child.wait().unwrap(), Signalled(signal.INT))
+    val report = read_text(dir + "/p.err").unwrap()
+    assert(report.starts_with("ready\navin: profile: 3 functions called, "), report)
+    assert(report.contains(" spin p.avin:1\n"), report)
+
+@test("a program built without a profile calls nothing of it")
+no_profile_no_calls()
+    val dir = make_temp_dir("avin-profile").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_text(dir + "/p.avin", "main() = println(1)\n").unwrap()
+    assert_eq(run_cli(["avin", "emit-llvm", dir + "/p.avin", "-o", dir + "/p.ll"], Some(repository_toolchain()), s -> (), s -> ()), 0)
+    assert(!read_text(dir + "/p.ll").unwrap().contains("profile"))
+
+@test("the profile options belong to `run` and `build`, and `--no-times` needs a profile there")
+profile_usage()
+    val tc = repository_toolchain()
+    val wrong = ["run --no-times", "build --no-times", "check --profile", "test --profile", "run --profile --profile", "run --profile=some"]
+    for line in wrong
+        var args: Buf[string] = buf()
+        args.push("avin")
+        for a in line.split(" ") do args.push(a)
+        var noted = ""
+        assert_eq(run_cli(args.view(),Some(tc), s -> (), s -> noted = noted + s), 2)
+        assert(noted.starts_with("usage: avin "), noted)

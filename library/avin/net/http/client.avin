@@ -164,6 +164,24 @@ data ClientStats(opened: long, reused: long, idle: int, active: int)
 // the URL (see `Proxy`), and keeps the connections it makes through a proxy apart, by proxy and
 // credentials as well as by origin. A `407` from the proxy for an `http` URL is the answer, and for
 // an `https` one, whose `CONNECT` the proxy refuses, it fails the request with `ProxyRefused`.
+//
+// - `maxPerHost`: The most connections kept and lent for one origin, at least one. A request beyond
+//   them waits for one to come back.
+// - `idleTimeout`: How long a connection is kept with no request before it is closed; zero keeps it
+//   without a limit.
+// - `maxLifetime`: How old a connection may grow and still be used again; zero is no limit.
+// - `maxRedirects`: How many redirects one request follows; zero follows none, and the redirect is
+//   the answer.
+// - `maxHeaderBytes`: The most bytes a response's status line and headers take together, at least
+//   one.
+// - `maxResponseBytes`: The most bytes, counted once decompressed, of a body read whole. A body
+//   read through `stream` is not held to it.
+// - `keepAlive`: Whether connections are kept for later requests; `false` closes each one after its
+//   request.
+// - `cookies`: The jar that stores the cookies of responses and gives requests theirs; `None` keeps
+//   no cookies.
+// - `proxy`: The proxy each URL is asked by; `Proxy()`, the default, is none. The environment is
+//   read only where `Proxy.fromEnvironment()` is given.
 class Client(
     val maxPerHost: int = 16,
     val idleTimeout: Duration = seconds(30),
@@ -314,7 +332,7 @@ class Client(
     if request.totalTimeout.isZero then return follow(request, f, upgrading)
     withTimeout(request.totalTimeout, _ -> follow(request, f, upgrading)) match
       Some(r) -> r
-      None -> Err(Io(IoError(TimedOut, "complete the request to", request.url)))
+      None -> Err(Io(IoError(TimedOut, "complete the request to", Url.redact(request.url))))
 
   private follow[R](
       request: Request,
@@ -476,12 +494,12 @@ class Client(
 // A response as it arrives: its status and reason and its headers, read, and its body, read through
 // `body` by the function `Client.stream` gives it to.
 class StreamedResponse(
-  val status: int,
-  val reason: string,
-  val headers: Vector[(string, string)],
-  val body: ResponseBodyReader,
-  // The connection a `101` switched, for the request that asked it to.
-  private val switched: Option[ByteStream] = None
+    val status: int,
+    val reason: string,
+    val headers: Vector[(string, string)],
+    val body: ResponseBodyReader,
+    // The connection a `101` switched, for the request that asked it to.
+    private val switched: Option[ByteStream] = None,
 )
   // The value of the first header of `name`, compared without regard to case.
   header(name: string) -> Option[string] = headerIn(headers, name)
@@ -808,7 +826,7 @@ private redirectOf(request: Request, status: int, from: Url, to: Url) -> Request
       headers = withoutHeader(headers, name)
   Request(
     if toGet then "GET" else request.method,
-    s"$to",
+    to.href,
     headers,
     if toGet then Array.empty[byte]() else request.body,
     request.timeout,
@@ -1000,7 +1018,9 @@ private tunnel(
     tcp.setTimeout(if each.isZero or left < each then left else each).mapErr(e -> Io(e))?
   val target = s"${origin.host}:${origin.port}"
   val credentials = p.authorization.map(a -> s"Proxy-Authorization: $a\r\n").getOrElse("")
-  tcp.write(utf8(s"CONNECT $target HTTP/1.1\r\nHost: $target\r\n$credentials\r\n")).mapErr(e -> Io(e))?
+  tcp
+    .write(utf8(s"CONNECT $target HTTP/1.1\r\nHost: $target\r\n$credentials\r\n"))
+    .mapErr(e -> Io(e))?
   val c = Conn(tcp, tcp, origin.key, monotonic())
   var head = readHead(c, headLimit)?
   while 100 <= head.status < 200
@@ -1163,12 +1183,13 @@ private headOf(c: Conn, limit: int) -> Result[ResponseHead, HttpError]
     if line.isEmpty then break
     budget -= line.byteLength + 2
     if line.startsWith(" ") or line.startsWith("\t")
-      return Err(Malformed(s"a folded header line: `$line`"))
+      val after = headers.lastOption.map(h -> s" after `${h.0}`").getOrElse("")
+      return Err(Malformed(s"a folded header line$after"))
     val colon = line.indexOf(':')
-    if colon <= 0 then return Err(Malformed(s"not a header: `$line`"))
+    if colon <= 0 then return Err(Malformed(s"not a header: ${lineStart(line)}"))
     val name = line.slice(0, colon)
     if name.indexWhere(ch -> not isTokenChar(ch)) >= 0
-      return Err(Malformed(s"not a header name: `$name`"))
+      return Err(Malformed(s"not a header name: ${lineStart(name)}"))
     val value = line.slice(colon + 1, line.byteLength).trim
     // A carriage return alone is no part of a value (RFC 9112 section 2.2), and one passed on to another
     // reader might end the line there.
@@ -1176,6 +1197,12 @@ private headOf(c: Conn, limit: int) -> Result[ResponseHead, HttpError]
       return Err(Malformed(s"a carriage return in the value of `$name`"))
     headers.addOne((name, value))
   Ok(ResponseHead(version, status, reason, headers.toVector))
+
+// How a message shows `line`, sent where a header belongs: up to the first character no header's name
+// holds, in backquotes, and that there is more, since the rest may be a cookie or a credential.
+private lineStart(line: string) -> string
+  val end = line.indexWhere(c -> not isTokenChar(c))
+  if end < 0 then s"`$line`" else s"`${line.slice(0, end)}`…"
 
 // `HTTP/1.1 200 OK` as its status and reason.
 private parseStatus(line: string) -> Result[(int, string), HttpError]
@@ -1343,7 +1370,9 @@ private class Conn(
         val more = stream.read(8192).mapErr(e -> Io(bounded(e, self.limit)))?
         received += long(more.length)
         if more.length == 0
-          return if out.length == 0 then Ok(None) else Err(Malformed("the connection closed in a line"))
+          return if out.length == 0 then Ok(None) else Err(
+            Malformed("the connection closed in a line")
+          )
         ahead = more
         at = 0
       var i = at

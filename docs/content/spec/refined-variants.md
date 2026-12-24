@@ -500,8 +500,8 @@ well typed because the clause learns `A = B`.
 | A constructor parameter of a variant's own | `` a variant's own type parameters stand for types, not type constructors: `G` of `V` takes type arguments; declare a constructor parameter on the type, as in `data D[G[_]]` `` |
 | A result no `match` takes apart | `` `F[A]` in the result of `V` is no type a `match` can take apart: the result's arguments are built of data types, classes, tuples and function types `` |
 | A larger instance | the [nested data type](/spec/generics/#polymorphic-recursion) error, naming the field and the variant's result: `` …: the field `x` of `Lift` has type `Expr[Vector[A]]`, and `Lift` makes `Expr[A]` `` |
-| Making a value | `` `IntLit(1)` is an `Expr[int]`, and an `Expr[bool]` is expected here `` |
-| Making a field's value | `` `BoolLit(true)` is an `Expr[bool]`, and the field `b` of `Add` is an `Expr[int]` `` |
+| Making a value | `` an `Expr[bool]` is expected here, and `IntLit(1)` is an `Expr[int]` `` |
+| Making a field's value | `` the field `b` of `Add` needs an `Expr[int]` here; `BoolLit(true)` is an `Expr[bool]` `` |
 | An impossible arm | `` this arm is never reached: `Eq` makes an `Expr[bool]`, and the value matched is an `Expr[int]` `` |
 | A contradiction in a row | `` this arm is never reached: `IntLit` needs `T` to be `int`, and `BoolLit` in the same pattern needs it to be `bool` `` |
 | A cyclic equality | `` this arm is never reached: `Wrap` needs `T` to be `Vector[T]`, which no type is `` |
@@ -511,13 +511,13 @@ well typed because the clause learns `A = B`.
 | An empty instance | `` `Same[int, string]` has no values: no variant of `Same` makes one `` |
 | An unknown type matched | `` the type of the value matched must be known to match `IntLit`, which fixes the type's argument; write the type where the value is declared `` |
 | A hidden type leaving its arm | `` this arm's result is an `R`, a type `Ask` hides in the value matched, which is not known outside the arm `` |
-| Arms needing an expected type | `` the arms of this `match` agree on no type: `IntLit`'s yields an `int`, which is `T` only inside that arm; declare the result type `` |
-| Clauses needing a declared result | `` the clauses of `f` agree on no type: `IntLit`'s yields an `int`, which is `T` only inside that clause; declare the result type `` |
+| Arms needing an expected type | `` the arms of this `match` agree on no type: `IntLit`'s yields an `int`, which is `T` only inside that arm; declare the result type, `-> T` ``. The declaration is named where the `match` is what the function yields and every arm yields it; otherwise the message ends at `declare the result type` |
+| Clauses needing a declared result | `` the clauses of `f` agree on no type: `IntLit`'s yields an `int`, which is `T` only inside that clause; declare the result type, `-> T` ``, the declaration named where every clause yields it |
 | An arm not the expected type | `` this arm yields `int`, not the `T` expected of the `match` `` |
 | A fresh type leaving its arm | `` this arm's result is an `Expr[A]`, and `A` is a type `Pair` takes from the value it matches, which is not known outside its arm `` |
 | A fresh type settling a type outside | `` a type declared outside this arm cannot be settled to an `Expr[A]`: `A` is a type `Pair` takes from the value it matches, which is not known outside its arm `` |
 | A field the instance does not determine | `` the field `items` of `Hold` has a type a `Holder[T]` does not determine; take the value apart with `match` `` |
-| A missing case | the usual message, naming a possible variant: `` this `match` does not cover every Expr[int] value: missing `If(_, _, _)` `` |
+| A missing case | the usual message, naming a possible variant: `` this `match` does not cover every `Expr[int]` value: missing `If(_, _, _)`; add an arm for it, or `_` for the rest `` |
 | Growing packs | the [polymorphic recursion](/spec/generics/#polymorphic-recursion) error, naming the variant whose hidden type grows |
 | A hidden field in a test | `` `Hold` hides `A`, and its field `value` names it: an `is` test or a binding takes apart no field of a hidden type; take the value apart with `match`, whose arm is compiled for each type the value hides `` |
 | A trait a hidden parameter lacks | `` `Tagged` has no `Display` because its field `Hide.value` names `T`, which the variant hides and a value may hold at any type; bound it, as in `[T: Display]` ``; with `derives`, `` `Loud` cannot derive `Display`: its variant `Yell` hides `A` in its field `value`, which a value may hold at any type; bound the parameter, as in `[A: Display]` `` |

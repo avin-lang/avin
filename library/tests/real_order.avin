@@ -1,0 +1,231 @@
+// The order of reals: `compare` is a total order with NaN after every other number and equal to
+// itself, whatever its sign and payload, and `-0.0` equal to `0.0`; the operators and the methods they
+// are written with stay IEEE 754's; and each part of the library that orders values does so with a NaN
+// among them.
+import avin.collections.mutable
+import avin.collections.mutable.PriorityQueue
+import avin.math
+
+private val nan = real.NaN
+
+private val inf = real.PositiveInfinity
+
+// One of each kind, ascending; the two zeros are equal, and so are the three NaNs.
+private val ranks: Vector[(int, real)] = [
+  (0, -inf),
+  (1, real.MinValue),
+  (2, -1.5),
+  (3, -real.MinPositiveValue),
+  (4, -0.0),
+  (4, 0.0),
+  (5, real.MinPositiveValue),
+  (6, 1.0),
+  (7, real.MaxValue),
+  (8, inf),
+  (9, nan),
+  (9, -nan),
+  (9, real.fromBits(0x7FF8000000000123)),
+]
+
+private below[T: Ord](a: T, b: T) -> bool = a < b
+
+private atMost[T: Ord](a: T, b: T) -> bool = a <= b
+
+private above[T: Ord](a: T, b: T) -> bool = a > b
+
+private atLeast[T: Ord](a: T, b: T) -> bool = a >= b
+
+private same[T: Eq](a: T, b: T) -> bool = a == b
+
+private compared[T: Ord](a: T, b: T) -> int = a.compare(b)
+
+// Reals as text, since a NaN is not equal to itself.
+private text(xs: Iterable[real]) -> string = xs.mkString(" ")
+
+@test("compare orders every pair of reals by its rank, and is -1, 0 or 1")
+everyPair()
+  for (i, x) in ranks
+    for (j, y) in ranks
+      assertEq(x.compare(y), i.compare(j), s"$x against $y")
+      assertEq(compared(x, y), i.compare(j), s"$x against $y, generic")
+
+@test("the operators and their methods are false where either real is NaN, in generic code too")
+operatorsStay()
+  for (i, x) in ranks
+    for (j, y) in ranks
+      val ordered = i != 9 and j != 9
+      val at = s"$x against $y"
+      assertEq(x < y, ordered and i < j, at)
+      assertEq(x <= y, ordered and i <= j, at)
+      assertEq(x > y, ordered and i > j, at)
+      assertEq(x >= y, ordered and i >= j, at)
+      assertEq(x == y, ordered and i == j, at)
+      assertEq(x.less(y), x < y, at)
+      assertEq(x.lessOrEqual(y), x <= y, at)
+      assertEq(x.greater(y), x > y, at)
+      assertEq(x.greaterOrEqual(y), x >= y, at)
+      assertEq(x.equals(y), x == y, at)
+      assertEq(below(x, y), x < y, at)
+      assertEq(atMost(x, y), x <= y, at)
+      assertEq(above(x, y), x > y, at)
+      assertEq(atLeast(x, y), x >= y, at)
+      assertEq(same(x, y), x == y, at)
+
+@test("equal reals hash alike, the zeros among them")
+zerosHash()
+  assertEq((-0.0).hash, 0.0.hash)
+  assertEq({0.0, -0.0}.size, 1)
+  assertEq(TreeSet(0.0, -0.0).size, 1)
+  assertEq({0.0: "a"}.get(-0.0), Some("a"))
+  assertEq(TreeMap((0.0, "a")).get(-0.0), Some("a"))
+
+@test("a sort puts NaN last, and a descending one first")
+sorts()
+  val xs = [3.0, 2.0, nan, 1.0, -inf, nan, inf]
+  assertEq(text(xs.sorted), text([-inf, 1.0, 2.0, 3.0, inf, nan, nan]))
+  assertEq(text(xs.sortedDescending), text([nan, nan, inf, 3.0, 2.0, 1.0, -inf]))
+  assertEq(text(xs.sortBy(x -> x)), text(xs.sorted))
+  assertEq(text(xs.sortBy(x -> Reverse(x))), text(xs.sortedDescending))
+  assertEq(text(xs.sortWith(compareBy(x -> x))), text(xs.sorted))
+  assertEq(text(List.from(xs).sorted), text(xs.sorted))
+  assertEq(text(List.from(xs).sortedDescending), text(xs.sortedDescending))
+  val a = Array.from(xs)
+  a.sortInPlace()
+  assertEq(text(a), text(xs.sorted))
+  a.sortInPlaceDescending()
+  assertEq(text(a), text(xs.sortedDescending))
+
+@test("sorts of every length are in order with NaNs strewn through them, and stable")
+longSorts()
+  for n in [2, 15, 16, 17, 33, 100, 1000]
+    val xs = (0..<n).map(i -> if i rem 5 == 2 then nan else real(i * 7919 rem 101)).toVector
+    val sorted = xs.zipWithIndex.sortBy(p -> p.0)
+    assertEq(sorted.length, n)
+    for i in 1..<n
+      val (x, at) = sorted(i - 1)
+      val (y, next) = sorted(i)
+      val order = x.compare(y)
+      assert(order < 0 or (order == 0 and at < next), s"length $n at $i: $x, $y")
+    assertEq(sorted.count(p -> p.0.isNaN), xs.count(x -> x.isNaN))
+    assert(sorted.takeRight(xs.count(x -> x.isNaN)).forall(p -> p.0.isNaN))
+
+@test("search finds a NaN after the other reals, and does not take one for another number")
+searches()
+  assertEq([1.0, 2.0].search(nan), InsertionPoint(2))
+  assertEq([1.0, 2.0, nan, nan].search(nan), Found(2))
+  assertEq([1.0, 2.0, nan, nan].search(2.0), Found(1))
+  assertEq([1.0, 2.0, nan, nan].search(inf), InsertionPoint(2))
+  assertEq([nan].search(0.0), InsertionPoint(0))
+  assertEq([-0.0, 1.0].search(0.0), Found(0))
+  assertEq([(1.0, "a"), (nan, "b")].searchBy(p -> p.0, nan), Found(1))
+
+@test("a sorted set and map hold one NaN, after every other key")
+sortedCollections()
+  val set = TreeSet(nan, 2.0, -nan, 1.0)
+  assertEq(text(set), text([1.0, 2.0, nan]))
+  assert(set contains nan)
+  assert(set contains 1.0)
+  assert(not (set contains 3.0))
+  assertEq(text(set.excl(nan)), text([1.0, 2.0]))
+  val map = TreeMap((nan, "a"), (1.0, "b"), (nan, "c"))
+  assertEq(map.size, 2)
+  assertEq(map.get(nan), Some("c"))
+  assertEq(map.get(1.0), Some("b"))
+  assertEq(map.updated(nan, "d").get(nan), Some("d"))
+  assertEq(map.removed(nan).size, 1)
+  val changing = mutable.TreeMap[real, int]()
+  changing(nan) = 1
+  changing(5.0) = 2
+  changing(nan) = 3
+  assertEq(changing.size, 2)
+  assertEq(changing(nan), 3)
+  assertEq(changing(5.0), 2)
+  val changingSet = mutable.TreeSet(nan, 1.0, nan)
+  assertEq(changingSet.size, 2)
+
+@test("a hash set and map find keys by ==, so never a NaN")
+hashedCollections()
+  assert(not ({nan} contains nan))
+  assertEq({(nan): 1}.get(nan), None)
+  assertEq({nan, nan}.size, 2)
+  assertEq({nan, 1.0, 1.0}.size, 2)
+  assert({nan, 1.0} contains 1.0)
+
+@test("max and min of reals are NaN when any is, wherever it stands")
+extremesWithNaN()
+  for xs in [[nan, 1.0, 2.0], [1.0, nan, 2.0], [1.0, 2.0, nan], [nan]]
+    assert(xs.max.isNaN and xs.min.isNaN, text(xs))
+    assert(xs.maxOption.exists(x -> x.isNaN) and xs.minOption.exists(x -> x.isNaN), text(xs))
+    assert(xs.iterator().max.isNaN, text(xs))
+    assert(max(xs.head, xs.tail*).isNaN and min(xs.head, xs.tail*).isNaN, text(xs))
+    assert(xs.map(x -> Max(x)).combineAllOption.exists(m -> m.value.isNaN), text(xs))
+    assert(xs.map(x -> Min(x)).combineAllOption.exists(m -> m.value.isNaN), text(xs))
+  assertEq([3.0, -inf, 7.0, inf].max, inf)
+  assertEq([3.0, -inf, 7.0, inf].min, -inf)
+  assertEq(max(3.0, 9.0, 4.0), 9.0)
+  assertEq(min(3.0, 9.0, 4.0), 3.0)
+  assert(math.signBit([0.0, -0.0].min))
+  assert(not math.signBit([-0.0, 0.0].max))
+
+@test("max and min of equal values that differ are still the first")
+firstOfEqual()
+  assertEq([(1.0, "a")].max, (1.0, "a"))
+  val ties = [("x", 1), ("y", 2), ("y", 3), ("x", 4)]
+  assertEq(ties.maxBy(p -> p.0), ("y", 2))
+  assertEq(ties.minBy(p -> p.0), ("x", 1))
+  assertEq(ties.maxBy(p -> p.0.charCount), ("x", 1))
+  assertEq(ties.minBy(p -> p.0.charCount), ("x", 1))
+
+@test("maxBy and minBy go by compare: a NaN key is the greatest, and least only when all are")
+extremesByKey()
+  for xs in [
+    [(nan, 1), (1.0, 2), (2.0, 3)],
+    [(1.0, 2), (nan, 1), (2.0, 3)],
+    [(2.0, 3), (1.0, 2), (nan, 1)],
+  ]
+    assertEq(xs.maxBy(p -> p.0).1, 1)
+    assertEq(xs.minBy(p -> p.0).1, 2)
+  val all = [(nan, 1), (nan, 2)]
+  assertEq(all.maxBy(p -> p.0).1, 1)
+  assertEq(all.minBy(p -> p.0).1, 1)
+
+@test("what holds reals orders by their compare: tuples, Reverse, Option, Vector and List")
+holders()
+  assert((nan, 1) < (nan, 2))
+  assert((1.0, 9) < (nan, 0))
+  assert(not ((nan, 1) < (nan, 1)))
+  assert((nan, 1) <= (nan, 1))
+  assert((nan, 1) != (nan, 1))
+  assertEq(Reverse(nan).compare(Reverse(1.0)), -1)
+  assertEq(Reverse(nan).compare(Reverse(nan)), 0)
+  assertEq(Some(nan).compare(Some(1.0)), 1)
+  assertEq(Some(nan).compare(Some(nan)), 0)
+  assertEq([1.0, nan].compare([1.0, 2.0]), 1)
+  assertEq([1.0, nan].compare([1.0, nan]), 0)
+  assertEq(List(nan).compare(List(nan, 1.0)), -1)
+  assert(((nan, 1) max (2.0, 1)).0.isNaN)
+  assertEq((nan, 1) min (2.0, 1), (2.0, 1))
+
+private data Reading(value: real, id: int) derives Ord
+
+@test("a derived order goes by the fields' compare")
+derived()
+  assertEq(Reading(nan, 1).compare(Reading(5.0, 2)), 1)
+  assertEq(Reading(nan, 1).compare(Reading(nan, 2)), -1)
+  assertEq(Reading(nan, 1).compare(Reading(nan, 1)), 0)
+  assertEq([Reading(nan, 1), Reading(2.0, 2), Reading(1.0, 3)].sorted.map(r -> r.id), [3, 2, 1])
+
+@test("a priority queue takes a NaN first, then the greatest number")
+queue()
+  val q = PriorityQueue(1.0, nan, 3.0, 2.0)
+  assert(q.dequeue().isNaN)
+  assertEq(q.dequeue(), 3.0)
+  assertEq(q.dequeue(), 2.0)
+  assertEq(q.dequeue(), 1.0)
+
+@test("clamp leaves a NaN as it is, and takes a NaN upper bound for none")
+clamps()
+  assert(nan.clamp(0.0, 1.0).isNaN)
+  assert(clamp(nan, 0.0, 1.0).isNaN)
+  assertEq(5.0.clamp(0.0, nan), 5.0)
+  assertEq(clamp(-5.0, 0.0, nan), 0.0)

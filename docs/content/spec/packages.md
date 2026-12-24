@@ -281,6 +281,27 @@ bindings](/spec/c-bindings/#how-a-program-links-its-c-libraries)).
 `geometry/` and `geometry/solid/` gives its users the modules `geometry` and `geometry.solid`, imported
 exactly as the package's own documentation shows them. Nothing in an import names a package.
 
+**A package imports only from the packages its own manifest names.** A dependency's own dependencies
+are in the build too, but an import of one of their modules is refused, since it would stop compiling
+the day the dependency no longer needed them. The error names the package and the entry to add, with
+the version in use:
+
+```text
+error: `table` is a module of the package `table`, which `app` does not depend on: it is in the
+       build only because `shapes` depends on it; run `avin add github.com/owner/table@0.4.0`, or
+       add `table { git = "github.com/owner/table", version = "0.4.0" }` to the `dependencies` of
+       its avin.hocon
+```
+
+- An `export` of such a module's declaration is refused as an import is.
+- **What a dependency exports is the dependency's.** Where `shapes` writes `export table.Table`, its
+  users import `shapes.Table` and need no entry for `table`. A value whose type is `table`'s is used
+  without one too, since only an import names a package's module.
+- Each package is held to its own manifest: a workspace's members each to theirs, a path
+  dependency's files to that dependency's, and a program of one file to its header.
+- A fetched package's files are not held to this in its users' builds, for a user cannot change them;
+  they are in the package's own.
+
 **Its root directory's files and its `tests` directory stay its own.** Its root module and its `main`
 are what it runs as a program, and its tests are what `avin test` runs in it; neither is compiled into
 a package that uses it, so a program can be depended on for its modules. `avin test` runs the tests
@@ -323,7 +344,10 @@ dependency cannot silently upgrade an unrelated one, and upgrading is an edit to
 
 A fetched package is cloned at its tag into the machine's cache,
 `<cache>/avin/pkg/<coordinate>/@v<version>/`, shared by every project on the machine, with its history
-removed. A build fetches what the cache has not got; the language server never fetches.
+removed. A build fetches what the cache has not got; the language server never fetches. `<cache>` is
+the user's cache directory: `~/Library/Caches` on macOS, `$XDG_CACHE_HOME` or `~/.cache` elsewhere.
+`AVIN_CACHE` does not move the fetched packages: it names the directory of builds alone, so a build
+given a cache of its own fetches nothing again.
 
 `avin.sum` sits beside the manifest and **should be committed**. It has a line for every fetched
 package and version the project has read:
@@ -346,6 +370,16 @@ cannot describe: a tag moved, a repository rewritten, a mirror serving something
 time a package is seen it is trusted and recorded; reviewing the line that appears is a person's
 part. A path or workspace dependency gets no line, since a directory beside you is expected to change.
 
+**A fetched package whose files were changed since is refused too**, in the cache and in `vendor/`,
+by every command that reads the package, naming the package, its directory and what to do: remove
+the cache's copy and build again, or run `avin vendor`. To build with changes of your own, depend on a
+copy of the package by `path`. Every build compares the sizes and times of the package's files with
+those they had when they last hashed as recorded, and hashes them again only where these differ, so
+a file merely written again or copied is no change. That record is `.@v<version>.files` beside a cache
+entry, and for a vendored package a file under the project's `.avin/vendor/`, never in `vendor/`
+itself. A `.DS_Store`, which a file browser leaves behind, changes nothing, and neither does a
+symbolic link, which is no part of the hash.
+
 **A build only adds lines.** `avin tidy` rewrites the file to exactly the packages the project's
 resolution reads, keeping each line that stays where it was and saying what it removed, and
 `avin tidy --check` writes nothing and fails while the file is not that. A version read on the way to a
@@ -364,14 +398,55 @@ workspace = ["app", "libs/*"]
 Each member is an ordinary package with its own manifest. The workspace adds three things:
 
 - **one version selection** over every member's dependencies, so no two members are built against two
-  versions of one package;
+  versions of one package; on each machine it is over the members that build for it, so a member for
+  Linux alone does not keep the others from building on macOS;
 - **one `avin.sum`**, at the workspace's root;
 - **members depending on each other by name**, `geometry { workspace = true }`, with no fetch and no
   line in `avin.sum`.
 
 A root with a `package` block is a member too, the first. A root without one compiles nothing of its
-own and so takes no dependencies; a command given it is refused, listing its members. An entry with
-no `*` must name a directory holding a manifest.
+own and so takes no dependencies. An entry with no `*` must name a directory holding a manifest.
+
+### Commands over a workspace
+
+At the root of a workspace that is no package itself, **`avin check`, `avin test`, `avin doc --check`
+and `avin fmt` (with and without `--check`) go over every member**, whether the root is the current
+directory or named:
+
+```text
+$ avin check
+== app ==
+checked app
+== libs/geometry ==
+checked libs/geometry
+workspace: 2 passed
+```
+
+- **The members run in the workspace's order**: its list's, and by name where `*` stands for several.
+  Each is named before its output, and is run as the command given that member runs it.
+- **A member that fails does not stop the rest.** The last line counts how the members came out and
+  names those that failed, `workspace: 2 passed, 1 failed (libs/geometry)`, and the command then
+  exits with 1.
+- **Options and the filter of `avin test` are every member's.** A filter need find a test in one
+  member only: a member with none says `running 0 of 4 tests` and is counted apart, and the command
+  fails when no member has one. `--features` gives each member the names it declares, and a name no
+  member declares is refused.
+- **A member that does not build for the machine is skipped**, saying which it builds for: the machine
+  the command runs on, or the one `avin check --target` names. `avin fmt` skips none.
+- **`avin fmt` formats each file once**, with the innermost member it is in, and after the members the
+  files under the root that are in none of them, as `files in no member`. The names and the last line
+  go to standard error, so `avin fmt --check` still writes nothing but files to standard output.
+- **A workspace with no members is an error**, and so is one whose list or whose members' manifests
+  cannot be read, reported once.
+
+**`--workspace` asks for every member** where the command would otherwise be for one program: at a
+root that is a package itself, whose own command keeps its meaning, and anywhere inside a workspace.
+A path beside it is a directory in the workspace meant. Outside a workspace it is refused, and only
+these four commands take it.
+
+Every other command that compiles a program (`avin build`, `run`, `parse`, `emit-llvm`, `avin doc`
+without `--check`, and `avin check --snippet`) is refused at a root with no `package` block, listing
+its members.
 
 ## Features
 
@@ -970,14 +1045,15 @@ source checkout. Its version is the compiler's. It is never a dependency: no man
 
 ```text
 error: the standard library has no module `avin.regx`; the modules under
-       `avin` are `avin.actors`, `avin.c`, `avin.cache`, `avin.cbor`,
-       `avin.cli`, `avin.collections`, `avin.compress`, `avin.crypto`,
-       `avin.diff`, `avin.encoding`, `avin.fs`, `avin.html`, `avin.io`,
-       `avin.log`, `avin.math`, `avin.metrics`, `avin.msgpack`, `avin.net`,
-       `avin.package`, `avin.process`, `avin.random`, `avin.reactive`,
-       `avin.regex`, `avin.resilience`, `avin.resources`, `avin.signal`,
-       `avin.sqlite`, `avin.target`, `avin.testing`, `avin.threads`,
-       `avin.time`, `avin.toml`, `avin.unicode`, `avin.uuid`
+       `avin` are `avin.actors`, `avin.binary`, `avin.c`, `avin.cache`,
+       `avin.cbor`, `avin.cli`, `avin.collections`, `avin.compress`,
+       `avin.crypto`, `avin.diff`, `avin.encoding`, `avin.fs`, `avin.html`,
+       `avin.io`, `avin.log`, `avin.math`, `avin.metrics`, `avin.msgpack`,
+       `avin.net`, `avin.package`, `avin.process`, `avin.random`,
+       `avin.reactive`, `avin.regex`, `avin.resilience`, `avin.resources`,
+       `avin.signal`, `avin.sqlite`, `avin.target`, `avin.testing`,
+       `avin.threads`, `avin.time`, `avin.toml`, `avin.unicode`,
+       `avin.uuid`
  --> app/main.avin:1:8
 ```
 

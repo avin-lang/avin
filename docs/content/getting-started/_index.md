@@ -26,7 +26,9 @@ itself, through any symbolic link to it. It never writes there: the runtime arch
 shims it builds are kept in `~/Library/Caches/avin/<version>` (`$XDG_CACHE_HOME/avin` or
 `~/.cache/avin` elsewhere; `AVIN_CACHE` names another directory), and so are a program's executables
 and what its builds keep for the next, in a directory of the program's own under `build/` there.
-Nothing is written beside the program.
+Nothing is written beside the program. The packages a program depends on are fetched into `avin/pkg` in
+the user's cache directory whatever `AVIN_CACHE` says: it names the directory of builds only
+([fetched packages](/spec/packages/#fetched-packages-and-avinsum)).
 
 What an installed `avin` runs:
 
@@ -83,6 +85,10 @@ edit makes again only what the edit can change ([incremental builds](/compiler/#
 `AVIN_INCREMENTAL=off` turns it off). `avin clean` removes the program's cache and `avin clean --all`
 every program's; either is always safe.
 
+What the compiler warns of in the program's own files goes to standard error before the program
+starts, and every `avin run`, `avin test` and `avin build` says it again until the source is mended,
+a run that finds the program already built included.
+
 The cache looks after its own size: builds keep it within 5G, removing what was used longest ago
 first, and clear away what interrupted builds, older versions of Avin and programs that are no longer
 there left. It may hold up to twice that while all of it was used within the hour, and less when the
@@ -96,6 +102,8 @@ A program is a source file or a directory: `avin run my-program` builds every `.
 file under `my-program/`. `build`, `run` and `test` all take `-O0` or `-O2`, and build at `-O2` by
 default. `build` and `emit-llvm` also take `-g`, which builds the program with debug information
 for a debugger such as lldb: [Debugging](/getting-started/debugging/) shows a session.
+`run` and `build` take `--profile`, which counts and times the calls of the program's functions:
+[Profiling](/getting-started/profiling/) finds a slow one.
 
 `run` is the default command and the current directory the default program, so inside a package
 (or a directory of `.avin` files) these are all the same:
@@ -112,6 +120,8 @@ that is not a command name is the program to run. Options with no program before
 `emit-llvm`, `run` and `test` likewise take the current directory when no program is named (`avin
 build`, `avin check`, `avin test`); `tangle` and `weave` always name their file. A directory with no
 `avin.hocon` above it and no `.avin` or `.lavin` files is not a program, and `avin` there says so.
+Leaving the program out always means what naming `.` does. At the root of a workspace, `check`,
+`test`, `fmt` and `doc --check` go over [every member](/spec/packages/#commands-over-a-workspace).
 
 A command name is always the command. A file or directory named like one is reached by a path that
 is not the bare word: `avin ./test`, or `avin run test`. A first argument that is neither a command
@@ -381,6 +391,28 @@ afresh (a random number, the time) may differ from the one shown when it was ent
 does not check, traps, or ends the program is left out, and the session goes on without it; a
 diagnostic or a trap names its place in the input as it was typed.
 
+The compiler's warnings about an input are written as `avin check` writes them, before what the input
+shows, or beside its errors where it has some too:
+
+```text
+avin> val item = "tea"
+item: string = "tea"
+avin> {item: 4}.size
+warning: the key `item` is the string "item", not the value of `item`
+ --> <input>:1:2
+  |
+1 | {item: 4}.size
+  |  ^^^^
+  |
+  = note: write `"item"` for the string, or `(item)` for the value
+
+res0: int = 1
+```
+
+An input is warned of once, when it is entered, and the inputs after it do not bring its warnings
+back. A value nothing uses is no fault at the prompt, and the warnings of the program's own modules
+are left to `avin check`.
+
 An input that opens a block (an `if`, a `for`, a function's body, a value's body indented under
 `val q =`, a type's declaration with its members) goes on over the lines after it until an empty
 line, whatever the block's first line declares; so does one with a bracket left open or ending with
@@ -395,7 +427,7 @@ file or a pipe, the session prints no prompts.
 
 | Command | |
 | --- | --- |
-| `:type <expression>` | the expression's type, without running it |
+| `:type <expression>` | the expression's type, without running it or warning of anything in it |
 | `:imports` | the session's imports |
 | `:load <file>` | each import and top-level declaration of the file, entered in turn; a `main` in it becomes a function the session can call |
 | `:reset` | forget every input |
@@ -424,7 +456,8 @@ twice(n: int) -> int
 res1: int = 80
 ```
 
-What an input that works shows goes to standard output. What one that fails says (its diagnostics, a
+What an input that works shows goes to standard output, and its warnings, which are no failure, to
+standard error. What one that fails says (its diagnostics, a
 trap, a refusal) goes to standard error, the session leaves that input out as it does at a terminal,
 and carries on with the lines after it. At the end of the input, or at `:quit`, the session ends with
 status 0 when every input worked and 1 when any failed, so a script can tell a clean run from one
@@ -436,7 +469,7 @@ that was not.
 show, for a page that shows a session: before each input the prompt (`avin> `, and `    | ` before
 each further line of an input over several lines), then the input exactly as read, then its answer.
 An empty line and a comment line are shown after the prompt like any other, and a comment line is no
-input. Everything goes to standard output, an error in place under its input, and the status is still
+input. Everything goes to standard output, an error or a warning in place under its input, and the status is still
 1 when any input failed. At a terminal `--echo` does nothing more.
 
 ```sh
@@ -479,7 +512,9 @@ follows its end, and the break is inside it, after a lambda's `->`, before an `e
 or in a list of its own. A string is never broken
 inside, and a line that cannot be made to fit, a long name or string, is left as it is. A list
 written one item per line, its opening bracket ending a line and its closing one starting one,
-stays that way though it would fit, and a list written on one line that fits stays on it. A comma
+stays that way though it would fit, and a list written on one line that fits stays on it. A parameter
+list with comments above its parameters or after them is written one parameter per line, laid out as it
+would be without them. A comma
 after the last item is left out where the closing bracket follows it on the same line, except in a
 tuple of one item, `(x,)`, which the comma makes.
 
@@ -511,13 +546,16 @@ public declaration with its header and its [doc comment](/spec/declarations/#doc
 index of the modules with a box that searches every name. A type named in a signature links to its
 declaration, in another module, a dependency or the standard library, whose pages the program reads
 are written beside its own. The pages are plain HTML with one stylesheet, light or dark as the
-reader's system is, and fetch nothing from anywhere.
+reader's system is, and fetch nothing from anywhere. The standard library's pages are on this site:
+[Standard library](/library/).
 
 ```sh
 ./compiler/avin doc hello
 ./compiler/avin doc hello -o site
 ./compiler/avin doc hello --check
+./compiler/avin doc hello --check --complete
 ./compiler/avin doc --std -o std
+./compiler/avin doc --std --markdown -o docs/content/library
 ```
 
 - **The program is checked first**, as `avin check` checks it, with every feature on; one that does
@@ -527,12 +565,28 @@ reader's system is, and fetch nothing from anywhere.
 - **The pages go to `-o`**, or to `.avin/doc` beside the program, which a package's `.gitignore`
   already names. A directory is written only when it is new, empty, or one `avin doc` wrote before,
   whose old pages it replaces.
-- **`--check` writes nothing**, and fails on a doc comment's link that leads nowhere and on an Avin
-  block in one that does not parse, for a build or a commit hook. Without it the same problems are
-  warnings.
+- **A block of code in a doc comment is Avin**, and is coloured as Avin in the pages and in the
+  language server's hover: an indented block, and a fenced one with no language or `avin`. Fence
+  anything else, such as what a program prints or a file's contents, with ```` ```text ````.
+- **`--check` writes nothing**, and fails on a doc comment's link that leads nowhere and on a fenced
+  block of Avin in one that does not parse, for a build or a commit hook. Without it the same problems
+  are warnings. An indented block is not parsed, so it can show a part of a program, such as the arms
+  of a `match`.
+- **`--complete`**, beside `--check`, also fails on a public declaration that has no description and
+  on a module that has no introduction, each told with the file, line and column it is declared at. An
+  `impl` and an `export` need none, and a field written in the parentheses after a type's name is
+  described by the comment above it or by the type's.
+- **A member without a comment of its own shows that of the member it implements or overrides**, a
+  trait's or a class's, followed by the name of that member, which links to it. `--complete` counts
+  it as described, and the language server's hover shows it too.
+- **`--markdown`** writes the same pages as Markdown, for a site made with
+  [juicer](https://github.com/sysl-lang/juicer) and its `juicerapi` theme: a page per module,
+  `avin-random.md` for `avin.random`, and `_index.md` listing them. Written into a directory of the
+  site's `content/`, they are pages of the site like any other, with its header, colours and search.
 - **`--std-url <url>`** links the standard library's names to its pages published at that URL
-  instead of writing them beside the program's. **`avin doc --std`** documents the whole standard
-  library.
+  instead of writing them beside the program's: `https://avinlang.dev/library` for the pages on this
+  site, or wherever the HTML pages of **`avin doc --std`**, which documents the whole standard
+  library, are published.
 
 ## The compiler's tests
 

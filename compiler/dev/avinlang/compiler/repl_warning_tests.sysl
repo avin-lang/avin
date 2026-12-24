@@ -1,0 +1,160 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.path.parent
+
+// The warnings of what is entered in `avin repl`: each shown once, at its place in the input, beside
+// the input's errors, and none for the lines the session writes around an input.
+
+// What a session started in `dir` and fed `script` as piped input wrote to standard output and to
+// standard error, and how many of its inputs failed.
+private struct Piped
+    out: string
+    err: string
+    failed: int
+
+private piped_in(dir: string, script: string, echo: bool) -> Piped
+    val tc = repository_toolchain()
+    var s = repl_session(tc, dir).unwrap()
+    var said = ""
+    var noted = ""
+    val say: &Fn(string) -> unit = text -> said = said + text
+    val note: &Fn(string) -> unit = text -> noted = noted + text + "\n"
+    val held: Buf[string] = buf()
+    var going = true
+    for line in script.lines()
+        if going then going = repl_feed(&s, line, held, echo, say, note)
+    repl_feed_end(&s, held, echo, say, note)
+    _ = remove_dir_all(s.scratch)
+    _ = remove_dir_all(build_cache(tc.builds, s.file))
+    _ = remove_dir_all(parent(parent(s.file).unwrap()).unwrap())
+    Piped(said, noted, s.failed)
+
+private piped(script: string, echo: bool) -> Piped
+    val dir = make_temp_dir("avin-repl-warning").unwrap()
+    defer _ = remove_dir_all(dir)
+    piped_in(dir, script, echo)
+
+// How many times `part` is in `text`.
+private times(text: string, part: string) -> int = int(text.split(part).len) - 1
+
+// The warning of the bare key `item` on line `line`, which is `shown`, at column `col`.
+private item_warning(line: int, col: int, shown: string) -> string
+    val under = " ".repeat(usize(col - 1))
+    s"warning: the key `item` is the string \"item\", not the value of `item`\n --> <input>:$line:$col\n  |\n$line | $shown\n  | $under^^^^\n  |\n  = note: write `\"item\"` for the string, or `(item)` for the value\n"
+
+@test("an input's warning is written as `avin check` writes it, at its place in what was typed, before the input's value")
+repl_warning_shown()
+    val said = piped("val item = \"tea\"\n{item: 4}\n", true)
+    assert(said.out.starts_with("avin> val item = \"tea\"\nitem: string = \"tea\"\navin> {item: 4}\n" + item_warning(1, 2, "{item: 4}") + "\nres0: "), said.out)
+    assert_eq(said.err, "")
+    assert_eq(said.failed, 0)
+    val bound = piped("val x = 3\nval s = if x > 2 then \"big\"\n", true)
+    assert(unwrapped(bound.out).contains("avin> val s = if x > 2 then \"big\"\nwarning: this `if` has no `else`, so `s` is `unit`; add an `else` or drop the binding\n --> <input>:1:9\n"), bound.out)
+    assert(bound.out.ends_with("\n\ns: unit = ()\n"), bound.out)
+    val old = piped("grow(a: Buffer[int])\n  ensure a.length == old(a).length\n  a.append(1)\n\n", true)
+    assert(unwrapped(old.out).contains("warning: `old(a)` keeps the same Buffer, not its contents"), old.out)
+    assert(old.out.contains("\n --> <input>:2:"), old.out)
+
+@test("a warning is written when its input is entered and never again, whatever is entered after it")
+repl_warning_once()
+    // The function and the `val` become modules of their own once the class is declared.
+    val said = piped("val item = \"tea\"\nprice(n: int) = {item: n}\nval menu = {item: 4}\nprice(2)\nclass Shop\n  open() = price(3)\n\nShop().open()\nimport avin.math\n1 + 1\n", true)
+    assert_eq(said.failed, 0, said.out)
+    assert_eq(times(said.out, "warning: "), 2, said.out)
+    assert(said.out.contains("avin> price(n: int) = {item: n}\n" + item_warning(1, 18, "price(n: int) = {item: n}")), said.out)
+    assert(said.out.contains("avin> val menu = {item: 4}\n" + item_warning(1, 13, "val menu = {item: 4}")), said.out)
+    // An overload is entered with the ones before it, whose warnings were told.
+    val both = piped("val item = \"tea\"\nshow(n: int) = {item: n}\nshow(s: string) = {item: s}\n", true)
+    assert_eq(times(both.out, "warning: "), 2, both.out)
+    assert(both.out.contains("avin> show(s: string) = {item: s}\n" + item_warning(1, 20, "show(s: string) = {item: s}")), both.out)
+    // Each entry of one text is an entry of its own.
+    assert_eq(times(piped("val item = \"tea\"\n{item: 4}\n{item: 4}\n", true).out, "warning: "), 2)
+
+@test("how the session writes an input is no reason to warn: an unused value, or an `if` with no `else` entered on its own")
+repl_wrapping_not_warned()
+    val said = piped("val x = 3\nx\n\"text\"\nif x > 2 then println(\"big\")\nif x > 2 then \"big\"\n()\n:type if x > 2 then \"big\"\n", true)
+    assert_eq(times(said.out, "warning"), 0, said.out)
+    assert_eq(said.err, "")
+
+@test("several warnings of an input over many lines are each at their own line, in order")
+repl_warnings_many_lines()
+    val list = piped("val item = \"tea\"\n[\n  {item: 1},\n  {item: 2}\n]\n", true)
+    assert(list.out.contains(item_warning(2, 4, "  {item: 1},") + "\n" + item_warning(3, 4, "  {item: 2}") + "\nres0: "), list.out)
+    val block = piped("val item = \"tea\"\nf(n: int) -> int\n  val m = {item: n}\n  m.size\n\n", true)
+    assert(block.out.contains(item_warning(2, 12, "  val m = {item: n}") + "\nf(n: int) -> int\n"), block.out)
+
+@test("an input with an error and a warning shows both, in the order of their places, and is entered again with its warning")
+repl_error_and_warning()
+    val after = piped("val item = \"tea\"\nf(n: int) -> int\n  val m = {item: n}\n  missing\n\n", true)
+    assert(after.out.contains(item_warning(2, 12, "  val m = {item: n}") + "\nerror: `missing` is not defined\n --> <input>:3:3\n"), after.out)
+    assert_eq(after.failed, 1)
+    val before = piped("val item = \"tea\"\nf(n: int) -> int\n  println(missing)\n  {item: n}.size\n\n", true)
+    val error_at = before.out.index_of("error: `missing` is not defined").unwrap()
+    val warning_at = before.out.index_of(item_warning(3, 4, "  {item: n}.size")).unwrap()
+    assert(error_at < warning_at, before.out)
+    // The refused input was not kept, so what replaces it is a new entry.
+    val again = piped("val item = \"tea\"\n{item: 4}.missing\n{item: 4}.size\n", true)
+    assert_eq(times(again.out, item_warning(1, 2, "{item: 4}.missing")), 1, again.out)
+    assert_eq(times(again.out, item_warning(1, 2, "{item: 4}.size")), 1, again.out)
+    assert_eq(again.failed, 1)
+    // An error elsewhere does not bring an earlier input's warning back.
+    val later = piped("val item = \"tea\"\n{item: 4}\nmissing\n", true)
+    assert_eq(times(later.out, "warning: "), 1, later.out)
+
+@test("a declaration's warnings are written as it is entered, and an impl joining it writes only its own")
+repl_declaration_warnings()
+    val said = piped("trait Named\n  name() -> string\n\nclass Tea(item: string)\n  sizes() = {item: 1}\n\nimpl Named for Tea\n  name() -> string\n    val m = {item: 2}\n    \"tea\"\n\nTea(\"a\").name()\n", true)
+    assert_eq(said.failed, 0, said.out)
+    assert(said.out.contains(item_warning(2, 14, "  sizes() = {item: 1}") + "\nclass Tea"), said.out)
+    assert(said.out.contains(item_warning(3, 14, "    val m = {item: 2}")), said.out)
+    assert_eq(times(said.out, "warning: "), 2, said.out)
+
+@test("away from a terminal warnings go to standard error, and the input that has them has not failed")
+repl_warnings_piped()
+    val said = piped("val item = \"tea\"\n{item: 4}.size\n", false)
+    assert_eq(said.out, "item: string = \"tea\"\nres0: int = 1\n")
+    assert_eq(said.err, item_warning(1, 2, "{item: 4}.size"))
+    assert_eq(said.failed, 0)
+    // One with an error too has both there, and one that traps its warning and then the trap.
+    val wrong = piped("val item = \"tea\"\n{item: 4}.missing\n", false)
+    assert_eq(wrong.out, "item: string = \"tea\"\n")
+    assert(wrong.err.starts_with(item_warning(1, 2, "{item: 4}.missing") + "\nerror: "), wrong.err)
+    val trapped = piped("val item = \"tea\"\n{item: 4}.size / 0\n", false)
+    assert(trapped.err.starts_with(item_warning(1, 2, "{item: 4}.size / 0") + "avin: trap: division by zero"), trapped.err)
+    assert_eq(trapped.failed, 1)
+
+@test("`:type` writes no warnings, and `:load` writes those of each thing it enters")
+repl_command_warnings()
+    val asked = piped("val item = \"tea\"\n:type {item: 4}\n:type {item: 4}.missing\n", true)
+    assert_eq(times(asked.out, "warning"), 0, asked.out)
+    assert(asked.out.contains("error: "), asked.out)
+    val dir = make_temp_dir("avin-repl-warning").unwrap()
+    defer _ = remove_dir_all(dir)
+    // Not a source file's name, which would make the directory a program.
+    val file = dir + "/entries.txt"
+    write_text(file, "val item = \"tea\"\n\nprice(n: int) = {item: n}\n").unwrap()
+    val loaded = piped_in(dir, s":load $file\nprice(1).size\n", true)
+    assert_eq(times(loaded.out, "warning: "), 1, loaded.out)
+    assert(loaded.out.contains(item_warning(1, 18, "price(n: int) = {item: n}")), loaded.out)
+
+@test("a function's name entered alone shows the function, with no warning; one thrown away inside a function is warned of")
+repl_function_alone()
+    val said = piped("add() = println(\"x\")\nadd\nshow(n: int)\n  add\n\n", true)
+    assert_eq(said.failed, 0, said.out)
+    assert(said.out.contains("avin> add\nres0: () -> unit = <function>\n"), said.out)
+    assert_eq(times(said.out, "warning: "), 1, said.out)
+    assert(unwrapped(said.out).contains("warning: `add` is named here but not called, so it does nothing; write `add()` to call it, or `_ = add` to drop it on purpose\n --> <input>:2:3\n"), said.out)
+
+@test("a session in a program does not write the warnings of the program's own modules")
+repl_program_warnings_left_out()
+    val dir = make_temp_dir("avin-repl-warning").unwrap()
+    defer _ = remove_dir_all(dir)
+    make_dir_all(dir + "/shop").unwrap()
+    write_text(dir + "/main.avin", "main() = ()\n").unwrap()
+    write_text(dir + "/shop/shop.avin", "module shop\n\nprice(n: int) -> int\n  val item = \"tea\"\n  {item: n}.size\n").unwrap()
+    val said = piped_in(dir, "import shop.price\nprice(4)\n", true)
+    assert_eq(said.out, "avin> import shop.price\navin> price(4)\nres0: int = 1\n")
+    assert_eq(said.err, "")

@@ -1,0 +1,189 @@
+// A transaction's body answers errors of its own: any `Err` rolls the work back and reaches the
+// caller, whatever its type (a data type converting `SqliteError`, one that does not, a string, a
+// number, a union), beside the database's own errors, which pass through; `Ok` commits. The same of
+// `transaction(mode, f)`, `savepoint` and one inside another, of a body the thread is cancelled in,
+// and of a `BEGIN`, `COMMIT` or `ROLLBACK` that fails. A body with only the database's errors is
+// written with no types.
+import avin.sqlite
+import avin.sqlite.{Connection, Deferred, Exclusive, Immediate, SqliteError}
+import avin.threads.{sleep, withTimeout}
+import avin.time.seconds
+
+data Booking(id: long, seats: int)
+
+data Refusal
+  TooFew(free: int)
+  Database(cause: SqliteError)
+
+impl From[SqliteError] for Refusal
+  static from(value: SqliteError) -> Refusal = Database(value)
+
+data Closed(day: string)
+
+fresh() -> Result[Connection, SqliteError]
+  val db = sqlite.open(":memory:")?
+  db.executeScript("create table seats (id integer primary key, n int not null check (n > 0))")?
+  Ok(db)
+
+taken(db: Connection) -> string = db.queryValue[long]("select count(*) from seats") match
+  Ok(n) -> s"$n rows, in a transaction: ${db.inTransaction}"
+  Err(e) -> e.message
+
+add(db: Connection, n: int) -> Result[long, SqliteError] =
+  Ok(db.execute("insert into seats (n) values (?)", n)?.lastInsertRowid)
+
+// The errors of the function are the body's own, which `?` converts the database's into.
+book(db: Connection, seats: int, free: int) -> Result[Booking, Refusal]
+  val booking = db.transaction[Booking, Refusal](tx ->
+    val id = add(tx, seats)?
+    if free < seats then return Err(TooFew(free))
+    Ok(Booking(id, seats))
+  )?
+  Ok(booking)
+
+// No conversion: the two kinds of error side by side.
+visit(db: Connection, n: int, day: string) -> Result[long, SqliteError | Closed] =
+  db.transaction[long, SqliteError | Closed](tx ->
+    val id = add(tx, n)?
+    if day == "Sunday" then Err(Closed(day)) else Ok(id)
+  )
+
+inWords(db: Connection, n: int) -> Result[long, SqliteError | string] =
+  db.transaction[long, SqliteError | string](Immediate, tx ->
+    val id = add(tx, n)?
+    if n > 9 then return Err(s"$n seats are too many")
+    Ok(id)
+  )
+
+inNumbers(db: Connection, n: int) -> Result[long, SqliteError | int] =
+  db.savepoint[long, SqliteError | int](tx ->
+    val id = add(tx, n)?
+    if n > 9 then return Err(n)
+    Ok(id)
+  )
+
+// A body with no `?` and no `return` needs no types.
+untyped(db: Connection) -> Result[long, SqliteError | string] =
+  db.transaction(tx -> add(tx, 1).mapErr(e -> e.message).flatMap(n -> refuse(n)))
+
+refuse(n: long) -> Result[long, string] = Err(s"row $n refused")
+
+own(db: Connection) -> Result[unit, SqliteError]
+  println(book(db, 2, 5))
+  println(book(db, 7, 5))
+  println(book(db, 0, 5))
+  println(taken(db))
+  println(visit(db, 1, "Monday"))
+  println(visit(db, 1, "Sunday"))
+  println(visit(db, -1, "Monday"))
+  println(taken(db))
+  println(inWords(db, 3))
+  println(inWords(db, 10))
+  println(inWords(db, 0))
+  println(inNumbers(db, 3))
+  println(inNumbers(db, 11))
+  println(inNumbers(db, 0))
+  println(untyped(db))
+  println(taken(db))
+  Ok(())
+
+// Only the database's errors: no types, with `?`, without, and in each mode.
+plain(db: Connection) -> Result[unit, SqliteError]
+  val n = db.transaction(tx ->
+    add(tx, 1)?
+    tx.queryValue[long]("select count(*) from seats")
+  )?
+  println(n)
+  println(db.transaction(tx -> Ok(add(tx, 1)? + 100)))
+  println(db.transaction(tx -> add(tx, 0)).isErr)
+  for mode in [Deferred, Immediate, Exclusive]
+    println(db.transaction(mode, tx -> add(tx, 1)))
+  println(db.savepoint(tx -> add(tx, 1)))
+  // One type written chooses the same, and a function already made gives its own.
+  println(db.transaction[long](tx -> add(tx, 1)))
+  val body: (Connection) -> Result[long, SqliteError] = tx -> add(tx, 1)
+  val typed: Result[long, SqliteError] = db.transaction(body)
+  println(typed)
+  val refusing: (Connection) -> Result[long, Refusal] = tx -> Err(TooFew(add(tx, 1)?.toInt))
+  val refused: Result[long, SqliteError | Refusal] = db.transaction(refusing)
+  println(refused)
+  println(taken(db))
+  Ok(())
+
+// One inside another: the inner one's own error keeps the outer one's work, and the outer one's
+// undoes everything.
+nested(db: Connection, last: int) -> Result[string, Refusal]
+  val said = db.transaction[string, Refusal](outer ->
+    add(outer, 1)?
+    val inner = outer.transaction[long, string | SqliteError](tx ->
+      add(tx, 2)?
+      Err("inner")
+    )
+    println(s"  inner: $inner, ${taken(outer)}")
+    val kept = outer.savepoint[long, Refusal](tx -> Ok(add(tx, 3)?))?
+    println(s"  kept: $kept, ${taken(outer)}")
+    if last > 0 then return Err(TooFew(last))
+    Ok("outer")
+  )?
+  Ok(said)
+
+// A `BEGIN`, a `COMMIT` and a `ROLLBACK` that fail.
+failures(db: Connection) -> Result[unit, SqliteError]
+  db.execute("begin")?
+  println(db.transaction[int, string](tx -> Err("not reached")))
+  println(db.inTransaction)
+  db.execute("rollback")?
+  db.executeScript(
+    "create table child (seat int references seats (id) deferrable initially deferred)"
+  )?
+  println(db.transaction[int, string](tx ->
+    println(tx.execute("insert into child values (999)").isOk)
+    Ok(1)
+  ))
+  println(taken(db))
+  // The body ends the savepoint itself, so there is nothing to roll back to.
+  println(db.transaction[int, SqliteError | string](tx ->
+    val inner = tx.savepoint[int, SqliteError | string](s ->
+      s.execute("release avin_savepoint_1")?
+      Err("lost")
+    )
+    println(inner)
+    Ok(1)
+  ))
+  db.close()
+  println(db.transaction[int, string](tx -> Err("not reached")))
+  Ok(())
+
+// The body is cancelled where it waits: rolled back, and another connection can write.
+cancelled() -> Result[unit, SqliteError]
+  val name = "file:transaction_errors?mode=memory&cache=shared"
+  val options = sqlite.OpenOptions(uri = true, wal = false)
+  val db = sqlite.open(name, options)?
+  db.executeScript("create table seats (id integer primary key, n int not null check (n > 0))")?
+  println(withTimeout(1.seconds, _ ->
+    sqlite.open(name, options).foreach(c ->
+      _ = c.transaction[long, SqliteError | string](Immediate, tx ->
+        println(s"added ${add(tx, 1)?}")
+        sleep(60.seconds)
+        Err("not reached")
+      )
+    )
+  ))
+  println(db.transaction(Immediate, tx -> add(tx, 1)))
+  println(taken(db))
+  Ok(())
+
+main() -> Result[unit, SqliteError]
+  own(fresh()?)?
+  println("plain")
+  plain(fresh()?)?
+  println("nested")
+  val db = fresh()?
+  println(nested(db, 4))
+  println(taken(db))
+  println(nested(db, 0))
+  println(taken(db))
+  println("failures")
+  failures(fresh()?)?
+  println("cancelled")
+  cancelled()

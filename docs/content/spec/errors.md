@@ -93,6 +93,26 @@ A reason wider than 76 columns is wrapped at spaces, as a compile-time message i
 under the reason's first character and no backquoted span broken. A line break in the reason itself
 is kept. A place is never broken, whatever its width.
 
+**No character of a report moves the terminal it is read in.** A reason, or an actor's name, may hold
+text from outside the program, so these characters are written as a string literal writes them, `\r`,
+`\0`, `\u{1b}`, `\u{202e}`:
+
+- every control character (`char.isControl`) but the line break and the tab, which stay as they are;
+- the line and paragraph separators, U+2028 and U+2029;
+- the controls of text direction, U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069.
+
+```text
+fail("no route for /\u{1b}[2J\r") // avin: trap: no route for /\u{1b}[2J\r
+```
+
+Every other character, a backslash among them, is written as it is, and a line's width is that of the
+text written. Only the report changes: an actor's `Failed` reason and the text a test's `should_trap`
+names are the reason as the program gave it. The same holds for what the
+[deadlock report](/spec/threads/#diagnostics) and an actor's restart say, for the error
+[`main`](/spec/declarations/#main) answers, and for the `report` of a
+[command-line mistake](/spec/system-library/#avincli). A program that wants color in
+its errors prints them itself.
+
 ## The ? operator
 
 `expr?` unwraps `Ok(v)` or `Some(v)` to `v`. On `Err(e)` or `None` it returns from the enclosing
@@ -152,7 +172,8 @@ and the value's type is still to be inferred, as in a generic
 `transaction[T](f: (Tx) -> Result[T, DbError]) -> Result[T, DbError]`, `?` checks against that
 shape and the body decides the value's type, so `db.transaction(tx -> Ok(tx.execute(sql)? + 1))`
 takes `T = int`. `return` in such a lambda checks against the same shape. A `Result` whose error
-type is itself still unknown, and a result of any other shape, are not enough. So
+type is itself still unknown, and a result of any other shape, are not enough: the call's type
+arguments, written, then give them, as in `db.transaction[Booking, Refusal](tx -> …)`. So
 `prices.map(p -> p.toIntResult?)` is an error, since `map` takes a function of any result: to stop
 at the first failure, `prices.traverse(p -> p.toIntResult)` maps with a function yielding the
 `Result` itself and gives one `Result` of all the values. A delayed argument
@@ -191,8 +212,41 @@ if closed then _ = conn.close() else _ = conn.held()
 
 **A deferred statement may drop its `Result`**: `defer f.close()` runs while its block is being left,
 where no `?` or `return` could pass a failure on. A lambda written inside one is a function of its
-own and follows the rule. Values of every other type are dropped freely: a statement such as
-`buffer.append(x)` that answers the buffer needs no `_ =`.
+own and follows the rule. Values of every other type are dropped freely, a function with a warning
+(below): a statement such as `buffer.append(x)` that answers the buffer needs no `_ =`.
+
+### A function thrown away is warned of
+
+A function value thrown away is nearly always a call whose parentheses were forgotten, so **it
+is warned of in each of the places above**, and in a deferred statement and an argument
+[passed by name](/spec/by-name/) whose parameter yields `unit`, since `defer close` closes nothing:
+
+```avin
+add() = println("added")
+
+button(label: string, act: () -> unit) = act()
+
+main()
+  button("Add one", () -> add) // warning: `add` is named here but not called
+  button("Add one", () -> add()) // calls it at each press
+  button("Add one", add) // so does passing the function itself
+```
+
+The warning is at the function, and says how to call it and how to drop it on purpose:
+
+| Thrown away | Warning |
+|---|---|
+| a function that takes nothing, by name | `` `add` is named here but not called, so it does nothing; write `add()` to call it, or `_ = add` to drop it on purpose `` |
+| one that takes parameters | `` `d.save` is named here but not called, so it does nothing; write `d.save(…)` with the `string` it takes, or `_ = d.save` to drop it on purpose `` |
+| what a call answers | `` the function `maker()` answers is not called, so it does nothing; write `maker()()` to call it, or `_ = maker()` to drop it on purpose `` |
+| a lambda | `` this lambda is not called, so its body never runs; write its body alone, or `_ = …` to drop it on purpose `` |
+
+Where the body of a lambda or a function yielding `unit` is an `if` or a `match`, each branch and arm
+that gives a function is warned of. **`_ = add` says it is on purpose and is silent.** So is a method
+declared with no parameter list, which its name alone calls; a lambda whose result is a type
+parameter or a function type, which yields the function; and a value that only holds a function, such
+as an `Option`, a tuple or a union. A warning
+[never fails a build](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of).
 
 ## The Error trait
 
@@ -280,7 +334,7 @@ Their methods:
 | `contains[T1 >: T](x: T1) -> bool` | `orElse[U >: T, F](f: (E) -> Result[U, F]) -> Result[U, F]` |
 | `toList -> List[T]`, `toVector -> Vector[T]` | `toList -> List[T]` |
 | `zip[T1 >: T, U](other: Option[U]) -> Option[(T1, U)]` | |
-| `get -> T`, trapping on `None` | |
+| `get -> T`, trapping on `None` | `get -> T`, trapping on `Err` |
 | `filterNot(p: (T) -> bool) -> Option[T]` | |
 
 An `Option` also has `toRight[L](left: -> L) -> Either[L, T]` and `toLeft[R](right: -> R) ->
@@ -290,6 +344,24 @@ only for `None`, on the other. It also has `okOr[E](error: E) -> Result[T, E]` a
 `okOrElse` calls only for `None` (`Result`'s `ok` and `err` go the other way). It also has `iterator()` (one element or none) and `knownSize` (1 or 0), and a second `flatMap` taking a function that answers a collection, which answers a `Vector` (empty for `None`); every collection's `flatMap` takes a function answering an option, so `xs.flatMap(_.toIntOption)` keeps the numbers and a `for` comprehension draws from options and collections alike ([collections](/spec/collections/#operations-without-higher-kinded-types)). An
 `Option[(A, B)]` has `unzip` giving the two options, an `Option[Option[T]]` also has `flatten`, and an `Option` has `nonEmpty` beside `isDefined` and
 `isEmpty`. There is no `orNull`, since Avin has no null.
+
+**`get` is for a value that must be there**: a test, a script, or a case the program has already
+ruled out. Where there is none it stops the program at the place of the call, with the trap
+`get of None` for an `Option`, and for a `Result` one that shows the error:
+
+```text
+main()
+  println(fs.readText("port.txt").get)
+// avin: trap: get of Err: cannot read port.txt: no such file or directory
+//   at main.avin:4:11
+```
+
+The error is shown as [`println` shows it](/spec/strings-and-formatting/#rendering): by its
+`Display`, on as many lines as that takes, and by its type's name where it has none. A trap in that
+`Display` is the one reported. An `Ok` shows nothing, whatever its error type. Each `get` of a nested
+`Result` stands for one level, so `r.get` on a `Result[Result[T, E], F]` is a `Result[T, E]`, and a
+statement may not [drop](#a-result-is-not-dropped) it. A failure the program should survive is
+handled with `?`, a `match` or `getOrElse` instead.
 
 The companion makes an option from a condition: `Option.when(condition, value)` is `Some(value)`
 where `condition` holds and `None` where it does not, and `Option.unless(condition, value)` the other

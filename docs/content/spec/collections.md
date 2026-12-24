@@ -115,7 +115,8 @@ iterable by conforming to `Iterable[A]` and returning an `Iterator[A]` of its ow
   collection of `Ord` elements answer the greatest or least, the first of equal ones, and trap when
   it is empty; `maxOption` and `minOption` answer `Some` of it, or `None`. The free functions `max(first, rest*)` and `min(first, rest*)` take one value or more, with a
   [repeated](/spec/declarations/#repeated-parameters) parameter, and answer the greatest or least
-  itself: `max(3, 9, 4)` is `9`, `min(x, ys*)` the least of `x` and the elements of `ys`.
+  itself: `max(3, 9, 4)` is `9`, `min(x, ys*)` the least of `x` and the elements of `ys`. All of them
+  combine the values by the element type's own `max` or `min`, so of reals the answer is NaN when any is.
   `sum` and `product` are added to `Iterable` the same way, so every collection has them, ranges
   and sets included, where its elements have `Add` or `Mul`: they answer the total or the product,
   and the identity (`T.zero`, `T.one`) when empty, so `[1, 2, 3].sum` is `6`, `(1..5).product`
@@ -673,9 +674,7 @@ newest, and a key that was removed and bound again is new. `headOption` and `las
 the oldest and newest entry, and `removeFirst()` and `removeLast()` remove and answer one, trapping
 when the map is empty, so a least-recently-used cache is a `moveToEnd` on each hit and a
 `removeFirst()` when it is full. A set has the same, with `addLast`, `moveToEnd`, `removeFirst()` and
-`removeLast()` answering elements. Removing entries while iterating is safe and an entry removed
-before the iterator reaches it is not visited; binding new keys while iterating never traps, but
-whether the iterator visits them is not defined. Two linked maps, or sets, are equal when they hold
+`removeLast()` answering elements. Two linked maps, or sets, are equal when they hold
 the same entries, whatever order they were bound in.
 
 Mutable maps and sets, like arrays, compare and hash by their contents at the moment they are
@@ -749,9 +748,8 @@ greatest key and answer its entry (a set's element), trapping when empty, and `r
 `removeLastOption()` answer an `Option` instead. A mutable tree collection holds an immutable `TreeMap`
 or `TreeSet` and replaces it at each update, so the cost of every operation is the logarithmic one of
 the persistent tree, `toTreeMap` and `toTreeSet()` hand out the current tree in constant time as a
-snapshot later updates do not reach, and an iterator, or a `for` loop, goes on over the entries as they
-were when it began: updating the collection inside the loop is legal and the loop does not see the
-change. Equality and hash follow the contents, and equal an immutable tree collection's of the same
+snapshot later updates do not reach. A loop may update the collection it goes over, as
+[below](#changing-a-collection-while-a-loop-reads-it). Equality and hash follow the contents, and equal an immutable tree collection's of the same
 entries. The two collections of one name are told apart by their modules, the immutable one being
 `avin.TreeMap` and the mutable one `avin.collections.mutable.TreeMap`; where both are used, one is
 imported under another name, as for `Map` and `Set`.
@@ -769,6 +767,45 @@ for (k, v) in queue
   queue.remove(k) // the loop still visits both entries
 println(queue.isEmpty) // true
 ```
+
+### Changing a collection while a loop reads it
+
+**A mutable collection may be changed while something walks it.** This holds for `Map`, `Set`,
+`LinkedMap`, `LinkedSet`, `TreeMap`, `TreeSet`, `BitSet` and `PriorityQueue` of
+`avin.collections.mutable`, and for every walk of one: a `for` loop, `foreach`, an iterator, a view,
+and a method that calls the program's function for each entry, as `filter`, `map`, `forall` and
+`filterInPlace` do.
+
+- An entry that is there for the whole walk is given exactly once.
+- An entry removed before the walk reaches it is not given: what a walk gives is in the collection
+  at that moment, with the value it has then.
+- An entry added during the walk may be given or not, and at most once. One removed and added again
+  counts as added, and so does one that `moveToEnd`, `putLast` or `addLast` moves.
+- The walk does not trap, and it ends, also where each step adds an entry.
+
+```avin
+import avin.collections.mutable
+
+val m = mutable.Map((1, "a"), (2, "b"), (3, "c"))
+for (k, v) in m
+  println(s"$k $v")
+  if k == 1 then m.remove(2)
+```
+
+prints `1 a` and `3 c`. An iterator asked for `next()` when nothing is left traps as any iterator
+does, so a program that steps one by hand asks `hasNext()` after its last change. `keys` and `values`
+are vectors made at once, which later changes do not reach, and so are `toMap`, `toSet`, `toTreeMap`
+and the like. `==` and the hash of a mutable tree map or set are those of the entries it has when they
+begin.
+
+A `Buffer` and a `Deque` are walked by position: a walk gives the element at 0, then the one at 1, as
+they are when it gets there, up to the length at that moment. Replacing, adding at the end and
+taking off the end are therefore as above, except that a loop that adds an element at each step does
+not end. Putting in or taking out an element before the walk's place moves the ones after it, so the
+walk gives one of them again or passes one over. A walk backwards goes on from the last element there
+is. `filterInPlace` and `mapInPlace` of the two trap where their function changes the length (see
+[Buffer](#buffer)), and a sort whose comparison or key adds or takes out elements leaves the
+collection as the function left it, not sorted.
 
 ### Bit sets
 
@@ -803,8 +840,9 @@ are as the mutable `Set`'s, and the in-place algebra `unionInPlace(other)`, `int
 `diffInPlace(other)` and `symmetricDiffInPlace(other)` takes another mutable bit set. `union`,
 `intersect`, `diff` and `symmetricDiff` answer new mutable bit sets, `toSet` an immutable `BitSet`
 and `BitSet.fromBitMask(words)` builds one from words. A negative element is refused as above, `add`
-trapping and `contains` and `remove` answering `false`. Iteration is over the elements the set had when
-it began, in ascending order. Like the other mutable collections it compares and hashes by its
+trapping and `contains` and `remove` answering `false`. Iteration is in
+ascending order, and a loop may
+[change the set](#changing-a-collection-while-a-loop-reads-it). Like the other mutable collections it compares and hashes by its
 contents, and an equal immutable set hashes alike.
 
 ## Indexing and callable sequences
@@ -877,7 +915,9 @@ refused.
 `Vector.tabulate(n, f)` calls `f` with `0..<n` in order, and `Vector.fill(n, element)` takes
 `element` by name and evaluates it once for each position, so `List.fill(3, Counter(0))` holds three
 distinct objects (an `Array`'s `fill` shares one value). A length that is not positive gives an empty
-collection.
+collection, whichever collection's `fill` or `tabulate` it is, `Array`'s, `LazyList`'s and
+`Iterator`'s too, and calls nothing: `tabulate(n, f)` has an element for each number of `0..<n`, and
+that range is empty.
 
 An array changes in place with `reverseInPlace()`, `mapInPlace(f)` (`f` of each element, in index
 order, of the element type), `fillInPlace(x)` (every element the one value `x`, as `Array.fill`
@@ -1159,7 +1199,8 @@ elements are: with `s: List[string]`, `same(s, ["a"])`, `same(["a"], s)` and `sa
 `x: Option[TreeSet[int]]` is a `TreeSet[int]`. The elements still join, so a literal of cats beside a
 `List[Dog]` makes a `List[Animal]`. The literal may stand anywhere inside the value: with `held: Option[List[string]]`, `same(held, Some(["b"]))` and
 `same(Some(["b"]), held)` build a `List` inside the `Some`, as a literal in a tuple, a data
-constructor's or a generic function's argument does, however deep. It may be a branch of an `if`
+constructor's or a generic function's argument does, however deep. Among the elements of another
+literal the same holds, so `[["a"], s]` is a `Vector[List[string]]`. It may be a branch of an `if`
 or a block's value there, an arm of a `match`, or the body of one clause of a function whose result
 is not declared, written before or after the value that decides it: an arm `false -> ["b"]` beside an arm
 `true -> s` yields a `List[string]`, and so does `Some(x) -> [x, x]` beside `None -> s`. Where only part
@@ -1178,10 +1219,14 @@ checked after the others and against the type they agree on. So `[{1: [2]}, {}]`
 `Vector[Map[int, Vector[int]]]`, `if c then {1: [2]} else {}` a `Map[int, Vector[int]]`, and
 `[{1: {}}, {2: {3: "x"}}]` a vector of `Map[int, Map[int, string]]`; `{}` beside a set is the empty
 set, and beside a sequence, which a set literal cannot build, it is still a set. An empty literal
-with nothing else to say what it holds takes its type from a later use, as `None` does, and is
-otherwise an error asking for an annotation: `if c then {} else {}` and `[{}, {}]` are. A literal compared with `==`, `!=` or an ordering takes the other
+with nothing else to say what it holds takes its type from a later use, as `None` does. Where no
+use gives one, `[]` is a `Vector[Nothing]`, as `None` is an `Option[Nothing]`; `{}`, whose type
+argument is invariant, is an error asking for an annotation, and so `if c then {} else {}` and
+`[{}, {}]` are errors (see [inference](/spec/generics/#inference)). A literal compared with `==`, `!=` or an ordering takes the other
 operand's type as its expected type, so `xs == [1, 2]` compares a `List` with a `List` when `xs` is
-one. That type is only suggested to it: where it is one no literal builds, such as a `Range`, the
+one. So does a literal inside a value, on either side: with `held: Option[List[int]]`,
+`held == Some([1, 2])` and `Some([1, 2]) == held` compare two `Option[List[int]]`s, and a number is
+taken as the other side has it, `far == Some(5)` with `far: Option[long]`. That type is only suggested to it: where it is one no literal builds, such as a `Range`, the
 literal is its default, so `(1..3) == [1, 2, 3]`
 compares the range with a `Vector`, as any two sequences compare. Only a type demanded of the
 literal, by a declaration, a parameter, a result or an ascription, is an error there:
@@ -1364,8 +1409,9 @@ val soonest = PriorityQueue.withOrdering(reverseOrder(compareBy((t: Task) -> t.d
 `size`, `isEmpty` and `nonEmpty` take constant time, and `clear()` empties the queue.
 `copy()` makes an independent queue with the same comparison, and `PriorityQueue.newBuilder` a
 builder. A queue is `Iterable`: `iterator()` and `toVector` give the elements in heap order, the
-greatest first and the rest in no promised order, and an iterator is a snapshot, unaffected by
-changes made while it runs. `toSortedVector()` gives the elements in the order `dequeue` would,
+greatest first and the rest in no promised order, and a queue may be
+[changed while a loop reads it](#changing-a-collection-while-a-loop-reads-it): the loop goes over the
+elements the queue had when it began, without those taken out since. `toSortedVector()` gives the elements in the order `dequeue` would,
 leaving the queue as it is. Elements the comparison finds equal come out in no promised order; the
 queue is not stable.
 
@@ -1464,7 +1510,9 @@ xs.search(3, 2, 4) // Found(2)
 ```
 
 Strings order by code point (their bytes, which in UTF-8 order the same), so every capital comes
-before every small letter; reals order as IEEE 754 does. Sorting elements without `Ord` by
+before every small letter. Reals order by value, the infinities at the ends and
+[NaN after them all](/spec/equality-and-memory/#equality), so `[2.0, real.NaN, 1.0].sorted` is
+`[1, 2, NaN]`; `-0.0` and `0.0` are equal and keep their order. Sorting elements without `Ord` by
 `sorted` or `sortInPlace()` is a compile-time error naming the bound, and `sortWith` is the way to sort
 them.
 

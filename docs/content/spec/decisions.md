@@ -312,7 +312,7 @@ a decision changes, this page and the chapter change together.
   `long`); `toReal` is correctly rounded, takes decimal only, and refuses white space, `nan`, `inf`,
   hexadecimal and a value too large to be finite. Revised 2026-11-04 by the user to the reference
   library's: `toInt`, `toLong` and `toReal` answer the number and trap on a refusal with
-  `For input string: "…"`, and `toIntOption`, `toLongOption` and `toRealOption` answer `None` for it.
+  `"4x" is not a number` (the wording of `trap-wording`, below), and `toIntOption`, `toLongOption` and `toRealOption` answer `None` for it.
   Proposed (branch `tour-ch13`): a text that does write a number, one the type does not hold, traps
   with `"99999999999" is outside int's range, -2147483648 to 2147483647` (`long`'s likewise, and
   `"1e400" is outside real's range`). *Why:* the text is a number, so "for input string" sent the
@@ -964,7 +964,8 @@ Settled by the user on 2026-11-04:
   (Proposed, under [Proposed](#proposed)).
   Comments are kept exactly, a trailing one a space after the code. A line longer than the width
   (100 characters unless the package's `fmt { width = … }` or `avin fmt --width` says otherwise,
-  settled 2026-12-17, branch `fmt-width`; 120 before) has a list broken one item per line, a call's
+  settled 2026-12-17, branch `fmt-width`; 120 before; everything written on the line counts, the comma
+  after a list's item included, but not a comment after the code) has a list broken one item per line, a call's
   or a literal's items two columns in and a parameter list's four, a comma after the last item, the
   closing bracket on its own line; a list the source wrote one item
   per line stays so, except that a broken sequence or set literal of short, simple items is filled
@@ -976,7 +977,8 @@ Settled by the user on 2026-11-04:
   and brackets holding one short item are never broken (Proposed, under [Proposed](#proposed)). A comma
   is added after the last item of a list broken one item per line (not a filled one, and not in
   parentheses holding one item), and one before a closing bracket on the same line is left out but
-  in a tuple of one item, `(x,)`; the formatter keeps every other token and
+  in a tuple of one item, `(x,)`; an `else if` in a chain put in block form is written `elif`
+  (Proposed, under [Proposed](#proposed)); the formatter keeps every other token and
   refuses a file that does not parse; its result parses to the same syntax tree.
 
 - **`compareAndSet` on a value without identity** — a data value, tuple, string, `Option` or `Any` —
@@ -1362,8 +1364,8 @@ Settled by the user on 2026-11-04:
     left alone only when its recorded hash and its files both match its line, so an edited copy is
     replaced; directories left empty by a removal are removed; and it ends `vendored N packages into
     vendor/`, the packages being `avin.sum`'s lines (a member and its repository's root package at
-    one version are two packages and one copy). The cache's `.hash` beside a vendored entry is trusted
-    by a build, as the cache's is: a build does not re-hash `vendor/`.
+    one version are two packages and one copy). A build holds the files
+    of a vendored entry to the `.hash` beside it, as it does the cache's (branch `package-imports`).
   - **`rev` pins**: `{ git = "…", rev = "<hex>" }`, seven to forty lowercase hexadecimal digits,
     refused with a `version` or without `git`. The repository is cloned whole and the commit
     resolved to its full id, fetched by that id when no branch or tag reaches it (only a full id
@@ -1386,7 +1388,8 @@ Settled by the user on 2026-11-04:
     refused; a build only adds lines; `avin tidy [--check]` rewrites it to what the whole resolution
     reads.
   - **Workspaces**: Sysl's: members listed by directory with `*` within a name, a root with a
-    `package` block a member, a root without one taking no dependencies and refused as a program.
+    `package` block a member, a root without one taking no dependencies and refused as a program
+    (`check`, `test`, `fmt` and `doc --check` go over its members, decided 2026-12-23).
   - **Finding the package**: every command walks up from the path it is given to the nearest
     manifest with a `package` block, a workspace root without one being passed over. Sysl looks only
     beside the path; walking up is what lets a file, a test directory or an editor's open file name
@@ -3959,9 +3962,10 @@ spelling is better, as each entry says.
 - **Choosing an instant for a skipped or repeated reading.** `dt.atZone(z)` answers
   `Result[Zoned, ZoneTimeError]` (`Skipped`, `Repeated`), and `atZoneEarlier(z)`/`atZoneLater(z)`,
   Sysl's `at_earlier`/`at_later`, always answer: the earlier or later instant of a repeated hour, and
-  in a skipped hour both push the reading past the gap by its length. A period on a `Zoned`, a
-  `with…` and `startOfDay` push past a gap and, in a repeated hour, keep the offset the reading had
-  where it is one of the two and otherwise take the earlier. *Why*: what the binding gives, and the
+  in a skipped hour both push the reading past the gap by its length. A period on a `Zoned` and a
+  `with…` push past a gap and, in a repeated hour, keep the offset the reading had
+  where it is one of the two and otherwise take the earlier (`startOfDay` did too, until the entry
+  "A `Zoned`'s start is never after its reading" below). *Why*: what the binding gives, and the
   established rule. *Alternatives*: slate's string choice (`"earlier" | "later" | "after"`), a
   `Pick` enum argument.
 - **A `Zoned`'s equality and order.** `==` needs the same instant in the same zone; `Ord` orders by
@@ -6865,6 +6869,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   each number, as a period writes it (a period's parts may differ in sign); rounding finer digits
   (loses time silently); a comma before the fraction and a fraction of an hour or a minute (`PT1,5H`),
   which ISO allows and `parseTime` does not read.
+- Settled on the user's delegation 2026-12-24 (branch `zoned-time`): **`d.atStartOfDay(z)` answers the instant the clocks go
+  forward where they skip midnight**, not midnight pushed on by the gap's length: Toronto's
+  1919-03-31 began at 00:30, its clocks having gone from 23:30 to 00:30, where the push gives 01:00.
+  The two agree wherever the gap begins at midnight. *Why*: the chapter's promise is the first
+  instant of the day, and an instant half an hour into it is not that. *Alternatives*: the push,
+  one rule for every skipped reading.
+- Settled on the user's delegation 2026-12-23 (built on branch `zoned-time`): **A `Zoned`'s start is
+  never after its reading.** `startOfDay`, `startOfWeek`, `startOfMonth` and `startOfYear` are the first
+  instant of the day they name, `date.atStartOfDay(zone)` of that date, so two readings of one day have
+  one start. *Why*: a start is what readings are grouped by and compared with. *Alternatives*: settled
+  as a period does, the rule until now, which gave the second of two midnights to a reading after both,
+  and 01:00 to Toronto's 1919-03-31T00:45, a start after its reading.
+  Settled on the user's delegation 2026-12-24, **Review with the user**: `startOfHour`, `startOfMinute` and `startOfSecond` keep the reading's offset where the start
+  is repeated, so the second pass of an hour starts in the second pass, and where the clocks skip the
+  start they answer the instant the clocks go forward, the hour's first (00:30 for that 00:45, 01:01 for
+  01:30 in St. John's on 2007-03-11, 02:30 for 02:45 on Lord Howe Island on 2026-10-04).
+  *Alternatives*: pushed by the gap's length, which is later than the reading in the first two; the last
+  whole hour shown before the gap, in another hour than the reading's. `endOfMonth` settles as a period
+  does.
+- Settled on the user's delegation 2026-12-24 (branch `zoned-time`): **a reading outside the instants' range traps naming
+  it** (`the reading +302026-01-31T09:00:00 is outside Instant.Min to Instant.Max`), as a date outside
+  the dates does; a duration past the range traps as an integer overflow, as on an `Instant`.
+  `ZoneTimeError` is for a reading the clocks skip or repeat. *Alternatives*: a third variant,
+  `OutOfRange`, which every caller would then have to handle for readings 290,000 years away.
 - Settled on the user's delegation 2026-12-22 (built on branch `decimal-literals`): **`parsePeriod` reads weeks**, `P2W` as fourteen
   days, amending the 2026-11-11 entry above, which refused them. They stand between the months and
   the days, each part with its own sign (`P1Y2W`, `P1W-1D`), and their days are added to the day
@@ -7157,8 +7185,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 - Settled on the user's delegation 2026-11-11 (built on branch `stdlib-string`): **String
   character-wise and parsing methods.** Choices the spec did not settle, in [`types.md`](/spec/types/#string):
-  - **`toBool` is exact.** Only `"true"` and `"false"`; `toBool` traps with the number-parse
-    message (`For input string: "…"`) on anything else, `toBoolOption` answers `None`. *Why:* a
+  - **`toBool` is exact.** Only `"true"` and `"false"`; `toBool` traps with `"…" is not true or false`
+    (the wording of `trap-wording`, below) on anything else, `toBoolOption` answers `None`. *Why:* a
     parse that accepts `"True"`, `"1"` or `"yes"` hides data errors, and the exact form is the one
     every program can state. *Alternatives:* case-insensitive; also `"1"`/`"0"`.
   - **A `radix` outside 2 to 36 traps, in the `Option` forms too.** *Why:* a bad radix is the
@@ -8729,7 +8757,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   declares that name or letter itself; each acts where it stands, left to right. An option with no
   `default` reads as its type's zero (`""`, `0`, `0.0`) and `given(name)` tells whether it was on
   the command line; the help shows a default only where it is not that zero, since a default
-  parameter cannot tell an explicit zero from an omitted one. Every option has a long name (the
+  parameter cannot tell an explicit zero from an omitted one (`int` and `real` do, and show it, since
+  the 2026-12-24 entry on an option's default). Every option has a long name (the
   name `Args` looks it up by); positional arguments are strings. The reasons read ``unknown option
   `--x` ``, `` `--count` needs an int, not `abc` `` and `` `--scale` needs a number, not `x` ``
   (a user of the program knows "number" better than "real"). Alternatives weighed: refusing an
@@ -8898,7 +8927,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   that trap and `toLongOption`/`toIntOption` that answer `None`.** Made by `BigInt(n)` from any
   integer width (a non-generic `apply(n: long)` beside the generic one, so a literal as large as a
   `long` is accepted), `BigInt(text)`/`BigInt(text, radix)` that trap on bad text as `toLong` does
-  (`For input string: "…"`), and `BigInt.parse(text[, radix])` answering `Option`. A zero divisor
+  (`"…" is not a number`), and `BigInt.parse(text[, radix])` answering `Option`. A zero divisor
   traps with `division by zero`. *Why*: one vocabulary for whole numbers, so code moves between
   `long` and `BigInt` by changing a type; the trapping and `Option` pairs follow `string.toLong` /
   `toLongOption`. *Alternatives*: `toString(radix)` instead of `toRadix` (the integer types already
@@ -11866,7 +11895,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     by hand at the call); a `LogValue` trait (an impl for every type a program logs).
   - **A logger's own fields are rendered when it is made**, in its format, and held as text, which
     keeps the logger `Sendable` (an `Any` is not) and makes a child free per record. A key written
-    twice, by a child and a record, is written twice rather than replaced.
+    twice, by a child and a record, is written twice rather than replaced (in a JSON line under a
+    numbered key, since the 2026-12-24 entry on a line's keys).
   - **Text lines**: RFC 3339 time (`Instant`'s display), the upper-case level padded to five
     columns, the message with its control characters escaped, then `key=value` with a value or key
     quoted as a JSON string where it is empty or holds a space, a control character, `"`, `=` or `\`.
@@ -12595,9 +12625,44 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - **Transactions as `pg`'s**: `transaction(f)` commits on `Ok`, rolls back on `Err` or
     cancellation, and nests as savepoints; `transaction(mode, f)` takes `Deferred`, `Immediate` or
     `Exclusive`; `savepoint(f)` is a savepoint anywhere. A body answering `Ok` after SQLite rolled the
-    transaction back by itself answers an `Abort`. The body's error is a `SqliteError`, as `pg`'s is a
-    `PgError`. Alternatives: a body of any error type (then `BEGIN` and `COMMIT`'s own failures need
-    a conversion into it).
+    transaction back by itself answers an `Abort`.
+  - **A transaction's body may answer errors of its own** (settled on the user's delegation
+    2026-12-23, branch `transaction-errors`; Review with the user): any `Err` rolls back. A body
+    answering a refusal (`Err(TooFew(free))`) could not be written before, since the error was fixed
+    as `SqliteError`.
+  - Settled on the user's delegation 2026-12-24 (branch `transaction-errors`): **the form is an overload beside the first**,
+    `transaction[T, E](f: (Connection) -> Result[T, E]) -> Result[T, SqliteError | E]`, the same for
+    `transaction(mode, f)` and `savepoint(f)`. A body with only the database's errors calls the first
+    overload, the more specific, so its source, inference and messages stay as they were; `E` is any
+    type, a `string`, a number or a union among them; and the failures of `BEGIN`, `COMMIT` and
+    `ROLLBACK` need no conversion. What it costs: a body with errors of its own that uses `?` or
+    `return` writes the call's type arguments, `db.transaction[Booking, Refusal](tx -> …)`, since
+    [a lambda's `?` needs its error type known](/spec/errors/), and a function answering
+    `Result[Booking, Refusal]` passes the answer on with `?`. Alternatives, each tried in programs:
+    - one method, `transaction[T, E: From[SqliteError]](f: (Connection) -> Result[T, E]) ->
+      Result[T, E]`: it infers `Refusal` where the call is what a function yields, but the plain case
+      no longer compiles without types (nothing decides `E` for its `?`), and a `string`, a number or
+      a union can never be `E`, having no `From[SqliteError]`;
+    - one method, or an overload, whose body answers `Result[T, SqliteError | E]`: a single one
+      breaks the plain case in the same way, and as an overload neither is the more specific, so
+      `db.transaction(tx -> tx.execute(sql))` becomes ambiguous;
+    - a method of another name: two names for one act, and the same types to write.
+
+    The overload met a compiler bug, mended in the same branch: a lambda using `?`, given to an
+    overloaded function inside another such lambda, had the outer one refused, since an overload that
+    did not take the inner lambda counted as a mistake in the outer.
+
+    Inferring `E` instead, from the type expected of the call or from a default written on the type
+    parameter (`E = SqliteError`), would be a change to the language, and would let one method serve
+    both.
+  - Settled on the user's delegation 2026-12-24 (branch `transaction-errors`): **a rollback that fails is the answer**, its
+    `SqliteError` in place of the body's error, since work the caller would believe undone may not be.
+    Alternatives: the body's error, the failed rollback unsaid (as before); both, in an error type of
+    their own, which every caller would have to take apart for a failure that is nearly always the
+    body ending the transaction itself.
+  - Settled on the user's delegation 2026-12-24 (branch `transaction-errors`): **the error for a `?` or `return` in a lambda whose
+    result a call has yet to infer also says to write the call's type arguments**, the only way that
+    fits a lambda passed straight to a call. Alternatives: leaving only the declared `val`.
 - Settled on the user's delegation 2026-11-24 (branch `sqlite`, a bug `avin.sqlite` met): **a
   collection literal given to an overloaded function is tried against each candidate's parameter
   where no candidate takes it as checked by itself.** `execute(sql, {":b": "x"})`, with overloads
@@ -16619,6 +16684,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Settled on the user's delegation 2026-12-24 (branch `format-limits`; [`avin.net.redis`](/spec/system-library/#redis)): **RESP
+  attributes that directly follow attributes are one level deeper than those, against `maxDepth`.**
+  A value keeps its depth after its attributes, as before. WHY: a run of empty attributes
+  (`|0\r\n|0\r\n…`) nested the parser and the value it answers without any limit, so a server could
+  end a client with a stack overflow. ALTERNATIVES: refusing attributes after attributes (RESP does
+  not forbid them); counting every value after attributes as deeper (refuses replies read before).
+- Settled on the user's delegation 2026-12-24 (branch `named-field-patterns`;
+  [fields named in a pattern](/spec/operators-and-control-flow/#fields-named-in-a-pattern)): **a
+  variant's pattern may name its fields, `Shipped(carrier = c, id = n)`, as its construction does.**
+  - **Named patterns follow those by position and go in any order.** WHY: a call's arguments do, and a
+    pattern reads as the construction it takes apart.
+  - **Fields left out are ignored with no mark, once one is named.** WHY: naming the fields says which
+    are meant, a bare `Shipped` already ignores them all, and a field added to a variant should not
+    touch the patterns that do not want it, which is what the form is for. A pattern with no names
+    still counts every field, so a forgotten `_` stays an error. A named tuple's pattern follows the
+    same rule. ALTERNATIVES: a mark for the rest, `Shipped(id = n, _*)` (a word in every such pattern
+    that says nothing the names do not, and `_*` is a sequence's); every field always (no shorter than
+    the `_`s).
+  - **The pattern is the one with `_` for each field left out**: fields are tested in the order they
+    are declared, and coverage's examples are written by position. ALTERNATIVE: testing in the order
+    written, which only an extractor with an effect could show.
+  - **An extractor's patterns take no names.** Its answer is a value or a tuple, with no fields.
+  - **In a union, the fields named choose among members with a variant of that name**, as type
+    patterns inside the variant's already do.
 - Proposed (branch `cps-tail`; [tail calls](/spec/declarations/#tail-calls)): **a parameter of a
   lambda or local function, captured by a lambda or local function written inside it, is captured
   as its value, as a top-level function's parameter is**, so continuation passing whose inner
@@ -19987,6 +20076,51 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   reaches it**: a string or an object made at compile time for a module-level `val` that nothing reads
   is left out of the program's text, so a table in a module costs a program that does not use it
   nothing. ALTERNATIVE: leave it to the optimizer, which has to be handed the text first.
+- Settled on the user's delegation 2026-12-24 (branch `unicode-case`): **the full case mappings and case folding are functions of
+  [`avin.unicode`](/spec/system-library/#full-case-mapping-and-folding)**: `lowerCase`, `upperCase`,
+  `titleCase`, `foldCase`, `equalsFolded` and `compareFolded`, each with a `CaseLanguage`
+  (`AnyLanguage`, `Turkic`, `Lithuanian`) that defaults to `AnyLanguage`. `string.toLower` and
+  `toUpper` stay the simple mappings. WHY: a full mapping changes a text's length and depends on its
+  neighbours, which a name a `char` also has should not do; and the language is the text's, so the
+  caller says it and the machine's setting is never read. ALTERNATIVES: make `toUpper` itself full
+  (`s.toUpper` and its characters' `toUpper` would disagree); members of `string` (six names in
+  every program); a language tag as a string (a misspelled one would silently mean no rules).
+- Settled on the user's delegation 2026-12-24 (branch `unicode-case`): **title case finds words by Unicode's default word boundaries**
+  (UAX #29), as the standard defines the mapping, and **`wordEnd(text, from)` is public** over byte
+  offsets of a string. WHY: capitalizing after every character that is no letter gives `Don'T`.
+  ALTERNATIVES: words as runs of cased and case-ignorable characters (no table, but `hello...world`
+  is one word); keep `wordEnd` private (its conformance file could not be tested).
+- Settled on the user's delegation 2026-12-24 (branch `unicode-case`): **a dot above the letter that title case capitalizes is mapped to
+  title case with it**, where the standard's definition lowers everything after the first letter. WHY:
+  lowered, the dot of a Turkic `I` + U+0307 disappears, which makes it another letter, and a
+  Lithuanian capital keeps a dot it does not have. ALTERNATIVE: the definition to the letter.
+- Settled on the user's delegation 2026-12-24 (branch `unicode-case`): **`char.byteLength` is the number of bytes UTF-8 encodes it in**,
+  the name `string` has for the same count. ALTERNATIVES: `utf8Length` (a second word for one thing);
+  `encodedLength` (does not say in what).
+- Settled on the user's delegation 2026-12-24 (branch `unicode-properties`): **a character's Unicode properties are functions of
+  [`avin.unicode`](/spec/system-library/#character-properties)**, `script(c)`, `bidiClass(c)` and the
+  rest, each of a `char` or of an `int` code point. WHY: text layout works on arrays of code points,
+  and `char`'s own members stay the few every program wants. ALTERNATIVES: members of `char` (a dozen
+  names on a built-in type, loaded by every program); an extension of `char` (nothing for an `int`);
+  `Script.of(c)` on each enumeration (no such home for the combining class or the mirrored character).
+- Settled on the user's delegation 2026-12-24 (branch `unicode-properties`): **a property of named values is an enumeration whose
+  variants are the database's long names without underscores**, with `shortName`, `longName` and
+  `named(name)` for the database's own. WHY: the names are the ones the standard's reader knows, and
+  need no table of ours. ALTERNATIVES: the short names as variants (`Script.Zinh`, `BidiClass.NSM`
+  say little at a use); friendlier names of our own for a few (`EmojiBase` for `EBase`). `named`
+  ignores case only, as a regular expression's `\p{sc=…}` does; ignoring spaces, hyphens and
+  underscores too, as the standard allows, would accept patterns refused now.
+- Settled on the user's delegation 2026-12-24 (branch `unicode-properties`): **a number that is not a code point has the properties of
+  an unassigned one** rather than trapping or answering `None`: every caller would otherwise test what
+  its text can never hold, and a regular expression already answers so.
+- Settled on the user's delegation 2026-12-24 (branch `unicode-properties`): **`avin.unicode` is three modules**: `avin.unicode.graphemes`,
+  the cluster rules, which module `avin` imports; `avin.unicode.tables`, the properties as numbers,
+  which `avin.regex` imports in place of tables of its own; and `avin.unicode`, which has the
+  enumerations and exports the cluster rules. WHY: every program loads what module `avin` imports,
+  and an enumeration is described in the program whether or not it is used: with one module, a
+  program that prints a line grew from 579 to 740 kilobytes and took twice as long to check. It now
+  loads as many files as before, and a program using `avin.regex` grows by 3 kilobytes.
+  ALTERNATIVE: one module, once the compiler leaves out the descriptions nothing reads.
 - Proposed (branch `repl-graphemes`): **a number literal with an `_` out of place (`1__000`,
   `1_000_`, `0x_ff`) is refused as "a `_` goes between two digits"**, at the place the digit after the
   `_` was wanted, and the literal's remaining letters, digits and separators are part of the one
@@ -20212,6 +20346,39 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   call rather than one comparison. ALTERNATIVES: compile `Vector[Percent]` as `Vector[int]` (loses the
   per-instance entry checks the spec requires of generic code at `T` = `Percent`); refuse the widening
   (contradicts the spec).
+- Settled on the user's delegation 2026-12-24 (branch `union-any-equality`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
+  **a ranged or predicate value is boxed as its root from every way in**, not only where its static type
+  is the ranged type: out of a union, whose scalar members kept their own type in the box, in generic
+  code at `T` = `Percent`, and as a union's reference member (a predicate type over `string` or a
+  128-bit integer), which is now the root's own object with no box of its own. It holds to the settled
+  rule that an `Any` boxes the root; a `u: Percent | string` as an `Any` was unequal to the same `int`,
+  though `is int` said yes, and a `string` predicate type read out of an `Any` as a `string` was its box
+  taken for the string. A distinct type keeps its own type in the box, and a ranged type over one is
+  boxed as that distinct type. COST: none where a union is made (a `string` or 128-bit member of a
+  predicate type saves the box it had); converting to an `Any` allocates what it did. ALTERNATIVES:
+  comparing boxes of unlike types by their roots on every `==` (leaves type patterns reading the wrong
+  box); converting `u == n` through an `Any` at the comparison (mends one operator of several).
+- Settled on the user's delegation 2026-12-24 (branch `union-any-equality`): **a type test for a ranged or predicate type that is a
+  type parameter's instance, or a member of a union the value is tested for, asks whether the type
+  admits the value**, as one written `p: Percent` does: `a is T` at `T` = `Percent`, and
+  `x: (Percent | string)` on an `Any`. Each such type has a private function `Name.is` for it. WHY: the
+  chapter's "a test of it never lies"; with every box the root's, the box's type cannot say. COST: a call
+  at such a test. ALTERNATIVES: a mark in the box saying which type it came from (an `int` the type
+  admits would then not match).
+- Settled on the user's delegation 2026-12-24 (branch `union-any-equality`): **two values as `Any`s whose types differ only by a
+  ranged or predicate type where the other has its root, itself, a tuple's part or a covariant type
+  argument, compare as one type**, so an `Option[Percent]` equals the same `Option[int]`, as `==` between
+  the two directly and `is _: Option[int]` say. A type record names the record its values compare as,
+  8 bytes a type, read only where two records differ. A type with a field of a union of its parameter is
+  left out, since its instances are laid out apart. A `Kept[T]` with an invariant parameter is too, since a
+  `Kept[Percent]` is no `Kept[int]`. ALTERNATIVES: unequal by type (the static `==` and the dynamic one
+  would disagree); recording an `Option[Percent]` as an `Option[int]` (it would no longer match
+  `Option[Percent]`).
+- Settled on the user's delegation 2026-12-24 (branch `union-any-equality`): **an expression's place in a message takes in the
+  parentheses of its first and last operands**: `-(3)`, `not (a)`, `(a + b) * (c + d)`, `(a + b).c`. An
+  expression in parentheses alone is still shown without them. WHY: the quoted text lost one bracket of a
+  pair. ALTERNATIVES: giving the inner expression the parentheses too (every message about a value in
+  parentheses would move).
 - Settled on the user's delegation 2026-12-22 (branch `ch11-contracts`;
   [types](/spec/types/), [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)): **a
   conversion named without a call is a function value where a function type is expected**
@@ -20394,10 +20561,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (`Eq`, `Display` and `Close` make almost any two types near); naming every given in scope (noise).
 - Proposed (branch `tour-ch8`): **a function whose parameters differ from the type expected only in
   which are contextual is shown the lambda that converts it**, `using log -> f(log)` or
-  `log -> f(using log)`, its parameters named for their types and the function called `f`. It is left
+  `log -> f(using log)`, its parameters named for their types and the function `f` by the name it was
+  passed by (branch `message-names`, below). It is left
   out where the lambda would not compile: another parameter or result type, or a function that is not
   `@sendable` where one is expected. ALTERNATIVES: converting it silently (the modes are part of the
   type).
+- Settled on the user's delegation 2026-12-24 (branch `given-unnamed`): **a given named for a type in scope is a given written
+  without a name**, `given Logger = …` and `given Logger: Log = …` as much as `given Logger(…)` and
+  `given Box[int] = …`, at a module's top level, in a block and in an object's body. The error shows
+  the line to write, its name the type's with small leading capitals (`ioError` for an `IOError`). The
+  given still fills the calls it was meant for, in its own module; a call in another module that it
+  would have filled is not reported either. Where the type is one no given may have (`given Id = …`,
+  `Id` being an `int`), only that is said. WHY: one mistake is one error, and the reader wrote the type
+  where the name goes. ALTERNATIVES: refusing every capitalized name of a given (`given Default = …`
+  is as good a name as a `val`'s); accepting such a given in an object's body, where a field may be
+  named for a type (the reader meant the type, and the given would hide it in the body).
 - Proposed 2026-12-22 (branch `ch14-messages`): **an import that fails is the only error about its
   name.** No use of the name is reported, as a value, a type, a parent, a pattern or the first part of
   a dotted name; nor is a member that a class whose parent failed to import seems to lack, nor a call
@@ -20427,6 +20605,61 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed 2026-12-22 (branch `ch14-modules`): **`avin doc` tells of a problem in a doc comment at the
   line and column of the link, or of the code that does not parse**, in the file the comment is in,
   rather than at the declaration below it. A link written twice is told of twice.
+- Settled on the user's delegation 2026-12-24 (branch `library-reference`; [`avin doc`](/getting-started/#api-documentation)):
+  **the standard library's reference is published at `/library/` on this site**, written by `avin doc
+  --std --markdown` whenever the site is built, and kept out of the repository.
+  - **`--markdown` writes the pages for a juicer site with its `juicerapi` theme**; the HTML pages stay
+    the default. Each file is named as its address is, `avin-random.md` for `avin.random`, and each
+    declaration keeps the anchor it has in the HTML pages. A signature is written as HTML inside the
+    Markdown, since a Markdown code block holds no link, and a member is not a heading, since the core
+    library's page would list 2,500 of them beside itself. The box that finds a declaration by name is
+    the pages' own, juicer's search finding pages. ALTERNATIVES: publish the HTML pages as they are (a
+    second look, with no way back into the site); a member as a heading.
+  - **The workflow builds the compiler from the checkout** on a macOS machine and keeps it until
+    `compiler/` changes. ALTERNATIVE: the released compiler (quicker the first time, but it may not
+    read the library beside it, which is written for the next release).
+- Settled on the user's delegation 2026-12-24 (branch `library-reference`): **a member with no doc comment of its own shows
+  that of the member it implements or overrides**, the nearest that has one, followed by that member's
+  name and a link to it, in the pages and in hover. ALTERNATIVE: leave it bare (every `compare` and
+  `toString` would need its trait's words copied).
+- Settled on the user's delegation 2026-12-24 (branch `library-reference`): **`avin doc --check --complete` fails on a public
+  declaration with no description and on a module with no introduction.** An inherited description
+  counts, and an `impl` and an `export` need none. ALTERNATIVE: part of `--check` (a program that
+  documents only what needs it could no longer use the check for its links).
+- Settled on the user's delegation 2026-12-24 (branch `library-reference`): **`avin doc` and hover show the default of a
+  class's parameter and of a variant's field**, as written, as they do a function's; and `avin doc`
+  leaves out an impl of a private trait or for a private type, which no other module can name.
+- Settled on the user's delegation 2026-12-24 (branch `library-reference`; [doc comments](/spec/declarations/#doc-comments)):
+  **an indented block of a doc comment is Avin code**, coloured as a fenced one with no language is, in
+  the HTML pages, the Markdown pages and hover. Unlike a fenced one it is not parsed by `--check`,
+  since many show only the arms of a `match` or a part of a call. Text that is not Avin is fenced as
+  `text`. The Markdown pages, hover and completion hold the block as a fenced one of `avin`.
+  ALTERNATIVE: colour only fenced blocks (every indented example in the standard library would have to
+  be written again).
+- Settled on the user's delegation 2026-12-24 (branch `library-reference`): **`--std-url https://avinlang.dev/library` links to
+  the pages of this site**, `/library/avin-fs/`; any other address is that of HTML pages, `avin.fs.html`,
+  as before. The one address is known to the compiler. ALTERNATIVES: an option that says which of the
+  two forms the pages have (the site's address alone would still give links that lead nowhere); the
+  site's form for every address (whoever publishes the HTML pages could no longer be linked to); a
+  final `/` that means directories (easily left out, with nothing to tell of it).
+- Settled on the user's delegation 2026-12-24 (branch `param-comments`; [doc comments](/spec/declarations/#doc-comments)):
+  **a comment above a constructor parameter that begins its line is its field's**: hover and completion
+  show it wherever they show the parameter, and a page for a class's public `val` and `var` ones and a data type's
+  fields. A variant's field is listed under its variant only where it has a comment, since the
+  variant's header shows them all. `--complete` counts the comment, and still asks for none where the type
+  has a description: a type's comment often says what its fields are. A function's parameters stay
+  off the pages. ALTERNATIVES: a private or plain parameter on the page (no other module can name
+  it); every variant's field an entry (most would repeat the header); `--complete` asking for each
+  field's own (every small record would need three comments for one).
+- Settled on the user's delegation 2026-12-24 (branch `param-comments`): **a parameter list with comments has the layout it has
+  without them**: one parameter per line four columns in, a comma after the last, the closing bracket
+  on its own line, a parameter too wide for its line broken as any is. A comment stays above or after
+  the parameter it was at, one after the last parameter stands with the parameters, and a blank line
+  beside a comment stays, so that a comment never becomes a parameter's by formatting. A comment
+  inside a parameter, in its default say, keeps the statement's line breaks, with the same four columns.
+  ALTERNATIVE: keep the line breaks of every commented list and only indent it by four (a list closed on
+  its last parameter's line, or a parameter too wide, would be laid out otherwise for having a
+  comment).
 - Proposed 2026-12-22 (branch `ch14-tools`): **a trap in a program built for its tests names its file
   by the path from the program's root**, the form the report's headings have: an assertion, a trap
   the compiler places, and a contract's `called at`. A file outside the root (a dependency's, the
@@ -20603,6 +20836,209 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   FromPairs` still holds only where `A` is a `FromPairs` too, as before. ALTERNATIVE: have a template
   state its hook's bound in its header, which would free such a parameter and is a syntax of its own.
   Review with the user.
+- Settled on the user's delegation 2026-12-23 (branch `package-imports`): **a package imports only from
+  the packages its own manifest names** ([packages](/spec/packages/#what-a-dependency-brings-in)). A
+  module of a package that only a dependency names is refused, the error naming the package and the
+  entry to add at the version in use, because the program would stop compiling when that dependency
+  dropped the package. A name a dependency exports from another package is the dependency's own.
+  ALTERNATIVES: a warning, which a build nobody reads would not show; leaving it, as before. Review
+  with the user: a program that did this must now name the package.
+- Settled on the user's delegation 2026-12-24 (branch `package-imports`): **a fetched package's own files are not held to that rule in its
+  users' builds**, only a path dependency's, a workspace member's and the program's: a user cannot
+  change a release, and its author's build refuses it. ALTERNATIVE: refusing it everywhere, which
+  leaves the user with a release that cannot be built.
+- Settled on the user's delegation 2026-12-24 (branch `package-imports`): **an `export` is refused where an import of the same path is**, by
+  this rule, by a feature's gate and by a file's machines alike. An export of a gated module from an
+  ungated one compiled whenever the feature was on. ALTERNATIVE: imports alone.
+- Settled on the user's delegation 2026-12-24 (branch `package-imports`): **a fetched package whose files were changed is refused, in the
+  cache and in `vendor/`**, by comparing each file's size and times with those it had when the tree last
+  hashed as recorded and hashing again only where they differ. The record is beside the cache's entry,
+  and under the project's `.avin/vendor/` for a vendored one, since times are each machine's own and
+  `vendor/` is committed. A `.DS_Store` is passed over. ALTERNATIVES: hashing every file on every build,
+  which costs with the size of the packages; trusting the recorded hash, which let an edit go unseen;
+  the record in the machine's cache, which a project built with no cache directory would lack.
+- Settled on the user's delegation 2026-12-24 (branch `package-imports`): **`AVIN_CACHE` names the directory of builds alone**, and fetched
+  packages stay in the user's cache directory. This was so and is now said. ALTERNATIVE: moving both,
+  so that a build given a clean cache would fetch every package again.
+- Settled on the user's delegation 2026-12-24 (branch `profiler`): **`--profile` belongs to `avin run` and `avin build`**, the executable
+  built with it reporting each time it runs. `avin test` has none: its tests are a process each.
+  ALTERNATIVE: a report for each test, or one summed over them, once somebody asks for it.
+- Settled on the user's delegation 2026-12-24 (branch `profiler`): **a profile counts and times calls by code built into the program**, put
+  in before anything is inlined, so the counts are exact and the same at `-O0` and `-O2`, and a program
+  built without it is unchanged. The cost is some tens of nanoseconds a call, which makes a small
+  function called very often look slower than it is; the page says so. ALTERNATIVE: sampling the
+  running program (far cheaper, but with no counts, and different at every run).
+- Settled on the user's delegation 2026-12-24 (branch `profiler`): **a row is a function the program itself declares**, its packages'
+  included: every instance of a generic function in one row, each overload in its own, a local function
+  as `outer.inner`, a lambda as `lambda in outer`, an actor's handler as `Actor.receive`. The standard
+  library's functions are not shown, and what they cost is their caller's; so is an argument passed by
+  name or a default argument's own code. ALTERNATIVES: a row for each instance (one function told in
+  parts); the library's functions shown too (a beginner's report full of names the program never
+  wrote).
+- Settled on the user's delegation 2026-12-24 (branch `profiler`): **the report has calls, self time, total time and the memory
+  allocated**, sorted by self time, or by calls with `--no-times`, which leaves the times out and makes
+  the report the same on every run. 20 functions are shown, `--profile=all` showing every one. It goes
+  to standard error once the program has ended, no line wider than 72 columns. There is no form for
+  another program to read. ALTERNATIVES: sorting by total time (`main` is always first); a file named
+  on the command line (`2>` does it).
+- Settled on the user's delegation 2026-12-24 (branch `profiler`): **time a thread spends waiting is not counted**, for a lock, a channel, a
+  sleep, a join, a socket or standard input, nor time a lightweight thread is ready and not running. A
+  function running on several threads has the sum of their times, which can exceed the time the program
+  took. ALTERNATIVE: the time on the clock, which would put every sleeping function first.
+- Settled on the user's delegation 2026-12-24 (branch `profiler`): **a tail call of another function the program declares stays one under a
+  profile; any other tail call, of a function value, through a method table or of the library, returns
+  to its caller first**, since only a function that is itself counted can say the caller is over. Such
+  calls nested very deeply can overflow a profiled program's stack where the plain program's does not.
+  ALTERNATIVE: counting the library's functions too, unshown, at a cost to every call.
+  **Review with the user**: it is the one way a profiled program can behave differently.
+- Settled on the user's delegation 2026-12-24 (branch `union-ranged-literal`; [unions](/spec/unions/)): **a ranged or predicate type is
+  a member a literal given to a union may fit, of any kind of literal; only a literal enters it of
+  itself.** `40` is the `Percent` of `Percent | string`, and an `int` in a variable, or folded from
+  literals (`20 + 20`), is refused as a union's other numbers are, to be written `Percent(n)`. Two
+  members that admit it, two predicate types included, are an error naming both; none admitting it
+  is one naming the interval. WHY: a literal's member is known where it is written, and an `int`
+  entering a member would be a check that traps where a union's injection never does. ALTERNATIVE:
+  entering any value of the root, as a parameter of the type alone does.
+- Settled on the user's delegation 2026-12-24 (branch `union-ranged-literal`; [declarations](/spec/declarations/)): **among overloads a
+  number literal takes a ranged or predicate type, alone or in a union, after the built-in numbers
+  and before the types that take integers or decimals**: `f(40)` beside `f(n: int)` and
+  `f(p: Percent)` calls the first, and beside `f(n: BigInt)` and `f(p: Percent)` the second.
+  ALTERNATIVES: refusing the call (one function taking a `Percent` accepts the literal); after
+  `BigInt` (a ranged `int` is nearer an integer literal).
+- Settled on the user's delegation 2026-12-24 (branch `union-ranged-literal`): **a declaration refused is reported once.** A variant
+  whose result is refused, a function whose signature holds a refused type, a type parameter whose
+  bound is refused and a class whose parent is refused cause no error where they are used: what they
+  seem to lack may be what was refused. ALTERNATIVE: checking each use against what is left of the
+  declaration, one mistake told many times.
+- Settled on the user's delegation 2026-12-24 (branch `future-all`; [threads](/spec/threads/#what-is-shared)): **handing a value over
+  stops at an object whose type can hold no handle**, besides one shared between owners. The compiler
+  decides it for each type and marks the type's record, from every field the object has: a function,
+  an `Any`, or a field of a trait or an open or abstract class may hide a handle, so such a type is
+  still looked into. A field typed as one of the library's collections (`Set`, `Queue`) is judged by
+  every type of the program that implements it; one typed `Map` or `Seq` is always looked into, since
+  `withDefault` makes a map that keeps a function. The map such a field holds stops the search
+  itself, so only a collection of many of them costs its length. WHY: a future's or a thread's body
+  is a function, whose type shows nothing of its captures, so each start looked through all it
+  captured: futures that each read one vector cost the square of its length. ALTERNATIVES: judging a
+  collection's fields by its type arguments, as a send judges its message (misses a handle an
+  iterator holds behind a trait); a walk that remembers what it visited from one hand-over to the
+  next (another thread may have changed it).
+- Settled on the user's delegation 2026-12-24 (branch `future-all`): **what `Future.all` gathers and where a future's value is left are
+  shared between owners**, so handing over a function that waits on them stops there. Each value's
+  handles are put in transit as it is gathered. WHY: registering each function looked through all the
+  values gathered so far. ALTERNATIVE: the rule above alone (still the square for futures of
+  connections, functions or a trait's objects).
+- Settled on the user's delegation 2026-12-24 (branch `future-all`): **`xs.traverse(f)` and `xs.sequence()` with futures are refused by
+  naming `Future.traverse(xs, f)` and `Future.all(xs)`**, on a collection only. ALTERNATIVE: an
+  `Applicative` for `Future`, which its `Sendable` bounds rule out.
+- Settled on the user's delegation 2026-12-23 (branch `workspace-commands`;
+  [workspaces](/spec/packages/#commands-over-a-workspace)): **at the root of a workspace that is no
+  package, `avin check`, `avin test`, `avin doc --check` and `avin fmt` go over every member**, in the
+  workspace's order, each named before its output, going on after one that fails, with one summary at
+  the end and a non-zero exit if any failed. The commands that make or run one program stay refused
+  there, listing the members. WHY: these four ask a question whose answer for a workspace is its
+  members' together. ALTERNATIVE: refusing every command there, as before, which leaves each project
+  to write the loop. Review with the user.
+  - Settled on the user's delegation 2026-12-24: **`--workspace` asks for every member** at a root that is a package too, and from
+    anywhere inside a workspace; those four commands take it and no other. ALTERNATIVES: the root's
+    own command going over every member (a package's command would mean more once it gained a
+    `workspace` list); the flag at a package's root alone (from inside a member the way to ask would
+    be a path of `..`s).
+  - Settled on the user's delegation 2026-12-24: **a filter that finds no test in a member is no failure of that member**, and fails the
+    command only when no member has one. ALTERNATIVE: each member's own rule, under which a filter
+    for one test could never pass over a workspace.
+  - Settled on the user's delegation 2026-12-24: **`--features` gives each member the names it declares**, and a name no member declares
+    is refused, as `avin vendor` does for a whole workspace. ALTERNATIVE: every name to every member,
+    which fails unless all of them declare it.
+  - Settled on the user's delegation 2026-12-24: **a member that does not build for the machine is skipped, saying so**, and is no
+    failure, as resolving a whole workspace leaves it out. ALTERNATIVE: its refusal counted as a
+    failure, which would fail every run over a workspace with one Linux-only member on macOS.
+  - Settled on the user's delegation 2026-12-24: **one member's build on a machine selects versions over the members that build for that
+    machine**, as resolving the whole workspace does. Before, a member that did not build for it
+    refused every other member's build. ALTERNATIVE: that member's dependencies still counted in the
+    selection, which would give a machine another version in one member's build than `avin tidy`
+    records for it.
+  - Settled on the user's delegation 2026-12-24: **`avin fmt` formats the files in no member too**, after the members, each file once
+    with the innermost member it is in, and says everything but `--check`'s list of files on standard
+    error. ALTERNATIVE: the members' files alone, which would silently leave out scripts at the root
+    that `avin fmt` there formatted before.
+  - Settled on the user's delegation 2026-12-24: **a workspace with no members is an error** for these commands. ALTERNATIVE: success,
+    which hides a pattern that matches nothing.
+- Settled on the user's delegation 2026-12-24 (branch `workspace-commands`): **a command given no path answers as it does given `.`**, a
+  directory with nothing in it being refused in the same words named or not. ALTERNATIVE: none
+  weighed; the two differed by accident.
+- Settled on the user's delegation 2026-12-24 (branch `byte-reader`; [`avin.binary`](/spec/system-library/#avinbinary)): **binary data is
+  read through a reader that a read past the end fails, answering zero**, and `binary.read(bytes)` with
+  a block, or `check()`, answers the first failure. Choices: (1) No read answers a `Result` or an
+  `Option`, so a record is read as `Table(r.text(4), r.u32(), r.u32())` and a function that reads one
+  answers a plain value. A zero needs no new care, since the data could have held it, and a failed
+  reader has nothing remaining, so a loop on what remains ends. ALTERNATIVES: an `Option` or a `Result`
+  from each read with `?`, which puts a `?` on every field and an `Option` on every function that
+  reads one, and says nothing of where; a trap, which no program can answer for a file it was given; a
+  block left at the failure itself, which the language has no way to do.
+  (2) The error keeps its parts and its message is made when it is asked for, so a read allocates
+  nothing on any path, which made one `u16()` 1.6 times as fast (3.3 to 2.1 ns). A million take 1.8
+  ns each against 0.7 ns indexed by hand. (3) `u64()` fails for a value past the greatest `long`,
+  as Avin has no unsigned integers, and `i64()` gives the bits. ALTERNATIVE: `u64()` answering a
+  negative number, which a program would take for an offset. (4) The byte order belongs to the reader,
+  big-endian unless it is told, and may be changed, for data that begins by saying its order.
+  ALTERNATIVE: `u16le()` beside `u16()`, which doubles the methods and cannot be chosen by the data.
+  (5) Offsets and counts are of any integer type, so that a `u32()` is passed on without a conversion
+  that could trap. (6) A section shares its reader's failure and not its position. (7) The writer
+  traps for a number its field cannot hold. ALTERNATIVE: keeping the low bits, a wrong file and no
+  word of it. (8) `fixed` and `f2dot14` are there because nearly every font table has one, and the
+  writer's have a rounding and a range to get right.
+  `avin.cbor` and `avin.msgpack` keep their own few lines of big-endian code: a MessagePack timestamp
+  took twice as long through a reader or a writer of its own, and small integers written through a
+  `BinaryWriter` up to twice as long as through their `Buffer`.
+- Settled on the user's delegation 2026-12-22 (branch `result-get`): **`Result` has `get`, answering
+  the value of an `Ok` and trapping on an `Err` with the error in the trap**, `get of Err: <error>`,
+  at the caller's place, as `Option.get` does ([errors](/spec/errors/#option-and-result)). WHY: a
+  test or a script wrote `.ok.get`, which dropped the error and said only "get of None", or carried
+  a helper of its own. No reason for leaving it out was on record. ALTERNATIVES: `expect(message)`
+  (a sentence to invent at each call, where the error already says what went wrong); leaving it to
+  `getOrElse(fail(…))`, which cannot name the error. Review with the user: it makes trapping on a
+  failure as short as `?` is.
+- Settled on the user's delegation 2026-12-24 (branch `result-get`): **`Result.get` puts no bound on the error type; an error with no
+  `Display` is shown by its type's name**, as `println` shows it. WHY: every `Result` has the
+  method, and generic code over any `E` may call it; the name still says what kind of failure it
+  was. ALTERNATIVES: `get` only where `E: Display`, as a `main` that answers a `Result` asks (the
+  method would be missing from some results, and a generic caller would need the bound); the error's
+  `Debug` form where there is no `Display` (a form nobody chose to show).
+- Proposed 2026-12-22, not built (branch `result-get`): **the mirror for tests, `getErr`, answering
+  the error of an `Err` and trapping on an `Ok` with `getErr of Ok: <value>`.** WHY: a test of a
+  refusal writes `.err.get`, which on an unexpected success says "get of None" and not what was
+  answered. ALTERNATIVES: leave it to `assertEq(r, Err(…))`, which shows both sides but needs the
+  whole error written out, `Eq` and `Debug`.
+- Settled on the user's delegation 2026-12-24 (branch `vector-iteration`): **`for` over a `Vector` stays a traversal through
+  `iterator()`, made fast by the compiler knowing the iterator**, not by a loop of its own. What a call
+  through a method table returns is followed wherever only one method can run, so the iterator is kept
+  as its fields in a program that has other sequences too, and the same holds for every collection. A
+  vector's iterator finds its next leaf when it takes the last element of one, so `hasNext` is one
+  comparison, which the read of the element shares. ALTERNATIVES: a loop over leaves written by the
+  compiler for a `Vector` alone (helps nothing else, and a second meaning of `for` to keep right for
+  `break`, `continue` and `else`); `for` as `foreach` (a closure, which the loop's jumps cannot leave).
+- Settled on the user's delegation 2026-12-24 (branch `c-owned-memory`): **`frees(data)` before a function pointer in a C prototype gives C
+  a copy of `data` and the function that frees it**
+  ([C bindings](/spec/c-bindings/#memory-c-keeps-and-frees)). *Why*: Cairo's
+  `cairo_surface_set_mime_data` and functions like it keep memory past the handle they were called on,
+  so nothing Avin holds can say when it may go; `keeps:` with a null destroy was a use after free. A
+  copy needs no pin, no root and no Avin code, so C may free it on any thread, in a collection or in a
+  finalizer, and a word in the prototype says which function frees which parameter, as `length(data)`
+  does. ALTERNATIVES: pinning the Avin object and unpinning it from the function, which saves the copy
+  but keeps an array C may read while the program writes it, and cannot find the pin where C passes back
+  the memory alone; a package's own C function, which is what the gap asked for; a key of `@c`, as
+  `gives: "data"`, which would still have to name the function.
+  - **The function's own `userdata` says which of its parameters is the memory**: the binding's
+    `userdata`, or `data` itself where the function takes no closure. ALTERNATIVE: taking the first
+    pointer, wrong for `(info, data, size)` functions passed another `info`.
+  - **A failed call frees the copy unless C freed it during the call**, so a library that destroys on
+    failure and one that does not are bound alike. Trusted: a library that fails calls the function
+    before it returns or never. ALTERNATIVE: a word saying which, a double free or a leak where it is
+    wrong. Only an `Err` or a `None` handle is a failure; an `int` or `bool` answer leaves the copy
+    to C, since a wrong guess would free memory C uses, where a leak is safe.
+  - **A `ByteBlock` is refused**, since it is never copied. ALTERNATIVE: keeping the block until the
+    function is called, a possible addition for memory too large to copy.
 - Settled on the user's delegation 2026-12-22 (built on branch `fmt-tuple-comma`): **`avin fmt`
   lays out a tuple whose item must break at an operator as it does a call's arguments**, one item
   per line and the closing bracket on its own line, and so any list that begins an argument; before,
@@ -20645,6 +21081,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   name a string it did not define, which failed in clang. `type_of` still describes a type as it was
   written. ALTERNATIVES: the spelling in the instance's cache key (every instance over a union made
   once per spelling).
+- Settled on the user's delegation 2026-12-24 (branch `arm-type-advice`): **arms or clauses that each yield what a type
+  parameter is there are said to agree on no type, and the result to declare is named**, `-> T` or a
+  type built of it such as `-> Option[T]`, where every arm yields it and the `match` is what the
+  function yields ([diagnostics](/spec/refined-variants/#diagnostics)). The error is reported once
+  every arm is checked. WHY: "declare `int | bool`" was advised of `IntLit(n) -> n` and
+  `BoolLit(b) -> b`, a type no caller wants. ALTERNATIVES: inferring `T` (an arm yields its own type
+  as written, and a signature that others read is worth writing).
+- Settled on the user's delegation 2026-12-24 (branch `arm-type-advice`): **a value whose type holds a member where a union
+  with a scalar member is expected is answered with one call, first**: ``write `xs.map(x -> x)` ``, of
+  the program's own expression, the union written as its type argument only where a call infers it.
+  The unrelated traits two types share are named only where a common type was looked for, never where
+  a type was expected, and without those that are only bounds (`Ord`, `Monoid`), those private to
+  another module, and `Display`, `Debug`, `Hash` and `Sendable`. With none left, the union to declare
+  or write is advised, as for two types that share nothing. ALTERNATIVES: always writing the type
+  argument (longer, and needed only in a generic call); naming every shared trait (most cannot be
+  written as a type).
 - Settled on the user's delegation 2026-12-23 (branch `lazy-list-cycles`; [LazyList](/spec/collections/#lazylist)): **a lazy list that goes
   round is shown with each element once and then `↻`**, by `Display` and `Debug`: `[1, ↻]`,
   `[0, 1, 2, ↻]`, in constant memory and evaluating nothing. The mark comes once the circle's closing
@@ -20722,6 +21174,42 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   WHY: a line holding only `(`'s one item costs two lines and says nothing. ALTERNATIVES: align the
   later lines with the argument (they drift right with the call's name); keep the argument on its own
   line when nothing inside it breaks (the form the rule is against).
+- Settled on the user's delegation 2026-12-24 (branch `fmt-short-forms`; from the user's reading of the course book): **where no break inside a
+  sole argument makes its lines fit, or a chain follows a lambda's call, `avin fmt` gives the
+  argument a line of its own**, two columns in, between the call's brackets:
+  - a string or other argument with nowhere to break, `println(` / `f"…"` / `)`, is joined into one
+    line only where that line fits, and laid out so where it does not and the three lines do, however
+    the source wrote it. Of nested calls it is the outermost whose argument then fits;
+  - a lambda's body goes under its `->` only where no chain follows the call. In
+    `Weighted(xs.map((w, i) -> …).toVector)` the end of the chain would hang off the body, so the
+    argument of `Weighted` stands alone where it fits a line, and the lambda in `map`'s brackets
+    where it does not.
+
+  An argument of at most 32 columns still never stands alone unless it is such a lambda, and operators, lists
+  and the line under an `=` or `->` still come first. WHY: a line stays too long only where no layout
+  makes it fit. ALTERNATIVES: leave the body under the `->` with the chain after it (what follows
+  the call is easy to miss).
+- Settled on the user's delegation 2026-12-24 (branch `fmt-short-forms`): **a chain of calls too wide for its line breaks at its dots,
+  one call per line, two columns in, before any call's own arguments are opened**, and where it is a
+  call's sole argument it then starts on a line of its own. A chain here has two calls or more with
+  arguments; the first line holds what comes before the first call (`xs`, `router()`), or a call on a
+  type whole (`cli.Parser("grep")`). Opening the arguments of the last call alone stays the layout
+  where everything before them fits, nothing of the chain follows and they are not one argument of at
+  most 32 columns (`.mapErr(failed("copy", subject))` gets its own line), and a first call too wide for a
+  line of its own is opened with the chain going on after its `)`. WHY: each step of the chain
+  reads alike. ALTERNATIVES: the first call beside the name (`xs.map(f)`, then `.filter(g)`: the
+  steps stand at two depths); break only a chain of three calls (two long ones split one's arguments).
+- Settled on the user's delegation 2026-12-24 (branch `fmt-short-forms`): **a binding's value that is a one-line `if` goes under
+  the `=`, whole where it fits a line there and in block form where not**, as a definition's body
+  does, and before an operator in its last branch is broken. An assignment keeps its `=` and value
+  together. WHY: such a line was left at any length. ALTERNATIVES: a line for each branch, `then`
+  and all, as inside brackets (a definition's body would be laid out another way).
+- Settled on the user's delegation 2026-12-24 (branch `fmt-short-forms`): **an `else if` chain put in block form is written flat, with
+  `elif`**, not as an `if` a level deeper in each `else`. The chain of a `while`'s or a `for`'s `else`,
+  and a line that starts with `else if`, keep the two words; so does a chain that fits its line. The
+  two spellings have one syntax tree. WHY: the branches of one choice read at one depth.
+  ALTERNATIVES: keep `else if` (block form is written with `elif` everywhere else); rewrite every
+  `else if` (changes lines that need no layout).
 - Settled on the user's delegation 2026-12-22 (branch `trap-reports`; [errors](/spec/errors/#a-traps-report)):
   **a trap's report wraps its reason at 76 columns, by the rule of a compile-time message, and puts
   each place on a line of its own**; a clause's condition stands in backquotes. WHY: a report fits a
@@ -20802,6 +21290,317 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   until its first harmless call. ALTERNATIVES: checking an uncalled one only for what it reaches
   whatever its types are (nothing said of a type of the same package that breaks it); checking every
   one at its bounds, called or not (a type of the program that is never used with it refuses it).
+- Settled on the user's delegation 2026-12-24 (branch `literal-beside-number`; [inference](/spec/generics/#inference),
+  [literals](/spec/collections/#literals)): **a call holds a literal, for the order arguments are
+  checked in, only where the literal's type takes part in the call's**: where it is given for a
+  parameter naming a type parameter that the call infers and that its result names, directly or
+  through a bound. `same(two("a", 7), Bad(["a"]))` with `two(s: string, n: int) -> W` was refused: any
+  call holding a number counted as open, so `Bad(["a"])` was checked first and made a `Vector`. The
+  signature is the one the call resolves to, found by checking the call with nothing reported up to
+  where its signature is known, and only where a type argument is still open; so methods, statics,
+  overloads and function values are answered alike, and the answer is kept by the call's place.
+  Choosing among overloads asks the question as before, so no choice changes. ALTERNATIVES: resolve
+  the callee from its name (would repeat the call rules, and miss methods and overloads); treat only
+  data constructors as open (`keep(1)` beside a `long` would stop taking it).
+- Settled on the user's delegation 2026-12-24 (branch `literal-beside-number`; [literals](/spec/collections/#literals)): **an element of
+  a literal, or a map literal's key or value, that is or holds a collection literal is checked after
+  the others of its kind**, as an argument, a branch and an arm are: `[["a"], s]` with
+  `s: List[string]` is a `Vector[List[string]]`, as `[s, ["a"]]` was. WHY: the order of the elements
+  decided whether they had a common type. ALTERNATIVE: leave the first element to decide (the error
+  named a `Vector` the reader never wrote).
+- Settled on the user's delegation 2026-12-24 (branch `literal-beside-number`; [literals](/spec/collections/#literals)): **a literal
+  inside a compared value takes what the other operand has in its place**, in either order, for `==`,
+  `!=` and the orderings: `x == Bad(["a"])` with `x: V[int, List[string]]`, `far == Some(5)` with
+  `far: Option[long]`. The type is only suggested: a value that does not check against it is checked
+  by itself, and the comparison names the two types. WHY: a bare literal did, and so does one passed
+  to `assertEq`. ALTERNATIVE: demand the type (a mismatch would be reported inside the value rather
+  than as a comparison of two types, and values that compare today could be refused).
+- Settled on the user's delegation 2026-12-24 (branch `literal-beside-number`): **advice to write a type argument names types the reader
+  can write**: where nothing decides one, its parameter's name stands in the example and the message
+  says so, "as in `Array[T]()`, with a type in place of `T`"; a function named as a value, or a
+  superclass, has every type argument written, not one. A call of a variant whose declared result was
+  refused (`Small(value: int) -> Expr[Percent]`, a ranged type) reports nothing further: its missing
+  type argument followed from that error, and `Small` takes none to write. WHY: `Small[T](3)` and
+  `Small[int](3)` both failed when followed. ALTERNATIVE: `int` for every one (reads as the type to
+  use, and is wrong where a bound excludes it).
+- Settled on the user's delegation 2026-12-24 (branch `trap-wording`; [types](/spec/types/#string)): **a read of text that traps gives
+  as its reason the sentence its `Result` form answers.** `"4x".toInt` traps with `"4x" is not a
+  number`, as `BigInt`, `BigDecimal` and `Rational` of a text do (`BigInt(text, radix)` adds `in base
+  7` where the radix is not 10); a number too large says the type and, for an integer, its limits in
+  both forms. `NumberError.NumberOutOfRange(text)` becomes `NumberOutOfRange(text, target)`, `target`
+  being `"int"`, `"long"` or `"real"`, since the message cannot name a type the value does not hold.
+  `"yes".toBool` traps with `"yes" is not true or false`. WHY: one failure, one sentence. ALTERNATIVES:
+  both say `"…" is out of range` and `NumberError` keeps its shape (the trap no longer says which
+  type or how far it reaches). **Review with the user:** the added field changes a public shape.
+- Settled on the user's delegation 2026-12-24 (branch `trap-wording`; [threads](/spec/threads/#diagnostics)): **the deadlock report and
+  the thread dump are laid out as a trap's report is**: a thread's line wraps at 76 columns under its
+  first character, as does the line of idle actors, and in the deadlock report `at` and `started at`
+  each take a line of their own, two columns further in than the thread. The thread dump names no
+  places, as before. ALTERNATIVES: places at the threads' own indent (a place reads as another
+  thread).
+- Settled on the user's delegation 2026-12-24 (branch `log-control-chars`): **`avin.log` writes no character raw that moves a terminal,
+  ends a line or reorders what is shown**, in a text line and a JSON line alike
+  ([system library](/spec/system-library/)): every control character (U+0000 to U+001F, U+007F to
+  U+009F), U+2028, U+2029, and the direction controls U+061C, U+200E, U+200F, U+202A to U+202E and
+  U+2066 to U+2069, each as `\uXXXX` or JSON's short form, and a text key or value holding one is
+  quoted. WHY: what a program logs often holds text from a request, which could otherwise move the
+  reader's terminal (U+009B), split a record in two (U+0085, U+2028) or show it in another order than
+  it was written. A JSON reader gets the same string from the escape. The cost is that right-to-left
+  text carrying explicit marks shows them as escapes. ALTERNATIVES: escaping only the C0 controls and
+  DEL, as strict JSON asks (leaves the fault); escaping every character outside ASCII (letters of
+  most languages become unreadable); escaping every invisible format character (breaks emoji and
+  scripts that need joiners); escaping in text lines only (a JSON log is read in a terminal too).
+- Settled on the user's delegation 2026-12-24 (branch `repl-warnings`; [the interactive session](/getting-started/#the-interactive-session)):
+  **warnings are shown wherever code is compiled.** An input of `avin repl` shows its own, once, before
+  its value or beside its errors, and none for an earlier input, for the lines the session writes around
+  one, or for the modules of the program it was started in. In piped input they go to standard error
+  and are no failure; in a transcript (`--echo`) they stand under the input. `:type` shows none, since
+  the input that uses the expression will. **`avin run` and `avin test` write a program's warnings every
+  time**, from the record beside the cached executable where nothing is compiled. WHY: a warning
+  shown only by the run that compiled is gone before it is read. ALTERNATIVES: checking the program again
+  on a cached run (the time the cache saves); warnings on standard output in piped input (they would
+  mix with the values a script reads).
+- Settled on the user's delegation 2026-12-24 (branch `message-names`; [contextual parameters](/spec/contextual-parameters/)): **the
+  lambda shown for a function of other modes calls the function by the name it was passed by**,
+  `using log -> greet(log)`, its parameter named apart from that name; a function written as anything
+  but a name, or longer than 40 bytes, is told to be named first. WHY: the advice is to be pasted,
+  and a program has no `f`. ALTERNATIVE: calling the expression in the lambda,
+  `using log -> make()(log)` (computes it again at every call).
+- Settled on the user's delegation 2026-12-24 (branch `message-names`; [match](/spec/operators-and-control-flow/)): **a value left out is
+  written with a string or a real no arm takes where the arms test one**: `"other"`, then `"other2"`,
+  and `0.0`, `1.0`, `-1.0` or a number between or beyond the arms' own. Where the arms take every
+  number, only `NaN` is left, which no pattern writes, and `_` stands for it. WHY: `Address(_, _)`
+  under arms for `"UK"` and `"IE"` said that every address was missing. ALTERNATIVES: `""` (reads as
+  the empty string being the case forgotten); "any other string" in words (is no pattern to paste).
+- Settled on the user's delegation 2026-12-24 (branch `message-names`): **a call that misses a bound names the type argument that misses
+  it**, "`sqrt` needs `T: Float`, which `int` does not meet" on a `Complex[int]`, and calls a type
+  parameter of the code around the call one ("which the type parameter `T` here does not meet"),
+  since the bound's own parameter often has that name. ALTERNATIVE: naming the receiver beside it
+  (longer, and the receiver is what the reader wrote).
+- Settled on the user's delegation 2026-12-24 (branch `message-names`): **an error that would name a type already in error is not
+  shown**, since what made the type fail has been reported, and an operator whose operand holds such
+  a type yields one. WHY: one mistake is one error, and `<error>` is no type a program writes.
+  ALTERNATIVE: a check at each message (one more place to forget in each new message).
+- Settled on the user's delegation 2026-12-24 (branch `report-control-chars`; [errors](/spec/errors/#a-traps-report)): **a report on
+  standard error writes no character raw that moves a terminal, splits a line or reorders text**: a
+  trap's reason, the name of an actor in it, in its restart line and in the deadlock report, the
+  error `main` answers, and the `report` of a command-line mistake. The characters are those
+  `avin.log` escapes, but for the line break and the tab, which stay, since a reason may have several
+  lines; each is written as a string literal writes it. A backslash stays as it is, so a reason that
+  already shows a quoted value is not escaped twice, at the cost that a text holding the six
+  characters `\u{1b}` reads the same as one holding U+001B. The reason a program reads is unchanged,
+  and `avin test` looks for the text of `should_trap` as the report writes it. WHY: these texts often
+  hold a request's or a user's own, which could otherwise clear the reader's screen or hide part of
+  the report. One function of the runtime does it for all of them. ALTERNATIVES: escaping when a
+  reason is made (a program would read the escaped text); keeping U+001B so that an error may hold
+  color (nothing tells the program's own from a request's); escaping only where standard error is a
+  terminal (a log file is read in one later).
+- Settled on the user's delegation 2026-12-23 (branch `real-order`): **`real`'s `compare` is a total
+  order, with NaN equal to itself and after every other real; the operators `<`, `<=`, `>`, `>=` and
+  `==` on reals stay IEEE 754's** ([equality](/spec/equality-and-memory/)). WHY: with NaN equal to
+  every number, `compare` was no order: a sort left its input half sorted, `search` found a NaN at any
+  index, and a sorted map or set with a NaN key lost others. ALTERNATIVES: refuse `Ord` to `real`,
+  which takes `sorted` from every program for a value few hold; trap on a NaN; NaN before every other.
+  **Review with the user**: `compare` and `<` now differ on NaN.
+- Settled on the user's delegation 2026-12-24 (branch `real-order`): **the choices that follow from it.** (1) `-0.0` and `0.0` are equal
+  under `compare`, so `compare` is zero wherever `==` holds, the hashes agree, and a `TreeSet` holds
+  what a `HashSet` does. ALTERNATIVE: `-0.0` first, as IEEE 754's own total order has it, which makes a
+  sorted set and a hash set of the same numbers differ. (2) Every NaN is one value under `compare`,
+  its sign and payload ignored. (3) `less`, `lessOrEqual`, `greater`, `greaterOrEqual` and `equals` on
+  a `real` are the operators, so `x.less(y)` is `x < y`, and an operator means the same in generic code
+  as out of it. What puts values in order, in the library and in a program's generic code, calls
+  `compare`. ALTERNATIVE: generic code's `<` as `compare(…) < 0`, which gives one expression two
+  meanings by where it is written. (4) `max` and `min` over a collection, the free functions and the
+  `Max` and `Min` semigroups combine by the elements' own `max` and `min`, so all are NaN when any
+  value is, as `math.max` is, where the answer depended on the NaN's place. ALTERNATIVE: by `compare`,
+  so that `xs.min` passes over a NaN while `a min b` does not. (5) `maxBy` and `minBy`
+  choose an element by its key's `compare`: a NaN key is the greatest. (6) `clamp` checks its bounds by
+  `compare`, so a NaN lower bound traps where it passed silently, a NaN upper bound is none, and a NaN
+  value stays NaN. (7) A NaN key in a `HashMap` or a `HashSet` is never found, as `==` says;
+  a sorted map or set holds and finds one. ALTERNATIVE: hashed keys compared by an equality of their
+  own, a second meaning of "equal" that every key type would have to define.
+- Settled on the user's delegation 2026-12-24 (branch `regex-from`, asked for by texish's tokenizer): **[searching from a
+  position](/spec/regex/#searching-from-a-position)** in `avin.regex`.
+  - **A prepared text, `MatchInput(text)`**, is what a position is given in. It holds the characters
+    read once and the room searches work in, the backtrack stack and the marks of remembering loops,
+    so no search makes anything the size of the text. ALTERNATIVES: positions on the string searches
+    (each call would read the whole text again, so the plain way to write a tokenizer would be
+    quadratic); matching over the string's bytes (nothing to prepare, but the marks are still the size
+    of the text, and every step back over a character becomes a scan).
+  - **The present names, overloaded**: `findPrefixMatchOf(input, from = 0, lastEnd = from)` for a match
+    exactly at `from`, `findFirstMatchIn` for the first from there, the `findAll`, text, `matches` and
+    `try` forms beside them. ALTERNATIVES: new names (`matchAt`, `findFrom`), a second name for each
+    search. What it costs: `val f = r.findFirstIn` with no type written is now ambiguous; passed where
+    a function type is expected it is still chosen by that type.
+  - **The text before `from` is seen** by `^`, `\b`, `\B` and a lookbehind, always; hiding it is what
+    slicing does. ALTERNATIVE: a start bound beside the end bound, with no use asked for.
+  - **`\G` is `from` unless `lastEnd` says otherwise, -1 being nowhere.** ALTERNATIVE: an
+    `Option[int]`, which every caller giving a place would have to wrap.
+  - **An end bound is `input.until(end)`**, an input of its own that shares everything, and it hides the
+    text after it from `$`, `\z`, `\b` and a lookahead. ALTERNATIVES: a fourth argument to every
+    search; a bound the lookaheads see past, which no caller has asked for.
+  - **A position outside the text or inside a character traps**, as `slice` and `charAt` do, in the
+    checked searches too, whose error is a spent budget only. ALTERNATIVE: moving to the next
+    character, as `indexOf` does, which would report a match exactly at a place that is not one.
+  - **`input.characterEnd(at)`** is the way past an empty match or a character nothing matches.
+    ALTERNATIVE: a search that skips an empty match at `from`, a mode to remember.
+  - **`MatchScanner(input, regexes)`** answers the match that starts first of several regexes and which
+    regex made it, the earlier winning a tie. It keeps each regex's next match, so moving forward
+    through a text runs a regex again only past its match, and it stops each regex's search where a
+    better match already starts. ALTERNATIVES: one automaton for all the patterns (lookarounds, back
+    references and leftmost-first choices need the backtracking matcher, so it could only be a filter
+    before it); a compiled set of regexes apart from the scanner (nothing to compile together yet).
+
+- Settled on the user's delegation 2026-12-24 (branch `map-loop-changes`; [changing a collection while a loop reads
+  it](/spec/collections/#changing-a-collection-while-a-loop-reads-it)): **a mutable map, set or
+  priority queue may be changed while something walks it: the walk never traps, never gives an entry
+  that is not there at that moment, and gives each that stays exactly once.** WHY: a hash map's loop
+  gave the filler of an emptied slot, a rebuild made `foreach` trap, and `Buffer.map` read freed slots
+  when its function took elements out. The rule replaces three earlier decisions: that a tree map's,
+  a bit set's and a priority queue's iterator is a snapshot (it gave entries already removed), and
+  that whether a linked map's loop visits new keys is open in full (it is, but the loop now ends).
+  How:
+  - *Exactly once holds across a rebuild, at no cost to an ordinary loop.* A rebuild keeps the
+    entries' order, so a place in the old arrays is a place in the new. A map an iterator has been made
+    of empties the old arrays when it rebuilds, which costs it one more copy of the hashes; the
+    iterator then comes to its end, and only there looks for the arrays that follow. An iterator left
+    unfinished in a map rebuilt over and over keeps the hashes of each rebuild until it is stepped or
+    dropped.
+  - *A moved entry counts as added*, so `for (k, _) in m do m.moveToEnd(k)` ends after one round.
+    Alternative: giving a moved entry that was not reached, which needs a mark in each entry for each
+    loop under way.
+  - *A tree map's loop goes on over the tree it began with* and looks each entry up in the present one
+    once the map has changed. Its iterator and the immutable tree map's are of the public classes
+    `TreeMapIterator` and `TreeSetIterator`, whose constructors are private, so that the one can call
+    the other directly.
+  - *A priority queue tells equal elements apart* by a ticket for each, made only when the queue is
+    changed under a loop; from then until it is empty, adding and taking out move the tickets too.
+  - *A buffer and a deque are walked by position.* An insertion or removal before the walk's place
+    shifts it, since "exactly once" would need each buffer to know its iterators. ALTERNATIVE: a log
+    of shifts, which every iterator would read at each step.
+  - *`filterInPlace` and `mapInPlace` of a buffer and a deque still trap* where their function changes
+    the length, as settled on 2026-11-11. A sort whose comparison does so leaves the collection
+    unsorted. Review with the user: whether these three should be alike.
+  ALTERNATIVE to the whole: trapping on a change under a loop, which turns the ordinary "remove what
+  I have just seen" into an error found only when it runs.
+- Settled on the user's delegation 2026-12-24 (branch `array-fill`; [arrays](/spec/collections/#array)): **`Array.fill` and
+  `fillInPlace` write in bulk, and `Array.tabulate`, `Vector.fill`, `List.fill` and `ArraySeq.fill`
+  do not.** The first two are given one value; the others call a function or evaluate a by-name
+  element for each position, in order, which a program can observe. ALTERNATIVE: finding in the
+  compiler that such an element is a constant and filling with it (an optimization to earn its own
+  measurement; `Array.fill` is there to be written instead).
+
+- Settled on the user's delegation 2026-12-24 (branch `library-surprises`; [arrays](/spec/collections/#array)): **`fill` and
+  `tabulate` of every collection, `Array`'s included, give an empty one for a negative length.**
+  `Array`'s two trapped; those of `Vector`, `List`, `ArraySeq`, `LazyList` and `Iterator`, and
+  `Vector.iterate`, gave an empty one already, as `take`, `drop`, `takeRight`, `dropRight`, `splitAt`
+  and `padTo` clamp a negative count everywhere. WHY: `tabulate(n, f)` is `f` over `0..<n`, which is
+  empty for a negative `n`, so the call and the comprehension agree; and changing a `Vector` to an
+  `Array` does not change what a program does. What still traps: `string.repeat`, whose count is a
+  number of copies (settled); an array made with a length that something else claims, such as
+  `toArraySeq` of a sequence whose `length` is negative; `SecureRandom.nextBytes` and `ByteBlock`; and
+  a count that takes elements out of a buffer or a deque in place. ALTERNATIVE: trapping in all of
+  them, which finds a length worked out wrongly sooner, but breaks programs that rely on the empty
+  one and leaves `tabulate` unlike the range it stands for. Review with the user: whether
+  `string.repeat` should join them.
+
+- Settled on the user's delegation 2026-12-24 (branch `library-surprises`; [`avin.cli`](/spec/system-library/#avincli)): **an
+  int or real option's default is told from none, so a repeated option starts empty unless a default
+  is written, 0 included when it is.** `Parser.int` and `Parser.real` are each two overloads, one
+  without `default` and one that requires it, in the parameter order they had, so every call written
+  before means what it did but for `default = 0`: it now gives a repeated option `[0]`, and the help
+  shows `(default: 0)`, since the reason given for hiding it (that a written zero cannot be told from
+  an omitted one) is gone. `string` and `choice` stay as they were: an empty text is no default.
+  ALTERNATIVES: a default of type `Option[int]`, exact but written `Some(3)` at every declaration;
+  a special number standing for "none", which some program will want as its default; a repeated option
+  that never has its default, which makes `default = 3` with `repeated` silently useless.
+
+- Settled on the user's delegation 2026-12-24 (branch `library-surprises`; [`avin.log`](/spec/system-library/#avinlog)): **a
+  JSON log line holds each key once: a field whose key the line already has is written with a number
+  after its key, `time_2`, `a_2`, `a_3`.** The line's own `time`, `level` and `message`, the logger's
+  fields, each child's and the record's before it all count, the first keeping the key; the number is
+  the first that makes a key the line has not got. This replaces "a key written twice is written twice"
+  for JSON; text lines keep it, being for people, who see both. WHY: readers of an object with a key
+  twice keep the first, keep the last or refuse it, so a field was lost, or the record's own time
+  replaced, without a word. Nothing is lost now, a clash is plain to see in the line, and nothing
+  traps. A line of up to sixteen fields compares its keys without allocating, and only a clash, or a
+  longer line, builds a set. ALTERNATIVES: the last one wins, as a child overriding its parent (loses
+  what was logged, and a field named `level` would forge the record's); fields in an object of their
+  own (`"fields":{…}`), which keeps them clear of the line's keys but not of each other and changes
+  every line; one key with an array of the values, which changes the type a reader expects; a prefix,
+  `field.time`, which does nothing for a key given twice. Review with the user: whether a child's
+  field should instead replace its parent's of the same key.
+
+- Settled on the user's delegation 2026-12-24 (branch `library-surprises`; [one-time
+  passwords](/spec/system-library/#one-time-passwords)): **the `Display` and `Debug` of an `OtpUri` are
+  its kind, issuer and account, `OtpUri(totp Example:ann@example.com)`, and those of an `Argon2Hash`
+  its variant and costs.** Each showed what a log should not hold: the shared secret, and a hash to
+  guess passwords against. `Debug` hides them too, since the message of a failed `assertEq` is
+  written with it. `uri` and `encode` give the whole. ALTERNATIVE: every field with the secret starred
+  out, longer, and wrong to read as the constructor call it looks like.
+
+- Settled on the user's delegation 2026-12-24 (branch `net-secrets`; [`Url`](/spec/system-library/#url)): **a `Url` displays,
+  and shows in `debug`, with `***` for its user information; `href` is the whole URL, which
+  `Url.parse` reads back.** `unicodeText`, text for a person, hides it as well, and the traps of
+  `Url(text)`, `withUserInfo`, `withHost` and `withScheme` do. This replaces "a `Url` displays as the
+  text it was read from". WHY: a URL is logged, put in a message and compared in tests far more often
+  than its text is needed for sending, and a password shown by mistake cannot be taken back, while a
+  program that sent `***` is refused by the server at once and is fixed by one word. The library's own
+  HTTP and WebSocket clients build what they send from the components, so what is sent is unchanged.
+  - **All of the user information is hidden, the user as well as the password.** WHY: a token is often
+    written as the user, `https://TOKEN@host/` or `https://TOKEN:@host/`, and nothing tells it from a
+    name. ALTERNATIVE: `user:***@`, which says more and gives such a token away.
+  - **A mark stays where it was**, so a reader sees that there was some. ALTERNATIVES: leaving it out,
+    which reads as a URL without any and is sent as one; a mark no URL may hold, `<hidden>@`, which
+    makes parsing the shown text an error rather than another URL (stronger, but it reads as a broken
+    URL in every log).
+  - **`Debug` alone hiding it, `Display` keeping the round trip**, was the other choice: it breaks no
+    program that sends `s"$url"`, but a log line and a message are written with `Display`, which is
+    where the password is seen.
+  - **`Url.redact(text)` does the same for a URL held as text**, as `Request.url` and a `Proxy`'s are.
+    Text that is not a URL is hidden up to its last `@`, since a password holding a `/`, a `#` or a
+    space is a common reason for its not being one. ALTERNATIVE: leaving such text out of the message,
+    which takes away what a person looks for in it.
+  Review with the user: a program that sends or stores a `Url`'s displayed text must take `href`.
+
+- Settled on the user's delegation 2026-12-24 (branch `net-secrets`): **the other types of `avin.net` that hold a secret show
+  what identifies them: a `TlsIdentity` its certificate's subject (`TlsIdentity(CN=client)`), a
+  `Cookie` its name, a `StoredCookie` its name, domain and path**, in `Display` and `Debug` both, as an
+  `OtpUri` does. `pem` and `header` give the whole. A certificate that cannot be read is said to be
+  so, and nothing of it shown, since a key put there by mistake is one. Errors follow: an `HttpError`
+  names a URL as `Url.redact` gives it, and a line sent where a header belongs by its first word, since
+  the rest may be a `Set-Cookie`'s value. WHY: a displayed `TlsIdentity` was a private key in the log.
+  ALTERNATIVES: a count of the certificates in place of the subject, which needs no certificate read
+  and identifies nothing; a digest of a cookie's value, to tell two apart in a log, which lets a short
+  value be guessed.
+- Settled on the user's delegation 2026-12-24 (branch `stale-trap-names`; [the instance cache](/compiler/#incremental-builds)):
+  **a function's cached text is reused only while the trap sites its code names have the names they
+  had.** The emission facts, part of a text entry's key, list them. A binding has no body, so its
+  key held no place, and where a `@sysl` trait's member is shared by the trait and the handles
+  conforming to it, its sites are named by their offset in the file: a line added above the trait
+  moved the names, and the old text named sites the build no longer defined. WHY: the text's own
+  names are compared, so no place lowering stops at, in a binding or in a function it generates, has
+  to be remembered by the key as well. An edit above such a trait emits its members again and nothing
+  else that only moved. ALTERNATIVES: the place of the name in every function's key, which lowers again
+  what has no such site and leaves the generated functions out; naming the shared sites by the trait
+  and the offset in it, which would keep the members' texts too but changes the names and needs an
+  owner chosen among the declarations sharing a member, whose set depends on the program.
+- Settled on the user's delegation 2026-12-24 (branch `discarded-function`; [errors](/spec/errors/#a-function-thrown-away-is-warned-of)):
+  **a function value thrown away is warned of**, in each place a dropped `Result` is an error, and also
+  in a deferred statement and a delayed argument yielding `unit`. The warning names the function, says
+  to call it (written out only where it takes nothing, otherwise naming what it takes) and gives
+  `_ = add` to drop it on purpose. Each branch and arm giving a lambda's value is judged where it is
+  written. What a call answers is held to the rule too, `maker()` as `add`. A value that only holds a
+  function (an `Option`, a tuple, a union) and one of a type parameter are dropped freely. WHY:
+  `button("Add one", () -> add)` compiled without a word and its button did nothing, a mistake nearly
+  every newcomer makes. ALTERNATIVES: an error, as for a `Result` (nothing is lost but a call that was
+  not made, the program's meaning is plain, and a function that both acts and answers a function, as a
+  subscription answering how to end it does, would need `_ =` before it compiled); a warning for every
+  unused value (`buffer.append(x)` and every method answering its receiver would need `_ =`, and the
+  one warning that matters would be lost among them); refusing `() -> add` where a `() -> unit` is
+  wanted (a lambda yielding `unit` drops any value, and only this one is a mistake); names only, not
+  what a call answers (misses a call short of its last argument list). Review with the user: whether a
+  call that answers a function should be exempt, for functions called for their effect.
 
 ## Open
 
@@ -20824,10 +21623,6 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 - What a comprehension over a `Map` yields when its values are not pairs (it needs `Iterable`'s own
   transformations).
-
-- Packages, where Sysl's choice does not transfer ([packages](/spec/packages/)):
-  - Whether a build should re-hash `vendor/` on every run, catching a hand edit to a committed
-    vendored package, or trust the hash recorded beside each package as it trusts the cache's.
 
 - Lightweight threads, the open parts of the settled design above (cancellation is under
   [Proposed](#proposed)): none is left open. Stack size and growth are settled above (branch

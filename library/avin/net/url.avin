@@ -45,8 +45,33 @@ impl Error for UrlError
 // An absolute URL. `host` is `None` where the URL has no authority (`mailto:a@b`) and `Some("")`
 // where the authority is empty (`file:///etc`); an IPv6 host keeps its brackets. The scheme and host
 // are held in lower case, and a port that is the scheme's default is held as `None`, so two URLs that
-// differ only in those are equal, and a `Url` displays as the text it was read from with exactly those
-// differences.
+// differ only in those are equal, and `href` is the text a `Url` was read from with exactly those
+// differences, which `Url.parse` reads back as the same URL.
+//
+// User information is often a password or a token, so a `Url` displays, and shows in `debug`, with
+// `***` in its place: `https://***@example.com/`. That text is for a person or a log; a program that
+// sends or stores a URL takes `href`. The other components are shown whole, a secret in a query too.
+//
+// - `scheme`: The scheme in lower case, without its colon: `https`.
+// - `userInfo`: What stands before the `@`, as written with its escapes, such as `user:password`;
+//   `None` where there is no `@`.
+// - `host`: The host in lower case, its escapes decoded and a name beyond ASCII in its ASCII form.
+//   An IPv6 address keeps its brackets. `None` where the URL has no authority.
+// - `port`: The port the URL names; `None` where it names none or names its scheme's default.
+//   `portOrDefault` fills the default in.
+// - `path`: The path as written with its escapes; empty where there is none.
+// - `query`: What follows the `?`, as written with its escapes and without the `?`; `None` where
+//   there is no `?`. `queryParams` reads it as names and values.
+// - `fragment`: What follows the `#`, as written with its escapes and without the `#`; `None` where
+//   there is no `#`.
+//
+// ```
+// val url = Url("https://example.com:8443/search?q=red+tea&page=2")
+// println(url.host) // prints Some(example.com)
+// println(url.queryParams) // prints [(q, red tea), (page, 2)]
+// println(url resolve "../about") // prints Ok(https://example.com:8443/about)
+// println(url withPort 443) // prints https://example.com/search?q=red+tea&page=2
+// ```
 data Url(
     scheme: string,
     userInfo: Option[string],
@@ -82,13 +107,21 @@ impl Url
   // `ref`, which is already absolute, with its dot segments removed.
   resolve(ref: Url) -> Url = resolved(
     self,
-    Reference(Some(ref.scheme), ref.userInfo, ref.host, ref.port, ref.path, ref.query, ref.fragment),
+    Reference(
+      Some(ref.scheme),
+      ref.userInfo,
+      ref.host,
+      ref.port,
+      ref.path,
+      ref.query,
+      ref.fragment,
+    ),
   )
 
   // The URL with another scheme, held in lower case. A scheme that is not one traps.
   withScheme(s: string) -> Url
     if s.isEmpty then fail("no scheme")
-    checked(s, checkScheme(s))
+    checked(hiddenFrom(s, 0), checkScheme(s))
     made(s, userInfo, host, port, path, query, fragment)
 
   // The URL with user information, as written with its escapes, or with none. User information
@@ -97,11 +130,12 @@ impl Url
     u match
       Some(t) ->
         if host.isEmpty then fail("user information without a host")
-        checked(t, checkComponent(t, 0, t.byteLength, UserInfoPart))
-        checked(t, decodeRange(t, 0, t.byteLength, false).map(d -> ()))
+        checked("the user information", checkComponent(t, 0, t.byteLength, UserInfoPart))
+        checked("the user information", decodeRange(t, 0, t.byteLength, false).map(d -> ()))
       None -> ()
     made(scheme, u, host, port, path, query, fragment)
 
+  // The URL with `u` for its user information, as `withUserInfo(Some(u))` gives.
   withUserInfo(u: string) -> Url = withUserInfo(Some(u))
 
   // The URL with another host, as written with its escapes or in brackets, or with none, which takes
@@ -112,7 +146,7 @@ impl Url
   withHost(h: Option[string]) -> Url
     h match
       Some(t) ->
-        checked(t, checkHost(t, 0, t.byteLength))
+        checked(hiddenFrom(t, 0), checkHost(t, 0, t.byteLength))
         if path.nonEmpty and not path.startsWith("/")
           fail("a path beside an authority must begin with /")
       None ->
@@ -121,6 +155,7 @@ impl Url
         if path.startsWith("//") then fail("a path without an authority may not begin with //")
     made(scheme, userInfo, h.map(t -> asciiHostOrTrap(t)), port, path, query, fragment)
 
+  // The URL with `h` for its host, as `withHost(Some(h))` gives.
   withHost(h: string) -> Url = withHost(Some(h))
 
   // The URL with another port, or none. A port outside 0 to 65535, or one where there is no host,
@@ -133,6 +168,7 @@ impl Url
       None -> ()
     made(scheme, userInfo, host, p, path, query, fragment)
 
+  // The URL with `p` for its port, as `withPort(Some(p))` gives.
   withPort(p: int) -> Url = withPort(Some(p))
 
   // The URL with another path, as written with its escapes. Beside a host the path must be empty or
@@ -156,6 +192,8 @@ impl Url
       None -> ()
     made(scheme, userInfo, host, port, path, q, fragment)
 
+  // The URL with `q` for its query, as `withQuery(Some(q))` gives. `q` is written with its escapes
+  // already; `Url.formEncode` writes pairs so.
   withQuery(q: string) -> Url = withQuery(Some(q))
 
   // The URL with another fragment, as written with its escapes, or with none.
@@ -167,6 +205,7 @@ impl Url
       None -> ()
     made(scheme, userInfo, host, port, path, query, f)
 
+  // The URL with `f` for its fragment, as `withFragment(Some(f))` gives.
   withFragment(f: string) -> Url = withFragment(Some(f))
 
   // The host for a person to read: a name with labels in Punycode (`xn--bcher-kva.example`) in
@@ -175,21 +214,29 @@ impl Url
   // reads is never a name the URL does not reach.
   unicodeHost -> Option[string] = host.map(h -> unicodeName(h))
 
-  // The URL written out as `display` writes it, with the host as `unicodeHost` gives it:
-  // `Url("http://Bücher.example/").unicodeText` is `http://bücher.example/`, where the URL itself
-  // displays as `http://xn--bcher-kva.example/`.
-  unicodeText -> string = written(unicodeHost)
+  // The URL written out as `display` writes it, for a person to read, with the host as `unicodeHost`
+  // gives it: `Url("http://Bücher.example/").unicodeText` is `http://bücher.example/`, where the URL
+  // itself displays as `http://xn--bcher-kva.example/`. User information is `***` here too.
+  unicodeText -> string = written(unicodeHost, shownUserInfo)
+
+  // The whole URL as text, its user information included, as it is sent and stored:
+  // `Url("HTTP://me:pw@Example.COM/").href` is `http://me:pw@example.com/`. `Url.parse` reads it back
+  // as the same URL. It may hold a password, which displaying the URL hides.
+  href -> string = written(host, userInfo)
+
+  // The user information as it is displayed: `***` for any but an empty one.
+  private shownUserInfo -> Option[string] = userInfo.map(u -> if u.isEmpty then u else Hidden)
 
   // The URL written out: `scheme:`, then `//`, the user information and `@`, the host and `:port`
   // where there is an authority, then the path, `?query` and `#fragment`.
-  private written(hostText: Option[string]) -> string
+  private written(hostText: Option[string], user: Option[string]) -> string
     val out = StringWriter()
     out.write(scheme)
     out.write(":")
     hostText match
       Some(h) ->
         out.write("//")
-        userInfo match
+        user match
           Some(u) ->
             out.write(u)
             out.write("@")
@@ -215,13 +262,42 @@ impl Url
     out.text
 
 impl Display for Url
-  display(out: Writer, spec: FormatSpec) = out.writeField(written(host), spec)
+  // Writes the URL with `***` for its user information, `https://***@example.com/`, so that one in a
+  // log line gives no password away; `href` is the whole URL.
+  display(out: Writer, spec: FormatSpec) = out.writeField(written(host, shownUserInfo), spec)
 
+impl Debug for Url
+  // Writes what `Display` does, so the message of a failed `assertEq` hides the password too.
+  debug(out: Writer, spec: FormatSpec) = out.writeField(written(host, shownUserInfo), spec)
+
+// What stands for user information where a URL is shown.
+private val Hidden = "***"
+
+// Reading a URL from text, and encoding text for one.
 object Url
-  // The text read as a URL; text that is not one traps with the error's message and the text.
+  // The text read as a URL; text that is not one traps with the error's message and the text, as
+  // `Url.redact` gives it.
   apply(text: string) -> Url = Url.parse(text) match
     Ok(u) -> u
-    Err(e) -> fail(s"${e.message}: $text")
+    Err(e) -> fail(s"${e.message}: ${Url.redact(text)}")
+
+  // `text` with `***` for the user information of the URL it is, as displaying a `Url` hides it, and
+  // otherwise as it was written: for a log or a message about a URL held as text, such as
+  // `Request.url`. In text that is not a URL, everything up to the last `@` is hidden but a scheme
+  // and its `//`, since a password with a character it may not hold is a common reason for that.
+  redact(text: string) -> string = Url.parse(text) match
+    Ok(u) -> u.userInfo match
+      Some(info) if info.nonEmpty ->
+        val start = text.indexOf("//") + 2
+        text.slice(0, start) + Hidden + rest(text, start + info.byteLength)
+      _ -> text
+    Err(_) ->
+      val slashes = text.indexOf("//")
+      val schemed = slashes == 0
+        or (slashes > 1
+          and code(text, slashes - 1) == int(':')
+          and checkScheme(text.slice(0, slashes - 1)).isOk)
+      hiddenFrom(text, if schemed then slashes + 2 else 0)
 
   // The text read as a URL, or what is wrong with it. The text must begin with a scheme; each
   // component's percent-escapes must decode to UTF-8.
@@ -321,7 +397,12 @@ private defaultPort(scheme: string) -> Option[int] = scheme match
   "wss" -> Some(443)
   _ -> None
 
-// Traps with the error's message and the text it was found in.
+// `text` with `***` for what stands from `start` up to its last `@`, where there is anything.
+private hiddenFrom(text: string, start: int) -> string
+  val at = text.lastIndexOf("@")
+  if at <= start then text else text.slice(0, start) + Hidden + rest(text, at)
+
+// Traps with the error's message and `text`, which shows or names what it was found in.
 private checked(text: string, r: Result[unit, UrlError])
   r match
     Ok(_) -> ()
@@ -623,10 +704,11 @@ private resolved(base: Url, r: Reference) -> Url
       r.query.orElse(base.query),
       r.fragment,
     )
-  val path = if r.path.startsWith("/") then removeDotSegments(r.path) else removeDotSegments(merged(
-    base,
-    r.path,
-  ))
+  val path =
+    if r.path.startsWith("/")
+      removeDotSegments(r.path)
+    else
+      removeDotSegments(merged(base, r.path))
   made(base.scheme, base.userInfo, base.host, base.port, path, r.query, r.fragment)
 
 // A relative path joined to the base's: after the base's last `/`, or after `/` where the base has an
@@ -712,7 +794,11 @@ private asciiHost(h: string, at: int) -> Result[string, UrlError]
   if h.startsWith("[") or (isAsciiText(h) and not h.contains("%") and not hasPunycodeLabel(h))
     return Ok(h)
   val name = decodeRange(h, 0, h.byteLength, false)?
-  val ascii = if isAsciiText(name) and not hasPunycodeLabel(name) then asciiLower(name) else toAsciiName(name, at)?
+  val ascii =
+    if isAsciiText(name) and not hasPunycodeLabel(name)
+      asciiLower(name)
+    else
+      toAsciiName(name, at)?
   if ascii.isEmpty then return Err(BadHost(at))
   for i in 0..<ascii.byteLength
     val b = code(ascii, i)

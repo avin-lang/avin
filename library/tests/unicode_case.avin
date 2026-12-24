@@ -1,0 +1,331 @@
+// `avin.unicode`'s full case mappings, case folding and word boundaries, against the files of the
+// Unicode Character Database they come from, and the cases a reader meets first.
+//
+// `tests/fixtures/unicode/SpecialCasing.txt`, `CaseFolding.txt` and `WordBreakTest.txt` are the files
+// of those names of Unicode 17.0.0 (`https://www.unicode.org/Public/17.0.0/ucd/`, the last in
+// `auxiliary/`; SHA-256 `efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588`,
+// `ff8d8fefbf123574205085d6714c36149eb946d717a0c585c27f0f4ef58c4183` and
+// `1de23a75f37904abc7d206239ee8d34f8fdf0fb4ab32a7174dfbabbde25419b2`), with the header kept and every
+// other comment removed.
+
+import avin.fs
+
+import avin.unicode.{
+  AnyLanguage, CaseLanguage, Lithuanian, Turkic, compareFolded, equalsFolded, foldCase, lowerCase,
+  titleCase, upperCase, wordEnd
+}
+
+databaseLines(name: string) -> Vector[string]
+  val text = fs.readText("tests/fixtures/unicode/" + name) match
+    Ok(t) -> t
+    Err(e) -> fail(s"cannot read $name: ${e.message}")
+  text.lines.toVector.filter(l -> l.nonEmpty and not l.startsWith("#"))
+
+// Code points in hexadecimal with a space between them, as a string.
+charactersOf(text: string) -> string
+  val out = StringWriter()
+  for code in text.trim.split(" ")
+    if code.nonEmpty then out.writeChar(char(int(code.parseLong(16).get)))
+  out.text
+
+val Languages: Vector[CaseLanguage] = [AnyLanguage, Turkic, Lithuanian]
+
+// The words of `text`, as `wordEnd` walks them.
+words(text: string) -> Vector[string]
+  val b = Vector.newBuilder[string]()
+  var i = 0
+  while i < text.byteLength
+    val end = wordEnd(text, i)
+    b.addOne(text.slice(i, end))
+    i = end
+  b.result()
+
+@test("every unconditional line of SpecialCasing.txt maps in all three cases, alone and in a text")
+specialCasing()
+  var count = 0
+  for line in databaseLines("SpecialCasing.txt")
+    val f = line.split(";").map(x -> x.trim)
+    if f.length < 5 or f(4).isEmpty
+      count += 1
+      val c = charactersOf(f(0))
+      val (lower, title, upper) = (charactersOf(f(1)), charactersOf(f(2)), charactersOf(f(3)))
+      assertEq(lowerCase(c), lower)
+      assertEq(titleCase(c), title)
+      assertEq(upperCase(c), upper)
+      assertEq(lowerCase("A" + c + "Z"), "a" + lower + "z")
+      assertEq(upperCase("a" + c + "z"), "A" + upper + "Z")
+  assertEq(count, 103)
+
+@test("every line of CaseFolding.txt of status C, F and T folds as it says")
+caseFolding()
+  var count = 0
+  for line in databaseLines("CaseFolding.txt")
+    val f = line.split(";").map(x -> x.trim)
+    val (c, folded) = (charactersOf(f(0)), charactersOf(f(2)))
+    f(1) match
+      "C" | "F" ->
+        assertEq(foldCase(c), folded)
+        if c != "I" and c != "İ" then assertEq(foldCase(c, Turkic), folded)
+        assertEq(foldCase(c, Lithuanian), folded)
+        count += 1
+      "T" ->
+        assertEq(foldCase(c, Turkic), folded)
+        count += 1
+      _ -> ()
+  assert(count > 1500)
+
+@test(
+  "every character folds alike in lower, upper and title case, and folding again changes nothing"
+)
+everyCharacter()
+  var failures = 0
+  for n in 0..0x10ffff
+    if not (0xd800 <= n <= 0xdfff)
+      val c = char(n).toString
+      val folded = foldCase(c)
+      if foldCase(folded) != folded then failures += 1
+      if foldCase(lowerCase(c)) != folded then failures += 1
+      // A dotless i has the capital of a dotted one, but folds to itself.
+      if c != "ı" and foldCase(upperCase(c)) != folded then failures += 1
+      if c != "ı" and foldCase(titleCase(c)) != folded then failures += 1
+  assertEq(failures, 0)
+
+@test("every line of WordBreakTest.txt breaks where it says")
+wordBreaks()
+  var count = 0
+  for line in databaseLines("WordBreakTest.txt")
+    val expected = Vector.newBuilder[string]()
+    for word in line.split("÷")
+      if word.trim.nonEmpty
+        expected.addOne(charactersOf(word.replace("×", "").replace("  ", " ")))
+    assertEq(
+      words(charactersOf(line.replace("÷", "").replace("×", "").replace("  ", " "))),
+      expected.result(),
+    )
+    count += 1
+  assertEq(count, 1944)
+
+@test("a word keeps its apostrophe, point and underscore, and a mark on its own is a word")
+wordsOfText()
+  assertEq(words(""), [])
+  assertEq(words("don't stop."), ["don't", " ", "stop", "."])
+  assertEq(words("3.14 a.b a..b"), ["3.14", " ", "a.b", " ", "a", ".", ".", "b"])
+  assertEq(words("snake_case  well-read"), ["snake_case", "  ", "well", "-", "read"])
+  assertEq(words("dogs' 'tis"), ["dogs", "'", " ", "'", "tis"])
+  assertEq(words("🇫🇷🇬🇧🇫👩🏽‍💻é"), ["🇫🇷", "🇬🇧", "🇫", "👩🏽‍💻", "é"])
+  assertEq(words("🇫\u{200d}🇷"), ["🇫\u{200d}🇷"])
+  assertEq(words("a\r\n\u{301}b"), ["a", "\r\n", "\u{301}", "b"])
+
+@test("a sigma is final after a letter and before none, case-ignorable characters passed over")
+finalSigma()
+  assertEq(lowerCase("ΟΔΟΣ"), "οδος")
+  assertEq(lowerCase("ΟΔΟΣ ΟΔΟΣ"), "οδος οδος")
+  assertEq(lowerCase("ΣΟΦΟΣ"), "σοφος")
+  assertEq(lowerCase("ΣΣ"), "σς")
+  assertEq(lowerCase("aΣ"), "aς")
+  // No letter before it.
+  assertEq(lowerCase("Σ"), "σ")
+  assertEq(lowerCase("1Σ"), "1σ")
+  assertEq(lowerCase(" Σ "), " σ ")
+  assertEq(lowerCase(".Σ"), ".σ")
+  // Punctuation that is not case-ignorable ends the word, and what is passed over does not.
+  assertEq(lowerCase("ΟΣ,Α"), "ος,α")
+  assertEq(lowerCase("ΟΣ-Α"), "ος-α")
+  assertEq(lowerCase("ΟΣ."), "ος.")
+  assertEq(lowerCase("ΟΣ.Α"), "οσ.α")
+  assertEq(lowerCase("ΟΣ'Α"), "οσ'α")
+  assertEq(lowerCase("ΟΣ’ Α"), "ος’ α")
+  assertEq(lowerCase("Α.Σ"), "α.ς")
+  assertEq(lowerCase("Α Σ"), "α σ")
+  // Marks and format characters are passed over on both sides.
+  assertEq(lowerCase("Ο\u{301}Σ"), "ο\u{301}ς")
+  assertEq(lowerCase("ΟΣ\u{301}"), "ος\u{301}")
+  assertEq(lowerCase("ΟΣ\u{301}Α"), "οσ\u{301}α")
+  assertEq(lowerCase("ΟΣ\u{ad}\u{200d}Α"), "οσ\u{ad}\u{200d}α")
+  assertEq(lowerCase("\u{301}Σ"), "\u{301}σ")
+  // The ypogegrammeni is cased and case-ignorable both, so it is passed over.
+  assertEq(lowerCase("\u{345}Σ"), "\u{345}σ")
+  assertEq(lowerCase("Α\u{345}Σ"), "α\u{345}ς")
+  assertEq(lowerCase("ΑΣ\u{345}"), "ας\u{345}")
+  assertEq(lowerCase("ΑΣ\u{345}Α"), "ασ\u{345}α")
+  // A letter without cases is not a cased one.
+  assertEq(lowerCase("אΣ"), "אσ")
+  assertEq(lowerCase("ΑΣא"), "αςא")
+  // A sigma already small keeps its shape, and the upper case of both is one letter.
+  assertEq(lowerCase("σς"), "σς")
+  assertEq(upperCase("σς"), "ΣΣ")
+  for l in Languages do assertEq(lowerCase("ΟΔΟΣ", l), "οδος")
+
+@test("text gets longer where its full mapping does")
+longerText()
+  assertEq(upperCase("Straße"), "STRASSE")
+  assertEq(upperCase("ﬁn ﬃ"), "FIN FFI")
+  assertEq(upperCase("ŉ"), "ʼN")
+  assertEq(lowerCase("İ"), "i\u{307}")
+  assertEq(lowerCase("STRAẞE"), "straße")
+  assertEq(upperCase("ᾳ"), "ΑΙ")
+  assertEq(titleCase("ᾳ"), "ᾼ")
+  assertEq("Straße".toUpper, "STRAßE")
+  // Two bytes give six, so the text outgrows its own length many times over.
+  assertEq(upperCase("ΐ".repeat(1000)), "Ι\u{308}\u{301}".repeat(1000))
+  assertEq(lowerCase("İ".repeat(1000)), "i\u{307}".repeat(1000))
+  assertEq(foldCase("ﬃ".repeat(1000)), "ffi".repeat(1000))
+  // Characters of every length in UTF-8, mapped and not.
+  assertEq(upperCase("aéⰰ𐐨👩日"), "AÉⰀ𐐀👩日")
+  assertEq(titleCase("𐐨𐐀 ⰰⰀ"), "𐐀𐐨 Ⰰⰰ")
+
+@test("a text with no letters is as it was in every case and language")
+noLetters()
+  for text in [
+    "",
+    " ",
+    ".",
+    "'’.:",
+    "\u{301}\u{302}",
+    "\u{307}",
+    "\u{ad}\u{200b}",
+    "12 34",
+    "日本語",
+    "👩🏽‍💻",
+  ]
+    for l in Languages
+      assertEq(lowerCase(text, l), text)
+      assertEq(upperCase(text, l), text)
+      assertEq(titleCase(text, l), text)
+      assertEq(foldCase(text, l), text)
+
+@test("ASCII text maps as the simple mapping does, except a Turkic i")
+ascii()
+  val text = (0..127).map(n -> char(n).toString).mkString("")
+  for l in [AnyLanguage, Lithuanian]
+    assertEq(lowerCase(text, l), text.toLower)
+    assertEq(upperCase(text, l), text.toUpper)
+    assertEq(foldCase(text, l), text.toLower)
+  // Beside a character beyond ASCII too, where the text is walked.
+  assertEq(lowerCase(text + "É"), text.toLower + "é")
+  assertEq(upperCase(text + "é"), text.toUpper + "É")
+  assertEq(foldCase(text + "É"), text.toLower + "é")
+  assertEq(lowerCase(text, Turkic), text.replace("I", "ı").toLower)
+  assertEq(foldCase(text, Turkic), text.replace("I", "ı").toLower)
+  assertEq(upperCase(text, Turkic), text.replace("i", "İ").toUpper)
+
+@test("Turkic: I and dotless i, dotted I and i, and a dot above after I")
+turkic()
+  assertEq(lowerCase("DIYARBAKIR", Turkic), "dıyarbakır")
+  assertEq(lowerCase("İSTANBUL", Turkic), "istanbul")
+  assertEq(upperCase("istanbul ısı", Turkic), "İSTANBUL ISI")
+  assertEq(titleCase("istanbul ILIK", Turkic), "İstanbul Ilık")
+  // I with a dot above after it, with no mark above or letter between, is a dotted I.
+  assertEq(lowerCase("I\u{307}", Turkic), "i")
+  assertEq(lowerCase("I\u{323}\u{307}", Turkic), "i\u{323}")
+  assertEq(lowerCase("I\u{301}\u{307}", Turkic), "ı\u{301}\u{307}")
+  assertEq(lowerCase("IA\u{307}", Turkic), "ıa\u{307}")
+  assertEq(lowerCase("I\u{307}\u{307}", Turkic), "i\u{307}")
+  assertEq(lowerCase("J\u{307}", Turkic), "j\u{307}")
+  assertEq(lowerCase("\u{307}", Turkic), "\u{307}")
+  // Title case keeps the dot of the capital, and drops that of a later one.
+  assertEq(titleCase("I\u{307}I\u{307}", Turkic), "I\u{307}i")
+  assertEq(titleCase("I\u{323}\u{307}", Turkic), "I\u{323}\u{307}")
+  // In any other language neither is so.
+  for l in [AnyLanguage, Lithuanian]
+    assertEq(lowerCase("Iı", l), "iı")
+    assertEq(upperCase("iı", l), "II")
+    assertEq(lowerCase("I", l), "i")
+  assertEq(lowerCase("I\u{307}"), "i\u{307}")
+  assertEq(foldCase("Iİ", Turkic), "ıi")
+  assertEq(foldCase("Iİ"), "ii\u{307}")
+
+@test(
+  "Lithuanian: a small i, j or i with ogonek keeps its dot under an accent, and a capital drops it"
+)
+lithuanian()
+  assertEq(
+    lowerCase("I\u{300}J\u{301}Į\u{303}", Lithuanian),
+    "i\u{307}\u{300}j\u{307}\u{301}į\u{307}\u{303}",
+  )
+  assertEq(lowerCase("ÌÍĨ", Lithuanian), "i\u{307}\u{300}i\u{307}\u{301}i\u{307}\u{303}")
+  // A mark below may stand between; a letter, or no mark above at all, gives no dot.
+  assertEq(lowerCase("I\u{323}\u{301}", Lithuanian), "i\u{307}\u{323}\u{301}")
+  assertEq(lowerCase("I\u{323}", Lithuanian), "i\u{323}")
+  assertEq(lowerCase("IA\u{301}", Lithuanian), "ia\u{301}")
+  assertEq(lowerCase("IJĮ", Lithuanian), "ijį")
+  assertEq(lowerCase("A\u{301}", Lithuanian), "a\u{301}")
+  // Upper case and title case drop a dot after a soft-dotted letter, and no other.
+  assertEq(upperCase("i\u{307}\u{301}", Lithuanian), "I\u{301}")
+  assertEq(upperCase("i\u{323}\u{307}", Lithuanian), "I\u{323}")
+  assertEq(upperCase("i\u{301}\u{307}", Lithuanian), "I\u{301}\u{307}")
+  assertEq(upperCase("e\u{307}", Lithuanian), "E\u{307}")
+  assertEq(upperCase("\u{307}", Lithuanian), "\u{307}")
+  assertEq(titleCase("i\u{307}\u{301}i\u{307}\u{301}", Lithuanian), "I\u{301}i\u{307}\u{301}")
+  assertEq(titleCase("e\u{307}", Lithuanian), "E\u{307}")
+  // In any other language neither is so.
+  for l in [AnyLanguage, Turkic]
+    assertEq(upperCase("j\u{307}\u{301}", l), "J\u{307}\u{301}")
+    assertEq(lowerCase("J\u{301}ÌÍĨ", l), "j\u{301}ìíĩ")
+
+@test("title case capitalizes the first letter with cases of each word and lowers the rest")
+titles()
+  assertEq(titleCase("hello wORLD"), "Hello World")
+  assertEq(titleCase("don't well-read o’neill"), "Don't Well-Read O’neill")
+  assertEq(titleCase("(quoted) 'tis 3d"), "(Quoted) 'Tis 3D")
+  assertEq(titleCase("snake_case hello...world"), "Snake_case Hello...World")
+  assertEq(titleCase("ßa ǆa ǇA ﬂy"), "Ssa ǅa ǈa Fly")
+  assertEq(titleCase("ΟΔΟΣ σοφΟΣ"), "Οδος Σοφος")
+  assertEq(titleCase("e\u{301}COLE ÉCOLE"), "E\u{301}cole École")
+  assertEq(titleCase("ა"), "ა")
+  assertEq(titleCase(titleCase("hello wORLD, ßa")), titleCase("hello wORLD, ßa"))
+
+@test("folded texts compare without case, and without normalizing")
+folded()
+  assertEq(foldCase("Straße"), "strasse")
+  assertEq(foldCase("ΣσςK"), "σσσk")
+  assert(equalsFolded("Straße", "STRASSE"))
+  assert(equalsFolded("STRAẞE", "strasse"))
+  assert(equalsFolded("ΟΔΟΣ", "οδος"))
+  assert(equalsFolded("ﬁn", "FIN"))
+  assert(not "ﬁn".equalsIgnoreCase("FIN"))
+  assert(equalsFolded("", ""))
+  assert(not equalsFolded("", "a"))
+  assert(equalsFolded("Host", "HOST"))
+  assert(not equalsFolded("Host", "Hosts"))
+  assert(not equalsFolded("[", "{"))
+  assert(equalsFolded("i", "I"))
+  assert(not equalsFolded("i", "I", Turkic))
+  assert(equalsFolded("ı", "I", Turkic))
+  assert(equalsFolded("i", "İ", Turkic))
+  assert(not equalsFolded("ı", "I"))
+  // One character and a letter with its mark are the same text only once normalized.
+  assert(not equalsFolded("É", "e\u{301}"))
+  assert(equalsFolded("É".normalize(Nfd), "e\u{301}"))
+  // A mark below the ypogegrammeni moves when the text is normalized, so both are, before and after.
+  val (a, b) = ("ᾳ\u{323}", "Α\u{323}\u{345}")
+  assert(foldCase(a.normalize(Nfd)).normalize(Nfd) == foldCase(b.normalize(Nfd)).normalize(Nfd))
+  assertEq(compareFolded("Straße", "STRASSE"), 0)
+  assert(compareFolded("apple", "Banana") < 0)
+  assert(compareFolded("Zoo", "apple") > 0)
+  assert(compareFolded("", "a") < 0)
+  assert(compareFolded("ı", "I", Turkic) == 0)
+  assertEq(
+    ["b", "Ä", "A", "ä", "B"].sortWith((x, y) -> compareFolded(x, y)),
+    ["A", "b", "B", "Ä", "ä"],
+  )
+
+@test("a char's byteLength is what UTF-8 takes, at each boundary")
+charByteLength()
+  for (c, n) in [
+    ('\u{0}', 1),
+    ('a', 1),
+    ('\u{7f}', 1),
+    ('\u{80}', 2),
+    ('é', 2),
+    ('\u{7ff}', 2),
+    ('\u{800}', 3),
+    ('\u{d7ff}', 3),
+    ('\u{e000}', 3),
+    ('\u{ffff}', 3),
+    ('\u{10000}', 4),
+    ('\u{10ffff}', 4),
+  ]
+    assertEq(c.byteLength, n)
+    assertEq(c.toString.byteLength, n)
+  assertEq("naïve 👩🏽‍💻".chars.map(c -> c.byteLength).sum, "naïve 👩🏽‍💻".byteLength)

@@ -38,6 +38,8 @@ import avin.time.{Duration, Instant, micros, millis, monotonic, now, seconds}
 // which is the companion's `apply`: the constructor also takes the server and the unread body, which
 // are the module's own.
 object ServerRequest
+  // A request made by a program, to give to a handler without a server, as a test does. `target` is
+  // a path beginning with `/`, with an optional query, or an absolute `http` URL; any other traps.
   apply(
       method: string,
       target: string,
@@ -59,6 +61,21 @@ object ServerRequest
     server = None,
   )
 
+// A request a handler answers: what the client asked for, its headers and its body. `path`,
+// `queryParams`, `header`, `form` and `text` read the common things out of it. A program makes one
+// with `ServerRequest(method, target)`.
+//
+// - `method`: The method, such as `GET`.
+// - `target`: The path and query as the request line gave them, still percent-encoded.
+// - `headers`: The headers, name and value, in the order they came. `header` finds one without
+//   regard to case.
+// - `body`: The body the server read; empty where there is none, or where it is left to
+//   `bodyReader`.
+// - `version`: `HTTP/1.1` or `HTTP/1.0`.
+// - `params`: The parameters a router took from the path, name and value; empty without a router.
+// - `remote`: The address of the other end of the connection, `None` over a Unix socket. Behind a
+//   proxy it is the proxy's; see `Forwarding`.
+// - `route`: The pattern of the route a router chose, such as `/users/:id`; `None` before one has.
 class ServerRequest private (
     val method: string,
     val target: string,
@@ -80,7 +97,7 @@ class ServerRequest private (
     Some(t) -> t
     None -> targetOf(target) match
       Ok(t) -> t
-      Err(_) -> fail(s"`$target` is not a request target")
+      Err(_) -> fail(s"`${Url.redact(target)}` is not a request target")
 
   // The path with its escapes decoded: a target of `/caf%C3%A9?x=1` has the path `/café`.
   val path: string = parts.path
@@ -575,6 +592,7 @@ type FailureObserver = @sendable (RequestFailure, Response) -> Response
 // type of the program's own implements it to end handlers early. A `Response` is one, itself, and
 // so is a `ParamError`.
 trait ToResponse
+  // The response to send for this failure.
   toResponse() -> Response
 
 impl ToResponse for Response
@@ -582,6 +600,18 @@ impl ToResponse for Response
 
 // A handler of `answer`, which answers `Ok` with its response or `Err` with a failure, answered with
 // that failure's response.
+//
+// A parameter that is missing, or is not the type asked for, ends the handler with a `400`:
+//
+// ```
+// val add = fromResult(r ->
+//   val a = r.queryAs[int]("a")?
+//   val b = r.queryAs[int]("b")?
+//   Ok(Response.text(200, s"${a + b}"))
+// )
+// println(add(ServerRequest("GET", "/add?a=1&b=2")).text) // prints 3
+// println(add(ServerRequest("GET", "/add?a=1&b=x")).status) // prints 400
+// ```
 fromResult(
     @sendable answer: (ServerRequest) -> Result[Response, ToResponse]
 ) -> Handler = r -> answer(r) match

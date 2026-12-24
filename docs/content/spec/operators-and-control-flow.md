@@ -742,7 +742,8 @@ its method yields.
 
 A block yields its last expression. `val` bindings are immutable and `var` bindings mutable; both are
 scoped to their block. A block whose last item is a declaration yields `unit`. In statement position a
-value is discarded, and the branches of an unused `if` or `match` need not agree on a type.
+value is discarded, and the branches of an unused `if` or `match` need not agree on a type. A
+discarded function [is warned of](/spec/errors/#a-function-thrown-away-is-warned-of).
 
 ```avin
 answer() -> int
@@ -920,6 +921,7 @@ block and starts a line again, up to a last line that closes the brackets, which
 - a variant with fields named alone, bare or qualified (`Shipped`, `Status.Shipped`), which tests
   for the variant and binds none of its fields, as `Shipped(_, _)` does with one `_` per field;
   `Shipped()`, with parentheses, is matched against the fields by number;
+- a variant with some of its [fields named](#fields-named-in-a-pattern), `Shipped(carrier = c)`;
 - [extractor patterns](#extractor-patterns), `Name(p1, p2)` where `Name` is a value implementing
   `Extractor`, `BoolExtractor` or `SeqExtractor`;
 - list patterns: `head :: tail` matches a non-empty `List`, grouping to the right
@@ -1065,9 +1067,13 @@ arm matches only in part as a value of it left out (`` this `match` does not cov
 ``). Past four cases it names the first three and counts the rest
 (`` missing `Mon`, `Tue`, `Wed` and 2 more ``). On any other type (a number, a character, a string,
 a sequence, a tuple) it names one value: `` this `match` does not cover every `int` value, such as
-`-1`; add an arm for it, or `_` for the rest ``. A value is named only
-where no arm can match it whatever its extractors answer; where only extractors stand between the
-arms and every value, the message says so instead:
+`-1`; add an arm for it, or `_` for the rest ``. Wherever an arm tests a number, a character or a
+string, inside a larger value too, the value named holds one that is left out there: `0` or the
+number nearest it, `"other"` for a string (or `"other2"`, where an arm names that one), as in
+`Some(("other", -1))`. A `_` in it stands for a place where any value is left out; a `real` whose
+arms take every number is also shown as `_`, since only `NaN` is left and no pattern writes it. A
+value is named only where no arm can match it whatever its extractors answer; where only extractors
+stand between the arms and every value, the message says so instead:
 `` this `match` does not cover every `int` value, since an extractor may answer that it does not
 match; add an arm for the rest, such as `_` ``.
 
@@ -1095,6 +1101,53 @@ A bare name that is neither a variant nor a [type](#type-names-in-patterns) in s
 variant's name misspelled or not imported matches everything; the message says so when the covering
 arm's name starts with a capital letter, and offers a variant in scope spelled nearly the same
 (`Glod` there gives "did you mean `Gold`?").
+
+### Fields named in a pattern
+
+A variant's pattern may name the fields it wants, as its construction may:
+`Shipped(carrier = c, id = n > 100)`. Each `field = pattern` matches the field of that name, in any
+order, and a field that is not named may hold anything. The pattern means the one with every field in
+place and `_` for those left out, and coverage and unreachable arms are judged by that pattern.
+
+```avin run
+data Status
+  Placed
+  Shipped(carrier: string, id: int, paid: bool)
+
+show(s: Status) -> string = s match
+  Shipped(paid = false, id = n) -> s"$n is unpaid"
+  Shipped("post", id = n) -> s"$n by post"
+  Shipped(carrier = c) -> s"with $c"
+  Placed -> "placed"
+
+main()
+  println(show(Shipped("van", 7, false)))
+  println(show(Shipped("post", 8, true)))
+  println(show(Shipped("van", 9, true)))
+```
+
+```text output
+7 is unpaid
+8 by post
+with van
+```
+
+- Patterns by position come first, for the variant's first fields, and named ones after them:
+  `Shipped("post", id = n)`. A pattern by position after a named one is an error.
+- A pattern that names no field matches every field by position, so `Shipped(c)` is an error:
+  `Shipped` has three.
+- A field is matched once. One named twice, or named and matched by position, is an error, and so is
+  a name the variant has no field of, which is reported with the field most likely meant or the
+  fields there are.
+- `field = field` binds the field's value to its own name. What stands after the `=` is any pattern,
+  another variant's with its own fields named among them: `Order(at = Point(x = 0))`.
+- The fields are tested in the order they are declared, not the order they are named.
+- Where variants of one name in several members of a [union](/spec/unions/#match) could match, the
+  fields named choose among them.
+- An [extractor](#extractor-patterns) has no fields, so its patterns go by position only.
+
+Fields are named in every variant's pattern, a record's and the core library's included
+(`Some(value = v)`), and wherever a pattern goes.
 
 ### Extractor patterns
 

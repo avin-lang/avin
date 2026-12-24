@@ -1,0 +1,124 @@
+// expect: exit 0
+// `Array.fill` and `fillInPlace` set every element to the one value given, whatever its bytes are:
+// zero, one byte repeated, or neither, for every element type an array stores, at lengths empty,
+// one, around those where a fill turns from single stores to bulk ones, and past a page. A fill
+// writes nothing outside its own array, and an array made by one is the program's to change.
+data Pair(name: string, weight: real)
+
+class Box(var n: int)
+
+// Whether each of the `n` elements of `a` passes `ok`.
+all[T](a: Array[T], n: int, ok: (T) -> bool) -> bool =
+  a.length == n and (0..<n).forall(i -> ok(a(i)))
+
+// Fills of `n` elements with `value`, where `ok` knows `value` and `other` is a different one.
+check[T](what: string, n: int, value: T, other: T, ok: (T) -> bool) -> Vector[string]
+  val problems = Buffer[string]()
+  val expect = (step: string, good: bool) -> if not good then problems.addOne(s"$what: $step at $n")
+  val a = Array.fill(n, value)
+  val b = Array.fill(n, other)
+  expect("fill", all(a, n, ok))
+  expect("fill with the other", all(b, n, x -> not ok(x)))
+  b.fillInPlace(value)
+  expect("fillInPlace", all(b, n, ok))
+  a.fillInPlace(other)
+  expect("fillInPlace with the other", all(a, n, x -> not ok(x)))
+  expect("another array is untouched", all(b, n, ok))
+  if n > 0
+    b(n / 2) = other
+    b(n - 1) = other
+    expect(
+      "an element set after",
+      not ok(b(n - 1)) and (0..<n - 1).forall(i -> ok(b(i)) == (i != n / 2)),
+    )
+  problems.toVector
+
+scalars(n: int) -> Vector[string] = check(s"byte 0", n, byte(0), byte(1), x -> x == byte(0))
+  ++ check("byte 255", n, byte(255), byte(0), x -> x == byte(255))
+  ++ check("i8", n, i8(-1), i8(0), x -> x == i8(-1))
+  ++ check("i16", n, i16(258), i16(257), x -> x == i16(258))
+  ++ check("int 0", n, 0, 7, x -> x == 0)
+  ++ check("int -1", n, -1, 256, x -> x == -1)
+  ++ check("int of one byte repeated", n, 0x01010101, 0x01010100, x -> x == 0x01010101)
+  ++ check("long 0", n, long(0), long.MinValue, x -> x == long(0))
+  ++ check("long", n, 0x0102030405060708, long(1), x -> x == 0x0102030405060708)
+  ++ check("i128", n, i128(1) << 100, i128(1), x -> x == i128(1) << 100)
+  ++ check("i128 0", n, i128(0), i128(1) << 64, x -> x == i128(0))
+  ++ check("real 0.0", n, 0.0, -0.0, x -> x.toBits == long(0))
+  ++ check("real -0.0", n, -0.0, 0.0, x -> x.toBits == long.MinValue)
+  ++ check("real", n, 1.5, 0.0, x -> x == 1.5)
+  ++ check("real nan", n, 0.0 / 0.0, 0.0, x -> x != x)
+  ++ check("char 0", n, char(0), 'a', x -> x == char(0))
+  ++ check("char", n, '\u{1F600}', char(0), x -> x == '\u{1F600}')
+  ++ check("bool false", n, false, true, x -> not x)
+  ++ check("bool true", n, true, false, x -> x)
+
+references(n: int) -> Vector[string]
+  val box = Box(n)
+  check("string", n, s"s$n", "other", x -> x == s"s$n")
+    ++ check("tuple", n, (n, s"t$n"), (n + 1, ""), x -> x == (n, s"t$n"))
+    ++ check("data", n, Pair(s"p$n", -0.0), Pair("", 0.0), x -> x.name == s"p$n")
+    ++ check("shared object", n, box, Box(n), x -> x === box)
+    ++ check[Option[int]]("Option[int] None", n, None, Some(0), x -> x.isEmpty)
+    ++ check[Option[int]]("Option[int] Some(0)", n, Some(0), None, x -> x == Some(0))
+    ++ check[Option[byte]]("Option[byte]", n, Some(byte(0)), None, x -> x == Some(byte(0)))
+    ++ check[Option[bool]]("Option[bool]", n, Some(false), Some(true), x -> x == Some(false))
+    ++ check[Option[real]]("Option[real]", n, Some(1.5), None, x -> x == Some(1.5))
+    ++ check[int | string]("union, its scalar 0", n, 0, s"u$n", x -> x is 0)
+    ++ check[int | string]("union, its string", n, s"u$n", 0, x -> x is string)
+
+main()
+  for n in [
+    0,
+    1,
+    2,
+    7,
+    8,
+    9,
+    10,
+    15,
+    16,
+    17,
+    170,
+    171,
+    255,
+    256,
+    257,
+    511,
+    512,
+    513,
+    1024,
+    4095,
+    4096,
+    4097,
+    5000,
+  ]
+    val found = scalars(n) ++ references(n)
+    println(n, if found.isEmpty then "ok" else found.mkString("; "))
+
+  // An array of `unit` holds nothing, at any length.
+  println(Array.fill(1000, ()).length)
+
+  // Past the most one bulk write sets.
+  for n in [1048576, 1048583, 1048584, 1048585, 2097161]
+    val zeros = Array.fill(n, byte(0))
+    val sevens = Array.fill(n, 7)
+    println(n, zeros.forall(x -> x == byte(0)), sevens.forall(x -> x == 7))
+
+  // Every element is the one object, evaluated once.
+  var made = 0
+  val make = () ->
+    made += 1
+    Box(1)
+  val shared = Array.fill(100, make())
+  shared(99).n = 5
+  println(made, shared.forall(x -> x.n == 5))
+
+  // A value the array alone keeps alive survives much allocation, and is let go of with it.
+  val kept = Array.fill(300, s"kept ${made}")
+  var churn = 0
+  for k in 0..<2000 do churn += s"junk $k".byteLength
+  println(kept.forall(x -> x == "kept 1"), churn)
+  kept.fillInPlace(s"again ${made}")
+  for k in 0..<2000 do churn += s"junk $k".byteLength
+  println(kept(0), kept(8), kept(299), churn)

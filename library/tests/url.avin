@@ -142,7 +142,7 @@ invalid()
 @test("the scheme and host are held in lower case and a default port is left out")
 normalization()
   val u = Url("HTTP://User@WWW.Example.COM:80/A%2fB?Q=X#F")
-  assertEq(s"$u", "http://User@www.example.com/A%2fB?Q=X#F")
+  assertEq(u.href, "http://User@www.example.com/A%2fB?Q=X#F")
   assertEq(u.scheme, "http")
   assertEq(u.port, None)
   assertEq(s"${Url("https://h:443/")}", "https://h/")
@@ -153,7 +153,7 @@ normalization()
   assert(Url("http://h/A") != Url("http://h/a"))
   assert(Url("http://h/") != Url("http://h"))
 
-@test("a normalized URL displays as the text it was read from, and reads back to the same URL")
+@test("a normalized URL's href is the text it was read from, and reads back to the same URL")
 roundTrips()
   val texts = [
     "http://example.com/",
@@ -176,8 +176,85 @@ roundTrips()
   ]
   for t in texts
     val u = Url(t)
-    assertEq(s"$u", t)
-    assertEq(Url(s"$u"), u)
+    assertEq(u.href, t)
+    assertEq(Url(u.href), u)
+    if u.userInfo.getOrElse("").isEmpty then assertEq(s"$u", t)
+
+@test("a URL displays, and shows in debug, with *** for its user information, and href has it")
+hiddenUserInfo()
+  val u = Url("HTTP://ann:s3cret@H.example:80/a?q=1#f")
+  assertEq(s"$u", "http://***@h.example/a?q=1#f")
+  assertEq(debug(u), "http://***@h.example/a?q=1#f")
+  assertEq(u.toString, "http://***@h.example/a?q=1#f")
+  assertEq(u.unicodeText, "http://***@h.example/a?q=1#f")
+  assertEq(f"$u%-30s|", "http://***@h.example/a?q=1#f  |")
+  assertEq(s"${Some(u)} ${[u]}", s"Some($u) [$u]")
+  assertEq(debug(Url.parse("http://a:b@h")), "Ok(http://***@h)")
+  assertEq(u.href, "http://ann:s3cret@h.example/a?q=1#f")
+  assertEq(u.userInfo, Some("ann:s3cret"))
+  // A user alone is often a token, so it is hidden as a password is, whatever its length.
+  assertEq(s"${Url("https://t0ken@h/")}", "https://***@h/")
+  assertEq(s"${Url("https://t0ken:@h/")}", "https://***@h/")
+  assertEq(s"${Url("https://:pw@h/")}", "https://***@h/")
+  assertEq(s"${Url("https://%C3%BC:%40@h/")}", "https://***@h/")
+  // With none, or an empty one, there is nothing to hide; an `@` elsewhere is no user information.
+  assertEq(s"${Url("https://@h/")} ${debug(Url("https://h/"))}", "https://@h/ https://h/")
+  assertEq(s"${Url("https://h/@a:b@c?d@e#f@g")}", "https://h/@a:b@c?d@e#f@g")
+  assertEq(s"${Url("mailto:ann@h.example")}", "mailto:ann@h.example")
+
+@test(
+  "href has the ASCII host where unicodeText has the Unicode one with the user information hidden"
+)
+hiddenInUnicode()
+  val u = Url("https://me:pw@b\u{fc}cher.example/")
+  assertEq(u.href, "https://me:pw@xn--bcher-kva.example/")
+  assertEq(u.unicodeText, "https://***@b\u{fc}cher.example/")
+
+@test("a resolved URL and one made by the with methods keep the user information they hide")
+hiddenKept()
+  val base = Url("https://me:pw@h/a/b")
+  assertEq(base.resolve("../c").map(u -> u.href), Ok("https://me:pw@h/c"))
+  assertEq(s"${base.resolve("../c")}", "Ok(https://***@h/c)")
+  assertEq(base.resolve("//u:p@other/x").map(u -> u.href), Ok("https://u:p@other/x"))
+  assertEq(base.withPort(81).withPath("/z").href, "https://me:pw@h:81/z")
+
+@test("redact hides the user information of a URL held as text, which is otherwise as written")
+redacting()
+  assertEq(Url.redact("HTTP://me:pw@H:80/a@b?c@d"), "HTTP://***@H:80/a@b?c@d")
+  assertEq(Url.redact("HTTP://H:80/a@b"), "HTTP://H:80/a@b")
+  assertEq(Url.redact("http://@h/"), "http://@h/")
+  assertEq(Url.redact("mailto:ann@h"), "mailto:ann@h")
+  assertEq(Url.redact("mailto:x//y@h"), "mailto:x//y@h")
+  assertEq(Url.redact(""), "")
+  // Text that is not a URL: up to its last `@`, where a password holds what it may not.
+  assertEq(Url.redact("http://me:p w@h/"), "http://***@h/")
+  assertEq(Url.redact("http://me:p/w@h/"), "http://***@h/")
+  assertEq(Url.redact("http://me:p@w@h/"), "http://***@h/")
+  assertEq(Url.redact("http://me:p#//w@h/"), "http://***@h/")
+  assertEq(Url.redact("//me:pw@h/"), "//***@h/")
+  assertEq(Url.redact("me x:pw@h:80"), "***@h:80")
+  assertEq(Url.redact("me x:p//w@h"), "***@h")
+  assertEq(Url.redact("no at sign"), "no at sign")
+  assertEq(Url.redact("http://\u{fc}:\u{20ac} @h"), "http://***@h")
+
+@test("Url(text) traps with the user information hidden", should_trap: "index 11: http://***@h/")
+trapHides()
+  _ = Url("http://me:p w@h/")
+
+@test(
+    "withUserInfo traps without the user information",
+    should_trap: "index 4: the user information",
+)
+trapHidesUserInfo()
+  _ = Url("http://h/").withUserInfo("me:p w")
+
+@test("withHost traps with what stands before an @ hidden", should_trap: "index 2: ***@h")
+trapHidesInHost()
+  _ = Url("http://h/").withHost("me:pw@h")
+
+@test("withScheme traps with what stands before an @ hidden", should_trap: ": ***@h")
+trapHidesInScheme()
+  _ = Url("http://h/").withScheme("http://me:pw@h")
 
 @test("portOrDefault gives the written port or the scheme's default")
 portOrDefault()
@@ -213,7 +290,9 @@ encodeDecode()
   for s in ["", "a b", "\u{20ac}uro & m\u{e1}s", "100%", "a+b=c", "\u{1f600}/\u{0}"]
     assertEq(Url.decode(Url.encode(s)), Ok(s))
 
-@test("text with nothing to decode decodes to itself, beyond ASCII too, and a form's + is still a space")
+@test(
+  "text with nothing to decode decodes to itself, beyond ASCII too, and a form's + is still a space"
+)
 plainDecoding()
   assertEq(Url.decode("/a/b;c=d:e@f!$&'()*,"), Ok("/a/b;c=d:e@f!$&'()*,"))
   assertEq(Url.decode("caf\u{e9}/\u{1f600}"), Ok("caf\u{e9}/\u{1f600}"))
@@ -326,7 +405,7 @@ resolveEdges()
 withMethods()
   val u = Url("http://h/p?q#f")
   assertEq(s"${u.withScheme("HTTPS")}", "https://h/p?q#f")
-  assertEq(s"${u.withUserInfo("me:pw")}", "http://me:pw@h/p?q#f")
+  assertEq(u.withUserInfo("me:pw").href, "http://me:pw@h/p?q#f")
   assertEq(s"${u.withUserInfo("me").withUserInfo(None)}", "http://h/p?q#f")
   assertEq(s"${u.withHost("EXAMPLE.org")}", "http://example.org/p?q#f")
   assertEq(s"${u.withHost("[::1]")}", "http://[::1]/p?q#f")

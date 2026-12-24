@@ -1,3 +1,42 @@
+// TLS connections, as a client and as a server. Once made, a [`TlsStream`] reads and writes as a
+// `TcpStream` does.
+//
+// [`TlsStream.connect`](TlsStream) opens a connection and checks the server's certificate for the
+// host against the authorities the machine trusts; [`TlsClient`] adds others, and nothing turns the
+// check off. A server makes its settings once with [`TlsServer.of`](TlsServer), then
+// `TlsStream.server` for each connection accepted. A [`ReloadableTlsServer`] changes its
+// certificate while it runs, and a [`ChoosingTlsServer`] chooses one by the name the client asks
+// for. For HTTPS, use `avin.net.http`, which does all of this.
+//
+// ```
+// import avin.fs
+// import avin.net.tls.{TlsClient, TlsServer, TlsStream}
+// import avin.net.{TcpListener, TcpStream}
+// import avin.threads.spawn
+//
+// // Greets one client over TLS.
+// greet(tcp: TcpStream, settings: TlsServer)
+//   TlsStream.server(tcp, settings) match
+//     Ok(conn) ->
+//       _ = conn.writeText("hello\n")
+//       _ = conn.close()
+//     Err(e) -> println(e.message)
+//
+// main() -> Result[unit, Error]
+//   // A certificate for `localhost` and its private key, as PEM text.
+//   val certificate = fs.readText("cert.pem")?
+//   val settings = TlsServer.of(certificate, fs.readText("key.pem")?)?
+//   val listener = TcpListener.bind("127.0.0.1", 0)?
+//   val port = listener.port()
+//   spawn(() ->
+//     if listener.accept() is Ok(tcp) then greet(tcp, settings)
+//   )
+//   // The certificate signs itself, so the client is told to trust it.
+//   val conn = TlsStream.connect("localhost", port, TlsClient().trust(certificate))?
+//   println(conn.readLine()?) // prints Some(hello)
+//   _ = conn.close()
+//   Ok(())
+// ```
 module avin.net.tls
 
 // TLS over a TCP connection, at either end. OpenSSL does the protocol over two buffers in memory and
@@ -13,6 +52,7 @@ module avin.net.tls
 // its settings from a `TlsSource`, which may choose them for each handshake from the name and the
 // protocols the client sent.
 
+import avin.crypto.x509
 import avin.io
 import avin.io.IoError
 import avin.net.{ByteStream, ReadAhead, StreamReader, StreamWriter, TcpStream}
@@ -272,7 +312,9 @@ private utf8Of(text: string) -> Array[byte] = Array.tabulate(text.byteLength, i 
 // A TLS protocol version a connection may speak, oldest first. TLS 1.2 is the oldest there is:
 // nothing older can be asked for.
 data TlsVersion
+  // TLS 1.2, of 2008.
   Tls12
+  // TLS 1.3, of 2018.
   Tls13
 
 impl TlsVersion
@@ -307,7 +349,9 @@ private checkProtocols(protocols: Vector[string])
   var wire = 0
   for p in protocols
     if not (1 <= p.byteLength <= 255)
-      fail(s"the application protocol name \"$p\" of ${p.byteLength} bytes: it is 1 to 255 bytes long")
+      fail(
+        s"the application protocol name \"$p\" of ${p.byteLength} bytes: it is 1 to 255 bytes long"
+      )
     wire += 1 + p.byteLength
   if wire > 65535
     fail(s"application protocol names of $wire bytes in all: ALPN carries at most 65535")
@@ -337,6 +381,13 @@ private checkVersions(min: TlsVersion, max: TlsVersion)
 // `Handshake`. A protocol name ALPN cannot carry, or a `minVersion` newer than `maxVersion`, traps,
 // in `offer` and `versions`, and at the first connection of a client made directly. `identity` is the
 // certificate the client presents to a server that asks for one, none by default.
+//
+// - `trusted`: The certificates of the authorities trusted beside the machine's, each as PEM text.
+// - `protocols`: The application protocols offered (ALPN), most preferred first; empty to offer
+//   none.
+// - `minVersion`: The oldest version of TLS spoken.
+// - `maxVersion`: The newest version of TLS spoken.
+// - `identity`: The certificate shown to a server that asks for one; `None` to show none.
 class TlsClient(
     val trusted: Vector[string] = Vector.empty[string](),
     val protocols: Vector[string] = Vector.empty[string](),
@@ -371,10 +422,40 @@ class TlsClient(
 
 // A certificate, a chain leaf first, and its private key, as PEM text: what a client presents to a
 // server that asks for one.
+//
+// `certificate` is the certificate, then any others of its chain; `key` is the private key of the
+// first.
+//
+// It displays, and shows in `debug`, as the subject of its certificate, `TlsIdentity(CN=client)`, or
+// its alternative names where the subject is empty, and never the key; `pem` is the whole of it.
 data TlsIdentity(certificate: string, key: string)
+
+impl TlsIdentity
+  // The certificate and then the key, the PEM text of a file that holds both. It is as secret as the
+  // key is.
+  pem -> string =
+    certificate + (if certificate.isEmpty or certificate.endsWith("\n") then "" else "\n") + key
+
+  private shown -> string = x509.certificateFromPem(certificate) match
+    Ok(c) ->
+      val who = if c.subject.isEmpty then c.names.mkString(", ") else c.subject.toString
+      s"TlsIdentity($who)"
+    Err(_) -> "TlsIdentity(unreadable certificate)"
+
+impl Display for TlsIdentity
+  // Writes whom the certificate is about, `TlsIdentity(CN=client)`, so that one in a log line gives
+  // the private key to nobody. It never traps: a certificate that cannot be read is said to be so.
+  display(out: Writer, spec: FormatSpec) = out.writeField(shown, spec)
+
+impl Debug for TlsIdentity
+  // Writes what `Display` does, so the message of a failed `assertEq` hides the key too.
+  debug(out: Writer, spec: FormatSpec) = out.writeField(shown, spec)
 
 // What a server asks its clients for: a certificate issued by one of the authorities in `trusted`, PEM
 // text that may hold several, and whether a client with none is refused.
+//
+// `required` is whether a client that sends no certificate is refused. Where it is `false`, such a
+// client is let in, and `peerCertificates` tells the two apart.
 data ClientCertificates(trusted: string, required: bool)
 
 // A context for one of `client`'s connections; a PEM that cannot be read is `Credentials`.
@@ -473,6 +554,14 @@ trait TlsSource: Sendable
 // the certificate is not `required`, and otherwise fails it as `Handshake`. Under TLS 1.3 the client's
 // own handshake is over before the server reads its certificate, so a refused client learns of it at its
 // first read. The certificates a connection's client presented are its `peerCertificates`.
+//
+// - `certificate`: The certificate, then any others of its chain, as PEM text.
+// - `key`: The private key of the certificate, as PEM text. It is a secret: a program does not
+//   print it.
+// - `protocols`: The application protocols accepted (ALPN), most preferred first; empty for none.
+// - `minVersion`: The oldest version of TLS spoken.
+// - `maxVersion`: The newest version of TLS spoken.
+// - `clientCertificates`: The certificate asked of each client; `None` to ask for none.
 class TlsServer(
     val certificate: string,
     val key: string,
@@ -528,6 +617,7 @@ class TlsServer(
       Some(ClientCertificates(trusted, required)),
     )
 
+// Making a server's settings, its certificate checked at once.
 object TlsServer
   // A server with `certificate` and `key`, or `Credentials` where either is not PEM or the key does
   // not go with the certificate.
@@ -552,10 +642,8 @@ private contextOf(server: TlsServer) -> Result[ServerContext, TlsError]
 // A context with `server`'s settings. It keeps no sessions: a client resumes by the ticket it was given,
 // which is the session itself, so clients that come and go leave nothing here.
 private serverContext(server: TlsServer) -> Result[ServerContext, TlsError]
-  val c = newServerContext(
-    utf8Of(server.certificate),
-    utf8Of(server.key),
-  ).mapErr(f -> Credentials(f.message))?
+  val c = newServerContext(utf8Of(server.certificate), utf8Of(server.key))
+    .mapErr(f -> Credentials(f.message))?
   tuned(c, server.protocols, server.minVersion, server.maxVersion) match
     Ok(_) -> ()
     Err(f) ->
@@ -623,6 +711,8 @@ class ChoosingTlsServer(default: TlsSource, pick: @sendable (ClientHello) -> Tls
   // The default's current settings, asked for afresh.
   override current -> TlsServer = default.current
 
+  // What `pick` answers for the client, or, where that is `Default`, what the default source
+  // chooses.
   override choose(hello: ClientHello) -> TlsChoice = pick(hello) match
     Default -> default.choose(hello)
     chosen -> chosen
@@ -825,7 +915,9 @@ class TlsStream private (
     val speaks = spoken.get
     if speaks != TlsVersion.Tls13
       return Err(IoError(
-        io.Other(s"TLS: tls-exporter channel binding needs TLS 1.3, and the connection speaks $speaks"),
+        io.Other(
+          s"TLS: tls-exporter channel binding needs TLS 1.3, and the connection speaks $speaks"
+        ),
         "take the channel binding of",
         peer,
       ))
@@ -1083,8 +1175,9 @@ class TlsStream private (
     val left = limit - (monotonic() - start)
     if left <= Duration.Zero
       return Err(Transport(IoError(io.TimedOut, "handshake with", peer)))
-    tcp.setTimeout(if own <= Duration.Zero or left < own then left
-      else own).mapErr(e -> Transport(e))
+    tcp
+      .setTimeout(if own <= Duration.Zero or left < own then left else own)
+      .mapErr(e -> Transport(e))
 
   // Writes on the connection what an earlier `writeSome` left, then whatever ciphertext TLS has to
   // send, waiting for room as long as it takes.
@@ -1207,14 +1300,14 @@ private firstRecordOf(bytes: Array[byte]) -> Array[byte] =
 @trusted_sendable("its TLS state is reached only holding `state`, and its TCP writer only holding `sending`, each handed back to no owner before the lock goes")
 @keeps_owners
 private class TlsShared(
-  private val engine: Engine,
-  private val out: StreamWriter,
-  // The descriptor of the TCP connection, for `writable()` to look at without `sending`.
-  val descriptor: int,
-  val peer: string,
-  // Ciphertext that did not go when it was sent, its wait having run out of time or failed, which
-  // goes before anything else is sent. Holding `sending`.
-  private var pending: Array[byte]
+    private val engine: Engine,
+    private val out: StreamWriter,
+    // The descriptor of the TCP connection, for `writable()` to look at without `sending`.
+    val descriptor: int,
+    val peer: string,
+    // Ciphertext that did not go when it was sent, its wait having run out of time or failed, which
+    // goes before anything else is sent. Holding `sending`.
+    private var pending: Array[byte],
 ): Sendable
   private val state = Semaphore(1)
   private val sending = Semaphore(1)
@@ -1573,6 +1666,7 @@ private class TlsWriter(
     shared.left()
     closeAnswer(told)
 
+// Making a TLS connection: to a server, or over a TCP connection that is already open.
 object TlsStream
   // A TLS connection to `host` and `port`, its certificate checked for `host` against what
   // `client` trusts. Looking the host up, connecting and the handshake must all be done within

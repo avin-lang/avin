@@ -657,7 +657,8 @@ letter
 ## real and char
 
 `real` arithmetic follows IEEE 754, including NaN and signed zero; comparisons with NaN are false
-except `!=`. `x.isNaN`, `x.isInfinite` (either infinity) and `x.isFinite` (neither) classify a
+except `!=`, while `compare`, which the sorts and the sorted collections go by, puts NaN
+[after every other real](/spec/equality-and-memory/#equality). `x.isNaN`, `x.isInfinite` (either infinity) and `x.isFinite` (neither) classify a
 value, and each value is exactly one of NaN, infinite or finite. `x.toInt` and `x.toLong` are
 `int(x)` and `long(x)`, truncating toward zero and trapping on NaN, an infinity and a value beyond
 the bounds; `x.toIntOption` and `x.toLongOption` answer `Some` of the same number, or `None` where
@@ -711,6 +712,7 @@ A `char` has these methods, classifying by the Unicode Character Database:
 | `isUpper`, `isLower` | Cased and upper, cased and lower |
 | `isControl` | U+0000 to U+001F and U+007F to U+009F |
 | `displayWidth` | The columns of a terminal it takes drawn on its own: 2, 1, or 0 ([Display width](#display-width)) |
+| `byteLength` | The number of bytes UTF-8 encodes it in, 1 to 4: what it adds to a string's `byteLength`, and how far the next character is in one |
 | `toUpper`, `toLower` | The simple case mapping, one character for one: `'ß'.toUpper` is `'ß'` |
 | `asDigit` | The digit's value in radix 36: a decimal digit of any script gives its value, an ASCII or fullwidth letter, either case, gives 10 to 35; any other character gives -1 |
 
@@ -764,7 +766,7 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `byteAt(at)`, `charAt(at)` | The byte at offset `at`, and the character whose encoding begins there; each traps when `at` is outside the string, and `charAt` also when `at` is inside a character's encoding |
 | `slice(from, until)` | The bytes from byte offset `from` up to byte offset `until`; traps unless `0 <= from <= until <= byteLength()` and both offsets are character boundaries |
 | `sliceFrom(from)`, `sliceUntil(until)` | The text from byte offset `from` to the end, and before byte offset `until`: `slice(from, byteLength)` and `slice(0, until)`, trapping as `slice` does, a search's -1 included. `s.sliceFrom(s.indexOf(x))` is the text from the first `x` |
-| `toUpper`, `toLower` | Each character's simple case mapping, one character for one, as `char`'s methods of the same names map it: `"straße".toUpper` is `STRAßE` |
+| `toUpper`, `toLower` | Each character's simple case mapping, one character for one, as `char`'s methods of the same names map it: `"straße".toUpper` is `STRAßE`. The full mappings, by which it is `STRASSE` and a final sigma is `ς`, and title case are [`avin.unicode`'s](/spec/system-library/#full-case-mapping-and-folding) `upperCase`, `lowerCase` and `titleCase` |
 | `normalize(form)`, `isNormalized(form)` | The string in a Unicode normalization form, `Nfc`, `Nfd`, `Nfkc` or `Nfkd`, and whether it is in it already ([Normalization](#normalization)) |
 | `strip`, `stripLeading`, `stripTrailing` | Without the Unicode `White_Space` characters at both ends, the start, the end |
 | `trim` | Without the characters up to U+0020, the ASCII controls and the space, at both ends |
@@ -804,15 +806,15 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `displayWidth` | The columns of a terminal it takes, cluster by cluster ([Display width](#display-width)) |
 | `padStartWidth(w, c)`, `padEndWidth(w, c)` | At least `w` columns of a terminal wide, `c` (default `' '`) repeated before, after as often as it fits, and a space for a column a wide `c` leaves over; a string already that wide is unchanged, and a `c` that takes no column traps when padding is needed |
 | `truncateWidth(w, e)` | At most `w` columns wide: the string itself when it fits, or else as many whole clusters from the start as fit with the ellipsis `e` (default `"…"`) after them; an ellipsis wider than `w` is left off, and a `w` of 0 or less keeps nothing |
-| `equalsIgnoreCase(o)` | Whether the two are equal after each character's simple lower-case mapping |
+| `equalsIgnoreCase(o)` | Whether the two are equal after each character's simple lower-case mapping. [`avin.unicode`'s](/spec/system-library/#full-case-mapping-and-folding) `equalsFolded` compares by full case folding, by which `Straße` equals `STRASSE` |
 | `take(n)`, `drop(n)` | The first `n` characters, all but the first `n`; `n` is a character count, not a byte offset, and is clamped to the string, so 0 or less takes none. The text before or from a search's answer is `sliceUntil`'s or `sliceFrom`'s |
 | `takeRight(n)`, `dropRight(n)` | The last `n` characters, all but the last `n`; `n` is a character count |
-| `toInt`, `toLong` | The number written in decimal: an optional `-` or `+`, then one or more ASCII digits and nothing else; a trap otherwise, `For input string: "…"`, and for a number that does not fit the type, which the trap says: `"99999999999" is outside int's range, -2147483648 to 2147483647` |
+| `toInt`, `toLong` | The number written in decimal: an optional `-` or `+`, then one or more ASCII digits and nothing else; a trap otherwise, whose reason is the `message` of the `NumberError` the `Result` form answers: `"4x" is not a number`, or, for a number that does not fit the type, `"99999999999" is outside int's range, -2147483648 to 2147483647` |
 | `toReal` | The number written as a decimal fraction, correctly rounded: an optional sign, digits with an optional point, an optional exponent (`3.25`, `-.5`, `1e10`); a trap, as `toInt`'s, for anything else, including white space, `nan`, `inf`, hexadecimal, and a number too large to be finite |
 | `toIntOption`, `toLongOption`, `toRealOption` | `Some` of the number `toInt`, `toLong` or `toReal` reads, and `None` where it would trap |
 | `parseInt(radix)`, `parseLong(radix)` | `Some` of the number written with digits of base `radix`, 2 to 36 (`0`–`9`, then `a`–`z` in either case) after an optional `-` or `+`, and `None` for text that is not such a number or does not fit the type; a `radix` outside 2 to 36 traps, being the caller's mistake and not the text's. `"ff".parseInt(16).get` traps where the text is no number |
-| `toIntResult`, `toLongResult`, `toRealResult` | `Ok` of the number the `Option` form reads, or `Err` of a `NumberError` saying why there is none: `NotANumber(text)` for a text that does not write such a number, `NumberOutOfRange(text)` for one that does and is too large for the type. `"hello".toRealResult` is the first and `"1e9999".toRealResult` the second; a number too small to tell from zero reads as zero |
-| `toBool`, `toBoolOption` | `true` for the text `true`, `false` for `false`, exactly (no other case, no white space); `toBool` traps, as `toInt` does, on any other text and `toBoolOption` answers `None` |
+| `toIntResult`, `toLongResult`, `toRealResult` | `Ok` of the number the `Option` form reads, or `Err` of a `NumberError` saying why there is none: `NotANumber(text)` for a text that does not write such a number, `NumberOutOfRange(text, target)` for one that does and is too large for the type `target` names (`"int"`, `"long"` or `"real"`). Its `message` is the reason the reading that traps gives: `"4x" is not a number`, `"3000000000" is outside int's range, -2147483648 to 2147483647` (`long`'s likewise), `"1e400" is outside real's range`. `"hello".toRealResult` is the first and `"1e9999".toRealResult` the second; a number too small to tell from zero reads as zero |
+| `toBool`, `toBoolOption` | `true` for the text `true`, `false` for `false`, exactly (no other case, no white space); `toBool` traps on any other text, `"True" is not true or false`, and `toBoolOption` answers `None` |
 | `map(f)`, `flatMap(f)` | A string of `f` applied to each character: `f` answers a `char` for `map` and a `string` for `flatMap`, and the results are joined in order |
 | `filter(p)`, `filterNot(p)` | The characters that do, or do not, satisfy `p`, in order |
 | `foreach(f)` | Calls `f` on each character, in order |
@@ -1485,8 +1487,9 @@ value's type, and with it the other comparisons that type has.
 
 `Nothing` is the bottom type: the type of `return`, `break`, `continue` and a call to a function that
 never returns. It is a subtype of every type, and an expression of type `Nothing` never produces a
-value. An empty collection literal or `None` does **not** have a `Nothing` type argument; its type
-comes from context (see [inference](/spec/generics/#inference)).
+value. An empty collection literal or `None` takes its type argument from context; where nothing
+gives one, `[]` is a `Vector[Nothing]` and `None` an `Option[Nothing]`, while `{}`, whose type
+argument is invariant, is an error asking for a type (see [inference](/spec/generics/#inference)).
 
 A function's result is a covariant position, so a function whose result is `Nothing` is a function
 of every result type: a named function, a lambda, a method value or any other value of type

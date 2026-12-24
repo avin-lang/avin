@@ -144,6 +144,13 @@ struct ReplSession
     /** What holds the directory `file` is in for as long as the session lives; `None` where no slot
      * could be had, and `file` is in `scratch`. */
     slot: Option[Slot]
+    /** The imports the package the session was started in may not make, of packages its manifest does
+     * not name, which its inputs may not make either. */
+    undeclared: Buf[Fence] = buf()
+    /** Whether the warnings of an input that checks are kept apart from what it shows, in `warned`, as
+     * a session away from a terminal writes them to standard error. */
+    apart: bool = false
+    warned: Buf[string] = buf()
 
 /** `avin repl [<program>]`. */
 repl_command(here: string, args: []const string, tc: Option[Toolchain], say: string -> unit, note: string -> unit) -> int
@@ -199,6 +206,7 @@ repl_session(tc: Toolchain, dir: string) -> Result[ReplSession, string]
     var c: Buf[CLibrary] = buf()
     var root = absolute_path(dir)
     var resources: Buf[PackageResources] = buf()
+    var undeclared: Buf[Fence] = buf()
     if holds_program(dir)
         // A session runs the program's modules, so it reads them as `avin run` does, without its tests.
         val program = load_program_with(dir, default_fetching(), no_feature_flags().choice(false), None, false).map_err(m -> m.trim_end() + "\n" + taken_as_program(dir))?
@@ -206,6 +214,7 @@ repl_session(tc: Toolchain, dir: string) -> Result[ReplSession, string]
         sysl = program.sysl
         c = program.c
         resources = program.resources
+        undeclared = program.undeclared
         // The root module is the program's `main` and what it calls; the session takes its place.
         for f in program_sources(program)
             if !f.dependency && f.module_name.unwrap_or("-") == ""
@@ -238,7 +247,7 @@ repl_session(tc: Toolchain, dir: string) -> Result[ReplSession, string]
     val home = slot match
         Some(s) -> s.dir
         None -> scratch
-    Ok(ReplSession(tc, home + "/repl.avin", scratch, base, package, sysl, c, buf(), buf(), 1, 0, buf(), false, resources, 0, slot))
+    Ok(ReplSession(tc, home + "/repl.avin", scratch, base, package, sysl, c, buf(), buf(), 1, 0, buf(), false, resources, 0, slot, undeclared))
 
 /** The errors of the files of the program session `s` was started in, the session's own files left
  * out, as `avin check` renders them; "" where they check. */
@@ -278,8 +287,8 @@ private no_feature_flags() -> FeatureFlags = FeatureFlags(false, false, false, b
 /** Reads the session's inputs from standard input until it ends or `:quit`: at a terminal through the
  * session's editor (`repl_editor.sysl`), an input of many lines at a time, and otherwise a line at a
  * time with no prompt and no editing codes. Away from a terminal, what an input shows goes to
- * standard output, and what a failed input says (its errors, a trap, a refusal) to standard error,
- * and the session goes on; it ends with 0 at the end of the input, or with 1 if any input failed.
+ * standard output, and its warnings and what a failed input says (its errors, a trap, a refusal) to
+ * standard error, and the session goes on; it ends with 0 at the end of the input, or with 1 if any input failed.
  * With `echo`, away from a terminal, the session writes a transcript instead (`repl_feed`); at a
  * terminal `echo` changes nothing. */
 repl_terminal(session: *ReplSession, echo: bool, note: string -> unit) -> int
@@ -311,30 +320,38 @@ repl_terminal(session: *ReplSession, echo: bool, note: string -> unit) -> int
 /** Takes one line of piped input. With `echo`, the transcript gets the line first, after the prompt
  * the terminal shows before it (`avin> `, or `    | ` for a line after an input's first; an empty
  * line and a comment line are shown like any other), and what the input says follows it on `say`,
- * failures too. Without `echo`, what the input shows goes to `say` and what a failed one says to
- * `note`. Answers false once the session is to end. */
+ * warnings and failures too. Without `echo`, what the input shows goes to `say`, and its warnings and
+ * what a failed one says to `note`. Answers false once the session is to end. */
 repl_feed(session: *ReplSession, line: string, held: Buf[string], echo: bool, say: string -> unit, note: string -> unit) -> bool
     if echo then say((if session.pending.len() == 0 then ReplPrompt else ReplMorePrompt) + line + "\n")
     val piped: &Fn(string) -> unit = text -> held.push(text)
+    session.apart = !echo
+    val warned = session.warned
     // Each part of an input is passed on as it is entered, as an input of its own would be.
-    val done: &Fn(bool) -> unit = failed -> repl_pass(failed, held, echo, say, note)
+    val done: &Fn(bool) -> unit = failed -> repl_pass(failed, held, warned, echo, say, note)
     val before = session.failed
     val going = repl_line_parts(session, line, piped, done)
-    repl_pass(session.failed != before, held, echo, say, note)
+    repl_pass(session.failed != before, held, warned, echo, say, note)
     going
 
 /** Enters what piped input leaves unfinished when it ends. */
 repl_feed_end(session: *ReplSession, held: Buf[string], echo: bool, say: string -> unit, note: string -> unit)
     if session.pending.len() == 0 then return
     val piped: &Fn(string) -> unit = text -> held.push(text)
-    val done: &Fn(bool) -> unit = failed -> repl_pass(failed, held, echo, say, note)
+    session.apart = !echo
+    val warned = session.warned
+    val done: &Fn(bool) -> unit = failed -> repl_pass(failed, held, warned, echo, say, note)
     val before = session.failed
     repl_finish_parts(session, piped, done)
-    repl_pass(session.failed != before, held, echo, say, note)
+    repl_pass(session.failed != before, held, warned, echo, say, note)
 
-/** Passes on what the newest input of a session away from a terminal said: to standard error when it
- * failed, and to standard output otherwise; in a transcript (`echo`) all of it to standard output. */
-private repl_pass(failed: bool, held: Buf[string], echo: bool, say: string -> unit, note: string -> unit)
+/** Passes on what the newest input of a session away from a terminal said: `warned`, its warnings kept
+ * apart, to standard error; the rest to standard error when it failed, and to standard output
+ * otherwise; in a transcript (`echo`) all of it to standard output. */
+private repl_pass(failed: bool, held: Buf[string], warned: Buf[string], echo: bool, say: string -> unit, note: string -> unit)
+    for w in warned
+        note(w.trim_end())
+    warned.clear()
     var text = str_builder()
     for piece in held
         text.push(piece)
@@ -675,7 +692,8 @@ repl_type(s: *ReplSession, text: string, out: &Fn(string) -> unit)
         return
     val head = s"val $ReplTypeName = "
     val program = repl_program(s, s.imports, s.cells, Some(head + text), buf(), false, head.bytes.len, FocusCode, 0)
-    var checked = repl_check(s, program, out) match
+    // The warnings of an expression only asked about are left for the input that uses it.
+    var checked = repl_check(s, program, out, false) match
         Some(c) -> c
         None -> return
     repl_value_type(&checked, s.file, program.text, ReplTypeName) match
@@ -986,6 +1004,7 @@ repl_declare(s: *ReplSession, text: string, items: Buf[Item], private_items: Buf
                 demoted = true
         if demoted then program = repl_program(s, s.imports, cells, None, buf(), false, 0, FocusDecl, focus)
         found = repl_check(s, program, out)
+    elif found is Some(c) then repl_warn(s, c, program.place, out)
     var checked = found match
         Some(c) -> c
         None -> return false
@@ -999,7 +1018,7 @@ repl_declare(s: *ReplSession, text: string, items: Buf[Item], private_items: Buf
         // as typed; the variant the check records for its name has neither.
         if item is DataItem(d)
             if is_record(d)
-                out(record_header(d) + "\n")
+                out(record_header(d, source_of(ReplInputName, text + "\n")) + "\n")
                 continue
         if item_name(item) is Some(n)
             repl_declared(&checked, program.place.file, module_text, n) match
@@ -1065,7 +1084,8 @@ repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
             // is no value, is run as a statement.
             val name = s"res${s.results}"
             val bound = if text.contains("\n") then s"val $name =\n" + repl_indented(text, 2, 0).trim_end() else s"val $name = $text"
-            val tried = repl_program(s, s.imports, s.cells, Some(bound), buf(), false, 0, FocusCode, 0)
+            var tried = repl_program(s, s.imports, s.cells, Some(bound), buf(), false, 0, FocusCode, 0)
+            tried.place = result_place(tried.place, name, text)
             if repl_check_quiet(s, tried) is Some(checked)
                 var c = checked
                 if repl_value_type(&c, s.file, tried.text, name) is Some(t)
@@ -1074,6 +1094,7 @@ repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
                         result = name
                         shows.push(repl_show_call(s.cells, name, t))
                         found = Some((c, tried))
+                        repl_warn(s, c, tried.place, out)
     if result == ""
         var program = repl_program(s, s.imports, s.cells, Some(entered), buf(), false, 0, FocusCode, 0)
         program.place = past_overloads(program.place, skipped)
@@ -1093,13 +1114,7 @@ repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
                     None -> ()
         found = Some((c, program))
     var run = repl_program(s, s.imports, s.cells, Some(code), shows, true, 0, FocusCode, 0)
-    // An expression kept as a result is written after `val resN = `, on its line or, over several
-    // lines, under it moved two columns more; a place in it is shown as the place in what was typed.
-    if result != ""
-        val p = run.place
-        run.place = if text.contains("\n") then ReplPlace(p.file, p.line + 1, p.count - 1, p.indent + 2, 0) else ReplPlace(p.file, p.line, p.count, p.indent, s"val $result = ".bytes.len)
-    else
-        run.place = past_overloads(run.place, skipped)
+    run.place = if result != "" then result_place(run.place, result, text) else past_overloads(run.place, skipped)
     if !repl_run(s, run, out) then return false
     if result != "" then s.results += 1
     found match
@@ -1108,6 +1123,12 @@ repl_code(s: *ReplSession, text: string, out: &Fn(string) -> unit) -> bool
             repl_keep(s, code, items, result, &checked, program)
         None -> ()
     true
+
+// The place of the expression `text` in `p`, where the declaration that keeps it as `name` is: after
+// `val resN = `, on its line or, over several lines, under it moved two columns more. A place in it is
+// shown as the place in what was typed.
+private result_place(p: ReplPlace, name: string, text: string) -> ReplPlace =
+    if text.contains("\n") then ReplPlace(p.file, p.line + 1, p.count - 1, p.indent + 2, 0) else ReplPlace(p.file, p.line, p.count, p.indent, s"val $name = ".bytes.len)
 
 /** `place` moved past the `skipped` lines of earlier overloads written before an input. */
 private past_overloads(place: ReplPlace, skipped: usize) -> ReplPlace = ReplPlace(place.file, place.line + skipped, place.count - skipped, place.indent, place.first)
@@ -1276,6 +1297,7 @@ private pattern_names(p: &Pattern, names: *Buf[string])
         Constructor(_, args, _) ->
             for q in args
                 pattern_names(q, names)
+        Field(_, inner) -> pattern_names(inner, names)
         Cons(head, tail) ->
             pattern_names(head, names)
             pattern_names(tail, names)
@@ -1716,10 +1738,10 @@ private repl_files_with(s: *ReplSession, program: ReplProgram, file: string, tex
     for f in s.base do files.push(f)
     for m in program.modules
         val written = if m.file == file then text else m.text
-        files.push(ProgramFile(source_of(m.file, written), Some(m.name), false, buf(), s.package))
+        files.push(ProgramFile(source_of(m.file, written), Some(m.name), false, s.undeclared, s.package))
     val module_name: Option[string] = if s.base.len() > 0 then Some("") else None
     val root = if s.file == file then text else program.text
-    files.push(ProgramFile(source_of(s.file, root), module_name, false, buf(), s.package))
+    files.push(ProgramFile(source_of(s.file, root), module_name, false, s.undeclared, s.package))
     files
 
 /** Whether `name` is one of the files the session writes. */
@@ -1728,8 +1750,9 @@ private session_file(s: *ReplSession, name: string) -> bool
     name == s.file || name.starts_with(stem + "-c") && name.ends_with(".avin")
 
 /** Checks `program`, recording what each name means; where it does not check, writes the
- * diagnostics, placed in the input where they are in it, and answers `None`. */
-repl_check(s: *ReplSession, program: ReplProgram, out: &Fn(string) -> unit) -> Option[Checked]
+ * diagnostics, placed in the input where they are in it, and answers `None`. With `warns`, the newest
+ * input's warnings are written too, beside its errors or alone. */
+repl_check(s: *ReplSession, program: ReplProgram, out: &Fn(string) -> unit, warns: bool = true) -> Option[Checked]
     val began = phase_start()
     defer _ = phase_done("repl-check", began)
     val files = repl_files(s, program)
@@ -1740,16 +1763,27 @@ repl_check(s: *ReplSession, program: ReplProgram, out: &Fn(string) -> unit) -> O
             return None
     if loaded.broken
         for u in loaded.units
-            if u.report.has_errors() then out(repl_render(s, u.src, u.report, program.place))
+            if u.report.has_errors() then out(repl_render(s, u.src, u.report, program.place, false))
         return None
     // A line a message names is numbered as the input was typed, as the message's own place is.
     val p = program.place
     val checked = check_program(loaded.units, loaded.root_module, false, true, "", ShownLines(p.file, p.line, p.count, p.indent, p.first))
     if checked.has_errors()
         for u in checked.units
-            if u.report.has_errors() then out(repl_render(s, u.src, u.report, program.place))
+            if u.report.has_errors() || warns && u.src.name == p.file then out(repl_render(s, u.src, u.report, p, warns))
         return None
+    if warns then repl_warn(s, checked, p, out)
     Some(checked)
+
+/** Writes the warnings of the newest input, at `place` in a program that checks, or keeps them in
+ * `warned` in a session that tells them apart. An earlier input's were written when it was entered,
+ * and the lines the session writes around an input are not the reader's. */
+private repl_warn(s: *ReplSession, checked: Checked, place: ReplPlace, out: &Fn(string) -> unit)
+    for u in checked.units
+        if u.src.name != place.file then continue
+        val text = repl_render(s, u.src, u.report, place, true)
+        if text == "" then continue
+        if s.apart then s.warned.push(text) else out(text)
 
 /** `repl_check`, writing nothing. */
 private repl_check_quiet(s: *ReplSession, program: ReplProgram) -> Option[Checked]
@@ -1759,7 +1793,8 @@ private repl_check_quiet(s: *ReplSession, program: ReplProgram) -> Option[Checke
         Ok(l) -> l
         Err(_) -> return None
     if loaded.broken then return None
-    val checked = check_program(loaded.units, loaded.root_module, false, true)
+    val p = program.place
+    val checked = check_program(loaded.units, loaded.root_module, false, true, "", ShownLines(p.file, p.line, p.count, p.indent, p.first))
     _ = phase_done("repl-check", began)
     if checked.has_errors() then return None
     Some(checked)
@@ -1779,16 +1814,26 @@ private repl_broken_files(s: *ReplSession, program: ReplProgram) -> Buf[string]
         if u.report.has_errors() then broken.push(u.src.name)
     broken
 
-/** The diagnostics of `report`, about `src`: those in the session's newest input are placed in the
- * input as it was typed, and those elsewhere in the session's files said to be in an earlier input;
- * any other is rendered against its own file. */
-repl_render(s: *ReplSession, src: Source, report: Report, place: ReplPlace) -> string
+/** The diagnostics of `report`, about `src`, in the order of their places: those in the session's
+ * newest input are placed in the input as it was typed, and those elsewhere in the session's files
+ * said to be in an earlier input; any other is rendered against its own file. Of the session's files'
+ * warnings, only the newest input's are among them, and with `warns` false none. */
+repl_render(s: *ReplSession, src: Source, report: Report, place: ReplPlace, warns: bool) -> string
     if !session_file(s, src.name) then return report.render(src)
     val here = if src.name == place.file then place else ReplPlace(src.name, 0, 0, 0, 0)
-    var out = str_builder()
+    // Two at one place stay in the order they were reported.
+    var placed: Buf[Diagnostic] = buf()
     for i in 0..<report.len()
         val d = report.at(i)
-        if !d.is_error() then continue
+        if !d.is_error() && !(warns && here.holds(src.locate(d.span.start).line)) then continue
+        placed.push(d)
+        var k = placed.len() - 1
+        while k > 0 && placed[k - 1].span.start > d.span.start
+            placed[k] = placed[k - 1]
+            k -= 1
+        placed[k] = d
+    var out = str_builder()
+    for d in placed
         out.push(repl_render_one(src, d, here))
     out.finish()
 

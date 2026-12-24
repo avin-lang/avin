@@ -148,7 +148,8 @@ compiler's version and its executable's modification time, the kind of build and
 the runtime's sources, the standard library's and the program's. A run whose key matches the record
 starts the cached executable without compiling anything. `avin run` runs it with the program's
 arguments and the terminal's own output, and exits with its status, or 128 and the signal's number
-for a program a trap stopped.
+for a program a trap stopped. The record keeps the warnings of the program's own files too, as they
+were written when it was compiled, and a run that finds the executable there writes them again.
 
 **A test is checked at its annotation.** The checker collects every top-level function marked
 `@test`, in declaration order, and holds it to taking no parameters, having no type parameters and
@@ -206,12 +207,16 @@ instance whose own key has an entry replays the requests, so the instances and t
 lowering the instance would grow them, and reads the code back by those names; an entry naming a type
 or function the program no longer has is read without being made and lowered fresh instead. A trap
 site inside the instance's declaration is kept counted from the declaration's start, so a function
-that moved keeps its entry and its sites report their new lines. Only the program's own functions
+that moved keeps its entry and its sites report their new lines. One outside it,
+as every place in an actor's arms is, is kept counted from the declaration its site is named by. Only the program's own functions
 with bodies get lowered entries: closure entries, bindings and the functions lowering makes are small
 and lowered every build. Its **text entry**, under its finished key and the facts emission reads of
 the whole program for it (for each call, the callee's symbol and signature, whether it may collect
-and whether the call may close a cycle of the call graph; a shim's extensions), holds its LLVM text
-and the declarations the text needs.
+and whether the call may close a cycle of the call graph; a shim's extensions; the name of each trap
+site its code uses), holds its LLVM text and the declarations the text needs. The sites' names count
+for a binding above all, which has no body to give its key a place: the members of a `@sysl` trait
+that a handle conforms to are declared once for both, so their sites are named by their offset in the
+file, and lines added above the trait emit those members again.
 
 **The instance key.** An instance's text is reused only while everything it was made from is the
 same. The key is a hash over:
@@ -445,6 +450,30 @@ and a build without it carries no debug information at all.
   `-O2` keep the information valid: clang's verifier, which drops debug information it finds
   invalid with a warning, accepts every unit.
 
+## Profiles
+
+`avin run --profile` and `avin build --profile` build a program that counts and times the calls of its
+own functions ([profiling](/getting-started/profiling/); `profile.sysl` in the compiler and in the
+runtime). A program built without it holds no call of any of this.
+
+- **Lowering puts the calls in.** Once every instance is lowered, and before anything inlines or
+  removes a call, each function with a row calls `avin_rt_profile_enter` with its row as it begins and
+  `avin_rt_profile_leave` before it returns, so the counts are those of the calls as written, at both
+  optimization levels. Neither entry collects. A function that loops on itself in tail position counts
+  each pass with `avin_rt_profile_again`.
+- **A tail call stays one where the callee has a row.** The caller calls `avin_rt_profile_hand` before
+  it and nothing after it; its entry is marked, and ends when the callee's does. A function met again
+  in a chain of such calls takes up its own entry, so an endless chain needs no more entries than it
+  has functions. A tail call of a function value, through a method table or of the library may reach a
+  function that says nothing, so the caller leaves after it and it is an ordinary call.
+- **Rows are trap sites**: a function's name as the reason, and its place. `main` gives the runtime the
+  table before the module-level values are made.
+- **Each thread keeps the calls it is inside and a clock that stops while it waits.** The sums are kept
+  for each carrier, which one thread at a time runs on, so counting takes no lock. A contained trap or
+  a cancellation, which drops frames, ends the calls in them.
+- **A profiled build does not use the instance cache**, since rows are numbered across the whole
+  program; `avin run` keeps its executable beside the plain one.
+
 ## Sysl bindings and the shim cache
 
 A [binding](/spec/sysl-bindings/) is checked as a top-level function without a body: its
@@ -604,6 +633,15 @@ binding is **not** a shim: it is a direct call from the program's own code.
   then `avin_rt_c_callback_leave`. In a program with a trampoline, every call of a C library
   function is planned as one during which the collector may run, its live values rooted, since C
   may call back.
+- **Memory given to C.** For a function pointer marked `frees(data)`, `avin_rt_c_give_array` or
+  `avin_rt_c_give_text` (`runtime/avin/rt/cgiven.sysl`) copies the memory after a sixteen-byte header
+  holding its state: the call is running, C freed it in the call, or it is C's. The binding passes the
+  copy, the address the glue's `avin_c_freer_<symbol>_<param>` answers, null for a null copy, and the
+  copy again for the `userdata`. That address is of a glue function of C's own type, which calls
+  `avin_rt_c_give_destroy` with the parameter marked `userdata`. Once what C answered has been read,
+  `avin_rt_c_give_end` frees the copy where C freed it in the call or the call failed, and leaves it to
+  C otherwise. One compare-and-set on the state decides between the call's end and C's freeing it on
+  another thread.
 - **Buffers.** `ByteView`, `MutByteView` and `ByteBlock` (`library/avin/c`) are laid out by lowering
   as the runtime's `CMemory` (`runtime/avin/rt/cmemory.sysl`): address, owner, length, closed flag,
   the closed and foreign reasons and the lender, the last three traced. Their methods are `c_view_*`
@@ -777,16 +815,18 @@ open classes, impl-added methods and trait defaults keep their meaning:
   descriptor's table holds. A value's descriptor is known when it was allocated in the function, read
   back from a local slot whose every store is an object of that one descriptor (a slot whose address
   is passed on is never followed), or returned by a function whose every `return` yields an object of
-  one descriptor. Function results are solved together, from "undetermined" down through "one
+  one descriptor. A call through a table counts as a call of one function here when it can run only
+  one: its receivers all hold the same method (the next rule), or its receiver is of one known
+  descriptor. Function results are solved together, from "undetermined" down through "one
   descriptor" to "unknown", until nothing changes. So `val s: Shape = Rect(2, 3); s.area()` is direct,
   and so are `hasNext` and `next` on the iterator a sequence's `iterator()` makes: `for` keeps its
   settled meaning, a traversal through `iterator()`, and its calls become direct and inlinable.
-- **One implementation.** A call is direct when every descriptor in the program of a type conforming
-  to the receiver's class or trait, at any type arguments it can be seen through, holds one and the
-  same method at the call's position. An instance whose type argument is a number, `char`, `bool` or
-  `unit` where the receiver's is a different type, or the reverse, is left out: such a type has no
-  subtype but `Nothing` and is never boxed inside a container, so the `Vector[Any]` a call of
-  `println` makes never reaches a call on a `Vector[int]`. A trait with one implementing class, or an open class no subclass overrides, needs no
+- **One implementation.** A call is direct when every descriptor in the program of a type that
+  conforms to the receiver's static type, its type arguments included, holds one and the same method at
+  the call's position. An instance at other type arguments is left out unless variance lets it be seen
+  as the receiver's: the `Vector[Any]` a call of `println` makes never reaches a call on a
+  `Vector[int]` or a `Vector[string]`, and a `Vector[Dog]` reaches one on a `Vector[Animal]`. It is the
+  test that decides which method tables have an entry for the call at all. A trait with one implementing class, or an open class no subclass overrides, needs no
   table load. A boxed value's descriptor belongs to no class or data type, so it always counts as a
   method of its own.
 - **Guarded.** Otherwise, when the descriptors of the types the receiver's exact static type admits
@@ -1632,6 +1672,15 @@ the library (the caller site above).
 `freeze(a)` (`array_freeze`) is the array itself, so a `Vector` keeps its elements unboxed with no
 copy and stays covariant. `clearElements` (`array_clear`, `avin_rt_array_clear`) zeroes a range, so
 a buffer's vacated capacity keeps nothing alive.
+
+`Array.fill` and `fillInPlace` store the first eight elements one at a time and set the rest with
+`spreadElement` (`array_spread`, `avin_rt_array_spread`), which copies one element's bytes over a run
+after it: a run of bytes is set as one, and wider elements are copied in blocks that double up to
+4096 bytes. An array just made is zero bytes throughout, wherever its memory came from,
+so there an element of zero bytes is not written again; the test is of the bytes, so -0.0 is written.
+A run is at most 1048576 elements, and a thread may stop for a collection between two of them. A
+store into the heap needs nothing told to the collector, which marks only while every thread is
+stopped, so a reference is spread as any other word is.
 
 **Sequence literals** (`sequence_literal` in `check.sysl`) are checked against the expected type. A
 `List` is built as `::` chains (`list_literal`). Otherwise the collection is the expected type where
