@@ -12509,8 +12509,6 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     transaction back by itself answers an `Abort`.
   - **A transaction's body may answer errors of its own** (settled on the user's delegation
     2026-12-23, branch `transaction-errors`; Review with the user): any `Err` rolls back. A body
-    of one `transaction` holding another was refused by a compiler bug the overload met, a failed
-    trial inside a lambda counting against the lambda, mended in the same branch. A body
     answering a refusal (`Err(TooFew(free))`) could not be written before, since the error was fixed
     as `SqliteError`.
   - Proposed (branch `transaction-errors`): **the form is an overload beside the first**,
@@ -12530,6 +12528,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
       breaks the plain case in the same way, and as an overload neither is the more specific, so
       `db.transaction(tx -> tx.execute(sql))` becomes ambiguous;
     - a method of another name: two names for one act, and the same types to write.
+
+    The overload met a compiler bug, mended in the same branch: a lambda using `?`, given to an
+    overloaded function inside another such lambda, had the outer one refused, since an overload that
+    did not take the inner lambda counted as a mistake in the outer.
 
     Inferring `E` instead, from the type expected of the call or from a default written on the type
     parameter (`E = SqliteError`), would be a change to the language, and would let one method serve
