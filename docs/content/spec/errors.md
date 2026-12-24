@@ -298,7 +298,8 @@ ruled out. Where there is none it stops the program at the place of the call, wi
 ```text
 main()
   println(fs.readText("port.txt").get)
-// avin: trap: get of Err: cannot read port.txt: no such file or directory at main.avin:4:11
+// avin: trap: get of Err: cannot read port.txt: no such file or directory
+//   at main.avin:4:11
 ```
 
 The error is shown as [`println` shows it](/spec/strings-and-formatting/#rendering): by its
