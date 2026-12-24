@@ -8423,26 +8423,53 @@ private trap_site(l: *Lowering, reason: string, at: Span) -> usize
         if begin_request(l, "Y")
             record_function(l, owner)
             l.requests.text(reason)
-            val base = l.program.symbols[owner].decl.span
-            val inside = base.start <= at.start && at.end <= base.end
-            l.requests.flag(inside)
-            l.requests.num(if inside then at.start - base.start else at.start)
-            l.requests.num(if inside then at.end - base.start else at.end)
+            record_place(l, l.program.symbols[owner].decl.span, at)
         val made = trap_site_made(l, reason, at)
         l.depth -= 1
         return made
     if begin_request(l, "A")
         l.requests.text(reason)
-        // A place inside the declaration the instance belongs to is kept counted from its start, so
-        // the site is made again where the declaration is now; any other is kept as it is.
-        val base = instance_declaration(l, l.function_index)
-        val inside = base.start <= at.start && at.end <= base.end
-        l.requests.flag(inside)
-        l.requests.num(if inside then at.start - base.start else at.start)
-        l.requests.num(if inside then at.end - base.start else at.end)
+        record_place(l, instance_declaration(l, l.function_index), at)
     val made = trap_site_made(l, reason, at)
     l.depth -= 1
     made
+
+/** Records the place `at` in the unit being lowered so that `read_place` finds it where the code is
+ * now: counted from the start of `base`, the declaration the instance belongs to, where it is inside
+ * it; otherwise from the start of the declaration its site is named by, which is named, as an actor's
+ * arms are, whose function is declared at the word `receive` alone; and as it is where the site is
+ * named by its file and offset, which the instance's key then holds. */
+private record_place(l: *Lowering, base: Span, at: Span)
+    if base.start <= at.start && at.end <= base.end
+        l.requests.num(PlaceInside)
+        l.requests.num(at.start - base.start)
+        l.requests.num(at.end - base.start)
+    elif place_owner(l, at.start) is Some(id)
+        val start = l.program.symbols[id].decl.span.start
+        l.requests.num(PlaceOwned)
+        record_function(l, id)
+        l.requests.num(at.start - start)
+        l.requests.num(at.end - start)
+    else
+        l.requests.num(PlaceInFile)
+        l.requests.num(at.start)
+        l.requests.num(at.end)
+
+/** The place `record_place` recorded, where it is in this program: `base` is where the declaration the
+ * instance belongs to starts. `None` where it is counted from a declaration the program lacks. */
+private read_place(l: *Lowering, r: *EntryReader, base: usize) -> Option[Span]
+    val kind = r.num()
+    var from = 0usize
+    if kind == PlaceInside then from = base
+    elif kind == PlaceOwned then from = l.program.symbols[function_named(l, r.text())?].decl.span.start
+    val start = r.num()
+    val end = r.num()
+    Some(Span(from + start, from + end))
+
+// How a recorded place is counted (`record_place`).
+private const PlaceInFile: usize = 0
+private const PlaceInside: usize = 1
+private const PlaceOwned: usize = 2
 
 /** The span of the declaration of the top-level function or method instance `k` belongs to. */
 private instance_declaration(l: *Lowering, k: usize) -> Span
@@ -8487,6 +8514,19 @@ private lowering_scope(l: *Lowering) -> string
  * the file; only an edit to the function itself moves it. A site outside every function's
  * declaration is named by its file and offset. */
 private trap_name(l: *Lowering, reason: string, at: Span, file: string) -> string
+    val owner = place_owner(l, at.start)
+    // Files of one name in different modules (each format's `codec.avin`) are told apart by the
+    // module the file belongs to.
+    val functions = l.unit_functions.get(l.unit).unwrap()
+    val in_module = if functions.len() > 0 then s"${module_prefix(l.program.symbols[functions[0]].module_name)}/$file" else file
+    val place = owner match
+        Some(id) -> s"${function_symbol(l, id, buf())}+${at.start - l.program.symbols[id].decl.span.start}"
+        None -> s"$in_module+${at.start}"
+    place + ":" + content_key(reason)[0..<12]
+
+/** The function of the unit being lowered that a trap site at offset `at` is named by: the innermost
+ * top-level function or method declared around it, or `None` where the site is named by its file. */
+private place_owner(l: *Lowering, at: usize) -> Option[usize]
     if l.unit_functions.get(l.unit) is None
         var found: Buf[usize] = buf()
         for id in 0..<l.program.symbols.len()
@@ -8497,7 +8537,7 @@ private trap_name(l: *Lowering, reason: string, at: Span, file: string) -> strin
     var best_name = ""
     for id in l.unit_functions.get(l.unit).unwrap()
         val span = l.program.symbols[id].decl.span
-        if !(span.start <= at.start && at.start <= span.end) then continue
+        if !(span.start <= at && at <= span.end) then continue
         val name = function_symbol(l, id, buf())
         val better = best match
             Some(b) ->
@@ -8514,20 +8554,11 @@ private trap_name(l: *Lowering, reason: string, at: Span, file: string) -> strin
     // the program, so such a site is named by its file and offset, as one outside every function is.
     // The copies are told by their names: one method's name on different types. A function and the
     // functions computing its defaults share its declaration too, but its name.
-    var shared = false
-    if best is Some(b)
-        val mine = l.program.symbols[b]
-        for id in l.unit_functions.get(l.unit).unwrap()
-            val other = l.program.symbols[id]
-            if id != b && other.decl.span.start == mine.decl.span.start && other.decl.span.end == mine.decl.span.end && other.name != mine.name && member_part(other.name) == member_part(mine.name) then shared = true
-    // Files of one name in different modules (each format's `codec.avin`) are told apart by the
-    // module the file belongs to.
-    val functions = l.unit_functions.get(l.unit).unwrap()
-    val in_module = if functions.len() > 0 then s"${module_prefix(l.program.symbols[functions[0]].module_name)}/$file" else file
-    val place = best match
-        Some(id) -> if shared then s"$in_module+${at.start}" else s"$best_name+${at.start - l.program.symbols[id].decl.span.start}"
-        None -> s"$in_module+${at.start}"
-    place + ":" + content_key(reason)[0..<12]
+    val mine = l.program.symbols[best?]
+    for id in l.unit_functions.get(l.unit).unwrap()
+        val other = l.program.symbols[id]
+        if id != best.unwrap() && other.decl.span.start == mine.decl.span.start && other.decl.span.end == mine.decl.span.end && other.name != mine.name && member_part(other.name) == member_part(mine.name) then return None
+    best
 
 /** A terminator that stops the program for `reason` at `at`. In the core library the place
  * reported is where the program entered the library instead: the program's author wrote that call,
@@ -11049,24 +11080,18 @@ private replay_requests(l: *Lowering, r: *EntryReader, apply: bool) -> Option[un
             if apply then note_calls_values(l)
         elif tag == "A"
             val reason = r.text()
-            val inside = r.flag()
-            val start = r.num()
-            val end = r.num()
-            if apply
-                val base = if inside then instance_declaration(l, l.function_index).start else 0
-                _ = trap_site(l, reason, Span(base + start, base + end))
+            // The instance is entered only once the requests are made.
+            val at = read_place(l, r, if apply then instance_declaration(l, l.function_index).start else 0)?
+            if apply then _ = trap_site(l, reason, at)
         elif tag == "Y"
             val owner = function_named(l, r.text())?
             val reason = r.text()
-            val inside = r.flag()
-            val start = r.num()
-            val end = r.num()
+            val at = read_place(l, r, l.program.symbols[owner].decl.span.start)?
             if apply
-                val base = if inside then l.program.symbols[owner].decl.span.start else 0
                 val outer = ContractPlace(l.unit, l.site_owner)
                 l.unit = l.program.symbols[owner].unit
                 l.site_owner = Some(owner)
-                _ = trap_site(l, reason, Span(base + start, base + end))
+                _ = trap_site(l, reason, at)
                 leave_declaration(l, outer)
         elif tag == "N"
             val text = r.text()
