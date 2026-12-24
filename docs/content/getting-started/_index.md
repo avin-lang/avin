@@ -224,7 +224,8 @@ running 2 tests
 clamp.avin
   ok    clamps below the low bound  2ms
   FAIL  leavesInRange               1ms
-        assertion failed: four is left as it is at clamp.avin:10:3
+        assertion failed: four is left as it is
+        at clamp.avin:10:3
         > clamping 4
 
 1 passed, 1 failed — 4ms
@@ -232,10 +233,10 @@ clamp.avin
 
 Tests are grouped by the file they are written in, in the order they are declared. A failing test
 shows why it failed, wrapped at spaces to fit 76 columns with no quoted value or backquoted span
-broken, then everything it printed, each line after `>` as it was printed; a passing test's output
-is not shown. The place of a failure names its file as the heading does, by its path from the
-program's root: `at seek/dates.avin:20:3` under `seek/dates.avin`. The exit status is 1 when any test failed. A second argument keeps only the tests whose
-name or file contains it. A program built for its tests need not have `main`, and `avin run` and
+broken, with the place on a line of its own, then everything it printed, each line after `>` as it
+was printed; a passing test's output is not shown. The place names its file as the heading does, by
+its path from the program's root: `at seek/dates.avin:20:3` under `seek/dates.avin`. The exit status
+is 1 when any test failed. A second argument keeps only the tests whose name or file contains it. A program built for its tests need not have `main`, and `avin run` and
 `avin build` never run its tests.
 
 A test may answer with a `Result[unit, E]` instead, failing on an `Err`, and `@test` may say more
@@ -285,7 +286,7 @@ A program of one file uses packages too, with no manifest: its first lines name 
 `// avin.hocon` line, in the comment lines under it, written exactly as a manifest's `dependencies`
 block is. A `#!` line may come first, so the file runs as a command:
 
-```text
+```avin
 #!/usr/bin/env avin
 // avin.hocon
 // dependencies {
@@ -320,7 +321,7 @@ shown the same way, a function as `<function>`, and an instance already being sh
 `…`; `println` and interpolation still need the class's `Display`. A declaration is echoed as it
 would be written, a data type's variants two columns in:
 
-```text
+```avin
 avin> 1 + 2
 res0: int = 3
 avin> val greeting = "hello"
@@ -342,7 +343,7 @@ inputs after it. A declaration of types is a module of its own, and so is a func
 uses no `var` or other local of the session's code, so the classes and functions entered after it
 can call or read it, and keep the one they were declared after when it is entered again:
 
-```text
+```avin
 avin> twice(n: int) = n * 2
 twice(n: int) -> int
 avin> class Doubler
@@ -359,7 +360,7 @@ A function entered with the name of the newest functions before it and other par
 more overload of them, as it would be in a file; with the same parameter types it replaces the one it
 matches. An overloaded name is a value only where a function type is expected, as in a file:
 
-```text
+```avin
 avin> show(n: int) -> string = s"int $n"
 show(n: int) -> string
 avin> show(s: string) -> string = s
@@ -442,7 +443,7 @@ input. Everything goes to standard output, an error in place under its input, an
 printf 'val x = 40\nx + 2\ntwice(n: int) -> int\n  n * 2\n\ntwice(x)\nundefinedName\n' | avin repl --echo
 ```
 
-```text
+```avin
 avin> val x = 40
 x: int = 40
 avin> x + 2
@@ -472,7 +473,10 @@ Each block level is two spaces in, and a line is broken only past the width, 100
 the package says otherwise, its indentation counted and a comment after its code not. The bracket
 broken is the outermost on the line: a call's arguments, a parameter list, a tuple or a collection
 literal, one item to a line, a step in, a comma after the last item and the closing bracket on a
-line of its own; an item still too long is broken the same way in turn. A string is never broken
+line of its own; an item still too long is broken the same way in turn. The only argument of a call
+never stands alone between its brackets: it starts right after the opening one, the closing one
+follows its end, and the break is inside it, after a lambda's `->`, before an `else` or an operator,
+or in a list of its own. A string is never broken
 inside, and a line that cannot be made to fit, a long name or string, is left as it is. A list
 written one item per line, its opening bracket ending a line and its closing one starting one,
 stays that way though it would fit, and a list written on one line that fits stays on it. A comma

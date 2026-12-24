@@ -26,7 +26,7 @@ take) and a character count (what `take`, `drop`, `padStart` and `padEnd` take),
 A literal with a prefix does not end at `$"`, which is a double quote in its text. One that is to end
 with a dollar sign doubles the dollar:
 
-```text run
+```avin run
 main()
   println(raw"\s*$$")
   println(s"it costs 5$$")
@@ -48,7 +48,7 @@ A literal that spans lines is written `"""` … `"""`. Its content begins on the
 opening delimiter, which ends its line, so the column the block opens at plays no part in its value
 and a block reads the same at any depth. A block written on one line is an error.
 
-```text
+```avin
 render() -> string
     """
     one
@@ -112,7 +112,7 @@ receive a `\` at a line's end and the line break after it as written.
 In an `f"…"` literal, a `%` written right after a hole begins that hole's specifier, which says how
 the value is laid out:
 
-```text
+```avin
 val n = 7
 println(f"${n}%03d|${2.5}%08.2f|${"hi"}%-5s|")     // 007|00002.50|hi   |
 ```
@@ -183,7 +183,7 @@ There is no `%%`.
 is one that type takes, each flag has an effect under it, and a width or precision written as a hole
 is an integer.
 
-```text
+```avin
 val n = 7
 println(f"${n}%s")       // format `%s` expects a string or another value that is not a number, but the value has type `int`
 println(f"${n}%#d")      // the flag `#` has no effect under `%d`
@@ -202,7 +202,7 @@ Every interpolated string is a method call. The text before the opening quote na
 `StringContext`, the literal pieces between the holes become the context's parts, and the holes
 become the method's arguments:
 
-```text
+```avin
 p"text $a and ${b + 1}"
 // is exactly
 StringContext(["text ", " and ", ""]).p(a, b + 1)
@@ -230,7 +230,7 @@ declarations by name (`import sql.{Query}`). Importing a module that itself impo
 bring `sql"…"` into scope, and `s`, `f` and `raw` need no import. Using an interpolator that is not
 in scope is an error that names the module to import:
 
-```text
+```avin
 trait SqlInterpolation
   sql(args: SqlValue*) -> Query
 
@@ -256,7 +256,7 @@ warning points at the first such hole, once per literal, and says how to have ei
 `s` before the literal fills the hole in, and `s` with the dollar doubled (`s"…$$name…"`) keeps the
 text.
 
-```text
+```avin
 val suffix = "s"
 "!$suffix"         // warning: `$suffix` in this string literal is text
 "${suffix.len}"    // warning: `${suffix.len}` in this string literal is text
@@ -289,7 +289,7 @@ applies to the whole rendered value.
 
 A value whose static type is `Any` or a trait is shown by the type it has when the program runs.
 `Any` and every trait meet `Display` and `Debug`, as every type meets `Eq`: such a value meets a
-`Display` or `Debug` bound, has `display`, `debug` and `toString()`, and may be interpolated, whatever
+`Display` or `Debug` bound, has `display`, `debug` and `toString`, and may be interpolated, whatever
 the trait itself declares. It does not convert to `Display` or `Debug` as a value: a value of either
 trait holds only objects whose types implement it. It renders through its own type's implementation, so a `Seq[int]` holding
 a vector prints `[1, 2, 3]`, as the vector would, and a `Vector[Seq[int]]` prints
@@ -302,7 +302,7 @@ as `Any`, so they show such a value by its name). A value of a type parameter is
 shows it, by the type it has at run time, where no `Display` bound gives it a `display` of its own:
 `show[T](x: T) -> string = s"<$x>"` makes `show(Cat())` `<Cat>` and `show(Some(3))` `<Some(3)>`. That
 holds under no specifier, `%s` and `%?`, with a width or alignment as usual; a specifier that asks
-for a number (`%x`, `%d`, `%f`) still needs a bound that gives one, and `x.toString()` still needs a
+for a number (`%x`, `%d`, `%f`) still needs a bound that gives one, and `x.toString` still needs a
 `Display` bound, since it is a method of the trait. A `Display` bound renders through the bound's own
 implementation. No impl gives a trait a
 `Display` of its own; its values are always shown by their own types.
@@ -323,7 +323,7 @@ main()
 
 The core library declares the traits:
 
-```text
+```avin
 trait Writer
   write(text: string)
   writeChar(c: char) = …
@@ -347,7 +347,7 @@ data FormatSpec(
 
 trait Display
   display(out: Writer, spec: FormatSpec)
-  toString() -> string = …
+  toString -> string = …
 
 trait Debug
   debug(out: Writer, spec: FormatSpec)
@@ -374,12 +374,12 @@ writeDebugged[T: Debug](out: Writer, value: T, spec: FormatSpec)
   `withPrecision` set a count as a specifier's hole does.
   `writeField` writes a text in the field a spec describes, padded with spaces, which is how most
   `display` methods end.
-- `toString()` renders into a `StringWriter`, a writer building a string, and returns its `text`.
+- `toString` renders into a `StringWriter`, a writer building a string, and returns its `text`.
   `StandardOutput` is the writer for standard output; it writes an integer's digits without making
   a string of them. A `StringWriter` also answers `length`, the number of bytes written so far (a
   character of several bytes counts them all), and `isEmpty`, and `clear()` forgets everything
   written so it is as new; a text already taken is unchanged. A `StringWriter` is itself `Display`:
-  it shows, interpolates and answers `toString()` as its `text`, padded to a field's width as a
+  it shows, interpolates and answers `toString` as its `text`, padded to a field's width as a
   string is; its `Debug` form is `StringWriter("text")`. `StandardError` is the writer for standard error, which keeps no buffer.
 - `print` and `println` are each one ordinary library function, `print(values: Any*)` and
   `println(values: Any*)`. `print` writes its arguments to standard output separated by `, ` (they

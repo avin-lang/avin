@@ -7,7 +7,7 @@ weight: 3
 A function gives a computation a name. The shortest form fits on one line: the function's name, its
 parameters in parentheses, `=`, and the expression it computes.
 
-```text run
+```avin run
 square(n: int) = n * n
 
 area(width: real, height: real) = width * height
@@ -30,7 +30,7 @@ Every parameter has its type written, `n: int`. The result type is inferred from
 A longer function has a **block** for its body: indented lines under its signature. A block yields
 its last expression, so there is no `return` at the end; the `val`s before it are steps on the way.
 
-```text run
+```avin run
 import avin.math
 
 distance(x1: real, y1: real, x2: real, y2: real) -> real
@@ -46,13 +46,13 @@ main()
 5
 ```
 
-`import avin.math` brings in the standard library's [`avin.math`](/spec/system-library/#avin-math)
+`import avin.math` brings in the standard library's [`avin.math`](/spec/system-library/#avinmath)
 module, so its functions are reached as `math.sqrt`, `math.sin` and so on.
 
 A function with no `=` and no result type is run for what it does rather than for a value, as `main`
 is. It yields `unit`, the type with one value, `()`, which carries no information:
 
-```text run
+```avin run
 banner(title: string)
   val line = "=".repeat(title.charCount + 4)
   println(line)
@@ -72,10 +72,10 @@ main()
 `return` leaves a function early with a value. It is useful when an answer is known before the end,
 and needs a declared result type:
 
-```text run
+```avin run
 firstVowel(word: string) -> char
   for c in word.chars
-    if "aeiou".contains(c.toString()) then return c
+    if "aeiou".contains(c.toString) then return c
   '?'
 
 main()
@@ -93,7 +93,7 @@ a
 A function may call itself. A recursive function must declare its result type, because the compiler
 cannot infer a type from an expression that mentions the function being defined.
 
-```text run
+```avin run
 factorial(n: int) -> long = if n <= 1 then 1 else long(n) * factorial(n - 1)
 
 main()
@@ -114,7 +114,7 @@ A function that does different things for different arguments can be written as 
 signature on a line of its own, then one line per case, each the function's name applied to a
 pattern. A call runs the first clause whose patterns match its arguments.
 
-```text run
+```avin run
 fib(n: int) -> int
 fib(n < 2) = n
 fib(n) = fib(n - 1) + fib(n - 2)
@@ -147,7 +147,7 @@ call is the last thing it does, a **tail call**, so it runs as a loop and uses n
 deep it goes. `@tailrec` makes that a promise the compiler checks: a function marked with it whose
 call to itself is not a tail call is an error ([tail calls](/spec/declarations/#tail-calls)).
 
-```text run
+```avin run
 sumDigits(n: int) -> int
   @tailrec
   go(rest: int, total: int) -> int = if rest == 0 then total else go(rest / 10, total + rest rem 10)
@@ -167,7 +167,7 @@ A parameter may have a **default**, used when a call leaves it out. A call may a
 by name, `name = value`, which makes a call with several arguments easier to read and lets it skip
 the defaults it does not want to change.
 
-```text run
+```avin run
 greet(name: string, greeting: string = "Hello", ending: string = "!") -> string =
   s"$greeting, $name$ending"
 

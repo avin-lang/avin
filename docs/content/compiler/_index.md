@@ -414,7 +414,7 @@ and a build without it carries no debug information at all.
   lowered with a `Locate` instruction before each run of instructions that comes from one place:
   the line and column, counted from 1, where the innermost expression being lowered begins. The
   places are the document's, so a literate program's are the lines of its `.lavin` file, the code
-  margin included ([positions are the document's](/spec/declarations/#positions-are-the-document-s)).
+  margin included ([positions are the document's](/spec/declarations/#positions-are-the-documents)).
   A `Locate` never comes between a call and the words of its result. The code before the body's first
   expression, which takes the parameters in, is placed nowhere, so a debugger that stops at a
   function's first line finds its parameters already there. A `Variable` instruction names each
@@ -1078,10 +1078,10 @@ can lay out more types, so lowering repeats until no record lacks them.
 
 Two **rendering entries** follow (offsets 24 and 32): `display` and `debug` on an object of the type,
 a writer and a spec, through the type's own implementation where it conforms, or writing the type's
-name in the spec's field where it does not. A call of `display`, `debug` or `toString()` through a
+name in the spec's field where it does not. A call of `display`, `debug` or `toString` through a
 table on a receiver of `Any`, or of a trait that does not require the method's trait, does not use
 the table, which may have no such position for the object's type: `display` and `debug` call a
-generated function that loads the object's record and calls its entry, and `toString()` calls the
+generated function that loads the object's record and calls its entry, and `toString` calls the
 core library's `displayString` at `Any`, which does the same through `display`. A receiver of
 `Display`, `Debug` or a trait requiring them keeps the table, since every object it holds conforms.
 The `display` entries are made like the equality entries, once a program shows such a value at all,
@@ -1151,7 +1151,7 @@ them), and a bound or interpolation that then fails names the field in its diagn
 Lowering compiles a data type's trait implementations only when called, and fills a method table
 position only once some call goes through it: each new position is filled in every table made so
 far, which may make instances to compile, until no position is new. So a program that never shows a
-value carries no `Display` or `Debug` code, and one calling `toString()` through `Display` carries it
+value carries no `Display` or `Debug` code, and one calling `toString` through `Display` carries it
 only for the types it makes. A call records its receiver's static type at the position
 (`slot_receivers`; a generic method's slot carries it too), and a table is filled there only where
 its type always is one of those types; a call lowering makes with no static receiver, an equality
@@ -1200,8 +1200,8 @@ calls on `Self` values dispatch.
 
 A static member is declared as a method is, its first parameter standing for the receiver, so
 implementations line up with the trait's member, take its table position and are compared with it
-exactly as methods are; the symbol is marked `static_member`. A call on a type (`int.zero()`,
-`T.zero()`) is a method call whose receiver is a `TypeReceiver`, an expression with the type and no
+exactly as methods are; the symbol is marked `static_member`. A call on a type (`int.zero`,
+`T.zero`) is a method call whose receiver is a `TypeReceiver`, an expression with the type and no
 value: on a known type it is a `Call` of that type's member, and on a type parameter a `BoundCall`.
 Lowering passes nothing for the receiver and gives the function no parameter for it, and a
 `BoundCall` on a type takes the implementation from the type's own table even for an open class,
@@ -1220,10 +1220,12 @@ one frame, `@avin.roots`, laid out as a function's shadow-stack frame is, which 
 runtime before anything is stored in it; every collection walks it beside the threads' frames. A
 global of any other type is an LLVM global of its own. All start zero.
 
-A trap stops the program with one line on standard error naming what failed and where:
+A trap stops the program with a report on standard error naming what failed and, on the next line,
+where. The runtime lays it out (`runtime/avin/rt/report.sysl`), wrapping a long reason at 76 columns:
 
 ```text
-avin: trap: integer overflow at gcd.avin:12:9
+avin: trap: integer overflow
+  at gcd.avin:12:9
 ```
 
 The place is the operation's: the operator of an arithmetic operation, compound assignment or
@@ -1281,8 +1283,8 @@ from no frame where it stops the program, and the context keeps the reason, a ro
 collection, in their place (a trap is no collection point, so those frames may hold slots not yet
 stored to, which a collection made while the trap is reported or the exit hooks run must not read).
 Then it offers the trap to the return point: with a return point recorded and no region in doubt
-entered since, the runtime flushes standard output, reports `avin: trap in Counter#3: <reason> at
-<place>`, puts the recorded words back and returns to the turn (`_longjmp`), the reason, an Avin
+entered since, the runtime flushes standard output, reports `avin: trap in Counter#3: <reason>`
+and the place, puts the recorded words back and returns to the turn (`_longjmp`), the reason, an Avin
 string, stored in the array the library passed before anything is allocated. The regions in doubt
 are counted in the context: a lock held (`avin_rt_lock_acquire` to `avin_rt_lock_release`, so a
 `Mutex` and a `Once` body), a `lazy val` initializing, and an Avin function Sysl called; a trap
@@ -1577,7 +1579,7 @@ directly.
 **Rendering an interpolation.** `s"…"` is checked into a join of its pieces with `+`. A hole of a
 built-in type becomes a `Render` node, lowered to the runtime's rendering of the value (a constant
 for `bool` and `unit`); a hole of any other type, a type parameter's included, becomes a call of its
-`toString()`, which needs the type to implement `Display`.
+`toString`, which needs the type to implement `Display`.
 
 A built-in type's impl may declare a method as an intrinsic; its declared type takes the receiver
 first. `impl string` in `library/avin/string.avin` does so for the string operations that read the

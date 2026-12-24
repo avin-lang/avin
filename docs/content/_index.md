@@ -2,7 +2,7 @@
 title: Avin
 heroTitle: Expressive, typed, compiled natively
 heroHighlight: in clean, indented code
-summary: A natively compiled, garbage-collected language with a small, expressive type system and a light, indentation-based syntax.
+summary: A natively compiled, garbage-collected language with a rich, expressive type system and a light, indentation-based syntax.
 ---
 
 Avin is for writing applications: algebraic data, pattern matching, closures, classes and traits
@@ -11,7 +11,7 @@ light: blocks are marked by indentation, not braces, and most declarations fit o
 reified and unboxed, absence is an explicit `Option`, equality is typed, `string` is a built-in
 UTF-8 type, and failures are values.
 
-```text
+```avin
 module demo
 
 data Shape
@@ -31,7 +31,7 @@ A list may be endless. Here every prime there is, in one lazy list: `#::` puts a
 rest that is evaluated only when it is first read, so `sieve` takes one step for each prime the
 program asks for, and keeps every prime it has found.
 
-```text run
+```avin run
 sieve(s: LazyList[int]) -> LazyList[int] =
   s.head #:: sieve(s.tail.filter(_ rem s.head != 0))
 
