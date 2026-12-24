@@ -1,0 +1,307 @@
+module avin.unicode
+
+import avin.unicode.tables
+
+// Unicode's full case mappings and case folding of a string, at version 17.0.0: the ones that look at
+// the characters around each one and may give more characters than they take. `string.toLower` and
+// `string.toUpper` are the simple mappings, one character for one.
+
+@sysl("sysl.unicode.to_title")
+private titleChar(c: char) -> char
+
+@sysl("sysl.unicode.simple_fold")
+private foldChar(c: char) -> char
+
+// The language whose rules a case mapping follows where they differ from the rules for text in any
+// language. A mapping never asks the machine which language it is set to.
+data CaseLanguage
+  // The rules for text whose language is not known, or is none of the others here.
+  AnyLanguage
+  // Turkish and Azeri: `I` and `ı` are one letter's two cases, and `İ` and `i` another's.
+  Turkic
+  // Lithuanian: a lower-case `i` or `j` keeps its dot under a further accent, written as U+0307.
+  Lithuanian
+
+// The text a mapping has made so far, as UTF-8 in one array: a mapping writes character by character,
+// and none of them becomes a string of its own. `size` is how many bytes are expected.
+private class CaseText(size: int)
+  private var bytes: Array[byte] = Array.fill(size + 4, byte(0))
+  private var used = 0
+
+  private put(b: int)
+    bytes(used) = byte(b)
+    used += 1
+
+  writeChar(c: char)
+    if used + 4 > bytes.length
+      val grown = Array.fill(bytes.length * 2, byte(0))
+      bytes.copyTo(grown, 0, 0, used)
+      bytes = grown
+    val n = int(c)
+    if n < 0x80
+      put(n)
+    elif n < 0x800
+      put(0xc0 | (n >> 6))
+      put(0x80 | (n & 0x3f))
+    elif n < 0x10000
+      put(0xe0 | (n >> 12))
+      put(0x80 | ((n >> 6) & 0x3f))
+      put(0x80 | (n & 0x3f))
+    else
+      put(0xf0 | (n >> 18))
+      put(0x80 | ((n >> 12) & 0x3f))
+      put(0x80 | ((n >> 6) & 0x3f))
+      put(0x80 | (n & 0x3f))
+
+  write(text: string) = text.foreach(c -> writeChar(c))
+
+  text -> string = string.fromUtf8Lossy(bytes.slice(0, used))
+
+// The characters whose full mapping is not their simple one, ascending, with `columns` texts each.
+private class CaseMappings(
+    private val codes: ArraySeq[int],
+    private val texts: Vector[string],
+    private val columns: int,
+): Sendable
+  // The text `c` maps to in `column`, or "" when its simple mapping is the full one.
+  textOf(c: char, column: int) -> string
+    val k = startsAtOrBelow(codes, int(c)) - 1
+    if k >= 0 and codes(k) == int(c) then texts(k * columns + column) else ""
+
+// The mappings an encoded text gives: each character's code point, then for each column how many code
+// points it maps to and which.
+private caseMappings(encoded: string, columns: int) -> CaseMappings
+  val numbers = decodeNumbers(encoded)
+  val codes = Buffer[int]()
+  val texts = Vector.newBuilder[string]()
+  var at = 0
+  while at < numbers.length
+    codes.addOne(numbers(at))
+    at += 1
+    for _ in 0..<columns
+      val out = StringWriter()
+      for k in 1..numbers(at) do out.writeChar(char(numbers(at + k)))
+      texts.addOne(out.text)
+      at += numbers(at) + 1
+  CaseMappings(codes.toArray().toArraySeq, texts.result(), columns)
+
+// The tables, each decoded the first time a character beyond ASCII asks for it.
+private lazy val Specials: CaseMappings = caseMappings(SpecialMappings, 3)
+private lazy val Foldings: CaseMappings = caseMappings(FoldMappings, 1)
+private lazy val CaseContexts: RunMap = runMap(CaseContextRuns)
+
+// The columns of `Specials`.
+private val LowerColumn: int = 0
+private val TitleColumn: int = 1
+private val UpperColumn: int = 2
+
+// What the conditions of a mapping ask of a character, as `CaseContextRuns` adds them up.
+private val CasedBit: int = 1
+private val IgnorableBit: int = 2
+private val SoftDottedBit: int = 4
+
+// The combining class of a mark that stands above its letter.
+private val AboveClass: int = 230
+
+private val DotAbove: char = '\u{307}'
+
+private hasContext(c: char, bit: int) -> bool = (CaseContexts.valueOf(int(c), 0) & bit) != 0
+
+private isMarkAbove(c: char) -> bool = tables.combiningClassOf(int(c)) == AboveClass
+
+// Whether `c` is a mark with a combining class of its own that does not stand above its letter.
+private isOtherMark(c: char) -> bool
+  val combining = tables.combiningClassOf(int(c))
+  combining != 0 and combining != AboveClass
+
+// Whether `c` has the property `Cased`.
+private isCased(c: char) -> bool = if c.isAscii then c.isAsciiLetter else hasContext(c, CasedBit)
+
+private isAsciiText(text: string) -> bool
+  val n = text.byteLength
+  var i = 0
+  while i < n
+    if (text.byteAt(i) & 0x80) != 0 then return false
+    i += 1
+  true
+
+// The byte offset of the character before the one at `i`, which is above 0.
+private offsetBefore(text: string, i: int) -> int
+  var k = i - 1
+  while (text.byteAt(k) & 0xc0) == 0x80
+    k -= 1
+  k
+
+// Whether the character at `i` ends a word as a sigma does: the nearest character before it that is
+// not case-ignorable is cased, and the nearest such after it is not. A character that is both cased
+// and case-ignorable is passed over.
+private isFinalSigma(text: string, i: int) -> bool
+  var k = i
+  var cased = false
+  while k > 0
+    k = offsetBefore(text, k)
+    val c = text.charAt(k)
+    if not hasContext(c, IgnorableBit)
+      cased = isCased(c)
+      break
+  if not cased then return false
+  k = i + text.charAt(i).byteLength
+  while k < text.byteLength
+    val c = text.charAt(k)
+    if not hasContext(c, IgnorableBit) then return not isCased(c)
+    k += c.byteLength
+  true
+
+// Whether a character that satisfies `p` is before the one at `i`, with only marks between them that
+// do not stand above.
+private follows(text: string, i: int, p: (char) -> bool) -> bool
+  var k = i
+  while k > 0
+    k = offsetBefore(text, k)
+    val c = text.charAt(k)
+    if p(c) then return true
+    if not isOtherMark(c) then return false
+  false
+
+// Whether a character that satisfies `p` is after the one at `i`, with only marks between them that
+// do not stand above.
+private precedes(text: string, i: int, p: (char) -> bool) -> bool
+  var k = i + text.charAt(i).byteLength
+  while k < text.byteLength
+    val c = text.charAt(k)
+    if p(c) then return true
+    if not isOtherMark(c) then return false
+    k += c.byteLength
+  false
+
+// Whether the character at `i`, a dot above, is one a Lithuanian `i` or `j` was given to keep its own
+// dot, which its upper case does not have.
+private isKeptDot(text: string, i: int) -> bool =
+  follows(text, i, c -> hasContext(c, SoftDottedBit))
+
+// Writes the lower case of `c`, the character of `text` at `i`.
+private writeLower(out: CaseText, text: string, i: int, c: char, language: CaseLanguage)
+  language match
+    AnyLanguage -> ()
+    Turkic -> c match
+      'I' ->
+        out.writeChar(if precedes(text, i, d -> d == DotAbove) then 'i' else 'ı')
+        return
+      'İ' ->
+        out.writeChar('i')
+        return
+      '\u{307}' if follows(text, i, d -> d == 'I') -> return
+      _ -> ()
+    Lithuanian -> c match
+      'I' | 'J' | 'Į' if precedes(text, i, d -> isMarkAbove(d)) ->
+        out.writeChar(c.toLower)
+        out.writeChar(DotAbove)
+        return
+      'Ì' ->
+        out.write("i\u{307}\u{300}")
+        return
+      'Í' ->
+        out.write("i\u{307}\u{301}")
+        return
+      'Ĩ' ->
+        out.write("i\u{307}\u{303}")
+        return
+      _ -> ()
+  if c.isAscii
+    out.writeChar(if 'A' <= c <= 'Z' then char(int(c) + 32) else c)
+  elif c == 'Σ'
+    out.writeChar(if isFinalSigma(text, i) then 'ς' else 'σ')
+  else
+    writeMapped(out, Specials.textOf(c, LowerColumn), c.toLower)
+
+// Writes `full`, or `simple` where there is no full mapping of its own.
+private writeMapped(out: CaseText, full: string, simple: char) =
+  if full.isEmpty then out.writeChar(simple) else out.write(full)
+
+// Writes the title case of `c`, the character a word's capital is made from.
+private writeTitle(out: CaseText, c: char, language: CaseLanguage) =
+  if c == 'i' and language == Turkic then out.writeChar('İ')
+  elif c.isAscii then out.writeChar(c.toUpper)
+  else writeMapped(out, Specials.textOf(c, TitleColumn), titleChar(c))
+
+// The lower case of `text`, by Unicode's full mapping: `İ` gives two characters, `i` and U+0307, and
+// a `Σ` that ends a word gives `ς`, so `lowerCase("ΟΔΟΣ")` is `οδος`. A `Σ` ends a word when a letter
+// with cases is before it and none after it, marks, apostrophes, full stops and the like passed over.
+lowerCase(text: string, language: CaseLanguage = AnyLanguage) -> string
+  if isAsciiText(text) and not (language == Turkic and text.contains('I')) then return text.toLower
+  val out = CaseText(text.byteLength)
+  var i = 0
+  while i < text.byteLength
+    val c = text.charAt(i)
+    writeLower(out, text, i, c, language)
+    i += c.byteLength
+  out.text
+
+// The upper case of `text`, by Unicode's full mapping, which may be longer: `upperCase("Straße")` is
+// `STRASSE`, and the ligature `ﬁ` gives `FI`.
+upperCase(text: string, language: CaseLanguage = AnyLanguage) -> string
+  if isAsciiText(text) and not (language == Turkic and text.contains('i')) then return text.toUpper
+  val out = CaseText(text.byteLength)
+  var i = 0
+  while i < text.byteLength
+    val c = text.charAt(i)
+    if c == 'i' and language == Turkic then out.writeChar('İ')
+    elif c.isAscii then out.writeChar(if 'a' <= c <= 'z' then char(int(c) - 32) else c)
+    elif not (c == DotAbove and language == Lithuanian and isKeptDot(text, i))
+      writeMapped(out, Specials.textOf(c, UpperColumn), c.toUpper)
+    i += c.byteLength
+  out.text
+
+// `text` with the first letter of each word that has cases in title case and the rest of the word in
+// lower case. The words are those `wordEnd` finds, so `don't` is one and `well-read` two. Title case
+// is upper case but for a few characters, such as `ǆ`, which gives `ǅ`, and `ß`, which gives `Ss`.
+titleCase(text: string, language: CaseLanguage = AnyLanguage) -> string
+  val out = CaseText(text.byteLength)
+  var i = 0
+  while i < text.byteLength
+    val end = wordEnd(text, i)
+    while i < end and not isCased(text.charAt(i))
+      out.writeChar(text.charAt(i))
+      i += text.charAt(i).byteLength
+    if i < end
+      val capital = text.charAt(i)
+      writeTitle(out, capital, language)
+      i += capital.byteLength
+      // A dot above on the capital is part of the letter, so it is mapped with it to title case: kept,
+      // but for the one a Lithuanian lower-case letter holds its own dot with.
+      var onCapital = true
+      while i < end
+        val c = text.charAt(i)
+        onCapital = onCapital and tables.combiningClassOf(int(c)) != 0
+        if not onCapital or c != DotAbove then writeLower(out, text, i, c, language)
+        elif not (language == Lithuanian and isKeptDot(text, i)) then out.writeChar(c)
+        i += c.byteLength
+  out.text
+
+// `text` with the differences of case taken out, by Unicode's full case folding: two texts that are
+// one text in different cases fold alike, `Straße` and `STRASSE` to `strasse`, `σ`, `ς` and `Σ` to `σ`.
+// It is for comparing and for looking up, not for showing. It does not normalize: an accented letter
+// written as one character and as a letter and a mark still differ. `Turkic` folds `I` to `ı` and `İ`
+// to `i`, and `Lithuanian` folds as `AnyLanguage` does.
+foldCase(text: string, language: CaseLanguage = AnyLanguage) -> string
+  if isAsciiText(text) and not (language == Turkic and text.contains('I')) then return text.toLower
+  val out = CaseText(text.byteLength)
+  for c in text.charIterator()
+    if language == Turkic and c == 'I' then out.writeChar('ı')
+    elif language == Turkic and c == 'İ' then out.writeChar('i')
+    elif c.isAscii then out.writeChar(if 'A' <= c <= 'Z' then char(int(c) + 32) else c)
+    else writeMapped(out, Foldings.textOf(c, 0), foldChar(c))
+  out.text
+
+// Whether `a` and `b` are the same text but for case: whether `foldCase` gives the same for both.
+// `string.equalsIgnoreCase` compares by the simple lower-case mapping instead, by which `ß` and `SS`,
+// or `ς` and `σ`, differ.
+equalsFolded(a: string, b: string, language: CaseLanguage = AnyLanguage) -> bool
+  if a == b then return true
+  if language != Turkic and isAsciiText(a) and isAsciiText(b) then return a.equalsIgnoreCase(b)
+  foldCase(a, language) == foldCase(b, language)
+
+// The order of `a` and `b` with case left out: negative, zero or positive as `foldCase(a)` comes
+// before, is or comes after `foldCase(b)`, by code point.
+compareFolded(a: string, b: string, language: CaseLanguage = AnyLanguage) -> int =
+  foldCase(a, language).compare(foldCase(b, language))

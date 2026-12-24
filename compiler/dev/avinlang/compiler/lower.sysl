@@ -368,6 +368,11 @@ private struct Lowering
     made: Map[string, bool] = map()
     /** How a trap names each unit's file, by the unit's index. */
     trap_files: Buf[string] = buf()
+    /** The flags of the profile the program is built with, or `NotProfiled`; the trap site naming each
+     * function it counts, and each function's place among them by its site (`profile_row`). */
+    profile: int = NotProfiled
+    profile_rows: Buf[usize] = buf()
+    profile_index: Map[usize, usize] = map()
 
 /** One pack of a variant with hidden type parameters at one instance of its type: the instance, the
  * hidden types, the layout of its fields at them, and its descriptor's index in `layout_made`'s
@@ -500,9 +505,10 @@ lower_program(program: TProgram) -> MirProgram = lower_program_cached(program, m
  * whose own key has an entry there is read back rather than lowered, and every instance lowered that
  * an entry can hold gets one, in the program's `key_inputs`. With `debug`, every function the source
  * declares carries where its code comes from and its variables, and the program each function's
- * `FunctionDebug`. A trap names a file by its name alone, or as `files` does, by its unit's index,
+ * `FunctionDebug`. With `profile` other than `NotProfiled`, the program counts and times the calls of
+ * its own functions (`profile.sysl`). A trap names a file by its name alone, or as `files` does, by its unit's index,
  * where that is not empty. */
-lower_program_cached(program: TProgram, cached: Map[string, string], caching: bool, debug: bool = false, files: Buf[string] = buf()) -> MirProgram
+lower_program_cached(program: TProgram, cached: Map[string, string], caching: bool, debug: bool = false, files: Buf[string] = buf(), profile: int = NotProfiled) -> MirProgram
     var global_types: Buf[Option[MirType]] = buf()
     for g in 0..<program.globals.len()
         // A union with a scalar member keeps its tag and bits here, and its reference word apart.
@@ -533,6 +539,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
     for i in 0..<program.sources.len()
         val name = program.sources[i].name
         l.trap_files.push(if i < files.len() then files[i] else file_name(name).unwrap_or(name))
+    l.profile = profile
     // Record 0 is for the objects no value of the program's types is: the boxes of captured
     // variables. A closure's record is its function type's.
     l.records.push(TypeRecord("a captured variable", buf(), None, None, None, None, false, buf(), 0, 0))
@@ -646,6 +653,11 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         if !relower_stale(&l, &functions) then break
     l.dispatches = dispatches_in_order(l.dispatches, functions.len())
     add_variant_ancestors(&l)
+    if profile != NotProfiled
+        var rows: Buf[Option[usize]] = buf()
+        for k in 0..<functions.len()
+            rows.push(profile_row(&l, k))
+        profile_functions(&functions, rows, &l.signatures)
     // A union with a scalar member crosses every call as its words.
     functions = union_words(functions, &l.descriptors)
     var devirt_facts: Buf[string] = buf()
@@ -669,7 +681,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         l.stored.push("")
         l.reused.push(false)
     val inputs = KeyInputs(keyed, l.local_ordinals, l.instance_facts, devirt_facts, scalar_facts, constant_globals, world, l.own_keys, bodies_fingerprinted(l.keyer))
-    var mir = MirProgram(functions,l.strings, l.descriptors, l.records, l.closures, l.constants, l.traps, l.global_types, entry, init, l.bound, l.handles, tests, program.testing, entry_arguments, entry_answer, strings, l.c_handles, l.trampolines, l.global_list, string_names(l.strings), inputs, buf(), l.stored, l.reused, if debug then functions_debug(&l) else buf())
+    var mir = MirProgram(functions,l.strings, l.descriptors, l.records, l.closures, l.constants, l.traps, l.global_types, entry, init, l.bound, l.handles, tests, program.testing, entry_arguments, entry_answer, strings, l.c_handles, l.trampolines, l.global_list, string_names(l.strings), inputs, buf(), l.stored, l.reused, if debug then functions_debug(&l) else buf(), profile, l.profile_rows)
     mir
 
 // Lowers again each instance whose code was compiled for fewer packs of a variant than the program
@@ -4856,6 +4868,42 @@ private functions_debug(l: *Lowering) -> Buf[FunctionDebug]
         out.push(FunctionDebug(name, file, at.line, at.col, true))
     out
 
+/** A function's name as the source has it: an actor's handler is its `receive`. */
+private profile_name(name: string) -> string
+    if !name.starts_with(ActorClassPrefix) then return name
+    name[ActorClassPrefix.bytes.len..].replace_all(ActorReceive, "receive")
+
+/** The row of the profile that counts instance `k`, or `None` where nothing does: the program is built
+ * without one, or the instance is the library's, or no source spells a call of it. Every instance of a
+ * generic function has the one row. A row is a trap site, whose reason is the name shown: a local
+ * function's after the name of the function it is in, and a lambda's as that function's lambda. */
+private profile_row(l: *Lowering, k: usize) -> Option[usize]
+    if l.profile == NotProfiled || k >= l.instances.len() then return None
+    val inst = l.instances[k]
+    if inst.entry || library_instance(l, k) then return None
+    val symbol = l.program.symbols[l.program.functions[inst.function].symbol]
+    val at = symbol.decl.name_span
+    if symbol.delayed || symbol.default_param is Some(_) || at.start == at.end then return None
+    // An actor is a class and a function making its description, whose lambda makes the class's object:
+    // the class's constructor is the one counted under the actor's name.
+    val whole = l.program.symbols[symbol.root.unwrap_or(l.program.functions[inst.function].symbol)]
+    for c in l.program.classes
+        if c.module_name == whole.module_name && c.name == ActorClassPrefix + whole.name then return None
+    val name = symbol.root match
+        Some(root) ->
+            val outer = profile_name(l.program.symbols[root].name)
+            if symbol.lambda then "lambda in " + outer else outer + "." + symbol.name
+        None -> profile_name(symbol.name)
+    val unit = l.unit
+    l.unit = symbol.unit
+    val site = trap_site_made(l, name, at)
+    l.unit = unit
+    if l.profile_index.get(site) is Some(row) then return Some(row)
+    val row = l.profile_rows.len()
+    l.profile_rows.push(site)
+    l.profile_index.put(site, row)
+    Some(row)
+
 /** How the symbol of a function of the program's own module begins. */
 private const ProgramModulePrefix: string = "<program>."
 
@@ -4916,6 +4964,7 @@ private tail_call(l: *Lowering, function: usize, args: Buf[&TExpr]) -> Option[Op
         elif i < l.param_slots.len() then store(l, l.param_slots[i], operands[i])
     // The next pass's preconditions are owed by this call.
     store(l, l.contract_caller, Some(TrapSiteAddress(trap_site(l, "", l.here))))
+    if profile_row(l, l.function_index) is Some(row) then l.insts.push(profile_again(&l.signatures, row))
     leave(l, Jump(l.tail_head.unwrap()))
     None
 
@@ -8374,26 +8423,53 @@ private trap_site(l: *Lowering, reason: string, at: Span) -> usize
         if begin_request(l, "Y")
             record_function(l, owner)
             l.requests.text(reason)
-            val base = l.program.symbols[owner].decl.span
-            val inside = base.start <= at.start && at.end <= base.end
-            l.requests.flag(inside)
-            l.requests.num(if inside then at.start - base.start else at.start)
-            l.requests.num(if inside then at.end - base.start else at.end)
+            record_place(l, l.program.symbols[owner].decl.span, at)
         val made = trap_site_made(l, reason, at)
         l.depth -= 1
         return made
     if begin_request(l, "A")
         l.requests.text(reason)
-        // A place inside the declaration the instance belongs to is kept counted from its start, so
-        // the site is made again where the declaration is now; any other is kept as it is.
-        val base = instance_declaration(l, l.function_index)
-        val inside = base.start <= at.start && at.end <= base.end
-        l.requests.flag(inside)
-        l.requests.num(if inside then at.start - base.start else at.start)
-        l.requests.num(if inside then at.end - base.start else at.end)
+        record_place(l, instance_declaration(l, l.function_index), at)
     val made = trap_site_made(l, reason, at)
     l.depth -= 1
     made
+
+/** Records the place `at` in the unit being lowered so that `read_place` finds it where the code is
+ * now: counted from the start of `base`, the declaration the instance belongs to, where it is inside
+ * it; otherwise from the start of the declaration its site is named by, which is named, as an actor's
+ * arms are, whose function is declared at the word `receive` alone; and as it is where the site is
+ * named by its file and offset, which the instance's key then holds. */
+private record_place(l: *Lowering, base: Span, at: Span)
+    if base.start <= at.start && at.end <= base.end
+        l.requests.num(PlaceInside)
+        l.requests.num(at.start - base.start)
+        l.requests.num(at.end - base.start)
+    elif place_owner(l, at.start) is Some(id)
+        val start = l.program.symbols[id].decl.span.start
+        l.requests.num(PlaceOwned)
+        record_function(l, id)
+        l.requests.num(at.start - start)
+        l.requests.num(at.end - start)
+    else
+        l.requests.num(PlaceInFile)
+        l.requests.num(at.start)
+        l.requests.num(at.end)
+
+/** The place `record_place` recorded, where it is in this program: `base` is where the declaration the
+ * instance belongs to starts. `None` where it is counted from a declaration the program lacks. */
+private read_place(l: *Lowering, r: *EntryReader, base: usize) -> Option[Span]
+    val kind = r.num()
+    var from = 0usize
+    if kind == PlaceInside then from = base
+    elif kind == PlaceOwned then from = l.program.symbols[function_named(l, r.text())?].decl.span.start
+    val start = r.num()
+    val end = r.num()
+    Some(Span(from + start, from + end))
+
+// How a recorded place is counted (`record_place`).
+private const PlaceInFile: usize = 0
+private const PlaceInside: usize = 1
+private const PlaceOwned: usize = 2
 
 /** The span of the declaration of the top-level function or method instance `k` belongs to. */
 private instance_declaration(l: *Lowering, k: usize) -> Span
@@ -8438,6 +8514,19 @@ private lowering_scope(l: *Lowering) -> string
  * the file; only an edit to the function itself moves it. A site outside every function's
  * declaration is named by its file and offset. */
 private trap_name(l: *Lowering, reason: string, at: Span, file: string) -> string
+    val owner = place_owner(l, at.start)
+    // Files of one name in different modules (each format's `codec.avin`) are told apart by the
+    // module the file belongs to.
+    val functions = l.unit_functions.get(l.unit).unwrap()
+    val in_module = if functions.len() > 0 then s"${module_prefix(l.program.symbols[functions[0]].module_name)}/$file" else file
+    val place = owner match
+        Some(id) -> s"${function_symbol(l, id, buf())}+${at.start - l.program.symbols[id].decl.span.start}"
+        None -> s"$in_module+${at.start}"
+    place + ":" + content_key(reason)[0..<12]
+
+/** The function of the unit being lowered that a trap site at offset `at` is named by: the innermost
+ * top-level function or method declared around it, or `None` where the site is named by its file. */
+private place_owner(l: *Lowering, at: usize) -> Option[usize]
     if l.unit_functions.get(l.unit) is None
         var found: Buf[usize] = buf()
         for id in 0..<l.program.symbols.len()
@@ -8448,7 +8537,7 @@ private trap_name(l: *Lowering, reason: string, at: Span, file: string) -> strin
     var best_name = ""
     for id in l.unit_functions.get(l.unit).unwrap()
         val span = l.program.symbols[id].decl.span
-        if !(span.start <= at.start && at.start <= span.end) then continue
+        if !(span.start <= at && at <= span.end) then continue
         val name = function_symbol(l, id, buf())
         val better = best match
             Some(b) ->
@@ -8465,20 +8554,11 @@ private trap_name(l: *Lowering, reason: string, at: Span, file: string) -> strin
     // the program, so such a site is named by its file and offset, as one outside every function is.
     // The copies are told by their names: one method's name on different types. A function and the
     // functions computing its defaults share its declaration too, but its name.
-    var shared = false
-    if best is Some(b)
-        val mine = l.program.symbols[b]
-        for id in l.unit_functions.get(l.unit).unwrap()
-            val other = l.program.symbols[id]
-            if id != b && other.decl.span.start == mine.decl.span.start && other.decl.span.end == mine.decl.span.end && other.name != mine.name && member_part(other.name) == member_part(mine.name) then shared = true
-    // Files of one name in different modules (each format's `codec.avin`) are told apart by the
-    // module the file belongs to.
-    val functions = l.unit_functions.get(l.unit).unwrap()
-    val in_module = if functions.len() > 0 then s"${module_prefix(l.program.symbols[functions[0]].module_name)}/$file" else file
-    val place = best match
-        Some(id) -> if shared then s"$in_module+${at.start}" else s"$best_name+${at.start - l.program.symbols[id].decl.span.start}"
-        None -> s"$in_module+${at.start}"
-    place + ":" + content_key(reason)[0..<12]
+    val mine = l.program.symbols[best?]
+    for id in l.unit_functions.get(l.unit).unwrap()
+        val other = l.program.symbols[id]
+        if id != best.unwrap() && other.decl.span.start == mine.decl.span.start && other.decl.span.end == mine.decl.span.end && other.name != mine.name && member_part(other.name) == member_part(mine.name) then return None
+    best
 
 /** A terminator that stops the program for `reason` at `at`. In the core library the place
  * reported is where the program entered the library instead: the program's author wrote that call,
@@ -11000,24 +11080,18 @@ private replay_requests(l: *Lowering, r: *EntryReader, apply: bool) -> Option[un
             if apply then note_calls_values(l)
         elif tag == "A"
             val reason = r.text()
-            val inside = r.flag()
-            val start = r.num()
-            val end = r.num()
-            if apply
-                val base = if inside then instance_declaration(l, l.function_index).start else 0
-                _ = trap_site(l, reason, Span(base + start, base + end))
+            // The instance is entered only once the requests are made.
+            val at = read_place(l, r, if apply then instance_declaration(l, l.function_index).start else 0)?
+            if apply then _ = trap_site(l, reason, at)
         elif tag == "Y"
             val owner = function_named(l, r.text())?
             val reason = r.text()
-            val inside = r.flag()
-            val start = r.num()
-            val end = r.num()
+            val at = read_place(l, r, l.program.symbols[owner].decl.span.start)?
             if apply
-                val base = if inside then l.program.symbols[owner].decl.span.start else 0
                 val outer = ContractPlace(l.unit, l.site_owner)
                 l.unit = l.program.symbols[owner].unit
                 l.site_owner = Some(owner)
-                _ = trap_site(l, reason, Span(base + start, base + end))
+                _ = trap_site(l, reason, at)
                 leave_declaration(l, outer)
         elif tag == "N"
             val text = r.text()
