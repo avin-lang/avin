@@ -506,8 +506,12 @@ main()
   error: the Sysl binding `keep` does not match `avintest.lent.keep`: Sysl keeps its parameter 2 past the call, and a `ByteView` is lent only until the call returns: pass a copy for Sysl to keep, as a `Vector[byte]`
   ```
 
-  The check follows Sysl code. A C function that Sysl hands the bytes to is held to what its Sysl
-  declaration says it keeps, and an address Sysl turned into a number is not followed.
+  The same holds for a function that stores the bytes in the value of a handle it is passed or called on,
+  and for one that hands them to a closure, which may keep them. The check follows Sysl code: a C
+  function that Sysl hands the bytes to is held to what its Sysl declaration says it keeps, and an address
+  Sysl turned into a number is not followed. Nor is what is stored in the value of a handle that is
+  [`shared`](#handles), is a trait's, is held in a collection or an `Option`, or is of a class the program
+  also [lends a callback](#callbacks); there, not keeping the bytes is the binding's promise.
 - **Sysl only reads.** A function that takes a `[]u8` is refused; bytes Sysl fills are an
   [array's](#filled-arrays).
 - **An empty view is an empty slice**, `ByteView()` among them. A view has no slices of its own:

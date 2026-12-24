@@ -21379,6 +21379,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     (a cost that depends on another parameter, and Sysl may hold a callback from an earlier call).
   - **Sysl's compiler checks that the function keeps nothing.** The shim calls it from a trait's method,
     whose parameters Sysl holds to be borrowed, so keeping the slice is an error at the binding.
+    It is not complete: what is stored through a shared, trait or callback-lent handle is not seen, nor
+    is what C code Sysl calls keeps without its declaration saying so.
     ALTERNATIVES: the binding's promise, unchecked (a dangling slice found by a crash); a word on the
     parameter saying it is borrowed (says what the type says already).
   - **The parameter is written `ByteView` whatever is passed**, and `MutByteView` and `ByteBlock` are

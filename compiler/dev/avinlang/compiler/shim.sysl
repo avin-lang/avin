@@ -227,6 +227,7 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
     for b in bindings
         if lends_views(b) then lends = true
     if lends then put(&w, "import avin.rt.{view_count, view_give_back, view_lend}\n")
+    if lends && !shares then put(&w, "import sysl.sync.Atomic\n")
     if calls_back then put(&w, "import avin.rt.{Callback, callback_enter, callback_layouts, callback_leave, callback_pin, callback_pin_threaded}\n")
     var collects = false
     for c in w.ins
@@ -281,6 +282,7 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
     for m in 0..<w.mirrors.len()
         if w.mirrors[m].finalizer != "" then handle_lines(&w, m, passed[m] || held[m], held[m], listed[m], optional[m])
     if calls_back then callback_declarations(&w, bindings)
+    if lends then put(&w, LettingOut)
     for i in 0..<bindings.len()
         val b = bindings[i]
         put(&w, "\n")
@@ -335,8 +337,8 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
                 // A shared handle's share is taken once, into a local the call outlives.
                 if is_shared(&w, m)
                     put_later.push(s"\n    val t$k = take_$m(ctx, a$k)")
-                    handles.push(PassedHandle(args.len(), m, s"t$k", s"${i}_$k", true))
-                else handles.push(PassedHandle(args.len(), m, s"a$k", s"${i}_$k", false))
+                    handles.push(PassedHandle(args.len(), m, s"t$k", s"${i}_$k", true, ""))
+                else handles.push(PassedHandle(args.len(), m, s"a$k", s"${i}_$k", false, if lending && hands_reference(&w, m) then s"h$k" else ""))
                 args.push("")
             // An array of bytes is lent to the Sysl function as a view of its own storage, which the
             // collector never moves and the frame below keeps, so what the function writes is in the
@@ -359,6 +361,9 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
                 put(&w, s", e${k}_$j: *u8")
         for k in 0..<b.result.layouts
             put(&w, s", d$k: *u8")
+        if lending
+            for (name, m) in handed_references(&w, b)
+                put(&w, s", $name: ${reference_type(&w, m)}")
         put(&w, ")")
         if !(*b.result.ty is Unit) then put(&w, " -> " + crossing_c_side(b.result))
         for k in 0..<b.params.len()
@@ -406,7 +411,9 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
             last.push(w.line - 1)
             continue
         var callee = b.reach match
-            Method(name, through) -> if through is Some(_) then s"as_trait_$i(s.r).$name" else s"s.r.$name"
+            Method(name, through) ->
+                val held = if lending && hands_reference(&w, receiver.unwrap()) then "h0" else "s.r"
+                if through is Some(_) then s"as_trait_$i($held).$name" else s"$held.$name"
             ValueMethod(name) -> s"s.$name"
             _ -> associated_parts(b.target) match
                 Some((_, name)) -> s"bound_$i.$name"
@@ -724,6 +731,9 @@ private struct PassedHandle
     /** Whether `name` is a local holding a share of a shared handle's reference, taken already,
      * rather than the handle's object. */
     taken: bool
+    /** The shim's parameter holding the handle's counted reference, where the call is lent a view and
+     * so is handed it, or "". */
+    reference: string
 
 // The helpers that give the handle `h` to the one place in Sysl it goes: `pass_` reads it from its
 // object and `give_` from a reference already taken, each as the type `P` the place asks for, the
@@ -792,6 +802,9 @@ private call_arms(w: *ShimWriter, b: &MirBinding, callee: string, args: Buf[stri
                 // A shared handle's share, taken already, is given from its local.
                 if h.taken
                     arg = h.name
+                    if !has_mirror(traits, h.mirror) then wrapper = s"give_${h.site}"
+                elif h.reference != ""
+                    arg = h.reference
                     if !has_mirror(traits, h.mirror) then wrapper = s"give_${h.site}"
                 // A trait goes in by its counted reference, a conforming handle's made the trait
                 // object, and so does any handle to a call that waits, taken before the call; a handle
@@ -878,6 +891,8 @@ private call_lines(w: *ShimWriter, b: &MirBinding, callee: string, args: Buf[str
             if k < b.names.len() then call = call + b.names[k] + " = "
             call = call + given[k]
         call = call + ")"
+    // A handle made of the bytes of a view would keep them, which Sysl sees once its answer is let out.
+    if lends_views(b) && holds_handle(b.result) then call = s"let_out($call)"
     // A handle's method may answer a view of the handle's Sysl value, which Sysl lets no local hold
     // across a call that may free the value, as the conversion's allocation may: the conversion
     // takes the answer where the call gives it.
@@ -1047,6 +1062,33 @@ private number_parameters(bounds: Buf[string]) -> string
         out = out + s"S$i: ${bounds[i]}"
     out + "]"
 
+// What shows Sysl that a value a call answers outlives the call: its address goes to the program in a
+// cell Sysl does not follow, so the value is also kept where Sysl does, in code that never runs.
+private const LettingOut: string =
+    "\nprivate var letting: Atomic[i32] = Atomic(0)\n" +
+    "private var let: &Fn() -> unit = () -> ()\n" +
+    "private touched[T](x: T)\n    ()\n" +
+    "\n// `x`, a value that outlives the call that answered it. `letting` is never set, so nothing is kept.\n" +
+    "private let_out[T](x: T) -> T\n" +
+    "    if letting.load() != 0 then let = () -> touched(x)\n" +
+    "    x\n"
+
+// Whether the counted reference of the handle at position `m` is handed to a call that is lent a view,
+// so that Sysl sees what the call stores in its value outlive the call. A shared handle's is a share
+// taken for the call, and one a callback may be lent may hold no counted reference; a trait's may be a
+// conforming handle's.
+private hands_reference(w: *ShimWriter, m: usize) -> bool = !w.mirrors[m].shared && !w.lendable[m] && conformers(w, m).len() == 0
+
+// The parameters, `h<k>`, by which the part of binding `b` that is lent a view is handed the counted
+// references of its handles, and their mirrors.
+private handed_references(w: *ShimWriter, b: &MirBinding) -> Buf[(string, usize)]
+    var out: Buf[(string, usize)] = buf()
+    for k in 0..<b.params.len()
+        if !(b.params[k].form is Handle(_)) then continue
+        val m = handle_index(w, b.params[k])
+        if hands_reference(w, m) then out.push((s"h$k", m))
+    out
+
 // Whether a binding takes a view, whose bytes it lends Sysl for the call.
 private lends_views(b: &MirBinding) -> bool
     for p in b.params
@@ -1099,6 +1141,10 @@ private lending_lines(w: *ShimWriter, b: &MirBinding, i: usize, method: bool)
         given.push(s"$name: " + (if address then "usize" else types[j]))
         taken.push(if address then s"ptr_cast($name)" else name)
         passed.push(if address then s"usize($name)" else name)
+    for (held, m) in handed_references(w, b)
+        given.push(s"$held: ${reference_type(w, m)}")
+        taken.push(held)
+        passed.push(s"cell_$m(a${held[1..]}).r")
     put(w, s"\n// `${b.name}`'s call, which borrows the bytes lent to it.\nprivate trait Lending_$i\n    run(*self, ${comma_list(given)})$result\n")
     put(w, s"\nprivate struct Lender_$i\n    nothing: u8\n")
     put(w, s"\nimpl Lending_$i for Lender_$i\n    run(*self, ${comma_list(given)})$result\n        run_$i(${comma_list(taken)})\n")
