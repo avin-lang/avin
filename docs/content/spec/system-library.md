@@ -559,7 +559,7 @@ Run `wc --help` for the options.
 | `Parser(name, about = "", version = "")` | A parser of no options and no arguments. `name` is the program's name in the usage line and the messages, `about` a sentence for the help; a `version` that is not empty gives the program `--version`. |
 | `flag(name, short, help)` | `--name`, given or not, any number of times. |
 | `string(name, short, help, default = "", required = false, repeated = false, value = "")` | `--name` with a text value. `value` names the value in the help (`--out <file>`), the option's name when empty. |
-| `int(…, default = 0, …)`, `real(…, default = 0.0, …)` | `--name` with an `int` or a `real` value, refused at parse time when it is not one. |
+| `int(…)`, `real(…)` | `--name` with an `int` or a `real` value, refused at parse time when it is not one. The parameters are `string`'s. `default` may be any number, 0 included; an option declared without one reads as 0 where it is not given, or as no values where it is repeated. |
 | `choice(name, choices, short, help, default = "", required = false, repeated = false)` | `--name` whose value is one of `choices` exactly as written; the help shows them, `<text\|json>`. |
 | `positional(name, help = "", required = true)` | One positional argument, after those declared before it. |
 | `positionals(name, help = "", required = false)` | Every argument left, none or more, or one or more where `required`. It is the last declared. |
@@ -573,10 +573,10 @@ an ordinary value: built once at the top of a module, or in a function.
 | `parse(args) -> Result[Args, ArgsError]` | The arguments read, or why not. |
 | `parseOrExit(args) -> Args` | As `parse`, and where it gives no `Args` the program ends: the error's `report`, the help or the version to standard output and status 0, a mistake to standard error, as the name and the reason, the usage line and where the help is, and status 2. |
 | `e.report -> string`, `e.exitCode -> int` | For an `ArgsError`, the whole text `parseOrExit` writes, each line ending in a newline, and the status it exits with. A mistake's report may quote what the user typed, so the characters that move a terminal are written escaped in it, as in a [trap's report](/spec/errors/#a-traps-report); `e.message` holds them as given. |
-| `usage -> string`, `help -> string` | The usage line, and the whole help: usage, `about`, the arguments, then the options in the order declared, each with its help, its default where it has one, and whether it is required or may be repeated. |
+| `usage -> string`, `help -> string` | The usage line, and the whole help: usage, `about`, the arguments, then the options in the order declared, each with its help, its default where one is written, 0 included, and whether it is required or may be repeated. |
 | `a.flag(name) -> bool`, `a.count(name) -> int` | Whether the flag was given, and how many times: 3 for `-vvv`. |
 | `a.string(name)`, `a.int(name)`, `a.real(name)` | The option's last value, else its default; the text of a choice or of a positional argument (empty where an optional one was left off). |
-| `a.strings(name)`, `a.ints(name)`, `a.reals(name)` | Every value of a repeated option in order, or its default alone where none was given and it has one; every argument a `positionals` took. |
+| `a.strings(name)`, `a.ints(name)`, `a.reals(name)` | Every value of a repeated option in order. Where none was given, its default alone if it has one, else an empty vector: `int("n", repeated = true)` starts empty, and with `default = 0` it starts as `[0]`. An empty text is no default. For a `positionals`, every argument it took. |
 | `a.given(name) -> bool` | Whether the option or argument was on the command line, rather than taking its default. |
 | `a.command -> string`, `a.commandArgs -> Args` | The command given, empty where the parser has none, and the arguments after it as the command's parser read them. |
 
@@ -2651,6 +2651,10 @@ main()
 | `OtpUri(kind, secret, issuer, account, algorithm, digits).uri` | `otpauth://totp/Issuer:account?secret=...&issuer=...&algorithm=SHA1&digits=6&period=30` (`hotp` with `counter=`), the issuer and account percent-escaped. |
 | `parseOtpUri(text) -> Result[OtpUri, OtpError]` | Reads either type back; `Err(BadUri)` for a duplicate parameter, a bad digits, period or counter, a missing secret or an empty account. |
 
+**An `OtpUri`'s own text hides the secret**, as a `PrivateKey`'s and an `AeadKey`'s do: it displays,
+and shows in `debug`, as `OtpUri(totp Example:alice@example.com)`, so one written to a log by mistake
+gives nothing away. `uri` is the way to the whole address.
+
 The comparison of a code with the expected one is in constant time, and every step of the window is
 computed whatever the first answer. **Refusing a reused code is the caller's part**: `verifyTotp`
 answers the step it matched, the caller stores it for the account, and passes it back as `lastStep`;
@@ -2691,7 +2695,7 @@ Ok(true)
 | `verifyPassword(password, encoded, secret = [], limits = PasswordLimits()) -> Result[bool, PasswordHashError]` | Whether `password` is the one `encoded` was made from, the hash recomputed and compared in constant time. `encoded` is an Argon2 PHC string (`argon2id`, `argon2i`, `argon2d`; version 19, or 16 written `v=16` or left out) or a bcrypt hash (`$2b$`, `$2a$`, `$2y$`). `Ok(false)` is a wrong password; `Err` is a hash that could not be checked. |
 | `needsRehash(encoded, params = Argon2Params()) -> Result[bool, PasswordHashError]` | Whether `encoded` was made with anything other than `params` (variant, version, memory, passes, lanes, salt or hash length), or is bcrypt. |
 | `argon2(password, salt, params = Argon2Params(), secret = [], associatedData = []) -> Vector[byte]` | Raw Argon2 version 1.3: `params.hashLength` bytes, every input a `Vector[byte]`. Costs Argon2 cannot compute with and a salt shorter than 8 bytes trap. |
-| `parseArgon2Hash(encoded) -> Result[Argon2Hash, PasswordHashError]` | The parts of an Argon2 PHC string; `Argon2Hash.encode` writes them back. |
+| `parseArgon2Hash(encoded) -> Result[Argon2Hash, PasswordHashError]` | The parts of an Argon2 PHC string; `Argon2Hash.encode` writes them back. Its own text, `Argon2Hash(argon2id m=19456,t=2,p=1)`, shows neither the salt nor the hash. |
 
 **`Argon2Params(variant, memoryKiB, passes, lanes, hashLength, saltLength)`** defaults to OWASP's
 first recommendation: `Argon2id`, 19456 KiB (19 MiB), 2 passes, 1 lane, a 32-byte hash and a 16-byte
@@ -3616,7 +3620,31 @@ where it is empty or holds a space, `"`, `=`, `\` or a character written escaped
 likewise. A value not
 known is left out of the fields: `None` is written as its `Display`, `None`, like any other value.
 Fields follow the message in order: the logger's own, each child's after its parent's, then the
-record's. A key written twice is written twice.
+record's.
+
+**A JSON line holds each key once.** A field whose key the line already has, `time`, `level` or
+`message` or a field before it, is written with a number after its key, the first of `_2`, `_3` and so
+on that makes a key the line has not got. So nothing logged is lost, and every reader of the line sees
+the same fields:
+
+```avin run
+import avin.log
+import avin.log.{Json, Logger}
+import avin.time.epochSeconds
+
+main()
+  val root = Logger(format = Json, sink = log.stdoutSink(), clock = () -> epochSeconds(0))
+  val request = root.child([("id", 17)])
+  request.info("m", [("time", 1), ("a", 2), ("a", 3), ("id", 4)])
+```
+
+```text output
+{"time":"1970-01-01T00:00:00Z","level":"info","message":"m","id":17,"time_2":1,"a":2,"a_2":3,"id_2":4}
+```
+
+A child's field does not replace its parent's, and a record's does not replace its logger's: the
+earlier keeps the key. A text line, which people read, writes each field under its own key however
+often it is given.
 
 **What is written escaped.** In both formats these characters never go out as they are:
 

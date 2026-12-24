@@ -8755,7 +8755,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   declares that name or letter itself; each acts where it stands, left to right. An option with no
   `default` reads as its type's zero (`""`, `0`, `0.0`) and `given(name)` tells whether it was on
   the command line; the help shows a default only where it is not that zero, since a default
-  parameter cannot tell an explicit zero from an omitted one. Every option has a long name (the
+  parameter cannot tell an explicit zero from an omitted one (`int` and `real` do, and show it, since
+  the Proposed 2026-12-24 entry on an option's default). Every option has a long name (the
   name `Args` looks it up by); positional arguments are strings. The reasons read ``unknown option
   `--x` ``, `` `--count` needs an int, not `abc` `` and `` `--scale` needs a number, not `x` ``
   (a user of the program knows "number" better than "real"). Alternatives weighed: refusing an
@@ -11892,7 +11893,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     by hand at the call); a `LogValue` trait (an impl for every type a program logs).
   - **A logger's own fields are rendered when it is made**, in its format, and held as text, which
     keeps the logger `Sendable` (an `Any` is not) and makes a child free per record. A key written
-    twice, by a child and a record, is written twice rather than replaced.
+    twice, by a child and a record, is written twice rather than replaced (in a JSON line under a
+    numbered key, since the Proposed 2026-12-24 entry on a line's keys).
   - **Text lines**: RFC 3339 time (`Instant`'s display), the upper-case level padded to five
     columns, the message with its control characters escaped, then `key=value` with a value or key
     quoted as a JSON string where it is empty or holds a space, a control character, `"`, `=` or `\`.
@@ -21097,6 +21099,55 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   element for each position, in order, which a program can observe. ALTERNATIVE: finding in the
   compiler that such an element is a constant and filling with it (an optimization to earn its own
   measurement; `Array.fill` is there to be written instead).
+
+- Proposed 2026-12-24 (branch `library-surprises`; [arrays](/spec/collections/#array)): **`fill` and
+  `tabulate` of every collection, `Array`'s included, give an empty one for a negative length.**
+  `Array`'s two trapped; those of `Vector`, `List`, `ArraySeq`, `LazyList` and `Iterator`, and
+  `Vector.iterate`, gave an empty one already, as `take`, `drop`, `takeRight`, `dropRight`, `splitAt`
+  and `padTo` clamp a negative count everywhere. WHY: `tabulate(n, f)` is `f` over `0..<n`, which is
+  empty for a negative `n`, so the call and the comprehension agree; and changing a `Vector` to an
+  `Array` does not change what a program does. What still traps: `string.repeat`, whose count is a
+  number of copies (settled); an array made with a length that something else claims, such as
+  `toArraySeq` of a sequence whose `length` is negative; `SecureRandom.nextBytes` and `ByteBlock`; and
+  a count that takes elements out of a buffer or a deque in place. ALTERNATIVE: trapping in all of
+  them, which finds a length worked out wrongly sooner, but breaks programs that rely on the empty
+  one and leaves `tabulate` unlike the range it stands for. Review with the user: whether
+  `string.repeat` should join them.
+
+- Proposed 2026-12-24 (branch `library-surprises`; [`avin.cli`](/spec/system-library/#avincli)): **an
+  int or real option's default is told from none, so a repeated option starts empty unless a default
+  is written, 0 included when it is.** `Parser.int` and `Parser.real` are each two overloads, one
+  without `default` and one that requires it, in the parameter order they had, so every call written
+  before means what it did but for `default = 0`: it now gives a repeated option `[0]`, and the help
+  shows `(default: 0)`, since the reason given for hiding it (that a written zero cannot be told from
+  an omitted one) is gone. `string` and `choice` stay as they were: an empty text is no default.
+  ALTERNATIVES: a default of type `Option[int]`, exact but written `Some(3)` at every declaration;
+  a special number standing for "none", which some program will want as its default; a repeated option
+  that never has its default, which makes `default = 3` with `repeated` silently useless.
+
+- Proposed 2026-12-24 (branch `library-surprises`; [`avin.log`](/spec/system-library/#avinlog)): **a
+  JSON log line holds each key once: a field whose key the line already has is written with a number
+  after its key, `time_2`, `a_2`, `a_3`.** The line's own `time`, `level` and `message`, the logger's
+  fields, each child's and the record's before it all count, the first keeping the key; the number is
+  the first that makes a key the line has not got. This replaces "a key written twice is written twice"
+  for JSON; text lines keep it, being for people, who see both. WHY: readers of an object with a key
+  twice keep the first, keep the last or refuse it, so a field was lost, or the record's own time
+  replaced, without a word. Nothing is lost now, a clash is plain to see in the line, and nothing
+  traps. A line of up to sixteen fields compares its keys without allocating, and only a clash, or a
+  longer line, builds a set. ALTERNATIVES: the last one wins, as a child overriding its parent (loses
+  what was logged, and a field named `level` would forge the record's); fields in an object of their
+  own (`"fields":{…}`), which keeps them clear of the line's keys but not of each other and changes
+  every line; one key with an array of the values, which changes the type a reader expects; a prefix,
+  `field.time`, which does nothing for a key given twice. Review with the user: whether a child's
+  field should instead replace its parent's of the same key.
+
+- Proposed 2026-12-24 (branch `library-surprises`; [one-time
+  passwords](/spec/system-library/#one-time-passwords)): **the `Display` and `Debug` of an `OtpUri` are
+  its kind, issuer and account, `OtpUri(totp Example:ann@example.com)`, and those of an `Argon2Hash`
+  its variant and costs.** Each showed what a log should not hold: the shared secret, and a hash to
+  guess passwords against. `Debug` hides them too, since the message of a failed `assertEq` is
+  written with it. `uri` and `encode` give the whole. ALTERNATIVE: every field with the secret starred
+  out, longer, and wrong to read as the constructor call it looks like.
 
 ## Open
 

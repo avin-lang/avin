@@ -1,0 +1,128 @@
+// `avin.log`'s JSON lines hold each key once: a field named as one of the line's own keys, one given
+// twice in a record, and one a parent logger carries already, each written under a numbered key; and
+// text lines, which write every field under its own.
+import avin.log
+import avin.log.{Format, Json, Logger, Sink, Text}
+import avin.threads.Mutex
+import avin.time.epochSeconds
+
+private val Head = "{\"time\":\"1970-01-01T00:00:00Z\",\"level\":\"info\",\"message\":\"m\""
+
+// What `write` logs through a logger of `format` carrying `fields`.
+private logged(format: Format, fields: Vector[log.Field], write: (Logger) -> unit) -> string
+  val out = Mutex(StringWriter())
+  write(Logger(
+    format = format,
+    sink = Sink(line -> out.with(w -> w.write(line))),
+    clock = () -> epochSeconds(0),
+    fields = fields,
+  ))
+  out.with(w -> w.text)
+
+// The fields of the JSON line a record of `fields` makes, as they follow the message.
+private members(fields: Vector[log.Field]) -> string = membersOver([], fields)
+
+private membersOver(own: Vector[log.Field], fields: Vector[log.Field]) -> string
+  val line = logged(Json, own, l -> l.info("m", fields))
+  assert(line.startsWith(Head) and line.endsWith("}\n"), line)
+  line.slice(Head.byteLength, line.byteLength - 2)
+
+@test("a field named as one of the line's own keys is written under a numbered key")
+ownKeys()
+  assertEq(
+    members([("time", 1), ("level", "x"), ("message", true)]),
+    ",\"time_2\":1,\"level_2\":\"x\",\"message_2\":true",
+  )
+  assertEq(members([("time", 1), ("time", 2)]), ",\"time_2\":1,\"time_3\":2")
+  assertEq(membersOver([("level", 1)], [("level", 2)]), ",\"level_2\":1,\"level_3\":2")
+
+@test("a field given twice keeps its first key, and each later one has the next number")
+keyGivenTwice()
+  assertEq(
+    members([("time", 1), ("a", 2), ("a", 3)]),
+    ",\"time_2\":1,\"a\":2,\"a_2\":3",
+  )
+  assertEq(
+    members([("a", 1), ("b", 2), ("a", 3), ("b", 4), ("a", 5)]),
+    ",\"a\":1,\"b\":2,\"a_2\":3,\"b_2\":4,\"a_3\":5",
+  )
+  assertEq(members([("", 1), ("", 2)]), ",\"\":1,\"_2\":2")
+  assertEq(members([("é\"\n", 1), ("é\"\n", 2)]), ",\"é\\\"\\n\":1,\"é\\\"\\n_2\":2")
+
+@test("a numbered key the program gave itself is stepped over, and one given after takes a number too")
+numberedGiven()
+  assertEq(members([("a_2", 1), ("a", 2), ("a", 3)]), ",\"a_2\":1,\"a\":2,\"a_3\":3")
+  assertEq(members([("a", 1), ("a", 2), ("a_2", 3)]), ",\"a\":1,\"a_2\":2,\"a_2_2\":3")
+  assertEq(members([("time_2", 1), ("time", 2)]), ",\"time_2\":1,\"time_3\":2")
+
+@test("keys that differ in case, or only as written, are different keys, and stay as they are")
+different()
+  assertEq(
+    members([("Time", 1), ("a", 2), ("A", 3), ("a ", 4), ("\\n", 5), ("\n", 6)]),
+    ",\"Time\":1,\"a\":2,\"A\":3,\"a \":4,\"\\\\n\":5,\"\\n\":6",
+  )
+
+@test("a child's field does not replace its parent's, nor a record's its logger's")
+children()
+  assertEq(membersOver([("a", 1)], [("a", 2), ("b", 3)]), ",\"a\":1,\"a_2\":2,\"b\":3")
+  assertEq(membersOver([("a", 1), ("a", 2)], [("a", 3)]), ",\"a\":1,\"a_2\":2,\"a_3\":3")
+  val lines = logged(Json, [("a", 1)], root ->
+    val child = root.child([("a", 2), ("time", 3)])
+    val sibling = root.child([("b", 4)])
+    child.child([("a", 5)]).info("m", [("a", 6), ("time", 7)])
+    child.atLevel(log.Level.Debug).info("m", [("a", 8)])
+    child.child([]).info("m", [("a", 9)])
+    sibling.info("m", [("a", 10)])
+    // What a child holds is its own: the parent's records are numbered afresh.
+    root.info("m", [("a", 11)])
+    root.info("m", [("a", 12)]))
+  assertEq(
+    lines.split("\n").filter(l -> not l.isEmpty),
+    [
+      Head + ",\"a\":1,\"a_2\":2,\"time_2\":3,\"a_3\":5,\"a_4\":6,\"time_3\":7}",
+      Head + ",\"a\":1,\"a_2\":2,\"time_2\":3,\"a_3\":8}",
+      Head + ",\"a\":1,\"a_2\":2,\"time_2\":3,\"a_3\":9}",
+      Head + ",\"a\":1,\"b\":4,\"a_2\":10}",
+      Head + ",\"a\":1,\"a_2\":11}",
+      Head + ",\"a\":1,\"a_2\":12}",
+    ],
+  )
+
+@test("a text line writes every field under its own key, however often it is given")
+textKeepsKeys()
+  assertEq(
+    logged(Text, [("a", 1)], l -> l.child([("a", 2)]).info("m", [("time", 3), ("a", 4), ("a", 5)])),
+    "1970-01-01T00:00:00Z INFO  m a=1 a=2 time=3 a=4 a=5\n",
+  )
+
+// `n` fields, the one at `i` of the key `key(i)` and the value `i`.
+private many(n: int, key: (int) -> string) -> Vector[log.Field] = Vector.tabulate(n, i -> (key(i), i))
+
+@test("many fields are written as few are: all different, all alike, and either side of sixteen")
+manyFields()
+  for n in [15, 16, 17, 18, 300]
+    assertEq(
+      members(many(n, i -> s"k$i")),
+      Vector.tabulate(n, i -> s",\"k$i\":$i").mkString(""),
+    )
+    assertEq(
+      members(many(n, i -> "k")),
+      Vector.tabulate(n, i -> if i == 0 then ",\"k\":0" else s",\"k_${i + 1}\":$i").mkString(""),
+    )
+    assertEq(
+      membersOver(many(n, i -> s"k$i"), [(s"k${n - 1}", "again"), ("z", 1)]),
+      Vector.tabulate(n, i -> s",\"k$i\":$i").mkString("") + s",\"k${n - 1}_2\":\"again\",\"z\":1",
+    )
+  // Every key of a long line is there once.
+  val line = members(many(20000, i -> s"k${i rem 3}"))
+  assert(line.contains(",\"k0\":0,\"k1\":1,\"k2\":2,\"k0_2\":3,"))
+  assert(line.endsWith(",\"k1_6667\":19999"))
+
+@test("the fields of a record are still evaluated once, and not below its level")
+evaluatedOnce()
+  var times = 0
+  val line = logged(Json, [], l ->
+    l.debug("m", { times += 1; [("a", 1)] })
+    l.info("m", { times += 1; [("a", times), ("a", times)] }))
+  assertEq(line, Head + ",\"a\":1,\"a_2\":1}\n")
+  assertEq(times, 1)
