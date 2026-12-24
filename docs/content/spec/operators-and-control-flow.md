@@ -742,7 +742,8 @@ its method yields.
 
 A block yields its last expression. `val` bindings are immutable and `var` bindings mutable; both are
 scoped to their block. A block whose last item is a declaration yields `unit`. In statement position a
-value is discarded, and the branches of an unused `if` or `match` need not agree on a type.
+value is discarded, and the branches of an unused `if` or `match` need not agree on a type. A
+discarded function [is warned of](/spec/errors/#a-function-thrown-away-is-warned-of).
 
 ```avin
 answer() -> int
