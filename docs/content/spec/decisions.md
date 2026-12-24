@@ -20431,6 +20431,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed (branch `bounds-slow-path`): **the optimizer is told that frames, array lengths, elements and
+  fields never overlap, and a poll still counts as changing all of them**, so a loop reads an array's
+  length word once an iteration and sees another thread's plain writes there. ALTERNATIVE: declare that
+  a poll changes nothing, which the memory model allows (a racing read may return any value that was
+  written) and which would let a loop read a length once; a loop waiting on a plain `var` another
+  thread sets would then never end at `-O2` though it ends at `-O0`.
 
 ## Open
 

@@ -1316,7 +1316,10 @@ arguments after allocating, so references passed to it are live across the call.
 References that are never live at once share a frame slot: slots are given out in the order the
 references' extents over the function begin, each to a reference whose extent begins after that of
 the slot's last occupant ended. A value is stored to its slot where it is made, and a local variable
-that needs a slot lives in it. The frame is not cleared on entry: only a slot the collector could read
+that needs a slot has every reference stored to it copied there. The collector never moves an object,
+so the function reads the value or the variable itself, which the optimizer keeps in a register, and
+never loads a reference back from the frame after a call. Only a variable whose address a local
+function is given lives in the frame itself. The frame is not cleared on entry: only a slot the collector could read
 before the function has stored to it on some path is set to null, and a slot whose reference has died
 still holds a valid reference, since its object has been kept alive by that same slot at every
 collection since. A trap is not a collection point, though the runtime waits as it reports one:
@@ -1324,6 +1327,21 @@ the frames of the trapping code are dropped first (above), so no collection read
 with no reference live across a collection point has **no frame** at
 all, so a leaf that only reads fields, or one whose branches only read fields and trap, pushes
 nothing.
+
+**What an access may touch.** The emitter tells the optimizer which of four areas an access is in, as
+alias metadata: the slots of frames, the length word of an array or a string, the elements of an
+array or the bytes of a string, and the fields of objects. The areas never overlap, so a store to an
+element changes no length, and keeping a reference in a frame changes nothing on the heap. An access
+through an address whose area is not known, one a function is given or one of C's memory, carries no
+area and may touch any; a call and a poll may change them all, so an array moved inside a loop is seen
+moved at its next use.
+
+**An element's bounds check** is one unsigned compare of the index with the low 32 bits of the length
+word and a branch. An array that was once moved keeps its length elsewhere in the word, so every index
+fails that compare and the check goes on to the array's owner and its real length. That path is marked
+`Rare` in the MIR, which weights the branch to it as almost never taken, and it calls nothing but a
+trap, which never returns: it goes back to the loop with every register as it was, and a loop over
+an array saves none for its sake.
 
 Threads share the heap, and one lock serializes claiming memory, collection and changes to the list
 of contexts; the collector itself runs single-threaded. **Each thread allocates from a chunk of its
