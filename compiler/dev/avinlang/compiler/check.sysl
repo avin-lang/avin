@@ -24843,6 +24843,21 @@ private is_type_name(c: *Checker, key: string) -> bool = c.types.get(key) is Som
 // private, is reported here and the target is left `Invalid`.
 private module_target(c: *Checker, target: &Expr) -> &Expr = module_use(c, target).unwrap_or(target)
 
+/** What a member is named on, `target`, with a type of a module the file imports whole, `m.X` or
+ * `m.X[A]`, written as the name `m.X`, so that it is the type an imported `X` would be. Anything else
+ * is as it was written. */
+type_target(c: *Checker, target: &Expr) -> &Expr = target.kind match
+    Member(module_named, name) ->
+        if module_named.kind is Name(m)
+            if c.files[unit_of(c)].modules.get(m) is Some(_) && is_type_name(c, resolve_name(c, unit_of(c), s"$m.$name")) then return module_target(c, target)
+        target
+    TypeApply(inner, types) ->
+        if inner.kind is Member(_, _)
+            val named = type_target(c, inner)
+            if named.kind is Name(_) then return Expr(target.span, TypeApply(named, types))
+        target
+    _ -> target
+
 /** A field an assignment writes: the object, read once, and the field's index and type. `setup`
  * holds the object in a hidden local when it is computed rather than named. A trait's `var` field
  * seen through the trait, or through a type parameter it bounds, is read through its `val`,
@@ -32300,7 +32315,8 @@ private with_static_defaults(c: *Checker, t: &Type, name: string, found: Buf[usi
 // it, which takes the member's parameters. Where the member is overloaded the expected function
 // type picks the one whose parameter types it has. `None` where `target` names no known type with
 // a static member `name`, so the expression is read as any other member.
-private static_value(c: *Checker, at: Span, target: &Expr, name: string, expected: Option[&Type]) -> Option[&TExpr]
+private static_value(c: *Checker, at: Span, written: &Expr, name: string, expected: Option[&Type]) -> Option[&TExpr]
+    val target = type_target(c, written)
     if !(target.kind is Name(_) || target.kind is TypeApply(_, _)) then return None
     if name == "wrap"
         val callee = Expr(at, Member(target, name))
@@ -32821,8 +32837,9 @@ private has_static_member(c: *Checker, id: usize, name: string) -> bool
 // called as a value. On the name of a data type whose variant of its own name has no fields, a
 // static member of the type is called where it has one of the name, and otherwise the method of the
 // value the name also is.
-private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, target: &Expr, name: string, args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], infix: bool) -> &TExpr
+private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, written: &Expr, name: string, args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], infix: bool) -> &TExpr
     val unit = unit_of(c)
+    val target = type_target(c, written)
     if target.kind is Name("super")
         if lookup_local(c, "super") is None && enclosing_class(c) is Some(_)
             return super_call(c, at, name_span, target.span, name, args, explicit, expected, true)

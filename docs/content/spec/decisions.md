@@ -20810,18 +20810,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `spawn` too, one mistake told many times.
 - Proposed (branch `impl-visibility`): **an impl of a trait never clashes with
   another trait's, and a call sees the methods of the traits its file sees.** Two modules that do not
-  know of each other can then always be in one program.
-  - *Today*: a type has one method of each name and parameter types, whichever impl gives it and
-    wherever that impl is, and the second is an error at its declaration: "`describe` is already a
-    method of `int` with the same parameter types". The same holds of `int`, `Vector[T]`, a data type
-    and a class, of a trait's method and one of the type's own (`take(n: int)` on `string`), of
-    `describe` in one trait and `describe(n: int)` in the other, and of an extension beside a
-    conformance. A conformance's methods are called from every file, importing its trait or not, while
-    an extension's are seen only where its module is, so a dependency's trait takes its names from
-    every program, a private trait's too, whose method any file can call. One error is silent: where
-    `Tell` has a default `describe` and `impl Tell for int` gives none, `Tell`'s `describe` on an `int`
-    is the other trait's. Two exceptions exist already: static members, apart by trait since
-    2026-12-17 and ambiguous only at the call, and a width's impls beside those for every width.
+  know of each other can then always be in one program. The chapter's section is
+  [which method a call finds](/spec/declarations/#which-method-a-call-finds), and the four entries
+  after this one settle what it leaves open: the calls the language makes, static members, classes,
+  and impls for one instance.
+  - WHY: with one method of each name and parameter types for a type, whichever impl gave it, a
+    dependency's trait took its names from every program, a private trait's too; the second of two
+    impls was an error where it was declared, in a module that could be another package's; and where
+    `Tell` had a default `describe`, `impl Tell for int` without one took another trait's in silence.
   - *Declaring*: impls of two traits may give a type one name, with the same parameter types or other
     ones, with a parameter list or without, and so may an impl of a trait and the type itself. Within
     one impl, one trait and the traits it requires, or the type's own methods, the overload rules stay.
@@ -20837,24 +20833,27 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     of an earlier step hides only those of the same parameter types. Of two in step 2 with the same
     ones, a trait the file can name (declares, imports, or has from the core library) comes before one
     it cannot. Two that remain are an error at the call, naming both traits and the way to pick.
-  - *Picking*: the ascription, `(x: Tell).describe`, works today, but not for a trait that mentions
-    `Self`, which is a bound and no type (`(1: Near).near(2)` is refused), and its receiver is boxed.
-    The smallest form for every trait is the one refused today with advice about static members:
-    **`Tell.describe(x)`, `Near.near(x, y)`**, the trait's method with its receiver as the first
-    argument, called directly. A member of the trait's companion object with that name is found first.
-    Static members are picked by a type parameter bounded by the trait, as today.
-  - *A method not seen* is reported as an extension's is: "`describe` is added to `int` by module `a`,
-    which this file does not import".
+  - *Picking*: **`Tell.describe(x)`, `Near.near(x, y)`**, the trait's method with its receiver as the
+    first argument, called directly, for every trait, one that mentions `Self` too. A member of the
+    trait's companion object with that name is found first. The ascription, `(x: Tell).describe`, still
+    works, but not for a trait that mentions `Self`, which is a bound and no type, and its receiver is
+    boxed. Static members are picked by a type parameter bounded by the trait.
+  - *The errors say what to write*, and what they say compiles. A method not seen: "`describe` is added
+    to `int` by module `a`, which this file does not import; add `import a`", every module that gives
+    it being named, the import under a name the file has free, and where the file's package may not
+    import the module, one that exports a declaration of it or else the entry its manifest lacks. Two
+    that fit: "name the trait meant, as in `Tell.describe(x)`", the trait written as the file writes
+    it, or with the import that would name it. A private trait's method is not told of.
   - *Through the trait*: a bound (`T: Tell`) and a value of type `Tell` always get `Tell`'s, by its
     place in the type's method table, and need no import. `is` and a type pattern test the conformance,
     not a name. What the language calls by itself calls its own trait's method: a hole and `println`
     `Display`'s, `==` `Eq`'s, `<` `Ord`'s, `for` `Iterable`'s, an operator the one of `Add` and its
-    like where the type has it. Holes, comprehensions and operators find theirs by name today, so each
-    has to say which trait it means. A derive template's code sees what the template's file sees, so a
-    derived codec never depends on the imports of the type's file. An interpolator keeps the rule it
-    has, which is step 2's.
-  - *Tools*: completion offers what a call would find; it adds no imports today, and offering an unseen
-    trait's method with its import is a separate feature.
+    like where the type has it. A derive template's code sees what the template's file sees, so a
+    derived codec never depends on the imports of the type's file. An interpolator is found by step
+    2's rule.
+  - *Tools*: completion offers what a call would find, and after a trait's name, `Tell.`, the methods
+    that form calls, the value first. It adds no import for any name, so an unseen trait's method is
+    not offered; the error names the import.
   - *What it breaks*: nothing found. A textual count of the calls whose name is a method of a trait
     implemented for another module's type, in a file that cannot name the trait, gave 263 candidates in
     this repository (`library` 73, `tests/run` 159, `tests/programs` 19, the documentation 9,
@@ -20890,9 +20889,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   would stop a loop or a literal from compiling, or change what it does in silence).
 - Proposed (branch `impl-visibility`): **a static member and a method of one name may stand on a
   built-in type when different traits give them, or a trait and the type**; what is written before the
-  dot, a type or a value, tells them apart. The type's own two still clash. ALTERNATIVE: refusing the
-  pair on built-in types alone (two modules that do not know of each other could not be in one
-  program).
+  dot, a type or a value, tells them apart. The type's own two still clash. A call on a type,
+  `Item.make(3)`, finds static members as a call on a value finds methods: the type's own, then those
+  whose impls the file sees. ALTERNATIVES: refusing the pair on built-in types alone (two modules that
+  do not know of each other could not be in one program); a data type's or class's static members seen
+  everywhere and a built-in type's by import (two rules for one form).
 - Proposed (branch `impl-visibility`): **whose method a trait's is where impls and classes meet.** A
   trait of type constructors is still met by the type's own method (`Vector`'s `map` for `Functor`).
   The traits a class names in its header share its methods and defaults. A subclass's own method
@@ -20902,8 +20903,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   and a trait's method equal (a call ambiguous for a module's import alone).
 - Proposed (branch `impl-visibility`): **the methods of an impl for one instance, `impl Show for
   Box[int]`, are their trait's as any impl's are**: they replace neither the type's own method nor
-  another trait's. ALTERNATIVE: the instance's methods hiding all of the name (a comprehension over a
-  `Box[int]` would take an unrelated trait's `map`).
+  another trait's. The default bodies the impl takes are methods of those values too, so
+  `Box(1).describe` calls one, as `Show.describe(Box(1))` does. ALTERNATIVE: the instance's methods
+  hiding all of the name (a comprehension over a `Box[int]` would take an unrelated trait's `map`).
 - Settled on the user's delegation 2026-12-23 (branch `package-imports`): **a package imports only from
   the packages its own manifest names** ([packages](/spec/packages/#what-a-dependency-brings-in)). A
   module of a package that only a dependency names is refused, the error naming the package and the
