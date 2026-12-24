@@ -12630,7 +12630,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     2026-12-23, branch `transaction-errors`; Review with the user): any `Err` rolls back. A body
     answering a refusal (`Err(TooFew(free))`) could not be written before, since the error was fixed
     as `SqliteError`.
-  - Proposed (branch `transaction-errors`): **the form is an overload beside the first**,
+  - Settled on the user's delegation 2026-12-24 (branch `transaction-errors`): **the form is an overload beside the first**,
     `transaction[T, E](f: (Connection) -> Result[T, E]) -> Result[T, SqliteError | E]`, the same for
     `transaction(mode, f)` and `savepoint(f)`. A body with only the database's errors calls the first
     overload, the more specific, so its source, inference and messages stay as they were; `E` is any
@@ -12655,12 +12655,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     Inferring `E` instead, from the type expected of the call or from a default written on the type
     parameter (`E = SqliteError`), would be a change to the language, and would let one method serve
     both.
-  - Proposed (branch `transaction-errors`): **a rollback that fails is the answer**, its
+  - Settled on the user's delegation 2026-12-24 (branch `transaction-errors`): **a rollback that fails is the answer**, its
     `SqliteError` in place of the body's error, since work the caller would believe undone may not be.
     Alternatives: the body's error, the failed rollback unsaid (as before); both, in an error type of
     their own, which every caller would have to take apart for a failure that is nearly always the
     body ending the transaction itself.
-  - Proposed (branch `transaction-errors`): **the error for a `?` or `return` in a lambda whose
+  - Settled on the user's delegation 2026-12-24 (branch `transaction-errors`): **the error for a `?` or `return` in a lambda whose
     result a call has yet to infer also says to write the call's type arguments**, the only way that
     fits a lambda passed straight to a call. Alternatives: leaving only the declared `val`.
 - Settled on the user's delegation 2026-11-24 (branch `sqlite`, a bug `avin.sqlite` met): **a
@@ -20076,7 +20076,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   reaches it**: a string or an object made at compile time for a module-level `val` that nothing reads
   is left out of the program's text, so a table in a module costs a program that does not use it
   nothing. ALTERNATIVE: leave it to the optimizer, which has to be handed the text first.
-- Proposed (branch `unicode-case`): **the full case mappings and case folding are functions of
+- Settled on the user's delegation 2026-12-24 (branch `unicode-case`): **the full case mappings and case folding are functions of
   [`avin.unicode`](/spec/system-library/#full-case-mapping-and-folding)**: `lowerCase`, `upperCase`,
   `titleCase`, `foldCase`, `equalsFolded` and `compareFolded`, each with a `CaseLanguage`
   (`AnyLanguage`, `Turkic`, `Lithuanian`) that defaults to `AnyLanguage`. `string.toLower` and
@@ -20085,16 +20085,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   caller says it and the machine's setting is never read. ALTERNATIVES: make `toUpper` itself full
   (`s.toUpper` and its characters' `toUpper` would disagree); members of `string` (six names in
   every program); a language tag as a string (a misspelled one would silently mean no rules).
-- Proposed (branch `unicode-case`): **title case finds words by Unicode's default word boundaries**
+- Settled on the user's delegation 2026-12-24 (branch `unicode-case`): **title case finds words by Unicode's default word boundaries**
   (UAX #29), as the standard defines the mapping, and **`wordEnd(text, from)` is public** over byte
   offsets of a string. WHY: capitalizing after every character that is no letter gives `Don'T`.
   ALTERNATIVES: words as runs of cased and case-ignorable characters (no table, but `hello...world`
   is one word); keep `wordEnd` private (its conformance file could not be tested).
-- Proposed (branch `unicode-case`): **a dot above the letter that title case capitalizes is mapped to
+- Settled on the user's delegation 2026-12-24 (branch `unicode-case`): **a dot above the letter that title case capitalizes is mapped to
   title case with it**, where the standard's definition lowers everything after the first letter. WHY:
   lowered, the dot of a Turkic `I` + U+0307 disappears, which makes it another letter, and a
   Lithuanian capital keeps a dot it does not have. ALTERNATIVE: the definition to the letter.
-- Proposed (branch `unicode-case`): **`char.byteLength` is the number of bytes UTF-8 encodes it in**,
+- Settled on the user's delegation 2026-12-24 (branch `unicode-case`): **`char.byteLength` is the number of bytes UTF-8 encodes it in**,
   the name `string` has for the same count. ALTERNATIVES: `utf8Length` (a second word for one thing);
   `encodedLength` (does not say in what).
 - Settled on the user's delegation 2026-12-24 (branch `unicode-properties`): **a character's Unicode properties are functions of
@@ -20816,49 +20816,49 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   dropped the package. A name a dependency exports from another package is the dependency's own.
   ALTERNATIVES: a warning, which a build nobody reads would not show; leaving it, as before. Review
   with the user: a program that did this must now name the package.
-- Proposed (branch `package-imports`): **a fetched package's own files are not held to that rule in its
+- Settled on the user's delegation 2026-12-24 (branch `package-imports`): **a fetched package's own files are not held to that rule in its
   users' builds**, only a path dependency's, a workspace member's and the program's: a user cannot
   change a release, and its author's build refuses it. ALTERNATIVE: refusing it everywhere, which
   leaves the user with a release that cannot be built.
-- Proposed (branch `package-imports`): **an `export` is refused where an import of the same path is**, by
+- Settled on the user's delegation 2026-12-24 (branch `package-imports`): **an `export` is refused where an import of the same path is**, by
   this rule, by a feature's gate and by a file's machines alike. An export of a gated module from an
   ungated one compiled whenever the feature was on. ALTERNATIVE: imports alone.
-- Proposed (branch `package-imports`): **a fetched package whose files were changed is refused, in the
+- Settled on the user's delegation 2026-12-24 (branch `package-imports`): **a fetched package whose files were changed is refused, in the
   cache and in `vendor/`**, by comparing each file's size and times with those it had when the tree last
   hashed as recorded and hashing again only where they differ. The record is beside the cache's entry,
   and under the project's `.avin/vendor/` for a vendored one, since times are each machine's own and
   `vendor/` is committed. A `.DS_Store` is passed over. ALTERNATIVES: hashing every file on every build,
   which costs with the size of the packages; trusting the recorded hash, which let an edit go unseen;
   the record in the machine's cache, which a project built with no cache directory would lack.
-- Proposed (branch `package-imports`): **`AVIN_CACHE` names the directory of builds alone**, and fetched
+- Settled on the user's delegation 2026-12-24 (branch `package-imports`): **`AVIN_CACHE` names the directory of builds alone**, and fetched
   packages stay in the user's cache directory. This was so and is now said. ALTERNATIVE: moving both,
   so that a build given a clean cache would fetch every package again.
-- Proposed (branch `profiler`): **`--profile` belongs to `avin run` and `avin build`**, the executable
+- Settled on the user's delegation 2026-12-24 (branch `profiler`): **`--profile` belongs to `avin run` and `avin build`**, the executable
   built with it reporting each time it runs. `avin test` has none: its tests are a process each.
   ALTERNATIVE: a report for each test, or one summed over them, once somebody asks for it.
-- Proposed (branch `profiler`): **a profile counts and times calls by code built into the program**, put
+- Settled on the user's delegation 2026-12-24 (branch `profiler`): **a profile counts and times calls by code built into the program**, put
   in before anything is inlined, so the counts are exact and the same at `-O0` and `-O2`, and a program
   built without it is unchanged. The cost is some tens of nanoseconds a call, which makes a small
   function called very often look slower than it is; the page says so. ALTERNATIVE: sampling the
   running program (far cheaper, but with no counts, and different at every run).
-- Proposed (branch `profiler`): **a row is a function the program itself declares**, its packages'
+- Settled on the user's delegation 2026-12-24 (branch `profiler`): **a row is a function the program itself declares**, its packages'
   included: every instance of a generic function in one row, each overload in its own, a local function
   as `outer.inner`, a lambda as `lambda in outer`, an actor's handler as `Actor.receive`. The standard
   library's functions are not shown, and what they cost is their caller's; so is an argument passed by
   name or a default argument's own code. ALTERNATIVES: a row for each instance (one function told in
   parts); the library's functions shown too (a beginner's report full of names the program never
   wrote).
-- Proposed (branch `profiler`): **the report has calls, self time, total time and the memory
+- Settled on the user's delegation 2026-12-24 (branch `profiler`): **the report has calls, self time, total time and the memory
   allocated**, sorted by self time, or by calls with `--no-times`, which leaves the times out and makes
   the report the same on every run. 20 functions are shown, `--profile=all` showing every one. It goes
   to standard error once the program has ended, no line wider than 72 columns. There is no form for
   another program to read. ALTERNATIVES: sorting by total time (`main` is always first); a file named
   on the command line (`2>` does it).
-- Proposed (branch `profiler`): **time a thread spends waiting is not counted**, for a lock, a channel, a
+- Settled on the user's delegation 2026-12-24 (branch `profiler`): **time a thread spends waiting is not counted**, for a lock, a channel, a
   sleep, a join, a socket or standard input, nor time a lightweight thread is ready and not running. A
   function running on several threads has the sum of their times, which can exceed the time the program
   took. ALTERNATIVE: the time on the clock, which would put every sleeping function first.
-- Proposed (branch `profiler`): **a tail call of another function the program declares stays one under a
+- Settled on the user's delegation 2026-12-24 (branch `profiler`): **a tail call of another function the program declares stays one under a
   profile; any other tail call, of a function value, through a method table or of the library, returns
   to its caller first**, since only a function that is itself counted can say the caller is over. Such
   calls nested very deeply can overflow a profiled program's stack where the plain program's does not.
@@ -21263,7 +21263,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   until its first harmless call. ALTERNATIVES: checking an uncalled one only for what it reaches
   whatever its types are (nothing said of a type of the same package that breaks it); checking every
   one at its bounds, called or not (a type of the program that is never used with it refuses it).
-- Proposed (branch `literal-beside-number`; [inference](/spec/generics/#inference),
+- Settled on the user's delegation 2026-12-24 (branch `literal-beside-number`; [inference](/spec/generics/#inference),
   [literals](/spec/collections/#literals)): **a call holds a literal, for the order arguments are
   checked in, only where the literal's type takes part in the call's**: where it is given for a
   parameter naming a type parameter that the call infers and that its result names, directly or
@@ -21275,20 +21275,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   Choosing among overloads asks the question as before, so no choice changes. ALTERNATIVES: resolve
   the callee from its name (would repeat the call rules, and miss methods and overloads); treat only
   data constructors as open (`keep(1)` beside a `long` would stop taking it).
-- Proposed (branch `literal-beside-number`; [literals](/spec/collections/#literals)): **an element of
+- Settled on the user's delegation 2026-12-24 (branch `literal-beside-number`; [literals](/spec/collections/#literals)): **an element of
   a literal, or a map literal's key or value, that is or holds a collection literal is checked after
   the others of its kind**, as an argument, a branch and an arm are: `[["a"], s]` with
   `s: List[string]` is a `Vector[List[string]]`, as `[s, ["a"]]` was. WHY: the order of the elements
   decided whether they had a common type. ALTERNATIVE: leave the first element to decide (the error
   named a `Vector` the reader never wrote).
-- Proposed (branch `literal-beside-number`; [literals](/spec/collections/#literals)): **a literal
+- Settled on the user's delegation 2026-12-24 (branch `literal-beside-number`; [literals](/spec/collections/#literals)): **a literal
   inside a compared value takes what the other operand has in its place**, in either order, for `==`,
   `!=` and the orderings: `x == Bad(["a"])` with `x: V[int, List[string]]`, `far == Some(5)` with
   `far: Option[long]`. The type is only suggested: a value that does not check against it is checked
   by itself, and the comparison names the two types. WHY: a bare literal did, and so does one passed
   to `assertEq`. ALTERNATIVE: demand the type (a mismatch would be reported inside the value rather
   than as a comparison of two types, and values that compare today could be refused).
-- Proposed (branch `literal-beside-number`): **advice to write a type argument names types the reader
+- Settled on the user's delegation 2026-12-24 (branch `literal-beside-number`): **advice to write a type argument names types the reader
   can write**: where nothing decides one, its parameter's name stands in the example and the message
   says so, "as in `Array[T]()`, with a type in place of `T`"; a function named as a value, or a
   superclass, has every type argument written, not one. A call of a variant whose declared result was
@@ -21512,7 +21512,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   written with it. `uri` and `encode` give the whole. ALTERNATIVE: every field with the secret starred
   out, longer, and wrong to read as the constructor call it looks like.
 
-- Proposed 2026-12-24 (branch `net-secrets`; [`Url`](/spec/system-library/#url)): **a `Url` displays,
+- Settled on the user's delegation 2026-12-24 (branch `net-secrets`; [`Url`](/spec/system-library/#url)): **a `Url` displays,
   and shows in `debug`, with `***` for its user information; `href` is the whole URL, which
   `Url.parse` reads back.** `unicodeText`, text for a person, hides it as well, and the traps of
   `Url(text)`, `withUserInfo`, `withHost` and `withScheme` do. This replaces "a `Url` displays as the
@@ -21536,7 +21536,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     which takes away what a person looks for in it.
   Review with the user: a program that sends or stores a `Url`'s displayed text must take `href`.
 
-- Proposed 2026-12-24 (branch `net-secrets`): **the other types of `avin.net` that hold a secret show
+- Settled on the user's delegation 2026-12-24 (branch `net-secrets`): **the other types of `avin.net` that hold a secret show
   what identifies them: a `TlsIdentity` its certificate's subject (`TlsIdentity(CN=client)`), a
   `Cookie` its name, a `StoredCookie` its name, domain and path**, in `Display` and `Debug` both, as an
   `OtpUri` does. `pem` and `header` give the whole. A certificate that cannot be read is said to be
@@ -21546,7 +21546,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVES: a count of the certificates in place of the subject, which needs no certificate read
   and identifies nothing; a digest of a cookie's value, to tell two apart in a log, which lets a short
   value be guessed.
-- Proposed 2026-12-24 (branch `stale-trap-names`; [the instance cache](/compiler/#incremental-builds)):
+- Settled on the user's delegation 2026-12-24 (branch `stale-trap-names`; [the instance cache](/compiler/#incremental-builds)):
   **a function's cached text is reused only while the trap sites its code names have the names they
   had.** The emission facts, part of a text entry's key, list them. A binding has no body, so its
   key held no place, and where a `@sysl` trait's member is shared by the trait and the handles
@@ -21558,7 +21558,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   what has no such site and leaves the generated functions out; naming the shared sites by the trait
   and the offset in it, which would keep the members' texts too but changes the names and needs an
   owner chosen among the declarations sharing a member, whose set depends on the program.
-- Proposed (branch `discarded-function`; [errors](/spec/errors/#a-function-thrown-away-is-warned-of)):
+- Settled on the user's delegation 2026-12-24 (branch `discarded-function`; [errors](/spec/errors/#a-function-thrown-away-is-warned-of)):
   **a function value thrown away is warned of**, in each place a dropped `Result` is an error, and also
   in a deferred statement and a delayed argument yielding `unit`. The warning names the function, says
   to call it (written out only where it takes nothing, otherwise naming what it takes) and gives
