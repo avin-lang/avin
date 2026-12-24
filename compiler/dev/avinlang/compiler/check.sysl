@@ -2300,6 +2300,24 @@ private only_by_impl(c: *Checker, id: usize, t: usize) -> bool
             if !from_impl then return false
     true
 
+/** Whether an impl alone, on class `id` or on the superclass it has the trait from, brings it trait `t`,
+ * so that it shares no method with a trait apart from it. */
+private brought_by_impl(c: *Checker, id: usize, t: usize) -> bool
+    val f = conformances(c)
+    var at = id
+    loop
+        if only_by_impl(c, at, t) then return true
+        val sup = c.classes[at].superclass match
+            Some(s) -> s
+            None -> return false
+        if bound_ancestor(f, sup, t) is None then return false
+        for written in c.classes[at].traits
+            if *written is Class(x, _, _)
+                if x == t || requires_trait(c, t, x, 0) then return false
+        at = *sup match
+            Class(s, _, _) -> s
+            _ -> return false
+
 /** Whether method `m`, of class `id`, of a superclass or of a trait, may fill the position of its
  * method table that method `listed` names. */
 private fills_position(c: *Checker, id: usize, m: usize, listed: usize) -> bool
@@ -2308,7 +2326,8 @@ private fills_position(c: *Checker, id: usize, m: usize, listed: usize) -> bool
     val owner = c.symbols[m].owner_class.unwrap()
     if is_trait(c, place)
         if !is_trait(c, owner) then return implements_for_class(c, id, m, place)
-        return !only_by_impl(c, id, place) || !apart_by_trait(c, Some(owner), Some(place), c.symbols[m].decl.name)
+        if !apart_by_trait(c, Some(owner), Some(place), c.symbols[m].decl.name) then return true
+        return !brought_by_impl(c, id, place) && !brought_by_impl(c, id, owner)
     // A class's own position is overridden by a class's own method, and by an impl's only where the
     // two are one trait's.
     c.impl_trait.get(m) match
@@ -3486,7 +3505,8 @@ private declare_trait_method(c: *Checker, i: usize, f: &Function, public: bool, 
         for m in same_name
             named.push(m)
         for m in named
-            if c.symbols[m].static_member != static_member
+            // A trait's member of the name is the trait's own.
+            if trait_behind(c, m) is None && c.symbols[m].static_member != static_member
                 if static_member then c.note(unit, f.name_span, s"`${f.name}` is already a method of a value of `$trait_name`, so it cannot also be a static member of the type")
                 else c.note(unit, f.name_span, s"`${f.name}` is already a static member of `$trait_name`, so it cannot also be a method of its values")
                 return
@@ -8838,7 +8858,7 @@ private build_table(c: *Checker, id: usize, conformed: Buf[Buf[usize]])
             if contains_id(inherited_traits, t) then continue
             if by_impl && !brought_together(c, conformed[id], t, position_trait) then continue
             if own_matching(c, t, self_type, held) is Some(m)
-                if !contains_id(candidates, m) then candidates.push(m)
+                if !contains_id(candidates, m) && fills_position(c, id, m, listed) then candidates.push(m)
         var chosen: Option[usize] = own
         if own is None
             val kept = unreplaced(c, candidates)
@@ -31629,7 +31649,7 @@ private trait_call(c: *Checker, at: Span, name_span: Span, target: &Expr, k: usi
         for a in args
             check_ignored(c, a.value)
         return TExpr(at, ErrorType, UnitConst)
-    val receiver = check_expr(c, args[0].value, None)
+    val receiver = trait_operand(c, check_expr(c, args[0].value, None), k, name)
     var rest: Buf[Argument] = buf()
     for i in 1..<args.len()
         rest.push(args[i])
@@ -39346,6 +39366,22 @@ private member_operand(c: *Checker, given: &TExpr, name: string) -> &TExpr
             return TExpr(given.span, ErrorType, UnitConst)
     while narrow_base(c, t) is Some(base)
         if visible_methods(c, receiver_methods(c, t, name)).len() > 0 then return value
+        value = TExpr(given.span, base, Reveal(given))
+        t = zonk(c, base)
+    refined_operand(c, value)
+
+/** `given` as the value trait `k`'s method `name` is called on: a value of a ranged or predicate type
+ * is seen as the first type down its chain of bases that an impl of the trait gives the method, and as
+ * its root where none does. */
+private trait_operand(c: *Checker, given: &TExpr, k: usize, name: string) -> &TExpr
+    var value = given
+    var t = zonk(c, given.ty)
+    while narrow_base(c, t) is Some(base)
+        for m in receiver_methods(c, t, name)
+            val behind = trait_behind(c, m) match
+                Some(b) -> b
+                None -> continue
+            if behind == k || requires_trait(c, k, behind, 0) || requires_trait(c, behind, k, 0) then return value
         value = TExpr(given.span, base, Reveal(given))
         t = zonk(c, base)
     refined_operand(c, value)
