@@ -20862,9 +20862,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     unrelated trait's method is refused too, and none was found.
   - *Compile time*: nothing is keyed by a method's name for a type; lookup reads the type's methods, or
     those of all built-in types, comparing names. The new test runs only on the methods whose name
-    matched. The impl's trait is recorded for static members already and would be for every method, and
-    such a method's symbol gets the suffix static members have, `as a.Describe`, only where two share
-    a name.
+    matched. The impl's trait is recorded for every method, and such a method's symbol gets the suffix
+    static members have, `as a.Describe`, only where two share a name.
   - ALTERNATIVES: *only traits the file can name are seen* (simpler, without the tie rule, but
     `import avin.html.Html` would no longer bring `html"…"`, as `tests/run/html_page.avin` and every
     other user of it expects); *every method callable as today, an error only where two are found
