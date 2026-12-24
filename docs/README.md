@@ -46,4 +46,5 @@ The `juicerapi`, `juicerdocs` and `juicercommon` themes are copies of `themes/` 
 its ISC license in `themes/LICENSE`.
 They include prebuilt CSS and JavaScript, so the installed native Juicer command
 can build the site without an asset toolchain. Make site-specific overrides
-outside the vendored themes.
+outside the vendored themes. One line differs from juicer's: `import` is coloured in
+`juicerapi/layouts/_default/api-module.html`. Keep that until juicer's release notes say it colours the Import line.
