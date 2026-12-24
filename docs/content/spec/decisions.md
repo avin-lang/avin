@@ -20716,7 +20716,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   call's sole argument it then starts on a line of its own. A chain here has two calls or more with
   arguments; the first line holds what comes before the first call (`xs`, `router()`), or a call on a
   type whole (`cli.Parser("grep")`). Opening the arguments of the last call alone stays the layout
-  where everything before them fits and nothing of the chain follows, and a first call too wide for a
+  where everything before them fits, nothing of the chain follows and they are not one argument of at
+  most 32 columns (`.mapErr(failed("copy", subject))` gets its own line), and a first call too wide for a
   line of its own is opened with the chain going on after its `)`. WHY: each step of the chain
   reads alike. ALTERNATIVES: the first call beside the name (`xs.map(f)`, then `.filter(g)`: the
   steps stand at two depths); break only a chain of three calls (two long ones split one's arguments).
