@@ -2,7 +2,7 @@ module dev.avinlang.compiler
 
 import sysl.buf.{Buf, buf}
 import sysl.env.get
-import sysl.fs.{cache_dir, entries, link_metadata, make_dir_all, metadata, pending_name, remove_dir_all, remove_file, rename, set_modified, walk, write_text}
+import sysl.fs.{File, LockKind, NotFound, append, cache_dir, canonicalize, entries, is_dir, link_metadata, make_dir_all, metadata, open, pending_name, read_text, remove_dir_all, remove_file, rename, set_modified, space, walk, write_text}
 import sysl.path.parent
 import sysl.slices.sort_by
 import sysl.text.parse_ulong
@@ -30,15 +30,28 @@ import sysl.time.now
 //
 // 1. removes the debris an interrupted build leaves, a file or directory whose name has `.pending-`
 //    in it (`pending_name`) that no build has written to for `CacheFresh`;
-// 2. evicts entries, least recently used first, until the cache is within its limit (`AVIN_CACHE_LIMIT`,
-//    `DefaultCacheLimit` unless it is set), and never one used within `CacheFresh`, so nothing a build
-//    is reading or writing now goes: an entry is renamed out of its place, looked at again, and put
-//    back if a build touched it in between, and only then removed;
-// 3. removes the caches of other versions of the compiler, which no build of this one can read, once
+// 2. evicts the entries of programs that are no longer there, whatever the limit and however recent:
+//    no build can use them again;
+// 3. evicts entries until the cache is within its limit (`AVIN_CACHE_LIMIT`, `DefaultCacheLimit`
+//    unless it is set), in the order of `EntryTemporary`, `EntryStale` and `EntryRecent` and least
+//    recently used first within each. Those used within `CacheFresh` are spared up to
+//    `RecentFactor` times the limit, unless the disk is short of space (`disk_shortage`): then
+//    nothing is spared for being recent, and the sweep goes on below the limit, to half of it, for as
+//    long as the disk is short;
+// 4. removes the caches of other versions of the compiler, which no build of this one can read, once
 //    none has been used for `OtherVersionAge`;
-// 4. removes what interrupted fetches leave among the fetched packages, and the temporary directories
+// 5. removes what interrupted fetches leave among the fetched packages, and the temporary directories
 //    a build works in (`is_temp_debris_name`) that nothing has written to for `TempJunkAge`, which a
 //    killed build leaves behind.
+//
+// **What is in use is never evicted**, whatever the limit and the disk. A program's directory holds
+// `ProgramLock`, a file naming the program, which every build of it, and every run or test of what it
+// built, keeps a shared lock on for as long as it lasts (`hold_entry`); the names an executable is run
+// by and a session's files are held by locks beside it too (`slots.sysl`). A sweep evicts a directory
+// only with every lock in it to itself. The locks go with the process however it ends. An object or
+// archive is one file, which a build reads for as long as its link takes, so no lock is kept for it:
+// one used within `CacheBusy` is taken to be in use. Either is renamed out of its place, looked at
+// again, and put back if a build touched it in between, and only then removed.
 //
 // Fetched packages are not counted against the limit and never evicted: a package is source pinned
 // by `avin.sum`, small beside a build, and fetching it again needs the network and a tag its owner may
@@ -53,9 +66,27 @@ const DefaultCacheLimit: long = 5368709120
 /** How often the cache is swept, at most, in microseconds: ten minutes. */
 const SweepInterval: long = 600000000
 
-/** What a sweep never removes, however full the cache: anything used or written this recently, in
- * microseconds: an hour. */
+/** How recently, in microseconds, an entry was used that a sweep spares while the cache is within
+ * `RecentFactor` times its limit, and debris written that it leaves alone: an hour. */
 const CacheFresh: long = 3600000000
+
+/** How many times its limit the cache may be for the sake of what was used within `CacheFresh`. */
+const RecentFactor: long = 2
+
+/** How recently, in microseconds, an entry with no `ProgramLock` was used that is taken to be in use:
+ * ten minutes. */
+const CacheBusy: long = 600000000
+
+/** The space a sweep keeps free on the cache's disk where it can, at most: fifty gibibytes. On a disk
+ * a tenth of which is less, it is that tenth. */
+const DiskReserve: long = 53687091200
+
+/** The file in a program's directory that names the program by its path, and that every process using
+ * the directory holds a shared lock on. */
+const ProgramLock: string = "program.lock"
+
+/** How many of the largest entries `avin cache info` names. */
+const LargestShown: usize = 5
 
 /** How long the cache of another version is kept after its last use, in microseconds: three days. */
 const OtherVersionAge: long = 259200000000
@@ -169,13 +200,24 @@ struct CacheScan
     junk_bytes: long
 
 /** What a sweep or a clean removed: entries and their bytes, debris, other versions' caches and
- * temporary directories. */
+ * temporary directories; and `held`, the entries it would have removed but for a build or program
+ * using them. */
 struct CacheSweep
     evicted: usize
     freed: long
     junk: usize
     versions: usize
     temps: usize
+    held: usize
+
+    /** Evicts `it` (`evict_item`) and counts what came of it; answers whether it went. */
+    evict(*self, it: CacheItem, before: long) -> bool
+        if evict_item(it, before)
+            self.evicted += 1
+            self.freed += it.size
+            return true
+        if entry_in_use(it.path) then self.held += 1
+        false
 
 /** Whether `name` is debris of an interrupted write: a pending name (`pending_name`). */
 is_pending_name(name: string) -> bool = name.contains(".pending-")
@@ -261,10 +303,90 @@ private remove_entry(p: string) -> bool
         Err(_) -> return false
     if meta.is_dir() && !meta.is_link() then remove_dir_all(p).is_ok() else remove_file(p).is_ok()
 
-/** Evicts the entry at `p` unless a build has used it since `before`: it is renamed aside, looked at
- * again, since a build may have touched it between the look that chose it and the rename, and put
- * back if one did; only an entry no build has used since is removed. */
+/** Holds the program's directory `entry`, whose program is at `program`, against a sweep for as long as
+ * the file answered is open, and touches it. A directory that is not there is made with `make`, and
+ * otherwise not held. `None` too where it cannot be written or its filesystem has no locks. */
+hold_entry(entry: string, program: string, make: bool) -> Option[File]
+    val file = entry + "/" + ProgramLock
+    // Each turn is lost only to a sweep that took the directory in the middle of it.
+    for _ in 0..<100
+        if make
+            if make_dir_all(entry).is_err() then return None
+        elif !is_dir(entry) then return None
+        val opened = append(file)
+        val first = link_metadata(file)
+        if first is Err(_) then continue
+        var held = opened match
+            Ok(f) -> f
+            Err(_) -> return None
+        // A sweep looking at the directory now has the lock until it has renamed it or let it be.
+        if held.lock(LockKind.Shared).is_err()
+            _ = held.close()
+            return None
+        // The lock is on the directory's own file only if the file is still there.
+        if link_metadata(file) is Ok(m)
+            if first is Ok(f) && m.same_file(f)
+                if m.size == 0
+                    held.write((canonicalize(program).unwrap_or(program) + "\n").bytes)
+                    _ = held.flush()
+                _ = touch_entry(entry)
+                return Some(held)
+        _ = held.close()
+    None
+
+/** The path of the program the directory `entry` was built for, as `hold_entry` recorded it. */
+entry_program(entry: string) -> Option[string]
+    val text = read_text(entry + "/" + ProgramLock).unwrap_or("")
+    val first = if text.contains("\n") then text.split("\n")[0] else ""
+    if first == "" then None else Some(first)
+
+// Every lock in the directory `p`, taken for this process alone, or `None` where another process has
+// one. `ProgramLock` is the first, so a build that is starting waits there before it takes another.
+private claim_entry(p: string) -> Option[Buf[File]]
+    var claimed: Buf[File] = buf()
+    var names: Buf[string] = buf()
+    names.push(ProgramLock)
+    for name in entries(p).unwrap_or(buf())
+        if name.ends_with(".lock") && name != ProgramLock then names.push(name)
+    for name in names
+        var lock = open(p + "/" + name) match
+            Ok(f) -> f
+            Err(_) -> continue
+        val busy = lock.try_lock(LockKind.Exclusive) match
+            Ok(_) -> false
+            Err(e) -> e.would_block()
+        if busy
+            _ = lock.close()
+            let_go(claimed)
+            return None
+        claimed.push(lock)
+    Some(claimed)
+
+private let_go(claimed: Buf[File])
+    for f in claimed
+        var lock = f
+        _ = lock.close()
+
+/** Whether a process is building in the entry at `p` or running what it holds. */
+entry_in_use(p: string) -> bool
+    if !is_dir(p) then return false
+    claim_entry(p) match
+        Some(claimed) ->
+            let_go(claimed)
+            false
+        None -> true
+
+/** Evicts the entry at `p` unless a process holds it (`hold_entry`) or a build has used it since
+ * `before`: it is renamed aside, looked at again, since a build may have touched it between the look
+ * that chose it and the rename, and put back if one did; only an entry no build has used since is
+ * removed. */
 evict_entry(p: string, before: long) -> bool
+    var claimed: Buf[File] = buf()
+    if is_dir(p)
+        claimed = claim_entry(p) match
+            Some(c) -> c
+            None -> return false
+    defer let_go(claimed)
     val aside = pending_name(p)
     if rename(p, aside).is_err() then return false
     val used = link_metadata(aside) match
@@ -291,35 +413,98 @@ sweep_due(layout: CacheLayout, at: long) -> bool
  * swept costs is disk. */
 sweep_if_due(layout: CacheLayout, limit: Option[long], at: long) -> Option[CacheSweep]
     if !sweep_due(layout, at) then return None
-    Some(sweep_cache(layout, limit, at))
+    Some(sweep_cache(layout, limit, at, disk_shortage(layout.dir)))
 
-/** Sweeps the cache now, as the comment at the top of this file says: debris, then the entries past
- * `limit` least recently used first, then other versions' caches, the debris of fetches and stale
- * temporary directories. */
-sweep_cache(layout: CacheLayout, limit: Option[long], at: long) -> CacheSweep
+/** How many bytes the disk holding `dir` is short of what a sweep keeps free (`shortage_of`); 0 where
+ * the disk cannot be asked. */
+disk_shortage(dir: string) -> long = space(dir) match
+    Ok(s) -> shortage_of(clamped(s.total), clamped(s.available))
+    Err(_) -> 0
+
+private clamped(n: u64) -> long = if n > 9000000000000000000 then 9000000000000000000 else long(n)
+
+/** How many bytes a disk of `total` bytes with `available` of them free is short of a tenth of it, or
+ * of `DiskReserve` where that is less; 0 for none. */
+shortage_of(total: long, available: long) -> long
+    val reserve = if total / 10 < DiskReserve then total / 10 else DiskReserve
+    if available >= reserve then 0 else reserve - available
+
+/** The size a sweep brings a cache of `total` bytes down to on a disk short of `shortage` bytes: its
+ * limit `cap`, or where the disk is short, as far below it as makes that up, and no lower than half. */
+sweep_target(cap: long, total: long, shortage: long) -> long
+    if shortage <= 0 then return cap
+    val wanted = if total - shortage < cap then total - shortage else cap
+    if wanted > cap / 2 then wanted else cap / 2
+
+/** An entry whose program is no longer there. */
+const EntryGone: int = 0
+/** An entry of a program of one file in a temporary directory (`is_temporary`): a probe, seldom built
+ * twice. */
+const EntryTemporary: int = 1
+/** An entry not used within `CacheFresh`. */
+const EntryStale: int = 2
+/** Any other entry. */
+const EntryRecent: int = 3
+
+/** An entry as a sweep considers it: the order it goes in, and the time it must not have been used
+ * since for it to go. */
+struct SweepChoice
+    item: CacheItem
+    order: int
+    before: long
+
+/** What a sweep at the time `at` makes of `it`, with the machine's temporary directory at `temp`. */
+sweep_choice(it: CacheItem, temp: string, at: long) -> SweepChoice
+    val age = if it.used < at - CacheFresh then EntryStale else EntryRecent
+    if it.kind != "build" && it.kind != "test-builds" then return SweepChoice(it, age, at - CacheBusy)
+    // The directory's locks tell whether it is in use, so all that is asked of its time is that no
+    // build has touched it since it was looked at.
+    entry_program(it.path) match
+        Some(program) ->
+            val order = link_metadata(program) match
+                Ok(m) -> if !m.is_dir() && is_temporary(program, temp) then EntryTemporary else age
+                Err(e) -> if e == NotFound then EntryGone else age
+            SweepChoice(it, order, it.used + 1)
+        None -> SweepChoice(it, age, at - CacheBusy)
+
+/** Whether `file` is in a temporary directory: under `temp`, the machine's, or under any directory
+ * named `tmp`. */
+is_temporary(file: string, temp: string) -> bool
+    if file.contains("/tmp/") then return true
+    if temp == "" then return false
+    val root = canonicalize(temp).unwrap_or(temp).trim_end_matches("/")
+    file.starts_with(root + "/")
+
+private goes_earlier(a: SweepChoice, b: SweepChoice) -> bool = if a.order != b.order then a.order < b.order else a.item.used < b.item.used
+
+/** Sweeps the cache now, as the comment at the top of this file says: debris, the entries of programs
+ * that are gone, then the entries past `limit` on a disk short of `shortage` bytes, then other
+ * versions' caches, the debris of fetches and stale temporary directories. */
+sweep_cache(layout: CacheLayout, limit: Option[long], at: long, shortage: long = 0) -> CacheSweep
     val before = at - CacheFresh
-    var result = CacheSweep(0, 0, 0, 0, 0)
-    var scan = scan_cache(layout.dir, before, true)
+    var result = CacheSweep(0, 0, 0, 0, 0, 0)
+    val scan = scan_cache(layout.dir, before, true)
     result.junk += scan.junk
+    var choices: Buf[SweepChoice] = buf()
+    var total: long = 0
+    for it in scan.items
+        total += it.size
+        choices.push(sweep_choice(it, layout.temp, at))
+    sort_by(choices.view_mut(), goes_earlier)
+    for c in choices
+        if c.order != EntryGone then break
+        if result.evict(c.item, c.before) then total -= c.item.size
     if limit is Some(cap)
-        var total: long = 0
-        for it in scan.items
-            total += it.size
-        if total > cap
-            val ordered = scan.items.view_mut()
-            sort_by(ordered, used_earlier)
-            for it in ordered
-                if total <= cap || it.used >= before then break
-                if evict_item(it, before)
-                    total -= it.size
-                    result.evicted += 1
-                    result.freed += it.size
+        val target = sweep_target(cap, total, shortage - result.freed)
+        val spared = if shortage - result.freed > 0 then target else cap * RecentFactor
+        for c in choices
+            if c.order == EntryGone then continue
+            if total <= (if c.order == EntryRecent then spared else target) then break
+            if c.item.used < c.before && result.evict(c.item, c.before) then total -= c.item.size
     result.versions += retire_versions(layout, at - OtherVersionAge, false)
     result.junk += package_debris(layout.packages, before)
     result.temps += temp_debris(layout.temp, at - TempJunkAge)
     result
-
-private used_earlier(a: CacheItem, b: CacheItem) -> bool = a.used < b.used
 
 /** The caches of versions other than `layout.version` beside it, each with when a build last used
  * it; none where the cache is not the default one. */
@@ -396,11 +581,11 @@ private package_debris(dir: string, before: long) -> usize
     removed
 
 /** Whether `name` is one the compiler gives a temporary directory a build works in, `avin-link`,
- * `avin-shims` or `avin-c-unit`, or that its tests once gave the programs' builds, `avin-test-builds`,
+ * `avin-shims`, `avin-c-unit` or `avin-handoff`, or that its tests once gave the programs' builds, `avin-test-builds`,
  * followed by the six letters and digits that make it unique. A program's own temporary directories
  * are never taken, whatever they are called. */
 is_temp_debris_name(name: string) -> bool
-    for prefix in ["avin-link", "avin-shims", "avin-c-unit", "avin-test-builds"]
+    for prefix in ["avin-link", "avin-shims", "avin-c-unit", "avin-handoff", "avin-test-builds"]
         if name.starts_with(prefix) && name.bytes.len == prefix.bytes.len + 6
             for i in prefix.bytes.len..<name.bytes.len
                 val b = name.bytes[i]
@@ -476,18 +661,18 @@ age_text(us: long) -> string
 const CacheUsage: string = "usage: avin cache info\n       avin cache trim\n       avin cache clean [--older-than <age>] [--packages] [--target <target>]\n<age> is minutes, hours or days: `30m`, `12h`, `7d`"
 
 /** `avin cache info`, `avin cache trim` and `avin cache clean`, over the caches `layout` places,
- * within `limit`, at the time `at`. */
-cache_command(args: []const string, layout: CacheLayout, limit: Option[long], at: long, say: string -> unit, note: string -> unit) -> int
+ * within `limit`, at the time `at`, on a disk short of `shortage` bytes. */
+cache_command(args: []const string, layout: CacheLayout, limit: Option[long], at: long, say: string -> unit, note: string -> unit, shortage: long = 0) -> int
     if args.len < 3
         note(CacheUsage)
         return 2
     val sub = args[2]
     if sub == "info" && args.len == 3
-        cache_info(layout, limit, at, say)
+        cache_info(layout, limit, at, say, shortage)
         return 0
     if sub == "trim" && args.len == 3
         if make_dir_all(layout.dir).is_ok() then _ = write_text(layout.dir + "/" + SweepStamp, "")
-        val swept = sweep_cache(layout, limit, at)
+        val swept = sweep_cache(layout, limit, at, shortage)
         say(sweep_text(swept))
         return 0
     if sub != "clean"
@@ -520,7 +705,7 @@ cache_command(args: []const string, layout: CacheLayout, limit: Option[long], at
         note("avin: `--packages` and `--target` do not go together: fetched packages are no target's")
         return 2
     val swept = clean_cache_for(layout, older, packages, at, target)
-    say(if swept.evicted + swept.junk + swept.versions == 0 then "nothing to clean" else sweep_text(swept))
+    say(if swept.evicted + swept.junk + swept.versions + swept.held == 0 then "nothing to clean" else sweep_text(swept))
     0
 
 /** What a sweep or clean removed, in a line. */
@@ -530,10 +715,12 @@ sweep_text(s: CacheSweep) -> string
     if s.junk > 0 then text = text + s", ${s.junk} left by interrupted builds"
     if s.versions > 0 then text = text + s", ${s.versions} " + (if s.versions == 1 then "other version's cache" else "other versions' caches")
     if s.temps > 0 then text = text + s", ${s.temps} temporary director${if s.temps == 1 then "y" else "ies"}"
+    if s.held > 0 then text = text + s"; kept ${s.held} in use by running builds and programs"
     text
 
-/** Removes every entry of the cache, its debris and other versions' caches, or with `older` only what
- * no build has used for that long; with `packages`, the fetched packages too, on the same terms. */
+/** Removes every entry of the cache that no process is using, its debris and other versions' caches, or
+ * with `older` only what no build has used for that long; with `packages`, the fetched packages too,
+ * on the same terms. */
 clean_cache(layout: CacheLayout, older: Option[long], packages: bool, at: long) -> CacheSweep = clean_cache_for(layout, older, packages, at, "")
 
 /** `clean_cache` over the entries built for the machine `target` only, or over all where it is "":
@@ -542,14 +729,12 @@ clean_cache_for(layout: CacheLayout, older: Option[long], packages: bool, at: lo
     val before = older match
         Some(age) -> at - age
         None -> at + 1
-    var result = CacheSweep(0, 0, 0, 0, 0)
+    var result = CacheSweep(0, 0, 0, 0, 0, 0)
     val scan = scan_cache(layout.dir, before, target == "")
     if target == "" then result.junk += scan.junk
     for it in scan.items
         if target != "" && item_target(it) != target then continue
-        if it.used < before && evict_item(it, before)
-            result.evicted += 1
-            result.freed += it.size
+        if it.used < before then _ = result.evict(it, before)
     if target != "" then return result
     result.versions += retire_versions(layout, before, older is None)
     if packages
@@ -563,15 +748,40 @@ clean_cache_for(layout: CacheLayout, older: Option[long], packages: bool, at: lo
                 result.freed += p.size
     result
 
-/** `avin cache info`: where the cache is, its limit, each kind's entries and size, the oldest and
- * newest use, the debris, the fetched packages and other versions' caches. */
-cache_info(layout: CacheLayout, limit: Option[long], at: long, say: string -> unit)
-    val scan = scan_cache(layout.dir, at - CacheFresh, false)
+/** Why a cache of `total` bytes holding `scan` is over its limit `cap`: how much of it is in use now,
+ * how much was used within `CacheFresh` and is kept for that, and how much the next sweep may take. */
+private over_text(scan: *CacheScan, cap: long, total: long, at: long, shortage: long) -> string
+    var held: long = 0
+    var recent: long = 0
+    for it in scan.items
+        if entry_in_use(it.path) then held += it.size
+        elif it.used >= at - CacheFresh then recent += it.size
+    var parts: Buf[string] = buf()
+    if held > 0 then parts.push(s"${size_text(held)} is in use by running builds and programs")
+    if recent > 0
+        val terms = if shortage > 0 then ", which is not spared while the disk is short of space" else s", which is kept up to $RecentFactor times the limit"
+        parts.push(s"${size_text(recent)} was used within the hour$terms")
+    val rest = total - held - recent
+    if rest > 0 then parts.push(s"${size_text(rest)} is older and goes first")
+    parts.push(s"builds sweep the cache every ${SweepInterval / 60000000} min, `avin cache trim` now")
+    var text = s"by ${size_text(total - cap)}: "
+    for i in 0..<parts.len()
+        text = text + (if i > 0 then "; " else "") + parts[i]
+    text
+
+private larger(a: CacheItem, b: CacheItem) -> bool = a.size > b.size
+
+/** `avin cache info`: where the cache is, its limit, what its disk is short of, each kind's entries
+ * and size, the oldest and newest use, why it is over its limit if it is, the debris, the fetched
+ * packages, other versions' caches, and the largest programs' directories. */
+cache_info(layout: CacheLayout, limit: Option[long], at: long, say: string -> unit, shortage: long = 0)
+    var scan = scan_cache(layout.dir, at - CacheFresh, false)
     say(s"cache        ${layout.dir}")
     val cap = limit match
         Some(c) -> size_text(c)
         None -> "none"
     say(s"limit        $cap ($CacheLimitVariable)")
+    if shortage > 0 then say(s"disk         ${size_text(shortage)} short of the space a sweep keeps free, so a sweep goes below the limit, to half of it at most")
     var total: long = 0
     var oldest: long = at
     var newest: long = 0
@@ -589,6 +799,8 @@ cache_info(layout: CacheLayout, limit: Option[long], at: long, say: string -> un
     var line = padded("total", 13) + padded(s"${scan.items.len()} ${if scan.items.len() == 1 then "entry" else "entries"}", 14) + size_text(total)
     if scan.items.len() > 0 then line = line + s", oldest used ${age_text(at - oldest)}, newest ${age_text(at - newest)}"
     say(line)
+    if limit is Some(c)
+        if total > c then say(padded("over limit", 13) + over_text(&scan, c, total, at, shortage))
     if scan.junk > 0 then say(padded("debris", 13) + padded(s"${scan.junk} left", 14) + size_text(scan.junk_bytes) + " by interrupted builds; the next sweep removes it")
     val fetched = fetched_packages(layout.packages)
     var package_bytes: long = 0
@@ -610,6 +822,16 @@ cache_info(layout: CacheLayout, limit: Option[long], at: long, say: string -> un
             count += 1
             bytes += it.size
         if count > 0 then say(s"target       $t: $count ${if count == 1 then "entry" else "entries"}, ${size_text(bytes)}")
+    // The largest programs' directories, each by its program where the directory names it.
+    sort_by(scan.items.view_mut(), larger)
+    var shown = 0usize
+    for it in scan.items
+        if shown == LargestShown then break
+        if it.kind != "build" && it.kind != "test-builds" then continue
+        shown += 1
+        val program = entry_program(it.path).unwrap_or(it.kind + "/" + last_segment(it.path))
+        val state = if link_metadata(program) is Err(e) && e == NotFound && program.starts_with("/") then "no longer there" else "used " + age_text(at - it.used)
+        say(padded("largest", 13) + padded(size_text(it.size), 7) + s"$program, $state")
 
 /** What `avin cache info` calls the entries whose names carry no target: those an older compiler
  * wrote, which no build of this one reads. */
