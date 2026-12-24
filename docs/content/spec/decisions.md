@@ -16736,6 +16736,32 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     another order would exchange the parts unseen; a result with names added is a subtype.
     ALTERNATIVE: parameters without names in the override, which would be sound (every override's
     parameter types are the overridden method's own, so this follows the rule there is).
+- Proposed (branch `named-tuples`; [shapes](/spec/derivation/#shapes)): **a `FieldType` has
+  `partNames: Vector[string] = []`, the names of a tuple's parts, which `text()` writes and `==`
+  compares.** WHY: a codec writing a field's row as an object needs the names, and the default leaves
+  every `FieldType(…)` written before compiling. COST: each description is one reference longer, and a
+  field's `(name: string, age: int)` is not `==` to what `typeOf` answers for the tuple, which has no
+  names. ALTERNATIVES: the name kept in each argument (every type would have an empty one); names left
+  out of `==` (two descriptions that write differently would be equal).
+- Proposed (branch `named-tuples`; [the editor service](/getting-started/editors/)): **for an editor,
+  a tuple's part is the same part in every tuple of the same names in the same order.**
+  - Its definition is each type written with those names, or each value where no type is; its
+    references are every place naming it; and a rename changes them all. WHY: the names are the type,
+    declared nowhere, and a value goes from any such tuple to any other, so a rename of some would
+    break the program. COST: `x` of two unrelated `(x: int, y: int)`s is renamed in both; a type alias
+    or a `data` type keeps them apart no better, since an alias is seen through, but the latter does.
+    ALTERNATIVE: following each value to the type it came from, which finds one type to go to, and
+    leaves a rename to guess which tuples meet.
+  - Hover shows `age: int  // a part of (name: string, age: int)`, and a comment above a part on a
+    line of its own in the type is its documentation. A part is coloured as a field is.
+  - A rename that would give a tuple the names another of the program has is refused, since the two
+    would become one kind of record.
+  - A field or part changed by `with { x = 1 }` is a use of it, as hover, references and rename see it.
+- Proposed (branch `named-tuples`; [formatting](/getting-started/)): **a named tuple's type is broken as
+  its values are, one part a line and two columns in**, where a parameter list has four; and comments
+  between its parts keep their places in both. WHY: it is written where values are, inside other types
+  and lists, with no body under it that the extra columns would tell it from. ALTERNATIVE: four columns,
+  as any list of `name: T`.
 - Settled on the user's delegation 2026-12-24 (branch `format-limits`; [`avin.net.redis`](/spec/system-library/#redis)): **RESP
   attributes that directly follow attributes are one level deeper than those, against `maxDepth`.**
   A value keeps its depth after its attributes, as before. WHY: a run of empty attributes

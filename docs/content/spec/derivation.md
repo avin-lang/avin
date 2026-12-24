@@ -63,7 +63,13 @@ data FieldShape(
     fieldType: FieldType
 )
 
-data FieldType(name: string, moduleName: string, arguments: Vector[FieldType], parameter: bool)
+data FieldType(
+    name: string,
+    moduleName: string,
+    arguments: Vector[FieldType],
+    parameter: bool,
+    partNames: Vector[string] = []
+)
 
 impl FieldType
   isOption() -> bool // whether it is the core library's Option
@@ -90,6 +96,9 @@ impl FieldShape // and the same on TypeShape and VariantShape
     `avin`.
   - A type with no name is named for its form, in lower case, with the empty module: `tuple` with
     its items, `function` with its parameters and then its result, `union` with its members.
+  - `partNames` has the names of the parts of a [named tuple](/spec/types/#named-tuples), one for each
+    item, and is empty for every other type. `text()` writes them, `(name: string, age: int)`. They
+    are part of the description, so by `==` it is not that of the tuple without them.
   - A type alias is seen through; an opaque type is itself.
   - `parameter` is set where the type is one of its own type's parameters, `A` in `data Box[A](value:
     A)`: a shape is one for every instance of the type, so it names the parameter, not what an
@@ -265,7 +274,8 @@ Box[string].id().text()            // Box[string]
 Box[int].id() == Box[string].id()  // false
 ```
 
-- **Every argument is resolved**: `parameter` is set nowhere in it. A type argument of any form is
+- **Every argument is resolved**: `parameter` is set nowhere in it, and `partNames` is empty, since an
+  instance is compiled without the names of tuples' parts. A type argument of any form is
   described as a field's declared type is, a tuple, a function type and a union by their forms, an
   alias seen through; a union is the same whatever order its members are written in.
 - **It is the instance's identity.** Two descriptions are `==` exactly where they describe one

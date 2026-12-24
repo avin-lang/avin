@@ -1,0 +1,77 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// The formatter's layout of tuples whose parts have names: types, values, patterns and `with`, on one
+// line, broken over several, nested, and with comments between their parts.
+
+// The text laid out with lines up to `width` characters wide, and the same when laid out again.
+private laid_named(width: usize, text: string) -> string
+    val once = format_reflowed_at(source_of("probe.avin", text), width) match
+        Ok(t) -> t
+        Err(why) -> panic(s"not formatted: $why")
+    assert_eq(format_text_at("probe.avin", once, width).unwrap(), once)
+    once
+
+@test("fmt: a named tuple on one line has a space after each `:` and around each `=`, in a type, a value, a pattern and `with`")
+fmt_named_tuple_line()
+    for (given, wanted) in [
+        ("type Row=(name:string,age:int,)\n", "type Row = (name: string, age: int)\n"),
+        ("val p=(name=\"Ada\",age=36,)\n", "val p = (name = \"Ada\", age = 36)\n"),
+        ("f(xs:Vector[( low:int,high:int )])->(a:int,b:int)=xs(0)\n", "f(xs: Vector[(low: int, high: int)]) -> (a: int, b: int) = xs(0)\n"),
+        ("val q=p with{age=p.age+1}\n", "val q = p with { age = p.age + 1 }\n"),
+        ("val n=(at=(x=1,y=-2),f=(x:int)->x)\n", "val n = (at = (x = 1, y = -2), f = (x: int) -> x)\n"),
+        ("f(p: Row) -> int = p match\n  (age=a) if a>17->a\n  (name=\"Ada\",age=_)->0\n  (name=n,age=(a))->a\n", "f(p: Row) -> int = p match\n  (age = a) if a > 17 -> a\n  (name = \"Ada\", age = _) -> 0\n  (name = n, age = (a)) -> a\n"),
+        ("val f = ((name=n,age=a))->a\n", "val f = ((name = n, age = a)) -> a\n")]
+        assert_eq(laid_named(100, given), wanted)
+        assert_eq(laid_named(100, wanted), wanted)
+
+@test("fmt: a named tuple too wide for its line has one part a line, two columns in, in a type as in a value")
+fmt_named_tuple_broken()
+    assert_eq(laid_named(40, "type Person = (name: string, age: int, town: string)\n"),
+        "type Person = (\n  name: string,\n  age: int,\n  town: string,\n)\n")
+    assert_eq(laid_named(40, "val p = (name = \"Ada\", age = 36, town = \"London\")\n"),
+        "val p = (\n  name = \"Ada\",\n  age = 36,\n  town = \"London\",\n)\n")
+    // Values that are all numbers keep a line each, since each has a name.
+    assert_eq(laid_named(30, "val p = (width = 1000, height = 2000)\n"), "val p = (\n  width = 1000,\n  height = 2000,\n)\n")
+    // One the source broke stays broken, and one it did not is joined.
+    val broken = "val p = (\n  name = \"Ada\",\n  age = 36,\n)\n"
+    assert_eq(laid_named(100, broken), broken)
+    assert_eq(laid_named(100, "val p = (name = \"Ada\",\n    age = 36)\n"), "val p = (name = \"Ada\", age = 36)\n")
+    // A parameter list keeps its four columns, and a type inside it stands two in from its parameter.
+    assert_eq(laid_named(44, "class Seat(\n    at: (row: int, letter: string, aisle: bool),\n    free: bool,\n)\n"),
+        "class Seat(\n    at: (\n      row: int,\n      letter: string,\n      aisle: bool,\n    ),\n    free: bool,\n)\n")
+
+@test("fmt: a named tuple nested in another, in a collection and in a call breaks from the outside in, and is the same formatted again at every width")
+fmt_named_tuple_nested()
+    val text = "type Trip = (from: (city: string, code: string), to: (city: string, code: string), stops: Vector[(city: string, minutes: int)])\n\n" +
+        "extent(xs: Vector[int]) -> (low: int, high: int, count: int) = (low = xs.min, high = xs.max, count = xs.length)\n\n" +
+        "main()\n  val t = (from = (city = \"Oslo\", code = \"OSL\"), to = (city = \"Rome\", code = \"FCO\"), stops = [(city = \"Bonn\", minutes = 40)])\n" +
+        "  send(t with { from = (city = \"Bergen\", code = \"BGO\"), stops = [] }, (retries = 3, quiet = true))\n" +
+        "  t match\n    (from = (code = c), to = (city = \"Rome\", code = _)) if c != \"\" -> println(c)\n    _ -> ()\n"
+    for width in [30usize, 40usize, 52usize, 64usize, 80usize, 100usize, 120usize, 160usize]
+        _ = laid_named(width, text)
+    assert_eq(laid_named(60, "type Trip = (from: (city: string, code: string), to: (city: string, code: string))\n"),
+        "type Trip = (\n  from: (city: string, code: string),\n  to: (city: string, code: string),\n)\n")
+
+@test("fmt: comments between a named tuple's parts keep their places, one part a line, in a type and in a value")
+fmt_named_tuple_comments()
+    for (open, name, age, close) in [
+        ("type Row = (", "name: string", "age: int", ")"),
+        ("val p = (", "name = \"Ada\"", "age = 36", ")"),
+        ("f() -> (", "name: string", "age: int", ") = g()"),
+        ("val xs = [(", "name = \"Ada\"", "age = 36", ")]")]
+        val wanted = s"$open\n  // Who.\n  $name,\n  // In years,\n  // rounded down.\n  $age, // so far\n$close\n"
+        for width in [40usize, 80usize, 120usize]
+            assert_eq(laid_named(width, wanted), wanted)
+            assert_eq(laid_named(width, s"$open\n      // Who.\n      $name,\n    // In years,\n    // rounded down.\n   $age // so far\n $close\n"), wanted)
+        val last = s"$open\n  $name,\n  $age,\n  // No more.\n$close\n"
+        assert_eq(laid_named(80, last), last)
+
+@test("fmt: a lambda's parameters, a call's named arguments and a constructor's parameters are laid out as before")
+fmt_named_tuple_neighbours()
+    assert_eq(laid_named(44, "class Seat private (row: int, letter: string, aisle: bool)\n"),
+        "class Seat private (\n    row: int,\n    letter: string,\n    aisle: bool,\n)\n")
+    assert_eq(laid_named(30, "val s = seat(row = 1, letter = \"a\")\n"), "val s = seat(\n  row = 1,\n  letter = \"a\",\n)\n")
+    assert_eq(laid_named(100, "val f = (row: int, letter: string) -> row\n"), "val f = (row: int, letter: string) -> row\n")

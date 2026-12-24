@@ -38,8 +38,9 @@ import sysl.text.{StrBuilder, chars_of, from_utf8_unchecked, str_builder}
 // of calls too wide for its line breaks at its dots, one call per line, before any call's arguments
 // are opened, unless opening its last call's is enough (see `fmt_chain`). A
 // line holding a comment inside its brackets, or a block opened inside them, keeps its line breaks
-// and is only re-indented; but a parameter list whose comments stand above its parameters or after them
-// is laid out as one the source wrote one item per line, with each comment where it stood. Brackets
+// and is only re-indented; but a parameter list, or a tuple whose parts have names, whose comments stand
+// above its items or after them is laid out as one the source wrote one item per line, with each comment
+// where it stood. Brackets
 // holding one short item are never broken: the item would sit alone on its line. The break in a
 // call's only argument is inside it (see `fmt_render_argument`); it stands between its brackets on a
 // line of its own only where no such break makes the lines fit, or where a chain after a lambda's call
@@ -568,7 +569,7 @@ private fmt_find_remarks(f: *Fmt)
         if open.len() > 0 && fmt_comment_before(*f, k)
             val o = open[open.len() - 1]
             val placed = k == o + 1 || k == f.partner[o] || f.toks[k - 1].text == ","
-            if placed && fmt_parameter_list(f.toks, f.partner, o)
+            if placed && (fmt_parameter_list(f.toks, f.partner, o) || fmt_named_tuple(*f, o))
                 f.remarks[k] = true
                 f.commented[o] = true
         if is_opener(f.toks[k].text) then open.push(k)
@@ -596,6 +597,23 @@ private fmt_parameter_list(toks: Buf[FmtToken], partner: Buf[usize], o: usize) -
         if is_opener(t) then k = partner[k]
         k += 1
     false
+
+// Whether the brackets opened at `o` hold a tuple whose parts have names, `(name: string, age: int)` or
+// `(name = "Ada", age = 36)`: parentheses of two items or more, the first named, that call and declare
+// nothing. Those a `->` follows hold a lambda's parameters where they have types, and a pattern where
+// they have values.
+private fmt_named_tuple(f: Fmt, o: usize) -> bool
+    val c = f.partner[o]
+    if f.toks[o].text != "(" || c < o + 4 || f.toks[o + 1].kind != Word then return false
+    val mark = f.toks[o + 2].text
+    if mark != ":" && mark != "=" then return false
+    if o > 0
+        val before = f.toks[o - 1]
+        if !f.space[o] && fmt_operand_end(before) || before.text == "private" then return false
+        // A method named by a symbol, `+(a: int, b: int)`.
+        if mark == ":" && fmt_operator_kind(before) && before.text != "|" then return false
+    if mark == ":" && c + 1 < f.toks.len() && f.toks[c + 1].text == "->" then return false
+    fmt_has_comma(f, o + 1, c)
 
 // Runs the lexer's layout over the lines, as the lexer does, and gives each line its new
 // indentation: a head line its block's, a line inside brackets its head line's and a step for each
@@ -1011,9 +1029,9 @@ private fmt_followed(f: Fmt, stop: usize, after: usize) -> Fmt
     g
 
 // A parameter list: brackets whose items are typed, `name: T`. Braces hold a map literal's
-// `key: value` entries, never parameters.
+// `key: value` entries, never parameters, and a named tuple's type is broken as its values are.
 private fmt_definition_list(f: Fmt, o: usize, c: usize) -> bool
-    if f.toks[o].text == "{" then return false
+    if f.toks[o].text == "{" || fmt_named_tuple(f, o) then return false
     var k = o + 1
     while k < c
         if f.toks[k].text == ":" then return true
@@ -1391,9 +1409,10 @@ private fmt_indent_kept(f: *Fmt, l: usize, last: usize)
         waiting.clear()
         for k in ln.first..<ln.first + ln.count
             if is_opener(f.toks[k].text)
-                val listed = fmt_parameter_list(f.toks, f.partner, k)
+                val named = fmt_named_tuple(*f, k)
+                val listed = !named && fmt_parameter_list(f.toks, f.partner, k)
                 insets.push(insets[insets.len() - 1] + (if listed then FormatDefinitionIndent else FormatCallIndent))
-                parameters.push(listed)
+                parameters.push(listed || named)
             elif is_closer(f.toks[k].text)
                 insets.pop()
                 parameters.pop()

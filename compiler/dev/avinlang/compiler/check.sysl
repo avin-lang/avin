@@ -18256,7 +18256,11 @@ resolve_type(c: *Checker, unit: usize, t: &TypeExpr) -> &Type = t.kind match
         Tuple(types)
     Labeled(names, tuple) ->
         val parts = resolve_type(c, unit, tuple)
-        if *parts is Tuple(_) then Labeled(names, parts) else parts
+        if *parts is Tuple(_)
+            val named: &Type = Labeled(label_names(names), parts)
+            index_labels(c, unit, names, named, PartOfType)
+            named
+        else parts
     Function(params, result, sendable) ->
         var types: Buf[&Type] = buf()
         for p in params
@@ -23760,6 +23764,10 @@ private with_path(c: *Checker, ty: &Type, change: FieldChange) -> Option[(Buf[us
                     c.note_with(unit, at, s"`${type_name(current)}` has no field `$name`", field_among_note(c, names, name))
                 return None
         indices.push(index)
+        *current match
+            Data(id, _, _) -> index_data_field(c, unit, at, id, index, fields[index])
+            Labeled(_, _) -> index_part(c, unit, at, current, index, PartRead)
+            _ -> ()
         current = fields[index]
     Some((indices, current))
 
@@ -26336,9 +26344,9 @@ private collection_literal(c: *Checker, e: &Expr, shape: string, items: Buf[&Exp
 // A tuple's parts take their expected types from an expected tuple of the same size. A part that
 // never finishes means the tuple is never made. The parts are named `labels` where the program writes
 // names, and otherwise as an expected tuple of the same size names them.
-private tuple_expr(c: *Checker, e: &Expr, labels: Option[Buf[string]], items: Buf[&Expr], expected: Option[&Type]) -> &TExpr
+private tuple_expr(c: *Checker, e: &Expr, labels: Option[Buf[PartLabel]], items: Buf[&Expr], expected: Option[&Type]) -> &TExpr
     var wants: Buf[&Type] = buf()
-    var named = labels
+    var named = labels.map(label_names)
     if expected is Some(t)
         val known = zonk(c, t)
         if *plain(known) is Tuple(types)
@@ -26355,11 +26363,12 @@ private tuple_expr(c: *Checker, e: &Expr, labels: Option[Buf[string]], items: Bu
         if *t.ty is ErrorType then failed = true
         typed.push(t)
         types.push(t.ty)
-    if never && !failed then return never_made(e.span, typed)
     val tuple: &Type = Tuple(types)
     val made: &Type = named match
         Some(names) -> Labeled(names, tuple)
         None -> tuple
+    if labels is Some(written) then index_labels(c, unit_of(c), written, made, PartOfValue)
+    if never && !failed then return never_made(e.span, typed)
     TExpr(e.span, if failed then ErrorType else made, Construct(0, typed, buf()))
 
 // A value that is never made, since one of its parts never finishes: the parts are evaluated in
@@ -38434,6 +38443,7 @@ private tested_named(c: *Checker, name: string) -> bool
 // Checks a pattern against the type of the value it matches. `no_bind` is empty where the pattern
 // may bind names, and otherwise says why it may not.
 private check_pattern(c: *Checker, p: &Pattern, ty: &Type, no_bind: string) -> &TPattern
+    if c.index is Some(_) then completing_part_pattern(c, p, zonk(c, ty))
     val t = check_pattern_kind(c, p, ty, no_bind)
     if c.index is Some(_) then index_pattern(c, p, t)
     t
@@ -39114,6 +39124,9 @@ private placed_parts(c: *Checker, p: &Pattern, written: Buf[&Pattern], ty: &Type
     val placed = place_fields(type_name(ty), names, written, p.span)
     for f in placed.faults
         c.note_with(unit, f.span, f.message, if f.unknown is Some(n) then field_pattern_note(c, names, n) else "")
+    for a in written
+        if a.kind is Field(name, _)
+            if part_named(ty, name) is Some(i) then index_part(c, unit, Span(a.span.start, a.span.start + name.bytes.len), ty, i, PartRead)
     if placed.faults.len() > 0 then None else Some(placed.patterns)
 
 /** The note under a pattern naming a field `name` that a variant or a tuple does not have: the field
@@ -41004,13 +41017,19 @@ private field_type_value(c: *Checker, at: Span, owner: string, variant: usize, f
 
 // A type as a `FieldType` value: a named type by its name and the module declaring it, a built-in one
 // with no module, a type parameter marked as one, and a tuple, a function type or a union named for
-// its form with its parts as arguments.
+// its form with its parts as arguments, a tuple's with the names of its parts where they have them.
 private field_type_code(c: *Checker, at: Span, t: &Type) -> &Expr
     var name = type_name(t)
     var home = ""
     var parts: Buf[&Type] = buf()
     var parameter = false
+    var part_labels: Buf[&Expr] = buf()
     *t match
+        Labeled(names, tuple) ->
+            name = "tuple"
+            parts = tuple_parts(tuple).unwrap_or(buf())
+            for n in names
+                part_labels.push(Expr(at, StringLit(n)))
         Tuple(items) ->
             name = "tuple"
             parts = items
@@ -41048,6 +41067,7 @@ private field_type_code(c: *Checker, at: Span, t: &Type) -> &Expr
     args.push(Expr(at, StringLit(home)))
     args.push(Expr(at, ListLit(described)))
     args.push(Expr(at, BoolLit(parameter)))
+    args.push(Expr(at, ListLit(part_labels)))
     plain_call(at, core_path("FieldType"), args)
 
 /** A type already resolved, written where code expects a type expression. */

@@ -41,7 +41,7 @@ enum CompletionSite
     TypeSite
     /** An import: modules and their public declarations. */
     ImportSite
-    /** A part of a variant's pattern: the fields it may name. */
+    /** A part of a variant's pattern or a tuple's: the fields or parts it may name. */
     FieldPatternSite
 
 /** One thing the checker found could be written at the stand-in. `group` orders them: 0 the locals
@@ -177,6 +177,42 @@ completing_field_pattern(c: *Checker, v: VariantRef, args: Buf[&Pattern], fields
             val ty: &Type = if j < fields.len() then zonk(c, fields[j]) else ErrorType
             add_candidate(c, Candidate(names[j], 1, ValueTarget("val ", names[j], ty, FieldRole), Some((d.unit, declared[j].span.start)), false, None, false))
         return
+
+/** Where the pattern `p`, matching a value of type `ty`, a tuple whose parts have names, is or holds the
+ * stand-in where a part may be named, as in `(age = a, <stand-in>)`: records the parts it does not
+ * name yet. */
+completing_part_pattern(c: *Checker, p: &Pattern, ty: &Type)
+    val marker = marker_of(c)
+    if marker == "" then return
+    val names = part_names(ty) match
+        Some(names) -> names
+        None -> return
+    var written: Buf[&Pattern] = buf()
+    p.kind match
+        Tuple(items) -> written = items
+        // `(<stand-in>)`, which is read as the pattern in the parentheses.
+        Name(n) -> if n == marker && p.span.len() > marker.bytes.len then written.push(p)
+        _ -> return
+    var here = false
+    var by_position = false
+    for a in written
+        a.kind match
+            Name(n) -> if n == marker then here = true else by_position = true
+            Field(n, _) -> if n == marker then here = true
+            _ -> by_position = true
+    // A pattern whose other parts go by position names none.
+    if !here || by_position then return
+    begin_site(c, FieldPatternSite)
+    val types = tuple_parts(ty).unwrap_or(buf())
+    for i in 0..<names.len()
+        var taken = false
+        for a in written
+            if a.kind is Field(n, _)
+                if n == names[i] then taken = true
+        if !taken then add_candidate(c, part_candidate(names[i], zonk(c, types[i]), 1))
+
+// The part `name` of a tuple, of type `ty`.
+private part_candidate(name: string, ty: &Type, group: usize) -> Candidate = Candidate(name, group, ValueTarget("", name, ty, FieldRole), None, false, None, false)
 
 /** The types a bare type name written in `unit` may name, nearest first. */
 type_candidates(c: *Checker, unit: usize)
@@ -325,6 +361,10 @@ private member_candidates_at(c: *Checker, t: &Type, group: usize, instance: bool
                 for b in bounds_of(c, ty)
                     if *b is Class(k, _, _)
                         if !is_trait(c, k) then class_field_candidates(c, k, group)
+            Labeled(names, tuple) ->
+                val types = tuple_parts(tuple).unwrap_or(buf())
+                for i in 0..<names.len()
+                    add_candidate(c, part_candidate(names[i], types[i], group))
             _ -> ()
     var taken: Buf[usize] = buf()
     for name in member_names(c)

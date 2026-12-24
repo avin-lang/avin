@@ -53,9 +53,13 @@ struct Reference
      * place is then the call's name, which does not spell the given it stands for. Empty for a name
      * written where it stands. */
     filled: string
+    /** Set for a tuple's part named where its tuple's type is written, or, where no type of the program
+     * is written with its names, where a value is: each such place declares the part, and
+     * `declared_span` is one of them. */
+    part_declared: bool
 
     /** Whether this is the declaration's own name rather than a use of it. */
-    declares(self) -> bool = self.at_file == self.declared_file && self.at_span.start == self.declared_span.start && self.at_span.end == self.declared_span.end
+    declares(self) -> bool = self.part_declared || self.at_file == self.declared_file && self.at_span.start == self.declared_span.start && self.at_span.end == self.declared_span.end
 
 /** The doc comment a member takes from the one it implements or overrides: that member's `name`,
  * `Named.shout`, the comment, and where the member's own name is declared. */
@@ -80,9 +84,18 @@ enum NameKind
     FunctionName
     MethodName
     FieldName
+    /** A part of a tuple whose parts have names. */
+    PartName
     ParamName
     LocalName
     GlobalName
+
+/** Where the name of a tuple's part is written: in the tuple's type, in a tuple written as a value, or
+ * where the part is read, matched or changed. */
+enum PartPlace
+    PartOfType
+    PartOfValue
+    PartRead
 
 /** Which sort of value a `ValueTarget` is. */
 enum ValueRole
@@ -104,6 +117,9 @@ enum Target
     ModuleTarget(name: string)
     /** A type parameter, by its name. */
     TypeParamTarget(name: string)
+    /** Part `index` of the tuple type `tuple`, whose parts have names, named at a place of the sort
+     * `place`. */
+    PartTarget(tuple: &Type, index: usize, place: PartPlace)
 
 /** A reference as the checker records it: units rather than files, and a target still to render. */
 struct Noted
@@ -529,7 +545,68 @@ private index_field(c: *Checker, unit: usize, at: Span, value: &TExpr, index: us
     *solve(c.vars, value.ty) match
         Class(k, _, _) -> index_class_field(c, unit, at, k, index)
         Data(id, _, _) -> index_data_field(c, unit, at, id, index, ty)
+        Labeled(names, tuple) -> index_part(c, unit, at, Labeled(names, tuple), index, PartRead)
         _ -> ()
+
+/** The name of part `index` of the tuple type `tuple`, whose parts have names, written at `at`. What
+ * declares it is settled once every place is known (`part_homes`). */
+index_part(c: *Checker, unit: usize, at: Span, tuple: &Type, index: usize, place: PartPlace)
+    if c.index is None then return
+    val names = part_names(tuple).unwrap_or(buf())
+    if index >= names.len() || at.end > c.units[unit].src.bytes.len then return
+    // Code the compiler writes for a declaration names parts at places that do not spell them.
+    if from_utf8_lossy(c.units[unit].src.bytes[at.start..<at.end]) != names[index] then return
+    index_note(c, unit, at, unit, at, at.start, PartTarget(tuple, index, place))
+
+/** The names `labels` written for the parts of `tuple`, a tuple type with those names, in the type or in
+ * a value of it, as `place` says. */
+index_labels(c: *Checker, unit: usize, labels: Buf[PartLabel], tuple: &Type, place: PartPlace)
+    if c.index is None then return
+    for i in 0..<labels.len()
+        index_part(c, unit, labels[i].at, tuple, i, place)
+
+/** What declares one part of the tuples with one list of names: a place that names it, `noted`, and
+ * whether that is in a type. */
+struct PartHome
+    noted: usize
+    typed: bool
+    library: bool
+
+// The part a tuple's names and an index say: the tuples whose parts have the same names in the same order
+// are one kind of record, whatever their parts' types, since a value of one goes where the other's
+// names are expected and no tuple of other names does.
+private part_key(tuple: &Type, index: usize) -> string
+    var key = s"$index"
+    for n in part_names(tuple).unwrap_or(buf())
+        key = key + ":" + n
+    key
+
+// Where each part named in `noted` is declared: the first place a type is written with its tuple's
+// names, the program's own before the standard library's, and where no type is, the first value.
+private part_homes(c: *Checker, noted: Buf[Noted]) -> Map[string, PartHome]
+    var homes: Map[string, PartHome] = map()
+    for i in 0..<noted.len()
+        val n = noted[i]
+        n.target match
+            PartTarget(tuple, index, place) ->
+                if place is PartRead then continue
+                val here = PartHome(i, place is PartOfType, library_unit(c, n.at_unit))
+                val key = part_key(tuple, index)
+                val better = homes.get(key) match
+                    Some(best) ->
+                        val b = noted[best.noted]
+                        if here.typed != best.typed then here.typed
+                        elif here.library != best.library then best.library
+                        elif n.at_unit != b.at_unit then n.at_unit < b.at_unit
+                        else n.at.start < b.at.start
+                    None -> true
+                if better then homes.put(key, here)
+            _ -> ()
+    homes
+
+private library_unit(c: *Checker, unit: usize) -> bool
+    val name = c.units[unit].file.module_name
+    name == CoreModule || name.starts_with(CoreModule + ".")
 
 /** A type written at `at`: the class or data type it names. */
 index_type(c: *Checker, unit: usize, at: Span, ty: &Type)
@@ -611,10 +688,21 @@ finish_index(c: *Checker) -> Buf[Reference]
         bases.put(m, known)
     // What each member inherits, found once however often it is named.
     var inherited: Map[string, Option[InheritedDoc]] = map()
-    for n in ix.noted
+    val parts = part_homes(c, ix.noted)
+    for written in ix.noted
+        var n = written
+        var part_declared = false
+        n.target match
+            PartTarget(tuple, index, place) ->
+                if parts.get(part_key(tuple, index)) is Some(best)
+                    val at = ix.noted[best.noted]
+                    n.declared_unit = at.at_unit
+                    n.declared = at.at
+                    n.starts = at.at.start
+                    part_declared = if best.typed then place is PartOfType else place is PartOfValue
+            _ -> ()
         val home = c.units[n.declared_unit].src
-        val module_name = c.units[n.declared_unit].file.module_name
-        val library = module_name == CoreModule || module_name.starts_with(CoreModule + ".")
+        val library = library_unit(c, n.declared_unit)
         val (kind, readonly, static_member) = target_kind(c, n.target)
         val doc = doc_before(home.bytes, n.starts)
         var from: Option[InheritedDoc] = None
@@ -626,7 +714,7 @@ finish_index(c: *Checker) -> Buf[Reference]
                     val found = inherited_doc(c, bases, n)
                     inherited.put(place, found)
                     found
-        out.push(Reference(c.units[n.at_unit].src.name, n.at, home.name, n.declared, render_target(c, n.target), doc, from, kind, readonly, static_member, library, n.filled))
+        out.push(Reference(c.units[n.at_unit].src.name, n.at, home.name, n.declared, render_target(c, n.target), doc, from, kind, readonly, static_member, library, n.filled, part_declared))
     out
 
 // The comment of the nearest member that `n`, declared without one, implements or overrides: the
@@ -702,6 +790,7 @@ target_kind(c: *Checker, target: Target) -> (NameKind, bool, bool) = target matc
     VariantTarget(id, _) -> (if c.data[id].decl.variants.len() == 1 then RecordName else VariantName, false, false)
     ModuleTarget(_) -> (ModuleName, false, false)
     TypeParamTarget(_) -> (TypeParamName, false, false)
+    PartTarget(_, _, _) -> (PartName, true, false)
 
 private index_declarations(c: *Checker)
     for id in 0..<c.symbols.len()
@@ -754,6 +843,11 @@ render_target(c: *Checker, target: Target) -> string = target match
     VariantTarget(id, index) -> s"${c.data[id].name}.${variant_header(c.data[id].decl.variants[index], c.units[c.data[id].unit].src)}"
     ModuleTarget(name) -> s"module $name"
     TypeParamTarget(name) -> s"type parameter $name"
+    PartTarget(tuple, index, _) ->
+        val shown = shown_type(c, tuple)
+        val types = tuple_parts(shown).unwrap_or(buf())
+        val names = part_names(shown).unwrap_or(buf())
+        if index < types.len() && index < names.len() then s"${names[index]}: ${type_name(types[index])}  // a part of ${type_name(shown)}" else type_name(shown)
 
 // A type as a reader sees it: solved, a by-name parameter's type as the type it reads as, and each
 // mutable collection by the name that tells it from the immutable one, `mutable.Map`.
