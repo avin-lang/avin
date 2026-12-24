@@ -1,0 +1,376 @@
+module avin.binary
+
+// Reads binary data from the bytes of `source` from `from` up to `until`, which are not copied; a range
+// outside the array traps. Every offset and position counts from the reader's own first byte.
+//
+// **A read the data is too short for answers zero and fails the reader**, and so do an offset or a length
+// outside the data and `reject`. A failed reader is at its end: `remaining` is 0 and every later read of
+// it answers zero, or no bytes. So a stretch of reads is written without a check between them, and
+// `check`, or the function `read`, tells at the end whether all of them were good. A zero is a number the
+// data could have held, so code that takes any data takes a failed reader too.
+//
+// A section shares its failures with the reader it was taken from: `check` on either answers the first
+// failure of them all. The others read on.
+//
+// An offset, a length or a count may be an integer of any width, so an unsigned 32-bit one out of the
+// data, a `long`, is passed as it was read.
+class BinaryReader(
+    private val source: Array[byte],
+    from: int = 0,
+    until: int = source.length,
+    order: ByteOrder = BigEndian,
+)
+  if not (0 <= from <= until <= source.length) then fail("range out of range")
+
+  // The reader's first byte in `source`, its next one, and the one after its last. A failure sets
+  // `start` and `next` to `end`, so that no read of a failed reader finds a byte.
+  private var start = from
+  private var next = from
+  // Whether the byte order is big-endian, which every read asks.
+  private var big = order == BigEndian
+  private val end = until
+  // How far a failure moved `start`.
+  private var moved = 0
+  // The reader this one is a section of, the outermost, which holds the first failure of them all.
+  private var head: Option[BinaryReader] = None
+  // The first failure: where in `source` it was, and why, or how many bytes were wanted there and how
+  // many were left. The message is made when `error` asks, so that a read makes no object, and one that
+  // may fail costs no more than one that cannot.
+  private var lostAt: Option[long] = None
+  private var reason: Option[string] = None
+  private var wanted: long = 0
+  private var left: long = 0
+
+  // The order the bytes of a number are read in.
+  byteOrder -> ByteOrder = if big then BigEndian else LittleEndian
+
+  // Reads numbers in `order` from here on, for data that says itself which it is in. A section starts
+  // with the order its reader has when it is taken.
+  setByteOrder(order: ByteOrder)
+    big = order == BigEndian
+
+  // The offset of the next byte to be read. A failed reader's is its length.
+  position -> int = next - start + moved
+
+  // How many bytes the reader reads, whether they have been read or not.
+  length -> int = end - start + moved
+
+  // How many bytes are still to be read.
+  remaining -> int = end - next
+
+  // Whether there are bytes still to be read, which there are not once the reader has failed.
+  hasRemaining -> bool = next < end
+
+  // Whether `count` more bytes, or that many items of `width` bytes, are still to be read. It fails
+  // nothing: it is asked before room is made for a count the data gives.
+  has[N: Integer](count: N, width: int = 1) -> bool
+    require width > 0
+    0 <= long(count) <= long(remaining / width)
+
+  // The first failure of this reader, of the one it is a section of and of the other sections.
+  error -> Option[BinaryError] = head match
+    Some(h) -> h.failure
+    None -> failure
+
+  // The first failure, where this reader holds it.
+  private failure -> Option[BinaryError] = lostAt match
+    None -> None
+    Some(at) ->
+      val message =
+        reason.getOrElse(s"$wanted ${if wanted == 1 then "byte" else "bytes"} wanted, $left left")
+      Some(BinaryError(message, at))
+
+  // That failure as an `Err`, or `Ok` where none of them has failed.
+  check() -> Result[unit, BinaryError] = error match
+    Some(e) -> Err(e)
+    None -> Ok(())
+
+  // Fails the reader for what the data holds, at the byte to be read next: `reject("not a font")`.
+  reject(message: string) = failAt(long(position), Some(message), 0)
+
+  // Fails the reader at the offset `at`, for `why` or for `width` bytes wanted there, keeping the first
+  // failure of all.
+  private failAt(at: long, why: Option[string], width: long)
+    val holder = head match
+      Some(h) -> h
+      None -> self
+    val size = long(end -% start)
+    if holder.lostAt.isEmpty
+      holder.lostAt = Some(long(start -% moved) +| at)
+      holder.reason = why
+      holder.wanted = width
+      holder.left = if 0 <= at <= size then size - at else 0
+    moved = moved +% (end -% start)
+    start = end
+    next = end
+
+  // Fails the reader for `width` bytes wanted at the offset `at` and not there, and answers -1.
+  private tooShort(at: long, width: long) -> int
+    failAt(at, None, width)
+    -1
+
+  // Fails the reader for its next `width` bytes, which are not all there, and answers the zero it reads.
+  private short(width: int) -> int
+    _ = tooShort(long(position), long(width))
+    0
+
+  // The same for the `width` bytes at the offset `at`.
+  private shortAt(at: long, width: int) -> int
+    _ = tooShort(at, long(width))
+    0
+
+  // Moves past `count` items of `width` bytes and answers where in `source` they begin; -1 where there
+  // are not so many.
+  private takeAll(count: long, width: int) -> int
+    val total = count *| long(width)
+    if not (0 <= total <= long(remaining)) then return tooShort(long(position), total)
+    val i = next
+    next = i + int(total)
+    i
+
+  // Where in `source` the `width` bytes at the offset `at` begin; -1 where they are not all there.
+  private place(at: long, width: long) -> int
+    val size = long(end - start)
+    if 0 <= at <= size and 0 <= width <= size - at then start + int(at) else tooShort(at, width)
+
+  // Whether the `width` bytes at the offset `at` are all there.
+  private within(at: long, width: int) -> bool = 0 <= at <= long(end -% start) - long(width)
+
+  // The number whose bytes begin at `i` in `source`.
+  private load16(i: int) -> int
+    val a = int(source(i))
+    val b = int(source(i +% 1))
+    if big then (a << 8) | b else (b << 8) | a
+
+  private load24(i: int) -> int
+    val a = int(source(i))
+    val b = int(source(i +% 1))
+    val c = int(source(i +% 2))
+    if big then (a << 16) | (b << 8) | c else (c << 16) | (b << 8) | a
+
+  private load32(i: int) -> int
+    val a = int(source(i))
+    val b = int(source(i +% 1))
+    val c = int(source(i +% 2))
+    val d = int(source(i +% 3))
+    if big
+      (a << 24) | (b << 16) | (c << 8) | d
+    else
+      (d << 24) | (c << 16) | (b << 8) | a
+
+  private load64(i: int) -> long
+    val a = unsigned32(load32(i))
+    val b = unsigned32(load32(i +% 4))
+    if big then (a << 32) | b else (b << 32) | a
+
+  // `bits`, read at the offset `at`, as an unsigned number.
+  private unsigned64(bits: long, at: long) -> long
+    if bits >= 0 then return bits
+    failAt(at, Some("an unsigned number past the greatest long"), 0)
+    0
+
+  // The next byte as a number, 0 to 255.
+  u8() -> int
+    val i = next
+    if i >= end then return short(1)
+    next = i +% 1
+    int(source(i))
+
+  // The next byte as a signed number, -128 to 127.
+  i8() -> int = signed(u8(), 8)
+
+  // The next 2 bytes as an unsigned number.
+  u16() -> int
+    val i = next
+    if end -% i < 2 then return short(2)
+    next = i +% 2
+    load16(i)
+
+  // The next 2 bytes as a signed number.
+  i16() -> int = signed(u16(), 16)
+
+  // The next 3 bytes as an unsigned number.
+  u24() -> int
+    val i = next
+    if end -% i < 3 then return short(3)
+    next = i +% 3
+    load24(i)
+
+  // The next 3 bytes as a signed number.
+  i24() -> int = signed(u24(), 24)
+
+  // The next 4 bytes as an unsigned number.
+  u32() -> long = unsigned32(i32())
+
+  // The next 4 bytes as a signed number.
+  i32() -> int
+    val i = next
+    if end -% i < 4 then return short(4)
+    next = i +% 4
+    load32(i)
+
+  // The next 8 bytes as an unsigned number; one past the greatest `long` fails the reader. `i64`
+  // answers the same 64 bits whatever they are.
+  u64() -> long
+    val at = long(position)
+    unsigned64(i64(), at)
+
+  // The next 8 bytes as a signed number.
+  i64() -> long
+    val i = next
+    if end -% i < 8 then return long(short(8))
+    next = i +% 8
+    load64(i)
+
+  // The next 4 bytes as an IEEE 754 binary32 number, which a `real` holds exactly.
+  f32() -> real = real.fromBits32(i32())
+
+  // The next 8 bytes as an IEEE 754 binary64 number.
+  f64() -> real = real.fromBits(i64())
+
+  // The next 4 bytes as a signed fixed-point number, 16 bits before the point and 16 after it.
+  fixed() -> real = real(i32()) / 65536.0
+
+  // The next 2 bytes as a signed fixed-point number, 2 bits before the point and 14 after it.
+  f2dot14() -> real = real(i16()) / 16384.0
+
+  // The number at the offset `at`, as the method of the same name without `At` reads the next one.
+  // The position stays where it is.
+  u8At[N: Integer](at: N) -> int
+    val i = long(at)
+    if within(i, 1) then int(source(start +% int.wrap(i))) else shortAt(i, 1)
+
+  // The byte at the offset `at` as a signed number.
+  i8At[N: Integer](at: N) -> int = signed(u8At(at), 8)
+
+  // The 2 bytes at the offset `at` as an unsigned number.
+  u16At[N: Integer](at: N) -> int
+    val i = long(at)
+    if within(i, 2) then load16(start +% int.wrap(i)) else shortAt(i, 2)
+
+  // The 2 bytes at the offset `at` as a signed number.
+  i16At[N: Integer](at: N) -> int = signed(u16At(at), 16)
+
+  // The 3 bytes at the offset `at` as an unsigned number.
+  u24At[N: Integer](at: N) -> int
+    val i = long(at)
+    if within(i, 3) then load24(start +% int.wrap(i)) else shortAt(i, 3)
+
+  // The 3 bytes at the offset `at` as a signed number.
+  i24At[N: Integer](at: N) -> int = signed(u24At(at), 24)
+
+  // The 4 bytes at the offset `at` as an unsigned number.
+  u32At[N: Integer](at: N) -> long = unsigned32(i32At(at))
+
+  // The 4 bytes at the offset `at` as a signed number.
+  i32At[N: Integer](at: N) -> int
+    val i = long(at)
+    if within(i, 4) then load32(start +% int.wrap(i)) else shortAt(i, 4)
+
+  // The 8 bytes at the offset `at` as an unsigned number; one past the greatest `long` fails the reader.
+  u64At[N: Integer](at: N) -> long = unsigned64(i64At(at), long(at))
+
+  // The 8 bytes at the offset `at` as a signed number.
+  i64At[N: Integer](at: N) -> long
+    val i = long(at)
+    if within(i, 8) then load64(start +% int.wrap(i)) else long(shortAt(i, 8))
+
+  // The 4 bytes at the offset `at` as an IEEE 754 binary32 number.
+  f32At[N: Integer](at: N) -> real = real.fromBits32(i32At(at))
+
+  // The 8 bytes at the offset `at` as an IEEE 754 binary64 number.
+  f64At[N: Integer](at: N) -> real = real.fromBits(i64At(at))
+
+  // The 4 bytes at the offset `at` as a signed fixed-point number, 16 bits before the point and 16 after
+  // it.
+  fixedAt[N: Integer](at: N) -> real = real(i32At(at)) / 65536.0
+
+  // The 2 bytes at the offset `at` as a signed fixed-point number, 2 bits before the point and 14 after
+  // it.
+  f2dot14At[N: Integer](at: N) -> real = real(i16At(at)) / 16384.0
+
+  // The next `count` bytes, copied; none where there are not so many, which fails the reader.
+  bytes[N: Integer](count: N) -> Array[byte]
+    val i = takeAll(long(count), 1)
+    if i < 0 then Array.empty[byte]() else source.slice(i, next)
+
+  // The `count` bytes at the offset `at`, copied, the position staying where it is.
+  bytesAt[A: Integer, N: Integer](at: A, count: N) -> Array[byte]
+    val i = place(long(at), long(count))
+    if i < 0 then Array.empty[byte]() else source.slice(i, i + int(count))
+
+  // The next `count` bytes as UTF-8 text, a sequence that is not UTF-8 read as U+FFFD: a table's
+  // four-letter name, `text(4)`. Where there are not so many the reader fails, and the text is empty.
+  text[N: Integer](count: N) -> string = string.fromUtf8Lossy(bytes(count))
+
+  // The next `count` unsigned numbers of 2 bytes. Where there are not so many the reader fails, before
+  // room is made for them, and the array is empty.
+  u16s[N: Integer](count: N) -> Array[int]
+    val i = takeAll(long(count), 2)
+    if i < 0 then return Array.empty[int]()
+    val numbers = Array.fill(int(count), 0)
+    for k in 0..<numbers.length do numbers(k) = load16(i + k * 2)
+    numbers
+
+  // The next `count` signed numbers of 2 bytes, as `u16s` reads unsigned ones.
+  i16s[N: Integer](count: N) -> Array[int]
+    val i = takeAll(long(count), 2)
+    if i < 0 then return Array.empty[int]()
+    val numbers = Array.fill(int(count), 0)
+    for k in 0..<numbers.length do numbers(k) = signed(load16(i + k * 2), 16)
+    numbers
+
+  // The next `count` unsigned numbers of 4 bytes, as `u16s` reads those of 2.
+  u32s[N: Integer](count: N) -> Array[long]
+    val i = takeAll(long(count), 4)
+    if i < 0 then return Array.empty[long]()
+    val numbers = Array.fill(int(count), long(0))
+    for k in 0..<numbers.length do numbers(k) = unsigned32(load32(i + k * 4))
+    numbers
+
+  // Moves to the offset `to`, which may be `length`, the end. One outside the data fails the reader.
+  seek[N: Integer](to: N) = moveTo(long(to))
+
+  // Moves `count` bytes on, or back where it is negative. A move out of the data fails the reader.
+  skip[N: Integer](count: N) = moveTo(long(position) +| long(count))
+
+  private moveTo(to: long)
+    if 0 <= to <= long(end - start)
+      next = start + int(to)
+    else
+      failAt(long(position), Some(s"a move to offset $to of $length"), 0)
+
+  // Moves on to the next offset that is a multiple of `width`, staying at one that is.
+  align(width: int)
+    require width > 0
+    val over = position rem width
+    if over != 0 then skip(width - over)
+
+  // A reader of the `count` bytes at the offset `at`, a table of the data: its offsets count from its
+  // own first byte, and it reads nothing outside itself. The bytes are not copied and this reader's
+  // position stays where it is. A stretch not all in the data fails this reader, and the section is
+  // empty.
+  section[A: Integer, N: Integer](at: A, count: N) -> BinaryReader
+    val i = place(long(at), long(count))
+    if i < 0 then part(end, end) else part(i, i + int(count))
+
+  // A reader of the bytes from the offset `at` to the end, as `section(at, count)` is of `count`.
+  section[A: Integer](at: A) -> BinaryReader
+    val i = place(long(at), 0)
+    part(if i < 0 then end else i, end)
+
+  // A reader of the next `count` bytes, which this one moves past.
+  nextSection[N: Integer](count: N) -> BinaryReader
+    val i = takeAll(long(count), 1)
+    if i < 0 then part(end, end) else part(i, next)
+
+  private part(from: int, until: int) -> BinaryReader
+    val r = BinaryReader(source, from, until, byteOrder)
+    r.head = Some(head.getOrElse(self))
+    r
+
+// The low `width` bits of `n` as a signed number.
+private signed(n: int, width: int) -> int = (n << (32 - width)) >> (32 - width)
+
+// The bits of `n` as an unsigned number.
+private unsigned32(n: int) -> long = long(n) & 0xFFFFFFFF

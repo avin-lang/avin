@@ -893,9 +893,13 @@ lsp_library_file()
     val uri = lsp_file_uri(file)
     var server = lsp_ready()
     assert_eq(lsp_one(&server, lsp_open(uri, read_text(file).unwrap())), lsp_publish_of(uri, ""))
-    // `data Option[+T]` is on line 3.
-    assert_eq(lsp_one(&server, lsp_request(2, "textDocument/definition", lsp_test_at(uri, 3, 6))),
-        lsp_location_of(2, uri, 3, 5, 3, 11))
+    val text = read_text(file).unwrap()
+    var line = 0
+    for l in text.split("\n")
+        if l.starts_with("data Option[+T]") then break
+        line += 1
+    assert_eq(lsp_one(&server, lsp_request(2, "textDocument/definition", lsp_test_at(uri, line, 6))),
+        lsp_location_of(2, uri, line, 5, line, 11))
 
 // ---- references, highlights, semantic tokens ----
 
@@ -1226,7 +1230,7 @@ lsp_core_members()
     var server = lsp_ready()
     val text = "data P(x: int)\n\nimpl Add for P\n  add(other: P) -> P = other\n  static zero -> P = P(0)\n\nmain() = println(P.zero)\n"
     assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
-    lsp_hovers(&server, uri, 2, 6, 20, "P.zero -> P", 19, 23)
+    lsp_hovers_described(&server, uri, 2, 6, 20, "P.zero -> P", 19, 23)
     remove_dir_all(dir).unwrap_or(())
 
 @test("lsp: completion on a Vector offers its own methods and those impls add to its traits")
@@ -1407,6 +1411,30 @@ lsp_completion_half_written()
     assert_eq(lsp_complete_in("t.avin", lsp_animals() + "    // d.\n", 12, 9, false).len(), 0)
     assert_eq(lsp_complete_in("t.avin", lsp_animals() + "    print(\"d.\")\n", 12, 13, false).len(), 0)
 
+// What completion offers in the arm `arm` of a `match` on a `Status[int]`, at column `character`.
+private lsp_field_offers(arm: string, character: int) -> string
+    val text = s"data Status[T]\n  Placed\n  Shipped(carrier: string, id: T, paid: bool)\n\nf(s: Status[int]) -> int = s match\n  $arm\n  _ -> 0\n\nmain() = ()\n"
+    var shown = ""
+    for it in lsp_complete_in("t.avin", text, 5, character, false)
+        shown = shown + (if shown == "" then "" else "; ") + (if it.detail == "" then it.label else it.detail)
+    shown
+
+@test("lsp: completion among a variant's patterns offers the fields not matched yet, by name or by position, at the types the value gives them")
+lsp_completion_field_patterns()
+    assert_eq(lsp_field_offers("Shipped() -> 1", 10), "val carrier: string; val id: int; val paid: bool")
+    assert_eq(lsp_field_offers("Shipped(c, ) -> 1", 13), "val id: int; val paid: bool")
+    assert_eq(lsp_field_offers("Shipped(id = n, ) -> 1", 18), "val carrier: string; val paid: bool")
+    // A name begun, before its `=` and with it, and a line not closed yet.
+    assert_eq(lsp_field_offers("Shipped(id = n, pa) -> 1", 20), "val carrier: string; val paid: bool")
+    assert_eq(lsp_field_offers("Shipped(id = n, pa = p) -> 1", 20), "val carrier: string; val paid: bool")
+    assert_eq(lsp_field_offers("Shipped(id = n, pa", 20), "val carrier: string; val paid: bool")
+    assert_eq(lsp_field_offers("Shipped(id = n, )", 18), "val carrier: string; val paid: bool")
+    // A clause's head, its body not written yet, and an `is` test.
+    val clause = "data Pair(a: int, b: int)\n\nf(p: Pair) -> int\nf(Pair(a = 0)) = 0\nf(Pair(a = x, \nf(_) = 1\n\nmain() = ()\n"
+    assert_eq(lsp_item(lsp_complete_in("t.avin", clause, 4, 14, false), "b").detail, "val b: int")
+    val test = "data Pair(a: int, b: int)\n\nf(p: Pair) -> bool = p is Pair(\n\nmain() = ()\n"
+    assert_eq(lsp_item(lsp_complete_in("t.avin", test, 2, 31, false), "a").detail, "val a: int")
+
 @test("lsp: a completion request publishes nothing and leaves the document's diagnostics and references as they were")
 lsp_completion_leaves_the_document()
     val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
@@ -1532,6 +1560,20 @@ lsp_rename_data()
     assert_eq(lsp_rename_at(&o, 4, 4, 14, "value"),
         lsp_changes(4, o.uri, s"${lsp_edit(4, 14, 4, 18, "value")},${lsp_edit(5, 29, 5, 33, "value")},${lsp_edit(12, 14, 12, 18, "value")}"))
     remove_dir_all(o.dir).unwrap_or(())
+
+@test("lsp: a record's field named in a pattern shows its type, and is renamed with the field, the name it binds left alone")
+lsp_rename_field_pattern()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    val uri = lsp_file_uri(dir + "/main.avin")
+    val text = "data Pair[T](a: T, b: T)\n\nmain()\n  val Pair(b = b) = Pair(a = 1, b = 2)\n  println(b)\n"
+    write_text(dir + "/main.avin", text).unwrap()
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    assert_eq(lsp_one(&server, lsp_request(2, "textDocument/hover", lsp_test_at(uri, 3, 11))),
+        lsp_hover_of(2, "val b: int", "", 3, 11, 3, 12))
+    assert_eq(lsp_one(&server, lsp_request(3, "textDocument/rename", s"{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":3,\"character\":11},\"newName\":\"last\"}")),
+        lsp_changes(3, uri, s"${lsp_edit(0, 19, 0, 20, "last")},${lsp_edit(3, 11, 3, 12, "last")},${lsp_edit(3, 32, 3, 33, "last")}"))
+    remove_dir_all(dir).unwrap_or(())
 
 @test("lsp: rename of a method renames what it overrides and what overrides it, from either")
 lsp_rename_methods()
@@ -2271,8 +2313,7 @@ lsp_union_and_enumerable()
         lsp_hover_of(2, "v: int | string", "", 11, 9, 11, 10))
     assert_eq(lsp_one(&server, lsp_request(3, "textDocument/hover", lsp_test_at(uri, 19, 8))),
         lsp_hover_of(3, "val u: int | string", "", 19, 8, 19, 9))
-    assert_eq(lsp_one(&server, lsp_request(4, "textDocument/hover", lsp_test_at(uri, 16, 15))),
-        lsp_hover_of(4, "Color.ordinal -> int", "", 16, 14, 16, 21))
+    lsp_hovers_described(&server, uri, 4, 16, 15, "Color.ordinal -> int", 14, 21)
     assert_eq(lsp_one(&server, lsp_request(5, "textDocument/hover", lsp_test_at(uri, 20, 18))),
         lsp_hover_of(5, "Color.values -> Vector[Color]", "", 20, 16, 20, 22))
     remove_dir_all(dir).unwrap_or(())
@@ -2425,6 +2466,14 @@ private lsp_pointed_text() -> string =
 private lsp_hovers(server: *LspServer, uri: string, id: int, line: int, character: int, code: string, c0: int, c1: int)
     assert_eq(lsp_one(server, lsp_request(id, "textDocument/hover", lsp_test_at(uri, line, character))), lsp_hover_of(id, code, "", line, c0, line, c1))
 
+// A hover on a member the library declares: its signature, then the library's own description of it,
+// whose wording is not held here.
+private lsp_hovers_described(server: *LspServer, uri: string, id: int, line: int, character: int, code: string, c0: int, c1: int)
+    val answer = lsp_one(server, lsp_request(id, "textDocument/hover", lsp_test_at(uri, line, character)))
+    val quoted = json_quote(s"```avin\n$code\n```\n\n")
+    assert(answer.contains("\"value\":" + quoted[..<quoted.bytes.len - 1]), answer)
+    assert(answer.contains(s"\"range\":${lsp_test_range(line, c0, line, c1)}"), answer)
+
 @test("lsp: hover on a constructor's members shows the bound trait's method, and a constructor parameter is shown with its holes and bounds")
 lsp_hover_constructor_members()
     val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
@@ -2432,7 +2481,7 @@ lsp_hover_constructor_members()
     var server = lsp_ready()
     assert_eq(lsp_one(&server, lsp_open(uri, lsp_constructor_text())), lsp_publish_of(uri, ""))
     // A member of a value of `F[int]` is the bound's method, an inherited one named by the bound.
-    lsp_hovers(&server, uri, 2, 13, 47, "Monad.map[B](f: (A) -> B) -> Self[B]", 46, 49)
+    lsp_hovers_described(&server, uri, 2, 13, 47, "Monad.map[B](f: (A) -> B) -> Self[B]", 46, 49)
     lsp_hovers(&server, uri, 3, 13, 44, "fa: F[int]", 43, 45)
     // A function's signature keeps its constructor parameter's holes.
     lsp_hovers(&server, uri, 4, 13, 1, "twice[F[_]: Monad](fa: F[int]) -> F[int]", 0, 5)

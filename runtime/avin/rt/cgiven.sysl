@@ -1,0 +1,82 @@
+module avin.rt
+
+import sysl.raw.ptr_cast
+import sysl.sync.Atomic
+
+// Memory a C binding gives C together with the function that frees it, `frees(data)`: a copy off the
+// collected heap, which C keeps for as long as it likes and frees through that function, on whichever
+// thread, during a collection too, since freeing it touches nothing of the program's.
+//
+// The binding and C each hold the copy until they say they are done: C by calling the function, and the
+// binding once the call has returned and what C answered has been read. A C library may free the copy
+// before the call returns, whether the call fails or not, and then the binding frees it at the end; or
+// fail without freeing it, and then it never took it and the binding frees it too.
+
+private extern "malloc" given_malloc(size: usize) -> *u8
+private extern "free" given_free(p: *u8) -> unit
+
+/** What a copy's header says of it: that the call it was made for has not ended, that C freed it before
+ * it did, or that the call has ended and the copy is C's. */
+private const CallRunning: u64 = 0
+private const FreedInCall: u64 = 1
+private const HeldByC: u64 = 2
+
+/** The size of the header before a copy's bytes, which leaves them aligned as `malloc` aligns. */
+private const GivenHeader: usize = 16
+
+private var given_count: Atomic[u64] = Atomic(0)
+
+/** How many copies given to C have not been freed. */
+given_held() -> i64 = i64(given_count.load())
+
+private given_state(p: *u8) -> *Atomic[u64] = ptr_cast(usize(p) - GivenHeader)
+
+private free_given(p: *u8)
+    given_free(ptr_cast(usize(p) - GivenHeader))
+    val _ = given_count.sub(1)
+
+// A copy of the `n` bytes at `from`, held by the call it is made for. That of no bytes has an address
+// of its own, so C is never passed null for it.
+private given_copy(ctx: *Context, from: *u8, n: usize) -> *u8
+    val block = given_malloc(GivenHeader + n)
+    if block == null
+        begin_stop(ctx)
+        flush()
+        eprints("avin: out of memory: no room for a copy of " + n.to_string() + " bytes given to C\n")
+        end_trapped(ctx)
+    val p: *u8 = ptr_cast(usize(block) + GivenHeader)
+    given_state(p).store(CallRunning)
+    val _ = given_count.add(1)
+    for i in 0..<n do p[i] = from[i]
+    p
+
+/** The copy given to C of the elements of the array at `a`, each `size` bytes; null for null. */
+@export("avin_rt_c_give_array")
+c_give_array(ctx: *Context, a: *u8, size: i64) -> *u8 = if a == null then null else given_copy(ctx, array_elements(a), array_length(a) * usize(size))
+
+/** The copy given to C of the NUL-terminated string at `text`, which `avin_rt_c_string_in` made and
+ * this frees; null for null. */
+@export("avin_rt_c_give_text")
+c_give_text(ctx: *Context, text: *u8) -> *u8
+    if text == null then return null
+    var n = 0usize
+    while text[n] != 0u8 do n += 1
+    val p = given_copy(ctx, text, n + 1)
+    given_free(text)
+    p
+
+/** The call the copy `p` was made for has ended, and what C answered has been read. Where `refused` is
+ * not zero the call failed, so C has the copy no longer, whether it freed it or never took it. */
+@export("avin_rt_c_give_end")
+c_give_end(ctx: *Context, p: *u8, refused: i32)
+    if p == null then return
+    if refused == 0 && given_state(p).cas(CallRunning, HeldByC) == CallRunning then return
+    free_given(p)
+
+/** C is done with the copy `p`: what the function a binding passes it as `frees(data)` calls, on any
+ * thread. A copy freed while the call it was made for runs is freed when that ends. */
+@export("avin_rt_c_give_destroy")
+c_give_destroy(p: *u8)
+    if p == null then return
+    if given_state(p).cas(CallRunning, FreedInCall) == CallRunning then return
+    free_given(p)

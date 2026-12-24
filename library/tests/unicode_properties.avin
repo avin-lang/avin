@@ -1,0 +1,291 @@
+// `avin.unicode`'s character properties: every value of each over every code point, against
+// `tests/fixtures/unicode/PropertyValues.txt`, which says what the code points of each value add up
+// to; and the scripts sharing a character, the mirrored characters and the paired brackets against
+// the database's own files.
+
+import avin.fs
+import avin.regex.Regex
+
+import avin.unicode.{
+  BidiClass, GeneralCategory, JoiningType, LineBreakClass, PairedBracket, Script, bidiClass,
+  combiningClass, generalCategory, joiningType, lineBreakClass, mirrored, pairedBracket, script,
+  scriptExtensions
+}
+
+// The fields of a data file's lines, comments and blank lines dropped.
+private linesOf(name: string) -> Vector[Vector[string]]
+  val text = fs.readText("tests/fixtures/unicode/" + name) match
+    Ok(t) -> t
+    Err(e) -> fail(s"cannot read $name: ${e.message}")
+  val found = Buffer[Vector[string]]()
+  for line in text.lines
+    val hash = line.indexOf("#")
+    val content = (if hash >= 0 then line.slice(0, hash) else line).trim
+    if content.nonEmpty then found.addOne(content.split(";").map(f -> f.trim))
+  found.toVector
+
+private hexOf(text: string) -> int = text.chars.foldLeft(
+  0,
+  (n, ch) -> n * 16 + (if ch <= '9' then int(ch) - int('0') else int(ch) - int('A') + 10),
+)
+
+private hexText(n: int) -> string = f"$n%04X"
+
+// What the code points of each of a property's `count` values add up to, as the fixture writes it:
+// the first, the last, how many, in how many runs, and their sum.
+private totals(count: int, valueOf: int -> int) -> Vector[string]
+  val first = Array.fill(count, -1)
+  val last = Array.fill(count, -1)
+  val many = Array.fill(count, 0)
+  val runs = Array.fill(count, 0)
+  val sum = Array.fill(count, long(0))
+  for c in 0..0x10ffff
+    val v = valueOf(c)
+    if first(v) < 0 then first(v) = c
+    if last(v) != c - 1 or many(v) == 0 then runs(v) = runs(v) + 1
+    last(v) = c
+    many(v) = many(v) + 1
+    sum(v) = sum(v) + long(c)
+  Vector.tabulate(
+    count,
+    v -> s"${hexText(first(v))}; ${hexText(last(v))}; ${many(v)}; ${runs(v)}; ${sum(v)}",
+  )
+
+// The fixture's lines for `property`: each value's short and long name, and its totals.
+private expected(property: string) -> Vector[(string, string, string)] =
+  linesOf("PropertyValues.txt").filter(f -> f(0) == property).map(f ->
+    (f(1), f(2), f.drop(3).mkString("; ")))
+
+// Holds a property's values, as their short names, long names, variant names and totals, to the
+// fixture's.
+private check(
+    property: string,
+    shorts: Vector[string],
+    longs: Vector[string],
+    names: Vector[string],
+    found: Vector[string],
+)
+  val wanted = expected(property)
+  assert(wanted.nonEmpty)
+  assertEq(shorts.length, wanted.length)
+  for (code, full, total) in wanted
+    val k = shorts.indexOf(code)
+    assert(k >= 0, s"$property has no value $code")
+    assertEq(longs(k), full)
+    assertEq(names(k), full.replace("_", ""))
+    assertEq(s"$code ${found(k)}", s"$code $total")
+
+@test("every code point has its general category, and every category its names")
+everyGeneralCategory()
+  val all = GeneralCategory.values
+  val found = totals(all.length, c -> generalCategory(c).ordinal)
+  check("gc", all.map(v -> v.shortName), all.map(v -> v.longName), all.map(v -> v.name), found)
+
+@test("every code point has its script, and every script its names")
+everyScript()
+  val all = Script.values
+  val found = totals(all.length, c -> script(c).ordinal)
+  check("sc", all.map(v -> v.shortName), all.map(v -> v.longName), all.map(v -> v.name), found)
+
+@test("every code point has its bidirectional class, and every class its names")
+everyBidiClass()
+  val all = BidiClass.values
+  val found = totals(all.length, c -> bidiClass(c).ordinal)
+  check("bc", all.map(v -> v.shortName), all.map(v -> v.longName), all.map(v -> v.name), found)
+
+@test("every code point has its line breaking class, and every class its names")
+everyLineBreakClass()
+  val all = LineBreakClass.values
+  val found = totals(all.length, c -> lineBreakClass(c).ordinal)
+  check("lb", all.map(v -> v.shortName), all.map(v -> v.longName), all.map(v -> v.name), found)
+
+@test("every code point has its joining type, and every type its names")
+everyJoiningType()
+  val all = JoiningType.values
+  val found = totals(all.length, c -> joiningType(c).ordinal)
+  check("jt", all.map(v -> v.shortName), all.map(v -> v.longName), all.map(v -> v.name), found)
+
+@test("every code point has its combining class")
+everyCombiningClass()
+  val found = totals(255, combiningClass)
+  val wanted = expected("ccc")
+  for (value, _, total) in wanted
+    assertEq(s"$value ${found(value.toInt)}", s"$value $total")
+  // No code point has a class the fixture does not list.
+  assertEq(found.count(t -> not t.startsWith("-")), wanted.length)
+
+@test("a value is found by its short or its long name, in any case, and by nothing else")
+namedValues()
+  for v in GeneralCategory.values
+    assertEq(GeneralCategory.named(v.shortName), Some(v))
+    assertEq(GeneralCategory.named(v.longName.toUpper), Some(v))
+  for v in Script.values
+    assertEq(Script.named(v.shortName.toUpper), Some(v))
+    assertEq(Script.named(v.longName.toLower), Some(v))
+  for v in BidiClass.values
+    assertEq(BidiClass.named(v.shortName.toLower), Some(v))
+    assertEq(BidiClass.named(v.longName), Some(v))
+  for v in LineBreakClass.values
+    assertEq(LineBreakClass.named(v.shortName.toLower), Some(v))
+    assertEq(LineBreakClass.named(v.longName.toUpper), Some(v))
+  for v in JoiningType.values
+    assertEq(JoiningType.named(v.shortName), Some(v))
+    assertEq(JoiningType.named(v.longName.toLower), Some(v))
+  // The names the database keeps for scripts it renamed.
+  assertEq(Script.named("Qaac"), Some(Script.Coptic))
+  assertEq(Script.named("Qaai"), Some(Script.Inherited))
+  // The misspelling the database keeps beside the name.
+  assertEq(LineBreakClass.named("Inseperable"), Some(LineBreakClass.Inseparable))
+  for wrong in ["", " ", "Latn ", "Old Italic", "OldItalic", "Klingon", "Latn|Latin"]
+    assertEq(Script.named(wrong), None)
+  // The names of groups of categories are no category's.
+  for group in ["L", "LC", "M", "N", "P", "S", "Z", "C", "Letter", ""]
+    assertEq(GeneralCategory.named(group), None)
+  assertEq(BidiClass.named("Arabic"), None)
+  assertEq(LineBreakClass.named("B"), None)
+  assertEq(JoiningType.named("X"), None)
+
+@test("each category is in one group, the one its short name begins with")
+categoryGroups()
+  for v in GeneralCategory.values
+    val groups = [
+      ('L', v.isLetter),
+      ('M', v.isMark),
+      ('N', v.isNumber),
+      ('P', v.isPunctuation),
+      ('S', v.isSymbol),
+      ('Z', v.isSeparator),
+      ('C', v.isOther),
+    ]
+    for (letter, inGroup) in groups
+      assertEq((v, letter, inGroup), (v, letter, v.shortName.startsWith(letter.toString)))
+    assertEq((v, v.isCasedLetter), (v, ["Lu", "Ll", "Lt"].contains(v.shortName)))
+
+@test("a character and its code point have the same properties")
+charsAndCodes()
+  for c in "aÅ٣ا(〈\u{301}\u{640}\u{200d}\u{10ffff}\u{ac00}\u{e000}".chars
+    val n = int(c)
+    assertEq(generalCategory(c), generalCategory(n))
+    assertEq(script(c), script(n))
+    assertEq(scriptExtensions(c), scriptExtensions(n))
+    assertEq(bidiClass(c), bidiClass(n))
+    assertEq(mirrored(c), mirrored(n))
+    assertEq(pairedBracket(c), pairedBracket(n))
+    assertEq(combiningClass(c), combiningClass(n))
+    assertEq(lineBreakClass(c), lineBreakClass(n))
+    assertEq(joiningType(c), joiningType(n))
+
+@test("the properties of characters text layout asks about")
+layoutSamples()
+  assertEq(generalCategory('A'), GeneralCategory.UppercaseLetter)
+  assertEq(generalCategory('\u{301}'), GeneralCategory.NonspacingMark)
+  assertEq(script('ß'), Script.Latin)
+  assertEq(script('،'), Script.Common)
+  assertEq(script('\u{301}'), Script.Inherited)
+  assertEq(scriptExtensions('A'), [Script.Latin])
+  assertEq(scriptExtensions('ー'), [Script.Hiragana, Script.Katakana])
+  assert(scriptExtensions('،').contains(Script.Arabic))
+  assertEq(bidiClass('א'), BidiClass.RightToLeft)
+  assertEq(bidiClass('ب'), BidiClass.ArabicLetter)
+  assertEq(bidiClass('7'), BidiClass.EuropeanNumber)
+  assertEq(combiningClass('a'), 0)
+  assertEq(combiningClass('\u{301}'), 230)
+  assertEq(combiningClass('\u{323}'), 220)
+  assertEq(combiningClass('\u{94d}'), 9)
+  assertEq(lineBreakClass('-'), LineBreakClass.Hyphen)
+  assertEq(lineBreakClass('\u{a0}'), LineBreakClass.Glue)
+  assertEq(lineBreakClass('漢'), LineBreakClass.Ideographic)
+  assertEq(joiningType('ب'), JoiningType.DualJoining)
+  assertEq(joiningType('ا'), JoiningType.RightJoining)
+  assertEq(joiningType('\u{640}'), JoiningType.JoinCausing)
+  assertEq(joiningType('a'), JoiningType.NonJoining)
+
+// The answers of every property for `c`, as short names.
+private describe(c: int) -> string = [
+  generalCategory(c).shortName,
+  script(c).shortName,
+  scriptExtensions(c).map(s -> s.shortName).mkString("+"),
+  bidiClass(c).shortName,
+  mirrored(c).toString,
+  pairedBracket(c).toString,
+  combiningClass(c).toString,
+  lineBreakClass(c).shortName,
+  joiningType(c).shortName,
+].mkString(" ")
+
+@test("the first and last code points, surrogates, unassigned ones and numbers that are no code point")
+edges()
+  assertEq(describe(0), "Cc Zyyy Zyyy BN None None 0 CM U")
+  assertEq(describe(0x10ffff), "Cn Zzzz Zzzz BN None None 0 XX U")
+  assertEq(describe(0x10fffd), "Co Zzzz Zzzz L None None 0 XX U")
+  assertEq(describe(0xd7ff), "Cn Zzzz Zzzz L None None 0 XX U")
+  for c in [0xd800, 0xdbff, 0xdc00, 0xdfff]
+    assertEq(describe(c), "Cs Zzzz Zzzz L None None 0 SG U")
+  assertEq(describe(0xe000), "Co Zzzz Zzzz L None None 0 XX U")
+  // Unassigned code points, one in a block of its own ways and one not.
+  assertEq(describe(0x378), "Cn Zzzz Zzzz L None None 0 XX U")
+  assertEq(describe(0x5ff), "Cn Zzzz Zzzz R None None 0 XX U")
+  assertEq(describe(0x2fffd), "Cn Zzzz Zzzz L None None 0 ID U")
+  for c in [-1, 0x110000, int.MinValue, int.MaxValue]
+    assertEq(describe(c), "Cn Zzzz Zzzz L None None 0 XX U")
+
+@test("the scripts sharing each character are those of ScriptExtensions.txt, and elsewhere its own")
+everyScriptExtension()
+  val listed = Array.fill(0x110000, false)
+  for fields in linesOf("ScriptExtensions.txt")
+    val dots = fields(0).indexOf("..")
+    val first = hexOf(if dots >= 0 then fields(0).slice(0, dots) else fields(0))
+    val last = if dots >= 0 then hexOf(fields(0).slice(dots + 2, fields(0).byteLength)) else first
+    val wanted = fields(1).split(" ").map(s -> Script.named(s).get).sortBy(s -> s.ordinal)
+    for c in first..last
+      listed(c) = true
+      assertEq((c, scriptExtensions(c)), (c, wanted))
+  for c in 0..0x10ffff
+    if not listed(c)
+      val scripts = scriptExtensions(c)
+      if scripts.length != 1 or scripts(0) != script(c) then fail(s"${hexText(c)} has $scripts")
+
+@test("the mirrored characters are those of BidiMirroring.txt, each the mirror of its own mirror")
+everyMirrored()
+  val lines = linesOf("BidiMirroring.txt")
+  for fields in lines
+    val c = hexOf(fields(0))
+    assertEq((c, mirrored(c)), (c, Some(char(hexOf(fields(1))))))
+    assertEq(mirrored(mirrored(c).get), Some(char(c)))
+  assertEq((0..0x10ffff).count(c -> mirrored(c).isDefined), lines.length)
+  // Mirrored, but by no character: the font's own glyph.
+  assertEq(mirrored('∛'), None)
+
+@test("the paired brackets are those of BidiBrackets.txt, each the pair of its own pair")
+everyBracket()
+  val lines = linesOf("BidiBrackets.txt")
+  for fields in lines
+    val c = hexOf(fields(0))
+    val other = char(hexOf(fields(1)))
+    assertEq(
+      (c, pairedBracket(c)),
+      (
+        c,
+        Some(if fields(2) == "o" then PairedBracket.OpeningBracket(other)
+          else PairedBracket.ClosingBracket(other)),
+      ),
+    )
+    assertEq(pairedBracket(other).get.other, char(c))
+  assertEq((0..0x10ffff).count(c -> pairedBracket(c).isDefined), lines.length)
+  // Mirrored, but no bracket.
+  assertEq(mirrored('<'), Some('>'))
+  assertEq(pairedBracket('<'), None)
+
+@test("a regular expression names the same categories and scripts")
+regexAgrees()
+  val sample = (0..0x10ffff by 7).toVector.filter(c -> c < 0xd800 or c > 0xdfff).map(c -> char(c))
+  for v in GeneralCategory.values
+    if v != GeneralCategory.Surrogate
+      val r = Regex(s"\\p{${v.shortName}}")
+      sample.find(c -> generalCategory(c) == v).foreach(c -> assert(r.matches(c.toString)))
+      assertEq(r.matches("a"), v == GeneralCategory.LowercaseLetter)
+  for v in Script.values
+    for name in [v.shortName, v.longName]
+      val r = Regex(s"\\p{sc=$name}")
+      sample.find(c -> script(c) == v).foreach(c -> assert(r.matches(c.toString)))
+      assertEq(r.matches("a"), v == Script.Latin)
