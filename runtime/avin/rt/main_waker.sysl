@@ -1,0 +1,144 @@
+module avin.rt
+
+import sysl.sync.*
+import sysl.threads.{Condvar, Mutex, spawn}
+
+// The main waker: what a library whose loop owns the main thread has called when a thread pinned to
+// the main thread is ready, so that the loop may sleep in the system's own wait and be woken.
+//
+// A thread is made ready anywhere: by a worker, by the monitor firing a timer, by the poller, by the
+// main thread itself, and nearly always under the guard of what the thread waited on. The waker is
+// given by the program and may take any lock, of a window system's or of the library's, so it is never
+// called there. `make_ready` raises a flag, and a thread of the runtime's own, started with the first
+// waker a program sets, calls the waker holding no lock of the runtime.
+//
+// No wake is lost. The flag is raised under `sched`, in the section that puts the thread on the main
+// queue; the calling thread lowers the flag first and looks at that queue after, under `sched` too. So
+// a thread whose raise found the flag up is on the queue by that look, and one that found it down has
+// the calling thread look again. Only the main thread takes from the queue: a thread the look does not
+// find there has been taken by the main thread, and needs no call.
+//
+// While the main thread blocks in a wait of the runtime's it runs pinned threads itself, and the flag
+// stays down. A wait may end with one ready and not run, so the main thread says it is blocked no more
+// and then looks at the queue: a thread put there before that look is seen by it, and one put there
+// after finds the main thread not blocked, and raises the flag itself.
+
+/** A function set as the main waker. */
+private struct Waker
+    call: &sync Fn() -> unit
+
+impl Drop for Waker
+    drop(self)
+        _ = wakers_held.sub(1)
+
+/** Guards the waker, its turn, and the two conditions below. No other lock is taken under it. */
+private var waker_lock: Mutex[unit] = Mutex.new(())
+/** The calling thread waits here for the flag, and a change of the waker for the call under way. */
+private var waker_due: Condvar = Condvar.new()
+private var waker_rested: Condvar = Condvar.new()
+private var waker: Option[&sync Waker] = None
+/** How many times the calling thread has taken the flag. */
+private var waker_turn: u64 = 0
+private var waker_started: bool = false
+private var waker_starts: Atomic[u64] = Atomic(0)
+
+/** 1 while a waker is set: all that a program with none reads. */
+private var waker_set: Atomic[u32] = Atomic(0)
+/** The flag: 1 from a pinned thread's being made ready until the calling thread takes it up. */
+private var waker_owed: Atomic[u32] = Atomic(0)
+/** 1 from before the calling thread lowers the flag until it is done with what the flag asked. */
+private var waker_running: Atomic[u32] = Atomic(0)
+/** 1 while the main thread blocks in a wait of the runtime's, where it runs pinned threads itself. */
+private var main_blocked: Atomic[u32] = Atomic(0)
+
+/** How many wakers the runtime holds. Each may be a callback any thread may call, which the look for a
+ * deadlock leaves out of its count: a waker runs only where `waker_busy` says so. */
+var wakers_held: Atomic[u64] = Atomic(0)
+
+/** The room the waker's stack has, which is what a thread of the program's has unless it asks. */
+private const WakerStack: usize = 8388608
+
+/** Has `wake` called, from a thread of the runtime's own holding none of its locks, whenever a pinned
+ * thread is ready and the main thread is not in a wait of the runtime's, in place of any waker set
+ * before; for a pinned thread ready already too. Many threads made ready before a call begins are one
+ * call. It answers once a call of the waker before, if one was under way, has returned, and that one is
+ * not called again. The calling thread is safe for the collector meanwhile, as in a blocking call. */
+set_main_waker(wake: &sync Fn() -> unit)
+    _ = wakers_held.add(1)
+    val w: &sync Waker = Waker(wake)
+    start_waker()
+    replace_waker(Some(w))
+    if main_threads_ready() && owe_waker() then signal_waker()
+
+/** Has nothing called from now on: it answers once a call under way has returned. */
+clear_main_waker() = replace_waker(None)
+
+// The waker replaced is dropped here, once the calling thread has let go of it.
+private replace_waker(next: Option[&sync Waker])
+    waker_lock.lock_raw()
+    val before = waker
+    waker = next
+    waker_set.store(if next.is_some() then 1 else 0)
+    // A later turn has the new waker, so only the turn under way is waited for.
+    val turn = waker_turn
+    while before.is_some() && waker_running.load() != 0 && waker_turn == turn do waker_rested.wait(&waker_lock)
+    waker_lock.unlock_raw()
+
+private start_waker()
+    waker_lock.lock_raw()
+    val first = !waker_started
+    waker_started = true
+    waker_lock.unlock_raw()
+    if first
+        spawn(&waker_loop, &waker_starts, WakerStack) match
+            Some(_) -> ()
+            None -> cannot_schedule()
+
+/** Raises the flag where a waker is set and the main thread is not in a wait that runs pinned threads,
+ * and answers whether the calling thread is to be signalled, which `signal_waker` does once the caller
+ * has let go of `sched`. */
+owe_waker() -> bool = waker_set.load() != 0 && main_blocked.load() == 0 && waker_owed.swap(1) == 0
+
+/** Has the calling thread see the flag. */
+signal_waker()
+    waker_lock.lock_raw()
+    waker_due.notify_one()
+    waker_lock.unlock_raw()
+
+/** Whether a waker is being called or about to be. The flag is read first: the calling thread says it
+ * is running before it lowers the flag. */
+waker_busy() -> bool = waker_owed.load() != 0 || waker_running.load() != 0
+
+/** The main thread begins a wait of the runtime's, in which it runs pinned threads itself. */
+main_blocks() = main_blocked.store(1)
+
+/** The main thread's wait has ended: a pinned thread ready and not run by it is the waker's again. */
+main_unblocks()
+    main_blocked.store(0)
+    if waker_set.load() != 0 && main_threads_ready() && owe_waker() then signal_waker()
+
+// The calling thread's life. Once a turn is over, the main thread looks for a deadlock again where it
+// waits for ever, since it finds none while a waker may still wake something.
+private waker_loop(starts: *Atomic[u64]) -> unit
+    _ = starts.add(1)
+    loop
+        take_turn()
+        waker_lock.lock_raw()
+        waker_running.store(0)
+        waker_rested.notify_all()
+        waker_lock.unlock_raw()
+        if main_watching.load() != 0 then poke_main()
+
+// Waits for the flag and lowers it, then calls the waker where a pinned thread waits for the main
+// thread. The waker is let go of as this returns, before the turn is said to be over.
+private take_turn()
+    waker_lock.lock_raw()
+    while waker_owed.load() == 0 do waker_due.wait(&waker_lock)
+    waker_turn += 1
+    waker_running.store(1)
+    waker_owed.store(0)
+    val now = waker
+    waker_lock.unlock_raw()
+    now match
+        Some(w) -> if main_blocked.load() == 0 && main_threads_ready() then (w.call)()
+        None -> ()
