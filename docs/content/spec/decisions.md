@@ -3959,9 +3959,10 @@ spelling is better, as each entry says.
 - **Choosing an instant for a skipped or repeated reading.** `dt.atZone(z)` answers
   `Result[Zoned, ZoneTimeError]` (`Skipped`, `Repeated`), and `atZoneEarlier(z)`/`atZoneLater(z)`,
   Sysl's `at_earlier`/`at_later`, always answer: the earlier or later instant of a repeated hour, and
-  in a skipped hour both push the reading past the gap by its length. A period on a `Zoned`, a
-  `with…` and `startOfDay` push past a gap and, in a repeated hour, keep the offset the reading had
-  where it is one of the two and otherwise take the earlier. *Why*: what the binding gives, and the
+  in a skipped hour both push the reading past the gap by its length. A period on a `Zoned` and a
+  `with…` push past a gap and, in a repeated hour, keep the offset the reading had
+  where it is one of the two and otherwise take the earlier (`startOfDay` did too, until the entry
+  "A `Zoned`'s start is never after its reading" below). *Why*: what the binding gives, and the
   established rule. *Alternatives*: slate's string choice (`"earlier" | "later" | "after"`), a
   `Pick` enum argument.
 - **A `Zoned`'s equality and order.** `==` needs the same instant in the same zone; `Ord` orders by
@@ -6865,6 +6866,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   each number, as a period writes it (a period's parts may differ in sign); rounding finer digits
   (loses time silently); a comma before the fraction and a fraction of an hour or a minute (`PT1,5H`),
   which ISO allows and `parseTime` does not read.
+- Proposed 2026-12-22 (branch `zoned-time`): **`d.atStartOfDay(z)` answers the instant the clocks go
+  forward where they skip midnight**, not midnight pushed on by the gap's length: Toronto's
+  1919-03-31 began at 00:30, its clocks having gone from 23:30 to 00:30, where the push gives 01:00.
+  The two agree wherever the gap begins at midnight. *Why*: the chapter's promise is the first
+  instant of the day, and an instant half an hour into it is not that. *Alternatives*: the push,
+  one rule for every skipped reading.
+- Settled on the user's delegation 2026-12-23 (built on branch `zoned-time`): **A `Zoned`'s start is
+  never after its reading.** `startOfDay`, `startOfWeek`, `startOfMonth` and `startOfYear` are the first
+  instant of the day they name, `date.atStartOfDay(zone)` of that date, so two readings of one day have
+  one start. *Why*: a start is what readings are grouped by and compared with. *Alternatives*: settled
+  as a period does, the rule until now, which gave the second of two midnights to a reading after both,
+  and 01:00 to Toronto's 1919-03-31T00:45, a start after its reading.
+  Proposed: `startOfHour`, `startOfMinute` and `startOfSecond` keep the reading's offset where the start
+  is repeated, so the second pass of an hour starts in the second pass, and where the clocks skip the
+  start they answer the instant the clocks go forward, the hour's first (00:30 for that 00:45, 01:01 for
+  01:30 in St. John's on 2007-03-11, 02:30 for 02:45 on Lord Howe Island on 2026-10-04).
+  *Alternatives*: pushed by the gap's length, which is later than the reading in the first two; the last
+  whole hour shown before the gap, in another hour than the reading's. `endOfMonth` settles as a period
+  does.
+- Proposed 2026-12-22 (branch `zoned-time`): **a reading outside the instants' range traps naming
+  it** (`the reading +302026-01-31T09:00:00 is outside Instant.Min to Instant.Max`), as a date outside
+  the dates does; a duration past the range traps as an integer overflow, as on an `Instant`.
+  `ZoneTimeError` is for a reading the clocks skip or repeat. *Alternatives*: a third variant,
+  `OutOfRange`, which every caller would then have to handle for readings 290,000 years away.
 - Settled on the user's delegation 2026-12-22 (built on branch `decimal-literals`): **`parsePeriod` reads weeks**, `P2W` as fourteen
   days, amending the 2026-11-11 entry above, which refused them. They stand between the months and
   the days, each part with its own sign (`P1Y2W`, `P1W-1D`), and their days are added to the day
