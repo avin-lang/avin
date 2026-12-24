@@ -157,7 +157,8 @@ past the month's end, trap. On a `Zoned` the wall reading changes and the zone r
 **Starting points.** `startOfYear`, `startOfMonth` and `startOfWeek` (the Monday) on `Date`,
 `DateTime` and `Zoned`, at midnight; `endOfMonth` on the same, the month's last day at the same
 time of day; `startOfDay`, `startOfHour`, `startOfMinute` and `startOfSecond` on `DateTime`
-and `Zoned` truncate the time of day. On a `Date` the date-only ones answer a `Date`; a `Date` has no
+and `Zoned` truncate the time of day. On a `Zoned` a start is never after the reading, whatever the
+clocks do there ([below](#zoned-arithmetic)). On a `Date` the date-only ones answer a `Date`; a `Date` has no
 `startOfHour`. A start or end that falls outside `Date.Min` to `Date.Max` traps naming the date
 (`Date.Max`, 11 July, has no `endOfMonth`). `d.onOrAfter(w)` is the first date on or after `d` falling on weekday `w`, and
 `d.onOrBefore(w)` the last on or before it: `date(2026, 8, 28).onOrAfter(Monday)` is 2026-08-31, and
@@ -239,10 +240,16 @@ t + days(1)                // 2026-03-08T10:00:00-04:00[America/Toronto]: 24 hou
 A period's answer is the wall reading moved by the calendar and resolved in the zone again. A reading
 landing in the hour the clocks **skip** is pushed forward past the gap by the gap's length (02:30 on
 2026-03-08 becomes 03:30). One landing in the hour the clocks **repeat** keeps the offset it had
-where that is one of the two, and otherwise takes the earlier. The `with…`, `startOf…` and `endOfMonth`
-methods of a `Zoned` settle their reading by the same rule. So `startOfDay` on a day whose midnight is
-repeated answers the midnight at the offset the reading had, and `date.atStartOfDay(zone)` is always
-the day's first instant.
+where that is one of the two, and otherwise takes the earlier. The `with…` methods and `endOfMonth` of a
+`Zoned` settle their reading by the same rule.
+
+**A start is never after its reading.** On a `Zoned`, `startOfDay` is the first instant of the day,
+`date.atStartOfDay(zone)`, and `startOfWeek`, `startOfMonth` and `startOfYear` the first instant of the
+day they name, so every reading of one day has the same start: the earlier midnight where it is
+repeated, and where the clocks skip it, the instant they go forward (00:30 on 1919-03-31 in Toronto).
+`startOfHour`, `startOfMinute` and `startOfSecond` keep the reading's offset where the start is
+repeated, and where the clocks skip the start, answer the instant they go forward: on Lord Howe Island,
+whose clocks went from 02:00 to 02:30 on 2026-10-04, the hour of 02:45 starts at 02:30.
 
 ## Zones
 

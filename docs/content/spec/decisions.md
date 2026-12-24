@@ -3959,9 +3959,10 @@ spelling is better, as each entry says.
 - **Choosing an instant for a skipped or repeated reading.** `dt.atZone(z)` answers
   `Result[Zoned, ZoneTimeError]` (`Skipped`, `Repeated`), and `atZoneEarlier(z)`/`atZoneLater(z)`,
   Sysl's `at_earlier`/`at_later`, always answer: the earlier or later instant of a repeated hour, and
-  in a skipped hour both push the reading past the gap by its length. A period on a `Zoned`, a
-  `with…` and `startOfDay` push past a gap and, in a repeated hour, keep the offset the reading had
-  where it is one of the two and otherwise take the earlier. *Why*: what the binding gives, and the
+  in a skipped hour both push the reading past the gap by its length. A period on a `Zoned` and a
+  `with…` push past a gap and, in a repeated hour, keep the offset the reading had
+  where it is one of the two and otherwise take the earlier (`startOfDay` did too, until the entry
+  "A `Zoned`'s start is never after its reading" below). *Why*: what the binding gives, and the
   established rule. *Alternatives*: slate's string choice (`"earlier" | "later" | "after"`), a
   `Pick` enum argument.
 - **A `Zoned`'s equality and order.** `==` needs the same instant in the same zone; `Ord` orders by
@@ -6871,14 +6872,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   The two agree wherever the gap begins at midnight. *Why*: the chapter's promise is the first
   instant of the day, and an instant half an hour into it is not that. *Alternatives*: the push,
   one rule for every skipped reading.
-- Proposed 2026-12-22 (branch `zoned-time`): **a `Zoned`'s `startOf…` and `endOfMonth` settle their
-  reading as a period does**, extending the rule above for `startOfDay` to its siblings, so
-  `startOfHour` in the second pass of a repeated hour stays in the second pass. *Costs*: on a day
-  whose midnight is repeated, `startOfDay` of a later reading is the second midnight, and where a gap
-  begins before the truncated reading, the pushed answer can fall after the reading it started from
-  (Toronto, 1919-03-31T00:45, whose `startOfHour` and `startOfDay` are 01:00). *Alternatives*:
-  `startOfDay` as `date.atStartOfDay(zone)`, never after its reading. Review with the user whether
-  `startOfDay` should be that.
+- Settled on the user's delegation 2026-12-23 (built on branch `zoned-time`): **A `Zoned`'s start is
+  never after its reading.** `startOfDay`, `startOfWeek`, `startOfMonth` and `startOfYear` are the first
+  instant of the day they name, `date.atStartOfDay(zone)` of that date, so two readings of one day have
+  one start. *Why*: a start is what readings are grouped by and compared with. *Alternatives*: settled
+  as a period does, the rule until now, which gave the second of two midnights to a reading after both,
+  and 01:00 to Toronto's 1919-03-31T00:45, a start after its reading.
+  Proposed: `startOfHour`, `startOfMinute` and `startOfSecond` keep the reading's offset where the start
+  is repeated, so the second pass of an hour starts in the second pass, and where the clocks skip the
+  start they answer the instant the clocks go forward, the hour's first (00:30 for that 00:45, 01:01 for
+  01:30 in St. John's on 2007-03-11, 02:30 for 02:45 on Lord Howe Island on 2026-10-04).
+  *Alternatives*: pushed by the gap's length, which is later than the reading in the first two; the last
+  whole hour shown before the gap, in another hour than the reading's. `endOfMonth` settles as a period
+  does.
 - Proposed 2026-12-22 (branch `zoned-time`): **a reading outside the instants' range traps naming
   it** (`the reading +302026-01-31T09:00:00 is outside Instant.Min to Instant.Max`), as a date outside
   the dates does; a duration past the range traps as an integer overflow, as on an `Instant`.
