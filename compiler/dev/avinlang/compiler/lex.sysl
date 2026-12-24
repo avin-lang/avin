@@ -476,6 +476,10 @@ private unterminated_literal(opening: Span, what: string) -> Diagnostic
     val string_note = "a string ends on the line it starts; for more lines, use `\"\"\"`"
     error(opening, "unterminated " + what).with_note(if what == "character literal" then char_note else string_note)
 
+// The error of an interpolated literal whose writer meant the `$"` at offset `at` to end it.
+private dollar_quote_literal(at: usize, what: string) -> Diagnostic =
+    error(Span(at, at + 2), "unterminated " + what + ": `$\"` is a double quote inside it, not its end").with_note("to end it with a dollar sign, double the dollar: `$$\"`")
+
 // The offset of the line break ending the line that `at` is on, or `limit` where the text ends
 // before one.
 private line_end_from(text: []const u8, at: usize, limit: usize) -> usize
@@ -487,29 +491,32 @@ private line_end_from(text: []const u8, at: usize, limit: usize) -> usize
 // `${…}` hole may run on over lines, and a string or character literal inside a hole ends on its own
 // line. `closed` says whether the closing quote came; `end` is just past it, or where the text ran
 // out: a line break or the end. `opening` is the quote of what was left open, the literal's own or
-// one inside a hole (`inner`).
+// one inside a hole (`inner`). `dollar_quotes` holds the offset of each `$"` in its text.
 private struct LiteralScan
     closed: bool
     end: usize
     opening: usize
     inner: bool
+    dollar_quotes: Buf[usize]
 
 private scan_interpolated(text: []const u8, quote: usize, limit: usize, decode: bool) -> LiteralScan
     var i = quote + 1
+    var dollar_quotes: Buf[usize] = buf()
     loop
-        if i >= limit || text[i] == u8('\n') then return LiteralScan(false, i, quote, false)
+        if i >= limit || text[i] == u8('\n') then return LiteralScan(false, i, quote, false, dollar_quotes)
         val c = text[i]
         val next = if i + 1 < limit then text[i + 1] else u8('\n')
-        if c == u8('"') then return LiteralScan(true, i + 1, quote, false)
+        if c == u8('"') then return LiteralScan(true, i + 1, quote, false, dollar_quotes)
         if c == u8('\\')
             i += if next != u8('\n') && (decode || next == u8('"') || next == u8('\\')) then 2 else 1
         elif c == u8('$') && (next == u8('$') || next == u8('"'))
+            if next == u8('"') then dollar_quotes.push(i)
             i += 2
         elif c == u8('$') && next == u8('{')
             i += 2
             var depth = 1usize
             while depth > 0
-                if i >= limit then return LiteralScan(false, i, quote, false)
+                if i >= limit then return LiteralScan(false, i, quote, false, dollar_quotes)
                 val b = text[i]
                 i += 1
                 if b == u8('{') then depth += 1
@@ -517,12 +524,83 @@ private scan_interpolated(text: []const u8, quote: usize, limit: usize, decode: 
                 elif b == u8('"') || b == u8('\'')
                     val inner = i - 1
                     loop
-                        if i >= limit || text[i] == u8('\n') then return LiteralScan(false, i, inner, true)
+                        if i >= limit || text[i] == u8('\n') then return LiteralScan(false, i, inner, true, dollar_quotes)
                         val q = text[i]
                         i += 1
                         if q == u8('\\') && i < limit && text[i] != u8('\n') then i += 1
                         elif q == b then break
         else i += 1
+
+// The `$"` of an interpolated literal that its writer most likely meant as a dollar sign and the
+// closing quote, where the literal so read leaves its line with a literal unclosed: this one, or one
+// after the quote it ended at instead. It is the first `$"` that code can follow and after which every
+// literal on the line closes. A `$"` with an odd number of others before it closes a quotation written
+// `$"…$"`, and is not one. `eol` is the end of the line the literal opens on.
+private mistaken_dollar_quote(text: []const u8, scan: LiteralScan, eol: usize) -> Option[usize]
+    if scan.closed && (scan.end > eol || line_literals_close(text, scan.end, eol)) then return None
+    var n = 0usize
+    while n < scan.dollar_quotes.len()
+        val at = scan.dollar_quotes[n]
+        if at + 2 <= eol && code_can_follow(text, at + 2, eol) && line_literals_close(text, at + 2, eol) then return Some(at)
+        n += 2
+    None
+
+// Whether what stands at `from` can follow a literal in code: the end of the line, a comment, a closing
+// bracket, a comma, a member, an operator with a blank after it, or a word that goes on with an
+// expression.
+private code_can_follow(text: []const u8, from: usize, eol: usize) -> bool
+    var i = from
+    while i < eol && is_block_blank(text[i]) do i += 1
+    if i >= eol then return true
+    val c = text[i]
+    val next = if i + 1 < eol then text[i + 1] else u8(' ')
+    if c == u8(')') || c == u8(']') || c == u8('}') || c == u8(',') then return true
+    if c == u8('/') && next == u8('/') then return true
+    if c == u8('.') then return name_start_at(text[0..<eol], i + 1)
+    var j = i
+    while j < eol && "+-*/%<>=!&|?:".bytes.contains(text[j]) do j += 1
+    if j > i then return j >= eol || is_block_blank(text[j])
+    if i == from then return false
+    while j < eol && is_ident_cont(text[j]) do j += 1
+    from_utf8_unchecked(text[i..<j]) match
+        "then" | "else" | "do" | "match" | "and" | "or" | "is" | "if" -> true
+        _ -> false
+
+// Whether every literal from `from` to the end of its line closes on the line, each read as written or
+// each interpolated one ended at a `$"` that code can follow.
+private line_literals_close(text: []const u8, from: usize, eol: usize) -> bool =
+    literals_close(text, from, eol, false) || literals_close(text, from, eol, true)
+
+private literals_close(text: []const u8, from: usize, eol: usize, at_dollar_quote: bool) -> bool
+    var s = scanner(text[0..<eol])
+    s.reset(from)
+    loop
+        if s.at_end() || s.starts_with("//".bytes) then return true
+        val start = s.mark()
+        val c = s.peek().unwrap()
+        if at_name_start(&s)
+            read_name(&s)
+            val quote = s.mark()
+            // A text block runs on past the line.
+            if opens_text_block(&s) then return true
+            if s.peek() == Some(u8('"'))
+                val word = from_utf8_unchecked(text[start..<quote])
+                val scan = scan_interpolated(text, quote, eol, word == "s" || word == "f")
+                if at_dollar_quote && scan.dollar_quotes.len() > 0 && code_can_follow(text, scan.dollar_quotes[0] + 2, eol)
+                    s.reset(scan.dollar_quotes[0] + 2)
+                elif scan.closed then s.reset(scan.end)
+                else return false
+        elif opens_text_block(&s) then return true
+        elif c == u8('"') || c == u8('\'')
+            s.bump()
+            loop
+                if s.at_end() then return false
+                val q = s.peek().unwrap()
+                s.bump()
+                if q == u8('\\') && !s.at_end() then s.bump()
+                elif q == c then break
+        elif c == u8('$') then return false
+        else s.bump()
 
 // The offset of the start of the line that `at` is on, no earlier than `limit`.
 private line_start_from(text: []const u8, at: usize, limit: usize) -> usize
@@ -892,7 +970,14 @@ private lex_range(text: []const u8, range: Span, lines: bool, margin: usize) -> 
                 val quote = s.mark()
                 val what = if word == "raw" then "raw string literal" else "interpolated string literal"
                 val scan = scan_interpolated(text, quote, range.end, word == "s" || word == "f")
-                if scan.closed
+                val mistaken = if scan.dollar_quotes.len() == 0 then None else mistaken_dollar_quote(text, scan, line_end_from(text, quote, range.end))
+                if mistaken is Some(at)
+                    // The literal ends where its writer meant it to, so the rest of the line is read
+                    // as the code it is.
+                    rep.add(dollar_quote_literal(at, what))
+                    s.reset(at + 2)
+                    out.push(Unclosed, s.span_from(start))
+                elif scan.closed
                     var lit = scanner(text[0..<scan.end])
                     lit.reset(quote)
                     val read = read_interpolated_literal(&lit, word)
@@ -1087,8 +1172,11 @@ private scan_numeric(s: *Scanner) -> Result[bool, LitError]
     if !real then return Ok(false)
     s.reset(start)
     read_number(s) match
-        Ok(Real(value)) -> if value.is_infinite() then Err(BadReal(Span(start, s.offset))) else Ok(true)
+        Ok(Real(_)) -> Ok(true)
         Ok(Int(_)) -> Ok(false)
+        // One past a `real`'s range is still a decimal literal: what it is depends on the type
+        // expected, which the checker knows.
+        Err(BadReal(_)) -> Ok(true)
         Err(e) -> Err(e)
 
 private scan_integer(s: *Scanner) -> Result[unit, LitError]

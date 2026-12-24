@@ -61,7 +61,7 @@ a shim would add a compile step, a cache and a Sysl dependency and check nothing
      driver reads without running it, so a build for another machine measures that machine;
    - **the glue**: a small C function for each thing that is a C *expression* rather than a function
      — a field read, a [`retain` or `release`](#handles) written as an expression, a
-     [conversion between handle types](#handles-and-c-s-inheritance), a [buffer's
+     [conversion between handle types](#handles-and-cs-inheritance), a [buffer's
      length](#buffers), a struct [passed by value](#structs-by-value), a macro.
 3. **Lower** gives each binding a body: convert the arguments, call the C symbol (or its glue),
    convert the result, as MIR the rest of the compiler already knows. **Emit** declares the C symbol
@@ -282,7 +282,7 @@ dependencies {
   are dropped; every other flag (`-framework`, `-pthread`) is kept.
 - **The system's own libraries stay dynamic.** A name none of the `-L` directories holds is one the
   linker finds by itself, in the system (libSystem and libz on macOS), and stays `-l<name>`, unless
-  the program names it in [`static-system`](#the-system-s-libraries).
+  the program names it in [`static-system`](#the-systems-libraries).
 - **A library `link` names is linked the same way**, from its library's `search` directories: each
   `-l<name>` whose `lib<name>.a` is in one of them becomes the archive's path, and a name none of them
   holds is the system's.
@@ -403,7 +403,8 @@ Avin has no unsigned integers, so a `size_t` or a `uint32_t` is a `long` (or an 
 values fit) and a negative value passed for one stops the program:
 
 ```text
-avin: trap: value out of range for u64 (size_t) at main.avin:12:5
+avin: trap: value out of range for u64 (size_t)
+  at main.avin:12:5
 ```
 
 The width of `long`, `size_t` and each typedef is the target's, measured by the C unit; the check is
@@ -415,7 +416,8 @@ as `real`. `signed char` crosses only as an integer type, and `char` only as `by
 what the binding's Avin type holds stops the program naming that type, as a Sysl binding's does:
 
 ```text
-avin: trap: value out of range for long at main.avin:13:13
+avin: trap: value out of range for long
+  at main.avin:13:13
 ```
 
 ## Strings
@@ -425,7 +427,8 @@ avin: trap: value out of range for long at main.avin:13:13
   string holding U+0000 stops the program at the call, since C would read the NUL as its end:
 
   ```text
-  avin: trap: the string passed to `name` of `set` holds a NUL at byte 3 at main.avin:9:5
+  avin: trap: the string passed to `name` of `set` holds a NUL at byte 3
+    at main.avin:9:5
   ```
 
 - **A `char *` result, or a `const char *` one, is copied into a new `string`**, up to its NUL. The
@@ -433,7 +436,9 @@ avin: trap: value out of range for long at main.avin:13:13
   ill-formed sequence starts at:
 
   ```text
-  avin: trap: `mlt_properties_get` answered a string that is not UTF-8 at byte 2 at main.avin:7:9
+  avin: trap: `mlt_properties_get` answered a string that is not UTF-8 at byte
+              2
+    at main.avin:7:9
   ```
 
   A binding that wants the bytes as they are answers `Array[byte]` instead, copied up to the NUL,
@@ -483,7 +488,8 @@ A pointer C may answer null is bound as an `Option`: null is `None`. Bound as th
 result stops the program at the call:
 
 ```text
-avin: trap: `mlt_profile_init` answered null at main.avin:4:15
+avin: trap: `mlt_profile_init` answered null
+  at main.avin:4:15
 ```
 
 A pointer parameter bound as an `Option` passes null for `None`. Strings, handles and arrays may each
@@ -1119,7 +1125,8 @@ writes the type it mirrors, as a parameter, a result, a status or an out value, 
 A value C answers that no variant holds stops the program at the call:
 
 ```text
-avin: trap: `cairo_status` answered a value no variant of `Status` holds at status.avin:7:1
+avin: trap: `cairo_status` answered a value no variant of `Status` holds
+  at status.avin:7:1
 ```
 
 Where two enumerators have one value, both variants cross as it, and the value comes back as the
@@ -1405,7 +1412,8 @@ is unchanged. A binding answers such memory in one of two ways:
   used stops the program ([proposed](/spec/decisions/#proposed)):
 
   ```text
-  avin: trap: the `ByteView` of `Frame` was closed when `Frame` was used again at main.avin:22:17
+  avin: trap: the `ByteView` of `Frame` was closed when `Frame` was used again
+    at main.avin:22:17
   ```
 
 ```avin
@@ -1482,7 +1490,9 @@ px.update(4, byte(0))
 ```
 
 ```text
-avin: trap: the `MutByteView` of `Surface` was closed when `Surface` was used again at main.avin:4:5
+avin: trap: the `MutByteView` of `Surface` was closed when `Surface` was
+            used again
+  at main.avin:4:5
 ```
 
 ### Memory Avin gives C
@@ -1654,7 +1664,9 @@ on(event: string, @threaded listener: (Properties, EventData) -> unit)
   ([proposed](/spec/decisions/#proposed)):
 
   ```text
-  avin: trap: the `ByteView` lent to the function given to `writePngStream` was closed when it returned at main.avin:14:13
+  avin: trap: the `ByteView` lent to the function given to `writePngStream`
+              was closed when it returned
+    at main.avin:14:13
   ```
 
   A callback answers no view, and the C unit checks each lent pointer points at bytes one byte wide.
