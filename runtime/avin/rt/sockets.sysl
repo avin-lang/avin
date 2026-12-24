@@ -30,16 +30,26 @@ import sysl.time.micros
 // taken again under a newer token, and wakes nobody.
 
 /** One waiting thread's place among the poller's tokens: its waiter, null while the slot is free, and
- * how many times the slot has been taken, which a token carries in its high half. */
+ * how many times the slot has been taken, which a token carries in its high half; and whether the
+ * deadlock check leaves the wait out, as it does one for a signal in the background. */
 struct IoSlot
     waiter: *Waiter
     round: u32
+    aside: bool
 
 /** The waits on one descriptor: the token of the slot of the thread waiting for it to be readable,
- * and of the one waiting for it to be writable, 0 for none. */
+ * and of the one waiting for it to be writable, 0 for none; and whether it is a signal's. */
 struct FdWaits
     reading: u64
     writing: u64
+    signal: u8
+
+/** A descriptor that is not a signal's. */
+const NoSignal: u8 = 0
+/** The descriptor of a signal watched by the program (`signals.sysl`). */
+const AskedSignal: u8 = 1
+/** The descriptor of a signal watched in the background. */
+const BackgroundSignal: u8 = 2
 
 /** The time-out code of the platform, which `sysl.net.timed_out` recognises. */
 #if bsd
@@ -80,12 +90,13 @@ var io_parks: Atomic[u64] = Atomic(0)
  * how its connections wait. */
 socket_parks() -> long = long(io_parks.load())
 
-/** How many of the poller's slots are taken: the threads parked on it now. */
+/** How many of the poller's slots are taken: the threads parked on it now, but for those the deadlock
+ * check leaves out. */
 socket_waiters() -> long
     io_lock.lock()
     var n: long = 0
     for i in 0..<io_slots.len()
-        if io_slots[i].waiter != null then n += 1
+        if io_slots[i].waiter != null && !io_slots[i].aside then n += 1
     io_lock.unlock()
     n
 
@@ -116,10 +127,11 @@ private cannot_poll() -> never
 /** Under `io_lock`: a slot for `w`, and the token naming it. */
 take_slot(w: *Waiter) -> u64
     if io_free.len() == 0
-        io_slots.push(IoSlot(null, 0))
+        io_slots.push(IoSlot(null, 0, false))
         io_free.push(io_slots.len() - 1)
     val i = io_free.pop().unwrap()
     io_slots[i].waiter = w
+    io_slots[i].aside = false
     io_slots[i].round += 1
     (u64(io_slots[i].round) << 32) | u64(i)
 
@@ -193,13 +205,31 @@ private registered(p: Poller, fd: int, interest: []const Interest) -> Result[uni
         Err(AlreadyExists) -> p.modify(fd, interest, u64(fd), OneShot)
         r -> r
 
+/** Under `io_lock`: makes room for what is known of the descriptor `fd`, which is not negative. */
+private know_fd(fd: int)
+    while io_fds.len() <= usize(fd) do io_fds.push(FdWaits(0, 0, NoSignal))
+
+/** Marks the descriptor `fd` as a signal's, `AskedSignal` or `BackgroundSignal`, or as none's. */
+mark_signal(fd: int, what: u8)
+    io_lock.lock()
+    know_fd(fd)
+    io_fds[fd].signal = what
+    io_lock.unlock()
+
+/** Which signal's descriptor `fd` is: `NoSignal`, `AskedSignal` or `BackgroundSignal`. */
+signal_mark(fd: int) -> u8
+    io_lock.lock()
+    val what = if fd < 0 || usize(fd) >= io_fds.len() then NoSignal else io_fds[fd].signal
+    io_lock.unlock()
+    what
+
 // Under `io_lock`: makes `token` the waiter of `fd` for `interest` and registers the descriptor for
 // it, with whatever the other direction waits for; a failure to register leaves the direction
 // unwaited.
 begin_fd_wait(p: Poller, fd: int, interest: Interest, token: u64) -> Result[unit, IoError]
     if fd < 0 then return Err(from_errno(BadDescriptorCode))
     val i = usize(fd)
-    while io_fds.len() <= i do io_fds.push(FdWaits(0, 0))
+    know_fd(fd)
     interest match
         Readable -> io_fds[i].reading = token
         Writable -> io_fds[i].writing = token
@@ -281,8 +311,9 @@ private park_on_fd(ctx: *Context, fd: int, interest: Interest, deadline: long) -
 /** Registers `fd` with the poller for one report of being ready for `interest`, to wake `w` when it
  * comes: answers the token naming `w`'s slot, or 0 where the poller cannot take the descriptor. A
  * descriptor already ready is reported at once. The slot is let go by the poller's thread when the
- * report comes, or by `unwatch_fd`, whichever is first. */
-watch_fd(w: *Waiter, fd: int, interest: Interest) -> u64
+ * report comes, or by `unwatch_fd`, whichever is first. The deadlock check leaves the wait out where
+ * `aside`. */
+watch_fd(w: *Waiter, fd: int, interest: Interest, aside: bool) -> u64
     io_lock.lock()
     val p = poller() match
         Ok(q) -> q
@@ -290,6 +321,7 @@ watch_fd(w: *Waiter, fd: int, interest: Interest) -> u64
             io_lock.unlock()
             return 0
     val token = take_slot(w)
+    io_slots[token & 4294967295].aside = aside
     if begin_fd_wait(p, fd, interest, token).is_err()
         _ = give_slot(token)
         io_lock.unlock()
