@@ -3933,6 +3933,9 @@ private refuse_impl_trait(c: *Checker, unit: usize, at: Span, t: &Type) -> bool
     val k = *t match
         Class(k, _, _) -> k
         _ -> return false
+    if c.classes[k].shape_parts is Some(_)
+        c.note(unit, at, s"${type_name_quoted(t)} is the type of a generic function, which no impl makes another type conform to; write a generic lambda that calls the type's method")
+        return true
     if !is_sysl_trait(c.classes[k].decl) then return false
     c.note(unit, at, s"`${c.classes[k].name}` is a Sysl trait, which an impl does not implement: a Sysl handle whose Sysl type implements it names it after `:`, as in `class Editor: ${c.classes[k].name}`, and an Avin type implementing it needs the adapter the shim generates for it, which is not built yet")
     true
@@ -11192,6 +11195,7 @@ private structural_sendability(f: Conformances, x: &Type, k: usize, a: SendAssum
                 val copy = if cls.name == "Buffer" || cls.name == "Array" || cls.name == "Deque" then "; an immutable copy (`toVector`) is sendable" elif cls.name == "Map" then "; an immutable copy (`toMap`) is sendable" elif cls.name == "Set" then "; an immutable copy (`toSet`) is sendable" else ""
                 // A collection's companion object, which makes collections, holds none itself.
                 if copy != "" && !cls.decl.object then return CannotSend(s"it is mutable$copy")
+            if cls.shape_parts is Some(_) then return CannotSend("it is a generic function value, and what its copies capture and call is not known where it is sent")
             if cls.decl.modifier == "trait"
                 return CannotSend(s"it is a trait that does not promise to be sendable; declare it `trait ${cls.name}: Sendable`, and every type implementing it is checked to be")
             if !top && (cls.decl.modifier == "open" || cls.decl.modifier == "abstract")
@@ -24474,6 +24478,7 @@ private made_type(c: *Checker, expected: Option[&Type]) -> Option[&Type]
 // the variant's own, `(text: string) -> Msg` taken as `(string) -> Msg`.
 private variant_function(c: *Checker, at: Span, callee: &Expr, written: string, v: VariantRef, explicit: Option[Buf[&TypeExpr]], expected: Option[&Type]) -> &TExpr
     val unit = unit_of(c)
+    if explicit is None && generic_wanted(c, expected) is Some(_) then return generic_wrapper(c, at, callee, written, expected.unwrap())
     // Where a value of the variant's own type is expected, the call was meant.
     if expected is Some(t)
         if *zonk(c, t) is Data(id, _, _) && id == v.data
@@ -29522,6 +29527,7 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
             if explicit is Some(types)
                 val value = check_expr(c, named, None)
                 val applies = generic_applies(c, value.ty)
+                if generic_wanted(c, Some(value.ty)) is Some(_) && refuse_value_arguments(c, at, value.ty, args) then return TExpr(at, ErrorType, UnitConst)
                 if applies.len() > 0 then return call_method(c, at, named.span, value, "apply", applies, args, Some(types), expected, false)
             return value_call(c, at, callee, args)
     if name == MachineStop then return check_expr(c, stop_value(c, args[0].value), expected)
@@ -29532,10 +29538,11 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
     if explicit is Some(types) && names_value_of_scope(c, name)
         val value = check_expr(c, named, None)
         val applies = generic_applies(c, value.ty)
-        if applies.len() > 0 && !(generic_wanted(c, Some(value.ty)) is Some(_) && refuse_named_arguments(c, args)) then return call_method(c, at, named.span, value, "apply", applies, args, Some(types), expected, false)
+        val refused = generic_wanted(c, Some(value.ty)) is Some(_) && refuse_value_arguments(c, at, value.ty, args)
+        if applies.len() > 0 && !refused then return call_method(c, at, named.span, value, "apply", applies, args, Some(types), expected, false)
         for a in args
             check_ignored(c, a.value)
-        return bracketed_value(c, callee, named, value, types)
+        return if refused then TExpr(at, ErrorType, UnitConst) else bracketed_value(c, callee, named, value, types)
     // A `static lazy val` of the impl is a value, which the call applies.
     if explicit is None && type_value_named(c, name) is Some(_) then return value_call(c, at, callee, args)
     class_member(c, name) match
@@ -30150,9 +30157,11 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     if !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
         var retried = false
         for j in 0..<args.len()
-            // So is a function's name, which may take apart the tuple a candidate's function is given.
+            // So is a function's name, which may take apart the tuple a candidate's function is given,
+            // and a generic function value, which is a plain function at the type arguments a
+            // candidate's asks for.
             if typed[j] is Some(t)
-                if collection_literal(argument_value(args[j])) || (names_function(argument_value(args[j])) && apart_offered(c, t.ty, views, bound_signatures, bindings, args, j))
+                if collection_literal(argument_value(args[j])) || (names_function(argument_value(args[j])) && apart_offered(c, t.ty, views, bound_signatures, bindings, args, j)) || is_generic_function_type(zonk(c, t.ty))
                     typed[j] = None
                     trials.push(j)
                     retried = true
@@ -34929,7 +34938,10 @@ private call_checked(c: *Checker, at: Span, callee_span: Span, f: &TExpr, args: 
             TExpr(at, r, CallValue(f, typed))
         _ ->
             if generic_wanted(c, Some(ty)) is Some(_)
-                if refuse_named_arguments(c, args) then return TExpr(at, ErrorType, UnitConst)
+                if refuse_value_arguments(c, at, ty, args)
+                    for a in args
+                        check_ignored(c, a.value)
+                    return TExpr(at, ErrorType, UnitConst)
             // A sequence is a function from index to element: calling one calls its `apply`.
             val applies = apply_methods(c, ty)
             if applies.len() > 0 then return call_method(c, at, callee_span, f, "apply", applies, args, None, None, false)
@@ -39686,7 +39698,7 @@ private field_type_code(c: *Checker, at: Span, t: &Type) -> &Expr
             home = c.data[id].module_name
             parts = xs
         Class(k, _, xs) ->
-            name = c.classes[k].name
+            name = if c.classes[k].shape_parts is Some(_) then "generic function" else c.classes[k].name
             home = c.classes[k].module_name
             parts = xs
         Opaque(a, n, xs, _) ->
@@ -40139,6 +40151,9 @@ private generic_value(c: *Checker, at: Span, scope: GenericScope, own: Buf[TypeP
         cannot_infer(c, unit, at, s"cannot infer the whole type of this generic function value, ${type_name_quoted(function)}; write the type it yields, as in `(…: T)` around its body")
         give_up_unknowns(c, function)
         return TExpr(at, ErrorType, UnitConst)
+    if names_pattern_type(function)
+        c.note(unit, at, s"this generic function value is ${type_article_quoted(function)}, which names a type hidden by a variant: such a type is known only in the arm that takes the variant apart, and a generic function type is known everywhere; have it yield a type that does not name it")
+        return TExpr(at, ErrorType, UnitConst)
     val ty = shape_type(c, unit, at, scope.owner, from, own, function)
     var symbol = c.symbols[f]
     val d = symbol.decl
@@ -40160,7 +40175,7 @@ private value_class(c: *Checker, unit: usize, at: Span, f: usize, scope: Generic
     val id = c.classes.len()
     val owner = class_owner(id)
     val root = c.symbols[c.body.root]
-    val within = s"${root.module_name}.${root.name}${root.overload}"
+    val within = s"${if root.module_name == "" then "" else root.module_name + "."}${root.name}${root.overload}"
     val number = c.generic_values.get(within).unwrap_or(0) + 1
     c.generic_values.put(within, number)
     val name = s"generic function $number of $within"
@@ -40264,7 +40279,7 @@ private generic_wrapper(c: *Checker, at: Span, callee: &Expr, name: string, expe
     c.generic = outer
     restore_vars(c, saved)
     if !fits_type
-        c.note(unit_of(c), at, s"`$name` is not a function that can be called as ${type_name_quoted(want)} says, whatever types its type parameters stand for")
+        c.note(unit_of(c), at, s"`$name` is not a function that can be called as ${type_name_quoted(want)} says")
         return TExpr(at, ErrorType, UnitConst)
     val value = generic_value(c, at, scope, own, lambda, Some(wanted))
     if value.kind is FunctionValue(f, _)
@@ -40313,11 +40328,15 @@ private generic_method_named(c: *Checker, at: Span, receiver: &TExpr, name: stri
  * arguments that make it one, as a named generic function is. */
 private to_plain(c: *Checker, t: &TExpr, want: &Type) -> &TExpr
     if generic_wanted(c, Some(t.ty)) is Some((k, _))
-        if *zonk(c, want) is Function(_, _, _) then return method_value(c, t.span, t, c.classes[k].methods[0], None, Some(want))
+        val m = c.classes[k].methods[0]
+        // One of another number of parameters is reported as the value it is.
+        if *zonk(c, want) is Function(ps, _, _)
+            if ps.len() - contextual_count(ps) == c.symbols[m].decl.params.len() then return method_value(c, t.span, t, m, None, Some(want))
     t
 
-/** Reports an argument of a generic function value's call that is not given by position. */
-private refuse_named_arguments(c: *Checker, args: Buf[Argument]) -> bool
+/** Reports arguments that a value of the generic function type `ty`, called at `at`, does not take:
+ * one not given by position, or another number of them. */
+private refuse_value_arguments(c: *Checker, at: Span, ty: &Type, args: Buf[Argument]) -> bool
     for a in args
         if is_contextual_argument(a)
             c.note(unit_of(c), a.span, "a generic function value has no `using` section, so this argument passes nothing")
@@ -40325,7 +40344,11 @@ private refuse_named_arguments(c: *Checker, args: Buf[Argument]) -> bool
         if a.name is Some(n)
             c.note(unit_of(c), a.span, s"a function value takes its arguments by position, so `$n` cannot be named")
             return true
-    false
+    val (k, _) = generic_wanted(c, Some(ty)).unwrap()
+    val wanted = c.symbols[c.classes[k].methods[0]].decl.params.len()
+    if args.len() == wanted then return false
+    c.note(unit_of(c), at, s"this function takes ${count(wanted, "argument")}, not ${args.len()}")
+    true
 
 /** The type parameter list to write before a lambda expected as the generic function type `t`. */
 private written_list(t: &Type) -> string

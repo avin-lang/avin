@@ -20606,6 +20606,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   expected type, which can be added later and breaks nothing.
 - Proposed (branch `generic-lambdas`): **`@sendable` and `using` are refused in a generic function
   type**. ALTERNATIVE: allowing them once a program needs them; neither changes what is accepted now.
+- Proposed (branch `generic-lambdas`, found while building it): **a function's name becomes a generic
+  function value as the generic lambda calling it would**, so it is checked as a call at unknown types,
+  a parameter with a default may be left out, an overload is chosen as a call chooses, and a variant or
+  a class is given by its constructor's name. A static member of a type is refused by name, the lambda
+  being as short. ALTERNATIVE: comparing signatures, a second set of rules that would part from a call's.
+- Proposed (branch `generic-lambdas`): **no class and no impl conforms to a generic function type**,
+  though a class may be a subtype of a plain function type. WHY: the trait has no name to implement and
+  its values stay what the page says they are. ALTERNATIVE: allowing `class C: [T] -> (T) -> T` with an
+  `apply`, which can be added later and breaks nothing.
+- Proposed (branch `generic-lambdas`): **a generic function value may capture a value of a type hidden
+  by a variant, and its type may not name one**. WHY: the class made for the value conforms to its type
+  everywhere, where the hidden type is unknown. ALTERNATIVE: refusing the capture too, which is sound
+  already and needed by the arm that shows a hidden value.
 - Settled on the user's delegation 2026-12-22 (built on branch `fmt-tuple-comma`): **`avin fmt`
   lays out a tuple whose item must break at an operator as it does a call's arguments**, one item
   per line and the closing bracket on its own line, and so any list that begins an argument; before,

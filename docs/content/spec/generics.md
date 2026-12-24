@@ -773,7 +773,8 @@ cannot do that: there the caller of `both` chooses one `T` for the whole call.
 
 - The list is a function's own type parameter list: bounds (`[T: Ord & Show]`), a bound by an
   earlier parameter, lower bounds and constructor parameters (`[F[_]: Functor, A]`). It names at
-  least one parameter, and a variance mark in it is an error, as it is on a function's.
+  least one parameter, a variance mark in it is an error, as it is on a function's, and so is the
+  name of a type parameter already in scope there, as it is in a local function's.
 - What follows a type's list is a function type with its parameters in parentheses; what follows a
   value's list is a lambda in any of its forms, one with a block or clauses for a body included.
   `->` associates to the right, so a result may be generic itself: `(int) -> [T] -> (T) -> T`. In a
@@ -802,7 +803,7 @@ A generic function type is given a value by:
 
 - a generic lambda;
 - a value of the same type, or of a subtype;
-- the **name of a function**, a method value included, that can be called as the type says: with the
+- the **name of a function**, a method value or a constructor included, that can be called as the type says: with the
   type's parameters standing for unknown types that have only their bounds, some instance of the
   function takes those parameters and yields that result. So `identity` is an `[T] -> (T) -> T`, a
   function requiring `T: Ord` is an `[T: Ord] -> (T, T) -> T` and not an `[T] -> (T, T) -> T`, and
@@ -856,6 +857,9 @@ Each of these is an error that says so:
 | a generic function type crossing a `@sysl` or C binding | the other side cannot ask for a copy |
 | `using` in a generic function type or lambda | a given is found at a call by its type, which such a call may not know |
 | a function with a `@threaded` or a repeated parameter, by name | its call does more than pass arguments; a lambda that calls it is a value |
+| a static member of a type, by name | it is no method value; a lambda that calls it is a value |
+| a value whose type would name a type hidden by a variant (it may capture and use one) | such a type is known only in the arm that takes the variant apart |
+| a class or an impl conforming to a generic function type | its values are generic functions and nothing else |
 
 ## Higher-kinded types
 

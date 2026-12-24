@@ -1662,3 +1662,31 @@ hidden_pack_removed_with_test_file()
     val again = avin_in(bin, dir, "", ["test", prog])
     assert_eq(again.status, 0, again.text)
     assert(again.text.contains("2 passed, 0 failed"), again.text)
+
+// Generic function values: one made in another module, one that captures, one given by a function's
+// name, and one in a generic function, each called at types its maker does not know.
+private const GenericMain: string = "import extra.{helper, tagged, Same}\n\nsame[T](x: T) -> T = x\n\nboth(f: Same) -> (int, string) = (f(1), f(\"a\"))\n\nmain()\n    var calls = 0\n    val counting: Same = [T] -> (x: T) ->\n        calls += 1\n        x\n    println(both(counting))\n    println(calls)\n    println(both(same))\n    println(tagged(2.5)(helper(1)))\n    println(tagged(\"s\")('c'))\n"
+
+private const GenericExtra: string = "module extra\n\ntype Same = [T] -> (T) -> T\n\nhelper(n: int) -> int = n + 100\n\ntagged[B](b: B) -> [T] -> (T) -> (T, B) = [T] -> (x: T) -> (x, b)\n"
+
+@test("generic function values are read back from the cache with a clean build's text, and an edit to one's body, or one more written before it, gives a clean build's text")
+generic_values_cached()
+    val dir = make_temp_dir("avin-ic").unwrap()
+    defer _ = remove_dir_all(dir)
+    val files = program_of(dir, GenericMain, Geo, GenericExtra)
+    val first = cached(files, dir + "/cache")
+    assert_eq(first.llvm, clean(files))
+    val second = cached(files, dir + "/cache")
+    assert_eq(second.llvm, clean(files))
+    assert(lowered_of(second).reused.len() > 0)
+    val edits = [
+        edited(GenericMain, "calls += 1", "calls += 2"),
+        edited(GenericMain, "    println(calls)\n", "    println(both([T] -> (x: T) -> x))\n"),
+        edited(GenericMain, "    var calls = 0\n", "    println(both([T] -> (x: T) -> x))\n    var calls = 0\n"),
+        edited(GenericMain, "f(\"a\")", "f(\"b\" + \"c\")"),
+        edited(GenericMain, "('c')", "(true)")]
+    for main in edits
+        val changed = program_of(dir, main, Geo, GenericExtra)
+        assert_eq(cached(changed, dir + "/cache").llvm, clean(changed))
+    val moved = program_of(dir, GenericMain, Geo, edited(GenericExtra, "(x, b)", "(x, helper(1) match\n    _ -> b)"))
+    assert_eq(cached(moved, dir + "/cache").llvm, clean(moved))
