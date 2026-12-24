@@ -57,10 +57,7 @@ trait Seq[+T]: Iterable[T], (int) -> T, ErasedSeq
   // `f` applied from the right: `f(x0, f(x1, initial))`; `initial` when there are no elements.
   foldRight[B](initial: B, f: (T, B) -> B) -> B
     var acc = initial
-    var i = length - 1
-    while i >= 0
-      acc = f(apply(i), acc)
-      i -= 1
+    for x in reverseIterator() do acc = f(x, acc)
     acc
 
   // The index of the first element that satisfies `p`, or -1 when none does.
@@ -69,9 +66,10 @@ trait Seq[+T]: Iterable[T], (int) -> T, ErasedSeq
   // The index of the first element at or after `from` that satisfies `p`, or -1 when none does. A
   // `from` below 0 starts at 0.
   indexWhere(p: (T) -> bool, from: int) -> int
-    val start = if from < 0 then 0 else from
-    for i in start..<length
+    var i = if from < 0 then 0 else from
+    while i < length
       if p(apply(i)) then return i
+      i += 1
     -1
 
   // A vector of the elements as they are now. A sequence that holds its elements in a form a
@@ -317,11 +315,12 @@ impl[T] Seq[T]
   // The index of the last element at or before `end` that satisfies `p`, or -1 when none does. An
   // `end` past the last index starts at the last.
   lastIndexWhere(p: (T) -> bool, end: int) -> int
-    var i = if end >= length then length - 1 else end
-    while i >= 0
+    var i = end
+    loop
+      if i >= length then i = length - 1
+      if i < 0 then return -1
       if p(apply(i)) then return i
       i -= 1
-    -1
 
   // Whether the first elements are equal to those of `prefix`, in order.
   startsWith(prefix: Seq[T]) -> bool
@@ -338,7 +337,7 @@ impl[T] Seq[T]
     val mine = iterator()
     for _ in 0..<total - wanted do mine.next()
     for y in suffix
-      if not mine.next().equals(y) then return false
+      if not mine.hasNext() or not mine.next().equals(y) then return false
     true
 
   // Whether `other` has as many elements, each equal to the one at the same place here.
@@ -391,7 +390,10 @@ impl[T] Seq[T]
     val b = Vector.newBuilder[W]()
     for i in 0..<start do b.addOne(apply(i))
     b.addAll(other)
-    for i in resume..<total do b.addOne(apply(i))
+    var i = resume
+    while i < total and i < length
+      b.addOne(apply(i))
+      i += 1
     b.result()
 
   // Whether `other` has as many elements, and `p` holds of each pair of one of this sequence and the
@@ -408,8 +410,7 @@ impl[T] Seq[T]
   segmentLength(p: (T) -> bool, from: int = 0) -> int
     val start = if from < 0 then 0 else from
     var i = start
-    val total = length
-    while i < total and p(apply(i)) do i += 1
+    while i < length and p(apply(i)) do i += 1
     i - start
 
   // The last element that satisfies `p`, or `None` when none does, found by `reverseIterator()`.
@@ -437,13 +438,10 @@ impl[T] Seq[T]
 
   // As `reduceRight`, or `None` for the empty sequence.
   reduceRightOption(f: (T, T) -> T) -> Option[T]
-    val n = length
-    if n == 0 then return None
-    var acc = apply(n - 1)
-    var i = n - 2
-    while i >= 0
-      acc = f(apply(i), acc)
-      i -= 1
+    val it = reverseIterator()
+    if not it.hasNext() then return None
+    var acc = it.next()
+    for x in it do acc = f(x, acc)
     Some(acc)
 
   // The sequence and then what is left of it as the last element is dropped, one at a time, down to
@@ -531,14 +529,25 @@ private searchedIn[T](items: Seq[T], lo: int, hi: int, order: (T) -> int) -> Sea
   var high = hi
   while low < high
     val mid = low + (high - low) / 2
-    if order(items(mid)) < 0 then low = mid + 1 else high = mid
-  if low < hi and order(items(low)) == 0 then Found(low) else InsertionPoint(low)
+    // `order` may have taken elements out.
+    if mid >= items.length
+      high = mid
+    elif order(items(mid)) < 0
+      low = mid + 1
+    else
+      high = mid
+  if low < hi and low < items.length and order(items(low)) == 0
+    Found(low)
+  else
+    InsertionPoint(low)
 
 // Whether the `wanted.length` elements of `items` from `at` equal those of `wanted`; the caller has
 // seen to it that they are there.
 private matchesAt[T](items: Seq[T], wanted: Seq[T], at: int) -> bool
-  for j in 0..<wanted.length
-    if not items(at + j).equals(wanted(j)) then return false
+  var j = 0
+  while j < wanted.length
+    if at + j >= items.length or not items(at + j).equals(wanted(j)) then return false
+    j += 1
   true
 
 private class SeqIterator[T](items: Seq[T], private var index: int): Iterator[T]
@@ -550,11 +559,15 @@ private class SeqIterator[T](items: Seq[T], private var index: int): Iterator[T]
     index += 1
     value
 
+// Steps through `items` from `index` back to the first element, going on from the last one there is
+// where elements have been taken out from under it.
 private class ReverseSeqIterator[T](items: Seq[T], private var index: int): Iterator[T]
-  override hasNext() -> bool = 0 <= index < items.length
+  override hasNext() -> bool
+    if index >= items.length then index = items.length - 1
+    index >= 0
 
   override next() -> T
-    if not (0 <= index < items.length) then fail("next on an exhausted iterator")
+    if not hasNext() then fail("next on an exhausted iterator")
     val value = items(index)
     index -= 1
     value
@@ -586,20 +599,18 @@ private class TailsIterator[T](items: Vector[T], private var start: int): Iterat
 private equivalenceClasses[T](items: Seq[T]) -> (Vector[T], Vector[int])
   var classOf = Map.empty[T, int]()
   val reps = Vector.newBuilder[T]()
-  val total = items.length
-  val numbers = newArray[int](total)
+  val numbers = Buffer[int]()
   var classes = 0
-  for i in 0..<total
-    val x = items(i)
+  for x in items
     if classOf.get(x) is Some(c)
-      numbers(i) = c
+      numbers.addOne(c)
     else
       classOf = classOf.updated(x, classes)
       reps.addOne(x)
-      numbers(i) = classes
+      numbers.addOne(classes)
       classes += 1
   val counts = newArray[int](classes)
-  for i in 0..<total do counts(numbers(i)) = counts(numbers(i)) + 1
+  for c in numbers do counts(c) = counts(c) + 1
   (reps.result(), vectorOf(freeze(counts)))
 
 // The classes `first` on, each up to as many times as it occurs, written into `current` from `from`
@@ -777,8 +788,10 @@ private anyCollectionEquals(a: Any, b: Any) -> bool
   if a is x: ErasedSeq
     if b is y: ErasedSeq
       if x.erasedLength() != y.erasedLength() then return false
-      for i in 0..<x.erasedLength()
+      var i = 0
+      while i < x.erasedLength() and i < y.erasedLength()
         if x.erasedAt(i) != y.erasedAt(i) then return false
+        i += 1
       return true
   if a is x: ErasedMap
     if b is y: ErasedMap then return erasedMapEquals(x, y)

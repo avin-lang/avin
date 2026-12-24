@@ -674,9 +674,7 @@ newest, and a key that was removed and bound again is new. `headOption` and `las
 the oldest and newest entry, and `removeFirst()` and `removeLast()` remove and answer one, trapping
 when the map is empty, so a least-recently-used cache is a `moveToEnd` on each hit and a
 `removeFirst()` when it is full. A set has the same, with `addLast`, `moveToEnd`, `removeFirst()` and
-`removeLast()` answering elements. Removing entries while iterating is safe and an entry removed
-before the iterator reaches it is not visited; binding new keys while iterating never traps, but
-whether the iterator visits them is not defined. Two linked maps, or sets, are equal when they hold
+`removeLast()` answering elements. Two linked maps, or sets, are equal when they hold
 the same entries, whatever order they were bound in.
 
 Mutable maps and sets, like arrays, compare and hash by their contents at the moment they are
@@ -750,9 +748,8 @@ greatest key and answer its entry (a set's element), trapping when empty, and `r
 `removeLastOption()` answer an `Option` instead. A mutable tree collection holds an immutable `TreeMap`
 or `TreeSet` and replaces it at each update, so the cost of every operation is the logarithmic one of
 the persistent tree, `toTreeMap` and `toTreeSet()` hand out the current tree in constant time as a
-snapshot later updates do not reach, and an iterator, or a `for` loop, goes on over the entries as they
-were when it began: updating the collection inside the loop is legal and the loop does not see the
-change. Equality and hash follow the contents, and equal an immutable tree collection's of the same
+snapshot later updates do not reach. A loop may update the collection it goes over, as
+[below](#changing-a-collection-while-a-loop-reads-it). Equality and hash follow the contents, and equal an immutable tree collection's of the same
 entries. The two collections of one name are told apart by their modules, the immutable one being
 `avin.TreeMap` and the mutable one `avin.collections.mutable.TreeMap`; where both are used, one is
 imported under another name, as for `Map` and `Set`.
@@ -770,6 +767,45 @@ for (k, v) in queue
   queue.remove(k) // the loop still visits both entries
 println(queue.isEmpty) // true
 ```
+
+### Changing a collection while a loop reads it
+
+**A mutable collection may be changed while something walks it.** This holds for `Map`, `Set`,
+`LinkedMap`, `LinkedSet`, `TreeMap`, `TreeSet`, `BitSet` and `PriorityQueue` of
+`avin.collections.mutable`, and for every walk of one: a `for` loop, `foreach`, an iterator, a view,
+and a method that calls the program's function for each entry, as `filter`, `map`, `forall` and
+`filterInPlace` do.
+
+- An entry that is there for the whole walk is given exactly once.
+- An entry removed before the walk reaches it is not given: what a walk gives is in the collection
+  at that moment, with the value it has then.
+- An entry added during the walk may be given or not, and at most once. One removed and added again
+  counts as added, and so does one that `moveToEnd`, `putLast` or `addLast` moves.
+- The walk does not trap, and it ends, also where each step adds an entry.
+
+```avin
+import avin.collections.mutable
+
+val m = mutable.Map((1, "a"), (2, "b"), (3, "c"))
+for (k, v) in m
+  println(s"$k $v")
+  if k == 1 then m.remove(2)
+```
+
+prints `1 a` and `3 c`. An iterator asked for `next()` when nothing is left traps as any iterator
+does, so a program that steps one by hand asks `hasNext()` after its last change. `keys` and `values`
+are vectors made at once, which later changes do not reach, and so are `toMap`, `toSet`, `toTreeMap`
+and the like. `==` and the hash of a mutable tree map or set are those of the entries it has when they
+begin.
+
+A `Buffer` and a `Deque` are walked by position: a walk gives the element at 0, then the one at 1, as
+they are when it gets there, up to the length at that moment. Replacing, adding at the end and
+taking off the end are therefore as above, except that a loop that adds an element at each step does
+not end. Putting in or taking out an element before the walk's place moves the ones after it, so the
+walk gives one of them again or passes one over. A walk backwards goes on from the last element there
+is. `filterInPlace` and `mapInPlace` of the two trap where their function changes the length (see
+[Buffer](#buffer)), and a sort whose comparison or key adds or takes out elements leaves the
+collection as the function left it, not sorted.
 
 ### Bit sets
 
@@ -804,8 +840,9 @@ are as the mutable `Set`'s, and the in-place algebra `unionInPlace(other)`, `int
 `diffInPlace(other)` and `symmetricDiffInPlace(other)` takes another mutable bit set. `union`,
 `intersect`, `diff` and `symmetricDiff` answer new mutable bit sets, `toSet` an immutable `BitSet`
 and `BitSet.fromBitMask(words)` builds one from words. A negative element is refused as above, `add`
-trapping and `contains` and `remove` answering `false`. Iteration is over the elements the set had when
-it began, in ascending order. Like the other mutable collections it compares and hashes by its
+trapping and `contains` and `remove` answering `false`. Iteration is in
+ascending order, and a loop may
+[change the set](#changing-a-collection-while-a-loop-reads-it). Like the other mutable collections it compares and hashes by its
 contents, and an equal immutable set hashes alike.
 
 ## Indexing and callable sequences
@@ -1367,8 +1404,9 @@ val soonest = PriorityQueue.withOrdering(reverseOrder(compareBy((t: Task) -> t.d
 `size`, `isEmpty` and `nonEmpty` take constant time, and `clear()` empties the queue.
 `copy()` makes an independent queue with the same comparison, and `PriorityQueue.newBuilder` a
 builder. A queue is `Iterable`: `iterator()` and `toVector` give the elements in heap order, the
-greatest first and the rest in no promised order, and an iterator is a snapshot, unaffected by
-changes made while it runs. `toSortedVector()` gives the elements in the order `dequeue` would,
+greatest first and the rest in no promised order, and a queue may be
+[changed while a loop reads it](#changing-a-collection-while-a-loop-reads-it): the loop goes over the
+elements the queue had when it began, without those taken out since. `toSortedVector()` gives the elements in the order `dequeue` would,
 leaving the queue as it is. Elements the comparison finds equal come out in no promised order; the
 queue is not stable.
 
