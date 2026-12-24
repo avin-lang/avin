@@ -179,6 +179,13 @@ and a field given in [`with { … }`](/spec/declarations/#changing-fields-with).
   for a literal too large for `int`; `real`), otherwise the one numeric member it fits; where it
   fits several and its default is none of them, the error names them:
   `val n: byte | long = 3` is an error, and `val m: int | long = 3` is the `int`.
+- A [ranged or predicate type](/spec/contracts/#ranged-and-predicate-types) is a member a literal
+  may fit too, a `char`, `string` or `bool` one included: it fits where its value lies in the
+  type's interval, and a predicate is asked when the program runs. With
+  `type Percent = int within 0..100`, `val p: Percent | string = 40` is the `Percent`, `140` there
+  is an error naming its interval, and `val q: Percent | long = 40` is one naming both members.
+  Only a literal enters such a member of itself: an `int` in a variable is given as `Percent(n)`. A
+  [distinct type](/spec/contracts/#distinct-types) takes no literal, in a union as alone.
 - `None`, an empty collection literal and `Ok(x)` take their type from the member they are given to,
   where exactly one member is an instance of their type: `val o: Option[int] | string = None` is an
   `Option[int]`.

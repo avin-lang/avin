@@ -14,13 +14,15 @@ import sysl.text.from_utf8_unchecked
 const ReportWidth: usize = 76
 
 /** The report of a trap: `head`, such as `avin: trap: `, then `reason`, wrapped with each later line
- * under its first character, then `places`, the lines `place_line` makes. */
+ * under its first character, then `places`, the lines `place_line` makes. The reason, which may hold
+ * text from outside the program, is written as `terminal_safe` writes it, and its lines are measured
+ * so. */
 trap_report(head: string, reason: string, places: string) -> string
     var out: Buf[u8] = buf()
     push_text(&out, head.bytes)
     if reason == ""
         if out.len() > 0 && out[out.len() - 1] == u8(' ') then _ = out.pop()
-    else push_wrapped(&out, reason.bytes, characters(head.bytes))
+    else push_wrapped(&out, terminal_safe(reason).bytes, characters(head.bytes))
     out.push(u8('\n'))
     push_text(&out, places.bytes)
     from_utf8_unchecked(out.view())
@@ -28,6 +30,87 @@ trap_report(head: string, reason: string, places: string) -> string
 /** A line of a report naming a place: `label`, which is `at`, `called at` or `returning at`, and the
  * place itself. */
 place_line(label: string, place: *TrapSite) -> string = "  " + label + " " + place_text(place) + "\n"
+
+/** `text` as a report on standard error shows it: each character that moves a terminal, splits a line
+ * or reorders what is read is written as a string literal writes it, `\r`, `\u{1b}`, `\u{202e}`. Those
+ * are every control character but the line break and the tab, the line and paragraph separators, and
+ * the controls of text direction. A text holding none is answered as it is. It allocates nothing from
+ * the collected heap, so a trap is reported whatever state that is in. */
+terminal_safe(text: string) -> string
+    val bytes = text.bytes
+    var at = 0usize
+    while at < bytes.len && escaped_length(bytes, at) == 0 do at += 1
+    if at == bytes.len then return text
+    var out: Buf[u8] = buf()
+    push_text(&out, bytes[0..<at])
+    while at < bytes.len
+        val n = escaped_length(bytes, at)
+        if n == 0
+            out.push(bytes[at])
+            at += 1
+        else
+            push_escape(&out, code_at(bytes, at, n))
+            at += n
+    from_utf8_unchecked(out.view())
+
+/** `terminal_safe` for the library's own reports: the string at `text` itself where it holds nothing
+ * to escape. */
+@export("avin_rt_terminal_text")
+terminal_text(ctx: *Context, text: *u8) -> *u8
+    val data = text_bytes(text)
+    val bytes = data[0..<text_length(text)]
+    for i in 0..<bytes.len
+        if escaped_length(bytes, i) != 0 then return text_of(ctx, terminal_safe(text_string(text)))
+    text
+
+/** Writes the escape a string literal has for the control character or format character `code`: `\r`,
+ * `\0`, or `\u{…}` in hex of at least two digits. */
+push_escape(out: *Buf[u8], code: u32)
+    out.push(u8('\\'))
+    if code == 13
+        out.push(u8('r'))
+        return
+    if code == 0
+        out.push(u8('0'))
+        return
+    val hex = "0123456789abcdef".bytes
+    out.push(u8('u'))
+    out.push(u8('{'))
+    var shift = 4u32
+    while (code >> shift) > 15 do shift += 4
+    loop
+        out.push(hex[usize((code >> shift) & 15)])
+        if shift == 0 then break
+        shift -= 4
+    out.push(u8('}'))
+
+// The length in bytes of the character that starts at `bytes[at]`, UTF-8, where a report writes it
+// escaped, and 0 where it is written as it is or `at` is inside a character.
+private escaped_length(bytes: []const u8, at: usize) -> usize
+    val b = bytes[at]
+    if b < u8(0x20) then return if b == u8('\n') || b == u8('\t') then 0 else 1
+    if b < u8(0x7F) then return 0
+    if b == u8(0x7F) then return 1
+    val left = bytes.len - at
+    if left < 2 then return 0
+    val c = bytes[at + 1]
+    // U+0080 to U+009F.
+    if b == u8(0xC2) then return if c < u8(0xA0) then 2 else 0
+    // U+061C.
+    if b == u8(0xD8) then return if c == u8(0x9C) then 2 else 0
+    if b != u8(0xE2) || left < 3 then return 0
+    val d = bytes[at + 2]
+    // U+200E, U+200F and U+2028 to U+202E.
+    if c == u8(0x80) then return if d == u8(0x8E) || d == u8(0x8F) || (d >= u8(0xA8) && d <= u8(0xAE)) then 3 else 0
+    // U+2066 to U+2069.
+    if c == u8(0x81) && d >= u8(0xA6) && d <= u8(0xA9) then 3 else 0
+
+// The code point of the character of `n` bytes, from 1 to 3, that starts at `bytes[at]`.
+private code_at(bytes: []const u8, at: usize, n: usize) -> u32
+    if n == 1 then return u32(bytes[at])
+    var code = u32(bytes[at]) & (if n == 2 then 0x1Fu32 else 0x0Fu32)
+    for i in 1..<n do code = (code << 6) | (u32(bytes[at + i]) & 0x3Fu32)
+    code
 
 private push_text(out: *Buf[u8], bytes: []const u8)
     for b in bytes do out.push(b)

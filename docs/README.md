@@ -14,8 +14,17 @@ juicer serve -s docs -L
 
 The preview is available at http://localhost:8080/. Generated files in `public/`
 are ignored. `.github/workflows/docs.yml` builds the site on every push to `dev` that touches
-`docs/` and deploys it to GitHub Pages, for the address in the repository variable
+`docs/`, `library/` or `compiler/` and deploys it to GitHub Pages, for the address in the repository variable
 `DOCS_BASE_URL`, or the Pages address until it is set.
+
+The pages of `/library/` are the standard library's reference, written from the comments in
+`library/`. They are ignored by git: the workflow writes them before it builds the site, and a preview
+without them only lacks that section. To have them, write them first with a compiler built from this
+checkout:
+
+```sh
+./compiler/avin doc --std --markdown -o docs/content/library
+```
 
 Pages use YAML frontmatter with `title`, `summary`, and optional navigation
 `weight`. Start Markdown headings at `##`, since the theme supplies the page title.
@@ -32,9 +41,10 @@ not a whole program stays an unmarked `avin` fence.
 `spec/` says what the language **is**, never what the compiler happens to do today. Implementation
 status belongs only on `compiler/roadmap.md`. `spec/decisions.md` is the single list of decisions.
 
-The `juicerdocs` and `juicercommon` themes are copies of `themes/` in
+The `juicerapi`, `juicerdocs` and `juicercommon` themes are copies of `themes/` in
 [juicer](https://github.com/sysl-lang/juicer) 0.5.0, to be copied again when juicer's change, with
 its ISC license in `themes/LICENSE`.
 They include prebuilt CSS and JavaScript, so the installed native Juicer command
 can build the site without an asset toolchain. Make site-specific overrides
-outside the vendored themes.
+outside the vendored themes. One line differs from juicer's: `import` is coloured in
+`juicerapi/layouts/_default/api-module.html`. Keep that until juicer's release notes say it colours the Import line.

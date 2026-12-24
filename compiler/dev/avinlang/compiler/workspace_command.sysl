@@ -1,0 +1,183 @@
+module dev.avinlang.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{exists, is_dir}
+import sysl.path.parent
+
+// A command that goes over every member of a workspace: `avin check`, `avin test`, `avin doc --check`
+// and `avin fmt`, given the root of a workspace that is no package itself, or `--workspace`. Each
+// member is a run of the command by itself, in the workspace's order, under a line naming it; one that
+// fails does not stop the rest, and a line at the end counts how they came out.
+
+/** The option that asks for every member of the workspace a path is in. */
+const WorkspaceFlag: string = "--workspace"
+
+/** The option a compiler that is handed the link of one member's tests is run with (`link_handoff.sysl`):
+ * its value is how the members before that one came out, a letter each, so it goes on where the
+ * compiler that compiled the tests was. It is read only by a compiler that was handed a link. */
+const WorkspaceFromFlag: string = "--workspace-from"
+
+/** What a member's `avin test` answers when the filter selects none of its tests, which is a mistake
+ * only when no member has one. */
+const NoTestSelected: int = 3
+
+private const MemberPassed: string = "p"
+private const MemberFailed: string = "f"
+private const MemberSkipped: string = "s"
+private const MemberUnselected: string = "n"
+
+/** The workspace whose every member a command given `path` goes over, or `None` when the command is
+ * for the program at `path` alone. With `whole`, which is `--workspace`, it is the workspace `path` is
+ * in, and an error when it is in none; without, the workspace whose root `path` is, when that root is
+ * no package. */
+workspace_asked(path: string, whole: bool) -> Result[Option[Workspace], string]
+    val from = absolute_path(path)
+    if !whole
+        if !is_dir(from) || !exists(from + "/" + ManifestName) then return Ok(None)
+        val m = read_manifest(from) match
+            Ok(read) -> read
+            // The command reads the manifest again and reports what is wrong with it.
+            Err(_) -> return Ok(None)
+        if m.has_package || !m.has_workspace then return Ok(None)
+        return Ok(Some(workspace_of(m)?))
+    if !exists(from) then return Err(s"avin: $path: no such file or directory")
+    if !is_dir(from) then return Err(s"avin: `$WorkspaceFlag` goes over every member of a workspace, and $path is a file: name a directory in the workspace, or leave out `$WorkspaceFlag`")
+    var at = from
+    loop
+        if exists(at + "/" + ManifestName)
+            val m = read_manifest(at)?
+            if workspace_containing(m)? is Some(ws) then return Ok(Some(ws))
+            if m.has_package then return Err(s"avin: `$WorkspaceFlag` goes over every member of a workspace, and the package at $path is in none")
+        val up = parent(at).unwrap_or(at)
+        if up == at then return Err(s"avin: `$WorkspaceFlag` goes over every member of a workspace, and $path is in none")
+        at = up
+
+/** The directory `dir` of the workspace at `root` as a person who gave `path` reads it: under `path`
+ * when that is the workspace's root, and otherwise whole. */
+member_path(root: string, path: string, dir: string) -> string
+    if absolute_path(path) != root then return dir
+    if dir == root then return path
+    val inside = if root == "/" then dir[1..] else dir[root.len + 1..]
+    if path != "." then return if path.ends_with("/") then path + inside else path + "/" + inside
+    // A name that begins with `-` would be read as an option.
+    if inside.starts_with("-") then "./" + inside else inside
+
+/** Runs a command over every member of `ws`, each by `run`, which is given the member's arguments and
+ * whether an earlier member has run, and answers 0 when none failed.
+ *
+ * `args` is the command as it was given, whose path is at `path_at` (0 when it has none) and is
+ * `path`. A member's arguments are the command, the member's directory, and every option and filter
+ * given, `--features` naming those of its features the member declares; a name no member declares is
+ * an error. A member that does not build for `target` is passed over, saying so. `from` is how the
+ * members before the first to run came out, for a compiler that was handed that one's link. */
+run_members(ws: Workspace, args: []const string, path_at: usize, path: string, flags: FeatureFlags, target: string, from: string, say: string -> unit, note: string -> unit, run: (Buf[string], bool) -> int) -> int
+    if ws.members.len() == 0
+        note(no_members(ws))
+        return 1
+    var manifests: Buf[Manifest] = buf()
+    for dir in ws.members
+        read_manifest(dir) match
+            Ok(m) -> manifests.push(m)
+            Err(message) ->
+                note(message.trim_end())
+                return 1
+    for name in flags.names
+        var declared = false
+        for m in manifests
+            if feature_index(m.features, name) is Some(_) then declared = true
+        if !declared
+            note(s"avin: no member of the workspace at ${ws.root} has a feature `$name`")
+            return 1
+    var outcomes = from
+    for i in from.len..<ws.members.len()
+        val shown = member_path(ws.root, path, ws.members[i])
+        val m = manifests[i]
+        // A compiler that was handed this member's link named it before it was handed.
+        val resumed = i == from.len && link_handed()
+        if !resumed then say(s"== $shown ==")
+        if !builds_for(m.targets, target)
+            say(s"skipped: `${m.name}` builds for ${targets_listing(m.targets)}, not for $target")
+            outcomes = outcomes + MemberSkipped
+            continue
+        flush_now()
+        if !resumed then hand_off_as(resumed_command(args, outcomes))
+        val later = outcomes.contains(MemberPassed) || outcomes.contains(MemberFailed) || outcomes.contains(MemberUnselected)
+        val code = run(member_arguments(args, path_at, shown, m, flags), later)
+        // A link the member did not take is no other member's.
+        forget_handed()
+        flush_now()
+        outcomes = outcomes + member_outcome(code)
+    var shown: Buf[string] = buf()
+    for dir in ws.members
+        shown.push(member_path(ws.root, path, dir))
+    members_summary(outcomes, shown, say, note)
+
+/** The letter for a member whose run answered `code`. */
+member_outcome(code: int) -> string = if code == 0 then MemberPassed elif code == NoTestSelected then MemberUnselected else MemberFailed
+
+/** What a command says of a workspace that has no members. */
+no_members(ws: Workspace) -> string = s"avin: the workspace at ${ws.root} has no members: its $ManifestName lists none, or no directory its patterns match holds an $ManifestName"
+
+/** Reports how the members `shown` came out, a letter of `outcomes` each, on one line: through `say`,
+ * answering 0, when none failed, and otherwise through `note`, naming those that did, answering 1. A
+ * filter that selected a test in no member is the mistake it is in one package. */
+members_summary(outcomes: string, shown: Buf[string], say: string -> unit, note: string -> unit) -> int
+    var passed = 0
+    var skipped = 0
+    var unselected = 0
+    var failed = 0
+    var names = ""
+    for i in 0..<shown.len()
+        val outcome = outcomes[i..<i + 1]
+        if outcome == MemberPassed then passed += 1
+        elif outcome == MemberSkipped then skipped += 1
+        elif outcome == MemberUnselected then unselected += 1
+        else
+            failed += 1
+            names = names + (if names == "" then "" else ", ") + shown[i]
+    var line = s"workspace: $passed passed"
+    if failed > 0 then line = line + s", $failed failed ($names)"
+    if unselected > 0 then line = line + s", $unselected without a matching test"
+    if skipped > 0 then line = line + s", $skipped skipped"
+    if failed > 0 || passed == 0 && unselected > 0
+        note(line)
+        return 1
+    say(line)
+    0
+
+// The arguments of the command `args` for the member `m`, shown as `shown`.
+private member_arguments(args: []const string, path_at: usize, shown: string, m: Manifest, flags: FeatureFlags) -> Buf[string]
+    var out: Buf[string] = buf()
+    out.push(args[0])
+    out.push(args[1])
+    out.push(shown)
+    var i = 2usize
+    while i < args.len
+        val a = args[i]
+        if a == "--features" || a == WorkspaceFromFlag then i += 2
+        elif a == WorkspaceFlag || i == path_at then i += 1
+        else
+            out.push(a)
+            i += 1
+    if flags.names.len() == 0 then return out
+    var names = ""
+    for n in flags.names
+        if feature_index(m.features, n) is Some(_) then names = names + (if names == "" then "" else ",") + n
+    // A comma alone names no feature, and still says that the features were chosen.
+    out.push("--features")
+    out.push(if names == "" then "," else names)
+    out
+
+// The command `args` for the compiler a member's link is handed to, the members before it having come
+// out as `outcomes`.
+private resumed_command(args: []const string, outcomes: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    var i = 0usize
+    while i < args.len
+        if args[i] == WorkspaceFromFlag then i += 2
+        else
+            out.push(args[i])
+            i += 1
+    out.push(WorkspaceFromFlag)
+    out.push(outcomes)
+    out
