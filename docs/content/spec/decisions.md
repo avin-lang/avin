@@ -976,7 +976,8 @@ Settled by the user on 2026-11-04:
   and brackets holding one short item are never broken (Proposed, under [Proposed](#proposed)). A comma
   is added after the last item of a list broken one item per line (not a filled one, and not in
   parentheses holding one item), and one before a closing bracket on the same line is left out but
-  in a tuple of one item, `(x,)`; the formatter keeps every other token and
+  in a tuple of one item, `(x,)`; an `else if` in a chain put in block form is written `elif`
+  (Proposed, under [Proposed](#proposed)); the formatter keeps every other token and
   refuses a file that does not parse; its result parses to the same syntax tree.
 
 - **`compareAndSet` on a value without identity** — a data value, tuple, string, `Option` or `Any` —
@@ -20727,6 +20728,42 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   WHY: a line holding only `(`'s one item costs two lines and says nothing. ALTERNATIVES: align the
   later lines with the argument (they drift right with the call's name); keep the argument on its own
   line when nothing inside it breaks (the form the rule is against).
+- Proposed 2026-12-23 (branch `fmt-short-forms`; from the user's reading of the course book): **where no break inside a
+  sole argument makes its lines fit, or a chain follows a lambda's call, `avin fmt` gives the
+  argument a line of its own**, two columns in, between the call's brackets:
+  - a string or other argument with nowhere to break, `println(` / `f"…"` / `)`, is joined into one
+    line only where that line fits, and laid out so where it does not and the three lines do, however
+    the source wrote it. Of nested calls it is the outermost whose argument then fits;
+  - a lambda's body goes under its `->` only where no chain follows the call. In
+    `Weighted(xs.map((w, i) -> …).toVector)` the end of the chain would hang off the body, so the
+    argument of `Weighted` stands alone where it fits a line, and the lambda in `map`'s brackets
+    where it does not.
+
+  An argument of at most 32 columns still never stands alone unless it is such a lambda, and operators, lists
+  and the line under an `=` or `->` still come first. WHY: a line stays too long only where no layout
+  makes it fit. ALTERNATIVES: leave the body under the `->` with the chain after it (what follows
+  the call is easy to miss).
+- Proposed 2026-12-23 (branch `fmt-short-forms`): **a chain of calls too wide for its line breaks at its dots,
+  one call per line, two columns in, before any call's own arguments are opened**, and where it is a
+  call's sole argument it then starts on a line of its own. A chain here has two calls or more with
+  arguments; the first line holds what comes before the first call (`xs`, `router()`), or a call on a
+  type whole (`cli.Parser("grep")`). Opening the arguments of the last call alone stays the layout
+  where everything before them fits, nothing of the chain follows and they are not one argument of at
+  most 32 columns (`.mapErr(failed("copy", subject))` gets its own line), and a first call too wide for a
+  line of its own is opened with the chain going on after its `)`. WHY: each step of the chain
+  reads alike. ALTERNATIVES: the first call beside the name (`xs.map(f)`, then `.filter(g)`: the
+  steps stand at two depths); break only a chain of three calls (two long ones split one's arguments).
+- Proposed 2026-12-23 (branch `fmt-short-forms`): **a binding's value that is a one-line `if` goes under
+  the `=`, whole where it fits a line there and in block form where not**, as a definition's body
+  does, and before an operator in its last branch is broken. An assignment keeps its `=` and value
+  together. WHY: such a line was left at any length. ALTERNATIVES: a line for each branch, `then`
+  and all, as inside brackets (a definition's body would be laid out another way).
+- Proposed 2026-12-23 (branch `fmt-short-forms`): **an `else if` chain put in block form is written flat, with
+  `elif`**, not as an `if` a level deeper in each `else`. The chain of a `while`'s or a `for`'s `else`,
+  and a line that starts with `else if`, keep the two words; so does a chain that fits its line. The
+  two spellings have one syntax tree. WHY: the branches of one choice read at one depth.
+  ALTERNATIVES: keep `else if` (block form is written with `elif` everywhere else); rewrite every
+  `else if` (changes lines that need no layout).
 - Settled on the user's delegation 2026-12-22 (branch `trap-reports`; [errors](/spec/errors/#a-traps-report)):
   **a trap's report wraps its reason at 76 columns, by the rule of a compile-time message, and puts
   each place on a line of its own**; a clause's condition stands in backquotes. WHY: a report fits a
