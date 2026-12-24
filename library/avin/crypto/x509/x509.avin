@@ -1,16 +1,27 @@
+// X.509 certificates (RFC 5280): reading them, asking an authority for one, and making them. Start
+// with [`certificatesFromPem`] to look inside a certificate file, with [`certificateRequest`] to
+// ask a certificate authority for a certificate, with [`selfSigned`] for a certificate in
+// development, and with [`issued`] for certificates signed by a private authority of your own.
+//
+// **Reading a certificate is not verifying it.** Nothing here checks a signature, follows a chain
+// to an authority, compares the dates with the clock or a name with a host. `avin.net.tls` does all
+// of that, for the connection it makes. Never trust a certificate because it was read without an
+// error.
+//
+// ```
+// import avin.crypto.{EcP256Key, generatePrivateKey}
+// import avin.crypto.x509.{certificateFromPem, selfSigned}
+// import avin.time.{days, now}
+//
+// main()
+//   val key = generatePrivateKey(EcP256Key)
+//   val made = selfSigned(key, ["localhost", "127.0.0.1"], 90.days).ok.get
+//   val read = certificateFromPem(made.toPem()).ok.get
+//   println(read.names.mkString(", "))  // prints localhost, 127.0.0.1
+//   println(read.subject)  // prints CN=localhost
+//   println(read.notAfter - now() < 30.days)  // prints false
+// ```
 module avin.crypto.x509
-
-// X.509 certificates (RFC 5280): reading one, asking a certificate authority for one, and making one
-// that signs itself or that another certificate's key signs.
-//
-//     val key = generatePrivateKey(EcP256Key)
-//     val request = certificateRequest(key, ["example.com", "www.example.com"])?
-//     val chain = certificatesFromPem(answer)?
-//     if chain(0).notAfter - now() < 30.days then renew()
-//
-// It is what a server needs to keep itself in certificates, and no more: **reading a certificate is not
-// verifying it**. Nothing here checks a signature, follows a chain to an authority, compares the dates
-// with the clock or a name with a host. `avin.net.tls` does all of that, for the connection it makes.
 
 import avin.crypto.{CryptoError, PublicKey, publicKeyFromDer}
 import avin.encoding.{fromBase64, toBase64, toHex}
@@ -64,6 +75,7 @@ data SubjectName
   OtherName(kind: int, contents: Vector[byte])
 
 impl Display for SubjectName
+  // Writes the name, address or URI itself; another kind as its number and contents, `[4]3000`.
   display(out: Writer, spec: FormatSpec) = out.writeField(self match
     DnsName(name) -> name
     IpName(address) -> address.toString
@@ -71,16 +83,24 @@ impl Display for SubjectName
     UriName(uri) -> uri
     OtherName(kind, contents) -> s"[$kind]${toHex(contents)}", spec)
 
-// An extension of a certificate: its object identifier in dotted decimal (`"2.5.29.17"`), whether a
-// reader that does not know it must refuse the certificate, and its DER contents.
+// An extension of a certificate, a statement beyond its subject, dates and key. Certificates answer
+// the usual ones by methods of their own, such as `names`; this is for the others, read with
+// `Certificate.extension` or added with the `extensions` of `selfSigned` and `issued`.
+//
+// - `oid` is what the extension is: its object identifier in dotted decimal, `"2.5.29.17"`.
+// - `critical` is whether a reader that does not know the extension must refuse the certificate.
+// - `value` is its contents, as DER.
 data Extension(oid: string, critical: bool, value: Vector[byte])
 
-// One attribute of a distinguished name: its object identifier in dotted decimal (`"2.5.4.3"` is the
-// common name), and its text. A value that is not text is `#` and its DER in hexadecimal.
+// One attribute of a distinguished name, such as its common name or its country. `oid` is what the
+// attribute is, its object identifier in dotted decimal (`"2.5.4.3"` is the common name), and
+// `value` is its text; a value that is not text is `#` and its DER in hexadecimal.
 data NameAttribute(oid: string, value: string)
 
-// Who a certificate is about or who issued it: attributes, the broadest first. Each step is nearly
-// always one attribute, and may be several.
+// Who a certificate is about or who issued it, as a list of attributes: a country, an organization,
+// a common name. `commonName` and `attribute` pick one out, and `toString` writes them all. `steps`
+// holds the attributes, the broadest first; each step is nearly always one attribute, and may be
+// several.
 data DistinguishedName(steps: Vector[Vector[NameAttribute]])
 
 // The attributes RFC 4514 gives short names, and those names.
@@ -106,13 +126,14 @@ impl DistinguishedName
   attribute(oid: string) -> Option[string] =
     steps.flatMap(s -> s).filter(a -> a.oid == oid).lastOption.map(a -> a.value)
 
-  // The common name.
+  // The common name, attribute `2.5.4.3`, or `None` where there is none. For a server's host names
+  // use `Certificate.names` instead: clients do not read them here.
   commonName -> Option[string] = attribute(CommonNameOid)
 
-// The name as RFC 4514 writes it, the narrowest attribute first: `CN=R11,O=Let's Encrypt,C=US`. An
-// attribute without a short name there is written by its number. Text for a person, and not a form to
-// compare names by.
 impl Display for DistinguishedName
+  // Writes the name as RFC 4514 does, the narrowest attribute first: `CN=R11,O=Let's Encrypt,C=US`.
+  // An attribute without a short name there is written by its number. Text for a person, and not a
+  // form to compare names by.
   display(out: Writer, spec: FormatSpec) = out.writeField(
     steps.reverse.map(step ->
       step.map(a -> shortName(a.oid) + "=" + escaped(a)).mkString("+")).mkString(","),
@@ -150,13 +171,18 @@ private data CertificateParts(
     extensions: Vector[Extension],
 )
 
-// A certificate as it says it is; that it says so proves nothing until somebody verifies it. Two are
+// A certificate: a public key, the names it is for, and an issuer's signature over both. It comes
+// from `certificateFromPem` and its kin, or from `selfSigned` and `issued`. Everything it answers
+// is what the certificate says of itself, which proves nothing until somebody verifies it. Two are
 // equal when they are the same bytes.
 opaque type Certificate = CertificateParts
 
 impl Certificate
-  // The first and the last instant the certificate is valid, both included.
+  // The first instant the certificate is valid.
   notBefore -> Instant = repr.notBefore
+
+  // The last instant the certificate is valid, itself included: what a server watches, to renew in
+  // time.
   notAfter -> Instant = repr.notAfter
 
   // What the certificate is for: its subject alternative names, in its order. Empty where it has none;
@@ -168,8 +194,10 @@ impl Certificate
     DnsName(name) -> Some(name)
     _ -> None)
 
-  // Who the certificate is about, often empty, and who issued it.
+  // Who the certificate is about. It is often empty, since `names` say what the certificate is for.
   subject -> DistinguishedName = repr.subject
+
+  // Who issued the certificate, by the issuer's own subject. A self-signed one names itself.
   issuer -> DistinguishedName = repr.issuer
 
   // The number its issuer gave it, unlike any other of that issuer's. It should be positive; some old
@@ -187,8 +215,11 @@ impl Certificate
   // Whether the certificate says its key may sign other certificates (`cA` in its basic constraints).
   isAuthority -> bool = repr.isAuthority
 
-  // The identifiers of the certificate's own key and of its issuer's, where it has them.
+  // The identifier the certificate gives its own key, or `None` where it has none.
   subjectKeyId -> Option[Vector[byte]] = repr.subjectKeyId
+
+  // The identifier of the key that signed the certificate, which is the issuer's `subjectKeyId`, or
+  // `None` where the certificate has none.
   authorityKeyId -> Option[Vector[byte]] = repr.authorityKeyId
 
   // Every extension, those with a method of their own here too, in the certificate's order. One that is
@@ -196,7 +227,8 @@ impl Certificate
   // whoever relies on the certificate.
   extensions -> Vector[Extension] = repr.extensions
 
-  // The extension `oid`, given in dotted decimal. A certificate has at most one of each.
+  // The extension `oid`, given in dotted decimal, or `None` where the certificate does not have it.
+  // A certificate has at most one of each.
   extension(oid: string) -> Option[Extension] = repr.extensions.find(e -> e.oid == oid)
 
   // The certificate as DER, the very bytes it was read from. Their `sha256` is what is commonly called
@@ -207,6 +239,7 @@ impl Certificate
   toPem() -> string = pemBlock("CERTIFICATE", repr.der)
 
 impl Display for Certificate
+  // Writes the names and the dates, `Certificate(localhost; 2026-01-01T00:00:00Z to …)`.
   display(out: Writer, spec: FormatSpec) =
     out.writeField(s"Certificate(${names.mkString(", ")}; ${notBefore} to ${notAfter})", spec)
 
@@ -274,7 +307,8 @@ certificateFromDer(der: Vector[byte]) -> Result[Certificate, X509Error]
     extensions,
   )))
 
-// The first certificate in PEM text: of a chain, the server's own.
+// The first certificate in PEM text: of a chain, the server's own. The whole text is read, so a bad
+// block after the first is an error too, as is text with no certificate in it.
 certificateFromPem(pem: string) -> Result[
   Certificate,
   X509Error,

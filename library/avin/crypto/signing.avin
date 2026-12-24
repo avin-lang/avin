@@ -15,9 +15,11 @@ module avin.crypto
 
 import avin.encoding.{toBase64, fromBase64}
 
-// What a key is.
+// The kind of a key: the algorithm it signs with, and its curve or size. For a new key, choose
+// `Ed25519Key`; where the other side does not take Ed25519, as public certificate authorities do
+// not, choose `EcP256Key`.
 data KeyKind
-  // An Ed25519 key (RFC 8032).
+  // An Ed25519 key (RFC 8032), which leaves no digest or padding to choose.
   Ed25519Key
   // An elliptic-curve key on NIST P-256 (secp256r1).
   EcP256Key
@@ -29,6 +31,7 @@ data KeyKind
   RsaKey(bits: int)
 
 impl Display for KeyKind
+  // Writes the kind in words: `Ed25519`, `ECDSA P-256` or `RSA 2048`.
   display(out: Writer, spec: FormatSpec) = out.writeField(self match
     Ed25519Key -> "Ed25519"
     EcP256Key -> "ECDSA P-256"
@@ -36,9 +39,13 @@ impl Display for KeyKind
     EcP521Key -> "ECDSA P-521"
     RsaKey(bits) -> s"RSA $bits", spec)
 
-// A signature scheme: the kind of key, the digest, and for RSA the padding. TLS 1.3 and JOSE name the
-// same ones (`ed25519`, `ecdsa_secp256r1_sha256`, `rsa_pss_rsae_sha256`, `rsa_pkcs1_sha256`; EdDSA,
-// ES256, PS256, RS256).
+// A signature scheme: the kind of key, the digest, and for RSA the padding. An Ed25519 or an
+// elliptic-curve key has one scheme; an RSA key fits all six RSA ones, and the protocol says which.
+// TLS 1.3 and JOSE name the same ones (`ed25519`, `ecdsa_secp256r1_sha256`, `rsa_pss_rsae_sha256`,
+// `rsa_pkcs1_sha256`; EdDSA, ES256, PS256, RS256).
+//
+// The program names the scheme it expects. Never take it from the message being checked: that lets
+// the sender choose how the message is verified.
 data SignatureScheme
   // Ed25519, which hashes inside the signature with SHA-512: a 64-byte signature.
   Ed25519
@@ -76,6 +83,7 @@ impl SignatureScheme
     _ -> false
 
 impl Display for SignatureScheme
+  // Writes the scheme in words: `Ed25519`, `ECDSA P-256 SHA-256` or `RSA-PSS SHA-256`.
   display(out: Writer, spec: FormatSpec) = out.writeField(self match
     Ed25519 -> "Ed25519"
     EcdsaP256Sha256 -> "ECDSA P-256 SHA-256"
@@ -178,11 +186,22 @@ private class NativePublic
 // A key as this module gives it: its kind and its DER, PKCS#8 or SubjectPublicKeyInfo.
 private data KeyParts(kind: KeyKind, der: Vector[byte])
 
-// A private key: it signs, and it has a public key. Its text shows its kind and nothing of the key;
-// `toPem` and `toDer` are the only ways out of it.
+// A private key: it signs, and it has a public key. `generatePrivateKey` makes one and
+// `privateKeyFromPem` reads one. Its text shows its kind and nothing of the key; `toPem` and
+// `toDer` are the only ways out of it. Any thread may use a key, several at once.
+//
+// ```
+// val key = generatePrivateKey(Ed25519Key)
+// val signature = key.sign(Ed25519, "the release notes").ok.get
+// println(key.publicKey.verify(Ed25519, "the release notes", signature))  // prints Ok(true)
+// println(key.publicKey.verify(Ed25519, "other notes", signature))  // prints Ok(false)
+// println(key)  // prints PrivateKey(Ed25519)
+// ```
 opaque type PrivateKey = KeyParts
 
-// A public key: it checks signatures. Two public keys are equal when they are the same key.
+// A public key: it checks the signatures its private key makes, and may be given to anybody. It
+// comes from `PrivateKey.publicKey`, or from `publicKeyFromPem`. Two public keys are equal when
+// they are the same key, however each was written. Any thread may use one, several at once.
 opaque type PublicKey = KeyParts
 
 @sysl("sh.sysl.openssl.private_key_der")
@@ -393,7 +412,9 @@ generatePrivateKey(kind: KeyKind) -> PrivateKey = generate(kind) match
   Ok(parts) -> PrivateKey(parts)
   Err(r) -> fail(s"generatePrivateKey: ${r.message}")
 
-// The Ed25519 private key whose 32-byte seed (RFC 8032's private key) is `seed`.
+// The Ed25519 private key whose 32-byte seed (RFC 8032's private key, a JWK's `d`) is `seed`, or
+// `InvalidKey` for another length. The seed is the secret itself: it must be random. For a new key,
+// use `generatePrivateKey(Ed25519Key)`.
 ed25519PrivateKey(seed: Vector[byte]) -> Result[
   PrivateKey,
   CryptoError,
@@ -401,7 +422,8 @@ ed25519PrivateKey(seed: Vector[byte]) -> Result[
   Ok(parts) -> Ok(PrivateKey(parts))
   Err(r) -> Err(r)
 
-// The Ed25519 public key whose 32-byte encoding (RFC 8032's, a JWK's `x`) is `raw`.
+// The Ed25519 public key whose 32-byte encoding (RFC 8032's, a JWK's `x`) is `raw`, or `InvalidKey`
+// for another length.
 ed25519PublicKey(raw: Vector[byte]) -> Result[PublicKey, CryptoError] = ed25519Public(raw) match
   Ok(parts) -> Ok(PublicKey(parts))
   Err(r) -> Err(r)
@@ -453,10 +475,10 @@ private pemOf(label: string, der: Vector[byte]) -> string
   lines.mkString("\n") + "\n"
 
 impl PrivateKey
-  // What the key is.
+  // The key's algorithm, with its curve or size, which says the schemes it signs with.
   kind -> KeyKind = repr.kind
 
-  // The key's public half.
+  // The key's public half, to give to whoever checks its signatures. It is worked out at each call.
   publicKey -> PublicKey = publicOf(repr.der) match
     Ok(parts) -> PublicKey(parts)
     Err(r) -> fail(s"PrivateKey.publicKey: ${r.message}")
@@ -485,10 +507,11 @@ impl PrivateKey
   ) -> Result[Vector[byte], CryptoError] = sign(scheme, message.bytes)
 
 impl Display for PrivateKey
+  // Writes the kind alone, `PrivateKey(RSA 2048)`, so that a key in a log line gives nothing away.
   display(out: Writer, spec: FormatSpec) = out.writeField(s"PrivateKey(${repr.kind})", spec)
 
 impl PublicKey
-  // What the key is.
+  // The key's algorithm, with its curve or size, which says the schemes it checks.
   kind -> KeyKind = repr.kind
 
   // The key as SubjectPublicKeyInfo DER.
@@ -504,7 +527,8 @@ impl PublicKey
       Err(_) -> None
     _ -> None
 
-  // Whether `signature` is this key's signature over `message` with `scheme`. `Ok(false)` is a
+  // Whether `signature` is this key's signature over `message` with `scheme`. Only `Ok(true)` is a
+  // signature that checks, so test for it, and not for the absence of an error. `Ok(false)` is a
   // signature that does not check: forged, made over other bytes or by another key, or not even the
   // right shape, since it is bytes somebody sent. `Err(KeyMismatch(...))` is a scheme the key does not
   // sign with, a mistake in the program rather than in the signature. An ECDSA signature is DER;
@@ -528,6 +552,7 @@ impl PublicKey
     verify(scheme, message.bytes, signature)
 
 impl Display for PublicKey
+  // Writes the kind alone, `PublicKey(Ed25519)`; `toPem` gives the key.
   display(out: Writer, spec: FormatSpec) = out.writeField(s"PublicKey(${repr.kind})", spec)
 
 // -- the two forms of an ECDSA signature --------------------------------------------------------------
