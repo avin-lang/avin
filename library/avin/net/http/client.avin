@@ -332,7 +332,7 @@ class Client(
     if request.totalTimeout.isZero then return follow(request, f, upgrading)
     withTimeout(request.totalTimeout, _ -> follow(request, f, upgrading)) match
       Some(r) -> r
-      None -> Err(Io(IoError(TimedOut, "complete the request to", request.url)))
+      None -> Err(Io(IoError(TimedOut, "complete the request to", Url.redact(request.url))))
 
   private follow[R](
       request: Request,
@@ -826,7 +826,7 @@ private redirectOf(request: Request, status: int, from: Url, to: Url) -> Request
       headers = withoutHeader(headers, name)
   Request(
     if toGet then "GET" else request.method,
-    s"$to",
+    to.href,
     headers,
     if toGet then Array.empty[byte]() else request.body,
     request.timeout,
@@ -1183,12 +1183,13 @@ private headOf(c: Conn, limit: int) -> Result[ResponseHead, HttpError]
     if line.isEmpty then break
     budget -= line.byteLength + 2
     if line.startsWith(" ") or line.startsWith("\t")
-      return Err(Malformed(s"a folded header line: `$line`"))
+      val after = headers.lastOption.map(h -> s" after `${h.0}`").getOrElse("")
+      return Err(Malformed(s"a folded header line$after"))
     val colon = line.indexOf(':')
-    if colon <= 0 then return Err(Malformed(s"not a header: `$line`"))
+    if colon <= 0 then return Err(Malformed(s"not a header: ${lineStart(line)}"))
     val name = line.slice(0, colon)
     if name.indexWhere(ch -> not isTokenChar(ch)) >= 0
-      return Err(Malformed(s"not a header name: `$name`"))
+      return Err(Malformed(s"not a header name: ${lineStart(name)}"))
     val value = line.slice(colon + 1, line.byteLength).trim
     // A carriage return alone is no part of a value (RFC 9112 section 2.2), and one passed on to another
     // reader might end the line there.
@@ -1196,6 +1197,12 @@ private headOf(c: Conn, limit: int) -> Result[ResponseHead, HttpError]
       return Err(Malformed(s"a carriage return in the value of `$name`"))
     headers.addOne((name, value))
   Ok(ResponseHead(version, status, reason, headers.toVector))
+
+// How a message shows `line`, sent where a header belongs: up to the first character no header's name
+// holds, in backquotes, and that there is more, since the rest may be a cookie or a credential.
+private lineStart(line: string) -> string
+  val end = line.indexWhere(c -> not isTokenChar(c))
+  if end < 0 then s"`$line`" else s"`${line.slice(0, end)}`…"
 
 // `HTTP/1.1 200 OK` as its status and reason.
 private parseStatus(line: string) -> Result[(int, string), HttpError]

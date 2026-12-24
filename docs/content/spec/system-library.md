@@ -4865,7 +4865,7 @@ negative `timeout` traps.
 | `server.orOffer(names)` | The server itself where it accepts protocols of its own, and otherwise one accepting `names`, the same one for the same names asked again: for code that serves a protocol and is given settings that may name none. |
 | `c.versions(min: TlsVersion, max: TlsVersion)`, `server.versions(min, max)` | The settings speaking the protocol versions from `min` to `max`, both included; `Tls12` to `Tls13` by default. A `min` newer than `max` traps. |
 | `protocols`, `minVersion`, `maxVersion` | The settings' fields, also parameters of `TlsClient(…)` and `TlsServer(…)` after their own, defaulted; one made directly with a name ALPN cannot carry, or `minVersion` newer than `maxVersion`, traps at its first connection. |
-| `c.present(certificate: string, key: string) -> TlsClient`, `identity: Option[TlsIdentity]`, `TlsIdentity(certificate, key)` | A client presenting `certificate` (a chain, leaf first) and its private `key`, PEM text, to a server that [asks for one](#client-certificates), in place of any it presented; nothing is sent to a server that does not ask. `identity`, `None` by default, is the last parameter of `TlsClient(…)`. A certificate or key that is not PEM, or a key that does not go with the certificate, fails each connection as `Credentials`. |
+| `c.present(certificate: string, key: string) -> TlsClient`, `identity: Option[TlsIdentity]`, `TlsIdentity(certificate, key)` | A client presenting `certificate` (a chain, leaf first) and its private `key`, PEM text, to a server that [asks for one](#client-certificates), in place of any it presented; nothing is sent to a server that does not ask. `identity`, `None` by default, is the last parameter of `TlsClient(…)`. A certificate or key that is not PEM, or a key that does not go with the certificate, fails each connection as `Credentials`. A `TlsIdentity` displays, and shows in `debug`, as its certificate's subject, `TlsIdentity(CN=client)`, or its names where the subject is empty, and never its key; `pem` is the certificate and the key. |
 | `server.requestClientCertificates(trusted: string, required: bool) -> TlsServer`, `clientCertificates: Option[ClientCertificates]`, `ClientCertificates(trusted, required)` | A server asking every client for a certificate issued by one of the authorities in `trusted`, PEM text that may hold several, in place of what it asked for; where `required`, a client with none is refused. `clientCertificates`, `None` by default, is the last parameter of `TlsServer(…)`. PEM holding no certificate fails each connection, and `reload(certificate, key)`'s check, as `Credentials`. |
 | `s.protocol -> Option[string]`, `s.version -> TlsVersion` | The application protocol the two ends agreed on, `None` where one offered none or the server chose none, and the protocol version spoken; still known after `close` and `split`. |
 | `s.exportKeyingMaterial(label: string, context: Option[Array[byte]], length: int) -> Result[Array[byte], IoError]` | `length` bytes exported from the session's secrets for `label` and `context` (RFC 5705), the same at both ends of the connection; see [keying material](#keying-material-and-channel-binding). An empty label, a length below one or a context over 65535 bytes traps. |
@@ -5253,6 +5253,8 @@ is RFC 9110's phrase for a status, empty for one it does not name.
 
 **Cookies** (RFC 6265). `request.cookies()` reads every `Cookie` header into `Cookie(name, value)`s
 in order, `request.cookie(name)` the first value of a name; `Cookie.parse(header)` reads one header.
+A `Cookie` displays, and shows in `debug`, as its name alone, `Cookie(sid)`, since its value is often
+the key to a session; `cookie.header` is the whole, `sid=abc`.
 Pairs are split at `;`, space around a pair, name and value is dropped, a value in double quotes is
 read without them, a name seen twice gives two cookies, an empty value is a cookie and a `=` in a
 value belongs to it. A pair that is not a cookie is skipped and the rest kept: empty, no `=`, a name
@@ -6078,7 +6080,7 @@ offered), and `Unreachable(error)`, the URL, the connection or its TLS failing a
 
 `import avin.net.Url` brings in a URL as RFC 3986 reads a URI. `Url.parse(text) -> Result[Url,
 UrlError]` reads an absolute URL, one that begins with its scheme, and `Url(text)` reads one and
-traps on text that is not, with the error's message and the text, as `Regex(p)` traps where
+traps on text that is not, with the error's message and the text (as `Url.redact` gives it), as `Regex(p)` traps where
 `Regex.compile(p)` answers a `Result`.
 
 A `Url` is a `data` type of its components: `scheme`, `userInfo`, `host`, `port` (an `Option[int]`),
@@ -6105,18 +6107,42 @@ it. An ASCII name with no escape and no `xn--` label is kept as written, in lowe
 
 The scheme and host are held in lower case (an address's zone name as written),
 and a port that is the scheme's default is held as `None`, so URLs differing only in those are
-equal, and a `Url` displays as the text it was read from with exactly those differences:
-`Url("HTTP://Example.COM:80/A")` displays as `http://example.com/A`.
+equal. `href` is the text a `Url` was read from with exactly those differences:
+`Url("HTTP://Example.COM:80/A").href` is `http://example.com/A`, and `Url.parse(u.href)` is `u` again.
+
+**A `Url` displays, and shows in `debug`, with `***` for its user information**, which is often a
+password or a token, so one written to a log or named in a failed `assertEq` gives nothing away. The
+text a `Url` displays as is therefore for a person: a program that sends, stores or parses a URL again
+takes `href`. Only the user information is hidden, and only a non-empty one; a secret in a query is
+shown. `Url.redact` hides it in the same way in a URL held as text, such as a `Request`'s:
+
+```avin run
+import avin.net.Url
+
+main()
+  val u = Url("https://ann:s3cret@example.com/inbox?page=2")
+  println(u)
+  println(u.href)
+  println(Url.redact("https://ann:s3cret@example.com/inbox"))
+```
+
+```text output
+https://***@example.com/inbox?page=2
+https://ann:s3cret@example.com/inbox?page=2
+https://***@example.com/inbox
+```
 
 | Member | Meaning |
 | --- | --- |
 | `u.portOrDefault -> Option[int]` | The port, or where none is written the scheme's default: 80 for `http` and `ws`, 443 for `https` and `wss`. |
 | `u.unicodeHost -> Option[string]` | The host for a person to read: each `xn--` label decoded, as `idna.toUnicode` gives it (`bücher.example`). A name that does not decode to a valid one is kept in ASCII, so a person is never shown a name the URL does not reach. |
-| `u.unicodeText -> string` | The URL written as it displays, with `unicodeHost` for the host: `http://bücher.example/`. |
+| `u.href -> string` | The whole URL, its user information included, which `Url.parse` reads back as `u`. |
+| `u.unicodeText -> string` | The URL written as it displays, its user information hidden, with `unicodeHost` for the host: `http://bücher.example/`. |
 | `u.queryParams -> Vector[(string, string)]` | The query split at each `&` (an empty piece skipped) and each piece at its first `=`, decoded, a `+` standing for a space as a form writes one; no `=` gives an empty value, no query no pairs. |
 | `u.resolve(ref: string) -> Result[Url, UrlError]` | The reference, relative or absolute, resolved against `u` by RFC 3986 §5.2: its missing components taken from `u` and its dot segments removed, strictly, so `http:g` stays `http:g`. |
 | `u.resolve(ref: Url) -> Url` | An absolute reference with its dot segments removed. |
 | `u.withScheme(s)`, `withUserInfo(i)`, `withHost(h)`, `withPort(p)`, `withPath(p)`, `withQuery(q)`, `withFragment(f)` | The URL with one component replaced, as written with its escapes, held as `parse` holds it; the optional ones take a value or an `Option`, `None` taking the component away. A component the URL cannot hold traps: one with a character it may not, a port outside 0 to 65535, user information or a port without a host, a path beside a host not beginning with `/`. |
+| `Url.redact(text) -> string` | `text` with `***` for the user information of the URL it is, and otherwise as written. In text that is not a URL everything up to the last `@` is hidden, but for a scheme and its `//`. |
 | `Url.encode(text) -> string` | Every byte of the text's UTF-8 but a letter, a digit, `-`, `.`, `_` and `~` written `%XX` in upper case, so the result can stand as any component. |
 | `Url.decode(text) -> Result[string, UrlError]` | Each `%XX` replaced by its byte and the bytes read as UTF-8; a `+` is kept. |
 | `Url.formDecode(text) -> Result[Vector[(string, string)], UrlError]` | `application/x-www-form-urlencoded` read as WHATWG URL reads it, and as `queryParams` reads a query: split at each `&` (an empty piece skipped) and each piece at its first `=`, a `+` a space, each decoded; a malformed escape is `BadPercent` and bytes not UTF-8 `InvalidUtf8`, at their offset. |
@@ -6373,7 +6399,8 @@ one whose [streamed body](#streamed-request-bodies-from-a-client) had begun to b
 **The response is read strictly.** A header line beginning with a space (an obsolete folded
 line), a header name that is not a token (`Bad Name:`), a `Content-Length` that is not digits or
 says two lengths (`5, 6`; `3, 3` is one), a carriage return inside a header's value, and a chunk size
-past `int.MaxValue` are `Malformed`. A
+past `int.MaxValue` are `Malformed`, whose text names the header or shows the line's first word and no
+more of it, since the rest may be a cookie. A
 `Transfer-Encoding` whose last coding is `chunked` reads chunks, whatever `Content-Length` says, and
 one with any other coding reads to the close.
 
@@ -6576,7 +6603,7 @@ Some(sid=abc)
 | `jar.setCookie(url: string, header: string) -> bool` | Stores the cookie of a `Set-Cookie` value from a response to `url`; answers whether it was taken (stored, or removing the one it names where it has already expired). |
 | `jar.receive(url: Url, headers)` | Stores every `Set-Cookie` among a response's headers. |
 | `jar.cookies(url) -> Vector[Cookie]`, `jar.header(url) -> Option[string]` | The cookies a request to `url` carries, in order, and its `Cookie` header; `url` is a `string` or a `Url`. |
-| `jar.all() -> Vector[StoredCookie]`, `jar.size` | The cookies held and not expired, in the order first stored: `StoredCookie(name, value, domain, path, hostOnly, secure, httpOnly, sameSite, expires, created)`. |
+| `jar.all() -> Vector[StoredCookie]`, `jar.size` | The cookies held and not expired, in the order first stored: `StoredCookie(name, value, domain, path, hostOnly, secure, httpOnly, sameSite, expires, created)`. One displays, and shows in `debug`, as `StoredCookie(sid example.com /)`, without its value; `header` is `sid=abc`. |
 | `jar.clear()`, `jar.clearSession()` | Removes every cookie, or those with no `Max-Age` or `Expires`. |
 
 A cookie without `Domain` goes back to the host that set it only (`hostOnly`); one with `Domain`
