@@ -1431,6 +1431,15 @@ private imported_from(kept: Map[string, string], mods: Map[string, string], bind
     if mods.get(binding) is Some(earlier) then return earlier
     ""
 
+// Whether `what`, wrong with the path the import or export `i` is written with, is told of for the
+// first time: the names of `import a.b.{c, d}` are one import each and share the path, `told` holding
+// each path's place and what was told of it so far.
+private told_first(told: *Buf[string], i: Import, what: string) -> bool
+    val key = s"${i.module_span.start} $what"
+    if contains_name(*told, key) then return false
+    told.push(key)
+    true
+
 /** Whether the program holds a file of module `name`. */
 module_exists(c: *Checker, name: string) -> bool
     for f in c.files
@@ -1446,6 +1455,7 @@ private check_imports(c: *Checker, unit: usize)
     val own = file.module_name
     var kept: Map[string, string] = map()
     var mods: Map[string, string] = map()
+    var told: Buf[string] = buf()
     for i in file.imports
         if completing_import(c, unit, i) then continue
         // A whole module, `import a.b`, is reached by its binding: `b.X`.
@@ -1468,7 +1478,8 @@ private check_imports(c: *Checker, unit: usize)
         if i.itself
             if declared(c, through_exports(c, i.path))
                 c.note(unit, i.name_span, s"`self` names a module, and `${i.path}` is a declaration: import it as `import ${i.path}`")
-            else c.note_with(unit, i.module_span, s"unknown module `${i.path}`", module_name_note(c, i.path))
+            elif told_first(&told, i, i.path)
+                c.note_with(unit, i.module_span, s"unknown module `${i.path}`", module_name_note(c, i.path))
             continue
         var dot: Option[usize] = None
         for k in 0..<i.path.bytes.len
@@ -1486,7 +1497,8 @@ private check_imports(c: *Checker, unit: usize)
             continue
         if !module_exists(c, module_name)
             if module_exists(c, i.path) then c.note(unit, i.module_span.to(i.name_span), s"`${i.path}` is a module; an import names its declarations, as in `import ${i.path}.{Name}`")
-            else c.note_with(unit, i.module_span, s"unknown module `$module_name`", module_name_note(c, module_name))
+            elif told_first(&told, i, module_name)
+                c.note_with(unit, i.module_span, s"unknown module `$module_name`", module_name_note(c, module_name))
             continue
         // A name another module exports means the declaration the export presents.
         val target = through_exports(c, i.path)
@@ -1595,6 +1607,7 @@ private gather_exports(c: *Checker)
 private check_exports(c: *Checker, unit: usize)
     val file = c.units[unit].file
     val own = file.module_name
+    var told: Buf[string] = buf()
     for e in file.exports
         val key = qualified(own, e.binding)
         val (reason, at) = export_problem(c, own, e)
@@ -1602,7 +1615,9 @@ private check_exports(c: *Checker, unit: usize)
             if export_target(c, e.path) is Some(target)
                 if exported(c, target) then index_import(c, unit, Import(e.span, target, e.binding, false, e.module_span, e.name_span, e.binding_span), false)
             continue
-        c.note(unit, at, reason)
+        // What is wrong with the module's path, or with exporting at all, is wrong with each name in the
+        // braces alike; what is wrong with one name is told at that name.
+        if at.start != e.module_span.start || told_first(&told, e, reason) then c.note(unit, at, reason)
         // Only the export that bound the name unbinds it: a wrong second one leaves the first.
         if binds(c, key, unit, e) then c.exports.remove(key)
 

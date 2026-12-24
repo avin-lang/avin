@@ -1363,8 +1363,8 @@ Settled by the user on 2026-11-04:
     left alone only when its recorded hash and its files both match its line, so an edited copy is
     replaced; directories left empty by a removal are removed; and it ends `vendored N packages into
     vendor/`, the packages being `avin.sum`'s lines (a member and its repository's root package at
-    one version are two packages and one copy). The cache's `.hash` beside a vendored entry is trusted
-    by a build, as the cache's is: a build does not re-hash `vendor/`.
+    one version are two packages and one copy). A build holds the files
+    of a vendored entry to the `.hash` beside it, as it does the cache's (branch `package-imports`).
   - **`rev` pins**: `{ git = "…", rev = "<hex>" }`, seven to forty lowercase hexadecimal digits,
     refused with a `version` or without `git`. The repository is cloned whole and the commit
     resolved to its full id, fetched by that id when no branch or tag reaches it (only a full id
@@ -20808,6 +20808,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Settled on the user's delegation 2026-12-23 (branch `package-imports`): **a package imports only from
+  the packages its own manifest names** ([packages](/spec/packages/#what-a-dependency-brings-in)). A
+  module of a package that only a dependency names is refused, the error naming the package and the
+  entry to add at the version in use, because the program would stop compiling when that dependency
+  dropped the package. A name a dependency exports from another package is the dependency's own.
+  ALTERNATIVES: a warning, which a build nobody reads would not show; leaving it, as before. Review
+  with the user: a program that did this must now name the package.
+- Proposed (branch `package-imports`): **a fetched package's own files are not held to that rule in its
+  users' builds**, only a path dependency's, a workspace member's and the program's: a user cannot
+  change a release, and its author's build refuses it. ALTERNATIVE: refusing it everywhere, which
+  leaves the user with a release that cannot be built.
+- Proposed (branch `package-imports`): **an `export` is refused where an import of the same path is**, by
+  this rule, by a feature's gate and by a file's machines alike. An export of a gated module from an
+  ungated one compiled whenever the feature was on. ALTERNATIVE: imports alone.
+- Proposed (branch `package-imports`): **a fetched package whose files were changed is refused, in the
+  cache and in `vendor/`**, by comparing each file's size and times with those it had when the tree last
+  hashed as recorded and hashing again only where they differ. The record is beside the cache's entry,
+  and under the project's `.avin/vendor/` for a vendored one, since times are each machine's own and
+  `vendor/` is committed. A `.DS_Store` is passed over. ALTERNATIVES: hashing every file on every build,
+  which costs with the size of the packages; trusting the recorded hash, which let an edit go unseen;
+  the record in the machine's cache, which a project built with no cache directory would lack.
+- Proposed (branch `package-imports`): **`AVIN_CACHE` names the directory of builds alone**, and fetched
+  packages stay in the user's cache directory. This was so and is now said. ALTERNATIVE: moving both,
+  so that a build given a clean cache would fetch every package again.
 - Settled on the user's delegation 2026-12-24 (branch `union-ranged-literal`; [unions](/spec/unions/)): **a ranged or predicate type is
   a member a literal given to a union may fit, of any kind of literal; only a literal enters it of
   itself.** `40` is the `Percent` of `Percent | string`, and an `int` in a variable, or folded from
@@ -21479,10 +21503,6 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 - What a comprehension over a `Map` yields when its values are not pairs (it needs `Iterable`'s own
   transformations).
-
-- Packages, where Sysl's choice does not transfer ([packages](/spec/packages/)):
-  - Whether a build should re-hash `vendor/` on every run, catching a hand edit to a committed
-    vendored package, or trust the hash recorded beside each package as it trusts the cache's.
 
 - Lightweight threads, the open parts of the settled design above (cancellation is under
   [Proposed](#proposed)): none is left open. Stack size and growth are settled above (branch
