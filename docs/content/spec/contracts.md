@@ -471,9 +471,17 @@ main()
 out of range
 ```
 
-- A value boxed as an `Any` or a trait's value remembers its static type: an `Any` holding a
-  `Percent` is matched by `p: Percent` and by `n: int`, and an `Any` holding an `int` is matched by
-  `p: Percent` exactly when the `int` is admitted.
+- A value boxed as an `Any` or a trait's value is a value of its root there, whichever way it came in:
+  written, out of a union, a field or a collection, or in generic code. An `Any` holding a `Percent`
+  equals one holding the same `int` and hashes alike, and is matched by `p: Percent` and by `n: int`;
+  an `Any` holding an `int` is matched by `p: Percent`, and by a union with `Percent` a member, exactly
+  when the `int` is admitted. A type test in generic code whose type parameter is `Percent` asks the
+  same.
+- As two `Any`s, an `Option[Percent]` and an `Option[int]` holding equal values are equal, as they are
+  compared directly, and so are two values of any types that differ only by a ranged or predicate type
+  where the other has its root: a tuple's part, or a covariant type argument. The exception is a type
+  with a field whose type is a union naming that parameter, which each instance lays out in its own
+  way: its values are equal only to values of the same instance.
 - **A `match` on a ranged type covers its interval, not its base's.** Literal, range and comparison
   patterns are checked for coverage against `lo..hi`, so these arms are complete, and a missing
   value is named as any missing case is:
