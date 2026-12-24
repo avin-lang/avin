@@ -252,16 +252,119 @@ jsonEscaping()
   val c = Captured(format = Json)
   c.logger.info("q\"b\\s/", [("k\"", "v\\")])
   c.logger.info("\u{8}\u{c}\n\r\t\u{0}\u{1}\u{1f}\u{7f} ")
-  c.logger.info("é日本🙂\u{2028}", [("ключ", "значение")])
+  c.logger.info("é日本🙂\u{200d}", [("ключ", "значение")])
   val head = s"{\"time\":\"$Stamp\",\"level\":\"info\",\"message\":"
   assertEq(
     c.lines,
     [
       head + "\"q\\\"b\\\\s/\",\"k\\\"\":\"v\\\\\"}",
       head + "\"\\b\\f\\n\\r\\t\\u0000\\u0001\\u001F\\u007F \"}",
-      head + "\"é日本🙂\u{2028}\",\"ключ\":\"значение\"}",
+      head + "\"é日本🙂\u{200d}\",\"ключ\":\"значение\"}",
     ],
   )
+
+// The first and last character of each range a log writes escaped, some inside, and what it writes.
+private val Escaped: Vector[(char, string)] = [
+  ('\u{0}', "\\u0000"),
+  ('\u{1f}', "\\u001F"),
+  ('\u{7f}', "\\u007F"),
+  ('\u{80}', "\\u0080"),
+  ('\u{85}', "\\u0085"),
+  ('\u{9b}', "\\u009B"),
+  ('\u{9f}', "\\u009F"),
+  ('\u{61c}', "\\u061C"),
+  ('\u{200e}', "\\u200E"),
+  ('\u{200f}', "\\u200F"),
+  ('\u{2028}', "\\u2028"),
+  ('\u{2029}', "\\u2029"),
+  ('\u{202a}', "\\u202A"),
+  ('\u{202e}', "\\u202E"),
+  ('\u{2066}', "\\u2066"),
+  ('\u{2069}', "\\u2069"),
+]
+
+// The neighbours outside those ranges, the joiners, and other text a log writes as it is.
+private val RawCharacters: Vector[char] = [
+  '!', '~', '\u{a0}', '\u{61b}', '\u{61d}', '\u{200c}', '\u{200d}', '\u{2010}', '\u{2027}',
+  '\u{202f}', '\u{2065}', '\u{206a}', 'é', '🙂',
+]
+
+// One record with `text` as its message, a field's key, a field's value, and the key and value of a
+// field of the logger's own.
+private record(format: Format, text: string) -> string
+  val c = Captured(format = format)
+  c.logger.child([(text, text)]).info(text, [(text, "v"), ("k", text)])
+  c.text
+
+// What `record` writes for a text whose message is written `message` and whose tokens `token`.
+private textRecord(message: string, token: string) -> string =
+  s"$Stamp INFO  $message $token=$token $token=v k=$token\n"
+
+private jsonRecord(token: string) -> string =
+  s"{\"time\":\"$Stamp\",\"level\":\"info\",\"message\":$token,$token:$token,$token:\"v\",\"k\":$token}\n"
+
+@test("each character that moves a terminal or breaks a line is written escaped, as text and as JSON")
+escapedCharacters()
+  for (c, written) in Escaped
+    val text = "a" + c.toString + "b"
+    val escaped = "a" + written + "b"
+    val quoted = "\"" + escaped + "\""
+    assertEq(record(Text, text), textRecord(escaped, quoted))
+    assertEq(record(Json, text), jsonRecord(quoted))
+
+@test("the neighbours of the escaped ranges, joiners, letters and emoji are written as they are")
+rawCharacters()
+  for c in RawCharacters
+    val text = "a" + c.toString + "b"
+    assertEq(record(Text, text), textRecord(text, text))
+    assertEq(record(Json, text), jsonRecord("\"" + text + "\""))
+  assertEq(record(Text, "a b"), textRecord("a b", "\"a b\""))
+
+@test("a terminal's one-character CSI and a line separator go out escaped")
+csiAndSeparator()
+  assertEq(record(Text, "\u{9b}31mX"), textRecord("\\u009B31mX", "\"\\u009B31mX\""))
+  assertEq(record(Json, "a\u{2028}b"), jsonRecord("\"a\\u2028b\""))
+
+// The text a JSON string literal written `written` stands for.
+private unquoted(written: string) -> string
+  val chars = written.chars.toVector
+  val out = StringWriter()
+  var i = 1
+  while i < chars.length - 1
+    if chars(i) != '\\'
+      out.write(chars(i).toString)
+      i += 1
+    else if chars(i + 1) == 'u'
+      val code = chars.slice(i + 2, i + 6).mkString("").parseInt(16).get
+      out.writeChar(char(code))
+      i += 6
+    else
+      val c = chars(i + 1)
+      val meant =
+        if c == 'b' then '\u{8}'
+        else if c == 'f' then '\u{c}'
+        else if c == 'n' then '\n'
+        else if c == 'r' then '\r'
+        else if c == 't' then '\t'
+        else c
+      out.write(meant.toString)
+      i += 2
+  out.text
+
+@test("a record of every escaped character at once is one line, and its JSON reads back to the text")
+escapedReadsBack()
+  val text = Escaped.map(e -> e.0.toString).mkString("") + "\u{8}\u{c}\n\r\t\"\\ é🙂\u{200d}"
+  for format in [Text, Json]
+    val line = record(format, text)
+    assert(line.endsWith("\n"))
+    for (c, _) in Escaped
+      assert(not line.sliceUntil(line.byteLength - 1).exists(d -> d == c))
+  val c = Captured(format = Json)
+  c.logger.info(text)
+  val head = s"{\"time\":\"$Stamp\",\"level\":\"info\",\"message\":"
+  val line = c.lines(0)
+  assert(line.startsWith(head))
+  assertEq(unquoted(line.slice(head.byteLength, line.byteLength - 1)), text)
 
 @test("JSON keeps the kinds of int, long, real and bool, and writes anything else as a string")
 jsonKinds()

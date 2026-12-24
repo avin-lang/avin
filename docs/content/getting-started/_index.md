@@ -85,6 +85,10 @@ edit makes again only what the edit can change ([incremental builds](/compiler/#
 `AVIN_INCREMENTAL=off` turns it off). `avin clean` removes the program's cache and `avin clean --all`
 every program's; either is always safe.
 
+What the compiler warns of in the program's own files goes to standard error before the program
+starts, and every `avin run`, `avin test` and `avin build` says it again until the source is mended,
+a run that finds the program already built included.
+
 The cache looks after its own size: builds keep it within 5G, removing what was used longest ago
 first, and clear away what interrupted builds, older versions of Avin and programs that are no longer
 there left. It may hold up to twice that while all of it was used within the hour, and less when the
@@ -383,6 +387,28 @@ afresh (a random number, the time) may differ from the one shown when it was ent
 does not check, traps, or ends the program is left out, and the session goes on without it; a
 diagnostic or a trap names its place in the input as it was typed.
 
+The compiler's warnings about an input are written as `avin check` writes them, before what the input
+shows, or beside its errors where it has some too:
+
+```text
+avin> val item = "tea"
+item: string = "tea"
+avin> {item: 4}.size
+warning: the key `item` is the string "item", not the value of `item`
+ --> <input>:1:2
+  |
+1 | {item: 4}.size
+  |  ^^^^
+  |
+  = note: write `"item"` for the string, or `(item)` for the value
+
+res0: int = 1
+```
+
+An input is warned of once, when it is entered, and the inputs after it do not bring its warnings
+back. A value nothing uses is no fault at the prompt, and the warnings of the program's own modules
+are left to `avin check`.
+
 An input that opens a block (an `if`, a `for`, a function's body, a value's body indented under
 `val q =`, a type's declaration with its members) goes on over the lines after it until an empty
 line, whatever the block's first line declares; so does one with a bracket left open or ending with
@@ -397,7 +423,7 @@ file or a pipe, the session prints no prompts.
 
 | Command | |
 | --- | --- |
-| `:type <expression>` | the expression's type, without running it |
+| `:type <expression>` | the expression's type, without running it or warning of anything in it |
 | `:imports` | the session's imports |
 | `:load <file>` | each import and top-level declaration of the file, entered in turn; a `main` in it becomes a function the session can call |
 | `:reset` | forget every input |
@@ -426,7 +452,8 @@ twice(n: int) -> int
 res1: int = 80
 ```
 
-What an input that works shows goes to standard output. What one that fails says (its diagnostics, a
+What an input that works shows goes to standard output, and its warnings, which are no failure, to
+standard error. What one that fails says (its diagnostics, a
 trap, a refusal) goes to standard error, the session leaves that input out as it does at a terminal,
 and carries on with the lines after it. At the end of the input, or at `:quit`, the session ends with
 status 0 when every input worked and 1 when any failed, so a script can tell a clean run from one
@@ -438,7 +465,7 @@ that was not.
 show, for a page that shows a session: before each input the prompt (`avin> `, and `    | ` before
 each further line of an input over several lines), then the input exactly as read, then its answer.
 An empty line and a comment line are shown after the prompt like any other, and a comment line is no
-input. Everything goes to standard output, an error in place under its input, and the status is still
+input. Everything goes to standard output, an error or a warning in place under its input, and the status is still
 1 when any input failed. At a terminal `--echo` does nothing more.
 
 ```sh
