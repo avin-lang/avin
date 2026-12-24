@@ -1630,6 +1630,15 @@ the library (the caller site above).
 copy and stays covariant. `clearElements` (`array_clear`, `avin_rt_array_clear`) zeroes a range, so
 a buffer's vacated capacity keeps nothing alive.
 
+`Array.fill` and `fillInPlace` store the first eight elements one at a time and set the rest with
+`spreadElement` (`array_spread`, `avin_rt_array_spread`), which copies one element's bytes over a run
+after it: a run of bytes is set as one, and wider elements are copied in blocks that double up to
+4096 bytes. An array just made is zero bytes throughout, wherever its memory came from,
+so there an element of zero bytes is not written again; the test is of the bytes, so -0.0 is written.
+A run is at most 1048576 elements, and a thread may stop for a collection between two of them. A
+store into the heap needs nothing told to the collector, which marks only while every thread is
+stopped, so a reference is spread as any other word is.
+
 **Sequence literals** (`sequence_literal` in `check.sysl`) are checked against the expected type. A
 `List` is built as `::` chains (`list_literal`). Otherwise the collection is the expected type where
 an impl of the core trait `Buildable` targets it or a bound of it is that trait (`builds_literals`,

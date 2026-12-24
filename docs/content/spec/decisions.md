@@ -21091,6 +21091,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     unsorted. Review with the user: whether these three should be alike.
   ALTERNATIVE to the whole: trapping on a change under a loop, which turns the ordinary "remove what
   I have just seen" into an error found only when it runs.
+- Proposed (branch `array-fill`; [arrays](/spec/collections/#array)): **`Array.fill` and
+  `fillInPlace` write in bulk, and `Array.tabulate`, `Vector.fill`, `List.fill` and `ArraySeq.fill`
+  do not.** The first two are given one value; the others call a function or evaluate a by-name
+  element for each position, in order, which a program can observe. ALTERNATIVE: finding in the
+  compiler that such an element is a constant and filling with it (an optimization to earn its own
+  measurement; `Array.fill` is there to be written instead).
 
 ## Open
 
