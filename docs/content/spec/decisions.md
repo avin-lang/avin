@@ -20419,7 +20419,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (`Eq`, `Display` and `Close` make almost any two types near); naming every given in scope (noise).
 - Proposed (branch `tour-ch8`): **a function whose parameters differ from the type expected only in
   which are contextual is shown the lambda that converts it**, `using log -> f(log)` or
-  `log -> f(using log)`, its parameters named for their types and the function called `f`. It is left
+  `log -> f(using log)`, its parameters named for their types and the function `f` by the name it was
+  passed by (branch `message-names`, below). It is left
   out where the lambda would not compile: another parameter or result type, or a function that is not
   `@sendable` where one is expected. ALTERNATIVES: converting it silently (the modes are part of the
   type).
@@ -20837,6 +20838,27 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   shown only by the run that compiled is gone before it is read. ALTERNATIVES: checking the program again
   on a cached run (the time the cache saves); warnings on standard output in piped input (they would
   mix with the values a script reads).
+- Proposed (branch `message-names`; [contextual parameters](/spec/contextual-parameters/)): **the
+  lambda shown for a function of other modes calls the function by the name it was passed by**,
+  `using log -> greet(log)`, its parameter named apart from that name; a function written as anything
+  but a name, or longer than 40 bytes, is told to be named first. WHY: the advice is to be pasted,
+  and a program has no `f`. ALTERNATIVE: calling the expression in the lambda,
+  `using log -> make()(log)` (computes it again at every call).
+- Proposed (branch `message-names`; [match](/spec/operators-and-control-flow/)): **a value left out is
+  written with a string or a real no arm takes where the arms test one**: `"other"`, then `"other2"`,
+  and `0.0`, `1.0`, `-1.0` or a number between or beyond the arms' own. Where the arms take every
+  number, only `NaN` is left, which no pattern writes, and `_` stands for it. WHY: `Address(_, _)`
+  under arms for `"UK"` and `"IE"` said that every address was missing. ALTERNATIVES: `""` (reads as
+  the empty string being the case forgotten); "any other string" in words (is no pattern to paste).
+- Proposed (branch `message-names`): **a call that misses a bound names the type argument that misses
+  it**, "`sqrt` needs `T: Float`, which `int` does not meet" on a `Complex[int]`, and calls a type
+  parameter of the code around the call one ("which the type parameter `T` here does not meet"),
+  since the bound's own parameter often has that name. ALTERNATIVE: naming the receiver beside it
+  (longer, and the receiver is what the reader wrote).
+- Proposed (branch `message-names`): **an error that would name a type already in error is not
+  shown**, since what made the type fail has been reported, and an operator whose operand holds such
+  a type yields one. WHY: one mistake is one error, and `<error>` is no type a program writes.
+  ALTERNATIVE: a check at each message (one more place to forget in each new message).
 
 ## Open
 
