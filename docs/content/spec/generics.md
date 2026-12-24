@@ -120,8 +120,9 @@ class SortedPair[T: Ordered](first: T, second: T)
   other, so the type has no automatic one at its other instances.
 - **Two impls of one trait never both hold of a type**: there is no "more specific wins". An
   instance impl beside the type's own impl of the trait is allowed only where the instance misses
-  that impl's bounds, and two instance impls only where no instance matches both. A missed bound
-  counts only if it is missed for good: where some module other than the impl's own and the core
+  that impl's bounds, and two instance impls only where no instance matches both: `impl Show for
+  Box[int]` stands beside `impl Show for Box[string]`, but not beside `impl[T] Show for Box[T]`, and
+  `impl Show for Box[List[int]]` not beside `impl[T] Show for Box[List[T]]`. A missed bound counts only if it is missed for good: where some module other than the impl's own and the core
   library could still write the impl meeting it (one able to name the bound and the type without
   importing a module that imports it), the two impls overlap. The error names both impls, and the
   module where one could arise. `Integer` is closed, so a type that is not an integer misses it for
@@ -711,8 +712,8 @@ infer is.
 - Two classes join to their nearest common superclass. Where they have none, they join to the trait
   they both conform to that every other trait they share is a parent of: a `Parrot` and a
   `Goldfish` that are both `Pet: Named` join to `Pet`. Where they share several unrelated traits,
-  no one of them is chosen: the join is an error that names them, and the type is written, or
-  given by the expected type. Two instances of one generic type join at a contravariant argument
+  no one of them is chosen: the join is an error that names them, less those that are only bounds or
+  that nearly every type has, and the type is written, or given by the expected type. Two instances of one generic type join at a contravariant argument
   to the meet of the two arguments, where one is a subtype of the other ([Variance](#variance)).
 - Two tuples of as many parts join part by part, since a tuple's parts are read out: with `x: long`,
   `same((dog, x), (cat, x))` takes `(Animal, long)`, as do `if c then (dog, x) else (cat, x)` and

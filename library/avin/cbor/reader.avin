@@ -72,7 +72,16 @@ private data NameAhead(name: string, keyEnd: long, end: long)
 //
 // The source is read 64 KiB at a time as items need it, and held only as far as the item being read
 // needs. A reader belongs to the thread that reads it. After a call answers `Err`, the reader's
-// position is not meaningful and the document is not read further.
+// position is not meaningful and the document is not read further. Make one with
+// `CborReader.fromBytes` or `CborReader.fromReader`; `options` holds the limits it checks against.
+//
+// ```
+// val r = CborReader.fromBytes(encode([3, 500]))
+// r.beginArray()?
+// while r.nextElement()?
+//   println(r.readInt()?) // prints 3, then 500
+// r.finish()?
+// ```
 class CborReader(
     private val source: Reader,
     val options: CborOptions,
@@ -96,7 +105,7 @@ class CborReader(
   // How many arrays and maps are open.
   depth() -> int = frames.length
 
-  // An error at the reader's position.
+  // An error with `message`, placed at the next byte to read, for a decoder that refuses a value.
   error(message: string) -> CborError = CborError(message, offset())
 
   private errorAt(at: long, message: string) -> CborError = CborError(message, at)
@@ -149,7 +158,17 @@ class CborReader(
     val major = b >> 5
     val info = b & 31
     if info < 24 then return Ok(Head(major, info, long(info), start))
-    val width = if info == 24 then 1 elif info == 25 then 2 elif info == 26 then 4 elif info == 27 then 8 else 0
+    val width =
+      if info == 24
+        1
+      elif info == 25
+        2
+      elif info == 26
+        4
+      elif info == 27
+        8
+      else
+        0
     if width == 0
       if info == 31 and (2 <= major <= 5 or major == 7) then return Ok(Head(major, 31, 0, start))
       return Err(errorAt(start, s"the additional information $info is reserved"))
@@ -268,11 +287,15 @@ class CborReader(
     frames.addOne(Frame(h.arg, false))
     Ok(())
 
+  // Opens the array that is the next item; `nextElement` then says whether it has an element to read.
+  // Anything but an array is an error.
   beginArray() -> Result[unit, CborError]
     val h = head()?
     if h.major != 4 then return Err(expected("an array", h))
     open(h)
 
+  // Opens the map that is the next item; `nextKey` or `nextEntry` then says whether it has an entry to
+  // read. Anything but a map is an error.
   beginMap() -> Result[unit, CborError]
     val h = head()?
     if h.major != 5 then return Err(expected("a map", h))
@@ -315,10 +338,14 @@ class CborReader(
       f.hasKey = true
     Ok(Some(key))
 
+  // The text string that is the next item. Another kind of item, or text that is not UTF-8, is an
+  // error.
   readText() -> Result[string, CborError] = textFrom(head()?)
 
+  // The byte string that is the next item; another kind of item is an error.
   readBytes() -> Result[Array[byte], CborError] = bytesFrom(head()?)
 
+  // The boolean that is the next item; another kind of item is an error.
   readBool() -> Result[bool, CborError]
     val h = head()?
     if h.major == 7 and h.info == 20 then return Ok(false)
@@ -339,8 +366,12 @@ class CborReader(
     else
       Err(expected("an integer", h))
 
+  // The integer that is the next item. One that does not fit a `long`, or another kind of item, is an
+  // error.
   readLong() -> Result[long, CborError] = longFrom(head()?)
 
+  // The integer that is the next item. One that does not fit an `int`, or another kind of item, is an
+  // error.
   readInt() -> Result[int, CborError]
     val h = head()?
     val n = longFrom(h)?
@@ -539,12 +570,14 @@ class CborReader(
       pull()?
     Ok(end - pos >= 1)
 
-  // Ends the document: no array or map left open and nothing after the item.
+  // Checks that the document has ended: an array or map still open, or a byte after the last item, is
+  // an error.
   finish() -> Result[unit, CborError]
     if not frames.isEmpty then return Err(error("an array or map is not finished"))
     if hasMore()? then return Err(error("there is data after the item"))
     Ok(())
 
+// Makes readers, of a stream or of bytes in hand.
 object CborReader
   // A reader of the document `source` gives, read a piece at a time.
   fromReader(source: Reader, options: CborOptions = CborOptions()) -> CborReader =

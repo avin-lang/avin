@@ -41,7 +41,7 @@ const DocMarker: string = ".avin-doc"
  * directory, `avin-fs/`, where the HTML pages published anywhere else are files, `avin.fs.html`. */
 const SiteLibraryUrl: string = "https://avinlang.dev/library"
 
-doc_usage() -> string = "usage: avin doc [<program>] [-o <dir>] [--markdown] [--check [--complete]] [--std-url <url>] [<features>]\n       avin doc --std [-o <dir>] [--markdown] [--check [--complete]]"
+doc_usage() -> string = "usage: avin doc [<program>] [-o <dir>] [--markdown] [--check [--complete] [--workspace]] [--std-url <url>] [<features>]\n       avin doc --std [-o <dir>] [--markdown] [--check [--complete]]"
 
 /** One documented declaration, or one `impl` block. */
 struct DocEntry
@@ -72,8 +72,8 @@ struct DocEntry
     links: Buf[DocLink]
     /** For a member with no comment of its own, that of the member it implements or overrides. */
     inherited: Option[InheritedDoc] = None
-    /** Whether it is a field written in the parentheses after its type's name, where no comment of its
-     * own can stand: the type's says what it is. */
+    /** Whether it is a field written in the parentheses after its type's name: with no comment of its
+     * own, the type's says what it is. */
     in_header: bool = false
 
 /** A name written in a declaration and the key of what it names: `file:offset` of that declaration's
@@ -145,11 +145,12 @@ struct DocSite
     /** Whether the pages are Markdown, whose names and links differ (`doc_markdown.sysl`). */
     markdown: bool = false
 
-/** `avin doc [<program>] [-o <dir>] [--markdown] [--check [--complete]] [--std-url <url>] [<features>]`
+/** `avin doc [<program>] [-o <dir>] [--markdown] [--check [--complete] [--workspace]] [--std-url <url>] [<features>]`
  * and `avin doc --std`: the program's API documentation written to `-o` (`.avin/doc` beside the program
  * by default), as HTML or as Markdown, or with `--check` only checked: a link in a doc comment that
  * leads nowhere and an Avin block that does not parse fail it, and with `--complete` so do a public
- * declaration without a description and a module without an introduction. */
+ * declaration without a description and a module without an introduction. `--check` goes over every
+ * member of a workspace, given its root or `--workspace`. */
 doc_command(here: string, args: []const string, tc: Option[Toolchain], say: string -> unit, note: string -> unit) -> int
     var target: Option[string] = None
     var output: Option[string] = None
@@ -158,6 +159,8 @@ doc_command(here: string, args: []const string, tc: Option[Toolchain], say: stri
     var check = false
     var complete = false
     var markdown = false
+    var whole = false
+    var path_at = 0usize
     var flags = FeatureFlags(false, false, false, buf())
     var i = 2usize
     while i < args.len
@@ -178,12 +181,15 @@ doc_command(here: string, args: []const string, tc: Option[Toolchain], say: stri
         elif a == "--check" && !check then check = true
         elif a == "--complete" && !complete then complete = true
         elif a == "--markdown" && !markdown then markdown = true
-        elif !a.starts_with("-") && target is None then target = Some(a)
+        elif a == WorkspaceFlag && !whole then whole = true
+        elif !a.starts_with("-") && target is None
+            target = Some(a)
+            path_at = i
         else
             note(doc_usage())
             return 2
         i += 1
-    if std && (target is Some(_) || flags.given || std_url is Some(_)) || complete && !check || markdown && check
+    if std && (target is Some(_) || flags.given || std_url is Some(_)) || (complete || whole) && !check || markdown && check || whole && std
         note(doc_usage())
         return 2
     val toolchain = tc match
@@ -199,8 +205,17 @@ doc_command(here: string, args: []const string, tc: Option[Toolchain], say: stri
     var home = here
     if !std
         val path = target.unwrap_or(here)
-        if target is None && is_dir(path) && !holds_program(path)
-            note(s"avin: no Avin program here: $path holds no ${ManifestName} and no `.avin` or `.lavin` files")
+        if check
+            // A workspace's documentation is checked a member at a time.
+            workspace_asked(path, whole) match
+                Ok(Some(ws)) ->
+                    return run_members(ws, args, path_at, path, flags, host_target(), "", say, note, (member, _) -> doc_command(here, member.view(), tc, say, note))
+                Ok(None) -> ()
+                Err(message) ->
+                    note(message.trim_end())
+                    return 1
+        if holds_nothing(path)
+            note(no_program_at(path))
             return 1
         val program = load_program_with(path, default_fetching(), flags.choice(true)) match
             Ok(p) -> p
@@ -520,7 +535,14 @@ private doc_data(site: *DocSite, u: usize, m: usize, d: &DataDecl) -> Option[usi
     for v in d.variants
         // A record written on one line has one comment, its type's.
         val doc = doc_comment(site, u, v.span, v.name)
-        _ = doc_add(site, "variant", v.name, m, variant_header(v, site.units[u].src), if doc == site.entries[k].doc then "" else doc, u, v.span, Some(k), doc_param_names(v.type_params))
+        val variant = doc_add(site, "variant", v.name, m, variant_header(v, site.units[u].src), if doc == site.entries[k].doc then "" else doc, u, v.span, Some(k), doc_param_names(v.type_params))
+        // The variant's header shows its fields, so only one with something said of it is listed too.
+        if d.variants.len() > 1
+            for f in v.fields
+                val name = doc_pattern_name(f.pattern)
+                val said = doc_before(site.units[u].src.bytes, f.span.start)
+                if name != "" && said != ""
+                    _ = doc_add(site, "field", name, m, "val " + name + ": " + show_type(f.ty), said, u, f.span, Some(variant), buf())
     // A record's fields are read by name, so each is a member of its own.
     if d.variants.len() == 1
         for f in d.variants[0].fields

@@ -69,12 +69,23 @@ compareBytes(a: Array[byte], b: Array[byte]) -> int
 //
 // Bytes are held and handed to the sink 64 KiB at a time; a failure of the sink is kept, ends
 // further writing to it and is the `Err` of `finish`. A writer made by `CborWriter.toBytes` holds
-// everything for `bytes`.
+// everything for `toArray`. `deterministic` is whether the writer was made so.
+//
+// ```
+// val w = CborWriter.toBytes()
+// w.beginMap(1)
+// w.textString("sizes")
+// w.beginArray(2)
+// w.integer(3)
+// w.integer(500)
+// println(parse(w.toArray())) // prints Ok(Dict([(Text(sizes), Arr([Num(3), Num(500)]))]))
+// ```
 class CborWriter(private val sink: Option[ByteWriter], val deterministic: bool = false)
   private val held = Buffer[byte]()
   private var failure: Option[IoError] = None
 
-  // Everything written so far, by a writer made by `toBytes`.
+  // Everything written so far, by a writer made by `toBytes`; of a writer to a sink, only what it has
+  // not handed on yet.
   toArray() -> Array[byte] = held.toArray()
 
   // Hands what is held to the sink and answers the first failure of any write.
@@ -120,49 +131,56 @@ class CborWriter(private val sink: Option[ByteWriter], val deterministic: bool =
     for i in 0..<width
       put(int((n >> long((width - 1 - i) * 8)) & 255))
 
-  // An integer, as major type 0 or 1.
+  // An integer, in its shortest form.
   integer(n: long)
     if n >= 0 then head(0, n) else head(1, -1 - n)
     maybeFlush()
 
-  // The integer whose 64-bit argument is `bits`, as an unsigned number: `bits` itself, or -1 minus it.
+  // The integer `bits` read as an unsigned 64-bit number, so -1 is written as 2^64 - 1.
   unsigned(bits: long)
     head(0, bits)
     maybeFlush()
 
+  // The integer -1 minus `bits` read as an unsigned 64-bit number: 0 is written as -1, and -1 as -2^64.
   negative(bits: long)
     head(1, bits)
     maybeFlush()
 
+  // A byte string holding `value`.
   byteString(value: Array[byte])
     head(2, long(value.length))
     for b in value
       held.addOne(b)
     maybeFlush()
 
+  // A text string holding `value`, as a value or as a map's key.
   textString(value: string)
     head(3, long(value.byteLength))
     for b in value.utf8
       held.addOne(b)
     maybeFlush()
 
-  // The head of an array of `length` elements.
+  // Begins an array of `length` elements, which are the next `length` values written.
   beginArray(length: int) = head(4, long(length))
 
-  // The head of a map of `length` entries.
+  // Begins a map of `length` entries, which are the next `length` pairs of a key and a value written.
   beginMap(length: int) = head(5, long(length))
 
   // A tag, on the value written next.
   tag(number: long) = head(6, number)
 
+  // The value `true` or `false`.
   bool(b: bool)
     put(if b then 0xF5 else 0xF4)
 
+  // The value `null`.
   writeNull() = put(0xF6)
 
+  // The value `undefined`.
   undefined() = put(0xF7)
 
-  // A simple value: 0..19 or 32..255. Any other number is not one, and traps.
+  // The simple value numbered `n`, 0..23 or 32..255; any other number traps. The numbers 20 to 23 are
+  // `false`, `true`, `null` and `undefined`.
   simple(n: int)
     if 0 <= n < 20
       put(0xE0 | n)
@@ -181,11 +199,13 @@ class CborWriter(private val sink: Option[ByteWriter], val deterministic: bool =
     put(bits >> 8)
     put(bits)
 
+  // A single-precision float, the nearest to `x`.
   single(x: real)
     val bits = x.toBits32
     put(0xFA)
     number(long(bits), 4)
 
+  // A double-precision float, which holds `x` exactly.
   double(x: real)
     val bits = x.toBits
     put(0xFB)
@@ -233,11 +253,13 @@ class CborWriter(private val sink: Option[ByteWriter], val deterministic: bool =
     val keyed = entries.map(e -> (encodeTree(e.0, true), e))
     keyed.sortWith((a, b) -> compareBytes(a.0, b.0)).map(p -> p.1)
 
+// Makes writers, into memory or to a sink.
 object CborWriter
   // A writer that keeps everything for `toArray`.
   toBytes(deterministic: bool = false) -> CborWriter = CborWriter(None, deterministic)
 
-  // A writer to `out`.
+  // A writer to `out`. Call `finish` at the end: it hands over the last bytes and answers whether every
+  // write went through.
   to(
       out: ByteWriter,
       deterministic: bool = false,

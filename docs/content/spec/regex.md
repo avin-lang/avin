@@ -108,7 +108,8 @@ start first.
 
 The properties beyond the general category answer from tables generated from the Unicode Character
 Database 17.0.0, the version the general categories come from, by `scripts/unicode_tables.avin`;
-a table is read the first time a pattern names it.
+a table is read the first time a pattern names it. The categories and scripts are those
+[`avin.unicode`](/spec/system-library/#character-properties) answers.
 
 **Scripts** are those `Scripts.txt` lists, and `Unknown` for every other code point. A script is
 named by its name or its four-letter code, as `PropertyValueAliases.txt` gives them, with `_` for

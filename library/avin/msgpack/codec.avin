@@ -9,10 +9,29 @@ import avin.io.ByteWriter
 import avin.io.IoError
 import avin.io.Reader
 
-// A value that writes itself as MessagePack. `isMsgpackNone` is whether the value is an `Option`'s
-// `None`, which a field marked `@MsgpackOmitNone` leaves out.
+// A value that writes itself as MessagePack. `derives MsgpackEncoder` writes the implementation for
+// a data type or a class: a map of its fields by name. A type of several variants also writes its
+// variant's name, first, under the key `"type"`. The names change with `@MsgpackKey` and
+// `@MsgpackTag`, and a field is left out with `@MsgpackOmit` or `@MsgpackOmitNone`. `bool`, `int`,
+// `long`, `real`, `string`, `Array[byte]`, [`Msgpack`], `Option`, `Vector`, `List`, `HashMap` and
+// `TreeMap` have it already.
+//
+// ```
+// @MsgpackTag("kind")
+// data Shape derives MsgpackEncoder, MsgpackDecoder
+//   Circle(radius: real)
+//   @MsgpackKey("box")
+//   Rect(@MsgpackKey("w") width: real, height: real)
+//
+// main()
+//   println(toTree(Shape.Rect(2.0, 3.0)))
+//   // prints Dict([(Str(kind), Str(box)), (Str(w), Single(2)), (Str(height), Single(3))])
+// ```
 trait MsgpackEncoder
+  // Writes the value to `out` as exactly one item. A program calls `encode(value)`, which calls
+  // this.
   encode(out: MsgpackWriter)
+  // Whether the value is an `Option`'s `None`, which a field marked `@MsgpackOmitNone` leaves out.
   isMsgpackNone() -> bool = false
   // Whether the type is an `Option`, whose `None` is written nil.
   static msgpackEncodesOption() -> bool = false
@@ -20,10 +39,14 @@ trait MsgpackEncoder
   // not: so for an `Option` of an `Option`, whose `Some(None)` is the nil.
   static msgpackLeavesOutNone() -> bool = false
 
-// A value read from MessagePack. The value of a field absent from the input is the core's `Missable`
-// answer for its type, the one every format's decoder shares: `Some(None)` for an `Option`, and
-// otherwise `None`, an absence that is an error.
+// A type whose values are read from MessagePack. `derives MsgpackDecoder` writes the implementation
+// for a data type or a class, reading the map that `MsgpackEncoder` writes. A key that no field has
+// is skipped, and a key of a field written twice is an error. A field absent from the input takes
+// its default. Without one, an `Option` is `None`, and a field of any other type is an error that
+// names it, unless the type implements `Missable` to say otherwise.
 trait MsgpackDecoder: Missable
+  // Reads one item from `r` as a value of the type, or answers what is wrong with it. A program
+  // calls `decode[A](bytes)`, which calls this.
   static decode(r: MsgpackReader) -> Result[Self, MsgpackError]
   // Whether the type is an `Option`, which reads nil as `None`.
   static msgpackDecodesOption() -> bool = false
@@ -31,11 +54,13 @@ trait MsgpackDecoder: Missable
   // `Option`, whose outer `Option` says whether the field was there: nil is `Some(None)`.
   static decodeMsgpackField(r: MsgpackReader) -> Result[Self, MsgpackError] = Self.decode(r)
 
-// A field's or a variant's name in the map, in place of its name in the program.
+// Marks a field or a variant with `name`, its name in the map in place of its name in the program:
+// `@MsgpackKey("w") width: real`.
 data MsgpackKey(name: string)
 impl Annotation for MsgpackKey
 
-// The discriminator key of a type of several variants, in place of `"type"`.
+// Marks a type of several variants with `key`, the key its variant's name is written under in place
+// of `"type"`: `@MsgpackTag("kind")` above the type.
 data MsgpackTag(key: string)
 impl Annotation for MsgpackTag
 
@@ -63,8 +88,17 @@ encodeTo[A: MsgpackEncoder](sink: ByteWriter, value: A) -> Result[unit, IoError]
   value.encode(out)
   out.finish()
 
-// The value of type `A` that `bytes` hold, with nothing after it, or the first thing wrong with them,
-// its path naming where in the document the value at fault is.
+// The value of type `A` that `bytes` hold, with nothing after it, or the first thing wrong with
+// them, its path naming where in the document the value at fault is.
+//
+// ```
+// data Person(name: string, age: int) derives MsgpackDecoder
+//
+// main()
+//   val bytes = encodeTree(Msgpack.Num(7))
+//   println(decode[Person](bytes))
+//   // prints Err(expected a map, found an integer at byte 0)
+// ```
 decode[A: MsgpackDecoder](
     bytes: Array[byte],
     options: MsgpackOptions = MsgpackOptions(),

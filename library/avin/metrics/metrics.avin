@@ -1,10 +1,29 @@
+// Metrics a program keeps about itself, for Prometheus or another scraper to read. Make one
+// [`Registry`] for the program, and from it a [`Counter`] for what only goes up, a [`Gauge`] for
+// what goes up and down, and a [`Histogram`] for how long or how large things are.
+// `Registry.render` gives the text a scraper reads, whose content type is `TextContentType`.
+//
+// A metric is a family of series, one for each set of label values, such as one for each method and
+// status of the requests answered. `labels` finds a series, and a program that counts often keeps
+// it: counting is then one atomic update, with no lock. Every type here is `Sendable`, so one
+// registry serves every thread. Label values should come from a small set: a user's id or a path as
+// sent makes a new series each time, up to the family's `maxSeries`.
+//
+// ```
+// import avin.metrics.Registry
+//
+// main()
+//   val registry = Registry()
+//   val requests = registry.counter("requests_total", "Requests answered.", ["method"])
+//   val gets = requests.labels("GET")
+//   gets.inc()
+//   gets.inc()
+//   print(registry.render)
+//   // prints # HELP requests_total Requests answered.
+//   // # TYPE requests_total counter
+//   // requests_total{method="GET"} 2
+// ```
 module avin.metrics
-
-// Metrics a program keeps about itself, for a scraper to read: counters, gauges and histograms, each
-// a family of series told apart by the values of its labels, held by one `Registry` and rendered in
-// the Prometheus text exposition format. A series is found once by its label values and then counted
-// lock-free, so a program that keeps the series it counts often pays one atomic update for each
-// count. Every type here is `Sendable`: one registry serves every thread.
 
 import avin.threads.{Atomic, Mutex}
 import avin.time.Duration
@@ -25,6 +44,10 @@ val defaultBuckets: Vector[real] =
 
 // `count` buckets of the upper bounds `start`, `start + width` and so on. A `count` below one, or a
 // `width` not above zero, traps.
+//
+// ```
+// println(linearBuckets(10.0, 5.0, 3).mkString(" "))  // prints 10 15 20
+// ```
 linearBuckets(start: real, width: real, count: int) -> Vector[real]
   if count < 1 then fail(s"$count linear buckets: there is at least one")
   if not (width > 0.0) then fail(s"linear buckets $width wide: each is wider than zero")
@@ -32,6 +55,10 @@ linearBuckets(start: real, width: real, count: int) -> Vector[real]
 
 // `count` buckets of the upper bounds `start`, `start * factor` and so on. A `count` below one, a
 // `start` not above zero or a `factor` not above one traps.
+//
+// ```
+// println(exponentialBuckets(1.0, 4.0, 4).mkString(" "))  // prints 1 4 16 64
+// ```
 exponentialBuckets(start: real, factor: real, count: int) -> Vector[real]
   if count < 1 then fail(s"$count exponential buckets: there is at least one")
   if not (start > 0.0) then fail(s"exponential buckets from $start: the first is above zero")
@@ -74,7 +101,8 @@ class Registry(): Sendable
     made
 
   // A gauge of `name` with one series, without labels, whose value is `read` when the registry is
-  // rendered: what the program knows at any moment, such as the connections it holds.
+  // rendered: what the program knows at any moment, such as the connections it holds. `read` runs
+  // on the thread that renders, so it must be safe to call from any thread.
   gaugeOf(name: string, help: string, read: @sendable () -> real)
     checkName(name)
     add(name, () -> s"${header(name, help, "gauge")}$name ${number(read())}\n")
@@ -108,14 +136,29 @@ class Registry(): Sendable
 
   private add(name: string, render: @sendable () -> string)
     entries.with(e ->
-      if e.made.exists(m -> m.0 == name) then fail(s"a metric named `$name` is already in the registry")
+      if e.made.exists(m -> m.0 == name) then fail(
+        s"a metric named `$name` is already in the registry"
+      )
       e.made = e.made :+ (name, render))
 
 private class Entries()
   var made = Vector.empty[(string, @sendable () -> string)]()
 
 // A counter: a family of series, each a number that only goes up, such as requests answered or bytes
-// sent. Its own `inc`, `add` and `value` are those of its one series where it has no labels.
+// sent. `Registry.counter` makes one that the registry renders; one made directly belongs to no
+// registry. A counter without labels has one series, and its own `inc`, `add` and `value` are that
+// series'; one with labels finds a series with `labels`.
+//
+// `name` is the name a scraper sees: letters, digits, `_` and `:`, not beginning with a digit.
+// `help` is the sentence that describes the metric to a person. `labelNames` are the names of the
+// labels, in the order `labels` takes their values.
+//
+// ```
+// val sent = Registry().counter("bytes_sent_total", "Bytes sent.")
+// sent.add(512.0)
+// sent.inc()
+// println(sent.value)  // prints 513
+// ```
 class Counter(
     val name: string,
     val help: string,
@@ -147,7 +190,8 @@ class Counter(
     header(name, help, "counter") + series.render((out, at, s) ->
       out.write(s"$name$at ${number(s.value)}\n"))
 
-// One series of a counter.
+// One series of a counter, found with `Counter.labels`: a number that starts at zero and only goes
+// up. Any thread may count in it, with no lock.
 class CounterSeries(): Sendable
   private val count = Atomic(0.0)
 
@@ -166,7 +210,20 @@ class CounterSeries(): Sendable
   value -> real = count.load()
 
 // A gauge: a family of series, each a number that goes up and down, such as requests being answered
-// or bytes held. Its own methods are those of its one series where it has no labels.
+// or bytes held. `Registry.gauge` makes one that the registry renders. A gauge without labels has
+// one series, and its own methods are that series'; one with labels finds a series with `labels`.
+// For a value the program can read at any moment, `Registry.gaugeOf` saves keeping one up to date.
+//
+// `name`, `help` and `labelNames` are what they are for a `Counter`: the name a scraper sees, the
+// sentence that describes it, and the names of its labels in order.
+//
+// ```
+// val held = Registry().gauge("connections", "Connections held.")
+// held.inc()
+// held.inc()
+// held.dec()
+// println(held.value)  // prints 1
+// ```
 class Gauge(
     val name: string,
     val help: string,
@@ -178,22 +235,24 @@ class Gauge(
   // The series of the label values `values`, as `Counter.labels` finds one.
   labels(values: string*) -> GaugeSeries = series.at(values)
 
-  // Sets the series of a gauge without labels; a gauge with labels traps, and so do the rest.
+  // Sets the series of a gauge without labels to `v`; a gauge with labels traps.
   set(v: real) = series.only.set(v)
 
-  // Adds one.
+  // Adds one to the series of a gauge without labels; a gauge with labels traps.
   inc() = series.only.add(1.0)
 
-  // Takes one away.
+  // Takes one from the series of a gauge without labels; a gauge with labels traps.
   dec() = series.only.add(-1.0)
 
-  // Adds `amount`, which may be below zero.
+  // Adds `amount`, which may be below zero, to the series of a gauge without labels; a gauge with
+  // labels traps.
   add(amount: real) = series.only.add(amount)
 
-  // Takes `amount` away.
+  // Takes `amount` from the series of a gauge without labels; a gauge with labels traps.
   sub(amount: real) = series.only.add(-amount)
 
-  // The value.
+  // The present value of the series of a gauge without labels, zero until it is changed; a gauge
+  // with labels traps.
   value -> real = series.only.value
 
   // How many series the family holds, its overflow series among them.
@@ -204,7 +263,8 @@ class Gauge(
     header(name, help, "gauge") + series.render((out, at, s) ->
       out.write(s"$name$at ${number(s.value)}\n"))
 
-// One series of a gauge.
+// One series of a gauge, found with `Gauge.labels`: a number that starts at zero and goes up and
+// down. Any thread may change it, with no lock.
 class GaugeSeries(): Sendable
   private val current = Atomic(0.0)
 
@@ -226,12 +286,28 @@ class GaugeSeries(): Sendable
   // Takes `amount` away.
   sub(amount: real) = add(-amount)
 
-  // The value.
+  // The present value, zero until it is changed.
   value -> real = current.load()
 
 // A histogram: a family of series, each counting observations, such as the time requests took, into
-// buckets of upper bounds, with their count and sum. Its own methods are those of its one series where
-// it has no labels.
+// buckets of upper bounds, with their count and sum. `Registry.histogram` makes one that the
+// registry renders. A histogram without labels has one series, and its own methods are that
+// series'; one with labels finds a series with `labels`. Times are observed in seconds, which the
+// default buckets are for.
+//
+// `name`, `help` and `labelNames` are what they are for a `Counter`. `buckets` are the upper
+// bounds, in increasing order: a bucket holds its own bound, and one more past the last holds
+// everything above it.
+//
+// ```
+// val took = Registry().histogram("request_seconds", "Time taken.", buckets = [0.1, 1.0])
+// took.observe(0.05)
+// took.observe(0.5)
+// took.observe(3.0)
+// println(took.count)  // prints 3
+// println(took.sum)  // prints 3.55
+// println(took.labels().cumulative)  // prints [1, 2, 3]
+// ```
 class Histogram(
     val name: string,
     val help: string,
@@ -242,7 +318,9 @@ class Histogram(
   for i in 0..<buckets.length
     if not buckets(i).isFinite then fail(s"a histogram bucket of ${buckets(i)}: each is finite")
     if i > 0 and not (buckets(i - 1) < buckets(i)) then
-      fail(s"the histogram buckets ${buckets(i - 1)} and ${buckets(i)}: each is above the one before")
+      fail(
+        s"the histogram buckets ${buckets(i - 1)} and ${buckets(i)}: each is above the one before"
+      )
 
   private val series = Children(name, labelNames, maxSeries, true, seriesOf(buckets))
 
@@ -252,13 +330,14 @@ class Histogram(
   // Observes `v` in the series of a histogram without labels; a histogram with labels traps.
   observe(v: real) = series.only.observe(v)
 
-  // Observes `took` in seconds.
+  // Observes `took`, as a number of seconds, in the series of a histogram without labels; a
+  // histogram with labels traps.
   observe(took: Duration) = series.only.observe(took)
 
   // How many observations the series of a histogram without labels has counted.
   count -> long = series.only.count
 
-  // The sum of those observations.
+  // The sum of the observations of a histogram without labels; divided by `count`, their mean.
   sum -> real = series.only.sum
 
   // How many series the family holds, its overflow series among them.
@@ -291,9 +370,11 @@ private histogramLines(
   out.write(s"${name}_sum$at ${number(s.sum)}\n")
   out.write(s"${name}_count$at ${counts(bounds.length)}\n")
 
-// One series of a histogram: the observations in each bucket alone, the last past every bound, and
-// their sum. The count is the buckets' total, so a render's `+Inf` bucket and its count always agree.
+// One series of a histogram, found with `Histogram.labels`: how many observations fell in each
+// bucket, and their sum. Any thread may observe in it, with no lock.
 class HistogramSeries(private val bounds: Vector[real]): Sendable
+  // The observations in each bucket alone, the last past every bound. The count is the buckets'
+  // total, so a render's `+Inf` bucket and its count always agree.
   private val inBucket: Vector[Atomic[long]] =
     Vector.tabulate(bounds.length + 1, _ -> Atomic(long(0)))
   private val total = Atomic(0.0)
@@ -420,8 +501,8 @@ private header(name: string, help: string, kind: string) -> string =
 private escapedValue(value: string) -> string =
   value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
 
-// A number as the format writes it: `+Inf`, `-Inf` and `NaN` by name, any other in its shortest
-// decimal form, a whole number without a fraction.
+// `v` as the Prometheus text exposition format writes a number: `+Inf`, `-Inf` and `NaN` by
+// name, any other in its shortest decimal form, a whole number without a fraction.
 number(v: real) -> string
   if v.isNaN then return "NaN"
   if v == real.PositiveInfinity then return "+Inf"
