@@ -465,7 +465,7 @@ A `MutByteView` and a `ByteBlock` are `ByteView`s, and are lent the same way:
 ```avin run
 import avin.c.{ByteBlock, ByteView}
 
-@sysl("sysl.encoding.hex.hex_string")
+@sysl("sysl.encoding.hex_string")
 hex(bytes: ByteView) -> string
 
 main()

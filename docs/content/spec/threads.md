@@ -256,7 +256,7 @@ spawnOnMain(() ->
   join, a channel, a future, a select or a sleep, so the main thread joining a pinned thread runs it.
   A pinned thread made ready while the main thread computes waits for it. A wait of the main thread
   on a connection, or in a call that blocks it in the system, runs none.
-- **A loop that sleeps in the system is woken for it.** ([proposed](/spec/decisions/#proposed)) A
+- **A loop that sleeps in the system is woken for it.** A
   library whose loop owns the main thread and sleeps in a window system's wait for events gives
   `setMainWaker` what ends that sleep, and keeps one order: it handles its events, calls
   `runMainThreads()`, and sleeps only where `mainThreadsReady()`, asked last, answers `false`. A thread
