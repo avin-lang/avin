@@ -450,6 +450,8 @@ struct ConformanceMemo
     type_ids: Map[string, usize]
     ancestors: Map[usize, Option[&Type]]
     always: Map[usize, bool]
+    /** What `find_implementations` answers of each library collection asked of, by its class. */
+    implementations: Map[usize, Option[Buf[Implementation]]]
     /** The answers the conformances of the finished program work out on the way to these. */
     answers: ConformanceAnswers
 
@@ -489,7 +491,7 @@ struct ConformanceMemo
         answer
 
 /** A memo with no answers yet. */
-conformance_memo() -> ConformanceMemo = ConformanceMemo(map(), map(), map(), conformance_answers())
+conformance_memo() -> ConformanceMemo = ConformanceMemo(map(), map(), map(), map(), conformance_answers())
 
 /** One number for a pair of numbers each below 2^32. */
 private pair_key(a: usize, b: usize) -> usize = a * 4294967296 + b
@@ -2432,7 +2434,7 @@ private record_made(l: *Lowering, t: &Type) -> usize
         Opaque(id, _, _, _) -> narrows_alias(l, id)
         _ -> false
     val part_view = if *t is Class(_, _, _) || *t is Data(_, _, _) || narrow then ancestors.len() elif object then 1 else 0
-    l.records[index] = TypeRecord(name, ancestors, None, None, None, None, keeps_owners(l, t), parts, part_view)
+    l.records[index] = TypeRecord(name, ancestors, None, None, None, None, keeps_owners(l, t) || reaches_no_handle(l, t), parts, part_view)
     index
 
 /** The record of `t` as the type of some object: one whose equality and rendering entries a value
@@ -2512,6 +2514,159 @@ private holds_handles(l: *Lowering, t: &Type, seen: *Buf[string], hidden: bool =
         Union(_) -> hidden
         TypeVar(_, _, _) -> hidden
         _ -> false
+
+/** Whether an object whose type is `t` itself, no subtype of it, reaches no Sysl or C handle, so that
+ * handing over a value that reaches one stops there. Every field the object has is looked at, a
+ * library class's own structure included, and a field whose type may hide what it holds may reach a
+ * handle. `holds_handles` answers for a message, judging a collection by its type arguments alone. */
+private reaches_no_handle(l: *Lowering, t: &Type) -> bool
+    var seen: Buf[string] = buf()
+    !object_may_reach(l, t, &seen, 0)
+
+/** How deep `may_reach_handle` follows a type's fields. A type nested deeper than this is taken to
+ * reach a handle, which costs only a walk. */
+const HandleSearchDepth: usize = 12
+
+// Whether a field of type `t` may reach a handle. One of an open or abstract class or of a trait may
+// hold any subtype, so it may reach one, but for a library collection's: it holds one of the types
+// the program has that implement the collection, each judged at the field's type arguments. `seen`
+// holds the types being decided.
+private may_reach_handle(l: *Lowering, t: &Type, seen: *Buf[string], depth: usize) -> bool
+    if *t is Class(id, _, args)
+        val k = l.program.classes[id]
+        val modifier = k.decl.modifier
+        if modifier == "open" then return true
+        if (modifier == "trait" || modifier == "abstract") && !(is_vector_class(k) && !vector_extended(l, id))
+            if seen_before(seen, t) then return false
+            val known = implementations(l, id) match
+                Some(found) -> found
+                None -> return true
+            for one in known
+                if object_may_reach(l, implementation_at(l, one, args), seen, depth + 1) then return true
+            return false
+    object_may_reach(l, t, seen, depth)
+
+/** A type of the program that implements a library collection, in its own type parameters, and the
+ * collection's type arguments as it has them. */
+struct Implementation
+    ty: &Type
+    given: Buf[&Type]
+
+// The types of the program that implement the library's collection `target`, a trait or an abstract
+// class: every one an object of a field of its type may have. `None` where `target` is no such
+// collection, or where an impl for a tuple or for one instance of a type implements it.
+private implementations(l: *Lowering, target: usize) -> Option[Buf[Implementation]]
+    if l.memo.implementations.get(target) is Some(known) then return known
+    val found = find_implementations(l, target)
+    l.memo.implementations.put(target, found)
+    found
+
+private find_implementations(l: *Lowering, target: usize) -> Option[Buf[Implementation]]
+    val classes = l.program.classes
+    val data = l.program.data
+    if classes[target].module_name != CoreModule then return None
+    var iterable = classes.len()
+    for id in 0..<classes.len()
+        if classes[id].module_name == CoreModule && classes[id].name == "Iterable" && !classes[id].decl.object then iterable = id
+    if iterable == classes.len() then return None
+    ancestor_type(classes, data, own_type(classes[target].name, target, classes[target].decl.type_params), iterable)?
+    for b in l.program.builtins
+        if ancestor_type(classes, data, b.trait_type, target) is Some(_) then return None
+    for i in l.program.instances
+        if ancestor_type(classes, data, i.trait_type, target) is Some(_) then return None
+    var found: Buf[Implementation] = buf()
+    for id in 0..<classes.len()
+        val k = classes[id]
+        if k.decl.modifier == "trait" || k.decl.modifier == "abstract" then continue
+        val own = own_type(k.name, id, k.decl.type_params)
+        if ancestor_type(classes, data, own, target) is Some(up)
+            if *up is Class(_, _, given) then found.push(Implementation(own, given))
+    for id in 0..<data.len()
+        val d = data[id]
+        var params: Buf[&Type] = buf()
+        for i in 0..<d.decl.type_params.len()
+            params.push(TypeVar(data_owner(id), i, d.decl.type_params[i].name))
+        val own: &Type = Data(id, d.name, params)
+        if ancestor_type(classes, data, own, target) is Some(up)
+            if *up is Class(_, _, given) then found.push(Implementation(own, given))
+    Some(found)
+
+// The class `id`, named `name`, at its own type parameters.
+private own_type(name: string, id: usize, type_params: Buf[TypeParam]) -> &Type
+    var params: Buf[&Type] = buf()
+    for i in 0..<type_params.len()
+        params.push(TypeVar(class_owner(id), i, type_params[i].name))
+    Class(id, name, params)
+
+// The type `one` where the collection it implements has the type arguments `args`: each of its
+// parameters is the argument it passes the collection as, and `Any`, which may be anything, where it
+// passes the parameter only inside another type or not at all.
+private implementation_at(l: *Lowering, one: Implementation, args: Buf[&Type]) -> &Type
+    val params = *one.ty match
+        Class(_, _, xs) -> xs
+        Data(_, _, xs) -> xs
+        _ -> buf()
+    var at: Buf[&Type] = buf()
+    for p in params
+        var arg: &Type = AnyType
+        for j in 0..<one.given.len()
+            if same_type(one.given[j], p) then arg = args[j]
+        at.push(arg)
+    *one.ty match
+        Class(id, name, _) -> Class(id, name, at)
+        Data(id, name, _) -> Data(id, name, at)
+        _ -> one.ty
+
+// Whether an object whose type is `t` exactly may reach a handle.
+private object_may_reach(l: *Lowering, t: &Type, seen: *Buf[string], depth: usize) -> bool
+    if depth > HandleSearchDepth then return true
+    *t match
+        Tuple(items) -> any_reaches_handle(l, items, seen, depth)
+        Union(items) -> any_reaches_handle(l, items, seen, depth)
+        Opaque(_, _, _, repr) -> may_reach_handle(l, repr, seen, depth)
+        Data(id, _, args) ->
+            if seen_before(seen, t) then return false
+            val d = l.program.data[id]
+            for v in 0..<d.variants.len()
+                // A variant hiding types may hold anything its packs do.
+                if hides(l, id, v) then return true
+                if any_reaches_handle(l, variant_fields_at(d, id, v, args).unwrap_or(buf()), seen, depth) then return true
+            false
+        Class(id, _, args) ->
+            val k = l.program.classes[id]
+            if handle_target(k.decl) is Some(_) || c_handle_type(k.decl) is Some(_) then return true
+            if c_memory_class(l.program.classes, id) is Some(_) then return true
+            if keeps_owners(l, t) then return false
+            // An array's elements are no field of its class. A vector's nodes are arrays of its
+            // elements, whichever of the library's vector classes it is.
+            if is_array_storage(k) || (is_vector_class(k) && !vector_extended(l, id)) then return any_reaches_handle(l, args, seen, depth)
+            if seen_before(seen, t) then return false
+            var fields: Buf[&Type] = buf()
+            for f in k.fields
+                fields.push(substitute(f.ty.unwrap_or(ErrorType), class_owner(id), args))
+            any_reaches_handle(l, fields, seen, depth)
+        Unit | Nothing | Bool | Char | Real | Str | Byte | Int(_) -> false
+        _ -> true
+
+private any_reaches_handle(l: *Lowering, types: Buf[&Type], seen: *Buf[string], depth: usize) -> bool
+    for t in types
+        if may_reach_handle(l, t, seen, depth + 1) then return true
+    false
+
+// Whether `t` is among the types `seen`, to which it is added where it is not.
+private seen_before(seen: *Buf[string], t: &Type) -> bool
+    val key = type_key(t)
+    for s in *seen
+        if s == key then return true
+    seen.push(key)
+    false
+
+// Whether a class outside the core library extends `vector`, whose fields may hold anything.
+private vector_extended(l: *Lowering, vector: usize) -> bool
+    for k in l.program.classes
+        if k.module_name != CoreModule && k.superclass is Some(up)
+            if *up is Class(id, _, _) && id == vector then return true
+    false
 
 /** The classes and traits `t` conforms to besides itself and `Any`, each once, and for a ranged or
  * predicate type each type down its chain of bases. A tuple's other tuple types are tested through
@@ -4854,14 +5009,16 @@ private check_clause(l: *Lowering, clause: TCondition, guarantee: bool)
                     finish_into(l, Unreachable, next)
                     return
             runtime_call(l, "avin_rt_string_concat", [MRef, MRef], MRef, [string_constant(l, prefix), text])
-        None -> string_constant(l, prefix + clause.text)
+        None -> string_constant(l, prefix + s"`${clause.text}`")
+    if clause.shown.len() > 0 then show_compared(l, reason, clause.shown)
     val site = trap_site(l, "", clause.condition.span)
     var types: Buf[MirType] = buf()
     var values: Buf[Operand] = buf()
     types.push(MPtr)
     types.push(MRef)
     values.push(TrapSiteAddress(site))
-    values.push(reason)
+    // Null says the reason is the one `show_compared` had the runtime build.
+    values.push(if clause.shown.len() > 0 then NullAddress else reason)
     var entry = "avin_rt_caller_trap_message"
     if !l.library
         entry = if guarantee then "avin_rt_guarantee_trap" else "avin_rt_requirement_trap"
@@ -4869,6 +5026,36 @@ private check_clause(l: *Lowering, clause: TCondition, guarantee: bool)
         values.push(load(l, if guarantee then l.contract_exit else l.contract_caller).unwrap_or(NullAddress))
     l.insts.push(Call(None, Runtime(entry, l.signatures.plain(types, None)), values))
     finish_into(l, Unreachable, next)
+
+// On a failed clause's path, begins its trap for `reason`, a constant, and has the runtime add each
+// value the clause compared to it. The function hands over numbers alone and never holds the text,
+// so a clause costs a function that keeps no reference no frame.
+private show_compared(l: *Lowering, reason: Operand, shown: Buf[TShown])
+    failure_call(l, "avin_rt_begin_failure", MRef, reason, None)
+    val done = new_block(l)
+    for step in shown
+        step match
+            ShowValue(text, value) ->
+                val (entry, ty) = *value.ty match
+                    Real -> ("avin_rt_show_real", MReal)
+                    Char -> ("avin_rt_show_char", MInt(32))
+                    Bool -> ("avin_rt_show_bool", MBool)
+                    _ -> ("avin_rt_show_int", MInt(64))
+                failure_call(l, entry, MRef, string_constant(l, text), Some((ty, lower_expr(l, value).unwrap())))
+            ShowWhile(link) ->
+                val more = new_block(l)
+                finish_into(l, Branch(lower_expr(l, link).unwrap(), more, done), more)
+    finish_into(l, Jump(done), done)
+
+private failure_call(l: *Lowering, entry: string, first: MirType, text: Operand, value: Option[(MirType, Operand)])
+    var types: Buf[MirType] = buf()
+    var values: Buf[Operand] = buf()
+    types.push(first)
+    values.push(text)
+    if value is Some(v)
+        types.push(v.0)
+        values.push(v.1)
+    l.insts.push(Call(None, Runtime(entry, l.signatures.plain(types, None)), values))
 
 /** Returns a result of several words: the first as the return's value, each later one by its
  * `ReturnWord`, which come last in the block. */
@@ -9996,7 +10183,7 @@ private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
             call_instance(l, index, args, None)
         None ->
             val function = *t is Function(_, _, _) || function_ancestor(l.program.classes, l.program.data, t) is Some(_)
-            val shown = if function then "<function>" else type_name(library_iterator(l, t).unwrap_or(t))
+            val shown = if function then "<function>" else type_name(in_key_order(l.program, library_iterator(l, t).unwrap_or(t)))
             var args: Buf[Operand] = buf()
             args.push(string_constant(l, shown))
             for i in 1..<operands.len()
@@ -10004,6 +10191,36 @@ private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
             call_instance(l, library_function(l, "renderTypeName"), args, None)
     finish(l, Return(None))
     MirFunction(s"avin.record.$name.${stable_type_key(l.program, t)}",mir_signature(params, None), l.values, l.slots, l.blocks)
+
+/** `t` with the members of every union in it in the order of their keys. `int | string` and
+ * `string | int` are one type, with one rendering, so its name may not follow whichever spelling the
+ * program or an earlier build of it lowered first. */
+private in_key_order(program: TProgram, t: &Type) -> &Type = *t match
+    Tuple(items) -> Tuple(all_in_key_order(program, items))
+    Function(params, result, sendable) -> Function(all_in_key_order(program, params), in_key_order(program, result), sendable)
+    ByName(inner) -> ByName(in_key_order(program, inner))
+    Contextual(inner) -> Contextual(in_key_order(program, inner))
+    Data(id, name, args) -> Data(id, name, all_in_key_order(program, args))
+    Class(id, name, args) -> Class(id, name, all_in_key_order(program, args))
+    Opaque(id, name, args, repr) -> Opaque(id, name, all_in_key_order(program, args), repr)
+    Union(members) ->
+        var keys: Buf[string] = buf()
+        var ordered: Buf[&Type] = buf()
+        for m in members
+            val k = stable_type_key(program, m)
+            var at = keys.len()
+            while at > 0 && k < keys[at - 1]
+                at -= 1
+            keys.insert(at, k)
+            ordered.insert(at, in_key_order(program, m))
+        Union(ordered)
+    _ -> t
+
+private all_in_key_order(program: TProgram, items: Buf[&Type]) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for t in items
+        out.push(in_key_order(program, t))
+    out
 
 // The core `Iterator` type an iterator class of the standard library is of, `Iterator[int]` for the
 // class a vector's `iterator()` makes; `None` for a program's own class and for any other type.

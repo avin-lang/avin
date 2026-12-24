@@ -12,7 +12,9 @@ area(shape: Shape) -> real = shape match
     Circle(r) -> 3.14159 * r * r
     Rect(w, h) -> w * h
 
-main() = println([Circle(1.0), Rect(2.0, 3.0)].map(area).sum)
+main()
+    val areas = [Circle(1.0), Rect(2.0, 3.0)] map area
+    println(areas.sum)
 ```
 
 Algebraic data, pattern matching, closures, classes and traits, immutable collections and type

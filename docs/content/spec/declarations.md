@@ -11,7 +11,7 @@ digits, combining marks and connecting punctuation such as `_`; exactly, its fir
 Unicode's `XID_Start` property or is `_`, and each later one has `XID_Continue` (the identifier
 rule of Unicode Standard Annex #31).
 
-```text
+```avin
 data Ärger
   Δelta(größe: int)
   Ωmega
@@ -75,7 +75,7 @@ main()
 
 ## Functions
 
-```text
+```avin
 area(width: int, height: int) -> int = width * height
 
 greet(name: string)
@@ -92,7 +92,7 @@ int, height: int) -> int = …` is `area(width: int, height: int) -> int = …`.
 it is needed, which is a top-level or local function with no parameter list (see
 [parameterless methods](#parameterless-methods)).
 
-```text
+```avin
 def now -> int = clock.millis()
 
 class Rect(w: real, h: real): Shape
@@ -120,7 +120,7 @@ message gives follows the found type.
 
 ### Default and named arguments
 
-```text
+```avin
 area(width: int, height: int = width, scale: int = 1) -> int = width * height * scale
 
 area(2)                                 // 4
@@ -155,7 +155,7 @@ signature line, and its clauses match every parameter, defaulted or not. The def
 
 Methods and class constructors take defaults and named arguments the same way:
 
-```text
+```avin
 class Account(owner: string, var balance: int = 0)
   deposit(amount: int, note: string = s"$owner +$amount") -> string
     balance += amount
@@ -188,7 +188,9 @@ their parameter types differ. A call chooses among them by its arguments:
 - A number literal reaches for a type in steps, and the first step at which some candidate fits
   decides the call. First it takes the built-in numbers it can be, `int`, `long`, `byte` or `real`
   and the traits they implement, and a type parameter whose bounds its own type (`int`, `long` or
-  `real`) meets. Where no candidate fits so, it also takes a type that takes its kind of literal and
+  `real`) meets. Where no candidate fits so, it takes a
+  [ranged or predicate type](/spec/contracts/#ranged-and-predicate-types) of one whose interval
+  admits it, alone or as a union's member. Next it takes a type that takes its kind of literal and
   no wider kind, an integer literal a type that [takes integers](/spec/types/#integers-meet-a-type-that-takes-them)
   and not decimals (`BigInt`), a decimal literal a type that
   [takes decimals](/spec/types/#decimals-meet-a-type-that-takes-them) (`BigDecimal`), and any type
@@ -210,7 +212,7 @@ their parameter types differ. A call chooses among them by its arguments:
   checked against each candidate in turn, and the one candidate that takes it is chosen. A lambda
   that never returns fits every candidate alike, and the first declared is chosen.
 
-```text
+```avin
 describe(n: int) -> string = s"int $n"
 describe(s: string) -> string = s"string $s"
 which[T](x: T) -> string = "any"
@@ -311,7 +313,7 @@ chooses by its arguments' values is written with clauses, described next.
 
 ### Repeated parameters
 
-```text
+```avin
 total(values: int*) -> int
   var sum = 0
   for v in values do sum += v
@@ -370,7 +372,7 @@ inside the function it is a `Vector[T]` of them, in the order written. The rules
 A function may be defined by **clauses**: its signature on one line with no body, then one clause
 per line, each the function's name applied to a pattern per parameter:
 
-```text
+```avin
 classify(n: int) -> string
 classify(0) = "zero"
 classify(n)
@@ -430,7 +432,7 @@ block, including before its declaration, and it sees the locals declared before 
 function's parameters, and the enclosing local functions. It reads and assigns those locals
 themselves, not copies, so a `var` it changes is changed for the code around it:
 
-```text
+```avin
 counter() -> int
   var count = 0
   bump(by: int)
@@ -458,7 +460,7 @@ it takes them from the expected function type. Inside a generic function it also
 type parameters, which every call shares and none writes. A type parameter of a local function may
 not reuse the name of one already in scope:
 
-```text
+```avin
 pairs[T: Display](first: T) -> string
   pair[U](x: U) -> (T, U) = (first, x)
   s"${pair(1)} ${pair("a")} ${pair[real](2.5)}"
@@ -484,7 +486,7 @@ and a private method of any class. A call of a method on another receiver of the
 too, with that receiver as `self`. Each pass has parameters of its own: a lambda made in one pass
 keeps that pass's values, and a `var` its body declares is a new one each pass.
 
-```text
+```avin
 sum(n: long, acc: long) -> long = if n == 0 then acc else sum(n - 1, acc + n)
 
 sum(10000000, 0)         // 50000005000000, in constant stack
@@ -494,7 +496,7 @@ sum(10000000, 0)         // 50000005000000, in constant stack
 asks the compiler to prove that every call of the function in its own body is such a loop, and each
 failure is an error at the call, saying why:
 
-```text
+```avin
 @tailrec
 factorial(n: long) -> long = if n == 0 then 1 else n * factorial(n - 1)
 // error: this recursive call of `factorial` is not in tail position: its result is used by `*`
@@ -513,7 +515,7 @@ returns straight to the caller's caller. So functions that call each other, stat
 functions, and continuation passing run in constant stack however deep they go, at every
 optimization level, with no annotation:
 
-```text
+```avin
 isEven(n: long) -> bool = if n == 0 then true else isOdd(n - 1)
 isOdd(n: long) -> bool = n != 0 and isEven(n - 1)
 
@@ -553,7 +555,7 @@ A program starts at `main`, a function of the root module written `main()` or
 generic, overloaded, or given a default or a repeated parameter. What it yields decides how the
 program exits:
 
-```text
+```avin
 import avin.fs
 import avin.io.IoError
 
@@ -571,7 +573,9 @@ main(args: Vector[string]) -> Result[unit, IoError | ParseError]
 - **`Result[unit, E]` or `Result[int, E]`**, so that `?` can be used in `main`. `Ok(())` exits with 0, and
   `Ok(n)` exits with `n`. `Ok` may hold any integer type, and `Nothing` for a `main` that only
   answers `Err`, such as `main() = Err("nothing to do")`. **`Err(e)` writes `error: ` and `e`'s
-  `Display` to standard error as one line, and exits with status 1.** It does this after whatever
+  `Display` to standard error as one line, and exits with status 1.** Its characters that would move
+  a terminal are written escaped, as in a [trap's report](/spec/errors/#a-traps-report); a line break
+  or a tab it holds stays. It does this after whatever
   `main` wrote to standard output and before the exit hooks run. `E` must implement `Display`;
   an error type with no `Display`, even one with `Debug`, is refused. A union of errors, `IoError |
   ParseError`, is shown by the `Display` of the member it holds, so every member must have one. An
@@ -589,7 +593,7 @@ A program built by `avin test` runs its tests and not `main`, so `main` is check
 
 `data` declares an algebraic data type: an immutable value with one or more variants.
 
-```text
+```avin
 data Shape
   Circle(radius: real)
   Rect(width: real, height: real)
@@ -618,7 +622,7 @@ result also decides between variants sharing a name, or from written type argume
 where a value of the variant's own type is expected, the variant is to be called. A variant is a name of its module, and
 several data types of one module, in one file or in several, may each have a variant of one name:
 
-```text
+```avin
 data Slant
     Normal
     Italic
@@ -645,8 +649,11 @@ of them it is written: with `same[T](a: T, b: T)`, both `same(w, Normal)` and `s
 the same way. A `match` is checked for coverage over the matched type's own variants. Where nothing expected decides it, the use is an error that names the types and
 the qualified forms:
 
-```text
+```avin
 val a = Normal
+```
+
+```text
 error: `Normal` is a variant of `Slant` and `Weight`, and nothing here expects one of those types: write `Slant.Normal` or `Weight.Normal`
 ```
 
@@ -691,7 +698,7 @@ reported with the variants the type has; on a class it is reported as a class ha
 companion object cannot declare a method or field named after one of its type's variants, since
 `Type.Variant` names the variant.
 
-```text
+```avin
 area(s: Shape) -> real = s match
   Shape.Circle(r) -> 3.0 * r * r
   Rect(w, h) -> w * h
@@ -699,6 +706,21 @@ area(s: Shape) -> real = s match
 main()
   println(area(Shape.Rect(2.0, 3.0))) // 6
   val none: Option[string] = Option.None
+```
+
+Importing a type does not import its variants, so a bare name may mean something else where the
+variant was meant: the core library's trait `Ord`, or a class, a function or another type's variant.
+Where a value or a pattern of a type with a variant of that name stands, the error says what the
+name is there and the ways of writing the variant that work in that file:
+
+```avin
+import maths.MathClass // has a variant Ord
+
+ordinary(c: MathClass) = c != Ord
+```
+
+```text
+error: `Ord` here is a trait, but `MathClass` has a variant of that name: write `MathClass.Ord`, or import the variant, `import maths.Ord`, which hides the trait in this file
 ```
 
 A variant of a generic type may say which instance it makes, `IntLit(value: int) -> Expr[int]`, and
@@ -789,7 +811,7 @@ a method or a local may be called `with`, and `a with b` stays an infix call of 
 
 ## class
 
-```text
+```avin
 open class Account(owner: string, var balance: int)
   if balance < 0 then fail("an account cannot open overdrawn")
   val opened = clock.now()
@@ -895,7 +917,7 @@ class Savings(owner: string, balance: int, rate: real): Account(owner, balance),
 
 ### Parameterless methods
 
-```text
+```avin
 class Chain(items: Vector[int])
   head -> int = items(0)
   tail -> Chain = Chain(items.slice(1, items.length))
@@ -947,9 +969,11 @@ val f = () -> c.head
   `iterator()`, `toBuffer()`, `charIterator()`); what reaches a resource outside the program (a
   file, a socket, a child process, a lock, a future, a signal); a constructor or factory
   (`Vector.empty[int]()`, `newBuilder()`); a name that also has an overload with parameters
-  (`stripMargin()` beside `stripMargin('#')`); and the methods of the traits every type implements
-  and derives produce, `toString()`, `hash()`, `zero()`, `one()`, `negate()` and `shape()`. Reading
-  in another base has a name of its own, so the conversions keep theirs bare: `s.parseInt(16)`.
+  (`stripMargin()` beside `stripMargin('#')`). Reading in another base has a name of its own, so the
+  conversions keep theirs bare: `s.parseInt(16)`. The members of the traits every type implements and
+  derives produce follow the same rule and have no parameter list: `x.toString`, `x.hash`, `x.negate`,
+  `T.zero`, `T.one`, `T.shape` and `T.whenMissing`. An impl declares them so, `toString -> string`, and
+  one written `toString() -> string` is an error naming that.
 - **With `def`, the result type may be left to inference**: `def perimeter = 2.0 * (w + h)`. Without
   `def`, a name followed by `=` is an assignment.
 - It is not a field: `c.head = 3` is an error, and a class cannot declare a field and a method of
@@ -958,7 +982,7 @@ val f = () -> c.head
 
 #### Functions with no parameter list
 
-```text
+```avin
 var ticks = 0
 
 def now -> int
@@ -993,7 +1017,7 @@ main()
 
 ### Inheritance
 
-```text
+```avin
 abstract class Shape(val label: string)
   area() -> int
   describe() -> string = s"$label: ${area()}"
@@ -1062,7 +1086,7 @@ class Square(label: string, side: int): Rect(label, side, side)
 
 ### Exporting members
 
-```text
+```avin
 class Stack[T](private var items: Vector[T]): Sized
   export items.{length as size, isEmpty, map}
   push(x: T) = items = items :+ x
@@ -1128,7 +1152,7 @@ s.map(x -> x * 10) // Vector(10, 20)
 
 ## trait
 
-```text
+```avin
 trait Shape
   area() -> real
   describe() -> string = s"area ${area()}"
@@ -1156,7 +1180,7 @@ as a bound.
 When a class inherits two implementations of one member, from its superclass or from traits, it must
 override that member. There is no trait linearization.
 
-```text
+```avin
 trait Named
   label() -> string
 
@@ -1220,7 +1244,7 @@ val n: Named = t
 - Inside a default body, `self` has the trait's type, so its calls dispatch as any trait-typed
   call does.
 
-```text
+```avin
 trait Named
   val name: string
   greet() -> string = s"hello, $name"
@@ -1250,7 +1274,7 @@ impl Named for Book
 
 ### Fields
 
-```text
+```avin
 data Position(line: int, column: int)
 
 trait Positional
@@ -1296,30 +1320,30 @@ p.pos = None
 
 ### Static members
 
-```text
+```avin
 trait Add
   add(other: Self) -> Self
-  static zero() -> Self
+  static zero -> Self
 
 impl Add for Point
   add(other: Point) -> Point = Point(x + other.x, y + other.y)
-  static zero() -> Point = Point(0, 0)
+  static zero -> Point = Point(0, 0)
 
-total[T: Add](a: T, b: T) -> T = T.zero() + a + b
+total[T: Add](a: T, b: T) -> T = T.zero + a + b
 
-val origin = Point.zero()
+val origin = Point.zero
 ```
 
 A trait may declare **`static` members**, which belong to the implementing type rather than to a
 value: `Add`'s `zero` and `Mul`'s `one` are the identities of their operators.
 
-- **A static member is called on a type**: a type's name (`int.zero()`, `Point.zero()`,
-  `Pair[int, string].zero()`) or a type parameter whose bounds have it (`T.zero()` with `T: Add`).
+- **A static member is called on a type**: a type's name (`int.zero`, `Point.zero`,
+  `Pair[int, string].zero`) or a type parameter whose bounds have it (`T.zero` with `T: Add`).
   Through a bound each instance calls its type argument's own directly, an open class's included,
   since no object is involved. Calling one on a value is an error, and so is calling a value's method
   on a type. A local, a parameter, a member or a module value of the name hides the type; a built-in
   type's name [names no value](/spec/operators-and-control-flow/#match), so its type is never hidden. A
-  companion object does not: `BigInt.zero()` calls the type's static member beside
+  companion object does not: `BigInt.zero` calls the type's static member beside
   `object BigInt`'s `apply`, unless the companion declares a member of that name itself, which
   `Name.member` then means.
 - **The name of a data type whose variant of its own name has no fields is also a value**, so
@@ -1328,7 +1352,7 @@ value: `Add`'s `zero` and `Mul`'s `one` are the identities of their operators.
   of the name, `Lone.unit()`, the name is the type's and calls the static member; a value's method
   of that name is then called on a value.
 - **In a trait a static member may have a default body**, which is compiled separately for each
-  conforming type that gives none of its own, with `Self` that type: `static whenMissing() ->
+  conforming type that gives none of its own, with `Self` that type: `static whenMissing ->
   Option[Self] = None`. A static member is each type's own, so its default is no shared code, as a
   method's default is, but one copy per type, as a [derive template](/spec/derivation/)'s body is.
   `Self` in its signature is the implementing type, as in a method's. A static default body may call
@@ -1359,8 +1383,10 @@ value: `Add`'s `zero` and `Mul`'s `one` are the identities of their operators.
   the trait's type would have no type to give the member.
 - **A trait has no static members of its own**, except those of an impl stating its own conformance
   to a trait ([impl](#impl)): `Set[int].newBuilder()`.
-- **A static member named without a call is a function value** of its parameters, as a method of a
-  value is: `xs.map(string.fromUtf8Lossy)`, `val zero = Point.zero`. Where the member is overloaded,
+- **A static member with a parameter list, named without a call, is a function value** of its
+  parameters, as a method of a value is: `xs.map(string.fromUtf8Lossy)`, `val decode =
+  string.fromUtf8Lossy`. One without a parameter list is called by being named, so `Point.zero` is
+  the value and `() -> Point.zero` the function. Where the member is overloaded,
   the function type expected says which, and without one the value is an error. Through a type
   parameter's bound it is the same: `xs.map(T.parse)` in `f[T: Parse]`, each instance making it of
   its type argument's member: the type's own body, or the trait's default compiled for that type
@@ -1371,7 +1397,7 @@ value: `Add`'s `zero` and `Mul`'s `one` are the identities of their operators.
 
 ### Static members of built-in types
 
-```text
+```avin
 impl string
   static fromUtf8(bytes: Array[byte]) -> Result[string, Utf8Error] = …
   static fromUtf8Lossy(bytes: Array[byte]) -> string = …
@@ -1408,7 +1434,7 @@ where its module is imported. Settled by the user 2026-11-04.
 `impl Trait for Type` makes an existing type conform to a trait after the fact, including the
 built-in types:
 
-```text
+```avin
 impl Display for Shape
   display(out: Writer, spec: FormatSpec) = …
 
@@ -1525,7 +1551,7 @@ main()
   one variant, `x.name` and a bare `name` read the field, and a method of its name is an error
   unless it implements a trait's method with a parameter list.
 
-  ```text
+  ```avin
   data Shape
     Circle(radius: real)
     Square(side: real)
@@ -1543,6 +1569,14 @@ main()
   to, as a class's does; a `data`
   type's method implementing a trait's method is declared in an impl of that trait. An impl of a
   trait with no body states a conformance the type's methods already satisfy.
+- **A method an impl of one trait declares never replaces another trait's default body**, unless its
+  trait requires that one. Where `Tell` gives `describe` a default and `impl Describe for int`
+  declares a `describe`, `impl Tell for int` is an error, whether it leaves `describe` out or writes
+  it: a type has one method of a name and parameter types. A method the type itself declares does
+  replace the default. The same holds of a default a class inherits: where `Base` takes `Tell`'s
+  `describe` and `Sub` extends `Base`, `impl Describe for Sub` declaring a `describe` is an error, and
+  a `Sub` that is to describe itself declares `override describe` in its body. An impl for every
+  integer width keeps its methods apart from one width's, so there the trait's default serves.
 - **A `data` value of a type that conforms to a trait is a value of the trait's type.** Its calls
   through the trait dispatch as a class instance's do, a variant without fields included; a call on
   the data type itself is direct.
@@ -1580,8 +1614,9 @@ main()
   only `pow`, and `Complex(1.0, 2.0).pow(0.5)` the second. Nor does such a method clash with the
   method of the same name and parameter types an impl for one instance adds where that instance
   misses the bounds: `impl[T: Integer] Complex[T]` and `impl Complex[BigInt]` may both add `gcd`.
-  Where every overload's bounds are missed, the call reports the bound the one it would take misses
-  ("`gcd` needs `T: Integer`, which Complex[real] does not meet").
+  Where every overload's bounds are missed, the call reports the bound the one it would take misses,
+  and the type argument that misses it ("`gcd` needs `T: Integer`, which `real` does not meet" on a
+  `Complex[real]`).
 - **An impl may bound the type's parameters further** (`impl[T: Display] List[T]`,
   `impl[T: Ord] Ord for Box[T]`), and then holds only for the type arguments that meet the bounds:
   the trait's conformance, or the methods it adds. Calling one of those methods on an instance that
@@ -1626,7 +1661,7 @@ main()
   other: `impl[T] Seq[T]`'s `map` hides `impl[T] Iterable[T]`'s on every sequence. Where neither
   trait requires the other, a call of it on that type is an error.
 
-```text
+```avin
 impl[T] Seq[T]
   contains(element: T) -> bool = exists(x -> x.equals(element))
 
@@ -1640,7 +1675,7 @@ An impl keeps a value computed once for the type it is for with **`static lazy v
 its type arguments. A generic impl keeps one for each of its type arguments, so `Box[int]` and
 `Box[string]` each compute their own, and `Box[Box[int]]` is a type of its own too.
 
-```text
+```avin
 impl[A: Describe] Describe for Box[A]
   static lazy val text: string = s"box of ${A.describe()}" // once for each A
   static describe() -> string = text
@@ -1693,7 +1728,7 @@ An impl without `for` written outside the module of the type or trait it adds to
 **extension**. Every form above may be one: `impl string`, `impl[T: Ord] Seq[T]`,
 `impl[T] Option[Option[T]]`, `impl Box` for a class another module declares.
 
-```text
+```avin
 // words/words.avin
 module words
 
@@ -1736,7 +1771,7 @@ main() = println("hey".shout()) // hey!
 
 ## object
 
-```text
+```avin
 object Config
   val defaultPort = 8080
   var verbose = false
@@ -1746,7 +1781,7 @@ object Config
 An `object` is a singleton value. An `object` with the same name as a class or `data` type in the same
 module is its companion; like all of the module's code it uses the type's private members. `object`s may extend a class and traits.
 
-```text
+```avin
 object Default: Account("none", 0), Display
   override describe() -> string = "default " + super.describe()
   override display(out: Writer, spec: FormatSpec) = out.write(describe())
@@ -1765,7 +1800,7 @@ once, before `main`, to make the one instance, and its methods have the same imp
 any other. There is no second instance to make, so calling the object's name, `Name(…)`, calls the
 `apply` methods it declares; an object without one cannot be called.
 
-```text
+```avin
 object Twice
   apply(n: int) -> int = n * 2
   apply(s: string) -> string = s + s
@@ -1780,7 +1815,7 @@ call position, `Account(…)`, is the class's constructor, and the bare name `Ac
 `Account.open(…)` is the companion. The class and its companion each use the other's private
 members.
 
-```text
+```avin
 class Account(owner: string, private var balance: int)
   private val id = Account.issue()
 
@@ -1801,7 +1836,7 @@ companion's methods each use the other's private members. A companion cannot sha
 variant of another type, nor with a variant of its own type's name that has no fields, whose bare
 name is already a value.
 
-```text
+```avin
 data Point(x: int, y: int)
 
 object Point
@@ -1821,7 +1856,7 @@ where none without one fits. By-name parameters, defaults, repeated parameters, 
 a trailing block all work as for any call, so a by-name `apply` takes an indented block after the
 name.
 
-```text
+```avin
 class Future[T](private val cell: Cell[T])
 
 object Future
@@ -1848,7 +1883,7 @@ the constructor's parameter type is the more specific.
   companion included, `Name(…)` is the constructor and `Name.apply(…)` the `apply`. The name used as
   a function value follows the call.
 
-```text
+```avin
 class Rational private (val n: int, val d: int)
 
 object Rational
@@ -1868,7 +1903,7 @@ main()
   an `apply` taking the vector. As a function value both take the vector, so there the name is the
   constructor in the module and the `apply` outside it.
 
-```text
+```avin
 class Bag private (val items: Vector[int])
 
 object Bag
@@ -1907,7 +1942,7 @@ of a file beside data types and classes. A generic alias takes type parameters, 
 it type arguments. An alias earns its place where a type is long or repeated: a function type, a
 nested generic, a generic with some of its arguments fixed:
 
-```text
+```avin
 type Handler = (Request) -> Result[Response, HttpError]
 type Index = Map[string, Vector[(int, string)]]
 type Parsed[T] = Result[T, ParseError]
@@ -1962,7 +1997,7 @@ as values of its **representation** `Repr`, and which is otherwise a type apart.
 `OrderId` that are both `long` underneath cannot be mixed up, and neither can be passed where a
 `long` is expected, while each costs what a `long` costs:
 
-```text
+```avin
 module ids
 
 opaque type UserId = long
@@ -2012,7 +2047,7 @@ Its operators come from its impls too. An impl may name a method by any operator
 the arithmetic, the orderings, the bitwise and shift operators and the prefix ones
 ([operator methods](/spec/operators-and-control-flow/#operator-methods)):
 
-```text run
+```avin run
 opaque type Port = int
 
 impl Port
@@ -2053,7 +2088,7 @@ whatever the representation, a reference included. A type pattern for the opaque
 there, one for the representation does not, and a value of the representation is never taken for
 the opaque type:
 
-```text
+```avin
 describe(x: Any) -> string = x match
   u: UserId -> s"user ${u.id}"
   n: long -> s"long $n"
@@ -2103,7 +2138,7 @@ nowhere else. A module under another is another module. A directory is a module;
 declaration one of the module's own names. The root module `avin`
 is reserved for the standard library.
 
-```text
+```avin
 // shapes/circle.avin
 module shapes
 
@@ -2188,7 +2223,7 @@ main() = println(s"${circleArea(Circle(2))}")
 - **A module may export declarations of other modules**, presenting one surface over modules it
   keeps internal:
 
-  ```text
+  ```avin
   // shapes/shapes.avin
   module shapes
 
@@ -2267,9 +2302,11 @@ data Shape
 
 - **It is Markdown**, with GitHub's extensions. Each line loses its `//` and one space after it;
   what is left keeps its indentation, so a code block indented in the comment stays one.
-- **A block with no language, or marked `avin`, is Avin code**, coloured as Avin; `avin doc --check`
-  fails on one that parses neither as declarations nor as the statements of a function's body. A
-  block of anything else names its language (`text`, `sh`).
+- **A block that is indented, or fenced with no language or `avin`, is Avin code**, coloured as Avin
+  wherever the comment is shown; `avin doc --check` fails on a fenced one that parses neither as
+  declarations nor as the statements of a function's body, and does not parse an indented one, which
+  may show a part, such as the arms of a `match`. A block of anything else is fenced and names its
+  language (`text`, `sh`).
 - **A link to a declaration** is written with its path as the destination, `[the map](Vector.map)`,
   or as `[Name]` or `` [`Name`] `` alone. The path is found from the declaration the comment
   documents: a member of its type, then a declaration of its module, then a full path such as
@@ -2286,7 +2323,7 @@ kind of file it is: an `.avin` file is never read this way, whatever its indenta
 file with no prose in it is an `.avin` file indented four spaces. There is no other marker: no name
 on a block, no directive that opens one, and no way to say that a block ends.
 
-````text
+````lavin
 # Halving
 
 This program explains itself. Everything at the margin is prose, and the compiler never
@@ -2311,7 +2348,7 @@ half(n) = n / 2      // the wrong version, with no types
 
 The program that file holds is the indented lines, and it is an ordinary Avin program:
 
-```text
+```avin
 half(n: int) -> int = n / 2
 
 main()
@@ -2403,7 +2440,7 @@ assertion does. It yields unit, or a `Result[unit, E]` whose error has `Display`
 an `Err` fails the test with the error shown as the reason (`test answered Err: empty input`,
 reported at the test's name).
 
-```text
+```avin
 parse(text: string) -> Result[int, string] = if text == "" then Err("empty input") else Ok(text.byteLength)
 
 @test("reads a word")
@@ -2507,7 +2544,7 @@ twice in it``.
 A package states what it will not accept as a test like any other. The module `avin.testing` hands a
 piece of Avin source, a snippet, to the compiler running the tests and asserts the errors it reports:
 
-```text
+```avin
 import avin.testing.{assertRefused}
 
 @test("an area is not a string")
@@ -2578,7 +2615,7 @@ where it is written:
 `@tests` marks the whole file, so it belongs in the file's header, before its first declaration
 ```
 
-```text
+```avin
 module shapes
 
 @tests
@@ -2599,6 +2636,25 @@ Anything else is refused where the name is written:
 ```text
 `unitSquare` is declared in a `@tests` file, so only `avin test` builds it: a `@test` function, a test hook or another `@tests` file may name it, and nothing else
 ```
+
+An `import` of what a `@tests` file declares is not a use of it. Any file may write one, so its tests
+reach another module's helpers by their bare names, and each use is then judged where it stands:
+
+```avin
+import shapes.unitSquare
+
+@test
+theUnitSquareIsSquare()
+  assertEq(unitSquare().perimeter(), 4)   // a test may name it
+
+main()
+  println(unitSquare().perimeter())       // refused here, not at the import
+```
+
+A use need not be written out: ordinary code that calls a method an impl in the `@tests` file adds, or
+whose call is filled with a [given](/spec/contextual-parameters/) the file declares, is refused at that
+call. An `export` is a use, since it presents the name to other modules as the program's own: an
+ordinary file may not export what a `@tests` file declares, and another `@tests` file may.
 
 An impl in a `@tests` file is for a type or of a trait that file declares: an impl of anything else
 would make a type behave one way while the tests run and another in the program that ships. And a
@@ -2628,7 +2684,7 @@ passed by name, a method value), and it traps at that read rather than read what
   stored, captured, or used to call a method, and a body statement may not read a field declared
   below it. This is checked at compile time, so no field is ever observed uninitialized:
 
-  ```text
+  ```avin
   class Counter(start: int)
     var count = start
     println(describe()) // error: `describe` is called before `label` is initialized
@@ -2670,7 +2726,7 @@ passed by name, a method value), and it traps at that read rather than read what
   parameter's name in them reads the argument itself, so a function capturing a parameter is fine.
   The same holds for the arguments an `object` passes to the class it extends.
 
-  ```text
+  ```avin
   open class Base(f: () -> int)
     val got: int = f()
 
@@ -2697,7 +2753,7 @@ passed by name, a method value), and it traps at that read rather than read what
   lambda or a `lazy val`'s initializer it is the object itself, and it makes the object need
   nothing it does not need already, since that code runs only once the object is complete:
 
-  ```text
+  ```avin
   object Counter
     val start: int = 1
     lazy val next: int = Counter.start + 1 // runs once `Counter` is complete
@@ -2715,7 +2771,7 @@ passed by name, a method value), and it traps at that read rather than read what
   nothing of one another initialize in declaration order. A dependency cycle is a compile error that
   names the chain, not a runtime surprise:
 
-  ```text
+  ```avin
   val a = b + 1
   val b = readA() * 2 // error: module-level values need one another to initialize: `a` → `b` → `a`
   readA() -> int = a
@@ -2723,7 +2779,13 @@ passed by name, a method value), and it traps at that read rather than read what
 
   The order is the program's, across modules as within one: modules may import one another in a
   cycle, and only a cycle of values is an error. A call through a trait or an `open` class depends on
-  every implementation it may reach, and an operator on every method it may call. An object that
+  every implementation it may reach, and an operator on every method it may call. Which those are
+  follows the types, as for [what a thread's body reaches](threads.md): the types conforming to the
+  method's trait, an impl for a built-in type or a tuple among them, and, in a generic function called
+  at known type arguments, those types' own. A method of another trait that has the same name is not
+  one, so a class whose `add` reads `known` has no part in the `add` that
+  `val known = "a b c".words.toSet` calls. Making a value of a type that is a function counts as
+  making a lambda that calls its `apply`. An object that
   extends a class depends on what its superclass's arguments and constructor read. Making an
   object with a `lazy val` field depends on nothing its initializer reads, since only a read of
   the field runs it; a read does, wherever it is. So two objects whose lazy fields read each other
@@ -2782,7 +2844,7 @@ passed by name, a method value), and it traps at that read rather than read what
   reach, as for module values), or through the initializers of other lazy values it reads. The
   error names the chain of lazy values:
 
-  ```text
+  ```avin
   lazy val first: int = second + 1 // error: the `lazy val` `first` needs its own value to initialize: `first` → `second` → `first`
   lazy val second: int = later()
   later() -> int = first * 2
@@ -2799,7 +2861,7 @@ passed by name, a method value), and it traps at that read rather than read what
   the object's name counts, wherever the code is. A read of another instance's field is a
   different value, and recursion through a structure is fine:
 
-  ```text
+  ```avin
   class Node(next: Option[Node])
     lazy val depth: int = next match // each node's own depth
       Some(n) -> n.depth + 1
@@ -2810,7 +2872,7 @@ passed by name, a method value), and it traps at that read rather than read what
   that it runs, the local functions that code calls and the initializers of the other local lazy
   values it reads:
 
-  ```text
+  ```avin
   count() -> int
     lazy val n: int = twice() // error: the `lazy val` `n` needs its own value to initialize: `n` → `n`
     twice() -> int = n * 2

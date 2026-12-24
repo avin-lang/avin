@@ -13,6 +13,8 @@ class Buffer[T](): Seq[T]
 
   override length -> int = count
 
+  override holdsElements -> bool = true
+
   // The element at `index`.
   override apply(index: int) -> T
     if index < 0 or index >= count then fail("index out of range")
@@ -32,12 +34,13 @@ class Buffer[T](): Seq[T]
   // Appends `element`, as `addOne` does.
   append(element: T) = addOne(element)
 
-  // Appends every element of `elements`, in order. A buffer added to itself appends the elements
-  // it held when the call began, once.
-  addAll(elements: Iterable[T]) = insertAll(count, elements)
+  // Appends every element of `elements`, in order. The elements are those `elements` had when the call
+  // began: a buffer added to itself appends what it held, once, and so does a view of it.
+  addAll(elements: Iterable[T])
+    for x in settled(elements, elements === self) do addOne(x)
 
   // Appends every element of `elements`, in order, as `addAll` does.
-  appendAll(elements: Iterable[T]) = insertAll(count, elements)
+  appendAll(elements: Iterable[T]) = addAll(elements)
 
   // Puts `element` in front of the others.
   prepend(element: T) = insert(0, element)
@@ -61,14 +64,16 @@ class Buffer[T](): Seq[T]
     count += 1
 
   // Puts every element of `elements` at `index`, in their order, moving the elements from there
-  // on past them; `index` may be `length`, which appends. The elements are read before any is
-  // placed, so a buffer inserted into itself inserts the elements it held when the call began.
+  // on past them; `index` may be `length`, which appends. The elements are those `elements` had when
+  // the call began, so a buffer, or a view of it, inserted into itself inserts what it held.
   insertAll(index: int, elements: Iterable[T])
     if index < 0 or index > count then fail("index out of range")
-    if index == count and not (elements === self)
-      for x in elements do addOne(x)
+    if index == count
+      addAll(elements)
       return
     val incoming = elements.toArraySeq
+    // Reading the elements may run a function that takes some out of this buffer.
+    if index > count then fail("index out of range")
     val n = incoming.length
     if n == 0 then return
     while count + n > items.length do grow()
@@ -104,17 +109,21 @@ class Buffer[T](): Seq[T]
     if n < 0 or n > count then fail("count out of range")
     remove(count - n, n)
 
-  // Keeps only the elements that satisfy `p`, in order, testing each once from the first. `p` must
-  // not change the buffer; a buffer that has changed when `p` returns traps.
+  // Keeps only the elements that satisfy `p`, in order, testing each once from the first. All are
+  // tested before any is taken out, so `p` may read the buffer. It must not change it: a buffer that
+  // has changed when `p` returns traps.
   filterInPlace(p: (T) -> bool)
     val n = count
+    // Bit `i` is set where the element at `i` stays.
+    val stays = newArray[long]((n >> 6) + 1)
+    for i in 0..<n
+      val keep = p(items(i))
+      if count != n then fail("buffer changed during filterInPlace")
+      if keep then stays(i >> 6) = stays(i >> 6) | bitOf(i)
     var kept = 0
     for i in 0..<n
-      val x = items(i)
-      val keep = p(x)
-      if count != n then fail("buffer changed during filterInPlace")
-      if keep
-        items(kept) = x
+      if (stays(i >> 6) & bitOf(i)) != 0
+        items(kept) = items(i)
         kept += 1
     clearElements(items, kept, n)
     count = kept
@@ -133,9 +142,8 @@ class Buffer[T](): Seq[T]
   // buffer traps. The elements of `other` are read before any change, so a buffer patched with
   // itself places the elements it held when the call began.
   patchInPlace(from: int, other: Iterable[T], replaced: int)
-    if from < 0 or from > count or replaced < 0 or replaced > count - from then fail(
-      "range out of range"
-    )
+    if from < 0 or from > count or replaced < 0 or replaced > count - from
+      fail("range out of range")
     val incoming = other.toArraySeq
     remove(from, replaced)
     insertAll(from, incoming)
@@ -183,21 +191,29 @@ class Buffer[T](): Seq[T]
   // A new buffer of `f` of each element, in order.
   map[U](f: (T) -> U) -> Buffer[U]
     val out = Buffer[U]()
-    for i in 0..<count do out.addOne(f(items(i)))
+    var i = 0
+    while i < count
+      out.addOne(f(items(i)))
+      i += 1
     out
 
   // A new buffer of `pf` of each element it is defined at, in order.
   collect[U](pf: PartialFunction[T, U]) -> Buffer[U]
     val f = pf.lift()
     val out = Buffer[U]()
-    for i in 0..<count
+    var i = 0
+    while i < count
       if f(items(i)) is Some(u) then out.addOne(u)
+      i += 1
     out
 
   // A new buffer of the elements of the collections `f` makes of each element, joined in order.
   flatMap[U](f: (T) -> Iterable[U]) -> Buffer[U]
     val out = Buffer[U]()
-    for i in 0..<count do out.addAll(f(items(i)))
+    var i = 0
+    while i < count
+      out.addAll(f(items(i)))
+      i += 1
     out
 
   // A new buffer of the values of the options `f` makes of each element, those that hold one.
@@ -213,19 +229,26 @@ class Buffer[T](): Seq[T]
   withFilter(p: (T) -> bool) -> FilteredBuffer[T] = FilteredBuffer(self, p)
 
   // Reorders the elements in place by `compare`, which is negative, zero or positive as its first
-  // argument orders before, with or after its second. The sort is stable.
-  sortInPlaceWith(compare: (T, T) -> int) = sortElements(items, count, compare)
+  // argument orders before, with or after its second. The sort is stable. It must not change the
+  // buffer: one it adds elements to or takes them out of is left as it left it, not sorted.
+  sortInPlaceWith(compare: (T, T) -> int)
+    val sorted = items.slice(0, count)
+    sortElements(sorted, sorted.length, compare)
+    if count == sorted.length then copyElements(sorted, 0, items, 0, count)
 
   // Reorders the elements in place by their keys, `key` being computed once for each element. The
-  // sort is stable.
-  sortInPlaceBy[K: Ord](key: (T) -> K) = sortElementsBy(items, count, key)
+  // sort is stable. `key` must not change the buffer, as `sortInPlaceWith` says.
+  sortInPlaceBy[K: Ord](key: (T) -> K)
+    val sorted = items.slice(0, count)
+    sortElementsBy(sorted, sorted.length, key)
+    if count == sorted.length then copyElements(sorted, 0, items, 0, count)
 
   // Replaces the array with one twice as long, or of eight elements when it is empty.
   private grow()
     val capacity = items.length
-    val larger = newArray[T](
-      if capacity == 0 then 8 elif capacity >= 1073741824 then 2147483647 else capacity * 2
-    )
+    val larger = newArray[T](if capacity == 0 then 8
+      elif capacity >= 1073741824 then 2147483647
+      else capacity * 2)
     copyElements(items, 0, larger, 0, count)
     publish(larger)
     items = larger
@@ -245,9 +268,11 @@ impl[T: Display] Display for Buffer[T]
       out.writeField(text.text, spec)
       return
     out.write("[")
-    for i in 0..<count
+    var i = 0
+    while i < count
       if i > 0 then out.write(", ")
       items(i).display(out, FormatSpec())
+      i += 1
     out.write("]")
 
 // A buffer's diagnostic form is its elements' diagnostic forms in brackets: `["a", "b"]`.
@@ -259,9 +284,11 @@ impl[T: Debug] Debug for Buffer[T]
       out.writeField(text.text, spec)
       return
     out.write("[")
-    for i in 0..<count
+    var i = 0
+    while i < count
       if i > 0 then out.write(", ")
       items(i).debug(out, FormatSpec())
+      i += 1
     out.write("]")
 
 // A buffer of comparable elements can take one out by value.
@@ -338,11 +365,8 @@ class FilteredBuffer[T](private val buffer: Buffer[T], private val p: (T) -> boo
     out
 
   // A new buffer of the values of the options `f` makes of each element that passes the test.
-  flatMap[U](f: (T) -> Option[U]) -> Buffer[U] = keptSomeInto(
-    buffer,
-    x -> if p(x) then f(x) else None,
-    Buffer.newBuilder[U](),
-  )
+  flatMap[U](f: (T) -> Option[U]) -> Buffer[U] =
+    keptSomeInto(buffer, x -> if p(x) then f(x) else None, Buffer.newBuilder[U]())
 
   // The elements that pass this test and then `q`.
   withFilter(q: (T) -> bool) -> FilteredBuffer[T] = FilteredBuffer(buffer, x -> p(x) and q(x))

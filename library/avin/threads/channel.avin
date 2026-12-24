@@ -23,13 +23,22 @@ impl[T: Sendable] Sendable for Channel[T]
 //
 //     for job in jobs do run(job)
 //
-// A channel `after` or a `Ticker` makes (`timing.avin`) holds a clock instead of a sender: the time
-// its next value falls due, a number in the channel, so it costs no timer and no thread while nobody
-// waits on it. The value is delivered by the first receive or select that looks once the time has
-// come, and a thread waiting on such a channel waits on its condition until that time at the most.
-@trusted_sendable(
-  "every field but its lock is read and written only while its lock is held, except `timed`, set before the channel is shared"
-)
+// `capacity` is the bound the channel was made with, or `unbounded`; a negative one traps. One
+// thread sends and another receives:
+//
+// ```
+// import avin.threads.{Channel, scope}
+//
+// main()
+//   val numbers = Channel[int](2)
+//   scope(s ->
+//     _ = s.spawn(() ->
+//       for n in 1 .. 4 do numbers.send(n * n)
+//       numbers.close())
+//     for n in numbers do print(s"$n "))
+//   println()  // prints 1 4 9 16
+// ```
+@trusted_sendable("every field but its lock is read and written only while its lock is held, except `timed`, set before the channel is shared")
 @keeps_owners
 class Channel[T](val capacity: int = unbounded): Iterable[T]
   private val bound = boundOf(capacity)
@@ -57,6 +66,10 @@ class Channel[T](val capacity: int = unbounded): Iterable[T]
   // Whether `after` or a `Ticker` made the channel, which nothing sends to; set before the channel
   // is shared, and never changed after.
   private var timed = false
+  // What such a channel (`timing.avin`) holds instead of a sender: the time its next value falls
+  // due, a number in the channel, so it costs no timer and no thread while nobody waits on it. The
+  // value is delivered by the first receive or select that looks once the time has come, and a
+  // thread waiting on such a channel waits on its condition until that time at the most.
   private var clock: Option[Clock[T]] = None
 
   // Puts `x` at the back, waiting while a bounded channel is full, or, on a channel of capacity zero,
@@ -218,9 +231,8 @@ class Channel[T](val capacity: int = unbounded): Iterable[T]
   // see it, so the receiver takes them by using them; a value the send does not deliver after all is
   // still the sender's to use.
   private sendable(x: T)
-    if timed then fail(
-      "a send to a channel `after` or a `Ticker` made, which only its clock sends to"
-    )
+    if timed
+      fail("a send to a channel `after` or a `Ticker` made, which only its clock sends to")
     giveUp(x)
 
   // Delivers what the channel's clock has fallen due for, if anything; under the lock. A clock of one
@@ -414,9 +426,11 @@ impl[T] Display for Channel[T]
 impl[T] Debug for Channel[T]
   debug(out: Writer, spec: FormatSpec) = out.writeField(shown(), spec)
 
-// What a `select` block's arms do with a channel (`select.avin`), private to the module. Each tries its operation under the channel's lock and,
-// where it cannot complete and the select is to wait, enlists the arm on the condition it waits for
-// before letting the lock go, so no change made after it looked goes unseen.
+// What a `select` block's arms do with a channel (`select.avin`), private to the module. Each tries
+// its operation under the channel's lock and, where it cannot complete and the select is to wait,
+// enlists the arm on the condition it waits for before letting the lock go, so no change made after
+// it looked goes unseen.
+
 impl[T] Channel[T]
   // A receive by arm `index` of the select waiting as `wait`: the value taken, or `None` from a
   // closed and drained channel, where the channel is ready for what the arm `wants` (`ReceiveValue`,
@@ -556,6 +570,7 @@ impl[T] Channel[T]
     at
 
 // What `after` and a `Ticker` do with the channel they make (`timing.avin`), private to the module.
+
 impl[T] Channel[T]
   // Gives the channel, which nothing has reached yet, the clock its values come from.
   private startClock(k: Clock[T])
@@ -573,9 +588,7 @@ impl[T] Channel[T]
 // When a channel `after` or a `Ticker` made has its next value: `due`, on the monotonic clock in
 // microseconds, and every `period` after it where `period` is positive. `stamp` makes the value for a
 // time it fell due. A ticker holds its clock only to name it to `stopClock`.
-@trusted_sendable(
-  "`due` is read and written only under the lock of the one channel the clock belongs to, and `stamp` is a top-level function of the module"
-)
+@trusted_sendable("`due` is read and written only under the lock of the one channel the clock belongs to, and `stamp` is a top-level function of the module")
 private class Clock[T](var due: long, val period: long, val stamp: (long) -> T): Sendable
 
 // A thread waiting on a channel of capacity zero to hand a value over: a plain send or receive, which
@@ -636,7 +649,8 @@ private class Receiving[T](private val channel: Channel[T]): Iterator[T]
     false
 
   override next() -> T
-    if not hasNext() then fail("next on a channel's iterator once the channel is closed and drained")
+    if not hasNext()
+      fail("next on a channel's iterator once the channel is closed and drained")
     pending match
       Some(x) ->
         pending = None

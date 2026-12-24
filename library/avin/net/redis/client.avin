@@ -1,3 +1,23 @@
+// A client for a Redis server. [`Redis.connect`](Redis) opens a connection, whose methods send the
+// common commands and answer what their replies mean; `command` sends any other. [`RedisOptions`]
+// sets the password, the database, TLS and the time limits.
+//
+// A `Redis` belongs to one thread: threads share a pool made by `Redis.pool`. Several commands go
+// in one round trip by `pipeline`, or all together by `transaction`. A [`Subscriber`] receives what
+// is published to channels. Below the client, [`RespParser`] and [`encode`] read and write the
+// protocol itself.
+//
+// ```
+// import avin.net.redis.{Redis, RedisError}
+//
+// main() -> Result[unit, RedisError]
+//   val redis = Redis.connect("127.0.0.1")?
+//   redis.set("greeting", "hello")?
+//   println(redis.get("greeting")?) // prints Some(hello)
+//   println(redis.incr("visits")?) // prints 1 the first time
+//   redis.close()?
+//   Ok(())
+// ```
 module avin.net.redis
 
 // A client of a Redis server, over TCP or TLS. `Redis.connect` opens a connection and speaks RESP3 on
@@ -100,9 +120,8 @@ private class Connection(val stream: ByteStream, val parser: RespParser, val pee
   var protocol = 2
 
   // Sends `bytes`; a failure is the connection's.
-  send(bytes: Array[byte]) -> Result[unit, RedisError] = stream.write(bytes).mapErr(
-    e -> ConnectionFailed(e)
-  )
+  send(bytes: Array[byte]) -> Result[unit, RedisError] =
+    stream.write(bytes).mapErr(e -> ConnectionFailed(e))
 
   // The next value the server sends, as it is: an error reply is a value here.
   reply() -> Result[Value, RedisError]
@@ -126,9 +145,8 @@ private class Connection(val stream: ByteStream, val parser: RespParser, val pee
   private fill() -> Result[unit, RedisError]
     val before = parser.buffered
     val got = stream.read(65536).mapErr(e -> ConnectionFailed(e))?
-    if got.length == 0 then return Err(
-      ConnectionClosed(s"the Redis server at $peer closed the connection")
-    )
+    if got.length == 0
+      return Err(ConnectionClosed(s"the Redis server at $peer closed the connection"))
     parser.feed(got)
     while parser.buffered < 2 * before and stream.readable()
       val more = stream.read(65536).mapErr(e -> ConnectionFailed(e))?
@@ -228,6 +246,8 @@ class Pipeline()
   // How many commands it holds.
   length -> int = commands.length
 
+  // The commands as the bytes sent for each, in order. `Redis.pipeline` and `Redis.transaction`
+  // read it; a program has no need to.
   encoded() -> Vector[Array[byte]] = commands.toVector
 
 // What a key's time to live is, as `ttl` answers it.
@@ -244,6 +264,8 @@ data Expiry
 // `Err` for an error reply, as `ServerError`, and for a connection that failed; a failure leaves the
 // connection to be made again by the next command, which tries `options.reconnectAttempts` times.
 // Once `close` is called, every command answers `ConnectionClosed`.
+//
+// - `options`: The options it was connected with.
 class Redis private (
     private val host: string,
     private val port: int,
@@ -279,9 +301,7 @@ class Redis private (
     for attempt in 0..<options.reconnectAttempts
       if attempt > 0
         sleep(delay)
-        delay = if delay.micros * 2 > options.maxReconnectDelay.micros then options.maxReconnectDelay else Duration(
-          delay.micros * 2
-        )
+        delay = if delay.micros * 2 > options.maxReconnectDelay.micros then options.maxReconnectDelay else Duration(delay.micros * 2)
       connectWith(host, port, options) match
         Ok(c) ->
           link = Some(c)
@@ -392,9 +412,8 @@ class Redis private (
   ] = optionalBytes(call(Vector("GET", key))?)
 
   // Sets the key to `value`, forever.
-  set(key: string, value: string) -> Result[unit, RedisError] = okOf(
-    call(Vector("SET", key, value))?
-  )
+  set(key: string, value: string) -> Result[unit, RedisError] =
+    okOf(call(Vector("SET", key, value))?)
 
   // Sets the key to the bytes `value`, forever.
   set(key: string, value: Array[byte]) -> Result[unit, RedisError] =
@@ -432,26 +451,23 @@ class Redis private (
   incr(key: string) -> Result[long, RedisError] = longOf(call(Vector("INCR", key))?)
 
   // Adds `n` to the key's number, and answers the new number.
-  incrBy(key: string, n: long) -> Result[long, RedisError] = longOf(
-    call(Vector("INCRBY", key, s"$n"))?
-  )
+  incrBy(key: string, n: long) -> Result[long, RedisError] =
+    longOf(call(Vector("INCRBY", key, s"$n"))?)
 
   // Takes one from the key's number, and answers the new number.
   decr(key: string) -> Result[long, RedisError] = longOf(call(Vector("DECR", key))?)
 
   // Takes `n` from the key's number, and answers the new number.
-  decrBy(key: string, n: long) -> Result[long, RedisError] = longOf(
-    call(Vector("DECRBY", key, s"$n"))?
-  )
+  decrBy(key: string, n: long) -> Result[long, RedisError] =
+    longOf(call(Vector("DECRBY", key, s"$n"))?)
 
   // Adds `x` to the key's floating-point number, and answers the new number.
   incrByFloat(key: string, x: real) -> Result[real, RedisError] =
     realReply(call(Vector("INCRBYFLOAT", key, doubleText(x)))?)
 
   // Adds `value` to the end of the key's string, and answers its new length in bytes.
-  append(key: string, value: string) -> Result[long, RedisError] = longOf(
-    call(Vector("APPEND", key, value))?
-  )
+  append(key: string, value: string) -> Result[long, RedisError] =
+    longOf(call(Vector("APPEND", key, value))?)
 
   // Keys.
 
@@ -506,14 +522,12 @@ class Redis private (
     textPairs(call(Vector("HGETALL", key))?).map(ps -> HashMap.from(ps))
 
   // Removes `fields` from the hash, and answers how many there were.
-  hdel(key: string, fields: string*) -> Result[long, RedisError] = longOf(
-    call(Vector("HDEL", key) ++ fields)?
-  )
+  hdel(key: string, fields: string*) -> Result[long, RedisError] =
+    longOf(call(Vector("HDEL", key) ++ fields)?)
 
   // Whether the hash has the field.
-  hexists(key: string, field: string) -> Result[bool, RedisError] = boolOf(
-    call(Vector("HEXISTS", key, field))?
-  )
+  hexists(key: string, field: string) -> Result[bool, RedisError] =
+    boolOf(call(Vector("HEXISTS", key, field))?)
 
   // Adds `n` to the field's number, and answers the new number.
   hincrBy(key: string, field: string, n: long) -> Result[long, RedisError] =
@@ -533,14 +547,12 @@ class Redis private (
   // Lists.
 
   // Adds `values` to the front of the list, one after another, and answers its new length.
-  lpush(key: string, values: string*) -> Result[long, RedisError] = longOf(
-    call(Vector("LPUSH", key) ++ values)?
-  )
+  lpush(key: string, values: string*) -> Result[long, RedisError] =
+    longOf(call(Vector("LPUSH", key) ++ values)?)
 
   // Adds `values` to the back of the list, in order, and answers its new length.
-  rpush(key: string, values: string*) -> Result[long, RedisError] = longOf(
-    call(Vector("RPUSH", key) ++ values)?
-  )
+  rpush(key: string, values: string*) -> Result[long, RedisError] =
+    longOf(call(Vector("RPUSH", key) ++ values)?)
 
   // Takes the list's first value; `None` where it is empty.
   lpop(key: string) -> Result[Option[string], RedisError] = optionalText(call(Vector("LPOP", key))?)
@@ -559,19 +571,16 @@ class Redis private (
   // Sets.
 
   // Adds `members` to the set, and answers how many were new.
-  sadd(key: string, members: string*) -> Result[long, RedisError] = longOf(
-    call(Vector("SADD", key) ++ members)?
-  )
+  sadd(key: string, members: string*) -> Result[long, RedisError] =
+    longOf(call(Vector("SADD", key) ++ members)?)
 
   // Removes `members` from the set, and answers how many were there.
-  srem(key: string, members: string*) -> Result[long, RedisError] = longOf(
-    call(Vector("SREM", key) ++ members)?
-  )
+  srem(key: string, members: string*) -> Result[long, RedisError] =
+    longOf(call(Vector("SREM", key) ++ members)?)
 
   // The set's members, in no order.
-  smembers(key: string) -> Result[Vector[string], RedisError] = textsOf(
-    call(Vector("SMEMBERS", key))?
-  )
+  smembers(key: string) -> Result[Vector[string], RedisError] =
+    textsOf(call(Vector("SMEMBERS", key))?)
 
   // Whether `member` is in the set.
   sismember(key: string, member: string) -> Result[bool, RedisError] =
@@ -626,9 +635,8 @@ class Redis private (
     if v.isNull then Ok(None) else longOf(v).map(n -> Some(n))
 
   // Removes `members`, and answers how many were there.
-  zrem(key: string, members: string*) -> Result[long, RedisError] = longOf(
-    call(Vector("ZREM", key) ++ members)?
-  )
+  zrem(key: string, members: string*) -> Result[long, RedisError] =
+    longOf(call(Vector("ZREM", key) ++ members)?)
 
   // How many members the sorted set has.
   zcard(key: string) -> Result[long, RedisError] = longOf(call(Vector("ZCARD", key))?)
@@ -641,6 +649,7 @@ class Redis private (
   ) -> Iterator[Result[(string, real), RedisError]] =
     ScoreScanned(ScanCursor(self, Vector("ZSCAN", key), pattern, count))
 
+// Connecting to a server, alone or through a pool of connections.
 object Redis
   // A connection to the Redis server at `host` and `port`, made at once, in one attempt; reconnecting
   // is for a connection that has broken.
@@ -680,9 +689,8 @@ object Redis
   )
 
 // A duration in whole milliseconds, a part of one counting as one.
-private millisOf(
-    d: Duration
-) -> long = if d.micros rem 1000 > 0 then d.micros / 1000 + 1 else d.micros / 1000
+private millisOf(d: Duration) -> long =
+  if d.micros rem 1000 > 0 then d.micros / 1000 + 1 else d.micros / 1000
 
 // Whether a failure leaves the connection unusable: everything but an error reply and a reply of the
 // wrong kind.
@@ -791,9 +799,7 @@ private class ScanCursor(
     started = true
     redis.command((base ++ Vector(cursor, "MATCH", pattern, "COUNT", s"$count"))*) match
       Ok(v) -> v.plain.asItems match
-        Some(
-          parts
-        ) if parts.length == 2 and parts(0).asText.isDefined and parts(1).asItems.isDefined ->
+        Some(parts) if parts.length == 2 and parts(0).asText.isDefined and parts(1).asItems.isDefined ->
           cursor = parts(0).asText.get
           page = parts(1).asItems.get
           at = 0
