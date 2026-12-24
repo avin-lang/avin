@@ -1,0 +1,189 @@
+// expect: exit 0
+// A loop of the program's own on the main thread, asleep where the runtime cannot wake it, is woken by
+// the waker it set for a pinned thread that anything makes ready: a timer, a worker's send, a future,
+// a channel that delivers a time, a time limit, a cancellation, a lock let go, a blocking call that
+// returns, a socket, or another pinned thread. A sleep nothing ends lasts five seconds and is counted
+// as missed.
+import avin.io.IoError
+import avin.net.{TcpListener, TcpStream}
+import avin.threads.{
+  Atomic, Channel, Future, Mutex, after, clearMainWaker, isMainThread, isPinnedToMain, mainThreadsReady, runMainThreads,
+  scope, setMainWaker, sleep, spawn, spawnOnMain, withTimeout
+}
+import avin.time.millis
+
+@sysl("avintest.naps.wake")
+wake()
+
+@sysl("avintest.naps.doze", blocking)
+doze(ms: long) -> bool
+
+@sysl("avintest.naps.calls")
+calls() -> int
+
+@sysl("avintest.naps.linger", blocking)
+linger(ms: long)
+
+@sysl("avin.rt.callbacks_held")
+held() -> long
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// Runs the loop until `body`, on a pinned thread, has ended, and prints its answer, or how many sleeps
+// nothing ended.
+looped(what: string, body: () -> string)
+  var said: Option[string] = None
+  _ = spawnOnMain(() -> said = Some(body()))
+  var missed = 0
+  while said.isEmpty and missed == 0
+    runMainThreads()
+    if said.isEmpty and not mainThreadsReady() and not doze(5000) then missed += 1
+  println(s"$what: ${said.getOrElse(s"missed $missed")}")
+
+// What the loop is woken for, whatever the waker.
+everyWake()
+  looped("a timer", () ->
+    sleep(millis(5))
+    "slept")
+  looped("a send", () ->
+    val c = Channel[int]()
+    _ = spawn(() ->
+      sleep(millis(5))
+      c.send(7))
+    s"${c.receive()}")
+  looped("a future", () ->
+    val f = Future(() ->
+      sleep(millis(5))
+      8)
+    s"${f.await()}")
+  looped("a time on a channel", () -> s"${after(millis(5)).receive().isDefined}")
+  looped("a time limit", () -> s"${withTimeout(millis(5), s -> Channel[int]().receive())}")
+  looped("a cancellation", () ->
+    val stopped = scope(s ->
+      val t = s.spawnOnMain(() ->
+        sleep(millis(60000))
+        1)
+      sleep(millis(5))
+      s.cancel()
+      t)
+    s"${stopped.result()}")
+  looped("a lock", () ->
+    val m = Mutex(0)
+    val taken = Channel[unit]()
+    _ = spawn(() -> m.update(n ->
+      taken.send(())
+      linger(5)
+      n + 1))
+    _ = taken.receive()
+    s"${m.update(n -> n + 1)}")
+  looped("a blocking call", () ->
+    s"${spawn(() ->
+      linger(5)
+      9).join()}")
+  looped("a socket", () ->
+    val l = ok(TcpListener.bind("127.0.0.1", 0))
+    val port = l.port()
+    val client = spawn(() ->
+      val c = ok(TcpStream.connect("127.0.0.1", port))
+      sleep(millis(5))
+      ok(c.writeText("hello\n")))
+    val line = ok(ok(l.accept()).readLine())
+    client.join()
+    s"$line")
+  looped("a pinned thread", () ->
+    val c = Channel[int]()
+    _ = spawnOnMain(() ->
+      sleep(millis(5))
+      c.send(10))
+    s"${c.receive()} ${spawnOnMain(() -> isPinnedToMain()).join()}")
+
+main()
+  // Before a waker is set, and with nothing ready.
+  println(mainThreadsReady())
+  clearMainWaker()
+
+  // A binding is the waker.
+  setMainWaker(wake)
+  everyWake()
+  clearMainWaker()
+
+  // Cleared, nothing is called: a thread made ready is seen by the question alone.
+  val before = calls()
+  val quiet = spawnOnMain(() -> 1)
+  println(mainThreadsReady())
+  sleep(millis(5))
+  println(mainThreadsReady())
+  println(quiet.join())
+  println(calls() == before)
+  println(held())
+
+  // A second loop, whose waker is Avin's own code: it allocates, takes locks, one of them held around
+  // what makes a pinned thread ready, and collects, on no thread of the program's.
+  val seen = Mutex[Vector[string]]([])
+  val onMain = Atomic(0)
+  setMainWaker(() ->
+    if isMainThread() or isPinnedToMain() then onMain.update(n -> n + 1)
+    seen.update(all -> (all :+ s"call ${all.length}").takeRight(100))
+    wake())
+  everyWake()
+  looped("the waker's own lock", () ->
+    var last = 0
+    for i in 0..<200
+      val c = Channel[int]()
+      _ = spawn(() -> seen.update(all ->
+        c.send(i)
+        all))
+      last = c.receive().getOrElse(-1)
+    s"$last")
+  println(seen.get().nonEmpty)
+  println(onMain.get())
+
+  // A thread ready before the waker is set has it called; one set in another's place is the one called.
+  // (A sleep of no time takes a wake left over.)
+  doze(0)
+  val early = spawnOnMain(() -> 2)
+  val told = Channel[string](8)
+  setMainWaker(() ->
+    _ = told.trySend("the second")
+    wake())
+  println(doze(5000))
+  println(told.tryReceive())
+  println(early.join())
+
+  // The main thread waits for what the waker does: a call under way is no deadlock.
+  val late = Channel[int](8)
+  setMainWaker(() ->
+    wake()
+    linger(20)
+    late.send(3))
+  doze(0)
+  val brief = spawnOnMain(() -> 4)
+  println(doze(5000))
+  println(late.receive())
+  println(brief.join())
+
+  // A wait of the main thread's that ends with a pinned thread ready, and not run, has the waker called.
+  clearMainWaker()
+  val first = Channel[int]()
+  val second = Channel[int]()
+  val done = Channel[int](1)
+  val waiting = spawnOnMain(() -> second.receive())
+  val waking = spawnOnMain(() ->
+    val n = first.receive().getOrElse(0)
+    second.send(n + 1)
+    done.send(n))
+  runMainThreads()
+  setMainWaker(wake)
+  doze(0)
+  _ = spawn(() ->
+    linger(5)
+    first.send(5))
+  println(done.receive())
+  println(doze(5000))
+  println(mainThreadsReady())
+  println(waiting.join())
+  waking.join()
+  clearMainWaker()
+  println(held())

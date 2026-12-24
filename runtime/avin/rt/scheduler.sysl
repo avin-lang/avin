@@ -58,8 +58,9 @@ import sysl.time.{millis, monotonic, sleep}
 // which the frame loop of a window does once a frame, and it runs them while its own code waits, so a
 // pinned thread is never stranded behind a wait of the main thread. A pinned thread parks as any other
 // does, and whatever makes it ready puts it on the main queue and wakes the main thread where it is
-// blocked. No monitor slices a pinned thread: it shares the main thread with the window's frames and
-// runs until it waits or ends.
+// blocked, or has the waker a loop set called where it sleeps elsewhere (`main_waker.sysl`). No monitor
+// slices a pinned thread: it shares the main thread with the window's frames and runs until it waits or
+// ends.
 
 /** A lightweight thread: its context, then a frame of two slots holding the closure it runs and the
  * object it is joined by, its fiber and stack, and its place in the ready queue. It keeps itself alive
@@ -570,8 +571,11 @@ make_ready(p: *Lwt)
         // A pinned thread waits for the main thread, which is woken where it is blocked in a wait.
         if main_tail == null then main_head = p else main_tail.next = p
         main_tail = p
+        // A loop that sleeps elsewhere is woken by the waker it set (`main_waker.sysl`).
+        val owed = owe_waker()
         sched.unlock_raw()
         wake_blocked()
+        if owed then signal_waker()
         return
     ready_from(current_worker(), p, true)
 
@@ -897,7 +901,8 @@ private start_monitor()
             Some(_) -> ()
             None -> cannot_schedule()
 
-private cannot_schedule() -> never
+/** Stops the program, which the system has refused a thread the runtime needs. */
+cannot_schedule() -> never
     begin_stop_foreign()
     flush()
     eprints("avin: cannot start a thread: the system refused one\n")
@@ -1176,8 +1181,9 @@ main_step() -> long
     mark_running(c)
     n
 
-// Whether a pinned thread is ready.
-private main_ready() -> bool
+/** Whether a pinned thread is ready, asked from any thread. Only the main thread takes one from its
+ * queue, so where the main thread is told that none is, any it has not run is made ready after. */
+main_threads_ready() -> bool
     sched.lock_raw()
     val ready = main_head != null
     sched.unlock_raw()
@@ -1525,9 +1531,10 @@ block_until_woken(ctx: *Context, w: *Waiter, deadline: long)
     val main = ctx == &main_context
     val watched = deadline <= 0 && main
     if watched then main_watching.store(1)
+    if main then main_blocks()
     blocked_lock.lock_raw()
     while w.state.load() == WaitPending
-        if main && main_ready()
+        if main && main_threads_ready()
             blocked_lock.unlock_raw()
             _ = run_main_ready()
             blocked_lock.lock_raw()
@@ -1548,6 +1555,7 @@ block_until_woken(ctx: *Context, w: *Waiter, deadline: long)
             else
                 _ = blocked_woken.wait_for(&blocked_lock, left * 1000)
     blocked_lock.unlock_raw()
+    if main then main_unblocks()
     if watched then main_watching.store(0)
 
 /** Wakes every operating system thread blocked in a wait, each to look at its own waiter. */
