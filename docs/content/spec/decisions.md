@@ -20854,15 +20854,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - *Tools*: completion offers what a call would find, and after a trait's name, `Tell.`, the methods
     that form calls, the value first. It adds no import for any name, so an unseen trait's method is
     not offered; the error names the import.
-  - *What it breaks*: nothing found. A textual count of the calls whose name is a method of a trait
-    implemented for another module's type, in a file that cannot name the trait, gave 263 candidates in
-    this repository (`library` 73, `tests/run` 159, `tests/programs` 19, the documentation 9,
-    `examples` 3) and 133 in twelve of the avin-lang repositories. Judged by their text, each is a
-    function of a module (`json.encode`), a method of the type's own (`BigInt`'s `pow`, `int`'s `abs`,
-    `real`'s `isNaN`) or a name inside a text. The count sees no receiver's type; the compiler, once
-    built, decides. Not counted: impls that lean on an unrelated trait's method, now refused. The
-    reject corpora pin the wording of the old message in 21 files, of which those where two traits
-    meet change.
+  - *What it breaks*: a call of a trait's method in a file that imports nothing of the module its impl
+    is in. Of the 55 packages of the avin-lang repositories, texish and turbine, checked with their
+    tests, one has such calls: nine in six of texish's test files, each `abs` on a `real`, which is
+    `avin.math`'s `Float`. `import avin.math` cures each, as the error says. An impl that leaned on an
+    unrelated trait's method is refused too, and none was found.
   - *Compile time*: nothing is keyed by a method's name for a type; lookup reads the type's methods, or
     those of all built-in types, comparing names. The new test runs only on the methods whose name
     matched. The impl's trait is recorded for static members already and would be for every method, and
@@ -20878,7 +20874,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     taken in silence; an extension already gives way to the type's own); *the ascription alone to
     pick* (no new form, but a trait that mentions `Self` needs a function written for the call).
     **Review with the user**: a call can need an import it did
-    not need, and a type's new method takes over a call that found a trait's.
+    not need, and a type's new method takes over a call that found a trait's. The import most likely
+    to be missed is `avin.math`'s, for `abs`, `sqrt` and the like on a `real`, where `int`'s `abs`
+    needs none; making them `real`'s own methods, seen everywhere, is a change to the library alone.
 - Proposed (branch `impl-visibility`): **what the language calls by itself names its core trait
   everywhere**: beside the holes, comparisons, operators and `for` of the entry above, a collection
   literal's and a repeated parameter's builder (`Buildable`, `Builder`), a number literal of a type of
