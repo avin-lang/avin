@@ -8757,7 +8757,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `default` reads as its type's zero (`""`, `0`, `0.0`) and `given(name)` tells whether it was on
   the command line; the help shows a default only where it is not that zero, since a default
   parameter cannot tell an explicit zero from an omitted one (`int` and `real` do, and show it, since
-  the Proposed 2026-12-24 entry on an option's default). Every option has a long name (the
+  the 2026-12-24 entry on an option's default). Every option has a long name (the
   name `Args` looks it up by); positional arguments are strings. The reasons read ``unknown option
   `--x` ``, `` `--count` needs an int, not `abc` `` and `` `--scale` needs a number, not `x` ``
   (a user of the program knows "number" better than "real"). Alternatives weighed: refusing an
@@ -11895,7 +11895,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - **A logger's own fields are rendered when it is made**, in its format, and held as text, which
     keeps the logger `Sendable` (an `Any` is not) and makes a child free per record. A key written
     twice, by a child and a record, is written twice rather than replaced (in a JSON line under a
-    numbered key, since the Proposed 2026-12-24 entry on a line's keys).
+    numbered key, since the 2026-12-24 entry on a line's keys).
   - **Text lines**: RFC 3339 time (`Instant`'s display), the upper-case level padded to five
     columns, the message with its control characters escaped, then `key=value` with a value or key
     quoted as a JSON string where it is empty or holds a space, a control character, `"`, `=` or `\`.
@@ -16654,7 +16654,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (`|0\r\n|0\r\n…`) nested the parser and the value it answers without any limit, so a server could
   end a client with a stack overflow. ALTERNATIVES: refusing attributes after attributes (RESP does
   not forbid them); counting every value after attributes as deeper (refuses replies read before).
-- Proposed (branch `named-field-patterns`;
+- Settled on the user's delegation 2026-12-24 (branch `named-field-patterns`;
   [fields named in a pattern](/spec/operators-and-control-flow/#fields-named-in-a-pattern)): **a
   variant's pattern may name its fields, `Shipped(carrier = c, id = n)`, as its construction does.**
   - **Named patterns follow those by position and go in any order.** WHY: a call's arguments do, and a
@@ -20040,23 +20040,23 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   reaches it**: a string or an object made at compile time for a module-level `val` that nothing reads
   is left out of the program's text, so a table in a module costs a program that does not use it
   nothing. ALTERNATIVE: leave it to the optimizer, which has to be handed the text first.
-- Proposed (branch `unicode-properties`): **a character's Unicode properties are functions of
+- Settled on the user's delegation 2026-12-24 (branch `unicode-properties`): **a character's Unicode properties are functions of
   [`avin.unicode`](/spec/system-library/#character-properties)**, `script(c)`, `bidiClass(c)` and the
   rest, each of a `char` or of an `int` code point. WHY: text layout works on arrays of code points,
   and `char`'s own members stay the few every program wants. ALTERNATIVES: members of `char` (a dozen
   names on a built-in type, loaded by every program); an extension of `char` (nothing for an `int`);
   `Script.of(c)` on each enumeration (no such home for the combining class or the mirrored character).
-- Proposed (branch `unicode-properties`): **a property of named values is an enumeration whose
+- Settled on the user's delegation 2026-12-24 (branch `unicode-properties`): **a property of named values is an enumeration whose
   variants are the database's long names without underscores**, with `shortName`, `longName` and
   `named(name)` for the database's own. WHY: the names are the ones the standard's reader knows, and
   need no table of ours. ALTERNATIVES: the short names as variants (`Script.Zinh`, `BidiClass.NSM`
   say little at a use); friendlier names of our own for a few (`EmojiBase` for `EBase`). `named`
   ignores case only, as a regular expression's `\p{sc=…}` does; ignoring spaces, hyphens and
   underscores too, as the standard allows, would accept patterns refused now.
-- Proposed (branch `unicode-properties`): **a number that is not a code point has the properties of
+- Settled on the user's delegation 2026-12-24 (branch `unicode-properties`): **a number that is not a code point has the properties of
   an unassigned one** rather than trapping or answering `None`: every caller would otherwise test what
   its text can never hold, and a regular expression already answers so.
-- Proposed (branch `unicode-properties`): **`avin.unicode` is three modules**: `avin.unicode.graphemes`,
+- Settled on the user's delegation 2026-12-24 (branch `unicode-properties`): **`avin.unicode` is three modules**: `avin.unicode.graphemes`,
   the cluster rules, which module `avin` imports; `avin.unicode.tables`, the properties as numbers,
   which `avin.regex` imports in place of tables of its own; and `avin.unicode`, which has the
   enumerations and exports the cluster rules. WHY: every program loads what module `avin` imports,
@@ -20289,7 +20289,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   call rather than one comparison. ALTERNATIVES: compile `Vector[Percent]` as `Vector[int]` (loses the
   per-instance entry checks the spec requires of generic code at `T` = `Percent`); refuse the widening
   (contradicts the spec).
-- Proposed 2026-12-24 (branch `union-any-equality`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
+- Settled on the user's delegation 2026-12-24 (branch `union-any-equality`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
   **a ranged or predicate value is boxed as its root from every way in**, not only where its static type
   is the ranged type: out of a union, whose scalar members kept their own type in the box, in generic
   code at `T` = `Percent`, and as a union's reference member (a predicate type over `string` or a
@@ -20301,14 +20301,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   predicate type saves the box it had); converting to an `Any` allocates what it did. ALTERNATIVES:
   comparing boxes of unlike types by their roots on every `==` (leaves type patterns reading the wrong
   box); converting `u == n` through an `Any` at the comparison (mends one operator of several).
-- Proposed 2026-12-24 (branch `union-any-equality`): **a type test for a ranged or predicate type that is a
+- Settled on the user's delegation 2026-12-24 (branch `union-any-equality`): **a type test for a ranged or predicate type that is a
   type parameter's instance, or a member of a union the value is tested for, asks whether the type
   admits the value**, as one written `p: Percent` does: `a is T` at `T` = `Percent`, and
   `x: (Percent | string)` on an `Any`. Each such type has a private function `Name.is` for it. WHY: the
   chapter's "a test of it never lies"; with every box the root's, the box's type cannot say. COST: a call
   at such a test. ALTERNATIVES: a mark in the box saying which type it came from (an `int` the type
   admits would then not match).
-- Proposed 2026-12-24 (branch `union-any-equality`): **two values as `Any`s whose types differ only by a
+- Settled on the user's delegation 2026-12-24 (branch `union-any-equality`): **two values as `Any`s whose types differ only by a
   ranged or predicate type where the other has its root, itself, a tuple's part or a covariant type
   argument, compare as one type**, so an `Option[Percent]` equals the same `Option[int]`, as `==` between
   the two directly and `is _: Option[int]` say. A type record names the record its values compare as,
@@ -20317,7 +20317,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `Kept[Percent]` is no `Kept[int]`. ALTERNATIVES: unequal by type (the static `==` and the dynamic one
   would disagree); recording an `Option[Percent]` as an `Option[int]` (it would no longer match
   `Option[Percent]`).
-- Proposed 2026-12-24 (branch `union-any-equality`): **an expression's place in a message takes in the
+- Settled on the user's delegation 2026-12-24 (branch `union-any-equality`): **an expression's place in a message takes in the
   parentheses of its first and last operands**: `-(3)`, `not (a)`, `(a + b) * (c + d)`, `(a + b).c`. An
   expression in parentheses alone is still shown without them. WHY: the quoted text lost one bracket of a
   pair. ALTERNATIVES: giving the inner expression the parentheses too (every message about a value in
@@ -20509,7 +20509,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   out where the lambda would not compile: another parameter or result type, or a function that is not
   `@sendable` where one is expected. ALTERNATIVES: converting it silently (the modes are part of the
   type).
-- Proposed 2026-12-23 (branch `given-unnamed`): **a given named for a type in scope is a given written
+- Settled on the user's delegation 2026-12-24 (branch `given-unnamed`): **a given named for a type in scope is a given written
   without a name**, `given Logger = …` and `given Logger: Log = …` as much as `given Logger(…)` and
   `given Box[int] = …`, at a module's top level, in a block and in an object's body. The error shows
   the line to write, its name the type's with small leading capitals (`ioError` for an `IOError`). The
@@ -20585,7 +20585,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   two forms the pages have (the site's address alone would still give links that lead nowhere); the
   site's form for every address (whoever publishes the HTML pages could no longer be linked to); a
   final `/` that means directories (easily left out, with nothing to tell of it).
-- Proposed 2026-12-24 (branch `param-comments`; [doc comments](/spec/declarations/#doc-comments)):
+- Settled on the user's delegation 2026-12-24 (branch `param-comments`; [doc comments](/spec/declarations/#doc-comments)):
   **a comment above a constructor parameter that begins its line is its field's**: hover and completion
   show it wherever they show the parameter, and a page for a class's public `val` and `var` ones and a data type's
   fields. A variant's field is listed under its variant only where it has a comment, since the
@@ -20594,7 +20594,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   off the pages. ALTERNATIVES: a private or plain parameter on the page (no other module can name
   it); every variant's field an entry (most would repeat the header); `--complete` asking for each
   field's own (every small record would need three comments for one).
-- Proposed 2026-12-24 (branch `param-comments`): **a parameter list with comments has the layout it has
+- Settled on the user's delegation 2026-12-24 (branch `param-comments`): **a parameter list with comments has the layout it has
   without them**: one parameter per line four columns in, a comma after the last, the closing bracket
   on its own line, a parameter too wide for its line broken as any is. A comment stays above or after
   the parameter it was at, one after the last parameter stands with the parameters, and a blank line
@@ -20800,35 +20800,35 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   there, listing the members. WHY: these four ask a question whose answer for a workspace is its
   members' together. ALTERNATIVE: refusing every command there, as before, which leaves each project
   to write the loop. Review with the user.
-  - Proposed: **`--workspace` asks for every member** at a root that is a package too, and from
+  - Settled on the user's delegation 2026-12-24: **`--workspace` asks for every member** at a root that is a package too, and from
     anywhere inside a workspace; those four commands take it and no other. ALTERNATIVES: the root's
     own command going over every member (a package's command would mean more once it gained a
     `workspace` list); the flag at a package's root alone (from inside a member the way to ask would
     be a path of `..`s).
-  - Proposed: **a filter that finds no test in a member is no failure of that member**, and fails the
+  - Settled on the user's delegation 2026-12-24: **a filter that finds no test in a member is no failure of that member**, and fails the
     command only when no member has one. ALTERNATIVE: each member's own rule, under which a filter
     for one test could never pass over a workspace.
-  - Proposed: **`--features` gives each member the names it declares**, and a name no member declares
+  - Settled on the user's delegation 2026-12-24: **`--features` gives each member the names it declares**, and a name no member declares
     is refused, as `avin vendor` does for a whole workspace. ALTERNATIVE: every name to every member,
     which fails unless all of them declare it.
-  - Proposed: **a member that does not build for the machine is skipped, saying so**, and is no
+  - Settled on the user's delegation 2026-12-24: **a member that does not build for the machine is skipped, saying so**, and is no
     failure, as resolving a whole workspace leaves it out. ALTERNATIVE: its refusal counted as a
     failure, which would fail every run over a workspace with one Linux-only member on macOS.
-  - Proposed: **one member's build on a machine selects versions over the members that build for that
+  - Settled on the user's delegation 2026-12-24: **one member's build on a machine selects versions over the members that build for that
     machine**, as resolving the whole workspace does. Before, a member that did not build for it
     refused every other member's build. ALTERNATIVE: that member's dependencies still counted in the
     selection, which would give a machine another version in one member's build than `avin tidy`
     records for it.
-  - Proposed: **`avin fmt` formats the files in no member too**, after the members, each file once
+  - Settled on the user's delegation 2026-12-24: **`avin fmt` formats the files in no member too**, after the members, each file once
     with the innermost member it is in, and says everything but `--check`'s list of files on standard
     error. ALTERNATIVE: the members' files alone, which would silently leave out scripts at the root
     that `avin fmt` there formatted before.
-  - Proposed: **a workspace with no members is an error** for these commands. ALTERNATIVE: success,
+  - Settled on the user's delegation 2026-12-24: **a workspace with no members is an error** for these commands. ALTERNATIVE: success,
     which hides a pattern that matches nothing.
-- Proposed (branch `workspace-commands`): **a command given no path answers as it does given `.`**, a
+- Settled on the user's delegation 2026-12-24 (branch `workspace-commands`): **a command given no path answers as it does given `.`**, a
   directory with nothing in it being refused in the same words named or not. ALTERNATIVE: none
   weighed; the two differed by accident.
-- Proposed (branch `byte-reader`; [`avin.binary`](/spec/system-library/#avinbinary)): **binary data is
+- Settled on the user's delegation 2026-12-24 (branch `byte-reader`; [`avin.binary`](/spec/system-library/#avinbinary)): **binary data is
   read through a reader that a read past the end fails, answering zero**, and `binary.read(bytes)` with
   a block, or `check()`, answers the first failure. Choices: (1) No read answers a `Result` or an
   `Option`, so a record is read as `Table(r.text(4), r.u32(), r.u32())` and a function that reads one
@@ -20860,7 +20860,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (a sentence to invent at each call, where the error already says what went wrong); leaving it to
   `getOrElse(fail(…))`, which cannot name the error. Review with the user: it makes trapping on a
   failure as short as `?` is.
-- Proposed (branch `result-get`): **`Result.get` puts no bound on the error type; an error with no
+- Settled on the user's delegation 2026-12-24 (branch `result-get`): **`Result.get` puts no bound on the error type; an error with no
   `Display` is shown by its type's name**, as `println` shows it. WHY: every `Result` has the
   method, and generic code over any `E` may call it; the name still says what kind of failure it
   was. ALTERNATIVES: `get` only where `E: Display`, as a `main` that answers a `Result` asks (the
@@ -20871,7 +20871,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   refusal writes `.err.get`, which on an unexpected success says "get of None" and not what was
   answered. ALTERNATIVES: leave it to `assertEq(r, Err(…))`, which shows both sides but needs the
   whole error written out, `Eq` and `Debug`.
-- Proposed (branch `vector-iteration`): **`for` over a `Vector` stays a traversal through
+- Settled on the user's delegation 2026-12-24 (branch `vector-iteration`): **`for` over a `Vector` stays a traversal through
   `iterator()`, made fast by the compiler knowing the iterator**, not by a loop of its own. What a call
   through a method table returns is followed wherever only one method can run, so the iterator is kept
   as its fields in a program that has other sequences too, and the same holds for every collection. A
@@ -20879,7 +20879,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   comparison, which the read of the element shares. ALTERNATIVES: a loop over leaves written by the
   compiler for a `Vector` alone (helps nothing else, and a second meaning of `for` to keep right for
   `break`, `continue` and `else`); `for` as `foreach` (a closure, which the loop's jumps cannot leave).
-- Proposed (branch `c-owned-memory`): **`frees(data)` before a function pointer in a C prototype gives C
+- Settled on the user's delegation 2026-12-24 (branch `c-owned-memory`): **`frees(data)` before a function pointer in a C prototype gives C
   a copy of `data` and the function that frees it**
   ([C bindings](/spec/c-bindings/#memory-c-keeps-and-frees)). *Why*: Cairo's
   `cairo_surface_set_mime_data` and functions like it keep memory past the handle they were called on,
@@ -20942,14 +20942,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   name a string it did not define, which failed in clang. `type_of` still describes a type as it was
   written. ALTERNATIVES: the spelling in the instance's cache key (every instance over a union made
   once per spelling).
-- Proposed 2026-12-23 (branch `arm-type-advice`): **arms or clauses that each yield what a type
+- Settled on the user's delegation 2026-12-24 (branch `arm-type-advice`): **arms or clauses that each yield what a type
   parameter is there are said to agree on no type, and the result to declare is named**, `-> T` or a
   type built of it such as `-> Option[T]`, where every arm yields it and the `match` is what the
   function yields ([diagnostics](/spec/refined-variants/#diagnostics)). The error is reported once
   every arm is checked. WHY: "declare `int | bool`" was advised of `IntLit(n) -> n` and
   `BoolLit(b) -> b`, a type no caller wants. ALTERNATIVES: inferring `T` (an arm yields its own type
   as written, and a signature that others read is worth writing).
-- Proposed 2026-12-23 (branch `arm-type-advice`): **a value whose type holds a member where a union
+- Settled on the user's delegation 2026-12-24 (branch `arm-type-advice`): **a value whose type holds a member where a union
   with a scalar member is expected is answered with one call, first**: ``write `xs.map(x -> x)` ``, of
   the program's own expression, the union written as its type argument only where a call infers it.
   The unrelated traits two types share are named only where a common type was looked for, never where
@@ -21311,14 +21311,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     unsorted. Review with the user: whether these three should be alike.
   ALTERNATIVE to the whole: trapping on a change under a loop, which turns the ordinary "remove what
   I have just seen" into an error found only when it runs.
-- Proposed (branch `array-fill`; [arrays](/spec/collections/#array)): **`Array.fill` and
+- Settled on the user's delegation 2026-12-24 (branch `array-fill`; [arrays](/spec/collections/#array)): **`Array.fill` and
   `fillInPlace` write in bulk, and `Array.tabulate`, `Vector.fill`, `List.fill` and `ArraySeq.fill`
   do not.** The first two are given one value; the others call a function or evaluate a by-name
   element for each position, in order, which a program can observe. ALTERNATIVE: finding in the
   compiler that such an element is a constant and filling with it (an optimization to earn its own
   measurement; `Array.fill` is there to be written instead).
 
-- Proposed 2026-12-24 (branch `library-surprises`; [arrays](/spec/collections/#array)): **`fill` and
+- Settled on the user's delegation 2026-12-24 (branch `library-surprises`; [arrays](/spec/collections/#array)): **`fill` and
   `tabulate` of every collection, `Array`'s included, give an empty one for a negative length.**
   `Array`'s two trapped; those of `Vector`, `List`, `ArraySeq`, `LazyList` and `Iterator`, and
   `Vector.iterate`, gave an empty one already, as `take`, `drop`, `takeRight`, `dropRight`, `splitAt`
@@ -21332,7 +21332,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   one and leaves `tabulate` unlike the range it stands for. Review with the user: whether
   `string.repeat` should join them.
 
-- Proposed 2026-12-24 (branch `library-surprises`; [`avin.cli`](/spec/system-library/#avincli)): **an
+- Settled on the user's delegation 2026-12-24 (branch `library-surprises`; [`avin.cli`](/spec/system-library/#avincli)): **an
   int or real option's default is told from none, so a repeated option starts empty unless a default
   is written, 0 included when it is.** `Parser.int` and `Parser.real` are each two overloads, one
   without `default` and one that requires it, in the parameter order they had, so every call written
@@ -21343,7 +21343,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   a special number standing for "none", which some program will want as its default; a repeated option
   that never has its default, which makes `default = 3` with `repeated` silently useless.
 
-- Proposed 2026-12-24 (branch `library-surprises`; [`avin.log`](/spec/system-library/#avinlog)): **a
+- Settled on the user's delegation 2026-12-24 (branch `library-surprises`; [`avin.log`](/spec/system-library/#avinlog)): **a
   JSON log line holds each key once: a field whose key the line already has is written with a number
   after its key, `time_2`, `a_2`, `a_3`.** The line's own `time`, `level` and `message`, the logger's
   fields, each child's and the record's before it all count, the first keeping the key; the number is
@@ -21359,7 +21359,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `field.time`, which does nothing for a key given twice. Review with the user: whether a child's
   field should instead replace its parent's of the same key.
 
-- Proposed 2026-12-24 (branch `library-surprises`; [one-time
+- Settled on the user's delegation 2026-12-24 (branch `library-surprises`; [one-time
   passwords](/spec/system-library/#one-time-passwords)): **the `Display` and `Debug` of an `OtpUri` are
   its kind, issuer and account, `OtpUri(totp Example:ann@example.com)`, and those of an `Argon2Hash`
   its variant and costs.** Each showed what a log should not hold: the shared secret, and a hash to
