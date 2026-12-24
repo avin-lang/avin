@@ -1873,8 +1873,53 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         narrow_tests.push(a.test)
     var sites: Buf[RefineSite] = buf()
     for s in c.sites
-        sites.push(RefineSite(s.matched, s.data, s.variant))
-    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, entry_answer, init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.static_impl_trait, narrow_entries, narrow_tests)), references, overrides, completions)
+        sites.push(RefineSite(unlabeled(s.matched), s.data, s.variant))
+    forget_part_names(&c)
+    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, all_unlabeled(entry_answer), init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.static_impl_trait, narrow_entries, narrow_tests)), references, overrides, completions)
+
+/** Forgets the names of tuples' parts in every type the program's declarations have, once it is checked:
+ * a tuple is compiled as the tuple of its parts, so two types that differ in names alone are one from
+ * here on. The types in the trees of the functions' bodies keep theirs, each read through `unlabeled`
+ * where it is compiled. */
+private forget_part_names(c: *Checker)
+    for i in 0..<c.symbols.len()
+        if any_labels(c.symbols[i].params) then c.symbols[i].params = all_unlabeled(c.symbols[i].params)
+        c.symbols[i].result = without_names(c.symbols[i].result)
+        c.symbols[i].receiver = without_names(c.symbols[i].receiver)
+    for i in 0..<c.data.len()
+        c.data[i].traits = all_unlabeled(c.data[i].traits)
+        c.data[i].functions = all_unlabeled(c.data[i].functions)
+        for v in 0..<c.data[i].variants.len()
+            c.data[i].variants[v].fields = all_unlabeled(c.data[i].variants[v].fields)
+            c.data[i].variants[v].result = without_names(c.data[i].variants[v].result)
+    for i in 0..<c.classes.len()
+        c.classes[i].superclass = without_names(c.classes[i].superclass)
+        c.classes[i].traits = all_unlabeled(c.classes[i].traits)
+        c.classes[i].functions = all_unlabeled(c.classes[i].functions)
+        for f in 0..<c.classes[i].fields.len()
+            c.classes[i].fields[f].ty = without_names(c.classes[i].fields[f].ty)
+    for i in 0..<c.vars.len()
+        c.vars[i] = without_names(c.vars[i])
+    for i in 0..<c.builtins.len()
+        c.builtins[i].ty = unlabeled(c.builtins[i].ty)
+        c.builtins[i].trait_type = unlabeled(c.builtins[i].trait_type)
+    for i in 0..<c.instances.len()
+        c.instances[i].trait_type = unlabeled(c.instances[i].trait_type)
+    for i in 0..<c.conditional.len()
+        for j in 0..<c.conditional[i].conditions.len()
+            c.conditional[i].conditions[j] = all_unlabeled(c.conditional[i].conditions[j])
+    c.bounds = all_without_names(c.bounds)
+    c.meetings = all_without_names(c.meetings)
+
+private without_names(t: Option[&Type]) -> Option[&Type] = t match
+    Some(ty) -> if has_labels(ty) then Some(unlabeled(ty)) else t
+    None -> t
+
+private all_without_names(types: Map[string, Buf[&Type]]) -> Map[string, Buf[&Type]]
+    var out: Map[string, Buf[&Type]] = map()
+    for (key, listed) in types
+        out.put(key, all_unlabeled(listed))
+    out
 
 /** Each view with its unknowns solved, each distinct one once. */
 private solved_views(vars: Buf[Option[&Type]], views: Buf[TypeView]) -> Buf[TypeView]
@@ -1914,7 +1959,7 @@ private check_tests(c: *Checker) -> Buf[TestCase]
             if f.decl.type_params.len() > 0
                 c.note(f.unit, f.decl.name_span, s"a `@test` function has no type parameters, and `${f.name}` declares `${f.decl.type_params[0].name}`: the runner supplies no type arguments")
             val result = zonk(c, f.result.unwrap_or(ErrorType))
-            test.answers = test_answer(c, result)
+            test.answers = without_names(test_answer(c, result))
             if test.answers is Some(e)
                 if !(*e is ErrorType) && !displays(c, e)
                     c.note(f.unit, f.decl.name_span, s"a `@test` function's error is shown by its `Display`, and `${type_name(e)}`, the error `${f.name}` answers, does not implement `Display`")
@@ -2194,7 +2239,7 @@ private declare_unit(c: *Checker, unit: usize)
                 var symbol = signature(c, unit, file.module_name, f, id, f.type_params, false, None)
                 symbol.public = !file.private_items[i]
                 if matching_overload(c, symbol, set) is Some(first)
-                    note_duplicate(c, unit, f.name_span, s"`${f.name}` is declared more than once with the same parameter types; overloads differ in their parameter types, and a function that chooses by its arguments' values is written with clauses", c.symbols[first].unit, c.symbols[first].decl.name_span)
+                    note_duplicate(c, unit, f.name_span, s"`${f.name}` is declared more than once with the same parameter types; overloads differ in their parameter types, and a function that chooses by its arguments' values is written with clauses${names_alone(symbol.params, c.symbols[first].params)}", c.symbols[first].unit, c.symbols[first].decl.name_span)
                     continue
                 if parameterless_clash(c, f, set) is Some(first)
                     note_duplicate(c, unit, f.name_span, parameterless_function_overload_message(f.name), c.symbols[first].unit, c.symbols[first].decl.name_span)
@@ -2253,17 +2298,36 @@ private candidates_for_trait(c: *Checker, t: usize, candidates: Buf[usize]) -> B
         if !stated_for_other_trait(c, m, t) then kept.push(m)
     kept
 
-// The first of `others` that takes the same parameter types as `symbol`.
+// The first of `others` that takes the same parameter types as `symbol`, whatever names the parts of
+// tuples in them have: a program is compiled without those names, so they tell no two functions apart.
 private matching_overload(c: *Checker, symbol: FunctionSymbol, others: Buf[usize]) -> Option[usize]
     // A parameter type already reported as unknown tells nothing apart.
     for p in symbol.params
         if *p is ErrorType then return None
+    val mine = all_unlabeled(symbol.params)
     for other in others
         val o = c.symbols[other]
-        if o.params.len() != symbol.params.len() then continue
-        if accepts(c, o.params, o.type_owner, o.type_params.len(), symbol.params) && accepts(c, symbol.params, symbol.type_owner, symbol.type_params.len(), o.params)
+        if o.params.len() != mine.len() then continue
+        val theirs = all_unlabeled(o.params)
+        if accepts(c, theirs, o.type_owner, o.type_params.len(), mine) && accepts(c, mine, symbol.type_owner, symbol.type_params.len(), theirs)
             return Some(other)
     None
+
+/** What the error for `symbol`, which takes the same parameter types as one of `others`, adds where
+ * the two differ in the names of a tuple's parts alone, or nothing. */
+private names_alone_hint(c: *Checker, symbol: FunctionSymbol, others: Buf[usize]) -> string
+    val other = matching_overload(c, symbol, others) match
+        Some(other) -> c.symbols[other]
+        None -> return ""
+    names_alone(symbol.params, other.params)
+
+/** What is said of the parameter types `xs` and `ys`, the same but for the names of tuples' parts, where
+ * some of those names differ, or nothing. */
+private names_alone(xs: Buf[&Type], ys: Buf[&Type]) -> string
+    for i in 0..<xs.len()
+        if i < ys.len() && part_names_differ(xs[i], ys[i])
+            return s", and the names of a tuple's parts tell no two apart: `${type_name(xs[i])}` and `${type_name(ys[i])}` are one type when the program runs"
+    ""
 
 // Gives every function of an overload set, and the functions computing their defaults, its parameter
 // types, which name it apart from the others in the object file.
@@ -2946,7 +3010,8 @@ private instances_unify(a: &Type, owner_a: usize, b: &Type, owner_b: usize) -> b
         if o == owner_a then return true
     if *b is TypeVar(o, _, _)
         if o == owner_b then return true
-    *a match
+    // The names of a tuple's parts make no other instance.
+    *plain(a) match
         Data(x, _, ps) -> *b match
             Data(y, _, qs) -> x == y && all_unify(ps, owner_a, qs, owner_b)
             _ -> false
@@ -2956,11 +3021,8 @@ private instances_unify(a: &Type, owner_a: usize, b: &Type, owner_b: usize) -> b
         Opaque(x, _, ps, _) -> *b match
             Opaque(y, _, qs, _) -> x == y && all_unify(ps, owner_a, qs, owner_b)
             _ -> false
-        Tuple(ps) -> *b match
+        Tuple(ps) -> *plain(b) match
             Tuple(qs) -> all_unify(ps, owner_a, qs, owner_b)
-            _ -> false
-        Labeled(xs, p) -> *b match
-            Labeled(ys, q) -> same_names(xs, ys) && instances_unify(p, owner_a, q, owner_b)
             _ -> false
         Function(ps, r, marked) -> *b match
             Function(qs, s, also) -> marked == also && all_unify(ps, owner_a, qs, owner_b) && instances_unify(r, owner_a, s, owner_b)
@@ -2975,14 +3037,14 @@ private unified(a: &Type, owner_a: usize, b: &Type, owner_b: usize) -> &Type
         if o == owner_a then return b
     if *b is TypeVar(o, _, _)
         if o == owner_b then return a
-    *a match
+    *plain(a) match
         Data(x, name, ps) -> *b match
             Data(_, _, qs) -> Data(x, name, all_unified(ps, owner_a, qs, owner_b))
             _ -> a
         Class(x, name, ps) -> *b match
             Class(_, _, qs) -> Class(x, name, all_unified(ps, owner_a, qs, owner_b))
             _ -> a
-        Tuple(ps) -> *b match
+        Tuple(ps) -> *plain(b) match
             Tuple(qs) -> Tuple(all_unified(ps, owner_a, qs, owner_b))
             _ -> a
         _ -> a
@@ -3180,6 +3242,9 @@ private resolve_instance_impl(c: *Checker, unit: usize, module_name: string, d: 
     val t = trait_type match
         Some(t) -> t
         None -> return
+    if has_labels(target)
+        c.note(unit, d.target.span, s"an `impl` is for `${type_name(unlabeled(target))}`, whatever names the parts of its tuples have: write the types alone")
+        return
     if !(*target is Data(_, _, _) || *target is Class(_, _, _))
         c.note(unit, d.target.span, s"an impl of a trait for an instance of a type is for an instance of a data type or a class, and `$path` is neither")
         return
@@ -3225,6 +3290,9 @@ private declare_trait_methods(c: *Checker, i: usize)
     val target = if block.on_trait then resolve_bound(c, block.unit, block.decl.target) else resolve_type(c, block.unit, block.decl.target)
     c.generic = outer_generic
     if *target is ErrorType then return
+    if has_labels(target)
+        c.note(block.unit, block.decl.target.span, s"an `impl` is for `${type_name(unlabeled(target))}`, whatever names the parts of its tuples have: write the types alone")
+        return
     var complete = true
     for j in 0..<block.decl.type_params.len()
         if !names_param(target, placeholder, j)
@@ -3379,7 +3447,7 @@ private declare_trait_method(c: *Checker, i: usize, f: &Function, public: bool, 
         val other = c.symbols[tm.function]
         if other.decl.name == f.name && other.module_name == block.module_name && same_added_target(c, tm, block.on_trait, k, target, id, impl_params) then same_name.push(tm.function)
     if same_as_overload(c, symbol, same_name)
-        c.note(unit, f.name_span, s"`${f.name}` is already added to `${if nested then type_name(target) else trait_name}` with the same parameter types; a method's overloads differ in their parameter types")
+        c.note(unit, f.name_span, s"`${f.name}` is already added to `${if nested then type_name(target) else trait_name}` with the same parameter types; a method's overloads differ in their parameter types${names_alone_hint(c, symbol, same_name)}")
         return
     for other in same_name
         if f.parameterless || is_parameterless(c, other)
@@ -3877,7 +3945,7 @@ private is_family(t: &Type) -> bool = is_integer_family(t) || (*t is Tuple(_) &&
  * instance: `t`, or where `t` is the integer family and the two agree at one width alone, that width,
  * which one of them names; a tuple family where they agree at some parts. `None` where they never do. */
 private family_traits_meet(a: &Type, b: &Type, t: &Type) -> Option[&Type]
-    if same_type(a, b) then return Some(t)
+    if same_type(unlabeled(a), unlabeled(b)) then return Some(t)
     if *t is Tuple(parts) then return if instances_unify(a, tuple_owner(parts.len()), b, tuple_owner(parts.len())) then Some(t) else None
     if !is_integer_family(t) then return None
     var widths: Buf[&Type] = buf()
@@ -3886,7 +3954,7 @@ private family_traits_meet(a: &Type, b: &Type, t: &Type) -> Option[&Type]
     for w in widths
         var width: Buf[&Type] = buf()
         width.push(w)
-        if same_type(substitute(a, integer_owner(), width), substitute(b, integer_owner(), width)) then return Some(w)
+        if same_type(unlabeled(substitute(a, integer_owner(), width)), unlabeled(substitute(b, integer_owner(), width))) then return Some(w)
     None
 
 /** Adds each integer type `t` names to `out`. */
@@ -4052,7 +4120,7 @@ private restated(c: *Checker, who: string, t: &Type) -> string
             return s"`$who` already implements `${c.classes[k].name}`; a type implements a constructor trait once, at one choice of holes"
         if is_trait(c, k) && c.classes[k].decl.type_params.len() > 0 && !implemented_several_times(c, k)
             return s"`$who` already conforms to `${c.classes[k].name}`; a type implements a trait at several type arguments only where the trait's members are all static"
-    s"`$who` already conforms to `${type_name(t)}`; a conformance is stated once"
+    s"`$who` already conforms to `${type_name(unlabeled(t))}`; a conformance is stated once${if has_labels(t) then ", and the names of a tuple's parts make no other" else ""}"
 
 /** Whether `traits` already holds the conformance `t` states: the trait with any type arguments, or
  * for a trait a type may implement several times, with the same ones. */
@@ -4061,8 +4129,9 @@ private conforms_already(c: *Checker, traits: Buf[&Type], t: &Type) -> bool
         Class(k, _, _) -> k
         _ -> return false
     if !implemented_several_times(c, id) then return conforms_directly(traits, t)
+    // The names of a tuple's parts make no other conformance.
     for other in traits
-        if same_trait(other, t) && same_type(other, t) then return true
+        if same_trait(other, t) && same_type(unlabeled(other), unlabeled(t)) then return true
     false
 
 // A generic trait whose members are all static may be implemented by one type at several type
@@ -5888,8 +5957,9 @@ private declare_methods(c: *Checker, unit: usize)
                 c.note(file_unit, f.name_span, s"`${f.name}` is declared more than once in `${d.name}`; a trait's `val` shares its name with no other member")
                 continue
             if same_as_overload(c, symbol, statics_not_apart(c, stated_by.get(entry_index), same_name))
-                if entry.from_impl then c.note(file_unit, f.name_span, s"`${f.name}` is already a method of `${d.name}` with the same parameter types; a method's overloads differ in their parameter types")
-                else c.note(file_unit, f.name_span, s"`${f.name}` is declared more than once in `${d.name}` with the same parameter types; a method's overloads differ in their parameter types")
+                val hint = names_alone_hint(c, symbol, statics_not_apart(c, stated_by.get(entry_index), same_name))
+                if entry.from_impl then c.note(file_unit, f.name_span, s"`${f.name}` is already a method of `${d.name}` with the same parameter types; a method's overloads differ in their parameter types$hint")
+                else c.note(file_unit, f.name_span, s"`${f.name}` is declared more than once in `${d.name}` with the same parameter types; a method's overloads differ in their parameter types$hint")
                 continue
             val method = c.symbols.len()
             // The function computing a trait field's value is called by each conforming class's
@@ -6210,7 +6280,7 @@ private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, o
     symbol.defaults = method_defaults
     val stated_static = if static_member && *target is Data(_, _, _) then trait_id else None
     if same_as_overload(c, symbol, statics_not_apart(c, stated_static, same_name))
-        c.note(unit, f.name_span, s"`${f.name}` is already a method of `$type_name_of` with the same parameter types; a method's overloads differ in their parameter types")
+        c.note(unit, f.name_span, s"`${f.name}` is already a method of `$type_name_of` with the same parameter types; a method's overloads differ in their parameter types${names_alone_hint(c, symbol, statics_not_apart(c, stated_static, same_name))}")
         return
     for other in same_name
         if f.parameterless || is_parameterless(c, other)
@@ -6280,7 +6350,7 @@ private method_holds(c: *Checker, m: usize, t: &Type) -> bool =
 /** Whether the code being checked is in an impl for the tuple family `t`, whose parameters then have
  * the bounds that impl gives them and no other impl's. */
 private in_family_scope(c: *Checker, t: &Type) -> bool
-    val parts = *t match
+    val parts = *plain(t) match
         Tuple(parts) -> parts.len()
         _ -> return false
     c.generic match
@@ -6536,7 +6606,7 @@ private same_params_seen(c: *Checker, t: &Type, a: usize, b: usize) -> bool
     val y = seen_params(c, t, b)
     if x.len() != y.len() then return false
     for i in 0..<x.len()
-        if !same_type(zonk(c, x[i]), zonk(c, y[i])) then return false
+        if !same_type(unlabeled(zonk(c, x[i])), unlabeled(zonk(c, y[i]))) then return false
     true
 
 // Reports a use of `name` on a value of type `t` where the only method of that name is a private one
@@ -6833,6 +6903,7 @@ private check_parameterless_overloads(c: *Checker, id: usize)
         for m in c.classes[s].methods
             all.push(m)
     report_parameterless_overloads(c, k.methods, all, self_type)
+    report_renamed_overloads(c, k.methods, all, self_type)
 
 // A data type's impls' methods against the trait methods its table holds; two of its impls' methods
 // of one name are reported where the second is declared.
@@ -6842,6 +6913,30 @@ private check_data_parameterless_overloads(c: *Checker, id: usize)
     for entry in d.table
         if entry is Some(m) then all.push(m)
     report_parameterless_overloads(c, d.methods, all, own_type(d, id))
+    report_renamed_overloads(c, d.methods, all, own_type(d, id))
+
+// Reports each method of `own` taking the parameter types of an inherited one of `all` but for the
+// names of tuples' parts: it does not override that one, and names alone make no overload. One of the
+// type's own is reported where it is declared, and an abstract one as not implemented.
+private report_renamed_overloads(c: *Checker, own: Buf[usize], all: Buf[usize], self_type: &Type)
+    for m in own
+        for other in all
+            if contains_id(own, other) || is_abstract_method(c.symbols[other]) || c.symbols[other].decl.name != c.symbols[m].decl.name then continue
+            if own_type_params(c, m) != own_type_params(c, other) then continue
+            val mine = params_past_receiver(c, self_type, m)
+            val theirs = params_past_receiver(c, self_type, other)
+            if !same_type(Tuple(all_unlabeled(mine)), Tuple(all_unlabeled(theirs))) then continue
+            val why = names_alone(mine, theirs)
+            if why == "" then continue
+            c.note(c.symbols[m].unit, c.symbols[m].decl.name_span, s"`${c.symbols[m].decl.name}` takes the same parameter types as `${c.symbols[other].name}`, which it inherits, and does not override it$why; write its names, or give the method another name")
+            break
+
+/** The types of method `m`'s parameters but its receiver, as a value of `self_type` sees them. */
+private params_past_receiver(c: *Checker, self_type: &Type, m: usize) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for i in 1..<c.symbols[m].params.len()
+        out.push(seen_from(c, self_type, m, c.symbols[m].params[i]))
+    out
 
 /** The first of `set`, the functions already declared with `f`'s name in its scope, that `f` may not
  * join: any of them, when either `f` or it is declared without a parameter list. */
@@ -6909,8 +7004,10 @@ private clashes(c: *Checker, made: MadeBy, m: usize) -> bool
         if *p is ErrorType then return false
     var own: Buf[&Type] = buf()
     for i in 1..<f.params.len()
-        own.push(f.params[i])
-    accepts(c, own, f.type_owner, f.type_params.len(), made.params) && accepts(c, made.params, made.owner, made.count, own)
+        own.push(unlabeled(f.params[i]))
+    // The names of tuples' parts tell no two functions apart, as for any overloads.
+    val params = all_unlabeled(made.params)
+    accepts(c, own, f.type_owner, f.type_params.len(), params) && accepts(c, params, made.owner, made.count, own)
 
 /** The `apply` methods of object `o` a call by its name may choose: those the code being checked may
  * call, less any taking its constructor's parameter types the same way. Such an `apply` is refused
@@ -13175,7 +13272,7 @@ private dispatch_targets(c: *Checker, g: *ReachGraph, out: *Buf[usize], f: usize
             for i in 0..<c.builtins.len()
                 if builtin_covers(c.builtins[i].ty, t) then builtin_target(c, g, out, i, slot, name, of)
             return
-        *t match
+        *plain(t) match
             Data(d, _, _) ->
                 val own = data_method(c, g, d, slot, name, of)
                 if own is Some(m) then add_node(out, reach_node(c, g, m, receiver_env(c, m, t)))
@@ -18459,6 +18556,12 @@ private resolve_union(c: *Checker, unit: usize, t: &TypeExpr, members: Buf[&Type
             if i != j && !same_type(written[i], written[j]) && member_converts(c, written[i], written[j])
                 c.note(unit, t.span, s"${type_article_quoted(written[i])} is already ${type_article_quoted(written[j])}, so `$whole` is `${type_name(normal)}`; write `${type_name(normal)}`")
                 return ErrorType
+    // No value says which of two members it is where only the names of tuples' parts tell them apart.
+    for i in 0..<written.len()
+        for j in 0..<i
+            if same_type(unlabeled(written[i]), unlabeled(written[j]))
+                c.note(unit, spans[i], s"`${type_name(written[i])}` and `${type_name(written[j])}` differ only in the names of a tuple's parts, which a value does not keep, so no value says which it is; write `${type_name(unlabeled(written[i]))}`, or a data type for each")
+                return ErrorType
     normal
 
 // The members as written, flattened, keeping duplicates, for naming the union in a message.
@@ -19672,7 +19775,7 @@ private declare_local_functions(c: *Checker, items: Buf[&Expr])
             var symbol = signature(c, enclosing.unit, enclosing.module_name, decl, owner, type_params, false, None)
             symbol.root = Some(c.body.root)
             if same_as_overload(c, symbol, set)
-                c.note(unit_of(c), decl.name_span, s"`${decl.name}` is declared more than once in this block with the same parameter types")
+                c.note(unit_of(c), decl.name_span, s"`${decl.name}` is declared more than once in this block with the same parameter types${names_alone_hint(c, symbol, set)}")
                 continue
             if parameterless_clash(c, decl, set) is Some(_)
                 c.note(unit_of(c), decl.name_span, parameterless_function_overload_message(decl.name))
@@ -27736,6 +27839,7 @@ private ordering_link(c: *Checker, at: Span, spelling: string, l: &Expr, r: &Exp
         Data(_, _, _) -> operator_conforms(c, at, spelling, t, "Ord")
         Class(_, _, _) -> operator_conforms(c, at, spelling, t, "Ord")
         Tuple(_) -> operator_conforms(c, at, spelling, t, "Ord")
+        Labeled(_, tuple) -> operator_conforms(c, at, spelling, tuple, "Ord")
         Opaque(_, _, _, _) -> operator_conforms(c, at, spelling, t, "Ord")
         _ -> c.note(unit_of(c), at, s"`$spelling` cannot compare `${type_name(t)}` values${union_operand_hint(c, t, t)}")
 
@@ -37369,10 +37473,16 @@ private refined_common(c: *Checker, types: Buf[&Type], held: Buf[Buf[Equality]],
         Data(id, name, _) -> Some(Data(id, name, parts))
         Class(id, name, _) -> Some(Class(id, name, parts))
         Tuple(_) -> Some(Tuple(parts))
+        Labeled(names, _) ->
+            // Tuples whose parts' names differ agree on the tuple without them.
+            for t in types
+                if *t is Nothing then continue
+                if !same_names(names, part_names(t).unwrap_or(buf())) then return Some(Tuple(parts))
+            Some(Labeled(names, Tuple(parts)))
         _ -> None
 
 /** The type arguments of a data type or a class, or a tuple's parts. */
-private type_parts(t: &Type) -> Buf[&Type] = *t match
+private type_parts(t: &Type) -> Buf[&Type] = *plain(t) match
     Data(_, _, args) -> args
     Class(_, _, args) -> args
     Tuple(items) -> items
@@ -37382,7 +37492,7 @@ private type_parts(t: &Type) -> Buf[&Type] = *t match
 private same_generic(a: &Type, b: &Type) -> bool
     if *a is Data(x, _, _) && *b is Data(y, _, _) then return x == y
     if *a is Class(x, _, _) && *b is Class(y, _, _) then return x == y
-    *a is Tuple(_) && *b is Tuple(_)
+    is_tuple(a) && is_tuple(b)
 
 /** Adds to `out` each type parameter `t` names that a declaration can write: not one a pattern makes. */
 private collect_type_params(t: &Type, out: *Buf[&Type])

@@ -1089,13 +1089,21 @@ A tuple's parts may have names: `(name: string, age: int)` is the type, `(name =
 the value, and `p.name` reads a part. It is a record with no declaration, for returning several
 values and for rows.
 
-```text
+```avin run
 extent(xs: Vector[int]) -> (low: int, high: int) = (low = xs.min, high = xs.max)
 
-val e = extent([3, 1, 2])
-e.high - e.low        // 2
-e.0                   // 1: a part is still read by its position
-val low, high = e     // and the tuple taken apart by position
+main()
+  val e = extent([3, 1, 2])
+  println(e.high - e.low)
+  println(e.0)            // a part is still read by its position
+  val low, high = e       // and the tuple taken apart by position
+  println(s"$low to $high")
+```
+
+```text output
+2
+1
+1 to 3
 ```
 
 - Every part has a name or none has, each name is written once, and `_` is none. A named tuple has
@@ -1121,8 +1129,10 @@ val low, high = e     // and the tuple taken apart by position
 - **The names are the compiler's alone; the value is the tuple.** `==`, the hash, the order,
   `Display` and `Debug` are the tuple's, so `(name = "Ada", age = 36)` displays as `(Ada, 36)`. Held
   as an `Any` it is a `(string, int)`, so a type pattern with names is an error where the value's
-  static type does not already say them, two overloads may not differ in names alone, and neither
-  may two members of a union.
+  static type does not already say them, and names tell no two things apart: two overloads may not
+  differ in names alone, nor two members of a union, nor two impls of one trait, and an `impl` is for
+  a type written without them. An override's parameters have the names of the method it overrides, and
+  its result may add names to that method's.
 - A type argument keeps its names while a program is checked, `Vector[(name: string, age: int)]`
   has elements with `name`, and a generic function is compiled once for the tuple, whatever its
   names. The shape of a `data` type or a class [describes](/spec/derivation/#shapes) a field's

@@ -16679,6 +16679,27 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     a tuple's methods have (an extension imported later would break a type).
   - **A pattern with names may leave parts out; one without may not.** WHY: naming the parts says
     which are meant. ALTERNATIVE: every part always, `age = _` for the rest.
+  - **Names tell no two declarations apart.** Two overloads whose parameter types differ in the
+    names of tuples' parts alone, one of them having none included, are declared twice with the same
+    parameter types, at any depth (`Vector[(a: int, b: int)]` beside `Vector[(c: int, d: int)]`), and
+    so are a companion's `apply` and its constructor, and a method and one it inherits without
+    overriding it. WHY: the two are one function type when the program runs, and a plain tuple passed
+    to either could mean both. ALTERNATIVE: choosing by names at a call (a value that has lost its
+    names would then have no overload, or the wrong one).
+  - **An impl is for a type without names**, so a target with them at any depth is refused, for a
+    trait's impl and for one adding methods; and a trait at type arguments that differ in names alone
+    is one conformance, stated once. A trait's type argument may have names (`class Rows: Source[(name:
+    string, age: int)]`), which its members then have. WHY: a value held as an `Any` or a trait is
+    tested without its names, so two impls could not be told apart. ALTERNATIVE: an impl for one set of
+    names, for values whose static type has them (a value's methods would change where it loses them).
+  - **Members of a union that differ in names alone are refused**, as naming a member twice is. WHY: a
+    value does not say which it is. ALTERNATIVE: reading the union as the plain tuple (the names
+    written would do nothing).
+  - **An override's parameters have the names of the method it overrides, and its result may add names
+    but not change them.** WHY: a caller seeing the overridden method passes a tuple by its names, so
+    another order would exchange the parts unseen; a result with names added is a subtype.
+    ALTERNATIVE: parameters without names in the override, which would be sound (every override's
+    parameter types are the overridden method's own, so this follows the rule there is).
 - Settled on the user's delegation 2026-12-24 (branch `format-limits`; [`avin.net.redis`](/spec/system-library/#redis)): **RESP
   attributes that directly follow attributes are one level deeper than those, against `maxDepth`.**
   A value keeps its depth after its attributes, as before. WHY: a run of empty attributes
