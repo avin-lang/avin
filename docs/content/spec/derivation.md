@@ -38,7 +38,7 @@ meet the bound it declares, a failure reported at the `derives` entry, naming th
 
 The core library declares the descriptions, as plain data:
 
-```text
+```avin
 data TypeShape(
     name: string,
     moduleName: string,
@@ -109,7 +109,7 @@ impl FieldShape // and the same on TypeShape and VariantShape
 A trait's module says how to derive it with a `derive` declaration: the trait's methods and static
 members, written once for a type named after `for`.
 
-```text
+```avin
 derive JsonEncoder for T
   encode(out: JsonWriter) =
     T.walk(self, FieldWriter(out, T.shape))
@@ -139,13 +139,13 @@ derive JsonEncoder for T
   first read. A decoder keeps its table from a key to a field there, built from `T.shape` the first
   time the type is decoded, and every later decode finds a key with one lookup:
 
-```text
+```avin
 derive FromPairs for T
   static lazy val tables: Vector[Map[string, int]] = T.shape.variants.map(fieldTable)
   static fromPairs(pairs: Vector[(string, string)]) -> Result[T, string] = T.build(PairReader(pairs, tables))
 ```
 
-```text
+```avin
 trait Shaped
   static shape -> TypeShape
   static typeOf() -> FieldType
@@ -162,7 +162,7 @@ trait Shaped
 variant, in order, then `v.finish` with the variant, each call taking the visitor the one before
 returned. `finish` does nothing unless the visitor's type says otherwise:
 
-```text
+```avin
 trait ShapeVisitor
   variant(v: VariantShape) -> Self
   finish(v: VariantShape) -> Self = self
@@ -190,7 +190,7 @@ y)` per field with both values' fields; where they differ, the visitor `variants
 result. `T.variantOf(x)` is the shape of the variant `x` is, a class's one variant for a class, and
 `T.shape` the type's.
 
-```text
+```avin
 trait ShapePairVisitor
   variants(a: VariantShape, b: VariantShape) -> Self
   // and field[F: Bound](f: FieldShape, a: F, b: F) -> Self
@@ -203,7 +203,7 @@ calls `v.variant`, then `v.field` once per field, then `v.finish`, each call tak
 one before returned. It is what a static member of a derived trait is written with: a description of
 a type made before any value of it exists.
 
-```text
+```avin
 trait ShapeTypeVisitor
   variant(v: VariantShape) -> Self
   finish(v: VariantShape) -> Self = self
@@ -217,7 +217,7 @@ visitor.variant(CIRCLE).field[real](CIRCLE_RADIUS).finish(CIRCLE)
 The hook takes no value: its `F` is the field's type, and what it does with `F` goes through `Bound`,
 so a static member of the bound describes the field's type, a call compiled for that type:
 
-```text
+```avin
 trait Schema
   static schema(seen: Vector[FieldType]) -> string
 
@@ -256,7 +256,7 @@ its type arguments, each in turn the instance's own type with its own arguments.
 is one for every `Box`, `typeOf` in `Box[Option[int]]` is `Box` of `app` with the argument
 `Option` of `avin`, whose argument is `int`.
 
-```text
+```avin
 derive Named for T
   static id() -> FieldType = T.typeOf()
 
@@ -281,7 +281,7 @@ Box[int].id() == Box[string].id()  // false
 `T.build(b)` makes a `T` from what a builder supplies. The builder chooses the variant, then names
 the fields **in any order**, so a decoder reads its input as it comes:
 
-```text
+```avin
 trait ShapeBuilder[E]
   variant(t: TypeShape) -> Result[int, E] // the variant's index
   next(v: VariantShape) -> Result[Option[int], E] // the next field's index; None when done
@@ -292,7 +292,7 @@ trait ShapeBuilder[E]
 
 What the compiler writes, for each variant, is equivalent to:
 
-```text
+```avin
 var slot0: Option[F0] = None // one slot per field, each at its own type
 var slot1: Option[F1] = None
 while b.next(VARIANT)? is Some(i)
@@ -328,7 +328,7 @@ parameter (on the same line). Its arguments are those of a call of its name, eva
 `main`, when the shape is made, and stored there. Traits, objects and functions take no annotations
 of this kind, nor do a function's parameters.
 
-```text
+```avin
 data JsonKey(name: string)
 impl Annotation for JsonKey
 
@@ -379,7 +379,7 @@ whose `walk` and `build` are written for `Order`'s shape.
 The core library's `Missable` says what a decoder takes for a field its input leaves out. Every
 module sees it without an import, as it sees the core's other traits.
 
-```text
+```avin
 trait Missable
   static whenMissing -> Option[Self] = None
 ```
@@ -397,7 +397,7 @@ trait Missable
   [static default](/spec/declarations/#static-members), with nothing more written. A type writes
   its own answer with an impl in its module, and every format's derived decoder takes it:
 
-```text run
+```avin run
 import avin.cbor
 import avin.cbor.{CborDecoder, CborEncoder}
 import avin.toml
@@ -433,7 +433,7 @@ main()
 
 ## Cost
 
-```text
+```avin
 data Person(name: string, age: int) derives JsonEncoder
 ```
 
@@ -450,7 +450,7 @@ fields, with no allocation. The compiler's tests hold a derived encoder to exact
 allocates no more than a hand-written one, and calls each field's own method directly. What remains
 is the hand-written encoder:
 
-```text
+```avin
 encode(out: JsonWriter) =
   out.beginObject()
   out.key("name")
@@ -470,7 +470,7 @@ The core of a `json` library written with templates. `JsonWriter` writes text an
 commas; `JsonReader` is the [JSON package](/spec/json/)'s streaming reader, which
 reads events from text in hand or from any `Reader`, one at a time.
 
-```text
+```avin
 data PathStep
   Key(name: string)
   Index(at: int)
@@ -501,7 +501,7 @@ tagOf(t: TypeShape) -> string = t.annotation[JsonTag]().map(t -> t.key).getOrEls
 Instances for the built-in types and collections are written by hand, the path growing at each
 element:
 
-```text
+```avin
 impl JsonEncoder for string
   encode(out: JsonWriter) = out.string(self)
 
@@ -526,7 +526,7 @@ answer, `Some(None)` for the `Option` and `None` for the others, which every for
 
 The encoder's derivation. A sum type writes its discriminator first:
 
-```text
+```avin
 derive JsonEncoder for T
   encode(out: JsonWriter) =
     T.walk(self, FieldWriter(out, T.shape))
@@ -553,7 +553,7 @@ impl FieldWriter
 The decoder's derivation streams: it reads the discriminator, then each key as it comes, decoding
 the value at that field's type, skipping keys it does not know:
 
-```text
+```avin
 derive JsonDecoder for T
   static decode(r: JsonReader) -> Result[T, JsonError] = T.build(FieldReader(r))
 
@@ -590,7 +590,7 @@ impl FieldReader
 
 Using it:
 
-```text
+```avin
 data Address(street: string, city: string) derives JsonEncoder, JsonDecoder
 
 data Person(
@@ -622,7 +622,7 @@ The six traits the core library derives, `Eq`, `Hash`, `Ord`, `Display`, `Debug`
 (below), are templates in the same mould, each a few lines in the
 trait's own file of the core library, compiled for each deriving type as any library's are:
 
-```text
+```avin
 derive Hash for T
   hash -> long = T.walk(self, hashFrom).h
 
@@ -713,7 +713,7 @@ main()
   println(Color.valueOf("green")) // None
 ```
 
-```text
+```avin
 trait Enumerable
   static values() -> Vector[Self]
   ordinal() -> int

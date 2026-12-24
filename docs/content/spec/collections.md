@@ -212,7 +212,7 @@ Each group of `groupBy` and `groupMap` keeps its elements' order; `groupMapReduc
 values in that order, so `words.groupMapReduce(w -> w.take(1), w -> 1, (a, b) -> a + b)` counts the
 words by their first letter. The map's own order is its keys' hashes.
 
-```text
+```avin
 val (small, large) = [5, 12, 3, 40].partition(x -> x < 10)    // [5, 3], [12, 40]
 (1..6).groupBy(x -> x rem 3)                                     // {0: [3, 6], 1: [1, 4], 2: [2, 5]}
 ["b", "a"].zipWithIndex                                      // [("b", 0), ("a", 1)]
@@ -267,7 +267,7 @@ when it is read; an endless one is used through `take`, `takeWhile` and the othe
 
 `fill` and `tabulate` with a `count` that is not positive give no elements.
 
-```text
+```avin
 Iterator.unfold((0, 1), p -> Some((p.0, (p.1, p.0 + p.1)))).take(6).toVector   // [0, 1, 1, 2, 3, 5]
 Iterator.from(1).map(x -> x * x).takeWhile(x -> x < 50).toVector              // [1, 4, 9, 16, 25, 36, 49]
 ```
@@ -296,7 +296,7 @@ read, and no intermediate collection is made. `toVector`, `toList` and the other
 any method every `Iterable` has, force it. A view is single-pass like any iterator, and it reads its
 source as it goes, so a mutable source changed before the view is read is seen changed.
 
-```text
+```avin
 (1..1000000000).view().filter(isPrime).map(x -> x * x).take(3).toList   // reads up to 5
 map.view().filter(e -> e.1 > 0).map(e -> e.0).toVector                     // a map's entries as pairs
 ```
@@ -438,7 +438,7 @@ Each also has `length`, `apply(i)`, `lift(i)` (the element as an `Option`), `hea
 their `Option` forms read by index, `contains`, `foldRight`, `reverseIterator()`, the sorts
 ([sorting](#sorting)), `mkString`, `min` and `max`, besides everything an `Iterable` has.
 
-```text
+```avin
 [1, 2, 3, 4, 5].sliding(3, 2).toVector     // [[1, 2, 3], [3, 4, 5]]
 [1, 2, 3, 4, 5].grouped(2).toVector        // [[1, 2], [3, 4], [5]]
 (1..4).scanLeft(0, (s, x) -> s + x)        // [0, 1, 3, 6, 10]
@@ -475,7 +475,7 @@ A builder is how an immutable collection is built efficiently without being muta
 builder appends in constant time and hands back an ordinary immutable `List`, so building a list in
 order needs neither a second mutable list type nor a `reverse` at the end:
 
-```text
+```avin
 squares(n: int) -> List[int]
   val b = List.newBuilder[int]()
   for i in 1..n do b.addOne(i * i)
@@ -558,7 +558,7 @@ one key and value type, or one element type; a map of other types is an error to
 collection is compared as it is when the comparison runs. Equal collections hash alike, whatever
 order they were built in.
 
-```text
+```avin
 var counts = Map.empty[string, int]()
 for w in words do counts = counts.updated(w, counts.getOrElse(w, 0) + 1)
 for (word, n) in counts do println(s"$word $n")
@@ -622,7 +622,7 @@ set's `subsets()` is itself alone.
 `Option`. They are open-addressed tables, probed linearly, kept at most two thirds full. A program
 importing them alongside the immutable ones renames them:
 
-```text
+```avin
 import avin.collections.mutable.{Map as MutableMap}
 
 val seen = MutableMap[string, int]()
@@ -722,7 +722,7 @@ The ordered operations, members of `SortedMap` and `SortedSet`, answering a map'
 
 The four slices are collections of the same kind, sharing their structure with the original.
 
-```text
+```avin
 val scores = TreeMap(("cy", 7), ("al", 9), ("bo", 4))
 println(scores)                     // {al: 9, bo: 4, cy: 7}
 println(scores.range("b", "c"))     // {bo: 4}
@@ -756,7 +756,7 @@ entries. The two collections of one name are told apart by their modules, the im
 `avin.TreeMap` and the mutable one `avin.collections.mutable.TreeMap`; where both are used, one is
 imported under another name, as for `Map` and `Set`.
 
-```text
+```avin
 import avin.collections.mutable.{TreeMap as MutableTreeMap}
 
 val queue = MutableTreeMap[int, string]()
@@ -790,7 +790,7 @@ the whole set.
 empty word at the end (so the empty set's is `[]`), and `BitSet.fromBitMask(words)` is its inverse,
 accepting empty words at the end.
 
-```text
+```avin
 val s = BitSet(1, 3, 64)
 println(s.toBitMask)                  // [10, 1]
 println(BitSet.fromBitMask([10, 1]))    // {1, 3, 64}
@@ -827,7 +827,7 @@ is among their parents, and their `apply` is what a call of one as a function ru
 So a collection is passed, stored and called wherever its function type is expected, with no
 conversion, and a lambda of the same type may stand beside it:
 
-```text
+```avin
 val words = ["zero", "one", "two"]
 (0..<2).map(words)                 // [zero, one]
 val allowed = Set[string]().incl("one")
@@ -853,7 +853,7 @@ by contents, displays its contents, and has identity.
 Avin has no null reference, so an array never holds an element that is not yet a value. Every array
 is made with each element set:
 
-```text
+```avin
 val zeros = Array.fill(8, 0) // eight 0s; the value is evaluated once and shared
 val squares = Array.tabulate(5, i -> i * i)
 val none = Array.empty[string]()
@@ -898,7 +898,7 @@ none: `f(x) = 1` is the assignment `f.update(x, 1)`.
 new list with `x` in front of `xs`, sharing `xs`, in constant time. The same spelling takes a list
 apart in a pattern, and `[]` is the empty list:
 
-```text
+```avin
 sum(xs: List[int]) -> int = xs match
   [] -> 0
   head :: tail -> head + sum(tail)
@@ -933,7 +933,7 @@ evaluated the first time something reads it, **at most once**, and every later r
 same list, a list made from it or another iterator over it, gives the cell kept. So a lazy list may
 be endless, and may be defined by reference to itself:
 
-```text
+```avin
 sieve(s: LazyList[int]) -> LazyList[int] =
   s.head #:: sieve(s.tail.filter(_ rem s.head != 0))
 
@@ -1018,7 +1018,7 @@ and evaluate nothing: `[0, 1, 4, 9]` when every cell has been evaluated, `[0, 1,
 after 1 has not, `[…]` when nothing has. A list that goes round, its last cell followed by an earlier
 one, is shown with each element once and then `↻` in place of the elements that come again:
 
-```text
+```avin
 lazy val ones: LazyList[int] = 1 #:: ones
 lazy val turns: LazyList[string] = "left" #:: "right" #:: turns
 
@@ -1055,7 +1055,7 @@ any `Seq` — `List`, `Vector`, `Array`, `Buffer`. On a `List`, `[a, b]` means `
 two forms mix: `a :: [b, c]` matches a list of exactly three elements. `::` patterns themselves are
 for lists only, since splitting off a head is what a list does in constant time.
 
-```text
+```avin
 describe(xs: Vector[string]) -> string = xs match
   [] -> "nobody"
   [one] -> one
@@ -1071,7 +1071,7 @@ holds where `n` is 0: `[rest*]` alone matches every sequence and binds what `dro
 list itself on a list, and a `Vector` of the elements on a range, an array, a buffer or a deque,
 made when the pattern matches.
 
-```text
+```avin
 total(xs: List[int]) -> int = xs match
   [] -> 0
   [head, tail*] -> head + total(tail)
@@ -1107,7 +1107,7 @@ or one the default satisfies (`Seq[int]`, `Iterable[int]`), a sequence literal i
 literal a `Set` and a map literal a `Map`. When the expected type is another collection — from an
 annotation, a parameter or a field — the literal builds that one instead:
 
-```text
+```avin
 val xs = [1, 2, 3] // Vector[int]
 val queue: Buffer[int] = [1, 2, 3] // growable and mutable
 val header: Array[byte] = [0x89, 0x50, 0x4e, 0x47]
@@ -1125,7 +1125,7 @@ expected. A collection is built by a literal through the core trait `Buildable[A
 implements it (all but `LazyList`, which is never built eagerly; `LazyList(1, 2)` makes one), and a
 program's collection joins by an impl in the module of the type or of the trait:
 
-```text
+```avin
 impl[T] Buildable[T] for Stack[T]
   static newBuilder() -> StackBuilder[T] = StackBuilder()
 ```
@@ -1293,7 +1293,7 @@ trait-typed values: an `Any` holding a vector equals a list of the same elements
 by element as `Any` values are, and the hashes agree, so a set or map keyed by `Any` finds a
 sequence under any class of the same elements.
 
-```text
+```avin
 total(xs: Seq[int]) -> int = xs.foldLeft(0, (acc, x) -> acc + x)
 
 total([1, 2, 3])                   // a Vector
@@ -1307,7 +1307,7 @@ itself once; where the elements are ordered, the sorts, `sorted`, `sortBy` and `
 ([sorting](#sorting)); and the transformations and structural methods in
 [methods every Seq has](#methods-every-seq-has).
 
-```text
+```avin
 present[T](xs: Seq[T], x: T) -> bool = xs.contains(x)
 
 present([3, 1, 4], 4)              // true
@@ -1334,7 +1334,7 @@ terms of the elements front first: `remove(i, n)`, `trimStart(n)`, `trimEnd(n)`,
 `mapInPlace(f)`, `patchInPlace(from, other, replaced)`, `reverseInPlace()` and, for `Eq` elements,
 `subtractOne(x)`. They work wherever the ring's elements wrap around the array's end.
 
-```text
+```avin
 val pending: Deque[string] = ["build", "test"]
 pending.prepend("fetch")
 while pending.nonEmpty do run(pending.removeHead())
@@ -1348,7 +1348,7 @@ and `dequeue` takes out the greatest. `PriorityQueue[int]()` orders by the eleme
 come out before its second. A queue giving the least first is made with `Reverse` elements or with
 `reverseOrder`, and `compareBy` and `thenBy` build the comparison from keys.
 
-```text
+```avin
 val q = PriorityQueue[int]()
 q.enqueue(3, 9, 1)
 q += 5
@@ -1388,7 +1388,7 @@ displays as `[1, 2, 3]` and is built by `Queue.newBuilder`. It is covariant: `en
 `enqueueAll` take `W >: T`, so enqueueing a `Cat` to a `Queue[Dog]` makes a `Queue[Animal]`. `map`,
 `filter`, `filterNot` and `flatMap` answer queues.
 
-```text
+```avin
 val jobs = Queue("build", "test")
 val (next, rest) = jobs.enqueue("deploy").dequeue
 ```
@@ -1423,7 +1423,7 @@ sort the elements as their keys sort; so a key that is costly to compute, such a
 the element, costs n computations rather than one per comparison, at the price of an array of the
 keys. `sortWith` calls `compare` as the sort needs it, and `sorted` is `sortWith` by `compare`.
 
-```text
+```avin
 data Entry(rank: int, name: string)
 
 val entries = [Entry(2, "b"), Entry(1, "a"), Entry(2, "c")]
@@ -1455,7 +1455,7 @@ window, the two held to the sequence as a count is, and answers indices of the w
 an element with `wanted` (a `K: Ord`). A sequence that is not in order gives some answer but not a
 meaningful one. `SearchResult` is a data type, so `==` and `match` work on it.
 
-```text
+```avin
 val xs = [1, 3, 3, 5]
 xs.search(3)      // Found(1)
 xs.search(4)      // InsertionPoint(3)
@@ -1504,7 +1504,7 @@ the first that fails `p`. It calls `p` on a value only when that value, or a lat
 asked about, in order and once at most for each, so a traversal that stops early stops the calls of
 `p` too. This tests only divisors up to the first that divides `n`, and makes no collection:
 
-```text
+```avin
 isPrime(n: int) -> bool = n >= 2 and (2..n).takeWhile(d -> d * d <= n).forall(d -> n rem d != 0)
 ```
 
@@ -1533,7 +1533,7 @@ holds, as it does for `Range`; a range of `long`s past that still answers `head`
 `lift(i)`. A range whose ends lie more than the largest `long` apart cannot be counted, so
 `last` and `length` on it trap, while iterating it, `lift` and `contains` work.
 
-```text
+```avin
 val big: long = 5000000000
 val r = 0..big by 1000000000
 r.length      // 6
@@ -1565,7 +1565,7 @@ not a source until it conforms, and neither is an `Option` or an `Either`, which
 but are not `Iterable`s (`toList` makes one of an option's value). Any other source, such as an
 `int`, is an error that names its type.
 
-```text
+```avin
 for i in 0..<n do total += i
 for (name, age) in people
   if age < 18 then continue
@@ -1587,7 +1587,7 @@ loop with several generators takes no `else`; one generator with guards and valu
 Each generator is counted, indexed or
 iterated as a loop of its own is, so a loop over ranges and arrays allocates nothing.
 
-```text
+```avin
 for i in 0..<n, j in i + 1..<n if a(i) > a(j) do swaps += 1
 // runs as
 for i in 0..<n
@@ -1613,13 +1613,13 @@ Generators on the `for` line may also be followed by `yield` on the next line, i
 its value on the rest of that line or in a block indented under `yield`; nothing else follows the
 `yield` line inside that indentation. `yield` is a keyword.
 
-```text
+```avin
 others(c: int) -> Vector[int] =
   for d in 0..<3 if d != c
     yield d
 ```
 
-```text
+```avin
 val pairs = for x in xs, y in ys if x < y yield (x, y)
 
 val grid = for
@@ -1636,7 +1636,7 @@ The last generator's source is called with `map` and the yielded value, every ea
 `flatMap` and the rest of the comprehension, and each guard becomes `withFilter` on the source it
 follows:
 
-```text
+```avin
 for x in xs if p(x), y in ys yield f(x, y)
 xs.withFilter(x -> p(x)).flatMap(x -> ys.map(y -> f(x, y)))
 ```
@@ -1646,7 +1646,7 @@ which matches every value as a `val`'s does, in its guards, the later generators
 and the yielded value. Definitions that no guard follows are bound beside the element in the
 function passed to its generator's source, as `val`s are in a block:
 
-```text
+```avin
 for x in xs, y = f(x), z in g(y) yield h(z)
 xs.flatMap(x ->
   val y = f(x)
@@ -1658,7 +1658,7 @@ every one before it after the same generator, pairs each element with its value 
 the guard and everything after it take the pair apart. On a collection `map` makes a collection, so
 such a definition is evaluated for every element before its guard tests any:
 
-```text
+```avin
 for x in xs, y = f(x) if p(y) yield h(y)
 xs.map(x -> (x, f(x))).withFilter(pair -> p(pair.1)).map(pair -> h(pair.1))
 ```
@@ -1695,7 +1695,7 @@ So `Option`, `Result[_, E]` and `Either[L, _]` draw in a comprehension as the co
 does a type of the program's own that implements `Monad` (and `Filter`, for guards). A type with a
 `map` and a `flatMap` and no such impl is no source:
 
-```text
+```avin
 for x in box, y in other yield x + y
 // error: `box` is a `Box[int]`, which is neither an `Iterable` nor a `Monad`, and a generator
 // followed by another draws only from those: declare `impl Monad for Box`

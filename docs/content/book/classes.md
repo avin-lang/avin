@@ -9,7 +9,7 @@ program are not like that. A bank account has a balance that goes up and down, a
 the same balance are still two accounts. A **class** describes things like these: objects with
 identity and, where they need it, state that changes.
 
-```text run
+```avin run
 class Account(val owner: string, var balance: int = 0)
   deposit(amount: int)
     require amount > 0, "a deposit is more than nothing"
@@ -44,7 +44,7 @@ specification has the details.
 A method with no parameter list is read like a field, `t.fahrenheit`, and is written that way when it
 only computes a value from the object, with nothing to do and nothing to change:
 
-```text run
+```avin run
 class Temperature(celsius: real)
   fahrenheit -> real = celsius * 9.0 / 5.0 + 32.0
   isFreezing -> bool = celsius <= 0.0
@@ -68,7 +68,7 @@ A **trait** names what several types have in common: methods each one must have,
 written once for all of them in terms of the others. A class that extends a trait writes the methods
 the trait leaves open, marking each with `override`.
 
-```text run
+```avin run
 trait Shape
   area() -> real
   name() -> string
@@ -106,7 +106,7 @@ A class is closed to extension unless it says otherwise. An `abstract` class lea
 its subclasses to write and cannot itself be made, and an `open` class can be extended as it is. A
 subclass names its superclass after `:`, with the arguments for the superclass's parameters.
 
-```text run
+```avin run
 abstract class Animal(val name: string)
   sound() -> string
   speak() -> string = s"$name says ${sound()}"
@@ -146,7 +146,7 @@ It is how Avin asks what class an object really is.
 type gets the library's traits, as `ParseError` got `Display` in [Data](/book/data/), and how your
 own traits reach types you did not write:
 
-```text run
+```avin run
 trait Describe
   describe() -> string
 
@@ -176,7 +176,7 @@ the point at 2 across and 3 up
 `self` is the value the method was called on. A class says how it is written as text the same way,
 through `impl Display`:
 
-```text run
+```avin run
 class Money(cents: long)
   plus(other: Money) -> Money = Money(cents + other.cents)
 
@@ -202,7 +202,7 @@ See [impl](/spec/declarations/#impl) in the specification.
 `object` declares a class with exactly one instance, made when it is first used. It suits something a
 program has only one of, such as a registry:
 
-```text run
+```avin run
 object Registry
   var names = Vector.empty[string]()
   add(name: string) = names = names :+ name

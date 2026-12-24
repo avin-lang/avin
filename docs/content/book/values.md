@@ -7,7 +7,7 @@ weight: 2
 A program works with values: numbers, text, truth values. This chapter names them, says what types
 they have, and computes with them.
 
-```text run
+```avin run
 main()
   val width = 7
   val height = 6
@@ -24,7 +24,7 @@ main()
 be assigned again. `var` makes a **variable** instead, a name whose value can be replaced with `=`,
 or changed in place by a compound assignment such as `+=`:
 
-```text run
+```avin run
 main()
   val greeting = "hello"
   var count = 1
@@ -47,7 +47,7 @@ Every value has a type, and the compiler knows each one before the program runs.
 write a type, because the compiler **infers** it from the value: `7` is an `int`, `2.5` a `real`. Where
 you want to say it, or need to, it is written after the name with a colon:
 
-```text run
+```avin run
 main()
   val count: int = 3
   val price: real = 2.5
@@ -84,7 +84,7 @@ the number divided, so `-7 rem 3` is `-1`; `mod` keeps the sign of the divisor, 
 `2`, which is what counting round a clock wants, and `div` is the quotient that goes with it,
 rounded down: `-7 div 3` is `-3`.
 
-```text run
+```avin run
 main()
   println(2 + 3 * 4)
   println((2 + 3) * 4)
@@ -112,7 +112,7 @@ The operands of an operator have one type. Avin never converts a number to anoth
 so an `int` and a `real` do not mix until you say which one you mean. A conversion is written as a
 call of the type you want:
 
-```text run
+```avin run
 main()
   val apples = 7
   val people = 2
@@ -139,7 +139,7 @@ with a message naming the line, rather than carrying on with a wrong number. Whe
 what you want, say so with `+%`, `-%` or `*%`; `+|`, `-|` and `*|` stop at the largest or smallest
 value instead. Each integer type knows its limits as `MinValue` and `MaxValue`:
 
-```text run
+```avin run
 main()
   println(int.MaxValue)
   println(int.MaxValue +% 1)
@@ -161,16 +161,16 @@ main()
 A `string` is a sequence of characters. It has methods, called with a dot, that answer questions
 about it or make new strings from it; a string itself never changes.
 
-```text run
+```avin run
 main()
   val word = "Avin"
   println(word.charCount)
   println(word.toUpper)
   println(word + " " + word.toLower)
-  println(word.contains("vi"))
+  println(word contains "vi")
   println("ab".repeat(3))
   println("  padded  ".trim)
-  println("a,b,c".split(","))
+  println("a,b,c" split ",")
   println("apple" < "banana")
 ```
 
@@ -185,11 +185,14 @@ padded
 true
 ```
 
+A method that takes one argument can be written between its two operands, without the dot and the
+parentheses: `word contains "vi"` is `word.contains("vi")`. Use whichever reads better.
+
 A `char` is a single character. `int(c)` is its code, and `char(n)` the character of a code, so
 arithmetic on characters is written against character literals: the digit `'7'` is worth
 `int('7') - int('0')`.
 
-```text run
+```avin run
 main()
   val digit = '7'
   println(int(digit) - int('0'))
@@ -209,7 +212,7 @@ Reading a number from text may fail, since not every text is a number. `toIntOpt
 `Some` of the number, or `None` when there is none; [Data](/book/data/) shows what to do with the
 answer.
 
-```text run
+```avin run
 main()
   println("42".toIntOption)
   println("forty-two".toIntOption)
@@ -228,7 +231,7 @@ None
 equal, and `<`, `<=`, `>`, `>=`. They combine with `and`, `or` and `not`; `and` and `or` only evaluate
 their right side when it can change the answer.
 
-```text run
+```avin run
 main()
   val age = 17
   val adult = age >= 18
