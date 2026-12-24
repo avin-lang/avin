@@ -88,6 +88,8 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
   private var mask = 0
   private var used = 0
   private var count = 0
+  // The arrays as an iterator knows them: `rebuild` leaves in it the way to the ones that follow.
+  private var layout = TableLayout[K, V](hashes, entryKeys, entryValues)
 
   // The number of entries.
   override size -> int = count
@@ -212,10 +214,10 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     for (k, v) in settled(entries, entries === self) do update(k, v)
 
   // The keys, in iteration order.
-  keysIterator() -> Iterator[K] = TableKeys(hashes, entryKeys, used)
+  keysIterator() -> Iterator[K] = TableKeys(layout, used)
 
   // The values, in iteration order.
-  valuesIterator() -> Iterator[V] = TableValues(hashes, entryValues, used)
+  valuesIterator() -> Iterator[V] = TableValues(layout, used)
 
   // The keys in iteration order, as a vector snapshot.
   keys -> Vector[K] = keysIterator().toVector
@@ -232,8 +234,11 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
 
   // Calls `f` with each key and its value, in insertion order.
   foreach(f: (K, V) -> unit)
-    for e in 0..<used
-      if hashes(e) != 0 then f(entryKeys(e), entryValues(e))
+    val walk = TableWalk(layout, used)
+    while walk.reach()
+      val e = walk.position
+      walk.position = e + 1
+      f(walk.keys(e), walk.values(e))
 
   // Binds `key` to `value`: `m += (key, value)`, which needs no `var`.
   +=(entry: (K, V))
@@ -362,7 +367,7 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     result
 
   // The entries as `(key, value)` pairs, in insertion order.
-  override iterator() -> Iterator[(K, V)] = TableEntries(hashes, entryKeys, entryValues, used)
+  override iterator() -> Iterator[(K, V)] = TableEntries(layout, used)
 
   // The position of `key`'s entry, or -1 when it has none.
   private find(key: K, h: long) -> int
@@ -420,6 +425,9 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
         entryValues(used) = oldValues(e)
         place(oldHashes(e), used)
         used += 1
+    val next = TableLayout(hashes, entryKeys, entryValues)
+    layout.leadTo(next)
+    layout = next
 
 // A mutable map seen through a test of its entries, which a guard of a `for` with `yield` makes:
 // each entry is tested just before the call after it would use it, so a guard runs in turn with the
@@ -538,50 +546,86 @@ private writeBraced[T](out: Writer, spec: FormatSpec, items: Iterator[T], item: 
     first = false
   out.write("}")
 
-// Steps through the first `end` entries of a map, in order, passing over the empty ones.
-private class TableEntries[K, V](
-    hashes: Array[long],
-    keys: Array[K],
-    values: Array[V],
-    end: int,
-): Iterator[(K, V)]
-  private var index = nextOccupied(hashes, 0, end)
+// The arrays of a map between two rebuilds. A rebuild leaves the old arrays as they are and in their
+// layout the one that replaced them, so an iterator that began in the old ones finds its place in the
+// new. The map holds only its present layout: an old one lives as long as an iterator is still at it.
+private class TableLayout[K, V](
+    val hashes: Array[long],
+    var keys: Array[K],
+    var values: Array[V],
+)
+  var next: Option[TableLayout[K, V]] = None
 
-  override hasNext() -> bool = index < end
+  // Records that `layout` replaced this one, whose keys and values nobody will ask it for again.
+  leadTo(layout: TableLayout[K, V])
+    next = Some(layout)
+    keys = Array.empty[K]()
+    values = Array.empty[V]()
+
+// A place among the first `end` entries of a map, in order. The map may change between two steps: an
+// entry is looked for when the walk goes on, not before, so one removed meanwhile is passed over, and
+// a rebuild, which only leaves out the empty entries, moves the place and the end back by the empty
+// entries before each.
+private open class TableWalk[K, V](private var layout: TableLayout[K, V], private var end: int)
+  var hashes = layout.hashes
+  var keys = layout.keys
+  var values = layout.values
+  var position = 0
+
+  // Moves on to the first entry at or after the place that holds a key; whether there is one.
+  reach() -> bool
+    if layout.next is Some(_) then follow()
+    while position < end and hashes(position) == 0 do position += 1
+    position < end
+
+  // As `reach`, for `next`: the place of the entry to give, which the walk moves past.
+  step() -> int
+    if not reach() then fail("next on an exhausted iterator")
+    val e = position
+    position = e + 1
+    e
+
+  // Goes from the arrays the walk is in to the map's present ones, through each rebuild since.
+  private follow()
+    while layout.next is Some(newer)
+      var before = 0
+      for e in 0..<position
+        if hashes(e) != 0 then before += 1
+      var all = before
+      for e in position..<end
+        if hashes(e) != 0 then all += 1
+      position = before
+      end = all
+      layout = newer
+      hashes = newer.hashes
+    keys = layout.keys
+    values = layout.values
+
+private class TableEntries[K, V](
+    layout: TableLayout[K, V],
+    end: int,
+): TableWalk[K, V](layout, end), Iterator[(K, V)]
+  override hasNext() -> bool = reach()
 
   override next() -> (K, V)
-    if index >= end then fail("next on an exhausted iterator")
-    val entry = (keys(index), values(index))
-    index = nextOccupied(hashes, index + 1, end)
-    entry
+    val e = step()
+    (keys(e), values(e))
 
-private class TableKeys[K](hashes: Array[long], keys: Array[K], end: int): Iterator[K]
-  private var index = nextOccupied(hashes, 0, end)
+private class TableKeys[K, V](
+    layout: TableLayout[K, V],
+    end: int,
+): TableWalk[K, V](layout, end), Iterator[K]
+  override hasNext() -> bool = reach()
 
-  override hasNext() -> bool = index < end
+  override next() -> K = keys(step())
 
-  override next() -> K
-    if index >= end then fail("next on an exhausted iterator")
-    val key = keys(index)
-    index = nextOccupied(hashes, index + 1, end)
-    key
+private class TableValues[K, V](
+    layout: TableLayout[K, V],
+    end: int,
+): TableWalk[K, V](layout, end), Iterator[V]
+  override hasNext() -> bool = reach()
 
-private class TableValues[V](hashes: Array[long], values: Array[V], end: int): Iterator[V]
-  private var index = nextOccupied(hashes, 0, end)
-
-  override hasNext() -> bool = index < end
-
-  override next() -> V
-    if index >= end then fail("next on an exhausted iterator")
-    val value = values(index)
-    index = nextOccupied(hashes, index + 1, end)
-    value
-
-// The first entry holding a key at or after `from`, or `end` when there is none before it.
-private nextOccupied(hashes: Array[long], from: int, end: int) -> int
-  var i = from
-  while i < end and hashes(i) == 0 do i += 1
-  i
+  override next() -> V = values(step())
 
 // The hash a map stores for `key`: its spread hash, with 0, which marks an empty entry, moved to 1.
 private slotHash[K: Hash](key: K) -> long

@@ -33,6 +33,8 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
   private var default: Option[(K) -> V] = None
   private val index = Map[K, int]()
   private var slots = Buffer[Option[LinkedEntry[K, V]]]()
+  // The buffer as an iterator knows it: `squeeze` leaves in it the way to the one that follows.
+  private var line = LinkedLine(slots)
   // Every position before `start` is a gap.
   private var start = 0
 
@@ -155,10 +157,10 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     for (k, v) in settled(entries, entries === self) do update(k, v)
 
   // The keys, oldest first.
-  keysIterator() -> Iterator[K] = LinkedKeys(slots)
+  keysIterator() -> Iterator[K] = LinkedKeys(line)
 
   // The values, in the order of the keys.
-  valuesIterator() -> Iterator[V] = LinkedValues(slots)
+  valuesIterator() -> Iterator[V] = LinkedValues(line)
 
   // The keys oldest first, as a vector snapshot.
   keys -> Vector[K] = keysIterator().toVector
@@ -296,7 +298,7 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     result
 
   // The entries as `(key, value)` pairs, oldest first.
-  override iterator() -> Iterator[(K, V)] = LinkedEntries(slots)
+  override iterator() -> Iterator[(K, V)] = LinkedEntries(line)
 
   private entryAt(i: int) -> LinkedEntry[K, V]
     slots(i) match
@@ -333,8 +335,8 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
   private skipGaps()
     while start < slots.length and slots(start) is None do start += 1
 
-  // Moves the live entries to the front of a new buffer, leaving the old one to any iterator still
-  // stepping through it.
+  // Moves the live entries to the front of a new buffer, leaving the old one as it is for any
+  // iterator still in it to find its place in the new one by.
   private squeeze()
     val old = slots
     slots = Buffer[Option[LinkedEntry[K, V]]]()
@@ -346,6 +348,9 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
           index(e.key) = slots.length
           slots.addOne(slot)
         None -> ()
+    val next = LinkedLine(slots)
+    line.next = Some(next)
+    line = next
 
 // One entry of a linked map; its value is replaced in place.
 private class LinkedEntry[K, V](val key: K, var value: V)
@@ -452,13 +457,23 @@ impl[K: Debug, V: Debug] Debug for LinkedMap[K, V]
       entry.1.debug(w, FormatSpec())
     writeBraced(out, spec, iterator(), writeEntry)
 
-// Steps through the live entries of a linked map's buffer, skipping gaps as it reaches them.
-private class LinkedEntries[K, V](slots: Buffer[Option[LinkedEntry[K, V]]]): Iterator[(K, V)]
+// A linked map's buffer of entries between two squeezes, and the one that replaced it. The map holds
+// only its present one.
+private class LinkedLine[K, V](val slots: Buffer[Option[LinkedEntry[K, V]]])
+  var next: Option[LinkedLine[K, V]] = None
+
+// Steps through the live entries of a linked map's buffer, skipping gaps as it reaches them, up to
+// where the buffer ended when the iterator was made: an entry added, or moved to the end, after that
+// lies past it, so a loop that moves each entry it is given still ends.
+private class LinkedEntries[K, V](private var line: LinkedLine[K, V]): Iterator[(K, V)]
+  private var slots = line.slots
   private var at = 0
+  private var end = line.slots.length
 
   override hasNext() -> bool
-    while at < slots.length and slots(at) is None do at += 1
-    at < slots.length
+    if line.next is Some(_) then follow()
+    while at < end and at < slots.length and slots(at) is None do at += 1
+    at < end and at < slots.length
 
   override next() -> (K, V)
     if not hasNext() then fail("next on an exhausted iterator")
@@ -468,15 +483,30 @@ private class LinkedEntries[K, V](slots: Buffer[Option[LinkedEntry[K, V]]]): Ite
         (e.key, e.value)
       None -> fail("the map's index names a gap")
 
-private class LinkedKeys[K, V](slots: Buffer[Option[LinkedEntry[K, V]]]): Iterator[K]
-  private val entries = LinkedEntries(slots)
+  // Goes from the buffer the iterator is in to the map's present one, through each squeeze since: a
+  // squeeze leaves out only the gaps, so the place moves back by the gaps before it.
+  private follow()
+    while line.next is Some(newer)
+      var before = 0
+      var all = 0
+      for i in 0..<(end min slots.length)
+        if slots(i) is Some(_)
+          all += 1
+          if i < at then before += 1
+      at = before
+      end = all
+      line = newer
+      slots = newer.slots
+
+private class LinkedKeys[K, V](line: LinkedLine[K, V]): Iterator[K]
+  private val entries = LinkedEntries(line)
 
   override hasNext() -> bool = entries.hasNext()
 
   override next() -> K = entries.next().0
 
-private class LinkedValues[K, V](slots: Buffer[Option[LinkedEntry[K, V]]]): Iterator[V]
-  private val entries = LinkedEntries(slots)
+private class LinkedValues[K, V](line: LinkedLine[K, V]): Iterator[V]
+  private val entries = LinkedEntries(line)
 
   override hasNext() -> bool = entries.hasNext()
 

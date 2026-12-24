@@ -30,7 +30,12 @@ module avin.collections.mutable
 // ```
 class PriorityQueue[T](private val order: (T, T) -> int): Iterable[T]
   // A binary heap: the greatest element is at the front and each is not less than its two children.
-  private val heap = Buffer[T]()
+  private var heap = Buffer[T]()
+  // The walk of the iterators made since the last change, which read `heap` itself.
+  private var walk: Option[HeapWalk[T]] = None
+  // One ticket for each element, at its index in `heap`, while an iterator made before a change may
+  // still be under way; it tells that iterator whether the element is still in the queue.
+  private var tickets: Option[Buffer[Ticket]] = None
 
   // The number of elements.
   override size -> int = heap.length
@@ -51,7 +56,9 @@ class PriorityQueue[T](private val order: (T, T) -> int): Iterable[T]
 
   // Puts `element` in the queue.
   addOne(element: T)
+    beforeChange()
     heap.addOne(element)
+    if tickets is Some(ts) then ts.addOne(Ticket())
     siftUp(heap.length - 1)
 
   // Puts every element of `elements` in the queue, those it had when the call began. A queue added
@@ -76,11 +83,18 @@ class PriorityQueue[T](private val order: (T, T) -> int): Iterable[T]
   // Takes out and answers the greatest element. Traps where the queue is empty.
   dequeue() -> T
     if heap.length == 0 then fail("dequeue from an empty priority queue")
+    beforeChange()
     val top = heap(0)
     val last = heap.remove(heap.length - 1)
+    if tickets is Some(ts)
+      ts(0).gone = true
+      val moved = ts.remove(ts.length - 1)
+      if ts.length > 0 then ts(0) = moved
     if heap.length > 0
       heap(0) = last
       siftDown(0)
+    else
+      tickets = None
     top
 
   // Takes out and answers the greatest element, or answers `None` where the queue is empty.
@@ -93,7 +107,12 @@ class PriorityQueue[T](private val order: (T, T) -> int): Iterable[T]
     out.toVector
 
   // Removes every element.
-  clear() = heap.clear()
+  clear()
+    beforeChange()
+    if tickets is Some(ts)
+      for t in ts do t.gone = true
+    tickets = None
+    heap.clear()
 
   // A new queue of the same elements and the same comparison.
   copy() -> PriorityQueue[T]
@@ -102,13 +121,32 @@ class PriorityQueue[T](private val order: (T, T) -> int): Iterable[T]
     result
 
   // The elements in the order the queue holds them, the greatest first and the rest not sorted.
-  override iterator() -> Iterator[T] = heap.toVector.iterator()
+  override iterator() -> Iterator[T] = walk match
+    Some(w) -> HeapElements(w)
+    None ->
+      val w = HeapWalk(heap, tickets)
+      walk = Some(w)
+      HeapElements(w)
 
   // The elements greatest first, the order `dequeueAll` gives them, leaving the queue as it is. It
   // sorts a copy, so it takes O(n log n).
   toSortedVector() -> Vector[T] = copy().dequeueAll()
 
+  // Every change begins here. Where an iterator is under way it keeps the elements as they are and
+  // the queue goes on with a copy, both with the same tickets.
+  private beforeChange()
+    if walk is Some(w)
+      walk = None
+      if w.active > 0
+        val ts = tickets.getOrElse(Buffer.from(heap.map(_ -> Ticket())))
+        w.tickets = Some(ts)
+        tickets = Some(Buffer.from(ts))
+        heap = Buffer.from(heap)
+
   private siftUp(from: int)
+    if tickets is Some(ts)
+      siftUpWith(ts, from)
+      return
     var i = from
     val x = heap(i)
     while i > 0
@@ -118,7 +156,24 @@ class PriorityQueue[T](private val order: (T, T) -> int): Iterable[T]
       i = parent
     heap(i) = x
 
+  // As `siftUp`, moving the tickets with the elements.
+  private siftUpWith(ts: Buffer[Ticket], from: int)
+    var i = from
+    val x = heap(i)
+    val t = ts(i)
+    while i > 0
+      val parent = (i - 1) / 2
+      if order(x, heap(parent)) <= 0 then break
+      heap(i) = heap(parent)
+      ts(i) = ts(parent)
+      i = parent
+    heap(i) = x
+    ts(i) = t
+
   private siftDown(from: int)
+    if tickets is Some(ts)
+      siftDownWith(ts, from)
+      return
     val n = heap.length
     var i = from
     val x = heap(i)
@@ -129,6 +184,54 @@ class PriorityQueue[T](private val order: (T, T) -> int): Iterable[T]
       heap(i) = heap(child)
       i = child
     heap(i) = x
+
+  // As `siftDown`, moving the tickets with the elements.
+  private siftDownWith(ts: Buffer[Ticket], from: int)
+    val n = heap.length
+    var i = from
+    val x = heap(i)
+    val t = ts(i)
+    while 2 * i + 1 < n
+      var child = 2 * i + 1
+      if child + 1 < n and order(heap(child + 1), heap(child)) > 0 then child += 1
+      if order(heap(child), x) <= 0 then break
+      heap(i) = heap(child)
+      ts(i) = ts(child)
+      i = child
+    heap(i) = x
+    ts(i) = t
+
+// Whether one element of a priority queue has been taken out since an iterator was made.
+private class Ticket()
+  var gone = false
+
+// The elements of a priority queue between two changes, which the iterators made then share. The
+// first change after gives it the tickets, and from then on nothing else writes to `items`.
+private class HeapWalk[T](val items: Buffer[T], var tickets: Option[Buffer[Ticket]])
+  // How many of its iterators have not come to the end.
+  var active = 0
+
+// Steps through the elements a priority queue had when the iterator was made, passing over those
+// taken out since. Equal elements are told apart by their tickets.
+private class HeapElements[T](walk: HeapWalk[T]): Iterator[T]
+  private var at = 0
+  walk.active += 1
+
+  override hasNext() -> bool
+    val n = walk.items.length
+    if at < n and walk.tickets is Some(ts)
+      while at < n and ts(at).gone do at += 1
+    if at < n then return true
+    if at == n
+      walk.active -= 1
+      at = n + 1
+    false
+
+  override next() -> T
+    if not hasNext() then fail("next on an exhausted iterator")
+    val x = walk.items(at)
+    at += 1
+    x
 
 impl[T: Ord] Buildable[T] for PriorityQueue[T]
   static newBuilder() -> PriorityQueueBuilder[T] = PriorityQueue.newBuilder[T]()

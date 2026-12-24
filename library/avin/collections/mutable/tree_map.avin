@@ -29,6 +29,8 @@ class TreeMap[K: Ord, V]: Iterable[(K, V)], (K) -> V, ErasedMap
   // What `apply` answers for a key the map does not hold, where it has a default.
   private var default: Option[(K) -> V] = None
   private var tree = ImmutableTreeMap.empty[K, V]()
+  // How often `tree` has been replaced, by which a walk sees that the map has changed.
+  private var changes = 0
 
   // The number of entries.
   override size -> int = tree.size
@@ -79,7 +81,7 @@ class TreeMap[K: Ord, V]: Iterable[(K, V)], (K) -> V, ErasedMap
 
   // Binds `key` to `value`, replacing the value it had; `m(key) = value` calls it.
   update(key: K, value: V)
-    tree = tree.updated(key, value)
+    replace(tree.updated(key, value))
 
   // The value bound to `key`; when there is none, `default` is evaluated, bound to `key` and
   // returned.
@@ -93,22 +95,22 @@ class TreeMap[K: Ord, V]: Iterable[(K, V)], (K) -> V, ErasedMap
   // Unbinds `key`, answering the value it had, or `None` when it had none.
   remove(key: K) -> Option[V]
     val old = tree.get(key)
-    if old is Some(_) then tree = tree.removed(key)
+    if old is Some(_) then replace(tree.removed(key))
     old
 
   // Removes every entry.
   clear()
-    tree = ImmutableTreeMap.empty[K, V]()
+    replace(ImmutableTreeMap.empty[K, V]())
 
   // Binds every key of `entries` to its value, in order: the entries it had when the call began.
   addAll(entries: Iterable[(K, V)])
     for (k, v) in settled(entries, entries === self) do update(k, v)
 
   // The keys, in ascending order.
-  keysIterator() -> Iterator[K] = tree.keysIterator()
+  keysIterator() -> Iterator[K] = TreeMapKeys(iterator())
 
   // The values, in the ascending order of their keys.
-  valuesIterator() -> Iterator[V] = tree.valuesIterator()
+  valuesIterator() -> Iterator[V] = TreeMapValues(iterator())
 
   // The keys in ascending order, as a vector snapshot.
   keys -> Vector[K] = keysIterator().toVector
@@ -122,7 +124,7 @@ class TreeMap[K: Ord, V]: Iterable[(K, V)], (K) -> V, ErasedMap
 
   // Calls `f` with each key and its value, in ascending order of the keys.
   foreach(f: (K, V) -> unit)
-    for (k, v) in tree.iterator() do f(k, v)
+    for (k, v) in iterator() do f(k, v)
 
   // Binds `key` to `value`: `m += (key, value)`, which needs no `var`.
   +=(entry: (K, V))
@@ -151,20 +153,48 @@ class TreeMap[K: Ord, V]: Iterable[(K, V)], (K) -> V, ErasedMap
 
   // Unbinds every entry whose key and value do not satisfy `p`.
   filterInPlace(p: (K, V) -> bool)
-    tree = tree.filter(p)
+    val before = changes
+    val doomed = Buffer[K]()
+    test(k: K, v: V) -> bool
+      val stays = p(k, v)
+      if not stays then doomed.addOne(k)
+      stays
+    val stay = kept(test)
+    if changes == before then replace(stay) else for k in doomed do remove(k)
 
   // A new map of the entries whose key satisfies `p`.
-  filterKeys(p: (K) -> bool) -> TreeMap[K, V] = fromTree(tree.filterKeys(p))
+  filterKeys(p: (K) -> bool) -> TreeMap[K, V] = fromTree(kept((k, v) -> p(k)))
 
   // A new map of the same keys, each bound to `f` of its value.
-  mapValues[W](f: (V) -> W) -> TreeMap[K, W] = TreeMap.fromTree(tree.mapValues(f))
+  mapValues[W](f: (V) -> W) -> TreeMap[K, W] = transform((k, v) -> f(v))
 
   // A new map of the same keys, each bound to `f` of the key and its value.
-  transform[W](f: (K, V) -> W) -> TreeMap[K, W] = TreeMap.fromTree(tree.transform(f))
+  transform[W](f: (K, V) -> W) -> TreeMap[K, W]
+    val before = changes
+    // What `f` made where it changed the map, which stands in for an entry removed since until the
+    // new map is made without it.
+    var filler: Option[W] = None
+    val gone = Buffer[K]()
+    each(k: K, v: V) -> W
+      if changes == before
+        val made = f(k, v)
+        if changes != before then filler = Some(made)
+        return made
+      tree.get(k) match
+        Some(now) -> f(k, now)
+        None ->
+          gone.addOne(k)
+          filler.get
+    val result = TreeMap.fromTree(tree.transform(each))
+    for k in gone do result.remove(k)
+    result
 
   // A new map of the pairs `f` makes of each entry; where two make the same key, the later in key
   // order is kept.
-  map[L: Ord, W](f: (K, V) -> (L, W)) -> TreeMap[L, W] = TreeMap.fromTree(tree.map(f))
+  map[L: Ord, W](f: (K, V) -> (L, W)) -> TreeMap[L, W]
+    val result = TreeMap[L, W]()
+    for (k, v) in iterator() do result += f(k, v)
+    result
 
   // What `f` makes of each entry, where that is not a pair to make a map of: a collection of the
   // results in key order, as every collection's `map` makes. A function of the entry as one pair
@@ -176,11 +206,16 @@ class TreeMap[K: Ord, V]: Iterable[(K, V)], (K) -> V, ErasedMap
 
   // A new map of the pairs `f` makes of each entry, given as a pair, as a `for` with `yield` gives
   // it; where two make the same key, the later in key order is kept.
-  map[L: Ord, W](f: ((K, V)) -> (L, W)) -> TreeMap[L, W] = TreeMap.fromTree(tree.map(f))
+  map[L: Ord, W](f: ((K, V)) -> (L, W)) -> TreeMap[L, W]
+    val result = TreeMap[L, W]()
+    for entry in iterator() do result += f(entry)
+    result
 
   // A new map of the pairs in the collections `f` makes of each entry.
-  flatMap[L: Ord, W](f: ((K, V)) -> Iterable[(L, W)]) -> TreeMap[L, W] =
-    TreeMap.fromTree(tree.flatMap(f))
+  flatMap[L: Ord, W](f: ((K, V)) -> Iterable[(L, W)]) -> TreeMap[L, W]
+    val result = TreeMap[L, W]()
+    for entry in iterator() do result ++= f(entry)
+    result
 
   // A new map of the pairs held by the options `f` makes of each entry.
   flatMap[L: Ord, W](f: ((K, V)) -> Option[(L, W)]) -> TreeMap[L, W]
@@ -193,16 +228,16 @@ class TreeMap[K: Ord, V]: Iterable[(K, V)], (K) -> V, ErasedMap
   withFilter(p: ((K, V)) -> bool) -> FilteredTreeMap[K, V] = FilteredTreeMap(self, p)
 
   // A new map of the entries whose key and value satisfy `p`.
-  filter(p: (K, V) -> bool) -> TreeMap[K, V] = fromTree(tree.filter(p))
+  filter(p: (K, V) -> bool) -> TreeMap[K, V] = fromTree(kept(p))
 
   // A new map of the entries that satisfy `p`, a function of the entry as one pair.
-  filter(p: ((K, V)) -> bool) -> TreeMap[K, V] = fromTree(tree.filter(p))
+  filter(p: ((K, V)) -> bool) -> TreeMap[K, V] = filter((k, v) -> p((k, v)))
 
   override erasedSize() -> int = tree.size
 
   override erasedGet(key: Any) -> Option[Any] = tree.erasedGet(key)
 
-  override erasedIterator() -> Iterator[(Any, Any)] = tree.erasedIterator()
+  override erasedIterator() -> Iterator[(Any, Any)] = iterator().map(entry -> (entry.0, entry.1))
 
   // A new map of the same entries, made in constant time.
   copy() -> TreeMap[K, V] = fromTree(tree)
@@ -211,12 +246,11 @@ class TreeMap[K: Ord, V]: Iterable[(K, V)], (K) -> V, ErasedMap
   // changes to this map do not reach it.
   toTreeMap -> ImmutableTreeMap[K, V] = tree
 
-  // The entries as `(key, value)` pairs, in ascending order of the keys. The iterator goes over the
-  // entries as they are when it is made.
-  override iterator() -> Iterator[(K, V)] = tree.iterator()
+  // The entries as `(key, value)` pairs, in ascending order of the keys.
+  override iterator() -> Iterator[(K, V)] = TreeMapEntries(self, tree.iterator())
 
   // The entries in descending order of their keys.
-  reverseIterator() -> Iterator[(K, V)] = tree.reverseIterator()
+  reverseIterator() -> Iterator[(K, V)] = TreeMapEntries(self, tree.reverseIterator())
 
   // The entry with the least key, or `None` when the map is empty.
   override headOption -> Option[(K, V)] = tree.headOption
@@ -243,25 +277,25 @@ class TreeMap[K: Ord, V]: Iterable[(K, V)], (K) -> V, ErasedMap
   // Unbinds the least key, answering its entry; traps when the map is empty.
   removeFirst() -> (K, V)
     val e = head
-    tree = tree.removed(e.0)
+    replace(tree.removed(e.0))
     e
 
   // Unbinds the greatest key, answering its entry; traps when the map is empty.
   removeLast() -> (K, V)
     val e = last
-    tree = tree.removed(e.0)
+    replace(tree.removed(e.0))
     e
 
   // Unbinds the least key, answering its entry, or `None` when the map is empty.
   removeFirstOption() -> Option[(K, V)]
     val e = tree.headOption
-    if e is Some(entry) then tree = tree.removed(entry.0)
+    if e is Some(entry) then replace(tree.removed(entry.0))
     e
 
   // Unbinds the greatest key, answering its entry, or `None` when the map is empty.
   removeLastOption() -> Option[(K, V)]
     val e = tree.lastOption
-    if e is Some(entry) then tree = tree.removed(entry.0)
+    if e is Some(entry) then replace(tree.removed(entry.0))
     e
 
   // The entry with the least key at least `key`, or `None` when every key is less.
@@ -283,12 +317,83 @@ class TreeMap[K: Ord, V]: Iterable[(K, V)], (K) -> V, ErasedMap
   // is not greater than `low`.
   range(low: K, high: K) -> TreeMap[K, V] = fromTree(tree.range(low, high))
 
+  // Every change of the map comes here.
+  private replace(t: ImmutableTreeMap[K, V])
+    tree = t
+    changes = changes +% 1
+
+  // The entries that satisfy `p`. The tree is tested as it was at the start, and from a change that
+  // `p` makes on, each entry is first looked for in the map: one that is gone is left out, and one
+  // with another value is tested and kept with that.
+  private kept(p: (K, V) -> bool) -> ImmutableTreeMap[K, V]
+    val before = changes
+    val late = Buffer[(K, V)]()
+    test(k: K, v: V) -> bool
+      if changes == before then return p(k, v)
+      tree.get(k) match
+        Some(now) ->
+          val stays = p(k, now)
+          if stays then late.addOne((k, now))
+          stays
+        None -> false
+    var result = tree.filter(test)
+    for (k, v) in late do result = result.updated(k, v)
+    result
+
   // A new map of the entries of `t`, with this map's default.
   private fromTree(t: ImmutableTreeMap[K, V]) -> TreeMap[K, V]
     val result = TreeMap[K, V]()
     result.default = default
     result.tree = t
     result
+
+// Steps through the entries a tree map had when the iterator was made, which `source` gives. Once the
+// map has changed each is looked for in it first, so one removed meanwhile is passed over and one with
+// a new value has that; an entry added meanwhile is not given.
+private class TreeMapEntries[K: Ord, V](
+    map: TreeMap[K, V],
+    source: Iterator[(K, V)],
+): Iterator[(K, V)]
+  private val before = map.changes
+  // The entry `hasNext()` found in a changed map, for `next()`.
+  private var held: Option[(K, V)] = None
+
+  override hasNext() -> bool
+    if map.changes == before then return source.hasNext()
+    settle()
+    held is Some(_)
+
+  override next() -> (K, V)
+    if map.changes == before then return source.next()
+    settle()
+    held match
+      Some(entry) ->
+        held = None
+        entry
+      None -> fail("next on an exhausted iterator")
+
+  // Holds the next entry that is in the map as it is now, if there is one.
+  private settle()
+    loop
+      if held is None
+        if not source.hasNext() then return
+        held = Some(source.next())
+      if held is Some(entry)
+        map.get(entry.0) match
+          Some(v) ->
+            held = Some((entry.0, v))
+            return
+          None -> held = None
+
+private class TreeMapKeys[K, V](entries: Iterator[(K, V)]): Iterator[K]
+  override hasNext() -> bool = entries.hasNext()
+
+  override next() -> K = entries.next().0
+
+private class TreeMapValues[K, V](entries: Iterator[(K, V)]): Iterator[V]
+  override hasNext() -> bool = entries.hasNext()
+
+  override next() -> V = entries.next().1
 
 // A mutable tree map seen through a test of its entries, which a guard of a `for` with `yield`
 // makes: each entry is tested just before the call after it would use it, in key order. What it
