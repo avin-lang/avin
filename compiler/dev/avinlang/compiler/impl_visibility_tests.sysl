@@ -1,0 +1,238 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.path.parent
+import sysl.process.Stdio
+
+// Which traits' methods a call sees where the traits and their impls are in other packages, and that
+// what an error says to write makes the program compile.
+
+private struct Session
+    status: int
+    noted: string
+    out: string
+
+private avin(dir: string, args: []const string) -> Session
+    var noted = ""
+    val out = dir + "/run.out"
+    val status = run_cli_with(args, Some(repository_toolchain()), s -> (), s -> noted = noted + s + "\n", Stdio.ToPath(out), Stdio.Inherit)
+    Session(status, unwrapped(noted), read_text(out).unwrap_or(""))
+
+private put(file: string, text: string)
+    make_dir_all(parent(file).unwrap()).unwrap()
+    write_text(file, text).unwrap()
+
+private manifest(name: string, dependencies: string) -> string =
+    s"package {\n  name = \"$name\"\n  version = \"0.1.0\"\n}\ndependencies {\n$dependencies}\n"
+
+private entry(name: string) -> string = s"  $name { path = \"../$name\" }\n"
+
+// What `text` has between the first `before` and the backquote after it, "" where it has none.
+private quoted_after(text: string, before: string) -> string
+    val at = text.index_of(before) match
+        Some(n) -> n + before.bytes.len
+        None -> return ""
+    text[at..].index_of("`") match
+        Some(n) -> text[at..<at + n]
+        None -> ""
+
+// `text` with its first `from` written `to`.
+private swapped(text: string, from: string, to: string) -> string = text.index_of(from) match
+    Some(n) -> text[0..<n] + to + text[n + from.bytes.len..]
+    None -> text
+
+// Packages that do not know of each other: `kit` has a type, `tags` and `marks` each a trait with a
+// `label` for that type and for `int`, and `app` depends on all three.
+private packages(dir: string)
+    put(dir + "/kit/avin.hocon", manifest("kit", ""))
+    put(dir + "/kit/kit/kit.avin", "module kit\n\ndata Item(name: string)\n\nnumber() -> int = 7\n")
+    put(dir + "/tags/avin.hocon", manifest("tags", entry("kit")))
+    put(dir + "/tags/tags/tags.avin", "module tags\n\nimport kit.Item\n\ntrait Tag\n  label -> string\n  long -> string = s\"tag $label\"\n\nimpl Tag for int\n  label -> string = s\"#$self\"\n\nimpl Tag for Item\n  label -> string = s\"#$name\"\n\ntagged() -> string = Item(\"in tags\").label\n")
+    put(dir + "/marks/avin.hocon", manifest("marks", entry("kit")))
+    put(dir + "/marks/marks/marks.avin", "module marks\n\nimport kit.Item\n\ntrait Mark\n  label -> string\n  long -> string = s\"mark $label\"\n\ntrait Weigh\n  weigh(by: int) -> int\n\nimpl Mark for int\n  label -> string = s\"!$self\"\n\nimpl Mark for Item\n  label -> string = s\"!$name\"\n\nimpl Weigh for int\n  weigh(by: int) -> int = self * by\n\nmarked() -> string = Item(\"in marks\").label\n")
+    put(dir + "/app/avin.hocon", manifest("app", entry("kit") + entry("tags") + entry("marks")))
+
+private app(dir: string, text: string) -> Session
+    put(dir + "/app/main.avin", text)
+    avin(dir, ["avin", "run", dir + "/app", "-O0"])
+
+@test("two packages give one type methods of one name: each file calls those of the package it imports, at -O0 and -O2")
+two_packages_one_name()
+    val dir = make_temp_dir("avin-vis").unwrap()
+    defer _ = remove_dir_all(dir)
+    packages(dir)
+    put(dir + "/app/one/one.avin", "module one\n\nimport kit.Item\nimport tags.Tag\n\none() -> string = Item(\"a\").label + 1.label + 1.long\n")
+    put(dir + "/app/two/two.avin", "module two\n\nimport kit.Item\nimport marks\n\ntwo() -> string = Item(\"a\").label + 1.label + 1.long + marks.marked()\n")
+    put(dir + "/app/main.avin", "import one.one\nimport two.two\nimport tags.{Tag, tagged}\nimport marks.{Mark, marked}\n\nmain()\n  println(one())\n  println(two())\n  println(Tag.label(1) + Mark.label(1) + Tag.long(1) + Mark.long(1))\n  println(tagged() + marked())\n")
+    for level in ["-O0", "-O2"]
+        val run = avin(dir, ["avin", "run", dir + "/app", level])
+        assert_eq(run.noted, "")
+        assert_eq(run.out, "#a#1tag #1\n!a!1mark !1!in marks\n#1!1tag #1mark !1\n#in tags!in marks\n")
+
+@test("a file that imports neither package is told the imports of both, and either makes the call compile")
+missing_import_is_named()
+    val dir = make_temp_dir("avin-vis").unwrap()
+    defer _ = remove_dir_all(dir)
+    packages(dir)
+    // Another file brings the packages into the program.
+    put(dir + "/app/one/one.avin", "module one\n\nimport tags.tagged\nimport marks.marked\n\none() -> string = tagged() + marked()\n")
+    val body = "import one.one\nimport kit.Item\n\nmain()\n  println(Item(\"b\").label)\n  println(one().length)\n"
+    val refused = app(dir, body)
+    assert_eq(refused.status, 1)
+    assert(refused.noted.contains("`label` is added to `Item` by module `tags` and module `marks`, none of which this file imports; add `import tags`, or `import marks`") || refused.noted.contains("`label` is added to `Item` by module `marks` and module `tags`, none of which this file imports; add `import marks`, or `import tags`"), refused.noted)
+    val run = app(dir, quoted_after(refused.noted, "; add `") + "\n" + body)
+    assert_eq(run.noted, "")
+    assert(run.out.contains("b\n"), run.out)
+    // One module alone gives `weigh`, an argument and all.
+    val one = app(dir, "import one.one\n\nmain()\n  println(3.weigh(2))\n  println(one().length)\n")
+    assert(one.noted.contains("`weigh` is added to `int` by module `marks`, which this file does not import; add `import marks`"), one.noted)
+    assert_eq(app(dir, "import marks\nimport one.one\n\nmain()\n  println(3.weigh(2))\n  println(one().length)\n").out, "6\n17\n")
+
+@test("the import an error names has a name the file is free to use")
+advice_has_a_free_name()
+    val dir = make_temp_dir("avin-vis").unwrap()
+    defer _ = remove_dir_all(dir)
+    packages(dir)
+    put(dir + "/app/one/one.avin", "module one\n\nimport marks.marked\n\none() -> string = marked()\n")
+    // `marks` is a function of the file's own module.
+    val body = "import one.one\n\nmarks() -> int = 2\n\nmain()\n  println(3.weigh(marks()))\n  println(one().length)\n"
+    val refused = app(dir, body)
+    assert(refused.noted.contains("; add `import marks as marks2`"), refused.noted)
+    val run = app(dir, quoted_after(refused.noted, "; add `") + "\n" + body)
+    assert_eq(run.noted, "")
+    assert_eq(run.out, "6\n9\n")
+
+@test("a call that fits two packages' traits says how to name one, and what it says to write compiles")
+clash_advice_compiles()
+    val dir = make_temp_dir("avin-vis").unwrap()
+    defer _ = remove_dir_all(dir)
+    packages(dir)
+    // Both traits by name, both modules whole, and one under a name of the file's own.
+    for (imports, written) in [("import tags.Tag\nimport marks.Mark\n", "Tag"), ("import tags\nimport marks\n", "tags.Tag"), ("import tags.{Tag as T}\nimport marks.{Mark as M}\n", "T")]
+        val refused = app(dir, imports + "\nmain() = println(1.label)\n")
+        assert_eq(refused.status, 1)
+        assert(refused.noted.contains("`label` is ambiguous on `int`: its impls of `"), refused.noted)
+        val call = quoted_after(refused.noted, "name the trait meant, as in `")
+        assert(call == written + ".label(x)" || call.ends_with(".label(x)"), refused.noted)
+        val run = app(dir, imports + s"\nmain()\n  val x = 1\n  println($call)\n")
+        assert_eq(run.noted, "")
+        assert(run.out == "#1\n" || run.out == "!1\n", run.out)
+    // Neither trait is one the file can name: importing one of them settles the call itself.
+    val body = "import tags.tagged\nimport marks.marked\n\nmain()\n  val x = 1\n  println(x.label)\n  println((tagged() + marked()).length)\n"
+    val refused = app(dir, body)
+    val wanted = quoted_after(refused.noted, "import the trait meant, as in `")
+    assert(wanted == "import tags.Tag" || wanted == "import marks.Mark", refused.noted)
+    assert_eq(app(dir, wanted + "\n" + body).noted, "")
+    val call = quoted_after(refused.noted, ", and write `")
+    val run = app(dir, swapped(wanted + "\n" + body, "x.label", call))
+    assert_eq(run.noted, "")
+
+@test("a trait's impl in a package only a dependency names: the error names the import and the manifest's entry, and both make it compile")
+package_not_named()
+    val dir = make_temp_dir("avin-vis").unwrap()
+    defer _ = remove_dir_all(dir)
+    packages(dir)
+    put(dir + "/app/avin.hocon", manifest("app", entry("mid")))
+    put(dir + "/mid/avin.hocon", manifest("mid", entry("marks")))
+    put(dir + "/mid/mid/mid.avin", "module mid\n\nimport marks.marked\n\nmid() -> string = marked()\n")
+    val body = "import mid.mid\n\nmain()\n  println(3.weigh(2))\n  println(mid())\n"
+    val refused = app(dir, body)
+    assert(refused.noted.contains("`weigh` is added to `int` by module `marks`, which this file does not import; add `import marks`; `marks` is a module of the package `marks`, which `app` does not depend on"), refused.noted)
+    assert(refused.noted.contains("add `marks { path = \"../marks\" }` to the `dependencies`"), refused.noted)
+    put(dir + "/app/avin.hocon", manifest("app", entry("mid") + entry("marks")))
+    val run = app(dir, "import marks\n" + body)
+    assert_eq(run.noted, "")
+    assert_eq(run.out, "6\n!in marks\n")
+    // Where the dependency exports a declaration of the module, its own module brings the methods.
+    put(dir + "/app/avin.hocon", manifest("app", entry("mid")))
+    put(dir + "/mid/mid/mid.avin", "module mid\n\nimport marks.marked\n\nmid() -> string = marked()\n")
+    put(dir + "/mid/mid/face/face.avin", "module mid.face\n\nexport marks.Mark\n")
+    val through = app(dir, body)
+    assert(through.noted.contains("; add `import mid.face`"), through.noted)
+    assert_eq(app(dir, "import mid.face\n" + body).out, "6\n!in marks\n")
+
+@test("a trait exported by a facade brings its methods to a file importing it from there, by name or whole")
+exported_trait()
+    val dir = make_temp_dir("avin-vis").unwrap()
+    defer _ = remove_dir_all(dir)
+    packages(dir)
+    put(dir + "/app/avin.hocon", manifest("app", entry("mid") + entry("tags")))
+    put(dir + "/mid/avin.hocon", manifest("mid", entry("marks")))
+    put(dir + "/mid/mid/mid.avin", "module mid\n\nexport marks.{Mark, Weigh as Scale}\n")
+    assert_eq(app(dir, "import mid.Mark\n\nmain() = println(1.label + 2.long + Mark.label(3))\n").out, "!1mark !2!3\n")
+    assert_eq(app(dir, "import mid\n\nmain() = println(1.label + mid.Mark.label(3))\n").out, "!1!3\n")
+    assert_eq(app(dir, "import mid.Scale\n\nmain() = println(s\"${3.weigh(2)} ${Scale.weigh(4, 5)}\")\n").out, "6 20\n")
+    val both = app(dir, "import mid.Mark\nimport tags.Tag\n\nmain() = println(1.label)\n")
+    assert(both.noted.contains("`label` is ambiguous on `int`"), both.noted)
+
+@test("a release that adds a trait, or a method of the type's own, changes no call of a program that names its trait")
+update_adds_a_trait()
+    val dir = make_temp_dir("avin-vis").unwrap()
+    defer _ = remove_dir_all(dir)
+    packages(dir)
+    val by_name = "import kit.Item\nimport tags.Tag\n\nmain()\n  println(Item(\"c\").label)\n  println(1.label)\n"
+    assert_eq(app(dir, by_name).out, "#c\n#1\n")
+    // The new release of `kit` has a trait of its own with a `label`, for its type and for `int`.
+    val kit = "module kit\n\ndata Item(name: string)\n\nnumber() -> int = 7\n"
+    put(dir + "/kit/kit/kit.avin", kit + "\ntrait Named\n  label -> string\n\nimpl Named for Item\n  label -> string = s\"named $name\"\n\nimpl Named for int\n  label -> string = \"named\"\n")
+    val updated = app(dir, by_name)
+    assert_eq(updated.noted, "")
+    assert_eq(updated.out, "#c\n#1\n")
+    // A file importing `kit` whole can name the new trait too, so its call has two that fit.
+    val whole = "import kit\nimport tags.Tag\n\nmain()\n  println(kit.Item(\"c\").label)\n"
+    val refused = app(dir, whole)
+    assert(refused.noted.contains("`label` is ambiguous on `Item`"), refused.noted)
+    assert(refused.noted.contains("`kit.Named.label(x)`") || refused.noted.contains("`Tag.label(x)`"), refused.noted)
+    assert_eq(app(dir, swapped(whole, "kit.Item(\"c\").label", "Tag.label(kit.Item(\"c\"))")).out, "#c\n")
+    // A method of the type's own comes first, and the trait's is still there by its name.
+    put(dir + "/kit/kit/kit.avin", "module kit\n\ndata Item(name: string)\n\nimpl Item\n  label -> string = s\"own $name\"\n\nnumber() -> int = 7\n")
+    assert_eq(app(dir, by_name).out, "own c\n#1\n")
+    assert_eq(app(dir, "import kit.Item\nimport tags.Tag\n\nmain() = println(Tag.label(Item(\"c\")) + Tag.long(Item(\"c\")))\n").out, "#ctag #c\n")
+
+@test("a dependency's private trait is neither called nor told of, and takes no name from the program")
+private_trait_of_a_dependency()
+    val dir = make_temp_dir("avin-vis").unwrap()
+    defer _ = remove_dir_all(dir)
+    packages(dir)
+    put(dir + "/kit/kit/kit.avin", "module kit\n\ndata Item(name: string)\n\nprivate trait Hidden\n  label -> string\n  secret -> string = \"s\"\n\nimpl Hidden for Item\n  label -> string = \"hidden\"\n\ninside(i: Item) -> string = i.label + i.secret\n")
+    val run = app(dir, "import kit.{Item, inside}\nimport tags.Tag\n\nmain() = println(Item(\"d\").label + inside(Item(\"d\")))\n")
+    assert_eq(run.noted, "")
+    assert_eq(run.out, "#dhiddens\n")
+    val refused = app(dir, "import kit\n\nmain() = println(kit.Item(\"d\").secret)\n")
+    assert(refused.noted.contains("`Item` has no "), refused.noted)
+    assert(!refused.noted.contains("Hidden"), refused.noted)
+    assert(!refused.noted.contains("import kit"), refused.noted)
+
+@test("an impl for one instance in another package is seen by importing it, its default bodies too, and the error for one unseen names the import")
+instance_impls_of_a_dependency()
+    val dir = make_temp_dir("avin-vis").unwrap()
+    defer _ = remove_dir_all(dir)
+    packages(dir)
+    put(dir + "/kit/kit/kit.avin", "module kit\n\ndata Box[T](item: T)\n\nopen class Cage[T](val item: T)\n\ntrait Tell\n  tell -> string\n  describe -> string = s\"$tell, by default\"\n  static kind -> string = \"a teller\"\n")
+    put(dir + "/tags/tags/tags.avin", "module tags\n\nimport kit.{Box, Cage, Tell}\n\nimpl Tell for Box[int]\n  tell -> string = s\"int $item\"\n\nimpl Tell for Cage[int]\n  tell -> string = s\"caged $item\"\n\ntagged() -> string = Box(0).describe + Cage(0).describe\n")
+    put(dir + "/marks/marks/marks.avin", "module marks\n\nmarked() -> int = 1\n")
+    val head = "import kit.{Box, Cage}\nimport one.one\n"
+    put(dir + "/app/one/one.avin", "module one\n\nimport tags.tagged\n\none() -> string = tagged()\n")
+    for (call, answer) in [("Box(1).describe", "int 1, by default"), ("Box(1).tell", "int 1"), ("Cage(2).describe", "caged 2, by default"), ("Cage(2).tell", "caged 2"), ("Box[int].kind", "a teller")]
+        val main = s"\nmain()\n  println($call)\n  println(one())\n"
+        val refused = app(dir, head + main)
+        assert_eq(refused.status, 1, call)
+        assert(refused.noted.contains("by module `tags`, which this file does not import; add `import tags`"), refused.noted)
+        val run = app(dir, head + "import tags\n" + main)
+        assert_eq(run.noted, "")
+        assert_eq(run.out, answer + "\nint 0, by defaultcaged 0, by default\n")
+
+@test("a static member of an impl in another package is found on the type where the file imports it, and the error names the import")
+static_members_of_a_dependency()
+    val dir = make_temp_dir("avin-vis").unwrap()
+    defer _ = remove_dir_all(dir)
+    packages(dir)
+    put(dir + "/tags/tags/tags.avin", "module tags\n\nimport kit.Item\n\ntrait Make\n  static make(n: int) -> Self\n\nimpl Make for Item\n  static make(n: int) -> Item = Item(s\"made $n\")\n\nbuilt[T: Make](n: int) -> T = T.make(n)\n\ntagged() -> string = Item.make(0).name\n")
+    put(dir + "/app/one/one.avin", "module one\n\nimport tags.tagged\n\none() -> string = tagged()\n")
+    val body = "import kit.Item\nimport one.one\n\nmain()\n  println(Item.make(3).name)\n  println(one())\n"
+    val refused = app(dir, body)
+    assert(refused.noted.contains("`make` is added to `Item` by module `tags`, which this file does not import; add `import tags`"), refused.noted)
+    assert_eq(app(dir, "import tags\n" + body).out, "made 3\nmade 0\n")
+    assert_eq(app(dir, "import tags.Make\n" + body).out, "made 3\nmade 0\n")

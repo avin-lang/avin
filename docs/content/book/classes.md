@@ -173,7 +173,9 @@ the text "hello", 5 characters long
 the point at 2 across and 3 up
 ```
 
-`self` is the value the method was called on. A class says how it is written as text the same way,
+`self` is the value the method was called on. In a program of several files, a file sees these methods
+once it imports `Describe`, or anything else of its module. Should two traits give `int` a `describe`,
+`Describe.describe(7)` says which is meant. A class says how it is written as text the same way,
 through `impl Display`:
 
 ```avin run

@@ -14,6 +14,8 @@ struct SourceUnit
     /** Whether the file is the standard library's or a dependency's, which the program cannot add a
      * conformance to. */
     foreign: bool = false
+    /** The imports the file may not make, which an error advising one says how to allow. */
+    fences: Buf[Fence] = buf()
 
     /** Whether the parsed file's tree cannot be checked: some error is more than a refused contract
      * clause, which leaves the rest of the tree as it was written. */
@@ -6543,9 +6545,13 @@ private trait_view(c: *Checker, t: &Type, k: usize) -> Option[&Type]
 // in place of the type's own of the same parameter types: the type's own impl of the trait, which
 // they would be, does not hold where the instance impl does.
 private with_trait_methods(c: *Checker, t: &Type, name: string, all_own: Buf[usize]) -> Buf[usize]
-    val seen = seen_methods(c, t, all_own)
-    if c.trait_methods.len() == 0 then return seen
-    val own = without_instance_hidden(c, t, name, seen)
+    var met = all_own
+    if c.instances.len() > 0
+        met = without_instance_hidden(c, t, name, all_own)
+        for m in instance_defaults(c, t, name)
+            if !contains_id(met, m) then met.push(m)
+    val own = seen_methods(c, t, met)
+    if c.trait_methods.len() == 0 then return own
     var out: Buf[usize] = buf()
     // An extension of the file's own module comes before the method of a trait the file cannot name.
     for m in own
@@ -6643,7 +6649,14 @@ private conformance_seen(c: *Checker, t: &Type, m: usize, k: usize) -> bool
             Some(owner) -> c.classes[owner].module_name
             None -> home_of_type(c, t)
         return sees_impl_of(c, c.symbols[m].module_name, type_home)
-    // A default body is where the impl that states the conformance is.
+    // A default body is where the impl that states the conformance is; an impl for the instance `t`
+    // is of holds there in place of the type's.
+    if c.instances.len() > 0
+        val f = conformances(c)
+        for n in 0..<c.instances.len()
+            val x = c.instances[n]
+            if x.own || !states_trait(c, Some(x.trait_type), k) || instance_args(f, n, t) is None then continue
+            return sees_impl_of(c, x.module_name, home_of_type(c, x.ty))
     var stated = false
     *t match
         Class(id, _, _) ->
@@ -6724,16 +6737,124 @@ private refuse_unseen_conformance(c: *Checker, at: Span, t: &Type, name: string)
         Class(k, _, _) -> if is_trait(c, k) then return false else methods_named(c, k, name)
         Union(_) | ErrorType | Var(_) | Nothing -> return false
         _ -> visible_methods(c, receiver_methods(c, x, name))
-    if ms.len() == 0 || seen_methods(c, x, ms).len() > 0 then return false
-    for m in ms
+    var all = ms
+    // An impl for the instance the value is of gives methods the type's own do not hold.
+    for m in instance_methods_named(c, x, name)
+        if c.impl_trait.get(m) is Some(_) && !contains_id(all, m) then all.push(m)
+    for m in instance_defaults(c, x, name)
+        if !contains_id(all, m) then all.push(m)
+    if all.len() == 0 || seen_methods(c, x, all).len() > 0 then return false
+    var homes: Buf[string] = buf()
+    for m in all
         if trait_behind(c, m) is Some(k)
             val home = c.classes[k].module_name
             // A private trait of another module is not there for the file to know of.
             if home != CoreModule && !in_module(c, home) && !exported(c, qualified(home, c.classes[k].name)) then continue
-            val given = if c.impl_trait.get(m) is Some(_) then c.symbols[m].module_name else home
-            c.note(unit_of(c), at, s"`$name` is added to `${type_name(x)}` by ${module_label(given)}, which this file does not import")
-            return true
-    false
+            val given = conformance_home(c, x, m, k)
+            if !contains_name(homes, given) then homes.push(given)
+    if homes.len() == 0 then return false
+    c.note(unit_of(c), at, s"`$name` is added to `${type_name(x)}` by ${unseen_modules(c, homes)}")
+    true
+
+/** The module of the impl that gives a value of type `t` its method `m` of trait `k`: a default body is
+ * where the impl that takes it is, whichever module the trait is in. */
+private conformance_home(c: *Checker, t: &Type, m: usize, k: usize) -> string
+    if c.impl_trait.get(m) is Some(_) then return c.symbols[m].module_name
+    val f = conformances(c)
+    for n in 0..<c.instances.len()
+        val x = c.instances[n]
+        if !x.own && states_trait(c, Some(x.trait_type), k) && instance_args(f, n, t) is Some(_) then return x.module_name
+    for i in 0..<c.impls.len()
+        if impl_targets(c.impls[i].target, t) && states_trait(c, c.impls[i].trait_type, k) then return methods_module(c, c.impls[i])
+    for b in c.builtins
+        if builtin_covers(b.ty, t) && states_trait(c, Some(b.trait_type), k) then return c.units[b.unit].file.module_name
+    // A subclass has the default from the impl for its superclass.
+    if *t is Class(id, _, _)
+        if c.classes[id].superclass is Some(s) then return conformance_home(c, s, m, k)
+    c.classes[k].module_name
+
+/** The modules `homes`, whose impls or extensions the file being checked does not see, as the end of
+ * an error naming what they add: what they are, and the import to write for each. */
+private unseen_modules(c: *Checker, homes: Buf[string]) -> string
+    if homes.len() == 1
+        return if homes[0] == "" then "the root module, which no other module can import" else s"${module_label(homes[0])}, which this file does not import; add ${import_to_write(c, homes[0])}"
+    var named = ""
+    var ways = ""
+    for i in 0..<homes.len()
+        val last = i + 1 == homes.len()
+        named = named + (if i == 0 then "" elif last then " and " else ", ") + module_label(homes[i])
+        if homes[i] != "" then ways = ways + (if ways == "" then "" else ", or ") + import_to_write(c, homes[i])
+    s"$named, none of which this file imports; add $ways"
+
+/** The import that lets the file being checked see what module `home` adds to types, quoted, by a name
+ * the file has no other meaning for, and after it what else the file's package has to change first. A
+ * module the package may import that exports a declaration of `home` presents it as well, and is named
+ * where `home` itself may not be imported. */
+private import_to_write(c: *Checker, home: string) -> string
+    val refused = import_refused(c, home) match
+        Some(why) -> why
+        None -> return s"`${whole_import(c, home)}`"
+    for (alias, target) in c.exports
+        val through = module_of_key(alias)
+        if module_of_key(target) == home && through != "" && import_refused(c, through) is None then return s"`${whole_import(c, through)}`"
+    s"`${whole_import(c, home)}`; $refused"
+
+/** Why the file being checked may not import module `home`, where its package's features or manifest
+ * do not allow it. */
+private import_refused(c: *Checker, home: string) -> Option[string]
+    for fence in c.units[unit_of(c)].fences
+        if fence.prefix == home || (!fence.exact && home.starts_with(fence.prefix + ".")) then return Some(fence.message)
+    None
+
+/** An import of the whole of module `home` that the file being checked can hold: under the module's
+ * last name, or that name with a number where the file has it already. */
+private whole_import(c: *Checker, home: string) -> string
+    val scope = c.files[unit_of(c)]
+    val last = last_name(home)
+    var binding = last
+    var n = 2
+    while declared(c, qualified(scope.module_name, binding)) || c.exports.get(qualified(scope.module_name, binding)) is Some(_) || scope.imports.get(binding) is Some(_) || scope.modules.get(binding) is Some(_) || scope.failed.get(binding) is Some(_)
+        binding = s"$last$n"
+        n += 1
+    val renamed = if binding == last then "" else s" as $binding"
+    // A path that is a declaration too means the declaration, so the module is named by `self`.
+    if last != home && declared(c, home) then s"import $home.{self$renamed}" else s"import $home$renamed"
+
+private one_name(name: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    out.push(name)
+    out
+
+/** The last name of a dotted path. */
+private last_name(dotted: string) -> string
+    val before = module_of_key(dotted)
+    if before == "" then dotted else dotted[before.bytes.len + 1..]
+
+/** How the file being checked writes trait `k`: by its name, by the one an import gives it, or
+ * through a module imported whole. `None` where it cannot name it. */
+private trait_written(c: *Checker, k: usize) -> Option[string]
+    val unit = unit_of(c)
+    val key = qualified(c.classes[k].module_name, c.classes[k].name)
+    val name = c.classes[k].name
+    if resolve_name(c, unit, name) == key then return Some(name)
+    for (binding, imported) in c.files[unit].imports
+        if imported == key then return Some(binding)
+    for (binding, imported) in c.files[unit].modules
+        if through_exports(c, qualified(imported, name)) == key then return Some(s"$binding.$name")
+    None
+
+/** What to write to call method `name`, which trait `k` gives a value as `m`, whatever else the value
+ * has of the name: the trait's own call, with the trait's import first where the file cannot name it. */
+private trait_call_advice(c: *Checker, k: usize, m: usize, name: string) -> string
+    val rest = if c.symbols[m].decl.params.len() > 0 then ", …" else ""
+    trait_written(c, k) match
+        Some(written) -> s"name the trait meant, as in `$written.$name(x$rest)`"
+        None ->
+            // A trait the file imports comes before one it does not, so the import alone decides.
+            val home = c.classes[k].module_name
+            val bare = c.classes[k].name
+            if importable(c, home, bare) then s"import the trait meant, as in `import $home.$bare`, and write `$bare.$name(x$rest)`"
+            else s"import the module of the trait meant, as in ${import_to_write(c, home)}"
 
 /** Reports a call of `name` on a value of type `t` that finds, among `ms`, the methods of two traits
  * apart from each other, or a trait's and an extension's, with the same parameter types. */
@@ -6753,14 +6874,14 @@ private refuse_conformance_clash(c: *Checker, at: Span, t: &Type, name: string, 
                     if j < i || !apart_by_trait(c, Some(a), Some(b), name) then continue
                     val first = qualified(c.classes[a].module_name, c.classes[a].name)
                     val second = qualified(c.classes[b].module_name, c.classes[b].name)
-                    c.note(unit_of(c), at, s"`$name` is ambiguous on ${type_name_quoted(x)}: its impls of `$first` and of `$second` each give it with the same parameter types; name the trait meant, as in `${c.classes[a].name}.$name(…)`")
+                    c.note(unit_of(c), at, s"`$name` is ambiguous on ${type_name_quoted(x)}: its impls of `$first` and of `$second` each give it with the same parameter types; ${trait_call_advice(c, a, ms[i], name)}")
                     return true
                 None ->
                     val tm = trait_method_of(c, ms[j]) match
                         Some(tm) -> tm
                         None -> continue
                     if !tm.extension || tm.on_trait || adds_to_function(tm) || adds_to_constructor(tm) then continue
-                    c.note(unit_of(c), at, s"`$name` is ambiguous on ${type_name_quoted(x)}: its impl of `${qualified(c.classes[a].module_name, c.classes[a].name)}` and an extension in ${module_label(c.symbols[ms[j]].module_name)} each give it with the same parameter types; name the trait, as in `${c.classes[a].name}.$name(…)`, to call the trait's")
+                    c.note(unit_of(c), at, s"`$name` is ambiguous on ${type_name_quoted(x)}: its impl of `${qualified(c.classes[a].module_name, c.classes[a].name)}` and an extension in ${module_label(c.symbols[ms[j]].module_name)} each give it with the same parameter types; to call the trait's, ${trait_call_advice(c, a, ms[i], name)}")
                     return true
     false
 
@@ -6780,10 +6901,40 @@ private instance_methods_named(c: *Checker, t: &Type, name: string) -> Buf[usize
             if c.symbols[m].decl.name == name then out.push(m)
     out
 
+/** The default bodies named `name` that the impls for instances of a type which hold of `t` take from
+ * their traits. No method of such an impl's declares one, so its table alone has it. */
+private instance_defaults(c: *Checker, t: &Type, name: string) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    if c.instances.len() == 0 then return out
+    val x = zonk(c, t)
+    *x match
+        Data(_, _, _) -> ()
+        Class(k, _, _) -> if is_trait(c, k) then return out
+        _ -> return out
+    val f = conformances(c)
+    for n in 0..<c.instances.len()
+        if c.instances[n].own then continue
+        var named: Buf[usize] = buf()
+        for entry in c.instances[n].table
+            if entry is Some(m)
+                if c.symbols[m].decl.name == name && trait_declares(c, m) then named.push(m)
+        if named.len() == 0 || instance_args(f, n, x) is None then continue
+        for m in named
+            if !contains_id(out, m) then out.push(m)
+    out
+
+/** Whether method `m` is declared by a trait, its default body where it has one. */
+private trait_declares(c: *Checker, m: usize) -> bool = c.symbols[m].owner_class match
+    Some(k) -> is_trait(c, k)
+    None -> false
+
 /** `own`, the type's methods named `name`, without those an impl for instances of the type holding
- * of `t` replaces: one of the same parameter types as a member of that impl. */
+ * of `t` replaces: one of the same parameter types as a member of that impl, or as a default body
+ * the impl takes. */
 private without_instance_hidden(c: *Checker, t: &Type, name: string, own: Buf[usize]) -> Buf[usize]
-    val replacing = instance_methods_named(c, t, name)
+    var replacing = instance_methods_named(c, t, name)
+    for m in instance_defaults(c, t, name)
+        replacing.push(m)
     if replacing.len() == 0 then return own
     var out: Buf[usize] = buf()
     for o in own
@@ -6791,7 +6942,7 @@ private without_instance_hidden(c: *Checker, t: &Type, name: string, own: Buf[us
         for m in replacing
             if c.symbols[m].static_member != c.symbols[o].static_member || !same_params_seen(c, t, o, m) then continue
             // Another trait's method, or the type's own, is not the impl's to replace.
-            if c.impl_trait.get(m) is Some(_) && apart_by_trait(c, trait_behind(c, m), trait_behind(c, o), name) then continue
+            if trait_behind(c, m) is Some(_) && apart_by_trait(c, trait_behind(c, m), trait_behind(c, o), name) then continue
             hidden = true
         if !hidden then out.push(o)
     out
@@ -6909,7 +7060,15 @@ private refuse_private_trait_method(c: *Checker, at: Span, t: &Type, name: strin
         if adds_to_constructor(tm) && added_args(c, t, tm) is None then continue
         val home = module_label(c.symbols[m].module_name)
         if !extension_seen(c, tm)
-            c.note(unit_of(c), at, s"`$name` is added to `${impls_owner(c, m)}` by $home, which this file does not import")
+            // An extension private to its module is not there for the file to know of.
+            if !c.symbols[m].public then continue
+            var homes: Buf[string] = buf()
+            for other in c.trait_methods
+                val o = c.symbols[other.function]
+                if o.decl.name != name || !o.public || extension_seen(c, other) || !added_applies(c, t, other) then continue
+                if adds_to_constructor(other) && added_args(c, t, other) is None then continue
+                if !contains_name(homes, o.module_name) then homes.push(o.module_name)
+            c.note(unit_of(c), at, s"`$name` is added to `${impls_owner(c, m)}` by ${unseen_modules(c, homes)}")
             return true
         if method_visible(c, m) then continue
         if tm.extension then c.note(unit_of(c), at, s"`$name` is private to $home, whose impl adds it to `${impls_owner(c, m)}`")
@@ -27077,7 +27236,7 @@ private refuse_unseen_scalar_left(c: *Checker, at: Span, name: string, l: &Type,
         if s.decl.name != name || s.params.len() != 2 || !added_applies(c, x, tm) || extension_seen(c, tm) then continue
         val p = zonk(c, s.params[1])
         if !(same_head(p, y) || is_trait_type(c, p) || fits(c, y, p)) then continue
-        c.note(unit_of(c), at, s"`$name` taking ${type_name_quoted(y)} is added to `${impls_owner(c, m)}` by ${module_label(s.module_name)}, which this file does not import")
+        c.note(unit_of(c), at, s"`$name` taking ${type_name_quoted(y)} is added to `${impls_owner(c, m)}` by ${unseen_modules(c, one_name(s.module_name))}")
         return true
     false
 
@@ -28220,7 +28379,7 @@ private interpolate_expr(c: *Checker, e: &Expr, prefix: string, chunks: Buf[stri
         // Where a call fails and another module also declares an interpolator of the name, which
         // the file does not import, the error is followed by the module that would be imported.
         if hidden != "" && c.reported_count > before
-            c.note(unit, e.span, s"another interpolator `$prefix\"text\"` is declared in ${module_label(hidden)}, which this file does not import; add `import $hidden`")
+            c.note(unit, e.span, s"another interpolator `$prefix\"text\"` is declared in ${unseen_modules(c, one_name(hidden))}")
         return result
     formatted_text(c, e, prefix == "f", chunks, holes)
 
@@ -28582,7 +28741,7 @@ private interpolators_named(c: *Checker, at: Span, name: string) -> Buf[usize]
         if elsewhere.len() > 0 then c.hidden_module = elsewhere[0]
         return seen
     if elsewhere.len() > 0
-        c.note(unit, at, s"the interpolator `$name\"text\"` is declared in ${module_label(elsewhere[0])}, which this file does not import; add `import ${elsewhere[0]}`")
+        c.note(unit, at, s"the interpolator `$name\"text\"` is declared in ${unseen_modules(c, elsewhere)}")
     else c.note(unit, at, s"`$name\"text\"` names no interpolator: `StringContext` has no method `$name` here")
     seen
 
@@ -31871,7 +32030,7 @@ private owns_static(c: *Checker, k: usize, name: string) -> bool
 /** The trait `Trait.member` names the method `member` of values of, for `Trait.member(x)`, where
  * `target` names a trait that declares the method or requires one that does. A value of the trait's
  * name hides it, and so does a member of its companion object. */
-private trait_meant(c: *Checker, target: &Expr, member: string) -> Option[usize]
+trait_meant(c: *Checker, target: &Expr, member: string) -> Option[usize]
     val name = target.kind match
         Name(n) -> n
         TypeApply(inner, _) -> if inner.kind is Name(n) then n else return None
@@ -31891,7 +32050,7 @@ private trait_meant(c: *Checker, target: &Expr, member: string) -> Option[usize]
     if methods_through(c, k, member).len() > 0 then Some(k) else None
 
 /** The methods named `name` of values that trait `k` declares or has from the traits it requires. */
-private methods_through(c: *Checker, k: usize, name: string) -> Buf[usize]
+methods_through(c: *Checker, k: usize, name: string) -> Buf[usize]
     var out: Buf[usize] = buf()
     for m in methods_named(c, k, name)
         if !c.symbols[m].static_member then out.push(m)
@@ -32109,10 +32268,14 @@ private members_of_type(c: *Checker, t: &Type, name: string) -> Buf[usize] = *t 
         var out = without_instance_hidden(c, t, name, methods_named(c, k, name))
         for m in instance_methods_named(c, t, name)
             out.push(m)
+        for m in instance_defaults(c, t, name)
+            out.push(m)
         out
     Data(_, _, _) ->
         var out = without_instance_hidden(c, t, name, visible_methods(c, receiver_methods(c, t, name)))
         for m in instance_methods_named(c, t, name)
+            out.push(m)
+        for m in instance_defaults(c, t, name)
             out.push(m)
         out
     _ ->
@@ -32197,6 +32360,9 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
         no_static_member(c, at, t, name, instance_member_kind(c, t, name, all.len() > 0), false)
         return Some(TExpr(at, ErrorType, UnitConst))
     statics = own_statics_first(c, t, statics)
+    if statics.len() == 0
+        if !refuse_unseen_conformance(c, at, t, name) then no_static_member(c, at, t, name, "", false)
+        return Some(TExpr(at, ErrorType, UnitConst))
     if refuse_statics_of_two_traits(c, at, t, statics, name) then return Some(TExpr(at, ErrorType, UnitConst))
     val receiver = TExpr(target.span, t, TypeReceiver)
     if *t is Int(1) && name == "one" then return Some(no_one(c, at, at))
@@ -32388,7 +32554,8 @@ private static_call(c: *Checker, at: Span, name_span: Span, target: &Expr, ty: &
         if widening is Some(b)
             c.note(unit, name_span, s"`$name` is a static member of `${type_name(b)}`, which is not reached through the bound of `${type_name(t)}`: a type argument meeting `${type_name(b)}` may be the type at other type arguments, through its variance, and its static members are its own; bound `${type_name(t)}` by the trait declaring `$name`")
             reported = true
-        if !reported then no_static_member(c, name_span, t, name, instance_member_kind(c, t, name, ms.len() > 0), true)
+        if !reported && has_static(c, ms) then reported = refuse_unseen_conformance(c, name_span, t, name)
+        if !reported then no_static_member(c, name_span, t, name, instance_member_kind(c, t, name, ms.len() > 0 && !has_static(c, ms)), true)
         for a in args
             check_ignored(c, a.value)
         return TExpr(at, ErrorType, UnitConst)
@@ -32411,10 +32578,12 @@ private core_static_call(c: *Checker, at: Span, trait_name: string, to: &Type, n
     c.static_of = c.class_types.get(qualified(CoreModule, trait_name))
     static_call(c, at, at, checked_slot(c, TExpr(at, to, TypeReceiver)), to, name, args, None, expected, false)
 
-/** `statics`, the static members of `t` of one name, without those a trait gives where the type has
- * one of its own of the same parameter types, which a call on the type finds first. */
-private own_statics_first(c: *Checker, t: &Type, statics: Buf[usize]) -> Buf[usize]
-    if statics.len() < 2 || *t is TypeVar(_, _, _) || *t is Constructor(_, _) then return statics
+/** `statics`, the static members of `t` of one name, as a call on the type finds them: those the file
+ * sees, without those a trait gives where the type has one of its own of the same parameter types. */
+own_statics_first(c: *Checker, t: &Type, found: Buf[usize]) -> Buf[usize]
+    if *t is TypeVar(_, _, _) || *t is Constructor(_, _) then return found
+    val statics = seen_methods(c, t, found)
+    if statics.len() < 2 then return statics
     var out: Buf[usize] = buf()
     for m in statics
         if !own_static_hides(c, t, m, statics) then out.push(m)
@@ -32447,6 +32616,7 @@ private refuse_statics_of_two_traits(c: *Checker, at: Span, t: &Type, given: Buf
         _ -> buf()
     for m in own
         if c.symbols[m].static_member && c.symbols[m].decl.name == name && !contains_id(statics, m) then statics.push(m)
+    statics = seen_methods(c, t, statics)
     for i in 0..<statics.len()
         val a = c.impl_trait.get(statics[i]) match
             Some(x) -> x

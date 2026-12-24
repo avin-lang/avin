@@ -104,9 +104,9 @@ what would compile there:
 
 | Where | What it offers |
 | --- | --- |
-| After `.` on a value | Its static type's members: fields, methods, inherited ones and those of the traits it conforms to, the methods impls add to it or to its traits, and an extension's where the file sees it; a private member only where the code may use it |
+| After `.` on a value | Its static type's members: fields, methods, inherited ones and those of the traits it conforms to, the methods impls add to it or to its traits, a trait's or an extension's only where the file [sees it](/spec/declarations/#which-method-a-call-finds); a private member only where the code may use it |
 | After a module's name, `io.` | The module's public declarations |
-| After a type's name, `Map.` | Its static members, and the members of its companion object |
+| After a type's name, `Map.` | Its static members, and the members of its companion object; after a trait's name, `Describe.`, also its methods, each called with the value first |
 | A name in an expression | The locals and parameters in scope at the cursor, then the enclosing class's members, then the module's declarations, then the file's imports, then the core library's, then the keywords that begin an expression or a local declaration: `def`, `val`, `var`, `if`, `match`, `for`, `while`, `loop`, `return`, `break`, `continue`, `true`, `false` |
 | Where a type is written: after `:`, after `->`, in `[…]` | Types only: type parameters, the module's types, imported ones, the core library's and the built-in types |
 | Among a variant's patterns, `Shipped(` | The fields the pattern does not match yet, by name or by position, each with its type |
