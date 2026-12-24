@@ -3795,38 +3795,14 @@ private union_rendering(l: *Lowering, function: usize, t: &Type, operands: Buf[O
     l.current = arms.join
     Some(None)
 
-// Whether an object whose type is `up` as an instance of the class or trait `head` can never be a
-// value of the static type `receiver`: some type argument the parameter does not take the other way
-// is a number, a `char`, a `bool` or `unit` on one side and a different type on the other. A value of
-// such a type has no subtype but `Nothing` and is never boxed inside a container, so a `Vector[Any]`
-// or a `Vector[Shape]` is never a `Vector[int]`, and the reverse. A ranged or predicate type is the
-// exception: where the parameter is covariant, a `Vector[Percent]` is a `Vector[int]`.
-private never_reaches(l: *Lowering, head: usize, up: &Type, receiver: &Type) -> bool
-    val xs = *up match
-        Class(_, _, a) -> a
-        _ -> return false
-    val ys = *receiver match
-        Class(_, _, a) -> a
-        _ -> return false
-    val params = l.program.classes[head].decl.type_params
-    if xs.len() != ys.len() || xs.len() != params.len() then return false
-    for i in 0..<xs.len()
-        if params[i].variance is Contravariant then continue
-        if same_type(xs[i], ys[i]) || *xs[i] is Nothing || *ys[i] is Nothing then continue
-        if params[i].variance is Covariant && narrow_widened(l, xs[i], ys[i]) is Some(_) then continue
-        if is_plain_value(xs[i]) || is_plain_value(ys[i]) then return true
-    false
-
-/** Whether `t` is a number, a `char`, a `bool` or `unit`: a built-in type held as its value. */
-private is_plain_value(t: &Type) -> bool = (is_builtin(t) && !(*t is Str)) || *t is Opaque(_, _, _, _)
-
 // What the finished program shows of each call through a method table on a receiver of known static
-// type. Every object such a call can reach has a descriptor of a type that conforms to the receiver's
-// class or trait, with type arguments it can be seen through (`never_reaches`): where all of those that hold a method at the call's
-// position hold the same one, that method is the one every receiver runs. A descriptor of a type that
-// is no class or data type, a boxed value's, cannot be placed, so it counts as holding a method of
-// its own. The guards are the descriptors of the types a value of the receiver's exact static type
-// may have, each with its method.
+// type. Every object such a call can reach has a descriptor of a type that is the receiver's static
+// type, its type arguments included, as variance allows (`always_is`): the same test that decides which
+// tables the call's position is filled in (`slot_used`), so an object of any other type has no method
+// there to call. Where all of those hold the same method at the call's position, that method is the one
+// every receiver runs. A descriptor of a type that is no class or data type, a boxed value's, cannot be
+// placed, so it counts as holding a method of its own. The guards are the placed descriptors, each with
+// its method.
 private dispatch_sites(l: *Lowering) -> Buf[DispatchSite]
     val f = lowering_conformances(l)
     var out: Buf[DispatchSite] = buf()
@@ -3880,18 +3856,17 @@ private dispatch_sites(l: *Lowering) -> Buf[DispatchSite]
                     val g = l.descriptors[d].methods[call.position].unwrap()
                     val t = types[d].ty
                     if *t is Class(_, _, _) || *t is Data(_, _, _)
-                        if l.memo.ancestor(f, types[d], head) is Some(up) then made.push(HeldMethod(d, g, Some(up)))
-                    else made.push(HeldMethod(d, g, None))
+                        if l.memo.ancestor(f, types[d], head) is Some(_) then made.push(HeldMethod(d, g, true))
+                    else made.push(HeldMethod(d, g, false))
                 held_groups.put(group_key, made)
                 made
         for held in group
             val g = held.function
-            if held.up is Some(up)
-                if never_reaches(l, head, up, call.receiver) then continue
+            if held.placed && !always_is_known(l, types[held.descriptor], receiver) then continue
             single match
                 Some(s) -> if s != g then many = true
                 None -> single = Some(g)
-            if held.up is Some(_) && always_is_known(l, types[held.descriptor], receiver) then guards.push(DispatchGuard(held.descriptor, g))
+            if held.placed then guards.push(DispatchGuard(held.descriptor, g))
             // A call reaching more than one method through more guards than a guarded call tests
             // stays a call through the table, whatever else the descriptors hold.
             if many && guards.len() > MaxGuards then break
@@ -3910,12 +3885,12 @@ private struct NamedDescriptor
 
 private descriptor_before(a: NamedDescriptor, b: NamedDescriptor) -> bool = a.name < b.name
 
-/** A descriptor holding `function` at a position, with its type as an instance of a call's class or
- * trait, `up`, or `None` for a boxed value's, which cannot be placed. */
+/** A descriptor holding `function` at a position: of a type conforming to a call's class or trait,
+ * where `placed`, or a boxed value's, which cannot be placed. */
 private struct HeldMethod
     descriptor: usize
     function: usize
-    up: Option[&Type]
+    placed: bool
 
 /** What `dispatch_sites` found of the calls at one position on a receiver of type `receiver`. */
 private struct DispatchAnswer

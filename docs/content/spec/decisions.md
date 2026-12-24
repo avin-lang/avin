@@ -1387,7 +1387,8 @@ Settled by the user on 2026-11-04:
     refused; a build only adds lines; `avin tidy [--check]` rewrites it to what the whole resolution
     reads.
   - **Workspaces**: Sysl's: members listed by directory with `*` within a name, a root with a
-    `package` block a member, a root without one taking no dependencies and refused as a program.
+    `package` block a member, a root without one taking no dependencies and refused as a program
+    (`check`, `test`, `fmt` and `doc --check` go over its members, decided 2026-12-23).
   - **Finding the package**: every command walks up from the path it is given to the nearest
     manifest with a `package` block, a workspace root without one being passed over. Sysl looks only
     beside the path; walking up is what lets a file, a test directory or an editor's open file name
@@ -16651,6 +16652,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (`|0\r\n|0\r\n…`) nested the parser and the value it answers without any limit, so a server could
   end a client with a stack overflow. ALTERNATIVES: refusing attributes after attributes (RESP does
   not forbid them); counting every value after attributes as deeper (refuses replies read before).
+- Proposed (branch `named-field-patterns`;
+  [fields named in a pattern](/spec/operators-and-control-flow/#fields-named-in-a-pattern)): **a
+  variant's pattern may name its fields, `Shipped(carrier = c, id = n)`, as its construction does.**
+  - **Named patterns follow those by position and go in any order.** WHY: a call's arguments do, and a
+    pattern reads as the construction it takes apart.
+  - **Fields left out are ignored with no mark, once one is named.** WHY: naming the fields says which
+    are meant, a bare `Shipped` already ignores them all, and a field added to a variant should not
+    touch the patterns that do not want it, which is what the form is for. A pattern with no names
+    still counts every field, so a forgotten `_` stays an error. A named tuple's pattern follows the
+    same rule. ALTERNATIVES: a mark for the rest, `Shipped(id = n, _*)` (a word in every such pattern
+    that says nothing the names do not, and `_*` is a sequence's); every field always (no shorter than
+    the `_`s).
+  - **The pattern is the one with `_` for each field left out**: fields are tested in the order they
+    are declared, and coverage's examples are written by position. ALTERNATIVE: testing in the order
+    written, which only an extractor with an effect could show.
+  - **An extractor's patterns take no names.** Its answer is a value or a tuple, with no fields.
+  - **In a union, the fields named choose among members with a variant of that name**, as type
+    patterns inside the variant's already do.
 - Proposed (branch `cps-tail`; [tail calls](/spec/declarations/#tail-calls)): **a parameter of a
   lambda or local function, captured by a lambda or local function written inside it, is captured
   as its value, as a top-level function's parameter is**, so continuation passing whose inner
@@ -20019,6 +20038,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   reaches it**: a string or an object made at compile time for a module-level `val` that nothing reads
   is left out of the program's text, so a table in a module costs a program that does not use it
   nothing. ALTERNATIVE: leave it to the optimizer, which has to be handed the text first.
+- Proposed (branch `unicode-properties`): **a character's Unicode properties are functions of
+  [`avin.unicode`](/spec/system-library/#character-properties)**, `script(c)`, `bidiClass(c)` and the
+  rest, each of a `char` or of an `int` code point. WHY: text layout works on arrays of code points,
+  and `char`'s own members stay the few every program wants. ALTERNATIVES: members of `char` (a dozen
+  names on a built-in type, loaded by every program); an extension of `char` (nothing for an `int`);
+  `Script.of(c)` on each enumeration (no such home for the combining class or the mirrored character).
+- Proposed (branch `unicode-properties`): **a property of named values is an enumeration whose
+  variants are the database's long names without underscores**, with `shortName`, `longName` and
+  `named(name)` for the database's own. WHY: the names are the ones the standard's reader knows, and
+  need no table of ours. ALTERNATIVES: the short names as variants (`Script.Zinh`, `BidiClass.NSM`
+  say little at a use); friendlier names of our own for a few (`EmojiBase` for `EBase`). `named`
+  ignores case only, as a regular expression's `\p{sc=…}` does; ignoring spaces, hyphens and
+  underscores too, as the standard allows, would accept patterns refused now.
+- Proposed (branch `unicode-properties`): **a number that is not a code point has the properties of
+  an unassigned one** rather than trapping or answering `None`: every caller would otherwise test what
+  its text can never hold, and a regular expression already answers so.
+- Proposed (branch `unicode-properties`): **`avin.unicode` is three modules**: `avin.unicode.graphemes`,
+  the cluster rules, which module `avin` imports; `avin.unicode.tables`, the properties as numbers,
+  which `avin.regex` imports in place of tables of its own; and `avin.unicode`, which has the
+  enumerations and exports the cluster rules. WHY: every program loads what module `avin` imports,
+  and an enumeration is described in the program whether or not it is used: with one module, a
+  program that prints a line grew from 579 to 740 kilobytes and took twice as long to check. It now
+  loads as many files as before, and a program using `avin.regex` grows by 3 kilobytes.
+  ALTERNATIVE: one module, once the compiler leaves out the descriptions nothing reads.
 - Proposed (branch `repl-graphemes`): **a number literal with an `_` out of place (`1__000`,
   `1_000_`, `0x_ff`) is refused as "a `_` goes between two digits"**, at the place the digit after the
   `_` was wanted, and the literal's remaining letters, digits and separators are part of the one
@@ -20729,6 +20772,93 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed (branch `future-all`): **`xs.traverse(f)` and `xs.sequence()` with futures are refused by
   naming `Future.traverse(xs, f)` and `Future.all(xs)`**, on a collection only. ALTERNATIVE: an
   `Applicative` for `Future`, which its `Sendable` bounds rule out.
+- Settled on the user's delegation 2026-12-23 (branch `workspace-commands`;
+  [workspaces](/spec/packages/#commands-over-a-workspace)): **at the root of a workspace that is no
+  package, `avin check`, `avin test`, `avin doc --check` and `avin fmt` go over every member**, in the
+  workspace's order, each named before its output, going on after one that fails, with one summary at
+  the end and a non-zero exit if any failed. The commands that make or run one program stay refused
+  there, listing the members. WHY: these four ask a question whose answer for a workspace is its
+  members' together. ALTERNATIVE: refusing every command there, as before, which leaves each project
+  to write the loop. Review with the user.
+  - Proposed: **`--workspace` asks for every member** at a root that is a package too, and from
+    anywhere inside a workspace; those four commands take it and no other. ALTERNATIVES: the root's
+    own command going over every member (a package's command would mean more once it gained a
+    `workspace` list); the flag at a package's root alone (from inside a member the way to ask would
+    be a path of `..`s).
+  - Proposed: **a filter that finds no test in a member is no failure of that member**, and fails the
+    command only when no member has one. ALTERNATIVE: each member's own rule, under which a filter
+    for one test could never pass over a workspace.
+  - Proposed: **`--features` gives each member the names it declares**, and a name no member declares
+    is refused, as `avin vendor` does for a whole workspace. ALTERNATIVE: every name to every member,
+    which fails unless all of them declare it.
+  - Proposed: **a member that does not build for the machine is skipped, saying so**, and is no
+    failure, as resolving a whole workspace leaves it out. ALTERNATIVE: its refusal counted as a
+    failure, which would fail every run over a workspace with one Linux-only member on macOS.
+  - Proposed: **one member's build on a machine selects versions over the members that build for that
+    machine**, as resolving the whole workspace does. Before, a member that did not build for it
+    refused every other member's build. ALTERNATIVE: that member's dependencies still counted in the
+    selection, which would give a machine another version in one member's build than `avin tidy`
+    records for it.
+  - Proposed: **`avin fmt` formats the files in no member too**, after the members, each file once
+    with the innermost member it is in, and says everything but `--check`'s list of files on standard
+    error. ALTERNATIVE: the members' files alone, which would silently leave out scripts at the root
+    that `avin fmt` there formatted before.
+  - Proposed: **a workspace with no members is an error** for these commands. ALTERNATIVE: success,
+    which hides a pattern that matches nothing.
+- Proposed (branch `workspace-commands`): **a command given no path answers as it does given `.`**, a
+  directory with nothing in it being refused in the same words named or not. ALTERNATIVE: none
+  weighed; the two differed by accident.
+- Proposed (branch `byte-reader`; [`avin.binary`](/spec/system-library/#avinbinary)): **binary data is
+  read through a reader that a read past the end fails, answering zero**, and `binary.read(bytes)` with
+  a block, or `check()`, answers the first failure. Choices: (1) No read answers a `Result` or an
+  `Option`, so a record is read as `Table(r.text(4), r.u32(), r.u32())` and a function that reads one
+  answers a plain value. A zero needs no new care, since the data could have held it, and a failed
+  reader has nothing remaining, so a loop on what remains ends. ALTERNATIVES: an `Option` or a `Result`
+  from each read with `?`, which puts a `?` on every field and an `Option` on every function that
+  reads one, and says nothing of where; a trap, which no program can answer for a file it was given; a
+  block left at the failure itself, which the language has no way to do.
+  (2) The error keeps its parts and its message is made when it is asked for, so a read allocates
+  nothing on any path, which made one `u16()` 1.6 times as fast (3.3 to 2.1 ns). A million take 1.8
+  ns each against 0.7 ns indexed by hand. (3) `u64()` fails for a value past the greatest `long`,
+  as Avin has no unsigned integers, and `i64()` gives the bits. ALTERNATIVE: `u64()` answering a
+  negative number, which a program would take for an offset. (4) The byte order belongs to the reader,
+  big-endian unless it is told, and may be changed, for data that begins by saying its order.
+  ALTERNATIVE: `u16le()` beside `u16()`, which doubles the methods and cannot be chosen by the data.
+  (5) Offsets and counts are of any integer type, so that a `u32()` is passed on without a conversion
+  that could trap. (6) A section shares its reader's failure and not its position. (7) The writer
+  traps for a number its field cannot hold. ALTERNATIVE: keeping the low bits, a wrong file and no
+  word of it. (8) `fixed` and `f2dot14` are there because nearly every font table has one, and the
+  writer's have a rounding and a range to get right.
+  `avin.cbor` and `avin.msgpack` keep their own few lines of big-endian code: a MessagePack timestamp
+  took twice as long through a reader or a writer of its own, and small integers written through a
+  `BinaryWriter` up to twice as long as through their `Buffer`.
+- Settled on the user's delegation 2026-12-22 (branch `result-get`): **`Result` has `get`, answering
+  the value of an `Ok` and trapping on an `Err` with the error in the trap**, `get of Err: <error>`,
+  at the caller's place, as `Option.get` does ([errors](/spec/errors/#option-and-result)). WHY: a
+  test or a script wrote `.ok.get`, which dropped the error and said only "get of None", or carried
+  a helper of its own. No reason for leaving it out was on record. ALTERNATIVES: `expect(message)`
+  (a sentence to invent at each call, where the error already says what went wrong); leaving it to
+  `getOrElse(fail(…))`, which cannot name the error. Review with the user: it makes trapping on a
+  failure as short as `?` is.
+- Proposed (branch `result-get`): **`Result.get` puts no bound on the error type; an error with no
+  `Display` is shown by its type's name**, as `println` shows it. WHY: every `Result` has the
+  method, and generic code over any `E` may call it; the name still says what kind of failure it
+  was. ALTERNATIVES: `get` only where `E: Display`, as a `main` that answers a `Result` asks (the
+  method would be missing from some results, and a generic caller would need the bound); the error's
+  `Debug` form where there is no `Display` (a form nobody chose to show).
+- Proposed 2026-12-22, not built (branch `result-get`): **the mirror for tests, `getErr`, answering
+  the error of an `Err` and trapping on an `Ok` with `getErr of Ok: <value>`.** WHY: a test of a
+  refusal writes `.err.get`, which on an unexpected success says "get of None" and not what was
+  answered. ALTERNATIVES: leave it to `assertEq(r, Err(…))`, which shows both sides but needs the
+  whole error written out, `Eq` and `Debug`.
+- Proposed (branch `vector-iteration`): **`for` over a `Vector` stays a traversal through
+  `iterator()`, made fast by the compiler knowing the iterator**, not by a loop of its own. What a call
+  through a method table returns is followed wherever only one method can run, so the iterator is kept
+  as its fields in a program that has other sequences too, and the same holds for every collection. A
+  vector's iterator finds its next leaf when it takes the last element of one, so `hasNext` is one
+  comparison, which the read of the element shares. ALTERNATIVES: a loop over leaves written by the
+  compiler for a `Vector` alone (helps nothing else, and a second meaning of `for` to keep right for
+  `break`, `continue` and `else`); `for` as `foreach` (a closure, which the loop's jumps cannot leave).
 - Settled on the user's delegation 2026-12-22 (built on branch `fmt-tuple-comma`): **`avin fmt`
   lays out a tuple whose item must break at an operator as it does a call's arguments**, one item
   per line and the closing bracket on its own line, and so any list that begins an argument; before,

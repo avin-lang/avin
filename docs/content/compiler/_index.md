@@ -778,16 +778,18 @@ open classes, impl-added methods and trait defaults keep their meaning:
   descriptor's table holds. A value's descriptor is known when it was allocated in the function, read
   back from a local slot whose every store is an object of that one descriptor (a slot whose address
   is passed on is never followed), or returned by a function whose every `return` yields an object of
-  one descriptor. Function results are solved together, from "undetermined" down through "one
+  one descriptor. A call through a table counts as a call of one function here when it can run only
+  one: its receivers all hold the same method (the next rule), or its receiver is of one known
+  descriptor. Function results are solved together, from "undetermined" down through "one
   descriptor" to "unknown", until nothing changes. So `val s: Shape = Rect(2, 3); s.area()` is direct,
   and so are `hasNext` and `next` on the iterator a sequence's `iterator()` makes: `for` keeps its
   settled meaning, a traversal through `iterator()`, and its calls become direct and inlinable.
-- **One implementation.** A call is direct when every descriptor in the program of a type conforming
-  to the receiver's class or trait, at any type arguments it can be seen through, holds one and the
-  same method at the call's position. An instance whose type argument is a number, `char`, `bool` or
-  `unit` where the receiver's is a different type, or the reverse, is left out: such a type has no
-  subtype but `Nothing` and is never boxed inside a container, so the `Vector[Any]` a call of
-  `println` makes never reaches a call on a `Vector[int]`. A trait with one implementing class, or an open class no subclass overrides, needs no
+- **One implementation.** A call is direct when every descriptor in the program of a type that
+  conforms to the receiver's static type, its type arguments included, holds one and the same method at
+  the call's position. An instance at other type arguments is left out unless variance lets it be seen
+  as the receiver's: the `Vector[Any]` a call of `println` makes never reaches a call on a
+  `Vector[int]` or a `Vector[string]`, and a `Vector[Dog]` reaches one on a `Vector[Animal]`. It is the
+  test that decides which method tables have an entry for the call at all. A trait with one implementing class, or an open class no subclass overrides, needs no
   table load. A boxed value's descriptor belongs to no class or data type, so it always counts as a
   method of its own.
 - **Guarded.** Otherwise, when the descriptors of the types the receiver's exact static type admits

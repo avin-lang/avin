@@ -920,6 +920,7 @@ block and starts a line again, up to a last line that closes the brackets, which
 - a variant with fields named alone, bare or qualified (`Shipped`, `Status.Shipped`), which tests
   for the variant and binds none of its fields, as `Shipped(_, _)` does with one `_` per field;
   `Shipped()`, with parentheses, is matched against the fields by number;
+- a variant with some of its [fields named](#fields-named-in-a-pattern), `Shipped(carrier = c)`;
 - [extractor patterns](#extractor-patterns), `Name(p1, p2)` where `Name` is a value implementing
   `Extractor`, `BoolExtractor` or `SeqExtractor`;
 - list patterns: `head :: tail` matches a non-empty `List`, grouping to the right
@@ -1099,6 +1100,53 @@ A bare name that is neither a variant nor a [type](#type-names-in-patterns) in s
 variant's name misspelled or not imported matches everything; the message says so when the covering
 arm's name starts with a capital letter, and offers a variant in scope spelled nearly the same
 (`Glod` there gives "did you mean `Gold`?").
+
+### Fields named in a pattern
+
+A variant's pattern may name the fields it wants, as its construction may:
+`Shipped(carrier = c, id = n > 100)`. Each `field = pattern` matches the field of that name, in any
+order, and a field that is not named may hold anything. The pattern means the one with every field in
+place and `_` for those left out, and coverage and unreachable arms are judged by that pattern.
+
+```avin run
+data Status
+  Placed
+  Shipped(carrier: string, id: int, paid: bool)
+
+show(s: Status) -> string = s match
+  Shipped(paid = false, id = n) -> s"$n is unpaid"
+  Shipped("post", id = n) -> s"$n by post"
+  Shipped(carrier = c) -> s"with $c"
+  Placed -> "placed"
+
+main()
+  println(show(Shipped("van", 7, false)))
+  println(show(Shipped("post", 8, true)))
+  println(show(Shipped("van", 9, true)))
+```
+
+```text output
+7 is unpaid
+8 by post
+with van
+```
+
+- Patterns by position come first, for the variant's first fields, and named ones after them:
+  `Shipped("post", id = n)`. A pattern by position after a named one is an error.
+- A pattern that names no field matches every field by position, so `Shipped(c)` is an error:
+  `Shipped` has three.
+- A field is matched once. One named twice, or named and matched by position, is an error, and so is
+  a name the variant has no field of, which is reported with the field most likely meant or the
+  fields there are.
+- `field = field` binds the field's value to its own name. What stands after the `=` is any pattern,
+  another variant's with its own fields named among them: `Order(at = Point(x = 0))`.
+- The fields are tested in the order they are declared, not the order they are named.
+- Where variants of one name in several members of a [union](/spec/unions/#match) could match, the
+  fields named choose among them.
+- An [extractor](#extractor-patterns) has no fields, so its patterns go by position only.
+
+Fields are named in every variant's pattern, a record's and the core library's included
+(`Some(value = v)`), and wherever a pattern goes.
 
 ### Extractor patterns
 

@@ -39,19 +39,6 @@ abstract class Vector[+T]: Seq[T]
 // A vector's own versions of the methods every sequence has. Each answers a vector, and slicing
 // shares the arrays of the original.
 impl[T] Vector[T]
-  // Steps through the elements a leaf at a time.
-  override iterator() -> Iterator[T]
-    val n = length
-    if n == 0 then return VectorIterator(self, emptyArray(), 0)
-    VectorIterator(self, vectorLeaf(self, 0), n)
-
-  // Steps through the elements from the last to the first, a leaf at a time.
-  override reverseIterator() -> Iterator[T]
-    val n = length
-    if n == 0 then return VectorReverseIterator(self, emptyArray(), -1)
-    val leaf = vectorLeaf(self, n - 1)
-    VectorReverseIterator(self, leaf, n - leaf.length)
-
   // The elements from `from` up to `until`, which traps when the indices are not in order within
   // the vector.
   slice(from: int, until: int) -> Vector[T]
@@ -359,51 +346,72 @@ class VectorBuilder[T] private (
     spent = false
 
 // What `iterator()` of a vector answers: it steps through the elements from the first.
+//
+// It reads each leaf's elements in turn. The next leaf is found when the last element of one is taken,
+// so `pos` is within the leaf until the vector is used up, and the one comparison of `hasNext` is also
+// the check `next` needs. `end` is the length of the leaf, kept beside it so that neither check reads
+// the leaf, and `seen` the number of elements in the leaves up to and including this one.
 class VectorIterator[T] private (
-    private val vector: Vector[T],
+    private val vector: VectorTree[T],
     private var leaf: FrozenArray[T],
     private val total: int,
 ): Iterator[T]
   private var pos = 0
-  private var start = 0
+  private var end = leaf.length
+  private var seen = end
 
-  override hasNext() -> bool = start + pos < total
+  override hasNext() -> bool = pos < end
 
-  // The step to the next leaf is a method of its own, so the rest is small enough to be inlined
-  // where the iterator is used.
+  // The methods are each small enough to be inlined where the iterator is used, which then needs no
+  // object, so the step to the next leaf is a method of its own.
 
   // The next element, moving past it; traps when none is left.
   override next() -> T
-    if pos >= leaf.length then nextLeaf()
-    val value = leaf(pos)
-    pos += 1
+    val at = pos
+    if at >= end then fail("next on an exhausted iterator")
+    val value = leaf(at)
+    pos = at +% 1
+    if at +% 1 >= end then steppedLeaf(value) else value
+
+  // `value`, once the iterator has moved from the end of its leaf to the start of the next.
+  private steppedLeaf(value: T) -> T
+    val start = seen
+    if start < total
+      val elements = treeLeaf(vector, start)
+      leaf = elements
+      end = elements.length
+      seen = start + end
+      pos = 0
     value
 
-  private nextLeaf()
-    start += leaf.length
-    if start >= total then fail("next on an exhausted iterator")
-    leaf = vectorLeaf(vector, start)
-    pos = 0
-
 // What `reverseIterator()` of a vector answers: it steps through the elements from the last.
+//
+// It goes a leaf at a time. `start` is the index of the leaf's first element, and `pos` the position in
+// the leaf of the next element, which is within the leaf until the vector is used up.
 class VectorReverseIterator[T] private (
-    private val vector: Vector[T],
+    private val vector: VectorTree[T],
     private var leaf: FrozenArray[T],
     private var start: int,
 ): Iterator[T]
   private var pos = leaf.length - 1
 
-  override hasNext() -> bool = start + pos >= 0
+  override hasNext() -> bool = pos >= 0
 
   override next() -> T
-    if pos < 0
-      if start <= 0 then fail("next on an exhausted iterator")
-      leaf = vectorLeaf(vector, start - 1)
-      start -= leaf.length
-      pos = leaf.length - 1
-    val value = leaf(pos)
-    pos -= 1
+    val at = pos
+    if at < 0 then fail("next on an exhausted iterator")
+    val value = leaf(at)
+    pos = at -% 1
+    if at == 0 then previousLeaf()
     value
+
+  private previousLeaf()
+    val end = start
+    if end > 0
+      val elements = treeLeaf(vector, end - 1)
+      leaf = elements
+      start = end - elements.length
+      pos = elements.length - 1
 
 // The elements of `v` from `lo` up to `hi`, which lie in order within it.
 private sliced[T](v: Vector[T], lo: int, hi: int) -> Vector[T]
