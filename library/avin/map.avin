@@ -1,16 +1,30 @@
 module avin
 
-// An immutable map from keys to values, each key present at most once. `Map` is the trait every
-// immutable map conforms to: the hash-based `HashMap`, which a map literal `{"a": 1}`, `Map(...)`
-// and `Map.empty` build, and the sorted `TreeMap`, through `SortedMap`. A function over
-// `Map[string, int]` takes either. Values are covariant, so a `Map[string, Dog]` is a
-// `Map[string, Animal]`, and a method that puts a value in takes any supertype of `V` and answers a
-// map of it: a `Map[string, Cat]` updated with a `Dog` is a `Map[string, Animal]`.
+// An immutable map from keys to values, each key at most once. `{"a": 1}` and `Map(("a", 1))` make
+// one. `m(key)` is the value of a key and traps when there is none; `m.get(key)` answers an option.
 //
-// An update answers a new map of the same kind, which shares all but the changed path with the old
-// one, left as it was: a tree map updated through `Map` is still a tree map. A method that makes keys
-// of another type (`map`, `collect`, `flatMap`) answers a hash map. Two maps are equal when they hold
-// the same keys bound to equal values, whatever their kinds, and equal maps hash alike.
+// ```
+// val ages = {"Ann": 41, "Bob": 7}
+// println(ages("Ann"))               // prints 41
+// println(ages get "Cy")             // prints None
+// println(ages.getOrElse("Cy", 0))   // prints 0
+// val older = ages.updated("Bob", 8)
+// println(older("Bob") + ages("Bob")) // prints 15
+// ```
+//
+// An update answers a new map of the same kind, which shares almost everything with the old one,
+// and leaves the old one as it was. So a map can be kept, and read by any thread, while newer
+// versions are made from it.
+//
+// `Map` is a trait. A map literal, `Map(...)` and `Map.empty` make a `HashMap`, which is the
+// quickest and has no useful order. `OrderedMap` keeps the order the keys were added in, and
+// `TreeMap` keeps the keys sorted. A function over `Map[K, V]` takes any of them. Two maps are
+// equal when they hold the same keys bound to equal values, whatever their kinds, and equal maps
+// hash alike. `map`, `collect` and `flatMap` make a `HashMap` when they are called through `Map`.
+// For a map that changes in place, see `avin.collections.mutable.Map`.
+//
+// Values are covariant: a `Map[string, Dog]` is a `Map[string, Animal]`, and one updated with a cat
+// is a `Map[string, Animal]`.
 trait Map[K, +V]: Iterable[(K, V)], (K) -> V, ErasedMap, Sendable
   // The number of entries.
   override size -> int
@@ -34,8 +48,10 @@ trait Map[K, +V]: Iterable[(K, V)], (K) -> V, ErasedMap, Sendable
   // The same keys, each bound to `f` of the key and its value.
   transform[W](f: (K, V) -> W) -> Map[K, W]
 
+  // Whether the map has no entries.
   isEmpty -> bool = size == 0
 
+  // Whether the map has at least one entry.
   nonEmpty -> bool = size != 0
 
   // The value bound to `key`, which traps when there is none.
@@ -48,6 +64,7 @@ trait Map[K, +V]: Iterable[(K, V)], (K) -> V, ErasedMap, Sendable
     Some(v) -> v
     None -> default
 
+  // Whether `key` is bound to a value.
   contains(key: K) -> bool = get(key) is Some(_)
 
   // This map with every entry of `other` added, `other`'s value winning for a key both hold:
@@ -66,6 +83,11 @@ trait Map[K, +V]: Iterable[(K, V)], (K) -> V, ErasedMap, Sendable
 
   // This map with the value of `key` replaced by what `f` makes of the value it has now, or of
   // `None` when it has none: `Some(v)` binds `key` to `v` and `None` leaves it unbound.
+  //
+  // ```
+  // val stock = {"tea": 1}
+  // println(stock.updatedWith("tea", n -> n.map(_ - 1).filter(_ > 0))) // prints {}
+  // ```
   updatedWith[W >: V](key: K, f: (Option[V]) -> Option[W]) -> Map[K, W] = f(get(key)) match
     Some(v) -> updated(key, v)
     None -> removed(key)
@@ -128,6 +150,9 @@ trait Map[K, +V]: Iterable[(K, V)], (K) -> V, ErasedMap, Sendable
 
 // Every map has these, written once here; each builds a hash map of the pairs it makes. A type with a
 // version of its own, as a tree map's that builds a tree map, keeps it where its type is known.
+
+// Methods that make new keys, or other elements, from the entries. Those that make pairs answer a
+// hash map.
 impl[K, V] Map[K, V]
   // The map of the pairs `f` makes of each entry; where two make the same key, one of their values
   // is kept.
@@ -183,27 +208,36 @@ impl[K, V] Map[K, V]
   // The entries that satisfy `p`, tested only as `map`, `flatMap` or `foreach` reaches each one.
   withFilter(p: ((K, V)) -> bool) -> FilteredMap[K, V] = FilteredMap(self, p)
 
-  // This map seen with a default: `apply` of a key it does not hold answers `f` of the key, where
-  // the map's own `apply` traps. `get`, `contains`, `getOrElse`, `size` and iteration see only the
-  // entries really held, and the default is never stored. `updated`, `removed` and the other
-  // updates answer a map with the same default.
-  // A default of a supertype of `V` makes a map of that type. The default is a `@sendable`
-  // function, using only sendable values from around it, so the map stays a value any thread may
-  // read.
+  // This map with a default: `m(key)` of a key it does not hold answers `f(key)` where it would
+  // trap. `get`, `contains`, `getOrElse`, `size` and iteration see only the entries really held,
+  // and the default is never stored. `updated`, `removed` and the other updates answer a map with
+  // the same default; `transform` and `mapValues` answer one without it.
+  //
+  // A default of a supertype of `V` makes a map of that type. `f` is `@sendable`, so it may use
+  // only sendable values from around it, and the map stays a value any thread may read.
   withDefault[W >: V](@sendable f: (K) -> W) -> Map[K, W] = DefaultMap[K, W](self, Computed(f))
 
   // This map seen with `value` as the default of every key it does not hold, as `withDefault(k ->
   // value)` is; the map is sendable wherever `value` is.
+  //
+  // ```
+  // var counts = Map.empty[string, int]().withDefaultValue(0)
+  // for w in ["a", "b", "a"] do counts = counts.updated(w, counts(w) + 1)
+  // println(counts("a")) // prints 2
+  // println(counts("z")) // prints 0
+  // ```
   withDefaultValue[W >: V](value: W) -> Map[K, W] = DefaultMap[K, W](self, Fixed(value))
 
 // A map seen without its key and value types: how two maps held as `Any`, or as maps of different
 // kinds, are compared by their entries. Every `Map` is one, and so is every mutable map.
 trait ErasedMap
+  // The number of entries.
   erasedSize() -> int
 
   // The value bound to `key`, when `key` is of the map's key type and bound.
   erasedGet(key: Any) -> Option[Any]
 
+  // The entries, each as a pair of values of any type.
   erasedIterator() -> Iterator[(Any, Any)]
 
 private class ErasedEntries[K, V](entries: Iterator[(K, V)]): Iterator[(Any, Any)]
@@ -241,8 +275,7 @@ private writeBraced[T](out: Writer, spec: FormatSpec, items: Iterator[T], item: 
 impl[K, V] Buildable[(K, V)] for Map[K, V]
   static newBuilder() -> Builder[(K, V), Map[K, V]] = Map.newBuilder[K, V]()
 
-// The map companion builds hash maps: `Map.empty`, `Map(...)` and `Map.newBuilder`, which a map
-// literal uses, all answer a `HashMap`, typed as a `Map`.
+// Makes maps: each is a `HashMap`, typed as a `Map`.
 object Map
   // A map with no entries.
   empty[K, V]() -> Map[K, V] = HashMap[K, V](Empty)
