@@ -728,6 +728,20 @@ struct Unknown
     at: Span
     message: string
     covariant: bool
+    /** Whether a class body stopped part way left it, so undoing a trial it was reached from keeps it. */
+    kept: bool = false
+
+/** What is set aside while a body is checked in the middle of another (`step_aside`). */
+struct SteppedAside
+    in_trial: bool
+    muted: usize
+    trying_reference: usize
+    whole_names: bool
+    orphan_lambda: bool
+    asked_call: Option[AskedCall]
+    vars: Buf[Option[&Type]]
+    sendables: usize
+    unknowns: usize
 
 /** A lambda written as an element of a collection literal: the type the elements before it agree on,
  * if any, and the collection the literal builds by default. */
@@ -1050,6 +1064,17 @@ struct Checker
     asked_call: Option[AskedCall] = None
     /** The answers `open_values` was given, by the call's `span_key`. */
     open_answers: Map[string, Buf[usize]] = map()
+    /** Whether the body being checked was reached from an expression checked on trial, whose variables
+     * `restore_vars` will put back. */
+    in_trial: bool = false
+    /** How many inference variables belong to bodies already checked, which name them until lowering:
+     * undoing a trial that reached one of those bodies keeps them. */
+    kept_vars: usize = 0
+    /** The variables made before a trial that a body reached from it settled, each with its type:
+     * undoing the trial leaves them settled. */
+    kept_bindings: Buf[(usize, &Type)] = buf()
+    /** The checks bodies already checked deferred to `late_sendables`, which no undone trial drops. */
+    kept_sendables: Buf[LateSendable] = buf()
     /** The trait whose impl declares each method an impl of a trait gives a type, by the method's
      * symbol: it never takes the place of an unrelated trait's default body (`displaced_default`). */
     method_impl_trait: Map[usize, usize] = map()
@@ -2355,18 +2380,55 @@ private save_vars(c: *Checker) -> Buf[Option[&Type]]
     saved
 
 private restore_vars(c: *Checker, saved: Buf[Option[&Type]])
-    c.vars.truncate(saved.len())
+    c.vars.truncate(if c.kept_vars > saved.len() then c.kept_vars else saved.len())
     for i in 0..<saved.len()
         c.vars[i] = saved[i]
+    for (v, t) in c.kept_bindings
+        if v < saved.len() then c.vars[v] = Some(t)
     // An unknown recorded for a variable made since the save goes with the variable, as a collection
     // literal checked on trial records its element's. Each was recorded after the save, so after any
     // mark taken before it, and the unknowns before such a mark keep their places.
     var kept = 0usize
     for i in 0..<c.unknowns.len()
-        if c.unknowns[i].var_id < saved.len()
+        if c.unknowns[i].var_id < saved.len() || c.unknowns[i].kept
             if kept != i then c.unknowns[kept] = c.unknowns[i]
             kept += 1
     c.unknowns.truncate(kept)
+
+// Sets aside what belongs to the expression being checked, before a body it needs is checked: a value
+// or a function without a declared type, or a class's fields as far as one of them. That body is
+// checked once, whatever the expression is checked for. So where the expression is on trial, the
+// body's mistakes are reported rather than counted as the trial's, and what checking it settled and
+// deferred stays when the trial is undone. `step_back` puts the expression's state back.
+private step_aside(c: *Checker) -> SteppedAside
+    val outer = c.in_trial
+    c.in_trial = outer || c.muted > 0
+    if !c.in_trial then c.kept_bindings = buf()
+    val vars: Buf[Option[&Type]] = if c.in_trial then save_vars(c) else buf()
+    val aside = SteppedAside(outer, c.muted, c.trying_reference, c.whole_names, c.orphan_lambda, c.asked_call, vars, c.late_sendables.len(), c.unknowns.len())
+    c.muted = 0
+    c.trying_reference = 0
+    c.whole_names = false
+    c.orphan_lambda = false
+    c.asked_call = None
+    aside
+
+private step_back(c: *Checker, aside: SteppedAside)
+    for i in 0..<aside.vars.len()
+        if aside.vars[i] is None
+            if c.vars[i] is Some(t) then c.kept_bindings.push((i, t))
+    c.kept_vars = c.vars.len()
+    for i in aside.unknowns..<c.unknowns.len()
+        c.unknowns[i].kept = true
+    for i in aside.sendables..<c.late_sendables.len()
+        c.kept_sendables.push(c.late_sendables[i])
+    c.late_sendables.truncate(aside.sendables)
+    c.in_trial = aside.in_trial
+    c.muted = aside.muted
+    c.trying_reference = aside.trying_reference
+    c.whole_names = aside.whole_names
+    c.orphan_lambda = aside.orphan_lambda
+    c.asked_call = aside.asked_call
 
 // Reports a type of qualified name `key` declared again, naming the data type or class that has it.
 private note_type_duplicate(c: *Checker, unit: usize, at: Span, name: string, key: string)
@@ -11431,6 +11493,9 @@ private check_late_sendables(c: *Checker)
         Some(k) -> k
         None -> return
     for late in c.late_sendables
+        c.kept_sendables.push(late)
+    c.late_sendables = buf()
+    for late in c.kept_sendables
         val outer_generic = c.generic
         c.generic = late.scope
         if sendability(conformances(c), zonk(c, late.ty), k) is CannotSend(why)
@@ -11444,7 +11509,7 @@ private check_late_sendables(c: *Checker)
                 val hint = if *t is Function(_, _, false) then s"; give that parameter a `@sendable` function type, as in ${type_name_quoted(as_sendable(t))}" else ""
                 c.note(late.unit, late.at, s"${late.marked} ${type_name_quoted(t)}, which is not sendable: $why$hint")
         c.generic = outer_generic
-    c.late_sendables = buf()
+    c.kept_sendables = buf()
 
 // Three marks on a parameter check what is passed for it. `@isolated`: it may use only sendable
 // values from around it, so nothing outside reaches a mutable value it makes or is given, as a
@@ -18830,6 +18895,7 @@ private check_function(c: *Checker, id: usize)
     c.states[id] = 1
     val symbol = c.symbols[id]
     if symbol.decl.body is Some(_) || symbol.decl.clauses.len() > 0 || symbol.constructor || symbol.decl.contract.len() > 0
+        val aside = step_aside(c)
         val previous = c.current
         val outer = c.body
         c.current = id
@@ -18871,6 +18937,7 @@ private check_function(c: *Checker, id: usize)
             c.locals[f] = c.body.locals
         c.current = previous
         c.body = outer
+        step_back(c, aside)
     c.states[id] = 2
 
 /** What contract expression is being checked (`Checker.contract_mode`). */
@@ -19206,6 +19273,7 @@ private contract_parts(e: &Expr) -> Buf[&Expr]
 private check_class_body_upto(c: *Checker, k: usize, index: usize)
     val id = c.classes[k].initializer
     val symbol = c.symbols[id]
+    val aside = step_aside(c)
     val previous = c.current
     val outer = c.body
     val outer_generic = c.generic
@@ -19224,6 +19292,7 @@ private check_class_body_upto(c: *Checker, k: usize, index: usize)
     c.generic = outer_generic
     c.binds_var = outer_binds
     c.super_args = outer_super
+    step_back(c, aside)
 
 // Checks a function's body or clauses; `subjects` are its parameters' values, which its clauses
 // match.
