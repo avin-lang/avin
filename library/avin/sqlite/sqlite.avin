@@ -216,8 +216,9 @@ private configure(db: Db, options: OpenOptions) -> Result[unit, SqliteError]
 
 // ---- Running statements ----
 
-// What a statement that changes rows did: how many rows it inserted, updated or deleted (0 for a
-// statement that only reads), and the rowid of the last row inserted on the connection.
+// What a statement that changes rows did: how many rows it inserted, updated or deleted (0 for any
+// other statement, `create table` as much as `select`), not counting what its triggers and foreign keys
+// changed, and the rowid of the last row inserted on the connection.
 data Changes(rows: long, lastInsertRowid: long)
 
 // A transaction's way of taking its locks: `Deferred` when the first statement needs them,
@@ -453,13 +454,15 @@ class Connection private (private val db: Db, val path: string, private val cach
   // Whether a transaction is open, by `transaction` or by the program's own `BEGIN`.
   inTransaction -> bool = not closed and not db.autocommit()
 
-  // How many rows the last statement inserted, updated or deleted, and how many every statement has
-  // since the connection opened.
+  // How many rows the last `insert`, `update` or `delete` changed, and how many every statement has
+  // since the connection opened, by triggers and foreign keys too. Each traps once the connection is
+  // closed.
   changes -> long = db.changes()
 
   totalChanges -> long = db.totalChanges()
 
-  // The rowid of the last row inserted on the connection, 0 before any.
+  // The rowid of the last row inserted on the connection, 0 before any. Traps once the connection is
+  // closed.
   lastInsertRowid -> long = db.lastInsertRowid()
 
   // How many statements are prepared on the connection and not yet finalized: those the cache keeps,
@@ -473,7 +476,8 @@ class Connection private (private val db: Db, val path: string, private val cach
 
   // Closes the connection: the statements the cache keeps are finalized, and the database is closed
   // once the program's own statements are closed or collected too. Closing again does nothing; any
-  // other use after it fails with `Misuse`.
+  // other use that answers a `Result` fails with `Misuse` after it, and `changes`, `totalChanges` and
+  // `lastInsertRowid`, which have no error to answer, trap.
   close()
     if closed then return
     closed = true
@@ -610,11 +614,13 @@ private bindValue(s: Stmt, index: int, v: SqlValue) -> Result[unit, SqliteError]
 
 private counted(n: int, noun: string) -> string = if n == 1 then s"1 $noun" else s"$n ${noun}s"
 
-// Runs `s`, a statement of `c`, to its end and answers what it changed.
+// Runs `s`, a statement of `c`, to its end and answers what it changed. `c.changes` is the count of the
+// last statement that changed rows, which is `s` only where the connection's total grew.
 private changesOf(c: Connection, s: Stmt) -> Result[Changes, SqliteError]
+  val before = c.totalChanges
   while s.step()?
     ()
-  Ok(Changes(if s.readonly() then 0 else c.changes, c.lastInsertRowid))
+  Ok(Changes(if c.totalChanges == before then 0 else c.changes, c.lastInsertRowid))
 
 private rowsOf(s: Stmt) -> Result[Vector[Row], SqliteError]
   val names = s.columnNames()
