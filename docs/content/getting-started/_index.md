@@ -286,7 +286,7 @@ A program of one file uses packages too, with no manifest: its first lines name 
 `// avin.hocon` line, in the comment lines under it, written exactly as a manifest's `dependencies`
 block is. A `#!` line may come first, so the file runs as a command:
 
-```text
+```avin
 #!/usr/bin/env avin
 // avin.hocon
 // dependencies {
@@ -321,7 +321,7 @@ shown the same way, a function as `<function>`, and an instance already being sh
 `…`; `println` and interpolation still need the class's `Display`. A declaration is echoed as it
 would be written, a data type's variants two columns in:
 
-```text
+```avin
 avin> 1 + 2
 res0: int = 3
 avin> val greeting = "hello"
@@ -343,7 +343,7 @@ inputs after it. A declaration of types is a module of its own, and so is a func
 uses no `var` or other local of the session's code, so the classes and functions entered after it
 can call or read it, and keep the one they were declared after when it is entered again:
 
-```text
+```avin
 avin> twice(n: int) = n * 2
 twice(n: int) -> int
 avin> class Doubler
@@ -360,7 +360,7 @@ A function entered with the name of the newest functions before it and other par
 more overload of them, as it would be in a file; with the same parameter types it replaces the one it
 matches. An overloaded name is a value only where a function type is expected, as in a file:
 
-```text
+```avin
 avin> show(n: int) -> string = s"int $n"
 show(n: int) -> string
 avin> show(s: string) -> string = s
@@ -443,7 +443,7 @@ input. Everything goes to standard output, an error in place under its input, an
 printf 'val x = 40\nx + 2\ntwice(n: int) -> int\n  n * 2\n\ntwice(x)\nundefinedName\n' | avin repl --echo
 ```
 
-```text
+```avin
 avin> val x = 40
 x: int = 40
 avin> x + 2

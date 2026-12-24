@@ -8,7 +8,7 @@ A **union type** `A | B` holds a value of `A` or a value of `B`. It is written i
 never inferred; it compiles to an anonymous tagged sum; a `match` takes it apart by type, and must
 cover every member; and `?` uses it to pass on errors of several types from one function.
 
-```text
+```avin
 type Num = int | long
 
 describe(x: int | string) -> string = x match
@@ -32,7 +32,7 @@ A union is written wherever a type is written by hand: a parameter, a result, a 
 annotation, a field of a data type or a class, a type argument, a part of a tuple or a function
 type, and the body of a [type alias](/spec/declarations/#type).
 
-```text
+```avin
 data Cell(content: int | string)
 val cells: Vector[int | string] = [1, "two"]
 val pair: (int | string, bool) = (1, true)
@@ -56,7 +56,7 @@ pattern separates [alternatives](/spec/operators-and-control-flow/#match): `x: (
 binds a union, and `_: int | _: string ->` is two alternatives, which bind nothing. A type pattern
 followed by `|` and a type name is reported with the parenthesized form to write instead:
 
-```text
+```avin
 v match
   x: int | string -> … // error: a union in a type pattern is written in parentheses,
   // `x: (int | string)`
@@ -89,7 +89,7 @@ form, so that two unions that hold the same values are one type:
 Written out by hand, each of these but flattening and order is a mistake, and an error that names
 the type to write:
 
-```text
+```avin
 val a: int | int = 1 // error: `int` is named twice in this union
 val b: Dog | Animal = rex // error: a `Dog` is already an `Animal`, so `Dog | Animal` is
 // `Animal`; write `Animal`
@@ -121,7 +121,7 @@ Inference never forms a union from values of different types. The branches of an
 of a `match` join as they always have, and two that agree on no type are an error, which now names
 the union to declare where both are wanted:
 
-```text
+```avin
 val x = if ok then 1 else "none"
 // error: the branches of this `if` agree on no type: `int` and `string`; to keep either, declare
 // the type it yields, such as `int | string`
@@ -146,7 +146,7 @@ and its superclass join to the superclass: `if c then u else 3` is an `int | str
 A type parameter that is a member of a union in a parameter's type takes what the argument leaves
 over once the other members are taken out:
 
-```text
+```avin
 orText[T](x: T | string) -> string = …
 
 orText(3)          // T = int
@@ -169,7 +169,7 @@ and a field given in [`with { … }`](/spec/declarations/#changing-fields-with).
 - A value that converts to several members is an error naming them, since the program has to say
   which one it means:
 
-  ```text
+  ```avin
   val p: Named | Pet = Parrot("polly")
   // error: a `Parrot` is both a `Named` and a `Pet`, so it could be either member of
   // `Named | Pet`; give it the type you mean first, as in `val n: Named = …`
@@ -197,7 +197,7 @@ parameter is the argument's own type is more specific than one taking a union it
 it is more specific than one taking a trait. A union is more specific than any type its members all
 convert to:
 
-```text
+```avin
 show(n: int) -> string = "int"
 show(x: int | string) -> string = "int or string"
 show(x: Any) -> string = "any"
@@ -247,7 +247,7 @@ A union takes part in subtyping by its members:
 A `match` on a union value takes it apart by type, and must cover every member. A type pattern
 covers a member when every value of the member matches it:
 
-```text
+```avin
 data Token(text: string)
 
 render(v: int | string | Token) -> string = v match
@@ -267,7 +267,7 @@ render(v: int | string | Token) -> string = v match
   pattern, a constructor, a list or sequence pattern, a tuple and an extractor are each checked
   against the member they belong to, and count toward covering that member alone:
 
-  ```text
+  ```avin
   sign(v: int | string) -> string = v match
     n < 0 -> "negative" // the int member
     0 -> "zero"
@@ -282,7 +282,7 @@ render(v: int | string | Token) -> string = v match
 - **A type pattern that names no member and no type a member could hold** is an error, as a type
   pattern that can never match is on any value:
 
-  ```text
+  ```avin
   v match
     b: bool -> … // error: `bool` is no member of `int | string`, so this pattern can never
     // match
@@ -292,7 +292,7 @@ render(v: int | string | Token) -> string = v match
 
 A `match` that leaves members uncovered names each, as a type pattern:
 
-```text
+```avin
 kind(v: int | string | bool) -> string = v match
   _: int -> "int"
   _: string -> "string"
@@ -307,7 +307,7 @@ value; the program cannot tell which member the value was made as, and need not.
 A function's [clauses](/spec/declarations/#clauses) take a union parameter apart the same way, each
 clause naming a member:
 
-```text
+```avin
 size(x: int | string) -> int
 size(n: int) = n
 size(s: string) = s.charCount
@@ -319,7 +319,7 @@ size(s: string) = s.charCount
 where the test is known to have matched, as [`is`](/spec/operators-and-control-flow/#is) does on any
 value:
 
-```text
+```avin
 lengthOf(v: int | string) -> int
   if v is s: string then return s.charCount
   0
@@ -400,7 +400,7 @@ iint
 **Member calls.** `u.m(args)` on a union is looked up where it would be on the members' join, the
 type the branches of an `if` yielding each member agree on, and in the traits the union conforms to:
 
-```text
+```avin
 pet(a: Dog | Cat) -> string = a.name()        // Dog and Cat join to Animal, which has `name`
 shown(v: int | string) -> string = v.toString     // Display
 v.charCount
@@ -423,7 +423,7 @@ needs the union to meet its bound, as above.
 A function may declare a union of errors, and [`?`](/spec/errors/#the--operator) passes each kind on
 without a wrapper type:
 
-```text
+```avin
 load(path: string) -> Result[Config, IoError | ParseError]
   val text = readText(path)? // Result[string, IoError]
   val doc = parseDocument(text)? // Result[Document, ParseError]
@@ -446,7 +446,7 @@ On `Err(e)`, with `e` of type `E` and the enclosing function yielding errors of 
    yielding `ConfigError | Invalid`, each kind becomes a `ConfigError` by rule 2.
 4. **Otherwise the existing rule applies**: `F.from(e)` through `F`'s `From[E]`.
 
-```text
+```avin
 fetch(url: Url) -> Result[Page, NetError]
 
 load(path: string) -> Result[Config, IoError | ParseError]

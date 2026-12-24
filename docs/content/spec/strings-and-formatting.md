@@ -26,7 +26,7 @@ take) and a character count (what `take`, `drop`, `padStart` and `padEnd` take),
 A literal with a prefix does not end at `$"`, which is a double quote in its text. One that is to end
 with a dollar sign doubles the dollar:
 
-```text run
+```avin run
 main()
   println(raw"\s*$$")
   println(s"it costs 5$$")
@@ -48,7 +48,7 @@ A literal that spans lines is written `"""` … `"""`. Its content begins on the
 opening delimiter, which ends its line, so the column the block opens at plays no part in its value
 and a block reads the same at any depth. A block written on one line is an error.
 
-```text
+```avin
 render() -> string
     """
     one
@@ -112,7 +112,7 @@ receive a `\` at a line's end and the line break after it as written.
 In an `f"…"` literal, a `%` written right after a hole begins that hole's specifier, which says how
 the value is laid out:
 
-```text
+```avin
 val n = 7
 println(f"${n}%03d|${2.5}%08.2f|${"hi"}%-5s|")     // 007|00002.50|hi   |
 ```
@@ -183,7 +183,7 @@ There is no `%%`.
 is one that type takes, each flag has an effect under it, and a width or precision written as a hole
 is an integer.
 
-```text
+```avin
 val n = 7
 println(f"${n}%s")       // format `%s` expects a string or another value that is not a number, but the value has type `int`
 println(f"${n}%#d")      // the flag `#` has no effect under `%d`
@@ -202,7 +202,7 @@ Every interpolated string is a method call. The text before the opening quote na
 `StringContext`, the literal pieces between the holes become the context's parts, and the holes
 become the method's arguments:
 
-```text
+```avin
 p"text $a and ${b + 1}"
 // is exactly
 StringContext(["text ", " and ", ""]).p(a, b + 1)
@@ -230,7 +230,7 @@ declarations by name (`import sql.{Query}`). Importing a module that itself impo
 bring `sql"…"` into scope, and `s`, `f` and `raw` need no import. Using an interpolator that is not
 in scope is an error that names the module to import:
 
-```text
+```avin
 trait SqlInterpolation
   sql(args: SqlValue*) -> Query
 
@@ -256,7 +256,7 @@ warning points at the first such hole, once per literal, and says how to have ei
 `s` before the literal fills the hole in, and `s` with the dollar doubled (`s"…$$name…"`) keeps the
 text.
 
-```text
+```avin
 val suffix = "s"
 "!$suffix"         // warning: `$suffix` in this string literal is text
 "${suffix.len}"    // warning: `${suffix.len}` in this string literal is text
@@ -323,7 +323,7 @@ main()
 
 The core library declares the traits:
 
-```text
+```avin
 trait Writer
   write(text: string)
   writeChar(c: char) = …
