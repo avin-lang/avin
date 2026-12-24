@@ -43,8 +43,8 @@ place that assumes macOS, and each Linux branch the items below have to prove on
 | `recovery.sysl:13,17,24` | `_setjmp`/`_longjmp` into 64 words | glibc has both; its `jmp_buf` is 25 words on x86_64 and 39 on aarch64, within 64 |
 | `sockets.sysl:45-58`; `lookup.sysl:51-54,65-70`; `cpu.sysl:29-35` | Error numbers and `SOL_SOCKET`/`SO_ERROR` by `#if bsd` | Linux's numbers, in the `#else` branch |
 | **Standard library** | | |
-| `library/avin/process/process.avin:243-254` | `os()` is Sysl's `os()` | Answers `Linux`; the tests already branch on it |
-| `library/avin/time/zone.avin:487-520` | The tz database at `TZDIR` or `/usr/share/zoneinfo`, the host's zone at `/etc/localtime` | The same paths; a minimal container has no tz database, so the Linux image installs `tzdata` |
+| `library/avin/process/process.avin:344-345` | `os()` is Sysl's `os()` | Answers `Linux`; the tests already branch on it |
+| `library/avin/time/zone.avin:507-540` | The tz database at `TZDIR` or `/usr/share/zoneinfo`, the host's zone at `/etc/localtime` | The same paths; a minimal container has no tz database, so the Linux image installs `tzdata` |
 | `library/avin/net/tls`, `library/avin/crypto` | OpenSSL found by `pkg-config` | `libssl-dev`; the certificate store is the distribution's |
 | `library/avin/signal/signal.avin:16-37` | Eight signals by number | The eight are the same numbers on Linux |
 | **Tests** | | |

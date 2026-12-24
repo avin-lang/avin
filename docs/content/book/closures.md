@@ -7,7 +7,7 @@ weight: 7
 In Avin a function is a value, like a number or a string. It can be given a name, passed to another
 function, returned from one, and kept in a collection.
 
-```text run
+```avin run
 twice(f: (int) -> int, x: int) -> int = f(f(x))
 
 addThree(n: int) = n + 3
@@ -33,7 +33,7 @@ A lambda is its parameters, `->` and its body. Its parameter types are usually i
 is used; where they cannot be, they are written as in a function. Several parameters go in
 parentheses, and a body of several lines is an indented block.
 
-```text run
+```avin run
 main()
   val double = (x: int) -> x * 2
   val add = (a: int, b: int) -> a + b
@@ -57,7 +57,7 @@ A parameter can also be a pattern, which takes its argument apart as a `match` a
 inside a tuple, or a data value's fields. A pattern parameter is written inside the parentheses even
 when it is the only one.
 
-```text run
+```avin run
 data Point(x: int, y: int)
 
 main()
@@ -76,7 +76,7 @@ parentheses, an optional guard after `|`, then `->` and the body. They are tried
 [function's clauses](/spec/declarations/#clauses) are, and together they must cover every argument.
 The clauses go on the lines below a call's `(`, after a comma, or after `=`:
 
-```text run
+```avin run
 main()
   val xs = [Some(3), None, Some(12)]
   println(xs.map(
@@ -104,7 +104,7 @@ A lambda that uses each parameter once, in order, can use `_` for them: `_ + 3` 
 `_ * _` is `(a, b) -> a * b`. The [function types](/spec/types/#function-types) section of the
 specification has the rules, and the [placeholder](/spec/types/#placeholder-lambdas) form.
 
-```text run
+```avin run
 main()
   val xs = [4, 1, 3]
   println(xs.map(_ + 3))
@@ -123,7 +123,7 @@ main()
 A function can return a function. `adder(5)` returns a function that adds 5 to whatever it is given;
 the returned function remembers the `n` it was made with.
 
-```text run
+```avin run
 adder(n: int) -> (int) -> int = x -> x + n
 
 compose[A, B, C](f: (A) -> B, g: (B) -> C) -> (A) -> C = x -> g(f(x))
@@ -135,7 +135,7 @@ main()
   println(addTen(1))
   val shout = compose((s: string) -> s.toUpper, s -> s + "!")
   println(shout("hello"))
-  val pipeline = ((x: int) -> x * 2).andThen(addFive).andThen(_.toString() + " apples")
+  val pipeline = ((x: int) -> x * 2).andThen(addFive).andThen(_.toString + " apples")
   println(pipeline(10))
 ```
 
@@ -157,7 +157,7 @@ Three operators join functions without naming their argument. `f >> g` is the fu
 other way, as `g(f(x))` is written, the same as `g.compose(f)`. And `x |> f` gives `x` to `f`: it is
 the call `f(x)`, written in the order the work happens.
 
-```text run
+```avin run
 double(x: int) -> int = x * 2
 
 addOne(x: int) -> int = x + 1
@@ -209,7 +209,7 @@ A lambda that uses a name from around it is a **closure**: it captures the name 
 its value. When the name is a `var`, the closure can change it, and the change outlives the call that
 made the closure. Each call of `counter` makes a fresh `count`, so each counter counts on its own:
 
-```text run
+```avin run
 counter() -> () -> int
   var count = 0
   () ->
@@ -239,7 +239,7 @@ small piece of state is kept private: nothing but the function `counter` returne
 A higher-order function with type parameters works for every type. `iterate` applies a function `n`
 times to a starting value, whatever the type of that value:
 
-```text run
+```avin run
 iterate[T](n: int, f: (T) -> T, start: T) -> T
   var value = start
   for _ in 1..n do value = f(value)
@@ -262,7 +262,7 @@ main()
 Since functions are values, a collection can hold them. Here a table of named operations drives a
 tiny calculator:
 
-```text run
+```avin run
 main()
   val operations: Vector[(string, (int, int) -> int)] = [
     ("plus", (a, b) -> a + b),
