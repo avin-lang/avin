@@ -180,6 +180,15 @@ struct ClassSymbol
      * there, and every position of the trait such a method implements (`mark_static_impl_methods`).
      * No subclass overrides them. */
     static_slots: Buf[usize]
+    /** The function checking the `invariant` clauses it declares, where it has any
+     * (`declare_class_invariants`). */
+    invariant: Option[usize] = None
+    /** Those functions of every clause its objects are held to: of its superclasses, the furthest
+     * first, of its traits, and its own. */
+    guards: Buf[usize] = buf()
+    /** Whether a type below it has an invariant, and whether one is held to more than it is. */
+    guarded_below: bool = false
+    varied: bool = false
 
 /** A field a trait declares with a value. The trait reads it through `getter`, the `val` the field
  * is to every type conforming to it, and assigns a `var` one through `setter`; `init` computes its
@@ -1763,6 +1772,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     for id in 0..<c.classes.len()
         link_methods(&c, id, &linked)
     place_traits(&c)
+    declare_class_invariants(&c)
     mark_self_read_out(&c)
     refuse_restated_self_conformances(&c)
     for id in 0..<c.classes.len()
@@ -1839,6 +1849,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         settle_global(&c, g)
     check_tests_impls(&c)
     check_tests_files(&c)
+    mark_invariants(&c)
     check_expansion(&c)
     check_tailrec(&c)
     var reach = reach_graph(&c)
@@ -4843,7 +4854,7 @@ private declare_fields(c: *Checker, unit: usize)
 private is_open(c: *Checker, k: usize) -> bool = c.classes[k].decl.modifier != ""
 
 /** Whether a class is abstract, so it cannot be instantiated: an abstract class or a trait. */
-private is_abstract_class(c: *Checker, k: usize) -> bool = c.classes[k].decl.modifier == "abstract" || is_trait(c, k)
+is_abstract_class(c: *Checker, k: usize) -> bool = c.classes[k].decl.modifier == "abstract" || is_trait(c, k)
 
 /** Whether a class symbol is a trait. */
 is_trait(c: *Checker, k: usize) -> bool = c.classes[k].decl.modifier == "trait"
@@ -6778,7 +6789,7 @@ private owner_label(c: *Checker, f: usize) -> string = c.symbols[f].owner_class 
     None -> c.symbols[f].decl.name
 
 /** A member as its declaring type names it: `Shape.scale`. */
-private member_label(c: *Checker, f: usize) -> string = c.symbols[f].owner_class match
+member_label(c: *Checker, f: usize) -> string = c.symbols[f].owner_class match
     Some(k) -> s"${c.classes[k].name}.${c.symbols[f].decl.name}"
     None -> c.symbols[f].decl.name
 
@@ -7289,7 +7300,7 @@ private collect_traits(c: *Checker, t: &Type, out: *Buf[&Type])
     if c.classes[k].superclass is Some(sup) then collect_traits(c, substitute(sup, class_owner(k), args), out)
 
 /** The ids of the traits class `k` conforms to, each once. */
-private conformed_traits(c: *Checker, k: usize) -> Buf[usize] = trait_ids(c, own_class_type(c.classes[k], k))
+conformed_traits(c: *Checker, k: usize) -> Buf[usize] = trait_ids(c, own_class_type(c.classes[k], k))
 
 /** The ids of the traits data type `d` conforms to through its impls, each once. */
 private data_traits(c: *Checker, d: usize) -> Buf[usize] = trait_ids(c, own_type(c.data[d], d))
@@ -11479,7 +11490,7 @@ private same_declaration(a: &Type, b: &Type) -> bool = *a match
         _ -> false
     _ -> false
 
-private type_name_quoted(t: &Type) -> string = s"`${type_name(t)}`"
+type_name_quoted(t: &Type) -> string = s"`${type_name(t)}`"
 
 /** A type held to `Sendable` before the type of a field it holds was known. */
 struct LateSendable
@@ -12306,7 +12317,7 @@ private pattern_binds(p: &TPattern, bound: *Buf[usize])
 
 /** The expressions directly inside `e` that are evaluated where `e` is, in order: not the bodies of
  * the closures it makes, nor a lazy value's initializer. */
-private texpr_children(e: &TExpr) -> Buf[&TExpr]
+texpr_children(e: &TExpr) -> Buf[&TExpr]
     var out: Buf[&TExpr] = buf()
     e.kind match
         Call(_, args, _) -> push_all(&out, args)
@@ -12325,6 +12336,7 @@ private texpr_children(e: &TExpr) -> Buf[&TExpr]
         StoreField(object, _, value, _) ->
             out.push(object)
             out.push(value)
+        CheckInvariant(receiver, _, _) -> out.push(receiver)
         StoreGlobal(_, value, _) -> out.push(value)
         Block(items) -> push_all(&out, items)
         Let(_, value) -> out.push(value)
@@ -40997,6 +41009,12 @@ private narrowed_fields_reported(c: *Checker, x: usize, variants: Buf[ShapeVaria
         _ -> buf()
     val site = c.derived[x].site
     var ok = true
+    // A class's constructor checks its invariants and stops the program where one is broken, which what
+    // comes from outside must not do.
+    if *zonk(c, c.derived[x].target) is Class(k, _, _)
+        if c.classes[k].guards.len() > 0
+            derived_note(c, x, s"`${site.type_name}` cannot derive `${site.trait_text}`: it is a class with invariants, and a derived `build` cannot yet report one that a value read from outside breaks; write the impl, checking the values before it makes the object")
+            return false
     // The hook a broken invariant is reported through takes the variant's shape.
     if *zonk(c, c.derived[x].target) is Data(id, _, _)
         var held = false

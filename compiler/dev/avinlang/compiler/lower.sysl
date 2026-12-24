@@ -373,6 +373,8 @@ private struct Lowering
     profile: int = NotProfiled
     profile_rows: Buf[usize] = buf()
     profile_index: Map[usize, usize] = map()
+    /** Whether a check finds an object's invariants by its type record (`AnyInvariants`). */
+    record_invariants: bool = false
 
 /** One pack of a variant with hidden type parameters at one instance of its type: the instance, the
  * hidden types, the layout of its fields at them, and its descriptor's index in `layout_made`'s
@@ -531,7 +533,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         if x.table.len() > generic_base then generic_base = x.table.len()
     val local = local_values(program)
     val plan = option_plan(program)
-    val world = s"options ${plan.pointers} ${plan.nothing} ${plan.nothing_as_pointer} ${plan.nothing_as_object}"
+    val world = s"options ${plan.pointers} ${plan.nothing} ${plan.nothing_as_pointer} ${plan.nothing_as_object}" + guarded_types(program)
     val ordinals = local_ordinals(program)
     var constant_globals: Buf[bool] = buf()
     val keyer = key_maker(program, ordinals, constant_globals, world)
@@ -648,7 +650,8 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         // such a value does the same with the rendering entries.
         val compared = l.runtime_equality && add_equality_entries(&l)
         val shown = l.runtime_rendering && add_rendering_entries(&l)
-        if compared || shown then continue
+        val checked = l.record_invariants && add_invariant_entries(&l)
+        if compared || shown || checked then continue
         // Code compiled for fewer packs than the program has made is compiled again for them all.
         if !relower_stale(&l, &functions) then break
     l.dispatches = dispatches_in_order(l.dispatches, functions.len())
@@ -681,8 +684,19 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         l.stored.push("")
         l.reused.push(false)
     val inputs = KeyInputs(keyed, l.local_ordinals, l.instance_facts, devirt_facts, scalar_facts, constant_globals, world, l.own_keys, bodies_fingerprinted(l.keyer))
-    var mir = MirProgram(functions,l.strings, l.descriptors, l.records, l.closures, l.constants, l.traps, l.global_types, entry, init, l.bound, l.handles, tests, program.testing, entry_arguments, entry_answer, strings, l.c_handles, l.trampolines, l.global_list, string_names(l.strings), inputs, buf(), l.stored, l.reused, if debug then functions_debug(&l) else buf(), profile, l.profile_rows)
+    var mir = MirProgram(functions,l.strings, l.descriptors, l.records, l.closures, l.constants, l.traps, l.global_types, entry, init, l.bound, l.handles, tests, program.testing, entry_arguments, entry_answer, strings, l.c_handles, l.trampolines, l.global_list, string_names(l.strings), inputs, buf(), l.stored, l.reused, if debug then functions_debug(&l) else buf(), profile, l.profile_rows, l.record_invariants)
     mir
+
+/** The classes and traits with invariants, and what each is held to, as an instance's key tells them: the
+ * code of any call may check one. Empty in a program without them. */
+private guarded_types(program: TProgram) -> string
+    var out = ""
+    for k in program.classes
+        if k.guards.len() == 0 && !k.guarded_below then continue
+        out = out + s" guarded ${module_prefix(k.module_name)}.${k.name} ${k.decl.modifier} ${k.guarded_below} ${k.varied}"
+        for f in k.guards
+            out = out + s" ${module_prefix(program.symbols[f].module_name)}.${program.symbols[f].name}"
+    out
 
 // Lowers again each instance whose code was compiled for fewer packs of a variant than the program
 // has made since, which may reach more code and make more packs in turn; the packs are finite, as the
@@ -796,6 +810,11 @@ private is_class_constructor(program: TProgram, id: usize) -> bool
     symbol.owner_class match
         Some(k) -> symbol.constructor && program.classes[k].constructor == id
         None -> false
+
+/** Whether function `id` makes an object that is held to an invariant, which its caller's site is
+ * reported with. */
+guarded_constructor(program: TProgram, id: usize) -> bool =
+    is_class_constructor(program, id) && program.classes[program.symbols[id].owner_class.unwrap()].guards.len() > 0
 
 /** Whether a function has no code: an abstract method, or an abstract class's or a trait's constructor. */
 private never_compiled(program: TProgram, id: usize) -> bool
@@ -2344,6 +2363,7 @@ private generated_made(l: *Lowering, kind: u8, t: &Type) -> usize
     l.instance_index.put(key, index)
     if kind == AnyEquals || kind == AnyHash then l.runtime_equality = true
     if kind == AnyDisplay || kind == AnyDebug then l.runtime_rendering = true
+    if kind == AnyInvariants then l.record_invariants = true
     index
 
 private instance_key(function: usize, type_args: Buf[&Type], entry: bool) -> string
@@ -3259,7 +3279,7 @@ private add_variant_ancestors(l: *Lowering)
                 listed[target] = true
                 grew = true
         for a in ancestors do listed[a] = false
-        if grew then l.records[r] = TypeRecord(l.records[r].name, ancestors, l.records[r].equals, l.records[r].hash, l.records[r].display, l.records[r].debug, l.records[r].apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as)
+        if grew then l.records[r] = TypeRecord(l.records[r].name, ancestors, l.records[r].equals, l.records[r].hash, l.records[r].display, l.records[r].debug, l.records[r].apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as, l.records[r].invariant)
 
 /** Whether a value of type `from` is one of `to`, as `always_is` or a view through `view_as` shows. */
 private seen_as(l: *Lowering, from: KnownType, target: KnownType) -> bool
@@ -5046,7 +5066,8 @@ private last_part(e: &TExpr) -> &TExpr = e.kind match
 // precondition is reported at that call, which owes it. In the core library a failed check is
 // reported at the program's call into the library, which the context keeps, so nothing is taken.
 private take_caller_site(l: *Lowering, contract: TContract)
-    if contract.requires.len() == 0 || l.library then return
+    val function = l.instances[l.function_index].function
+    if (contract.requires.len() == 0 && !guarded_constructor(l.program, function)) || l.library then return
     l.contract_caller = machine_slot(l, MPtr)
     val site = fresh(l, MPtr)
     l.insts.push(Load(site, CallerSite))
@@ -8595,11 +8616,12 @@ private push_call(l: *Lowering, dest: Option[usize], callee: Callee, args: Buf[O
     if !(target is Some(false)) || owes_preconditions(l, callee) then l.insts.push(Store(CallerSite, TrapSiteAddress(trap_site(l, "", l.here))))
     l.insts.push(Call(dest, callee, args))
 
-/** Whether `callee` is an instance of a function of the program with `require` clauses. */
+/** Whether `callee` is an instance of a function of the program with `require` clauses, or of a
+ * constructor whose object is held to an invariant. */
 private owes_preconditions(l: *Lowering, callee: Callee) -> bool = callee match
     Direct(index) ->
         val inst = l.instances[index]
-        inst.generated == Written && !inst.entry && l.program.functions[inst.function].contract.requires.len() > 0
+        inst.generated == Written && !inst.entry && (l.program.functions[inst.function].contract.requires.len() > 0 || guarded_constructor(l.program, inst.function))
     _ -> false
 
 /** Continues only when `flag` is false; otherwise the program traps for `reason` at `at`. The
@@ -8793,6 +8815,9 @@ private lower_kind(l: *Lowering, e: &TExpr, tail: bool) -> Option[Operand] = e.k
             Some(field) -> if v is Some(x) then store_field(l, target, field, x)
             None -> ()
         if yields then v else None
+    CheckInvariant(receiver, left, _) ->
+        lower_invariant(l, receiver, left)
+        None
     Block(items) ->
         // A deferred statement runs after the block's last item, which is then not in tail
         // position; the block's value is kept in a slot while its deferred statements run.
@@ -9999,6 +10024,10 @@ private const RecordDebug: u8 = 9
 private const AnyDisplay: u8 = 10
 /** `debug` on a value of unknown type, through its record. */
 private const AnyDebug: u8 = 11
+/** The check of the invariants of an object of the type. */
+private const ObjectInvariants: u8 = 13
+/** The same for an object of unknown type, through its record. */
+private const AnyInvariants: u8 = 14
 
 /** Where a type record's entries are: after the ancestor count, `equals`, `hash`, `display` and
  * `debug`. */
@@ -10341,7 +10370,7 @@ private add_equality_entries(l: *Lowering) -> bool
             val compared = compared_as(l, t)
             val equals = generated(l, RecordEquals, compared)
             val hash = generated(l, RecordHash, compared)
-            l.records[r] = TypeRecord(record.name, l.records[r].ancestors, Some(equals), Some(hash), l.records[r].display, l.records[r].debug, l.records[r].apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as)
+            l.records[r] = TypeRecord(record.name, l.records[r].ancestors, Some(equals), Some(hash), l.records[r].display, l.records[r].debug, l.records[r].apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as, l.records[r].invariant)
             added = true
         r += 1
     added
@@ -10367,10 +10396,100 @@ private add_rendering_entries(l: *Lowering) -> bool
             if displays && display is None then display = Some(generated(l, RecordDisplay, t))
             if debugs && debug is None then debug = Some(generated(l, RecordDebug, t))
             if !same_entry(display, record.display) || !same_entry(debug, record.debug)
-                l.records[r] = TypeRecord(record.name, l.records[r].ancestors, l.records[r].equals, l.records[r].hash, display, debug, record.apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as)
+                l.records[r] = TypeRecord(record.name, l.records[r].ancestors, l.records[r].equals, l.records[r].hash, display, debug, record.apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as, l.records[r].invariant)
                 added = true
         r += 1
     added
+
+/** Gives the type record of every class some object is of, and that has an invariant, the check of its
+ * objects; whether it gave any. */
+private add_invariant_entries(l: *Lowering) -> bool
+    var added = false
+    var r = 1usize
+    while r < l.records.len()
+        val record = l.records[r]
+        val t = l.record_types[r]
+        if record.invariant is None && l.object_records[r]
+            if *t is Class(k, _, _)
+                val held = l.program.classes[k]
+                if held.guards.len() > 0 && held.decl.modifier != "trait" && held.decl.modifier != "abstract"
+                    val check = generated(l, ObjectInvariants, t)
+                    l.records[r] = TypeRecord(record.name, l.records[r].ancestors, l.records[r].equals, l.records[r].hash, l.records[r].display, l.records[r].debug, l.records[r].apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as, Some(check))
+                    added = true
+        r += 1
+    added
+
+// The check of the invariants of the object `receiver`, after what `left` names, or with it empty, of the
+// object a constructor made, which its own caller's site then stands for. The type the object is seen as
+// decides the clauses, unless an object seen as it may be held to more: its own type's record then has
+// the check. The site is handed over as a call's is, in the context.
+private lower_invariant(l: *Lowering, receiver: &TExpr, left: string)
+    val t = concrete(l, receiver.ty)
+    val kind = *t match
+        Class(k, _, _) ->
+            val held = l.program.classes[k]
+            if held.guards.len() > 0 && (left == "" || !held.varied) then ObjectInvariants
+            elif held.guarded_below then AnyInvariants
+            else return
+        AnyType -> AnyInvariants
+        _ -> return
+    val object = lower_expr(l, receiver) match
+        Some(x) -> x
+        None -> return
+    var site: Operand = NullAddress
+    if left == ""
+        // The object is complete, and a clause may hand it to another thread.
+        l.insts.push(Publish)
+        site = load(l, l.contract_caller).unwrap_or(NullAddress)
+    else site = TrapSiteAddress(trap_site(l, left, l.here))
+    val check = generated(l, kind, if kind == AnyInvariants then AnyType else t)
+    val saved = fresh(l, MPtr)
+    if l.library then l.insts.push(Load(saved, CallerSite))
+    l.insts.push(Store(CallerSite, site))
+    var operands: Buf[Operand] = buf()
+    operands.push(object)
+    l.insts.push(Call(None, Direct(check), operands))
+    if l.library then l.insts.push(Store(CallerSite, Value(saved)))
+
+// Checks every clause an object of type `t` is held to, unless the thread is checking an invariant
+// already: a call a clause makes is not checked itself. Each clause's function takes the site the
+// check was given as its caller's.
+private object_invariants(l: *Lowering, t: &Type, key: string) -> MirFunction
+    val object = Value(fresh(l, MRef))
+    val site = fresh(l, MPtr)
+    l.insts.push(Load(site, CallerSite))
+    val busy = fresh(l, MInt(32))
+    l.insts.push(Load(busy, CheckingWord))
+    val check = new_block(l)
+    val done = new_block(l)
+    finish_into(l, Branch(compare(l, CmpEq, Value(busy), ConstInt(32, 0)), check, done), check)
+    l.insts.push(Store(CheckingWord, ConstInt(32, 1)))
+    if *t is Class(k, _, _)
+        for f in l.program.classes[k].guards
+            l.insts.push(Store(CallerSite, Value(site)))
+            var operands: Buf[Operand] = buf()
+            operands.push(object)
+            l.insts.push(Call(None, Direct(instance(l, f, implementation_args(l, t, f))), operands))
+    l.insts.push(Store(CheckingWord, ConstInt(32, 0)))
+    finish_into(l, Jump(done), done)
+    finish(l, Return(None))
+    MirFunction("avin.invariants." + key, mir_signature(single(MRef), None), l.values, l.slots, l.blocks)
+
+// Checks an object of any type by its type record, which has the check where the type has invariants.
+private any_invariants(l: *Lowering) -> MirFunction
+    val object = Value(fresh(l, MRef))
+    val code = runtime_call(l, "avin_rt_invariants_of", [MRef], MPtr, [object])
+    val check = new_block(l)
+    val done = new_block(l)
+    finish_into(l, Branch(compare(l, CmpEq, code, NullAddress), done, check), check)
+    var params: Buf[MirType] = buf()
+    params.push(MRef)
+    var operands: Buf[Operand] = buf()
+    operands.push(object)
+    l.insts.push(Call(None, Indirect(code, l.signatures.plain(params, None)), operands))
+    finish_into(l, Jump(done), done)
+    finish(l, Return(None))
+    MirFunction("avin.any.invariants", mir_signature(single(MRef), None), l.values, l.slots, l.blocks)
 
 private same_entry(a: Option[usize], b: Option[usize]) -> bool = a match
     Some(x) -> b match
@@ -10592,6 +10711,8 @@ private lower_generated(l: *Lowering, inst: Instance) -> MirFunction
     if kind == RecordDebug then return record_rendering(l, t, "debug")
     if kind == AnyDisplay then return any_rendering(l, "display", RecordDisplayEntry)
     if kind == AnyDebug then return any_rendering(l, "debug", RecordDebugEntry)
+    if kind == ObjectInvariants then return object_invariants(l, t, key)
+    if kind == AnyInvariants then return any_invariants(l)
     if kind == AnyEquals
         val a = Value(fresh(l, MRef))
         val b = Value(fresh(l, MRef))
@@ -11235,6 +11356,7 @@ private write_operand(l: *Lowering, w: *EntryWriter, o: Operand) -> bool
             w.text(l.traps[site].name)
         CallerSite -> w.word("cs")
         OwnerWord -> w.word("ow")
+        CheckingWord -> w.word("cw")
         ClosureRunner -> w.word("cr")
         TrampolineAddress(_) -> return false
     true
@@ -11254,6 +11376,7 @@ private read_operand(l: *Lowering, r: *EntryReader, resolve: bool) -> Option[Ope
     if tag == "n" then return Some(NullAddress)
     if tag == "cs" then return Some(CallerSite)
     if tag == "ow" then return Some(OwnerWord)
+    if tag == "cw" then return Some(CheckingWord)
     if tag == "cr" then return Some(ClosureRunner)
     if tag == "k" || tag == "f"
         if !resolve
