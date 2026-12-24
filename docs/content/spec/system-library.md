@@ -3438,7 +3438,7 @@ true
 ### Character properties
 
 What the Unicode Character Database, version 17.0.0, says of a character: for shaping text, laying it
-out in both directions and breaking it into lines.
+out in both directions, breaking it into lines and forming the syllables of the Indic scripts.
 
 | Function | Answers | Its name in the database |
 | --- | --- | --- |
@@ -3451,9 +3451,14 @@ out in both directions and breaking it into lines.
 | `combiningClass(c)` | an `int` from 0 to 254 | `Canonical_Combining_Class` |
 | `lineBreakClass(c)` | a `LineBreakClass`: `Alphabetic`, `Glue`, `Ideographic` … | `Line_Break` |
 | `joiningType(c)` | a `JoiningType`: `DualJoining`, `RightJoining`, `Transparent` … | `Joining_Type` |
+| `indicSyllabicCategory(c)` | an `IndicSyllabicCategory`: `Consonant`, `Virama`, `VowelDependent`, `Other` … | `Indic_Syllabic_Category` |
+| `indicPositionalCategory(c)` | an `IndicPositionalCategory`: `Left`, `Top`, `BottomAndRight`, `NotApplicable` … | `Indic_Positional_Category` |
 
 ```avin run
-import avin.unicode.{Script, bidiClass, generalCategory, mirrored, script, scriptExtensions}
+import avin.unicode.{
+  Script, bidiClass, generalCategory, indicPositionalCategory, indicSyllabicCategory, mirrored,
+  script, scriptExtensions
+}
 
 main()
   println(script('ب'))
@@ -3463,6 +3468,8 @@ main()
   println(mirrored('('))
   println(generalCategory('\u{301}').isMark)
   println(Script.named("Grek").map(s -> s.longName))
+  println(indicSyllabicCategory('\u{94d}'))
+  println(indicPositionalCategory('\u{93f}'))
 ```
 
 ```text output
@@ -3473,6 +3480,8 @@ AL
 Some())
 true
 Some(Greek)
+Virama
+Left
 ```
 
 - **Each takes a `char` or a code point as an `int`**, so code points kept in an array need no
@@ -3480,15 +3489,22 @@ Some(Greek)
   unassigned code point has the values the database gives it, which for some ranges are not the
   usual ones: one set aside for a script written right to left has that direction. A number that is
   not a code point is answered as an unassigned one in no such range.
-- **`GeneralCategory`, `Script`, `BidiClass`, `LineBreakClass` and `JoiningType` are
+- **`GeneralCategory`, `Script`, `BidiClass`, `LineBreakClass`, `JoiningType`,
+  `IndicSyllabicCategory` and `IndicPositionalCategory` are
   [enumerations](/spec/derivation/#enumerations)**. A variant's name is the value's long name in the
   database without its underscores: `Old_Italic` is `Script.OldItalic`.
 - **`shortName` and `longName` are the database's own names** of a value, `Ital` and `Old_Italic`,
-  and `Script.named(name)` is the value of either, ignoring case, or `None`; the other four
+  and `Script.named(name)` is the value of either, ignoring case, or `None`; the other six
   enumerations have the same three.
 - **A `GeneralCategory` says which group it is in**: exactly one of `isLetter`, `isMark`,
   `isNumber`, `isPunctuation`, `isSymbol`, `isSeparator` and `isOther` is true of it, and
   `isCasedLetter` is true of upper, lower and title case letters.
+- **A character the database lists no Indic category for is `IndicSyllabicCategory.Other` and
+  `IndicPositionalCategory.NotApplicable`**, whose short name is `NA`, and so is an unassigned code
+  point. A few characters of other scripts are listed, the digits `0` to `9` as `Number` among them.
+- **`indicPositionalCategory(c)` is where the database says a sign is drawn**, not what a font does:
+  a sign to the `Left` follows its consonant in the text, and `VisualOrderLeft` one, as in Thai,
+  precedes it.
 - **`scriptExtensions(c)` is in the order of `Script.values`**, and is `script(c)` alone for a
   character no scripts share.
 - **`mirrored(c)` is `None` for a character no other is the mirror image of**, which includes some

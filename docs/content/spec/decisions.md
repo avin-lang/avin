@@ -21605,3 +21605,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   runtime's callback marks, so a parked lightweight thread's context keeps its exact shadow stack
   and is walked as an attached thread's is, and switching stacks happens only at the runtime's own
   safepoints, so no collection sees one half done.
+- Proposed (branch `indic-categories`): **the Indic syllabic and positional categories are character
+  properties of [`avin.unicode`](/spec/system-library/#character-properties)**,
+  `indicSyllabicCategory(c)` and `indicPositionalCategory(c)`, in the form of the other enumerated
+  properties: enumerations of every value the database names, by its long names, `NA`'s variant
+  therefore `NotApplicable`. Their numbers are in `avin.unicode.tables.indic`, not in
+  `avin.unicode.tables`, so that a program using `avin.regex` carries nothing of them. A program that
+  imports `avin.unicode` does carry the two enumerations' descriptions, about 29 kilobytes. WHY:
+  shaping the Indic scripts asks both, and one rule of naming and one home serve all the properties.
+  ALTERNATIVES: a module of their own, `avin.unicode.indic`, not exported by `avin.unicode`, which
+  spares its other users the 29 kilobytes until the compiler leaves out descriptions nothing reads;
+  only the values the Indic scripts of today use; `NA` as the variant's name.
+
