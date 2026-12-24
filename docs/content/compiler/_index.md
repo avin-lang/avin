@@ -207,12 +207,16 @@ instance whose own key has an entry replays the requests, so the instances and t
 lowering the instance would grow them, and reads the code back by those names; an entry naming a type
 or function the program no longer has is read without being made and lowered fresh instead. A trap
 site inside the instance's declaration is kept counted from the declaration's start, so a function
-that moved keeps its entry and its sites report their new lines. Only the program's own functions
+that moved keeps its entry and its sites report their new lines. One outside it,
+as every place in an actor's arms is, is kept counted from the declaration its site is named by. Only the program's own functions
 with bodies get lowered entries: closure entries, bindings and the functions lowering makes are small
 and lowered every build. Its **text entry**, under its finished key and the facts emission reads of
 the whole program for it (for each call, the callee's symbol and signature, whether it may collect
-and whether the call may close a cycle of the call graph; a shim's extensions), holds its LLVM text
-and the declarations the text needs.
+and whether the call may close a cycle of the call graph; a shim's extensions; the name of each trap
+site its code uses), holds its LLVM text and the declarations the text needs. The sites' names count
+for a binding above all, which has no body to give its key a place: the members of a `@sysl` trait
+that a handle conforms to are declared once for both, so their sites are named by their offset in the
+file, and lines added above the trait emit those members again.
 
 **The instance key.** An instance's text is reused only while everything it was made from is the
 same. The key is a hash over:
@@ -445,6 +449,30 @@ and a build without it carries no debug information at all.
   and a function declared in a unit that does not define it carries no subprogram. Both `-O0` and
   `-O2` keep the information valid: clang's verifier, which drops debug information it finds
   invalid with a warning, accepts every unit.
+
+## Profiles
+
+`avin run --profile` and `avin build --profile` build a program that counts and times the calls of its
+own functions ([profiling](/getting-started/profiling/); `profile.sysl` in the compiler and in the
+runtime). A program built without it holds no call of any of this.
+
+- **Lowering puts the calls in.** Once every instance is lowered, and before anything inlines or
+  removes a call, each function with a row calls `avin_rt_profile_enter` with its row as it begins and
+  `avin_rt_profile_leave` before it returns, so the counts are those of the calls as written, at both
+  optimization levels. Neither entry collects. A function that loops on itself in tail position counts
+  each pass with `avin_rt_profile_again`.
+- **A tail call stays one where the callee has a row.** The caller calls `avin_rt_profile_hand` before
+  it and nothing after it; its entry is marked, and ends when the callee's does. A function met again
+  in a chain of such calls takes up its own entry, so an endless chain needs no more entries than it
+  has functions. A tail call of a function value, through a method table or of the library may reach a
+  function that says nothing, so the caller leaves after it and it is an ordinary call.
+- **Rows are trap sites**: a function's name as the reason, and its place. `main` gives the runtime the
+  table before the module-level values are made.
+- **Each thread keeps the calls it is inside and a clock that stops while it waits.** The sums are kept
+  for each carrier, which one thread at a time runs on, so counting takes no lock. A contained trap or
+  a cancellation, which drops frames, ends the calls in them.
+- **A profiled build does not use the instance cache**, since rows are numbered across the whole
+  program; `avin run` keeps its executable beside the plain one.
 
 ## Sysl bindings and the shim cache
 

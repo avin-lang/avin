@@ -26,7 +26,9 @@ itself, through any symbolic link to it. It never writes there: the runtime arch
 shims it builds are kept in `~/Library/Caches/avin/<version>` (`$XDG_CACHE_HOME/avin` or
 `~/.cache/avin` elsewhere; `AVIN_CACHE` names another directory), and so are a program's executables
 and what its builds keep for the next, in a directory of the program's own under `build/` there.
-Nothing is written beside the program.
+Nothing is written beside the program. The packages a program depends on are fetched into `avin/pkg` in
+the user's cache directory whatever `AVIN_CACHE` says: it names the directory of builds only
+([fetched packages](/spec/packages/#fetched-packages-and-avinsum)).
 
 What an installed `avin` runs:
 
@@ -100,6 +102,8 @@ A program is a source file or a directory: `avin run my-program` builds every `.
 file under `my-program/`. `build`, `run` and `test` all take `-O0` or `-O2`, and build at `-O2` by
 default. `build` and `emit-llvm` also take `-g`, which builds the program with debug information
 for a debugger such as lldb: [Debugging](/getting-started/debugging/) shows a session.
+`run` and `build` take `--profile`, which counts and times the calls of the program's functions:
+[Profiling](/getting-started/profiling/) finds a slow one.
 
 `run` is the default command and the current directory the default program, so inside a package
 (or a directory of `.avin` files) these are all the same:
