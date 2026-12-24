@@ -211,8 +211,41 @@ if closed then _ = conn.close() else _ = conn.held()
 
 **A deferred statement may drop its `Result`**: `defer f.close()` runs while its block is being left,
 where no `?` or `return` could pass a failure on. A lambda written inside one is a function of its
-own and follows the rule. Values of every other type are dropped freely: a statement such as
-`buffer.append(x)` that answers the buffer needs no `_ =`.
+own and follows the rule. Values of every other type are dropped freely, a function with a warning
+(below): a statement such as `buffer.append(x)` that answers the buffer needs no `_ =`.
+
+### A function thrown away is warned of
+
+A function value thrown away is nearly always a call whose parentheses were forgotten, so **it
+is warned of in each of the places above**, and in a deferred statement and an argument
+[passed by name](/spec/by-name/) whose parameter yields `unit`, since `defer close` closes nothing:
+
+```avin
+add() = println("added")
+
+button(label: string, act: () -> unit) = act()
+
+main()
+  button("Add one", () -> add)   // warning: `add` is named here but not called
+  button("Add one", () -> add()) // calls it at each press
+  button("Add one", add)         // so does passing the function itself
+```
+
+The warning is at the function, and says how to call it and how to drop it on purpose:
+
+| Thrown away | Warning |
+|---|---|
+| a function that takes nothing, by name | `` `add` is named here but not called, so it does nothing; write `add()` to call it, or `_ = add` to drop it on purpose `` |
+| one that takes parameters | `` `d.save` is named here but not called, so it does nothing; write `d.save(…)` with the `string` it takes, or `_ = d.save` to drop it on purpose `` |
+| what a call answers | `` the function `maker()` answers is not called, so it does nothing; write `maker()()` to call it, or `_ = maker()` to drop it on purpose `` |
+| a lambda | `` this lambda is not called, so its body never runs; write its body alone, or `_ = …` to drop it on purpose `` |
+
+Where the body of a lambda or a function yielding `unit` is an `if` or a `match`, each branch and arm
+that gives a function is warned of. **`_ = add` says it is on purpose and is silent.** So is a method
+declared with no parameter list, which its name alone calls; a lambda whose result is a type
+parameter or a function type, which yields the function; and a value that only holds a function, such
+as an `Option`, a tuple or a union. A warning
+[never fails a build](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of).
 
 ## The Error trait
 
