@@ -20,7 +20,7 @@ trap's report.
 program with `message` at the place it is called, and has type `Nothing`, so it stands where a value
 of any type is expected:
 
-```text
+```avin
 val n: int = if ok then 1 else fail("no") // traps with `no`, at main.avin:2:36
 ```
 
@@ -36,7 +36,7 @@ guarantees as it goes; a contract states what a caller owes and what it is owed.
 `fail` has, so a branch of any type may be one; reached, they trap with `not implemented`, or
 `not implemented: ` and the message.
 
-```text
+```avin
 half(n: int) -> int
   require n rem 2 == 0, s"$n is even"
   n / 2
@@ -52,7 +52,7 @@ area(s: Shape) -> real = s match
 library asked for it, as `m(k)` on a missing key does, or a check failed there, such as an overflow,
 reports the place where the program last called into the library, with the library's reason:
 
-```text
+```avin
 main()
   val b = Buffer[int]()
   b.remove(0) // traps with `index out of range`, at main.avin:3:3
@@ -93,13 +93,33 @@ A reason wider than 76 columns is wrapped at spaces, as a compile-time message i
 under the reason's first character and no backquoted span broken. A line break in the reason itself
 is kept. A place is never broken, whatever its width.
 
+**No character of a report moves the terminal it is read in.** A reason, or an actor's name, may hold
+text from outside the program, so these characters are written as a string literal writes them, `\r`,
+`\0`, `\u{1b}`, `\u{202e}`:
+
+- every control character (`char.isControl`) but the line break and the tab, which stay as they are;
+- the line and paragraph separators, U+2028 and U+2029;
+- the controls of text direction, U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069.
+
+```text
+fail("no route for /\u{1b}[2J\r") // avin: trap: no route for /\u{1b}[2J\r
+```
+
+Every other character, a backslash among them, is written as it is, and a line's width is that of the
+text written. Only the report changes: an actor's `Failed` reason and the text a test's `should_trap`
+names are the reason as the program gave it. The same holds for what the
+[deadlock report](/spec/threads/#diagnostics) and an actor's restart say, for the error
+[`main`](/spec/declarations/#main) answers, and for the `report` of a
+[command-line mistake](/spec/system-library/#avincli). A program that wants color in
+its errors prints them itself.
+
 ## The ? operator
 
 `expr?` unwraps `Ok(v)` or `Some(v)` to `v`. On `Err(e)` or `None` it returns from the enclosing
 function immediately. On a `Result`, the error is converted through `From` when the caller's error
 type differs:
 
-```text
+```avin
 data ConfigError
   Unreadable(cause: IoError)
   Malformed(cause: ParseError)
@@ -171,7 +191,7 @@ not, with nobody to read it. A value is thrown away where it is:
 - a branch of an `if` without `else`, or of an `if` or `match` written as a statement;
 - the body of a loop.
 
-```text
+```avin
 save(text: string)
   fs.writeText("out.txt", text) // error: a `Result` is discarded here
 ```
@@ -185,7 +205,7 @@ A failure is handled with `?`, a `match`, or one of `Result`'s methods (`getOrEl
 **`_ = e` drops a value on purpose**: it evaluates `e` and keeps nothing, which says to a reader that
 the failure was considered and does not matter, as with a socket closed after its answer was read:
 
-```text
+```avin
 _ = fs.remove(scratch)
 if closed then _ = conn.close() else _ = conn.held()
 ```
@@ -199,7 +219,7 @@ own and follows the rule. Values of every other type are dropped freely: a state
 
 An error meant for a person to read is an `Error`, a core trait in the prelude:
 
-```text
+```avin
 trait Error: Display
   message -> string
   cause -> Option[Error] = None
@@ -222,7 +242,7 @@ trait Error: Display
   cause of its own, so it shows once.
 - **A type of the program's own becomes one** by giving it a message:
 
-```text
+```avin
 data ParseError(line: int, text: string)
 
 impl Error for ParseError
@@ -234,7 +254,7 @@ impl Error for ParseError
 message is `text` and whose cause is `e`. The text is passed [by name](/spec/by-name/), so it is
 built only for an `Err`. Contexts nest, the outermost first when shown:
 
-```text
+```avin
 loadConfig(path: string) -> Result[Config, ContextError]
   val text = fs.readText(path).context(s"loading $path")?
   parseConfig(text).context("reading the settings")
@@ -254,7 +274,7 @@ answering `Result[T, Error]` can `?` every error type, each passed on unchanged,
 
 Both are `data` types of the core library, written in Avin:
 
-```text
+```avin
 data Option[+T]
   Some(value: T)
   None
@@ -325,7 +345,7 @@ instance of any `Option` or `Result` with the other arguments: a module's `val n
 `Either` holds a value of one of two types. It is a `data` type of the core library, written in Avin,
 covariant in both sides:
 
-```text
+```avin
 data Either[+L, +R]
   Left(value: L)
   Right(value: R)

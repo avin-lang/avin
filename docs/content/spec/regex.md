@@ -9,7 +9,7 @@ compiled into a program of matching operations, and run by a backtracking matche
 characters. It is imported like any module: `import avin.regex.{Regex, Match}` for the types, and
 `import avin.regex` for the string method `r`.
 
-```text
+```avin
 import avin.regex
 import avin.regex.Regex
 
@@ -26,7 +26,7 @@ A pattern is easiest to read in a `raw` literal, where a backslash is written on
 holes, `$$` as a dollar sign and `$"` as a double quote, so a pattern ending in `$` is written with
 `$$`:
 
-```text run
+```avin run
 import avin.regex.Regex
 
 main()
@@ -72,7 +72,7 @@ offset the API answers with is a **byte offset** into the text, as every string 
 | `(?:X)` `(?>X)` | A group that only groups; an atomic group, matched once and never tried another way |
 | `(?=X)` `(?!X)` `(?<=X)` `(?<!X)` | Lookahead and lookbehind, each positive or negative |
 | `\1` … `\k<name>` | The text a group matched, again |
-| `^` `$` `\A` `\z` `\Z` `\G` | Start; end, or before a line terminator ending the input; start of input; end of input; end or before a final line terminator; where the previous match ended |
+| `^` `$` `\A` `\z` `\Z` `\G` | Start; end, or before a line terminator ending the input; start of input; end of input; end or before a final line terminator; where the previous match ended, and for a first search [where it starts](#searching-from-a-position) |
 | `\b` `\B` | A word boundary, and anywhere else |
 | `\b{g}` | A boundary between grapheme clusters |
 | `\X` | One extended grapheme cluster: a user-perceived character such as `e` and a combining accent, a flag, or an emoji sequence |
@@ -168,7 +168,7 @@ input, past its budget of 10000000 steps; make a repetition possessive or atomic
 answers a `Result` instead: `Ok` with what the plain search gives, or `Err` with a `MatchError`. A
 program searching text or with patterns from outside it uses the checked forms, and goes on:
 
-```text
+```avin
 grep(r: Regex, lines: Vector[string]) -> Result[int, MatchError]
   var n = 0
   for line in lines
@@ -227,6 +227,7 @@ is repeated or tried more than once:
 | `tryReplaceAllIn(s, …)`, `tryReplaceFirstIn(s, r)`, `tryReplaceSomeIn(s, f)`, `trySplit(s)` | The replacing and splitting searches, checked: `Result[string, MatchError]` and `Result[Array[string], MatchError]`; `Pattern` has `trySplit(s, limit = 0)` |
 | `regex`, `toString`, `pattern` | The pattern as written; `pattern` is a `Pattern`, with `pattern`, `groupCount` and `split` |
 | `debug(r)` | The pattern as a string literal, `Regex("\\d+")`, which is how the REPL and a failed `assertEq` show a regex; a `Pattern` and a `Match` likewise, `Match("42")` |
+| `matches(input, from, lastEnd)`, `findFirstMatchIn(input, from, lastEnd)`, … | The searches of a `MatchInput` [from a position](#searching-from-a-position) |
 | `Regex.quote(text)` | A pattern matching `text` literally: `\Q`, the text, `\E`, each `\E` in the text written so it does not end the quotation |
 | `Regex.quoteReplacement(text)` | A replacement writing `text` literally: each `\` and `$` with a backslash before it |
 
@@ -254,7 +255,7 @@ for each group, or `rest*` for those left. A group that took no part gives the e
 regex with no groups is a test, written `word()`. `Groups`, imported from `avin.regex`, a
 `SeqExtractor[Match, List[string]]`, takes apart a `Match` found by any regex the same way, and does not match a match of a pattern with no groups.
 
-```text
+```avin
 val date = Regex("(\\d{4})-(\\d\\d)-(\\d\\d)")
 
 describe(s: string) -> string = s match
@@ -314,6 +315,112 @@ character family`.
 
 **Not supported**, each reported as a `PatternError` whose description begins `Unsupported`: the
 flag `c`, canonical equivalence, and `\N{…}`, a character by its name.
+
+## Searching from a position
+
+`MatchInput(text)` is a text ready to be searched from any place in it, by any number of regexes. It
+reads the text's characters once, so a search through it costs only what the matcher does: a tokenizer
+that tries regexes at each place of a long text takes time in proportion to the text.
+
+```avin run
+import avin.regex.{MatchInput, Regex}
+
+val kinds = [
+  ("space", Regex("\\s+")),
+  ("number", Regex("(?<!\\w)\\d+")),
+  ("name", Regex("[\\p{L}_]\\w*")),
+]
+
+main()
+  val input = MatchInput("x1 = 42")
+  var from = 0
+  while from < input.end
+    var kind = "other"
+    var next = input.characterEnd(from)
+    for (name, regex) in kinds if kind == "other"
+      regex.findPrefixMatchOf(input, from) match
+        Some(m) ->
+          kind = name
+          next = m.end()
+        None -> ()
+    if kind != "space" then println(s"$kind ${input.source.slice(from, next)}")
+    from = next
+```
+
+```text output
+name x1
+other =
+number 42
+```
+
+Each of these takes the input, the position `from` and the place `lastEnd`, both of which may be left
+out: `from` is then 0 and `lastEnd` is `from`.
+
+| Search | What it answers |
+| --- | --- |
+| `findPrefixMatchOf`, `findPrefixOf` | A match that starts exactly at `from` |
+| `findFirstMatchIn`, `findFirstIn` | The first match that starts at `from` or after it |
+| `findAllMatchIn`, `findAllIn` | Every match from `from` on |
+| `matches` | Whether the text from `from` to the end matches; for an unanchored regex, whether any part of it does |
+| `tryFindPrefixMatchOf`, … | Each one's [checked](#matching) form |
+
+**Positions are byte offsets of the whole text**, those given and those a match answers. A position is
+where a character begins, or the end of the text; one below 0, past the end or inside a character
+traps, in a checked search too.
+
+**The text before `from` is seen**, though no match takes any of it. `^` and `\A` match at the start of
+the text and not at `from`, `(?m)^` after a line terminator, `\b` and `\B` look at the character before
+`from`, and a lookbehind reads back past it.
+
+**`\G` matches at `lastEnd`**: at `from` where it is left out, at any other position given, and nowhere
+where it is -1. In `findAllIn` and `findAllMatchIn` that is so for the first match, and after it `\G`
+matches where the match before ended.
+
+**`input.until(end)` is the same text ending at `end`.** `$`, `\z`, `\b` and a lookahead see nothing
+after `end`, as if the text were cut there, while positions stay those of the whole text and the text
+before is still seen. It copies nothing, so a tokenizer going line by line may bound each line. The
+bounded input's positions go up to `end`, and its own `until` can only bring the end nearer.
+
+| Member of `MatchInput` | What it answers |
+| --- | --- |
+| `source` | The whole text |
+| `end` | Where searches end: the text's length, or what `until` was given |
+| `until(end)` | The same text, searches ending at `end` |
+| `characterEnd(at)` | Where the character that begins at `at` ends and the next one begins; it traps at the end |
+
+**Going on after a match.** The next search goes from `m.end()`. After an empty match that would find
+the same match again, so it goes from `input.characterEnd(m.end())`, and an empty match at `input.end`
+is the last. `findAllIn` and `findAllMatchIn` do this themselves.
+
+**Several regexes at once.** `MatchScanner(input, regexes)` searches with a `Vector` of regexes for the
+match that starts first. `scanner.findFirstMatch(from, lastEnd)` answers an `Option[(int, Match)]`: the
+index of the regex that made the match, and the match. Where two start at one place the regex earlier in
+the vector wins. `tryFindFirstMatch` is its checked form.
+
+```avin run
+import avin.regex.{MatchInput, MatchScanner, Regex}
+
+main()
+  val line = MatchInput("say \"hi\" // aloud")
+  val scanner = MatchScanner(line, [Regex("//.*"), Regex("\"[^\"]*\""), Regex("\\w+")])
+  var from = 0
+  while scanner.findFirstMatch(from) is Some((which, m))
+    println(s"$which ${m.matched}")
+    from = m.end()
+```
+
+```text output
+2 say
+1 "hi"
+0 // aloud
+```
+
+A scanner remembers the match each regex found, so as the
+position moves on a regex runs again only once the position has passed its match; a regex with `\G` in
+it also runs again when `lastEnd` changes. An earlier position may be asked about at any time.
+
+A `MatchInput` belongs to one thread, as the searches through it share the room they work in, and so
+does a `MatchScanner`: neither is sendable. The searches of a `string` make an input of their own.
 
 ## `Match` and `MatchIterator`
 

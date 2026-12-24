@@ -8,10 +8,10 @@ weight: 23
 zones. It is written in Avin; the clocks, the host's zone database and the local zone are reached
 through [Sysl bindings](/spec/sysl-bindings/), and the calendar arithmetic is Sysl's `sysl.time`.
 
-```text
-import avin.time.{now, monotonic, date, dateTime, zone, hours, months}
+```avin
+import avin.time.{ZoneError, ZoneTimeError, now, monotonic, date, dateTime, zone, hours, months}
 
-main()
+main() -> Result[unit, ZoneError | ZoneTimeError]
   val start = monotonic()
   val toronto = zone("America/Toronto")?
   val meeting = dateTime(2026, 3, 7, 9, 0).atZone(toronto)?
@@ -19,6 +19,7 @@ main()
   println(meeting + hours(24)) // 2026-03-08T10:00:00-04:00[America/Toronto]
   println(date(2026, 1, 31) + months(1)) // 2026-02-28
   println(s"stamped ${now()}, took ${monotonic() - start}")
+  Ok(())
 ```
 
 ## Eight types
@@ -156,7 +157,8 @@ past the month's end, trap. On a `Zoned` the wall reading changes and the zone r
 **Starting points.** `startOfYear`, `startOfMonth` and `startOfWeek` (the Monday) on `Date`,
 `DateTime` and `Zoned`, at midnight; `endOfMonth` on the same, the month's last day at the same
 time of day; `startOfDay`, `startOfHour`, `startOfMinute` and `startOfSecond` on `DateTime`
-and `Zoned` truncate the time of day. On a `Date` the date-only ones answer a `Date`; a `Date` has no
+and `Zoned` truncate the time of day. On a `Zoned` a start is never after the reading, whatever the
+clocks do there ([below](#zoned-arithmetic)). On a `Date` the date-only ones answer a `Date`; a `Date` has no
 `startOfHour`. A start or end that falls outside `Date.Min` to `Date.Max` traps naming the date
 (`Date.Max`, 11 July, has no `endOfMonth`). `d.onOrAfter(w)` is the first date on or after `d` falling on weekday `w`, and
 `d.onOrBefore(w)` the last on or before it: `date(2026, 8, 28).onOrAfter(Monday)` is 2026-08-31, and
@@ -228,17 +230,26 @@ some pairs: `date(2026, 1, 30).until(date(2026, 3, 1))` is `1mo 1d` (by way of 2
 a change of the zone's clocks the two differ. In Toronto the clocks went forward at 02:00 on
 2026-03-08:
 
-```text
+```avin
 val t = dateTime(2026, 3, 7, 9, 0).atZone(toronto)?
 t.plusDays(1)              // 2026-03-08T09:00:00-04:00[America/Toronto]: the same wall clock, 23 hours on
 t + days(1)                // 2026-03-08T10:00:00-04:00[America/Toronto]: 24 hours on
-(t + days(1)) - t.plusDays(1)   // 1h
+(t + days(1)) - t.plusDays(1)   // 3600s
 ```
 
 A period's answer is the wall reading moved by the calendar and resolved in the zone again. A reading
 landing in the hour the clocks **skip** is pushed forward past the gap by the gap's length (02:30 on
 2026-03-08 becomes 03:30). One landing in the hour the clocks **repeat** keeps the offset it had
-where that is one of the two, and otherwise takes the earlier.
+where that is one of the two, and otherwise takes the earlier. The `with…` methods and `endOfMonth` of a
+`Zoned` settle their reading by the same rule.
+
+**A start is never after its reading.** On a `Zoned`, `startOfDay` is the first instant of the day,
+`date.atStartOfDay(zone)`, and `startOfWeek`, `startOfMonth` and `startOfYear` the first instant of the
+day they name, so every reading of one day has the same start: the earlier midnight where it is
+repeated, and where the clocks skip it, the instant they go forward (00:30 on 1919-03-31 in Toronto).
+`startOfHour`, `startOfMinute` and `startOfSecond` keep the reading's offset where the start is
+repeated, and where the clocks skip the start, answer the instant they go forward: on Lord Howe Island,
+whose clocks went from 02:00 to 02:30 on 2026-10-04, the hour of 02:45 starts at 02:30.
 
 ## Zones
 
@@ -257,8 +268,9 @@ ASCII letters, digits and `/ _ + -` — which is decided before anything is read
 name the zone: `no zone is named 'Mars/Olympus_Mons'`.
 
 The database is the host's (the directory `TZDIR` names, otherwise `/usr/share/zoneinfo`), kept
-current by the operating system; Avin ships none. Offsets are whole minutes. A reading past the last
-transition the host's table lists takes the table's last offset.
+current by the operating system; Avin ships none. Offsets are whole minutes. An instant past the last
+change the host's table lists follows the rule the zone's file ends with, so Toronto is in daylight
+saving in July 9999, and takes the table's last offset where the file has no such rule.
 
 | Method of `Zone` | Meaning |
 | --- | --- |
@@ -281,7 +293,7 @@ its name.
 | `zt.atZone(z)` on a `Zoned` | the same instant read in `z` |
 | `dt.atZone(z) -> Result[Zoned, ZoneTimeError]` on a `DateTime` | the reading where `z` shows it once; where it shows it twice or never, `Err` |
 | `dt.atZoneEarlier(z)`, `dt.atZoneLater(z)` | always one: in a repeated hour the earlier or the later instant; in a skipped hour both push the reading forward past the gap by its length |
-| `d.atStartOfDay(z)` on a `Date` | the first instant of the day in `z`, a skipped midnight pushed past its gap |
+| `d.atStartOfDay(z)` on a `Date` | the first instant of the day in `z`: midnight, the earlier where it is repeated, and where the clocks skip it, the instant they go forward (Toronto's 1919-03-31 began at 00:30) |
 
 **A wall reading a zone skips or repeats is handed back, not guessed at.** `ZoneTimeError` is
 `Skipped(reading, zone, before, after)` and `Repeated(reading, zone, earlier, later)`, and its message
@@ -425,7 +437,7 @@ twelve-hour clock:
 | `f` … `ffffff` | the fraction of a second to that many digits, cut rather than rounded |
 | `z` `zz` `zzz` `zzzz` | `-04:00`, `-0400`, `EDT`, `America/Toronto`; UTC's are `+00:00`, `+0000`, `UTC`, `UTC`, and a fixed zone's abbreviation and name are its offset |
 
-```text
+```avin
 val t = dateTime(2026, 8, 28, 17, 24, 15).atZone(toronto)?
 t.format("WWWW, MMMM D, Y |at| h12:mm a")   // Friday, August 28, 2026 at 5:24 pm
 t.format("YYYY-MM-DDThh:mm:ss.fffZ")       // 2026-08-28T17:24:15.000Z

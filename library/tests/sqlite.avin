@@ -211,6 +211,68 @@ executeChanges()
   assertEq(ok(db.queryOne("select * from t where id = -1")), None)
   assert(err(db.queryValue[long]("select v from t where id = -1")).message.contains("no rows"))
 
+@test("execute answers no rows for a statement that is not an insert, update or delete")
+executeChangesNothing()
+  val db = memory()
+  ok(db.execute("create table t (id integer primary key, v int)"))
+  assertEq(ok(db.execute("insert into t (v) values (1), (2), (3)")).rows, 3)
+  for sql in [
+    "create table other (id integer)",
+    "create index i on t (v)",
+    "create table copy as select * from t",
+    "alter table t add column w int",
+    "alter table t drop column w",
+    "pragma user_version = 3",
+    "create view seen as select v from t",
+    "create trigger gone after delete on other begin select 1; end",
+    "drop trigger gone",
+    "drop table copy",
+    "vacuum",
+    "analyze",
+    "reindex",
+    "begin immediate",
+    "commit",
+    "select * from t",
+  ]
+    assertEq(ok(db.execute(sql)).rows, 0, sql)
+  // The connection's own count is still that of the last statement that changed rows.
+  assertEq(db.changes, 3)
+  // The same holds for a statement of the program's own, run again and again.
+  val drop = ok(db.prepare("drop table if exists other"))
+  assertEq(ok(drop.execute()).rows, 0)
+  assertEq(ok(drop.execute()).rows, 0)
+  // A change of no rows after one of some, and as many rows as the statement before.
+  assertEq(ok(db.execute("insert into t (v) select 1 where 0")).rows, 0)
+  assertEq(ok(db.execute("insert into t (v) values (4)")).rows, 1)
+  assertEq(ok(db.execute("insert into t (v) values (5)")).rows, 1)
+  assertEq(ok(db.execute("update t set v = v")).rows, 5)
+  assertEq(ok(db.execute("delete from t")).rows, 5)
+
+@test("execute counts a statement's own rows, not those its triggers and foreign keys change")
+executeChangesTriggers()
+  val db = memory()
+  ok(db.executeScript("""
+    create table t (id integer primary key, v int);
+    create table log (v int);
+    create trigger added after insert on t begin
+      insert into log values (new.v); insert into log values (new.v);
+    end;
+    create view seen as select v from t;
+    create trigger instead instead of insert on seen begin insert into log values (new.v); end;
+    create table child (t int references t on delete cascade);
+    """))
+  val before = db.totalChanges
+  assertEq(ok(db.execute("insert into t (v) values (1)")).rows, 1)
+  assertEq(db.totalChanges - before, 3)
+  assertEq(ok(db.execute("insert into t (v) values (2), (3) returning id")).rows, 2)
+  assertEq(ok(db.execute("insert into seen values (9)")).rows, 0)
+  assertEq(ok(db.execute("insert into child values (1), (1), (1)")).rows, 3)
+  assertEq(ok(db.execute("delete from t where id = 1 returning v")).rows, 1)
+  assertEq(ok(db.queryValue[long]("select count(*) from child")), 0)
+  assertEq(ok(db.execute("create table other (v int)")).rows, 0)
+  assertEq(ok(db.execute("insert or ignore into t (id, v) values (2, 0), (7, 0)")).rows, 1)
+  assertEq(ok(db.execute("insert into t (id, v) values (7, 0) on conflict do nothing")).rows, 0)
+
 @test("each hands every row to the function as it is read, and answers how many")
 eachRow()
   val db = memory()
@@ -233,8 +295,17 @@ eachRow()
 @test("SQL holding no statement, two, or a zero byte is refused; a trailing semicolon or comment is not")
 statementText()
   val db = memory()
-  assertEq(err(db.query("")).code, sqlite.Misuse)
-  assert(err(db.query("  -- nothing")).message.contains("no statement"))
+  for sql in ["", " ", "\n", ";", "  -- nothing", "/* nothing */"]
+    for e in [
+      err(db.execute(sql)),
+      err(db.query(sql)),
+      err(db.queryOne(sql)),
+      err(db.queryValue[long](sql)),
+      err(db.prepare(sql)),
+    ]
+      assertEq((e.code, e.message), (sqlite.Misuse, "the SQL holds no statement"), debug(sql))
+    // A script may hold any number of statements, none among them.
+    ok(db.executeScript(sql))
   val two = err(db.execute("select 1; select 2"))
   assertEq(two.code, sqlite.Misuse)
   assert(two.message.contains("more than one statement"), two.message)
@@ -468,6 +539,23 @@ closedConnection()
   ]
     assertEq(e.code, sqlite.Misuse)
     assert(e.message.contains("closed"), e.message)
+
+// A connection closed after an insert.
+private closedAfterInsert() -> Connection
+  val db = memory()
+  ok(db.executeScript("create table t (v int); insert into t values (1)"))
+  assertEq(db.changes, 1)
+  db.close()
+  db
+
+@test("changes on a closed connection traps", should_trap: "`Connection` is closed")
+closedChanges() = println(closedAfterInsert().changes)
+
+@test("totalChanges on a closed connection traps", should_trap: "`Connection` is closed")
+closedTotalChanges() = println(closedAfterInsert().totalChanges)
+
+@test("lastInsertRowid on a closed connection traps", should_trap: "`Connection` is closed")
+closedLastInsertRowid() = println(closedAfterInsert().lastInsertRowid)
 
 @test("the open options: read-only, create, WAL, foreign keys and the busy timeout")
 openOptions()

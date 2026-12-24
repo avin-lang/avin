@@ -39,6 +39,9 @@ struct Reference
     declared_span: Span
     detail: string
     doc: string
+    /** For a member with no doc comment of its own, the comment of the member it implements or
+     * overrides, where that has one. */
+    inherited: Option[InheritedDoc]
     /** What sort of thing the declaration is, and what an editor colours it by: whether it cannot be
      * assigned, whether it is a member of a type rather than of a value, and whether the standard
      * library declares it. */
@@ -53,6 +56,14 @@ struct Reference
 
     /** Whether this is the declaration's own name rather than a use of it. */
     declares(self) -> bool = self.at_file == self.declared_file && self.at_span.start == self.declared_span.start && self.at_span.end == self.declared_span.end
+
+/** The doc comment a member takes from the one it implements or overrides: that member's `name`,
+ * `Named.shout`, the comment, and where the member's own name is declared. */
+struct InheritedDoc
+    name: string
+    doc: string
+    file: string
+    span: Span
 
 /** The sorts of thing a name can stand for. A data type with one variant is a record, its variant
  * the record itself, and one with several an enumeration, whose variants are its members. */
@@ -585,13 +596,86 @@ finish_index(c: *Checker) -> Buf[Reference]
         Some(i) -> i
         None -> return out
     index_declarations(c)
+    var bases: Map[usize, Buf[usize]] = map()
+    for (m, base) in ix.ties
+        var known = bases.get(m).unwrap_or(buf())
+        known.push(base)
+        bases.put(m, known)
+    // What each member inherits, found once however often it is named.
+    var inherited: Map[string, Option[InheritedDoc]] = map()
     for n in ix.noted
         val home = c.units[n.declared_unit].src
         val module_name = c.units[n.declared_unit].file.module_name
         val library = module_name == CoreModule || module_name.starts_with(CoreModule + ".")
         val (kind, readonly, static_member) = target_kind(c, n.target)
-        out.push(Reference(c.units[n.at_unit].src.name, n.at, home.name, n.declared, render_target(c, n.target), doc_before(home.bytes, n.starts), kind, readonly, static_member, library, n.filled))
+        val doc = doc_before(home.bytes, n.starts)
+        var from: Option[InheritedDoc] = None
+        if doc == "" && (kind == MethodName || kind == FieldName)
+            val place = s"${n.declared_unit}:${n.declared.start}"
+            from = inherited.get(place) match
+                Some(known) -> known
+                None ->
+                    val found = inherited_doc(c, bases, n)
+                    inherited.put(place, found)
+                    found
+        out.push(Reference(c.units[n.at_unit].src.name, n.at, home.name, n.declared, render_target(c, n.target), doc, from, kind, readonly, static_member, library, n.filled))
     out
+
+// The comment of the nearest member that `n`, declared without one, implements or overrides: the
+// members it is directly tied to first, then theirs.
+private inherited_doc(c: *Checker, bases: Map[usize, Buf[usize]], n: Noted) -> Option[InheritedDoc]
+    val direct = n.target match
+        FunctionTarget(id) -> bases.get(id).unwrap_or(buf())
+        ValueTarget(_, name, _, FieldRole) -> field_bases(c, n, name)
+        _ -> return None
+    // A list of its own, since it grows while it is read: each member brings those it is tied to.
+    var reached: Buf[usize] = buf()
+    for m in direct
+        reached.push(m)
+    var at = 0usize
+    var seen: Buf[usize] = buf()
+    while at < reached.len()
+        val base = reached[at]
+        at += 1
+        if contains_id(seen, base) then continue
+        seen.push(base)
+        val s = c.symbols[base]
+        val home = c.units[s.unit].src
+        val doc = doc_before(home.bytes, s.decl.span.start)
+        if doc != "" && s.owner_class is Some(k)
+            return Some(InheritedDoc(c.classes[k].name + "." + s.decl.name, doc, home.name, function_name(c, base)))
+        if bases.get(base) is Some(more)
+            for m in more
+                reached.push(m)
+    None
+
+// The traits' members that the field `name`, declared as `n` says, supplies to its type: those with no
+// parameter list, of the traits the type conforms to.
+private field_bases(c: *Checker, n: Noted, name: string) -> Buf[usize]
+    var traits: Buf[usize] = buf()
+    for k in 0..<c.classes.len()
+        if c.classes[k].unit != n.declared_unit then continue
+        for f in c.classes[k].fields
+            if f.owner == k && f.name == name && f.span.start == n.starts then add_traits(&traits, c.classes[k].traits)
+    for d in c.data
+        if d.unit != n.declared_unit || d.decl.variants.len() != 1 then continue
+        for p in d.decl.variants[0].fields
+            if p.span.start == n.starts then add_traits(&traits, d.traits)
+    var out: Buf[usize] = buf()
+    var at = 0usize
+    while at < traits.len()
+        val k = traits[at]
+        at += 1
+        for m in c.classes[k].methods
+            val s = c.symbols[m]
+            if s.decl.name == name && s.decl.parameterless && !s.static_member then out.push(m)
+        add_traits(&traits, c.classes[k].traits)
+    out
+
+private add_traits(out: *Buf[usize], traits: Buf[&Type])
+    for t in traits
+        if *t is Class(k, _, _)
+            if !contains_id(*out, k) then out.push(k)
 
 // What sort of thing a target is, whether it cannot be assigned, and whether it is a static member.
 target_kind(c: *Checker, target: Target) -> (NameKind, bool, bool) = target match
@@ -659,7 +743,7 @@ render_target(c: *Checker, target: Target) -> string = target match
     DataTarget(id) -> data_header(c, id)
     ClassTarget(k) -> class_header(c, k)
     AliasTarget(id) -> alias_header(c.aliases[id].decl, c.units[c.aliases[id].unit].src)
-    VariantTarget(id, index) -> s"${c.data[id].name}.${variant_header(c.data[id].decl.variants[index])}"
+    VariantTarget(id, index) -> s"${c.data[id].name}.${variant_header(c.data[id].decl.variants[index], c.units[c.data[id].unit].src)}"
     ModuleTarget(name) -> s"module $name"
     TypeParamTarget(name) -> s"type parameter $name"
 
@@ -751,11 +835,12 @@ contract_lines(src: Source, contract: Buf[ContractClause]) -> string
         if clause.message is Some(m) then out.push(", " + collapsed_text(src, m.span))
     out.finish()
 
-private class_header(c: *Checker, k: usize) -> string = class_decl_header(c.classes[k].decl)
+private class_header(c: *Checker, k: usize) -> string = class_decl_header(c.classes[k].decl, c.units[c.classes[k].unit].src)
 
 /** A class, trait or object's header as its declaration would be written: modifiers, type and value
- * parameters, parents and derived traits. */
-class_decl_header(d: &ClassDecl) -> string
+ * parameters with their defaults as written in `src`, the source declaring it, parents and derived
+ * traits. */
+class_decl_header(d: &ClassDecl, src: Source) -> string
     if d.object then return "object " + d.name
     var out = str_builder()
     if d.modifier == "trait" then out.push("trait ")
@@ -776,7 +861,7 @@ class_decl_header(d: &ClassDecl) -> string
             if cp.mutable then out.push("var ")
             elif cp.public then out.push("val ")
             if cp.param.contextual && (i == 0 || !d.params[i - 1].param.contextual) then out.push("using ")
-            out.push(param_text(cp.param))
+            out.push(param_text(cp.param, src))
         out.push(")")
     for i in 0..<d.parents.len()
         out.push((if i == 0 then ": " else ", ") + parent_text(d.parents[i]))
@@ -813,7 +898,7 @@ private data_header(c: *Checker, id: usize) -> string
     var out = str_builder()
     out.push(data_head(d))
     for v in d.variants
-        out.push("\n  " + variant_header(v))
+        out.push("\n  " + variant_header(v, c.units[c.data[id].unit].src))
     out.finish()
 
 /** A data type's first line as its declaration would be written: its name, type parameters and
@@ -829,32 +914,37 @@ data_head(d: &DataDecl) -> string
 is_record(d: &DataDecl) -> bool = d.variants.len() == 1 && d.variants[0].name == d.name
 
 /** A record's declaration as it would be written on one line: its name, type parameters with their
- * bounds, fields and derived traits, `data Labelled[T: Ord](label: string, value: T) derives Eq`. */
-record_header(d: &DataDecl) -> string
+ * bounds, fields and derived traits, `data Labelled[T: Ord](label: string, value: T) derives Eq`, the
+ * fields' defaults as written in `src`. */
+record_header(d: &DataDecl, src: Source) -> string
     val v = d.variants[0]
     var out = str_builder()
     out.push("data " + d.name + type_params_text(d.type_params))
-    out.push(variant_header(v)[v.name.bytes.len..])
+    out.push(variant_header(v, src)[v.name.bytes.len..])
     for i in 0..<d.derives.len()
         out.push((if i == 0 then " derives " else ", ") + show_type(d.derives[i]))
     out.finish()
 
-/** A variant as its declaration would be written: its name, its own type parameters, its fields and
- * the instance of its type it makes. */
-variant_header(v: Variant) -> string
+/** A variant as its declaration would be written: its name, its own type parameters, its fields with
+ * their defaults as written in `src`, and the instance of its type it makes. */
+variant_header(v: Variant, src: Source) -> string
     val head = v.name + type_params_text(v.type_params)
     var out = head
     if v.fields.len() > 0
         out = out + "("
         for i in 0..<v.fields.len()
             if i > 0 then out = out + ", "
-            out = out + param_text(v.fields[i])
+            out = out + param_text(v.fields[i], src)
         out = out + ")"
     if v.result is Some(r) then out = out + " -> " + show_type(r)
     out
 
-private param_text(p: Param) -> string =
-    pattern_name(p.pattern) + ": " + (if p.by_name then "-> " else "") + show_type(p.ty) + (if p.variadic then "*" else "")
+// A constructor's parameter or a variant's field, its default as `src` writes it.
+private param_text(p: Param, src: Source) -> string
+    val out = pattern_name(p.pattern) + ": " + (if p.by_name then "-> " else "") + show_type(p.ty) + (if p.variadic then "*" else "")
+    p.default match
+        Some(d) -> out + " = " + collapsed_text(src, d.span)
+        None -> out
 
 // A declaration's type parameters as they are written, a constructor parameter's holes included.
 private type_params_text(params: Buf[TypeParam]) -> string = show_type_params(params)

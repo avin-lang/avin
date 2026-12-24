@@ -83,6 +83,10 @@ edit makes again only what the edit can change ([incremental builds](/compiler/#
 `AVIN_INCREMENTAL=off` turns it off). `avin clean` removes the program's cache and `avin clean --all`
 every program's; either is always safe.
 
+What the compiler warns of in the program's own files goes to standard error before the program
+starts, and every `avin run`, `avin test` and `avin build` says it again until the source is mended,
+a run that finds the program already built included.
+
 The cache looks after its own size: builds keep it within 5G, removing what was used longest ago
 first, and clear away what interrupted builds, older versions of Avin and programs that are no longer
 there left. It may hold up to twice that while all of it was used within the hour, and less when the
@@ -286,7 +290,7 @@ A program of one file uses packages too, with no manifest: its first lines name 
 `// avin.hocon` line, in the comment lines under it, written exactly as a manifest's `dependencies`
 block is. A `#!` line may come first, so the file runs as a command:
 
-```text
+```avin
 #!/usr/bin/env avin
 // avin.hocon
 // dependencies {
@@ -321,7 +325,7 @@ shown the same way, a function as `<function>`, and an instance already being sh
 `…`; `println` and interpolation still need the class's `Display`. A declaration is echoed as it
 would be written, a data type's variants two columns in:
 
-```text
+```avin
 avin> 1 + 2
 res0: int = 3
 avin> val greeting = "hello"
@@ -343,7 +347,7 @@ inputs after it. A declaration of types is a module of its own, and so is a func
 uses no `var` or other local of the session's code, so the classes and functions entered after it
 can call or read it, and keep the one they were declared after when it is entered again:
 
-```text
+```avin
 avin> twice(n: int) = n * 2
 twice(n: int) -> int
 avin> class Doubler
@@ -360,7 +364,7 @@ A function entered with the name of the newest functions before it and other par
 more overload of them, as it would be in a file; with the same parameter types it replaces the one it
 matches. An overloaded name is a value only where a function type is expected, as in a file:
 
-```text
+```avin
 avin> show(n: int) -> string = s"int $n"
 show(n: int) -> string
 avin> show(s: string) -> string = s
@@ -381,6 +385,28 @@ afresh (a random number, the time) may differ from the one shown when it was ent
 does not check, traps, or ends the program is left out, and the session goes on without it; a
 diagnostic or a trap names its place in the input as it was typed.
 
+The compiler's warnings about an input are written as `avin check` writes them, before what the input
+shows, or beside its errors where it has some too:
+
+```text
+avin> val item = "tea"
+item: string = "tea"
+avin> {item: 4}.size
+warning: the key `item` is the string "item", not the value of `item`
+ --> <input>:1:2
+  |
+1 | {item: 4}.size
+  |  ^^^^
+  |
+  = note: write `"item"` for the string, or `(item)` for the value
+
+res0: int = 1
+```
+
+An input is warned of once, when it is entered, and the inputs after it do not bring its warnings
+back. A value nothing uses is no fault at the prompt, and the warnings of the program's own modules
+are left to `avin check`.
+
 An input that opens a block (an `if`, a `for`, a function's body, a value's body indented under
 `val q =`, a type's declaration with its members) goes on over the lines after it until an empty
 line, whatever the block's first line declares; so does one with a bracket left open or ending with
@@ -395,7 +421,7 @@ file or a pipe, the session prints no prompts.
 
 | Command | |
 | --- | --- |
-| `:type <expression>` | the expression's type, without running it |
+| `:type <expression>` | the expression's type, without running it or warning of anything in it |
 | `:imports` | the session's imports |
 | `:load <file>` | each import and top-level declaration of the file, entered in turn; a `main` in it becomes a function the session can call |
 | `:reset` | forget every input |
@@ -424,7 +450,8 @@ twice(n: int) -> int
 res1: int = 80
 ```
 
-What an input that works shows goes to standard output. What one that fails says (its diagnostics, a
+What an input that works shows goes to standard output, and its warnings, which are no failure, to
+standard error. What one that fails says (its diagnostics, a
 trap, a refusal) goes to standard error, the session leaves that input out as it does at a terminal,
 and carries on with the lines after it. At the end of the input, or at `:quit`, the session ends with
 status 0 when every input worked and 1 when any failed, so a script can tell a clean run from one
@@ -436,14 +463,14 @@ that was not.
 show, for a page that shows a session: before each input the prompt (`avin> `, and `    | ` before
 each further line of an input over several lines), then the input exactly as read, then its answer.
 An empty line and a comment line are shown after the prompt like any other, and a comment line is no
-input. Everything goes to standard output, an error in place under its input, and the status is still
+input. Everything goes to standard output, an error or a warning in place under its input, and the status is still
 1 when any input failed. At a terminal `--echo` does nothing more.
 
 ```sh
 printf 'val x = 40\nx + 2\ntwice(n: int) -> int\n  n * 2\n\ntwice(x)\nundefinedName\n' | avin repl --echo
 ```
 
-```text
+```avin
 avin> val x = 40
 x: int = 40
 avin> x + 2
@@ -511,13 +538,16 @@ public declaration with its header and its [doc comment](/spec/declarations/#doc
 index of the modules with a box that searches every name. A type named in a signature links to its
 declaration, in another module, a dependency or the standard library, whose pages the program reads
 are written beside its own. The pages are plain HTML with one stylesheet, light or dark as the
-reader's system is, and fetch nothing from anywhere.
+reader's system is, and fetch nothing from anywhere. The standard library's pages are on this site:
+[Standard library](/library/).
 
 ```sh
 ./compiler/avin doc hello
 ./compiler/avin doc hello -o site
 ./compiler/avin doc hello --check
+./compiler/avin doc hello --check --complete
 ./compiler/avin doc --std -o std
+./compiler/avin doc --std --markdown -o docs/content/library
 ```
 
 - **The program is checked first**, as `avin check` checks it, with every feature on; one that does
@@ -527,12 +557,28 @@ reader's system is, and fetch nothing from anywhere.
 - **The pages go to `-o`**, or to `.avin/doc` beside the program, which a package's `.gitignore`
   already names. A directory is written only when it is new, empty, or one `avin doc` wrote before,
   whose old pages it replaces.
-- **`--check` writes nothing**, and fails on a doc comment's link that leads nowhere and on an Avin
-  block in one that does not parse, for a build or a commit hook. Without it the same problems are
-  warnings.
+- **A block of code in a doc comment is Avin**, and is coloured as Avin in the pages and in the
+  language server's hover: an indented block, and a fenced one with no language or `avin`. Fence
+  anything else, such as what a program prints or a file's contents, with ```` ```text ````.
+- **`--check` writes nothing**, and fails on a doc comment's link that leads nowhere and on a fenced
+  block of Avin in one that does not parse, for a build or a commit hook. Without it the same problems
+  are warnings. An indented block is not parsed, so it can show a part of a program, such as the arms
+  of a `match`.
+- **`--complete`**, beside `--check`, also fails on a public declaration that has no description and
+  on a module that has no introduction, each told with the file, line and column it is declared at. An
+  `impl` and an `export` need none, and a field written in the parentheses after a type's name is
+  described by the type's comment.
+- **A member without a comment of its own shows that of the member it implements or overrides**, a
+  trait's or a class's, followed by the name of that member, which links to it. `--complete` counts
+  it as described, and the language server's hover shows it too.
+- **`--markdown`** writes the same pages as Markdown, for a site made with
+  [juicer](https://github.com/sysl-lang/juicer) and its `juicerapi` theme: a page per module,
+  `avin-random.md` for `avin.random`, and `_index.md` listing them. Written into a directory of the
+  site's `content/`, they are pages of the site like any other, with its header, colours and search.
 - **`--std-url <url>`** links the standard library's names to its pages published at that URL
-  instead of writing them beside the program's. **`avin doc --std`** documents the whole standard
-  library.
+  instead of writing them beside the program's: `https://avinlang.dev/library` for the pages on this
+  site, or wherever the HTML pages of **`avin doc --std`**, which documents the whole standard
+  library, are published.
 
 ## The compiler's tests
 
