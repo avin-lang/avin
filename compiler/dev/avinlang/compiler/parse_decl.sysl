@@ -1648,7 +1648,7 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
     if one_line
         val whole = start.to(p.ended())
         refuse_indented_derives(p, DerivesHeader("data", name, true))
-        refuse_invariant_block(p)
+        variants[0].invariants = parse_invariant_block(p)
         return DataDecl(annotations, whole, name, type_params, variants, derives)
     val header_end = p.ended()
     // Between the header and its variants, `derives` at the header's own depth.
@@ -1659,6 +1659,7 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
         variants.push(Variant(start.to(header_end), name, buf(), buf(), buf(), None))
         return DataDecl(annotations, start.to(header_end), name, type_params, variants, derives)
     p.expect_kind(Indent, "expected indented data variants")
+    var invariants: Buf[ContractClause] = buf()
     loop
         if p.toks.at_end() || p.accept_kind(Dedent) then break
         if p.accept_kind(Newline) then continue
@@ -1672,7 +1673,7 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
             skip_line(p)
             continue
         if invariant_ahead(p, 0)
-            refuse_invariant(p, true)
+            invariants.push(parse_contract_clause(p, false))
             continue
         val variant_annotations = parse_inline_annotations(p)
         // An annotation may stand on the line before its variant.
@@ -1693,12 +1694,23 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
         if p.at("(") then fields = parse_params(p, false)
         var result: Option[&TypeExpr] = None
         if p.accept("->") then result = Some(parse_type(p))
-        variants.push(Variant(at.to(p.ended()), variant, fields, variant_annotations, variant_params, result))
+        var made = Variant(at.to(p.ended()), variant, fields, variant_annotations, variant_params, result)
         if p.at("derives") then refuse_derives(p, DerivesHeader("variant", name, false))
         else refuse_indented_derives(p, DerivesHeader("variant", name, false))
-        refuse_invariant_block(p)
+        made.invariants = parse_invariant_block(p)
+        if made.invariants.len() > 0 && fields.len() == 0
+            for clause in made.invariants
+                p.report.add(error(clause.span, s"`$variant` has no fields, so an invariant on it says nothing"))
+            made.invariants = buf()
+        variants.push(made)
         if p.toks.position == before then p.toks.advance()
-    DataDecl(annotations, start.to(p.ended()), name, type_params, variants, derives)
+    // A type written with invariants and no variants is the one variant with no fields.
+    if variants.len() == 0 && invariants.len() > 0
+        for clause in invariants
+            p.report.add(error(clause.span, s"`$name` has no fields, so an invariant on it says nothing"))
+        variants.push(Variant(start.to(header_end), name, buf(), buf(), buf(), None))
+        invariants = buf()
+    DataDecl(annotations, start.to(p.ended()), name, type_params, variants, derives, invariants)
 
 // `class Name[T](params): Parent(args), Trait derives Eq` and an optional indented body of fields,
 // methods and statements, each possibly `private`; `open` or `abstract` may come first. `private`
@@ -1968,7 +1980,7 @@ private parse_class_body(p: *Parser, name: string, header: DerivesHeader = Deriv
             if p.at("@") && p.ahead(1) == "tests"
                 _ = parse_annotations(p, false)
                 continue
-            if invariant_ahead(p, 0) then refuse_invariant(p, false)
+            if invariant_ahead(p, 0) then refuse_invariant(p)
             else members.push(parse_class_member(p))
             if p.toks.position == before then p.toks.advance()
             if !p.toks.at_end() && !p.at_kind(Newline) && !p.at_kind(Dedent) && !after_block(p)

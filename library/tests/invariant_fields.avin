@@ -1,0 +1,55 @@
+// A derived decoder of each format builds a type with invariants: a value that breaks one is the
+// decoder's error, saying what the trap would have said, never a trap.
+import avin.toml
+import avin.toml.{TomlDecoder, TomlEncoder}
+import avin.msgpack
+import avin.msgpack.{MsgpackDecoder, MsgpackEncoder}
+import avin.cbor
+import avin.cbor.{CborDecoder, CborEncoder}
+import avin.sqlite
+import avin.sqlite.FromRow
+
+data IvSpan(
+    lo: int,
+    hi: int,
+) derives TomlEncoder, TomlDecoder, MsgpackEncoder, MsgpackDecoder, CborEncoder, CborDecoder, FromRow
+  invariant lo <= hi
+
+data IvLine(name: string, span: IvSpan) derives TomlDecoder
+
+// The same shape with no invariant, which writes what the other refuses.
+data IvWire(lo: int, hi: int) derives TomlEncoder, MsgpackEncoder, CborEncoder
+
+private val broken = "invariant of IvSpan failed: `lo <= hi`; `lo` was 3, `hi` was 2"
+
+@test("a TOML table that breaks an invariant of its type is an error, inside another table too")
+invariantToml()
+  assertEq(toml.decode[IvSpan]("lo = 1\nhi = 2\n"), Ok(IvSpan(1, 2)))
+  assertEq(toml.decode[IvSpan]("lo = 3\nhi = 2\n").mapErr(e -> s"$e"), Err(broken))
+  val nested = toml.decode[IvLine]("name = 'a'\n[span]\nlo = 3\nhi = 2\n").mapErr(e -> s"$e")
+  assertEq(nested.isErr, true)
+  assert(nested.err.get.contains(broken) and nested.err.get.contains("span"))
+
+@test("a MessagePack map that breaks an invariant of its type is an error")
+invariantMsgpack()
+  val good = msgpack.decode[IvSpan](msgpack.encode(IvWire(1, 2)))
+  assertEq(good.mapErr(e -> s"$e"), Ok(IvSpan(1, 2)))
+  val bad = msgpack.decode[IvSpan](msgpack.encode(IvWire(3, 2))).mapErr(e -> s"$e")
+  assert(bad.err.get.contains(broken))
+
+@test("a CBOR map that breaks an invariant of its type is an error")
+invariantCbor()
+  val good = cbor.decode[IvSpan](cbor.encode(IvWire(1, 2)))
+  assertEq(good.mapErr(e -> s"$e"), Ok(IvSpan(1, 2)))
+  val bad = cbor.decode[IvSpan](cbor.encode(IvWire(3, 2))).mapErr(e -> s"$e")
+  assert(bad.err.get.contains(broken))
+
+@test("a SQLite row that breaks an invariant of its type is an error")
+invariantSqlite()
+  val db = sqlite.open(":memory:") match
+    Ok(db) -> db
+    Err(e) -> fail(s"$e")
+  val good = db.queryAs[IvSpan]("select 1 as lo, 2 as hi").mapErr(e -> e.message)
+  assertEq(good, Ok([IvSpan(1, 2)]))
+  val bad = db.queryAs[IvSpan]("select 3 as lo, 2 as hi").mapErr(e -> e.message)
+  assertEq(bad, Err(s"cannot read the row as `IvSpan`: $broken"))

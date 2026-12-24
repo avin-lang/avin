@@ -739,8 +739,19 @@ impl Shape
 - Under the single-line form the indented block holds only invariants; it declares no variant.
 - A variant's invariant reads that variant's fields. One written among the variants holds for every
   variant and reads only `self`.
-- A variant with no fields takes no invariant, which would always hold or never.
+- A variant with no fields takes no invariant, which would always hold or never. One written for the
+  whole type is checked for such a variant too, wherever its name makes a value.
 - Matching never makes a value, so a pattern checks nothing.
+- The value's fields are evaluated once, in order, and the value made; its variant's invariants are
+  checked next, top to bottom, and then the whole type's. The value is given to no other code before
+  they hold, but for what a clause passes `self` to. A value inside another is made, and checked,
+  first.
+- A clause that makes a value of its own type checks that value too, so one that does so every time
+  never ends: it runs out of stack.
+- The fields are named as parameters are, so a field hides a declaration of the same name. What the
+  type's impls add is reached through `self`: `self.area()`.
+- A [mirror](/spec/sysl-bindings/) of a Sysl or C type takes no invariant, since its values are made by
+  the code it mirrors.
 
 ### On classes
 
@@ -893,6 +904,7 @@ avin: trap: requirement failed: `n >= 0`; `n` was -3
 | …with a message | `requirement failed: half of a negative number, -3` | `at main.avin:2:11`, `called at main.avin:9:3` |
 | A postcondition | ``guarantee failed: `result * 2 <= n`; `result * 2` was 8, `n` was 7`` | `at main.avin:3:10`, `returning at main.avin:5:3` |
 | An invariant | `invariant of Account failed: ada is over the limit` | `at bank.avin:2:13`, `after Account.lower at main.avin:14:3` |
+| …of a data type | ``invariant of Span failed: `lo <= hi`; `lo` was 3, `hi` was 2`` | `at main.avin:2:13`, `made at main.avin:9:3` |
 | A range | `110 is out of range for Percent (0..100)` | `at main.avin:3:45` |
 | A predicate | `7 is not an Even (self rem 2 == 0)` | `at main.avin:6:12` |
 
@@ -905,7 +917,7 @@ avin: trap: requirement failed: `n >= 0`; `n` was -3
 - **The first place is the clause; the second is where it was broken.** A precondition's second place
   is the call that broke it, since the caller owes it; a postcondition's is the return taken, so an
   early `return` is told from falling off the end; an invariant's is the call or assignment that left
-  the object, with the method's name.
+  the object, with the method's name, or for a data value the place it was made.
 - A precondition of a core library function reports the program's call, as every trap in the library
   [does](/spec/errors/).
 - A range or predicate trap shows the value when it is a number, a `char` or a `bool`, and says
@@ -931,7 +943,9 @@ avin: trap: requirement failed: `n >= 0`; `n` was -3
   decodes to an error naming the field, and so does the same value in MessagePack, CBOR or a SQLite
   row: each of the core library's decoders has the hook. A builder with no `invalid` cannot build a
   type with such a field, an error at the `derives` entry naming the field. A data type's invariants,
-  once the value is made, are reported through `invalid(v: VariantShape, reason: string) -> E`.
+  once the value is made, are reported through `invalid(v: VariantShape, reason: string) -> E`, with the
+  first one broken as the reason. A builder without that hook cannot build a type with invariants, an
+  error at the `derives` entry.
 
 ## Bindings
 
@@ -1069,4 +1083,6 @@ are [verification](/spec/verification/)'s.
 | An operator method on a ranged or predicate type | `` `Percent`'s operators are int's; an operator method belongs on a `distinct type` `` |
 | `within` or `where` on a distinct type | `` a distinct type narrows through a ranged type over it: `distinct type Celsius = real` and `type BodyTemp = Celsius within 30.0..45.0` `` |
 | An invariant on a variant with no fields | `` `Empty` has no fields, so an invariant on it says nothing `` |
+| An invariant on a mirror | `` a mirror's values are made by the code it mirrors, which checks no invariant of Avin's; check the condition with `require` in the functions that take one `` |
+| A derived `build` of a type with invariants, by a builder that cannot report one | `` `Span` cannot derive `Decode`: it has invariants, which `build` checks, and the builder `Reader` declares no method `invalid(v: VariantShape, reason: string) -> E` to report a value that breaks one `` |
 | A lambda with a contract | `` a lambda takes no contract: declare a local function and pass it `` |

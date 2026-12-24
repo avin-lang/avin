@@ -21574,6 +21574,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   wanted (a lambda yielding `unit` drops any value, and only this one is a mistake); names only, not
   what a call answers (misses a call short of its last argument list). Review with the user: whether a
   call that answers a function should be exempt, for functions called for their effect.
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#on-data-types)): **how a data type's
+  invariants are read and checked, where the chapter was silent.** (1) A variant's clauses are checked
+  before the whole type's, which may rest on them; each list goes top to bottom. (2) One for the whole
+  type is checked for a variant with no fields too, so that it holds of every value. (3) A value made
+  while an invariant is being checked is checked itself: every value of the type then keeps the rule,
+  at the price that a clause making a value of its own type without end runs out of stack.
+  ALTERNATIVES: leaving values made in a clause unchecked (a clause could then hand out a broken one).
+  (4) The second place of a failure is `made at`, the expression that made the value.
+  ALTERNATIVES: `called at` (a `with` calls nothing). (5) A mirror of a Sysl or C type takes no
+  invariant. ALTERNATIVES: checking the values a binding answers with (those inside a collection or
+  passed to a callback would come through unchecked, as a ranged type's would).
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#display-and-derivation)): **a derived
+  `build` reports the first invariant broken, as an overload of the builder's `invalid` that takes the
+  variant's shape, and a builder without it cannot build a type with invariants**, an error at the
+  `derives` entry. The core library's decoders have it. WHY: it is the form the chapter gave, found as
+  the field's overload is; a builder written before still compiles until a type with invariants
+  derives through it. ALTERNATIVES: reporting every broken invariant (a later one may rest on an
+  earlier); trapping where the hook is missing (a decoder its input could stop).
 
 ## Open
 
