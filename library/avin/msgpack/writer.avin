@@ -24,18 +24,28 @@ compareBytes(a: Array[byte], b: Array[byte]) -> int
 // Writes MessagePack to a sink a token at a time. Nothing checks that the calls make a document: an
 // array or map is given its length when it begins, and the code calling the writer writes that many
 // elements, or entries of a key and a value each. Integers and lengths always take their shortest
-// form. A writer made with `deterministic` writes a `real` and a tree's floats at their shortest exact
-// width (as every writer does for `real`) and sorts the entries of a map `value` writes by their
-// encoded keys.
+// form. A writer made with `deterministic` writes a tree's floats at their shortest exact width, as
+// `float` always does, and sorts the entries of a map `value` writes by their encoded keys.
 //
-// Bytes are held and handed to the sink 64 KiB at a time; a failure of the sink is kept, ends further
-// writing to it and is the `Err` of `finish`. A writer made by `MsgpackWriter.toBytes` holds
-// everything for `toArray`.
+// Bytes are held and handed to the sink 64 KiB at a time; a failure of the sink is kept, ends
+// further writing to it and is the `Err` of `finish`. A writer made by `MsgpackWriter.toBytes`
+// holds everything for `toArray`. `deterministic` is whether the writer was made so.
+//
+// ```
+// val w = MsgpackWriter.toBytes()
+// w.beginMap(1)
+// w.textString("sizes")
+// w.beginArray(2)
+// w.integer(3)
+// w.integer(500)
+// println(parse(w.toArray())) // prints Ok(Dict([(Str(sizes), Arr([Num(3), Num(500)]))]))
+// ```
 class MsgpackWriter(private val sink: Option[ByteWriter], val deterministic: bool = false)
   private val held = Buffer[byte]()
   private var failure: Option[IoError] = None
 
-  // Everything written so far, by a writer made by `toBytes`.
+  // Everything written so far, by a writer made by `toBytes`; of a writer to a sink, only what it
+  // has not handed on yet.
   toArray() -> Array[byte] = held.toArray()
 
   // Hands what is held to the sink and answers the first failure of any write.
@@ -95,7 +105,7 @@ class MsgpackWriter(private val sink: Option[ByteWriter], val deterministic: boo
       number(n, 8)
     maybeFlush()
 
-  // The integer from 2^63 to 2^64 - 1 whose 64 bits are `bits`.
+  // The integer `bits` read as an unsigned 64-bit number, so -1 is written as 2^64 - 1.
   unsigned(bits: long)
     if bits >= 0
       integer(bits)
@@ -104,15 +114,19 @@ class MsgpackWriter(private val sink: Option[ByteWriter], val deterministic: boo
       number(bits, 8)
       maybeFlush()
 
+  // The value nil.
   nil() = put(0xC0)
 
+  // The value `true` or `false`.
   bool(b: bool) = put(if b then 0xC3 else 0xC2)
 
+  // A single-precision float, the nearest to `x`.
   single(x: real)
     put(0xCA)
     number(long(x.toBits32), 4)
     maybeFlush()
 
+  // A double-precision float, which holds `x` exactly.
   double(x: real)
     put(0xCB)
     number(x.toBits, 8)
@@ -122,6 +136,7 @@ class MsgpackWriter(private val sink: Option[ByteWriter], val deterministic: boo
   float(x: real) =
     if fitsSingle(x) then single(if x != x then real.fromBits32(0x7FC00000) else x) else double(x)
 
+  // A string holding `value`, as a value or as a map's key.
   textString(value: string)
     val n = value.byteLength
     if n < 32
@@ -139,6 +154,7 @@ class MsgpackWriter(private val sink: Option[ByteWriter], val deterministic: boo
       held.addOne(b)
     maybeFlush()
 
+  // Binary data holding `value`.
   binary(value: Array[byte])
     val n = value.length
     if n < 256
@@ -154,7 +170,7 @@ class MsgpackWriter(private val sink: Option[ByteWriter], val deterministic: boo
       held.addOne(b)
     maybeFlush()
 
-  // The head of an array of `length` elements.
+  // Begins an array of `length` elements, which are the next `length` values written.
   beginArray(length: int)
     if length < 16
       put(0x90 | length)
@@ -165,7 +181,8 @@ class MsgpackWriter(private val sink: Option[ByteWriter], val deterministic: boo
       put(0xDD)
       number(long(length), 4)
 
-  // The head of a map of `length` entries.
+  // Begins a map of `length` entries, which are the next `length` pairs of a key and a value
+  // written.
   beginMap(length: int)
     if length < 16
       put(0x80 | length)
@@ -176,7 +193,7 @@ class MsgpackWriter(private val sink: Option[ByteWriter], val deterministic: boo
       put(0xDF)
       number(long(length), 4)
 
-  // An extension of type `kind`, -128..127, holding `data`.
+  // An extension of type `kind`, -128..127, holding `data`; any other `kind` traps.
   ext(kind: int, data: Array[byte])
     if not (-128 <= kind <= 127) then fail(s"$kind is not an extension type")
     val n = data.length
@@ -228,11 +245,13 @@ class MsgpackWriter(private val sink: Option[ByteWriter], val deterministic: boo
     val keyed = entries.map(e -> (encodeTree(e.0, true), e))
     keyed.sortWith((a, b) -> compareBytes(a.0, b.0)).map(p -> p.1)
 
+// Makes writers, into memory or to a sink.
 object MsgpackWriter
   // A writer that keeps everything for `toArray`.
   toBytes(deterministic: bool = false) -> MsgpackWriter = MsgpackWriter(None, deterministic)
 
-  // A writer to `out`.
+  // A writer to `out`. Call `finish` at the end: it hands over the last bytes and answers whether
+  // every write went through.
   to(
       out: ByteWriter,
       deterministic: bool = false,
