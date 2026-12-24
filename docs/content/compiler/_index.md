@@ -207,7 +207,8 @@ instance whose own key has an entry replays the requests, so the instances and t
 lowering the instance would grow them, and reads the code back by those names; an entry naming a type
 or function the program no longer has is read without being made and lowered fresh instead. A trap
 site inside the instance's declaration is kept counted from the declaration's start, so a function
-that moved keeps its entry and its sites report their new lines. Only the program's own functions
+that moved keeps its entry and its sites report their new lines. One outside it,
+as every place in an actor's arms is, is kept counted from the declaration its site is named by. Only the program's own functions
 with bodies get lowered entries: closure entries, bindings and the functions lowering makes are small
 and lowered every build. Its **text entry**, under its finished key and the facts emission reads of
 the whole program for it (for each call, the callee's symbol and signature, whether it may collect
