@@ -315,6 +315,13 @@ session_echo_transcript()
     val said = piped_session("val x = 40\nx + 2\ntwice(n: int) -> int\n  n * 2\n\ntwice(x)\n", true)
     assert_eq(said, "avin> val x = 40\nx: int = 40\navin> x + 2\nres0: int = 42\navin> twice(n: int) -> int\n    |   n * 2\n    | \ntwice(n: int) -> int\navin> twice(x)\nres1: int = 80\n--\nstatus 0\n")
 
+@test("a multiple assignment on one line of a session stores into elements and the session's own `var`s")
+session_multiple_assignment()
+    val said = piped_session("val a = Array(1, 2)\nvar i = 0\na(0), a(1) = a(1), a(0)\na\ni, a(i) = 1, 5\na(i), i += 3, 1\ns\"$i $a\"\n", false)
+    assert(said.contains("[2, 1]"), said)
+    assert(said.contains("\"2 [5, 4]\""), said)
+    assert(said.ends_with("--\nstatus 0\n"), said)
+
 @test("echo shows an error in place on standard output, goes on, and the status is 1")
 session_echo_error()
     val said = piped_session("1 + 1\nundefinedName\n2 + 2\n", true)
@@ -374,7 +381,7 @@ session_type_breaking_code()
     // `println(P(1))` is code of `main`, which sees the newest `P`.
     val said = transcript("data P(a: int)\n\nprintln(P(1))\ndata P(a: int, b: int)\n\nP(5)\n")
     // The headline is wider than 76 columns, so it wraps under its text as a rendered one does.
-    assert_eq(said, "data P(a: int)\nP(1)\nerror: `P` takes 2 arguments, not 1 (in an earlier input, which this one\n       breaks)\nres0: P = P(5)\n")
+    assert_eq(said, "data P(a: int)\nP(1)\nerror: `P` takes 2 arguments, not 1; `b: int` is missing (in an earlier\n       input, which this one breaks)\nres0: P = P(5)\n")
 
 @test("an error in the newest input whose headline is wider than 76 columns is wrapped under its text")
 session_long_headline_wraps()
@@ -386,8 +393,8 @@ session_earlier_input_long_name_wraps()
     // `P` and 69 letters, in backticks, is 72 columns alone; the 69 columns after it fit one line exactly.
     var name = "P"
     for i in 0..<69 do name = name + "a"
-    val said = transcript(s"data $name(a: int)\n\nprintln($name(1))\ndata $name(a: int, b: int)\n\n$name(5)\n")
-    assert_eq(said, s"data $name(a: int)\n$name(1)\nerror: `$name`\n       takes 2 arguments, not 1 (in an earlier input, which this one breaks)\nres0: $name = $name(5)\n")
+    val said = transcript(s"data $name(a: int, b: int, c: int)\n\nprintln($name(1, 2, 3))\ndata $name(a: int, b: int)\n\n$name(5, 6, 7)\n")
+    assert_eq(said, s"data $name(a: int, b: int, c: int)\n$name(1, 2, 3)\nerror: `$name`\n       takes 2 arguments, not 3 (in an earlier input, which this one breaks)\nres0: $name = $name(5, 6, 7)\n")
 
 // ---- declarations reaching earlier inputs ----
 
@@ -511,7 +518,7 @@ session_root_module_inputs()
 session_traps()
     val said = transcript("val xs = [1, 2]\nxs(5)\nxs.length\nval zero = 0\nprintln(\"before\")\n1 / zero\nimport avin.process.exit\nexit(3)\nexit(0)\nxs.length\n")
     // A trap names its place in the input as typed, though the program wrote it after `val res0 = `.
-    assert(said.starts_with("xs: Vector[int] = [1, 2]\navin: trap: index out of range at <input>:1:1\nres0: int = 2\nzero: int = 0\nbefore\navin: trap: division by zero at <input>:1:3\n"), said)
+    assert(said.starts_with("xs: Vector[int] = [1, 2]\navin: trap: index out of range\n  at <input>:1:1\nres0: int = 2\nzero: int = 0\nbefore\navin: trap: division by zero\n  at <input>:1:3\n"), said)
     assert(said.ends_with("the program exited with status 3, so the input is not kept\nthe input ended the program, so it is not kept\nres1: int = 2\n"), said)
 
 @test("a command misused says how it is used, and the session goes on; :reset forgets, :quit ends")
@@ -585,6 +592,20 @@ session_in_a_package()
     val said = transcript_in(dir, "import shapes.square\nsquare(4)\n")
     _ = remove_dir_all(dir)
     assert_eq(said, "res0: int = 16\n")
+
+@test("a session may import what a package's `@tests` file declares, as any file may, and is refused each use of it")
+session_imports_from_a_tests_file()
+    val dir = make_temp_dir("avin-repl-tests-file").unwrap()
+    make_dir_all(dir + "/shapes").unwrap()
+    write_text(dir + "/avin.hocon", "package {\n  name = \"shapes\"\n  version = \"0.1.0\"\n}\n").unwrap()
+    write_text(dir + "/shapes/area.avin", "module shapes\n\nsquare(n: int) -> int = n * n\n").unwrap()
+    write_text(dir + "/shapes/fixtures.avin", "module shapes\n\n@tests\n\nthree() -> int = 3\n").unwrap()
+    write_text(dir + "/main.avin", "main() = println(1)\n").unwrap()
+    val said = unwrapped(transcript_in(dir, "import shapes.{square, three}\nsquare(4)\nsquare(three())\nsquare(5)\n"))
+    _ = remove_dir_all(dir)
+    assert(said.starts_with("res0: int = 16\n"), said)
+    assert(said.contains("error: `three` is declared in a `@tests` file, so only `avin test` builds it: a `@test` function, a test hook or another `@tests` file may name it, and nothing else\n --> <input>:1:8\n"), said)
+    assert(said.ends_with("res1: int = 25\n"), said)
 
 @test("a session started in a directory whose source files do not load says it took them as its program, and how to start one of its own")
 session_in_a_directory_that_does_not_load()
@@ -782,7 +803,7 @@ output_between_marks()
 places_relocated()
     // The input is lines 10 and 11, moved 6 columns right, its first line 4 more.
     val o = ReplOutput(false, false, "", 0, false, "repl.avin", ReplPlace("repl.avin", 10, 2, 6, 4))
-    assert_eq(o.relocated("trap: x at repl.avin:10:15\n"), "trap: x at <input>:1:5\n")
+    assert_eq(o.relocated("trap: x\n  at repl.avin:10:15\n"), "trap: x\n  at <input>:1:5\n")
     assert_eq(o.relocated("at repl.avin:11:7 and repl.avin:11:9"), "at <input>:2:1 and <input>:2:3")
     assert_eq(o.relocated("at repl.avin:9:1"), "at an earlier input")
     assert_eq(o.relocated("at repl.avin:12:1"), "at an earlier input")
@@ -794,7 +815,7 @@ places_relocated()
     assert(ReplPlace("", 10, 2, 0, 0).holds(10) && ReplPlace("", 10, 2, 0, 0).holds(11))
     assert(!ReplPlace("", 10, 2, 0, 0).holds(9) && !ReplPlace("", 10, 2, 0, 0).holds(12) && !ReplPlace("", 10, 0, 0, 0).holds(10))
     // A place in one of the session's modules is in an earlier input; a name like theirs is not one.
-    assert_eq(o.relocated("trap: x at repl-c3.avin:4:2\n"), "trap: x at an earlier input\n")
+    assert_eq(o.relocated("trap: x\n  at repl-c3.avin:4:2\n"), "trap: x\n  at an earlier input\n")
     assert_eq(o.relocated("repl-c12.avin:1:1 and repl.avin:10:15"), "an earlier input and <input>:1:5")
     assert_eq(o.relocated("repl-c.avin:1:1 repl-c3.avin:x repl-c3.txt"), "repl-c.avin:1:1 repl-c3.avin:x repl-c3.txt")
 

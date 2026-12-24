@@ -8,7 +8,7 @@ weight: 23
 zones. It is written in Avin; the clocks, the host's zone database and the local zone are reached
 through [Sysl bindings](/spec/sysl-bindings/), and the calendar arithmetic is Sysl's `sysl.time`.
 
-```text
+```avin
 import avin.time.{now, monotonic, date, dateTime, zone, hours, months}
 
 main()
@@ -81,11 +81,18 @@ zone do. Each is also a method on `int` and `long`, so `2.hours == hours(2)` and
 | `toSecondsReal -> real` | the seconds with their fraction |
 | `isNegative`, `isZero` | its sign |
 | `abs` | without its sign; `Duration.Min.abs` traps |
+| `toIsoString` | ISO 8601's form, `PT1H30M`, `PT1.5S`, `-PT0.25S` (below) |
 
 **Arithmetic.** Durations add, subtract and negate (`Add`, `Sub`, `Neg`); `d * n` and `d / n`
 scale by a `long`, a remainder dropped toward zero, dividing by zero trapping; `d / e` between two
 durations answers how many whole `e` fit in `d` as a `long`. A count on the left, `3 * d`, does not
 compile: the built-in types' operators cannot gain methods, so the duration is written first.
+
+**ISO 8601 text.** `d.toIsoString` writes the hours, the minutes and the seconds with their fraction,
+each where it is not zero, and `PT0S` for no time at all. Hours are never gathered into days
+(`hours(36)` is `PT36H`), and a negative duration has one sign before the whole, `-PT1H30M`, since
+its parts never differ in sign as a period's may. `parseDuration` reads it back
+([Parsing](#parsing)).
 
 **A count from outside the program** may be too large for a duration, where the makers and the
 arithmetic trap. `millisOption(n)`, `secondsOption(n)`, `minutesOption(n)`, `hoursOption(n)`,
@@ -221,7 +228,7 @@ some pairs: `date(2026, 1, 30).until(date(2026, 3, 1))` is `1mo 1d` (by way of 2
 a change of the zone's clocks the two differ. In Toronto the clocks went forward at 02:00 on
 2026-03-08:
 
-```text
+```avin
 val t = dateTime(2026, 3, 7, 9, 0).atZone(toronto)?
 t.plusDays(1)              // 2026-03-08T09:00:00-04:00[America/Toronto]: the same wall clock, 23 hours on
 t + days(1)                // 2026-03-08T10:00:00-04:00[America/Toronto]: 24 hours on
@@ -350,11 +357,12 @@ other type as its display.
 | `parseTimestamp(text) -> Result[Instant, TimeParseError]` | a date-time and an offset: `Z`, `±hh:mm` or `±hhmm` |
 | `parseZoned(text) -> Result[Zoned, TimeParseError]` | a timestamp and, optionally, a zone name in brackets |
 | `parseHttpDate(text) -> Result[Instant, TimeParseError]`, `parseHttpDate(text, now)` | an HTTP-date in any of its three forms (below) |
-| `parsePeriod(text) -> Result[Period, TimeParseError]` | `P`, then years `Y`, months `M` and days `D` in that order, at least one, each with its own `-` where negative: what `toIsoString` writes |
+| `parsePeriod(text) -> Result[Period, TimeParseError]` | `P`, then years `Y`, months `M`, weeks `W` and days `D` in that order, at least one, each with its own `-` where negative: what `toIsoString` writes, and weeks, seven days each (`P2W` is `Period(0, 14)`, written back as `P14D`) |
+| `parseDuration(text) -> Result[Duration, TimeParseError]` | an optional `-` or `+`, `P`, days `D`, then `T` and hours `H`, minutes `M` and seconds `S` in that order, at least one number: what `toIsoString` writes, and more (below) |
 
 **Every display of `Instant`, `Date`, `Time`, `DateTime` and `Zoned` reads back** to an equal value,
-and so does every period's `toIsoString`. A year of four digits has no sign; one written with a sign
-has four digits or more (`+10000`, `-0001`, `+2026`). A fraction means what it says: `.5` is half a
+and so does the `toIsoString` of every period and every duration. A year of four digits has no sign;
+one written with a sign has four digits or more (`+10000`, `-0001`, `+2026`). A fraction means what it says: `.5` is half a
 second. **A parse checks the calendar, not only the shape**: `2026-02-30` has the right shape and is
 refused, as are `24:00`, a second of `60`, a seventh digit of fraction (even a `0`), an offset beyond
 ±23:59, and a timestamp with no offset (defaulting one would invent it). The whole text is read for
@@ -364,6 +372,15 @@ fixed zone (`utc` for `Z` or any zero offset); with one, the offset must be the 
 show at that instant, so both readings of an autumn overlap are read and a reading in a spring gap is
 refused for its offset. A period's years are twelve months each, and `P12M` reads as `P1Y` does.
 Digits are ASCII only; any other character, a digit of another script included, is a shape error.
+
+**Durations.** `parseDuration` also reads what other systems write: a day part, a day being 24 hours
+(`P1DT2H` is 26 hours); numbers past their unit (`PT90M`); and a sign on each number (`PT-1H-30M`,
+or `PT1H-30M` for half an hour), which a sign before the `P` turns over. The seconds alone take a
+fraction, after a point, of one to six digits, and a seventh is out of range (even a `0`), as in
+every parse. A part of more seconds than a duration holds, and a total beyond `Duration.Min` or
+`Duration.Max`, are `OutOfRange(text, "duration")`. Years, months and weeks are refused with a
+message that names the type they are for: `cannot read "P1M": expected 'D' (years, months and weeks
+are for a Period) at byte 2`.
 
 **HTTP-dates** (RFC 9110 §5.6.7), the dates of `Date`, `Last-Modified`, `Expires` and
 `If-Modified-Since`. `instant.toHttpDate()` writes the one form a sender may use, IMF-fixdate,
@@ -381,8 +398,8 @@ unless that would be more than fifty years after `now`, and then in the century 
 `TimeParseError` is `BadShape(text, at, expected)`, `OutOfRange(text, field)`, `Trailing(text, at)`
 and `UnknownZone(text, name)`, `at` a byte offset into `text`. `field` is `year`, `month`, `day`,
 `date` (a date past `Date.Min` or `Date.Max` in their own years), `hour`, `minute`, `second`,
-`fraction`, `offset`, `instant` (a timestamp past `Instant.Min` or `Instant.Max`), `months` or
-`days`. Its message quotes the text and says what was expected and where: `cannot read
+`fraction`, `offset`, `instant` (a timestamp past `Instant.Min` or `Instant.Max`), `months`, `days`
+or `duration`. Its message quotes the text and says what was expected and where: `cannot read
 "2026-02-30": day is out of range`, `cannot read "2026/03/08": expected '-' at byte 4`, `cannot read
 "2026-03-08T": expected the end at byte 10`, `cannot read "…[Nowhere/Atall]": no zone is named
 'Nowhere/Atall'`. A parse never traps.
@@ -408,7 +425,7 @@ twelve-hour clock:
 | `f` … `ffffff` | the fraction of a second to that many digits, cut rather than rounded |
 | `z` `zz` `zzz` `zzzz` | `-04:00`, `-0400`, `EDT`, `America/Toronto`; UTC's are `+00:00`, `+0000`, `UTC`, `UTC`, and a fixed zone's abbreviation and name are its offset |
 
-```text
+```avin
 val t = dateTime(2026, 8, 28, 17, 24, 15).atZone(toronto)?
 t.format("WWWW, MMMM D, Y |at| h12:mm a")   // Friday, August 28, 2026 at 5:24 pm
 t.format("YYYY-MM-DDThh:mm:ss.fffZ")       // 2026-08-28T17:24:15.000Z

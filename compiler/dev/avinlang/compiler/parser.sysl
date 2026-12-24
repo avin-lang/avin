@@ -2,6 +2,7 @@ module dev.avinlang.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
+import sysl.math.Float
 import sysl.text.from_utf8_unchecked
 
 struct Parser
@@ -61,6 +62,14 @@ struct Parser
     /** Where each declaration read so far begins, its modifiers included: what a comment directly
      * above documents. */
     documented: Buf[usize] = buf()
+    /** How many of the report's errors refuse a contract clause (`refuse_clause`). */
+    clause_errors: usize = 0
+
+    /** Reports a contract clause refused for where or how it is written. The clause was read whole,
+     * so the rest of the file is checked in spite of it. */
+    refuse_clause(*self, at: Span, message: string)
+        self.report.add(error(at, message))
+        self.clause_errors += 1
 
     spelling(self, t: Spanned[Token]) -> string = from_utf8_unchecked(self.src.text(t.span))
 
@@ -500,6 +509,7 @@ private hole(p: *Parser, span: Span) -> &Expr
     p.selects = inner.selects
     for c in inner.require_calls
         p.require_calls.push(c)
+    p.clause_errors += inner.clause_errors
     if !inner.toks.at_end() then inner.report.add(error(inner.toks.here(), "unexpected input after the expression in this hole"))
     p.report.absorb(inner.report)
     e
@@ -578,6 +588,8 @@ private prefix(t: Spanned[Token], p: *Parser) -> &Expr
             read_number(&s) match
                 Ok(Real(v)) -> Expr(t.span, RealLit(v, text))
                 Ok(Int(_)) -> Expr(t.span, IntLit(text))
+                // Past a `real`'s range: the checker refuses it where it is a `real`.
+                Err(BadReal(_)) -> Expr(t.span, RealLit(real.infinity(), text))
                 Err(e) ->
                     p.report.add(error(t.span, e.to_string()))
                     Expr(t.span, Invalid)
@@ -863,10 +875,14 @@ private infix_call(left: &Expr, t: Spanned[Token], name: string, p: *Parser) -> 
         if suffix_type(name, left.kind is RealLit(_, _)) is Some(ty)
             p.report.add(error(t.span, s"a number literal takes no suffix such as `$name`: write `($spelled: $ty)` to give it the type $ty"))
             return Expr(left.span.to(t.span), Invalid)
-    for b in p.src.text(Span(left.span.end, t.span.start))
-        if b == u8('\n')
-            p.report.add(error(t.span, s"an infix call starts on its receiver's line: end that line with `$name` to put the argument on the next"))
-            break
+    // Only blanks stand between the name and the start of its line when the receiver ends on an
+    // earlier one. A receiver in parentheses ends at its `)`, which its span leaves out.
+    val between = p.src.text(Span(left.span.end, t.span.start))
+    var gap = between.len
+    while gap > 0 && (between[gap - 1] == u8(' ') || between[gap - 1] == u8('\t') || between[gap - 1] == u8('\r'))
+        gap -= 1
+    if gap > 0 && between[gap - 1] == u8('\n')
+        p.report.add(error(t.span, s"an infix call starts on its receiver's line: end that line with `$name` to put the argument on the next"))
     if !p.at_kind(Indent) && (p.at_line_end() || argument_cannot_start(p))
         // A receiver that is itself an error (already reported) leaves nothing to suggest.
         if left.kind is Invalid then return Expr(left.span.to(t.span), Invalid)
@@ -1953,8 +1969,8 @@ arithmetic_method_name(name: string) -> bool
 operator_method_word(name: string) -> bool = name == "not" || name == "mod" || name == "rem" || name == "div"
 
 /** Whether a method named `name` taking `arity` arguments is one a prefix operator calls: `not`, which
- * takes none, and `~`, `+` and `-` taking none. Like the arithmetic, only a data type, a class or a
- * trait has one. */
+ * takes none, and `~`, `+` and `-` taking none. Only a data type, a class, a trait, an opaque or a
+ * distinct type has one. */
 prefix_method_name(name: string, arity: usize) -> bool = name == "not" || (arity == 0 && (name == "~" || name == "+" || name == "-"))
 
 /** The operators of the language that have compound assignment forms, `+=` and `+:=`. The word

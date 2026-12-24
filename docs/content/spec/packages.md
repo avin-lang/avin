@@ -850,8 +850,11 @@ directory there without a manifest, is refused when it is fetched, naming the co
 `avin vendor` copies every package the project resolves to into a **`vendor/` directory beside the
 project's manifest**, the workspace root's in a workspace:
 
-```text
+```sh
 avin vendor
+```
+
+```text
 fetching github.com/owner/json v1.4.0
 vendored 3 packages into vendor/
 ```
@@ -885,7 +888,7 @@ A program of one file has no manifest, and **names its dependencies in a header 
 line `// avin.hocon`, then comment lines holding exactly what a manifest's `dependencies` block
 holds:
 
-```text
+```avin
 #!/usr/bin/env avin
 // avin.hocon
 // dependencies {
@@ -974,7 +977,7 @@ error: the standard library has no module `avin.regx`; the modules under
        `avin.package`, `avin.process`, `avin.random`, `avin.reactive`,
        `avin.regex`, `avin.resilience`, `avin.resources`, `avin.signal`,
        `avin.sqlite`, `avin.target`, `avin.testing`, `avin.threads`,
-       `avin.time`, `avin.toml`, `avin.uuid`
+       `avin.time`, `avin.toml`, `avin.unicode`, `avin.uuid`
  --> app/main.avin:1:8
 ```
 

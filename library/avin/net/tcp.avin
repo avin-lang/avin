@@ -176,10 +176,16 @@ private openConnection(to: Address) -> Result[Socket, SyslError]
 @sysl("sysl.net.socket")
 private openListenSocket(to: Address) -> Result[ListenSocket, SyslError]
 
-// Every address `host` and `port` resolve to, in the order the platform prefers them; a lookup
-// waiting longer than `limitMs` milliseconds, where that is positive, fails as `TimedOut`.
+// What `operation` on `subject` fails with where `port` is not a port, one outside 0 to 65535, or
+// `None` where it is one.
+private notPort(port: int, operation: string, subject: string) -> Option[IoError]
+  if 0 <= port <= 65535 then return None
+  Some(IoError(io.Other(s"port $port is outside 0 to 65535"), operation, subject))
+
+// Every address `host` and `port`, from 0 to 65535, resolve to, in the order the platform prefers
+// them; a lookup waiting longer than `limitMs` milliseconds, where that is positive, fails as
+// `TimedOut`.
 private addressesOf(host: string, port: int, limitMs: int) -> Result[Vector[Address], IoError]
-  if port < 0 or port > 65535 then fail(s"port $port is outside 0 to 65535")
   afterWait(resolveRaw(host, port, limitMs)) match
     Ok(found) if found.nonEmpty -> Ok(found)
     Err(e) if netFailure(e) is TimedOut -> Err(IoError(io.TimedOut, "resolve", host))
@@ -284,9 +290,7 @@ private utf8Of(text: string) -> Array[byte] = Array.tabulate(text.byteLength, i 
 // socket's owner, so the code that handed it over traps where it uses it again.
 // A read or write waits at most `limitMs` milliseconds at a time for the connection, zero for no
 // limit.
-@trusted_sendable(
-  "it belongs to one thread at a time: a send hands it over, and every operation first checks its owner, so the code that handed it over traps"
-)
+@trusted_sendable("it belongs to one thread at a time: a send hands it over, and every operation first checks its owner, so the code that handed it over traps")
 class TcpStream private (
     private val conn: Socket,
     private val buffered: ReadAhead,
@@ -524,11 +528,12 @@ private millisLeft(timeout: Duration, start: Duration) -> int
 
 object TcpStream
   // A connection to the first of the host's addresses that answers. Where none does, the error is
-  // the last address's; a host that resolves to nothing is `Other`. The lookup and the connecting,
-  // to every address tried, must be done within `timeout`, else the connection fails with
-  // `TimedOut`; zero, the default, leaves the waits to the system's own limits, and a negative
-  // timeout traps. The socket is given `options` before it connects, so its buffer sizes hold from
-  // the first byte; options no socket can be given trap before anything is looked up.
+  // the last address's; a host that resolves to nothing is `HostNotFound`, and a port outside 0 to
+  // 65535 is `Other`. The lookup and the connecting, to every address tried, must be done within
+  // `timeout`, else the connection fails with `TimedOut`; zero, the default, leaves the waits to the
+  // system's own limits, and a negative timeout traps. The socket is given `options` before it
+  // connects, so its buffer sizes hold from the first byte; options no socket can be given trap
+  // before anything is looked up.
   connect(
       host: string,
       port: int,
@@ -539,6 +544,7 @@ object TcpStream
     checkTcpOptions(options)
     val start = monotonic()
     val peer = s"$host:$port"
+    if notPort(port, "connect to", peer) is Some(e) then return Err(e)
     val looking = millisLeft(timeout, start)
     if looking < 0 then return Err(IoError(io.TimedOut, "resolve", host))
     val addresses = addressesOf(host, port, looking)?
@@ -549,9 +555,14 @@ object TcpStream
       openConnection(a).flatMap(c -> optioned(c, options)) match
         Ok(c) ->
           connectSocket(c, a, limit) match
-            Ok(_) -> return Ok(
-              TcpStream(c, ReadAhead(Array.empty[byte](), 0), false, 0, peer, Some(a.text()))
-            )
+            Ok(_) -> return Ok(TcpStream(
+              c,
+              ReadAhead(Array.empty[byte](), 0),
+              false,
+              0,
+              peer,
+              Some(a.text()),
+            ))
             Err(e) ->
               c.close()
               stopIfCancelled()
@@ -561,9 +572,7 @@ object TcpStream
 
 // A socket listening for connections, made by `TcpListener.bind`. Like a connection, it may be handed
 // to another thread, which takes it over, and every operation first checks its socket's owner.
-@trusted_sendable(
-  "it belongs to one thread at a time: a send hands it over, and every operation first checks its owner, so the code that handed it over traps"
-)
+@trusted_sendable("it belongs to one thread at a time: a send hands it over, and every operation first checks its owner, so the code that handed it over traps")
 class TcpListener private (
     private val conn: ListenSocket,
     private val boundPort: int,
@@ -583,9 +592,8 @@ class TcpListener private (
   reusePort() -> Result[bool, IoError]
     mine()
     val here = s"$host:$boundPort"
-    if closed then return Err(
-      IoError(io.Other("the listener is closed"), "read the options of", here)
-    )
+    if closed
+      return Err(IoError(io.Other("the listener is closed"), "read the options of", here))
     conn.reusePort().mapErr(failed("read the options of", here))
 
   // Waits for the next connection, and gives it the options' `connections`. A connection the system
@@ -625,16 +633,14 @@ class TcpListener private (
   // where the system refuses them, `c` closed: the client has already ended it.
   private accepted(c: Socket, a: Address, here: string) -> Option[TcpStream]
     optioned(c, chosen.connections) match
-      Ok(_) -> Some(
-        TcpStream(
-          c,
-          ReadAhead(Array.empty[byte](), 0),
-          false,
-          0,
-          s"a client of $here",
-          Some(a.text()),
-        )
-      )
+      Ok(_) -> Some(TcpStream(
+        c,
+        ReadAhead(Array.empty[byte](), 0),
+        false,
+        0,
+        s"a client of $here",
+        Some(a.text()),
+      ))
       Err(_) -> None
 
   // Stops listening; closing again does nothing. An `accept` afterwards answers an error.
@@ -651,8 +657,9 @@ class TcpListener private (
 
 object TcpListener
   // Listens on the first of the host's addresses, `127.0.0.1` for this machine alone and `0.0.0.0`
-  // for every address it answers on; port `0` lets the platform choose, and `port()` says which.
-  // The listener is given `options` before it binds; options no listener can be given trap before
+  // for every address it answers on; port `0` lets the platform choose, and `port()` says which. A
+  // port outside 0 to 65535 is an `Err` of kind `Other`, as a port that is taken is an `Err`. The
+  // listener is given `options` before it binds; options no listener can be given trap before
   // anything is looked up.
   bind(
       host: string,
@@ -660,8 +667,9 @@ object TcpListener
       options: ListenOptions = ListenOptions(),
   ) -> Result[TcpListener, IoError]
     checkListenOptions(options)
-    val addresses = addressesOf(host, port, 0)?
     val here = s"$host:$port"
+    if notPort(port, "listen on", here) is Some(e) then return Err(e)
+    val addresses = addressesOf(host, port, 0)?
     val a = addresses(0)
     val c = openListenSocket(a).mapErr(failed("listen on", here))?
     listening(c, a, options) match

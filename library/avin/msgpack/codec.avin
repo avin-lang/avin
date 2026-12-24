@@ -14,12 +14,22 @@ import avin.io.Reader
 trait MsgpackEncoder
   encode(out: MsgpackWriter)
   isMsgpackNone() -> bool = false
+  // Whether the type is an `Option`, whose `None` is written nil.
+  static msgpackEncodesOption() -> bool = false
+  // Whether a field of the type is left out where its value is `None`, marked `@MsgpackOmitNone` or
+  // not: so for an `Option` of an `Option`, whose `Some(None)` is the nil.
+  static msgpackLeavesOutNone() -> bool = false
 
 // A value read from MessagePack. The value of a field absent from the input is the core's `Missable`
 // answer for its type, the one every format's decoder shares: `Some(None)` for an `Option`, and
 // otherwise `None`, an absence that is an error.
 trait MsgpackDecoder: Missable
   static decode(r: MsgpackReader) -> Result[Self, MsgpackError]
+  // Whether the type is an `Option`, which reads nil as `None`.
+  static msgpackDecodesOption() -> bool = false
+  // The value of a field of the type that the input has, `decode`'s but for an `Option` of an
+  // `Option`, whose outer `Option` says whether the field was there: nil is `Some(None)`.
+  static decodeMsgpackField(r: MsgpackReader) -> Result[Self, MsgpackError] = Self.decode(r)
 
 // A field's or a variant's name in the map, in place of its name in the program.
 data MsgpackKey(name: string)
@@ -32,7 +42,8 @@ impl Annotation for MsgpackTag
 // A field never written, and skipped where the input has it: a decoded value takes the field's default.
 object MsgpackOmit: Annotation
 
-// A field left out of the map where its value is `None`, rather than written as nil.
+// A field left out of the map where its value is `None`, rather than written as nil. A field of an
+// `Option` of an `Option` is left out where it is `None` without the mark.
 object MsgpackOmitNone: Annotation
 
 // `value` as MessagePack. With `deterministic`, every map's entries are sorted by their encoded keys
@@ -84,17 +95,14 @@ private decodeAll[A: MsgpackDecoder](r: MsgpackReader) -> Result[A, MsgpackError
   r.finish()?
   Ok(value)
 
-private keyOf(
-    f: FieldShape
-) -> string = f.annotation[MsgpackKey]().map(k -> k.name).getOrElse(f.name)
+private keyOf(f: FieldShape) -> string =
+  f.annotation[MsgpackKey]().map(k -> k.name).getOrElse(f.name)
 
-private nameOf(
-    v: VariantShape
-) -> string = v.annotation[MsgpackKey]().map(k -> k.name).getOrElse(v.name)
+private nameOf(v: VariantShape) -> string =
+  v.annotation[MsgpackKey]().map(k -> k.name).getOrElse(v.name)
 
-private tagOf(t: TypeShape) -> string = t.annotation[MsgpackTag]().map(
-  tag -> tag.key
-).getOrElse("type")
+private tagOf(t: TypeShape) -> string =
+  t.annotation[MsgpackTag]().map(tag -> tag.key).getOrElse("type")
 
 // The built-in types: a `bool`, the integers, a `real` at its shortest width, a string, a byte array as
 // binary data, a `Msgpack` as itself.
@@ -150,16 +158,23 @@ impl MsgpackDecoder for Msgpack
 impl Missable for Msgpack
 
 // An `Option` is nil when it is `None`, and its value otherwise; a field of an `Option` type absent
-// from the input is `None`.
+// from the input is `None`. An `Option` of an `Option` has two values to tell apart that are not a
+// value of `A`: as a field, `None` is the field left out and `Some(None)` is nil; anywhere else
+// nothing can be left out, both are written nil, and nil reads as `None`.
 impl[A: MsgpackEncoder] MsgpackEncoder for Option[A]
   encode(out: MsgpackWriter) = self match
     Some(a) -> a.encode(out)
     None -> out.nil()
   isMsgpackNone() -> bool = self is None
+  static msgpackEncodesOption() -> bool = true
+  static msgpackLeavesOutNone() -> bool = A.msgpackEncodesOption()
 
 impl[A: MsgpackDecoder] MsgpackDecoder for Option[A]
   static decode(r: MsgpackReader) -> Result[Option[A], MsgpackError]
     if r.takeNil()? then Ok(None) else A.decode(r).map(a -> Some(a))
+  static msgpackDecodesOption() -> bool = true
+  static decodeMsgpackField(r: MsgpackReader) -> Result[Option[A], MsgpackError] =
+    if A.msgpackDecodesOption() then A.decode(r).map(a -> Some(a)) else Option[A].decode(r)
 
 // A vector and a list are arrays, the path of an error in an element naming its index.
 impl[A: MsgpackEncoder] MsgpackEncoder for Vector[A]
@@ -196,19 +211,15 @@ impl[K: MsgpackEncoder, A: MsgpackEncoder] MsgpackEncoder for HashMap[K, A]
   encode(out: MsgpackWriter) = encodeEntries(out, self.size, self.iterator())
 
 impl[K: MsgpackDecoder, A: MsgpackDecoder] MsgpackDecoder for HashMap[K, A]
-  static decode(r: MsgpackReader) -> Result[HashMap[K, A], MsgpackError] = decodeEntries(
-    r,
-    HashMap.newBuilder[K, A](),
-  )
+  static decode(r: MsgpackReader) -> Result[HashMap[K, A], MsgpackError] =
+    decodeEntries(r, HashMap.newBuilder[K, A]())
 
 impl[K: MsgpackEncoder, A: MsgpackEncoder] MsgpackEncoder for TreeMap[K, A]
   encode(out: MsgpackWriter) = encodeEntries(out, self.size, self.iterator())
 
 impl[K: MsgpackDecoder, A: MsgpackDecoder] MsgpackDecoder for TreeMap[K, A]
-  static decode(r: MsgpackReader) -> Result[TreeMap[K, A], MsgpackError] = decodeEntries(
-    r,
-    TreeMap.newBuilder[K, A](),
-  )
+  static decode(r: MsgpackReader) -> Result[TreeMap[K, A], MsgpackError] =
+    decodeEntries(r, TreeMap.newBuilder[K, A]())
 
 private encodeEntries[K: MsgpackEncoder, A: MsgpackEncoder](
     out: MsgpackWriter,
@@ -236,22 +247,24 @@ private decodeEntries[K: MsgpackDecoder, A: MsgpackDecoder, M](
 // A type of several variants writes its variant's name first, under its discriminator key.
 derive MsgpackEncoder for T
   encode(out: MsgpackWriter)
-    val count = T.walk(self, FieldCounter(T.shape(), 0)).count
-    T.walk(self, FieldWriter(out, T.shape(), count))
+    val count = T.walk(self, FieldCounter(T.shape, 0)).count
+    T.walk(self, FieldWriter(out, T.shape, count))
+
+// Whether `value`, the field `f`'s, is written: asked by the count of the map's entries and by the
+// writing of them, so the two agree.
+private isWritten[F: MsgpackEncoder](f: FieldShape, value: F) -> bool =
+  not f.has(MsgpackOmit) and not (value.isMsgpackNone()
+    and (F.msgpackLeavesOutNone() or f.has(MsgpackOmitNone)))
 
 private data FieldCounter(shape: TypeShape, count: int)
 
 impl ShapeVisitor for FieldCounter
-  variant(v: VariantShape) -> FieldCounter = FieldCounter(
-    shape,
-    if shape.variantCount > 1 then 1 else 0,
-  )
+  variant(v: VariantShape) -> FieldCounter =
+    FieldCounter(shape, if shape.variantCount > 1 then 1 else 0)
 
 impl FieldCounter
   field[F: MsgpackEncoder](f: FieldShape, value: F) -> FieldCounter =
-    if f.has(MsgpackOmit) or (
-      value.isMsgpackNone() and f.has(MsgpackOmitNone)
-    ) then self else FieldCounter(shape, count + 1)
+    if isWritten(f, value) then FieldCounter(shape, count + 1) else self
 
 private data FieldWriter(out: MsgpackWriter, shape: TypeShape, count: int)
 
@@ -265,50 +278,69 @@ impl ShapeVisitor for FieldWriter
 
 impl FieldWriter
   field[F: MsgpackEncoder](f: FieldShape, value: F) -> FieldWriter
-    if not f.has(MsgpackOmit) and not (value.isMsgpackNone() and f.has(MsgpackOmitNone))
+    if isWritten(f, value)
       out.textString(keyOf(f))
       value.encode(out)
     self
 
-// The derived decoder reads as the bytes come: the discriminator first, where the type has several
-// variants, then each key, decoding its value at that field's type. A key no field has is skipped, a
-// key written twice is an error, and a field absent from the input takes its default, or its type's
-// `whenMissing`, or is an error naming it. The deriving type keeps `Missable`'s default, `None`, unless
-// it implements `Missable` itself.
+// The derived decoder reads as the bytes come: the discriminator, where the type has several
+// variants, then each key, decoding its value at that field's type. A discriminator that is not the
+// first key is looked for further on in the map, and the reader comes back to the first. A key no
+// field has is skipped, a key written twice is an error, the discriminator among them, and a field
+// absent from the input takes its default, or its type's `whenMissing`, or is an error naming it. The
+// deriving type keeps `Missable`'s default, `None`, unless it implements `Missable` itself.
 derive MsgpackDecoder for T
   static decode(r: MsgpackReader) -> Result[T, MsgpackError] = T.build(FieldReader(r))
 
-private data FieldReader(r: MsgpackReader)
+private class FieldReader(r: MsgpackReader)
+  // The discriminator, None for a type of one variant, and the offset after its key where the key was
+  // not the map's first, else 0.
+  var tag: Option[string] = None
+  var tagEnd: long = 0
 
 impl ShapeBuilder[MsgpackError] for FieldReader
   variant(t: TypeShape) -> Result[int, MsgpackError]
     r.beginMap()?
     if t.variantCount == 1 then return Ok(0)
-    val tag = tagOf(t)
-    if r.nextKey()? != Some(tag) then return Err(
-      r.error(s"expected \"$tag\" first, naming the variant")
-    )
-    val name = r.readText().mapErr(e -> e.inField(tag))?
+    val key = tagOf(t)
+    tag = Some(key)
+    r.keep()
+    var nameEnd: long = 0
+    val name = r.nextKey()? match
+      Some(first) if first == key ->
+        r.letGo()
+        r.readText().mapErr(e -> e.inField(key))?
+      Some(first) -> r.nameAhead(key, first)? match
+        Some(ahead) ->
+          tagEnd = ahead.keyEnd
+          nameEnd = ahead.end
+          ahead.name
+        None -> return Err(unnamed(key))
+      None -> return Err(unnamed(key))
     t.variants.find(v -> nameOf(v) == name) match
       Some(v) -> Ok(v.index)
-      None -> Err(r.error(s"unknown variant \"$name\"").inField(tag))
+      None ->
+        val at = if tagEnd == 0 then r.offset() else nameEnd
+        Err(MsgpackError(s"unknown variant \"$name\"", at).inField(key))
 
   next(v: VariantShape) -> Result[Option[int], MsgpackError]
     while r.nextKey()? is Some(key)
-      if v.fields.find(
-        f -> not f.has(MsgpackOmit) and keyOf(f) == key
-      ) is Some(f) then return Ok(Some(f.index))
+      if tagEnd == 0 or r.offset() != tagEnd
+        if v.fields.find(f -> not f.has(MsgpackOmit) and keyOf(f) == key) is Some(f)
+          return Ok(Some(f.index))
+        if tag == Some(key) then return Err(r.error(s"duplicate field \"$key\""))
       r.skipValue()?
     Ok(None)
 
   duplicate(f: FieldShape) -> MsgpackError = r.error(s"duplicate field \"${keyOf(f)}\"")
 
 impl FieldReader
-  field[F: MsgpackDecoder](f: FieldShape) -> Result[F, MsgpackError] = F.decode(r).mapErr(
-    e -> e.inField(keyOf(f))
-  )
+  private unnamed(key: string) -> MsgpackError = r.error(s"missing \"$key\", naming the variant")
 
-  missing[F: MsgpackDecoder](f: FieldShape) -> Result[F, MsgpackError] = F.whenMissing() match
+  field[F: MsgpackDecoder](f: FieldShape) -> Result[F, MsgpackError] =
+    F.decodeMsgpackField(r).mapErr(e -> e.inField(keyOf(f)))
+
+  missing[F: MsgpackDecoder](f: FieldShape) -> Result[F, MsgpackError] = F.whenMissing match
     Some(value) -> Ok(value)
     None -> Err(r.error(s"missing field \"${keyOf(f)}\""))
 

@@ -14,7 +14,9 @@ import avin.{Map as ImmutableMap, Set as ImmutableSet}
 // full; a removal leaves its entry empty and moves later index slots of the same run back, so no
 // index slot is ever marked deleted. When the arrays are full they are rebuilt with the empty entries
 // left out, at the size the entries that remain need.
-class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
+class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
+  // What `apply` answers for a key the map does not hold, where it has a default.
+  private var default: Option[(K) -> V] = None
   // The index has `mask + 1` slots, a power of two; a slot holds 0 or one more than the position of
   // an entry. Entry `e`, for `e` below `used`, holds a key when `hashes(e)` is not 0, the key and its
   // value at `e` in `entryKeys` and `entryValues`. The arrays have one element more than the entries
@@ -34,6 +36,8 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
   // The number of entries, which the map holds: the same as `size`.
   override knownSize -> int = count
 
+  override holdsElements -> bool = true
+
   isEmpty -> bool = count == 0
 
   nonEmpty -> bool = count != 0
@@ -43,11 +47,27 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
     val e = find(key, slotHash(key))
     if e < 0 then None else Some(entryValues(e))
 
-  // The value bound to `key`, which traps when there is none.
+  // The value bound to `key`; when there is none, the map's default of it, and a trap where the map
+  // has no default (see `withDefault`).
   apply(key: K) -> V
     val e = find(key, slotHash(key))
-    if e < 0 then fail("key not found in the map")
-    entryValues(e)
+    if e >= 0 then entryValues(e) else default match
+      Some(f) -> f(key)
+      None -> fail("key not found in the map")
+
+  // A new map of the same entries with a default: its `apply` of a key it does not hold answers `f`
+  // of the key, where this map's own traps, so `counts(k) += 1` counts from it. The default is not
+  // stored: `get`, `contains`, `getOrElse`, `size` and iteration see only the entries. `copy`,
+  // `filter` and `filterKeys` keep the default; the maps `map`, `mapValues` and `transform` make have
+  // none.
+  withDefault(f: (K) -> V) -> Map[K, V]
+    val result = copy()
+    result.default = Some(f)
+    result
+
+  // A new map of the same entries with `value` as the default of every key it does not hold, as
+  // `withDefault(k -> value)` makes.
+  withDefaultValue(value: V) -> Map[K, V] = withDefault(_ -> value)
 
   // The value bound to `key`, or `default`, which is evaluated only when there is none.
   getOrElse(key: K, default: -> V) -> V
@@ -113,9 +133,9 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
     used = 0
     count = 0
 
-  // Binds every key of `entries` to its value, in order.
+  // Binds every key of `entries` to its value, in order: the entries it had when the call began.
   addAll(entries: Iterable[(K, V)])
-    for (k, v) in entries do update(k, v)
+    for (k, v) in settled(entries, entries === self) do update(k, v)
 
   // The keys, in iteration order.
   keysIterator() -> Iterator[K] = TableKeys(hashes, entryKeys, used)
@@ -153,9 +173,9 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
   // Binds every key of `entries` to its value, in order: `m ++= entries`.
   ++=(entries: Iterable[(K, V)]) = addAll(entries)
 
-  // Unbinds every key of `ks` that is bound: `m --= ks`.
+  // Unbinds every key of `ks` that is bound, those it had when the call began: `m --= ks`.
   --=(ks: Iterable[K])
-    for k in ks do remove(k)
+    for k in settled(ks, false) do remove(k)
 
   // Replaces the value of `key` by what `f` makes of the value it has now, or of `None` when it has
   // none: `Some(v)` binds `key` to `v` and `None` leaves it unbound. Answers the new binding.
@@ -228,14 +248,29 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
   // A new map of the entries whose key and value satisfy `p`.
   filter(p: (K, V) -> bool) -> Map[K, V]
     val result = Map[K, V]()
+    result.default = default
     foreach((k, v) -> if p(k, v) then result(k) = v)
     result
+
+  // A new map of the entries that satisfy `p`, a function of the entry as one pair.
+  filter(p: ((K, V)) -> bool) -> Map[K, V] = filter((k, v) -> p((k, v)))
 
   // A new map of the same entries.
   copy() -> Map[K, V]
     val result = Map[K, V]()
+    result.default = default
     foreach((k, v) -> result(k) = v)
     result
+
+  override erasedSize() -> int = count
+
+  override erasedGet(key: Any) -> Option[Any] = key match
+    k: K -> get(k) match
+      Some(v) -> Some(v)
+      None -> None
+    _ -> None
+
+  override erasedIterator() -> Iterator[(Any, Any)] = iterator().map(entry -> (entry.0, entry.1))
 
   // An immutable map of the same entries.
   toMap -> ImmutableMap[K, V]
@@ -381,9 +416,9 @@ impl[K, V: Eq] Eq for Map[K, V]
 
 // A sum over the entries, so that the hash does not depend on their order.
 impl[K, V: Hash] Hash for Map[K, V]
-  hash() -> long
+  hash -> long
     var h: long = 0
-    for (k, v) in self do h = h +% spreadHash(k.hash() *% 31 +% v.hash())
+    for (k, v) in self do h = h +% spreadHash(k.hash *% 31 +% v.hash)
     h
 
 // Displays as `{a: 1, b: 2}`, as an immutable map does.
@@ -467,7 +502,7 @@ private nextOccupied(hashes: Array[long], from: int, end: int) -> int
 
 // The hash a map stores for `key`: its spread hash, with 0, which marks an empty entry, moved to 1.
 private slotHash[K: Hash](key: K) -> long
-  val h = spreadHash(key.hash())
+  val h = spreadHash(key.hash)
   if h == 0 then 1 else h
 
 // Spreads a hash over all 64 bits, so that hashes forming a sequence, or differing only in their

@@ -18,7 +18,7 @@ library is `avin.actors`.
 
 ## Declaring an actor
 
-```text
+```avin
 import avin.actors.{ActorRef, spawn}
 
 data CounterMsg
@@ -49,11 +49,11 @@ actor Counter(start: int) receives CounterMsg
   [objects under construction](/spec/declarations/#objects-under-construction) holds: until the
   last field is set, it may not make a lambda that captures `self`. Such a lambda reads a field or a
   parameter, or calls the actor's own methods or its context's (`stop()`, `watch`, `after`). A body
-  that registers one where it runs later (an effect on a [reactive graph](/spec/system-library/#avin-reactive),
+  that registers one where it runs later (an effect on a [reactive graph](/spec/system-library/#avinreactive),
   a timer's handler, a callback) does so in a statement after the last field. Where it keeps the
   handle it is given, that goes in a `var` assigned there:
 
-  ```text
+  ```avin
   actor Sensor(sink: ActorRef[int]) receives int
     val g = Graph()
     val reading = g.atom(0)
@@ -106,7 +106,7 @@ main()
 
 ## Starting, telling and asking
 
-```text
+```avin
 import avin.actors.{spawn, AskError}
 import avin.time
 
@@ -137,6 +137,9 @@ main() -> int
   `timeout`, `Ended` where the asked actor had already ended, so the message could not be
   delivered, and `Full` where its bounded mailbox was full, so the question was not put in it. The
   timeout is required: an ask always ends.
+- **`avin.threads` has a `spawn` of its own**, which starts a thread. A file that starts both imports
+  one under another name, `import avin.threads.{spawn as startThread}`, or its module whole,
+  `import avin.threads`, and calls `threads.spawn`.
 - **A reply address is an ordinary `ActorRef[R]`.** An actor that asks another passes the reply
   reference `ask` makes, or its own `self` where its message type is `R`, or an **adapter**:
   `adapter[R: Sendable](f: R -> M) -> ActorRef[R]`, called in an actor, makes a reference whose
@@ -283,8 +286,13 @@ declared with no type that holds a lambda, a function reference or a method valu
 `@sendable` type where its value passes ([what is shared](/spec/threads/#what-is-shared)). The error names the part that is not sendable:
 
 ```text
-error: `JobMsg` cannot be sent between actors: its variant `Fill` holds a `Buffer[byte]`, which is mutable; send an immutable copy (`toVector`), or the buffer as an `Isolated[Buffer[byte]]`
+error: `JobMsg` does not conform to `Sendable`, so the actor `Job` cannot
+       receive it: its field `into` holds a `Buffer[byte]`, which is
+       mutable; an immutable copy (`toVector`) is sendable
 ```
+
+That is the error for an actor `Job` whose messages are `data JobMsg` with a variant
+`Fill(into: Buffer[byte])`.
 
 An `Array` is not sendable either, however it is used; it crosses without a copy as an
 `Isolated[Array[T]]`, made by [`Isolated.move`](#handing-over-ownership).
@@ -330,7 +338,7 @@ connection, and a large buffer filled by one actor goes to the next.
 - **A mutable object graph moves inside an `Isolated[T]`.** `isolate(body)` runs its body, a by-name
   argument written in place or as a trailing block, and wraps what it returns:
 
-  ```text
+  ```avin
   val chunk = isolate
     val b = Buffer[byte]()
     for i in 0..<size do b.append(byte.wrap(i))
@@ -373,7 +381,7 @@ connection, and a large buffer filled by one actor goes to the next.
   and moves the array again after. An array taken back by the code that moved it is that code's
   again, through the references it kept:
 
-  ```text
+  ```avin
   val chunk = conn.read(16384)?
   writer.send(Isolated.move(chunk))      // chunk(0) here traps
   val again = done.receive().get.take()  // the same array, ours again: again === chunk
@@ -400,7 +408,8 @@ doubt, and the runtime can contain it:
   message being handled, and reports the trap as it reports any, naming the actor:
 
   ```text
-  avin: trap in Counter#3: integer overflow at counter.avin:12:31
+  avin: trap in Counter#3: integer overflow
+    at counter.avin:12:31
   ```
 
   A trap inside the core library is reported where the actor's code called it, as any library trap
@@ -453,7 +462,8 @@ doubt, and the runtime can contain it:
   stopping any other actor is an error: an actor that should end on request is sent a message
   saying so.
 - **Children end first.** An ending actor stops each child, and waits for their ends, before it ends
-  itself; an actor's tree of children is torn down from the leaves.
+  itself; an actor's tree of children is torn down from the leaves. Siblings are stopped in no
+  particular order.
 - **`stopping`** is a block in the actor's body that runs whenever the actor ends or restarts, the
   place to close handles and tell others. It runs after a failure too, on state the trap may have
   left half changed, so it does only what is safe on any state. A trap inside it is reported and the
@@ -469,7 +479,7 @@ doubt, and the runtime can contain it:
   - `None` in code that is not running a `stopping` block, an actor's body and arms among it.
 
   A library that a `stopping` block hands its state to reads it to know that a trap left that state
-  half changed. [`avin.reactive`](/spec/system-library/#avin-reactive)'s `Graph.dispose` does this,
+  half changed. [`avin.reactive`](/spec/system-library/#avinreactive)'s `Graph.dispose` does this,
   to clean up an effect the trap stopped part-way. A trap runs no deferred statement, so nothing else
   could tell it.
 - **Watching.** `watch(ref, message: M)` asks for `message` in this actor's own mailbox when the
@@ -686,7 +696,7 @@ Log#1: two
 
 **`machine`** declares a type whose objects move between declared **states**, driven by **events**:
 
-```text
+```avin
 data DoorEvent
   Open
   Close
@@ -754,14 +764,18 @@ machine Door receives DoorEvent
 
 An actor's body takes the same `state` blocks, so an actor with phases is written as a machine
 driven by its mailbox. Each message is an event, the arms yield the next state, and `enter`,
-`leave`, `stay` and the check that every state handles every message work as they do in a machine:
+`leave`, `stay` and the check that every state handles every message work as they do in a machine.
+The actor's own `stop()` is an arm's value too, wherever `stay` is one: the actor
+[stops](#lifecycle) and has no next state to name, so it keeps the one it is in, as `stop()` and
+then `stay` does:
 
-```text
+```avin
 data ConnMsg
   Connect(host: string)
   Connected(socket: Socket)
   Send(bytes: Vector[byte])
   Closed
+  Quit
 
 actor Connection receives ConnMsg
   var pending = Vector[Vector[byte]]()
@@ -789,6 +803,7 @@ actor Connection receives ConnMsg
     Closed -> Idle
 
   receive
+    Quit -> stop()
     _ -> stay
 ```
 
@@ -882,3 +897,5 @@ Ok([a, b, c])
 `receives` only after an actor's or machine's header; and `state`, `receive`, `enter`, `leave`,
 `stopping` and `stay` only inside an actor's or a machine's body, at the start of a line (`stay` as
 an arm's value). Everywhere else they are ordinary names, so a variable called `state` stays legal.
+`stop` is no keyword: it is the actor's own method, and `stop()` is an arm's value only where the
+name means that method.

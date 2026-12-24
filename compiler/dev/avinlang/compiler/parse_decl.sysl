@@ -21,7 +21,7 @@ parse(src: Source) -> Parsed = parse_declared(src, buf())
 /** Parses `src` with the calls of the symbol methods `declared` names read at their declared
  * precedence and grouping. */
 parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
-    var file = SourceFile("", Span(0, 0), false, buf(), buf(), buf(), buf(), buf(), buf(), buf())
+    var file = SourceFile("", Span(0, 0), false, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf())
     val program = literate_program(src) match
         Ok(p) -> p
         Err(d) ->
@@ -167,6 +167,7 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
             skip_to_next_declaration(&p)
         if p.toks.position == before then p.toks.advance()
     file.tuple_widths = tuple_widths_seen(&p.tuple_widths)
+    file.clause_errors = p.clause_errors
     Parsed(file, p.report, program, p.require_calls, p.documented)
 end parse_declared
 
@@ -539,8 +540,8 @@ private symbol_name(p: *Parser) -> string
 /** Whether `name` is one of the language's operators, which no method may be named. The bitwise `&`,
  * `^` and `|`, `~` between two operands, and the shifts `<<`, `>>` and `>>>` are the integers' operators and
  * free to name a method of any other type; the arithmetic `+ - * / mod rem div` and the orderings
- * `< <= > >=` are the built-in types' operators and free to name a method of a data type, a class or
- * a trait, and so is `not`, which a prefix `not` calls. The pipe `|>` applies its right operand to its
+ * `< <= > >=` are the built-in types' operators and free to name a method of a data type, a class,
+ * a trait or an opaque type, and so is `not`, which a prefix `not` calls. The pipe `|>` applies its right operand to its
  * left on every type, so it names no method. */
 language_operator(name: string) -> bool
     if bitwise_method_name(name) || arithmetic_method_name(name) then return false
@@ -1604,7 +1605,7 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
             skip_line(p)
             continue
         if invariant_ahead(p, 0)
-            refuse_invariant(p)
+            refuse_invariant(p, true)
             continue
         val variant_annotations = parse_inline_annotations(p)
         // An annotation may stand on the line before its variant.
@@ -1900,7 +1901,7 @@ private parse_class_body(p: *Parser, name: string, header: DerivesHeader = Deriv
             if p.at("@") && p.ahead(1) == "tests"
                 _ = parse_annotations(p, false)
                 continue
-            if invariant_ahead(p, 0) then refuse_invariant(p)
+            if invariant_ahead(p, 0) then refuse_invariant(p, false)
             else members.push(parse_class_member(p))
             if p.toks.position == before then p.toks.advance()
             if !p.toks.at_end() && !p.at_kind(Newline) && !p.at_kind(Dedent) && !after_block(p)
@@ -2097,10 +2098,11 @@ parse_class_member(p: *Parser) -> ClassMember
                 p.report.add(error(binding.span, "a field declaration names one field"))
                 return StatementMember(Expr(binding.span, Invalid))
     if hidden || overrides || static_member || symbol_method_ahead(p) || local_function_ahead(p) || signature_ahead(p) || parameterless_ahead(p) then return MethodMember(parse_function(p, buf()), !hidden, overrides, static_member)
-    if contract_keyword_ahead(p) == "ensure"
+    val keyword = contract_keyword_ahead(p)
+    if keyword != ""
         // A class body runs as its constructor, which has nothing to return from.
-        val clause = parse_contract_clause(p, true)
-        p.report.add(error(clause.span, "a class body takes no `ensure`: write an `invariant` for what construction guarantees"))
+        val clause = parse_contract_clause(p, keyword == "ensure")
+        p.refuse_clause(clause.span, if keyword == "ensure" then "a class body takes no `ensure`: write an `invariant` for what construction guarantees" else "a class body takes no `require` clause; to check a condition as an object is made, call `assert(…)`")
         return StatementMember(Expr(clause.span, Invalid))
     StatementMember(line_statement(p))
 

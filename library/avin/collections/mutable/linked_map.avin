@@ -14,7 +14,9 @@ import avin.{Map as ImmutableMap, Set as ImmutableSet}
 // Removing entries during an iteration is safe: an entry removed before the iterator reaches it is not
 // visited. Binding new keys during an iteration never traps, but whether the iterator visits them is
 // not defined.
-class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
+class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
+  // What `apply` answers for a key the map does not hold, where it has a default.
+  private var default: Option[(K) -> V] = None
   private val index = Map[K, int]()
   private var slots = Buffer[Option[LinkedEntry[K, V]]]()
   // Every position before `start` is a gap.
@@ -26,6 +28,8 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
   // The number of entries, which the map holds: the same as `size`.
   override knownSize -> int = index.size
 
+  override holdsElements -> bool = true
+
   isEmpty -> bool = index.isEmpty
 
   nonEmpty -> bool = index.nonEmpty
@@ -36,11 +40,28 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
       Some(i) -> Some(entryAt(i).value)
       None -> None
 
-  // The value bound to `key`, which traps when there is none.
+  // The value bound to `key`; when there is none, the map's default of it, and a trap where the map
+  // has no default (see `withDefault`).
   apply(key: K) -> V
     index.get(key) match
       Some(i) -> entryAt(i).value
-      None -> fail("key not found in the map")
+      None -> default match
+        Some(f) -> f(key)
+        None -> fail("key not found in the map")
+
+  // A new map of the same entries, in this map's order, with a default: its `apply` of a key it does
+  // not hold answers `f` of the key, where this map's own traps, so `counts(k) += 1` counts from it.
+  // The default is not stored: `get`, `contains`, `getOrElse`, `size` and iteration see only the
+  // entries. `copy`, `filter` and `filterKeys` keep the default; the maps `map`, `mapValues` and
+  // `transform` make have none.
+  withDefault(f: (K) -> V) -> LinkedMap[K, V]
+    val result = copy()
+    result.default = Some(f)
+    result
+
+  // A new map of the same entries with `value` as the default of every key it does not hold, as
+  // `withDefault(k -> value)` makes.
+  withDefaultValue(value: V) -> LinkedMap[K, V] = withDefault(_ -> value)
 
   // The value bound to `key`, or `default`, which is evaluated only when there is none.
   getOrElse(key: K, default: -> V) -> V
@@ -112,9 +133,9 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
     slots.clear()
     start = 0
 
-  // Binds every key of `entries` to its value, in order.
+  // Binds every key of `entries` to its value, in order: the entries it had when the call began.
   addAll(entries: Iterable[(K, V)])
-    for (k, v) in entries do update(k, v)
+    for (k, v) in settled(entries, entries === self) do update(k, v)
 
   // The keys, oldest first.
   keysIterator() -> Iterator[K] = LinkedKeys(slots)
@@ -151,9 +172,9 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
   // Binds every key of `entries` to its value, in order: `m ++= entries`.
   ++=(entries: Iterable[(K, V)]) = addAll(entries)
 
-  // Unbinds every key of `ks` that is bound: `m --= ks`.
+  // Unbinds every key of `ks` that is bound, those it had when the call began: `m --= ks`.
   --=(ks: Iterable[K])
-    for k in ks do remove(k)
+    for k in settled(ks, false) do remove(k)
 
   // Replaces the value of `key` by what `f` makes of the value it has now, or of `None` when it has
   // none: `Some(v)` binds `key` to `v` and `None` leaves it unbound. Answers the new binding.
@@ -225,14 +246,30 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V
   // A new map of the entries whose key and value satisfy `p`, in this map's order.
   filter(p: (K, V) -> bool) -> LinkedMap[K, V]
     val result = LinkedMap[K, V]()
+    result.default = default
     foreach((k, v) -> if p(k, v) then result(k) = v)
     result
+
+  // A new map of the entries that satisfy `p`, a function of the entry as one pair, in this map's
+  // order.
+  filter(p: ((K, V)) -> bool) -> LinkedMap[K, V] = filter((k, v) -> p((k, v)))
 
   // A new map of the same entries in the same order.
   copy() -> LinkedMap[K, V]
     val result = LinkedMap[K, V]()
+    result.default = default
     foreach((k, v) -> result(k) = v)
     result
+
+  override erasedSize() -> int = size
+
+  override erasedGet(key: Any) -> Option[Any] = key match
+    k: K -> get(k) match
+      Some(v) -> Some(v)
+      None -> None
+    _ -> None
+
+  override erasedIterator() -> Iterator[(Any, Any)] = iterator().map(entry -> (entry.0, entry.1))
 
   // An immutable map of the same entries.
   toMap -> ImmutableMap[K, V]
@@ -351,10 +388,8 @@ class FilteredLinkedMap[K: Eq & Hash, V](
     b.result()
 
   // The entries that pass this test and then `q`.
-  withFilter(q: ((K, V)) -> bool) -> FilteredLinkedMap[K, V] = FilteredLinkedMap(
-    source,
-    e -> p(e) and q(e),
-  )
+  withFilter(q: ((K, V)) -> bool) -> FilteredLinkedMap[K, V] =
+    FilteredLinkedMap(source, e -> p(e) and q(e))
 
   // Calls `f` with each entry that passes the test.
   foreach(f: ((K, V)) -> unit)
@@ -374,9 +409,9 @@ impl[K, V: Eq] Eq for LinkedMap[K, V]
 
 // A sum over the entries, so that the hash does not depend on the order.
 impl[K, V: Hash] Hash for LinkedMap[K, V]
-  hash() -> long
+  hash -> long
     var h: long = 0
-    for (k, v) in self do h = h +% spreadHash(k.hash() *% 31 +% v.hash())
+    for (k, v) in self do h = h +% spreadHash(k.hash *% 31 +% v.hash)
     h
 
 // Displays as `{a: 1, b: 2}`, oldest entry first.
