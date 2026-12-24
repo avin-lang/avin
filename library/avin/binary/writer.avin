@@ -1,0 +1,227 @@
+module avin.binary
+
+import avin.math
+
+// Writes binary data into memory, a number or a stretch of bytes at a time, for `toArray`. Each method
+// writes what the `BinaryReader`'s method of the same name reads.
+//
+// A number its field cannot hold, `u16(70000)`, traps: what the program writes is its own, and a file
+// with other numbers in it than it meant would be found out much later.
+//
+// The methods ending in `At` write over bytes already written, for a length or an offset known only once
+// what follows it has been written; an offset outside them traps.
+class BinaryWriter(order: ByteOrder = BigEndian)
+  private var big = order == BigEndian
+  // The bytes written, the first `count`, and room for more.
+  private var items: Array[byte] = Array.fill(64, byte(0))
+  private var count = 0
+
+  // The order the bytes of a number are written in.
+  byteOrder -> ByteOrder = if big then BigEndian else LittleEndian
+
+  // Writes numbers in `order` from here on.
+  setByteOrder(order: ByteOrder)
+    big = order == BigEndian
+
+  // How many bytes have been written, the offset of the next one.
+  length -> int = count
+
+  // The bytes written so far, copied.
+  toArray() -> Array[byte] = items.slice(0, count)
+
+  // Takes back everything written, keeping the room it had, for a writer used again.
+  clear()
+    count = 0
+
+  // Makes room for `width` more bytes, counts them as written, and answers the offset of the first.
+  private room(width: int) -> int
+    val i = count
+    if width > items.length - i then grow(i + width)
+    count = i +% width
+    i
+
+  // Moves what was written to an array of at least `wanted` bytes, twice as long as the last or longer.
+  private grow(wanted: int)
+    val grown = Array.fill(max(wanted, items.length *| 2), byte(0))
+    items.copyTo(grown, 0, 0, count)
+    items = grown
+
+  // `at`, where `width` bytes from it on have been written.
+  private written(at: int, width: int) -> int
+    if at < 0 or width > count - at then fail("offset out of range")
+    at
+
+  private store8(i: int, v: int)
+    items(i) = byte(v & 255)
+
+  private store16(i: int, v: int)
+    store8(i, if big then v >> 8 else v)
+    store8(i +% 1, if big then v else v >> 8)
+
+  private store24(i: int, v: int)
+    store8(i, if big then v >> 16 else v)
+    store8(i +% 1, v >> 8)
+    store8(i +% 2, if big then v else v >> 16)
+
+  private store32(i: int, v: int)
+    store16(i, if big then v >> 16 else v)
+    store16(i +% 2, if big then v else v >> 16)
+
+  private store64(i: int, v: long)
+    store32(i, int.wrap(if big then v >> 32 else v))
+    store32(i +% 4, int.wrap(if big then v else v >> 32))
+
+  // A number from 0 to 255, in 1 byte.
+  u8(v: int)
+    if not (0 <= v <= 0xFF) then misfit(v, "u8")
+    store8(room(1), v)
+
+  // A number from -128 to 127, in 1 byte.
+  i8(v: int)
+    if not (-0x80 <= v <= 0x7F) then misfit(v, "i8")
+    store8(room(1), v)
+
+  // A number from 0 to 65,535, in 2 bytes.
+  u16(v: int)
+    if not (0 <= v <= 0xFFFF) then misfit(v, "u16")
+    store16(room(2), v)
+
+  // A number from -32,768 to 32,767, in 2 bytes.
+  i16(v: int)
+    if not (-0x8000 <= v <= 0x7FFF) then misfit(v, "i16")
+    store16(room(2), v)
+
+  // A number from 0 to 16,777,215, in 3 bytes.
+  u24(v: int)
+    if not (0 <= v <= 0xFFFFFF) then misfit(v, "u24")
+    store24(room(3), v)
+
+  // A number from -8,388,608 to 8,388,607, in 3 bytes.
+  i24(v: int)
+    if not (-0x800000 <= v <= 0x7FFFFF) then misfit(v, "i24")
+    store24(room(3), v)
+
+  // A number from 0 to 4,294,967,295, in 4 bytes.
+  u32(v: long)
+    if not (0 <= v <= 0xFFFFFFFF) then misfit(v, "u32")
+    store32(room(4), int.wrap(v))
+
+  // A number from 0 to 2,147,483,647, in 4 bytes.
+  u32(v: int) = u32(long(v))
+
+  // Any `int`, in 4 bytes.
+  i32(v: int) = store32(room(4), v)
+
+  // A number that is not negative, in 8 bytes.
+  u64(v: long)
+    if v < 0 then misfit(v, "u64")
+    store64(room(8), v)
+
+  // As `u64` of a `long`, for an `int` that is not negative.
+  u64(v: int) = u64(long(v))
+
+  // Any `long`, in 8 bytes.
+  i64(v: long) = store64(room(8), v)
+
+  // Any `int`, in 8 bytes.
+  i64(v: int) = i64(long(v))
+
+  // `x` rounded to the nearest IEEE 754 binary32 number, in 4 bytes.
+  f32(x: real) = i32(x.toBits32)
+
+  // `x` as an IEEE 754 binary64 number, in 8 bytes.
+  f64(x: real) = i64(x.toBits)
+
+  // `x` rounded to the nearest signed fixed-point number of 16 bits before the point and 16 after it,
+  // in 4 bytes. One past the ends, -32768.0 and just under 32768.0, traps.
+  fixed(x: real)
+    val v = x * 65536.0
+    if not (-2147483648.5 < v < 2147483647.5) then misfit(x, "fixed")
+    i32(int(math.round(v)))
+
+  // `x` rounded to the nearest signed fixed-point number of 2 bits before the point and 14 after it,
+  // in 2 bytes. One past the ends, -2.0 and just under 2.0, traps.
+  f2dot14(x: real)
+    val v = x * 16384.0
+    if not (-32768.5 < v < 32767.5) then misfit(x, "f2dot14")
+    i16(int(math.round(v)))
+
+  // The number at the offset `at`, written over by `v`, as the method of the same name without `At`
+  // writes one after the others.
+  u8At(at: int, v: int)
+    if not (0 <= v <= 0xFF) then misfit(v, "u8")
+    store8(written(at, 1), v)
+
+  // A number from -128 to 127, written over the byte at the offset `at`.
+  i8At(at: int, v: int)
+    if not (-0x80 <= v <= 0x7F) then misfit(v, "i8")
+    store8(written(at, 1), v)
+
+  // A number from 0 to 65,535, written over the 2 bytes at the offset `at`.
+  u16At(at: int, v: int)
+    if not (0 <= v <= 0xFFFF) then misfit(v, "u16")
+    store16(written(at, 2), v)
+
+  // A number from -32,768 to 32,767, written over the 2 bytes at the offset `at`.
+  i16At(at: int, v: int)
+    if not (-0x8000 <= v <= 0x7FFF) then misfit(v, "i16")
+    store16(written(at, 2), v)
+
+  // A number from 0 to 16,777,215, written over the 3 bytes at the offset `at`.
+  u24At(at: int, v: int)
+    if not (0 <= v <= 0xFFFFFF) then misfit(v, "u24")
+    store24(written(at, 3), v)
+
+  // A number from -8,388,608 to 8,388,607, written over the 3 bytes at the offset `at`.
+  i24At(at: int, v: int)
+    if not (-0x800000 <= v <= 0x7FFFFF) then misfit(v, "i24")
+    store24(written(at, 3), v)
+
+  // A number from 0 to 4,294,967,295, written over the 4 bytes at the offset `at`.
+  u32At(at: int, v: long)
+    if not (0 <= v <= 0xFFFFFFFF) then misfit(v, "u32")
+    store32(written(at, 4), int.wrap(v))
+
+  // A number from 0 to 2,147,483,647, written over the 4 bytes at the offset `at`.
+  u32At(at: int, v: int) = u32At(at, long(v))
+
+  // Any `int`, written over the 4 bytes at the offset `at`.
+  i32At(at: int, v: int) = store32(written(at, 4), v)
+
+  // A number that is not negative, written over the 8 bytes at the offset `at`.
+  u64At(at: int, v: long)
+    if v < 0 then misfit(v, "u64")
+    store64(written(at, 8), v)
+
+  // An `int` that is not negative, written over the 8 bytes at the offset `at`.
+  u64At(at: int, v: int) = u64At(at, long(v))
+
+  // Any `long`, written over the 8 bytes at the offset `at`.
+  i64At(at: int, v: long) = store64(written(at, 8), v)
+
+  // Any `int`, written over the 8 bytes at the offset `at`.
+  i64At(at: int, v: int) = i64At(at, long(v))
+
+  // The bytes of `data`, all of them or the `count` from `from` on, as they are.
+  bytes(data: Array[byte], from: int = 0, count: int = data.length - from)
+    if from < 0 or count < 0 or count > data.length - from then fail("range out of range")
+    val i = room(count)
+    data.copyTo(items, i, from, count)
+
+  // The UTF-8 bytes of `value`, with nothing to say how many.
+  text(value: string) = bytes(value.utf8)
+
+  // `count` bytes of zero.
+  zeros(count: int)
+    require count >= 0
+    val i = room(count)
+    for k in 0..<count do items(i + k) = byte(0)
+
+  // Zeros up to the next offset that is a multiple of `width`, none at one that is.
+  align(width: int)
+    require width > 0
+    val over = length rem width
+    if over != 0 then zeros(width - over)
+
+// Traps for a number that does not fit its field.
+private misfit[N: Display](v: N, field: string) -> Nothing = fail(s"$v does not fit $field")

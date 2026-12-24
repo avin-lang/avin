@@ -241,7 +241,7 @@ using_ahead(p: *Parser, offset: usize) -> bool
         None -> false
 
 /** Whether `given` begins a given here: before a name and its `:` or `=`, or before `val`, `var` or a
- * capitalized name, which are reported as a given written without its own name or as a `val`/`var`.
+ * type's name (`type_ahead`), which are reported as a given written without its own name or as a `val`/`var`.
  * Elsewhere `given` is an ordinary name: `args.given("out")`, `given = 3`, `given(x)`. */
 given_ahead(p: *Parser) -> bool
     if !p.at("given") then return false
@@ -252,10 +252,66 @@ given_ahead(p: *Parser) -> bool
     val word = p.ahead(1)
     if word == "val" || word == "var" then return true
     if is_keyword(word) then return false
-    p.ahead(2) == ":" || p.ahead(2) == "=" || is_capitalized(word)
+    p.ahead(2) == ":" || p.ahead(2) == "=" || type_ahead(p, 1) is Some(_)
+
+/** Where the type's name written `offset` tokens ahead has its last part, and where what follows the
+ * type and its arguments is: `Logger`, `app.Logger` or `Box[int]`. `None` where the words there are
+ * no type's name, which is capitalized. */
+private type_ahead(p: *Parser, offset: usize) -> Option[(usize, usize)]
+    var last = offset
+    loop
+        p.toks.peek_at(last) match
+            Some(t) -> if t.value != Word then return None
+            None -> return None
+        if p.ahead(last + 1) != "." then break
+        last += 2
+    if !is_capitalized(p.ahead(last)) then return None
+    var after = last + 1
+    if p.ahead(after) == "["
+        var depth = 0
+        loop
+            if p.toks.peek_at(after) is None then break
+            val word = p.ahead(after)
+            after += 1
+            if word == "[" then depth += 1
+            if word == "]"
+                depth -= 1
+                if depth == 0 then break
+    Some((last, after))
+
+/** The line that names a given written without a name of its own, the parser being at what follows
+ * `given`: `given logger = Logger(…)` for `given Logger("app.log")`, and `given box: Box[int] = …` for
+ * `given Box[int] = Box(1)`. */
+private named_given(p: *Parser) -> string
+    val (last, after) = type_ahead(p, 0) match
+        Some(found) -> found
+        None -> return "given name = value"
+    val name = value_name_for(p.ahead(last))
+    if p.ahead(after) == ":"
+        // A type after the type, `given Box[int]: Shape = …`, is the given's.
+        var end = after + 1
+        loop
+            val t = p.toks.peek_at(end) match
+                Some(t) -> t
+                None -> break
+            if t.value == Newline || t.value == Indent || t.value == Dedent || p.ahead(end) == "=" then break
+            end += 1
+        if end > after + 1 then return s"given $name: ${text_ahead(p, after + 1, end)} = …"
+    val written = text_ahead(p, 0, after)
+    if p.ahead(after) == "(" then s"given $name = $written(…)" else s"given $name: $written = …"
+
+/** The source from `from` tokens ahead up to `until`, which is past it. */
+private text_ahead(p: *Parser, from: usize, until: usize) -> string
+    val first = p.toks.peek_at(from) match
+        Some(t) -> t.span
+        None -> return ""
+    p.toks.peek_at(until - 1) match
+        Some(t) -> from_utf8_unchecked(p.src.text(first.to(t.span)))
+        None -> ""
 
 /** `given name = value` or `given name: Type = value`, from `given`: a `val` that is also a given.
- * A given written without a name of its own (`given Logger(…)`) or with `val`/`var` is reported. */
+ * A given written without a name of its own (`given Logger(…)`, `given Box[int] = …`) or with
+ * `val`/`var` is reported here; the checker reports one whose name is a type's (`given Logger = …`). */
 parse_given(p: *Parser, at: Span) -> &Expr
     p.expect("given")
     if p.at("val") || p.at("var")
@@ -263,7 +319,7 @@ parse_given(p: *Parser, at: Span) -> &Expr
         p.report.add(error(p.toks.here(), message))
         p.toks.advance()
     if p.ahead(1) != ":" && p.ahead(1) != "="
-        p.report.add(error(at.to(p.toks.here()), "every given has a name, which a call passes it explicitly by and another file imports it by: `given name = value`"))
+        p.report.add(error(at.to(p.toks.here()), s"every given has a name, which a call passes it explicitly by and another file imports it by: `${named_given(p)}`"))
         skip_line(p)
         return Expr(at, Invalid)
     val name = declared_name(p, "a given")
@@ -516,7 +572,7 @@ declared_name(p: *Parser, what: string) -> string
         p.toks.advance()
         reject_keyword(p, at, word, what)
         return word
-    if what == "a value" || what == "a field" || what == "a parameter" then refuse_builtin_name(p, at, word, what)
+    if what == "a value" || what == "a field" || what == "a parameter" || what == "a given" then refuse_builtin_name(p, at, word, what)
     required_name(p)
 
 /** A built-in type's name where a value is named: a local, a field or a parameter. It is refused,
@@ -923,11 +979,22 @@ private parse_pattern_atom(p: *Parser) -> &Pattern
     var args: Buf[&Pattern] = buf()
     if !p.at(")")
         loop
-            args.push(parse_sequence_item(p))
+            args.push(parse_field_pattern(p))
             if !p.accept(",") || p.at(")") then break
     p.expect(")")
     Pattern(start.to(p.ended()), Constructor(path, args, true))
 end parse_pattern_atom
+
+// One of the patterns in parentheses after a name: `field = pattern`, or a pattern by position.
+private parse_field_pattern(p: *Parser) -> &Pattern
+    if !p.at_kind(Word) || p.ahead(1) != "=" then return parse_sequence_item(p)
+    val start = p.toks.here()
+    val name = p.ahead(0)
+    reject_keyword(p, start, name, "a field")
+    p.toks.advance()
+    p.toks.advance()
+    val inner = parse_sequence_item(p)
+    Pattern(start.to(inner.span), Field(name, inner))
 
 // One part of a sequence pattern or of the patterns in parentheses after a name: a pattern, or
 // `rest*` or `_*`, which stands for the rest of a sequence.
