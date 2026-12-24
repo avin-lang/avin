@@ -3411,6 +3411,72 @@ false
 true
 ```
 
+### Full case mapping and folding
+
+`string.toUpper` and `toLower` map one character to one. These map a whole text by Unicode 17.0.0's
+full mappings, which look at the characters around each one and may give more characters than they
+take:
+
+| Function | Result |
+| --- | --- |
+| `upperCase(text, language)` | The upper case: `ß` gives `SS`, `ﬁ` gives `FI` |
+| `lowerCase(text, language)` | The lower case: `İ` gives `i` and U+0307, and a `Σ` that ends a word gives `ς`, any other `σ` |
+| `titleCase(text, language)` | The first letter with cases of each word in title case, the rest of the word in lower case: `don't STOP` is `Don't Stop`. Title case is upper case but for a few characters: `ǆ` gives `ǅ`, `ß` gives `Ss` |
+| `foldCase(text, language)` | The text with differences of case taken out, for comparing and looking up rather than showing: `Straße` and `STRASSE` both give `strasse`, and `σ`, `ς` and `Σ` give `σ` |
+| `equalsFolded(a, b, language)` | Whether `foldCase` gives the same for both |
+| `compareFolded(a, b, language)` | Negative, zero or positive, as `foldCase(a)` is before, equal to or after `foldCase(b)` by code point |
+| `wordEnd(text, from)` | The byte offset at which the word that starts at byte offset `from` ends, by the default word boundaries of UAX #29. Every character is in a word: a run of letters, digits and what joins them (`don't`, `3.14`, `snake_case`), a run of spaces, an emoji, or a punctuation mark on its own |
+
+A `Σ` ends a word when a letter with cases is before it and none is after it, the characters Unicode
+calls case-ignorable passed over: marks, apostrophes, full stops, the soft hyphen. So the sigma of
+`ΟΔΟΣ.` is final, and that of `Σ` alone is not.
+
+`language` is a `CaseLanguage`, `AnyLanguage` when it is left out. The mappings never ask the machine
+which language it is set to; a program whose text is in one with rules of its own says so:
+
+| `CaseLanguage` | Rules |
+| --- | --- |
+| `AnyLanguage` | Those for text in any language |
+| `Turkic` | Turkish and Azeri: `I` and `ı` are one letter's two cases, `İ` and `i` another's, in folding too |
+| `Lithuanian` | A lower-case `i`, `j` or `į` under a further accent keeps its dot, written as U+0307, and the upper and title case drop it. Folding is as for `AnyLanguage` |
+
+Title case follows the words' boundaries and knows nothing of a language's small words: `the end of
+it` is `The End Of It`. A dot above the letter it capitalizes is mapped with that letter.
+
+**Folding does not normalize.** `É` as one character and as `E` with U+0301 fold to different texts,
+as they are different to `==`. Text that may hold both is put in one
+[normalization form](/spec/types/#normalization) first: `foldCase(s.normalize(Nfd)).normalize(Nfd)`
+is alike for any two texts that differ only in case and in how their accents are written. Folded text
+sorts by code point, so `ä` comes after `z`; the order of a language's dictionary is a collation,
+which this is not.
+
+```avin run
+import avin.unicode.{Turkic, equalsFolded, foldCase, lowerCase, titleCase, upperCase, wordEnd}
+
+main()
+  println(lowerCase("ΟΔΟΣ"))
+  println(upperCase("Straße"))
+  println(upperCase("izmir", Turkic))
+  println(titleCase("the well-read o'neill"))
+  println(foldCase("Straße"))
+  println(equalsFolded("ΣΟΦΟΣ", "σοφος"))
+  println(equalsFolded("É", "e\u{301}"))
+  println(equalsFolded("É".normalize(Nfd), "e\u{301}"))
+  println(wordEnd("don't stop", 0))
+```
+
+```text output
+οδος
+STRASSE
+İZMİR
+The Well-Read O'neill
+strasse
+true
+false
+true
+5
+```
+
 ### Character properties
 
 What the Unicode Character Database, version 17.0.0, says of a character: for shaping text, laying it
@@ -4526,19 +4592,24 @@ uses it again.
 | `l.acceptReady() -> Result[Option[TcpStream], IoError]` | The next connection where one is already queued, given `options.connections`, and `None` where there is none; it never waits, and passes over an ended connection as `accept` does. |
 | `l.close() -> Result[unit, IoError]` | Stops listening and answers `Ok`; closing again does nothing. |
 
-```avin
+```avin run
+import avin.io.IoError
 import avin.net.{TcpListener, TcpStream}
 import avin.threads.spawn
 
-main()
-  TcpListener.bind("127.0.0.1", 0) match
-    Ok(l) ->
-      val server = spawn(() -> l.accept().flatMap(s -> s.readLine()))
-      TcpStream.connect("127.0.0.1", l.port()).flatMap(c -> c.writeText("hello\n"))
-      server.join() match
-        Ok(Some(line)) -> println(line)
-        _ -> eprintln("no line")
-    Err(e) -> eprintln(e.message)
+main() -> Result[unit, IoError]
+  val l = TcpListener.bind("127.0.0.1", 0)?
+  // Read before the thread below takes the listener over.
+  val port = l.port()
+  val server = spawn(() -> l.accept().flatMap(s -> s.readLine()))
+  val c = TcpStream.connect("127.0.0.1", port)?
+  c.writeText("hello\n")?
+  println(server.join()?.getOrElse("no line"))
+  c.close()
+```
+
+```text output
+hello
 ```
 
 ### Socket options
@@ -4580,7 +4651,7 @@ the system, so what a read answers is what the socket has.
 - Options no socket can be given trap before anything is looked up. A closed or split connection,
   and a closed listener, answers each option's read and change with an error.
 
-```avin
+```avin run
 import avin.net.{KeepAlive, ListenOptions, TcpListener, TcpOptions, TcpStream}
 import avin.time.seconds
 
@@ -4591,6 +4662,10 @@ main()
   println(c.noDelay(), c.keepAlive().map(k -> k.map(a -> a.idle)))
   _ = c.close()
   _ = l.close()
+```
+
+```text output
+Ok(true), Ok(Some(30s))
 ```
 
 ### Unix domain sockets
@@ -4847,7 +4922,7 @@ parks a lightweight thread on the runtime's poller, ended by a cancellation like
 | `u.readable()`, `u.readinessDescriptor()`, `u.writable()`, `u.writabilityDescriptor()` | As a TCP connection's, for a [`select`](/spec/threads/#select)'s `u.readable()` and `u.writable()` arms. |
 | `u.close() -> Result[unit, IoError]` | Closes it and answers `Ok`; closing again does nothing, and every other operation afterwards answers an `Err`. |
 
-```avin
+```avin run
 import avin.io.IoError
 import avin.net.{IpAddress, UdpSocket}
 import avin.threads.spawn
@@ -4862,6 +4937,10 @@ main() -> Result[unit, IoError]
   val reply = client.receiveFrom(1500)?
   println(s"${string.fromUtf8Lossy(reply.bytes)} from ${reply.sender}")
   echo.join()
+```
+
+```text output
+ping from 127.0.0.1
 ```
 
 ### TLS
@@ -4907,7 +4986,7 @@ negative `timeout` traps.
 | `server.orOffer(names)` | The server itself where it accepts protocols of its own, and otherwise one accepting `names`, the same one for the same names asked again: for code that serves a protocol and is given settings that may name none. |
 | `c.versions(min: TlsVersion, max: TlsVersion)`, `server.versions(min, max)` | The settings speaking the protocol versions from `min` to `max`, both included; `Tls12` to `Tls13` by default. A `min` newer than `max` traps. |
 | `protocols`, `minVersion`, `maxVersion` | The settings' fields, also parameters of `TlsClient(…)` and `TlsServer(…)` after their own, defaulted; one made directly with a name ALPN cannot carry, or `minVersion` newer than `maxVersion`, traps at its first connection. |
-| `c.present(certificate: string, key: string) -> TlsClient`, `identity: Option[TlsIdentity]`, `TlsIdentity(certificate, key)` | A client presenting `certificate` (a chain, leaf first) and its private `key`, PEM text, to a server that [asks for one](#client-certificates), in place of any it presented; nothing is sent to a server that does not ask. `identity`, `None` by default, is the last parameter of `TlsClient(…)`. A certificate or key that is not PEM, or a key that does not go with the certificate, fails each connection as `Credentials`. |
+| `c.present(certificate: string, key: string) -> TlsClient`, `identity: Option[TlsIdentity]`, `TlsIdentity(certificate, key)` | A client presenting `certificate` (a chain, leaf first) and its private `key`, PEM text, to a server that [asks for one](#client-certificates), in place of any it presented; nothing is sent to a server that does not ask. `identity`, `None` by default, is the last parameter of `TlsClient(…)`. A certificate or key that is not PEM, or a key that does not go with the certificate, fails each connection as `Credentials`. A `TlsIdentity` displays, and shows in `debug`, as its certificate's subject, `TlsIdentity(CN=client)`, or its names where the subject is empty, and never its key; `pem` is the certificate and the key. |
 | `server.requestClientCertificates(trusted: string, required: bool) -> TlsServer`, `clientCertificates: Option[ClientCertificates]`, `ClientCertificates(trusted, required)` | A server asking every client for a certificate issued by one of the authorities in `trusted`, PEM text that may hold several, in place of what it asked for; where `required`, a client with none is refused. `clientCertificates`, `None` by default, is the last parameter of `TlsServer(…)`. PEM holding no certificate fails each connection, and `reload(certificate, key)`'s check, as `Credentials`. |
 | `s.protocol -> Option[string]`, `s.version -> TlsVersion` | The application protocol the two ends agreed on, `None` where one offered none or the server chose none, and the protocol version spoken; still known after `close` and `split`. |
 | `s.exportKeyingMaterial(label: string, context: Option[Array[byte]], length: int) -> Result[Array[byte], IoError]` | `length` bytes exported from the session's secrets for `label` and `context` (RFC 5705), the same at both ends of the connection; see [keying material](#keying-material-and-channel-binding). An empty label, a length below one or a context over 65535 bytes traps. |
@@ -5131,7 +5210,7 @@ import avin.net.TcpServer
 main()
   val server = TcpServer.start("0.0.0.0", 7000, (s, _) ->
     while s.readLine() is Ok(Some(line))
-      s.writeText(line + "\n")).get
+      _ = s.writeText(line + "\n")).get
   server.join()
 ```
 
@@ -5295,6 +5374,8 @@ is RFC 9110's phrase for a status, empty for one it does not name.
 
 **Cookies** (RFC 6265). `request.cookies()` reads every `Cookie` header into `Cookie(name, value)`s
 in order, `request.cookie(name)` the first value of a name; `Cookie.parse(header)` reads one header.
+A `Cookie` displays, and shows in `debug`, as its name alone, `Cookie(sid)`, since its value is often
+the key to a session; `cookie.header` is the whole, `sid=abc`.
 Pairs are split at `;`, space around a pair, name and value is dropped, a value in double quotes is
 read without them, a name seen twice gives two cookies, an empty value is a cookie and a `=` in a
 value belongs to it. A pair that is not a cookie is skipped and the rest kept: empty, no `=`, a name
@@ -5798,7 +5879,7 @@ not counted. A fault is named where it is read, so a body with two may be refuse
 `parse` names; a source that fails is `FormError.BodyUnreadable(IoError)` (`400`); every read after a
 fault fails alike; and a delimiter's line may carry at most 1024 spaces and tabs after its boundary.
 
-```avin
+```avin run
 import avin.net.http
 import avin.net.http.{Response, ServerRequest, ToResponse, fromResult}
 
@@ -5823,6 +5904,10 @@ main()
       println("serving")
       server.shutdown()
     Err(e) -> println(e.message)
+```
+
+```text output
+serving
 ```
 
 A connection waiting for a first request waits `readTimeout` or `headerTimeout`, whichever is
@@ -5852,7 +5937,7 @@ by the socket buffers, not by the server. A request refused is answered and its 
 the drain after it half a second in all. A connection's memory is what its one request holds:
 requests kept alive one after another leave none behind.
 
-```avin
+```avin run
 import avin.net.http
 import avin.net.http.Response
 import avin.time.{millis, seconds}
@@ -5868,8 +5953,14 @@ main()
     maxHeaders = 50
   )
   server match
-    Ok(s) -> s.shutdown()
+    Ok(s) ->
+      println("serving")
+      s.shutdown()
     Err(e) -> println(e.message)
+```
+
+```text output
+serving
 ```
 
 **Upgrades.** `Response.upgrade(protocol, take)` answers `101 Switching Protocols` with `Upgrade:
@@ -6120,7 +6211,7 @@ offered), and `Unreachable(error)`, the URL, the connection or its TLS failing a
 
 `import avin.net.Url` brings in a URL as RFC 3986 reads a URI. `Url.parse(text) -> Result[Url,
 UrlError]` reads an absolute URL, one that begins with its scheme, and `Url(text)` reads one and
-traps on text that is not, with the error's message and the text, as `Regex(p)` traps where
+traps on text that is not, with the error's message and the text (as `Url.redact` gives it), as `Regex(p)` traps where
 `Regex.compile(p)` answers a `Result`.
 
 A `Url` is a `data` type of its components: `scheme`, `userInfo`, `host`, `port` (an `Option[int]`),
@@ -6147,18 +6238,42 @@ it. An ASCII name with no escape and no `xn--` label is kept as written, in lowe
 
 The scheme and host are held in lower case (an address's zone name as written),
 and a port that is the scheme's default is held as `None`, so URLs differing only in those are
-equal, and a `Url` displays as the text it was read from with exactly those differences:
-`Url("HTTP://Example.COM:80/A")` displays as `http://example.com/A`.
+equal. `href` is the text a `Url` was read from with exactly those differences:
+`Url("HTTP://Example.COM:80/A").href` is `http://example.com/A`, and `Url.parse(u.href)` is `u` again.
+
+**A `Url` displays, and shows in `debug`, with `***` for its user information**, which is often a
+password or a token, so one written to a log or named in a failed `assertEq` gives nothing away. The
+text a `Url` displays as is therefore for a person: a program that sends, stores or parses a URL again
+takes `href`. Only the user information is hidden, and only a non-empty one; a secret in a query is
+shown. `Url.redact` hides it in the same way in a URL held as text, such as a `Request`'s:
+
+```avin run
+import avin.net.Url
+
+main()
+  val u = Url("https://ann:s3cret@example.com/inbox?page=2")
+  println(u)
+  println(u.href)
+  println(Url.redact("https://ann:s3cret@example.com/inbox"))
+```
+
+```text output
+https://***@example.com/inbox?page=2
+https://ann:s3cret@example.com/inbox?page=2
+https://***@example.com/inbox
+```
 
 | Member | Meaning |
 | --- | --- |
 | `u.portOrDefault -> Option[int]` | The port, or where none is written the scheme's default: 80 for `http` and `ws`, 443 for `https` and `wss`. |
 | `u.unicodeHost -> Option[string]` | The host for a person to read: each `xn--` label decoded, as `idna.toUnicode` gives it (`bücher.example`). A name that does not decode to a valid one is kept in ASCII, so a person is never shown a name the URL does not reach. |
-| `u.unicodeText -> string` | The URL written as it displays, with `unicodeHost` for the host: `http://bücher.example/`. |
+| `u.href -> string` | The whole URL, its user information included, which `Url.parse` reads back as `u`. |
+| `u.unicodeText -> string` | The URL written as it displays, its user information hidden, with `unicodeHost` for the host: `http://bücher.example/`. |
 | `u.queryParams -> Vector[(string, string)]` | The query split at each `&` (an empty piece skipped) and each piece at its first `=`, decoded, a `+` standing for a space as a form writes one; no `=` gives an empty value, no query no pairs. |
 | `u.resolve(ref: string) -> Result[Url, UrlError]` | The reference, relative or absolute, resolved against `u` by RFC 3986 §5.2: its missing components taken from `u` and its dot segments removed, strictly, so `http:g` stays `http:g`. |
 | `u.resolve(ref: Url) -> Url` | An absolute reference with its dot segments removed. |
 | `u.withScheme(s)`, `withUserInfo(i)`, `withHost(h)`, `withPort(p)`, `withPath(p)`, `withQuery(q)`, `withFragment(f)` | The URL with one component replaced, as written with its escapes, held as `parse` holds it; the optional ones take a value or an `Option`, `None` taking the component away. A component the URL cannot hold traps: one with a character it may not, a port outside 0 to 65535, user information or a port without a host, a path beside a host not beginning with `/`. |
+| `Url.redact(text) -> string` | `text` with `***` for the user information of the URL it is, and otherwise as written. In text that is not a URL everything up to the last `@` is hidden, but for a scheme and its `//`. |
 | `Url.encode(text) -> string` | Every byte of the text's UTF-8 but a letter, a digit, `-`, `.`, `_` and `~` written `%XX` in upper case, so the result can stand as any component. |
 | `Url.decode(text) -> Result[string, UrlError]` | Each `%XX` replaced by its byte and the bytes read as UTF-8; a `+` is kept. |
 | `Url.formDecode(text) -> Result[Vector[(string, string)], UrlError]` | `application/x-www-form-urlencoded` read as WHATWG URL reads it, and as `queryParams` reads a query: split at each `&` (an empty piece skipped) and each piece at its first `=`, a `+` a space, each decoded; a malformed escape is `BadPercent` and bytes not UTF-8 `InvalidUtf8`, at their offset. |
@@ -6415,7 +6530,8 @@ one whose [streamed body](#streamed-request-bodies-from-a-client) had begun to b
 **The response is read strictly.** A header line beginning with a space (an obsolete folded
 line), a header name that is not a token (`Bad Name:`), a `Content-Length` that is not digits or
 says two lengths (`5, 6`; `3, 3` is one), a carriage return inside a header's value, and a chunk size
-past `int.MaxValue` are `Malformed`. A
+past `int.MaxValue` are `Malformed`, whose text names the header or shows the line's first word and no
+more of it, since the rest may be a cookie. A
 `Transfer-Encoding` whose last coding is `chunked` reads chunks, whatever `Content-Length` says, and
 one with any other coding reads to the close.
 
@@ -6489,7 +6605,7 @@ The handler's thread keeps both directions moving: it hands the request's body o
 whatever else it waits for. An upstream that breaks off is an `Err` from `r.body.read`, passed on by
 `abort`; a client that breaks off is an `Err` from its `BodyReader`, passed on through the channel.
 
-```avin
+```avin run
 import avin.io.{ChannelReader, IoError}
 import avin.net.http
 import avin.net.http.{BodyReader, BodyWriter, Client, HttpError, Request, Response, ServerRequest, StreamedBody}
@@ -6567,6 +6683,10 @@ main()
   upstream.shutdown()
 ```
 
+```text output
+Ok(PASSED THROUGH)
+```
+
 **Streamed responses.** `StreamedResponse` has the `status`, `reason`, `headers` and `header(name)`
 a `Response` has, and its `body`, a `ResponseBodyReader` (named apart from the server's
 `BodyReader`, which reads a request's body), is a [`Reader`](#avinio): `read(max)` answers what has
@@ -6618,7 +6738,7 @@ Some(sid=abc)
 | `jar.setCookie(url: string, header: string) -> bool` | Stores the cookie of a `Set-Cookie` value from a response to `url`; answers whether it was taken (stored, or removing the one it names where it has already expired). |
 | `jar.receive(url: Url, headers)` | Stores every `Set-Cookie` among a response's headers. |
 | `jar.cookies(url) -> Vector[Cookie]`, `jar.header(url) -> Option[string]` | The cookies a request to `url` carries, in order, and its `Cookie` header; `url` is a `string` or a `Url`. |
-| `jar.all() -> Vector[StoredCookie]`, `jar.size` | The cookies held and not expired, in the order first stored: `StoredCookie(name, value, domain, path, hostOnly, secure, httpOnly, sameSite, expires, created)`. |
+| `jar.all() -> Vector[StoredCookie]`, `jar.size` | The cookies held and not expired, in the order first stored: `StoredCookie(name, value, domain, path, hostOnly, secure, httpOnly, sameSite, expires, created)`. One displays, and shows in `debug`, as `StoredCookie(sid example.com /)`, without its value; `header` is `sid=abc`. |
 | `jar.clear()`, `jar.clearSession()` | Removes every cookie, or those with no `Max-Age` or `Expires`. |
 
 A cookie without `Domain` goes back to the host that set it only (`hostOnly`); one with `Domain`
@@ -6980,6 +7100,13 @@ main() -> Result[unit, SqliteError]
     tx.queryValue[long]("select count(*) from notes")
   )?
   println(s"$kept notes after the transaction")
+  // An error of the program's own rolls back too.
+  val fourth = db.transaction[long, SqliteError | string](tx ->
+    val id = tx.execute("insert into notes (body) values ('fourth')")?.lastInsertRowid
+    if id > 3 then return Err("three notes are enough")
+    Ok(id)
+  )
+  println(fourth)
   for note in db.queryAs[Note]("select id, body, stars from notes order by id")?
     println(note)
   Ok(())
@@ -6989,6 +7116,7 @@ main() -> Result[unit, SqliteError]
 added row 2
 refused: true, UNIQUE constraint failed: notes.body
 3 notes after the transaction
+Err(three notes are enough)
 Note(1, first, Some(3))
 Note(2, second, None)
 Note(3, third, None)
@@ -7052,6 +7180,28 @@ answering what `f` answered. `transaction(mode, f)` begins it `Deferred` (the de
 undoes its own work and keeps the outer transaction's, and the outer one's rollback undoes everything.
 Where SQLite has rolled a transaction back by itself (a full disk), a body answering `Ok` is an
 `Abort`, since nothing was committed. `inTransaction` sees the program's own `BEGIN` too.
+
+A body may answer **errors of its own**, a refusal that has nothing to do with the database, and any
+`Err` rolls back. `transaction[T, E](f)` runs an `f` answering `Result[T, E]` and answers
+`Result[T, SqliteError | E]`, since beginning, committing and rolling back can fail whatever `E` is;
+`transaction[T, E](mode, f)` and `savepoint[T, E](f)` are the same. `E` is any type: an error type, a
+`string`, a union. A body that uses `?` or `return` needs the two types written, as above, and its `?`
+passes a `SqliteError` on as in any function, so `E` is a union holding `SqliteError` or a type that
+implements `From[SqliteError]`. With such a type the `?` after the call converts what is left:
+
+```avin
+book(db: Connection, seats: int) -> Result[Booking, Refusal]
+  val booking = db.transaction[Booking, Refusal](tx ->
+    val free = tx.queryValue[int]("select free from flight")?
+    if free < seats then return Err(TooFew(free))
+    tx.execute("update flight set free = free - ?", seats)?
+    Ok(Booking(seats))
+  )?
+  Ok(booking)
+```
+
+Where the rollback itself fails, as after a body that ended the transaction and began another, the
+answer is that `SqliteError` in place of the body's error, since the work may not be undone.
 
 **Prepared statements.** Each statement `execute` and the queries run is prepared once and kept, by
 its text, in the connection's cache, up to `statementCacheSize`, the least recently used finalized
