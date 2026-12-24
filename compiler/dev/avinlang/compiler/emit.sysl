@@ -30,7 +30,8 @@ struct Emitted
  * finished key and emission facts have an entry there is taken from it rather than emitted, and every
  * function gets an entry. A function's text is made from its code, which its finished key covers, and
  * from what the whole program decides for it here: whether each call may close a cycle of the call
- * graph or collect, each callee's signature, and the shims' extensions; `emission_facts` lists them. */
+ * graph or collect, each callee's signature, the shims' extensions and the trap sites' names;
+ * `emission_facts` lists them. */
 emit_llvm_cached(program: MirProgram, texts: Map[string, string], caching: bool) -> Emitted
     var keys: Buf[string] = buf()
     var payloads: Buf[string] = buf()
@@ -219,9 +220,19 @@ emit_llvm_cached(program: MirProgram, texts: Map[string, string], caching: bool)
         whole.push(out.finish())
         return Emitted(whole.finish(), keys, payloads, reused)
     val entry = program.functions[program.entry.unwrap()]
+    // A program built with a profile names its functions to the runtime before any of them runs.
+    val rows = program.profile_rows.len()
+    if program.profile != NotProfiled
+        out.push("declare void @avin_rt_profile_begin(ptr, ptr, i64, i32)\n")
+        out.push(s"@avin.profile = private constant [$rows x ptr] [")
+        for i in 0..<rows
+            if i > 0 then out.push(", ")
+            out.push("ptr " + trap_symbol(program, program.profile_rows[i]))
+        out.push("], align 8\n")
     out.push("\ndefine i32 @main(i32 %argc, ptr %argv) {\nentry:\n")
     out.push("  %ctx = call ptr @avin_rt_start(i32 %argc, ptr %argv)\n")
     out.push(s"  call void @avin_rt_string_descriptor(ptr ${desc_symbol(program, program.string_descriptor)})\n")
+    if program.profile != NotProfiled then out.push(s"  call void @avin_rt_profile_begin(ptr %ctx, ptr @avin.profile, i64 $rows, i32 ${program.profile})\n")
     // The module-level values are roots before the first of them is stored, and are all
     // initialized before the entry runs.
     if roots > 0 then out.push("  call void @avin_rt_globals(ptr @avin.roots)\n")
@@ -259,13 +270,18 @@ emit_llvm_cached(program: MirProgram, texts: Map[string, string], caching: bool)
 /** What the whole program decides for the text of function `index` beyond its code: for each call,
  * the callee's symbol and signature, whether it may collect and whether the call may close a cycle of
  * the call graph; for a call into the runtime or a shim, how its arguments are extended; for a call of
- * the C unit's glue, its name, which numbers what it glues by the checker's indices; and the
- * function's own symbol, which its text defines. */
+ * the C unit's glue, its name, which numbers what it glues by the checker's indices; the function's
+ * own symbol, which its text defines; and each trap site its code names. A site's name holds the
+ * place it reports, counted from the declaration around it or, where several functions share that
+ * declaration, from the start of its file, and the code of a binding, which has no body, stops at
+ * places no key covers: text naming a site is this function's only while the site has that name. */
 private emission_facts(program: MirProgram, graph: CallGraph, collects: Buf[bool], shims: Map[string, string], index: usize) -> string
     var out = str_builder()
     out.push("s " + program.functions[index].symbol + "\n")
     for block in program.functions[index].blocks
         for inst in block.insts
+            for o in inst_operands(inst)
+                if o is TrapSiteAddress(site) then out.push("t " + program.traps[site].name + "\n")
             inst match
                 Call(_, Direct(g), _) ->
                     val callee = program.functions[g]
@@ -278,6 +294,10 @@ private emission_facts(program: MirProgram, graph: CallGraph, collects: Buf[bool
                     if shims.get(symbol) is Some(extensions) then out.push("r " + symbol + extensions + "\n")
                 Call(_, CFunction(symbol, _, _), _) -> out.push("c " + symbol + "\n")
                 _ -> ()
+        block.term match
+            Trap(site) -> out.push("t " + program.traps[site].name + "\n")
+            CallerTrap(site) -> out.push("t " + program.traps[site].name + "\n")
+            _ -> ()
     out.finish()
 
 /** Each shim's extensions of its arguments, as `emission_facts` lists them. */

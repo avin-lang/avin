@@ -1199,7 +1199,8 @@ elements are: with `s: List[string]`, `same(s, ["a"])`, `same(["a"], s)` and `sa
 `x: Option[TreeSet[int]]` is a `TreeSet[int]`. The elements still join, so a literal of cats beside a
 `List[Dog]` makes a `List[Animal]`. The literal may stand anywhere inside the value: with `held: Option[List[string]]`, `same(held, Some(["b"]))` and
 `same(Some(["b"]), held)` build a `List` inside the `Some`, as a literal in a tuple, a data
-constructor's or a generic function's argument does, however deep. It may be a branch of an `if`
+constructor's or a generic function's argument does, however deep. Among the elements of another
+literal the same holds, so `[["a"], s]` is a `Vector[List[string]]`. It may be a branch of an `if`
 or a block's value there, an arm of a `match`, or the body of one clause of a function whose result
 is not declared, written before or after the value that decides it: an arm `false -> ["b"]` beside an arm
 `true -> s` yields a `List[string]`, and so does `Some(x) -> [x, x]` beside `None -> s`. Where only part
@@ -1223,7 +1224,9 @@ use gives one, `[]` is a `Vector[Nothing]`, as `None` is an `Option[Nothing]`; `
 argument is invariant, is an error asking for an annotation, and so `if c then {} else {}` and
 `[{}, {}]` are errors (see [inference](/spec/generics/#inference)). A literal compared with `==`, `!=` or an ordering takes the other
 operand's type as its expected type, so `xs == [1, 2]` compares a `List` with a `List` when `xs` is
-one. That type is only suggested to it: where it is one no literal builds, such as a `Range`, the
+one. So does a literal inside a value, on either side: with `held: Option[List[int]]`,
+`held == Some([1, 2])` and `Some([1, 2]) == held` compare two `Option[List[int]]`s, and a number is
+taken as the other side has it, `far == Some(5)` with `far: Option[long]`. That type is only suggested to it: where it is one no literal builds, such as a `Range`, the
 literal is its default, so `(1..3) == [1, 2, 3]`
 compares the range with a `Vector`, as any two sequences compare. Only a type demanded of the
 literal, by a declaration, a parameter, a result or an ascription, is an error there:
