@@ -3611,13 +3611,25 @@ handler declares a child of it as a given of its own block.
 **Fields.** A field is a `(string, Any)`. In a JSON line an `int`, `long`, `bool` and finite `real`
 are written as JSON values, and every other value, a not finite `real` too, as a string of its
 `Display`. In a text line each is `key=value` by its `Display`, quoted and escaped as a JSON string
-where it is empty or holds a space, a control character, `"`, `=` or `\`; a key likewise. A value not
+where it is empty or holds a space, `"`, `=`, `\` or a character written escaped (below); a key
+likewise. A value not
 known is left out of the fields: `None` is written as its `Display`, `None`, like any other value.
 Fields follow the message in order: the logger's own, each child's after its parent's, then the
-record's. A key written twice is written twice. JSON escapes `"`, `\` and every control character
-(`\b`, `\f`, `\n`, `\r`, `\t` short, the rest and DEL as `\u00XX`) and writes every other character,
-Unicode included, as it is. A text line escapes a message's control characters the same way, so a
-record is always one line and cannot move a terminal's cursor.
+record's. A key written twice is written twice.
+
+**What is written escaped.** In both formats these characters never go out as they are:
+
+- every control character, U+0000 to U+001F and U+007F to U+009F (`char.isControl`), which includes
+  U+009B, a terminal's one-character escape sequence introducer, and U+0085, a line break;
+- the line and paragraph separators, U+2028 and U+2029;
+- the controls of text direction, U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069,
+  which reorder what a reader sees.
+
+Each is written `\uXXXX`, four upper-case hexadecimal digits, but for `\b`, `\f`, `\n`, `\r` and
+`\t`. JSON escapes `"` and `\` too. A text line escapes a message the same way, leaving `"` and `\`
+as they are, and quotes a key or value holding any of these. Every other character, letters, emoji
+and joiners such as U+200D included, is written as it is. So a record is always one line, and text
+from outside cannot move the reader's terminal or reorder what it shows.
 
 **Lines.** A text line is the time, the level's name in upper case padded to five columns, the
 message and the fields, separated by spaces. A JSON line is an object of `time`, `level` (its name
