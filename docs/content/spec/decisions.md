@@ -20897,6 +20897,37 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   value stays NaN. (7) A NaN key in a `HashMap` or a `HashSet` is never found, as `==` says;
   a sorted map or set holds and finds one. ALTERNATIVE: hashed keys compared by an equality of their
   own, a second meaning of "equal" that every key type would have to define.
+- Proposed (branch `regex-from`, asked for by texish's tokenizer): **[searching from a
+  position](/spec/regex/#searching-from-a-position)** in `avin.regex`.
+  - **A prepared text, `MatchInput(text)`**, is what a position is given in. It holds the characters
+    read once and the room searches work in, the backtrack stack and the marks of remembering loops,
+    so no search makes anything the size of the text. ALTERNATIVES: positions on the string searches
+    (each call would read the whole text again, so the plain way to write a tokenizer would be
+    quadratic); matching over the string's bytes (nothing to prepare, but the marks are still the size
+    of the text, and every step back over a character becomes a scan).
+  - **The present names, overloaded**: `findPrefixMatchOf(input, from = 0, lastEnd = from)` for a match
+    exactly at `from`, `findFirstMatchIn` for the first from there, the `findAll`, text, `matches` and
+    `try` forms beside them. ALTERNATIVES: new names (`matchAt`, `findFrom`), a second name for each
+    search. What it costs: `val f = r.findFirstIn` with no type written is now ambiguous; passed where
+    a function type is expected it is still chosen by that type.
+  - **The text before `from` is seen** by `^`, `\b`, `\B` and a lookbehind, always; hiding it is what
+    slicing does. ALTERNATIVE: a start bound beside the end bound, with no use asked for.
+  - **`\G` is `from` unless `lastEnd` says otherwise, -1 being nowhere.** ALTERNATIVE: an
+    `Option[int]`, which every caller giving a place would have to wrap.
+  - **An end bound is `input.until(end)`**, an input of its own that shares everything, and it hides the
+    text after it from `$`, `\z`, `\b` and a lookahead. ALTERNATIVES: a fourth argument to every
+    search; a bound the lookaheads see past, which no caller has asked for.
+  - **A position outside the text or inside a character traps**, as `slice` and `charAt` do, in the
+    checked searches too, whose error is a spent budget only. ALTERNATIVE: moving to the next
+    character, as `indexOf` does, which would report a match exactly at a place that is not one.
+  - **`input.characterEnd(at)`** is the way past an empty match or a character nothing matches.
+    ALTERNATIVE: a search that skips an empty match at `from`, a mode to remember.
+  - **`MatchScanner(input, regexes)`** answers the match that starts first of several regexes and which
+    regex made it, the earlier winning a tie. It keeps each regex's next match, so moving forward
+    through a text runs a regex again only past its match, and it stops each regex's search where a
+    better match already starts. ALTERNATIVES: one automaton for all the patterns (lookarounds, back
+    references and leftmost-first choices need the backtracking matcher, so it could only be a filter
+    before it); a compiled set of regexes apart from the scanner (nothing to compile together yet).
 
 ## Open
 
