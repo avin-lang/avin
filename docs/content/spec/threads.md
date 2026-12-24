@@ -246,6 +246,9 @@ spawnOnMain(() ->
 | `scope.spawnOnMain(body, stack)` | The same, as one of the scope's threads, which it waits for and cancels |
 | `runMainThreads()` | Runs each pinned thread ready now, until it waits or ends, and answers how many ran |
 | `isPinnedToMain()` | Whether the calling code runs on a pinned thread |
+| `mainThreadsReady()` | Whether a pinned thread is ready and waits for the main thread to run it |
+| `setMainWaker(wake)` | Has `wake` called when a pinned thread is ready and the main thread is outside Avin's own waits |
+| `clearMainWaker()` | Has nothing called from then on, and answers once a call under way has returned |
 
 - **It runs on the main thread only, and never beside the main thread's own code.** Only the main
   thread runs a pinned thread: when it calls `runMainThreads()`, which the [frame
@@ -253,6 +256,19 @@ spawnOnMain(() ->
   join, a channel, a future, a select or a sleep, so the main thread joining a pinned thread runs it.
   A pinned thread made ready while the main thread computes waits for it. A wait of the main thread
   on a connection, or in a call that blocks it in the system, runs none.
+- **A loop that sleeps in the system is woken for it.** ([proposed](/spec/decisions/#proposed)) A
+  library whose loop owns the main thread and sleeps in a window system's wait for events gives
+  `setMainWaker` what ends that sleep, and keeps one order: it handles its events, calls
+  `runMainThreads()`, and sleeps only where `mainThreadsReady()`, asked last, answers `false`. A thread
+  ready by then is seen by the question, and one ready after it has `wake` called after it, so no
+  thread is left waiting, provided a wake that comes before the sleep begins ends the sleep, as an
+  event on a queue does. `wake` runs on a thread of the runtime's own, one call at a time, with no lock
+  held around it, so it is any function another thread may run, checked as `spawn`'s body is: a
+  binding, or Avin code that allocates and takes locks. The threads made ready before a call begins
+  share it, and a call may come for a thread that has just run. It must not wait for the main thread.
+  Setting another replaces it, and once `setMainWaker` or `clearMainWaker` returns, no call of the one
+  before is running or will begin. Both are the main thread's to call; on another thread they stop the
+  program. A waker hides no deadlock.
 - **It parks, and carries on on the main thread.** A pinned thread waiting on anything parks, the
   main thread goes on with its frame or its own wait, and whatever ends the wait, another thread, a
   timer or the main thread itself, makes it ready for the main thread again. Ready pinned threads run

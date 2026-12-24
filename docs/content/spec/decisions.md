@@ -21615,6 +21615,36 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the default and leaving the program to send the signal, two steps between which the program may begin
   a watch, refused while any other watch is open.
 
+- Proposed 2026-12-24 (branch `main-waker`; [Threads](/spec/threads/#pinned-to-the-main-thread)): **a
+  loop that owns the main thread is told when a pinned thread is ready, by a function it gives
+  `setMainWaker(wake)`, takes away with `clearMainWaker()`, and pairs with the question
+  `mainThreadsReady()`.** WHY: a window at rest sleeps in the window system's wait, which nothing of
+  Avin's ends, so it drew every frame while any pinned thread was alive. The parts:
+  - **`wake` runs on a thread of the runtime's own, started with the first waker, and never where the
+    pinned thread was made ready.** That place holds the guard of the lock, channel or future the
+    thread waited on, or the timers' lock: pushing an event there takes the window system's lock and
+    may run a watcher of the program's, which would wait for that guard, or for the main thread holding
+    the one lock and wanting the other. On a thread of its own it needs no rule: any function `spawn`
+    would take, checked where the program is compiled. The price is one more switch of threads on the
+    way out of a sleep.
+  - **No wake is lost.** The runtime notes the call owed in the same step that queues the thread, and
+    takes the note back before it looks at the queue. The loop's part is to ask `mainThreadsReady()`
+    last, and to sleep in a wait that a wake sent before it ends.
+  - **Calls are one at a time and shared** by the threads made ready before one begins; none is made
+    for threads the main thread has run already, or while it is in a wait of Avin's own, which runs
+    them. A wait that ends with one ready and not run has `wake` called.
+  - **Setting and clearing wait for a call under way**, so a loop may close what `wake` uses.
+  - **A program that sets none** reads one number as a pinned thread is made ready, and starts no thread.
+  - **The look for a deadlock** leaves the waker out, but for a call owed or under way.
+
+  ALTERNATIVES: calling `wake` where the thread is made ready, for bindings only (the locks above, and
+  no type says that a binding takes none); calling it there once the last guard is let go (every
+  unlock in the runtime would ask); the monitor calling it (a slow `wake` would hold up every timer
+  and slice); a lightweight thread that parks until one is ready (it waits its turn behind threads
+  that compute, when the window most needs waking); a descriptor to wait on (a window system's wait
+  takes none); a call for every thread (an event each, for one frame); a form that sets the waker
+  around a body, `withMainWaker(wake, body)` (a loop that a binding runs is as well served by the
+  pair, and it may be written over the pair). Review with the user: the names.
 
 ## Open
 
