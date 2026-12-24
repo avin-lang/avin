@@ -964,7 +964,8 @@ Settled by the user on 2026-11-04:
   (Proposed, under [Proposed](#proposed)).
   Comments are kept exactly, a trailing one a space after the code. A line longer than the width
   (100 characters unless the package's `fmt { width = … }` or `avin fmt --width` says otherwise,
-  settled 2026-12-17, branch `fmt-width`; 120 before) has a list broken one item per line, a call's
+  settled 2026-12-17, branch `fmt-width`; 120 before; everything written on the line counts, the comma
+  after a list's item included, but not a comment after the code) has a list broken one item per line, a call's
   or a literal's items two columns in and a parameter list's four, a comma after the last item, the
   closing bracket on its own line; a list the source wrote one item
   per line stays so, except that a broken sequence or set literal of short, simple items is filled
