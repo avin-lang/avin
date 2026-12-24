@@ -157,10 +157,10 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     for (k, v) in settled(entries, entries === self) do update(k, v)
 
   // The keys, oldest first.
-  keysIterator() -> Iterator[K] = LinkedKeys(line)
+  keysIterator() -> Iterator[K] = LinkedKeys(line.walk())
 
   // The values, in the order of the keys.
-  valuesIterator() -> Iterator[V] = LinkedValues(line)
+  valuesIterator() -> Iterator[V] = LinkedValues(line.walk())
 
   // The keys oldest first, as a vector snapshot.
   keys -> Vector[K] = keysIterator().toVector
@@ -298,7 +298,7 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     result
 
   // The entries as `(key, value)` pairs, oldest first.
-  override iterator() -> Iterator[(K, V)] = LinkedEntries(line)
+  override iterator() -> Iterator[(K, V)] = LinkedEntries(line.walk(), 0, slots.length)
 
   private entryAt(i: int) -> LinkedEntry[K, V]
     slots(i) match
@@ -349,7 +349,7 @@ class LinkedMap[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
           slots.addOne(slot)
         None -> ()
     val next = LinkedLine(slots)
-    line.next = Some(next)
+    line.leadTo(next)
     line = next
 
 // One entry of a linked map; its value is replaced in place.
@@ -457,56 +457,110 @@ impl[K: Debug, V: Debug] Debug for LinkedMap[K, V]
       entry.1.debug(w, FormatSpec())
     writeBraced(out, spec, iterator(), writeEntry)
 
-// A linked map's buffer of entries between two squeezes, and the one that replaced it. The map holds
-// only its present one.
+// A linked map's buffer of entries between two squeezes, and the line that follows. The map holds only
+// its present one. As with a `Map`'s layout, a squeeze empties the buffer an iterator reads, which
+// brings the iterator to its end, where it looks for the line that follows.
 private class LinkedLine[K, V](val slots: Buffer[Option[LinkedEntry[K, V]]])
+  // Whether an iterator may be in this line, or come to it from an older one.
+  var walked = false
+  // The line that replaced this one, and what `slots` held then.
   var next: Option[LinkedLine[K, V]] = None
+  var last = slots
 
-// Steps through the live entries of a linked map's buffer, skipping gaps as it reaches them, up to
-// where the buffer ended when the iterator was made: an entry added, or moved to the end, after that
-// lies past it, so a loop that moves each entry it is given still ends.
-private class LinkedEntries[K, V](private var line: LinkedLine[K, V]): Iterator[(K, V)]
+  // This line, for an iterator to begin in.
+  walk() -> LinkedLine[K, V]
+    walked = true
+    self
+
+  // Leaves the way to `line`, which replaces this one and has the same entries in the same order
+  // without the gaps between them.
+  leadTo(line: LinkedLine[K, V])
+    if walked
+      last = Buffer.from(slots)
+      slots.clear()
+      line.walked = true
+      next = Some(line)
+
+// A place in a linked map's buffer: where an iterator goes on from, and where it stops.
+private class LinkedPlace[K, V](val line: LinkedLine[K, V], val at: int, val end: int)
+
+// The place in the map's present line of an iterator that was at `at`, stopping before `end`, in
+// `from` when that was replaced; an entry is at the place, unless none is left.
+private presentPlace[K, V](from: LinkedLine[K, V], at: int, end: int) -> LinkedPlace[K, V]
+  var line = from
+  var start = at
+  var stop = end
+  while line.next is Some(newer)
+    var before = 0
+    var all = 0
+    for i in 0..<(stop min line.last.length)
+      if line.last(i) is Some(_)
+        all += 1
+        if i < start then before += 1
+    start = before
+    stop = all
+    line = newer
+  LinkedPlace(line, nextLive(line.slots, start, stop), stop)
+
+// Steps through the live entries of a linked map's buffer from `at` up to `end`, passing over the
+// gaps. The end is where the buffer ended when the iterator was made: an entry added, or moved to the
+// end, after that lies past it, so a loop that moves each entry it is given still ends.
+private class LinkedEntries[K, V](
+    private var line: LinkedLine[K, V],
+    private var at: int,
+    private var end: int,
+): Iterator[(K, V)]
   private var slots = line.slots
-  private var at = 0
-  private var end = line.slots.length
 
-  override hasNext() -> bool
-    if line.next is Some(_) then follow()
-    while at < end and at < slots.length and slots(at) is None do at += 1
-    at < end and at < slots.length
+  override hasNext() -> bool = live(slots, at, end) or settle()
 
   override next() -> (K, V)
     if not hasNext() then fail("next on an exhausted iterator")
-    slots(at) match
-      Some(e) ->
-        at += 1
-        (e.key, e.value)
-      None -> fail("the map's index names a gap")
+    val i = at
+    at = i + 1
+    pairIn(slots, i)
 
-  // Goes from the buffer the iterator is in to the map's present one, through each squeeze since: a
-  // squeeze leaves out only the gaps, so the place moves back by the gaps before it.
-  private follow()
-    while line.next is Some(newer)
-      var before = 0
-      var all = 0
-      for i in 0..<(end min slots.length)
-        if slots(i) is Some(_)
-          all += 1
-          if i < at then before += 1
-      at = before
-      end = all
-      line = newer
-      slots = newer.slots
+  // Finds the next live entry where there is none at `at`; whether there is one.
+  private settle() -> bool
+    val i = nextLive(slots, at, end)
+    if i < end
+      at = i
+      return true
+    line.next is Some(_) and move()
+
+  // Goes to the map's present buffer; whether it holds a next entry.
+  private move() -> bool
+    val place = presentPlace(line, at, end)
+    line = place.line
+    slots = line.slots
+    at = place.at
+    end = place.end
+    at < end
+
+// Whether the entry at `i` is before `end` and live.
+private live[K, V](slots: Buffer[Option[LinkedEntry[K, V]]], i: int, end: int) -> bool =
+  i < end and i < slots.length and slots(i) is Some(_)
+
+// The first live entry at or after `from`, or `end` when there is none before it.
+private nextLive[K, V](slots: Buffer[Option[LinkedEntry[K, V]]], from: int, end: int) -> int
+  val stop = end min slots.length
+  var i = from
+  while i < stop and slots(i) is None do i += 1
+  if i < stop then i else end
+
+private pairIn[K, V](slots: Buffer[Option[LinkedEntry[K, V]]], i: int) -> (K, V) = slots(i) match
+  Some(e) -> (e.key, e.value)
+  None -> fail("the map's index names a gap")
 
 private class LinkedKeys[K, V](line: LinkedLine[K, V]): Iterator[K]
-  private val entries = LinkedEntries(line)
+  private val entries = LinkedEntries(line, 0, line.slots.length)
 
   override hasNext() -> bool = entries.hasNext()
 
   override next() -> K = entries.next().0
 
 private class LinkedValues[K, V](line: LinkedLine[K, V]): Iterator[V]
-  private val entries = LinkedEntries(line)
+  private val entries = LinkedEntries(line, 0, line.slots.length)
 
   override hasNext() -> bool = entries.hasNext()
 
