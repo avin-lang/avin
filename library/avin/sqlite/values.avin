@@ -2,14 +2,20 @@ module avin.sqlite
 
 // ---- Values ----
 
-// A value SQLite holds: one of its five storage classes. The class belongs to the value, not to the
-// column, so two rows of one column may hold values of different classes.
+// A value as SQLite holds it. The kind belongs to the value and not to the column, so two rows of
+// one column may hold values of different kinds. Most programs read and give their own types,
+// through [`FromSql`] and [`ToSql`], and never meet this one.
 @sysl("avin.sqlite.Value")
 data SqlValue
+  // NULL.
   SqlNull
+  // A whole number, `value`.
   SqlInteger(value: long)
+  // A floating-point number, `value`. SQLite has no NaN: one given as a parameter becomes NULL.
   SqlReal(value: real)
+  // Text, `value`.
   SqlText(value: string)
+  // Bytes, `value`, stored as they are.
   SqlBlob(value: Vector[byte])
 
 // The storage class's name, as SQL's `typeof` writes it.
@@ -22,22 +28,39 @@ private kindOf(v: SqlValue) -> string = v match
 
 // ---- Reading values as the program's types ----
 
-// A type a column's value can be read as. `fromSql` answers `None` where the value is not one of the
-// type's: NULL for any type but an `Option`, or a value of another class.
+// A type that a column can be read as, by `Row.get`, by `queryValue` and by the fields of a type
+// that derives [`FromRow`]. `bool`, `int`, `long`, `real`, `string`, `Vector[byte]` and
+// [`SqlValue`] are such types, and so is an `Option` of one, which reads NULL as `None`. A type of the program's own
+// implements it to be read the same way, and [`ToSql`] to be given as a parameter.
+//
+// ```
+// data Celsius(degrees: real)
+//
+// impl ToSql for Celsius
+//   toSql -> SqlValue = degrees.toSql
+//
+// impl FromSql for Celsius
+//   static fromSql(v: SqlValue) -> Option[Celsius] = real.fromSql(v).map(x -> Celsius(x))
+// ```
 trait FromSql
+  // `v` as a value of this type, or `None` where it is not one: NULL for a type that is not an
+  // `Option`, a value of another kind, or one out of the type's range. The read that asked then
+  // fails with `Mismatch`.
   static fromSql(v: SqlValue) -> Option[Self]
 
 impl FromSql for SqlValue
   static fromSql(v: SqlValue) -> Option[SqlValue] = Some(v)
 
-// SQLite has no boolean: `true` is stored as 1 and `false` as 0, and only those two read as one.
 impl FromSql for bool
+  // `true` from 1 and `false` from 0, as SQLite, which has no boolean, stores them. Any other value
+  // is `None`.
   static fromSql(v: SqlValue) -> Option[bool] = v match
     SqlInteger(0) -> Some(false)
     SqlInteger(1) -> Some(true)
     _ -> None
 
 impl FromSql for int
+  // The integer `v` holds, or `None` where it does not fit an `int`; read a large one as a `long`.
   static fromSql(v: SqlValue) -> Option[int] = v match
     SqlInteger(n) -> if long(int.MinValue) <= n <= long(int.MaxValue) then Some(int(n)) else None
     _ -> None
@@ -47,9 +70,9 @@ impl FromSql for long
     SqlInteger(n) -> Some(n)
     _ -> None
 
-// A real reads as itself, and an integer as the real of the same value where a real holds it
-// exactly: a `REAL` column stores a whole number given to it as an integer.
 impl FromSql for real
+  // The real `v` holds, or the integer it holds as a real, where that is between -2^53 and 2^53
+  // and so is exact.
   static fromSql(v: SqlValue) -> Option[real] = v match
     SqlReal(x) -> Some(x)
     SqlInteger(n) -> if -9007199254740992 <= n <= 9007199254740992 then Some(real(n)) else None
@@ -65,24 +88,27 @@ impl FromSql for Vector[byte]
     SqlBlob(b) -> Some(b)
     _ -> None
 
-// NULL reads as `None`, and any other value as `Some` of it read as `T`.
 impl[T: FromSql] FromSql for Option[T]
+  // NULL as `Some(None)`, and any other value read as a `T`, or `None` where it is not one.
   static fromSql(v: SqlValue) -> Option[Option[T]] = v match
     SqlNull -> Some(None)
     _ -> T.fromSql(v).map(x -> Some(x))
 
 // ---- Making parameters of the program's values ----
 
-// A value that can be a statement's parameter. A parameter is `Sendable`, so a statement's
-// parameters can be handed to a pooled connection's thread.
+// A type whose values can be a statement's parameters. `bool`, `int`, `long`, `real`, `string`,
+// `Vector[byte]` and [`SqlValue`] are such types, and so is an `Option` of one, whose `None` is
+// NULL. A type of the program's own implements it to be given the same way; [`FromSql`] has an
+// example. It must be `Sendable`, so that parameters can go to a connection on another thread.
 trait ToSql: Sendable
+  // The value as SQLite is to hold it.
   toSql -> SqlValue
 
 impl ToSql for SqlValue
   toSql -> SqlValue = self
 
-// `true` is 1 and `false` 0, as SQLite stores them.
 impl ToSql for bool
+  // 1 for `true` and 0 for `false`, since SQLite has no boolean.
   toSql -> SqlValue = SqlInteger(if self then 1 else 0)
 
 impl ToSql for int
@@ -100,26 +126,34 @@ impl ToSql for string
 impl ToSql for Vector[byte]
   toSql -> SqlValue = SqlBlob(self)
 
-// `None` is NULL; `Some(v)` is `v`.
 impl[T: ToSql] ToSql for Option[T]
+  // NULL for `None`, and for `Some(v)` what `v` gives.
   toSql -> SqlValue = self match
     Some(v) -> v.toSql
     None -> SqlNull
 
 // ---- Rows ----
 
-// A row of a result: the names of its columns and their values. A row is plain data, so it can be
-// handed to another thread, or given back from a pooled connection's body.
+// One row of a result. `columns` are the names of its columns and `values` their values, in the
+// same order. Read a column with `get`, or the whole row with `decode`. A row is a copy of what
+// SQLite gave, so it stays good after the connection closes, and it can go to another thread.
+//
+// ```
+// val row = db.queryOne("select 1 as id, null as due_on")?.get
+// println(row.get[long]("id")) // prints Ok(1)
+// println(row.get[Option[string]](1)) // prints Ok(None)
+// ```
 data Row(columns: Vector[string], values: Vector[SqlValue])
 
 impl Row
-  // The number of columns.
+  // How many columns the row has.
   length -> int = values.length
 
-  // The names of the columns, in order.
+  // The names of the columns, in order. An expression without an `as` is named by its text.
   names -> Vector[string] = columns
 
-  // The index of the first column named `name`, or `None`.
+  // The index of the first column named `name`, counting from 0, or `None` where no column has that
+  // name. Upper and lower case differ.
   indexOf(name: string) -> Option[int]
     var i = 0
     while i < columns.length
@@ -127,19 +161,21 @@ impl Row
       i += 1
     None
 
-  // The value of the column at `index`, counting from 0, read as `T`.
+  // The value of the column at `index`, counting from 0, read as a `T`. A column the row does not
+  // have, a value that is not a `T`, and a NULL where `T` is not an `Option` are each a `Mismatch`.
   get[T: FromSql](index: int) -> Result[T, SqliteError]
     if index < 0 or index >= values.length
       return Err(badColumn(s"#$index", s"the row has ${values.length} columns"))
     readAs[T](columns(index), values(index))
 
-  // The value of the column named `name`, read as `T`; where several columns have the name, the
-  // first.
+  // The value of the column named `name`, the first where several have that name, read as a `T`. It
+  // fails as `get` with an index does.
   get[T: FromSql](name: string) -> Result[T, SqliteError] = indexOf(name) match
     Some(i) -> readAs[T](columns(i), values(i))
     None -> Err(badColumn(name, "the result has no such column"))
 
-  // The row as a `T`, each of its fields read from the column of its name.
+  // The row as a `T`, as `queryAs` reads each row: for a type that derives [`FromRow`], each field
+  // from the column of its name.
   decode[T: FromRow]() -> Result[T, SqliteError] = T.fromRow(self)
 
 // `v`, the value of `column`, read as `T`.
@@ -152,13 +188,26 @@ private readAs[T: FromSql](
     if v == SqlNull then Err(badColumn(column, "it is NULL; read it as an Option"))
     else Err(badColumn(column, s"it holds ${kindOf(v)}, which is not the type asked for"))
 
-// A type a row can be read as. `derive FromRow` reads each field from the column named after it, or
-// the name its `@SqlColumn` gives; a field whose column is absent takes its default where it has one.
+// A type that a whole row can be read as, by `queryAs` and `Row.decode`. A `data` type of one case
+// gets it with `derives FromRow`: each field is read from the column with the field's name, or with
+// the name its [`SqlColumn`] gives, whatever the order of the columns. A column that no field names
+// is passed over. A field whose column is absent takes its default; without one the read is a
+// `Mismatch`, for an `Option` too.
+//
+// ```
+// data Task(id: long, @SqlColumn("due_on") due: Option[string], done: bool = false) derives FromRow
+//
+// main() -> Result[unit, SqliteError]
+//   val db = sqlite.open(":memory:")?
+//   println(db.queryAs[Task]("select 1 as id, null as due_on")?) // prints [Task(1, None, false)]
+//   Ok(())
+// ```
 trait FromRow
+  // The value that `row` holds, or the reason it cannot be read as this type.
   static fromRow(row: Row) -> Result[Self, SqliteError]
 
-// The column a field is read from, where it is not the field's own name:
-// `@SqlColumn("created_at") created: long`.
+// The name of the column that a field of a type deriving [`FromRow`] is read from, where it is not
+// the field's own name. `name` is the column's: `@SqlColumn("created_at") created: long`.
 data SqlColumn(name: string)
 
 impl Annotation for SqlColumn
