@@ -1337,6 +1337,9 @@ struct Waiter
     /** Where the waiter waits for a lock: whether the thread that let the lock go handed it over, so
      * that the waiter holds it as it wakes, rather than only being woken to try for it again. */
     handed: bool
+    /** Whether it waits for a signal watched in the background, so that its timer, too, is left out
+     * of the deadlock check (`signals.sysl`); changed only while it has no timer. */
+    aside: bool
 
 /** A waiter still waiting. */
 const WaitPending: u32 = 0
@@ -1349,7 +1352,7 @@ const WaitCancelled: u32 = 3
 
 private waiter_at(at: usize) -> *Waiter = ptr_cast(at)
 
-new_waiter() -> Waiter = Waiter(null, null, null, Atomic(WaitPending), false, 0, 0, 0, null, 0, false)
+new_waiter() -> Waiter = Waiter(null, null, null, Atomic(WaitPending), false, 0, 0, 0, null, 0, false, false)
 
 /** The waiter of `ctx`'s thread, made ready for a new wait. A thread waits on one thing at a time, so
  * its context holds the one waiter it needs. The context outlives every wait of its thread, and a
@@ -1570,6 +1573,8 @@ private var timer_wake: Condvar = Condvar.new()
 private var timers: Buf[*Waiter] = buf()
 /** How many timers have been set, which orders two due at once. */
 private var timers_set: u64 = 0
+/** How many of the timers belong to a wait for a signal in the background. */
+private var timers_aside: usize = 0
 /** 1 while the monitor sleeps with no worker busy and no timer due, until something wakes it. */
 private var monitor_resting: Atomic[u32] = Atomic(0)
 
@@ -1579,6 +1584,7 @@ add_timer(w: *Waiter, at: long)
     w.at = at
     w.order = timers_set
     timers_set += 1
+    if w.aside then timers_aside += 1
     timers.push(w)
     rise(timers.len() - 1)
     if w.slot == 1 then timer_wake.notify_one()
@@ -1590,10 +1596,10 @@ cancel_timer(w: *Waiter)
     if w.slot != 0 then take_timer(w)
     timer_lock.unlock_raw()
 
-/** How many timers are set. */
+/** How many timers are set, but for those of waits for a signal in the background. */
 timers_pending() -> usize
     timer_lock.lock_raw()
-    val n = timers.len()
+    val n = timers.len() - timers_aside
     timer_lock.unlock_raw()
     n
 
@@ -1651,6 +1657,7 @@ private sink(from: usize)
 private take_timer(w: *Waiter)
     val i = w.slot - 1
     w.slot = 0
+    if w.aside then timers_aside -= 1
     val last = timers.pop().unwrap()
     if i == timers.len() then return
     place(i, last)
