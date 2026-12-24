@@ -123,7 +123,7 @@ fixed, but it is a number, an ordered value and a key: it implements `Numeric` (
 unary `-`, `Ord`, `Display`, `Debug`, `BigInt.zero`, `BigInt.one` and `toReal`), `Eq` and `Hash`
 by value, and it is a Euclidean ring, as the integers are.
 
-```text
+```avin
 var f: BigInt = 1
 for i in 2..100 do f *= i
 println(f)                              // 100!, all 158 digits
@@ -178,7 +178,7 @@ println(BigInt.parse("12x"))            // None
 A type that implements the core trait `FromInteger` takes integers, of every width and without loss.
 `BigInt` and `Rational` are the library's; a program's own number type joins by implementing it:
 
-```text
+```avin
 trait FromInteger
   static fromInteger[N: Integer](n: N) -> Self
 ```
@@ -214,7 +214,7 @@ the decimal exactly, which makes it the number for money and for anything else w
 It is immutable, and a number, an ordered value and a key: it implements `Numeric`, `Eq` and `Hash`
 by value, `FromInteger` and [`FromDecimal`](#decimals-meet-a-type-that-takes-them).
 
-```text run
+```avin run
 main()
   val price: BigDecimal = 19.99
   println(price * 3) // 59.97
@@ -320,7 +320,7 @@ A type that implements the core trait `FromDecimal` takes every decimal number e
 every integer and every `BigInt`. `BigDecimal` is the library's one; a program's own type joins by
 implementing it beside `FromInteger`:
 
-```text
+```avin
 trait FromDecimal: FromInteger
   static fromDecimal(text: string) -> Self
   static fromBigInt(n: BigInt) -> Self
@@ -352,7 +352,7 @@ fraction, a `Rational` holds the quotient itself, so `1/3` is one third and thre
 exactly one. It is immutable, and a number, an ordered value and a key: it implements `Numeric`,
 `Eq`, `Hash` and `FromInteger`.
 
-```text
+```avin
 import avin.math.Rational
 
 val a = Rational(1, 10) + Rational(2, 10)
@@ -395,7 +395,7 @@ println(Rational(1, 3).toReal)          // 0.3333333333333333
   beyond `n` as `Rational.parse(text, maxExponent = n)`, as `BigDecimal.parse` does. No white space
   is read, and the denominator takes no sign, point or second slash.
 
-  ```text
+  ```avin
   println(Rational.parse("6/8"))        // Some(3/4)
   println(Rational.parse("-1.25"))      // Some(-5/4)
   println(Rational.parse("2.5e-3"))     // Some(1/400)
@@ -417,7 +417,7 @@ any other width and `Complex[BigInt]` are the Gaussian integers. It is immutable
 by its parts, and what it can do follows from its `T`, each capability under the narrowest bound
 that gives it:
 
-```text run
+```avin run
 import avin.math.Complex
 import avin.math.Rational
 
@@ -513,7 +513,7 @@ one. It is immutable, compared and hashed by its parts, and its multiplication d
 `i * j` is `k` but `j * i` is `-k`. What it can do follows from its `T`, each capability under the
 narrowest bound that gives it:
 
-```text run
+```avin run
 import avin.math.{Quaternion, Rational}
 
 main()
@@ -610,7 +610,7 @@ result, field or collection element of type `byte`, as `byte('0')`, and as a lit
 pattern matching a byte, in `match` arms and clauses alike. A byte scanner compares its input with
 the characters it looks for:
 
-```text run
+```avin run
 digitValue(b: byte) -> int
 digitValue('0' <= b <= '9') = int(b) - int('0')
 digitValue(_) = -1
@@ -676,7 +676,7 @@ A NaN narrows to a quiet NaN, keeping as much of its payload as the platform's c
 ARM64 and x86-64, the top 22 bits), so a signaling binary32 NaN comes back from
 `real.fromBits32(b).toBits32` with its quiet bit set; every other binary32 comes back as it was.
 
-```text run
+```avin run
 main()
   println(1.0.toBits == 0x3FF0000000000000) // true
   println(real.fromBits(0x4000000000000000)) // 2
@@ -827,7 +827,7 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `stripLineEnd` | Without one `\n` or `\r\n` at its end; a lone `\r`, or no terminator, leaves it unchanged |
 | `compareIgnoreCase(o)` | The sign of the comparison after each character's simple lower-case mapping: negative, zero or positive |
 
-```text
+```avin
 val word = "café"
 println(s"${word.byteLength} ${word.charCount}")   // 5 4
 println(word.slice(3, 5))                               // é
@@ -837,7 +837,7 @@ println(word.slice(0, 4))                               // traps: offset 4 is in
 A string has no `length` or `size`, since its length is counted in characters or in bytes, and
 asking for one names both; nor does `*` repeat it, and the error names `repeat`:
 
-```text
+```avin
 word.length    // `string` has no member `length`; a string counts its characters with `charCount` and its bytes with `byteLength`
 word.toUpperCase  // `string` has no member `toUpperCase`; a string maps its case with `toUpper` and `toLower`, as a `char` does
 "-" * 3        // `*` needs two values of one type, not `string` and `int`; a string is repeated by `repeat`, as in `text.repeat(n)`
@@ -860,7 +860,7 @@ could make a character. Refused are a continuation byte that begins nothing, an 
 (`C0 AF` for `/`), a surrogate (`ED A0 80`), a value past U+10FFFF (`F4 90 80 80`), a byte no
 sequence begins with (`FF`), and a sequence cut short.
 
-```text
+```avin
 val bytes = "naïve".utf8
 println(string.fromUtf8(bytes))                          // Ok(naïve)
 val cut: Array[byte] = [0x61, 0xE2, 0x82]
@@ -889,7 +889,7 @@ unexamined. The compatibility forms discard distinctions, so they are for compar
 rather than for storing. [`avin.crypto.saslPrep`](/spec/system-library/#avincrypto) applies NFKC
 as part of preparing a password.
 
-```text run
+```avin run
 main()
   val composed = "caf\u{e9}"
   val decomposed = "cafe\u{301}"
@@ -935,7 +935,7 @@ character is a cluster of its own, but for a carriage return and the line feed a
 one. `truncateWidth` never cuts a cluster. The table is the Unicode Character Database's, version
 17.0.0.
 
-```text
+```avin
 "hello".displayWidth          // 5
 "日本語".displayWidth          // 6
 "e\u{301}".displayWidth       // 1: an e and a combining acute
@@ -958,7 +958,7 @@ tables: a cluster also holds the jamo of one Hangul syllable, the spacing marks 
 consonants of the Indic scripts, and a carriage return with the line feed after it. Joined, the
 clusters are the string again.
 
-```text run
+```avin run
 main()
   val coder = "👩🏽‍💻"
   println(s"${coder.charCount} ${coder.graphemeCount} ${coder.displayWidth}")
@@ -1000,7 +1000,7 @@ so a tuple there is parenthesized, a `match` arm's one-line body inside brackets
 body, when that line closes a bracket opened before the block
 ([continuation lines](/spec/operators-and-control-flow/#continuation-lines)).
 
-```text
+```avin
 divmod(a: int, b: int) -> (int, int) = a / b, a rem b
 
 bounds(a: int, b: int) -> (int, int)
@@ -1017,7 +1017,7 @@ two, a lambda of exactly *n* parameters takes the tuple apart: its parameters ar
 elements, in order, each typed from its element. A lambda of one parameter takes the tuple whole,
 as it would anywhere.
 
-```text
+```avin
 val xs = [1, 2, 3]
 xs.zip(xs).forall((x, y) -> x == y)          // true
 xs.zip(["a", "b", "c"]).map((n, s) -> s"$s$n") // [a1, b2, c3]
@@ -1044,7 +1044,7 @@ map.filter((k, _) -> k != "skip")
 (`obj.m`, `Type.m`), of a class or of a variant with exactly *n* parameters is the function that
 takes the tuple and calls it with the elements.
 
-```text run
+```avin run
 data Expr
   Num(n: int)
   Sum(a: Expr, b: Expr)
@@ -1086,7 +1086,7 @@ a data type's or a variant's deconstruction, a literal, `_` inside it and `name 
 and patterns mix in one list. A pattern parameter is always written inside the parentheses, even
 alone: `((x, y)) -> …` takes one pair, and `(Point(x, y)) -> …` one point.
 
-```text run
+```avin run
 data Point(x: int, y: int)
 
 main()
@@ -1133,7 +1133,7 @@ is: each clause its parameters as patterns in parentheses, then `->` and a body,
 `| _ -> body` always holds. The clauses stand on the lines after `=`, after a call's `(` or a comma
 that ends its line, or after an infix method's name or a trailing call at the end of a line.
 
-```text run
+```avin run
 data Shape
   Circle(r: int)
   Rect(w: int, h: int)
@@ -1191,7 +1191,7 @@ A function taking one parameter may drop the parentheses: `int -> string`, `Opti
 parameter in parentheses, `(int -> int) -> int`. A tuple parameter takes a second pair of
 parentheses, `((A, B)) -> C`, since `(A, B) -> C` takes two parameters.
 
-```text
+```avin
 twice(f: int -> int, x: int) -> int = f(f(x))
 adder(n: int) -> int -> int = x -> x + n // the result is a function type
 val fs: List[int -> int] = [adder(1), adder(2)]
@@ -1210,7 +1210,7 @@ then subtypes of that function type, callable as `value(args)` and usable wherev
 with no conversion. Such a type has an `apply` taking exactly the function type's parameters and
 yielding its result or a subtype, and a call of the value as a function runs that `apply`.
 
-```text
+```avin
 class Shout: (string) -> string
     apply(s: string) -> string = s + "!"
 
@@ -1249,7 +1249,7 @@ the same function. Applying a function is the language's [pipe](/spec/operators-
 `x |> f`. `identity`, in the prelude, is the function that gives back its argument, for passing where a
 function is asked for and nothing should change.
 
-```text
+```avin
 val inc = (x: int) -> x + 1
 inc.andThen(x -> x * 2)(3)              // 8
 inc.compose((x: int) -> x * 2)(3)       // 7
@@ -1290,7 +1290,7 @@ interactive session give such a `val`, and `:type` of a function reference or a 
 type, as a reader would write it; a type written `@sendable` is shown so, and a diagnostic about
 sendability names the `@sendable` type it wanted.
 
-```text
+```avin
 val step: @sendable (int) -> int = (x) -> x + 1 // checked: captures nothing
 val named: @sendable (int) -> int = double // checked: what `double` reaches
 val plain: (int) -> int = step // a @sendable function is a plain one
@@ -1317,7 +1317,7 @@ as does the body of a function with a declared result type, and each of its clau
 `val` or `var` with no declared type takes one when its value is a partial application, a call with
 a `_` alone as an argument (see below).
 
-```text
+```avin
 xs.map(_ + 1)                 // xs.map(x -> x + 1)
 people.map(_.name)            // people.map(p -> p.name)
 xs.filter(0 < _ < 10)         // xs.filter(x -> 0 < x < 10)
@@ -1333,7 +1333,7 @@ adder(n: int) -> (int) -> int = _ + n
   places, each branch of the `if`, each arm of the `match` and the block's last line is a place in
   turn, with the same rules, so a choice of functions reads as one:
 
-  ```text
+  ```avin
   val key: (Request) -> string = by match
     "method" -> _.method
     "status" -> _.status.toString
@@ -1357,7 +1357,7 @@ adder(n: int) -> (int) -> int = _ + n
   method's parameter is a function type, is a placeholder lambda of its own, exactly as
   `xs.map(_.toLower)`'s argument is:
 
-  ```text
+  ```avin
   val slug = trim >> (_.toLower) >> (_.replace(" ", "-"))
   inc << ((_: int) * 10)        // `<<`'s parameter type is not given by `inc`: write it
   xs.map(double >> (_ + 1))     // xs.map(double >> (x -> x + 1))
@@ -1400,7 +1400,7 @@ adder(n: int) -> (int) -> int = _ + n
   ambiguous. The value is the call alone: `val g = add(5, _) + 1` and a function's body with no
   declared result are no lambda, and are errors.
 
-  ```text
+  ```avin
   val add5 = add(5, _)          // (int) -> int
   val from1 = s.slice(1, _)     // (int) -> string
   val named = add(b = 1, a = _)
@@ -1424,7 +1424,7 @@ defined and `other` elsewhere. A [`match` with nothing before
 it](/spec/operators-and-control-flow/#match-functions), written where a `PartialFunction` is
 expected, makes one:
 
-```text
+```avin
 val half: PartialFunction[int, int] = match n if n rem 2 == 0 -> n / 2
 half.isDefinedAt(3)           // false
 half.applyOrElse(3, n -> n)   // 3
@@ -1447,7 +1447,7 @@ fixed-length contiguous collection. Compiler messages print the type as `Vector[
 `data`) converts to `Any` by boxing at the point of conversion; the box records the exact type, so a
 `match` on an `Any` recovers the value.
 
-```text
+```avin
 describe(x: Any) -> string = x match
   s: string -> s"text $s"
   n: int -> s"number $n"
@@ -1500,7 +1500,7 @@ is evaluated once, there. Its parameters still vary as a function's do: an `(Ani
 not converted, as a value of a value type is not: a `Vector[(int) -> Nothing]` is no
 `Vector[(int) -> int]` ([proposed](/spec/decisions/#proposed)).
 
-```text
+```avin
 refuse(x: int) -> Nothing = fail(s"refused $x")
 
 val f: (int) -> Option[int] = refuse
@@ -1515,7 +1515,7 @@ errors of several types: a function yielding `Result[T, IoError | ParseError]` m
 `|` binds more tightly than `->`, so `(A) -> B | C` returns a union. The rules are in their own
 chapter, [union types](/spec/unions/).
 
-```text
+```avin
 describe(x: int | string) -> string = x match
   n: int -> s"number $n"
   s: string -> s"text $s"
@@ -1563,7 +1563,7 @@ is a call, so `show(n: long)` on two lines calls `show` twice.
 In a [placeholder lambda](#placeholder-lambdas), `(_: T)` is a parameter of type `T`:
 `twice((_: long) * 3, 1)` passes `(x: long) -> x * 3`.
 
-```text
+```avin
 val big = (123456789012345678901234567890: BigInt) * 2
 val none = (None: Option[string])
 println(total(([1, 2, 3]: Iterable[int])))

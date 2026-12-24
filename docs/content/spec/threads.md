@@ -230,7 +230,7 @@ main thread** waits without blocking it: `spawnOnMain(body)` starts `body` on a 
 that runs on the main thread only, on a scheduler of the main thread's own, and parks as any
 lightweight thread does. So a handler that has to wait for something hands the waiting to one:
 
-```text
+```avin
 import avin.threads.{Future, spawnOnMain}
 import dev.avinlang.ui.state
 
@@ -456,7 +456,7 @@ sendable type is initialized once whichever threads read it. A local `lazy val` 
 brings its initializer along, so what that initializer captures and reaches is held to these rules
 too. The error names the module-level item and the functions it is reached through:
 
-```text
+```avin
 var hits = 0
 
 record() = hits += 1

@@ -7,7 +7,7 @@ weight: 6
 Most programs work on many values at once. Avin's collections hold them, and their methods do
 something with every element in one call.
 
-```text run
+```avin run
 main()
   val scores = [72, 95, 88, 61]
   println(scores)
@@ -31,7 +31,7 @@ main()
 1, counting from 0. Like data values, a vector never changes: methods that seem to change one return a
 new vector, and the old one is still there, sharing most of its insides with the new.
 
-```text run
+```avin run
 main()
   val xs = [5, 3, 8, 1]
   println(xs :+ 9)
@@ -39,10 +39,10 @@ main()
   println(xs ++ [10, 20])
   println(xs.sorted)
   println(xs.reverse)
-  println(xs.take(2))
-  println(xs.drop(2))
-  println(xs.contains(8))
-  println(xs.indexOf(8))
+  println(xs take 2)
+  println(xs drop 2)
+  println(xs contains 8)
+  println(xs indexOf 8)
   println(xs)
 ```
 
@@ -64,7 +64,7 @@ be empty, but then its element type has to be written, since there is nothing to
 `Vector.empty[string]()`. `headOption` reads the first element as an `Option`, so it works on an empty
 vector too:
 
-```text run
+```avin run
 main()
   val names = ["Ada", "Bo"]
   val none = Vector.empty[string]()
@@ -85,7 +85,7 @@ Three methods do most of the work on a collection. `map` makes a new collection 
 on each element. `filter` keeps the elements a test is true for. `foldLeft` combines them all into
 one value, starting from a value you give and folding in each element in turn.
 
-```text run
+```avin run
 main()
   val xs = [1, 2, 3, 4, 5, 6]
   println(xs.map(x -> x * x))
@@ -109,7 +109,7 @@ more about them. A lambda that uses its parameter once can be written with `_` i
 
 Many common folds have names of their own:
 
-```text run
+```avin run
 main()
   val words = ["pear", "fig", "banana", "kiwi"]
   println(words.count(_.charCount == 4))
@@ -118,7 +118,7 @@ main()
   println(words.find(_.charCount > 4))
   println(words.sortBy(_.charCount))
   println(words.map(_.charCount).sum)
-  println(words.mkString(" & "))
+  println(words mkString " & ")
 ```
 
 ```text output
@@ -140,7 +140,7 @@ every method.
 range is a collection like any other, so it has `map`, `filter` and the rest, and it holds no
 elements in memory: it is only its ends and its step.
 
-```text run
+```avin run
 main()
   println((1..5).toVector)
   println((0..<20 by 5).toVector)
@@ -161,7 +161,7 @@ A `for` with `yield` is a **comprehension**: instead of running its body for wha
 collects the body's values into a vector. Its generators may be followed by `if` conditions, and
 several generators nest, the last one changing fastest:
 
-```text run
+```avin run
 main()
   val evensSquared = for n in 1..10 if n rem 2 == 0 yield n * n
   println(evensSquared)
@@ -194,7 +194,7 @@ the value for a key, and stops the program if the key is not there; `m.get(k)` a
 instead, and `m.getOrElse(k, d)` a default. A map never changes either: `updated` returns a new map
 with one more key or a changed value.
 
-```text run
+```avin run
 main()
   val ages = {"ada": 36, "bo": 4}
   println(ages("ada"))
@@ -221,7 +221,7 @@ cy is 70
 A map keeps its keys in no particular order, so the program above sorts them before printing. Counting
 is a common use: here a map counts how often each letter appears.
 
-```text run
+```avin run
 main()
   var counts = Map.empty[char, int]()
   for c in "mississippi".chars
@@ -241,7 +241,7 @@ Counting by a key is so common that collections do it in one call. `groupBy` gat
 that share a key, and `groupMapReduce` maps each element to a value and combines the values of each
 key:
 
-```text run
+```avin run
 main()
   val words = ["apple", "avocado", "banana", "blueberry", "cherry"]
   val byLetter = words.groupBy(w -> w.charAt(0))
@@ -264,7 +264,7 @@ A `Set` holds each value at most once, and answers quickly whether it holds one.
 a `Set[int]` of four elements. A set is also a function from values to `bool`: `primes(7)` asks
 whether 7 is in it.
 
-```text run
+```avin run
 main()
   val primes = {2, 3, 5, 7, 11, 13}
   val odds = (1..13 by 2).toSet
@@ -292,7 +292,7 @@ A `LazyList` computes its elements only when they are first read, and keeps each
 it may be endless: `LazyList.from(1)` is every positive number, and nothing is computed until
 something asks.
 
-```text run
+```avin run
 main()
   val naturals = LazyList.from(1)
   println(naturals.take(5).toVector)
@@ -309,7 +309,7 @@ main()
 list may even be defined by itself, as long as it is a `lazy val`. Each Fibonacci number is the sum
 of the two before it, so the list of them is 0, 1, and then the list added to its own tail:
 
-```text run
+```avin run
 main()
   lazy val fibs: LazyList[long] = 0 #:: 1 #:: fibs.zip(fibs.tail).map((a, b) -> a + b)
   println(fibs.take(15).toVector)

@@ -15,7 +15,7 @@ declared pure so a clause may call them, what a call may change, and values that
 proof. `avin prove` turns the program's conditions into goals for the Why3 platform and its provers
 and reports, at each clause and each operation, what was proved and what was not.
 
-```text
+```avin
 pure isSorted(xs: Vector[int]) -> bool =
   for all i in 0..<xs.length, j in i..<xs.length: xs(i) <= xs(j)
 
@@ -69,7 +69,7 @@ easily as a right one, and the contract is the part a reader must still read.
 
 A clause may say something of every element of a range or a collection, or of at least one:
 
-```text
+```avin
 for all i in 0..<xs.length: xs(i) >= 0
 for some k in keys: k.startsWith("x-")
 for all i in 0..<n, j in i..<n: xs(i) <= xs(j)
@@ -115,7 +115,7 @@ binds more loosely than `or` and groups to the right, so `a and b implies c or d
 `(a and b) implies (c or d)` and `a implies b implies c` is `a implies (b implies c)`. It is the
 conditional a quantified clause most often needs:
 
-```text
+```avin
 ensure for all i in 0..<xs.length: xs(i) == key implies i >= result
 ```
 
@@ -144,7 +144,7 @@ and an editor's hover show the word `ghost` with the clause.
 
 A loop's clauses stand at the **head of its body**, before its first statement, as a function's do:
 
-```text
+```avin
 isqrt(n: int) -> int
   require n >= 0
   ensure long(result) * long(result) <= n < long(result + 1) * long(result + 1)
@@ -177,7 +177,7 @@ invariant holds at the head of each pass with the variable bound to the pass's v
 last pass with the variable read as the range's end. Over a collection no element is current between
 passes, so an invariant that needs a position loops over `xs.indices`:
 
-```text
+```avin
 sum(xs: Vector[int]) -> long
   ensure result == xs.map(x -> long(x)).sum
   var total: long = 0
@@ -203,7 +203,7 @@ each pass and where the `do … while` tests its condition.
 
 A recursive function says why it stops with a **`variant` clause** beside its `require` and `ensure`:
 
-```text
+```avin
 gcd(a: int, b: int) -> int
   require a >= 0 and b >= 0
   ensure result >= 0
@@ -218,7 +218,7 @@ call must be never negative and smaller than the caller's: here `a mod b`, the n
 each, or tuples of one length), and every call around the cycle must decrease it. Ackermann's
 function decreases a pair:
 
-```text
+```avin
 ackermann(m: long, n: long) -> long
   require m >= 0 and n >= 0
   variant (m, n)
@@ -248,7 +248,7 @@ value: each of their loops and recursions has a variant or is an error.
 A function declared **`pure`** depends only on its arguments and on what it reads, changes nothing,
 and stops. A clause may call it, and a proof reads its definition:
 
-```text
+```avin
 pure count(xs: Vector[int], x: int) -> int =
   xs.filter(y -> y == x).length
 
@@ -287,7 +287,7 @@ build proofs on, so it is written where the function is declared.
 A proof of one call must know what the call leaves alone, or a fact the caller established before it
 would be lost after. A function says what it may change with a **`writes` clause**:
 
-```text
+```avin
 class Account(private var cents: long)
   invariant cents >= 0
 
@@ -346,7 +346,7 @@ A pure member with no body seen, an abstract `pure def`, says what its value dep
 A **ghost** value exists only for the proof. It is checked as the program is, and then erased: it has
 no storage, takes no time and leaves no trace in the program that runs.
 
-```text
+```avin
 class Ring(capacity: int)
   private val slots = Array.fill(capacity, 0)
   private var start = 0
@@ -393,7 +393,7 @@ indices that represent it; the running program has only the array and the indice
   with the values. `ghost assert condition` states an intermediate fact for the prover, which is
   proved and not checked.
 
-```text
+```avin
 ghost countAppend(xs: Vector[int], x: int, y: int)
   ensure count(xs :+ x, y) == count(xs, y) + (if x == y then 1 else 0)
   variant xs.length
@@ -449,7 +449,7 @@ their families) cannot trap and give the proof nothing to show.
 That is why a contract written for checking is usually the contract a proof needs. `factorial`
 already carries the bound that makes its multiplication safe:
 
-```text
+```avin
 factorial(n: int) -> long
   require 0 <= n <= 20, "the factorial overflows a long past 20"
   ensure result >= 1
@@ -475,7 +475,7 @@ fails.
 
 ## `avin prove`
 
-```text
+```sh
 avin prove
 avin prove app/search.avin
 avin prove binarySearch "Account.*"
