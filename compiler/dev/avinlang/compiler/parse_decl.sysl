@@ -658,6 +658,7 @@ private parse_type_operand(p: *Parser) -> &TypeExpr
         var contextual = false
         var section: Option[Span] = None
         var trailing: Option[Span] = None
+        var labels: Buf[Option[PartLabel]] = buf()
         if !p.at(")")
             loop
                 // `using -> T` is read as the section too, for the checker to say it is not by-name.
@@ -665,6 +666,7 @@ private parse_type_operand(p: *Parser) -> &TypeExpr
                     section = Some(p.toks.here())
                     p.toks.advance()
                     contextual = true
+                labels.push(type_label(p))
                 val by_name = p.accept("->")
                 params.push(FunctionTypeParam(parse_type(p), by_name, contextual))
                 val comma = p.toks.here()
@@ -674,6 +676,10 @@ private parse_type_operand(p: *Parser) -> &TypeExpr
                     break
         p.expect(")")
         if p.accept("->")
+            for label in labels
+                if label is Some(l)
+                    p.report.add(error(l.at, s"a function type's parameters have no names, so write the types alone: leave `${l.name}:` out"))
+                    break
             val result = parse_type(p)
             return TypeExpr(start.to(result.span), Function(params, result, false))
         if section is Some(at) then p.report.add(error(at, "`using` begins the contextual section of a function type, as in `(using Tx) -> R`; a tuple type has none"))
@@ -683,15 +689,36 @@ private parse_type_operand(p: *Parser) -> &TypeExpr
             items.push(param.ty)
         if items.len() == 1
             if trailing is Some(comma) then lone_part(p, comma)
+            lone_label(p, labels)
             return type_tail(p, start, items[0])
         saw_tuple(p, items.len())
-        return type_tail(p, start, TypeExpr(start.to(p.ended()), Tuple(items)))
+        return type_tail(p, start, tuple_type(p, start.to(p.ended()), labels, items))
     if !p.at("[") && !p.at_kind(Word)
         p.report.add(expected(start, "a type", found_at(p.src, start)))
         p.toks.advance()
         return TypeExpr(start, InvalidType)
     type_tail(p, start, if p.at("[") then slice_type(p, start) else named_type(p, start))
 end parse_type_operand
+
+// The name before a type in parentheses, `name:`, read with its colon.
+private type_label(p: *Parser) -> Option[PartLabel]
+    val label = label_ahead(p, ":")
+    if label is Some(_)
+        p.toks.advance()
+        p.toks.advance()
+    label
+
+// Reports the name of the only type in parentheses, which are then no tuple's.
+private lone_label(p: *Parser, labels: Buf[Option[PartLabel]])
+    if labels.len() == 1
+        if labels[0] is Some(l) then p.report.add(error(l.at, s"a tuple has two parts or more, so `${l.name}` names no part: write the type alone"))
+
+// The type of a tuple written over `span`, its parts named where `labels` names them.
+private tuple_type(p: *Parser, span: Span, labels: Buf[Option[PartLabel]], items: Buf[&TypeExpr]) -> &TypeExpr
+    val tuple = TypeExpr(span, Tuple(items))
+    part_labels(p, labels, span) match
+        Some(names) -> TypeExpr(span, Labeled(names, tuple))
+        None -> tuple
 
 // What may follow a type's first operand: more members of a union, `A | B`, which binds more
 // tightly than `->`, and then `->` and a result, making a function taking the type so far.
@@ -758,8 +785,10 @@ private parse_pattern_type(p: *Parser) -> &TypeExpr
         return TypeExpr(start, InvalidType)
     var items: Buf[&TypeExpr] = buf()
     var trailing: Option[Span] = None
+    var labels: Buf[Option[PartLabel]] = buf()
     if !p.at(")")
         loop
+            labels.push(type_label(p))
             items.push(parse_type(p))
             val comma = p.toks.here()
             if !p.accept(",") then break
@@ -769,9 +798,10 @@ private parse_pattern_type(p: *Parser) -> &TypeExpr
     p.expect(")")
     if items.len() == 1
         if trailing is Some(comma) then lone_part(p, comma)
+        lone_label(p, labels)
         return items[0]
     saw_tuple(p, items.len())
-    TypeExpr(start.to(p.ended()), Tuple(items))
+    tuple_type(p, start.to(p.ended()), labels, items)
 
 parse_pattern(p: *Parser) -> &Pattern = pattern_of(p, true)
 
@@ -915,14 +945,22 @@ private parse_pattern_atom(p: *Parser) -> &Pattern
         if p.accept(")") then return Pattern(start.to(p.ended()), Literal(Expr(start.to(p.ended()), UnitLit)))
         var items: Buf[&Pattern] = buf()
         var trailing: Option[Span] = None
+        var named = 0usize
         loop
-            items.push(parse_pattern(p))
+            if label_ahead(p, "=") is Some(_)
+                items.push(parse_field_pattern(p))
+                named += 1
+            else items.push(parse_pattern(p))
             val comma = p.toks.here()
             if !p.accept(",") then break
             if p.at(")")
                 trailing = Some(comma)
                 break
         p.expect(")")
+        // `(age = a)` names one part of a tuple and leaves the others out.
+        if named > 0
+            if named < items.len() then p.report.add(error(start.to(p.ended()), "a tuple's patterns all name their parts or none does: name the others too, or leave them out"))
+            return Pattern(start.to(p.ended()), Tuple(items))
         // A pattern in parentheses is that pattern, written from one parenthesis to the other.
         if items.len() == 1
             if trailing is Some(comma) then lone_part(p, comma)
