@@ -135,7 +135,7 @@ main()
   println(addTen(1))
   val shout = compose((s: string) -> s.toUpper, s -> s + "!")
   println(shout("hello"))
-  val pipeline = ((x: int) -> x * 2).andThen(addFive).andThen(_.toString() + " apples")
+  val pipeline = ((x: int) -> x * 2).andThen(addFive).andThen(_.toString + " apples")
   println(pipeline(10))
 ```
 

@@ -120,7 +120,7 @@ The methods above are not members of `Integer`, so generic code cannot call them
 `BigInt`, a class of the core library, is a whole number of any size: it holds as many digits as
 its value needs, so its arithmetic never overflows. It is not a member of `Integer`, whose widths are
 fixed, but it is a number, an ordered value and a key: it implements `Numeric` (the five operators,
-unary `-`, `Ord`, `Display`, `Debug`, `BigInt.zero()`, `BigInt.one()` and `toReal`), `Eq` and `Hash`
+unary `-`, `Ord`, `Display`, `Debug`, `BigInt.zero`, `BigInt.one` and `toReal`), `Eq` and `Hash`
 by value, and it is a Euclidean ring, as the integers are.
 
 ```text
@@ -170,8 +170,8 @@ println(BigInt.parse("12x"))            // None
   never written once made, so a `BigInt` is an immutable value that may be shared freely. Decimal
   text is read and written a limb at a time; other bases go through division by a power of the radix.
   Multiplication and division are the schoolbook algorithms, quadratic in the number of limbs.
-- **Identities.** `BigInt.zero()` and `BigInt.one()` are `Add`'s and `Mul`'s static members, kept
-  with `()` as every type's are; `val z: BigInt = 0` is the same value.
+- **Identities.** `BigInt.zero` and `BigInt.one` are `Add`'s and `Mul`'s static members, named
+  without `()` as every type's are; `val z: BigInt = 0` is the same value.
 
 ### Integers meet a type that takes them
 
@@ -266,8 +266,9 @@ true
   exponent, as written, beyond 9999 either way: `BigDecimal("1e1000000000")` is the number, and takes
   hundreds of megabytes for its twelve characters. `BigDecimal.parse(text, maxExponent = n)` sets
   another bound, `0` reading no exponent but zero, and a negative one trapping. Digits written out
-  may be any number, since a text that long is as large as the value. `BigDecimal(text)` and a
-  literal, which the program itself writes, have no such bound.
+  may be any number, since a text that long is as large as the value. `BigDecimal(text)`, for text the
+  program itself writes, has no such bound; a literal has
+  [the same one](#decimals-meet-a-type-that-takes-them).
 - **From a `real`, only explicitly.** A `real` never converts on its own: `d + r` and
   `BigDecimal(r)` are errors that name the two conversions. `BigDecimal.fromRealExact(x)` is the binary fraction `x` holds, every
   digit of it (`0.1` gives `0.1000000000000000055511151231257827021181583404541015625`), and
@@ -311,7 +312,7 @@ true
   rounded half to even, and with none it keeps its own; the flags `+`, space, `0`, `#` and `,` act
   as on a `real` (`${BigDecimal("1234567.5")}%,f` is `1,234,567.5`). Like every number it is
   refused under `%s`, and as one never written with an exponent it is refused under `%e` and `%g`.
-- **Identities.** `BigDecimal.zero()` and `BigDecimal.one()`, at scale 0.
+- **Identities.** `BigDecimal.zero` and `BigDecimal.one`, at scale 0.
 
 ### Decimals meet a type that takes them
 
@@ -332,6 +333,12 @@ trait FromDecimal: FromInteger
   same way. An argument passed for a type parameter another argument decides is expected to be of
   that type, so `assertEq(total, 30.00)` with `total: BigDecimal` reads `30.00` as a `BigDecimal`,
   whichever is written first ([inference](/spec/generics/#inference)).
+- **The type decides which literals there are.** `val x: BigDecimal = 1e400` is that number, though no
+  `real` holds it. Where the literal is a `real` it is the nearest one, `0.0` for one too small
+  (`1e-400`), and one past the greatest `real` is a compile error, `not a number this machine can
+  hold`. For a type that takes decimals the exponent, as written, is at most 9999 either way, and one
+  past that is a compile error, since a few characters would make a number of gigabytes;
+  `BigDecimal.parse(text, maxExponent = n)` reads a larger one.
 - **A `BigInt` operand beside one is converted to it**, as `T.fromBigInt(n)`, under the operators,
   the comparisons and `==`, on either side, as an integer operand is for `FromInteger`. A type that
   takes integers alone takes no `BigInt`.
@@ -446,7 +453,7 @@ main()
 
 - **Every number type.** `Complex(re, im)`, `Complex(re)` with a zero imaginary part, and the
   imaginary unit `Complex.i[T]()`. `+`, `-`, `*` and unary `-` through `Add`, `Sub`, `Mul` and `Neg`,
-  with `Complex[T].zero()` and `Complex[T].one()`, so `sum`, `product` and code generic over those
+  with `Complex[T].zero` and `Complex[T].one`, so `sum`, `product` and code generic over those
   traits take it. `conj`, `norm` (`re * re + im * im`, in `T`), `isZero`, `isReal`, `scale(k)` (each
   part times a `T`) and `pow(n)` for a whole `n` at least zero, `z.pow(0)` being one; a negative `n`
   traps with `negative exponent`. The arithmetic is `T`'s: over a fixed-width integer a part past the
@@ -545,7 +552,7 @@ false
 
 - **Every number type.** `Quaternion(w, x, y, z)`, `Quaternion(w)` with a zero vector part, and the
   units `Quaternion.i[T]()`, `j[T]()` and `k[T]()`. `+`, `-`, `*` (the Hamilton product) and unary
-  `-` through `Add`, `Sub`, `Mul` and `Neg`, with `Quaternion[T].zero()` and `Quaternion[T].one()`.
+  `-` through `Add`, `Sub`, `Mul` and `Neg`, with `Quaternion[T].zero` and `Quaternion[T].one`.
   `conj` (`w - x i - y j - z k`), `norm` (`w * w + x * x + y * y + z * z`, in `T`, the square of the
   magnitude, with `q * q.conj == q.conj * q == q.norm` and the norm of a product the product of the
   norms), `dot` (the sum of the products of the parts), `scalar` (`w`), `vector` (the tuple `(x, y,
@@ -656,7 +663,7 @@ value, and each value is exactly one of NaN, infinite or finite. `x.toInt` and `
 the bounds; `x.toIntOption` and `x.toLongOption` answer `Some` of the same number, or `None` where
 those trap, for numbers from outside the program. `x.toReal` is `x`. There is no implicit fused multiply-add. The square root, logarithms,
 trigonometry and the other elementary functions are in the module
-[`avin.math`](/spec/system-library/#avin-math): `math.sqrt(x)`.
+[`avin.math`](/spec/system-library/#avinmath): `math.sqrt(x)`.
 
 `x.toBits` is the IEEE 754 binary64 encoding of `x` as a `long`, sign bit highest, and
 `real.fromBits(bits)` the number of an encoding: `1.0.toBits` is `0x3FF0000000000000`, `(-0.0).toBits`
@@ -725,7 +732,7 @@ conforms to traits through `impl` (`Eq`, `Hash`, `Ord`, `Display`). A type patte
 - There is no `s(i)` returning a char by index, because that would be O(n) behind O(1) syntax.
   Slicing takes byte offsets and traps on an offset that is not a character boundary.
 - `+` concatenates two strings and nothing else. Other values reach text through interpolation
-  (`s"${x}"`) or `x.toString()`, both of which use `Display`.
+  (`s"${x}"`) or `x.toString`, both of which use `Display`.
 - Ordering is by code point, which for UTF-8 is byte order.
 
 The library's methods on `string`. They take and answer two kinds of number, both `int`, and each
@@ -879,7 +886,7 @@ by the Unicode Character Database 17.0.0, the one `char`'s methods answer from:
 Hangul syllables compose and decompose by their algorithm; a code point unassigned in the database
 is left as it is. A string of ASCII characters only is in all four forms and is returned at once,
 unexamined. The compatibility forms discard distinctions, so they are for comparing and matching
-rather than for storing. [`avin.crypto.saslPrep`](/spec/system-library/#avin-crypto) applies NFKC
+rather than for storing. [`avin.crypto.saslPrep`](/spec/system-library/#avincrypto) applies NFKC
 as part of preparing a password.
 
 ```text run
@@ -1068,8 +1075,8 @@ main()
   repeated parameter with none before it takes the tuple as one value where it can, so
   `pairs.foreach(println)` prints each pair, while `pairs.map(max)` is the larger of each.
 - A value of a function type does not adapt, since its type says what it takes. For a function of
-  two parameters `f.tupled()` is the function of the pair, and the error says so:
-  ``expected `((int, int)) -> _`, found `(int, int) -> int`; `f.tupled()` takes the pair``. For
+  two parameters `f.tupled` is the function of the pair, and the error says so:
+  ``expected `((int, int)) -> _`, found `(int, int) -> int`; `f.tupled` takes the pair``. For
   more, write the lambda, `(a, b, c) -> f(a, b, c)`.
 
 ### Patterns as lambda parameters
@@ -1226,7 +1233,7 @@ There is no arity limit.
 
 **Functions compose.** The core library adds to every function of one parameter `f.andThen(g)`, the
 function that runs `f` and then `g` on its result, and `f.compose(g)`, which runs `g` first; and to
-every function of two parameters `f.tupled()`, the function taking its two arguments as one pair,
+every function of two parameters `f.tupled`, the function taking its two arguments as one pair,
 which a function named where one of a pair is expected [needs not](#tuples). A
 function type is a trait, so they reach every value that is a function of that shape: a lambda, a
 reference to a function, a method value (of a method declared with a parameter list, one declared
@@ -1246,7 +1253,7 @@ function is asked for and nothing should change.
 val inc = (x: int) -> x + 1
 inc.andThen(x -> x * 2)(3)              // 8
 inc.compose((x: int) -> x * 2)(3)       // 7
-((a: int, b: int) -> a + b).tupled()((2, 3))   // 5
+((a: int, b: int) -> a + b).tupled((2, 3))   // 5
 (inc >> (_ * 2))(3)                     // 8: the operand is a placeholder lambda
 (inc << ((_: int) * 2))(3)              // 7
 val slug = trim >> (_.toLower) >> (_.replace(" ", "-"))
@@ -1329,7 +1336,7 @@ adder(n: int) -> (int) -> int = _ + n
   ```text
   val key: (Request) -> string = by match
     "method" -> _.method
-    "status" -> _.status.toString()
+    "status" -> _.status.toString
     _ -> _.path
   xs.map(if up then _ + 1 else _ - 1)
   ```

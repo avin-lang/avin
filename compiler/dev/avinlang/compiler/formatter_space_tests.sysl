@@ -1,0 +1,247 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.fs.read_text
+import sysl.text.from_utf8_unchecked
+
+// The space between two tokens the source has on different lines and the formatter joins into one,
+// and the whole repository formatted at narrow and wide widths: the same tokens, the same space
+// between two of them wherever they share a line, and nothing changed by formatting again.
+
+// `given` formatted at the default width is `wanted`, its lines re-broken without falling back to the
+// source's breaks, and `wanted` is formatted already.
+private joins(given: string, wanted: string)
+    for text in [given, wanted]
+        val got = format_reflowed_at(source_of("probe.avin", text + "\n"), 100) match
+            Ok(t) -> t
+            Err(why) -> panic(s"not formatted: $why\n$text")
+        if got != wanted + "\n" then panic(s"given:\n$text\nwanted:\n$wanted\ngot:\n$got")
+
+// `left` and `right` on each side of a line break, in every kind of bracket, are joined as `whole`.
+private joins_in_brackets(left: string, right: string, whole: string)
+    for (open, close) in [("(", ")"), ("(", ", 1)"), ("f(", ")"), ("f(1, ", ")"), ("f(n = ", ")"), ("xs.map(z -> ", ")"), ("[", ", 1]"), ("{", ", 1}"), ("{\"k\": ", "}"), ("[(", ")]")]
+        joins(s"val v = $open$left\n    $right$close", s"val v = $open$whole$close")
+
+@test("fmt: an operator starting a line that is joined to the one above keeps a space on each side, in every bracket")
+fmt_space_before_a_joined_operator()
+    for op in ["+", "-", "*", "/", "+%", "-|", "<<", ">>", ">>>", "==", "!=", "===", "<", ">", "<=", ">=", "::", "|", "^", "&", "and", "or", "mod", "rem", "div", "++", "--", "~", "++:", "+:", ":+", "|>", "<+>", "&&&", "is"]
+        joins_in_brackets("x", s"$op y", s"x $op y")
+
+@test("fmt: an operator ending a line that is joined to the one below keeps a space on each side")
+fmt_space_after_a_joined_operator()
+    // `++` with nothing after it on its line is the postfix operator, so it ends no line.
+    for op in ["+", "-", "*", "/", "+%", "<<", ">>>", "==", "<", ">=", "::", "|", "^", "&", "and", "or", "mod", "~", "++:", "+:", ":+", "|>", "<+>", "max"]
+        joins_in_brackets(s"x $op", "y", s"x $op y")
+        joins_in_brackets(s"x $op", "(y)", s"x $op (y)")
+        joins_in_brackets(s"x $op", "[y]", s"x $op [y]")
+        joins_in_brackets(s"x $op", "{y}", s"x $op {y}")
+
+@test("fmt: a joined operator has its space after every token that ends an operand and before every one that begins one")
+fmt_space_after_every_operand()
+    for op in ["++", "--", "+", "-", "*", "|>", "+:", "and", "mod", "is"]
+        for left in ["x", "x.y", "g(1)", "g[int]", "[1]", "[]", "{1}", "(1, 2)", "1", "1.5", "\"s\"", "s\"$x\"", "'c'", "_", "x?", "g(1)?", "self", "true"]
+            joins(s"val v = ($left\n    $op y, 1)", s"val v = ($left $op y, 1)")
+    for op in ["++", "--", "+", "|>", "+:", "and", "mod"]
+        for right in ["(y)", "[y]", "[]", "{y}", "1", "1.5", "\"s\"", "s\"$x\"", "'c'", "_", "self", "true", "g(1)"]
+            joins(s"val v = (x\n    $op $right, 1)", s"val v = (x $op $right, 1)")
+
+@test("fmt: `++` between lambdas' calls in a tuple is joined with its space, and stands apart from operands written against it")
+fmt_space_before_a_joined_append()
+    joins("val v = (a.map(x -> x + 1)\n    ++ b.map(y -> y + 1), 1)", "val v = (a.map(x -> x + 1) ++ b.map(y -> y + 1), 1)")
+    joins("val v = a++b", "val v = a ++ b")
+    joins("val v = (a++ b, a ++b)", "val v = (a ++ b, a ++ b)")
+    joins("val v = a++[1]++(b)", "val v = a ++ [1] ++ (b)")
+    joins("val v = a++b++c", "val v = a ++ b ++ c")
+    joins("val v = (a\n    ++ b\n    ++ c max d ++ e, 1)", "val v = (a ++ b ++ c max d ++ e, 1)")
+    joins("val v = (++i ++ j, 1)", "val v = (++i ++ j, 1)")
+
+@test("fmt: a joined range is written against its operands")
+fmt_joined_range()
+    for op in ["..", "..<"]
+        joins_in_brackets("x", s"$op y", s"x${op}y")
+        joins_in_brackets(s"x $op", "y", s"x${op}y")
+
+@test("fmt: a joined `->` keeps its spaces, in a lambda and in a function type")
+fmt_joined_arrow()
+    joins("val v = f(x\n    -> x + 1, 2)", "val v = f(x -> x + 1, 2)")
+    joins("val v = f((x, y)\n    -> x, 2)", "val v = f((x, y) -> x, 2)")
+    joins("g(f: (int)\n    -> int, n: int) -> int = n", "g(f: (int) -> int, n: int) -> int = n")
+    joins("val m: Map[int, (int)\n    -> int] = h", "val m: Map[int, (int) -> int] = h")
+
+@test("fmt: a prefix or postfix operator beside a joined line takes no space from its operand")
+fmt_joined_prefix_and_postfix()
+    joins("val v = (x max\n    -1, 2)", "val v = (x max -1, 2)")
+    joins("val v = (x max\n    ++i, 2)", "val v = (x max ++i, 2)")
+    joins("val v = (x +\n    -1, 2)", "val v = (x + -1, 2)")
+    joins("val v = (2,\n    -1, ~x,\n    ++i)", "val v = (2, -1, ~x, ++i)")
+    joins("val v = (if c then\n    -1 else 2, 3)", "val v = (if c then -1 else 2, 3)")
+    joins("val v = (if c then\n    ++i else 2, 3)", "val v = (if c then ++i else 2, 3)")
+    joins("val v = (i++\n    , 2)", "val v = (i++, 2)")
+    joins("val v = (i++\n    + 2, 3)", "val v = (i++ + 2, 3)")
+    joins("val v = (if c then i++\n    else j--, 3)", "val v = (if c then i++ else j--, 3)")
+    joins("val v = f(xs*\n    , 2)", "val v = f(xs*, 2)")
+
+@test("fmt: brackets starting a joined line are a call's, an index's or a type's against the name before them, and apart from a keyword")
+fmt_joined_brackets()
+    joins("val v = (f\n    (1), 2)", "val v = (f(1), 2)")
+    joins("val v = (f(1)\n    (2), 2)", "val v = (f(1)(2), 2)")
+    joins("val v = (Vector\n    [int](1), 2)", "val v = (Vector[int](1), 2)")
+    joins("g(m: Map\n    [int, int], n: int) -> int = n", "g(m: Map[int, int], n: int) -> int = n")
+    joins("val v = (if\n    (a) then\n    (b) else\n    (c), 2)", "val v = (if (a) then (b) else (c), 2)")
+    joins("val v = (not\n    (a), 2)", "val v = (not (a), 2)")
+    joins("val v = f(1)(using\n    (a))", "val v = f(1)(using (a))")
+    joins("val v = (p with\n    {x = 1}, 2)", "val v = (p with {x = 1}, 2)")
+
+@test("fmt: a keyword starting a joined line is apart from the `?` before it")
+fmt_joined_after_question_mark()
+    joins("val v = (if c then g()?\n    else h()?, 2)", "val v = (if c then g()? else h()?, 2)")
+
+@test("fmt: a method's name after an empty list is apart from it")
+fmt_empty_list_before_a_name()
+    joins("val v = [] concat xs", "val v = [] concat xs")
+    joins("val v = ([] concat\n    [1], 2)", "val v = ([] concat [1], 2)")
+
+@test("fmt: a comment between an operand and the operator below it keeps both lines, the operator's space with them")
+fmt_comment_before_an_operator()
+    for op in ["++", "+", "and", "|>"]
+        for given in [s"val v = (\n  x // why\n  $op y,\n  1,\n)", s"val v = f(\n  x\n  // why\n  $op y,\n  1,\n)"]
+            val once = format_text("probe.avin", given + "\n").unwrap()
+            assert(once.contains(s"  $op y,\n"))
+            assert(once.contains("// why\n"))
+            assert_eq(format_text("probe.avin", once).unwrap(), once)
+
+@test("fmt: a chain of `++` too wide for its line breaks before each `++`, in a binding and in brackets")
+fmt_breaks_before_append()
+    val chain = "val v = aaaaaaaaaaaa ++ bbbbbbbbbbbb ++ cccccccccccc\n"
+    assert_eq(format_text_at("probe.avin", chain, 40).unwrap(), "val v = aaaaaaaaaaaa\n  ++ bbbbbbbbbbbb\n  ++ cccccccccccc\n")
+    val tuple = "val v = (aaaaaaaaaaaa ++ bbbbbbbbbbbb ++ cccccccccccc, 1)\n"
+    val broken = format_text_at("probe.avin", tuple, 40).unwrap()
+    assert(broken.contains("\n    ++ bbbbbbbbbbbb\n    ++ cccccccccccc,\n") || broken.contains("\n  ++ bbbbbbbbbbbb\n  ++ cccccccccccc,\n"))
+    assert_eq(format_text_at("probe.avin", broken, 40).unwrap(), broken)
+
+// ---- breaks that would change the meaning ----
+
+// `given` laid out at `width` without falling back to the source's breaks, the same when laid out again.
+private narrow(width: usize, given: string) -> string
+    val once = format_reflowed_at(source_of("probe.avin", given), width) match
+        Ok(t) -> t
+        Err(why) -> panic(s"not formatted: $why")
+    assert_eq(format_text_at("probe.avin", once, width).unwrap(), once)
+    once
+
+@test("fmt: a value that is a one-line `if` or `while` with its `else` on the next line stays on the line it began")
+fmt_keeps_a_value_above_its_else()
+    for line in ["val answered = if limit <= zero then chosen", "val finished = while limit < two do step()", "def answered -> int = if limit <= zero then chosen"]
+        val src = s"main()\n  $line\n  else\n    other()\n"
+        assert_eq(narrow(30, src), src)
+    val top = "f(i: int) -> int = if i rem 97 == 96 then chosen\nelse\n  other()\n"
+    assert_eq(narrow(30, top), top)
+    // An `else` arm of a `match` goes with no form of the arm above it, whose body still moves.
+    assert_eq(narrow(24, "f(n: Size) -> int\n  n match\n    One -> someNameOf(first)\n    else 2\n"), "f(n: Size) -> int\n  n match\n    One ->\n      someNameOf(first)\n    else 2\n")
+
+@test("fmt: a statement whose first operand is a call of no arguments is not broken after it, where that line would declare a function")
+fmt_keeps_an_empty_call_with_its_operator()
+    for call in ["integerWidth[T]()", "integerWidth()"]
+        val src = s"bits() -> int\n  $call - onesIn(self)\n"
+        assert_eq(narrow(20, src), src)
+    // One with an argument, or after a dot, declares nothing.
+    assert_eq(narrow(20, "bits() -> int\n  a.integerWidth() - onesIn(self)\n"), "bits() -> int\n  a.integerWidth()\n    - onesIn(self)\n")
+
+@test("fmt: a lambda's clause too wide for its line keeps its patterns on one line and breaks in its body")
+fmt_keeps_a_clause_pattern_whole()
+    val head = "main()\n  println(pairs.map(\n    (((0, _), Some(z))) -> firstFunctionOf(z, 0)\n    (((a, b), Some(z))) | a > 0 -> secondFunctionOf("
+    val rest = "    (((a, b), None)) -> a * b))\n"
+    assert_eq(narrow(56, head + "a, b, z)\n" + rest), head + "\n      a,\n      b,\n      z,\n    )\n" + rest)
+    // Where the body holds nothing to break, the line stays long.
+    assert_eq(narrow(30, head + "a, b, z)\n" + rest), head + "a, b, z)\n" + rest)
+
+@test("fmt: the commas between a `for`'s generators separate no items, so a lambda or a group holding one takes no comma")
+fmt_no_comma_after_generators()
+    val got = narrow(50, "main()\n  closures = closures :+ (() -> for w in captured, v in Box([w, w + \"!\"]) yield v + \"?\")\n")
+    assert(got.contains("yield v + \"?\"") && !got.contains("\"?\","))
+    val pair = narrow(50, "main()\n  val x = pairOf(for w in captured, v in other yield v + w, second)\n")
+    assert_eq(pair, "main()\n  val x = pairOf(\n    for w in captured, v in other yield v + w,\n    second,\n  )\n")
+
+@test("fmt: a list before a sole argument broken at its operator is indented as any other")
+fmt_list_before_a_broken_argument()
+    val src = "main()\n  assertEq(\n    a.slice(\n      5, 37\n    ).indexWhere(c -> not (('0' <= c <= '9')\n      or ('a' <= c <= 'f'))),\n    -1,\n  )\n"
+    assert_eq(narrow(40, "main()\n  assertEq(a.slice(5, 37).indexWhere(c -> not (('0' <= c <= '9') or ('a' <= c <= 'f'))), -1)\n"), src)
+
+// ---- the repository ----
+
+// A token of a formatted file: whether it shares its line with the token before it, and whether
+// blanks separate the two.
+private struct Placed
+    text: string
+    beside: bool
+    spaced: bool
+
+// The tokens of a file, without those the formatter puts in or leaves out with a line break: a comma
+// before a closing bracket, `then` and `do`. The token after one is beside nothing.
+private placed_tokens(name: string, text: string) -> Buf[Placed]
+    val program = parse(source_of(name, text)).source
+    var out: Buf[Placed] = buf()
+    var beside = false
+    var end = 0usize
+    for t in lex(program).items.items
+        if t.value == Newline || t.value == Indent || t.value == Dedent then continue
+        val word = from_utf8_unchecked(program.text(t.span))
+        for b in program.bytes[end..<t.span.start]
+            if b == u8('\n') then beside = false
+        if (word == ")" || word == "]" || word == "}") && out.len() > 0 && out[out.len() - 1].text == ","
+            val _ = out.pop()
+            beside = false
+        if word == "then" || word == "do" then beside = false
+        else
+            out.push(Placed(word, beside, t.span.start > end))
+            beside = true
+        end = t.span.end
+    out
+
+// Two layouts of one file have the same tokens, but for parentheses around a broken test, and the same
+// space between two tokens wherever both have them on one line.
+private agree(file: string, a: Buf[Placed], b: Buf[Placed], what: string)
+    var i = 0usize
+    var j = 0usize
+    var matched = false
+    while i < a.len() && j < b.len()
+        if a[i].text != b[j].text
+            matched = false
+            if a[i].text == "(" || a[i].text == ")" then i += 1
+            elif b[j].text == "(" || b[j].text == ")" then j += 1
+            else panic(s"$file: $what: `${a[i].text}` became `${b[j].text}`")
+            continue
+        if matched && a[i].beside && b[j].beside && a[i].spaced != b[j].spaced
+            panic(s"$file: $what: the space between `${a[i - 1].text}` and `${a[i].text}` depends on the source's line breaks")
+        matched = true
+        i += 1
+        j += 1
+
+@test("fmt: at every width every source file of the tests, the library and the examples keeps its tokens and the spaces between them, and a second run changes nothing")
+fmt_every_width_everywhere()
+    val tc = repository_toolchain()
+    var files: Buf[string] = buf()
+    for dir in ["tests", "library", "examples"]
+        fmt_sources(tc.root + "/" + dir, &files)
+    var wrong = 0
+    for file in files
+        val text = read_text(file).unwrap()
+        if parse(source_of(file, text)).report.has_errors() then continue
+        val usual = placed_tokens(file, format_text_at(file, text, 100).unwrap())
+        for width in [40usize, 60usize, 72usize, 100usize, 120usize]
+            val once = format_reflowed_at(source_of(file, text), width) match
+                Ok(t) -> t
+                Err(why) ->
+                    println(s"width $width: $why")
+                    wrong += 1
+                    continue
+            agree(file, usual, placed_tokens(file, once), s"width $width")
+            val twice = format_text_at(file, once, width).unwrap()
+            if twice != once
+                println(s"$file: formatting at width $width is not stable")
+                wrong += 1
+            // Lines broken at the narrowest width are joined again at the widest.
+            if width == 40 then agree(file, usual, placed_tokens(file, format_text_at(file, once, 120).unwrap()), "width 40, then 120")
+    assert_eq(wrong, 0)

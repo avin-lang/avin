@@ -84,7 +84,7 @@ them as a program does. The program then ends as it was ending: with `main`'s st
 
 **What does not run them.** Running out of stack stops the program from a handler on a stack of its
 own, where no Avin code can run, so no hook runs. A signal the program does not
-[watch](#avin-signal) ends it as the signal always has, with none run; a program that wants its hooks
+[watch](#avinsignal) ends it as the signal always has, with none run; a program that wants its hooks
 to run on `Terminate` or `Interrupt` watches the signal and calls `exit`. A program killed (`Kill`)
 runs nothing.
 
@@ -208,7 +208,7 @@ anything is given up.
 
 **What goes and what stays.** What the program has written to standard output is flushed first.
 Then nothing of it is left: its other threads vanish wherever they were, its
-[exit hooks](#exit-hooks) do not run, and its [signal watches](#avin-signal) end, each signal doing
+[exit hooks](#exit-hooks) do not run, and its [signal watches](#avinsignal) end, each signal doing
 again what it does by default. Its standard streams stay; every other descriptor the library opens
 closes across the `exec`, as across a [command's](#commands) start. Its children stay its children.
 
@@ -335,7 +335,8 @@ that handed it over traps at any use of it while the body runs, though the comma
 body returns, the next code to use it takes it back:
 
 ```text
-avin: trap: `Child` belongs to another thread at main.avin:12:3
+avin: trap: `Child` belongs to another thread
+  at main.avin:12:3
 ```
 
 **What a `Child` knows of its processes any thread may ask** ([proposed](/spec/decisions/#proposed)):
@@ -375,7 +376,8 @@ the `Child`'s to wait for: `waitFor`, `isAlive` and `kill` trap, and a second `d
 `pid()` again.
 
 ```text
-avin: trap: a detached `Child` is not waited for, asked after or stopped at main.avin:9:5
+avin: trap: a detached `Child` is not waited for, asked after or stopped
+  at main.avin:9:5
 ```
 
 **Nothing reaps a detached program.** A detached program that ends while the program that started it
@@ -2006,7 +2008,8 @@ program that maps a file in a loop and drops each mapping does not run out of ad
 on a closed mapping, other than `close`, traps:
 
 ```text
-avin: trap: `MappedBytes` is closed at main.avin:9:11
+avin: trap: `MappedBytes` is closed
+  at main.avin:9:11
 ```
 
 **A mapping belongs to one thread at a time**, as every handle on a Sysl value does. It is `Sendable`
@@ -2025,7 +2028,8 @@ platform answers a touch of such a page of a writable mapping with a bus error r
 value, so the program stops with a trap that says why, and never writes into memory nothing reads:
 
 ```text
-avin: trap: bus error: touched a page with nothing behind it (a mapped file cut short under its mapping)
+avin: trap: bus error: touched a page with nothing behind it (a mapped file
+            cut short under its mapping)
 ```
 
 A read-only mapping is private to the program, and what touching such a page does is the platform's
@@ -2105,7 +2109,7 @@ functions above as methods: `x.sqrt`, `y.atan2(x)`, `x.hypot(y)`, `x.pow(y)`, `e
 `log1p`, `sin`, `cos`, `tan`, `atan`, `sinh`, `cosh`, `tanh`, `abs`, `copySign(s)` and `signBit`,
 beside `real`'s own `isNaN`, `isInfinite` and `isFinite`. It builds its constants with
 `T.fromReal(x)`, `T.pi()`, `T.infinity()` and `T.nan()`, and it is a `Numeric` and a `Field`, so
-`T.zero()`, `T.one()`, the operators, `/` and `reciprocal` come with it. Each method is the function of the same name, with the same special
+`T.zero`, `T.one`, the operators, `/` and `reciprocal` come with it. Each method is the function of the same name, with the same special
 values. `real` implements it, and once `avin.math` is imported its methods are a `real`'s: `2.0.sqrt`.
 [`Complex`](/spec/types/#complex) bounds its elementary functions by it, and
 [`Quaternion`](/spec/types/#quaternion) its elementary functions and rotations.
@@ -2192,7 +2196,7 @@ integer widths, `BigInt`, `Rational`, `real`, and a program's own.
 | `gcd[T: EuclideanRing](a, b)` | The greatest common divisor by Euclid's algorithm, normalized: on the integers never negative. `gcd(a, 0)` is `a.normalized`, and `gcd(0, 0)` zero. |
 | `lcm[T: EuclideanRing](a, b)` | The least common multiple, normalized; zero when either is zero. |
 | `extendedGcd[T: EuclideanRing](a, b)` | `(g, x, y)`, `g` the `gcd` and `a * x + b * y == g`: `extendedGcd(240, 46)` is `(2, -9, 47)`. |
-| `power[T: Mul](base, n)` | `base` multiplied by itself `n` times by repeated squaring, `T.one()` for `n` of zero; a negative `n` traps. |
+| `power[T: Mul](base, n)` | `base` multiplied by itself `n` times by repeated squaring, `T.one` for `n` of zero; a negative `n` traps. |
 | `combineN[T: Monoid](value, n)` | `value` combined with itself `n` times by repeated squaring, `T.empty()` for none; a negative `n` traps. |
 
 ```text run
@@ -2224,14 +2228,14 @@ them on values its author chooses:
 
 | Function | Checks |
 | --- | --- |
-| `checkSemiringLaws(samples)` | `+` and `*` associative, `+` commutative, `T.zero()` and `T.one()` identities, both distributive laws, zero annihilating |
-| `checkRingLaws(samples)` | the semiring laws, `a + -a == T.zero()`, `-(-a) == a`, `a - b == a + -b` |
+| `checkSemiringLaws(samples)` | `+` and `*` associative, `+` commutative, `T.zero` and `T.one` identities, both distributive laws, zero annihilating |
+| `checkRingLaws(samples)` | the semiring laws, `a + -a == T.zero`, `-(-a) == a`, `a - b == a + -b` |
 | `checkCommutativeRingLaws(samples)` | the ring laws and `a * b == b * a` |
 | `checkEuclideanRingLaws(samples)` | the commutative ring laws, and for every divisor but zero `a == (a div b) * b + a mod b`, the remainder zero or of a smaller `euclideanNorm`, a product's norm no less than a factor's, and `normalized` an associate, once |
-| `checkDivisionRingLaws(samples)` | the ring laws, `T.zero() != T.one()`, `a * a.reciprocal == T.one()` and `a.reciprocal * a == T.one()`, `a.reciprocal.reciprocal == a`, `a / b == a * b.reciprocal` and `(a / b) * b == a` |
+| `checkDivisionRingLaws(samples)` | the ring laws, `T.zero != T.one`, `a * a.reciprocal == T.one` and `a.reciprocal * a == T.one`, `a.reciprocal.reciprocal == a`, `a / b == a * b.reciprocal` and `(a / b) * b == a` |
 | `checkFieldLaws(samples)` | the division ring laws and `a * b == b * a` |
 
-Each runs every law on every pair and triple of the samples with `T.zero()` and `T.one()` added, so
+Each runs every law on every pair and triple of the samples with `T.zero` and `T.one` added, so
 the work grows as the cube of their number and a handful of values does. The first law broken stops
 the test, naming the law and the values: `the law a * a.reciprocal == 1 fails for BadInverse(2.0)`.
 Every check but the Euclidean one has an overload taking the equality to compare by, for a type
@@ -2340,7 +2344,7 @@ Content digests and keyed digests: SHA-224, SHA-256, SHA-384, SHA-512, SHA-1 and
 SHA-1 and the SHA-2 family, PBKDF2 and HKDF, comparison of secrets in constant time, SASLprep for
 passwords, and hexadecimal text for any digest; then [signatures and their keys](#signatures-and-keys),
 [a key as JSON](#a-key-as-json) and [authenticated encryption](#authenticated-encryption).
-[`avin.crypto.x509`](#avin-crypto-x509) has certificates.
+[`avin.crypto.x509`](#avincryptox509) has certificates.
 
 ```text
 import avin.crypto.{sha256, hmacSha256, toHex, Sha256}
@@ -2368,7 +2372,7 @@ or a cache, and is written as text only on request. Text is hashed as its UTF-8 
 | `hkdfExtractSha256(salt, secret)`, `hkdfExpandSha256(prk, info, length)` and the SHA-384 and SHA-512 pairs | HKDF's two halves (§ 2.2 and § 2.3), for a protocol that keeps the pseudorandom key, as TLS 1.3's key schedule does. Extract is the HMAC of `secret` under `salt`; Expand traps on a `prk` shorter than a digest, and on the lengths `hkdfSha256` traps on. |
 | `pbkdf2HmacSha256(password, salt, iterations, length)`, `pbkdf2HmacSha512(...)` | `length` bytes of key (RFC 8018 PBKDF2 over HMAC-SHA-256 or -SHA-512) as a `Vector[byte]`; `password` and `salt` both `Vector[byte]` or both `string` (UTF-8), either empty. `iterations` below 1, `length` below 1, or `length` over 8160 (SHA-256) or 16320 (SHA-512) trap. |
 | `constantTimeEquals(a, b) -> bool` | Whether `a` and `b`, both `Vector[byte]` or both `string` (compared as UTF-8 bytes), are the same, taking as long wherever they first differ. Different lengths answer `false` at once. |
-| `toHex(bytes) -> string` | Lower-case hexadecimal, two digits for each byte: [`avin.encoding`](#avin-encoding)'s, which this module offers too. |
+| `toHex(bytes) -> string` | Lower-case hexadecimal, two digits for each byte: [`avin.encoding`](#avinencoding)'s, which this module offers too. |
 
 **A hasher takes its input in pieces**, for data too large to hold whole, such as a file read in
 chunks. `Sha224()`, `Sha256()`, `Sha384()`, `Sha512()`, `Sha1()` and `Md5()` each have `update(bytes)` and `update(text)`,
@@ -2985,7 +2989,7 @@ import avin.uuid.Uuid
 main()
   val id = Uuid.random()
   println(id)
-  assertEq(Uuid.parse(id.toString()), Some(id))
+  assertEq(Uuid.parse(id.toString), Some(id))
   val first = Uuid.v7()
   val second = Uuid.v7()
   assert(first < second)
@@ -3005,7 +3009,7 @@ main()
 | `Uuid.parse(text) -> Option[Uuid]` | The canonical 8-4-4-4-12 form in either case; `None` for anything else (braces, a `urn:uuid:` prefix, missing hyphens and white space are not accepted). |
 | `Uuid.fromBytes(bytes) -> Option[Uuid]` | Sixteen bytes, the first most significant; `None` for any other length. |
 | `Uuid.Nil`, `Uuid.Max` | All zero bits and all one bits. |
-| `bytes()`, `toString()` | The sixteen bytes, and the lower-case canonical text. |
+| `bytes()`, `toString` | The sixteen bytes, and the lower-case canonical text. |
 | `version()`, `variant()` | The version (0 to 15), and the variant: 2 for RFC 9562's layout, 0, 6 and 7 for the reserved ones. |
 
 A `Uuid` implements `FromParam` in [`avin.net.http`](#http), so `paramAs[Uuid]` and
@@ -4508,7 +4512,8 @@ included ([proposed](/spec/decisions/#proposed)); a listener's `port`, `accept` 
 checked the same way:
 
 ```text
-avin: trap: `TcpStream` belongs to another thread at main.avin:16:25
+avin: trap: `TcpStream` belongs to another thread
+  at main.avin:16:25
 ```
 
 **`ByteStream` is what the three connections share**: a trait with `read`, `readLine`, `readAll`,
@@ -4878,7 +4883,7 @@ wants to reach (SNI) and which application protocols it speaks (ALPN) before the
 and a `TlsSource` may choose by them. A `ChoosingTlsServer` does it with one function; `http.serve` takes
 one as its `tls`, and `TlsStream.server` as its settings. This server has two sites, and answers the
 `acme-tls/1` challenge (RFC 8737) by which a certificate authority checks who holds a name, with a
-certificate [made for it](#avin-crypto-x509):
+certificate [made for it](#avincryptox509):
 
 ```text
 import avin.fs
@@ -5122,7 +5127,8 @@ offering `h2` and
 connection that settled on `acme-tls/1` was made to see the certificate that answers a challenge, so
 it is closed once its handshake is done, as RFC 8737 asks, and nothing is read from it.
 
-A `ServerRequest` has its `method`, its `target` as the request line gave it, its `version`
+A `ServerRequest` has its `method`, its `target` as the request line gave it (a character
+beyond ASCII as its percent-escapes), its `version`
 (`HTTP/1.1` or `HTTP/1.0`), its `headers` in order with `header(name)` looking one up without regard
 to case, its `body` with `text` reading it as UTF-8, and the `params` its route bound, with
 `param(name)` trapping where the route has none of that name. From the target come `path`, its
@@ -5278,14 +5284,27 @@ main()
 `GET /api/me` with an `Authorization` header is answered `hello` and the token; `/me`, outside
 `auth`, finds no `User`.
 
-**Error pages.** `type ErrorPage = @sendable (int) -> Response` renders the responses a server makes
-itself for an error status: `http.serve(…, errors)` every status of the table below, and a router a
-package provides its `404` and `405`. The status sent is the one given, whatever the page answered.
-`http.plainError`, the default, answers the status's reason phrase as plain text. A request may carry
-a page of its own, a `RequestErrorPage` given the request too, which renders in place of `errors` what
-the server answers for it once its handler runs (*A request's own error page*, below).
-`http.rendered(page, status)` is that rendering, the page's headers and body under `status` and its
-reason phrase, for code that answers an error status of its own as the server does.
+**Error pages.** `type ErrorPage = @sendable (int, string) -> Response` renders the responses a server
+makes itself for an error status: `http.serve(…, errors)` every status of the table below, and a router
+a package provides its `404` and `405`. It is given the status and a short reason, and the status sent
+is the one given, whatever the page answered. `http.plainError(status, reason = "")`, the default,
+answers the status's reason phrase as plain text, then `: ` and the reason where there is one. A
+request may carry a page of its own, a `RequestErrorPage` given the request too, which renders in place
+of `errors` what the server answers for it once its handler runs (*A request's own error page*, below).
+`http.rendered(page, status, reason = "")` is that rendering, the page's headers and body under
+`status` and its reason phrase, for code that answers an error status of its own as the server does.
+
+**Every refusal says why.** The reason is one the client's developer can act on: `GET /a?due<3` is
+answered
+
+```text
+Bad Request: the target's query holds '<', which must be percent-encoded
+```
+
+A reason is printable ASCII and repeats nothing the client sent but the one byte that was wrong,
+written `'\xFC'` where it is a control character or not ASCII. That byte may be a quote or a `<`, so a
+page writing HTML or JSON escapes the reason as it does any text. The reason is empty for the `500` of
+a trap, which tells the client nothing of the trap: its message is for the server's log.
 
 **What a middleware sees of a request.** `request.remote: Option[string]` is the client's IP address,
 written numerically without its port (`127.0.0.1`, `::1`), over TCP and over TLS alike; `None` for a
@@ -5356,14 +5375,14 @@ it, the middleware inside it included, which traps before any handler of its own
 ```text
 api(next: Handler) -> Handler = request ->
   request.withErrorPage(
-    (status, r) -> Response.json(status, s"{\"status\": $status, \"path\": \"${r.path}\"}"),
+    (status, _, r) -> Response.json(status, s"{\"status\": $status, \"path\": \"${r.path}\"}"),
     () -> next(request)
   )
 ```
 
-`type RequestErrorPage = @sendable (int, ServerRequest) -> Response` is given the status and the
-request: the request as the server read it, as a failure observer is shown it, with its method,
-target, headers, version and `remote`, and without its body, its server or the values handed on with
+`type RequestErrorPage = @sendable (int, string, ServerRequest) -> Response` is given the status and the
+reason, as an `ErrorPage` is, and then the request: the request as the server read it, as
+a failure observer is shown it, with its method, target, headers, version and `remote`, and without its body, its server or the values handed on with
 it, so a page made from a copy (`routed`, `withValue`) sees no route, params or values. The page is
 given the request rather than capturing it, and is `@sendable` as `errors` is, because the `500` of a
 trap is rendered after the code serving the connection has ended, from what the server holds for the
@@ -5377,8 +5396,8 @@ traps, or answers a header the server cannot write, is reported as a handler's t
 way to the server's `errors`, and that to `plainError`. So a broken page never leaves a client
 unanswered, the failure observers begin from the response of the page that answered, and the metrics
 count the request as they would have. Like an observer, a page reaches only what it captured and what
-it is given. `rendered(page, status)` called in a program's own code runs the page where it is called,
-and a trap there is that code's.
+it is given. `rendered(page, status, reason)` called in a program's own code runs the page where
+it is called, and a trap there is that code's.
 
 The page is in effect for the extent of the call. Calls nest, the innermost running winning, and the
 page in effect before is back once `answer` returns, so a trap after it, in a middleware outside, is
@@ -5397,7 +5416,7 @@ held where the request's observers are, so a call takes the server's lock as ent
 leaving it, and the request's answer once more.
 
 **The server's own metrics.** The server's counts are families of an
-[`avin.metrics`](#avin-metrics) `Registry`, so a program's own counters are served beside them.
+[`avin.metrics`](#avinmetrics) `Registry`, so a program's own counters are served beside them.
 `ServerMetrics(buckets = …, clock = monotonic, registry = Registry())`, given to `serve` as
 `metrics = Some(…)`, counts every request the server reads, by method and status class (`2xx`), in
 `http_server_requests_total`; the time from the request read to its response written, a streamed
@@ -5427,7 +5446,7 @@ val server = http.serve("0.0.0.0", 8080, handler, metrics = Some(metrics))
 ```
 
 **Decoded request bodies.** `request.withBodyDecoded(format)` is the request whose `bodyReader`
-decompresses its body from `format` ([`avin.compress`](#avin-compress)'s `Gzip`, `Zlib` or
+decompresses its body from `format` ([`avin.compress`](#avincompress)'s `Gzip`, `Zlib` or
 `RawDeflate`) as it reads it: `bodyReader(maxBytes)` reads it decompressed, its limit counting the
 decompressed bytes, and the compressed ones are read within that limit, a sixty-fourth of it and 64
 KiB more. A body that is corrupt, ends early or decompresses past the limit fails the read; of a
@@ -5578,6 +5597,14 @@ lost to a reset and a client that goes on trickling is closed all the same.
 | `501` | A transfer coding besides `chunked` |
 | `503` | A request read once the server is stopping |
 | `505` | A version other than 1.0 and 1.1 |
+
+**A target may be sent with characters beyond ASCII as they are**, as `curl` and other clients send
+one, and is read as if each were percent-encoded: `/café?q=é` is `/caf%C3%A9?q=%C3%A9`. `path`,
+`segments` and `queryParams` are the text it decodes to, and `target` and `query` hold the encoded
+form, so what a handler writes on in a `Location` header, a proxied request or a log line is ASCII. A
+`ServerRequest` a program makes reads its target the same way. The bytes must be UTF-8, or the request
+is refused with `400`. An ASCII character RFC 3986 does not let a target hold as it is, such as `<`,
+`"`, `|` or a control character, is refused with `400` too.
 
 **Streamed request bodies.** A request takes its body as a stream where the server is told so:
 `serve(…, streamsBody)`, a `@sendable (ServerRequest) -> bool` asked of each request once its head
@@ -6136,8 +6163,9 @@ traps as it is made, whether the header came to `Request`'s constructor, to a ve
 `withTimeout(d)` (or the constructor) sets another**, so a server that takes the connection and says
 nothing does not hold its caller for ever. A wait that runs out fails with `Io` of kind `TimedOut`,
 the message saying which limit it was: `cannot read from 127.0.0.1:8080 within the request's timeout
-of 60s: timed out`. It bounds each wait and not the whole, so a long download is never cut while its
-bytes keep coming, for `stream` as for `send`. `withTimeout(Duration.Zero)`, or `timeout = None` in
+of 60s: timed out`. The waits of a TLS handshake, and of a proxy's tunnel, say it too, unless it was
+the `connectTimeout` that ran out. It bounds each wait and not the whole, so a long
+download is never cut while its bytes keep coming, for `stream` as for `send`. `withTimeout(Duration.Zero)`, or `timeout = None` in
 the constructor, takes the limit away, and a negative one traps as the request is made. **A long poll, or a
 stream of events that may rightly be silent for longer, sets a limit above the longest silence it
 expects, or none**: a server that sends a comment every 15 seconds, as `Response.events` does, keeps
@@ -6393,7 +6421,7 @@ main()
 
 **Streamed responses.** `StreamedResponse` has the `status`, `reason`, `headers` and `header(name)`
 a `Response` has, and its `body`, a `ResponseBodyReader` (named apart from the server's
-`BodyReader`, which reads a request's body), is a [`Reader`](#avin-io): `read(max)` answers what has
+`BodyReader`, which reads a request's body), is a [`Reader`](#avinio): `read(max)` answers what has
 come of the body, up to `max` bytes, and an empty array at its end, so `io.copy(r.body, file)`
 saves it; `readAll()` reads the rest, `readAll(limit)` the rest or `TooLarge`, and `discard(limit)`
 reads and drops it, stopping past `limit` bytes, answering whether its end was reached;
@@ -6705,7 +6733,7 @@ why)` or `BadHeader(header, why)` (a name that is not a field name or is one of 
 value with a word too long for 998 columns, a bad content type, ID or boundary); `message` says it in
 words.
 
-Quoted-printable itself is in [`avin.encoding`](#avin-encoding): `toQuotedPrintable(bytes)` and
+Quoted-printable itself is in [`avin.encoding`](#avinencoding): `toQuotedPrintable(bytes)` and
 `fromQuotedPrintable(text)`.
 
 ### SMTP

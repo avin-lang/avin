@@ -46,7 +46,7 @@ main()
 5
 ```
 
-`import avin.math` brings in the standard library's [`avin.math`](/spec/system-library/#avin-math)
+`import avin.math` brings in the standard library's [`avin.math`](/spec/system-library/#avinmath)
 module, so its functions are reached as `math.sqrt`, `math.sin` and so on.
 
 A function with no `=` and no result type is run for what it does rather than for a value, as `main`
@@ -75,7 +75,7 @@ and needs a declared result type:
 ```text run
 firstVowel(word: string) -> char
   for c in word.chars
-    if "aeiou".contains(c.toString()) then return c
+    if "aeiou".contains(c.toString) then return c
   '?'
 
 main()

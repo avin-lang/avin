@@ -91,7 +91,7 @@ main()
   println(xs.map(x -> x * x))
   println(xs.filter(x -> x rem 2 == 0))
   println(xs.foldLeft(0, (total, x) -> total + x))
-  println(xs.foldLeft("", (text, x) -> text + x.toString()))
+  println(xs.foldLeft("", (text, x) -> text + x.toString))
   println(xs.filter(_ rem 2 == 1).map(_ * 10))
 ```
 

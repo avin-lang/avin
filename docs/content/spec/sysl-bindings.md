@@ -256,7 +256,8 @@ an `int` that does not fit — stops the program where the binding was called, a
 does:
 
 ```text
-avin: trap: value out of range for long at main.avin:13:13
+avin: trap: value out of range for long
+  at main.avin:13:13
 ```
 
 An integer a result holds converts the same way, wherever it is: the value of an `Option`, either
@@ -291,7 +292,8 @@ A handle's method converts its parameters the same way, and a [call that waits](
 converts them while its thread is safe for the collector:
 
 ```text
-avin: trap: value out of range for u32 at main.avin:11:13
+avin: trap: value out of range for u32
+  at main.avin:11:13
 ```
 
 A `byte` is not converted: it is passed as a Sysl `u8`. A Sysl parameter whose type is a type
@@ -708,7 +710,8 @@ parseBigInt(s: string) -> Option[BigInt]
   stops the program at the call:
 
   ```text
-  avin: trap: `Crc32` is closed at main.avin:18:13
+  avin: trap: `Crc32` is closed
+    at main.avin:18:13
   ```
 
 - **A handle never closed is given back by the collector**, when it frees the object, through a
@@ -721,7 +724,8 @@ parseBigInt(s: string) -> Option[BigInt]
   they differ:
 
   ```text
-  avin: trap: `File` belongs to another thread at main.avin:31:5
+  avin: trap: `File` belongs to another thread
+    at main.avin:31:5
   ```
 
   The owner is not an operating system thread but whatever the runtime is running: a thread's body,
@@ -1127,15 +1131,20 @@ runEvery(ms: long, @threaded tick: () -> bool)
   lent a pointer, which goes into Sysl only by a counted reference:
 
   ```text
-  avin: trap: `Sheet` was lent by a pointer, and its method `seen` takes a counted reference at main.avin:17:13
-  avin: trap: `Sheet` was lent by a pointer, and Sysl takes a counted reference here at main.avin:20:13
+  avin: trap: `Sheet` was lent by a pointer, and its method `seen` takes a
+              counted reference
+    at main.avin:17:13
+  avin: trap: `Sheet` was lent by a pointer, and Sysl takes a counted
+              reference here
+    at main.avin:20:13
   ```
 
   When the call returns the loan ends, before Sysl's frame goes, and the handle holds nothing: kept
   past the call, its next use stops the program at the place of that use:
 
   ```text
-  avin: trap: `Sheet` was lent for a call that has returned at main.avin:18:3
+  avin: trap: `Sheet` was lent for a call that has returned
+    at main.avin:18:3
   ```
 
   Several parameters are lent at once, each call lends afresh, and calls nest: what an outer call
@@ -1159,7 +1168,8 @@ runEvery(ms: long, @threaded tick: () -> bool)
   sign and width:
 
   ```text
-  avin: trap: value out of range for u32 at main.avin:10:13
+  avin: trap: value out of range for u32
+    at main.avin:10:13
   ```
 
   A closure whose answer is a type parameter of a generic Sysl function, `answer_any[T](f: &Fn() ->
@@ -1190,7 +1200,8 @@ runEvery(ms: long, @threaded tick: () -> bool)
   before any of the function runs:
 
   ```text
-  avin: trap: the callback given to `keep` belongs to another thread at main.avin:15:25
+  avin: trap: the callback given to `keep` belongs to another thread
+    at main.avin:15:25
   ```
 
   The place is where the calling code entered Sysl; a thread Sysl started itself has no such place.
