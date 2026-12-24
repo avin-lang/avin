@@ -150,6 +150,24 @@ derived_methods_moved()
     there_and_back([("main.avin", template + "\n" + types)], [("main.avin", template + "\n" + Comment + types)])
     there_and_back([("main.avin", template + "\n" + types)], [("main.avin", types), ("tagged.avin", template)])
 
+// An actor's arms are handled by a function declared at the word `receive` alone, so every place in
+// them is outside its declaration.
+@test("an actor moved, by itself or with another declaration, lowers nothing again and leaves its handlers' stops where the build puts them")
+actor_moved()
+    val actor = "import avin.actors.*\n\ndata Msg\n  Fail(by: int)\n  Grow(n: int)\n\nactor Node(name: string) receives Msg\n  var size = 1\n  receive\n    Fail(by) -> println(s\"$name ${size / by}\")\n    Grow(n) ->\n      size += n\n      if size > 100 then size = size / n\n  stopping\n    println(100 / size)\n"
+    val uses = "main()\n  val a = spawn(Node(\"a\"))\n  a.tell(Grow(3))\n  a.tell(Fail(2))\n"
+    val dir = make_temp_dir("avin-moved").unwrap()
+    defer _ = remove_dir_all(dir)
+    for (after, i) in [(Comment + actor + "\n" + uses, 0), (actor + "\n" + Comment + uses, 1), (Comment + actor + "\n" + Comment + uses, 2)]
+        val cache = dir + s"/cache$i"
+        _ = warm_build(files_of(dir, [("main.avin", actor + "\n" + uses)]), cache)
+        val files = files_of(dir, [("main.avin", after)])
+        val warm = warm_build(files, cache)
+        assert_eq(first_difference(warm.llvm, clean_text(files)), "")
+        for k in 0..<warm.program.functions.len()
+            if warm.program.stored[k] != "" then assert(warm.program.reused[k], warm.program.functions[k].symbol)
+        assert_eq(warm.texts_reused, warm.program.functions.len())
+
 @test("a function's last value, a constant, moved below its contract is where the broken postcondition says it returned")
 way_out_moved()
     val head = "low(n: int) -> int\n  ensure result > 0\n"
@@ -185,11 +203,10 @@ private write_at(file: string, text: string)
 
 private package_text(name: string, version: string, rest: string) -> string = s"package { name = \"$name\", version = \"$version\" }\n$rest"
 
-/** Builds the package at `dir`, with every package it depends on, warm from `cache`, and links it, so
- * the shims its bindings need are made; answers the functions whose text the cache gave. */
-private package_build(dir: string, cache: string) -> string
-    val fetching = default_fetching()
-    val p = load_program(dir, Fetching(fetching.cache, fetching.base, false)).unwrap()
+/** Builds the package at `dir`, with every package it depends on, fetched as `fetching` says, warm from
+ * `cache`, holds the text to a clean build's, links it, and answers what it prints. */
+private package_build(dir: string, cache: string, fetching: Fetching) -> string
+    val p = load_program(dir, fetching).unwrap()
     val tc = repository_toolchain()
     val clean = compile_program(tc, p.files, false, p.sysl, p.c)
     assert_eq(clean.diagnostics, "")
@@ -201,29 +218,59 @@ private package_build(dir: string, cache: string) -> string
     link(tc, warm.llvm.unwrap(), warm.archive, dir + "/run", "-O0", warm.c_link).unwrap()
     capture(dir + "/run", [], timeout = 60000).unwrap().text
 
-@test("a dependency's bound trait moved in its own file, then the dependency taken at another version, each with a warm cache")
-dependency_moved_and_updated()
+private const Controls: string = "module controls\n\n" + Widgets
+
+/** `Controls` as its later version has it: a member documented at more length, and one below it given a
+ * parameter with a default. */
+private later_controls() -> string = Controls.replace_all("  label() -> string\n", "  // The text the widget shows,\n  // whatever it is.\n  label() -> string\n").replace_all("boxed(n: int = 2) -> string", "boxed(n: int = 2, m: int = 0) -> string")
+
+/** The package `app` at `dir`, using the package `controls` as `where` says, and the Sysl package both
+ * reach. */
+private write_app(dir: string, where: string)
+    write_at(dir + "/avin.hocon", package_text("app", "0.1.0", "dependencies { controls { " + where + " } }\nsysl-dependencies { widgets { path = \"" + current_dir().unwrap() + "/tests/sysl/widgets\" } }\n"))
+    write_at(dir + "/main.avin", "import controls.{Widget, editor, pane, plain, labels}\n\n" + WidgetUses)
+
+@test("a dependency's bound trait moved in its own file, with a warm cache")
+dependency_file_moved()
     val dir = make_temp_dir("avin-moved").unwrap()
     defer _ = remove_dir_all(dir)
-    val widgets = "sysl-dependencies { widgets { path = \"" + current_dir().unwrap() + "/tests/sysl/widgets\" } }\n"
-    val declared = "module controls\n\n" + Widgets
-    write_at(dir + "/controls-0.1.0/avin.hocon", package_text("controls", "0.1.0", widgets))
-    write_at(dir + "/controls-0.1.0/controls/controls.avin", declared)
-    // The later version documents a member at more length and gives one a parameter with a default.
-    write_at(dir + "/controls-0.2.0/avin.hocon", package_text("controls", "0.2.0", widgets))
-    write_at(dir + "/controls-0.2.0/controls/controls.avin", declared.replace_all("  label() -> string\n", "  // The text the widget shows,\n  // whatever it is.\n  label() -> string\n").replace_all("boxed(n: int = 2) -> string", "boxed(n: int = 2, m: int = 0) -> string"))
-    write_at(dir + "/app/main.avin", "import controls.{Widget, editor, pane, plain, labels}\n\n" + WidgetUses)
-    val cache = dir + "/cache"
-    write_at(dir + "/app/avin.hocon", package_text("app", "0.1.0", "dependencies { controls { path = \"../controls-0.1.0\" } }\n"))
-    val printed = package_build(dir + "/app", cache)
-    // Its file changes.
-    write_at(dir + "/controls-0.1.0/controls/controls.avin", "module controls\n\n" + Comment + Widgets)
-    assert_eq(package_build(dir + "/app", cache), printed)
-    // Another version of it.
-    write_at(dir + "/app/avin.hocon", package_text("app", "0.1.0", "dependencies { controls { path = \"../controls-0.2.0\" } }\n"))
-    assert_eq(package_build(dir + "/app", cache), printed)
-    write_at(dir + "/app/avin.hocon", package_text("app", "0.1.0", "dependencies { controls { path = \"../controls-0.1.0\" } }\n"))
-    assert_eq(package_build(dir + "/app", cache), printed)
+    write_at(dir + "/controls/avin.hocon", package_text("controls", "0.1.0", ""))
+    write_at(dir + "/controls/controls/controls.avin", Controls)
+    write_app(dir + "/app", "path = \"../controls\"")
+    val printed = package_build(dir + "/app", dir + "/cache", default_fetching())
+    write_at(dir + "/controls/controls/controls.avin", "module controls\n\n" + Comment + Widgets)
+    assert_eq(package_build(dir + "/app", dir + "/cache", default_fetching()), printed)
+
+@test("a fetched dependency taken at its next version, then at the one before again, with a warm cache")
+dependency_updated()
+    val dir = make_temp_dir("avin-moved").unwrap()
+    defer _ = remove_dir_all(dir)
+    val work = dir + "/controls"
+    git_in(dir, ["init", "-q", work])
+    for (version, text) in [("0.1.0", Controls), ("0.2.0", later_controls())]
+        write_at(work + "/avin.hocon", package_text("controls", version, ""))
+        write_at(work + "/controls/controls.avin", text)
+        git_in(work, ["add", "-A"])
+        git_in(work, ["commit", "-q", "-m", version])
+        git_in(work, ["tag", "v" + version])
+    git_in(dir, ["clone", "-q", "--bare", work, dir + "/remotes/example.com/avin/controls.git"])
+    val fetching = Fetching(dir + "/packages", "file://" + dir + "/remotes/", true)
+    var printed: Buf[string] = buf()
+    for version in ["0.1.0", "0.2.0", "0.1.0"]
+        write_app(dir + "/app", s"git = \"example.com/avin/controls\", version = \"$version\"")
+        printed.push(package_build(dir + "/app", dir + "/cache", fetching))
+    assert_eq(printed[1], printed[0])
+    assert_eq(printed[2], printed[0])
+
+// Runs git in `dir` with none of its background maintenance, which would write into what is cloned next.
+private git_in(dir: string, args: []const string)
+    var all: Buf[string] = buf()
+    for a in ["-C", dir, "-c", "user.name=Avin", "-c", "user.email=avin@example.com", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
+        all.push(a)
+    for a in args
+        all.push(a)
+    val out = capture("git", all.view(), stderr = true, timeout = 60000).unwrap()
+    assert(out.status.ok(), out.err.unwrap_or(""))
 
 // --- the corpus ------------------------------------------------------------------------------------
 
@@ -300,6 +347,7 @@ corpus_sample_moved()
         _ = made_again(files, dir + "/" + name)
         _ = made_again(lines_above(files), dir + "/" + name)
 
+// An actor whose supervisor is told of its failing is the first of them.
 private const SampleFrom: usize = 11
 
-private const SampleStep: usize = 61
+private const SampleStep: usize = 311
