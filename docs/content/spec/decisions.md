@@ -20824,6 +20824,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     pick* (no new form, but a trait that mentions `Self` needs a function written for the call).
     **Review with the user**: a call can need an import it did
     not need, and a type's new method takes over a call that found a trait's.
+- Proposed (branch `impl-visibility`): **what the language calls by itself names its core trait
+  everywhere**: beside the holes, comparisons, operators and `for` of the entry above, a collection
+  literal's and a repeated parameter's builder (`Buildable`, `Builder`), a number literal of a type of
+  the program (`FromInteger`, `FromDecimal`), the conversion of an error by `?` (`From`), and the
+  visits a derived impl's code makes (`ShapeVisitor` and its like). An operator is the core trait's
+  where the type has it, so another trait's method named `+` is then called by its trait's name alone.
+  ALTERNATIVE: finding them by name as a program's call does (a second trait with a `next` or a `from`
+  would stop a loop or a literal from compiling, or change what it does in silence).
+- Proposed (branch `impl-visibility`): **a static member and a method of one name may stand on a
+  built-in type when different traits give them, or a trait and the type**; what is written before the
+  dot, a type or a value, tells them apart. The type's own two still clash. ALTERNATIVE: refusing the
+  pair on built-in types alone (two modules that do not know of each other could not be in one
+  program).
+- Proposed (branch `impl-visibility`): **whose method a trait's is where impls and classes meet.** A
+  trait of type constructors is still met by the type's own method (`Vector`'s `map` for `Functor`).
+  The traits a class names in its header share its methods and defaults. A subclass's own method
+  overrides what an impl of a trait gave its superclass. An extension gives way to the method of a
+  trait the file can name, unless the extension is of the file's own module. ALTERNATIVES: each impl
+  restating the method (every constructor trait's impl would repeat the collection's); an extension
+  and a trait's method equal (a call ambiguous for a module's import alone).
+- Proposed (branch `impl-visibility`): **the methods of an impl for one instance, `impl Show for
+  Box[int]`, are their trait's as any impl's are**: they replace neither the type's own method nor
+  another trait's. ALTERNATIVE: the instance's methods hiding all of the name (a comprehension over a
+  `Box[int]` would take an unrelated trait's `map`).
 - Settled on the user's delegation 2026-12-24 (branch `union-ranged-literal`; [unions](/spec/unions/)): **a ranged or predicate type is
   a member a literal given to a union may fit, of any kind of literal; only a literal enters it of
   itself.** `40` is the `Percent` of `Percent | string`, and an `int` in a variable, or folded from

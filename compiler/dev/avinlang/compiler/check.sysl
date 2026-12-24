@@ -31775,6 +31775,9 @@ private implemented_through(c: *Checker, t: &Type, k: usize, name: string) -> Bu
             val position = c.classes[owner].base + j
             if c.classes[owner].methods[j] == m && position < table.len()
                 if table[position] is Some(own) then met = own
+        // An impl for the instance the value is of is in no table of the type's.
+        for g in instance_methods_named(c, t, name)
+            if stated_for(c, g, owner) && c.symbols[g].static_member == c.symbols[m].static_member && same_params_seen(c, t, g, m) then met = g
         if !contains_id(out, met) then out.push(met)
     out
 
@@ -31975,6 +31978,7 @@ private static_value(c: *Checker, at: Span, target: &Expr, name: string, expecte
         if names_fieldless_value(c, target) is Some(_) then return None
         no_static_member(c, at, t, name, instance_member_kind(c, t, name, all.len() > 0), false)
         return Some(TExpr(at, ErrorType, UnitConst))
+    statics = own_statics_first(c, t, statics)
     if refuse_statics_of_two_traits(c, at, t, statics, name) then return Some(TExpr(at, ErrorType, UnitConst))
     val receiver = TExpr(target.span, t, TypeReceiver)
     if *t is Int(1) && name == "one" then return Some(no_one(c, at, at))
@@ -32160,6 +32164,7 @@ private static_call(c: *Checker, at: Span, name_span: Span, target: &Expr, ty: &
         if c.symbols[m].static_member then statics.push(m)
     if meant is Some(k)
         if !(*t is TypeVar(_, _, _)) then statics = candidates_for_trait(c, k, name, statics)
+    else statics = own_statics_first(c, t, statics)
     if statics.len() == 0
         val widening = if *t is TypeVar(_, _, _) && !reported then widening_bound_with_static(c, t, name) else None
         if widening is Some(b)
@@ -32187,6 +32192,22 @@ private static_call(c: *Checker, at: Span, name_span: Span, target: &Expr, ty: &
 private core_static_call(c: *Checker, at: Span, trait_name: string, to: &Type, name: string, args: Buf[Argument], expected: Option[&Type]) -> &TExpr
     c.static_of = c.class_types.get(qualified(CoreModule, trait_name))
     static_call(c, at, at, checked_slot(c, TExpr(at, to, TypeReceiver)), to, name, args, None, expected, false)
+
+/** `statics`, the static members of `t` of one name, without those a trait gives where the type has
+ * one of its own of the same parameter types, which a call on the type finds first. */
+private own_statics_first(c: *Checker, t: &Type, statics: Buf[usize]) -> Buf[usize]
+    if statics.len() < 2 || *t is TypeVar(_, _, _) || *t is Constructor(_, _) then return statics
+    var out: Buf[usize] = buf()
+    for m in statics
+        if !own_static_hides(c, t, m, statics) then out.push(m)
+    out
+
+/** Whether static member `m`, a trait's, gives way to one among `statics` that is type `t`'s own. */
+private own_static_hides(c: *Checker, t: &Type, m: usize, statics: Buf[usize]) -> bool
+    if trait_behind(c, m) is None then return false
+    for o in statics
+        if trait_behind(c, o) is None && same_params_seen(c, t, o, m) then return true
+    false
 
 /** Whether any of `ms` is a static member. */
 private has_static(c: *Checker, ms: Buf[usize]) -> bool
@@ -32216,7 +32237,7 @@ private refuse_statics_of_two_traits(c: *Checker, at: Span, t: &Type, given: Buf
             val b = c.impl_trait.get(statics[j]) match
                 Some(x) -> x
                 None -> continue
-            if a != b && same_params_seen(c, t, statics[i], statics[j])
+            if a != b && same_params_seen(c, t, statics[i], statics[j]) && !own_static_hides(c, t, statics[i], statics)
                 c.note(unit_of(c), at, s"`$name` is ambiguous on `${type_name(t)}`: impls of `${c.classes[a].name}` and of `${c.classes[b].name}` each give it with the same parameter types; call it through a type parameter bounded by the trait meant, as `T.$name${if is_parameterless(c, statics[i]) then "" else "()"}`")
                 return true
     false
