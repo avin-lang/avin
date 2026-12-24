@@ -556,6 +556,110 @@ impl Instant
     val offset = z.offsetAt(self)
     Zoned(readingOf(epochMicros, offset), offset, z)
 
+// What a zone's clocks make of a wall reading.
+data Resolution
+  // They show it once.
+  Unique(at: Zoned)
+  // They show it twice, an hour the clocks go back over: the earlier instant and the later.
+  Repeated(earlier: Zoned, later: Zoned)
+  // They never show it, an hour the clocks go forward past: the offsets before and after the change.
+  Skipped(before: Duration, after: Duration)
+
+// Why a wall reading names no single instant in a zone.
+data ZoneTimeError
+  // The zone's clocks go forward past the reading, from the offset `before` to `after`.
+  Skipped(reading: DateTime, zone: Zone, before: Duration, after: Duration)
+  // The zone's clocks go back over the reading and show it twice.
+  Repeated(reading: DateTime, zone: Zone, earlier: Zoned, later: Zoned)
+
+impl Error for ZoneTimeError
+  // A sentence naming the reading and the zone, and what to write instead.
+  message -> string = self match
+    Skipped(reading, zone, before, after) ->
+      val change = s"the clocks go from ${offsetText(before, true)} to ${offsetText(after, true)}"
+      s"$reading never happens in $zone: $change; atZoneLater or atZoneEarlier takes the reading past the gap"
+    Repeated(reading, zone, _, _) ->
+      s"$reading happens twice in $zone, when the clocks go back; atZoneEarlier or atZoneLater picks one"
+
+// The instant `dt` names where the clocks are `offset` from UTC, trapping outside `Instant.Min` to
+// `Instant.Max`.
+private readingInstant(dt: DateTime, offset: Duration) -> Instant = instantAt(dt, offset) match
+  Some(t) -> t
+  None -> fail(s"the reading $dt is outside Instant.Min to Instant.Max")
+
+impl Zone
+  // Which of the three cases the wall reading `dt` is here. An offset is less than a day, so any
+  // change of the clocks that skips or repeats the reading lies within a day of the reading taken as
+  // UTC: the offsets a day either side are the ones before and after it, and the reading is shown
+  // under each of them that is in force at the instant it gives. A reading outside the instants'
+  // range traps.
+  resolve(dt: DateTime) -> Resolution
+    val near = instantAt(dt, Duration.Zero).getOrElse(if dt.date.epochDay < 0 then Instant.Min
+      else Instant.Max)
+    val before = offsetAt(near.subtractOption(days(1)).getOrElse(Instant.Min))
+    val after = offsetAt(near.addOption(days(1)).getOrElse(Instant.Max))
+    val first = readingInstant(dt, before)
+    if before == after then return Unique(Zoned(dt, before, self))
+    val shownBefore = offsetAt(first) == before
+    val shownAfter = offsetAt(readingInstant(dt, after)) == after
+    if shownBefore and shownAfter then Repeated(Zoned(dt, before, self), Zoned(dt, after, self))
+    elif shownBefore then Unique(Zoned(dt, before, self))
+    elif shownAfter then Unique(Zoned(dt, after, self))
+    else Skipped(before, after)
+
+// `dt` in `z`: a skipped reading pushed forward past the gap by the gap's length, and a repeated one
+// at the offset `kept` where that is one of its two and otherwise the earlier.
+private settledReading(dt: DateTime, kept: Duration, z: Zone) -> Zoned = z.resolve(dt) match
+  Unique(at) -> at
+  Repeated(earlier, later) -> if later.offset == kept then later else earlier
+  Skipped(before, _) -> readingInstant(dt, before).atZone(z)
+
+impl DateTime
+  // The reading in `z` where its clocks show it once; an `Err` where they skip it or show it twice.
+  atZone(z: Zone) -> Result[Zoned, ZoneTimeError] = z.resolve(self) match
+    Unique(at) -> Ok(at)
+    Repeated(earlier, later) -> Err(ZoneTimeError.Repeated(self, z, earlier, later))
+    Skipped(before, after) -> Err(ZoneTimeError.Skipped(self, z, before, after))
+
+  // The reading in `z`, always one: the earlier or the later instant of a repeated reading, and a
+  // skipped one pushed forward past the gap by the gap's length.
+  atZoneEarlier(z: Zone) -> Zoned = z.resolve(self) match
+    Unique(at) -> at
+    Repeated(earlier, _) -> earlier
+    Skipped(before, _) -> readingInstant(self, before).atZone(z)
+  atZoneLater(z: Zone) -> Zoned = z.resolve(self) match
+    Unique(at) -> at
+    Repeated(_, later) -> later
+    Skipped(before, _) -> readingInstant(self, before).atZone(z)
+
+impl Date
+  // The date at midnight.
+  atStartOfDay() -> DateTime = DateTime(self, Time.Midnight)
+
+  // The first instant of the day in `z`: midnight, the earlier where it is repeated, and where the
+  // clocks go forward past midnight, the instant they do.
+  atStartOfDay(z: Zone) -> Zoned
+    val midnight = atStartOfDay()
+    z.resolve(midnight) match
+      Unique(at) -> at
+      Repeated(earlier, _) -> earlier
+      Skipped(before, after) -> firstPast(midnight, before, after, z)
+
+// The first reading `z` shows past the skipped reading `dt`: the instant its clocks go forward, from
+// the offset `before` to `after`.
+private firstPast(dt: DateTime, before: Duration, after: Duration, z: Zone) -> Zoned =
+  changeBetween(z, readingInstant(dt, after), readingInstant(dt, before), after).atZone(z)
+
+// The instant after `from` and no later than `to` from which `z`'s clocks are `after` from UTC, where
+// they change to it once between the two. A change is on a whole second.
+private changeBetween(z: Zone, from: Instant, to: Instant, after: Duration) -> Instant
+  var lo = from.epochSeconds
+  var hi = to.epochSeconds
+  while hi - lo > 1
+    val mid = lo + (hi - lo) / 2
+    if z.offsetAt(epochSeconds(mid)) == after then hi = mid else lo = mid
+  epochSeconds(hi)
+
 impl Zoned
   // The instant the reading names.
   // A day before the epoch is counted from the day after it, so the least instant's reading comes
@@ -596,6 +700,53 @@ impl Zoned
   epochMillis -> long = toInstant.epochMillis
   epochMicros -> long = toInstant.epochMicros
 
+  // The wall reading `dt` in this reading's zone, keeping this one's offset where `dt` is repeated and
+  // that is one of its two.
+  private at(dt: DateTime) -> Zoned = settledReading(dt, offset, zone)
+
+  // The reading with one field replaced, as `DateTime` replaces it, and settled in the zone again: a
+  // reading the clocks skip is pushed forward past the gap by its length, and one they repeat keeps
+  // the offset it had where that is one of the two and otherwise takes the earlier.
+  withYear(year: long) -> Zoned = at(dateTime.withYear(year))
+  withMonth(month: int) -> Zoned = at(dateTime.withMonth(month))
+  withDay(day: int) -> Zoned = at(dateTime.withDay(day))
+  withHour(hour: int) -> Zoned = at(dateTime.withHour(hour))
+  withMinute(minute: int) -> Zoned = at(dateTime.withMinute(minute))
+  withSecond(second: int) -> Zoned = at(dateTime.withSecond(second))
+  withMicrosecond(micros: int) -> Zoned = at(dateTime.withMicrosecond(micros))
+
+  // The first instant of the reading's year, month, week (from the Monday) and day, as
+  // `date.atStartOfDay(zone)` answers it: never after the reading, and the same for every reading of
+  // one day, whatever the clocks do at midnight.
+  startOfYear -> Zoned = date.startOfYear.atStartOfDay(zone)
+  startOfMonth -> Zoned = date.startOfMonth.atStartOfDay(zone)
+  startOfWeek -> Zoned = date.startOfWeek.atStartOfDay(zone)
+  startOfDay -> Zoned = date.atStartOfDay(zone)
+
+  // The last day of the reading's month at the same time of day, settled in the zone as a replaced
+  // field is.
+  endOfMonth -> Zoned = at(dateTime.endOfMonth)
+
+  // The reading truncated to its hour, minute or second, never after it: a repeated start keeps the
+  // reading's offset, and where the clocks skip the start, it is the instant they go forward.
+  startOfHour -> Zoned = truncatedTo(dateTime.startOfHour)
+  startOfMinute -> Zoned = truncatedTo(dateTime.startOfMinute)
+  startOfSecond -> Zoned = truncatedTo(dateTime.startOfSecond)
+
+  // The start `dt` of a unit of time holding this reading.
+  private truncatedTo(dt: DateTime) -> Zoned = zone.resolve(dt) match
+    Skipped(before, after) -> firstPast(dt, before, after, zone)
+    _ -> at(dt)
+
+  // The reading `d` later along the timeline, `zt + d`, or earlier, `zt - d`, in the same zone: a day
+  // is 24 hours, whatever the clocks do.
+  +(d: Duration) -> Zoned = (toInstant + d).atZone(zone)
+  -(d: Duration) -> Zoned = (toInstant - d).atZone(zone)
+
+  // The duration from `earlier`'s instant to this one's, whatever the zones, negative where `earlier`
+  // is the later one.
+  -(earlier: Zoned) -> Duration = toInstant - earlier.toInstant
+
   // Whether this names an earlier, a later or the same instant as `other`, whatever the zones.
   isBefore(other: Zoned) -> bool = toInstant < other.toInstant
   isAfter(other: Zoned) -> bool = toInstant > other.toInstant
@@ -604,6 +755,15 @@ impl Zoned
   // The reading written by `pattern`.
   format(pattern: string) -> string =
     formatReading(pattern, Some(dateTime.date), Some(dateTime.time), Some(self))
+
+// By instant, then by wall reading, then by the zone's name, so the order agrees with `==` and two
+// readings of one instant are both kept as keys.
+impl Ord for Zoned
+  compare(other: Zoned) -> int
+    val byInstant = toInstant.compare(other.toInstant)
+    if byInstant != 0 then return byInstant
+    val byReading = dateTime.compare(other.dateTime)
+    if byReading != 0 then byReading else zone.name.compare(other.zone.name)
 
 impl Display for Zoned
   display(out: Writer, spec: FormatSpec)
