@@ -41,7 +41,7 @@ const DocMarker: string = ".avin-doc"
  * directory, `avin-fs/`, where the HTML pages published anywhere else are files, `avin.fs.html`. */
 const SiteLibraryUrl: string = "https://avinlang.dev/library"
 
-doc_usage() -> string = "usage: avin doc [<program>] [-o <dir>] [--markdown] [--check [--complete]] [--std-url <url>] [<features>]\n       avin doc --std [-o <dir>] [--markdown] [--check [--complete]]"
+doc_usage() -> string = "usage: avin doc [<program>] [-o <dir>] [--markdown] [--check [--complete] [--workspace]] [--std-url <url>] [<features>]\n       avin doc --std [-o <dir>] [--markdown] [--check [--complete]]"
 
 /** One documented declaration, or one `impl` block. */
 struct DocEntry
@@ -145,11 +145,12 @@ struct DocSite
     /** Whether the pages are Markdown, whose names and links differ (`doc_markdown.sysl`). */
     markdown: bool = false
 
-/** `avin doc [<program>] [-o <dir>] [--markdown] [--check [--complete]] [--std-url <url>] [<features>]`
+/** `avin doc [<program>] [-o <dir>] [--markdown] [--check [--complete] [--workspace]] [--std-url <url>] [<features>]`
  * and `avin doc --std`: the program's API documentation written to `-o` (`.avin/doc` beside the program
  * by default), as HTML or as Markdown, or with `--check` only checked: a link in a doc comment that
  * leads nowhere and an Avin block that does not parse fail it, and with `--complete` so do a public
- * declaration without a description and a module without an introduction. */
+ * declaration without a description and a module without an introduction. `--check` goes over every
+ * member of a workspace, given its root or `--workspace`. */
 doc_command(here: string, args: []const string, tc: Option[Toolchain], say: string -> unit, note: string -> unit) -> int
     var target: Option[string] = None
     var output: Option[string] = None
@@ -158,6 +159,8 @@ doc_command(here: string, args: []const string, tc: Option[Toolchain], say: stri
     var check = false
     var complete = false
     var markdown = false
+    var whole = false
+    var path_at = 0usize
     var flags = FeatureFlags(false, false, false, buf())
     var i = 2usize
     while i < args.len
@@ -178,12 +181,15 @@ doc_command(here: string, args: []const string, tc: Option[Toolchain], say: stri
         elif a == "--check" && !check then check = true
         elif a == "--complete" && !complete then complete = true
         elif a == "--markdown" && !markdown then markdown = true
-        elif !a.starts_with("-") && target is None then target = Some(a)
+        elif a == WorkspaceFlag && !whole then whole = true
+        elif !a.starts_with("-") && target is None
+            target = Some(a)
+            path_at = i
         else
             note(doc_usage())
             return 2
         i += 1
-    if std && (target is Some(_) || flags.given || std_url is Some(_)) || complete && !check || markdown && check
+    if std && (target is Some(_) || flags.given || std_url is Some(_)) || (complete || whole) && !check || markdown && check || whole && std
         note(doc_usage())
         return 2
     val toolchain = tc match
@@ -199,8 +205,17 @@ doc_command(here: string, args: []const string, tc: Option[Toolchain], say: stri
     var home = here
     if !std
         val path = target.unwrap_or(here)
-        if target is None && is_dir(path) && !holds_program(path)
-            note(s"avin: no Avin program here: $path holds no ${ManifestName} and no `.avin` or `.lavin` files")
+        if check
+            // A workspace's documentation is checked a member at a time.
+            workspace_asked(path, whole) match
+                Ok(Some(ws)) ->
+                    return run_members(ws, args, path_at, path, flags, host_target(), "", say, note, (member, _) -> doc_command(here, member.view(), tc, say, note))
+                Ok(None) -> ()
+                Err(message) ->
+                    note(message.trim_end())
+                    return 1
+        if holds_nothing(path)
+            note(no_program_at(path))
             return 1
         val program = load_program_with(path, default_fetching(), flags.choice(true)) match
             Ok(p) -> p

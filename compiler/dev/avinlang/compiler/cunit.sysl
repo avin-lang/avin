@@ -319,7 +319,7 @@ c_unit_bindings(program: TProgram, files: Buf[ProgramFile], library: usize) -> B
         for i in 0..<p.params.len()
             val q = p.params[i]
             if q.mode is CIn && q.length_of != "" then params.push(c_length_type(p, q, map()))
-            elif q.userdata || q.nulled then params.push(Unit)
+            elif q.userdata || q.nulled || q.frees != "" then params.push(Unit)
             elif q.callback.len() > 0
                 // A callback's function type, a mirror among its parameters and its answer measured
                 // as the integer it is.
@@ -987,6 +987,7 @@ c_unit_source_of(parts: CUnitParts, libraries: Buf[CLibrary]) -> CUnitSource
         lines.push(DeclareLine(i))
         if b.glued then binding_glue(&out, &lines, b, i)
         out_free_glue(&out, &lines, b, i, handles)
+        freer_glue(&out, &lines, b, i)
         // The function `free:` names takes the string C answered, or any pointer, and answers nothing.
         if b.free is Some(f)
             val fp = s"__typeof__(&$f)"
@@ -1426,7 +1427,8 @@ private binding_glue(out: *StrBuilder, lines: *Buf[CUnitLine], b: CUnitBinding, 
             if q.name != "" then locals = locals + s" __typeof__(*avin_o$k) ${q.name} = *avin_o$k;"
         else
             val name = if q.name == "" then s"avin_a$k" else q.name
-            param = s"${q.text} $name"
+            // A function pointer's name goes inside its type, which `__typeof__` lets stand before it.
+            param = if q.text.contains("(*)") then s"__typeof__(${q.text}) $name" else s"${q.text} $name"
             arg = name
         params = params + (if params == "" then "" else ", ") + param
         args = args + (if args == "" then "" else ", ") + arg
@@ -1502,6 +1504,25 @@ private binding_glue(out: *StrBuilder, lines: *Buf[CUnitLine], b: CUnitBinding, 
                 glue(out, lines, s"    if ($name) { $freed; }", BindingGlueLine(i, c_array_glue_part("free", j)))
             None -> ()
         glue(out, lines, "}", BindingGlueLine(i, c_array_glue_part("free", j)))
+
+// For each function pointer marked `frees`, a function of its C type that hands the runtime the memory
+// C passes it, and the glue `avin_c_freer_<symbol>_<param>` answering its address for the memory `p` a
+// call hands C: null where that is null, since there is nothing to free.
+private freer_glue(out: *StrBuilder, lines: *Buf[CUnitLine], b: CUnitBinding, i: usize)
+    val p = b.prototype
+    for k in 0..<p.params.len()
+        if p.params[k].freer.len() == 0 then continue
+        val f = p.params[k].freer[0]
+        val name = c_freer_glue(b.symbol, k)
+        var params = ""
+        var memory = ""
+        for j in 0..<f.params.len()
+            params = params + (if j == 0 then "" else ", ") + s"${f.params[j].text} avin_a$j"
+            if f.params[j].userdata then memory = s"avin_a$j"
+        val answer = if f.result is CVoidType then "" else s" return (${f.result_text})0;"
+        glue(out, lines, "void avin_rt_c_give_destroy(void *p);", BindingGlueLine(i, "call"))
+        glue(out, lines, s"static ${f.result_text} ${name}_call($params) { avin_rt_c_give_destroy((void *)$memory);$answer }", BindingGlueLine(i, "call"))
+        glue(out, lines, s"void *$name(void *p) { return p ? (void *)${name}_call : 0; }", BindingGlueLine(i, "call"))
 
 // The glue `avin_c_out_free_<symbol>_<param>` that frees each string C answered through an `out`
 // pointer `free:` names, once it is copied, where it is not null: it is passed the string and, for a
