@@ -21582,12 +21582,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   passes a data value by reference, a tuple as its object and a union as its words, so every
   parameter is one word, which both place alike. Evidence: no structure among the parameters in the
   LLVM text of 283 programs of `tests/run`, though functions of some of them do fall back; no wrong
-  value in 1,800 random signatures (two clangs, integers of 1 to 129 bits, results of up to 16
-  words) across the selectors and `-O2`, where structures as parameters went wrong at once. The
+  value in 900 random signatures under each of two clangs (integers of 1 to 129 bits, results of up
+  to 16 words) across the selectors and `-O2`, where structures as parameters went wrong at once. The
   compiler's tests hold the rule. The runtime's own bool and byte parameters are now declared
   `zeroext`, as the C convention asks of a caller. ALTERNATIVE: `-fno-global-isel` at `-O0`. In cold
-  builds of five programs, by turns on a loaded machine, the median processor time changed by -3% to
-  +1% and the executable grew by at most 0.7%. It would guard against nothing Avin does today, needs
+  builds of five programs, the runtime's build included, by turns on a loaded machine, the median
+  processor time changed by -3% to +1%, and the three executables measured grew by at most 0.8%. It would guard against nothing Avin does today, needs
   a clang that knows it, and would have to join the key of the cached unit objects, which does not
   hold clang's flags. It is the way out if a structure ever becomes a parameter.
 
