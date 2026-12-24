@@ -167,10 +167,10 @@ main()
   println(word.charCount)
   println(word.toUpper)
   println(word + " " + word.toLower)
-  println(word.contains("vi"))
+  println(word contains "vi")
   println("ab".repeat(3))
   println("  padded  ".trim)
-  println("a,b,c".split(","))
+  println("a,b,c" split ",")
   println("apple" < "banana")
 ```
 
@@ -184,6 +184,9 @@ padded
 [a, b, c]
 true
 ```
+
+A method that takes one argument can be written between its two operands, without the dot and the
+parentheses: `word contains "vi"` is `word.contains("vi")`. Use whichever reads better.
 
 A `char` is a single character. `int(c)` is its code, and `char(n)` the character of a code, so
 arithmetic on characters is written against character literals: the digit `'7'` is worth

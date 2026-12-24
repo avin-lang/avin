@@ -39,10 +39,10 @@ main()
   println(xs ++ [10, 20])
   println(xs.sorted)
   println(xs.reverse)
-  println(xs.take(2))
-  println(xs.drop(2))
-  println(xs.contains(8))
-  println(xs.indexOf(8))
+  println(xs take 2)
+  println(xs drop 2)
+  println(xs contains 8)
+  println(xs indexOf 8)
   println(xs)
 ```
 
@@ -118,7 +118,7 @@ main()
   println(words.find(_.charCount > 4))
   println(words.sortBy(_.charCount))
   println(words.map(_.charCount).sum)
-  println(words.mkString(" & "))
+  println(words mkString " & ")
 ```
 
 ```text output
