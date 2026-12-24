@@ -20787,6 +20787,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   Choosing among overloads asks the question as before, so no choice changes. ALTERNATIVES: resolve
   the callee from its name (would repeat the call rules, and miss methods and overloads); treat only
   data constructors as open (`keep(1)` beside a `long` would stop taking it).
+- Proposed (branch `literal-beside-number`; [literals](/spec/collections/#literals)): **an element of
+  a literal, or a map literal's key or value, that is or holds a collection literal is checked after
+  the others of its kind**, as an argument, a branch and an arm are: `[["a"], s]` with
+  `s: List[string]` is a `Vector[List[string]]`, as `[s, ["a"]]` was. WHY: the order of the elements
+  decided whether they had a common type. ALTERNATIVE: leave the first element to decide (the error
+  named a `Vector` the reader never wrote).
 - Proposed (branch `literal-beside-number`; [literals](/spec/collections/#literals)): **a literal
   inside a compared value takes what the other operand has in its place**, in either order, for `==`,
   `!=` and the orderings: `x == Bad(["a"])` with `x: V[int, List[string]]`, `far == Some(5)` with

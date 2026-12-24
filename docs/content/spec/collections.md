@@ -1159,7 +1159,8 @@ elements are: with `s: List[string]`, `same(s, ["a"])`, `same(["a"], s)` and `sa
 `x: Option[TreeSet[int]]` is a `TreeSet[int]`. The elements still join, so a literal of cats beside a
 `List[Dog]` makes a `List[Animal]`. The literal may stand anywhere inside the value: with `held: Option[List[string]]`, `same(held, Some(["b"]))` and
 `same(Some(["b"]), held)` build a `List` inside the `Some`, as a literal in a tuple, a data
-constructor's or a generic function's argument does, however deep. It may be a branch of an `if`
+constructor's or a generic function's argument does, however deep. Among the elements of another
+literal the same holds, so `[["a"], s]` is a `Vector[List[string]]`. It may be a branch of an `if`
 or a block's value there, an arm of a `match`, or the body of one clause of a function whose result
 is not declared, written before or after the value that decides it: an arm `false -> ["b"]` beside an arm
 `true -> s` yields a `List[string]`, and so does `Some(x) -> [x, x]` beside `None -> s`. Where only part
