@@ -37617,6 +37617,9 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
                 return variant_pattern(c, p, v, args, ty, no_bind)
             if is_variant || no_such_variant(c, p.span, path) then return failed_extractor(c, p, args, no_bind)
             extractor_pattern(c, p, path, args, ty, no_bind)
+        // A field's name is taken off where its variant is known; one left stands in a pattern already
+        // reported.
+        Field(_, inner) -> check_pattern(c, inner, ty, no_bind)
         Rest(binder) ->
             // The pattern is quoted as written, `_*` or `rest*`, with the shape that takes it.
             val written = from_utf8_unchecked(c.units[unit].src.text(p.span))
@@ -37845,12 +37848,14 @@ private pattern_members(c: *Checker, p: &Pattern, members: Buf[&Type]) -> Buf[&T
     out
 
 // The members a constructor pattern can match once the type patterns among its fields are taken into
-// account: `Some(n: int)` on `Option[int] | Option[string]` is the first. Where a written type fails
-// to resolve, or the fields decide nothing, the members are left as they are.
+// account: `Some(n: int)` on `Option[int] | Option[string]` is the first. A member whose variant has not
+// the fields the pattern names is none of them. Where a written type fails to resolve, or the fields
+// decide nothing, the members are left as they are.
 private by_typed_fields(c: *Checker, p: &Pattern, members: Buf[&Type]) -> Buf[&Type]
     val (path, args) = p.kind match
         Constructor(path, args, _) -> (path, args)
         _ -> return members
+    if names_fields(args) then return by_named_fields(c, p, path, args, members)
     var written: Buf[Option[&Type]] = buf()
     var any = false
     for a in args
@@ -37875,6 +37880,30 @@ private by_typed_fields(c: *Checker, p: &Pattern, members: Buf[&Type]) -> Buf[&T
             for i in 0..<fields.len()
                 if written[i] is Some(t)
                     if !may_match(c, fields[i], t) then keep = false
+        if keep then out.push(m)
+    out
+
+// `by_typed_fields` for a pattern that names fields, each taken for the field it names in the member's
+// own variant. A member whose variant the patterns do not fit is left out.
+private by_named_fields(c: *Checker, p: &Pattern, path: string, args: Buf[&Pattern], members: Buf[&Type]) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for m in members
+        val (d, targs) = *zonk(c, m) match
+            Data(d, _, targs) -> (d, targs)
+            _ -> continue
+        var keep = false
+        for v in variants_named(c, path)
+            if v.data != d then continue
+            val variant = c.data[d].variants[v.index]
+            val placed = place_fields(variant.name, variant.field_names, args, p.span)
+            if placed.faults.len() > 0 then continue
+            keep = true
+            val fields = variant_fields(c.data[d], d, v.index, targs)
+            for i in 0..<fields.len()
+                if placed.patterns[i].kind is Typed(_, t)
+                    val resolved = resolve_type(c, unit_of(c), t)
+                    if *resolved is ErrorType then return members
+                    if !may_match(c, fields[i], resolved) then keep = false
         if keep then out.push(m)
     out
 
@@ -38039,6 +38068,21 @@ private binder_local(c: *Checker, binder: &Pattern, ty: &Type, no_bind: string) 
         Some(declare_local(c, binder.span, name, ty, c.binds_var))
     _ -> None
 
+/** What an editor is told of the patterns `args` written for variant `v`, matching a value of type
+ * `ty`: each field named is a reference to it, and the fields that may be named are offered. */
+private index_field_patterns(c: *Checker, v: VariantRef, args: Buf[&Pattern], ty: &Type)
+    val d = c.data[v.data]
+    val fields = *zonk(c, ty) match
+        Data(id, _, type_args) if id == v.data && !refines_type(d, v.index) -> variant_fields(d, id, v.index, type_args)
+        _ -> d.variants[v.index].fields
+    completing_field_pattern(c, v, args, fields)
+    val sites = variant_sites(c, v)
+    for a in args
+        if a.kind is Field(name, _)
+            for j in 0..<sites.len()
+                if d.variants[v.index].field_names[j] == name
+                    if sites[j] is Some(site) then index_argument_name(c, unit_of(c), Span(a.span.start, a.span.start + name.bytes.len), site, fields[j])
+
 // A variant pattern matches a value of the variant's own type, and each field pattern the field's
 // type in the matched value's type.
 /** A `_` for each of a variant's fields: what a variant named alone in a pattern matches them by. */
@@ -38048,10 +38092,87 @@ private ignored_fields(c: *Checker, at: Span, v: VariantRef) -> Buf[&Pattern]
         args.push(Pattern(at, Wildcard))
     args
 
-private variant_pattern(c: *Checker, p: &Pattern, v: VariantRef, args: Buf[&Pattern], ty: &Type, no_bind: string) -> &TPattern
+/** The patterns written for a variant's fields, some of them naming theirs, put in the order the fields
+ * are declared in, with `_` for each field left out; or what is wrong with them, `faults`. */
+private struct PlacedFields
+    patterns: Buf[&Pattern]
+    faults: Buf[FieldFault]
+
+private struct FieldFault
+    span: Span
+    message: string
+    /** The name written, where the variant has no such field. */
+    unknown: Option[string]
+
+private names_fields(args: Buf[&Pattern]) -> bool
+    for a in args
+        if a.kind is Field(_, _) then return true
+    false
+
+/** Places `args`, written at `at` for the fields `names` of a variant called `variant`: the patterns by
+ * position first, then those naming a field, in any order, each field at most once. */
+private place_fields(variant: string, names: Buf[string], args: Buf[&Pattern], at: Span) -> PlacedFields
+    var slots: Buf[Option[&Pattern]] = buf()
+    for _ in 0..<names.len()
+        slots.push(None)
+    var faults: Buf[FieldFault] = buf()
+    var positional = 0usize
+    var named = false
+    for a in args
+        a.kind match
+            Field(name, inner) ->
+                named = true
+                val name_at = Span(a.span.start, a.span.start + name.bytes.len)
+                var place: Option[usize] = None
+                for j in 0..<names.len()
+                    if names[j] == name && name != "_" then place = Some(j)
+                place match
+                    None -> faults.push(FieldFault(name_at, s"`$variant` has no field `$name`", Some(name)))
+                    Some(j) ->
+                        if slots[j] is None then slots[j] = Some(inner)
+                        elif j < positional then faults.push(FieldFault(name_at, s"`$name` is given more than once: pattern ${j + 1} of `$variant`, by position, matches it already", None))
+                        else faults.push(FieldFault(name_at, s"`$name` is given more than once", None))
+            _ ->
+                if named
+                    faults.push(FieldFault(a.span, "a pattern by position cannot follow one that names its field", None))
+                    continue
+                if positional < names.len() then slots[positional] = Some(a)
+                positional += 1
+    // Too many patterns by position leave no field to name, so that is the one mistake reported.
+    if positional > names.len()
+        faults = buf()
+        faults.push(FieldFault(at, s"`$variant` has ${count(names.len(), "field")}, not ${args.len()}", None))
+    var patterns: Buf[&Pattern] = buf()
+    for s in slots
+        patterns.push(s.unwrap_or(Pattern(at, Wildcard)))
+    PlacedFields(patterns, faults)
+
+/** The note under a pattern naming a field `name` that a variant does not have: the field most likely
+ * meant, or else the fields there are. */
+private field_pattern_note(c: *Checker, names: Buf[string], name: string) -> string
+    val near = field_among_note(c, names, name)
+    if near != "" || names.len() == 0 then return near
+    var shown: Buf[string] = buf()
+    for n in names
+        shown.push(s"`$n`")
+    if shown.len() == 1 then s"its field is ${shown[0]}" else s"its fields are ${spoken_list(shown)}"
+
+private variant_pattern(c: *Checker, p: &Pattern, v: VariantRef, written: Buf[&Pattern], ty: &Type, no_bind: string) -> &TPattern
     val unit = unit_of(c)
     val d = c.data[v.data]
     val variant = d.variants[v.index]
+    if c.index is Some(_) then index_field_patterns(c, v, written, ty)
+    var args = written
+    if names_fields(written)
+        val placed = place_fields(variant.name, variant.field_names, written, p.span)
+        if placed.faults.len() > 0
+            for f in placed.faults
+                c.note_with(unit, f.span, f.message, if f.unknown is Some(n) then field_pattern_note(c, variant.field_names, n) else "")
+            // The patterns still bind their names, so the arm reports nothing more.
+            for a in written
+                check_pattern(c, a, ErrorType, no_bind)
+            return TPattern(p.span, ErrorType, PWildcard)
+        args = placed.patterns
     var fields: Buf[&Type] = buf()
     var ok = true
     if hidden_match_refused(c, unit, p.span, v, args)
@@ -38648,6 +38769,10 @@ private extractor_pattern(c: *Checker, p: &Pattern, path: string, args: Buf[&Pat
     if instances.len() == 0
         c.note(unit, at, meant.unwrap_or(s"`$path` is not a variant, and ${type_name_quoted(t)} implements no extractor trait${extractor_remedy(c, t)}"))
         return failed_extractor(c, p, args, no_bind)
+    for a in args
+        if a.kind is Field(name, _)
+            c.note(unit, Span(a.span.start, a.span.start + name.bytes.len), s"`$path` is an extractor, whose patterns go by position: it has no field `$name` to name")
+            return failed_extractor(c, p, args, no_bind)
     // The `unapply` traits come first, so where a type implements one and `SeqExtractor` both, its
     // `unapply` serves a value both take.
     var chosen: Option[&Type] = None
