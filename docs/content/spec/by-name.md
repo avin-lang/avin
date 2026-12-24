@@ -8,7 +8,7 @@ A parameter declared `value: -> T` takes an expression that is **not** evaluated
 read of the parameter evaluates the expression again, and a parameter that is never read never
 evaluates it. There is no memoization; a body that needs the value twice binds it to a `val` once.
 
-```text
+```avin
 twice(value: -> int) = value + value
 
 unless(condition: bool, action: -> unit)
@@ -35,7 +35,7 @@ unevaluated, each read of the parameter evaluates it again, and a parameter that
 evaluates it. A default that reads an earlier by-name parameter evaluates that parameter's argument
 at each of its own evaluations.
 
-```text
+```avin
 orElse(value: int, fallback: -> int = expensive()) = if value >= 0 then value else fallback
 ```
 
@@ -48,7 +48,7 @@ A by-name last parameter takes an indented block written after the call's line a
 [trailing block](/spec/operators-and-control-flow/#trailing-blocks), which makes a function read like
 a control form of the language:
 
-```text
+```avin
 times(n: int, action: -> unit)
   var i = 0
   while i < n
@@ -83,7 +83,7 @@ parameter's delayed expression to the heap where it is made, so it can still be 
 the call has returned. A call that becomes a jump back to the start of its own function makes its
 delayed arguments on the heap, since the frame they would live in is the one the jump reuses.
 
-```text
+```avin
 log(on: bool, message: -> string) = if on then println(message)
 
 later(value: -> int) -> () -> int = () -> value + 1

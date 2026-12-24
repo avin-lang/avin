@@ -11,8 +11,8 @@ a decision changes, this page and the chapter change together.
 
 **Identity and direction**
 
-- Avin is a natively compiled, garbage-collected application language with a deliberately small
-  type system, a rich standard library and ergonomic syntax.
+- Avin is a natively compiled, garbage-collected application language with a rich type
+  system, a rich standard library and ergonomic syntax.
 - Its type system, runtime and library are designed together: see [design choices](/spec/design/).
 - Syntax stays very close to Sysl. Where Sysl has no form, this specification defines one in the
   same style.
@@ -18422,7 +18422,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   **2. `@sysl` traits.** A Sysl trait an Avin class should implement is declared as an Avin `trait`
   with `@sysl`, not as a `class` handle:
 
-  ```text
+  ```avin
   @sysl("sh.sysl.ui.View")
   trait View
     measure(c: Canvas, avail: Size) -> Size
@@ -18689,7 +18689,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   defined by clauses with the name dropped and `=` written `->`, so a reader who knows clause
   functions, and the one-clause pattern lambda, reads it at once:
 
-  ```text
+  ```avin
   xs.map(
     (Some(n)) | n > 10 -> "big"
     (Some(n)) -> s"small $n"

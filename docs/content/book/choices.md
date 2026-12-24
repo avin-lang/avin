@@ -8,7 +8,7 @@ A program that does the same thing every time is not much of a program. This cha
 choosing: between two values with `if`, among many with `match`, and doing something again with a
 loop.
 
-```text run
+```avin run
 main()
   val temperature = 23
   println(if temperature > 20 then "warm" else "cool")
@@ -25,7 +25,7 @@ above, or on the right of a `val`, or as the whole body of a function. `elif` ad
 tried in order. A branch on the same line as its condition is written after `then`; a branch that
 needs several lines is an indented block, and yields its last expression as a function body does.
 
-```text run
+```avin run
 sign(n: int) -> string = if n < 0 then "negative" elif n == 0 then "zero" else "positive"
 
 main()
@@ -55,7 +55,7 @@ A comparison can have more than two sides: `lo <= x < hi` is true when `x` is at
 than `hi`, and is how Avin writes a range check. Each operand is evaluated once, from the left, and
 the chain stops at the first link that fails.
 
-```text run
+```avin run
 isDigit(c: char) -> bool = '0' <= c <= '9'
 
 main()
@@ -79,7 +79,7 @@ false
 whose pattern matches is taken, and the whole `match` yields its result. Like `if`, a `match` is an
 expression.
 
-```text run
+```avin run
 dayName(n: int) -> string = n match
   1 -> "Monday"
   2 -> "Tuesday"
@@ -109,7 +109,7 @@ A pattern can be a range, `90..100` with both ends included or `80..<90` with th
 or a comparison that names the value, `n < 0`. Arms like these that between them reach every integer
 need no `_` at all:
 
-```text run
+```avin run
 grade(score: int) -> char = score match
   90..100 -> 'A'
   80..<90 -> 'B'
@@ -135,7 +135,7 @@ negative zero small large
 Characters match the same way. `'a' <= c <= 'z'` as a pattern is a chained comparison that names the
 character it matches:
 
-```text run
+```avin run
 kind(c: char) -> string = c match
   'a' | 'e' | 'i' | 'o' | 'u' -> "vowel"
   'a' <= c <= 'z' -> "consonant"
@@ -163,7 +163,7 @@ Two values in parentheses make a **tuple**, `(a, b)`, and a tuple is matched par
 counts up, saying "Fizz" for multiples of three, "Buzz" for multiples of five, and "FizzBuzz" for
 both; matching on both remainders at once says it directly:
 
-```text run
+```avin run
 fizzBuzz(n: int) -> string = (n rem 3, n rem 5) match
   (0, 0) -> "FizzBuzz"
   (0, _) -> "Fizz"
@@ -181,7 +181,7 @@ main()
 An arm may have a **guard**, `if` and a condition after its pattern, and is taken only when the
 condition holds too:
 
-```text run
+```avin run
 describe(point: (int, int)) -> string = point match
   (0, 0) -> "the origin"
   (x, 0) -> s"on the x axis at $x"
@@ -213,7 +213,7 @@ pattern.
 `for x in …` runs its body once for each value. `1..5` is the numbers 1 to 5, both included, and
 `0..<5` leaves the top out; a string's `chars` are its characters. A one-line body follows `do`.
 
-```text run
+```avin run
 main()
   for i in 1..3 do println(s"$i squared is ${i * i}")
   var total = 0
@@ -233,7 +233,7 @@ main()
 and turns an odd one into three times it plus one; it seems always to reach 1, though nobody has
 proved it:
 
-```text run
+```avin run
 main()
   var n = 27
   var steps = 0
@@ -251,7 +251,7 @@ main()
 
 `break` leaves a loop at once, and `continue` goes on to its next round:
 
-```text run
+```avin run
 main()
   for n in 1..20
     if n rem 2 == 0 then continue
