@@ -1,0 +1,170 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.fs.read_text
+import sysl.text.str_builder
+
+// The formatter's layout of a parameter list with comments: the one the list has without them, one
+// parameter per line four columns in, each comment where it stood.
+
+// The text laid out with lines up to `width` characters wide, and the same when laid out again.
+private laid(width: usize, text: string) -> string
+    val once = format_reflowed_at(source_of("probe.avin", text), width) match
+        Ok(t) -> t
+        Err(why) -> panic(s"not formatted: $why")
+    assert_eq(format_text_at("probe.avin", once, width).unwrap(), once)
+    once
+
+// `given` is laid out as `wanted` at every width, whose lines are all short.
+private laid_everywhere(given: string, wanted: string)
+    for width in [40usize, 50usize, 60usize, 72usize, 80usize, 100usize, 120usize]
+        assert_eq(laid(width, given), wanted)
+
+@test("fmt: a comment above the first, a middle or the last parameter of a class leaves the list as it is without one")
+param_comment_places()
+    val plain = "class Point(\n    val x: int,\n    val y: int,\n    val z: int,\n)\n"
+    laid_everywhere(plain, plain)
+    for name in ["x", "y", "z"]
+        val line = "    val " + name + ": int,\n"
+        val commented = plain.replace_all(line, "    // One line.\n    // And another.\n" + line)
+        laid_everywhere(commented, commented)
+        // The same however the source indents the list, with a comma after the last or none.
+        laid_everywhere(commented.replace_all("\n    ", "\n  "), commented)
+        laid_everywhere(commented.replace_all("\n    ", "\n"), commented)
+        laid_everywhere(commented.replace_all("val z: int,", "val z: int"), commented)
+        laid_everywhere(commented.replace_all("val z: int,\n)", "val z: int)"), commented)
+
+@test("fmt: comments of a parameter list of every kind, with a body and without, stand with the parameters")
+param_comment_kinds()
+    val list = "\n    // The first.\n    a: int,\n    // The second.\n    b: int,\n)"
+    for text in ["class C(" + list + "\n",
+        "class C(" + list + "\n  f() -> int = a\n",
+        "class C[T](" + list + "\n",
+        "open class C(" + list + "\n",
+        "class C(" + list + ": Show\n",
+        "class C private (" + list + "\n",
+        "data D(" + list + "\n",
+        "data D[T](" + list + "\n",
+        "f(" + list + " -> int = a + b\n",
+        "f(" + list + " -> int\n  a + b\n",
+        "private f[T](" + list + " -> int\n  a + b\n"]
+        laid_everywhere(text, text)
+        laid_everywhere(text.replace_all("\n    ", "\n  "), text)
+    laid_everywhere("f(\n  // Where it ends.\n  end: int,\n  n: int,\n) -> int = n\n", "f(\n    // Where it ends.\n    end: int,\n    n: int,\n) -> int = n\n")
+    // A variant's fields and a method's parameters, a level in.
+    val inner = "data Shape\n  Circle(\n      // From the centre.\n      radius: real,\n      at: int,\n  )\n  Dot\n\nclass C\n  f(\n      // How many.\n      n: int,\n  ) -> int = n\n"
+    laid_everywhere(inner, inner)
+    laid_everywhere(inner.replace_all("\n      ", "\n    "), inner)
+
+@test("fmt: annotations, defaults, `private val`, `using` and plain parameters keep their comments")
+param_comment_forms()
+    val text = "class C(\n    // A key.\n    @Key(\"a\") val a: int,\n    // Hidden.\n    private val b: int = 1,\n    // Changes.\n    var c: int = 2,\n    // Plain.\n    d: int = 3,\n    // Given.\n    using e: Ord[int],\n)\n"
+    laid_everywhere(text, text)
+    laid_everywhere(text.replace_all("\n    ", "\n  "), text)
+
+@test("fmt: a comment after a parameter stays on its line, one after the opening bracket on its, and one after the last parameter stands with the parameters")
+param_comment_after()
+    val text = "class C( // The list.\n    val a: int, // After a.\n    // Above b.\n    val b: int, // After b.\n    // The end.\n)\n"
+    laid_everywhere(text, text)
+    laid_everywhere("class C( // The list.\n  val a: int, // After a.\n  // Above b.\n  val b: int // After b.\n  // The end.\n)\n", text)
+    // Two parameters on a line take one each; the comment above them stays above the first.
+    laid_everywhere("class C(\n  // Both.\n  val a: int, val b: int)\n", "class C(\n    // Both.\n    val a: int,\n    val b: int,\n)\n")
+
+@test("fmt: a blank line between a comment and a parameter stays, so the comment documents nothing more than it did")
+param_comment_apart()
+    val text = "class C(\n    // Apart.\n\n    val a: int,\n\n    // Its own.\n    val b: int,\n)\n"
+    laid_everywhere(text, text)
+    laid_everywhere(text.replace_all("\n\n", "\n\n\n"), text)
+
+@test("fmt: `/// text` above a parameter is written `// text`")
+param_comment_slashes()
+    laid_everywhere("class C(\n  /// A.\n  val a: int,\n)\n", "class C(\n    // A.\n    val a: int,\n)\n")
+
+@test("fmt: a parameter too wide for its line is broken as it is without a comment")
+param_comment_wide()
+    val plain = "class C(val handler: Map[string, Vector[int]], val b: int)\n"
+    val once = laid(40, plain)
+    assert(once.contains("[\n"), once)
+    val commented = once.replace_all("    val handler", "    // It.\n    val handler").replace_all("    val b", "    // B.\n    val b")
+    assert_eq(laid(40, commented), commented)
+    assert_eq(laid(40, "class C(\n  // It.\n  val handler: Map[string, Vector[int]],\n  // B.\n  val b: int)\n"), commented)
+
+@test("fmt: a comment inside a parameter's default keeps the statement's lines, its parameters four columns in")
+param_comment_inside()
+    val text = "class C(\n    val a: Vector[int] = [\n      1, // one\n      2,\n    ],\n    val b: int,\n)\n"
+    laid_everywhere(text, text)
+    laid_everywhere(text.replace_all("\n  ", "\n"), text)
+    val both = text.replace_all("    val b", "    // B.\n    val b").replace_all("int,\n)", "int,\n    // The end.\n)")
+    laid_everywhere(both, both)
+    laid_everywhere("class C(\n  val a: int // odd\n  , val b: int\n)\n", "class C(\n    val a: int // odd\n    , val b: int\n)\n")
+
+@test("fmt: a comment among a call's arguments or a literal's items still keeps its lines two columns in")
+argument_comments()
+    val text = "val a = f(\n  // One.\n  1,\n  // Two.\n  b = 2,\n)\n"
+    laid_everywhere(text, text)
+    // A block inside a call's brackets may hold a `:` of its own.
+    val block = "val a = f(\n  // One.\n  x ->\n    val y: int = x\n    y\n)\n"
+    assert_eq(format_text("probe.avin", block).unwrap(), block)
+
+// `text` with a comment above each parameter of every list laid out one parameter per line, and how
+// many: the lines four columns in from a line ending in `(`, but those that go on with a parameter.
+private with_comments(text: string, count: *int) -> string
+    var out = str_builder()
+    var open: Buf[usize] = buf()
+    var fresh = false
+    for line in text.trim_end_matches("\n").split("\n")
+        val inset = line.bytes.len - line.trim_start().bytes.len
+        val body = line.trim_start()
+        if fresh
+            // The first line of the brackets says whether they hold parameters.
+            val at = body.index_of(": ").unwrap_or(0)
+            val named = at > 0 && !body[0..<at].contains("=") && !body[0..<at].contains("->") && !body.starts_with("//")
+            val last = open.len() - 1
+            if !named || inset != open[last] then open.pop()
+            fresh = false
+        while open.len() > 0 && body != "" && inset < open[open.len() - 1]
+            open.pop()
+        if open.len() > 0 && inset == open[open.len() - 1] && !body.starts_with(")") && !body.starts_with("]") && !body.starts_with("}") && !body.starts_with("//")
+            out.push(line[0..<inset] + "// @@\n")
+            *count = *count + 1
+        out.push(line + "\n")
+        if body.ends_with("(")
+            open.push(inset + 4)
+            fresh = true
+    out.finish()
+
+private without_comments(text: string) -> string
+    var out = str_builder()
+    for line in text.trim_end_matches("\n").split("\n")
+        if line.trim_start() != "// @@" then out.push(line + "\n")
+    out.finish()
+
+@test("fmt: a comment above every parameter of the library changes no other line, at any width")
+param_comments_everywhere()
+    val tc = repository_toolchain()
+    var files: Buf[string] = buf()
+    fmt_sources(tc.root + "/library/avin", &files)
+    var count = 0
+    var wrong = 0
+    for file in files
+        val text = read_text(file).unwrap()
+        if parse(source_of(file, text)).report.has_errors() then continue
+        for width in [40usize, 60usize, 80usize, 100usize, 120usize]
+            val once = format_text_at(file, text, width).unwrap()
+            val commented = with_comments(once, &count)
+            if commented == once then continue
+            val again = format_text_at(file, commented, width).unwrap()
+            if again != commented
+                wrong += 1
+                val a = commented.split("\n")
+                val b = again.split("\n")
+                var i = 0usize
+                while i < a.len && i < b.len && a[i] == b[i]
+                    i += 1
+                if i < a.len && i < b.len then println(s"$file at width $width, line ${i + 1}:\n${a[i]}\n${b[i]}")
+            assert_eq(without_comments(commented), once)
+    println(s"$count comments")
+    assert(count > 1000)
+    assert_eq(wrong, 0)

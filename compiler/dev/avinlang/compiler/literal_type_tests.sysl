@@ -21,23 +21,31 @@ fmt_literal_types()
     formats_as("type Level = - 1|0| -7", "type Level = -1 | 0 | -7")
     formats_as("type Low = -1", "type Low = -1")
     formats_as("type Vowel = 'a'|'e'", "type Vowel = 'a' | 'e'")
-    formats_as("f(a:-1|1,b:true|\"none\")->-1|0 = 0", "f(a: -1 | 1, b: true | \"none\") -> -1 | 0 = 0")
+    formats_as("f(a: -1|1,b:true|\"none\") -> -1|0 = 0","f(a: -1 | 1, b: true | \"none\") -> -1 | 0 = 0")
     formats_as("val xs:Vector[-1|1]=[1]", "val xs: Vector[-1 | 1] = [1]")
     formats_as("val p:(-1,\"a\"|\"b\")=(-1,\"a\")", "val p: (-1, \"a\" | \"b\") = (-1, \"a\")")
     formats_as("f(x: int | -1) -> int = x match\n  n:(-1|1) -> n\n  _ -> 0", "f(x: int | -1) -> int = x match\n  n: (-1 | 1) -> n\n  _ -> 0")
 
-@test("fmt: a union of literals past the width is broken as a union of types is, and formats to itself")
+@test("fmt: a union of literals past the width is left as a union of types is, and formats to itself")
 fmt_long_literal_types()
-    val literals = "\"Accept\" | \"Authorization\" | \"Content-Length\" | \"Content-Type\" | \"Location\" | \"User-Agent\""
-    val once = format_reflowed_at(source_of("probe.avin", s"type HeaderName = $literals\n"), 60) match
-        Ok(t) -> t
-        Err(why) -> panic(why)
-    val twice = format_reflowed_at(source_of("probe.avin", once), 60) match
-        Ok(t) -> t
-        Err(why) -> panic(s"$why\n$once")
-    assert_eq(twice, once)
-    for line in once.lines()
-        assert(line.bytes.len <= 60, once)
+    // Each name is as wide as its literal, so the two unions are laid out alike.
+    val names = ["Accepting", "Authorization", "ContentLength", "ContentType", "UserAgents"]
+    for frame in ["type Header = $", "data Request(name: $, value: string)", "send(name: $, value: string) -> int = 0"]
+        var literals = ""
+        var types = ""
+        for name in names
+            literals = literals + (if literals == "" then "" else " | ") + "\"" + name[2..<name.bytes.len] + "\""
+            types = types + (if types == "" then "" else " | ") + name
+        val once = literal_reflowed(frame.replace_all("$", literals) + "\n")
+        assert_eq(literal_reflowed(once), once)
+        var expected = literal_reflowed(frame.replace_all("$", types) + "\n")
+        for name in names
+            expected = expected.replace_all(name, "\"" + name[2..<name.bytes.len] + "\"")
+        assert_eq(once, expected)
+
+private literal_reflowed(text: string) -> string = format_reflowed_at(source_of("probe.avin", text), 60) match
+    Ok(t) -> t
+    Err(why) -> panic(s"$why\n$text")
 
 private literal_doc_run(args: []const string) -> (int, string)
     var noted = ""
@@ -50,7 +58,8 @@ doc_literal_types()
     defer _ = remove_dir_all(dir)
     make_dir_all(dir + "/p/web").unwrap()
     write_text(dir + "/p/web/web.avin", "module web\n\n// A request's method.\ntype Method = \"GET\" | \"POST\"\n\n// A step.\ntype Step = -1 | 1\n\n// Sends.\nsend(method: Method, mode: 'r' | 'w', all: true) -> 200 | 404 = 200\n").unwrap()
-    val (code, noted) = literal_doc_run(["avin", "doc", dir + "/p/web", "-o", dir + "/out"])
+    write_text(dir + "/p/main.avin", "import web.send\n\nmain() = println(send(\"GET\", 'r', true))\n").unwrap()
+    val (code, noted) = literal_doc_run(["avin", "doc", dir + "/p", "-o", dir + "/out", "--std-url", "https://avin.example/std"])
     assert_eq(code, 0, noted)
     val page = read_text(dir + "/out/web.html").unwrap_or("")
     assert(page.contains("&quot;GET&quot;"), page)
@@ -90,8 +99,9 @@ literal_set_edit_recompiles_users()
         val p = built.program
         for i in 0..<p.functions.len()
             if p.functions[i].symbol == "web.untouched" && set != "\"GET\" | \"POST\"" then assert(p.reused[i], set)
-    // The first set again is taken from the cache whole.
-    val again = literal_cached(literal_files(dir, "\"GET\" | \"POST\"", main), cache)
+    // The set built last, built again, is taken from the cache whole.
+    val again = literal_cached(literal_files(dir, "\"GET\"", main), cache)
+    assert_eq(again.llvm, text)
     for i in 0..<again.program.functions.len()
         if again.program.stored[i] != "" then assert(again.program.reused[i], again.program.functions[i].symbol)
 

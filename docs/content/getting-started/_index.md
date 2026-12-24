@@ -116,6 +116,8 @@ that is not a command name is the program to run. Options with no program before
 `emit-llvm`, `run` and `test` likewise take the current directory when no program is named (`avin
 build`, `avin check`, `avin test`); `tangle` and `weave` always name their file. A directory with no
 `avin.hocon` above it and no `.avin` or `.lavin` files is not a program, and `avin` there says so.
+Leaving the program out always means what naming `.` does. At the root of a workspace, `check`,
+`test`, `fmt` and `doc --check` go over [every member](/spec/packages/#commands-over-a-workspace).
 
 A command name is always the command. A file or directory named like one is reached by a path that
 is not the bare word: `avin ./test`, or `avin run test`. A first argument that is neither a command
@@ -506,7 +508,9 @@ follows its end, and the break is inside it, after a lambda's `->`, before an `e
 or in a list of its own. A string is never broken
 inside, and a line that cannot be made to fit, a long name or string, is left as it is. A list
 written one item per line, its opening bracket ending a line and its closing one starting one,
-stays that way though it would fit, and a list written on one line that fits stays on it. A comma
+stays that way though it would fit, and a list written on one line that fits stays on it. A parameter
+list with comments above its parameters or after them is written one parameter per line, laid out as it
+would be without them. A comma
 after the last item is left out where the closing bracket follows it on the same line, except in a
 tuple of one item, `(x,)`, which the comma makes.
 
@@ -567,7 +571,7 @@ reader's system is, and fetch nothing from anywhere. The standard library's page
 - **`--complete`**, beside `--check`, also fails on a public declaration that has no description and
   on a module that has no introduction, each told with the file, line and column it is declared at. An
   `impl` and an `export` need none, and a field written in the parentheses after a type's name is
-  described by the type's comment.
+  described by the comment above it or by the type's.
 - **A member without a comment of its own shows that of the member it implements or overrides**, a
   trait's or a class's, followed by the name of that member, which links to it. `--complete` counts
   it as described, and the language server's hover shows it too.

@@ -24,6 +24,7 @@
 // ```
 module avin.log
 
+import avin.collections.mutable.{Map as MutableMap, Set as MutableSet}
 import avin.fs
 import avin.io.IoError
 import avin.signal
@@ -93,7 +94,8 @@ data Format
   // character is written in quotes, as a JSON string.
   Text
   // One JSON object a line, with `time`, `level` and `message` first and then each field under its
-  // own key. The keys are not checked: a field named `time`, or one given twice, is written again.
+  // own key. No key stands twice in a line: a field whose key the line already has, `time` or one
+  // given before it, is written with a number after its key, `time_2`, then `time_3`.
   Json
 
 // One field of a record: a key and its value. An `int`, `long`, `real` and `bool` keep their kind in a
@@ -236,17 +238,31 @@ class Logger(
     private val paint: bool,
     private val clock: Clock,
     private val context: string,
+    private val held: Vector[string],
 ): Sendable
+  // `context` is the logger's own fields as every record carries them, and `held` the keys they are
+  // written under in a JSON line, which a text logger does not need and leaves empty.
+
   // Whether a record at `at` would be written, for work done only to log it. A message or a field
   // needs no such test: it is evaluated only when it is written.
   enabled(at: Level) -> bool = at >= level
 
-  // A logger like this one carrying `fields` after its own, as every record it writes will.
+  // A logger like this one carrying `fields` after its own, as every record it writes will. A field
+  // does not replace one of the same key that this logger carries: both are written, in a JSON line
+  // the later one under a key of its own, as [`Json`](Format.Json) says.
   child(fields: Vector[Field]) -> Logger =
-    Logger(level, format, sink, paint, clock, context + renderFields(format, fields))
+    Logger(
+      level,
+      format,
+      sink,
+      paint,
+      clock,
+      context + renderFields(format, held, fields),
+      heldWith(format, held, fields),
+    )
 
   // A logger like this one, with its fields and its sink, writing records at `threshold` and above.
-  atLevel(threshold: Level) -> Logger = Logger(threshold, format, sink, paint, clock, context)
+  atLevel(threshold: Level) -> Logger = Logger(threshold, format, sink, paint, clock, context, held)
 
   // Writes a record at `at` with `message` and `fields`, after the logger's own fields. Neither is
   // evaluated where `at` is below the logger's level. It is for a level known only at run time;
@@ -273,7 +289,7 @@ class Logger(
   // The whole line for a record, with its `\n`.
   private line(at: Level, message: string, fields: Vector[Field]) -> string
     val time = clock().toString
-    val rest = context + renderFields(format, fields)
+    val rest = context + renderFields(format, held, fields)
     format match
       Text ->
         val name = if paint then colourOf(at) + at.label + "\u{1b}[0m" else at.label
@@ -302,7 +318,8 @@ object Logger
       sink,
       colour and sink.colours and format == Text,
       clock,
-      renderFields(format, fields),
+      renderFields(format, [], fields),
+      heldWith(format, [], fields),
     )
 
 // The logger a record goes to where no `given` one is in scope: `Info` and above, as text, to standard
@@ -335,15 +352,70 @@ error(message: -> string, fields: -> Vector[Field] = [], using logger: Logger = 
   logger.log(Error, message, fields)
 
 // The fields as they follow the message in `format`: ` key=value` each in text, `,"key":value` each in
-// JSON; empty for none.
-private renderFields(format: Format, fields: Vector[Field]) -> string
+// JSON; empty for none. `held` is the keys of the fields before them, which a JSON line repeats none
+// of.
+private renderFields(format: Format, held: Vector[string], fields: Vector[Field]) -> string
   if fields.isEmpty then return ""
   val out = StringWriter()
-  for (key, value) in fields
-    format match
-      Text -> out.write(" " + textToken(key) + "=" + textToken(textValue(value)))
-      Json -> out.write("," + jsonString(key) + ":" + jsonValue(value))
+  format match
+    Text ->
+      for (key, value) in fields
+        out.write(" " + textToken(key) + "=" + textToken(textValue(value)))
+    Json ->
+      if mayRepeat(held, fields)
+        val keys = distinctKeys(held, fields)
+        for i in 0..<fields.length do writeMember(out, keys(i), fields(i).1)
+      else
+        for (key, value) in fields do writeMember(out, key, value)
   out.text
+
+private writeMember(out: StringWriter, key: string, value: Any) =
+  out.write("," + jsonString(key) + ":" + jsonValue(value))
+
+// `held` and then the keys `fields` are written under after them; none for text.
+private heldWith(format: Format, held: Vector[string], fields: Vector[Field]) -> Vector[string] =
+  if format == Text then held else held ++ distinctKeys(held, fields)
+
+// The most keys compared each with each; more are put in a set instead.
+private val FewKeys: int = 16
+
+// Whether a key of `fields` may be in the line already: one of the line's own, of `held` or of a field
+// before it. The answer for a few keys is exact and allocates nothing; for many it is always true,
+// and `distinctKeys` then tells.
+private mayRepeat(held: Vector[string], fields: Vector[Field]) -> bool
+  if held.length + fields.length > FewKeys then return true
+  for i in 0..<fields.length
+    val key = fields(i).0
+    if ownKey(key) then return true
+    for h in held
+      if h == key then return true
+    for j in 0..<i
+      if fields(j).0 == key then return true
+  false
+
+// Whether `key` is one a JSON line writes of its own.
+private ownKey(key: string) -> bool = key == "time" or key == "level" or key == "message"
+
+// The keys `fields` are written under in a JSON line that has `held` already, no two alike: each its
+// own where the line has not got it, else with the first of `_2`, `_3`, … after it that makes a key
+// the line has not got.
+private distinctKeys(held: Vector[string], fields: Vector[Field]) -> Vector[string]
+  val taken = MutableSet[string]()
+  taken.addAll(["time", "level", "message"])
+  taken.addAll(held)
+  // The number to try next for a key met before, so that each of many fields of one key takes no
+  // longer than the last.
+  val next = MutableMap[string, int]()
+  fields.map(f ->
+    var key = f.0
+    if not taken.add(key)
+      var n = next.getOrElse(f.0, 2)
+      key = s"${f.0}_$n"
+      while not taken.add(key)
+        n += 1
+        key = s"${f.0}_$n"
+      next(f.0) = n + 1
+    key)
 
 // A value as text, before it is quoted where it needs to be.
 private textValue(value: Any) -> string = value.toString
