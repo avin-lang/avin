@@ -20776,6 +20776,39 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   whatever its types are (nothing said of a type of the same package that breaks it); checking every
   one at its bounds, called or not (a type of the program that is never used with it refuses it).
 
+- Proposed (branch `map-loop-changes`; [changing a collection while a loop reads
+  it](/spec/collections/#changing-a-collection-while-a-loop-reads-it)): **a mutable map, set or
+  priority queue may be changed while something walks it: the walk never traps, never gives an entry
+  that is not there at that moment, and gives each that stays exactly once.** WHY: a hash map's loop
+  gave the filler of an emptied slot, a rebuild made `foreach` trap, and `Buffer.map` read freed slots
+  when its function took elements out. The rule replaces three earlier decisions: that a tree map's,
+  a bit set's and a priority queue's iterator is a snapshot (it gave entries already removed), and
+  that whether a linked map's loop visits new keys is open in full (it is, but the loop now ends).
+  How:
+  - *Exactly once holds across a rebuild, at no cost to an ordinary loop.* A rebuild keeps the
+    entries' order, so a place in the old arrays is a place in the new. A map an iterator has been made
+    of empties the old arrays when it rebuilds, which costs it one more copy of the hashes; the
+    iterator then comes to its end, and only there looks for the arrays that follow. An iterator left
+    unfinished in a map rebuilt over and over keeps the hashes of each rebuild until it is stepped or
+    dropped.
+  - *A moved entry counts as added*, so `for (k, _) in m do m.moveToEnd(k)` ends after one round.
+    Alternative: giving a moved entry that was not reached, which needs a mark in each entry for each
+    loop under way.
+  - *A tree map's loop goes on over the tree it began with* and looks each entry up in the present one
+    once the map has changed. Its iterator and the immutable tree map's are of the public classes
+    `TreeMapIterator` and `TreeSetIterator`, whose constructors are private, so that the one can call
+    the other directly.
+  - *A priority queue tells equal elements apart* by a ticket for each, made only when the queue is
+    changed under a loop; from then until it is empty, adding and taking out move the tickets too.
+  - *A buffer and a deque are walked by position.* An insertion or removal before the walk's place
+    shifts it, since "exactly once" would need each buffer to know its iterators. ALTERNATIVE: a log
+    of shifts, which every iterator would read at each step.
+  - *`filterInPlace` and `mapInPlace` of a buffer and a deque still trap* where their function changes
+    the length, as settled on 2026-11-11. A sort whose comparison does so leaves the collection
+    unsorted. Review with the user: whether these three should be alike.
+  ALTERNATIVE to the whole: trapping on a change under a loop, which turns the ordinary "remove what
+  I have just seen" into an error found only when it runs.
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is
