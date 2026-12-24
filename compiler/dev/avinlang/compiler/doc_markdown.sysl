@@ -183,14 +183,30 @@ doc_markdown_text(site: *DocSite, text: string, m: usize, k: Option[usize], sour
         if at.end > text.bytes.len && at.start >= text.bytes.len then continue
         doc.kind(n) match
             Kind.Link(dest, _) -> doc_link_edit(text, at.start, at.end, dest, edits)
-            Kind.CodeBlock(info, _, true) if info.trim() == "" ->
-                val mark = doc_fence_end(text, at.start)
-                edits.push(DocEdit(mark, mark, "avin"))
+            Kind.CodeBlock(info, literal, fenced) -> doc_code_edit(text, at.start, at.end, info, literal, fenced, edits)
             Kind.Heading(level, _) ->
                 if at.start < text.bytes.len && text.bytes[at.start] == u8('#')
                     val more = if usize(level) + down > 6 then 6 - usize(level) else down
                     edits.push(DocEdit(at.start, at.start, "######"[0..<more]))
             _ -> ()
+    doc_edited(text, edits) + doc_open_fence(text) + "\n\n"
+
+/** A doc comment as Markdown for an editor to show: the comment itself, but that a block of Avin,
+ * indented or fenced with no language, says that it is, so that the editor colours it. */
+doc_editor_text(text: string) -> string
+    // A comment with no block of code, as most are, is not parsed.
+    if !text.contains("    ") && !text.contains("\t") && !text.contains("```") && !text.contains("~~~") then return text
+    val doc = parse_with(text, gfm())
+    var edits: Buf[DocEdit] = buf()
+    for (event, n) in doc.walk()
+        if event != Event.Enter then continue
+        if doc.kind(n) is Kind.CodeBlock(info, literal, fenced)
+            val at = doc.span(n)
+            doc_code_edit(text, at.start, at.end, info, literal, fenced, edits)
+    doc_edited(text, edits)
+
+// `text` with the changes made, which are in the order of their places.
+private doc_edited(text: string, edits: Buf[DocEdit]) -> string
     var out = str_builder()
     var from = 0usize
     for e in edits
@@ -200,9 +216,79 @@ doc_markdown_text(site: *DocSite, text: string, m: usize, k: Option[usize], sour
         out.push(e.text)
         from = e.end
     out.push(text[from..<text.bytes.len])
-    out.push(doc_open_fence(text))
-    out.push("\n\n")
     out.finish()
+
+// The change that makes the block of code at `start..<end` say that it is Avin: a fence with no
+// language gains it, and an indented block becomes a fenced one. A fence that names a language stays.
+private doc_code_edit(text: string, start: usize, end: usize, info: string, literal: string, fenced: bool, edits: Buf[DocEdit])
+    if fenced
+        if info.trim() != "" then return
+        val mark = doc_fence_end(text, start)
+        edits.push(DocEdit(mark, mark, "avin"))
+        return
+    val b = text.bytes
+    // The block's last line whole, without its line ending.
+    var stop = if end > b.len then b.len else end
+    while stop > start && b[stop - 1] == u8('\n')
+        stop -= 1
+    while stop < b.len && b[stop] != u8('\n')
+        stop += 1
+    var line = start
+    while line > 0 && b[line - 1] != u8('\n')
+        line -= 1
+    // What a further line of the block begins with: the marks of the quotations it is in, and spaces
+    // as wide as the marks of the list items.
+    var prefix = str_builder()
+    var width = 0usize
+    for k in line..<start
+        val next = doc_column_after(width, b[k])
+        if b[k] == u8('>') then prefix.push(">")
+        else
+            for _ in width..<next do prefix.push(" ")
+        width = next
+    // A tab may be both a list item's indentation and the block's: `start` is then at the tab, and
+    // the block's text says how much of it is the block's.
+    var code = start
+    var code_column = width
+    while code < stop && (b[code] == u8(' ') || b[code] == u8('\t'))
+        code_column = doc_column_after(code_column, b[code])
+        code += 1
+    var padding = ""
+    while width + 4 < code_column && doc_indent_end(literal, width + 4) != code_column
+        width += 1
+        padding = padding + " "
+    prefix.push(padding)
+    val before = prefix.finish()
+    val fence = doc_fence_for(literal)
+    var out = str_builder()
+    out.push(s"${padding}${fence}avin\n")
+    for l in literal.trim_end_matches("\n").split("\n")
+        out.push(if l.trim() == "" then before.trim_end() else before + l)
+        out.push("\n")
+    out.push(before + fence)
+    edits.push(DocEdit(start, stop, out.finish()))
+
+// The column after byte `c` written at `column`, a tab leading to the next multiple of four.
+private doc_column_after(column: usize, c: u8) -> usize = if c == u8('\t') then column + 4 - column % 4 else column + 1
+
+// The column the first word of `code` is at when `code` begins at `column`.
+private doc_indent_end(code: string, column: usize) -> usize
+    var at = column
+    for c in code.bytes
+        if c != u8(' ') && c != u8('\t') then return at
+        at = doc_column_after(at, c)
+    at
+
+// A fence of more backticks than any run of them in `code`, three at least.
+private doc_fence_for(code: string) -> string
+    var longest = 2usize
+    var run = 0usize
+    for c in code.bytes
+        run = if c == u8('`') then run + 1 else 0
+        if run > longest then longest = run
+    var fence = "`"
+    for _ in 0..<longest do fence = fence + "`"
+    fence
 
 // The change that makes the link written at `start..<end` lead to `dest`: `[text](old)` and
 // `[text][label]` have what follows the text replaced, and `[label]` alone gains it.

@@ -1,7 +1,8 @@
 module dev.avinlang.compiler
 @tests
 
-import sysl.buf.Buf
+import sh.sysl.markdown.{Kind, NodeId, gfm, parse_with}
+import sysl.buf.{Buf, buf}
 import sysl.fs.{exists, make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
 import sysl.path.parent
 
@@ -29,7 +30,7 @@ private md_page(dir: string, name: string) -> string = read_text(dir + "/" + nam
 private md_module(dir: string, lib: string, flags: []const string) -> MarkdownRun
     md_put(dir + "/p/p/lib.avin", lib)
     md_put(dir + "/p/main.avin", "import p\n\n// Does nothing.\nmain() = ()\n")
-    var args: Buf[string] = sysl.buf.buf()
+    var args: Buf[string] = buf()
     for a in ["avin", "doc", dir + "/p"]
         args.push(a)
     for f in flags
@@ -204,3 +205,99 @@ doc_private_impls()
         assert(!page.contains(name), name)
     assert(page.contains("id=\"Outer.shown\""))
     assert(page.contains("id=\"int.shown\""))
+
+// ---- the blocks of code in a comment ----
+
+// The code of each block in a comment, without the line ending each ends with.
+private md_blocks(text: string) -> Buf[string]
+    val doc = parse_with(text, gfm())
+    var out: Buf[string] = buf()
+    for i in 0..<doc.len()
+        if doc.kind(NodeId(u32(i))) is Kind.CodeBlock(_, literal, _) then out.push(literal.trim_end())
+    out
+
+@test("doc: an indented block of a comment becomes a fenced one of Avin, alone, after a paragraph, in a list item and a quotation, with backticks, tabs and blank lines in it, with the same code")
+doc_indented_blocks()
+    // Each comment with an indented block, and the same with the block fenced as Avin.
+    for (from, to) in [
+        // Alone.
+        ("    val x = 1", "```avin\nval x = 1\n```"),
+        // After a paragraph, and before one with no blank line between.
+        ("Use:\n\n    val x = 1\n    f(x)\n\nAnd so on.", "Use:\n\n```avin\nval x = 1\nf(x)\n```\n\nAnd so on."),
+        ("Use:\n\n    val x = 1\nAnd so on.", "Use:\n\n```avin\nval x = 1\n```\nAnd so on."),
+        // Indentation of its own stays.
+        ("Use:\n\n    if a then\n      val x = 1", "Use:\n\n```avin\nif a then\n  val x = 1\n```"),
+        // In list items, one of them numbered, one in another, and one that begins with the block.
+        ("- One:\n\n      val x = 1\n      f(x)\n\n- Two.", "- One:\n\n  ```avin\n  val x = 1\n  f(x)\n  ```\n\n- Two."),
+        ("12. One:\n\n        val x = 1\n\n    More.", "12. One:\n\n    ```avin\n    val x = 1\n    ```\n\n    More."),
+        ("- A\n  - B\n\n        val x = 1", "- A\n  - B\n\n    ```avin\n    val x = 1\n    ```"),
+        ("-     val x = 1\n      f(x)", "- ```avin\n  val x = 1\n  f(x)\n  ```"),
+        // In a quotation.
+        ("> Use:\n>\n>     val x = 1\n>\n>     f(x)", "> Use:\n>\n> ```avin\n> val x = 1\n>\n> f(x)\n> ```"),
+        // Holding backticks: the fence is longer.
+        ("Use:\n\n    val x = `a`\n    ```\n    ````", "Use:\n\n`````avin\nval x = `a`\n```\n````\n`````"),
+        // Tabs, of the block and inside it; one that a list item takes a part of.
+        ("Use:\n\n\tif a\n\t\tval x = 1", "Use:\n\n```avin\nif a\n\tval x = 1\n```"),
+        ("- One:\n\n\t\tval x = 1", "- One:\n\n  ```avin\n    val x = 1\n  ```"),
+        ("-\t\tval x = 1", "- ```avin\n    val x = 1\n  ```"),
+        // A blank line inside, one with spaces on it, and lines after the block.
+        ("Use:\n\n    val x = 1\n\n    f(x)\n\n\nMore.", "Use:\n\n```avin\nval x = 1\n\nf(x)\n```\n\n\nMore."),
+        // Two blocks, and letters of more than one byte.
+        ("é:\n\n    val é = \"→\"\n\nand\n\n    f(é)", "é:\n\n```avin\nval é = \"→\"\n```\n\nand\n\n```avin\nf(é)\n```")]
+        val made = doc_editor_text(from)
+        assert_eq(made, to)
+        // The code is what it was, and what is written is not changed again.
+        val before = md_blocks(from)
+        val after = md_blocks(made)
+        assert_eq(after.len(), before.len(), from)
+        for i in 0..<before.len() do assert_eq(after[i], before[i], from)
+        assert_eq(doc_editor_text(made), made)
+
+@test("doc: a fence with no language is said to be Avin's, and one that names a language, an indented line of a paragraph and code in a line stay")
+doc_fences_kept()
+    assert_eq(doc_editor_text("Use:\n\n```\nval x = 1\n```"), "Use:\n\n```avin\nval x = 1\n```")
+    assert_eq(doc_editor_text("~~~\nval x = 1\n~~~"), "~~~avin\nval x = 1\n~~~")
+    for kept in ["```text\na  b\n```", "```avin\nval x = 1\n```", "- One:\n\n  ```text\n      a\n  ```", "Prose\n    set in.", "`a    b` is code.", ""]
+        assert_eq(doc_editor_text(kept), kept)
+
+private const MdBlocks: string = "module p\n\n// Use:\n//\n//     val x = 1\n//\n//     Some(n) -> n\n//\n// - Item:\n//\n//       val y = \"```\"\n//\n// ```text\n// val z\n// ```\none() -> int = 1\n\n// Ends with it:\n//\n//     val w = 2\ntwo() -> int = 2\n"
+
+@test("doc: an indented block of a comment is coloured as Avin in the HTML pages and fenced as Avin in the Markdown ones, is not parsed by --check, and a text fence stays plain")
+doc_indented_outputs()
+    val dir = make_temp_dir("avin-doc-md").unwrap()
+    defer _ = remove_dir_all(dir)
+    assert_eq(md_module(dir, MdBlocks, md_elsewhere(dir)).status, 0)
+    val html = md_page(dir + "/out", "p.html")
+    for name in ["x", "y", "w"]
+        assert(html.contains(s"<span class=\"hl-keyword\">val</span> <span class=\"hl-name\">$name</span>"), name + html)
+    assert(html.contains("val z\n</code>"), html)
+    assert_eq(md_module(dir, MdBlocks, ["--markdown", "-o", dir + "/md", "--std-url", "https://avin.example/std"]).status, 0)
+    val page = md_page(dir + "/md", "p.md")
+    assert(page.contains("Use:\n\n```avin\nval x = 1\n\nSome(n) -> n\n```\n\n- Item:\n\n  ````avin\n  val y = \"```\"\n  ````\n\n```text\nval z\n```\n"), page)
+    assert(page.contains("Ends with it:\n\n```avin\nval w = 2\n```\n\n"), page)
+    // `Some(n) -> n` is an arm of a match, which does not parse alone; fenced, it is told of.
+    val lax = md_module(dir, MdBlocks, ["--check"])
+    assert_eq(lax.noted, "")
+    assert_eq(lax.status, 0)
+    val fenced = md_module(dir, "module p\n\n// ```\n// Some(n) -> n\n// ```\none() -> int = 1\n", ["--check"])
+    assert_eq(fenced.status, 1)
+
+@test("doc --std-url: the address of the library on Avin's site leads to its pages there, each a directory, and any other address to HTML files")
+doc_std_url_site()
+    val dir = make_temp_dir("avin-doc-md").unwrap()
+    defer _ = remove_dir_all(dir)
+    val lib = "module p\n\nimport avin.time.Duration\n\n// For [Duration] and [`avin.time`].\nwait(d: Duration, xs: Vector[int]) -> int = 1\n"
+    for url in ["https://avinlang.dev/library", "https://avinlang.dev/library/"]
+        assert_eq(md_module(dir, lib, ["-o", dir + "/out", "--std-url", url]).status, 0)
+        assert_eq(md_module(dir, lib, ["--markdown", "-o", dir + "/md", "--std-url", url]).status, 0)
+        val html = md_page(dir + "/out", "p.html")
+        val page = md_page(dir + "/md", "p.md")
+        for written in [html, page]
+            assert(written.contains("href=\"https://avinlang.dev/library/avin-time/#Duration\""), written)
+            assert(written.contains("href=\"https://avinlang.dev/library/avin/#Vector\""), written)
+            assert(!written.contains("avin.time.html"), written)
+        assert(html.contains("href=\"https://avinlang.dev/library/avin-time/\""), html)
+        assert(page.contains("[`avin.time`](https://avinlang.dev/library/avin-time/)"), page)
+    for url in ["https://avinlang.dev/library2", "https://avin.example/library/"]
+        assert_eq(md_module(dir, lib, ["-o", dir + "/out", "--std-url", url]).status, 0)
+        assert(md_page(dir + "/out", "p.html").contains(s"href=\"${url.trim_end_matches("/")}/avin.time.html#Duration\""), url)

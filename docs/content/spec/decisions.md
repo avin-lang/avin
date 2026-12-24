@@ -20451,6 +20451,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed 2026-12-23 (branch `library-reference`): **`avin doc` and hover show the default of a
   class's parameter and of a variant's field**, as written, as they do a function's; and `avin doc`
   leaves out an impl of a private trait or for a private type, which no other module can name.
+- Proposed 2026-12-24 (branch `library-reference`; [doc comments](/spec/declarations/#doc-comments)):
+  **an indented block of a doc comment is Avin code**, coloured as a fenced one with no language is, in
+  the HTML pages, the Markdown pages and hover. Unlike a fenced one it is not parsed by `--check`,
+  since many show only the arms of a `match` or a part of a call. Text that is not Avin is fenced as
+  `text`. The Markdown pages, hover and completion hold the block as a fenced one of `avin`.
+  ALTERNATIVE: colour only fenced blocks (every indented example in the standard library would have to
+  be written again).
+- Proposed 2026-12-24 (branch `library-reference`): **`--std-url https://avinlang.dev/library` links to
+  the pages of this site**, `/library/avin-fs/`; any other address is that of HTML pages, `avin.fs.html`,
+  as before. The one address is known to the compiler. ALTERNATIVES: an option that says which of the
+  two forms the pages have (the site's address alone would still give links that lead nowhere); the
+  site's form for every address (whoever publishes the HTML pages could no longer be linked to); a
+  final `/` that means directories (easily left out, with nothing to tell of it).
 - Proposed 2026-12-22 (branch `ch14-tools`): **a trap in a program built for its tests names its file
   by the path from the program's root**, the form the report's headings have: an assertion, a trap
   the compiler places, and a contract's `called at`. A file outside the root (a dependency's, the
