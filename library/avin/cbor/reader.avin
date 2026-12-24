@@ -14,9 +14,10 @@ private object NoInput: Reader
 // began at. Additional information 31 is an indefinite length, or a break.
 private data Head(major: int, info: int, arg: long, start: long)
 
-// An array or map the reader is inside: the elements or entries still to come, -1 for an indefinite
-// length, and for a map read by `nextKey` under `strict` the last key's encoding.
-private class Frame(var remaining: long)
+// An array or map the reader is inside: the elements or entries still to come, or for an indefinite
+// length how many more `maxItems` allows, and for a map read by `nextKey` under `strict` the last key's
+// encoding.
+private class Frame(var remaining: long, val indefinite: bool)
   var lastKey: Array[byte] = Array.empty[byte]()
   var hasKey = false
 
@@ -253,7 +254,7 @@ class CborReader(
     if h.info == 31
       if options.strict
         return Err(errorAt(h.start, "an indefinite length is not deterministic"))
-      frames.addOne(Frame(-1))
+      frames.addOne(Frame(long(options.maxItems), true))
       return Ok(())
     if h.arg < 0 or h.arg > long(options.maxItems)
       return Err(errorAt(
@@ -264,7 +265,7 @@ class CborReader(
     val least = if h.major == 5 then h.arg * 2 else h.arg
     if ended and long(end - pos) < least
       return Err(errorAt(h.start, "a collection is longer than the input that remains"))
-    frames.addOne(Frame(h.arg))
+    frames.addOne(Frame(h.arg, false))
     Ok(())
 
   beginArray() -> Result[unit, CborError]
@@ -281,13 +282,14 @@ class CborReader(
   nextElement() -> Result[bool, CborError]
     if frames.isEmpty then return Err(error("no array or map is open"))
     val f = frames(frames.length - 1)
-    if f.remaining < 0
+    if f.indefinite
       if peekByte()? == 0xFF
         pos += 1
         frames.remove(frames.length - 1)
         return Ok(false)
-      return Ok(true)
-    if f.remaining == 0
+      if f.remaining <= 0
+        return Err(error(s"a collection is longer than the limit of ${options.maxItems} items"))
+    elif f.remaining == 0
       frames.remove(frames.length - 1)
       return Ok(false)
     f.remaining -= 1
@@ -448,7 +450,7 @@ class CborReader(
   // bytes, since they are held until it is found.
   private nameAhead(key: string, first: string) -> Result[Option[NameAhead], CborError]
     val f = frames(frames.length - 1)
-    val remaining = if f.remaining < 0 then f.remaining else f.remaining + 1
+    val remaining = f.remaining + 1
     val from = base + long(kept)
     // a document in hand is held already
     val limit = if source is NoInput then 9223372036854775807 else from + long(options.maxBytes)

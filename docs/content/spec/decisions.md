@@ -16644,6 +16644,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2026-12-24 (branch `format-limits`; [`avin.net.redis`](/spec/system-library/#redis)): **RESP
+  attributes that directly follow attributes are one level deeper than those, against `maxDepth`.**
+  A value keeps its depth after its attributes, as before. WHY: a run of empty attributes
+  (`|0\r\n|0\r\n…`) nested the parser and the value it answers without any limit, so a server could
+  end a client with a stack overflow. ALTERNATIVES: refusing attributes after attributes (RESP does
+  not forbid them); counting every value after attributes as deeper (refuses replies read before).
 - Proposed (branch `cps-tail`; [tail calls](/spec/declarations/#tail-calls)): **a parameter of a
   lambda or local function, captured by a lambda or local function written inside it, is captured
   as its value, as a top-level function's parameter is**, so continuation passing whose inner
