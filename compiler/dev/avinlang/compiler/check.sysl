@@ -555,6 +555,10 @@ struct AliasSymbol
      * member the type has from its root and answering `Self` answers the root's value, which goes
      * through it on the way out. */
     entry: Option[usize]
+    /** A ranged or predicate type's test, `Name.is`: a private function of its declaring module taking
+     * a value of its root, `self`, and answering whether the type admits it. A type test whose type is
+     * known only in an instance of generic code, or is a union's member, calls it. */
+    test: Option[usize]
 
 /** A ranged type's interval: its bounds as constants of its ordered root, an integer's or a `char`'s
  * by value (`high` already one less for `lo..<hi`) and a `real`'s as reals, and the interval as
@@ -1851,13 +1855,15 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     val type_tests = solved_views(c.vars, c.type_tests)
     var opaques: Buf[string] = buf()
     var narrow_entries: Buf[Option[usize]] = buf()
+    var narrow_tests: Buf[Option[usize]] = buf()
     for a in c.aliases
         opaques.push(qualified(a.module_name, a.decl.name))
         narrow_entries.push(a.entry)
+        narrow_tests.push(a.test)
     var sites: Buf[RefineSite] = buf()
     for s in c.sites
         sites.push(RefineSite(s.matched, s.data, s.variant))
-    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, entry_answer, init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.static_impl_trait, narrow_entries)), references, overrides, completions)
+    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, entry_answer, init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.static_impl_trait, narrow_entries, narrow_tests)), references, overrides, completions)
 
 /** Each view with its unknowns solved, each distinct one once. */
 private solved_views(vars: Buf[Option[&Type]], views: Buf[TypeView]) -> Buf[TypeView]
@@ -2443,7 +2449,7 @@ private declare_aliases(c: *Checker, unit: usize)
                     if d.type_params[k].name == tp.name then c.note(unit, tp.span, s"the type parameter `${tp.name}` is declared more than once")
             if file.private_items[i] then c.private_names.put(key, true)
             c.alias_names.put(key, c.aliases.len())
-            c.aliases.push(AliasSymbol(unit, file.module_name, d, ErrorType, 0, None, None, None))
+            c.aliases.push(AliasSymbol(unit, file.module_name, d, ErrorType, 0, None, None, None, None))
 
 // Every alias's expansion, resolved once every alias is named, so one alias may name another
 // declared after it; naming itself, directly or through others, is reported where it does.
@@ -17148,7 +17154,7 @@ private narrowing_declared(c: *Checker, id: usize, base: &Type) -> bool
     val range = a.decl.within match
         Some(r) -> r
         None ->
-            if narrows(a.decl) then c.aliases[id].entry = Some(entry_function(c, id, base))
+            if narrows(a.decl) then add_entry(c, id, base)
             return true
     val (lower, upper, inclusive) = range.kind match
         Range(lo, hi, inc) -> (lo, hi, inc)
@@ -17198,7 +17204,7 @@ private narrowing_declared(c: *Checker, id: usize, base: &Type) -> bool
         c.note(a.unit, range.span, s"`$name` must lie within $enclosing, and `within $written` does not")
         return false
     c.aliases[id].interval = Some(Interval(lo.0, high, lo.1, hi.1, !inclusive && real_root, real_root, written))
-    if narrows(a.decl) then c.aliases[id].entry = Some(entry_function(c, id, base))
+    if narrows(a.decl) then add_entry(c, id, base)
     true
 
 /** The predicate `rule` of predicate type `id` over `base` as a private function of the type's module,
@@ -17221,14 +17227,23 @@ private predicate_function(c: *Checker, id: usize, base: &Type, rule: &Expr) -> 
     c.locals.push(buf())
     f
 
-/** Ranged or predicate type `id`'s entry over `base`, `Name.entry(self: root) -> Name`, a private
- * function of the type's module whose body is the conversion `Name(self)`. */
-private entry_function(c: *Checker, id: usize, base: &Type) -> usize
+/** Makes the two functions of ranged or predicate type `id` over `base` that take a value of its root:
+ * its entry, `Name.entry(self: root) -> Name`, whose body is the conversion `Name(self)`, and its test,
+ * `Name.is(self: root) -> bool`, whose body is `self is Name`. */
+private add_entry(c: *Checker, id: usize, base: &Type)
     val a = c.aliases[id]
     val at = a.decl.name_span
     var args: Buf[Argument] = buf()
     args.push(Argument(at, None, Expr(at, Name("self")), false))
-    val body = Expr(at, Call(Expr(at, Name(a.decl.name)), args))
+    c.aliases[id].entry = Some(root_function(c, id, base, "entry", opaque_at(c, id, buf()), Expr(at, Call(Expr(at, Name(a.decl.name)), args))))
+    val pattern = Pattern(at, Typed(Pattern(at, Wildcard), TypeExpr(at, Named(a.decl.name, buf()))))
+    c.aliases[id].test = Some(root_function(c, id, base, "is", Bool, Expr(at, Is(Expr(at, Name("self")), pattern, false))))
+
+/** A private function `Name.<name>(self: root) -> result` of ranged or predicate type `id`'s module,
+ * over `base`, checked as any function is. */
+private root_function(c: *Checker, id: usize, base: &Type, name: string, result: &Type, body: &Expr) -> usize
+    val a = c.aliases[id]
+    val at = a.decl.name_span
     val decl = Function(buf(), at, at, a.decl.name, buf(), buf(), None, Some(body), buf(), false, buf())
     var params: Buf[&Type] = buf()
     params.push(narrow_root(c, base))
@@ -17237,7 +17252,7 @@ private entry_function(c: *Checker, id: usize, base: &Type) -> usize
     var defaults: Buf[Option[usize]] = buf()
     defaults.push(None)
     val f = c.symbols.len()
-    c.symbols.push(FunctionSymbol(a.unit, a.module_name, a.decl.name + ".entry", decl, params, names, Some(opaque_at(c, id, buf())), None, None, buf(), buf(), buf(), false, false, false, defaults, None, f, buf(), None, false, false, "", None, false))
+    c.symbols.push(FunctionSymbol(a.unit, a.module_name, a.decl.name + "." + name, decl, params, names, Some(result), None, None, buf(), buf(), buf(), false, false, false, defaults, None, f, buf(), None, false, false, "", None, false))
     c.states.push(0)
     c.bodies.push(None)
     c.locals.push(buf())
@@ -20238,7 +20253,6 @@ private literal_type(e: &Expr) -> Option[&Type]
 private literal_shown(c: *Checker, e: &Expr) -> string = e.kind match
     IntLit(spelling) -> spelling
     RealLit(_, spelling) -> spelling
-    Unary(_, operand) -> "-" + literal_shown(c, operand)
     _ -> from_utf8_unchecked(c.units[unit_of(c)].src.text(e.span))
 
 /** Whether literal `e`, whose own type is `own`, is a value of ranged or predicate type `t`: its root

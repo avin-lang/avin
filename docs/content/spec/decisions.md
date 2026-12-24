@@ -20212,6 +20212,39 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   call rather than one comparison. ALTERNATIVES: compile `Vector[Percent]` as `Vector[int]` (loses the
   per-instance entry checks the spec requires of generic code at `T` = `Percent`); refuse the widening
   (contradicts the spec).
+- Proposed 2026-12-24 (branch `union-any-equality`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
+  **a ranged or predicate value is boxed as its root from every way in**, not only where its static type
+  is the ranged type: out of a union, whose scalar members kept their own type in the box, in generic
+  code at `T` = `Percent`, and as a union's reference member (a predicate type over `string` or a
+  128-bit integer), which is now the root's own object with no box of its own. It holds to the settled
+  rule that an `Any` boxes the root; a `u: Percent | string` as an `Any` was unequal to the same `int`,
+  though `is int` said yes, and a `string` predicate type read out of an `Any` as a `string` was its box
+  taken for the string. A distinct type keeps its own type in the box, and a ranged type over one is
+  boxed as that distinct type. COST: none where a union is made (a `string` or 128-bit member of a
+  predicate type saves the box it had); converting to an `Any` allocates what it did. ALTERNATIVES:
+  comparing boxes of unlike types by their roots on every `==` (leaves type patterns reading the wrong
+  box); converting `u == n` through an `Any` at the comparison (mends one operator of several).
+- Proposed 2026-12-24 (branch `union-any-equality`): **a type test for a ranged or predicate type that is a
+  type parameter's instance, or a member of a union the value is tested for, asks whether the type
+  admits the value**, as one written `p: Percent` does: `a is T` at `T` = `Percent`, and
+  `x: (Percent | string)` on an `Any`. Each such type has a private function `Name.is` for it. WHY: the
+  chapter's "a test of it never lies"; with every box the root's, the box's type cannot say. COST: a call
+  at such a test. ALTERNATIVES: a mark in the box saying which type it came from (an `int` the type
+  admits would then not match).
+- Proposed 2026-12-24 (branch `union-any-equality`): **two values as `Any`s whose types differ only by a
+  ranged or predicate type where the other has its root, itself, a tuple's part or a covariant type
+  argument, compare as one type**, so an `Option[Percent]` equals the same `Option[int]`, as `==` between
+  the two directly and `is _: Option[int]` say. A type record names the record its values compare as,
+  8 bytes a type, read only where two records differ. A type with a field of a union of its parameter is
+  left out, since its instances are laid out apart. A `Kept[T]` with an invariant parameter is too, since a
+  `Kept[Percent]` is no `Kept[int]`. ALTERNATIVES: unequal by type (the static `==` and the dynamic one
+  would disagree); recording an `Option[Percent]` as an `Option[int]` (it would no longer match
+  `Option[Percent]`).
+- Proposed 2026-12-24 (branch `union-any-equality`): **an expression's place in a message takes in the
+  parentheses of its first and last operands**: `-(3)`, `not (a)`, `(a + b) * (c + d)`, `(a + b).c`. An
+  expression in parentheses alone is still shown without them. WHY: the quoted text lost one bracket of a
+  pair. ALTERNATIVES: giving the inner expression the parentheses too (every message about a value in
+  parentheses would move).
 - Settled on the user's delegation 2026-12-22 (branch `ch11-contracts`;
   [types](/spec/types/), [contracts](/spec/contracts/#a-narrower-type-of-the-same-values)): **a
   conversion named without a call is a function value where a function type is expected**
