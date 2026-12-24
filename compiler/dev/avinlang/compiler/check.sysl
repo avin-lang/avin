@@ -1875,8 +1875,8 @@ private solved_views(vars: Buf[Option[&Type]], views: Buf[TypeView]) -> Buf[Type
     var seen: Map[string, bool] = map()
     var out: Buf[TypeView] = buf()
     for v in views
-        val from = solve(vars, v.from)
-        val to = solve(vars, v.to)
+        val from = unlabeled(solve(vars, v.from))
+        val to = unlabeled(solve(vars, v.to))
         val key = type_key(from) + " as " + type_key(to)
         if seen.get(key) is Some(_) then continue
         seen.put(key, true)
@@ -5409,8 +5409,9 @@ private vary_args(f: Conformances, params: Buf[TypeParam], xs: Buf[&Type], ys: B
 // describes is already the one `to` describes. A value of a value type differs in representation
 // from an `Any` or a trait, so it stays itself.
 private view_part(f: Conformances, x: &Type, to: &Type) -> &Type
-    // A `@sendable` function is the plain one it is a subtype of, with no conversion.
-    if forgets_sendable(x, to) then return to
+    // A `@sendable` function is the plain one it is a subtype of, with no conversion, and a tuple with
+    // named parts the tuple without the names.
+    if forgets_sendable(x, to) || forgets_names(x, to) then return to
     if conforms(x, to) && !(*x is Nothing) then return x
     // A type argument with a lower bound is given only types the bound is seen as with no
     // conversion, so a value of any type is one of it through the bound.
@@ -21243,6 +21244,9 @@ private lazy_field_read(c: *Checker, at: Span, object: &TExpr, index: usize, ty:
 /** Field `index` of the one variant of `object`'s data type. */
 private data_field_read(c: *Checker, at: Span, object: &TExpr, index: usize) -> &TExpr = *zonk(c, object.ty) match
     Data(id, _, args) -> TExpr(at, variant_fields(c.data[id], id, 0, args)[index], Field(object, index))
+    Labeled(_, _) -> tuple_parts(zonk(c, object.ty)) match
+        Some(types) -> TExpr(at, types[index], Field(object, index))
+        None -> object
     _ -> TExpr(at, ErrorType, UnitConst)
 
 // A field declared without a type has its initializer's, so the class body is checked first, as far
@@ -23391,6 +23395,8 @@ private with_base(c: *Checker, at: Span, ty: &Type) -> bool
         Data(id, _, _) ->
             if c.data[id].variants.len() == 1 then return true
             c.note(unit, at, s"`${type_name(ty)}` has several variants, so `with` cannot know which fields a value has: `match` on it and make the new variant there")
+        Labeled(_, _) -> return true
+        Tuple(_) -> c.note(unit, at, s"`with` changes parts by name, and the parts of `${type_name(ty)}` have none")
         Class(_, _, _) -> c.note(unit, at, s"`with` makes a changed copy of a data value, and `${type_name(ty)}` is a class, whose object is changed through its `var` fields")
         TypeVar(_, _, _) -> c.note(unit, at, s"`with` makes a changed copy of a data value, and `${type_name(ty)}` is a type parameter, whose fields are not known")
         ErrorType -> ()
@@ -23412,6 +23418,7 @@ private with_path(c: *Checker, ty: &Type, change: FieldChange) -> Option[(Buf[us
             val through = joined_path(change.path, k)
             val one = *current match
                 Data(id, _, _) -> c.data[id].variants.len() == 1
+                Labeled(_, _) -> true
                 _ -> false
             if !one
                 val what = *current match
@@ -23422,11 +23429,9 @@ private with_path(c: *Checker, ty: &Type, change: FieldChange) -> Option[(Buf[us
                     _ -> s"`${type_name(current)}`"
                 c.note(unit, at, s"a path in `with` goes through data fields only, and `$through` holds $what: replace `$through` whole")
                 return None
-        val (id, args) = *current match
-            Data(id, _, args) -> (id, args)
-            _ -> return None
-        val d = c.data[id]
-        val names = d.variants[0].field_names
+        val (names, fields) = named_parts(c, current) match
+            Some(parts) -> parts
+            None -> return None
         var found: Option[usize] = None
         for i in 0..<names.len()
             if names[i] == name then found = Some(i)
@@ -23439,17 +23444,25 @@ private with_path(c: *Checker, ty: &Type, change: FieldChange) -> Option[(Buf[us
                     c.note_with(unit, at, s"`${type_name(current)}` has no field `$name`", field_among_note(c, names, name))
                 return None
         indices.push(index)
-        current = variant_fields(d, id, 0, args)[index]
+        current = fields[index]
     Some((indices, current))
+
+// The names and types of the fields `with` changes in a value of type `t`: those of a data type with
+// one variant, or the parts of a tuple with names.
+private named_parts(c: *Checker, t: &Type) -> Option[(Buf[string], Buf[&Type])] = *t match
+    Data(id, _, args) -> Some((c.data[id].variants[0].field_names, variant_fields(c.data[id], id, 0, args)))
+    Labeled(names, _) -> tuple_parts(t) match
+        Some(types) -> Some((names, types))
+        None -> None
+    _ -> None
 
 // The value of type `ty` at the field path `prefix` of the base held in local `held`, made again: a
 // field a change ends at is its new value, one a longer change goes through is made again the same
 // way, and any other is read from the base.
 private rebuilt_value(c: *Checker, at: Span, ty: &Type, held: usize, base_ty: &Type, prefix: Buf[usize], paths: Buf[Buf[usize]], locals: Buf[usize]) -> &TExpr
-    val (id, args) = *zonk(c, ty) match
-        Data(id, _, args) -> (id, args)
-        _ -> return TExpr(at, ErrorType, UnitConst)
-    val fields = variant_fields(c.data[id], id, 0, args)
+    val (_, fields) = named_parts(c, zonk(c, ty)) match
+        Some(parts) -> parts
+        None -> return TExpr(at, ErrorType, UnitConst)
     var made: Buf[&TExpr] = buf()
     for j in 0..<fields.len()
         var path: Buf[usize] = buf()
@@ -26244,7 +26257,7 @@ private multi_assign_expr(c: *Checker, e: &Expr, targets: Buf[&Expr], op: Option
     else
         val whole = check_expr(c, value, None)
         if *whole.ty is Nothing then never = true
-        *zonk(c, whole.ty) match
+        *plain(zonk(c, whole.ty)) match
             Tuple(item_types) ->
                 if item_types.len() != targets.len()
                     c.note(unit, value.span, s"this assigns ${count(targets.len(), "place")} from a tuple of ${item_types.len()}")
@@ -28445,6 +28458,9 @@ private viewed(c: *Checker, x: &Type, to: &Type) -> &Type
 private narrow_parts_widened(c: *Checker, x: &Type, to: &Type) -> &Type
     val y = zonk(c, to)
     *x match
+        Labeled(names, t) -> *y match
+            Labeled(ns, u) -> if same_names(names, ns) then Labeled(names, narrow_parts_widened(c, t, u)) else x
+            _ -> x
         Tuple(xs) -> *y match
             Tuple(ys) ->
                 if xs.len() != ys.len() then return x
@@ -34759,7 +34775,7 @@ private as_decided(c: *Checker, value: &TExpr, p: &Type) -> &TExpr
     val w = zonk(c, p)
     if same_type(t, w) || *t is Var(_) || *t is Nothing || *t is ErrorType then return value
     if *w is Union(_) && !is_reference(w) then return inject(c, value, w)
-    if is_reference(t) && !(*t is Tuple(_)) then return value
+    if is_reference(t) && !is_tuple(t) then return value
     if *w is AnyType then return to_any(c, value)
     to_trait(c, value, w)
 
@@ -34771,7 +34787,8 @@ private other_layout_inside(c: *Checker, p: &Type, t: &Type) -> bool
     val w = zonk(c, p)
     val v = zonk(c, t)
     *w match
-        Tuple(xs) -> *v match
+        Labeled(_, p) -> other_layout(c, p, plain(v))
+        Tuple(xs) -> *plain(v) match
             Tuple(ys) -> other_layout_among(c, None, xs, ys)
             _ -> false
         Function(_, r, _) -> *v match
@@ -36149,7 +36166,8 @@ private widened_clash(c: *Checker, p: &Type, actual: &Type) -> Option[WidenedCla
             Function(_, q, _) -> widened_clash(c, r, q)
             _ -> None
         ByName(r) -> widened_clash(c, r, given)
-        Tuple(xs) -> *given match
+        Labeled(_, p) -> widened_clash(c, p, plain(given))
+        Tuple(xs) -> *plain(given) match
             Tuple(ys) -> widened_clash_among(c, xs, ys)
             _ -> None
         Data(d, _, xs) -> *given match
@@ -36242,7 +36260,23 @@ private scalar_union_inside(c: *Checker, wanted: &Type, found: &Type) -> Option[
     None
 
 /** "expected `wanted`, found `found`" of `value`, the two named apart where they read the same. */
-private expected_found(c: *Checker, wanted: &Type, found: &Type, value: &Expr) -> string = expected_found_for(c, wanted, found, "", value)
+private expected_found(c: *Checker, wanted: &Type, found: &Type, value: &Expr) -> string = expected_found_for(c, wanted, found, "", value) + unnamed_parts_hint(zonk(c, wanted), zonk(c, found))
+
+// How a tuple already made is given the names of the tuple wanted: by writing one, since nothing says
+// its parts are those. Empty for any other types.
+private unnamed_parts_hint(wanted: &Type, found: &Type) -> string
+    val names = part_names(wanted) match
+        Some(names) -> names
+        None -> return ""
+    val parts = *found match
+        Tuple(parts) -> parts
+        _ -> return ""
+    if parts.len() != names.len() then return ""
+    var out = "; a tuple `t` already made is given names by writing which part is which, `("
+    for i in 0..<names.len()
+        if i > 0 then out = out + ", "
+        out = out + s"${names[i]} = t.$i"
+    out + ")`"
 
 private expected_found_for(c: *Checker, wanted: &Type, found: &Type, place: string, value: &Expr) -> string
     val (w, f) = names_apart(c, wanted, found)
@@ -36501,6 +36535,7 @@ private loosen_for(c: *Checker, t: &Type, open: *Buf[usize], covariant: bool, li
         // the argument is checked against.
         elif open_index(open, i) is Some(_) && is_capped(c, i) then fresh_var(c)
         else now
+    Labeled(names, tuple) -> Labeled(names, loosen_for(c, tuple, open, covariant, literals))
     Tuple(items) ->
         var parts: Buf[&Type] = buf()
         for item in items
@@ -36538,6 +36573,7 @@ private literal_hint(c: *Checker, t: &Type) -> &Type
     if takes_integers(c, now) || takes_decimals(c, now) then return now
     *now match
         Var(_) -> now
+        Labeled(names, tuple) -> Labeled(names, literal_hint(c, tuple))
         Tuple(items) ->
             var parts: Buf[&Type] = buf()
             for item in items
@@ -36561,6 +36597,7 @@ private reads_narrow(c: *Checker, t: &Type) -> bool
     val now = zonk(c, t)
     if narrow_base(c, now) is Some(_) then return true
     *now match
+        Labeled(_, tuple) -> reads_narrow(c, tuple)
         Tuple(items) ->
             for item in items
                 if reads_narrow(c, item) then return true
@@ -36621,7 +36658,10 @@ private constrain(c: *Checker, p: &Type, actual: &Type, open: *Buf[usize], covar
     val v = zonk(c, actual)
     *p match
         Var(i) -> return lower_bound(c, i, v, open, covariant)
-        Tuple(xs) -> *v match
+        Labeled(names, t) -> *v match
+            Labeled(ns, u) -> return same_names(names, ns) && constrain(c, t, u, open, covariant)
+            _ -> ()
+        Tuple(xs) -> *plain(v) match
             Tuple(ys) ->
                 if xs.len() != ys.len() then return false
                 for k in 0..<xs.len()
@@ -36814,6 +36854,7 @@ private outside_fresh(c: *Checker, i: usize, t: &Type) -> Option[(usize, &Type)]
         if !is_pattern_owner(o) then return None
         val k = o - pattern_owner(0)
         if k < c.sites.len() && i < c.sites[k].vars_mark then Some((k, TypeVar(o, j, name))) else None
+    Labeled(_, tuple) -> outside_fresh(c, i, tuple)
     Tuple(items) -> outside_fresh_in(c, i, items)
     Function(params, result, _) ->
         if outside_fresh_in(c, i, params) is Some(found) then return Some(found)
@@ -37746,12 +37787,20 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
             parts.push(items[0])
             parts.push(Pattern(Span(if rest.len() > 0 then rest[0].span.start else p.span.end, p.span.end), Sequence(rest)))
             list_pattern(c, p, "Cons", parts, ty, no_bind, "sequence patterns match a `Seq`")
-        Tuple(items) ->
+        Tuple(written) ->
             // A tuple pattern takes apart a tuple of the same size; a tuple is matched as a value
-            // with one variant whose fields are its parts.
+            // with one variant whose fields are its parts. Patterns naming parts are the pattern with
+            // `_` for each part left out.
             var parts: Buf[&Type] = buf()
             var ok = true
-            *zonk(c, ty) match
+            var items = written
+            if names_fields(written)
+                placed_parts(c, p, written, zonk(c, ty)) match
+                    Some(placed) -> items = placed
+                    None ->
+                        for a in written do check_pattern(c, a, ErrorType, no_bind)
+                        return TPattern(p.span, ErrorType, PWildcard)
+            *plain(zonk(c, ty)) match
                 Tuple(types) ->
                     if types.len() == items.len() then parts = types
                     else
@@ -37770,6 +37819,9 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
             val target = resolve_type(c, unit, written)
             val local = binder_local(c, binder, target, no_bind)
             if *target is ErrorType || !settled(zonk(c, ty)) then return TPattern(p.span, ErrorType, PWildcard)
+            if has_labels(target) && !says_names(c, zonk(c, ty), target)
+                c.note(unit, written.span, s"a value does not keep the names of a tuple's parts, and ${type_name_quoted(zonk(c, ty))} does not say them: match `${type_name(unlabeled(target))}`")
+                return TPattern(p.span, ErrorType, PWildcard)
             if narrow_id(c, target) is Some(id)
                 if !admitted_by(c, zonk(c, ty), id) then return admits_pattern(c, p, ty, target, id, local)
             if !may_match(c, ty, target)
@@ -37939,8 +37991,8 @@ private pattern_members(c: *Checker, p: &Pattern, members: Buf[&Type]) -> Buf[&T
                 if variants_named(c, path).len() > 0 then variant_of_member(c, path, z) else extractor_takes(c, path, z)
             Cons(_, _) -> is_list_type(c, z)
             Sequence(_) -> is_list_type(c, z) || seq_element(c, z) is Some(_)
-            Tuple(items) -> *z match
-                Tuple(parts) -> parts.len() == items.len()
+            Tuple(items) -> *plain(z) match
+                Tuple(parts) -> if names_fields(items) then has_parts_named(z, items) else parts.len() == items.len()
                 _ -> false
             _ -> false
         if fits then out.push(m)
@@ -38096,7 +38148,8 @@ private may_match(c: *Checker, from: &Type, to: &Type) -> bool
                     if same_type(up, x) then return true
                 (is_trait(c, j) && is_open(c, k)) || (is_trait(c, k) && is_open(c, j))
             _ -> false
-        Tuple(xs) -> *y match
+        Labeled(_, t) -> may_match(c, t, plain(y))
+        Tuple(xs) -> *plain(y) match
             Tuple(ys) ->
                 if xs.len() != ys.len() then return false
                 for i in 0..<xs.len()
@@ -38247,8 +38300,38 @@ private place_fields(variant: string, names: Buf[string], args: Buf[&Pattern], a
         patterns.push(s.unwrap_or(Pattern(at, Wildcard)))
     PlacedFields(patterns, faults)
 
-/** The note under a pattern naming a field `name` that a variant does not have: the field most likely
- * meant, or else the fields there are. */
+/** Whether the tuple type `t` has a part of each name the patterns `written` give. */
+private has_parts_named(t: &Type, written: Buf[&Pattern]) -> bool
+    for a in written
+        if a.kind is Field(name, _)
+            if part_named(t, name) is None then return false
+    true
+
+/** Whether a value of type `ty` known to be of type `target`, its tuples' names aside, has the names
+ * `target` gives them, since `ty` or a member of it says so. */
+private says_names(c: *Checker, ty: &Type, target: &Type) -> bool
+    for m in members_of(ty)
+        if fits(c, m, target) then return true
+    false
+
+/** The patterns `written` in the tuple pattern `p`, which names parts, in the order of the parts of
+ * the tuple `ty`, with `_` for each part left out; or `None`, the mistake reported, where `ty` has no
+ * such parts. */
+private placed_parts(c: *Checker, p: &Pattern, written: Buf[&Pattern], ty: &Type) -> Option[Buf[&Pattern]]
+    val unit = unit_of(c)
+    if *ty is ErrorType then return None
+    val names = part_names(ty) match
+        Some(names) -> names
+        None ->
+            c.note(unit, p.span, if is_tuple(ty) then s"this pattern names parts, and the parts of ${type_name_quoted(ty)} have no names: match them by position" else s"a tuple pattern matches a tuple, not ${type_name_quoted(ty)}")
+            return None
+    val placed = place_fields(type_name(ty), names, written, p.span)
+    for f in placed.faults
+        c.note_with(unit, f.span, f.message, if f.unknown is Some(n) then field_pattern_note(c, names, n) else "")
+    if placed.faults.len() > 0 then None else Some(placed.patterns)
+
+/** The note under a pattern naming a field `name` that a variant or a tuple does not have: the field
+ * most likely meant, or else the fields there are. */
 private field_pattern_note(c: *Checker, names: Buf[string], name: string) -> string
     val near = field_among_note(c, names, name)
     if near != "" || names.len() == 0 then return near
@@ -38947,7 +39030,7 @@ private extractor_pattern(c: *Checker, p: &Pattern, path: string, args: Buf[&Pat
     elif args.len() == 1 then part = args[0]
     else
         var parts = 0usize
-        if *zonk(c, inner) is Tuple(types) then parts = types.len()
+        if *plain(zonk(c, inner)) is Tuple(types) then parts = types.len()
         if parts != args.len()
             val gives = if parts == 0 then "one value" else s"$parts values"
             c.note(unit, at, s"$written gives ${type_name_quoted(zonk(c, inner))}, $gives, so it takes ${if parts == 0 then "one pattern" else s"$parts patterns"}, not ${args.len()}")

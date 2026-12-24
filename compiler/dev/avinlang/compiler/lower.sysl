@@ -24,6 +24,7 @@ mir_type(t: &Type) -> Option[MirType] = *t match
     Data(_, _, _) -> Some(MRef)
     Class(_, _, _) -> Some(MRef)
     Tuple(_) -> Some(MRef)
+    Labeled(_, _) -> Some(MRef)
     Function(_, _, _) -> Some(MRef)
     ByName(_) -> Some(MRef)
     // A function type's contextual parameter is passed as a value of its type.
@@ -861,7 +862,7 @@ private layout_made(l: *Lowering, t: &Type) -> DataLayout
             else
                 var fields: Buf[&Type] = buf()
                 for f in l.program.classes[id].fields
-                    fields.push(substitute(f.ty.unwrap_or(ErrorType), class_owner(id), args))
+                    fields.push(unlabeled(substitute(f.ty.unwrap_or(ErrorType), class_owner(id), args)))
                 val shape = variant_layout(l, key, 0, fields, false, !is_atomic_class(l.program.classes[id]), method_table(l, t), record, call_entry(l, t))
                 variants.push(shape)
                 // A Sysl handle has no fields of its own: its first word is the counted Sysl
@@ -1072,6 +1073,7 @@ private many_spellings(t: &Type) -> bool = *t match
     ErrorType -> true
     Var(_) -> true
     Union(_) -> true
+    Labeled(_, tuple) -> many_spellings(tuple)
     Tuple(items) -> any_many_spellings(items)
     Function(params, result, _) -> any_many_spellings(params) || many_spellings(result)
     ByName(inner) -> many_spellings(inner)
@@ -1590,7 +1592,7 @@ private implementation_args(l: *Lowering, t: &Type, m: usize) -> Buf[&Type]
             if ancestor_type(l.program.classes, l.program.data, t, k) is None
                 for n in 0..<l.program.instances.len()
                     if instance_args(f, n, t) is Some(args)
-                        val stated = substitute(l.program.instances[n].trait_type, instance_owner(n), args)
+                        val stated = unlabeled(substitute(l.program.instances[n].trait_type, instance_owner(n), args))
                         if ancestor_type(l.program.classes, l.program.data, stated, k) is Some(a)
                             if *a is Class(_, _, xs) then return xs
     if l.program.symbols[m].owner_class is None
@@ -2494,7 +2496,7 @@ private holds_handles(l: *Lowering, t: &Type, seen: *Buf[string], hidden: bool =
                 return false
             if k.decl.modifier == "trait" || k.decl.modifier == "open" || k.decl.modifier == "abstract" then return hidden
             for f in k.fields
-                if holds_handles(l, substitute(f.ty.unwrap_or(ErrorType), class_owner(id), args), seen, hidden) then return true
+                if holds_handles(l, unlabeled(substitute(f.ty.unwrap_or(ErrorType), class_owner(id), args)), seen, hidden) then return true
             false
         Function(_, _, _) -> hidden
         ByName(_) -> hidden
@@ -2631,7 +2633,7 @@ private object_may_reach(l: *Lowering, t: &Type, seen: *Buf[string], depth: usiz
             if seen_before(seen, t) then return false
             var fields: Buf[&Type] = buf()
             for f in k.fields
-                fields.push(substitute(f.ty.unwrap_or(ErrorType), class_owner(id), args))
+                fields.push(unlabeled(substitute(f.ty.unwrap_or(ErrorType), class_owner(id), args)))
             any_reaches_handle(l, fields, seen, depth)
         Unit | Nothing | Bool | Char | Real | Str | Byte | Int(_) -> false
         _ -> true
@@ -2679,7 +2681,7 @@ private class_ancestors(l: *Lowering, t: &Type, out: *Buf[&Type])
     if *t is Data(d, _, xs)
         for required in l.program.data[d].traits
             if !conformance_holds(lowering_conformances(l), data_owner(d), required, xs) then continue
-            val parent = substitute(required, data_owner(d), xs)
+            val parent = unlabeled(substitute(required, data_owner(d), xs))
             var seen = false
             for i in 0..<out.len()
                 if same_type(out[i], parent) then seen = true
@@ -2696,8 +2698,8 @@ private class_ancestors(l: *Lowering, t: &Type, out: *Buf[&Type])
     val symbol = l.program.classes[k]
     var parents: Buf[&Type] = buf()
     for required in symbol.traits
-        if conformance_holds(lowering_conformances(l), class_owner(k), required, args) then parents.push(substitute(required, class_owner(k), args))
-    if symbol.superclass is Some(sup) then parents.push(substitute(sup, class_owner(k), args))
+        if conformance_holds(lowering_conformances(l), class_owner(k), required, args) then parents.push(unlabeled(substitute(required, class_owner(k), args)))
+    if symbol.superclass is Some(sup) then parents.push(unlabeled(substitute(sup, class_owner(k), args)))
     for parent in parents
         var seen = false
         for i in 0..<out.len()
@@ -4277,7 +4279,7 @@ private written_concrete(l: *Lowering, t: &Type) -> &Type
     var out = substitute(solve(l.program.vars, t), l.subst_owner, l.subst)
     for r in l.refined
         out = substitute(out, r.owner, r.args)
-    if l.self_owner == 0 then out else substitute(out, l.self_owner, l.self_args)
+    unlabeled(if l.self_owner == 0 then out else substitute(out, l.self_owner, l.self_args))
 
 /** What a lambda or local function written inside refining patterns' scopes reads back of them at
  * the copy being lowered: each pattern's matched type, at the copy and at what the patterns around
@@ -4487,7 +4489,7 @@ module_prefix(module_name: string) -> string = if module_name == "" then "<progr
  * type arguments. It tells apart any two types `type_key` tells apart, since two types of one module
  * never share a name but an object and its companion, and it never depends on the numbers the checker
  * gave the program's types in the order it found them, which an edit elsewhere moves. */
-stable_type_key(program: TProgram, t: &Type) -> string = *t match
+stable_type_key(program: TProgram, t: &Type) -> string = *plain(t) match
     Tuple(items) -> "(" + stable_key_list(program, items) + ")"
     Function(params, result, sendable) -> (if sendable then "@sendable (" else "(") + stable_key_list(program, params) + ") -> " + stable_type_key(program, result)
     ByName(inner) -> "-> " + stable_type_key(program, inner)
@@ -10158,6 +10160,7 @@ private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
  * `string | int` are one type, with one rendering, so its name may not follow whichever spelling the
  * program or an earlier build of it lowered first. */
 private in_key_order(program: TProgram, t: &Type) -> &Type = *t match
+    Labeled(_, tuple) -> in_key_order(program, tuple)
     Tuple(items) -> Tuple(all_in_key_order(program, items))
     Function(params, result, sendable) -> Function(all_in_key_order(program, params), in_key_order(program, result), sendable)
     ByName(inner) -> ByName(in_key_order(program, inner))
