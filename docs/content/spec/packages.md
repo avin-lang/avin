@@ -375,7 +375,7 @@ by every command that reads the package, naming the package, its directory and w
 the cache's copy and build again, or run `avin vendor`. To build with changes of your own, depend on a
 copy of the package by `path`. Every build compares the sizes and times of the package's files with
 those they had when they last hashed as recorded, and hashes them again only where these differ, so
-a file merely written again or copied is no change. That record is `@v<version>.files` beside a cache
+a file merely written again or copied is no change. That record is `.@v<version>.files` beside a cache
 entry, and for a vendored package a file under the project's `.avin/vendor/`, never in `vendor/`
 itself. A `.DS_Store`, which a file browser leaves behind, changes nothing, and neither does a
 symbolic link, which is no part of the hash.
