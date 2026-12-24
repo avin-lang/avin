@@ -226,9 +226,9 @@ add() = println("added")
 button(label: string, act: () -> unit) = act()
 
 main()
-  button("Add one", () -> add)   // warning: `add` is named here but not called
+  button("Add one", () -> add) // warning: `add` is named here but not called
   button("Add one", () -> add()) // calls it at each press
-  button("Add one", add)         // so does passing the function itself
+  button("Add one", add) // so does passing the function itself
 ```
 
 The warning is at the function, and says how to call it and how to drop it on purpose:
