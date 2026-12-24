@@ -25568,6 +25568,31 @@ private takes_an_integer(c: *Checker, ms: Buf[usize]) -> bool
 // Whether `op` is one of the shifts, `<<`, `>>` or `>>>`.
 private shift_operator(op: BinaryOp) -> bool = op is ShiftLeft || op is ShiftRight || op is ShiftRightLogical
 
+/** Whether operator `name` on a value of type `t` is its core trait's, `Add`'s for `+` and `Ord`'s for
+ * `<`, though a method is named as the operator is: `t` implements the core trait, and each such
+ * method is another trait's, not the type's own. */
+private core_operator(c: *Checker, t: &Type, name: string) -> bool
+    if bounded_receiver(t) then return false
+    val ms = methods_of(c, t, name)
+    if ms.len() == 0 then return false
+    for m in ms
+        if trait_behind(c, m) is None then return false
+    val trait_name = name match
+        "+" -> "Add"
+        "-" -> "Sub"
+        "*" -> "Mul"
+        "/" -> "Div"
+        "rem" -> "Rem"
+        "mod" -> "Mod"
+        "<" | "<=" | ">" | ">=" -> "Ord"
+        _ -> return false
+    val k = c.core.trait_named(trait_name) match
+        Some(k) -> k
+        None -> return false
+    for m in ms
+        if stated_for(c, m, k) || trait_behind(c, m) == Some(k) then return false
+    trait_view(c, t, k) is Some(_)
+
 /** Whether `a op b` with `a` of type `t` calls `a`'s method named `op`. `op` is `&`, `^`, `|`, `<<`,
  * `>>` or `>>>`, and `t` is not an integer or a byte, whose bitwise and shift operators are the machine's, but
  * has such a method; or `op` is `+`, `-`, `*`, `/`, `mod` or `rem`, and `t` is a data type, a class, an
@@ -25580,7 +25605,7 @@ private operator_method(c: *Checker, op: BinaryOp, t: &Type) -> bool
     if op is BitAnd || op is BitOr || op is BitXor || shift_operator(op)
         if *known is Int(_) || *known is Byte then return false
         return methods_of(c, known, name).len() > 0 || forwards_operator(c, known, name)
-    if !arithmetic_method_name(name) || !has_operator_traits(c, known) then return false
+    if !arithmetic_method_name(name) || !has_operator_traits(c, known) || core_operator(c, known, name) then return false
     takes_one_argument(c, methods_of(c, known, name)) || forwards_operator(c, known, name)
 
 // `a | b` on a type with a method `|` is the call `a.|(b)`, as a symbol method's infix call is, and
@@ -26289,7 +26314,7 @@ private link_method(c: *Checker, op: CompareOp, left: &TExpr, right: &TExpr) -> 
  * name taking one argument. Where it has none, the comparison is `Ord`'s. */
 private ordering_method(c: *Checker, op: CompareOp, t: &Type) -> bool
     val known = zonk(c, t)
-    settled(known) && has_operator_traits(c, known) && (takes_one_argument(c, methods_of(c, known, compare_spelling(op))) || forwards_operator(c, known, compare_spelling(op)))
+    settled(known) && has_operator_traits(c, known) && !core_operator(c, known, compare_spelling(op)) && (takes_one_argument(c, methods_of(c, known, compare_spelling(op))) || forwards_operator(c, known, compare_spelling(op)))
 
 private is_trait_type(c: *Checker, t: &Type) -> bool = *t match
     Class(id, _, _) -> is_trait(c, id)
@@ -27666,7 +27691,7 @@ private push_yield_frame(c: *Checker, source: &TExpr, next: usize)
     val ty = zonk(c, source.ty)
     if !settled(ty) then return
     var takes: Buf[&Type] = buf()
-    for m in methods_of(c, ty, "flatMap")
+    for m in comprehension_methods(c, ty, "flatMap")
         val params = c.symbols[m].params
         if params.len() == 0 then return
         *params[params.len() - 1] match
@@ -27746,8 +27771,45 @@ private comprehension_call(c: *Checker, at: Span, source_span: Span, receiver: &
         return TExpr(at, ErrorType, UnitConst)
     call_method(c, at, source_span, receiver, name, ms, args, None, expected, false)
 
-/** The methods of `name` a call on a value of type `t` chooses among, as a call written out sees them. */
-private comprehension_methods(c: *Checker, t: &Type, name: string) -> Buf[usize] = methods_of(c, t, name)
+/** The methods of `name` a comprehension calls on a value of type `t`: the core trait's, `Functor`'s
+ * `map` or `Monad`'s `flatMap`, where an impl of it gives the type one, whatever the file sees; and
+ * those a call written out finds, but for another trait's of the same parameter types. */
+private comprehension_methods(c: *Checker, t: &Type, name: string) -> Buf[usize]
+    val found = methods_of(c, t, name)
+    val x = zonk(c, t)
+    val all = *x match
+        Class(k, _, _) -> if is_trait(c, k) then return found else methods_named(c, k, name)
+        TypeVar(_, _, _) | Applied(_, _) | Union(_) | ErrorType | Var(_) | Nothing -> return found
+        _ -> receiver_methods(c, x, name)
+    var out: Buf[usize] = buf()
+    for m in all
+        trait_behind(c, m) match
+            Some(k) -> if core_functor(c, k) then out.push(m)
+            None -> ()
+    if out.len() == 0 then return found
+    val core_count = out.len()
+    for m in found
+        if contains_id(out, m) then continue
+        var hidden = false
+        if trait_behind(c, m) is Some(_)
+            for i in 0..<core_count
+                if same_params_seen(c, x, out[i], m) then hidden = true
+        if !hidden then out.push(m)
+    // The type's own method is found first, as in a call written out.
+    var own: Buf[usize] = buf()
+    for m in out
+        var hidden = false
+        if trait_behind(c, m) is Some(_)
+            for o in out
+                if trait_behind(c, o) is None && trait_method_of(c, o) is None && same_params_seen(c, x, o, m) then hidden = true
+        if !hidden then own.push(m)
+    own
+
+/** Whether trait `k` is one of the core library's that a comprehension's calls belong to. */
+private core_functor(c: *Checker, k: usize) -> bool
+    for name in ["Functor", "Applicative", "Monad", "Filter", "Traverse", "Iterable", "Seq"]
+        if c.classes[k].name == name && c.classes[k].module_name == CoreModule then return true
+    false
 
 /** Evaluates `value` into a new hidden local `name` of type `ty`, adding the binding to `lets`. */
 private hold(c: *Checker, at: Span, name: string, ty: &Type, value: &TExpr, lets: *Buf[&TExpr])
@@ -30122,7 +30184,12 @@ private trait_call(c: *Checker, at: Span, name_span: Span, target: &Expr, k: usi
         for a in rest
             check_ignored(c, a.value)
         return TExpr(at, ErrorType, UnitConst)
-    call_method(c, at, name_span, receiver, name, implemented_through(c, ty, k, name), rest, explicit, expected, false)
+    val ms = implemented_through(c, ty, k, name)
+    // The value written first is all a method declared without a parameter list takes.
+    if rest.len() == 0
+        for m in ms
+            if is_parameterless(c, m) then return method_call(c, at, name_span, receiver, m, rest, explicit, expected, false, buf())
+    call_method(c, at, name_span, receiver, name, ms, rest, explicit, expected, false)
 
 private trait_name_written(target: &Expr) -> string = target.kind match
     Name(n) -> n
