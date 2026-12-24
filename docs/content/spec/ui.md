@@ -11,13 +11,13 @@ its events, and **syslui-sdl**, which opens the window and runs the frame loop, 
 layer written in Avin: components and the state they keep. A program adds it to its dependencies,
 and its module's import binds `ui`:
 
-```text
+```hocon
 dependencies {
   ui { git = "github.com/avin-lang/ui", version = "0.0.1" }
 }
 ```
 
-```text
+```avin
 import dev.avinlang.ui.{View, app, button, column, invalidate, run, text}
 ```
 

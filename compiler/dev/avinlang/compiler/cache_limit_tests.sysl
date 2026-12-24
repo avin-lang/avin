@@ -1,0 +1,300 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.fs.{canonicalize, entries, exists, make_dir_all, make_temp_dir, metadata, read_text, remove_dir_all, remove_file, set_modified, write_text}
+import sysl.time.{Instant, micros, monotonic, now}
+
+// How near its limit a sweep keeps the cache (`cache.sysl`): what goes first, how far recent use
+// protects an entry, what a disk short of space changes, and what a lock holds against any of it.
+
+private const Minute: long = 60000000
+
+private minutes_ago(n: long) -> Instant = now() - micros(n * Minute)
+
+private limit_layout(dir: string) -> CacheLayout
+    val layout = CacheLayout(dir + "/cache", "", Version, "", "")
+    make_dir_all(layout.dir).unwrap()
+    layout
+
+/** An object of `size` bytes in the cache, last used `minutes` ago. */
+private object_at(layout: CacheLayout, name: string, size: usize, minutes: long) -> string
+    val p = layout.dir + "/units/" + name
+    make_dir_all(layout.dir + "/units").unwrap()
+    write_text(p, "x".repeat(size)).unwrap()
+    set_modified(p, minutes_ago(minutes)).unwrap()
+    p
+
+/** A program's directory of about `size` bytes, built for `program` and last used `minutes` ago. */
+private entry_at(layout: CacheLayout, name: string, program: string, size: usize, minutes: long) -> string
+    val p = layout.dir + "/build/" + name
+    make_dir_all(p).unwrap()
+    write_text(p + "/prog-O2", "x".repeat(size)).unwrap()
+    write_text(p + "/" + ProgramLock, program + "\n").unwrap()
+    set_modified(p, minutes_ago(minutes)).unwrap()
+    p
+
+private info_of(layout: CacheLayout, limit: Option[long], shortage: long = 0) -> string
+    var said = ""
+    cache_info(layout, limit, now().us, s -> said = said + s + "\n", shortage)
+    said
+
+@test("the space a sweep keeps free is a tenth of the disk, and at most fifty gibibytes")
+shortage()
+    val g: long = 1073741824
+    assert_eq(shortage_of(1000 * g, 50 * g), 0)
+    assert_eq(shortage_of(1000 * g, 50 * g - 1), 1)
+    assert_eq(shortage_of(1000 * g, 0), 50 * g)
+    assert_eq(shortage_of(100 * g, 10 * g), 0)
+    assert_eq(shortage_of(100 * g, 4 * g), 6 * g)
+    assert_eq(shortage_of(0, 0), 0)
+    // A directory that is not there has no disk to ask.
+    assert_eq(disk_shortage("/no/such/directory"), 0)
+
+@test("a sweep's target is the limit, and on a disk short of space as far below it as makes that up, down to half")
+target()
+    assert_eq(sweep_target(1000, 5000, 0), 1000)
+    assert_eq(sweep_target(1000, 5000, 1), 1000)
+    assert_eq(sweep_target(1000, 5000, 4000), 1000)
+    assert_eq(sweep_target(1000, 5000, 4300), 700)
+    assert_eq(sweep_target(1000, 5000, 9000), 500)
+    assert_eq(sweep_target(1000, 900, 100), 800)
+    assert_eq(sweep_target(1000, 400, 100), 500)
+    assert_eq(sweep_target(0, 400, 100), 0)
+
+@test("recent entries go past twice the limit, least recently used first, and an object used in the last ten minutes never")
+recent_use_is_bounded()
+    val dir = make_temp_dir("avin-limit-recent").unwrap()
+    defer _ = remove_dir_all(dir)
+    val layout = limit_layout(dir)
+    val a = object_at(layout, "a.o", 1000, 50)
+    val b = object_at(layout, "b.o", 1000, 40)
+    val c = object_at(layout, "c.o", 1000, 30)
+    val d = object_at(layout, "d.o", 1000, 5)
+    // At twice the limit exactly, all of it stays; past it, the oldest go until it is there.
+    assert_eq(sweep_cache(layout, Some(2000), now().us).evicted, 0)
+    assert_eq(sweep_cache(layout, Some(1500), now().us).evicted, 1)
+    assert(!exists(a))
+    assert(exists(b))
+    assert_eq(sweep_cache(layout, Some(0), now().us).evicted, 2)
+    assert(!exists(b))
+    assert(!exists(c))
+    assert(exists(d))
+    // An entry older than the hour goes once the cache is past the limit itself.
+    val old = object_at(layout, "old.o", 1000, 70)
+    assert_eq(sweep_cache(layout, Some(1500), now().us).evicted, 1)
+    assert(!exists(old))
+
+@test("a disk short of space spares nothing for being recent, and takes the cache below its limit, to half at most")
+short_disk()
+    val dir = make_temp_dir("avin-limit-short").unwrap()
+    defer _ = remove_dir_all(dir)
+    val layout = limit_layout(dir)
+    for i in 0..<10
+        _ = object_at(layout, s"o$i.o", 1000, long(50 - i))
+    // Within twice the limit, a sweep takes nothing; with the disk short it goes to the limit.
+    assert_eq(sweep_cache(layout, Some(8000), now().us).evicted, 0)
+    assert_eq(sweep_cache(layout, Some(8000), now().us, 100).evicted, 2)
+    assert(!exists(layout.dir + "/units/o1.o"))
+    assert(exists(layout.dir + "/units/o2.o"))
+    // Within the limit already, it goes as far below as the disk is short.
+    assert_eq(sweep_cache(layout, Some(8000), now().us, 1500).evicted, 2)
+    // And never below half the limit.
+    assert_eq(sweep_cache(layout, Some(8000), now().us, 1000000).evicted, 2)
+    assert_eq(entries(layout.dir + "/units").unwrap().len(), 4)
+    // With no limit nothing goes, however short the disk.
+    assert_eq(sweep_cache(layout, None, now().us, 1000000).evicted, 0)
+
+@test("the entry of a program no longer there goes at every sweep, however recent and whatever the limit")
+gone_programs_go()
+    val dir = make_temp_dir("avin-limit-gone").unwrap()
+    defer _ = remove_dir_all(dir)
+    val layout = limit_layout(dir)
+    make_dir_all(dir + "/here").unwrap()
+    write_text(dir + "/one.avin", "main() = ()\n").unwrap()
+    val here = entry_at(layout, "here-1", dir + "/here", 100, 0)
+    val file = entry_at(layout, "one-1", dir + "/one.avin", 100, 0)
+    val gone = entry_at(layout, "gone-1", dir + "/gone", 100, 0)
+    // A directory that names no program is not known to be gone.
+    val unnamed = entry_at(layout, "unnamed-1", "", 100, 0)
+    assert(entry_program(unnamed) is None)
+    assert_eq(entry_program(gone).unwrap(), dir + "/gone")
+    assert(info_of(layout, None).contains(dir + "/gone, no longer there\n"), info_of(layout, None))
+    val swept = sweep_cache(layout, None, now().us)
+    assert_eq(swept.evicted, 1)
+    assert(!exists(gone))
+    assert(exists(here))
+    assert(exists(file))
+    assert(exists(unnamed))
+
+@test("past the limit, one-file programs in temporary directories go before anything else, however recent")
+temporary_programs_go_first()
+    val dir = make_temp_dir("avin-limit-temp").unwrap()
+    defer _ = remove_dir_all(dir)
+    val layout = limit_layout(dir)
+    make_dir_all(dir + "/tmp/package").unwrap()
+    make_dir_all(dir + "/work").unwrap()
+    write_text(dir + "/tmp/probe.avin", "main() = ()\n").unwrap()
+    write_text(dir + "/work/kept.avin", "main() = ()\n").unwrap()
+    val probe = entry_at(layout, "probe-1", dir + "/tmp/probe.avin", 1000, 1)
+    val package = entry_at(layout, "package-1", dir + "/tmp/package", 1000, 30)
+    val kept = entry_at(layout, "kept-1", dir + "/work/kept.avin", 1000, 40)
+    val old = entry_at(layout, "old-1", dir + "/work", 1000, 90)
+    assert_eq(sweep_cache(layout, Some(5000), now().us).evicted, 0)
+    assert_eq(sweep_cache(layout, Some(3500), now().us).evicted, 1)
+    assert(!exists(probe))
+    assert(exists(old))
+    assert_eq(sweep_cache(layout, Some(2500), now().us).evicted, 1)
+    assert(!exists(old))
+    assert(exists(package))
+    assert(exists(kept))
+
+@test("a file is temporary under the machine's temporary directory or one named tmp, and not beside them")
+temporary_files()
+    val dir = make_temp_dir("avin-limit-names").unwrap()
+    defer _ = remove_dir_all(dir)
+    val real = canonicalize(dir).unwrap()
+    assert(is_temporary(real + "/x.avin", dir))
+    assert(is_temporary(real + "/x.avin", dir + "/"))
+    assert(is_temporary("/private/tmp/x.avin", ""))
+    assert(is_temporary("/home/me/tmp/deep/x.avin", dir))
+    assert(!is_temporary(real + "x/x.avin", dir))
+    assert(!is_temporary("/home/me/tmpfiles/x.avin", dir))
+    assert(!is_temporary("/home/me/x.avin", ""))
+
+@test("a held entry is never evicted, whatever the limit, the disk and its program; let go, it is")
+held_entries_stay()
+    val dir = make_temp_dir("avin-limit-held").unwrap()
+    defer _ = remove_dir_all(dir)
+    val layout = limit_layout(dir)
+    val program = dir + "/gone"
+    val entry = entry_at(layout, "held-1", program, 100, 300)
+    // Two hold it at once, as two builds do, and either is enough.
+    var one = hold_entry(entry, program, false).unwrap()
+    var two = hold_entry(entry, program, false).unwrap()
+    set_modified(entry, minutes_ago(300)).unwrap()
+    assert(entry_in_use(entry))
+    for turn in 0..<2
+        val swept = sweep_cache(layout, Some(0), now().us, 1000000)
+        assert_eq(swept.evicted, 0)
+        assert(swept.held > 0)
+        assert(sweep_text(swept).contains("in use by running builds and programs"), sweep_text(swept))
+        assert_eq(clean_cache(layout, None, false, now().us).evicted, 0)
+        assert(exists(entry + "/prog-O2"))
+        _ = one.close()
+    _ = two.close()
+    assert(!entry_in_use(entry))
+    // The locks a running executable and a session hold count as well.
+    var slot = take_slot(entry + "/prog-O2.running-").unwrap()
+    set_modified(entry, minutes_ago(300)).unwrap()
+    assert(entry_in_use(entry))
+    assert_eq(sweep_cache(layout, Some(0), now().us).evicted, 0)
+    slot.release()
+    set_modified(entry, minutes_ago(300)).unwrap()
+    val swept = sweep_cache(layout, Some(0), now().us)
+    assert_eq(swept.evicted, 1)
+    assert_eq(swept.held, 0)
+    assert(!exists(entry))
+    assert_eq(entries(layout.dir + "/build").unwrap().len(), 0)
+
+@test("holding an entry names its program once, touches it, and makes it only when asked to")
+holding()
+    val dir = make_temp_dir("avin-limit-hold").unwrap()
+    defer _ = remove_dir_all(dir)
+    val entry = dir + "/build/p-1"
+    write_text(dir + "/p.avin", "main() = ()\n").unwrap()
+    assert(hold_entry(entry, dir + "/p.avin", false) is None)
+    assert(!exists(entry))
+    var first = hold_entry(entry, dir + "/p.avin", true).unwrap()
+    set_modified(entry, minutes_ago(90)).unwrap()
+    var second = hold_entry(entry, dir + "/p.avin", true).unwrap()
+    assert(metadata(entry).unwrap().modified.us > now().us - Minute)
+    assert_eq(read_text(entry + "/" + ProgramLock).unwrap(), canonicalize(dir + "/p.avin").unwrap() + "\n")
+    _ = first.close()
+    _ = second.close()
+    // Where the directory cannot be made there is nothing to hold.
+    assert(hold_entry(dir + "/p.avin/build", dir + "/p.avin", true) is None)
+
+@test("a program's first build names it in its directory, and holds it until it is released")
+builds_hold_their_entries()
+    val dir = make_temp_dir("avin-limit-build").unwrap()
+    defer _ = remove_dir_all(dir)
+    val real = repository_toolchain()
+    val tc = real.building_in(dir + "/build")
+    val source = dir + "/h.avin"
+    val text = "main() -> int = 0\n"
+    write_text(source, text).unwrap()
+    val entry = build_cache(tc.builds, source)
+    for built in [true, false]
+        var made = cached_build(tc, source, single_file(source_of(source, text)), false, "-O0", buf(), buf()).unwrap()
+        assert_eq(made.built, built)
+        assert_eq(entry_program(entry).unwrap(), canonicalize(source).unwrap())
+        assert(entry_in_use(entry))
+        made.release()
+        assert(!entry_in_use(entry))
+
+@test("avin cache info names the largest programs' directories, and says why the cache is over its limit")
+info_says_why()
+    val dir = make_temp_dir("avin-limit-info").unwrap()
+    defer _ = remove_dir_all(dir)
+    val layout = limit_layout(dir)
+    make_dir_all(dir + "/work").unwrap()
+    for i in 1..<8
+        _ = entry_at(layout, s"p$i-1", dir + "/work", usize(i) * 10240, 30)
+    val within = info_of(layout, Some(10485760))
+    assert(!within.contains("over limit"), within)
+    assert(!within.contains("disk "), within)
+    // The five largest, the largest first.
+    assert_eq(within.split("\nlargest ").len, 6)
+    assert(within.contains(s"largest      70K    $dir/work, used 30 min ago\nlargest      60K "), within)
+    assert(!within.contains("largest      20K"), within)
+    val recent = info_of(layout, Some(102400))
+    assert(recent.contains("was used within the hour, which is kept up to 2 times the limit; builds sweep the cache every 10 min, `avin cache trim` now\n"), recent)
+    assert(!recent.contains("is in use"), recent)
+    assert(!recent.contains("goes first"), recent)
+    var held = hold_entry(layout.dir + "/build/p7-1", dir + "/work", false).unwrap()
+    set_modified(layout.dir + "/build/p1-1", minutes_ago(90)).unwrap()
+    val short = info_of(layout, Some(102400), 1048576)
+    assert(short.contains("\ndisk         1.0M short of the space a sweep keeps free"), short)
+    assert(short.contains(": 70K is in use by running builds and programs; "), short)
+    assert(short.contains("was used within the hour, which is not spared while the disk is short of space; 10K is older and goes first; "), short)
+    _ = held.close()
+
+@test("module files no manifest names are kept for an hour only up to a size, the newest of them")
+spare_module_files_are_bounded()
+    val dir = make_temp_dir("avin-limit-mod").unwrap()
+    defer _ = remove_dir_all(dir)
+    for i in 0..<6
+        write_text(dir + s"/m$i.mod", "x".repeat(1000)).unwrap()
+        set_modified(dir + s"/m$i.mod", minutes_ago(long(i + 1))).unwrap()
+    write_text(dir + "/big.mod", "x".repeat(5000)).unwrap()
+    write_text(dir + "/w.mod.pending-1-1", "x".repeat(5000)).unwrap()
+    write_text(dir + "/manifest", "m5.mod\n").unwrap()
+    var named: Buf[string] = buf()
+    named.push("m5.mod")
+    // The one named stays whatever its age, a write under way too; of the rest, the newest that fit.
+    assert_eq(trim_instance_store(dir, named, 2500), 4)
+    for name in ["m0.mod", "m1.mod", "m5.mod", "manifest", "w.mod.pending-1-1"]
+        assert(exists(dir + "/" + name), name)
+    assert_eq(entries(dir).unwrap().len(), 5)
+    assert_eq(trim_instance_store(dir, named, 0), 2)
+    assert_eq(trim_instance_store(dir, named, 0), 0)
+
+@test("a sweep of a thousand entries of forty files each takes a few seconds at most")
+sweep_is_cheap()
+    val dir = make_temp_dir("avin-limit-many").unwrap()
+    defer _ = remove_dir_all(dir)
+    val layout = limit_layout(dir)
+    make_dir_all(dir + "/work").unwrap()
+    for i in 0..<1000
+        val entry = entry_at(layout, s"p$i-1", dir + "/work", 10, 30)
+        make_dir_all(entry + "/incremental/program-O2").unwrap()
+        for j in 0..<38
+            write_text(entry + s"/incremental/program-O2/$j.mod", "x").unwrap()
+        set_modified(entry, minutes_ago(30)).unwrap()
+    val began = monotonic()
+    assert_eq(sweep_cache(layout, Some(10485760), now().us).evicted, 0)
+    val took = monotonic() - began
+    println(s"swept 1000 entries in ${took.us / 1000} ms")
+    assert(took.us < 20000000, s"${took.us}")

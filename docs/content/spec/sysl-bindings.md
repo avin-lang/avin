@@ -8,7 +8,7 @@ Avin's standard library is written in Avin. Where Sysl already provides somethin
 time, hashing, text encoding, C libraries through Sysl's own FFI — Avin code reaches it through a
 **binding**: an Avin declaration that names a Sysl function and states its signature in Avin types.
 
-```text
+```avin
 module avin.fs
 
 @sysl("sysl.fs.read_text")
@@ -25,7 +25,7 @@ ordinary function: it is called, overloaded, given defaults and passed as a valu
 binding that passes its arguments [by name](#arguments-passed-by-name) may leave a parameter with a
 Sysl default to Sysl.
 
-```text
+```avin
 @sysl("sysl.text.to_upper")
 upper(s: string) -> string
 
@@ -69,7 +69,7 @@ sysl-dependencies {
 }
 ```
 
-```text
+```avin
 @sysl("avintest.digits.digit_sum")
 digitSum(n: int) -> int
 ```
@@ -91,7 +91,7 @@ directory builds the shims again; nothing else about it does.
 A binding may name a Sysl type's **associated function**, one declared in the type's body without a
 receiver, by its module, the type and its name, as Sysl code importing the type would call it:
 
-```text
+```avin
 @sysl("sh.sysl.ui.DockArrangement")
 data DockArrangement(text: string)
 
@@ -113,7 +113,7 @@ private parseArrangement(text: string) -> Result[DockArrangement, DockTextError]
   [generic binding](#generics), whose type parameters Sysl infers at each instance the program
   calls:
 
-  ```text
+  ```avin
   @sysl("avintest.statics.Cell.of")
   cellOf[T: Boundary](v: T) -> Cell[T]
   ```
@@ -123,7 +123,7 @@ private parseArrangement(text: string) -> Result[DockArrangement, DockTextError]
   trait, and a type keeps what is its own in its companion object. The companion reads the binding
   on the type's name:
 
-  ```text
+  ```avin
   object DockArrangement
     parse(text: string) -> Result[DockArrangement, DockTextError] = parseArrangement(text)
 
@@ -149,7 +149,7 @@ error: the Sysl binding `steps` does not match `avintest.statics.Spot.steps`: 's
 A module-level `val` with `@sysl`, a declared type and no initializer binds a Sysl constant, named by
 its module and name:
 
-```text
+```avin
 @sysl("sh.sysl.sdl3.KMOD_LGUI")
 val kmodLgui: int
 
@@ -189,7 +189,7 @@ in any order, and **every parameter it leaves out takes the Sysl function's own 
 Sysl evaluates at each call, exactly as for a Sysl caller that leaves the argument out. A binding
 never repeats a Sysl default, so it never goes stale when the Sysl function's defaults change.
 
-```text
+```avin
 @sysl("sh.sysl.ui_sdl.app", named)
 private appOf(
     title: string,
@@ -245,7 +245,7 @@ A binding's integer result takes any Sysl integer, of any width and either sign,
 check into the integer type the binding declares. Avin has no unsigned integers, so a Sysl `usize`
 or `u64` result is bound as a `long`, and a narrower type is fine where the values fit:
 
-```text
+```avin
 @sysl("sysl.math.bigint.BigInt")
 class BigInt
   limbs() -> long
@@ -256,7 +256,8 @@ an `int` that does not fit — stops the program where the binding was called, a
 does:
 
 ```text
-avin: trap: value out of range for long at main.avin:13:13
+avin: trap: value out of range for long
+  at main.avin:13:13
 ```
 
 An integer a result holds converts the same way, wherever it is: the value of an `Option`, either
@@ -279,7 +280,7 @@ either sign, converted with a check, as a [callback's answer](#callbacks) is. Av
 integers, so a Sysl `u32`, `u64` or `usize` parameter takes an Avin `int` or `long`, and a `long`
 reaches an `i32` or an `i8` too where its value fits. syslui takes a colour this way:
 
-```text
+```avin
 @sysl("sh.sysl.ui.View")
 class View
   background(color: int, radius: int = 0) -> View
@@ -291,7 +292,8 @@ A handle's method converts its parameters the same way, and a [call that waits](
 converts them while its thread is safe for the collector:
 
 ```text
-avin: trap: value out of range for u32 at main.avin:11:13
+avin: trap: value out of range for u32
+  at main.avin:11:13
 ```
 
 A `byte` is not converted: it is passed as a Sysl `u8`. A Sysl parameter whose type is a type
@@ -321,7 +323,7 @@ A `real` goes into whatever floating-point type its Sysl place is — `f32`, the
 and `bf16`, or `real` itself — and comes out of any of them. syslui-sdl's `app` takes its text size
 as an `f32`, and a binding gives it a `real`:
 
-```text
+```avin
 @sysl("sh.sysl.ui_sdl.app")
 appOf(
     title: string,
@@ -373,7 +375,7 @@ A collection crosses the boundary **as a copy**, so neither side ever holds the 
   with; it may declare an **`Array[T]`** instead, a new array no one else holds. Which of `[]T` and
   `Buf[T]` the Sysl function returns does not matter: the shim takes either.
 
-```text
+```avin
 @sysl("sysl.fs.entries")
 private entries(dir: string) -> Result[Vector[string], SyslIoError]
 
@@ -405,7 +407,7 @@ the binding's **own parameter** is copied into a slice the Sysl function may wri
 the function returns, what it left in the slice is copied back into the array, element by element.
 The function's result says how much it wrote, and the rest of the array keeps what it held:
 
-```text
+```avin
 @sysl("avintest.digits.fill_digits")
 fillDigits(n: long, into: Array[byte]) -> long
 
@@ -457,7 +459,7 @@ containers of Avin values.
 A `data` type declared with `@sysl("module.Name")` **mirrors** a Sysl enum or struct: values of
 either convert into the other wherever a binding's types hold one.
 
-```text
+```avin
 @sysl("sysl.fs.IoError")
 data IoError
   NotFound
@@ -494,7 +496,7 @@ readText(file: string) -> Result[string, IoError]
   which no Avin field may be named. The field keeps its own name in Avin, where it is read, written
   and given by name, and stands for the Sysl field the annotation names:
 
-  ```text
+  ```avin
   @sysl("sh.sysl.ui_highlight.Palette")
   data Palette(keyword: int, @sysl("string") strings: int, comment: int, number: int, type: int, function: int, variable: int, punctuation: int)
   ```
@@ -521,7 +523,7 @@ readText(file: string) -> Result[string, IoError]
   `[]const T` only, as an array does that is not a binding's own parameter. syslui's dock keeps its
   places in a `Buf[DockPlace]`, itself a mirrored struct:
 
-  ```text
+  ```avin
   @sysl("sh.sysl.ui.DockArrangement")
   data DockArrangement(left: int, right: int, bottom: int, places: Vector[DockPlace])
   ```
@@ -540,7 +542,7 @@ readText(file: string) -> Result[string, IoError]
   becomes a handle of its own, as a binding's handle result does. Sysl's `sysl.process.Stdio` holds a
   `File` in `ToFile` and `FromFile`, so the ends of a pipe reach a child's streams:
 
-  ```text
+  ```avin
   @sysl("sysl.fs.File")
   class File
     closed() -> bool
@@ -573,7 +575,7 @@ the mirror exactly as a `T` does**: a binding's result, and the mirror inside an
 new Avin value that shares nothing with the Sysl one. syslui's dock parses its arrangement into a
 counted reference, and the binding names the mirror itself:
 
-```text
+```avin
 @sysl("sh.sysl.ui.DockArrangement.parse")
 parseArrangement(text: string) -> Result[DockArrangement, DockTextError]
 ```
@@ -599,7 +601,7 @@ own `@sysl("name")` names. `@sysl(blocking)` and `@sysl("name", blocking)` mark 
 may wait, and `named` passes the arguments by name, as on a [handle's method](#handles). A method
 with a body is an ordinary method, may call the bound ones, and takes no `@sysl`:
 
-```text
+```avin
 @sysl("sh.sysl.openssl.Refusal")
 data TlsRefusal
   HostMismatch
@@ -708,7 +710,8 @@ parseBigInt(s: string) -> Option[BigInt]
   stops the program at the call:
 
   ```text
-  avin: trap: `Crc32` is closed at main.avin:18:13
+  avin: trap: `Crc32` is closed
+    at main.avin:18:13
   ```
 
 - **A handle never closed is given back by the collector**, when it frees the object, through a
@@ -721,7 +724,8 @@ parseBigInt(s: string) -> Option[BigInt]
   they differ:
 
   ```text
-  avin: trap: `File` belongs to another thread at main.avin:31:5
+  avin: trap: `File` belongs to another thread
+    at main.avin:31:5
   ```
 
   The owner is not an operating system thread but whatever the runtime is running: a thread's body,
@@ -801,7 +805,7 @@ A handle may name a Sysl **trait**, and then holds a trait object: whatever valu
 made it answered, reached through the trait's method table. Its methods are the trait's, a default
 one among them, and a method answering the trait is a handle of its own:
 
-```text
+```avin
 @sysl("syslui.View")
 class View
   padding(n: int) -> View
@@ -827,7 +831,7 @@ A Sysl trait that Sysl structs implement, and that Avin should see as a trait, i
 `trait` with `@sysl` naming it ([decided](/spec/decisions/#settled)). A Sysl handle whose Sysl type
 implements it names it after `:`, and is then a value of the trait wherever one is expected:
 
-```text
+```avin
 @sysl("sh.sysl.ui.View")
 trait View
   measure(avail: Size) -> Size
@@ -899,7 +903,7 @@ An `Array` or a `Vector` of handles that is a binding's parameter, or a handle's
 Sysl as a slice of the handles' Sysl values, for the call, as `syslui`'s containers take their
 children:
 
-```text
+```avin
 @sysl("syslui.column")
 column(children: Vector[View], spacing: int) -> View
 ```
@@ -928,7 +932,7 @@ side crosses both ways.
 A handle may name an **instance** of a generic Sysl type, struct or trait, with its type arguments in
 brackets after the type's name, each written as Avin writes it:
 
-```text
+```avin
 @sysl("syslui.Signal[string]")
 class StringSignal
   get() -> string
@@ -960,7 +964,7 @@ A Sysl function that may wait — for a connection, for data on a socket or a pi
 end, for time to pass — is bound with **`blocking`** after its name. A handle's method bound by its
 own name takes `@sysl(blocking)`:
 
-```text
+```avin
 @sysl("sysl.net.accept", blocking)
 private acceptRaw(listener: long) -> Result[long, SyslIoError]
 
@@ -1012,7 +1016,7 @@ one Sysl type each: the integers of 8, 16, 32 and 64 bits, `byte`, `real`, `char
 `Option`s, `Result`s and tuples of these. The binding's parameters and result build on its type
 parameters as on any boundary type, in collections, options, results, tuples and callbacks:
 
-```text
+```avin
 @sysl("avintest.digits.same")
 same[T: Boundary](x: T) -> T
 
@@ -1050,7 +1054,7 @@ is not a type, and no impl or trait declares it. A generic function passes its o
 to a binding where that parameter is bounded by `Boundary` too, so a library's public generic
 function can wrap a private generic binding:
 
-```text
+```avin
 echo[T: Boundary](x: T) -> T = rawSame(x)
 ```
 
@@ -1067,7 +1071,7 @@ Its `@sysl` names the generic type without arguments, and its type parameters ar
 own, in order: invariant, as Sysl's are, and each bounded by `Boundary`. Its methods are bound at
 every instance, and a method may have type parameters of its own, bounded the same way:
 
-```text
+```avin
 @sysl("syslui.Signal")
 class Signal[T: Boundary]
   get() -> T
@@ -1099,7 +1103,7 @@ Sysl function taking a `&Fn(A) -> B`, a `&sync Fn(A) -> B` or a bare `A -> B` ta
 of the matching type: a lambda, a closure capturing locals or objects, a method value, a local or a
 top-level function, a function value held in a variable.
 
-```text
+```avin
 @sysl("ui.widgets.on_click")
 onClick(button: Button, handler: (Point) -> unit)
 
@@ -1127,15 +1131,20 @@ runEvery(ms: long, @threaded tick: () -> bool)
   lent a pointer, which goes into Sysl only by a counted reference:
 
   ```text
-  avin: trap: `Sheet` was lent by a pointer, and its method `seen` takes a counted reference at main.avin:17:13
-  avin: trap: `Sheet` was lent by a pointer, and Sysl takes a counted reference here at main.avin:20:13
+  avin: trap: `Sheet` was lent by a pointer, and its method `seen` takes a
+              counted reference
+    at main.avin:17:13
+  avin: trap: `Sheet` was lent by a pointer, and Sysl takes a counted
+              reference here
+    at main.avin:20:13
   ```
 
   When the call returns the loan ends, before Sysl's frame goes, and the handle holds nothing: kept
   past the call, its next use stops the program at the place of that use:
 
   ```text
-  avin: trap: `Sheet` was lent for a call that has returned at main.avin:18:3
+  avin: trap: `Sheet` was lent for a call that has returned
+    at main.avin:18:3
   ```
 
   Several parameters are lent at once, each call lends afresh, and calls nest: what an outer call
@@ -1149,7 +1158,7 @@ runEvery(ms: long, @threaded tick: () -> bool)
   `usize` takes an Avin function answering a `long` (or an `int`), and one answering an `i8` takes
   a `long` too where its values fit. syslui asks its window's colour this way:
 
-  ```text
+  ```avin
   @sysl("sh.sysl.ui_sdl.app")
   app(title: string, tree: () -> View, ground: () -> long) -> App
   ```
@@ -1159,7 +1168,8 @@ runEvery(ms: long, @threaded tick: () -> bool)
   sign and width:
 
   ```text
-  avin: trap: value out of range for u32 at main.avin:10:13
+  avin: trap: value out of range for u32
+    at main.avin:10:13
   ```
 
   A closure whose answer is a type parameter of a generic Sysl function, `answer_any[T](f: &Fn() ->
@@ -1190,7 +1200,8 @@ runEvery(ms: long, @threaded tick: () -> bool)
   before any of the function runs:
 
   ```text
-  avin: trap: the callback given to `keep` belongs to another thread at main.avin:15:25
+  avin: trap: the callback given to `keep` belongs to another thread
+    at main.avin:15:25
   ```
 
   The place is where the calling code entered Sysl; a thread Sysl started itself has no such place.
