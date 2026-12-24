@@ -1604,8 +1604,9 @@ main()
   only `pow`, and `Complex(1.0, 2.0).pow(0.5)` the second. Nor does such a method clash with the
   method of the same name and parameter types an impl for one instance adds where that instance
   misses the bounds: `impl[T: Integer] Complex[T]` and `impl Complex[BigInt]` may both add `gcd`.
-  Where every overload's bounds are missed, the call reports the bound the one it would take misses
-  ("`gcd` needs `T: Integer`, which Complex[real] does not meet").
+  Where every overload's bounds are missed, the call reports the bound the one it would take misses,
+  and the type argument that misses it ("`gcd` needs `T: Integer`, which `real` does not meet" on a
+  `Complex[real]`).
 - **An impl may bound the type's parameters further** (`impl[T: Display] List[T]`,
   `impl[T: Ord] Ord for Box[T]`), and then holds only for the type arguments that meet the bounds:
   the trait's conformance, or the methods it adds. Calling one of those methods on an instance that
