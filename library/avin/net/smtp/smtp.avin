@@ -1,11 +1,27 @@
-module avin.net.smtp
-
 // A client of SMTP (RFC 5321), the protocol that hands mail to a server, with the extensions a
 // sending program needs: STARTTLS (RFC 3207), AUTH PLAIN and LOGIN (RFC 4954), SIZE (RFC 1870),
 // 8BITMIME (RFC 6152) and SMTPUTF8 (RFC 6531).
 //
-//     val client = SmtpClient("smtp.example.com", user = "ada", password = secret)
-//     client.send(message)?
+// ```
+// import avin.net.mail.{Mailbox, Message}
+// import avin.net.smtp.{SmtpClient, SmtpError}
+// import avin.process
+//
+// main() -> Result[unit, SmtpError]
+//   val client = SmtpClient(
+//     "smtp.example.com",
+//     user = "ada",
+//     password = process.env("SMTP_PASSWORD").getOrElse(""),
+//   )
+//   client.send(Message(
+//     Mailbox("ada@example.com", "Ada Lovelace"),
+//     to = [Mailbox("charles@example.com")],
+//     subject = "Notes on the engine",
+//     text = Some("The notes are ready."),
+//   ))?
+//   println("sent")
+//   Ok(())
+// ```
 //
 // Secure by default: a connection is upgraded with STARTTLS, and a server that does not offer it is
 // an error rather than a reason to send in the clear; `ImplicitTls` speaks TLS from the first byte
@@ -18,6 +34,7 @@ module avin.net.smtp
 // began, so a server sending a byte at a time cannot hold a session for ever. Every reply is
 // bounded too, a line by `maxReplyLine` bytes and a reply by `maxReplyLines` lines, so a hostile
 // server cannot make the client hold what it sends.
+module avin.net.smtp
 
 import avin.encoding.toBase64
 import avin.io
@@ -47,6 +64,9 @@ data AuthMechanism
   Login
 
 // A server's reply: its three-digit code and the text of each of its lines, without the code.
+//
+// `code` is what a program decides by, and `lines` is what the server says to a person: `550` with
+// `["5.1.1 No such user"]`, for one.
 data Reply(code: int, lines: Vector[string])
 
 impl Reply
@@ -138,6 +158,24 @@ impl Error for SmtpError
 // `commandTimeout`, 5 minutes as RFC 5321 suggests, for each reply; `dataTimeout`, 10 minutes as
 // RFC 5321 suggests, for sending the message (each wait) and its reply; zero takes a limit away and a
 // negative one traps. `maxReplyLine`, 1000 bytes, and `maxReplyLines`, 100, bound a reply.
+//
+// - `host`: The server's host name, which its certificate is checked for.
+// - `port`: The port; zero for the one `security` has by default. `portUsed` says which that is.
+// - `security`: How the connection is secured, `StartTls` unless given.
+// - `tls`: The TLS settings: which authorities are trusted beside the machine's.
+// - `user`: The user name to authenticate with; empty to send without authenticating.
+// - `mechanism`: How to authenticate; `None` for PLAIN, or LOGIN where the server offers only that.
+// - `authWithoutTls`: Whether a password may be sent without TLS, where anybody on the way can read
+//   it.
+// - `helo`: The name the client gives itself in `EHLO`. Some servers want the machine's own host
+//   name.
+// - `connectTimeout`: How long the lookup, the connection and a TLS handshake may take; zero is no
+//   limit.
+// - `commandTimeout`: How long the reply to one command may take; zero is no limit.
+// - `dataTimeout`: How long sending the message may wait, and how long its reply may take; zero is
+//   no limit.
+// - `maxReplyLine`: The most bytes one line of a reply holds, at least 4.
+// - `maxReplyLines`: The most lines one reply holds, at least one.
 class SmtpClient(
     val host: string,
     val port: int = 0,
@@ -160,9 +198,8 @@ class SmtpClient(
     ("dataTimeout", dataTimeout),
   ]
     if d.micros < 0 then fail(s"SmtpClient's $name is negative: $d")
-  if maxReplyLine < 4 or maxReplyLines < 1 then fail(
-    "SmtpClient's reply limits must allow a reply of one line"
-  )
+  if maxReplyLine < 4 or maxReplyLines < 1
+    fail("SmtpClient's reply limits must allow a reply of one line")
 
   // The port connected to.
   portUsed -> int = if port != 0 then port else security match
@@ -202,14 +239,12 @@ class SmtpClient(
 
 // A name for `EHLO` checked: a domain or an address literal, printable ASCII without spaces.
 private checkedHelo(name: string) -> Result[unit, SmtpError]
-  if name.isEmpty or name.byteLength > 255 then return Err(
-    Invalid("the EHLO name must be 1 to 255 characters")
-  )
+  if name.isEmpty or name.byteLength > 255
+    return Err(Invalid("the EHLO name must be 1 to 255 characters"))
   for i in 0..<name.byteLength
     val c = int(name.byteAt(i))
-    if not (33 <= c <= 126) then return Err(
-      Invalid(s"the EHLO name `${shown(name)}` holds a character a name cannot")
-    )
+    if not (33 <= c <= 126)
+      return Err(Invalid(s"the EHLO name `${shown(name)}` holds a character a name cannot"))
   Ok(())
 
 // A TCP connection to `host`, the lookup and connecting done within `timeout` (zero for no limit).
@@ -309,9 +344,8 @@ class SmtpSession(
       if not offers("STARTTLS") then return Err(Unsupported("STARTTLS"))
       expect("STARTTLS", command("STARTTLS", client.commandTimeout)?, 220)?
       // Bytes the server sent after its reply would be read as if they came over TLS.
-      if pending.nonEmpty or tcp.readable() then return Err(
-        Protocol("it sent bytes after its reply to STARTTLS")
-      )
+      if pending.nonEmpty or tcp.readable()
+        return Err(Protocol("it sent bytes after its reply to STARTTLS"))
       conn = upgraded(tcp, client.host, client.tls, client.connectTimeout)?
       secure = true
       hello()?
@@ -357,10 +391,8 @@ class SmtpSession(
         )?
         // A server that takes no initial response asks for it with an empty prompt.
         val r =
-          if first.code == 334 then command(
-            toBase64("\u{0}" + client.user + "\u{0}" + password),
-            client.commandTimeout,
-          )?
+          if first.code == 334
+            command(toBase64("\u{0}" + client.user + "\u{0}" + password), client.commandTimeout)?
           else first
         expect("AUTH PLAIN", r, 235)?
       Login ->
@@ -401,7 +433,8 @@ class SmtpSession(
     var eightBit = false
     for b in data
       if int(b) >= 128 then eightBit = true
-    if eightBit and not offers("8BITMIME") and not international then return Err(Unsupported("8BITMIME"))
+    if eightBit and not offers("8BITMIME") and not international
+      return Err(Unsupported("8BITMIME"))
     val stuffed = dotStuffed(data)?
     val size = long(stuffed.length)
     sizeLimit match
@@ -416,9 +449,8 @@ class SmtpSession(
       Err(e) -> return Err(afterRefusal(e))
     for r in recipients
       val reply = command(s"RCPT TO:<$r>", client.commandTimeout)?
-      if reply.code != 250 and reply.code != 251 then return Err(
-        afterRefusal(refusalOf(s"RCPT TO:<$r>", reply))
-      )
+      if reply.code != 250 and reply.code != 251
+        return Err(afterRefusal(refusalOf(s"RCPT TO:<$r>", reply)))
     expect("DATA", command("DATA", client.commandTimeout)?, 354) match
       Ok(_) -> ()
       Err(e) -> return Err(afterRefusal(e))
@@ -455,9 +487,10 @@ class SmtpSession(
 
   // The error a reply to `what` is where it is not `code`.
   private refusalOf(what: string, r: Reply) -> SmtpError =
-    if 400 <= r.code < 600 then Rejected(what, r) else broke(
-      Protocol(s"it answered $what with ${r.code}")
-    )
+    if 400 <= r.code < 600
+      Rejected(what, r)
+    else
+      broke(Protocol(s"it answered $what with ${r.code}"))
 
   // `r` where its code is `code`, else the refusal; a 421 closes the session, the server having
   // said it is closing.
@@ -472,9 +505,10 @@ class SmtpSession(
     e
 
   private usable() -> Result[unit, SmtpError] =
-    if ended then Err(
-      Transport(IoError(io.Other("the session is closed"), "send to", peer))
-    ) else Ok(())
+    if ended
+      Err(Transport(IoError(io.Other("the session is closed"), "send to", peer)))
+    else
+      Ok(())
 
   // Sends `line` and CR LF, then reads the reply within `limit`.
   private command(line: string, limit: Duration) -> Result[Reply, SmtpError]
@@ -496,9 +530,8 @@ class SmtpSession(
           or not ('2' <= l.charAt(0) <= '5'))
         return Err(broke(Protocol(s"a reply line does not begin with a code: `${shown(l)}`")))
       val c = l.slice(0, 3).toInt
-      if code >= 0 and c != code then return Err(
-        broke(Protocol(s"a reply's lines have the codes $code and $c"))
-      )
+      if code >= 0 and c != code
+        return Err(broke(Protocol(s"a reply's lines have the codes $code and $c")))
       code = c
       val more = l.byteLength > 3 and l.byteAt(3) == '-'
       if l.byteLength > 3 and not more and l.byteAt(3) != ' '
@@ -529,9 +562,8 @@ class SmtpSession(
           return Err(broke(Protocol(s"a reply line is longer than ${client.maxReplyLine} bytes")))
       if deadline.micros != 0
         val left = deadline - monotonic()
-        if left.micros <= 0 then return Err(
-          broke(Transport(IoError(TimedOut, "read a reply from", peer)))
-        )
+        if left.micros <= 0
+          return Err(broke(Transport(IoError(TimedOut, "read a reply from", peer))))
         conn.setTimeout(left).mapErr(e -> broke(Transport(e)))?
       else
         conn.setTimeout(Duration.Zero).mapErr(e -> broke(Transport(e)))?

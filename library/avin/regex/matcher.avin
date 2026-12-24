@@ -1,6 +1,6 @@
 module avin.regex
 
-import avin.unicode.{graphemeEnd, isGraphemeBoundary}
+import avin.unicode.graphemes.{graphemeEnd, isGraphemeBoundary}
 
 // The backtracking matcher. It runs a program over the input's characters, held as code points with
 // the byte offset each one starts at. `run(pc, i)` answers whether the program from operation `pc`
@@ -21,12 +21,15 @@ import avin.unicode.{graphemeEnd, isGraphemeBoundary}
 // for a checked search, ends the whole search: every call under it answers no at once, and the
 // search reports the `MatchError` instead of a match.
 
-// A search stopped because one attempt at a start spent its step budget: the pattern, the number of
-// characters in the text searched, and the budget each attempt had.
+// Why a search whose name begins with `try` gave up: the pattern has so many ways to match the text
+// that trying them passed the step limit. It does not say whether the text matches. `pattern` is
+// the pattern as it was written, `inputLength` the number of characters in the text, and `budget`
+// the step limit, which `Regex.withStepLimit` sets. A possessive repetition, such as `a++`, or an
+// atomic group often mends such a pattern.
 data MatchError(pattern: string, inputLength: int, budget: long)
 
 impl Error for MatchError
-  // The error as one text, naming the pattern, the input's length and the budget.
+  // The error as one text, naming the pattern, the length of the text and the step limit.
   message -> string = s"pattern `$pattern` backtracked too far on a $inputLength-character input, past its budget of $budget ${if budget == 1 then "step" else "steps"}"
 
 // The frames, each its fields and then its kind, so a frame is read from the top down.
@@ -74,36 +77,46 @@ private stepBudget(length: int, size: int) -> long
   val b = long(length + 1) * long(size) * StepsPerCharacterAndOperation
   if b < LeastStepBudget then LeastStepBudget else b
 
-// The matcher over one text. A `trapping` engine traps when an attempt spends its budget; any other
-// is left `exhausted`, and answers no from then on.
-private class Engine(val program: Program, val text: Array[int], private val trapping: bool)
+// Whether a match may start with the character at `i` of a text that ends at `to`, by the first
+// operation alone: false only where running it would fail at once.
+private mayStart(entry: Op, text: Array[int], i: int, to: int) -> bool = entry match
+  CharOp(set, _) -> i < to and set.contains(text(i))
+  LiteralOp(codes, _) -> i < to and text(i) == codes(0)
+  _ -> true
+
+// The matcher over one text, up to character index `to`. Its first search goes from `last`, and
+// `oldLast` is where `\G` matches in it. A `trapping` engine traps when an attempt spends its budget;
+// any other is left `exhausted`, and answers no from then on.
+private class Engine(
+    val program: Program,
+    private val text: Array[int],
+    val to: int,
+    private val room: SearchRoom,
+    // Where the last part matched on its own ended.
+    var last: int,
+    // Where the previous match ended, for `\G`; -1 where there is none.
+    private var oldLast: int,
+    private val trapping: bool,
+)
   private val ops: ArraySeq[Op] = program.ops
-  private val to: int = text.length
   // The start and end of each group, as character indices, -1 where the group has not matched.
   val groups: Array[int] = Array.fill(program.groupCount * 2, -1)
   private val locals: Array[int] = Array.fill(program.localCount, -1)
-  // Where the last part matched on its own ended.
-  var last = 0
-  // Where the previous match ended, for `\G`; -1 before the first.
-  var oldLast = -1
   // Where the match being made started.
   var first = -1
   private var lookbehindTo = 0
   private var wholeInput = false
-  // For each remembering loop, the attempt in which a repetition last failed at each index: a mark
-  // counts only in the attempt that made it, so starting an attempt forgets every mark at once.
-  // Made when the first mark is.
-  private var failures: Array[int] = Array.empty[int]()
+  // The room's marks, as `SearchRoom` describes them, empty until they are long enough for this
+  // program; `attempt` is this search's number.
+  private var failures: Array[int] = room.failures
   private var attempt = 0
   // The backtrack stack: its frames are the first `top` elements.
-  private var stack: Array[int] = Array.fill(64, 0)
+  private var stack: Array[int] = room.stack
   private var top = 0
   // The steps the current attempt has taken, and how many it may.
   private var steps: long = 0
-  private val budget: long = if program.stepLimit > 0 then program.stepLimit else stepBudget(
-    text.length,
-    program.ops.length,
-  )
+  private val budget: long =
+    if program.stepLimit > 0 then program.stepLimit else stepBudget(to, program.ops.length)
   // Whether an attempt has spent its budget; once it has, every search answers no.
   var exhausted = false
   // Where a step goes on: the operation and the index.
@@ -113,24 +126,31 @@ private class Engine(val program: Program, val text: Array[int], private val tra
   private clear()
     for k in 0..<groups.length do groups(k) = -1
     for k in 0..<locals.length do locals(k) = -1
-    attempt += 1
+    attempt = room.begin()
+    failures = if room.failures.length < marksNeeded then Array.empty[int]() else room.failures
+    stack = room.stack
     top = 0
 
-  private failedBefore(memo: int, i: int) -> bool = failures.length > 0 and failures(
-    memo * (to + 1) + i
-  ) == attempt
+  // Room for a mark at each index of the whole text, whatever `to` is, so that searches to one end
+  // after another share it.
+  private marksNeeded -> int = program.memoCount * (text.length + 1)
+
+  private failedBefore(memo: int, i: int) -> bool =
+    failures.length > 0 and failures(memo * (text.length + 1) + i) == attempt
 
   private markFailed(memo: int, i: int)
-    if failures.length == 0 then failures = Array.fill(program.memoCount * (to + 1), 0)
-    failures(memo * (to + 1) + i) = attempt
+    if failures.length == 0
+      failures = Array.fill(marksNeeded, 0)
+      room.failures = failures
+    failures(memo * (text.length + 1) + i) = attempt
 
-  // Searches for a match starting at `from` or after it; on success the groups hold it.
-  search(from: int) -> bool
+  // Searches for a match starting at `from` or after it and before `before`; on success the groups
+  // hold it.
+  search(from: int, before: int) -> bool
     first = from
-    if oldLast < 0 then oldLast = from
     clear()
     wholeInput = false
-    val found = scan(from)
+    val found = scan(from, before)
     if not found then first = -1
     oldLast = last
     found
@@ -138,7 +158,6 @@ private class Engine(val program: Program, val text: Array[int], private val tra
   // Matches at `from` exactly: the whole input to its end when `whole`, otherwise a prefix.
   matchAt(from: int, whole: bool) -> bool
     first = from
-    if oldLast < 0 then oldLast = from
     clear()
     wholeInput = whole
     steps = 0
@@ -151,22 +170,23 @@ private class Engine(val program: Program, val text: Array[int], private val tra
     oldLast = last
     found
 
-  private scan(from: int) -> bool
-    val guard = to - program.minLength
+  private scan(from: int, before: int) -> bool
+    val furthest = to - program.minLength
+    val guard = if furthest < before then furthest else before - 1
     if program.startsAtBeginning
       steps = 0
       if from == 0 and guard >= 0 and run(program.entry, 0)
         return found(0)
       return false
     val entry = ops(program.entry)
+    // A pattern that begins with `\G` can match at one place only.
+    if entry is AnchorOp(LastMatch, _)
+      steps = 0
+      return from <= oldLast <= guard and run(program.entry, oldLast) and found(oldLast)
     var i = from
     while i <= guard
-      val worth = entry match
-        CharOp(set, _) -> i < to and set.contains(text(i))
-        LiteralOp(codes, _) -> i < to and text(i) == codes(0)
-        _ -> true
       steps = 0
-      if worth and run(program.entry, i) then return found(i)
+      if mayStart(entry, text, i, to) and run(program.entry, i) then return found(i)
       if exhausted then return false
       i += 1
     false
@@ -185,9 +205,8 @@ private class Engine(val program: Program, val text: Array[int], private val tra
   private step() -> bool
     steps += 1
     if steps > budget
-      if trapping then fail(
-        s"${error().message}; make a repetition possessive or atomic, or search with a `try` method to handle it"
-      )
+      if trapping
+        fail(s"${error().message}; make a repetition possessive or atomic, or search with a `try` method to handle it")
       exhausted = true
     exhausted
 
@@ -199,6 +218,7 @@ private class Engine(val program: Program, val text: Array[int], private val tra
       val bigger = Array.fill(size, 0)
       for k in 0..<top do bigger(k) = stack(k)
       stack = bigger
+      room.stack = bigger
 
   private push2(a: int, b: int, kind: int)
     reserve(3)
@@ -556,10 +576,8 @@ private class Engine(val program: Program, val text: Array[int], private val tra
         if not isLineTerminator(ch) then return false
         if ch == 13 and text(i) == 10 then return false
       true
-    Dollar(
-      multiline,
-      unixLines,
-    ) -> if unixLines then unixDollar(multiline, i) else dollar(multiline, i)
+    Dollar(multiline, unixLines) ->
+      if unixLines then unixDollar(multiline, i) else dollar(multiline, i)
 
   private dollar(multiline: bool, i: int) -> bool
     if not multiline

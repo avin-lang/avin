@@ -1,0 +1,331 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{current_dir, make_dir_all, make_temp_dir, read_text, remove_dir_all, set_current_dir, write_text}
+import sysl.path.parent
+import sysl.process.Stdio
+
+// The commands that go over every member of a workspace, `avin check`, `avin test`, `avin doc --check`
+// and `avin fmt`, through the command line as a person types it at the workspace's root.
+
+private struct Session
+    status: int
+    said: string
+    noted: string
+
+// Runs `args` with the working directory `cwd`, putting the working directory back afterwards.
+private at(cwd: string, args: []const string) -> Session
+    val tc = repository_toolchain()
+    val before = current_dir().unwrap()
+    set_current_dir(cwd).unwrap()
+    defer set_current_dir(before).unwrap()
+    var said = ""
+    var noted = ""
+    val status = run_cli_with(args, Some(tc), s -> said = said + s + "\n", s -> noted = noted + s + "\n", Stdio.Inherit, Stdio.Inherit)
+    Session(status, said, noted)
+
+// Runs `avin` with the words of `line` in `cwd`.
+private typed(cwd: string, line: string) -> Session
+    var args: Buf[string] = buf()
+    args.push("avin")
+    for word in line.split(" ")
+        args.push(word)
+    at(cwd, args.view())
+
+private put(file: string, text: string)
+    make_dir_all(parent(file).unwrap()).unwrap()
+    write_text(file, text).unwrap()
+
+private package_of(name: string, rest: string) -> string = s"package {\n  name = \"$name\"\n  version = \"0.1.0\"\n}\n$rest"
+
+// A workspace of `app`, which depends on `geom`, and the members `libs/*`: `geom` and `words`.
+private three_members() -> string
+    val ws = make_temp_dir("avin-ws").unwrap()
+    put(ws + "/avin.hocon", "workspace = [\"app\", \"libs/*\"]\n")
+    put(ws + "/app/avin.hocon", package_of("app", "dependencies {\n  geom { workspace = true }\n}\n"))
+    put(ws + "/app/main.avin", "import geom.area\n\nmain()\n  println(area(5))\n")
+    put(ws + "/app/tests/app.avin", "module tests\n\nimport geom.area\n\n@test(\"app squares\")\nsquares()\n  assert(area(3) == 9)\n")
+    put(ws + "/libs/words/avin.hocon", package_of("words", ""))
+    put(ws + "/libs/words/words/words.avin", "module words\n\ntwice(s: string) -> string = s + s\n")
+    put(ws + "/libs/words/tests/words.avin", "module tests\n\nimport words.twice\n\n@test(\"words double\")\ndoubles()\n  assert(twice(\"a\") == \"aa\")\n")
+    put(ws + "/libs/geom/avin.hocon", package_of("geom", ""))
+    put(ws + "/libs/geom/geom/geom.avin", "module geom\n\narea(side: int) -> int = side * side\n")
+    put(ws + "/libs/geom/tests/geom.avin", "module tests\n\nimport geom.area\n\n@test(\"geom area\")\nareas()\n  assert(area(2) == 4)\n")
+    put(ws + "/libs/notes/readme.txt", "not a member\n")
+    ws
+
+private const Checked: string = "== app ==\nchecked app\n== libs/geom ==\nchecked libs/geom\n== libs/words ==\nchecked libs/words\nworkspace: 3 passed\n"
+
+@test("avin check at a workspace's root checks every member in the workspace's order, with no path and with the root's")
+check_goes_over_the_members()
+    val ws = three_members()
+    defer _ = remove_dir_all(ws)
+    for line in ["check", "check .", "check --workspace"]
+        val run = typed(ws, line)
+        assert_eq(run.noted, "")
+        assert_eq(run.said, Checked)
+        assert_eq(run.status, 0)
+    // Named from elsewhere, the members are under the path given.
+    val named = at("/", ["avin", "check", ws])
+    assert_eq(named.status, 0)
+    assert(named.said.starts_with(s"== $ws/app ==\nchecked $ws/app\n== $ws/libs/geom ==\n"), named.said)
+    // From inside a member the command is the member's, and --workspace asks for all of them.
+    assert_eq(at(ws + "/libs/geom/geom", ["avin", "check"]).said, "checked .\n")
+    val inside = at(ws + "/libs/geom/geom", ["avin", "check", "--workspace"])
+    assert(inside.said.contains("workspace: 3 passed\n"), inside.said + inside.noted)
+    // And from a directory between the root and its members, which is in no package.
+    assert(at(ws + "/libs", ["avin", "check"]).noted.contains("no Avin program here"))
+    assert(at(ws + "/libs", ["avin", "check", "--workspace"]).said.contains("workspace: 3 passed\n"))
+    // Options are each member's.
+    assert_eq(at(ws, ["avin", "check", "--target", "x86_64-linux"]).said, Checked)
+    assert(at(ws, ["avin", "check", "--target", "nowhere"]).status == 2)
+
+@test("a member that fails does not stop the ones after it, and the last line names it")
+a_failing_member_in_the_middle()
+    val ws = three_members()
+    defer _ = remove_dir_all(ws)
+    put(ws + "/libs/geom/geom/extra.avin", "module geom\n\nwrong() -> int = \"text\"\n")
+    // Without its dependency on `geom`, whose failure would be its own too.
+    put(ws + "/app/avin.hocon", package_of("app", ""))
+    put(ws + "/app/main.avin", "main() = println(1)\n")
+    put(ws + "/app/tests/app.avin", "module tests\n\n@test(\"app is there\")\nthere()\n  assert(true)\n")
+    val checked = at(ws, ["avin", "check"])
+    assert_eq(checked.status, 1)
+    assert_eq(checked.said, "== app ==\nchecked app\n== libs/geom ==\n== libs/words ==\nchecked libs/words\n")
+    assert(checked.noted.contains("libs/geom/geom/extra.avin"), checked.noted)
+    assert(checked.noted.ends_with("workspace: 2 passed, 1 failed (libs/geom)\n"), checked.noted)
+    val tested = at(ws, ["avin", "test", "-O0", "--no-times"])
+    assert_eq(tested.status, 1)
+    assert(tested.said.contains("== libs/words ==\nrunning 1 test\n"), tested.said)
+    assert(tested.noted.ends_with("workspace: 2 passed, 1 failed (libs/geom)\n"), tested.noted)
+    val documented = at(ws, ["avin", "doc", "--check"])
+    assert_eq(documented.status, 1)
+    assert(documented.noted.ends_with("workspace: 2 passed, 1 failed (libs/geom)\n"), documented.noted)
+
+@test("avin test at a workspace's root runs every member's tests, a filter needing a test in one of them only")
+test_goes_over_the_members()
+    val ws = three_members()
+    defer _ = remove_dir_all(ws)
+    for level in ["-O0", "-O2"]
+        val all = at(ws, ["avin", "test", level, "--no-times"])
+        assert_eq(all.noted, "")
+        assert_eq(all.status, 0)
+        assert_eq(all.said, "== app ==\nrunning 1 test\n\ntests/app.avin\n  ok    app squares\n\n1 passed, 0 failed\n== libs/geom ==\nrunning 1 test\n\ntests/geom.avin\n  ok    geom area\n\n1 passed, 0 failed\n== libs/words ==\nrunning 1 test\n\ntests/words.avin\n  ok    words double\n\n1 passed, 0 failed\nworkspace: 3 passed\n")
+    val one = at(ws, ["avin", "test", ".", "geom area", "-O0", "--no-times"])
+    assert_eq(one.status, 0)
+    assert(one.said.starts_with("== app ==\nrunning 0 of 1 test\n== libs/geom ==\nrunning 1 test\n"), one.said)
+    assert(one.said.ends_with("workspace: 1 passed, 2 without a matching test\n"), one.said)
+    val none = at(ws, ["avin", "test", "no such test", "-O0"])
+    assert_eq(none.status, 1)
+    assert_eq(none.noted, "workspace: 0 passed, 3 without a matching test\n")
+    // Inside a member, a filter that finds nothing is the mistake it always was.
+    val member = at(ws + "/app", ["avin", "test", "no such test", "-O0"])
+    assert_eq(member.status, 1)
+    assert_eq(member.noted, "avin: no test matches `no such test`\n")
+    // A test that fails, a member without a test, and a member reached by its own path.
+    put(ws + "/libs/geom/tests/geom.avin", "module tests\n\n@test(\"geom area\")\nareas()\n  assert(false)\n")
+    put(ws + "/libs/words/tests/words.avin", "module tests\n")
+    val failed = at(ws, ["avin", "test", "-O0", "--no-times"])
+    assert_eq(failed.status, 1)
+    assert(failed.said.contains("== libs/words ==\nrunning 0 tests\n"), failed.said)
+    assert_eq(failed.noted, "workspace: 2 passed, 1 failed (libs/geom)\n")
+    assert_eq(at(ws, ["avin", "test", "app", "-O0"]).status, 0)
+
+@test("avin doc --check goes over the members, and avin doc without it stays one program's")
+doc_goes_over_the_members()
+    val ws = three_members()
+    defer _ = remove_dir_all(ws)
+    for line in ["doc --check", "doc . --check", "doc --check --workspace"]
+        val run = typed(ws, line)
+        assert_eq(run.noted, "")
+        assert_eq(run.status, 0)
+        assert(run.said.contains("== libs/geom ==\nchecked the documentation of 1 modules\n== libs/words ==\n"), run.said)
+        assert(run.said.ends_with("workspace: 3 passed\n"), run.said)
+    val written = at(ws, ["avin", "doc"])
+    assert_eq(written.status, 1)
+    assert(unwrapped(written.noted).contains("is a workspace, which compiles nothing of its own; name one of its members:"), written.noted)
+    for wrong in ["doc --workspace", "doc --std --check --workspace", "doc --check --workspace --workspace"]
+        assert_eq(typed(ws, wrong).status, 2)
+    put(ws + "/libs/geom/geom/geom.avin", "module geom\n\n// See [`nothing`].\narea(side: int) -> int = side * side\n")
+    val broken = at(ws, ["avin", "doc", "--check"])
+    assert_eq(broken.status, 1)
+    assert(broken.noted.ends_with("workspace: 2 passed, 1 failed (libs/geom)\n"), broken.noted)
+
+@test("avin fmt goes over the members and then the files in none, each file once, and --check lists files alone on standard output")
+fmt_goes_over_the_members()
+    val ws = three_members()
+    defer _ = remove_dir_all(ws)
+    assert_eq(at(ws, ["avin", "fmt", "--check"]).noted, "== app ==\n== libs/geom ==\n== libs/words ==\nworkspace: 3 passed\n")
+    put(ws + "/libs/geom/geom/geom.avin", "module geom\n\narea(side: int) -> int = side*side\n")
+    put(ws + "/scripts/tool.avin", "main() = println(1+2)\n")
+    for line in ["fmt --check", "fmt --check .", "fmt --check --workspace"]
+        val checked = typed(ws, line)
+        assert_eq(checked.status, 1)
+        assert_eq(checked.said, "libs/geom/geom/geom.avin\n./scripts/tool.avin\n")
+        assert(checked.noted.ends_with("workspace: 2 passed, 2 failed (libs/geom, files in no member)\n"), checked.noted)
+    val written = at(ws, ["avin", "fmt"])
+    assert_eq(written.status, 0)
+    assert_eq(written.said, "")
+    assert(written.noted.ends_with("== files in no member ==\nworkspace: 4 passed\n"), written.noted)
+    assert_eq(read_text(ws + "/scripts/tool.avin").unwrap(), "main() = println(1 + 2)\n")
+    assert_eq(read_text(ws + "/libs/geom/geom/geom.avin").unwrap(), "module geom\n\narea(side: int) -> int = side * side\n")
+    // Inside a member, and of paths that are not the root alone, it is as it was: silent.
+    assert_eq(at(ws + "/app", ["avin", "fmt", "--check"]).noted, "")
+    assert_eq(at(ws, ["avin", "fmt", "--check", "app", "libs"]).noted, "")
+    assert_eq(at(ws, ["avin", "fmt", "--workspace", "app", "libs"]).status, 2)
+    // The width given is every member's.
+    assert_eq(at(ws, ["avin", "fmt", "--check", "--width", "20"]).status, 1)
+
+@test("a root that is a package keeps its own command, and --workspace asks for every member, the root first")
+a_root_that_is_a_package()
+    val ws = three_members()
+    defer _ = remove_dir_all(ws)
+    put(ws + "/avin.hocon", package_of("tools", "workspace = [\"app\", \"libs/*\"]\n"))
+    put(ws + "/main.avin", "main() = println(1)\n")
+    assert_eq(at(ws, ["avin", "check"]).said, "checked .\n")
+    val all = at(ws, ["avin", "check", "--workspace"])
+    assert_eq(all.noted, "")
+    assert(all.said.starts_with("== . ==\nchecked .\n== app ==\nchecked app\n"), all.said)
+    assert(all.said.ends_with("workspace: 4 passed\n"), all.said)
+    // Each file is formatted with the innermost member it is in, so none is listed twice.
+    put(ws + "/app/main.avin", "import geom.area\n\nmain()\n  println(area(2+3))\n")
+    assert_eq(at(ws, ["avin", "fmt", "--check"]).said, "./app/main.avin\n")
+    val formatted = at(ws, ["avin", "fmt", "--check", "--workspace"])
+    assert_eq(formatted.said, "app/main.avin\n")
+    assert(formatted.noted.starts_with("== . ==\n== app ==\n"), formatted.noted)
+    assert(formatted.noted.ends_with("workspace: 3 passed, 1 failed (app)\n"), formatted.noted)
+
+@test("a workspace with no members is an error, and one whose list or member's manifest is wrong is reported once")
+workspaces_with_nothing_to_run()
+    val ws = make_temp_dir("avin-ws").unwrap()
+    defer _ = remove_dir_all(ws)
+    for list in ["[]", "[\"libs/*\"]"]
+        put(ws + "/avin.hocon", s"workspace = $list\n")
+        for line in ["check", "test", "doc --check", "fmt", "run"]
+            val run = typed(ws, line)
+            assert_eq(run.status, 1)
+            assert_eq(run.said, "")
+            assert(unwrapped(run.noted).contains("has no members"), run.noted)
+    put(ws + "/avin.hocon", "workspace = [\"a\", \"b\"]\n")
+    put(ws + "/a/avin.hocon", "name = \"a\"\n")
+    put(ws + "/b/avin.hocon", package_of("b", ""))
+    for line in ["check", "test", "doc --check", "fmt"]
+        val run = typed(ws, line)
+        assert_eq(run.status, 1)
+        assert_eq(run.said, "")
+        assert(run.noted.contains("/a/avin.hocon"), run.noted)
+        assert(!run.noted.contains("=="), run.noted)
+
+@test("a command with no path answers as it does for `.`: at a workspace's root, in an empty directory and under a manifest that cannot be read")
+no_path_is_the_current_directory()
+    val ws = three_members()
+    defer _ = remove_dir_all(ws)
+    make_dir_all(ws + "/empty/sub").unwrap()
+    put(ws + "/broken/avin.hocon", "package {\n")
+    make_dir_all(ws + "/broken/sub").unwrap()
+    for command in ["run", "build", "parse"]
+        val bare = at(ws, ["avin", command])
+        assert_eq(bare.status, 1)
+        assert(unwrapped(bare.noted).contains("is a workspace, which compiles nothing of its own"), bare.noted)
+        assert(bare.noted.contains("/libs/words"), bare.noted)
+        assert_eq(at(ws, ["avin", command, "."]).noted, bare.noted)
+    for command in ["run", "build", "parse", "check", "test", "doc"]
+        val nothing = at(ws + "/empty/sub", ["avin", command])
+        assert_eq(nothing.status, 1)
+        assert(nothing.noted.contains("no Avin program here: . holds no avin.hocon"), nothing.noted)
+        assert_eq(at(ws + "/empty/sub", ["avin", command, "."]).noted, nothing.noted)
+        val broken = at(ws + "/broken/sub", ["avin", command])
+        assert_eq(broken.status, 1)
+        assert(broken.noted.contains("/broken/avin.hocon"), broken.noted)
+        assert_eq(at(ws + "/broken/sub", ["avin", command, "."]).noted, broken.noted)
+
+@test("--workspace outside a workspace, beside a file or on another command is refused")
+workspace_flag_refused()
+    val ws = three_members()
+    defer _ = remove_dir_all(ws)
+    put(ws + "/alone/avin.hocon", package_of("alone", ""))
+    put(ws + "/alone/main.avin", "main() = println(1)\n")
+    val alone = at(ws + "/alone", ["avin", "check", "--workspace"])
+    assert_eq(alone.status, 1)
+    assert(alone.noted.contains("the package at . is in none"), alone.noted)
+    val dir = make_temp_dir("avin-ws").unwrap()
+    defer _ = remove_dir_all(dir)
+    assert(at(dir, ["avin", "test", "--workspace"]).noted.contains("and . is in none"))
+    assert(at(ws, ["avin", "check", "app/main.avin", "--workspace"]).noted.contains("app/main.avin is a file"))
+    assert(at(ws, ["avin", "check", "nowhere", "--workspace"]).noted.contains("nowhere: no such file or directory"))
+    for command in ["run", "build", "parse"]
+        assert_eq(at(ws, ["avin", command, "--workspace"]).status, 2)
+    assert_eq(at(ws, ["avin", "check", "--workspace", "--snippet", "app/main.avin"]).status, 2)
+    // A snippet is a module of one program, so it is refused at the root as those commands are.
+    assert(at(ws, ["avin", "check", "--snippet", "app/main.avin"]).noted.contains("is a workspace"))
+    // What a compiler handed a link reads is no option of a person's.
+    assert_eq(at(ws, ["avin", "test", "--workspace-from", "pp"]).status, 2)
+
+@test("--features gives each member the names it declares, and a member that does not build for the machine is skipped")
+features_and_targets_of_members()
+    val ws = make_temp_dir("avin-ws").unwrap()
+    defer _ = remove_dir_all(ws)
+    put(ws + "/avin.hocon", "workspace = [\"a\", \"b\", \"c\"]\n")
+    put(ws + "/a/avin.hocon", package_of("a", "features {\n  extra { modules = [a.extra] }\n}\n"))
+    put(ws + "/a/a/a.avin", "module a\n\none() -> int = 1\n")
+    put(ws + "/a/a/extra/extra.avin", "module a.extra\n\nwrong() -> int = \"text\"\n")
+    put(ws + "/b/avin.hocon", package_of("b", "features {\n  more { modules = [b.more] }\n}\n"))
+    put(ws + "/b/b/b.avin", "module b\n\ntwo() -> int = 2\n")
+    put(ws + "/b/b/more/more.avin", "module b.more\n\nthree() -> int = 3\n")
+    put(ws + "/c/avin.hocon", "package {\n  name = \"c\"\n  version = \"0.1.0\"\n  targets = [\"x86_64-linux\"]\n}\n")
+    put(ws + "/c/c/c.avin", "module c\n\nfour() -> int = 4\n")
+    // `extra` does not check: on by default, on when named, and off when only `more` is named.
+    val every = at(ws, ["avin", "check", "--target", "x86_64-linux"])
+    assert(every.noted.ends_with("workspace: 2 passed, 1 failed (a)\n"), every.noted)
+    val named = at(ws, ["avin", "check", "--features", "extra", "--target", "x86_64-linux"])
+    assert(named.noted.ends_with("workspace: 2 passed, 1 failed (a)\n"), named.noted)
+    val more = at(ws, ["avin", "check", "--features", "more", "--target", "x86_64-linux"])
+    assert_eq(more.noted, "")
+    assert(more.said.ends_with("workspace: 3 passed\n"), more.said)
+    val unknown = at(ws, ["avin", "check", "--features", "more,nope"])
+    assert_eq(unknown.status, 1)
+    assert_eq(unknown.said, "")
+    assert(unknown.noted.contains("has a feature `nope`"), unknown.noted)
+    // On another machine `c` is passed over.
+    val mac = at(ws, ["avin", "check", "--features", "more", "--target", "aarch64-macos"])
+    assert_eq(mac.noted, "")
+    assert_eq(mac.status, 0)
+    assert(mac.said.ends_with("== c ==\nskipped: `c` builds for x86_64-linux, not for aarch64-macos\nworkspace: 2 passed, 1 skipped\n"), mac.said)
+
+@test("a member that does not build for a machine keeps no other member from building there, and is refused itself and to one that depends on it")
+a_member_for_another_machine()
+    val ws = make_temp_dir("avin-ws").unwrap()
+    defer _ = remove_dir_all(ws)
+    put(ws + "/avin.hocon", "workspace = [\"a\", \"c\"]\n")
+    put(ws + "/a/avin.hocon", package_of("a", ""))
+    put(ws + "/a/a/a.avin", "module a\n\none() -> int = 1\n")
+    put(ws + "/c/avin.hocon", "package {\n  name = \"c\"\n  version = \"0.1.0\"\n  targets = [\"x86_64-linux\"]\n}\n")
+    put(ws + "/c/c/c.avin", "module c\n\nfour() -> int = 4\n")
+    put(ws + "/d/avin.hocon", package_of("d", "dependencies {\n  c { workspace = true }\n}\n"))
+    put(ws + "/d/d/d.avin", "module d\n\nimport c.four\n\nfive() -> int = four() + 1\n")
+    val mac = "aarch64-macos"
+    val alone = at(ws, ["avin", "check", "a", "--target", mac])
+    assert_eq(alone.noted, "")
+    assert_eq(alone.said, "checked a\n")
+    val itself = at(ws, ["avin", "check", "c", "--target", mac])
+    assert_eq(itself.status, 1)
+    assert(unwrapped(itself.noted).contains("`c` builds for x86_64-linux, and this build is for aarch64-macos"), itself.noted)
+    // A member that takes it on every machine is told so.
+    put(ws + "/avin.hocon", "workspace = [\"a\", \"c\", \"d\"]\n")
+    val taking = at(ws, ["avin", "check", "d", "--target", mac])
+    assert_eq(taking.status, 1)
+    assert(unwrapped(taking.noted).contains("`c` builds for x86_64-linux, and `d` builds for aarch64-macos too"), taking.noted)
+
+@test("a member's path is under the one given, whole from elsewhere, and never read as an option")
+member_paths()
+    assert_eq(member_path("/w", "/w", "/w/libs/a"), "/w/libs/a")
+    assert_eq(member_path("/w", "/w/", "/w/libs/a"), "/w/libs/a")
+    assert_eq(member_path("/w", "/w", "/w"), "/w")
+    assert_eq(member_path("/", "/", "/a"), "/a")
+    assert_eq(member_path("/w", "/elsewhere", "/w/a"), "/w/a")
+    val here = current_dir().unwrap()
+    assert_eq(member_path(here, ".", here), ".")
+    assert_eq(member_path(here, ".", here + "/a/b"), "a/b")
+    assert_eq(member_path(here, ".", here + "/-x"), "./-x")
+    assert_eq(member_path(here, "./", here + "/a"), "./a")

@@ -10,7 +10,7 @@ promises about its result; a type says which values of its base it admits; a cla
 says what stays true of its fields. When a rule is broken the program stops at the place that broke
 it, naming the rule, rather than later, where the wrong value happens to matter.
 
-```text
+```avin
 type Percent = int within 0..100
 
 data Span(lo: int, hi: int)
@@ -87,7 +87,7 @@ reached as `self.result`.
 `old(e)` evaluates `e` **on entry**, after the preconditions hold and before the body runs, and
 keeps the value for the postconditions:
 
-```text
+```avin
 class Counter(private var n: int)
   invariant n >= 0
 
@@ -134,7 +134,7 @@ statement runs and no postcondition is checked.
 **A function returning a `Result` guarantees something about each arm.** `result` is the whole
 `Result`, and the failure arm leaves through the clauses as the success arm does:
 
-```text
+```avin
 readPercent(text: string) -> Result[Percent, string]
   ensure result match
     Ok(p) -> p.name == text.trim
@@ -283,7 +283,7 @@ superclass or trait says, whichever implementation runs.
 - **Invariants accumulate.** A subclass has its superclass's invariants and its own; an
   implementation of a trait has the trait's.
 
-```text
+```avin
 abstract class Shape
   scale(by: real) -> Shape
     require by > 0.0
@@ -471,14 +471,22 @@ main()
 out of range
 ```
 
-- A value boxed as an `Any` or a trait's value remembers its static type: an `Any` holding a
-  `Percent` is matched by `p: Percent` and by `n: int`, and an `Any` holding an `int` is matched by
-  `p: Percent` exactly when the `int` is admitted.
+- A value boxed as an `Any` or a trait's value is a value of its root there, whichever way it came in:
+  written, out of a union, a field or a collection, or in generic code. An `Any` holding a `Percent`
+  equals one holding the same `int` and hashes alike, and is matched by `p: Percent` and by `n: int`;
+  an `Any` holding an `int` is matched by `p: Percent`, and by a union with `Percent` a member, exactly
+  when the `int` is admitted. A type test in generic code whose type parameter is `Percent` asks the
+  same.
+- As two `Any`s, an `Option[Percent]` and an `Option[int]` holding equal values are equal, as they are
+  compared directly, and so are two values of any types that differ only by a ranged or predicate type
+  where the other has its root: a tuple's part, or a covariant type argument. The exception is a type
+  with a field whose type is a union naming that parameter, which each instance lays out in its own
+  way: its values are equal only to values of the same instance.
 - **A `match` on a ranged type covers its interval, not its base's.** Literal, range and comparison
   patterns are checked for coverage against `lo..hi`, so these arms are complete, and a missing
   value is named as any missing case is:
 
-  ```text
+  ```avin
   type Grade = int within 0..100
 
   letter(g: Grade) -> char = g match
@@ -551,7 +559,7 @@ not narrowed by the function's preconditions.
 - **It conforms to every trait its base conforms to, through the base's impls**, and takes no trait
   impl of its own, since a value tested as its base must behave as its base. A trait member that
   answers `Self` answers the base's value, which is checked against the narrower type on the way out:
-  `Month.zero()` with `type Month = int within 1..12` traps, since `int`'s zero is `0`. A trait that
+  `Month.zero` with `type Month = int within 1..12` traps, since `int`'s zero is `0`. A trait that
   writes `Self` inside another type, as `static fromText(s: string) -> Option[Self]` does, would hand
   out the base's values unchecked, so the type does not conform to it, nor to a trait requiring it;
   such a static member called on the type itself answers the root's type. An
@@ -650,7 +658,7 @@ main()
   distinct type with nothing to trap in between, and the range is checked where a value enters the
   narrower one:
 
-  ```text
+  ```avin
   distinct type Celsius = real
   type BodyTemp = Celsius within 30.0..45.0
 
@@ -711,7 +719,7 @@ constructor, by [`with`](/spec/declarations/#changing-fields-with), and by a der
 [`build`](#display-and-derivation). An invariant is written under the single-line form, under the
 variant it governs, or among the variants for the whole type:
 
-```text
+```avin
 data Span(lo: int, hi: int)
   invariant lo <= hi
 
@@ -738,7 +746,7 @@ impl Shape
 
 A class's invariant holds **whenever no method of the object is running on it**:
 
-```text
+```avin
 class Account(owner: string, private var balance: long, private var limit: long)
   invariant balance >= -limit, s"$owner is over the limit"
 
@@ -779,7 +787,7 @@ An actor's invariant is checked when the actor has started and **after every mes
 which is the only way its state changes. A failure is a trap in the actor and is
 [supervised](/spec/actors/#supervision) as any trap is:
 
-```text
+```avin
 actor Counter(start: int) receives CounterMsg
   var count = start
   invariant count >= 0
@@ -791,7 +799,9 @@ actor Counter(start: int) receives CounterMsg
 ```
 
 ```text
-avin: trap in Counter#3: invariant of Counter failed: count >= 0 at counter.avin:3:3, after Increment
+avin: trap in Counter#3: invariant of Counter failed: count >= 0
+  at counter.avin:3:3
+  after Increment
 ```
 
 A state machine's invariants hold in every state.
@@ -811,7 +821,7 @@ and a ranged type over an integer type or `char`, or over a distinct type of one
 values. Every
 discrete type conforms to the prelude trait `Discrete`:
 
-```text
+```avin
 trait Discrete
   static first() -> Self
   static last() -> Self
@@ -841,7 +851,7 @@ template gives `first`, `last`, `successor` and `predecessor` beside what it gav
 type conforms to `Discrete` without a `derives` clause, since everything it answers follows from its
 interval; its `values` is computed by index and holds no element in memory.
 
-```text
+```avin
 type Weekday = int within 1..7
 
 data Suit derives Enumerable
@@ -867,18 +877,31 @@ what it admits is known only by testing.
 
 ## A violation
 
-Every broken contract is a trap, reported in the form every trap takes, `avin: trap: <reason> at
-<file>:<line>:<column>`, with the condition's text when the clause gives no message:
+Every broken contract is a trap, reported in the [form every trap takes](/spec/errors/#a-traps-report):
+the reason, then each place on a line of its own. A clause that gives no message reports its
+condition as written, in backquotes:
 
-| Broken | Reported |
-|---|---|
-| A precondition | `` avin: trap: requirement failed: n >= 0 at main.avin:2:11, called at main.avin:9:3 `` |
-| …with a message | `` avin: trap: requirement failed: half of a negative number, -3 at main.avin:2:11, called at main.avin:9:3 `` |
-| A postcondition | `` avin: trap: guarantee failed: result * 2 <= n at main.avin:3:10, returning at main.avin:5:3 `` |
-| An invariant | `` avin: trap: invariant of Account failed: ada is over the limit at bank.avin:2:13, after Account.lower at main.avin:14:3 `` |
-| A range | `` avin: trap: 110 is out of range for Percent (0..100) at main.avin:3:45 `` |
-| A predicate | `` avin: trap: 7 is not an Even (self rem 2 == 0) at main.avin:6:12 `` |
+```text
+avin: trap: requirement failed: `n >= 0`; `n` was -3
+  at main.avin:2:11
+  called at main.avin:9:3
+```
 
+| Broken | Reason | Places |
+|---|---|---|
+| A precondition | ``requirement failed: `n >= 0`; `n` was -3`` | `at main.avin:2:11`, `called at main.avin:9:3` |
+| …with a message | `requirement failed: half of a negative number, -3` | `at main.avin:2:11`, `called at main.avin:9:3` |
+| A postcondition | ``guarantee failed: `result * 2 <= n`; `result * 2` was 8, `n` was 7`` | `at main.avin:3:10`, `returning at main.avin:5:3` |
+| An invariant | `invariant of Account failed: ada is over the limit` | `at bank.avin:2:13`, `after Account.lower at main.avin:14:3` |
+| A range | `110 is out of range for Percent (0..100)` | `at main.avin:3:45` |
+| A predicate | `7 is not an Even (self rem 2 == 0)` | `at main.avin:6:12` |
+
+- **A comparison shows the values it compared.** Where a clause with no message is a comparison, its
+  failure says what each operand was, as `assertEq` does: the operands that are numbers, `char`s or
+  `bool`s, but for literals, whose values are already in the condition. Each operand is evaluated
+  once, for the check, and the failure shows that value. A chain such as `low <= x < high` stops at
+  the first link that fails, and shows the operands evaluated up to there. A condition joined by
+  `and` or `or` shows only its text, and an operand whose type is a type parameter is not shown.
 - **The first place is the clause; the second is where it was broken.** A precondition's second place
   is the call that broke it, since the caller owes it; a postcondition's is the return taken, so an
   early `return` is told from falling off the end; an invariant's is the call or assignment that left
@@ -886,7 +909,8 @@ Every broken contract is a trap, reported in the form every trap takes, `avin: t
 - A precondition of a core library function reports the program's call, as every trap in the library
   [does](/spec/errors/).
 - A range or predicate trap shows the value when it is a number, a `char` or a `bool`, and says
-  `the value` otherwise, so a trap never prints a string or a structure that may be large or private.
+  `the value` otherwise. No contract's trap prints a string or a structure of its own accord, since
+  it may be large or private; a message shows one by interpolating it.
 - A trap runs no deferred statement and no postcondition, and is never a `Result`; it reaches the
   thread's or actor's supervision as every trap does. A test expects one with
   `@test(should_trap: "requirement failed")`.

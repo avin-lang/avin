@@ -78,14 +78,24 @@ private val shortestHeld: long = 64
 // The name of a variant read ahead, and the offsets after the key it stands at and after itself.
 private data NameAhead(name: string, keyEnd: long, end: long)
 
-// Reads MessagePack from a source an item at a time, as a decoder written for a type does. Each `read`
-// takes a whole scalar; `beginArray` and `beginMap` open a collection, and `nextElement`, `nextEntry` or
-// `nextKey` say whether it has another and close it where it has not. `readValue` takes a whole item
-// as a `Msgpack` tree and `skipValue` drops one.
+// Reads MessagePack from a source an item at a time, as a decoder written for a type does. Each
+// `read` takes a whole scalar; `beginArray` and `beginMap` open a collection, and `nextElement`,
+// `nextEntry` or `nextKey` say whether it has another and close it where it has not. `readValue`
+// takes a whole item as a `Msgpack` tree and `skipValue` drops one.
 //
 // The source is read 64 KiB at a time as items need it, and held only as far as the item being read
 // needs. A reader belongs to the thread that reads it. After a call answers `Err`, the reader's
-// position is not meaningful and the document is not read further.
+// position is not meaningful and the document is not read further. Make one with
+// `MsgpackReader.fromBytes` or `MsgpackReader.fromReader`; `options` holds the limits it checks
+// against.
+//
+// ```
+// val r = MsgpackReader.fromBytes(encode([3, 500]))
+// r.beginArray()?
+// while r.nextElement()?
+//   println(r.readInt()?) // prints 3, then 500
+// r.finish()?
+// ```
 class MsgpackReader(
     private val source: Reader,
     val options: MsgpackOptions,
@@ -107,7 +117,7 @@ class MsgpackReader(
   // How many arrays and maps are open.
   depth() -> int = frames.length
 
-  // An error at the reader's position.
+  // An error with `message`, placed at the next byte to read, for a decoder that refuses a value.
   error(message: string) -> MsgpackError = MsgpackError(message, offset())
 
   private errorAt(at: long, message: string) -> MsgpackError = MsgpackError(message, at)
@@ -174,9 +184,13 @@ class MsgpackReader(
     2 -> if f == 0xD9 then n >= 32 elif f == 0xDA then n >= 256 else n >= 65536
     3 -> if f == 0xC4 then true elif f == 0xC5 then n >= 256 else n >= 65536
     4 | 5 -> if f == 0xDC or f == 0xDE then n >= 16 else n >= 65536
-    _ -> if f == 0xC7 then not (
-      n == 1 or n == 2 or n == 4 or n == 8 or n == 16
-    ) elif f == 0xC8 then n >= 256 else n >= 65536
+    _ ->
+      if f == 0xC7
+        not (n == 1 or n == 2 or n == 4 or n == 8 or n == 16)
+      elif f == 0xC8
+        n >= 256
+      else
+        n >= 65536
 
   private head() -> Result[Head, MsgpackError]
     need(1)?
@@ -229,10 +243,24 @@ class MsgpackReader(
     if options.strict
       val shortest = if unsigned
         // below 128 a fixint, then each width from the one below
-        if width == 1 then v >= 128 elif width == 2 then 256 <= v or v < 0 elif width == 4 then 65536 <= v or v < 0 else 4294967296 <= v or v < 0
+        if width == 1
+          v >= 128
+        elif width == 2
+          256 <= v or v < 0
+        elif width == 4
+          65536 <= v or v < 0
+        else
+          4294967296 <= v or v < 0
       else
         // a non-negative value is an unsigned format's
-        if width == 1 then v < -32 elif width == 2 then v < -128 elif width == 4 then v < -32768 else v < -2147483648
+        if width == 1
+          v < -32
+        elif width == 2
+          v < -128
+        elif width == 4
+          v < -32768
+        else
+          v < -2147483648
       if not shortest then return Err(errorAt(start, "an integer is not in its shortest form"))
     Ok(Head(if unsigned then KUint else KInt, v, 0, start))
 
@@ -247,17 +275,16 @@ class MsgpackReader(
     8 | 9 -> "a boolean"
     _ -> "a float"
 
-  private expected(what: string, h: Head) -> MsgpackError = errorAt(
-    h.start,
-    s"expected $what, found ${describe(h)}",
-  )
+  private expected(what: string, h: Head) -> MsgpackError =
+    errorAt(h.start, s"expected $what, found ${describe(h)}")
 
   // A length of at most `limit`, so nothing longer is ever allocated for.
   private bound(h: Head, limit: int, what: string) -> Result[int, MsgpackError]
     if h.arg < 0 or h.arg > long(limit)
-      return Err(
-        errorAt(h.start, s"${article(what)} of ${h.arg} is longer than the limit of $limit")
-      )
+      return Err(errorAt(
+        h.start,
+        s"${article(what)} of ${h.arg} is longer than the limit of $limit",
+      ))
     Ok(int(h.arg))
 
   private piece(n: int) -> Result[Array[byte], MsgpackError]
@@ -284,12 +311,10 @@ class MsgpackReader(
     if frames.length >= options.maxDepth
       return Err(errorAt(h.start, s"nesting is deeper than the limit of ${options.maxDepth}"))
     if h.arg < 0 or h.arg > long(options.maxItems)
-      return Err(
-        errorAt(
-          h.start,
-          s"a collection of ${h.arg} items is longer than the limit of ${options.maxItems}",
-        )
-      )
+      return Err(errorAt(
+        h.start,
+        s"a collection of ${h.arg} items is longer than the limit of ${options.maxItems}",
+      ))
     // every element is at least a byte, every entry at least two
     val least = if h.kind == KMap then h.arg * 2 else h.arg
     if ended and long(end - pos) < least
@@ -297,11 +322,15 @@ class MsgpackReader(
     frames.addOne(Frame(h.arg))
     Ok(())
 
+  // Opens the array that is the next item; `nextElement` then says whether it has an element to
+  // read. Anything but an array is an error.
   beginArray() -> Result[unit, MsgpackError]
     val h = head()?
     if h.kind != KArr then return Err(expected("an array", h))
     open(h)
 
+  // Opens the map that is the next item; `nextKey` or `nextEntry` then says whether it has an entry
+  // to read. Anything but a map is an error.
   beginMap() -> Result[unit, MsgpackError]
     val h = head()?
     if h.kind != KMap then return Err(expected("a map", h))
@@ -337,10 +366,13 @@ class MsgpackReader(
       f.hasKey = true
     Ok(Some(key))
 
+  // The string that is the next item. Another kind of item, or text that is not UTF-8, is an error.
   readText() -> Result[string, MsgpackError] = textFrom(head()?)
 
+  // The binary data that is the next item; another kind of item is an error.
   readBytes() -> Result[Array[byte], MsgpackError] = binaryFrom(head()?)
 
+  // The boolean that is the next item; another kind of item is an error.
   readBool() -> Result[bool, MsgpackError]
     val h = head()?
     if h.kind == KFalse then return Ok(false)
@@ -349,22 +381,28 @@ class MsgpackReader(
 
   private longFrom(h: Head) -> Result[long, MsgpackError]
     if h.kind == KUint
-      if h.arg >= 0 then Ok(h.arg) else Err(
-        errorAt(h.start, s"the integer ${showUnsigned(h.arg)} is beyond a long")
-      )
+      if h.arg >= 0
+        Ok(h.arg)
+      else
+        Err(errorAt(h.start, s"the integer ${showUnsigned(h.arg)} is beyond a long"))
     elif h.kind == KInt
       Ok(h.arg)
     else
       Err(expected("an integer", h))
 
+  // The integer that is the next item. One that does not fit a `long`, or another kind of item, is
+  // an error.
   readLong() -> Result[long, MsgpackError] = longFrom(head()?)
 
+  // The integer that is the next item. One that does not fit an `int`, or another kind of item, is
+  // an error.
   readInt() -> Result[int, MsgpackError]
     val h = head()?
     val n = longFrom(h)?
-    if long(-2147483647) - 1 <= n <= 2147483647 then Ok(int(n)) else Err(
-      errorAt(h.start, s"the integer $n is beyond an int")
-    )
+    if long(-2147483647) - 1 <= n <= 2147483647
+      Ok(int(n))
+    else
+      Err(errorAt(h.start, s"the integer $n is beyond an int"))
 
   private floatFrom(h: Head) -> Result[Msgpack, MsgpackError]
     if h.kind == KSingle
@@ -513,12 +551,14 @@ class MsgpackReader(
       pull()?
     Ok(end - pos >= 1)
 
-  // Ends the document: no array or map left open and nothing after the item.
+  // Checks that the document has ended: an array or map still open, or a byte after the last item,
+  // is an error.
   finish() -> Result[unit, MsgpackError]
     if not frames.isEmpty then return Err(error("an array or map is not finished"))
     if hasMore()? then return Err(error("there is data after the item"))
     Ok(())
 
+// Makes readers, of a stream or of bytes in hand.
 object MsgpackReader
   // A reader of the document `source` gives, read a piece at a time.
   fromReader(source: Reader, options: MsgpackOptions = MsgpackOptions()) -> MsgpackReader =
@@ -531,6 +571,5 @@ object MsgpackReader
 private article(what: string) -> string = if what.startsWith("e") then s"an $what" else s"a $what"
 
 // An unsigned 64-bit number written as the decimal digits it holds.
-private showUnsigned(
-    bits: long
-) -> string = if bits >= 0 then s"$bits" else s"${BigInt(bits) + BigInt("18446744073709551616")}"
+private showUnsigned(bits: long) -> string =
+  if bits >= 0 then s"$bits" else s"${BigInt(bits) + BigInt("18446744073709551616")}"

@@ -1,29 +1,38 @@
+// HTML built from values that are not trusted, without letting them add markup of their own.
+//
+// Start with the `html"…"` interpolator. It writes a template's own text as it is and each value in
+// it escaped for the place where the value stands, and it answers an [Html], which another template
+// takes as markup. A value in a place where no escaping would make it safe traps; `Html.render`
+// answers that as an `Err` instead.
+//
+// The functions escape text by hand, each for one place: [escapeHtml] for the text of an element
+// and the value of a quoted attribute, [escapeAttribute] for the value of any attribute, [safeUrl]
+// for a URL that a page will follow, and [escapeJs] and [jsString] for a script.
+//
+// ```
+// import avin.html.{Html, escapeHtml}
+//
+// main()
+//   val name = "<b>Ann</b>"
+//   println(escapeHtml(name)) // prints &lt;b&gt;Ann&lt;/b&gt;
+//   val greeting = html"<p>Hello, $name</p>"
+//   println(greeting)         // prints <p>Hello, &lt;b&gt;Ann&lt;/b&gt;</p>
+//   println(html"<div>$greeting</div>")
+//   // prints <div><p>Hello, &lt;b&gt;Ann&lt;/b&gt;</p></div>
+// ```
 module avin.html
 
-// Text made safe to stand in HTML, and markup built from templates that escape every value they are
-// given.
+// Markup trusted to be HTML as it stands, which `text` holds. It is written by the program, or
+// built by `html"…"` from values it escaped. It displays as `text`.
 //
-//     import avin.html.{Html, escapeHtml}
-//
-//     val name = "<b>Ann</b>"
-//     println(escapeHtml(name))
-//     println(html"<p title=\"$name\">Hello, $name</p>")
-//
-// Each escaper answers text for one context: `escapeHtml` for an element's text and a quoted
-// attribute's value, `escapeAttribute` for any attribute's value, quoted or not, `safeUrl` for a URL
-// a page will follow, and `escapeJs` and `jsString` for a script. An `Html` is markup trusted as it
-// stands. The `html"…"` interpolator reads its template as the browser will, and writes each hole
-// escaped for the place it stands in, an `Html` in an element's text as it is; a hole where no
-// escaping would make it safe traps.
-
-// Markup trusted to be HTML as it stands: written by the program, or built by `html"…"` from values
-// it escaped. Making one from other text is a statement that the text is safe, so `Html(text)`
-// should be written only of text the program wrote itself, or that an escaper made.
+// Making one from other text is a statement that the text is safe, so write `Html(text)` only of
+// text the program wrote itself, or that an escaper made. `Html.escaped` is for any other text.
 data Html(text: string)
 
 impl Display for Html
   display(out: Writer, spec: FormatSpec) = out.writeField(text, spec)
 
+// Makes markup: empty, from text, by joining pieces, or from a template.
 object Html
   // No markup at all.
   empty -> Html = Html("")
@@ -31,16 +40,27 @@ object Html
   // `text` escaped by `escapeHtml`, as markup that shows it as it is.
   escaped(text: string) -> Html = Html(escapeHtml(text))
 
-  // The markup of each of `items` in order, with `separator`'s between them.
+  // The markup of each of `items` in order, with `separator` between one and the next.
+  //
+  // ```
+  // val items = ["tea", "<milk>"].map(x -> html"<li>$x</li>")
+  // println(Html.join(items)) // prints <li>tea</li><li>&lt;milk&gt;</li>
+  // ```
   join(items: Vector[Html], separator: Html = Html("")) -> Html =
     Html(items.map(h -> h.text).mkString(separator.text))
 
-  // The template `parts`, as written in an `html"…"` literal, with `args` in its holes, each written
-  // as `html"…"` writes it; or, where `html"…"` would trap, why. See `HtmlInterpolation`.
+  // What `html"…"` makes of a template: `parts` is the text around the holes, as written in the
+  // literal, and `args` the values in them, one fewer than the parts. It answers an `Err` with the
+  // reason where `html"…"` would trap, or where the numbers do not match. See [HtmlInterpolation]
+  // for the rules.
+  //
+  // ```
+  // println(Html.render(["<p>", "</p>"], ["1 < 2"]))    // prints Ok(<p>1 &lt; 2</p>)
+  // println(Html.render(["<p ", ">"], ["x"]) is Err(_)) // prints true
+  // ```
   render(parts: Vector[string], args: Vector[Display]) -> Result[Html, string]
-    if args.length != parts.length - 1 then return Err(
-      s"an interpolator was given ${args.length} arguments for ${parts.length} parts"
-    )
+    if args.length != parts.length - 1
+      return Err(s"an interpolator was given ${args.length} arguments for ${parts.length} parts")
     val scanner = Scanner(InText, false, 0, "", "", false, -1, 0, "")
     val out = StringWriter()
     for i in 0..<parts.length
@@ -54,8 +74,8 @@ object Html
     scanner.finish()
     if scanner.error != "" then Err(scanner.error) else Ok(Html(out.text))
 
-// `html"…"`: markup from a template, with each hole written for the place it stands in, as the
-// browser will read the template:
+// The `html"…"` interpolator: markup from a template, with each value written for the place it
+// stands in, as the browser will read the template:
 //
 // - in an element's text, `<textarea>`'s and `<title>`'s included, an `Html` as it is and any other
 //   value escaped by `escapeHtml`;
@@ -63,15 +83,23 @@ object Html
 //   `src`, passed through `safeUrl` first when it begins the value, or percent-encoded when it
 //   follows text of the value;
 // - in a `<script>` element or an event handler attribute such as `onclick`, as `jsString` writes
-//   it, a whole string literal; a hole written just inside quotes there, or an `Html` there, traps;
+//   it, a whole string literal; a value written just inside quotes there, or an `Html` there,
+//   traps;
 // - anywhere else, which no escaping makes safe, it traps: in a tag's or an attribute's name, as an
-//   unquoted attribute value, in a comment or a declaration, in a `style` or `srcdoc` attribute, and
-//   in `<style>` and the other elements of raw text.
+//   unquoted attribute value, in a comment or a declaration, in a `style` or `srcdoc` attribute,
+//   and in `<style>` and the other elements of raw text.
 //
 // A template whose script holds `<!--`, or that ends anywhere but in an element's text, traps too,
-// so markup made by `html"…"` can always be joined to more. `Html.render` answers the same markup,
-// or the reason as an `Err` where `html"…"` traps.
+// so markup made by `html"…"` can always be joined to more.
+//
+// ```
+// val link = "javascript:alert(1)"
+// println(html"<a href='$link'>x</a>") // prints <a href='about:invalid#unsafe-url'>x</a>
+// val term = "a&b c"
+// println(html"<a href='/find?q=$term'>x</a>") // prints <a href='/find?q=a%26b%20c'>x</a>
+// ```
 trait HtmlInterpolation
+  // The markup of the template, with `args` in its holes in order. An `html"…"` literal calls it.
   html(args: Display*) -> Html
 
 impl HtmlInterpolation for StringContext
@@ -110,7 +138,8 @@ textReference(_) = ""
 // reference (`&#x20;` for a space), and every other character as it is. The result is safe as an
 // attribute's value in double quotes, single quotes or none, where the browser reads it back as
 // `text`; it is not safe in a script, a style, or as a URL. An empty `text` is empty, and an empty
-// unquoted value takes the next attribute as its own, so an unquoted value still needs one character.
+// unquoted value takes the next attribute as its own, so an unquoted value still needs one
+// character.
 escapeAttribute(text: string) -> string
   val out = StringWriter()
   val n = text.byteLength
@@ -128,12 +157,12 @@ escapeAttribute(text: string) -> string
   out.write(text.slice(plain, n))
   out.text
 
-// `text` with every character but an ASCII letter and a digit written as a script escape: `\xHH` for
-// the rest of ASCII, `\uHHHH` beyond it, and a character beyond U+FFFF as its two surrogate escapes.
-// The result is pure ASCII letters, digits and escapes, safe inside a script's string literal in
-// double quotes, single quotes or backticks, in a `<script>` element and in an event handler
-// attribute, and the literal reads back as `text`: no character of it can end a string, a comment,
-// a template or the element.
+// `text` with every character but an ASCII letter and a digit written as a script escape: `\xHH`
+// for the rest of ASCII, `\uHHHH` beyond it, and a character beyond U+FFFF as its two surrogate
+// escapes. The result is pure ASCII letters, digits and escapes, safe inside a script's string
+// literal in double quotes, single quotes or backticks, in a `<script>` element and in an event
+// handler attribute, and the literal reads back as `text`: no character of it can end a string, a
+// comment, a template or the element.
 escapeJs(text: string) -> string
   val out = StringWriter()
   for c in text.charIterator()
@@ -149,7 +178,12 @@ escapeJs(text: string) -> string
       unicodeEscape(out, 0xdc00 + ((n - 0x10000) & 0x3ff))
   out.text
 
-// `text` as a script's string literal: `escapeJs(text)` in double quotes.
+// `text` as a string literal of a script, its double quotes included: `escapeJs(text)` between
+// them.
+//
+// ```
+// println(jsString("a'b")) // prints "a\x27b"
+// ```
 jsString(text: string) -> string = s"\"${escapeJs(text)}\""
 
 private unicodeEscape(out: Writer, n: int)
@@ -173,9 +207,8 @@ private hasSafeScheme(url: string) -> bool
   for i in start..<n
     val b = int(url.byteAt(i))
     if b == int(':')
-      val scheme = asciiLower(
-        url.slice(start, i).replace("\t", "").replace("\n", "").replace("\r", "")
-      )
+      val scheme =
+        asciiLower(url.slice(start, i).replace("\t", "").replace("\n", "").replace("\r", ""))
       return scheme == "http" or scheme == "https" or scheme == "mailto" or scheme == "tel"
     if b == int('/') or b == int('?') or b == int('#') then return true
   true
@@ -203,9 +236,8 @@ private isAlphanumeric(b: int) -> bool =
 private isAsciiLetter(b: int) -> bool = (int('a') <= b <= int('z')) or (int('A') <= b <= int('Z'))
 
 // The characters the HTML tokenizer reads as space between a tag's parts.
-private isSpace(
-    b: int
-) -> bool = b == int(' ') or b == int('\t') or b == int('\n') or b == int('\r') or b == 0x0c
+private isSpace(b: int) -> bool =
+  b == int(' ') or b == int('\t') or b == int('\n') or b == int('\r') or b == 0x0c
 
 private upperHex(v: int) -> string = "0123456789ABCDEF".slice(v, v + 1)
 
@@ -341,9 +373,8 @@ private class Scanner(
         else dashes = 0
       InBogus -> if c == int('>') then mode = InText
       InScript ->
-        if part.startsWith("<!--", i) then note(
-          "an `html` template's script holds `<!--`, which changes where the browser ends the script"
-        )
+        if part.startsWith("<!--", i)
+          note("an `html` template's script holds `<!--`, which changes where the browser ends the script")
         if c == int('<') and closes(part, i) then return i + 2 + tag.byteLength
         last = c
       InRawText -> if c == int('<') and closes(part, i) then return i + 2 + tag.byteLength
@@ -393,16 +424,14 @@ private class Scanner(
   // `value` written for the place the scanner stands in, as a template's hole.
   hole(value: Display) -> string
     val written = mode match
-      InText -> if value is h: Html then h.text else escapeHtml(value.toString())
+      InText -> if value is h: Html then h.text else escapeHtml(value.toString)
       InDoubleQuotedValue | InSingleQuotedValue -> attributeHole(value)
       InScript -> scriptHole(value, "a script")
       InTagOpen | InEndTagOpen | InTagName -> refuse("names a tag")
-      InTag | InAttributeName | AfterAttributeName -> refuse(
-        "stands inside a tag, where only a quoted attribute value takes one"
-      )
-      BeforeValue | InUnquotedValue -> refuse(
-        s"is the unquoted value of `$attribute`; write the value in quotes"
-      )
+      InTag | InAttributeName | AfterAttributeName ->
+        refuse("stands inside a tag, where only a quoted attribute value takes one")
+      BeforeValue | InUnquotedValue ->
+        refuse(s"is the unquoted value of `$attribute`; write the value in quotes")
       InMarkup | InComment -> refuse("stands in a comment")
       InBogus -> refuse("stands in a declaration such as `<!doctype>`")
       InRawText -> refuse(s"stands in a `<$tag>` element, whose content is not escaped")
@@ -412,28 +441,25 @@ private class Scanner(
     written
 
   private attributeHole(value: Display) -> string
-    val text = if value is h: Html then h.text else value.toString()
-    if attribute.startsWith("on") then return escapeHtml(
-      scriptHole(value, s"the event handler `$attribute`")
-    )
-    if attribute == "style" then return refuse(
-      "stands in a `style` attribute, whose value is not escaped"
-    )
-    if attribute == "srcdoc" then return refuse(
-      "stands in a `srcdoc` attribute, whose value is a document of its own"
-    )
+    val text = if value is h: Html then h.text else value.toString
+    if attribute.startsWith("on")
+      return escapeHtml(scriptHole(value, s"the event handler `$attribute`"))
+    if attribute == "style"
+      return refuse("stands in a `style` attribute, whose value is not escaped")
+    if attribute == "srcdoc"
+      return refuse("stands in a `srcdoc` attribute, whose value is a document of its own")
     if isUrlAttribute(attribute)
       escapeHtml(if valueStarted then percentEncoded(text) else safeUrl(text))
     else escapeHtml(text)
 
   private scriptHole(value: Display, where: string) -> string
-    if value is _: Html then return refuse(
-      s"in $where is `Html`, which is trusted as markup, not as script"
-    )
-    if last == int('"') or last == int('\'') or last == int('`') then return refuse(
-      s"in $where stands inside quotes; write it bare, as it becomes a whole string literal"
-    )
-    jsString(value.toString())
+    if value is _: Html
+      return refuse(s"in $where is `Html`, which is trusted as markup, not as script")
+    if last == int('"') or last == int('\'') or last == int('`')
+      return refuse(
+        s"in $where stands inside quotes; write it bare, as it becomes a whole string literal"
+      )
+    jsString(value.toString)
 
   // Notes a hole that no escaping makes safe where it stands, answering no text for it.
   private refuse(why: string) -> string

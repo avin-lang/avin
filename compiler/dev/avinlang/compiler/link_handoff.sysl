@@ -24,10 +24,11 @@ const LinkHandoffFlag: string = "--linking-handed"
 private const HandoffFormat: string = "avin link 1"
 
 // The command this process was run with, without the hand-off's arguments, for the compiler it is
-// handed to; whether this process may hand a link off; and the directory of a compilation handed to
-// it, until it is taken.
+// handed to; whether this process may hand a link off; whether it is a compiler its `main` started,
+// rather than one run in memory; and the directory of a compilation handed to it, until it is taken.
 private var handoff_args: Buf[string] = buf()
 private var handoff_allowed: bool = false
+private var handoff_started: bool = false
 private var handed_dir: string = ""
 
 /** The command a compiler run with `args` is to carry out, and the directory of a compilation handed
@@ -59,11 +60,22 @@ start_link_handoff(command: []const string, handed: Option[string])
         None ->
             handed_dir = ""
             handoff_allowed = true
+    handoff_started = true
+
+/** Has the next link handed to a compiler run with `command`, for a command that builds one program
+ * after another (`workspace_command.sysl`): each names the program its compiler goes on from. A
+ * compiler that was handed one program's link hands on the next's, which it compiles itself. One run
+ * in memory still hands nothing on. */
+hand_off_as(command: Buf[string])
+    if !handoff_started then return
+    handoff_args = command
+    handoff_allowed = true
 
 /** Turns the hand-off off and forgets any handed compilation, as a compiler run in memory has it. */
 stop_link_handoff()
     handoff_args = buf()
     handoff_allowed = false
+    handoff_started = false
     handed_dir = ""
 
 /** Removes a handed compilation the command never took, as one that stopped before its build does. */
@@ -123,7 +135,8 @@ hand_off_link(compiled: Compilation, key: string = "")
 
 /** Writes `compiled` to `dir` for `read_handoff`: `program.ll`, `link` (the format, then `archive
  * <path>` for a program with Sysl bindings and a `c <flag>` line for each C flag), `tests`, and `key`,
- * which names what the program was built from. */
+ * which names what the program was built from. The warnings go with the tests: this compiler tells
+ * them, and the one handed the build keeps them with the executable. */
 write_handoff(dir: string, compiled: Compilation, key: string = "") -> bool
     var link = HandoffFormat + "\n"
     if compiled.archive is Some(a) then link = link + "archive " + a + "\n"
@@ -132,7 +145,7 @@ write_handoff(dir: string, compiled: Compilation, key: string = "") -> bool
     write_text(dir + "/program.ll", compiled.llvm.unwrap_or("")).is_ok() &&
         write_text(dir + "/link", link).is_ok() &&
         write_text(dir + "/key", key).is_ok() &&
-        write_text(dir + "/tests", tests_record(HandoffFormat, compiled.tests)).is_ok()
+        write_text(dir + "/tests", tests_record(HandoffFormat, compiled.tests, compiled.warnings)).is_ok()
 
 /** The compilation `write_handoff` wrote to `dir`, or `None` when any part of it is missing or not
  * what it wrote. */
@@ -149,6 +162,7 @@ read_handoff(dir: string) -> Option[Compilation]
     val tests = tests_of_record(tests_text, HandoffFormat) match
         Some(t) -> t
         None -> return None
+    val warnings = warnings_of_record(tests_text, HandoffFormat).unwrap_or("")
     val lines = link.lines()
     if lines.len == 0 || lines[0] != HandoffFormat then return None
     var archive: Option[string] = None
@@ -158,4 +172,4 @@ read_handoff(dir: string) -> Option[Compilation]
         if line.starts_with("archive ") && archive is None then archive = Some(line[8..])
         elif line.starts_with("c ") then c_link.push(line[2..])
         else return None
-    Some(Compilation("", Some(llvm), archive, tests, c_link))
+    Some(Compilation("", Some(llvm), archive, tests, c_link, warnings))

@@ -35,15 +35,15 @@ and `big < n` read as they would on integers ([types](/spec/types/#integers-meet
 [methods](#methods-named-by-symbols) of those names.
 
 `Add` and `Mul` also name their identities, as [static members](/spec/declarations/#static-members) of
-the implementing type: `static zero() -> Self`, which `add` leaves a value unchanged by, and
-`static one() -> Self`, which `multiply` does. Every implementation gives them: the integers' are `0`
-and `1` at each width but `i1`, which holds 0 and -1 and has no `1`: `i1.one()` is a compile error, and
-`one()` reached at `i1` through a generic traps; `real`'s `0.0` and `1.0`, and `string`'s `zero` is the empty string. Generic
+the implementing type: `static zero -> Self`, which `add` leaves a value unchanged by, and
+`static one -> Self`, which `multiply` does. Every implementation gives them: the integers' are `0`
+and `1` at each width but `i1`, which holds 0 and -1 and has no `1`: `i1.one` is a compile error, and
+`one` reached at `i1` through a generic traps; `real`'s `0.0` and `1.0`, and `string`'s `zero` is the empty string. Generic
 code reaches them through the bound:
 
-```text
+```avin
 total[T: Add](items: Vector[T]) -> T
-  var sum = T.zero()
+  var sum = T.zero
   for x in items
     sum = sum + x
   sum
@@ -52,7 +52,7 @@ data Point(x: int, y: int)
 
 impl Add for Point
   add(other: Point) -> Point = Point(x + other.x, y + other.y)
-  static zero() -> Point = Point(0, 0)
+  static zero -> Point = Point(0, 0)
 ```
 
 | Family | Operators |
@@ -120,7 +120,7 @@ type of any width, a type parameter bounded by `Integer`, or `byte`, whose bits 
 every bit out: `<<` and `>>>` leave 0, and `>>` leaves the sign in every bit (`-1 >> 40` is `-1`).
 The count is not masked, and a shift never traps. Bit-mixing code reads as it is written:
 
-```text
+```avin
 mix(seed: long) -> long
   var z = seed +% -7046029254386353131
   z = (z ^ z >>> 30) *% -4658895280553007687
@@ -147,10 +147,11 @@ method named by a symbol binds by [its first character](#methods-named-by-symbol
 is `a max (b + 1)`, `a max b max c` is `(a max b) max c`, and `xs contains x and ok` is
 `(xs contains x) and ok`. There is no postfix form: `xs size` is an error, written `xs.size`.
 
-An infix call stays on one line. A line that ends with the method's name continues it: the argument
-is the indented block on the lines that follow.
+An infix call stays on one line: the method's name stands on the line its receiver ends on, which
+is the line of the `)` for a receiver whose parentheses span several. A line that ends with the
+method's name continues it: the argument is the indented block on the lines that follow.
 
-```text
+```avin
 val widest = current max
   measure(header) + padding
 ```
@@ -180,7 +181,7 @@ A word that keeps its meaning after an operand, such as `then`, `do`, `else`, `i
 A method may be named by a run of operator characters, declared like any other method in a class,
 trait, object or impl, and called infix or dotted:
 
-```text
+```avin
 class Bag(val items: Vector[int])
   ++(other: Bag) -> Bag = Bag(items ++ other.items)
   +:(x: int) -> Bag = Bag(x +: items)
@@ -204,7 +205,7 @@ combinator (`p >> f`), a set of flags, a stream or a query builder can be writte
 `~` stays the integers' and bytes' complement, and `~a` on another type calls its method `~` taking
 no argument, an [operator method](#operator-methods), and is an error where it has none.
 
-```text
+```avin
 data Flags(bits: int)
 
 impl Flags
@@ -223,7 +224,7 @@ operand's type like any method. `a + b` calls `a`'s method `+` where `a`'s type,
 parameter's bound, has one taking one argument, at the built-in `+`'s own precedence, so
 `a + b * k` is `a + (b * k)` whichever of them are methods:
 
-```text
+```avin
 data Instant(epochMicros: long)
 
 impl Instant
@@ -250,7 +251,7 @@ at its own, so `not a == b` calls `not` on `a == b`. A method `not` takes no arg
 overloaded with one argument for `a ~ b` and `a + b`, which a prefix operator never calls. A query
 builder's `not cond` builds the negated condition and a bit set's `~bits` its complement:
 
-```text
+```avin
 data Cond(sql: string)
 
 impl Cond
@@ -305,7 +306,7 @@ A trait implementation cannot add one, and a method of this kind taking a built-
 function, a union or a type parameter is an error. An extension's is seen where its module is
 imported, as every extension method is:
 
-```text
+```avin
 data Vec(x: real, y: real)
 
 impl Vec
@@ -363,7 +364,7 @@ are not. Operators of different levels need none: `1 +: xs :+ 2` is `(1 +: xs) :
 A method named by a symbol may declare the level its calls bind at, by naming the language's
 operator of that level in `@precedence`, and that its calls group to the right with `@groupsRight`:
 
-```text
+```avin
 class Parser(val name: string)
   ~(next: Parser) -> Parser = Parser(s"$name ~ ${next.name}")
   @precedence("|")
@@ -421,7 +422,7 @@ where it is written and `r` is passed unevaluated, as any by-name argument is. T
 list is built this way, so `0 #:: 1 #:: rest` evaluates `rest` only when the list's third cell is
 read:
 
-```text
+```avin
 class Chain(val label: string, private val after: () -> Chain)
   next() -> Chain = after()
 
@@ -474,7 +475,7 @@ lambda](/spec/types/#placeholder-lambdas) of its own, so `x |> _ * 2` is `x |> (
 pipe, as it does through any operator, so `xs.map(_ |> f |> g)` is `xs.map(x -> g(f(x)))`. The value
 is evaluated before the function, each once.
 
-```text
+```avin
 val label = 5 |> double |> addOne |> show    // show(addOne(double(5)))
 val squared = 5 |> (n -> n * n)
 val sorted = [3, 1, 2]
@@ -499,7 +500,7 @@ expression above it. `x |>= f` is `x = f(x)`, on any target `x op= y` takes.
 A line that starts with a binary operator or a member's `.`, indented deeper than the line above
 it, continues the expression that line left open:
 
-```text
+```avin
 val atom = number
   | symbol("(") ~> later(expr) <~ symbol(")")
   | ident ^^ Var
@@ -555,7 +556,7 @@ on one line, to the operand right before it, so `names` is `people.filter(…).m
   opens no block, so the body below may stand to the left of it; and a line that starts with `then`
   continues the test before it at the test's own depth as well, as one that starts with `else` does:
 
-```text
+```avin
 inRange(x: int) -> int =
   if x > 0
       and x < 5
@@ -572,7 +573,7 @@ if line.split(" ") is [id, customer, due, pence] and
   an indented block follows a word or a symbol that is not a complete operand (`=`, `->`, `else`,
   `do`, `then`, a declaration's signature), a line that starts with `-x` is a block's line:
 
-```text
+```avin
 negate(x: int) -> int
   -x
 
@@ -599,7 +600,7 @@ Anything that is written as an expression on a line of its own is written as an 
 parentheses or brackets too: a call with its [trailing block](#trailing-blocks), an `if` with
 indented branches, a `while` or a `for` with its body, a `match` with its arms.
 
-```text
+```avin
 val app = compiled(
   router
     get("/x", handler)
@@ -633,7 +634,7 @@ The block ends:
 
 A lambda whose body spans lines, written as an argument, ends the same ways:
 
-```text
+```avin
 val totals = pair(e ->
     val y = e * 10
     y + 1,
@@ -657,7 +658,7 @@ operand is reported as the infix call it resembles, as it is after a statement.
 An indented block on the lines after a call is the call's last argument. The call's line ends right
 after its `)`, and the block is given to the callee's **last parameter**:
 
-```text
+```avin
 retry(3)
   fetch(url)
 
@@ -680,7 +681,7 @@ and a block, for `(using Tx) -> R`), and one with only the positional parameters
 A callee with no other arguments is written without parentheses: a name, a member or a type
 application, then the block, or one parameter name and `->`:
 
-```text
+```avin
 scope s ->
   s.spawn
     part(1)
@@ -743,7 +744,7 @@ A block yields its last expression. `val` bindings are immutable and `var` bindi
 scoped to their block. A block whose last item is a declaration yields `unit`. In statement position a
 value is discarded, and the branches of an unused `if` or `match` need not agree on a type.
 
-```text
+```avin
 answer() -> int
   val result =
     val base = 21
@@ -765,17 +766,49 @@ parenthesized: `(a, b) = (b, a)`.
 
 A place is a `var` local or a `var` field, written `obj.field`, `self.field`, or by its bare name
 inside its class: `self.lo, self.hi = hi, lo`, or a module-level `var`, by its bare name or another
-module's through that module's name: `low, store.high = high, low`. The object a field belongs to is evaluated first, left
-to right across the places, before anything else; then the right side is made, then every place is
-stored.
+module's through that module's name: `low, store.high = high, low`. An element is a place too, any
+that `x(i) = v` stores into, of an array, a buffer, a mutable map or a type with an `update` method
+of its own, with as many indices as it takes: `a(i), a(j) = a(j), a(i)` swaps two elements, and
+`self.heap(i), m(r, c), n = n, 0, m(r, c)` mixes them with other places.
+
+First each place's object is evaluated, and then an element's indices, left to right across the
+places, each once; then the right side is made; then every place is stored, left to right. So
+`i, a(i) = 1, 5` stores 5 at the `i` the statement started with, and `a(0), a(0) = 1, 2` leaves 2.
 
 The compound forms read every place first, then make the right side, then combine and store:
-`a, b += b, a` adds each to the other using the values the statement started with.
+`a, b += b, a` adds each to the other using the values the statement started with. An element is read
+as `x(i)` and stored as `x(i) = v`.
+
+A trap in an object, an index, the right side or a compound form's reading and combining leaves every
+place as it was. An index out of bounds in a plain `=` is found only as its element is stored, and
+leaves the places before it stored.
+
+```avin run
+main()
+  val a = Array(5, 3, 8, 1)
+  for i in 1..<a.length
+    var j = i
+    while j > 0 and a(j) < a(j - 1)
+      a(j), a(j - 1) = a(j - 1), a(j)
+      j -= 1
+  println(a)
+  var i = 0
+  i, a(i) = 3, 9
+  println(s"$i $a")
+  a(0), a(i) += a(i), a(0)
+  println(a)
+```
+
+```text output
+[1, 3, 5, 8]
+3 [9, 3, 5, 8]
+[17, 3, 5, 17]
+```
 
 A multiple assignment is a statement, not an expression: it has no `:=` form, and it fills a whole
 line, so it is not the body of a one-line `if` or `while`.
 
-```text
+```avin
 extendedGcd(a: int, b: int) -> (int, int, int)
   var r0, r1 = a, b
   var s0, s1 = 1, 0
@@ -790,7 +823,7 @@ extendedGcd(a: int, b: int) -> (int, int, int)
 
 ## if
 
-```text
+```avin
 label(n: int) -> string
   if n < 0 then "negative"
   elif n == 0 then "zero"
@@ -806,7 +839,7 @@ lost: `val s = if x > 2 then "big"` makes `s` a `unit`.
 
 ## while
 
-```text
+```avin
 val found = while n < 10 do
   n += 1
   if n == 5 then break n
@@ -822,7 +855,7 @@ takes an `else` by the same rules: it runs when the source is used up without a 
 
 ## loop
 
-```text
+```avin
 var k = 0
 
 val found = loop
@@ -838,7 +871,7 @@ one makes the loop `unit`. A `loop` that no `break` leaves never finishes, so it
 
 ## do … while
 
-```text
+```avin
 digits(n: int) -> string
   var rest = n
   var s = ""
@@ -887,6 +920,7 @@ block and starts a line again, up to a last line that closes the brackets, which
 - a variant with fields named alone, bare or qualified (`Shipped`, `Status.Shipped`), which tests
   for the variant and binds none of its fields, as `Shipped(_, _)` does with one `_` per field;
   `Shipped()`, with parentheses, is matched against the fields by number;
+- a variant with some of its [fields named](#fields-named-in-a-pattern), `Shipped(carrier = c)`;
 - [extractor patterns](#extractor-patterns), `Name(p1, p2)` where `Name` is a value implementing
   `Extractor`, `BoolExtractor` or `SeqExtractor`;
 - list patterns: `head :: tail` matches a non-empty `List`, grouping to the right
@@ -916,7 +950,7 @@ A guard (`n if n > 0 ->`) is evaluated at most once per arm. Literals, ranges, c
 and `n + k` count toward exhaustiveness by the values they leave out, so arms that together reach
 every integer need no catch-all:
 
-```text
+```avin
 bucket(n: int) -> string = n match
   n < 0 -> "negative"
   0 <= n < 10 -> "digit"
@@ -955,7 +989,7 @@ conforming class, and for a generic type it compares the type arguments exactly 
 `Box[string]`). The value matched may be an `Any`, or of a trait's or an open class's type, to be
 taken down to a class. A downcast is written this way, never as a cast:
 
-```text
+```avin
 legs(a: Animal) -> int = a match
   d: Dog -> d.legs
   b: Bird -> b.legs
@@ -988,7 +1022,7 @@ alias, `Any` and a type parameter, so `a is Dog` tests for a `Dog`. A variant's 
 variant, so `data Cell(value: int)` makes `Cell` the variant's pattern, and `Circle` matches the
 variant `Circle`. It keeps a type test short where one is wanted most:
 
-```text
+```avin
 kind(x: Any) -> string = x match
   int | long -> "an integer"
   string -> "text"
@@ -1032,9 +1066,13 @@ arm matches only in part as a value of it left out (`` this `match` does not cov
 ``). Past four cases it names the first three and counts the rest
 (`` missing `Mon`, `Tue`, `Wed` and 2 more ``). On any other type (a number, a character, a string,
 a sequence, a tuple) it names one value: `` this `match` does not cover every `int` value, such as
-`-1`; add an arm for it, or `_` for the rest ``. A value is named only
-where no arm can match it whatever its extractors answer; where only extractors stand between the
-arms and every value, the message says so instead:
+`-1`; add an arm for it, or `_` for the rest ``. Wherever an arm tests a number, a character or a
+string, inside a larger value too, the value named holds one that is left out there: `0` or the
+number nearest it, `"other"` for a string (or `"other2"`, where an arm names that one), as in
+`Some(("other", -1))`. A `_` in it stands for a place where any value is left out; a `real` whose
+arms take every number is also shown as `_`, since only `NaN` is left and no pattern writes it. A
+value is named only where no arm can match it whatever its extractors answer; where only extractors
+stand between the arms and every value, the message says so instead:
 `` this `match` does not cover every `int` value, since an extractor may answer that it does not
 match; add an arm for the rest, such as `_` ``.
 
@@ -1045,7 +1083,7 @@ it, since it may fail; an extractor and a type test are taken to match every val
 judged and none in the arms above it, so an arm is called unreachable only when it is, whatever
 the extractors answer.
 
-```text
+```avin
 data Phase
   Open
   Closing
@@ -1063,6 +1101,53 @@ variant's name misspelled or not imported matches everything; the message says s
 arm's name starts with a capital letter, and offers a variant in scope spelled nearly the same
 (`Glod` there gives "did you mean `Gold`?").
 
+### Fields named in a pattern
+
+A variant's pattern may name the fields it wants, as its construction may:
+`Shipped(carrier = c, id = n > 100)`. Each `field = pattern` matches the field of that name, in any
+order, and a field that is not named may hold anything. The pattern means the one with every field in
+place and `_` for those left out, and coverage and unreachable arms are judged by that pattern.
+
+```avin run
+data Status
+  Placed
+  Shipped(carrier: string, id: int, paid: bool)
+
+show(s: Status) -> string = s match
+  Shipped(paid = false, id = n) -> s"$n is unpaid"
+  Shipped("post", id = n) -> s"$n by post"
+  Shipped(carrier = c) -> s"with $c"
+  Placed -> "placed"
+
+main()
+  println(show(Shipped("van", 7, false)))
+  println(show(Shipped("post", 8, true)))
+  println(show(Shipped("van", 9, true)))
+```
+
+```text output
+7 is unpaid
+8 by post
+with van
+```
+
+- Patterns by position come first, for the variant's first fields, and named ones after them:
+  `Shipped("post", id = n)`. A pattern by position after a named one is an error.
+- A pattern that names no field matches every field by position, so `Shipped(c)` is an error:
+  `Shipped` has three.
+- A field is matched once. One named twice, or named and matched by position, is an error, and so is
+  a name the variant has no field of, which is reported with the field most likely meant or the
+  fields there are.
+- `field = field` binds the field's value to its own name. What stands after the `=` is any pattern,
+  another variant's with its own fields named among them: `Order(at = Point(x = 0))`.
+- The fields are tested in the order they are declared, not the order they are named.
+- Where variants of one name in several members of a [union](/spec/unions/#match) could match, the
+  fields named choose among them.
+- An [extractor](#extractor-patterns) has no fields, so its patterns go by position only.
+
+Fields are named in every variant's pattern, a record's and the core library's included
+(`Some(value = v)`), and wherever a pattern goes.
+
 ### Extractor patterns
 
 A pattern `Name(p1, p2)` whose `Name` is not a variant is an **extractor**: a value, such as an
@@ -1079,7 +1164,7 @@ does not. The matched value is passed to the trait's method, and its answer deci
   `Some` as a [sequence pattern](/spec/collections/#sequence-patterns) does, so
   `Words(first, second)` needs exactly two elements and `Words(first, rest*)` one or more.
 
-```text
+```avin
 object Twice: Extractor[int, int]
   override unapply(n: int) -> Option[int] = if n rem 2 == 0 then Some(n / 2) else None
 
@@ -1125,7 +1210,7 @@ exactly those of a `match`: patterns, `if` guards, `->` and block bodies. One ar
 `match` line; several go in an indented block, which may open inside parentheses or after an infix
 method's name at the end of a line:
 
-```text
+```avin
 val radii = shapes.collect(match Circle(r) -> r)
 
 val sizes = shapes.map(match
@@ -1158,7 +1243,7 @@ not(y)` tests the pattern `(y)`. Everywhere else it is the prefix [logical `not`
 ([reserved words](/spec/declarations/#names)). The names `P` binds are in scope only
 where the test is known to have matched:
 
-```text
+```avin
 area(shape: Option[Shape]) -> int
   if shape is not Some(Rect(w, h)) then return 0
   w * h
@@ -1203,7 +1288,7 @@ close.
 from outside itself, a file, a connection, a temporary directory, a started command, is given back by
 a `defer` written beside the code that took it, rather than at every way out:
 
-```text
+```avin
 copy(from: string, to: string) -> Result[unit, IoError]
   val source = fs.open(from)?
   defer source.close()
@@ -1235,7 +1320,7 @@ written; a `var` changed after it is seen changed. The value a block yields, and
 `return` or a `break`, are computed first, then the deferred statements run, so a statement that
 changes a `var` does not change a value already computed:
 
-```text
+```avin
 next() -> int
   var n = 1
   defer n = 100
@@ -1251,7 +1336,7 @@ A `defer` inside a deferred statement belongs to that statement's block and runs
 function's body), as a one-line branch (`if c then defer f()`), or in a class body, it is refused. Its
 statement's value is discarded, so `defer f.close()` on a `close` that answers a `Result` gives the
 `Result` up; a program that wants the `Err` closes on its success path first, which a resource's
-`close` allows, since [closing twice](/spec/system-library/#avin-io) does nothing.
+`close` allows, since [closing twice](/spec/system-library/#avinio) does nothing.
 
 **A deferred statement takes a call out of tail position.** A self-call while one is waiting to run,
 the value of a `return` included, is a real call, and `@tailrec` refuses it.
@@ -1270,7 +1355,7 @@ pool. A deferred statement runs to its end once begun: the cancellation does not
 even where it waits, and the thread stops at its next cancellation point after. One that traps stops
 the program.
 
-```text
+```avin
 fetch(pool: Pool[Conn, IoError]) -> Result[Rows, PoolError[IoError]] = pool.use(c ->
   defer c.cancelIfBusy() // runs if the thread is cancelled while the query waits
   c.query("select ..."))

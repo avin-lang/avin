@@ -9,8 +9,16 @@ module avin.crypto
 
 import avin.encoding.{fromHex, toBase64Url, toHex}
 
-// A public key as a JWK holds it: the members its kind requires and no others, each number and string
-// of bytes in base64url without padding.
+// A public key as a JSON Web Key (RFC 7517), the form in which ACME and JOSE give one: the members
+// its kind requires and no others, each number and string of bytes in base64url without padding.
+// `PublicKey.toJwk` makes one.
+//
+// ```
+// val seed = Vector.fill(32, byte(7))
+// val jwk = ed25519PrivateKey(seed).ok.get.publicKey.toJwk()
+// println(jwk.members(0))  // prints (crv, Ed25519)
+// println(jwk.toJson().startsWith("{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":"))  // prints true
+// ```
 data Jwk
   // An elliptic-curve key: `curve` is `P-256`, `P-384` or `P-521`, and `x` and `y` are the point's
   // coordinates, each in the curve's whole width (32, 48 or 66 bytes).
@@ -32,11 +40,13 @@ impl Jwk
   // digests.
   toJson() -> string = members.map(m -> s"\"${m.0}\":\"${m.1}\"").mkString("{", ",", "}")
 
-  // The key's thumbprint: the SHA-256 digest of `toJson()`, in base64url without padding. It names the
-  // key whoever works it out, as an ACME key authorization does.
+  // The key's thumbprint (RFC 7638): the SHA-256 digest of `toJson()`, in base64url without
+  // padding. It is a short name for the key, the same whoever works it out, as an ACME key
+  // authorization uses it.
   thumbprint() -> string = toBase64Url(sha256(toJson()))
 
 impl Display for Jwk
+  // Writes `toJson()`.
   display(out: Writer, spec: FormatSpec) = out.writeField(toJson(), spec)
 
 impl PublicKey
@@ -77,7 +87,7 @@ private derElement(der: Vector[byte], at: int) -> DerElement
   val first = int(der(at + 1))
   if first < 128 then return DerElement(at + 2, at + 2 + first)
   var length = 0
-  for i in 0 ..< first - 128 do length = length * 256 + int(der(at + 2 + i))
+  for i in 0..<first - 128 do length = length * 256 + int(der(at + 2 + i))
   val start = at + 2 + first - 128
   DerElement(start, start + length)
 
@@ -101,20 +111,16 @@ private plainPublic(kind: KeyKind, der: Vector[byte]) -> Vector[byte] = kind mat
 private plainEc(head: string, kind: KeyKind, der: Vector[byte]) -> Vector[byte] =
   hexBytes(head) ++ plainPoint(subjectKey(der), kind)
 
-private hexBytes(text: string) -> Vector[byte] = fromHex(text).getOrElse(
-  fail(s"not hexadecimal: $text")
-)
+private hexBytes(text: string) -> Vector[byte] =
+  fromHex(text).getOrElse(fail(s"not hexadecimal: $text"))
 
 // `point`, on the curve of `kind`, as 4, `x` and `y`. OpenSSL has read the key, so the point is on the
 // curve. One that begins with 2 or 3 is compressed; with 6 or 7, it says `y`'s last bit and holds `y` too.
 private plainPoint(point: Vector[byte], kind: KeyKind) -> Vector[byte]
   val form = int(point(0))
   val x = point.slice(1, point.length)
-  if form == 2 or form == 3 then Vector(byte(4)) ++ x ++ otherCoordinate(
-    x,
-    form == 3,
-    curveOf(kind),
-  )
+  if form == 2 or form == 3
+    Vector(byte(4)) ++ x ++ otherCoordinate(x, form == 3, curveOf(kind))
   else Vector(byte(4)) ++ x
 
 // A curve y^2 = x^3 - 3x + b over the integers modulo the prime p.

@@ -18,7 +18,17 @@ module avin.crypto
 
 import avin.random.SecureRandom
 
-// An authenticated cipher.
+// An authenticated cipher: it encrypts a message so that nobody without the key can read it, and it
+// detects any change to it. Choose `Aes256Gcm` where nothing else decides, or `ChaCha20Poly1305`
+// for machines with no AES instructions. `generateKey` makes a key, whose `seal` and `open` do the
+// work.
+//
+// ```
+// val key = Aes256Gcm.generateKey()
+// val sealed = key.seal("attack at dawn", "msg-1".bytes)
+// println(key.open(sealed, "msg-1".bytes) == Ok("attack at dawn".bytes))  // prints true
+// println(key.open(sealed, "msg-2".bytes) is Err(Unauthentic))  // prints true
+// ```
 @sysl("sh.sysl.openssl.Aead")
 data Aead
   // AES with a 16-byte key in Galois/Counter Mode.
@@ -40,7 +50,9 @@ impl Aead
   // The length of the authentication tag in bytes, 16.
   tagLength -> int = 16
 
-  // The key whose bytes are `bytes`, which must be `keyLength` long (`InvalidKey` otherwise).
+  // The key whose bytes are `bytes`, which must be `keyLength` long (`InvalidKey` otherwise): a key
+  // stored earlier with `toBytes`, or one that `hkdfSha256` made. The bytes must be random or
+  // derived from something random; a password is not a key.
   key(bytes: Vector[byte]) -> Result[AeadKey, CryptoError]
     if bytes.length != keyLength then
       return Err(InvalidKey(s"a $self key is $keyLength bytes, and these are ${bytes.length}"))
@@ -50,6 +62,7 @@ impl Aead
   generateKey() -> AeadKey = AeadKey(AeadParts(self, SecureRandom.nextBytes(keyLength).toVector))
 
 impl Display for Aead
+  // Writes the cipher's usual name: `AES-128-GCM`, `AES-256-GCM` or `ChaCha20-Poly1305`.
   display(out: Writer, spec: FormatSpec) = out.writeField(self match
     Aes128Gcm -> "AES-128-GCM"
     Aes256Gcm -> "AES-256-GCM"
@@ -57,8 +70,13 @@ impl Display for Aead
 
 private data AeadParts(aead: Aead, bytes: Vector[byte])
 
-// A key for one authenticated cipher. Its text shows the cipher and nothing of the key; `toBytes` is
+// A key for one authenticated cipher, made by `generateKey` or `key` of an [`Aead`]. `seal` and
+// `open` are the two methods to use. Its text shows the cipher and nothing of the key; `toBytes` is
 // the only way out of it.
+//
+// A sealed message is a 12-byte nonce, the ciphertext, which is as long as the message, and a
+// 16-byte tag. `seal` draws a new random nonce for each message, which is safe for 2^32 messages
+// under one key; past that, change the key.
 opaque type AeadKey = AeadParts
 
 @sysl("sh.sysl.openssl.aead_seal")
@@ -83,11 +101,13 @@ impl AeadKey
   // The cipher the key is for.
   aead -> Aead = repr.aead
 
-  // The key's bytes, the secret itself.
+  // The key's bytes, the secret itself, to be stored where only the program can read them.
   toBytes() -> Vector[byte] = repr.bytes
 
-  // `plaintext` sealed under a fresh random nonce, authenticating `aad` with it: the nonce, the
-  // ciphertext and the tag.
+  // `plaintext` sealed under a fresh random nonce: the nonce, the ciphertext and the tag, 28 bytes
+  // more than the message. `aad` is associated data, such as a header or a record's id: it is not
+  // encrypted and is not in the answer, but `open` must be given the same bytes. Naming the record
+  // there keeps one sealed value from being put in the place of another.
   seal(plaintext: Vector[byte], aad: Vector[byte] = Vector()) -> Vector[byte]
     val nonce = SecureRandom.nextBytes(12).toVector
     nonce ++ sealWithNonce(nonce, plaintext, aad)
@@ -101,16 +121,19 @@ impl AeadKey
     if sealed.length < 28 then return Err(Unauthentic)
     openWithNonce(sealed.slice(0, 12), sealed.slice(12, sealed.length), aad)
 
-  // `plaintext` sealed under `nonce`, which must be 12 bytes (it traps otherwise) and must never have
-  // sealed anything under this key before: the ciphertext and the 16-byte tag.
+  // `plaintext` sealed under the caller's `nonce`: the ciphertext and the 16-byte tag, without the
+  // nonce. A nonce that is not 12 bytes traps. It is for a protocol that fixes its nonces, such as
+  // one that counts its records; everything else uses `seal`.
+  //
+  // **Never use a nonce twice with one key.** One reuse reveals both messages and lets anyone forge
+  // new ones. Nothing here can detect it.
   sealWithNonce(
       nonce: Vector[byte],
       plaintext: Vector[byte],
       aad: Vector[byte] = Vector(),
   ) -> Vector[byte]
-    if nonce.length != 12 then fail(
-      s"AeadKey.sealWithNonce: a nonce is 12 bytes, and this one is ${nonce.length}"
-    )
+    if nonce.length != 12
+      fail(s"AeadKey.sealWithNonce: a nonce is 12 bytes, and this one is ${nonce.length}")
     rawSeal(repr.aead, repr.bytes, nonce, aad, plaintext) match
       Ok(sealed) -> sealed
       Err(f) -> fail(s"AeadKey.sealWithNonce: ${f.message}")
@@ -122,13 +145,13 @@ impl AeadKey
       sealed: Vector[byte],
       aad: Vector[byte] = Vector(),
   ) -> Result[Vector[byte], CryptoError]
-    if nonce.length != 12 then fail(
-      s"AeadKey.openWithNonce: a nonce is 12 bytes, and this one is ${nonce.length}"
-    )
+    if nonce.length != 12
+      fail(s"AeadKey.openWithNonce: a nonce is 12 bytes, and this one is ${nonce.length}")
     rawOpen(repr.aead, repr.bytes, nonce, aad, sealed) match
       Ok(Some(plaintext)) -> Ok(plaintext)
       Ok(None) -> Err(Unauthentic)
       Err(f) -> Err(CryptoFailure(f.message))
 
 impl Display for AeadKey
+  // Writes the cipher alone, `AeadKey(AES-256-GCM)`, so a key in a log line gives nothing away.
   display(out: Writer, spec: FormatSpec) = out.writeField(s"AeadKey(${repr.aead})", spec)

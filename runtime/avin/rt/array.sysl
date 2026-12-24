@@ -152,6 +152,62 @@ array_clear(ctx: *Context, p: *u8, from: int, until: int)
     val elements = array_elements(p)
     for i in usize(from) * size ..< usize(until) * size do elements[i] = 0
 
+/** How many bytes `array_spread` copies at once, at most: few enough that what it copies from stays
+ * in the processor's nearest cache. */
+private const SpreadBlock: usize = 4096
+
+/** How many elements of one word `array_spread` stores one at a time before it copies them. */
+private const SpreadSingly: usize = 32
+
+/** Copies the element of `p` at `from` over every element after it up to `until`; the compiler has
+ * checked that `from` is before `until` and both lie within the array. `blank` says those elements
+ * hold zero bytes now, as a new array's do, so an element of zero bytes needs no write. An element
+ * is compared as its bytes, so a `real` of -0.0, whose sign bit is set, is not one. Nothing is
+ * allocated, so no collection runs while it writes. */
+@export("avin_rt_array_spread")
+array_spread(ctx: *Context, p: *u8, from: int, until: int, blank: bool)
+    val size = descriptor_of(p).size
+    val run: *u8 = ptr_cast(usize(array_elements(p)) + usize(from) * size)
+    val bytes = usize(until - from) * size
+    if bytes <= size then return
+    val count = usize(until - from)
+    if blank && zero_bytes(run, size) then return
+    // A run of bytes is set as one. An element of one word is stored in the first few after it, which
+    // is the whole of a short run.
+    var done = size
+    if size == 1
+        val value = run[0]
+        for i in 1usize ..< count do run[i] = value
+        return
+    if size == 4
+        val words: *u32 = ptr_cast(run)
+        done = spread_singly(words, count) * size
+    if size == 8
+        val words: *u64 = ptr_cast(run)
+        done = spread_singly(words, count) * size
+    // The part already written, a whole number of elements, is copied after itself, so it doubles
+    // until it fills a block, and then a block is copied at a time.
+    val block = if size >= SpreadBlock then size else SpreadBlock - SpreadBlock % size
+    while done < bytes
+        var n = if done < block then done else block
+        if n > bytes - done then n = bytes - done
+        copy(run[done..<done + n], run[0..<n])
+        done += n
+
+// Stores the first of the `count` words at `words` in each after it, up to `SpreadSingly` in all, and
+// answers how many now hold it.
+private spread_singly[W](words: *W, count: usize) -> usize
+    val value = words[0]
+    val n = if count < SpreadSingly then count else SpreadSingly
+    for i in 1usize ..< n do words[i] = value
+    n
+
+// Whether the `size` bytes at `p` are all zero.
+private zero_bytes(p: *u8, size: usize) -> bool
+    for i in 0usize ..< size
+        if p[i] != 0 then return false
+    true
+
 // The tracer of an array whose elements are references. An element may still be null in an array
 // being filled, or a constant object outside the heap; the collector ignores both.
 @export("avin_rt_trace_array")

@@ -1,0 +1,439 @@
+// `avin.binary`: every number a `BinaryReader` reads, in both byte orders, at the ends of its range and at
+// each length the data falls short by; positions, sections and failures; and what a `BinaryWriter`
+// writes, read back.
+import avin.binary
+import avin.binary.{BigEndian, BinaryError, BinaryReader, BinaryWriter, LittleEndian}
+import avin.random.Random
+
+// The bytes given as numbers.
+private octets(values: int*) -> Array[byte] = values.map(v -> byte(v)).toArray()
+
+private val doublesToWrite: Vector[real] = [0.0, -0.0, 1.0, -1.5, 1.0e300, 5.0e-324, 1.0 / 0.0]
+
+@test("a reader reads each width in big-endian order, signed and unsigned")
+binaryBigEndian()
+  val data = octets(0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10)
+  assertEq(BinaryReader(data).u8(), 0xFE)
+  assertEq(BinaryReader(data).i8(), -2)
+  assertEq(BinaryReader(data).u16(), 0xFEDC)
+  assertEq(BinaryReader(data).i16(), -292)
+  assertEq(BinaryReader(data).u24(), 0xFEDCBA)
+  assertEq(BinaryReader(data).i24(), 0xFEDCBA - 0x1000000)
+  assertEq(BinaryReader(data).u32(), 0xFEDCBA98)
+  assertEq(BinaryReader(data).i32(), -19088744)
+  assertEq(BinaryReader(data).i64(), -81985529216486896)
+
+@test("a reader reads each width in little-endian order, signed and unsigned")
+binaryLittleEndian()
+  val data = octets(0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE)
+  val r = BinaryReader(data, order = LittleEndian)
+  assertEq(r.byteOrder, LittleEndian)
+  assertEq(r.u16At(6), 0xFEDC)
+  assertEq(r.i16At(6), -292)
+  assertEq(r.u24At(5), 0xFEDCBA)
+  assertEq(r.i24At(5), 0xFEDCBA - 0x1000000)
+  assertEq(r.u32At(4), 0xFEDCBA98)
+  assertEq(r.i32At(4), -19088744)
+  assertEq(r.i64(), -81985529216486896)
+  assertEq(r.check(), Ok(()))
+
+@test("the least and greatest of every integer are written and read back in both orders")
+binaryLimits()
+  for order in [BigEndian, LittleEndian]
+    val w = BinaryWriter(order)
+    for v in [0, 1, 127, 128, 255] do w.u8(v)
+    for v in [-128, -1, 0, 127] do w.i8(v)
+    for v in [0, 255, 256, 65535] do w.u16(v)
+    for v in [-32768, -1, 0, 32767] do w.i16(v)
+    for v in [0, 65536, 16777215] do w.u24(v)
+    for v in [-8388608, -1, 8388607] do w.i24(v)
+    w.u32(0)
+    w.u32(4294967295)
+    for v in [int.MinValue, -1, int.MaxValue] do w.i32(v)
+    w.u64(0)
+    w.u64(long.MaxValue)
+    w.i64(long.MinValue)
+    w.i64(-1)
+    w.i64(long.MaxValue)
+    val r = BinaryReader(w.toArray(), order = order)
+    assertEq(Vector.fill(5, r.u8()), [0, 1, 127, 128, 255])
+    assertEq(Vector.fill(4, r.i8()), [-128, -1, 0, 127])
+    assertEq(Vector.fill(4, r.u16()), [0, 255, 256, 65535])
+    assertEq(Vector.fill(4, r.i16()), [-32768, -1, 0, 32767])
+    assertEq(Vector.fill(3, r.u24()), [0, 65536, 16777215])
+    assertEq(Vector.fill(3, r.i24()), [-8388608, -1, 8388607])
+    assertEq(r.u32(), 0)
+    assertEq(r.u32(), 4294967295)
+    assertEq(Vector.fill(3, r.i32()), [int.MinValue, -1, int.MaxValue])
+    assertEq(r.u64(), 0)
+    assertEq(r.u64(), long.MaxValue)
+    assertEq(r.i64(), long.MinValue)
+    assertEq(r.i64(), -1)
+    assertEq(r.i64(), long.MaxValue)
+    assertEq(r.hasRemaining, false)
+    assertEq(r.check(), Ok(()))
+
+@test("an unsigned 64-bit number past the greatest long fails the reader, and i64 reads its bits")
+binaryUnsigned64()
+  val data = octets(0, 0x80, 0, 0, 0, 0, 0, 0, 1)
+  val r = BinaryReader(data)
+  _ = r.u8()
+  assertEq(r.i64At(1), long.MinValue + 1)
+  assertEq(r.check(), Ok(()))
+  assertEq(r.u64(), 0)
+  assertEq(r.check(), Err(BinaryError("an unsigned number past the greatest long", 1)))
+  val at = BinaryReader(data)
+  assertEq(at.u64At(0), 0x80000000000000)
+  assertEq(at.u64At(1), 0)
+  assertEq(at.error.map(_.offset), Some(1))
+
+@test("floats and fixed-point numbers are read exactly and written to the nearest")
+binaryReals()
+  for order in [BigEndian, LittleEndian]
+    val w = BinaryWriter(order)
+    for x in doublesToWrite do w.f64(x)
+    for x in [0.0, 0.1, -2.5, 1.0e39] do w.f32(x)
+    for x in [0.0, 1.0, -32768.0, 32767.9999847412109375, 0.00001] do w.fixed(x)
+    for x in [0.0, 1.0, -2.0, 1.99993896484375, -0.00001] do w.f2dot14(x)
+    val r = BinaryReader(w.toArray(), order = order)
+    for x in doublesToWrite do assertEq(r.f64().toBits, x.toBits)
+    assertEq(Vector.fill(4, r.f32()), [0.0, 0.10000000149011612, -2.5, 1.0 / 0.0])
+    val fixed = r.position
+    assertEq(Vector.fill(5, r.fixed()), [0.0, 1.0, -32768.0, 32767.9999847412109375, 1.0 / 65536.0])
+    val small = r.position
+    assertEq(Vector.fill(5, r.f2dot14()), [0.0, 1.0, -2.0, 1.99993896484375, 0.0])
+    assertEq(r.f64At(8 * 3), -1.5)
+    assertEq(r.f32At(fixed - 8), -2.5)
+    assertEq(r.fixedAt(fixed + 8), -32768.0)
+    assertEq(r.f2dot14At(small + 4), -2.0)
+    assertEq(r.check(), Ok(()))
+
+@test("a read the data is too short for answers zero and fails, whatever it falls short by")
+binaryShort()
+  val data = octets(1, 2, 3, 4, 5, 6, 7)
+  val reads: Vector[(int, (BinaryReader) -> bool, (BinaryReader, int) -> bool)] = [
+    (1, r -> r.u8() == 0, (r, i) -> r.u8At(i) == 0),
+    (1, r -> r.i8() == 0, (r, i) -> r.i8At(i) == 0),
+    (2, r -> r.u16() == 0, (r, i) -> r.u16At(i) == 0),
+    (2, r -> r.i16() == 0, (r, i) -> r.i16At(i) == 0),
+    (3, r -> r.u24() == 0, (r, i) -> r.u24At(i) == 0),
+    (3, r -> r.i24() == 0, (r, i) -> r.i24At(i) == 0),
+    (4, r -> r.u32() == 0, (r, i) -> r.u32At(i) == 0),
+    (4, r -> r.i32() == 0, (r, i) -> r.i32At(i) == 0),
+    (4, r -> r.f32() == 0.0, (r, i) -> r.f32At(i) == 0.0),
+    (4, r -> r.fixed() == 0.0, (r, i) -> r.fixedAt(i) == 0.0),
+    (2, r -> r.f2dot14() == 0.0, (r, i) -> r.f2dot14At(i) == 0.0),
+    (8, r -> r.u64() == 0, (r, i) -> r.u64At(i) == 0),
+    (8, r -> r.i64() == 0, (r, i) -> r.i64At(i) == 0),
+    (8, r -> r.f64() == 0.0, (r, i) -> r.f64At(i) == 0.0),
+  ]
+  for (width, next, at) in reads
+    for left in 0..<width
+      if left <= data.length
+        val start = data.length - left
+        val expected = BinaryError(
+          s"$width ${if width == 1 then "byte" else "bytes"} wanted, $left left",
+          long(start),
+        )
+        val r = BinaryReader(data)
+        r.seek(start)
+        assert(next(r))
+        assertEq(r.check(), Err(expected))
+        val q = BinaryReader(data)
+        assert(at(q, start))
+        assertEq(q.check(), Err(expected))
+        assertEq(q.position, data.length)
+
+@test("the first failure is kept, and every later read of the failed reader answers nothing")
+binaryFailed()
+  val r = BinaryReader(octets(1, 2, 3))
+  assertEq(r.u8(), 1)
+  assertEq(r.error, None)
+  assertEq(r.u32(), 0)
+  assertEq(r.remaining, 0)
+  assertEq(r.hasRemaining, false)
+  assertEq(r.position, 3)
+  assertEq(r.length, 3)
+  assertEq(r.u8(), 0)
+  assertEq(r.u8At(0), 0)
+  assertEq(r.bytes(1).length, 0)
+  assertEq(r.text(1), "")
+  assertEq(r.u16s(1).length, 0)
+  assertEq(r.has(1), false)
+  r.seek(0)
+  assertEq(r.remaining, 0)
+  r.reject("late")
+  assertEq(r.section(0, 1).length, 0)
+  assertEq(r.check(), Err(BinaryError("4 bytes wanted, 2 left", 1)))
+
+@test("reject fails the reader at its position, with an empty message too")
+binaryReject()
+  val r = BinaryReader(octets(1, 2, 3))
+  r.skip(2)
+  r.reject("not a font")
+  assertEq(r.check(), Err(BinaryError("not a font", 2)))
+  assertEq(s"${r.error.get}", "not a font at byte 2")
+  val e = BinaryReader(octets(1))
+  e.reject("")
+  assertEq(e.check(), Err(BinaryError("", 0)))
+
+@test("read answers the block's value, or the first failure, whatever the block made of it")
+binaryRead()
+  val data = octets(0, 7, 1, 0)
+  val good = binary.read(data) r ->
+    (r.u16(), r.u16())
+  assertEq(good, Ok((7, 256)))
+  assertEq(binary.read(data, LittleEndian, r -> (r.u16(), r.u16())), Ok((1792, 1)))
+  assertEq(
+    binary.read(data, r -> (r.u32(), r.u16())),
+    Err(BinaryError("2 bytes wanted, 0 left", 4)),
+  )
+  assertEq(binary.read(Array.empty[byte](), r -> r.remaining), Ok(0))
+  assertEq(
+    binary.read(data, r -> r.section(1, 2).u32()),
+    Err(BinaryError("4 bytes wanted, 2 left", 1)),
+  )
+
+@test("a loop over a count the data gives ends, and so does one until nothing remains")
+binaryLoops()
+  val counted = binary.read(octets(0xFF, 0xFF, 1)) r ->
+    var sum = 0
+    for _ in 0..<r.u16() do sum += r.u16()
+    sum
+  assertEq(counted, Err(BinaryError("2 bytes wanted, 1 left", 2)))
+  val all = binary.read(octets(1, 2, 3, 4, 5)) r ->
+    var n = 0
+    while r.hasRemaining
+      _ = r.u16()
+      n += 1
+    n
+  assertEq(all, Err(BinaryError("2 bytes wanted, 1 left", 4)))
+
+@test("a reader reads a range of an array and nothing outside it, without copying")
+binaryRange()
+  val data = octets(9, 1, 2, 3, 9)
+  val r = BinaryReader(data, 1, 4)
+  assertEq(r.length, 3)
+  assertEq(r.position, 0)
+  assertEq(r.u8At(0), 1)
+  data(1) = byte(5)
+  assertEq(r.u8(), 5)
+  assertEq(r.u16(), 0x0203)
+  assertEq(r.u8(), 0)
+  assertEq(r.check(), Err(BinaryError("1 byte wanted, 0 left", 4)))
+  assertEq(BinaryReader(data, 5).length, 0)
+  assertEq(BinaryReader(data, 2, 2).hasRemaining, false)
+  assertEq(BinaryReader(data, 3).u16(), 0x0309)
+
+@test("seek, skip and align move within the data, its end included, and fail outside it")
+binaryMoves()
+  val data = Array.tabulate(10, i -> byte(i))
+  val r = BinaryReader(data)
+  r.seek(10)
+  assertEq(r.remaining, 0)
+  r.skip(-7)
+  assertEq(r.u8(), 3)
+  r.align(4)
+  assertEq(r.position, 4)
+  r.align(4)
+  assertEq(r.position, 4)
+  r.skip(1)
+  r.align(1)
+  assertEq(r.position, 5)
+  r.align(8)
+  assertEq(r.position, 8)
+  r.skip(0)
+  assertEq(r.check(), Ok(()))
+  r.skip(1)
+  r.align(4)
+  assertEq(r.check(), Err(BinaryError("a move to offset 12 of 10", 9)))
+  val moves: Vector[(BinaryReader) -> unit] = [
+    r -> r.seek(11),
+    r -> r.seek(-1),
+    r -> r.skip(-1),
+    r -> r.skip(11),
+    r -> r.seek(long.MaxValue),
+    r -> r.seek(long.MinValue),
+    r -> r.skip(long.MaxValue),
+  ]
+  for move in moves
+    val q = BinaryReader(data)
+    move(q)
+    assertEq(q.error.map(_.offset), Some(0))
+    assertEq(q.u8(), 0)
+
+@test("offsets, lengths and counts far outside the data fail and nothing is made for them")
+binaryHuge()
+  val data = Array.tabulate(16, i -> byte(i))
+  for n in [long.MinValue, -1, 17, 4294967295, long.MaxValue]
+    val r = BinaryReader(data, 4)
+    assertEq(r.has(n), false)
+    assertEq(r.check(), Ok(()))
+    assertEq(BinaryReader(data).bytes(n).length, 0)
+    assertEq(BinaryReader(data).u16s(n).length, 0)
+    assertEq(BinaryReader(data).i16s(n).length, 0)
+    assertEq(BinaryReader(data).u32s(n).length, 0)
+    assertEq(r.u32At(n), 0)
+    assertEq(r.check().isErr, true)
+    for made in [
+      BinaryReader(data).section(n, 1),
+      BinaryReader(data).section(0, n),
+      BinaryReader(data).section(n),
+      BinaryReader(data).nextSection(n),
+    ]
+      assertEq(made.length, 0)
+      assertEq(made.check().isErr, true)
+    assertEq(BinaryReader(data).bytesAt(n, 1).length, 0)
+    assertEq(BinaryReader(data).bytesAt(0, n).length, 0)
+  // where the count alone fits and its bytes do not
+  assertEq(BinaryReader(data).u16s(9).length, 0)
+  assertEq(BinaryReader(data).u32s(5).length, 0)
+  assertEq(BinaryReader(data).has(8, 2), true)
+  assertEq(BinaryReader(data).has(9, 2), false)
+  assertEq(BinaryReader(data).has(16), true)
+
+@test("bytes, text and tables of numbers are read whole, none of them too")
+binaryTables()
+  val r = BinaryReader(octets(0x68, 0x65, 0x61, 0x64, 0xFF, 0xFE, 0, 1, 0x80, 0, 0, 2))
+  assertEq(r.text(4), "head")
+  assertEq(r.bytes(2), octets(0xFF, 0xFE))
+  assertEq(r.bytes(0).length, 0)
+  assertEq(r.position, 6)
+  assertEq(r.bytesAt(0, 2), octets(0x68, 0x65))
+  assertEq(r.bytesAt(12, 0).length, 0)
+  assertEq(r.position, 6)
+  assertEq(r.u16s(3), Array(1, 0x8000, 2))
+  r.seek(6)
+  assertEq(r.i16s(3), Array(1, -32768, 2))
+  r.seek(4)
+  assertEq(r.u32s(2), Array[long](0xFFFE0001, 0x80000002))
+  assertEq(r.u16s(0).length, 0)
+  r.seek(4)
+  assertEq(r.text(1), "\u{FFFD}")
+  assertEq(r.check(), Ok(()))
+
+@test("a section counts from its own first byte, stops at its last, and nests")
+binarySections()
+  val data = Array.tabulate(20, i -> byte(i))
+  val r = BinaryReader(data)
+  r.skip(2)
+  val s = r.section(4, 8)
+  assertEq(r.position, 2)
+  assertEq(s.length, 8)
+  assertEq(s.u8(), 4)
+  assertEq(s.u8At(7), 11)
+  val inner = s.section(6)
+  assertEq(inner.length, 2)
+  assertEq(inner.u16(), 0x0A0B)
+  val next = r.nextSection(3)
+  assertEq(r.position, 5)
+  assertEq(next.bytes(3), octets(2, 3, 4))
+  assertEq(r.section(20).length, 0)
+  assertEq(r.section(20, 0).length, 0)
+  assertEq(r.check(), Ok(()))
+  // the failure of the innermost is every one's, at its place in the array, and the others read on
+  assertEq(inner.u8At(2), 0)
+  val expected = Err(BinaryError("1 byte wanted, 0 left", 12))
+  assertEq(inner.check(), expected)
+  assertEq(s.check(), expected)
+  assertEq(r.check(), expected)
+  assertEq(next.check(), expected)
+  assertEq(r.u8(), 5)
+  assertEq(s.u8(), 5)
+  // a later failure elsewhere does not take its place
+  r.seek(99)
+  assertEq(inner.check(), expected)
+
+@test("a section starts in its reader's byte order and keeps its own from there")
+binarySectionOrder()
+  val r = BinaryReader(octets(1, 0, 1, 0))
+  r.setByteOrder(LittleEndian)
+  val s = r.section(0, 2)
+  r.setByteOrder(BigEndian)
+  assertEq(s.byteOrder, LittleEndian)
+  assertEq(s.u16(), 1)
+  assertEq(r.u16(), 256)
+  r.setByteOrder(LittleEndian)
+  assertEq(r.u16(), 1)
+
+@test("a writer writes each width in its order, and changes order on the way")
+binaryWrites()
+  val w = BinaryWriter()
+  w.u8(1)
+  w.u16(0x0203)
+  w.u24(0x040506)
+  w.u32(0x0708090A)
+  w.setByteOrder(LittleEndian)
+  assertEq(w.byteOrder, LittleEndian)
+  w.u16(0x0203)
+  w.u24(0x040506)
+  w.i64(0x0102030405060708)
+  assertEq(
+    w.toArray(),
+    octets(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 3, 2, 6, 5, 4, 8, 7, 6, 5, 4, 3, 2, 1),
+  )
+
+@test("a writer pads, writes over what it has written, and starts again")
+binaryWriterPlaces()
+  val w = BinaryWriter()
+  assertEq(w.length, 0)
+  assertEq(w.toArray().length, 0)
+  w.align(4)
+  assertEq(w.length, 0)
+  w.text("é")
+  w.bytes(octets(1, 2, 3, 4), 1, 2)
+  w.bytes(octets(5))
+  w.bytes(Array.empty[byte]())
+  w.align(4)
+  assertEq(w.toArray(), octets(0xC3, 0xA9, 2, 3, 5, 0, 0, 0))
+  w.zeros(0)
+  w.zeros(32)
+  w.u8At(0, 255)
+  w.i8At(1, -1)
+  w.u16At(2, 65535)
+  w.i16At(4, -2)
+  w.u24At(6, 1)
+  w.i24At(9, -1)
+  w.u32At(12, 4294967295)
+  w.u32At(16, 5)
+  w.i32At(20, -5)
+  w.u64At(24, 6)
+  w.i64At(32, -6)
+  assertEq(w.length, 40)
+  val r = BinaryReader(w.toArray())
+  assertEq((r.u8(), r.i8(), r.u16(), r.i16(), r.u24(), r.i24()), (255, -1, 65535, -2, 1, -1))
+  assertEq((r.u32(), r.u32(), r.i32(), r.u64(), r.i64()), (4294967295, 5, -5, 6, -6))
+  // bytes cleared and used again are zero where zeros are written
+  w.clear()
+  assertEq(w.length, 0)
+  w.zeros(3)
+  assertEq(w.toArray(), octets(0, 0, 0))
+
+@test("a writer grows past any room it had, by one byte and by many")
+binaryWriterGrows()
+  val w = BinaryWriter()
+  for i in 0..<1000 do w.u24(i)
+  w.bytes(Array.tabulate(100000, i -> byte(i & 255)))
+  val r = BinaryReader(w.toArray())
+  assertEq(r.length, 103000)
+  for i in 0..<1000 do assertEq(r.u24(), i)
+  assertEq(r.bytes(100000), Array.tabulate(100000, i -> byte(i & 255)))
+
+@test("any run of numbers written is read back, in both orders")
+binaryRoundTrip()
+  val random = Random(20261222)
+  for order in [BigEndian, LittleEndian]
+    val values = Vector.fill(500, random.nextLong())
+    val w = BinaryWriter(order)
+    for v in values
+      w.i64(v)
+      w.i32(int.wrap(v))
+      w.u16(int.wrap(v) & 0xFFFF)
+      w.i8(int(i8.wrap(v)))
+    val r = BinaryReader(w.toArray(), order = order)
+    for v in values
+      assertEq(r.i64(), v)
+      assertEq(r.i32(), int.wrap(v))
+      assertEq(r.u16(), int.wrap(v) & 0xFFFF)
+      assertEq(r.i8(), int(i8.wrap(v)))
+    assertEq(r.check(), Ok(()))

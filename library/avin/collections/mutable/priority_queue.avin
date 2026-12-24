@@ -1,20 +1,42 @@
 module avin.collections.mutable
 
-// A mutable priority queue: elements go in in any order and come out greatest first, by a
-// comparison given when the queue is made. `PriorityQueue[int]()` orders by the element type's own
-// `compare`; `PriorityQueue.withOrdering(compare)` takes a comparison, and `Reverse` or a
-// `reverseOrder` of one makes a queue that gives the least first. `enqueue` and `dequeue` take
-// O(log n); `head` and `size` take constant time.
+// A mutable priority queue: elements go in in any order and come out greatest first. It is best for
+// taking the next most important thing while more keep arriving, as a scheduler or a shortest-path
+// search does. Where every element is known at the start, sort them instead.
 //
-// The elements are kept as a binary heap in one buffer: the greatest is at the front and each
-// element is not less than its two children. Elements the comparison finds equal come out in no
-// promised order, and not in the order they went in. A queue is `Iterable`, and iterates in heap
-// order, which is not sorted: only the first element, the one `dequeue` would give, is known to be
-// the greatest. An iterator sees the elements the queue held when it was made, whatever is
-// enqueued or dequeued while it runs. `toSortedVector()` is the elements in the order `dequeue`
-// gives them, without taking them out.
+// `PriorityQueue[int]()` orders by the element type's own `compare`.
+// `PriorityQueue.withOrdering(compare)` takes a comparison, and `reverseOrder` of one makes a queue
+// that gives the least first. Elements the comparison finds equal come out in no promised order,
+// and not in the order they went in.
+//
+// `enqueue` and `dequeue` take time in the logarithm of the size, for each element; `head` and
+// `size` take constant time. There is no quick way to find or remove any element but the greatest.
+//
+// A queue iterates in the order it holds the elements, which is not sorted: only the first, the one
+// `dequeue` would give, is known to be the greatest. The queue may be changed while a loop
+// goes through it: an element taken out before it is reached is not given, one that stays is given
+// exactly once, and one added is not given. `toSortedVector()` is the elements greatest
+// first, without taking them out.
+//
+// ```
+// val jobs = PriorityQueue(3, 9, 1)
+// jobs += 5
+// println(jobs.head)             // prints 9
+// println(jobs.dequeue())        // prints 9
+// println(jobs.toSortedVector()) // prints [5, 3, 1]
+//
+// val shortest = PriorityQueue.withOrdering(reverseOrder(compareBy((s: string) -> s.charCount)))
+// shortest.enqueue("three", "a", "bb")
+// println(shortest.dequeue())    // prints a
+// ```
 class PriorityQueue[T](private val order: (T, T) -> int): Iterable[T]
-  private val heap = Buffer[T]()
+  // A binary heap: the greatest element is at the front and each is not less than its two children.
+  private var heap = Buffer[T]()
+  // The walk of the iterators made since the last change, which read `heap` itself.
+  private var walk: Option[HeapWalk[T]] = None
+  // One ticket for each element, at its index in `heap`, while an iterator made before a change may
+  // still be under way; it tells that iterator whether the element is still in the queue.
+  private var tickets: Option[Buffer[Ticket]] = None
 
   // The number of elements.
   override size -> int = heap.length
@@ -22,22 +44,28 @@ class PriorityQueue[T](private val order: (T, T) -> int): Iterable[T]
   // The number of elements, which the queue holds: the same as `size`.
   override knownSize -> int = heap.length
 
+  override holdsElements -> bool = true
+
+  // Whether the queue holds no elements.
   isEmpty -> bool = heap.length == 0
 
+  // Whether the queue holds at least one element.
   nonEmpty -> bool = heap.length != 0
 
-  // Puts each of `elements` in the queue.
-  enqueue(elements: T*)
-    for x in elements do addOne(x)
+  // Puts each of `elements` in the queue, as `addAll` does.
+  enqueue(elements: T*) = addAll(elements)
 
   // Puts `element` in the queue.
   addOne(element: T)
+    beforeChange()
     heap.addOne(element)
+    if tickets is Some(ts) then ts.addOne(Ticket())
     siftUp(heap.length - 1)
 
-  // Puts every element of `elements` in the queue. A queue added to itself doubles each element.
+  // Puts every element of `elements` in the queue, those it had when the call began. A queue added
+  // to itself doubles each element.
   addAll(elements: Iterable[T])
-    for x in elements.toVector do addOne(x)
+    for x in settled(elements, elements === self) do addOne(x)
 
   // Puts `element` in the queue: `q += x`, which needs no `var`.
   +=(element: T) = addOne(element)
@@ -56,11 +84,18 @@ class PriorityQueue[T](private val order: (T, T) -> int): Iterable[T]
   // Takes out and answers the greatest element. Traps where the queue is empty.
   dequeue() -> T
     if heap.length == 0 then fail("dequeue from an empty priority queue")
+    beforeChange()
     val top = heap(0)
     val last = heap.remove(heap.length - 1)
+    if tickets is Some(ts)
+      ts(0).gone = true
+      val moved = ts.remove(ts.length - 1)
+      if ts.length > 0 then ts(0) = moved
     if heap.length > 0
       heap(0) = last
       siftDown(0)
+    else
+      tickets = None
     top
 
   // Takes out and answers the greatest element, or answers `None` where the queue is empty.
@@ -73,7 +108,12 @@ class PriorityQueue[T](private val order: (T, T) -> int): Iterable[T]
     out.toVector
 
   // Removes every element.
-  clear() = heap.clear()
+  clear()
+    beforeChange()
+    if tickets is Some(ts)
+      for t in ts do t.gone = true
+    tickets = None
+    heap.clear()
 
   // A new queue of the same elements and the same comparison.
   copy() -> PriorityQueue[T]
@@ -82,12 +122,34 @@ class PriorityQueue[T](private val order: (T, T) -> int): Iterable[T]
     result
 
   // The elements in the order the queue holds them, the greatest first and the rest not sorted.
-  override iterator() -> Iterator[T] = heap.toVector.iterator()
+  override iterator() -> Iterator[T] = HeapElements(begin())
 
-  // The elements greatest first, the order `dequeueAll` gives them, leaving the queue as it is.
+  // The walk for a new iterator, which counts itself in it.
+  private begin() -> HeapWalk[T]
+    val w = walk.getOrElse(HeapWalk(heap, tickets))
+    walk = Some(w)
+    w.active += 1
+    w
+
+  // The elements greatest first, the order `dequeueAll` gives them, leaving the queue as it is. It
+  // sorts a copy, so it takes O(n log n).
   toSortedVector() -> Vector[T] = copy().dequeueAll()
 
+  // Every change begins here. Where an iterator is under way it keeps the elements as they are and
+  // the queue goes on with a copy, both with the same tickets.
+  private beforeChange()
+    if walk is Some(w)
+      walk = None
+      if w.active > 0
+        val ts = tickets.getOrElse(Buffer.from(heap.map(_ -> Ticket())))
+        w.tickets = Some(ts)
+        tickets = Some(Buffer.from(ts))
+        heap = Buffer.from(heap)
+
   private siftUp(from: int)
+    if tickets is Some(ts)
+      siftUpWith(ts, from)
+      return
     var i = from
     val x = heap(i)
     while i > 0
@@ -97,7 +159,24 @@ class PriorityQueue[T](private val order: (T, T) -> int): Iterable[T]
       i = parent
     heap(i) = x
 
+  // As `siftUp`, moving the tickets with the elements.
+  private siftUpWith(ts: Buffer[Ticket], from: int)
+    var i = from
+    val x = heap(i)
+    val t = ts(i)
+    while i > 0
+      val parent = (i - 1) / 2
+      if order(x, heap(parent)) <= 0 then break
+      heap(i) = heap(parent)
+      ts(i) = ts(parent)
+      i = parent
+    heap(i) = x
+    ts(i) = t
+
   private siftDown(from: int)
+    if tickets is Some(ts)
+      siftDownWith(ts, from)
+      return
     val n = heap.length
     var i = from
     val x = heap(i)
@@ -109,9 +188,67 @@ class PriorityQueue[T](private val order: (T, T) -> int): Iterable[T]
       i = child
     heap(i) = x
 
+  // As `siftDown`, moving the tickets with the elements.
+  private siftDownWith(ts: Buffer[Ticket], from: int)
+    val n = heap.length
+    var i = from
+    val x = heap(i)
+    val t = ts(i)
+    while 2 * i + 1 < n
+      var child = 2 * i + 1
+      if child + 1 < n and order(heap(child + 1), heap(child)) > 0 then child += 1
+      if order(heap(child), x) <= 0 then break
+      heap(i) = heap(child)
+      ts(i) = ts(child)
+      i = child
+    heap(i) = x
+    ts(i) = t
+
+// Whether one element of a priority queue has been taken out since an iterator was made.
+private class Ticket()
+  var gone = false
+
+// The elements of a priority queue between two changes, which the iterators made then share. The
+// first change after gives it the tickets, and from then on nothing else writes to `items`.
+private class HeapWalk[T](val items: Buffer[T], var tickets: Option[Buffer[Ticket]])
+  // How many of its iterators have not come to the end.
+  var active = 0
+
+  // The index of the first element at or after `from` that is still in the queue. Where there is
+  // none it is past the last index, and past the length too once the iterator asking has been
+  // counted out.
+  stillThere(from: int) -> int
+    val n = items.length
+    var i = from
+    if tickets is Some(ts)
+      while i < n and ts(i).gone do i += 1
+    if i != n then return i
+    active -= 1
+    n + 1
+
+// Steps through the elements a priority queue had when the iterator was made, passing over those
+// taken out since. Equal elements are told apart by their tickets.
+private class HeapElements[T](walk: HeapWalk[T]): Iterator[T]
+  private var at = 0
+
+  override hasNext() -> bool = at < walk.items.length and walk.tickets is None or settle()
+
+  override next() -> T
+    if not hasNext() then fail("next on an exhausted iterator")
+    val i = at
+    at = i + 1
+    walk.items(i)
+
+  // Passes over the elements taken out; whether another is left. The first time none is, the walk
+  // has one iterator fewer.
+  private settle() -> bool
+    at = walk.stillThere(at)
+    at < walk.items.length
+
 impl[T: Ord] Buildable[T] for PriorityQueue[T]
   static newBuilder() -> PriorityQueueBuilder[T] = PriorityQueue.newBuilder[T]()
 
+// Makes priority queues: by the elements' own order, or by a comparison.
 object PriorityQueue
   // A new, empty queue that gives the greatest element first by the elements' own order.
   apply[T: Ord]() -> PriorityQueue[T] = PriorityQueue[T]((x, y) -> x.compare(y))
@@ -132,7 +269,8 @@ object PriorityQueue
   // A builder of a queue by the elements' own order: the elements it is given, in any order.
   newBuilder[T: Ord]() -> PriorityQueueBuilder[T] = PriorityQueueBuilder(PriorityQueue[T](), false)
 
-// Builds a priority queue by adding to it.
+// The builder `PriorityQueue.newBuilder` makes: `addOne` and `addAll` take elements, and `result()`
+// hands over the queue once. Adding to it after that traps, until `clear()` starts a new queue.
 class PriorityQueueBuilder[T](
     private var queue: PriorityQueue[T],
     private var spent: bool,

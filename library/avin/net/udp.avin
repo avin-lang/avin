@@ -73,6 +73,7 @@ private val SendBufferLeast = 65536 + 4096
 // 65507 over IPv4 (an 8-byte UDP header and a 20-byte IP one inside the length) and 65527 over IPv6
 // (the UDP header alone). A send of more fails at once, whatever the platform would make of it.
 val DatagramMostIpv4 = 65507
+// The most bytes one datagram sends over IPv6. A send of more fails at once.
 val DatagramMostIpv6 = 65527
 
 // What a send of `n` bytes from a socket of version 6 where `v6` says answers where it is longer than
@@ -81,16 +82,18 @@ private tooLong(n: int, v6: bool, there: string) -> Option[IoError]
   val most = if v6 then DatagramMostIpv6 else DatagramMostIpv4
   if n <= most then return None
   val version = if v6 then "IPv6" else "IPv4"
-  Some(
-    IoError(
-      io.Other(s"a datagram of $n bytes is longer than the $most $version carries"),
-      "send to",
-      there,
-    )
-  )
+  Some(IoError(
+    io.Other(s"a datagram of $n bytes is longer than the $most $version carries"),
+    "send to",
+    there,
+  ))
 
 // One datagram received: its bytes, the address and port it came from, and whether it was longer than
 // the receive had room for, the rest of it lost.
+//
+// `bytes` is what the datagram carried, empty for an empty one. `sender` and `senderPort` are where
+// an answer goes, given to `sendTo`. `truncated` is `true` where the datagram was longer than
+// `bytes`.
 data Datagram(bytes: Array[byte], sender: IpAddress, senderPort: int, truncated: bool)
 
 // `address` and `port` as a person writes them: `127.0.0.1:53`, `[::1]:53`.
@@ -100,9 +103,15 @@ private endpointText(address: IpAddress, port: int) -> string =
 // A socket sending and receiving datagrams, made by `UdpSocket.bind`. A receive, or a send that has
 // to wait for room, waits without a limit until `setTimeout` gives it one. A socket for one version of
 // the protocol sends only to addresses of that version.
-@trusted_sendable(
-  "it belongs to one thread at a time: a send hands it over, and every operation first checks its owner, so the code that handed it over traps"
-)
+//
+// ```
+// val server = UdpSocket.bind("127.0.0.1", 0)?
+// val client = UdpSocket.bind("127.0.0.1", 0)?
+// client.sendTo("ping".utf8, "127.0.0.1", server.port())?
+// val got = server.receiveFrom(1024)?
+// println(s"${got.bytes.length} bytes from ${got.sender}") // prints 4 bytes from 127.0.0.1
+// ```
+@trusted_sendable("it belongs to one thread at a time: a send hands it over, and every operation first checks its owner, so the code that handed it over traps")
 class UdpSocket private (
     private val sock: Udp,
     private val at: IpAddress,
@@ -138,9 +147,8 @@ class UdpSocket private (
     if closed then return Err(closedError("send to", there))
     if to.isIpv6 != at.isIpv6 then return Err(otherVersion(to, there, "send to"))
     if tooLong(bytes.length, at.isIpv6, there) is Some(e) then return Err(e)
-    afterWait(
-      udpSendTo(sock, bytes, socketAddress(to, port), limitMs)
-    ).mapErr(failed("send to", there))
+    afterWait(udpSendTo(sock, bytes, socketAddress(to, port), limitMs))
+      .mapErr(failed("send to", there))
 
   // Sends `bytes` as one datagram to `port` at the first of `host`'s addresses of the socket's version.
   sendTo(bytes: Array[byte], host: string, port: int) -> Result[unit, IoError]
@@ -151,9 +159,11 @@ class UdpSocket private (
   send(bytes: Array[byte]) -> Result[unit, IoError]
     mine()
     peer match
-      None -> Err(
-        IoError(io.Other("the socket is not connected"), "send from", endpointText(at, boundPort))
-      )
+      None -> Err(IoError(
+        io.Other("the socket is not connected"),
+        "send from",
+        endpointText(at, boundPort),
+      ))
       Some((to, port)) ->
         val there = endpointText(to, port)
         if closed then return Err(closedError("send to", there))
@@ -173,9 +183,12 @@ class UdpSocket private (
     afterWait(udpReceiveFrom(sock, room, limitMs)) match
       Ok((got, from)) ->
         val truncated = got.length > max
-        Ok(
-          Datagram(if truncated then got.slice(0, max) else got, ipOf(from), from.port(), truncated)
-        )
+        Ok(Datagram(
+          if truncated then got.slice(0, max) else got,
+          ipOf(from),
+          from.port(),
+          truncated,
+        ))
       Err(e) -> Err(failed("receive on", here)(e))
 
   // Points the socket at `port` on `to`: `send` goes there without naming it, and only datagrams from
@@ -289,6 +302,7 @@ class UdpSocket private (
   private mine()
     if closed then _ = sock.close() else _ = sock.held()
 
+// Making a socket. To send only, bind port `0`, on `0.0.0.0` for IPv4 or `::` for IPv6.
 object UdpSocket
   // A socket bound to `port` on the first of `host`'s addresses: `127.0.0.1` or `::1` for this
   // machine alone, `0.0.0.0` or `::` for every address it answers on. Port `0` lets the platform

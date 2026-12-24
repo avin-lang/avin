@@ -25,7 +25,9 @@ import avin.time.{Duration, days, monotonic, seconds}
 
 // A message: text, which is UTF-8 on the wire, or bytes.
 data Message
+  // A text message.
   Text(text: string)
+  // A binary message, its bytes as they are.
   Binary(bytes: Array[byte])
 
 // Why a WebSocket can no longer be used, or could not be opened.
@@ -47,10 +49,11 @@ data WebSocketError
 impl Error for WebSocketError
   // A sentence saying what went wrong, for a message to a person.
   message -> string = self match
-    Closed(
-      code,
-      reason,
-    ) -> if reason.isEmpty then s"the WebSocket closed with $code" else s"the WebSocket closed with $code: $reason"
+    Closed(code, reason) ->
+      if reason.isEmpty
+        s"the WebSocket closed with $code"
+      else
+        s"the WebSocket closed with $code: $reason"
     Broken(e) -> e.message
     Refused(status, reason) -> s"the server refused the WebSocket: $status $reason"
     BadHandshake(text) -> s"not a WebSocket handshake: $text"
@@ -59,6 +62,11 @@ impl Error for WebSocketError
 // A connection switched away from HTTP by an `Upgrade` response: the `stream` it goes on over, with the
 // bytes the client sent after its request that the server had already read, `ahead`, and the limit a
 // write waits. Its server says when it is stopping.
+//
+// - `stream`: The connection itself.
+// - `ahead`: The bytes the client sent after its request that the server had already read. They
+//   come before anything read from `stream`.
+// - `writeTimeout`: How long a write may wait, as the server was given it.
 class Upgraded(
     val stream: ByteStream,
     val ahead: Array[byte],
@@ -97,6 +105,20 @@ acceptKey(key: string) -> string = toBase64(sha1(key + "258EAFA5-E914-47DA-95CA-
 // `Sec-WebSocket-Version: 13` for a version other than 13, and `400` for one in HTTP/1.0, without
 // `upgrade` in its `Connection`, or whose `Sec-WebSocket-Key` is not sixteen bytes in base64. A
 // negative `maxMessageBytes` or `outboxSize` traps.
+//
+// A server that sends every text back in upper case, and a client of it:
+//
+// ```
+// val server = serve("127.0.0.1", 0, request -> webSocket(request, socket ->
+//   while socket.receive() is Ok(Text(text))
+//     _ = socket.send(text.toUpper)
+// ))?
+// val socket = WebSocket.connect(s"ws://127.0.0.1:${server.port()}/")?
+// socket.send("hello")?
+// println(socket.receive()?) // prints Text(HELLO)
+// socket.close()?
+// server.shutdown()
+// ```
 webSocket(
     request: ServerRequest,
     session: (WebSocket) -> unit,
@@ -105,35 +127,30 @@ webSocket(
     closeTimeout: Duration = seconds(5),
     outboxSize: int = 64,
 ) -> Response
-  if maxMessageBytes < 0 then fail(
-    s"a message limit of $maxMessageBytes bytes: it is at least zero"
-  )
+  if maxMessageBytes < 0
+    fail(s"a message limit of $maxMessageBytes bytes: it is at least zero")
   if outboxSize < 0 then fail(s"an outbox of $outboxSize messages: it holds at least zero")
-  if request.method != "GET" then return Response.text(
-    405,
-    "a WebSocket is opened with GET\n",
-  ).withHeader("Allow", "GET")
+  if request.method != "GET"
+    return Response.text(405, "a WebSocket is opened with GET\n").withHeader("Allow", "GET")
   if not listed(request.headers, "Upgrade").exists(w -> w.toLower == "websocket")
     return Response.text(426, "this resource is a WebSocket\n").withHeader("Upgrade", "websocket")
-  if request.version != "HTTP/1.1" then return Response.text(
-    400,
-    "a WebSocket is opened in HTTP/1.1\n",
-  )
+  if request.version != "HTTP/1.1"
+    return Response.text(400, "a WebSocket is opened in HTTP/1.1\n")
   if not listed(request.headers, "Connection").exists(w -> w.toLower == "upgrade")
     return Response.text(400, "the handshake has no `Connection: Upgrade`\n")
   if request.header("Sec-WebSocket-Version") != Some("13")
-    return Response.text(
-      426,
-      "WebSocket version 13 is spoken here\n",
-    ).withHeader("Sec-WebSocket-Version", "13")
+    return Response.text(426, "WebSocket version 13 is spoken here\n").withHeader(
+      "Sec-WebSocket-Version", "13"
+    )
   val key = request.header("Sec-WebSocket-Key").getOrElse("")
   val sixteen = fromBase64(key) match
     Ok(bytes) -> bytes.length == 16
     Err(_) -> false
-  if not sixteen then return Response.text(
-    400,
-    "the handshake's `Sec-WebSocket-Key` is not sixteen bytes in base64\n",
-  )
+  if not sixteen
+    return Response.text(
+      400,
+      "the handshake's `Sec-WebSocket-Key` is not sixteen bytes in base64\n",
+    )
   val offered = listed(request.headers, "Sec-WebSocket-Protocol")
   val chosen = protocols.find(p -> offered.contains(p))
   val answer = Response.upgrade(
@@ -162,6 +179,10 @@ webSocket(
 // handshake chose. Each send and receive answers `Err` once the WebSocket is closed, the same error
 // every time after. A message longer than 65536 bytes is sent in fragments of that many, one after
 // another with nothing between them.
+//
+// - `protocol`: The subprotocol the handshake chose; `None` where there is none.
+// - `maxMessageBytes`: The longest message received, in bytes; a longer one closes the WebSocket
+//   with `1009`.
 class WebSocket(
     private val stream: ByteStream,
     ahead: Array[byte],
@@ -199,9 +220,8 @@ class WebSocket(
   // Sends a ping carrying `payload`, which the other end answers with a pong; a pong that arrives is
   // passed over. A payload over 125 bytes traps.
   ping(payload: Array[byte] = Array.empty[byte]()) -> Result[unit, WebSocketError]
-    if payload.length > 125 then fail(
-      s"a ping of ${payload.length} bytes: a ping carries at most 125"
-    )
+    if payload.length > 125
+      fail(s"a ping of ${payload.length} bytes: a ping carries at most 125")
     message(9, payload)
 
   // The next message, waiting for it as long as it takes. Pings are answered while it waits, and a
@@ -292,7 +312,8 @@ class WebSocket(
   private guarded(deadline: Option[Duration]) -> Result[Option[Message], WebSocketError]
     var finished = false
     defer
-      if not finished then _ = ends(Closed(1006, "the thread the WebSocket belongs to was cancelled"))
+      if not finished
+        _ = ends(Closed(1006, "the thread the WebSocket belongs to was cancelled"))
     val r = next(deadline)
     finished = true
     r
@@ -378,7 +399,8 @@ class WebSocket(
     val fin = (b0 & 0x80) != 0
     val masked = (b1 & 0x80) != 0
     if masked and masks then return Err(Violation(1002, "a frame from the server is masked"))
-    if not masked and not masks then return Err(Violation(1002, "a frame from the client is not masked"))
+    if not masked and not masks
+      return Err(Violation(1002, "a frame from the client is not masked"))
     var length: long = long(b1 & 0x7f)
     var at = 2
     if length == 126
@@ -387,24 +409,21 @@ class WebSocket(
       at = 4
     elif length == 127
       if n < 10 then return Ok(None)
-      if (int(input(2)) & 0x80) != 0 then return Err(
-        Violation(1002, "a frame's length has its top bit set")
-      )
+      if (int(input(2)) & 0x80) != 0
+        return Err(Violation(1002, "a frame's length has its top bit set"))
       length = 0
       for i in 2..<10
         length = (length << 8) | long(int(input(i)))
       at = 10
-    if not (opcode <= 2 or 8 <= opcode <= 10) then return Err(
-      Violation(1002, s"the unknown opcode $opcode")
-    )
+    if not (opcode <= 2 or 8 <= opcode <= 10)
+      return Err(Violation(1002, s"the unknown opcode $opcode"))
     if opcode >= 8
       if not fin then return Err(Violation(1002, "a control frame is fragmented"))
       if length > 125 then return Err(Violation(1002, "a control frame carries over 125 bytes"))
     elif opcode == 0
       if kind == 0 then return Err(Violation(1002, "a continuation with no message to continue"))
-    elif kind != 0 then return Err(
-      Violation(1002, "a new message in the middle of a fragmented one")
-    )
+    elif kind != 0
+      return Err(Violation(1002, "a new message in the middle of a fragmented one"))
     if opcode < 8 and long(pieces.length) + length > long(maxMessageBytes)
       return Err(Violation(1009, s"a message over $maxMessageBytes bytes"))
     val maskAt = at
@@ -429,11 +448,8 @@ class WebSocket(
       reason = string.fromUtf8(payload.slice(2, payload.length)) match
         Ok(t) -> t
         Err(_) -> return failing(1007, "a close reason that is not UTF-8")
-    if not closeSent then _ = frame(
-      true,
-      8,
-      if code == 1005 then Array.empty[byte]() else closePayload(code, ""),
-    )
+    if not closeSent
+      _ = frame(true, 8, if code == 1005 then Array.empty[byte]() else closePayload(code, ""))
     ends(Closed(code, reason))
 
   // Begins the close handshake with `code` and `reason`, waits for the other end's answer, and closes.
@@ -484,6 +500,7 @@ class WebSocket(
     box.ends(e)
     e
 
+// Opening a WebSocket from a client.
 object WebSocket
   // A client's WebSocket to `url`, `ws://` or `wss://`, the latter over TLS checked as an `https`
   // request's is with `tls`. The handshake sends `headers` beside its own, offers `protocols` in
@@ -503,18 +520,16 @@ object WebSocket
       maxMessageBytes: int = 1048576,
       outboxSize: int = 64,
   ) -> Result[WebSocket, WebSocketError]
-    if maxMessageBytes < 0 then fail(
-      s"a message limit of $maxMessageBytes bytes: it is at least zero"
-    )
+    if maxMessageBytes < 0
+      fail(s"a message limit of $maxMessageBytes bytes: it is at least zero")
     if outboxSize < 0 then fail(s"an outbox of $outboxSize messages: it holds at least zero")
     if timeout.isNegative then fail(s"a WebSocket timeout of $timeout: it is at least zero")
     for (name, value) in headers
       checkHeader(name, value)
     val u = Url.parse(url).mapErr(e -> Unreachable(BadUrl(e)))?
     val secure = u.scheme == "wss"
-    if not secure and u.scheme != "ws" then return Err(
-      Unreachable(Unsupported(s"the scheme `${u.scheme}`"))
-    )
+    if not secure and u.scheme != "ws"
+      return Err(Unreachable(Unsupported(s"the scheme `${u.scheme}`")))
     val host = u.host.getOrElse("")
     if host.isEmpty then return Err(Unreachable(Unsupported(s"a URL without a host: $url")))
     val port = u.portOrDefault.getOrElse(if secure then 443 else 80)
@@ -537,19 +552,17 @@ object WebSocket
           Transport(io) -> Io(io)
           other -> Tls(other)))
     shaken(stream, u, host, headers, protocols) match
-      Ok(chosen) -> Ok(
-        WebSocket(
-          stream,
-          Array.empty[byte](),
-          None,
-          true,
-          chosen,
-          maxMessageBytes,
-          timeout,
-          timeout,
-          outboxSize,
-        )
-      )
+      Ok(chosen) -> Ok(WebSocket(
+        stream,
+        Array.empty[byte](),
+        None,
+        true,
+        chosen,
+        maxMessageBytes,
+        timeout,
+        timeout,
+        outboxSize,
+      ))
       Err(e) ->
         _ = stream.close()
         Err(e)
@@ -566,12 +579,9 @@ object WebSocket
     val out = StringWriter()
     val target = (if u.path.isEmpty then "/" else u.path) + u.query.map(q -> "?" + q).getOrElse("")
     out.write(s"GET $target HTTP/1.1\r\n")
-    if headerIn(headers, "Host").isEmpty then out.write(
-      s"Host: $host${u.port.map(p -> s":$p").getOrElse("")}\r\n"
-    )
-    out.write(
-      s"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n"
-    )
+    if headerIn(headers, "Host").isEmpty
+      out.write(s"Host: $host${u.port.map(p -> s":$p").getOrElse("")}\r\n")
+    out.write(s"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n")
     if protocols.nonEmpty then out.write(s"Sec-WebSocket-Protocol: ${protocols.mkString(", ")}\r\n")
     for (name, value) in headers
       out.write(s"$name: $value\r\n")
@@ -585,20 +595,16 @@ object WebSocket
       reason = r
       all = h
     if status != 101 then return Err(Refused(status, reason))
-    if not listed(all, "Upgrade").exists(w -> w.toLower == "websocket") then return Err(
-      BadHandshake("no `Upgrade: websocket`")
-    )
-    if not listed(all, "Connection").exists(w -> w.toLower == "upgrade") then return Err(
-      BadHandshake("no `Connection: Upgrade`")
-    )
-    if headerIn(all, "Sec-WebSocket-Accept") != Some(acceptKey(key)) then return Err(
-      BadHandshake("the accept key is not the key's")
-    )
+    if not listed(all, "Upgrade").exists(w -> w.toLower == "websocket")
+      return Err(BadHandshake("no `Upgrade: websocket`"))
+    if not listed(all, "Connection").exists(w -> w.toLower == "upgrade")
+      return Err(BadHandshake("no `Connection: Upgrade`"))
+    if headerIn(all, "Sec-WebSocket-Accept") != Some(acceptKey(key))
+      return Err(BadHandshake("the accept key is not the key's"))
     val chosen = headerIn(all, "Sec-WebSocket-Protocol")
     if chosen is Some(p)
-      if not protocols.contains(p) then return Err(
-        BadHandshake(s"the subprotocol `$p` was not offered")
-      )
+      if not protocols.contains(p)
+        return Err(BadHandshake(s"the subprotocol `$p` was not offered"))
     Ok(chosen)
 
 // One head of a server's answer to a handshake: its status, its reason and its headers.
@@ -609,9 +615,8 @@ private answerHead(stream: ByteStream) -> Result[
   val statusLine = stream.readLine().mapErr(e -> Broken(e))? match
     Some(line) -> line
     None -> return Err(BadHandshake("the connection closed before an answer"))
-  val (status, reason) = parseStatus(statusLine).mapErr(
-    _ -> BadHandshake(s"not a status line: `$statusLine`")
-  )?
+  val (status, reason) =
+    parseStatus(statusLine).mapErr(_ -> BadHandshake(s"not a status line: `$statusLine`"))?
   val answered = Buffer[(string, string)]()
   loop
     val line = stream.readLine().mapErr(e -> Broken(e))? match
@@ -676,9 +681,11 @@ private class Outbox(capacity: int, private val writeTimeout: Duration): Sendabl
     select
       q.send(m) -> Ok(())
       g.receive() -> Err(why())
-      after writeTimeout -> Err(
-        Broken(IoError(TimedOut, "send", "a WebSocket whose outbox stayed full"))
-      )
+      after writeTimeout -> Err(Broken(IoError(
+        TimedOut,
+        "send",
+        "a WebSocket whose outbox stayed full",
+      )))
 
   // Asks for the WebSocket to be closed, where nothing has closed it or asked to.
   ask(code: int, reason: string) -> Result[unit, WebSocketError]
@@ -697,21 +704,18 @@ private class Outbox(capacity: int, private val writeTimeout: Duration): Sendabl
     gone.close()
     while queued.tryReceive().isDefined do ()
 
-  private why() -> WebSocketError = state.load().getOrElse(
-    Closed(1006, "the connection ended without a close")
-  )
+  private why() -> WebSocketError =
+    state.load().getOrElse(Closed(1006, "the connection ended without a close"))
 
 // The longest a data frame sent is: a message longer goes in fragments of this many bytes.
 private val fragmentBytes = 65536
 
 // Traps where `code` is not a close code a WebSocket may send, or `reason` is too long.
 private checkClose(code: int, reason: string)
-  if not validCode(code) then fail(
-    s"the close code $code: a close code is 1000 to 1003, 1007 to 1014 or 3000 to 4999"
-  )
-  if reason.byteLength > 123 then fail(
-    s"a close reason of ${reason.byteLength} bytes: it is at most 123"
-  )
+  if not validCode(code)
+    fail(s"the close code $code: a close code is 1000 to 1003, 1007 to 1014 or 3000 to 4999")
+  if reason.byteLength > 123
+    fail(s"a close reason of ${reason.byteLength} bytes: it is at most 123")
 
 // A frame: its first byte of FIN and opcode, its length in the fewest bytes that hold it, and its
 // payload, masked by `mask` where there is one.
@@ -753,9 +757,8 @@ private closePayload(code: int, reason: string) -> Array[byte]
 
 // Whether `code` may be sent and received in a close frame: the protocol's own codes that mean a
 // reason to close, and the ones registered for libraries and applications.
-private validCode(
-    code: int
-) -> bool = 1000 <= code <= 1003 or 1007 <= code <= 1014 or 3000 <= code <= 4999
+private validCode(code: int) -> bool =
+  1000 <= code <= 1003 or 1007 <= code <= 1014 or 3000 <= code <= 4999
 
 // The comma-separated words of every header of `name`, trimmed, empty ones left out.
 private listed(headers: Vector[(string, string)], name: string) -> Vector[string]

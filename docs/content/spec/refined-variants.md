@@ -8,7 +8,7 @@ A variant of a generic `data` type may say which instance of the type it makes. 
 takes such a variant apart then knows the instance, and the code in the arm is checked with that
 knowledge:
 
-```text run
+```avin run
 data Expr[T]
   IntLit(value: int) -> Expr[int]
   BoolLit(value: bool) -> Expr[bool]
@@ -109,7 +109,7 @@ result name, in order: a parameter of the type a refined variant names nowhere, 
 is none of them, so `IntLit` takes no type argument. Written on the type, `Expr[(int, bool)].Pair(…)`,
 they are the instance the value makes, and the variant's own parameters are inferred from it.
 
-```text
+```avin
 val ok: Expr[bool] = Eq(IntLit(1), IntLit(2))
 val bad: Expr[bool] = IntLit(1)
 // error: `IntLit(1)` is an `Expr[int]`, and an `Expr[bool]` is expected here
@@ -201,7 +201,7 @@ type promises. An instance's invariant argument is exact: a value of `Expr[T]` w
 upper bound: a value of `Box[Animal]` may have been made as a `Box[Dog]`. An equality learned from a
 covariant place would be false. With
 
-```text
+```avin
 data Box[+T]
   Holds(value: T)
   DogBox(dog: Dog) -> Box[Dog] // error: `Box` is covariant in `T`, so a variant cannot fix `T`:
@@ -229,7 +229,7 @@ A variant parameter that its fields name and its result does not is **hidden**: 
 say what it is, so each value carries its own. A typed protocol needs one, since a request and the
 address of its reply must agree on a type that the message type does not mention:
 
-```text run
+```avin run
 import avin.actors.{ActorRef, AskError, spawn}
 import avin.threads.Future
 import avin.time
@@ -333,7 +333,7 @@ A `match` is checked for coverage over the variants **possible at the type match
 result's equalities with that instance have a solution. On an `Expr[int]` that is `IntLit`, `Add`,
 `If` and `First`, so
 
-```text
+```avin
 total(e: Expr[int]) -> int = e match
   IntLit(n) -> n
   Add(a, b) -> total(a) + total(b)
@@ -355,7 +355,7 @@ variant but `IntLit`, `BoolLit`, `Add` and `Eq`.
 - **An arm no value can reach because its equalities contradict is an error**, as every unreachable
   arm is, and the message says which equality fails:
 
-  ```text
+  ```avin
   isZero(e: Expr[int]) -> bool = e match
     IntLit(n) -> n == 0
     Eq(_, _) -> false
@@ -436,7 +436,7 @@ A [state machine](/spec/actors/#state-machines) accepts any event in any state a
 Where the order of events is itself the contract, a refined type states it, and a plan that breaks
 it is a type error before the machine sees an event:
 
-```text
+```avin
 data DoorShut
 data DoorOpen
 data DoorLocked
@@ -478,7 +478,7 @@ the steps between; `Then`'s `Mid` is hidden, chained from one step to the next. 
 The same shape gives a type equality a value can carry: `data Same[A, B]` with `Refl -> Same[A, A]`,
 and a function that turns an `A` into a `B` given a proof:
 
-```text
+```avin
 cast[A, B](proof: Same[A, B], x: A) -> B
 cast(Refl, x) = x
 ```
@@ -499,8 +499,8 @@ well typed because the clause learns `A = B`.
 | A constructor parameter of a variant's own | `` a variant's own type parameters stand for types, not type constructors: `G` of `V` takes type arguments; declare a constructor parameter on the type, as in `data D[G[_]]` `` |
 | A result no `match` takes apart | `` `F[A]` in the result of `V` is no type a `match` can take apart: the result's arguments are built of data types, classes, tuples and function types `` |
 | A larger instance | the [nested data type](/spec/generics/#polymorphic-recursion) error, naming the field and the variant's result: `` …: the field `x` of `Lift` has type `Expr[Vector[A]]`, and `Lift` makes `Expr[A]` `` |
-| Making a value | `` `IntLit(1)` is an `Expr[int]`, and an `Expr[bool]` is expected here `` |
-| Making a field's value | `` `BoolLit(true)` is an `Expr[bool]`, and the field `b` of `Add` is an `Expr[int]` `` |
+| Making a value | `` an `Expr[bool]` is expected here, and `IntLit(1)` is an `Expr[int]` `` |
+| Making a field's value | `` the field `b` of `Add` needs an `Expr[int]` here; `BoolLit(true)` is an `Expr[bool]` `` |
 | An impossible arm | `` this arm is never reached: `Eq` makes an `Expr[bool]`, and the value matched is an `Expr[int]` `` |
 | A contradiction in a row | `` this arm is never reached: `IntLit` needs `T` to be `int`, and `BoolLit` in the same pattern needs it to be `bool` `` |
 | A cyclic equality | `` this arm is never reached: `Wrap` needs `T` to be `Vector[T]`, which no type is `` |
@@ -510,13 +510,13 @@ well typed because the clause learns `A = B`.
 | An empty instance | `` `Same[int, string]` has no values: no variant of `Same` makes one `` |
 | An unknown type matched | `` the type of the value matched must be known to match `IntLit`, which fixes the type's argument; write the type where the value is declared `` |
 | A hidden type leaving its arm | `` this arm's result is an `R`, a type `Ask` hides in the value matched, which is not known outside the arm `` |
-| Arms needing an expected type | `` the arms of this `match` agree on no type: `IntLit`'s yields an `int`, which is `T` only inside that arm; declare the result type `` |
-| Clauses needing a declared result | `` the clauses of `f` agree on no type: `IntLit`'s yields an `int`, which is `T` only inside that clause; declare the result type `` |
+| Arms needing an expected type | `` the arms of this `match` agree on no type: `IntLit`'s yields an `int`, which is `T` only inside that arm; declare the result type, `-> T` ``. The declaration is named where the `match` is what the function yields and every arm yields it; otherwise the message ends at `declare the result type` |
+| Clauses needing a declared result | `` the clauses of `f` agree on no type: `IntLit`'s yields an `int`, which is `T` only inside that clause; declare the result type, `-> T` ``, the declaration named where every clause yields it |
 | An arm not the expected type | `` this arm yields `int`, not the `T` expected of the `match` `` |
 | A fresh type leaving its arm | `` this arm's result is an `Expr[A]`, and `A` is a type `Pair` takes from the value it matches, which is not known outside its arm `` |
 | A fresh type settling a type outside | `` a type declared outside this arm cannot be settled to an `Expr[A]`: `A` is a type `Pair` takes from the value it matches, which is not known outside its arm `` |
 | A field the instance does not determine | `` the field `items` of `Hold` has a type a `Holder[T]` does not determine; take the value apart with `match` `` |
-| A missing case | the usual message, naming a possible variant: `` this `match` does not cover every Expr[int] value: missing `If(_, _, _)` `` |
+| A missing case | the usual message, naming a possible variant: `` this `match` does not cover every `Expr[int]` value: missing `If(_, _, _)`; add an arm for it, or `_` for the rest `` |
 | Growing packs | the [polymorphic recursion](/spec/generics/#polymorphic-recursion) error, naming the variant whose hidden type grows |
 | A hidden field in a test | `` `Hold` hides `A`, and its field `value` names it: an `is` test or a binding takes apart no field of a hidden type; take the value apart with `match`, whose arm is compiled for each type the value hides `` |
 | A trait a hidden parameter lacks | `` `Tagged` has no `Display` because its field `Hide.value` names `T`, which the variant hides and a value may hold at any type; bound it, as in `[T: Display]` ``; with `derives`, `` `Loud` cannot derive `Display`: its variant `Yell` hides `A` in its field `value`, which a value may hold at any type; bound the parameter, as in `[A: Display]` `` |

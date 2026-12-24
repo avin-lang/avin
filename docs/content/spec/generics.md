@@ -8,7 +8,7 @@ weight: 14
 
 Functions, `data`, classes, traits and `impl`s take type parameters in square brackets:
 
-```text
+```avin
 largest[T: Ord](xs: List[T]) -> Option[T] = …
 
 class Cache[K: Hash, V](capacity: int)
@@ -23,16 +23,16 @@ data Result[+T, +E]
 `[T: Bound]` requires `T` to conform to `Bound`, which may be a trait or a class; `[T: A & B]` requires
 both, and `[T: A & B & C]` all three. A bound declared on a type applies everywhere that type's parameters appear. An unbounded `T`
 may be stored, passed and returned; using an operator, a method or a field on it needs the bound that
-provides it, except for what every type has: `==` and `!=`, `equals` and `hash()` (so it meets an
+provides it, except for what every type has: `==` and `!=`, `equals` and `hash` (so it meets an
 `Eq` or `Hash` bound, and is a set's element or a map's key), `print` and `println`, which show any
 value, interpolation under no specifier, `%s` or `%?`, which shows it as `println` does (see
 [formatting](/spec/strings-and-formatting/)), conversion to `Any`, and `is` and type patterns. It is
-not `Display` or `Debug` without the bound (no `toString()`, `display` or `debug`, and it meets no
+not `Display` or `Debug` without the bound (no `toString`, `display` or `debug`, and it meets no
 `Display` bound), and `===` needs a class type. Errors are reported at
 the generic definition, not at an instantiation, and a definition is told of each missing bound once,
 at its first use: `a <= b <= c` on an unbounded `T` is one error.
 
-```text
+```avin
 trait Ordered
   less(other: Self) -> bool
   greater(other: Self) -> bool = other.less(self)
@@ -120,8 +120,9 @@ class SortedPair[T: Ordered](first: T, second: T)
   other, so the type has no automatic one at its other instances.
 - **Two impls of one trait never both hold of a type**: there is no "more specific wins". An
   instance impl beside the type's own impl of the trait is allowed only where the instance misses
-  that impl's bounds, and two instance impls only where no instance matches both. A missed bound
-  counts only if it is missed for good: where some module other than the impl's own and the core
+  that impl's bounds, and two instance impls only where no instance matches both: `impl Show for
+  Box[int]` stands beside `impl Show for Box[string]`, but not beside `impl[T] Show for Box[T]`, and
+  `impl Show for Box[List[int]]` not beside `impl[T] Show for Box[List[T]]`. A missed bound counts only if it is missed for good: where some module other than the impl's own and the core
   library could still write the impl meeting it (one able to name the bound and the type without
   importing a module that imports it), the two impls overlap. The error names both impls, and the
   module where one could arise. `Integer` is closed, so a type that is not an integer misses it for
@@ -204,7 +205,7 @@ Some([1, 2, 3])
 - **`Numeric` is the numbers' bound**: every integer width and `real` meet it, the integers
   because `Integer` requires it. It requires `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Ord`,
   `Display` and `Debug`, so `[T: Numeric]` has the five arithmetic operators, negation, the
-  comparisons, both text forms and the identities `T.zero()` and `T.one()`; and it declares
+  comparisons, both text forms and the identities `T.zero` and `T.one`; and it declares
   `toReal -> real`, the value as a `real` (exact for an integer up to 2⁵³ in magnitude, the nearest
   `real` beyond). In each instance an operator is the instance's own: integer overflow and integer
   division by zero trap, a `real` divides by zero to an infinity. A `T` bounded only by `Numeric` has
@@ -213,11 +214,11 @@ Some([1, 2, 3])
   `Integer` it is open: a type of a program's own that implements the traits it requires and
   `toReal` is a number too, as a rational type is.
 
-```text
+```avin
 mean[T: Numeric](xs: Vector[T]) -> real = xs.sum.toReal / real(xs.length)
 ```
 
-```text
+```avin
 digits[T: Integer](x: T) -> int
   var n = 1
   var rest = x / T(10)
@@ -302,7 +303,7 @@ i5, i7, <i1 <sa i2>>
 takes a value of its own parameter in: a `Map[K, +V]` cannot have `updated(key: K, value: V)`, since
 `V` would sit where a value is passed in, but it can have
 
-```text
+```avin
 trait Bag[K, +V]
   put[W >: V](key: K, value: W) -> Bag[K, W]
 
@@ -338,6 +339,14 @@ impl[A] Chain[A]
   type decides a type argument only where it admits the bound; otherwise the argument is inferred as
   if nothing were expected and the result then passed as any value is, so `m.getOrElse(k, "none")`
   on a map of strings, passed where a `Display` is expected, takes `W` as `string`.
+- **A union is asked for where it holds**: the expected type decides a type argument as a union that
+  admits the bound, which a union of references does, so
+  `val q: Result[int, Colour | string] = r.flatMap(f)` checks for an `r: Result[int, string]` and an
+  `f` whose errors are `Colour`s. A union with a [scalar member](/spec/unions/#representation) is laid
+  out by its tag, so no `Result[int, string]` is a `Result[int, bool | string]` and neither the
+  expected type nor a written type argument makes the call one: both sides are rebuilt, as in
+  `r.mapErr[bool | string](e -> e).flatMap(x -> f(x).mapErr[bool | string](e -> e))`. The error for
+  two types with nothing in common advises whichever of these the call takes.
 - **An override writes the overridden method's lower bound, or none**: it may assume no more of its
   type arguments than the method it overrides does. Calls through a trait dispatch as any generic
   trait method's do.
@@ -350,7 +359,7 @@ covariant type take a value of its parameter in, `[J: I]` lets a contravariant o
 it reads. A `Rule[-I: Reader, +T]` reads any `I`; joined with a rule that reads only an `Input`, the
 join reads an `Input`:
 
-```text
+```avin
 abstract class Reader(val length: int)
   var offset = 0
 
@@ -644,6 +653,12 @@ infer is.
   (the whole parameter, a covariant argument of a generic type, a tuple part, a function's result)
   is a lower bound, so with nothing expected `cat :: dogs` is a `List[Animal]`, `pair(cat, dog)`
   for `pair[T](a: T, b: T)` takes `Animal`, and `firstOf(Some(cat), Some(dog))` takes it too. An
+  argument that is itself the type argument's value converts to what is decided, and one that holds
+  such a value inside it (an element, a tuple's part, a function's result) is passed as it is, so what
+  is decided must be seen from the type it holds with no conversion, as [variance](#variance)
+  requires, whatever order the arguments come in: with `x: int | string` and `words: Vector[string]`,
+  `one(x, words)` for `one[T](a: T, held: Vector[T])` is an error, and so is `made(any, number)` for
+  `made[T](a: T, f: () -> T)`, `any: Any` and `number: () -> int`. An
   expected type decides the type argument before the arguments do, except where the result names it
   as a contravariant argument of a generic type: there the expected type bounds it only from below
   (a `Sink[T]` is a `Sink[Nothing]` whatever `T` is), so the arguments decide it, and the expected
@@ -697,8 +712,8 @@ infer is.
 - Two classes join to their nearest common superclass. Where they have none, they join to the trait
   they both conform to that every other trait they share is a parent of: a `Parrot` and a
   `Goldfish` that are both `Pet: Named` join to `Pet`. Where they share several unrelated traits,
-  no one of them is chosen: the join is an error that names them, and the type is written, or
-  given by the expected type. Two instances of one generic type join at a contravariant argument
+  no one of them is chosen: the join is an error that names them, less those that are only bounds or
+  that nearly every type has, and the type is written, or given by the expected type. Two instances of one generic type join at a contravariant argument
   to the meet of the two arguments, where one is a subtype of the other ([Variance](#variance)).
 - Two tuples of as many parts join part by part, since a tuple's parts are read out: with `x: long`,
   `same((dog, x), (cat, x))` takes `(Animal, long)`, as do `if c then (dog, x) else (cat, x)` and
@@ -745,7 +760,7 @@ A type parameter may stand for a **type constructor**: a generic type not yet gi
 `F` is in scope. Bounded by one of the [standard traits](#functor-applicative-monad-traverse), one
 function serves options, results, sequences and a program's own types alike:
 
-```text run
+```avin run
 pairUp[F[_]: Monad, A, B](fa: F[A], fb: F[B]) -> F[(A, B)] =
   for a in fa, b in fb yield (a, b)
 
@@ -830,7 +845,7 @@ What a parameter `F[_]` takes, written or inferred:
 
 ### Constructor traits
 
-```text
+```avin
 trait Functor[A]
   map[B](f: (A) -> B) -> Self[B]
 ```
@@ -881,7 +896,7 @@ is a `Self[A]`, `self` among them.
 
 ### Implementing a constructor trait
 
-```text
+```avin
 impl[T, E] Monad[T] for Result[T, E]
   static pure[X](value: X) -> Result[X, E] = Ok(value)
 
@@ -922,7 +937,7 @@ impl Monad for Option
 A program's own type implements the family by giving `pure` and `flatMap`; `map` and `map2` come
 from `Monad`'s defaults:
 
-```text run
+```avin run
 data Parser[A](run: (string) -> Option[(A, string)])
 
 impl Monad for Parser
@@ -1071,7 +1086,7 @@ A **semigroup** is a type whose values combine, two into one of the same type, w
 never matters. A **monoid** is a semigroup with an identity: a value that combining leaves every
 value unchanged by, on either side. The core library declares both in module `avin`:
 
-```text
+```avin
 trait Semigroup
   combine(other: Self) -> Self
 
@@ -1097,8 +1112,8 @@ The order may matter: `"ab".combine("cd")` is `"abcd"`. The instances:
 | `Map[K, V]`, `HashMap[K, V]`, `TreeMap[K, V]`, for `V: Semigroup` | by key; a key both hold takes its values combined, the left's first | the empty map |
 | `Option[A]`, for `A: Semigroup` | the values held combined; `None` on either side gives the other | `None` |
 | tuples of two to four semigroups | position by position | the tuple of the parts' `empty`, where every part is a monoid |
-| `Sum[A]`, for `A: Add` | `+` | `A.zero()` |
-| `Product[A]`, for `A: Mul` | `*` | `A.one()` |
+| `Sum[A]`, for `A: Add` | `+` | `A.zero` |
+| `Product[A]`, for `A: Mul` | `*` | `A.one` |
 | `Min[A]`, `Max[A]`, for `A: Ord` | the lesser, the greater; the left of equal ones | none: semigroups only |
 
 - **A number is no monoid by itself.** It combines lawfully two ways, adding from zero and
@@ -1119,7 +1134,7 @@ Every collection of semigroup values has `combineAllOption`, every collection of
 `combineAll`, and every collection `foldMap`, which maps each element into a monoid and combines the
 results; all three go left to right, and on an iterator they consume it:
 
-```text
+```avin
 impl[T: Semigroup] Iterable[T]
   combineAllOption -> Option[T]
 
@@ -1133,7 +1148,7 @@ impl[T] Iterable[T]
 A program's own type becomes a monoid with one impl, which gives `combine` and `empty` together and
 makes the type a `Semigroup` as well, and then works everywhere a core monoid does:
 
-```text run
+```avin run
 // The smallest interval covering both; the empty interval, from the greatest `int` down to the
 // least, covers nothing.
 data Interval(lo: int, hi: int)
@@ -1180,7 +1195,7 @@ true
 A generic type is a semigroup or a monoid where its parts are, with an impl of each, the first
 bounded by `Semigroup` and the second by `Monoid`, as the core's tuples and `Option` are written:
 
-```text
+```avin
 data Pair[A](first: A, second: A)
 
 impl[A: Semigroup] Semigroup for Pair[A]
@@ -1197,7 +1212,7 @@ builder reads, with no way to hand the builder the fields a walk combined.
 A **group** is a monoid whose every value has an inverse, which combines with it into the identity
 on either side:
 
-```text
+```avin
 trait Group: Monoid
   inverse() -> Self
 ```
@@ -1212,7 +1227,7 @@ The arithmetic operators are trait methods ([operators](/spec/operators-and-cont
 the core library names the structures they form in module `avin`, each one trait built on the
 operator traits, so that a function bounded by a structure writes its operators as operators:
 
-```text
+```avin
 trait Semiring: Add, Mul
 trait Ring: Semiring, Sub, Neg
 trait CommutativeRing: Ring
@@ -1227,28 +1242,28 @@ trait DivisionRing: Ring, Div
 trait Field: CommutativeRing, DivisionRing
 ```
 
-`Add` is the additive monoid, its identity `T.zero()`, and `Mul` the multiplicative one, its
-identity `T.one()`. The structures above them carry no members but the Euclidean ring's and the
+`Add` is the additive monoid, its identity `T.zero`, and `Mul` the multiplicative one, its
+identity `T.one`. The structures above them carry no members but the Euclidean ring's and the
 division ring's; implementing one is a promise that its operators keep its laws. A field is a
 division ring that commutes, so its `reciprocal` is written in its `DivisionRing` impl and its
 `Field` impl is empty. The laws, which the compiler cannot check:
 
 | Trait | Laws, for all `a`, `b`, `c` |
 | --- | --- |
-| `Add` | `(a + b) + c == a + (b + c)`; `a + T.zero() == T.zero() + a == a` |
-| `Mul` | `(a * b) * c == a * (b * c)`; `a * T.one() == T.one() * a == a` |
-| `Semiring` | `Add`'s and `Mul`'s; `a + b == b + a`; `a * (b + c) == a * b + a * c` and `(a + b) * c == a * c + b * c`; `a * T.zero() == T.zero() * a == T.zero()` |
-| `Ring` | `Semiring`'s; `a + -a == T.zero()`; `a - b == a + -b` |
+| `Add` | `(a + b) + c == a + (b + c)`; `a + T.zero == T.zero + a == a` |
+| `Mul` | `(a * b) * c == a * (b * c)`; `a * T.one == T.one * a == a` |
+| `Semiring` | `Add`'s and `Mul`'s; `a + b == b + a`; `a * (b + c) == a * b + a * c` and `(a + b) * c == a * c + b * c`; `a * T.zero == T.zero * a == T.zero` |
+| `Ring` | `Semiring`'s; `a + -a == T.zero`; `a - b == a + -b` |
 | `CommutativeRing` | `Ring`'s; `a * b == b * a` |
 | `EuclideanRing` | `CommutativeRing`'s; for `b` not zero, `a == (a div b) * b + a mod b`, and `a mod b` is zero or has a smaller `euclideanNorm` than `b`; `a.euclideanNorm <= (a * b).euclideanNorm` for `a`, `b` not zero; the norm is zero only for zero; `a.normalized` is an associate of `a` (each divides the other) and `a.normalized.normalized == a.normalized` |
-| `DivisionRing` | `Ring`'s; `T.zero() != T.one()`; for `a` not zero, `a * a.reciprocal == a.reciprocal * a == T.one()`; for `b` not zero, `a / b == a * b.reciprocal`, so `(a / b) * b == a`: `/` divides on the right, and where `*` does not commute the left quotient is `b.reciprocal * a` |
+| `DivisionRing` | `Ring`'s; `T.zero != T.one`; for `a` not zero, `a * a.reciprocal == a.reciprocal * a == T.one`; for `b` not zero, `a / b == a * b.reciprocal`, so `(a / b) * b == a`: `/` divides on the right, and where `*` does not commute the left quotient is `b.reciprocal * a` |
 | `Field` | `CommutativeRing`'s and `DivisionRing`'s |
 
 The core library's members:
 
 | Type | Structure | Notes |
 | --- | --- | --- |
-| every integer width | `EuclideanRing` | the laws hold wherever nothing overflows, an overflow trapping; `div` rounds the quotient down and `mod` takes the divisor's sign; the norm is the magnitude as a `BigInt` and `normalized` is `abs`; `i1`, which holds no 1, traps for `i1.one()` |
+| every integer width | `EuclideanRing` | the laws hold wherever nothing overflows, an overflow trapping; `div` rounds the quotient down and `mod` takes the divisor's sign; the norm is the magnitude as a `BigInt` and `normalized` is `abs`; `i1`, which holds no 1, traps for `i1.one` |
 | `BigInt` | `EuclideanRing` | exactly |
 | `Rational` | `Field` | exactly |
 | `real` | `Field` | within rounding: each result is the nearest `real`, so `(0.1 + 0.2) + 0.3` is not `0.1 + (0.2 + 0.3)`, and `0.0.reciprocal` is an infinity, not a trap |
@@ -1264,11 +1279,11 @@ laws to lean on as well as its operators. A distinct type of a number keeps `Add
 Generic code needs only its bound. A Euclidean ring has a greatest common divisor, which Euclid's
 algorithm finds by `mod` alone; `avin.math` has it as `gcd`, `lcm` and `extendedGcd` for every
 Euclidean ring, `power` for every multiplicative monoid, and every collection of a semiring's
-values has `sum` and `product`, an empty one `T.zero()` and `T.one()`. A program's own type joins a
+values has `sum` and `product`, an empty one `T.zero` and `T.one`. A program's own type joins a
 structure with an impl of it beside the operator traits, and `avin.testing`'s checkers test its
 laws on sample values ([testing](/spec/system-library/#avintesting)):
 
-```text run
+```avin run
 import avin.math.{Rational, gcd, extendedGcd, power}
 
 // The integers modulo 7, a field.
@@ -1278,17 +1293,17 @@ mod7(n: int) -> Mod7 = Mod7(n mod 7)
 
 impl Add for Mod7
   add(other: Mod7) -> Mod7 = mod7(value + other.value)
-  static zero() -> Mod7 = Mod7(0)
+  static zero -> Mod7 = Mod7(0)
 
 impl Sub for Mod7
   subtract(other: Mod7) -> Mod7 = mod7(value - other.value)
 
 impl Neg for Mod7
-  negate() -> Mod7 = mod7(-value)
+  negate -> Mod7 = mod7(-value)
 
 impl Mul for Mod7
   multiply(other: Mod7) -> Mod7 = mod7(value * other.value)
-  static one() -> Mod7 = Mod7(1)
+  static one -> Mod7 = Mod7(1)
 
 impl Div for Mod7
   divide(other: Mod7) -> Mod7 = self * other.reciprocal
@@ -1307,10 +1322,10 @@ impl Field for Mod7
 
 // A polynomial's value by Horner's rule, over any semiring.
 horner[T: Semiring](coefficients: Vector[T], x: T) -> T =
-  coefficients.reverse.foldLeft(T.zero(), (acc, c) -> acc * x + c)
+  coefficients.reverse.foldLeft(T.zero, (acc, c) -> acc * x + c)
 
 // The mean of two values of any field.
-midpoint[T: Field](a: T, b: T) -> T = (a + b) / (T.one() + T.one())
+midpoint[T: Field](a: T, b: T) -> T = (a + b) / (T.one + T.one)
 
 main()
   println(horner([1, 2, 3], 10))
@@ -1342,7 +1357,7 @@ A bound names the structure it needs and no more: `/` on a `T: Ring` is an error
 The core library declares the standard constructor traits, in module `avin`, and `Foldable`, a
 trait for types that bounds constructors as well, since its method never writes `Self`:
 
-```text
+```avin
 trait Functor[A]
   map[B](f: (A) -> B) -> Self[B]
 
@@ -1374,7 +1389,7 @@ A value that crosses to another thread is `Sendable`, and a function run on anot
 `@sendable`, so a constructor whose combinators run on a pool thread, as `Future`'s do, meets the
 sendable pair instead, whose holes and functions carry those marks:
 
-```text
+```avin
 trait SendableFunctor[A: Sendable]
   map[B: Sendable](@sendable f: (A) -> B) -> Self[B]
 
@@ -1423,7 +1438,7 @@ a constructor trait:
   every error is given every element. `flatten` keeps the values that are present and drops the
   rest:
 
-```text run
+```avin run
 data Line(name: string, size: int)
 
 data ParseError(line: string)
@@ -1463,7 +1478,7 @@ Err(ParseError(b))
 
 ## Scope of the type system
 
-The type system stays small: generics with bounds, constructor parameters bounded by constructor
+The type system has generics with bounds, constructor parameters bounded by constructor
 traits, subtyping with declaration-site variance, traits implemented through `impl`,
 [union types](/spec/unions/) written in annotations,
 [opaque types](/spec/declarations/#opaque-types), new types laid out as an existing one, and
