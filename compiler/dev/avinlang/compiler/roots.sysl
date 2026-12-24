@@ -32,13 +32,17 @@ struct RootPlan
     cells: usize
     /** For each value, the frame slot it is stored to where it is made, if it needs one. */
     value_cells: Buf[Option[usize]]
-    /** For each local slot of reference type, the frame slot that is its storage, if it has one;
-     * every other local slot is the function's own, outside the frame. */
+    /** For each local slot of reference type, the frame slot it needs, if it needs one: its storage
+     * where its address is given away (`slot_given`), and otherwise a copy the collector reads, which
+     * every store to the slot writes too. */
     slot_cells: Buf[Option[usize]]
+    /** For each local slot, whether it is a reference whose address is given away, so that code
+     * outside the function reads and writes it. */
+    slot_given: Buf[bool]
     /** For each frame slot, whether it is set to null on entry. */
     zeroed: Buf[bool]
-    /** For each local slot of reference type outside the frame, whether it is set to null on entry,
-     * because it may be read before it is written. */
+    /** For each local slot of reference type whose storage is outside the frame, whether it is set to
+     * null on entry, because it may be read before it is written. */
     slot_zeroed: Buf[bool]
 
 /** The runtime entry points that never allocate, never poll and never block, so that no collection
@@ -48,7 +52,7 @@ private runtime_collects(symbol: string) -> bool
         "avin_rt_string_parse_real", "avin_rt_string_hash", "avin_rt_identity_hash",
         "avin_rt_real_hash", "avin_rt_array_clear", "avin_rt_array_copy", "avin_rt_c_array_elements", "avin_rt_c_array_length",
         "avin_rt_c_array_limit", "avin_rt_c_array_bytes", "avin_rt_c_array_byte_limit", "avin_rt_c_array_copy", "avin_rt_c_array_back", "avin_rt_c_callback_object",
-        "avin_rt_c_struct_new", "avin_rt_c_struct_free", "avin_rt_array_slow"]
+        "avin_rt_c_struct_new", "avin_rt_c_struct_free"]
     for q in quiet
         if q == symbol then return false
     true
@@ -368,9 +372,8 @@ plan_roots(program: MirProgram, graph: CallGraph, collects: Buf[bool], index: us
     for s in 0..<f.slots.len()
         if slot_cells[s] is Some(c) && escaped[s] then zeroed[c] = true
         if slot_var[s] is Some(x) && nb > 0 && has(live_in, 0, words, x)
-            slot_cells[s] match
-                Some(c) -> zeroed[c] = true
-                None -> slot_zeroed[s] = true
+            slot_zeroed[s] = true
+            if slot_cells[s] is Some(c) then zeroed[c] = true
     if cells > 0
         var preds: Buf[Buf[usize]] = buf()
         for _ in 0..<nb do preds.push(buf())
@@ -422,7 +425,9 @@ plan_roots(program: MirProgram, graph: CallGraph, collects: Buf[bool], index: us
             if back[b]
                 for c in 0..<cells
                     if !state[c] then zeroed[c] = true
-    RootPlan(cells, value_cells, slot_cells, zeroed, slot_zeroed)
+    var slot_given: Buf[bool] = buf()
+    for s in 0..<f.slots.len() do slot_given.push(f.slots[s] is MRef && escaped[s])
+    RootPlan(cells, value_cells, slot_cells, slot_given, zeroed, slot_zeroed)
 
 /** The frame slot `inst` stores a reference to, if any. */
 private cell_written(inst: Inst, value_cells: Buf[Option[usize]], slot_cells: Buf[Option[usize]]) -> Option[usize]

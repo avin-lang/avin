@@ -121,12 +121,7 @@ emit_llvm_cached(program: MirProgram, texts: Map[string, string], caching: bool)
                     Call(_, Runtime(symbol, signature), _) ->
                         if !contains(declared, symbol)
                             declared.push(symbol)
-                            // The call that marks the path checking a moved array's owner is cold, so
-                            // the optimizer keeps that path out of every array use's hot path, and
-                            // touches none of the program's memory, so a length read before it is
-                            // still known after it.
-                            val cold = if symbol == "avin_rt_array_slow" then " cold nounwind memory(inaccessiblemem: readwrite)" else ""
-                            out.push("declare " + c_result(*signature) + " @" + symbol + "(" + c_params(*signature, shim_extensions(program, symbol)) + ")" + cold + "\n")
+                            out.push("declare " + c_result(*signature) + " @" + symbol + "(" + c_params(*signature, shim_extensions(program, symbol)) + ")\n")
                     Call(_, CFunction(symbol, params, result), _) ->
                         if !contains(declared, symbol)
                             declared.push(symbol)
@@ -602,9 +597,9 @@ private emit_variables(out: *StrBuilder, intrinsics: *Buf[string], program: MirP
                         var expression = "!DIExpression()"
                         if address is SlotAddress(s)
                             place = s"%s$s"
-                            if plan.slot_cells[s] is Some(k)
+                            if plan.slot_given[s]
                                 place = "%frame"
-                                expression = s"!DIExpression(DW_OP_plus_uconst, ${16 + 8 * k})"
+                                expression = s"!DIExpression(DW_OP_plus_uconst, ${16 + 8 * plan.slot_cells[s].unwrap()})"
                         if address is Value(v)
                             val t = llvm_type(m)
                             out.push(s"  %dbg.v$v = alloca $t\n  store $t %v$v, ptr %dbg.v$v\n")
@@ -630,7 +625,11 @@ private emit_function_text(out: *StrBuilder, intrinsics: *Buf[string], program: 
     if scope > 0 then places = block_places(f, (program.debug[index].line, program.debug[index].col))
     // The references live across a collection point are the function's roots, kept in its frame on
     // the shadow stack (see `plan_roots`): each such value is stored to its frame slot where it is
-    // made, and a local slot of reference type that needs one is that frame slot. The frame's first
+    // made, and so is each reference stored to a local slot that needs one. The collector never moves
+    // an object, so the frame slot is only a copy: the function reads the value or its own local
+    // slot, which no call can reach, and never loads a reference again because something it called
+    // might have changed the frame. A local slot whose address is given away is the frame slot
+    // itself, since other code writes it. The frame's first
     // word links it to the caller's frame; the context's first word is the top frame, which the
     // function sets to its own on entry and gives back to the caller's on every return. A function
     // with no roots has no frame.
@@ -641,6 +640,8 @@ private emit_function_text(out: *StrBuilder, intrinsics: *Buf[string], program: 
     var polls = 0usize
     val back = back_edges(f)
     val polled_on_entry = polled_before(graph, index, f)
+    val areas = value_areas(program, f)
+    need(intrinsics, AreaNodes)
     for b in 0..<f.blocks.len()
         out.push(s"b$b:\n")
         if scope > 0
@@ -667,7 +668,7 @@ private emit_function_text(out: *StrBuilder, intrinsics: *Buf[string], program: 
                 out.push("  store ptr %caller, ptr %frame\n")
                 out.push("  store ptr %frame, ptr %ctx\n")
             for s in 0..<f.slots.len()
-                if plan.slot_cells[s] is Some(k) then out.push(s"  %s$s = getelementptr inbounds $frame, ptr %frame, i32 0, i32 2, i64 $k\n")
+                if plan.slot_given[s] then out.push(s"  %s$s = getelementptr inbounds $frame, ptr %frame, i32 0, i32 2, i64 ${plan.slot_cells[s].unwrap()}\n")
                 else
                     out.push(s"  %s$s = alloca ${llvm_type(f.slots[s])}\n")
                     if plan.slot_zeroed[s] then out.push(s"  store ptr null, ptr %s$s\n")
@@ -683,7 +684,7 @@ private emit_function_text(out: *StrBuilder, intrinsics: *Buf[string], program: 
                         out.push(s"  %so$dest.word = getelementptr inbounds $shape, ptr %so$dest, i32 0, i32 1\n")
                         out.push(s"  store i64 0, ptr %so$dest.word, align 8\n")
             for i in 0..<f.signature.params.len()
-                if value_roots[i] is Some(k) then out.push(s"  store ptr %v$i, ptr %root$k\n")
+                if value_roots[i] is Some(k) then out.push(s"  store ptr %v$i, ptr %root$k$FrameArea\n")
             if scope > 0 then emit_variables(out, intrinsics, program, f, plan, meta, scope, program.debug[index])
         val block = f.blocks[b]
         var polled = polled_on_entry[b]
@@ -706,9 +707,12 @@ private emit_function_text(out: *StrBuilder, intrinsics: *Buf[string], program: 
             // allocates, polls or stores a reference, so no collection can run while they are
             // unrooted.
             if last && roots > 0 then out.push("  store ptr %caller, ptr %ctx\n")
-            temp = emit_inst(out, intrinsics, program, f, inst, temp, last)
+            temp = emit_inst(out, intrinsics, program, f, areas, inst, temp, last)
             if !last && inst_dest(inst) is Some(d)
-                if value_roots[d] is Some(k) then out.push(s"  store ptr %v$d, ptr %root$k\n")
+                if value_roots[d] is Some(k) then out.push(s"  store ptr %v$d, ptr %root$k$FrameArea\n")
+            if inst is Store(SlotAddress(s), value)
+                if plan.slot_cells[s] is Some(k) && !plan.slot_given[s]
+                    out.push("  store ptr " + operand(program, f, value) + s", ptr %root$k$FrameArea\n")
         if back[b] then polls = emit_poll(out, intrinsics, polls)
         if block.term is Return(_) && !tail
             if roots > 0 then out.push("  store ptr %caller, ptr %ctx\n")
@@ -724,7 +728,7 @@ private emit_function_text(out: *StrBuilder, intrinsics: *Buf[string], program: 
                 else return_words(out, program, f, b, value)
             Return(None) -> out.push("  ret void\n")
             Jump(target) -> out.push(s"  br label %b$target\n")
-            Branch(condition, yes, no) -> out.push("  br i1 " + operand(program, f, condition) + s", label %b$yes, label %b$no\n")
+            Branch(condition, yes, no) -> out.push("  br i1 " + operand(program, f, condition) + s", label %b$yes, label %b$no" + branch_weights(intrinsics, f, yes, no) + "\n")
             Trap(site) ->
                 // The runtime flushes the program's output, reports the site and stops.
                 need(intrinsics, "declare void @avin_rt_trap(ptr, ptr) noreturn cold")
@@ -958,6 +962,17 @@ private emit_poll(out: *StrBuilder, intrinsics: *Buf[string], n: usize) -> usize
     out.push(s"run$n:\n")
     n + 1
 
+// The weights of a branch to `yes` or `no`: almost never to `yes` where the program rarely reaches it.
+private branch_weights(intrinsics: *Buf[string], f: MirFunction, yes: usize, no: usize) -> string
+    if !is_rare(f.blocks[yes]) || is_rare(f.blocks[no]) then return ""
+    need(intrinsics, Unlikely)
+    ", !prof !0"
+
+private is_rare(block: MirBlock) -> bool
+    for inst in block.insts
+        if inst is Rare then return true
+    false
+
 successors(term: Terminator) -> Buf[usize]
     var out: Buf[usize] = buf()
     term match
@@ -1003,9 +1018,51 @@ back_edges(f: MirFunction) -> Buf[bool]
             _ = next.pop()
     back
 
-/** The branch weights of a poll: taken once in about a million. A poll's branch is the module's only
- * metadata, so it is number 0. */
+/** The branch weights of a poll, and of a branch to a block the program rarely reaches: taken once in
+ * about a million. */
 private const Unlikely: string = "!0 = !{!\"branch_weights\", i32 1, i32 1048575}"
+
+// **What an access may touch.** The program's memory is in areas that never overlap: the slots of
+// frames, the length word of an array or a string, the elements of an array or the bytes of a string,
+// and the fields of objects. An access whose area is known says so, as LLVM's alias metadata, so the
+// optimizer knows that storing an element or a field changes no array's length, and that keeping a
+// reference in a frame changes nothing on the heap. A call may change all of them. An access whose
+// area is not known, through an address the function was given or one C gave, says nothing and may
+// touch any.
+
+/** The metadata of the areas: a tree whose leaves are the areas, and after each the tag its accesses
+ * carry. `debug_info.sysl` numbers its nodes after these. */
+private const AreaNodes: string = "!1 = !{!\"avin\"}\n!2 = !{!\"frame\", !1, i64 0}\n!3 = !{!2, !2, i64 0}\n!4 = !{!\"length\", !1, i64 0}\n!5 = !{!4, !4, i64 0}\n!6 = !{!\"element\", !1, i64 0}\n!7 = !{!6, !6, i64 0}\n!8 = !{!\"field\", !1, i64 0}\n!9 = !{!8, !8, i64 0}"
+
+private const FrameArea: string = ", !tbaa !3"
+private const LengthArea: string = ", !tbaa !5"
+private const ElementArea: string = ", !tbaa !7"
+private const FieldArea: string = ", !tbaa !9"
+
+/** For each value of `f` that is an address, the tag of an access through it, or nothing where its
+ * area is not known. An address some bytes past an object is a field's, one an index past that is an
+ * element's, and a later word of a value of several words is in its first word's area. */
+private value_areas(program: MirProgram, f: MirFunction) -> Buf[string]
+    var areas: Buf[string] = buf()
+    for _ in f.value_types do areas.push("")
+    for block in f.blocks
+        for inst in block.insts
+            inst match
+                Offset(dest, base, _) ->
+                    if operand_type(program, f, base) is MRef then areas[dest] = FieldArea
+                    elif base is Value(v) then areas[dest] = areas[v]
+                Index(dest, Value(v), _) ->
+                    if areas[v] == FieldArea then areas[dest] = ElementArea
+                _ -> ()
+    areas
+
+/** The tag of an access of a value of type `t` at `address`. An object is read at its own address
+ * only for the length word of an array or a string: a field is read through its offset. */
+private area_of(program: MirProgram, f: MirFunction, areas: Buf[string], address: Operand, t: MirType) -> string
+    if address is SlotAddress(_) then return FrameArea
+    if operand_type(program, f, address) is MRef then return if t is MInt(64) then LengthArea else ""
+    if address is Value(v) then return areas[v]
+    ""
 
 /** Which calls of the program can recur. Functions are grouped into the strongly connected
  * components of the call graph, where a function calls each function it calls directly and, if it
@@ -1132,6 +1189,7 @@ inst_operands(inst: Inst) -> Buf[Operand]
         StackObject(_, _) -> ()
         Keep(values) -> for v in values do out.push(v)
         Publish -> ()
+        Rare -> ()
         AtomicLoad(_, address) -> out.push(address)
         AtomicStore(address, value) ->
             out.push(address)
@@ -1469,6 +1527,7 @@ inst_dest(inst: Inst) -> Option[usize] = inst match
     StackObject(dest, _) -> Some(dest)
     Keep(_) -> None
     Publish -> None
+    Rare -> None
     AtomicLoad(dest, _) -> Some(dest)
     AtomicStore(_, _) -> None
     AtomicSwap(dest, _, _) -> Some(dest)
@@ -1638,7 +1697,7 @@ private real_to_wide_int(out: *StrBuilder, dest: string, p: string, bits: u32, r
     out.push(s"  $dest = select i1 ${p}.nan, $t 0, $t ${p}.whole\n")
 
 // With `tail`, `inst` is a call that `tail_call_at` has found in tail position, made as one.
-private emit_inst(out: *StrBuilder,intrinsics: *Buf[string], program: MirProgram, f: MirFunction, inst: Inst, temp: usize, tail: bool) -> usize
+private emit_inst(out: *StrBuilder,intrinsics: *Buf[string], program: MirProgram, f: MirFunction, areas: Buf[string], inst: Inst, temp: usize, tail: bool) -> usize
     var next = temp
     inst match
         Binary(dest, op, left, right) ->
@@ -1691,14 +1750,19 @@ private emit_inst(out: *StrBuilder,intrinsics: *Buf[string], program: MirProgram
             out.push(s"  %v$dest = select i1 " + operand(program, f, condition) + ", " + typed_operand(program, f, yes) + ", " + typed_operand(program, f, no) + "\n")
         Load(dest, address) ->
             val t = f.value_types[dest]
-            if is_shared(f, address) then load_shared(out, s"%v$dest", t, operand(program, f, address))
-            else out.push(s"  %v$dest = load ${llvm_type(t)}, ptr " + operand(program, f, address) + alignment(t) + "\n")
+            val area = area_of(program, f, areas, address, t)
+            if is_shared(f, address) then load_shared(out, s"%v$dest", t, operand(program, f, address), area)
+            else out.push(s"  %v$dest = load ${llvm_type(t)}, ptr " + operand(program, f, address) + alignment(t) + area + "\n")
         Store(address, value) ->
+            val t = operand_type(program, f, value)
+            val area = area_of(program, f, areas, address, t)
             if is_shared(f, address)
-                store_shared(out, s"%t$next", operand_type(program, f, value), operand(program, f, value), operand(program, f, address))
+                store_shared(out, s"%t$next", t, operand(program, f, value), operand(program, f, address), area)
                 next += 1
-            else out.push("  store " + typed_operand(program, f, value) + ", ptr " + operand(program, f, address) + alignment(operand_type(program, f, value)) + "\n")
+            else out.push("  store " + typed_operand(program, f, value) + ", ptr " + operand(program, f, address) + alignment(t) + area + "\n")
         Publish -> out.push("  fence release\n")
+        // The branch to the block says it (`branch_weights`).
+        Rare -> ()
         AtomicLoad(dest, address) ->
             emit_atomic_load(out, intrinsics, f.value_types[dest], s"%v$dest", operand(program, f, address))
         AtomicStore(address, value) ->
@@ -1913,8 +1977,9 @@ private storage_bits(t: MirType) -> u32 = t match
     _ -> 64
 
 // A shared load into `dest`. An integer wider than 64 bits is loaded a word at a time, lowest word
-// first, so each word is untorn while a racing load may combine words of different stores.
-private load_shared(out: *StrBuilder, dest: string, t: MirType, address: string)
+// first, so each word is untorn while a racing load may combine words of different stores. `area` is
+// the tag each access carries (`area_of`).
+private load_shared(out: *StrBuilder, dest: string, t: MirType, address: string, area: string)
     val ty = llvm_type(t)
     t match
         MInt(bits) ->
@@ -1926,7 +1991,7 @@ private load_shared(out: *StrBuilder, dest: string, t: MirType, address: string)
                     val word = dest + s".w$k"
                     val wide = dest + s".z$k"
                     out.push(s"  $p = getelementptr inbounds i64, ptr $address, i64 $k\n")
-                    out.push(s"  $word = load atomic i64, ptr $p unordered, align 8\n")
+                    out.push(s"  $word = load atomic i64, ptr $p unordered, align 8$area\n")
                     out.push(s"  $wide = zext i64 $word to $ty\n")
                     if k == 0 then acc = wide
                     else
@@ -1942,15 +2007,15 @@ private load_shared(out: *StrBuilder, dest: string, t: MirType, address: string)
         MInt(bits) -> bits == w
         MBool -> false
         _ -> true
-    if exact then out.push(s"  $dest = load atomic $ty, ptr $address unordered, align ${w / 8}\n")
+    if exact then out.push(s"  $dest = load atomic $ty, ptr $address unordered, align ${w / 8}$area\n")
     else
         val raw = dest + ".raw"
-        out.push(s"  $raw = load atomic i$w, ptr $address unordered, align ${w / 8}\n")
+        out.push(s"  $raw = load atomic i$w, ptr $address unordered, align ${w / 8}$area\n")
         out.push(s"  $dest = trunc i$w $raw to $ty\n")
 
 // A shared store of `value`, naming its temporaries after `temp`. An integer wider than 64 bits is
 // stored a word at a time, lowest word first.
-private store_shared(out: *StrBuilder, temp: string, t: MirType, value: string, address: string)
+private store_shared(out: *StrBuilder, temp: string, t: MirType, value: string, address: string, area: string)
     val ty = llvm_type(t)
     t match
         MInt(bits) ->
@@ -1965,7 +2030,7 @@ private store_shared(out: *StrBuilder, temp: string, t: MirType, value: string, 
                     val p = temp + s".p$k"
                     out.push(s"  $word = trunc $ty $part to i64\n")
                     out.push(s"  $p = getelementptr inbounds i64, ptr $address, i64 $k\n")
-                    out.push(s"  store atomic i64 $word, ptr $p unordered, align 8\n")
+                    out.push(s"  store atomic i64 $word, ptr $p unordered, align 8$area\n")
                 return
         _ -> ()
     val w = storage_bits(t)
@@ -1973,11 +2038,11 @@ private store_shared(out: *StrBuilder, temp: string, t: MirType, value: string, 
         MInt(bits) -> bits == w
         MBool -> false
         _ -> true
-    if exact then out.push(s"  store atomic $ty $value, ptr $address unordered, align ${w / 8}\n")
+    if exact then out.push(s"  store atomic $ty $value, ptr $address unordered, align ${w / 8}$area\n")
     else
         val raw = temp + ".raw"
         out.push(s"  $raw = zext $ty $value to i$w\n")
-        out.push(s"  store atomic i$w $raw, ptr $address unordered, align ${w / 8}\n")
+        out.push(s"  store atomic i$w $raw, ptr $address unordered, align ${w / 8}$area\n")
 
 // An `Atomic`'s value is accessed at its storage width, as a shared field is, and every access is
 // sequentially consistent. A real is accessed as the 64 bits of its encoding, since LLVM compares and
@@ -2026,7 +2091,7 @@ private wide_atomic(out: *StrBuilder, intrinsics: *Buf[string], step: string)
 private emit_atomic_load(out: *StrBuilder, intrinsics: *Buf[string], t: MirType, dest: string, address: string)
     if is_wide(t)
         wide_atomic(out, intrinsics, "begin")
-        load_shared(out, dest, t, address)
+        load_shared(out, dest, t, address, "")
         wide_atomic(out, intrinsics, "end")
         return
     out.push(s"  ${word_dest(t, dest)} = load atomic ${atomic_type(t)}, ptr $address seq_cst, ${atomic_alignment(t)}\n")
@@ -2035,7 +2100,7 @@ private emit_atomic_load(out: *StrBuilder, intrinsics: *Buf[string], t: MirType,
 private emit_atomic_store(out: *StrBuilder, intrinsics: *Buf[string], temp: string, t: MirType, value: string, address: string)
     if is_wide(t)
         wide_atomic(out, intrinsics, "begin")
-        store_shared(out, temp, t, value, address)
+        store_shared(out, temp, t, value, address, "")
         wide_atomic(out, intrinsics, "end")
         return
     val word = to_word(out, temp + ".in", t, value)
@@ -2044,8 +2109,8 @@ private emit_atomic_store(out: *StrBuilder, intrinsics: *Buf[string], temp: stri
 private emit_atomic_swap(out: *StrBuilder, intrinsics: *Buf[string], temp: string, t: MirType, dest: string, value: string, address: string)
     if is_wide(t)
         wide_atomic(out, intrinsics, "begin")
-        load_shared(out, dest, t, address)
-        store_shared(out, temp, t, value, address)
+        load_shared(out, dest, t, address, "")
+        store_shared(out, temp, t, value, address, "")
         wide_atomic(out, intrinsics, "end")
         return
     val word = to_word(out, temp + ".in", t, value)
@@ -2060,10 +2125,10 @@ private emit_atomic_compare_set(out: *StrBuilder, intrinsics: *Buf[string], temp
         val seen = temp + ".seen"
         val kept = temp + ".kept"
         wide_atomic(out, intrinsics, "begin")
-        load_shared(out, seen, t, address)
+        load_shared(out, seen, t, address, "")
         out.push(s"  $dest = icmp eq $ty $seen, $expected\n")
         out.push(s"  $kept = select i1 $dest, $ty $desired, $ty $seen\n")
-        store_shared(out, temp, t, kept, address)
+        store_shared(out, temp, t, kept, address, "")
         wide_atomic(out, intrinsics, "end")
         return
     val ty = atomic_type(t)
