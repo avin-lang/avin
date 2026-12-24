@@ -5,7 +5,7 @@ import sysl.checksum.{crc32, new_crc32}
 import sysl.container.{Map, map}
 import sysl.fs.{create, entries, is_dir, make_dir_all, metadata, pending_name, publish_file, read_text, remove_file, set_modified, write_text}
 import sysl.path.stem
-import sysl.slices.sort
+import sysl.slices.{sort, sort_by}
 import sysl.text.{StrBuilder, parse_ulong, str_builder, str_builder_with_capacity}
 import sysl.time.now
 
@@ -32,8 +32,10 @@ import sysl.time.now
 // reader never sees one half written and treats a short or damaged one as missing. The manifest is
 // written last, the same way, and no lock is taken: two builds of one program write the same bytes
 // for the same keys, and whichever manifest is published last names files the other build left in
-// place. A build trims the files that its manifest does not name and that no build used in the last
-// hour, in its own directory alone, so a build at one level never trims the other's.
+// place. A build trims the files that its manifest does not name, but for the newest of them of the
+// last hour, up to `InstanceSpareBytes` in all, in its own directory alone, so a build at one level
+// never trims the other's. A build reads its files whole before it lowers anything, so one trimmed
+// under it is written again, and one trimmed before it is read is a miss.
 
 /** The variable that turns the instance cache on: `on`, `verify` or `off`. */
 const IncrementalVariable: string = "AVIN_INCREMENTAL"
@@ -51,6 +53,12 @@ private const ModuleFormat: string = "avin instances 1"
 
 /** How long a module file no manifest names is kept after its last use: an hour, in microseconds. */
 const InstanceCacheFresh: long = 3600000000
+
+/** How many bytes of module files no manifest names are kept for that hour, the newest of them: 32
+ * mebibytes. An edit writes the edited module's file again and leaves the old one unnamed, and the
+ * library's in a large program is hundreds of megabytes, so without a bound ten builds in an hour
+ * keep ten of them. */
+const InstanceSpareBytes: long = 33554432
 
 // The cache's mode and directory for the builds of this process: off until `open_incremental`.
 private var incremental_mode: u8 = 0
@@ -348,9 +356,17 @@ private publish(file: string, text: string) -> bool
         return false
     true
 
-/** Removes from `dir` the module files `named` does not hold and every file a write left behind,
- * each only once no build has used it for `InstanceCacheFresh`; answers how many went. */
-trim_instance_store(dir: string, named: Buf[string]) -> usize
+private struct SpareFile
+    file: string
+    size: long
+    used: long
+
+private used_later(a: SpareFile, b: SpareFile) -> bool = a.used > b.used
+
+/** Removes from `dir` every file a write left behind that is older than `InstanceCacheFresh`, and the
+ * module files `named` does not hold but for the newest used since then, up to `spare` bytes of them;
+ * answers how many went. */
+trim_instance_store(dir: string, named: Buf[string], spare: long = InstanceSpareBytes) -> usize
     val found = entries(dir) match
         Ok(n) -> n
         Err(_) -> return 0
@@ -359,14 +375,24 @@ trim_instance_store(dir: string, named: Buf[string]) -> usize
         keep.put(n, true)
     val fresh = now().us - InstanceCacheFresh
     var removed = 0usize
+    var spares: Buf[SpareFile] = buf()
     for name in found
         if name == "manifest" || keep.get(name) is Some(_) then continue
-        if !name.ends_with(".mod") && !name.contains(".pending-") then continue
+        val pending = name.contains(".pending-")
+        if !name.ends_with(".mod") && !pending then continue
         val file = dir + "/" + name
-        val old = metadata(file) match
-            Ok(meta) -> meta.modified.us < fresh
-            Err(_) -> false
-        if old && remove_file(file).is_ok() then removed += 1
+        val meta = metadata(file) match
+            Ok(m) -> m
+            Err(_) -> continue
+        if meta.modified.us < fresh
+            if remove_file(file).is_ok() then removed += 1
+        elif !pending then spares.push(SpareFile(file, meta.size, meta.modified.us))
+    sort_by(spares.view_mut(), used_later)
+    var kept: long = 0
+    for s in spares
+        if kept + s.size <= spare
+            kept += s.size
+        elif remove_file(s.file).is_ok() then removed += 1
     removed
 
 // --- the entries' text -----------------------------------------------------------------------------
