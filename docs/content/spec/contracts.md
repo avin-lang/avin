@@ -832,8 +832,10 @@ avin: trap: invariant of Tank failed: `0 <= level <= capacity`; `level` was
   own, each list top to bottom and each clause once. A failure names the type that declares the clause.
 - The object's own type decides what is checked, whatever type the call sees it as: `fill` above checks
   the clauses of `Heated`.
-- A read of a field is not a boundary, nor is a static member, which has no object. A call the core
-  library makes on the object is one, reported at the library's own line.
+- A read of a field is not a boundary, nor is `==`, nor a static member, which has no object. A call the
+  core library makes on the object is one, reported at the library's own line. An object that is a
+  function is checked where it is called as an object of its class, and not where it is called as a value
+  of a function type, which names no method.
 - `val s = self` gives the object another name, and a call on `s` is from outside. A lambda, a local
   function or a by-name argument written in a method still calls on `self`.
 - A multiple assignment, `(a.low, a.high) = (3, 9)`, is one assignment: each object it writes is checked

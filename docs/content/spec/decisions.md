@@ -21609,6 +21609,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   changed together from outside. ALTERNATIVES: a check after each store (`(p.low, p.high) = (7, 9)` would
   trap half-way). (7) A trap or a cancellation that leaves a check ends it: the deferred statements,
   exit hooks and messages that follow are checked. (8) A handle on a Sysl or C type takes no invariant.
+  (9) An object called through a function type, `(int) -> int`, is not checked: the call names no method,
+  and every call of any function value would have to ask. ALTERNATIVES: checking inside the closure made
+  of the object (its own calls of itself would then be checked too).
 - Proposed (branch `invariants`; [contracts](/spec/contracts/#cost)): **a check goes through the object's
   type record only where the type the call sees may have a subclass held to more; otherwise it is a direct
   call.** The record holds the check only in a program that asks for it, so a program whose classes have no
