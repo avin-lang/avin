@@ -571,7 +571,9 @@ main(args: Vector[string]) -> Result[unit, IoError | ParseError]
 - **`Result[unit, E]` or `Result[int, E]`**, so that `?` can be used in `main`. `Ok(())` exits with 0, and
   `Ok(n)` exits with `n`. `Ok` may hold any integer type, and `Nothing` for a `main` that only
   answers `Err`, such as `main() = Err("nothing to do")`. **`Err(e)` writes `error: ` and `e`'s
-  `Display` to standard error as one line, and exits with status 1.** It does this after whatever
+  `Display` to standard error as one line, and exits with status 1.** Its characters that would move
+  a terminal are written escaped, as in a [trap's report](/spec/errors/#a-traps-report); a line break
+  or a tab it holds stays. It does this after whatever
   `main` wrote to standard output and before the exit hooks run. `E` must implement `Display`;
   an error type with no `Display`, even one with `Debug`, is refused. A union of errors, `IoError |
   ParseError`, is shown by the `Display` of the member it holds, so every member must have one. An
