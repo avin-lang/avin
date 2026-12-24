@@ -22,8 +22,11 @@ data PoolError[+E]
   CreateFailed(error: E)
 
 impl[E: Error] Error for PoolError[E]
+  // A sentence saying why no resource was lent, without the error of a failed `create`, which is
+  // the `cause`.
   message -> string = poolErrorMessage(self)
 
+  // The error `create` answered, for `CreateFailed`, and `None` for every other case.
   cause -> Option[Error] = self match
     CreateFailed(e) -> Some(e)
     _ -> None
@@ -107,9 +110,7 @@ class Lease[T](val resource: T)
 // back only a sendable value, so a mutable connection is pooled as it is. Every resource lent is
 // given to the code that borrows it: the Sysl handles it reaches go with it to the thread or actor
 // that uses it next.
-@trusted_sendable(
-  "every field but its lock and its settings is read and written only while its lock is held; its resources are made by `@sendable` functions and lent to one `@isolating` body at a time"
-)
+@trusted_sendable("every field but its lock and its settings is read and written only while its lock is held; its resources are made by `@sendable` functions and lent to one `@isolating` body at a time")
 @keeps_owners
 class Pool[T, E](
     private val create: @sendable () -> Result[T, E],
@@ -145,17 +146,13 @@ class Pool[T, E](
 
   // Runs `f` with a resource lent to it, and answers what it returns, waiting for a resource for at
   // most `acquireTimeout`.
-  use[R: Sendable](@isolating f: (T) -> R) -> Result[R, PoolError[E]] = lend(
-    deadlineOf(acquireTimeout),
-    l -> f(l.resource),
-  )
+  use[R: Sendable](@isolating f: (T) -> R) -> Result[R, PoolError[E]] =
+    lend(deadlineOf(acquireTimeout), l -> f(l.resource))
 
   // `use(f)`, waiting for a resource for at most `timeout`; a time that is not positive takes one
   // only where it is there now, idle or made at once.
-  use[R: Sendable](timeout: Duration, @isolating f: (T) -> R) -> Result[R, PoolError[E]] = lend(
-    deadlineAfter(timeout),
-    l -> f(l.resource),
-  )
+  use[R: Sendable](timeout: Duration, @isolating f: (T) -> R) -> Result[R, PoolError[E]] =
+    lend(deadlineAfter(timeout), l -> f(l.resource))
 
   // `use(f)` with the resource as a `Lease`, which the body may mark broken.
   lease[R: Sendable](
@@ -297,10 +294,10 @@ class Pool[T, E](
             timeouts += 1
             lock.release()
             return Err(AcquireTimedOut)
-          if deadline == forever then lock.await(w.condition) else _ = lock.awaitFor(
-            w.condition,
-            left,
-          )
+          if deadline == forever
+            lock.await(w.condition)
+          else
+            _ = lock.awaitFor(w.condition, left)
       elif closed
         lock.release()
         return Err(PoolClosed)
@@ -467,10 +464,8 @@ class Pool[T, E](
 
   // Destroys `doomed`, which the pool no longer counts, with the lock let go; nothing stops the thread
   // while it does.
-  private destroyAll(doomed: List[Entry[T]]) = outside(
-    () -> for r in doomed do destroyOne(r),
-    false,
-  )
+  private destroyAll(doomed: List[Entry[T]]) =
+    outside(() -> for r in doomed do destroyOne(r), false)
 
   private destroyOne(r: Entry[T])
     _ = destroyed.add(1)

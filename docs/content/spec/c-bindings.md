@@ -61,7 +61,7 @@ a shim would add a compile step, a cache and a Sysl dependency and check nothing
      driver reads without running it, so a build for another machine measures that machine;
    - **the glue**: a small C function for each thing that is a C *expression* rather than a function
      — a field read, a [`retain` or `release`](#handles) written as an expression, a
-     [conversion between handle types](#handles-and-c-s-inheritance), a [buffer's
+     [conversion between handle types](#handles-and-cs-inheritance), a [buffer's
      length](#buffers), a struct [passed by value](#structs-by-value), a macro.
 3. **Lower** gives each binding a body: convert the arguments, call the C symbol (or its glue),
    convert the result, as MIR the rest of the compiler already knows. **Emit** declares the C symbol
@@ -282,7 +282,7 @@ dependencies {
   are dropped; every other flag (`-framework`, `-pthread`) is kept.
 - **The system's own libraries stay dynamic.** A name none of the `-L` directories holds is one the
   linker finds by itself, in the system (libSystem and libz on macOS), and stays `-l<name>`, unless
-  the program names it in [`static-system`](#the-system-s-libraries).
+  the program names it in [`static-system`](#the-systems-libraries).
 - **A library `link` names is linked the same way**, from its library's `search` directories: each
   `-l<name>` whose `lib<name>.a` is in one of them becomes the archive's path, and a name none of them
   holds is the system's.
@@ -382,7 +382,8 @@ are written before the parameter's type and removed before the header check:
 
 `length(data)` before an integer parameter says it is the length of the array parameter `data`, and
 it is filled in from the array rather than written by the caller. It is written first, before the
-parameter's type and before `inout`.
+parameter's type and before `inout`. `frees(data)` before a function pointer says C
+[frees the memory of `data`](#memory-c-keeps-and-frees) with it, and it is no Avin parameter either.
 
 A binding whose Avin result is `unit` discards the C result, whatever it is. Every other C result is
 converted.
@@ -402,7 +403,8 @@ Avin has no unsigned integers, so a `size_t` or a `uint32_t` is a `long` (or an 
 values fit) and a negative value passed for one stops the program:
 
 ```text
-avin: trap: value out of range for u64 (size_t) at main.avin:12:5
+avin: trap: value out of range for u64 (size_t)
+  at main.avin:12:5
 ```
 
 The width of `long`, `size_t` and each typedef is the target's, measured by the C unit; the check is
@@ -414,7 +416,8 @@ as `real`. `signed char` crosses only as an integer type, and `char` only as `by
 what the binding's Avin type holds stops the program naming that type, as a Sysl binding's does:
 
 ```text
-avin: trap: value out of range for long at main.avin:13:13
+avin: trap: value out of range for long
+  at main.avin:13:13
 ```
 
 ## Strings
@@ -424,7 +427,8 @@ avin: trap: value out of range for long at main.avin:13:13
   string holding U+0000 stops the program at the call, since C would read the NUL as its end:
 
   ```text
-  avin: trap: the string passed to `name` of `set` holds a NUL at byte 3 at main.avin:9:5
+  avin: trap: the string passed to `name` of `set` holds a NUL at byte 3
+    at main.avin:9:5
   ```
 
 - **A `char *` result, or a `const char *` one, is copied into a new `string`**, up to its NUL. The
@@ -432,7 +436,9 @@ avin: trap: value out of range for long at main.avin:13:13
   ill-formed sequence starts at:
 
   ```text
-  avin: trap: `mlt_properties_get` answered a string that is not UTF-8 at byte 2 at main.avin:7:9
+  avin: trap: `mlt_properties_get` answered a string that is not UTF-8 at byte
+              2
+    at main.avin:7:9
   ```
 
   A binding that wants the bytes as they are answers `Array[byte]` instead, copied up to the NUL,
@@ -482,7 +488,8 @@ A pointer C may answer null is bound as an `Option`: null is `None`. Bound as th
 result stops the program at the call:
 
 ```text
-avin: trap: `mlt_profile_init` answered null at main.avin:4:15
+avin: trap: `mlt_profile_init` answered null
+  at main.avin:4:15
 ```
 
 A pointer parameter bound as an `Option` passes null for `None`. Strings, handles and arrays may each
@@ -1118,7 +1125,8 @@ writes the type it mirrors, as a parameter, a result, a status or an out value, 
 A value C answers that no variant holds stops the program at the call:
 
 ```text
-avin: trap: `cairo_status` answered a value no variant of `Status` holds at status.avin:7:1
+avin: trap: `cairo_status` answered a value no variant of `Status` holds
+  at status.avin:7:1
 ```
 
 Where two enumerators have one value, both variants cross as it, and the value comes back as the
@@ -1404,7 +1412,8 @@ is unchanged. A binding answers such memory in one of two ways:
   used stops the program ([proposed](/spec/decisions/#proposed)):
 
   ```text
-  avin: trap: the `ByteView` of `Frame` was closed when `Frame` was used again at main.avin:22:17
+  avin: trap: the `ByteView` of `Frame` was closed when `Frame` was used again
+    at main.avin:22:17
   ```
 
 ```avin
@@ -1481,7 +1490,9 @@ px.update(4, byte(0))
 ```
 
 ```text
-avin: trap: the `MutByteView` of `Surface` was closed when `Surface` was used again at main.avin:4:5
+avin: trap: the `MutByteView` of `Surface` was closed when `Surface` was
+            used again
+  at main.avin:4:5
 ```
 
 ### Memory Avin gives C
@@ -1512,6 +1523,49 @@ closes, since nothing lent it; it belongs to the code that made it and moves bet
 does, so another thread's use stops the program (`` `ByteBlock` belongs to another thread``). Only a
 block is passed to C: a view is memory C lent, never passed back. It is never in an `Option` and never
 `inout`, and the C unit checks that the pointer it is passed to points at bytes one byte wide.
+
+### Memory C keeps and frees
+
+Many C functions take memory together with a function that frees it, and call that when they are done,
+perhaps long after the handle they were called on is gone. **A function pointer marked `frees(data)` is
+the one C frees the memory of the parameter `data` with**
+([proposed](/spec/decisions/#proposed)):
+
+```avin
+@c(
+    "cairo_status_t cairo_surface_set_mime_data(cairo_surface_t *self, const char *mime_type, const unsigned char *data, length(data) unsigned long length, frees(data) void (*destroy)(userdata void *closure), userdata void *closure)"
+)
+private setMimeRaw(mimeType: string, data: Array[byte]) -> Result[unit, Status]
+```
+
+- **C is given a copy of its own**, off the collected heap, so the array may change or be collected as
+  soon as the call returns. `data` is an array of `byte`, `int`, `long` or `real` with its
+  `length(data)`, a `string`, copied with its NUL, or an `Option` of either. What C writes into the copy
+  is not seen. A `ByteBlock`, which is never copied, is refused, as is an array of a mirror.
+- **The function and the `userdata` are no Avin parameters.** The function is made by the compiler, of
+  C's type, and frees the copy through the one of its own parameters marked `userdata`: the binding's
+  `userdata` of that name, as above, or `data` itself, where C passes that. So a function with no
+  closure is bound too, and one passed more than it needs:
+
+  ```c
+  frees(data) void (*destroy)(userdata void *data)
+  frees(data) void (*release)(userdata void *info, const void *data, size_t size)
+  ```
+
+  One that answers an integer, a pointer or another scalar answers zero.
+- **C may call it whenever it likes, on any thread**: before the call returns, while the collector runs,
+  or as another object goes. It runs no Avin code and touches nothing of the program's. A copy freed
+  during the call lasts until what C answered has been read.
+- **Where the call fails, the copy is freed once, whether C called the function or not.** C libraries
+  differ, and the binding need not say which its library does. A call has failed where the binding
+  answers `Err` for its status or its `errno`, or `None` for its handle. No other result says so: a
+  status bound as a plain `int` leaves the copy to C whatever it is, and a copy C neither took nor freed
+  is then lost, so such a status is bound as a `Result`.
+- **`None` passes null** for the memory, the function and the `userdata`, which is how Cairo removes
+  what was set. Empty data is not null: C is passed an address, and frees it.
+
+`frees(data)` is written first, before the function's type. A callback in the same prototype has a
+`userdata` of its own.
 
 ### The rules of views and blocks
 
@@ -1610,7 +1664,9 @@ on(event: string, @threaded listener: (Properties, EventData) -> unit)
   ([proposed](/spec/decisions/#proposed)):
 
   ```text
-  avin: trap: the `ByteView` lent to the function given to `writePngStream` was closed when it returned at main.avin:14:13
+  avin: trap: the `ByteView` lent to the function given to `writePngStream`
+              was closed when it returned
+    at main.avin:14:13
   ```
 
   A callback answers no view, and the C unit checks each lent pointer points at bytes one byte wide.
@@ -1684,7 +1740,7 @@ on(event: string, @threaded listener: (Properties, EventData) -> unit)
 | An array of strings, handles, `bool`, or integers narrower than `int`; an `Array[int]` or `Array[long]` to unsigned elements | A binding per element, or a buffer |
 | An array whose length no parameter carries, or one passed `inout` | Mark the length `length(data)` |
 | An indexed field accessor with no `bound:` | Name the C expression that bounds the index |
-| `keeps:` naming an array parameter, whose C copy lives for the call ([proposed](/spec/decisions/#proposed)) | A `ByteBlock`, which is never copied |
+| `keeps:` naming an array parameter, whose C copy lives for the call ([proposed](/spec/decisions/#proposed)) | A `ByteBlock`, which is never copied, or a copy [C frees](#memory-c-keeps-and-frees) where it takes a function to free it with |
 | `kept:` on a class some binding makes without keeping one handle of the named class | Keep it in every binding that makes the class |
 
 ## Soundness
@@ -1701,7 +1757,8 @@ every mirror's layout on the target built for. What it takes on trust is what no
 result is owned or `borrowed`, that a function `keeps` or `consumes` a pointer, that a buffer's
 `length` or `bound:` is right, that C calls a function only from the thread a missing `@threaded`
 implies, that `forget` stops the callbacks, that `attach:`'s `destroy` is called only once C has
-finished with what it keeps, that a holder's `release` does not use a kept object held as the Avin
+finished with what it keeps, that C calls a function marked `frees(data)` once at most, when it has
+finished with `data`, and never after a call that failed has returned, that a holder's `release` does not use a kept object held as the Avin
 object (a handle with no `retain` that no `kept:` names, a `ByteBlock`), which the collector may free
 first, that a value a handle `holds:` is its own to use in its release (a descriptor `dup`ed for it,
 not one another object closes), that what a closed `kept:` handle freed with it is not touched, and that C

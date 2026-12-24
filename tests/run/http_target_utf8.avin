@@ -1,0 +1,68 @@
+// expect: exit 0
+// A target sent with characters beyond ASCII as they are, as many clients send one: it is read as if
+// each were percent-encoded, so its path, segments, query and parameters are those of the encoded
+// target, and `target` holds it encoded, which is what a redirect or a log then writes. Bytes that are
+// not UTF-8 are refused, U+FFFD sent as itself is not, and ASCII a target may not hold still is.
+import avin.io.IoError
+import avin.net.TcpStream
+import avin.net.http
+import avin.net.http.{Response, ServerRequest}
+import avin.time.seconds
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+shown(r: ServerRequest) -> string =
+  s"${r.target} | ${r.path} | ${r.segments} | ${r.query} | ${r.queryParams}"
+
+asked(port: int, target: Array[byte]) -> string
+  val c = ok(TcpStream.connect("127.0.0.1", port))
+  ok(c.setTimeout(seconds(20)))
+  ok(c.writeText("GET "))
+  ok(c.write(target))
+  ok(c.writeText(" HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"))
+  val got = string.fromUtf8Lossy(ok(c.readAll()))
+  _ = c.close()
+  got
+
+body(got: string) -> string = got.slice(got.indexOf("\r\n\r\n") + 4, got.byteLength).trim
+
+bytes(before: string, codes: Vector[int], after: string) -> Array[byte]
+  val all = Buffer[byte]()
+  all.addAll(before.utf8)
+  for c in codes do all.addOne(byte(c))
+  all.addAll(after.utf8)
+  all.toArray()
+
+main()
+  val server = ok(
+    http.serve("127.0.0.1", 0, r ->
+      Response.text(200, shown(r)).withHeader("X-Again", r.target), date = false)
+  )
+  val port = server.port()
+  println("-- read as if percent-encoded")
+  for (given, encoded) in [
+    ("/title~ü", "/title~%C3%BC"),
+    ("/ü", "/%C3%BC"),
+    ("/a/日本/b?q=é&r=1", "/a/%E6%97%A5%E6%9C%AC/b?q=%C3%A9&r=1"),
+    ("/?😀", "/?%F0%9F%98%80"),
+    ("/%C3%A9é", "/%C3%A9%C3%A9"),
+    ("/a\u{a0}b\u{85}\u{3000}", "/a%C2%A0b%C2%85%E3%80%80"),
+    ("/\u{fffd}", "/%EF%BF%BD"),
+    ("http://h/ü?ü", "http://h/%C3%BC?%C3%BC"),
+  ]
+    val got = asked(port, given.utf8)
+    println(body(got))
+    println(body(got) == body(asked(port, encoded.utf8)), got.contains(s"X-Again: $encoded\r\n"))
+    val made = ServerRequest("GET", given)
+    println(shown(made) == shown(ServerRequest("GET", encoded)), made.target == encoded)
+
+  println("-- refused")
+  println(body(asked(port, bytes("/a", [0xfc], "b"))))
+  println(body(asked(port, bytes("/?q=ü", [0xc3], ""))))
+  println(body(asked(port, bytes("/", [0xed, 0xa0, 0x80], ""))))
+  println(body(asked(port, bytes("/", [0xc0, 0xaf], ""))))
+  println(body(asked(port, "/ü<".utf8)))
+  println(body(asked(port, "/%C3ü".utf8)))
+  server.stop()

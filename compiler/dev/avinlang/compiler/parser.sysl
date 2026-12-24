@@ -2,6 +2,7 @@ module dev.avinlang.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
+import sysl.math.Float
 import sysl.text.from_utf8_unchecked
 
 struct Parser
@@ -63,6 +64,8 @@ struct Parser
     documented: Buf[usize] = buf()
     /** How many of the report's errors refuse a contract clause (`refuse_clause`). */
     clause_errors: usize = 0
+    /** The span of each expression in `grouped` with the parentheses around it. */
+    brackets: Buf[Span] = buf()
 
     /** Reports a contract clause refused for where or how it is written. The clause was read whole,
      * so the rest of the file is checked in spite of it. */
@@ -577,7 +580,9 @@ private operand_missing_after_line_end(p: *Parser) -> &Expr
 operand_missing_after(op: string) -> string =
     s"`$op` ends its line with no operand after it: the next line continues the expression only where it is indented deeper than the line the expression began on"
 
-private prefix(t: Spanned[Token], p: *Parser) -> &Expr
+private prefix(t: Spanned[Token], p: *Parser) -> &Expr = through_bracket(p, prefix_form(t, p))
+
+private prefix_form(t: Spanned[Token], p: *Parser) -> &Expr
     if layout_after_operator(p, t) then return operand_missing_after_line_end(p)
     val text = p.spelling(t)
     t.value match
@@ -587,6 +592,8 @@ private prefix(t: Spanned[Token], p: *Parser) -> &Expr
             read_number(&s) match
                 Ok(Real(v)) -> Expr(t.span, RealLit(v, text))
                 Ok(Int(_)) -> Expr(t.span, IntLit(text))
+                // Past a `real`'s range: the checker refuses it where it is a `real`.
+                Err(BadReal(_)) -> Expr(t.span, RealLit(real.infinity(), text))
                 Err(e) ->
                     p.report.add(error(t.span, e.to_string()))
                     Expr(t.span, Invalid)
@@ -700,6 +707,7 @@ settle(p: *Parser)
  * make a tuple without parentheses. */
 line_value(p: *Parser) -> &Expr
     val first = expression(p, 0)
+    val whole = bracketed(p, first)
     if !p.at(",") || closes_bracket_ahead(p) then return first
     var items: Buf[&Expr] = buf()
     items.push(first)
@@ -707,12 +715,13 @@ line_value(p: *Parser) -> &Expr
         p.toks.advance()
         items.push(expression(p, 0))
     saw_tuple(p, items.len())
-    Expr(first.span.to(items[items.len() - 1].span), Tuple(items))
+    through_bracket(p, Expr(whole.to(items[items.len() - 1].span), Tuple(items)))
 
 /** A statement that fills a line: a value or a tuple, an assignment whose value may be a tuple, or a
  * multiple assignment, `a, b = b, a`, which is a statement and not an expression. */
 line_statement(p: *Parser) -> &Expr
     val first = expression(p, 3)
+    val whole = bracketed(p, first)
     var items: Buf[&Expr] = buf()
     items.push(first)
     // A comma on the line that closes a bracket opened before the block ends the block instead.
@@ -723,27 +732,28 @@ line_statement(p: *Parser) -> &Expr
     if !p.at_kind(AssignOp)
         if items.len() == 1 then return first
         saw_tuple(p, items.len())
-        return Expr(first.span.to(last.span), Tuple(items))
+        return through_bracket(p, Expr(whole.to(last.span), Tuple(items)))
     val at = p.toks.here()
     val spelling = p.spelling(p.toks.advance().unwrap())
     val value = if p.at_kind(Indent) then parse_body(p, false) else line_statement(p)
     if !language_assignment(spelling)
-        if items.len() == 1 && !(first.kind is Tuple(_)) then return Expr(first.span.to(value.span), SymbolAssign(first, spelling, value, at))
+        if items.len() == 1 && !(first.kind is Tuple(_)) then return Expr(whole.to(value.span), SymbolAssign(first, spelling, value, at))
         p.report.add(error(at, s"`$spelling` calls a method of one target, so a multiple assignment cannot use it"))
-        return Expr(first.span.to(value.span), Invalid)
+        return Expr(whole.to(value.span), Invalid)
     val (compound, yields) = assign_op(spelling)
     // The places may be written in parentheses: `(a, b) = (b, a)`.
     if items.len() == 1
         if first.kind is Tuple(places)
             items = places
-        else return Expr(first.span.to(value.span), Assign(first, compound, value, yields, at))
+        else return Expr(whole.to(value.span), Assign(first, compound, value, yields, at))
     if yields then p.report.add(error(at, "a multiple assignment has no `:=` form, since it is a statement and yields nothing"))
     // `while c do a, b = …` would assign to the loop: a list fills a whole line.
     if items[0].kind is While(_, _, _) || items[0].kind is Loop(_) || items[0].kind is If(_, _, _) || items[0].kind is DoWhile(_, _, _) || items[0].kind is For(_, _, _, _)
         p.report.add(error(items[0].span, "a multiple assignment fills a whole line, so it cannot be the body of a one-line `if` or `while`; indent it on the next line"))
-    Expr(first.span.to(value.span), MultiAssign(items, compound, value, at))
+    Expr(whole.to(value.span), MultiAssign(items, compound, value, at))
 
 // `()` is unit, `(e)` groups, `(a, b)` is a tuple, and `(x, y) -> body` is a lambda.
+// `(e)` is `e` with its own span; the parentheses are noted, for `bracketed`.
 private parenthesized(p: *Parser, start: Span) -> &Expr
     if lambda_params_ahead(p) then return parse_lambda(p, start)
     if p.accept(")") then return Expr(start.to(p.ended()), UnitLit)
@@ -759,6 +769,7 @@ private parenthesized(p: *Parser, start: Span) -> &Expr
         p.owed_dedents = owed
         p.expect(")")
         p.grouped.push(first.span)
+        p.brackets.push(start.to(p.ended()))
         return first
     var items: Buf[&Expr] = buf()
     items.push(first)
@@ -795,6 +806,25 @@ tuple_widths_seen(seen: *Buf[bool]) -> Buf[usize]
     out
 
 private infix(left: &Expr, t: Spanned[Token], p: *Parser) -> &Expr
+    // Read before the right operand is, whose own parentheses come after the left's.
+    val whole = bracketed(p, left)
+    val e = infix_form(left, t, p)
+    through_bracket(p, if e.span.start == left.span.start && whole.start < left.span.start then Expr(whole.to(e.span), e.kind) else e)
+
+/** The span of `e`, the expression just read, with the parentheses it is written in: an expression in
+ * parentheses keeps the span of what is inside them. */
+private bracketed(p: *Parser, e: &Expr) -> Span
+    val n = p.grouped.len()
+    if n > 0 && p.grouped[n - 1].start == e.span.start && p.grouped[n - 1].end == e.span.end then p.brackets[n - 1] else e.span
+
+/** `e`, just read, through the closing parenthesis of the operand it ends with, which that operand's
+ * own span leaves out: `-(3)` and `a * (b + c)` end at their `)`. */
+private through_bracket(p: *Parser, e: &Expr) -> &Expr
+    val n = p.grouped.len()
+    if n == 0 || p.grouped[n - 1].end != e.span.end || p.grouped[n - 1].start <= e.span.start then return e
+    Expr(e.span.to(p.brackets[n - 1]), e.kind)
+
+private infix_form(left: &Expr, t: Spanned[Token], p: *Parser) -> &Expr
     val op = p.spelling(t)
     t.value match
         AssignOp ->
@@ -872,16 +902,24 @@ private infix_call(left: &Expr, t: Spanned[Token], name: string, p: *Parser) -> 
         if suffix_type(name, left.kind is RealLit(_, _)) is Some(ty)
             p.report.add(error(t.span, s"a number literal takes no suffix such as `$name`: write `($spelled: $ty)` to give it the type $ty"))
             return Expr(left.span.to(t.span), Invalid)
-    for b in p.src.text(Span(left.span.end, t.span.start))
-        if b == u8('\n')
-            p.report.add(error(t.span, s"an infix call starts on its receiver's line: end that line with `$name` to put the argument on the next"))
-            break
+    // Only blanks stand between the name and the start of its line when the receiver ends on an
+    // earlier one. A receiver in parentheses ends at its `)`, which its span leaves out.
+    val between = p.src.text(Span(left.span.end, t.span.start))
+    var gap = between.len
+    while gap > 0 && (between[gap - 1] == u8(' ') || between[gap - 1] == u8('\t') || between[gap - 1] == u8('\r'))
+        gap -= 1
+    if gap > 0 && between[gap - 1] == u8('\n')
+        p.report.add(error(t.span, s"an infix call starts on its receiver's line: end that line with `$name` to put the argument on the next"))
     if !p.at_kind(Indent) && (p.at_line_end() || argument_cannot_start(p))
         // A receiver that is itself an error (already reported) leaves nothing to suggest.
         if left.kind is Invalid then return Expr(left.span.to(t.span), Invalid)
         // A receiver that spans lines is a block, not a short example: it is quoted as `…`.
-        var receiver = from_utf8_unchecked(p.src.text(left.span))
-        for b in p.src.text(left.span)
+        // Parentheses round a name, a call or a member do nothing before a dot; round an operation they do.
+        val whole = left.kind match
+            Name(_) | Call(_, _) | Member(_, _) -> left.span
+            _ -> bracketed(p, left)
+        var receiver = from_utf8_unchecked(p.src.text(whole))
+        for b in p.src.text(whole)
             if b == u8('\n')
                 receiver = "…"
                 break
@@ -1244,8 +1282,9 @@ private ascribed(p: *Parser, value: &Expr) -> &Expr
     if !p.at(":") then return value
     if value.kind is Name(_) && lambda_arrow_ahead(p) is Some(_) && !type_follows(p) then return value
     p.toks.advance()
+    val whole = bracketed(p, value)
     val ty = parse_type(p)
-    Expr(value.span.to(ty.span), Ascribe(value, ty))
+    Expr(whole.to(ty.span), Ascribe(value, ty))
 
 // Whether every token after the `:` the parser is at, up to the `,` or `)` that ends the item, can
 // be part of a type: names, brackets, `->`, `|`, `.` and `@`, with `,` only inside brackets.

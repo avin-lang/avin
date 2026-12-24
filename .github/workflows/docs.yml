@@ -5,8 +5,14 @@
 #   workflow_dispatch     → builds and deploys whatever ref it is run on.
 #
 # The site is this repository's `docs/`: `site.toml`, the themes, the partials and static files, and
-# the pages under `docs/content/`. It is built by juicer, which has no published launcher, so this
-# workflow checks juicer's `stable` branch out beside the repository and runs it from its sbt project.
+# the pages under `docs/content/`. It is built by the juicer release named below, whose Linux package is
+# for Arm, so the build runs on an Arm machine.
+#
+# The pages of `/library/` are not in the repository: `avin doc --std --markdown` writes them from the
+# comments of `library/`. Avin runs on macOS, so a macOS machine makes them and hands them to the build.
+# It builds the compiler from the checkout, so that the library is read by the compiler it is written
+# for, and keeps it: a push that leaves `compiler/` alone builds none. Sysl and the one Sysl package the
+# compiler takes from a directory beside the repository are the versions named below.
 #
 # The address the site is built for comes from the repository variable `DOCS_BASE_URL` (Settings →
 # Secrets and variables → Actions → Variables), set to `https://avinlang.dev/`, the site's custom
@@ -19,11 +25,15 @@ on:
     branches: ["dev"]
     paths:
       - "docs/**"
+      - "library/**"
+      - "compiler/**"
       - ".github/workflows/docs.yml"
   pull_request:
     branches: ["dev"]
     paths:
       - "docs/**"
+      - "library/**"
+      - "compiler/**"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
@@ -37,58 +47,81 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  library:
+    runs-on: macos-26
     env:
-      BASE_URL: ${{ vars.DOCS_BASE_URL || 'https://avinlang.dev/' }}
+      SYSL_VERSION: "0.23.2"
+      SYSL_SHA256: cdac9c748de0540e5ae6690d100bdf102868e4394e800e4829edcb88732bdb20
+      PARSING_COMMIT: f97dc076a788b07e5a0c49eba1539b942d99ccf0
     steps:
       - name: Check out avin
         uses: actions/checkout@v6
-        with:
-          path: avin
 
-      - name: Check out juicer
+      - name: Find the compiler built before
+        id: compiler
+        uses: actions/cache@v6
+        with:
+          path: compiler/avin
+          key: avin-${{ runner.os }}-${{ runner.arch }}-sysl-${{ env.SYSL_VERSION }}-${{ env.PARSING_COMMIT }}-${{ hashFiles('compiler/**') }}
+
+      - name: Install Sysl
+        if: steps.compiler.outputs.cache-hit != 'true'
+        run: |
+          brew install --quiet llvm
+          curl -fsSL -o sysl.tar.gz "https://github.com/sysl-lang/sysl/releases/download/v$SYSL_VERSION/sysl-$SYSL_VERSION-darwin-arm64.tar.gz"
+          echo "$SYSL_SHA256  sysl.tar.gz" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/sysl"
+          tar -xzf sysl.tar.gz -C "$RUNNER_TEMP/sysl"
+          rm sysl.tar.gz
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/sysl/bin" >> "$GITHUB_PATH"
+
+      - name: Build the compiler
+        if: steps.compiler.outputs.cache-hit != 'true'
+        run: |
+          git init -q ../../sysl-lang/parsing
+          git -C ../../sysl-lang/parsing fetch -q --depth 1 https://github.com/sysl-lang/parsing "$PARSING_COMMIT"
+          git -C ../../sysl-lang/parsing checkout -q FETCH_HEAD
+          sysl build compiler -o compiler/avin
+
+      - name: Write the library's pages
+        run: compiler/avin doc --std --markdown -o "$RUNNER_TEMP/library"
+
+      - name: Hand over the pages
+        uses: actions/upload-artifact@v7
+        with:
+          name: library
+          path: ${{ runner.temp }}/library
+          if-no-files-found: error
+
+  build:
+    needs: library
+    runs-on: ubuntu-26.04-arm
+    env:
+      BASE_URL: ${{ vars.DOCS_BASE_URL || 'https://avinlang.dev/' }}
+      JUICER_VERSION: "0.5.0"
+      JUICER_SHA256: fb2abae9393c7c3d1c6aff5ac6de4481de418023c0de28f6df29b2337666dac8
+    steps:
+      - name: Check out avin
         uses: actions/checkout@v6
+
+      - name: Install juicer
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libavif16 liblcms2-2 libonig5 libuv1t64 libwebp7 libyaml-0-2
+          curl -fsSL -o juicer.tar.gz "https://github.com/sysl-lang/juicer/releases/download/v$JUICER_VERSION/juicer-$JUICER_VERSION-linux-arm64.tar.gz"
+          echo "$JUICER_SHA256  juicer.tar.gz" | sha256sum -c -
+          sudo tar -xzf juicer.tar.gz -C /usr/local --strip-components=1
+          rm juicer.tar.gz
+
+      - name: Take the library's pages
+        uses: actions/download-artifact@v8
         with:
-          repository: edadma/juicer
-          ref: stable
-          path: juicer
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up sbt
-        uses: sbt/setup-sbt@v1
-
-      - name: Cache sbt
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.sbt
-            ~/.cache/coursier
-          key: ${{ runner.os }}-sbt-${{ hashFiles('juicer/**/build.sbt', 'juicer/project/**') }}
-          restore-keys: ${{ runner.os }}-sbt-
-
-      # juicer's asset pipeline runs `sass` and `esbuild`; without them it falls back to the
-      # committed static copies and skips fingerprinting.
-      - name: Set up Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: "22"
-
-      - name: Install asset toolchain (sass + esbuild)
-        run: npm install -g sass esbuild
+          name: library
+          path: docs/content/library
 
       - name: Build the site
-        working-directory: juicer
-        run: >
-          sbt 'juicerJVM/run build
-          -s ${{ github.workspace }}/avin/docs
-          -d ${{ github.workspace }}/_site
-          -b ${{ env.BASE_URL }}'
+        run: juicer build -s docs -d _site -b "$BASE_URL"
 
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request'

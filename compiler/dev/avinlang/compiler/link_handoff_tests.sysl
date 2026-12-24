@@ -25,6 +25,7 @@ private compilation(llvm: string, archive: Option[string], c_link: []const strin
 // Asserts that `got` is `want` in every field.
 private assert_same(got: Compilation, want: Compilation)
     assert_eq(got.diagnostics, want.diagnostics)
+    assert_eq(got.warnings, want.warnings)
     assert_eq(got.llvm.unwrap_or("<none>"), want.llvm.unwrap_or("<none>"))
     assert_eq(got.archive.unwrap_or("<none>"), want.archive.unwrap_or("<none>"))
     assert_eq(got.c_link.len(), want.c_link.len())
@@ -92,6 +93,9 @@ handoff_round_trips()
     tests.push(entry("any trap", Some(""), Some(""), Some(0)))
     val full = compilation("; ModuleID = 'p'\ndefine i32 @main() {\n  ret i32 0\n}\n; é 漢 😀\n", Some("/cache/shims/libshim.a"), ["/cache/cunit/c.o", "-lz", "-framework", "Cocoa", "-L/opt/x y"], tests)
     assert_same(round_trip(full), full)
+    var warned = full
+    warned.warnings = "warning: é\n --> a.avin:1:1\n  |\n1 | \tx \\n\n"
+    assert_same(round_trip(warned), warned)
     // No archive, no flags, no tests, and an empty text.
     val empty = compilation("", None, [], buf())
     assert_same(round_trip(empty), empty)
@@ -318,6 +322,18 @@ executable_hands_off_and_behaves_the_same()
         assert_eq(bare.text, "bare []\n")
         assert_eq(bare.status, Exited(0))
         assert_handed(b)
+        // Warnings are told once by the two compilers, and again by a run that finds the program built.
+        write_text(source, "main()\n  val item = \"tea\"\n  println({item: 1}.size)\n").unwrap()
+        val warned = avin(b, ["run", source, level])
+        assert_handed(b)
+        assert_eq(warned.text, "1\n")
+        assert_eq(warned.err.unwrap_or("").split("warning: ").len, 2, warned.err.unwrap_or(""))
+        val found = avin(b, ["run", source, level])
+        assert_eq(index_of(logged_phases(b), "handoff"), -1)
+        assert_eq(found.err.unwrap_or(""), warned.err.unwrap_or(""))
+        val rebuilt = avin(b, ["build", source, level, "-o", exe])
+        assert_handed(b)
+        assert_eq(rebuilt.err.unwrap_or(""), warned.err.unwrap_or(""))
         write_text(source, Echo).unwrap()
         // test: the report and the status, a failure among the tests and none.
         val tested = avin(b, ["test", tests, level])
@@ -462,6 +478,39 @@ repl_runs_piped_input()
     val (quit_status, quit_said, _) = repl_piped(b, "quit", "1 + 1\n:quit\n2 + 2\n")
     assert_eq(quit_status, Exited(0))
     assert_eq(quit_said, "res0: int = 2\n")
+
+@test("the executable's test over a workspace hands each member's link on and goes on with the next, naming each once")
+executable_tests_a_workspace()
+    val b = bench()
+    defer _ = remove_dir_all(b.dir)
+    val ws = b.dir + "/ws"
+    for (name, holds) in [("a", "true"), ("b", "false"), ("c", "true")]
+        make_dir_all(s"$ws/$name/tests").unwrap()
+        write_text(s"$ws/$name/avin.hocon", s"package {\n  name = \"$name\"\n  version = \"0.1.0\"\n}\n").unwrap()
+        write_text(s"$ws/$name/tests/$name.avin", s"module tests\n\n@test(\"in $name\")\ninside()\n  assert($holds)\n").unwrap()
+    write_text(ws + "/avin.hocon", "workspace = [\"a\", \"b\", \"c\"]\n").unwrap()
+    // The first run builds every member, and the second finds each built: they say the same.
+    for built in [true, false]
+        val run = avin(b, ["test", ws, "--no-times", "-O0"])
+        assert_eq(run.status, Exited(1), run.text + run.err.unwrap_or(""))
+        var at = 0usize
+        for (name, line) in [("a", "ok    in a"), ("b", "FAIL  in b"), ("c", "ok    in c")]
+            val parts = run.text.split(s"== $ws/$name ==\n")
+            assert_eq(parts.len, 2usize, run.text)
+            assert(parts[1].contains(line), run.text)
+            assert(parts[0].len > at || name == "a", run.text)
+            at = parts[0].len
+        assert(run.err.unwrap_or("").contains(s"workspace: 2 passed, 1 failed ($ws/b)"), run.err.unwrap_or(""))
+        // The log holds every member's build, each handed on once.
+        var handed = 0
+        for n in logged_phases(b)
+            if n == "handoff" then handed += 1
+        assert_eq(handed, if built then 3 else 0)
+        assert_eq(handoffs_left(b), 0)
+    // A filter only the last member has a test for.
+    val one = avin(b, ["test", ws, "in c", "--no-times", "-O2"])
+    assert_eq(one.status, Exited(0), one.text + one.err.unwrap_or(""))
+    assert(one.text.ends_with("workspace: 1 passed, 2 without a matching test\n"), one.text)
 
 @test("avin repl piped: a failed input is reported on standard error, the session goes on with the lines after it, and the status is 1")
 repl_piped_input_recovers_from_errors()

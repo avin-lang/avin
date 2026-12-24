@@ -14,7 +14,7 @@ values; misuse is a trap.
 
 The running program's process: the arguments it was started with, its environment, and ending it.
 
-```text
+```avin
 import avin.process
 
 main()
@@ -40,7 +40,7 @@ answers, and `main()` is the form for a program that does not read them. The par
 `Vector[string]` with no default; any other parameter list is an error. `args()` and `programName()`
 remain available everywhere.
 
-```text
+```avin
 main(args: Vector[string]) -> int
   for f in args do println(f)
   0
@@ -63,7 +63,7 @@ Returning an `int` from `main` sets the status the same way without stopping ear
 A program that changes something outside itself, a terminal put into raw mode on the alternate
 screen, a lock file, puts it back in an exit hook, which runs however the program ends:
 
-```text
+```avin
 import avin.process
 
 main(args: Vector[string]) -> int
@@ -84,7 +84,7 @@ them as a program does. The program then ends as it was ending: with `main`'s st
 
 **What does not run them.** Running out of stack stops the program from a handler on a stack of its
 own, where no Avin code can run, so no hook runs. A signal the program does not
-[watch](#avin-signal) ends it as the signal always has, with none run; a program that wants its hooks
+[watch](#avinsignal) ends it as the signal always has, with none run; a program that wants its hooks
 to run on `Terminate` or `Interrupt` watches the signal and calls `exit`. A program killed (`Kill`)
 runs nothing.
 
@@ -137,7 +137,7 @@ to an **absolute** path, and otherwise a leaf under the home directory: `~/.cach
 three are `None` when no home is known and the variable does not answer (`HOME` unset or empty).
 `homeDir` joins its leaf with exactly one `/`. A program adds its own name:
 
-```text
+```avin
 import avin.fs
 import avin.process
 
@@ -187,7 +187,7 @@ A long-running program that upgrades itself in place saves its state, becomes th
 version of itself with `exec`, keeping its process id, and the new image takes up the children the
 old one started, waiting for them by pid:
 
-```text
+```avin
 import avin.process
 
 upgrade(state: string, jobs: Vector[long]) -> Result[unit, IoError]
@@ -208,7 +208,7 @@ anything is given up.
 
 **What goes and what stays.** What the program has written to standard output is flushed first.
 Then nothing of it is left: its other threads vanish wherever they were, its
-[exit hooks](#exit-hooks) do not run, and its [signal watches](#avin-signal) end, each signal doing
+[exit hooks](#exit-hooks) do not run, and its [signal watches](#avinsignal) end, each signal doing
 again what it does by default. Its standard streams stay; every other descriptor the library opens
 closes across the `exec`, as across a [command's](#commands) start. Its children stay its children.
 
@@ -259,7 +259,7 @@ A `Command` is another program to run: a program and its arguments, the director
 variables it runs with and where its streams go, made first and run when asked. Commands combine into
 pipelines and sequences, and what combines is again a command.
 
-```text
+```avin
 import avin.process.{Command, CommandError}
 
 sources(dir: string) -> Result[Vector[string], CommandError]
@@ -335,7 +335,8 @@ that handed it over traps at any use of it while the body runs, though the comma
 body returns, the next code to use it takes it back:
 
 ```text
-avin: trap: `Child` belongs to another thread at main.avin:12:3
+avin: trap: `Child` belongs to another thread
+  at main.avin:12:3
 ```
 
 **What a `Child` knows of its processes any thread may ask** ([proposed](/spec/decisions/#proposed)):
@@ -351,7 +352,7 @@ sequence's later part started once every member of the group has ended, the grou
 a new one, which `group()` then answers. A group outlives its leader while any member is left, so
 `signalGroup` after `waitFor` still reaches what the command left running:
 
-```text
+```avin
 import avin.io.IoError
 import avin.process.{Command, ExitStatus}
 import avin.signal
@@ -375,7 +376,8 @@ the `Child`'s to wait for: `waitFor`, `isAlive` and `kill` trap, and a second `d
 `pid()` again.
 
 ```text
-avin: trap: a detached `Child` is not waited for, asked after or stopped at main.avin:9:5
+avin: trap: a detached `Child` is not waited for, asked after or stopped
+  at main.avin:9:5
 ```
 
 **Nothing reaps a detached program.** A detached program that ends while the program that started it
@@ -393,18 +395,18 @@ A command started with `pipeInput()`, `pipeOutput()` or `pipeErrors()` talks to 
 pipes while it runs, a request written and its reply read, as an editor talks to a language server
 ([settled](/spec/decisions/#settled)):
 
-```text run
+```avin run
 import avin.process.Command
 
 main() -> int
-  val doubler = Command("/bin/sh", "-c", "while read n; do echo $((n * 2)); done").pipeInput().pipeOutput().start().ok.get
+  val doubler = Command("/bin/sh", "-c", "while read n; do echo $((n * 2)); done").pipeInput().pipeOutput().start().get
   val requests = doubler.stdin()
   val replies = doubler.stdout()
   for n in [1, 20, 300]
     _ = requests.writeText(s"$n\n")
-    println(s"$n doubled is ${replies.readLine().ok.get.get}")
+    println(s"$n doubled is ${replies.readLine().get.get}")
   _ = requests.close()
-  println(s"after its input ended: ${replies.readLine().ok.get}, ${doubler.waitFor().ok.get}")
+  println(s"after its input ended: ${replies.readLine().get}, ${doubler.waitFor().get}")
   0
 ```
 
@@ -467,7 +469,7 @@ pipeline's input pipe is its first stage's, its output pipe its last stage's, an
 stage's; a sequence's parts write into its output pipe one after the other. The program's ends of the
 pipes are closed on exec, so no other command started meanwhile, from any thread, inherits one.
 
-```text
+```avin
 data ExitStatus
   Exited(code: int)
   Signalled(signal: int)
@@ -507,7 +509,7 @@ options with a value and the positional arguments, each with a line of help; `pa
 `args` into `Args`, whose values are asked for by name and come back as the types they were
 declared with. The help and the usage line are written from the same declarations.
 
-```text
+```avin
 import avin.cli
 
 val parser = cli.Parser("wc", "Count lines, words and characters.", version = "1.0")
@@ -557,7 +559,7 @@ Run `wc --help` for the options.
 | `Parser(name, about = "", version = "")` | A parser of no options and no arguments. `name` is the program's name in the usage line and the messages, `about` a sentence for the help; a `version` that is not empty gives the program `--version`. |
 | `flag(name, short, help)` | `--name`, given or not, any number of times. |
 | `string(name, short, help, default = "", required = false, repeated = false, value = "")` | `--name` with a text value. `value` names the value in the help (`--out <file>`), the option's name when empty. |
-| `int(…, default = 0, …)`, `real(…, default = 0.0, …)` | `--name` with an `int` or a `real` value, refused at parse time when it is not one. |
+| `int(…)`, `real(…)` | `--name` with an `int` or a `real` value, refused at parse time when it is not one. The parameters are `string`'s. `default` may be any number, 0 included; an option declared without one reads as 0 where it is not given, or as no values where it is repeated. |
 | `choice(name, choices, short, help, default = "", required = false, repeated = false)` | `--name` whose value is one of `choices` exactly as written; the help shows them, `<text\|json>`. |
 | `positional(name, help = "", required = true)` | One positional argument, after those declared before it. |
 | `positionals(name, help = "", required = false)` | Every argument left, none or more, or one or more where `required`. It is the last declared. |
@@ -570,11 +572,11 @@ an ordinary value: built once at the top of a module, or in a function.
 | --- | --- |
 | `parse(args) -> Result[Args, ArgsError]` | The arguments read, or why not. |
 | `parseOrExit(args) -> Args` | As `parse`, and where it gives no `Args` the program ends: the error's `report`, the help or the version to standard output and status 0, a mistake to standard error, as the name and the reason, the usage line and where the help is, and status 2. |
-| `e.report -> string`, `e.exitCode -> int` | For an `ArgsError`, the whole text `parseOrExit` writes, each line ending in a newline, and the status it exits with. |
-| `usage -> string`, `help -> string` | The usage line, and the whole help: usage, `about`, the arguments, then the options in the order declared, each with its help, its default where it has one, and whether it is required or may be repeated. |
+| `e.report -> string`, `e.exitCode -> int` | For an `ArgsError`, the whole text `parseOrExit` writes, each line ending in a newline, and the status it exits with. A mistake's report may quote what the user typed, so the characters that move a terminal are written escaped in it, as in a [trap's report](/spec/errors/#a-traps-report); `e.message` holds them as given. |
+| `usage -> string`, `help -> string` | The usage line, and the whole help: usage, `about`, the arguments, then the options in the order declared, each with its help, its default where one is written, 0 included, and whether it is required or may be repeated. |
 | `a.flag(name) -> bool`, `a.count(name) -> int` | Whether the flag was given, and how many times: 3 for `-vvv`. |
 | `a.string(name)`, `a.int(name)`, `a.real(name)` | The option's last value, else its default; the text of a choice or of a positional argument (empty where an optional one was left off). |
-| `a.strings(name)`, `a.ints(name)`, `a.reals(name)` | Every value of a repeated option in order, or its default alone where none was given and it has one; every argument a `positionals` took. |
+| `a.strings(name)`, `a.ints(name)`, `a.reals(name)` | Every value of a repeated option in order. Where none was given, its default alone if it has one, else an empty vector: `int("n", repeated = true)` starts empty, and with `default = 0` it starts as `[0]`. An empty text is no default. For a `positionals`, every argument it took. |
 | `a.given(name) -> bool` | Whether the option or argument was on the command line, rather than taking its default. |
 | `a.command -> string`, `a.commandArgs -> Args` | The command given, empty where the parser has none, and the arguments after it as the command's parser read them. |
 
@@ -603,7 +605,7 @@ declared both `--help` and `help` itself). A program that reads one command line
 shell or a script runner, calls `parse` rather than `parseOrExit`, writes the error's `report` and
 carries on:
 
-```text
+```avin
 for line in io.lines()
   parser.parse(words(line)) match
     Ok(opts) -> run(opts)
@@ -641,7 +643,7 @@ asked.
 A program of several commands gives its parser one parser for each, declaring that command's
 own options and arguments. A command may have commands of its own, as `git remote add` does.
 
-```text
+```avin
 val add = cli.Parser("add", "Add a task.")
   .choice("priority", ["high", "normal", "low"], short = 'p', default = "normal")
   .positionals("words", help = "the task's title", required = true)
@@ -724,7 +726,7 @@ the file, and the file over the defaults, so a deployment sets what it must in a
 overrides one setting in the environment, and a person trying something overrides it again with a
 flag. `Args.origin(name)` says which layer gave a value.
 
-```text run
+```avin run
 import avin.cli
 import avin.toml
 
@@ -807,7 +809,7 @@ what it did, ending the program among them; the program asks, where it chooses, 
 arrived, and no code of its own runs when it does. Signals are sent with `process.signal` and
 `Child.signal`.
 
-```text
+```avin
 import avin.io.IoError
 import avin.signal
 
@@ -865,7 +867,7 @@ writers `StandardOutput` and `StandardError`; each is one function taking `Any*`
 What every module that reads or writes shares: the error an input or output operation fails with.
 It says what kind of failure it was, what was being done, and what it was done to.
 
-```text
+```avin
 data IoError(kind: ErrorKind, operation: string = "", subject: string = "")
 
 data ErrorKind
@@ -908,7 +910,7 @@ rename, `host:port` or a socket's path for a connection, a program's name, `proc
 error the standard library makes has both, so it is an [`Error`](/spec/errors/#the-error-trait)
 whose `message`, and so its display, is a sentence:
 
-```text
+```avin
 fs.readText("nope.txt")          // Err(cannot read nope.txt: no such file or directory)
 TcpStream.connect("localhost", 1) // Err(cannot connect to localhost:1: connection refused)
 Command("nosuch").run()          // Err(cannot run nosuch: no such file or directory)
@@ -923,7 +925,7 @@ name too long`), so a failure with no kind of its own still says what happened.
 **A program tells failures apart by the kind**, which a pattern reaches inside the error, a guard or
 an `==` reads, and the operation and subject come along to be used:
 
-```text
+```avin
 fs.readText(path) match
   Ok(text) -> use(text)
   Err(IoError(NotFound, _, _)) -> useDefaults()
@@ -938,7 +940,7 @@ chapter says an operation answers `Err(NotFound)` or `Err(Other("No such process
 
 ### Standard input
 
-```text
+```avin
 import avin.io
 
 main()
@@ -1029,7 +1031,7 @@ closed standard input reads as empty; what is written to a closed output or erro
 
 ### Standard streams as bytes
 
-```text
+```avin
 import avin.io
 
 // Copies standard input to standard output byte for byte.
@@ -1073,7 +1075,7 @@ IoError]` reads only what is there and never waits: `Some` of what `read(max)` w
 an empty array once the input has ended, or `None` where a read would wait, so a loop that is
 also drawing a screen or keeping time takes what has come and goes on.
 
-```text
+```avin
 import avin.io
 import avin.threads.Channel
 import avin.time.millis
@@ -1113,7 +1115,7 @@ filter in a pipeline should.
 
 ### Secrets typed at the terminal
 
-```text
+```avin
 import avin.io
 
 main()
@@ -1163,7 +1165,7 @@ been read, as one reading standard input is. A secret asked for with no way to c
 A `Reader` is bytes read from somewhere a piece at a time, so one function can read a file, a
 connection, or a source the program writes itself, holding no more of the input than it asks for:
 
-```text
+```avin
 trait Reader
   read(max: int) -> Result[Array[byte], IoError]
 ```
@@ -1182,7 +1184,7 @@ JSON package's `JsonReader` ([`dev.avinlang.json`](/spec/json/)) reads JSON from
 too, since the thread sending stopped without saying the bytes were all there. A bounded channel holds
 that thread back to the reader's pace.
 
-```text run
+```avin run
 import avin.io.{ChannelReader, IoError}
 import avin.threads.{Channel, spawn}
 
@@ -1193,7 +1195,7 @@ main()
     pieces.send(Ok(Vector.empty[byte]())))
   val reader = ChannelReader(pieces)
   loop
-    val piece = reader.read(64).ok.get
+    val piece = reader.read(64).get
     if piece.length == 0 then break
     println(string.fromUtf8Lossy(piece))
 ```
@@ -1212,7 +1214,7 @@ giving one to a reader that is ready traps.
 A `ByteWriter` is somewhere bytes are written, so one function can write to a file, a connection,
 a streamed HTTP body, or a sink the program makes itself:
 
-```text
+```avin
 trait ByteWriter
   write(bytes: Array[byte]) -> Result[unit, IoError]
 ```
@@ -1236,7 +1238,7 @@ everything it gives to `to`, a piece of at most 64 KiB at a time, so a copy of a
 more than one piece. It answers how many bytes it copied, or the first read's or write's `Err`, after
 which nothing more is read or written. It neither closes, flushes nor rewinds either side:
 
-```text
+```avin
 upload(name: string, to: TcpStream) -> Result[long, IoError]
   val f = fs.open(name)?
   defer f.close()
@@ -1247,7 +1249,7 @@ upload(name: string, to: TcpStream) -> Result[long, IoError]
 
 A `Close` is something held outside the program that `close()` gives back:
 
-```text
+```avin
 trait Close
   close() -> Result[unit, IoError]
 ```
@@ -1258,7 +1260,7 @@ a closed one does nothing and answers `Ok`**, so a [`defer`](/spec/operators-and
 beside the code that took it gives it back on every way out of the block, and the success path may
 close it first to see the `Err`, a flush that failed or a directory that could not be removed:
 
-```text
+```avin
 save(name: string, text: string) -> Result[unit, IoError]
   val f = fs.create(name)?
   defer f.close()
@@ -1275,7 +1277,7 @@ than giving anything back, and is not one; a Sysl or C handle's built-in `close(
 A `Source` is text to be read from somewhere, so one function can read a file, a string
 or standard input alike.
 
-```text
+```avin
 import avin.io.{IoError, Source}
 
 count(src: Source) -> int = src.lines().count(l -> not l.isEmpty)
@@ -1308,7 +1310,7 @@ with any iterator.
 
 Files and directories. A file is read or written whole, in one call.
 
-```text
+```avin
 import avin.fs
 import avin.io.IoError
 
@@ -1364,7 +1366,7 @@ followed, so it deletes nothing outside the directory it was given.
 **Size and age** come from one `stat`. A cache that keeps what was used recently and reports what it
 freed:
 
-```text
+```avin
 import avin.fs
 import avin.io.IoError
 import avin.time
@@ -1391,7 +1393,7 @@ A copy is never seen half-written: each file is written under a new name beside 
 renamed onto it once whole, and a tree copied anew is built the same way and renamed into place in one
 step. Publishing a release directory and keeping the previous one:
 
-```text
+```avin
 import avin.fs
 import avin.io.IoError
 
@@ -1483,7 +1485,7 @@ before `a`, `a` before `a.txt`, and a name beyond ASCII after both; two listings
 directory agree, whatever order the file system keeps. A name that is not UTF-8 makes the whole
 listing `InvalidUtf8` rather than leaving that name out.
 
-```text
+```avin
 for name in fs.listDir(dir)?
   if name.endsWith(".txt") then println(name)
 ```
@@ -1505,7 +1507,7 @@ for when the iterator reaches it, so taking the first few entries of a huge dire
 system about those few. An entry removed before the iterator reaches it is skipped, and an error
 reading one is an `Err` element.
 
-```text
+```avin
 import avin.fs
 
 for entry in fs.list(dir, Some("*.log"))?
@@ -1518,7 +1520,7 @@ A path is a `string`, and `avin.fs` has the functions that take one apart and pu
 They answer from the text alone and touch no disk. Paths are POSIX: `/` separates components, and a
 path that starts with `/` starts at the root.
 
-```text
+```avin
 import avin.fs
 
 backupOf(file: string) -> string
@@ -1547,7 +1549,7 @@ backupOf(file: string) -> string
 | `startsWith(p, prefix) -> bool` | Whether the components of `prefix` begin those of `p`, and both are absolute or neither is: `/a/b` starts with `/a` and `/`, not with `/ab` or `a`. Doubled and trailing `/` do not matter; `.` and `..` are not resolved. |
 | `endsWith(p, suffix) -> bool` | Whether the components of `suffix` end those of `p`: `/a/b/c` ends with `c`, `b/c` and `/a/b/c`, not with `bc` or `/c`. An absolute `suffix` must be the whole of an absolute `p`. |
 
-```text
+```avin
 import avin.fs
 
 reportFor(source: string) -> string = fs.withExtension(fs.sibling(source, "out/" + fs.stem(source).getOrElse("x")), "html")
@@ -1608,7 +1610,7 @@ is an `Err` instead, the walk's last element, and `walk` and `find` answer it. A
 listed is the walk's one `Err` either way: `NotFound`, `NotADirectory` or `PermissionDenied`. A root
 that is not a directory is `NotADirectory`, unless `includeRoot` asks for it, when it is the one entry.
 
-```text
+```avin
 import avin.fs
 import avin.io.IoError
 
@@ -1654,7 +1656,7 @@ component answers a dangling link too. A directory that cannot be read contribut
 has no `Err`. The empty pattern answers nothing, and `/` answers `/`. A pattern with alternatives is
 globbed once for each and the answers merged, still sorted and each path once.
 
-```text
+```avin
 for file in fs.glob("tests/**/*.avin")
   println(file)
 ```
@@ -1715,7 +1717,7 @@ each over): while it is full the watcher waits and reads nothing, so a receiver 
 handed a backlog bigger than that, and the next reading sees every change made meanwhile. An
 `interval` of zero or less, a `maxEntries` below one and a negative `capacity` trap.
 
-```text run
+```avin run
 import avin.fs
 import avin.threads.Channel
 import avin.time.Instant
@@ -1739,7 +1741,7 @@ created app.conf
 
 A server reloading its configuration waits on the watcher beside its other work:
 
-```text
+```avin
 serve(conf: string, jobs: Channel[Job], w: fs.Watcher) = select
   w.events.receive() as Some(e) -> reload(conf)
   jobs.receive() as Some(j) -> run(j)
@@ -1750,7 +1752,7 @@ serve(conf: string, jobs: Channel[Job], w: fs.Watcher) = select
 A file held open is a `File`, for a program that reads or writes a file piece by piece, follows one
 another program is writing, or adds to a log.
 
-```text
+```avin
 import avin.fs
 import avin.threads.sleep
 
@@ -1807,27 +1809,27 @@ the mutex. Every call, on an open file or a closed one, first checks that the co
 so the code that handed it over traps (`` `File` belongs to another thread ``). Calls that read and write wait
 as the calls of `avin.fs` above do, which is to say they do not park a lightweight thread.
 
-```text run
+```avin run
 import avin.fs
 import avin.threads.{Channel, Mutex, scope, spawn}
 
 main()
-  val dir = fs.createTempDir("files").ok.get
-  val log = Mutex(fs.append(dir + "/app.log").ok.get)
+  val dir = fs.createTempDir("files").get
+  val log = Mutex(fs.append(dir + "/app.log").get)
   scope(s ->
     for t in 0..<4
       s.spawn(() ->
         _ = log.with(f -> f.writeText(s"thread $t\n").isOk)
         ()))
   _ = log.with(f -> f.flush().isOk)
-  println(fs.readText(dir + "/app.log").ok.get.split("\n").filter(l -> not l.isEmpty).length)
+  println(fs.readText(dir + "/app.log").get.split("\n").filter(l -> not l.isEmpty).length)
   val files = Channel[fs.File]()
   val writer = spawn(() ->
     val f = files.receive().get
     f.writeText("received\n").isOk and f.close().isOk)
-  files.send(fs.create(dir + "/sent.txt").ok.get)
+  files.send(fs.create(dir + "/sent.txt").get)
   println(writer.join())
-  print(fs.readText(dir + "/sent.txt").ok.get)
+  print(fs.readText(dir + "/sent.txt").get)
   _ = fs.removeDirAll(dir)
 ```
 
@@ -1855,7 +1857,7 @@ reading or writing the file.
 | `l.close()` | Lets the lock go and leaves the file. Closing again answers `Ok`. A `FileLock` is an [`io.Close`](#close). |
 | `l.path`, `l.isShared`, `l.isClosed()` | The path asked for, whether the lock is shared, and whether `close` has been called. |
 
-```text run
+```avin run
 import avin.fs
 import avin.io.IoError
 import avin.threads.withTimeout
@@ -1871,9 +1873,9 @@ renew(dir: string) -> Result[string, IoError]
       Ok("renewed")
 
 main()
-  val dir = fs.createTempDir("shared").ok.get
+  val dir = fs.createTempDir("shared").get
   println(renew(dir))
-  val held = fs.lock(dir + "/renew.lock").ok.get
+  val held = fs.lock(dir + "/renew.lock").get
   println(renew(dir))
   println(withTimeout(seconds(1), _ -> fs.lock(dir + "/renew.lock")).isEmpty)
   println(held.close())
@@ -2006,7 +2008,8 @@ program that maps a file in a loop and drops each mapping does not run out of ad
 on a closed mapping, other than `close`, traps:
 
 ```text
-avin: trap: `MappedBytes` is closed at main.avin:9:11
+avin: trap: `MappedBytes` is closed
+  at main.avin:9:11
 ```
 
 **A mapping belongs to one thread at a time**, as every handle on a Sysl value does. It is `Sendable`
@@ -2025,7 +2028,8 @@ platform answers a touch of such a page of a writable mapping with a bus error r
 value, so the program stops with a trap that says why, and never writes into memory nothing reads:
 
 ```text
-avin: trap: bus error: touched a page with nothing behind it (a mapped file cut short under its mapping)
+avin: trap: bus error: touched a page with nothing behind it (a mapped file
+            cut short under its mapping)
 ```
 
 A read-only mapping is private to the program, and what touching such a page does is the platform's
@@ -2046,7 +2050,7 @@ zone), `Zone`, `Zoned` (a reading in a zone) and `Period` (months and days). `no
 clock as an `Instant`; `monotonic()` reads the monotonic clock as a `Duration`, so an elapsed time is
 `monotonic() - start`. The module has a chapter of its own: [dates and times](/spec/time/).
 
-```text
+```avin
 import avin.time
 
 val start = time.monotonic()
@@ -2059,7 +2063,7 @@ println(s"took ${time.monotonic() - start}")
 The elementary functions on `real`, and the constants `Pi` and `E`. They are functions
 of the module rather than methods, called through it or imported by name:
 
-```text
+```avin
 import avin.math
 import avin.math.{Pi, sqrt}
 
@@ -2105,12 +2109,12 @@ functions above as methods: `x.sqrt`, `y.atan2(x)`, `x.hypot(y)`, `x.pow(y)`, `e
 `log1p`, `sin`, `cos`, `tan`, `atan`, `sinh`, `cosh`, `tanh`, `abs`, `copySign(s)` and `signBit`,
 beside `real`'s own `isNaN`, `isInfinite` and `isFinite`. It builds its constants with
 `T.fromReal(x)`, `T.pi()`, `T.infinity()` and `T.nan()`, and it is a `Numeric` and a `Field`, so
-`T.zero()`, `T.one()`, the operators, `/` and `reciprocal` come with it. Each method is the function of the same name, with the same special
+`T.zero`, `T.one`, the operators, `/` and `reciprocal` come with it. Each method is the function of the same name, with the same special
 values. `real` implements it, and once `avin.math` is imported its methods are a `real`'s: `2.0.sqrt`.
 [`Complex`](/spec/types/#complex) bounds its elementary functions by it, and
 [`Quaternion`](/spec/types/#quaternion) its elementary functions and rotations.
 
-```text run
+```avin run
 import avin.math.Float
 
 hypotenuse[T: Float](x: T, y: T) -> T = (x * x + y * y).sqrt
@@ -2136,7 +2140,7 @@ refused, as is a decimal over a slash, and `Rational.parse` refuses an exponent 
 way (`maxExponent = n` sets another bound), so that short text never becomes a number of gigabytes.
 [`Rational`](/spec/types/#rational) has the rest.
 
-```text run
+```avin run
 import avin.math.Rational
 
 main()
@@ -2162,7 +2166,7 @@ in [types](/spec/types/#complex). `Complex` is a commutative ring, and a field o
 right, `a * b.reciprocal`), and over a `T: Float` the quaternion of rotations in space:
 `Quaternion.fromAxisAngle`, `rotate` and `slerp`.
 
-```text run
+```avin run
 import avin.math.{Complex, Quaternion, Rational}
 
 main()
@@ -2192,10 +2196,10 @@ integer widths, `BigInt`, `Rational`, `real`, and a program's own.
 | `gcd[T: EuclideanRing](a, b)` | The greatest common divisor by Euclid's algorithm, normalized: on the integers never negative. `gcd(a, 0)` is `a.normalized`, and `gcd(0, 0)` zero. |
 | `lcm[T: EuclideanRing](a, b)` | The least common multiple, normalized; zero when either is zero. |
 | `extendedGcd[T: EuclideanRing](a, b)` | `(g, x, y)`, `g` the `gcd` and `a * x + b * y == g`: `extendedGcd(240, 46)` is `(2, -9, 47)`. |
-| `power[T: Mul](base, n)` | `base` multiplied by itself `n` times by repeated squaring, `T.one()` for `n` of zero; a negative `n` traps. |
+| `power[T: Mul](base, n)` | `base` multiplied by itself `n` times by repeated squaring, `T.one` for `n` of zero; a negative `n` traps. |
 | `combineN[T: Monoid](value, n)` | `value` combined with itself `n` times by repeated squaring, `T.empty()` for none; a negative `n` traps. |
 
-```text run
+```avin run
 import avin.math.{Rational, gcd, lcm, extendedGcd, power, combineN}
 
 main()
@@ -2224,21 +2228,21 @@ them on values its author chooses:
 
 | Function | Checks |
 | --- | --- |
-| `checkSemiringLaws(samples)` | `+` and `*` associative, `+` commutative, `T.zero()` and `T.one()` identities, both distributive laws, zero annihilating |
-| `checkRingLaws(samples)` | the semiring laws, `a + -a == T.zero()`, `-(-a) == a`, `a - b == a + -b` |
+| `checkSemiringLaws(samples)` | `+` and `*` associative, `+` commutative, `T.zero` and `T.one` identities, both distributive laws, zero annihilating |
+| `checkRingLaws(samples)` | the semiring laws, `a + -a == T.zero`, `-(-a) == a`, `a - b == a + -b` |
 | `checkCommutativeRingLaws(samples)` | the ring laws and `a * b == b * a` |
 | `checkEuclideanRingLaws(samples)` | the commutative ring laws, and for every divisor but zero `a == (a div b) * b + a mod b`, the remainder zero or of a smaller `euclideanNorm`, a product's norm no less than a factor's, and `normalized` an associate, once |
-| `checkDivisionRingLaws(samples)` | the ring laws, `T.zero() != T.one()`, `a * a.reciprocal == T.one()` and `a.reciprocal * a == T.one()`, `a.reciprocal.reciprocal == a`, `a / b == a * b.reciprocal` and `(a / b) * b == a` |
+| `checkDivisionRingLaws(samples)` | the ring laws, `T.zero != T.one`, `a * a.reciprocal == T.one` and `a.reciprocal * a == T.one`, `a.reciprocal.reciprocal == a`, `a / b == a * b.reciprocal` and `(a / b) * b == a` |
 | `checkFieldLaws(samples)` | the division ring laws and `a * b == b * a` |
 
-Each runs every law on every pair and triple of the samples with `T.zero()` and `T.one()` added, so
+Each runs every law on every pair and triple of the samples with `T.zero` and `T.one` added, so
 the work grows as the cube of their number and a handful of values does. The first law broken stops
 the test, naming the law and the values: `the law a * a.reciprocal == 1 fails for BadInverse(2.0)`.
 Every check but the Euclidean one has an overload taking the equality to compare by, for a type
 whose laws hold only approximately; `relativelyClose(tolerance)` is one for `real`, true when two
 values differ by at most `tolerance` times the greater of 1 and their magnitudes:
 
-```text
+```avin
 import avin.math.Rational
 import avin.testing.{checkEuclideanRingLaws, checkFieldLaws, relativelyClose}
 
@@ -2254,7 +2258,7 @@ laws()
 Pseudo-random numbers: a generator a program seeds to replay a run, or lets the platform
 seed.
 
-```text
+```avin
 import avin.random.Random
 
 main()
@@ -2287,7 +2291,7 @@ and in every release; `Random()` is seeded by the platform, differently each tim
 of the weights, built once with the same checks, and `sample(rng)` draws an item by binary search, in
 O(log n); it draws exactly as `rng.chooseWeighted(pairs)` would. `size` is the number of items.
 
-```text
+```avin
 val weather = Weighted([("sun", 6.0), ("rain", 3.0), ("snow", 1.0)])
 val rng = Random(7)
 println(weather.sample(rng))
@@ -2309,7 +2313,7 @@ rest, so a key, a token or a password is never taken from it. Those come from `S
 
 ### `SecureRandom`
 
-```text
+```avin
 import avin.random.SecureRandom
 
 main()
@@ -2340,9 +2344,9 @@ Content digests and keyed digests: SHA-224, SHA-256, SHA-384, SHA-512, SHA-1 and
 SHA-1 and the SHA-2 family, PBKDF2 and HKDF, comparison of secrets in constant time, SASLprep for
 passwords, and hexadecimal text for any digest; then [signatures and their keys](#signatures-and-keys),
 [a key as JSON](#a-key-as-json) and [authenticated encryption](#authenticated-encryption).
-[`avin.crypto.x509`](#avin-crypto-x509) has certificates.
+[`avin.crypto.x509`](#avincryptox509) has certificates.
 
-```text
+```avin
 import avin.crypto.{sha256, hmacSha256, toHex, Sha256}
 
 main()
@@ -2368,7 +2372,7 @@ or a cache, and is written as text only on request. Text is hashed as its UTF-8 
 | `hkdfExtractSha256(salt, secret)`, `hkdfExpandSha256(prk, info, length)` and the SHA-384 and SHA-512 pairs | HKDF's two halves (§ 2.2 and § 2.3), for a protocol that keeps the pseudorandom key, as TLS 1.3's key schedule does. Extract is the HMAC of `secret` under `salt`; Expand traps on a `prk` shorter than a digest, and on the lengths `hkdfSha256` traps on. |
 | `pbkdf2HmacSha256(password, salt, iterations, length)`, `pbkdf2HmacSha512(...)` | `length` bytes of key (RFC 8018 PBKDF2 over HMAC-SHA-256 or -SHA-512) as a `Vector[byte]`; `password` and `salt` both `Vector[byte]` or both `string` (UTF-8), either empty. `iterations` below 1, `length` below 1, or `length` over 8160 (SHA-256) or 16320 (SHA-512) trap. |
 | `constantTimeEquals(a, b) -> bool` | Whether `a` and `b`, both `Vector[byte]` or both `string` (compared as UTF-8 bytes), are the same, taking as long wherever they first differ. Different lengths answer `false` at once. |
-| `toHex(bytes) -> string` | Lower-case hexadecimal, two digits for each byte: [`avin.encoding`](#avin-encoding)'s, which this module offers too. |
+| `toHex(bytes) -> string` | Lower-case hexadecimal, two digits for each byte: [`avin.encoding`](#avinencoding)'s, which this module offers too. |
 
 **A hasher takes its input in pieces**, for data too large to hold whole, such as a file read in
 chunks. `Sha224()`, `Sha256()`, `Sha384()`, `Sha512()`, `Sha1()` and `Md5()` each have `update(bytes)` and `update(text)`,
@@ -2386,7 +2390,7 @@ a new design takes `hmacSha256`.
 master key. It adds no cost to guessing, so a password goes to `pbkdf2HmacSha256` instead. `info`
 keeps the keys one secret gives apart, so each purpose names its own:
 
-```text
+```avin
 val encryption = hkdfSha256(master, salt, "app v1 encryption".bytes, 32)
 val signing = hkdfSha256(master, salt, "app v1 signing".bytes, 32)
 ```
@@ -2397,7 +2401,7 @@ MAC tag, bearer token or password digest was right, and lets the guess be built 
 `constantTimeEquals` reads every byte and decides once, at the end. A length is not the secret, so
 different lengths answer at once. For two digests of public data, `==` is fine.
 
-```text
+```avin
 val expected = hmacSha256(key, body)
 val ok = fromBase64(header) match
   Ok(sent) -> constantTimeEquals(sent, expected)
@@ -2408,7 +2412,7 @@ val ok = fromBase64(header) match
 client using its own derives a different key. It buys the cost of guessing a password and nothing
 else.
 
-```text
+```avin
 val salted = pbkdf2HmacSha256(password, salt, iterations, 32)
 val clientKey = hmacSha256(salted, "Client Key")
 ```
@@ -2426,7 +2430,7 @@ The tables are the RFC's, held as Unicode 3.2 fixed them; normalization is by th
 Character Database, which differs from 3.2's only for a few CJK compatibility ideographs Unicode
 has corrected since.
 
-```text run
+```avin run
 import avin.crypto.saslPrep
 
 main()
@@ -2460,7 +2464,7 @@ padding, `RsaPkcs1Sha256`, `RsaPkcs1Sha384` and `RsaPkcs1Sha512`, or PSS, `RsaPs
 ES512, RS256, PS256 and the rest). The signing is OpenSSL's libcrypto, which the program links only where
 it signs, checks, reads a key or seals.
 
-```text run
+```avin run
 import avin.crypto.{generatePrivateKey, publicKeyFromPem, Ed25519Key, Ed25519}
 
 main()
@@ -2539,7 +2543,7 @@ does not wipe when the key is collected.
 `Jwk`, which is an `EcJwk(curve, x, y)`, an `RsaJwk(n, e)` or an `OkpJwk(curve, x)` for Ed25519 (RFC 8037).
 It holds the members its kind requires and no others, each number in base64url without padding.
 
-```text run
+```avin run
 import avin.crypto.{ed25519PublicKey}
 import avin.encoding.fromBase64Url
 
@@ -2573,7 +2577,7 @@ ciphers (`Aead`) are `Aes128Gcm` and `Aes256Gcm` (NIST SP 800-38D) and `ChaCha20
 8439), each with a 12-byte nonce and a 16-byte tag; ChaCha20-Poly1305 is the fast one where the
 processor has no AES instructions.
 
-```text run
+```avin run
 import avin.crypto.{Aes256Gcm, Unauthentic}
 
 main()
@@ -2618,7 +2622,7 @@ cipher, `AeadKey(AES-256-GCM)`, and nothing of the key.
 HOTP (RFC 4226) and TOTP (RFC 6238), the codes an authenticator app shows, and the `otpauth://` URI
 that gives an app its secret. Every vector of RFC 4226 Appendix D and RFC 6238 Appendix B is a test.
 
-```text
+```avin
 import avin.crypto.{generateOtpSecret, otpSecretText, totp, totpStep, verifyTotp, OtpUri, TimeBased, OtpSha1}
 import avin.time.epochSeconds
 
@@ -2647,6 +2651,10 @@ main()
 | `OtpUri(kind, secret, issuer, account, algorithm, digits).uri` | `otpauth://totp/Issuer:account?secret=...&issuer=...&algorithm=SHA1&digits=6&period=30` (`hotp` with `counter=`), the issuer and account percent-escaped. |
 | `parseOtpUri(text) -> Result[OtpUri, OtpError]` | Reads either type back; `Err(BadUri)` for a duplicate parameter, a bad digits, period or counter, a missing secret or an empty account. |
 
+**An `OtpUri`'s own text hides the secret**, as a `PrivateKey`'s and an `AeadKey`'s do: it displays,
+and shows in `debug`, as `OtpUri(totp Example:alice@example.com)`, so one written to a log by mistake
+gives nothing away. `uri` is the way to the whole address.
+
 The comparison of a code with the expected one is in constant time, and every step of the window is
 computed whatever the first answer. **Refusing a reused code is the caller's part**: `verifyTotp`
 answers the step it matched, the caller stores it for the account, and passes it back as `lastStep`;
@@ -2661,7 +2669,7 @@ Password hashing for a server: Argon2id (RFC 9106) in the PHC string format, whi
 implementation reads and writes, and bcrypt verification for hashes carried over from another
 system.
 
-```text run
+```avin run
 import avin.crypto.password.{hashPassword, verifyPassword, needsRehash}
 
 main()
@@ -2687,7 +2695,7 @@ Ok(true)
 | `verifyPassword(password, encoded, secret = [], limits = PasswordLimits()) -> Result[bool, PasswordHashError]` | Whether `password` is the one `encoded` was made from, the hash recomputed and compared in constant time. `encoded` is an Argon2 PHC string (`argon2id`, `argon2i`, `argon2d`; version 19, or 16 written `v=16` or left out) or a bcrypt hash (`$2b$`, `$2a$`, `$2y$`). `Ok(false)` is a wrong password; `Err` is a hash that could not be checked. |
 | `needsRehash(encoded, params = Argon2Params()) -> Result[bool, PasswordHashError]` | Whether `encoded` was made with anything other than `params` (variant, version, memory, passes, lanes, salt or hash length), or is bcrypt. |
 | `argon2(password, salt, params = Argon2Params(), secret = [], associatedData = []) -> Vector[byte]` | Raw Argon2 version 1.3: `params.hashLength` bytes, every input a `Vector[byte]`. Costs Argon2 cannot compute with and a salt shorter than 8 bytes trap. |
-| `parseArgon2Hash(encoded) -> Result[Argon2Hash, PasswordHashError]` | The parts of an Argon2 PHC string; `Argon2Hash.encode` writes them back. |
+| `parseArgon2Hash(encoded) -> Result[Argon2Hash, PasswordHashError]` | The parts of an Argon2 PHC string; `Argon2Hash.encode` writes them back. Its own text, `Argon2Hash(argon2id m=19456,t=2,p=1)`, shows neither the salt nor the hash. |
 
 **`Argon2Params(variant, memoryKiB, passes, lanes, hashLength, saltLength)`** defaults to OWASP's
 first recommendation: `Argon2id`, 19456 KiB (19 MiB), 2 passes, 1 lane, a 32-byte hash and a 16-byte
@@ -2698,7 +2706,7 @@ hashes other systems wrote; Argon2id is the one to use.
 **The parameters travel in the string**, so raising them leaves every stored hash valid. After a
 successful login, while the plaintext is at hand, a server hashes again whatever `needsRehash` names:
 
-```text
+```avin
 if verifyPassword(attempt, user.hash)? and needsRehash(user.hash)?
   user.hash = hashPassword(attempt)
 ```
@@ -2739,7 +2747,7 @@ X.509 certificates (RFC 5280): asking a certificate authority for one, reading w
 one that signs itself, and [issuing them](#a-private-authority) from an authority of one's own. It is what a server needs to keep itself in certificates, so this is most of what
 an ACME client (RFC 8555) does besides its HTTP:
 
-```text run
+```avin run
 import avin.crypto.{EcP256Key, generatePrivateKey}
 import avin.crypto.x509.{acmeIdentifier, certificateRequest, selfSigned, X509Error}
 import avin.encoding.toBase64Url
@@ -2784,7 +2792,7 @@ That `server` is what a [`ChoosingTlsServer`](#choosing-a-certificate) presents 
 
 ### Reading a certificate
 
-```text run
+```avin run
 import avin.crypto.{Ed25519Key, generatePrivateKey}
 import avin.crypto.x509.{certificatesFromPem, selfSigned}
 import avin.time.{days, epochSeconds}
@@ -2869,7 +2877,7 @@ P-384, SHA-512 with P-521, and Ed25519, which public authorities do not take yet
 **A self-signed certificate is a server's own**, and no authority. For development, give it every name the
 server is reached by, and tell the client to trust it:
 
-```text run
+```avin run
 import avin.crypto.{EcP256Key, generatePrivateKey}
 import avin.crypto.x509.{X509Error, selfSigned}
 import avin.net.tls.{TlsClient, TlsError, TlsServer}
@@ -2900,7 +2908,7 @@ trap.
 **`isCa` makes a root, and `issued` signs certificates with it**, so tests and development can run an
 authority of their own: a client that trusts the root and nothing else takes every certificate it issued.
 
-```text run
+```avin run
 import avin.crypto.{EcP256Key, Ed25519Key, generatePrivateKey}
 import avin.crypto.x509.{X509Error, issued, selfSigned}
 import avin.net.tls.{TlsClient, TlsError, TlsServer}
@@ -2930,7 +2938,7 @@ true
 **An intermediate authority** is `issued` with `isCa`, and issues in turn; a server presents its chain
 leaf first, `leaf.toPem() + intermediate.toPem()`, and the client still trusts the root alone:
 
-```text run
+```avin run
 import avin.crypto.{EcP384Key, RsaKey, generatePrivateKey}
 import avin.crypto.x509.{IssuerKeyMismatch, IssuerNotAuthority, X509Error, certificateRequest, issued, selfSigned}
 
@@ -2979,13 +2987,13 @@ true
 Universally unique identifiers (RFC 9562), 128 bits written as 32 hexadecimal digits in groups of
 8-4-4-4-12.
 
-```text
+```avin
 import avin.uuid.Uuid
 
 main()
   val id = Uuid.random()
   println(id)
-  assertEq(Uuid.parse(id.toString()), Some(id))
+  assertEq(Uuid.parse(id.toString), Some(id))
   val first = Uuid.v7()
   val second = Uuid.v7()
   assert(first < second)
@@ -3005,11 +3013,111 @@ main()
 | `Uuid.parse(text) -> Option[Uuid]` | The canonical 8-4-4-4-12 form in either case; `None` for anything else (braces, a `urn:uuid:` prefix, missing hyphens and white space are not accepted). |
 | `Uuid.fromBytes(bytes) -> Option[Uuid]` | Sixteen bytes, the first most significant; `None` for any other length. |
 | `Uuid.Nil`, `Uuid.Max` | All zero bits and all one bits. |
-| `bytes()`, `toString()` | The sixteen bytes, and the lower-case canonical text. |
+| `bytes()`, `toString` | The sixteen bytes, and the lower-case canonical text. |
 | `version()`, `variant()` | The version (0 to 15), and the variant: 2 for RFC 9562's layout, 0, 6 and 7 for the reserved ones. |
 
 A `Uuid` implements `FromParam` in [`avin.net.http`](#http), so `paramAs[Uuid]` and
 `queryAs[Uuid]` read one from a route or query parameter, an invalid one answering `400`.
+
+## `avin.binary`
+
+Numbers and stretches of bytes read out of binary data and written into it: a font's tables, an
+image's header, a record of a protocol. `binary.read` gives a `BinaryReader` over the bytes to a block
+and answers what the block made of them, or the error of the first read the data was too short for:
+
+```avin run
+import avin.binary
+import avin.binary.{BinaryError, BinaryReader, BinaryWriter}
+
+data Table(tag: string, offset: long, length: long)
+
+readTable(r: BinaryReader) -> Table = Table(r.text(4), r.u32(), r.u32())
+
+readTables(bytes: Array[byte]) -> Result[Vector[Table], BinaryError] = binary.read(bytes) r ->
+  if r.u16() != 0xF0E1 then r.reject("not a directory of tables")
+  Vector.fill(r.u16(), readTable(r))
+
+main()
+  val w = BinaryWriter()
+  w.u16(0xF0E1)
+  w.u16(2)
+  for (tag, offset, length) in [("head", 28, 54), ("glyf", 84, 9000)]
+    w.text(tag)
+    w.u32(offset)
+    w.u32(length)
+  val bytes = w.toArray()
+  println(readTables(bytes))
+  println(readTables(bytes.slice(0, 20)))
+  readTables("some text".utf8) match
+    Ok(tables) -> println(tables)
+    Err(e) -> println(s"cannot read it: $e")
+```
+
+```text output
+Ok([Table(head, 28, 54), Table(glyf, 84, 9000)])
+Err(4 bytes wanted, 0 left at byte 20)
+cannot read it: not a directory of tables at byte 2
+```
+
+**A read the data is too short for answers zero and fails the reader.** So does an offset or a length
+outside the data, whatever its size or sign, and so does `reject(message)`, for data that is wrong in
+some other way. A failed reader is at its end: `remaining` is 0, `hasRemaining` is false, and every
+later read of it answers zero, `bytes` and the tables of numbers an empty array, `text` an empty string.
+Nothing traps, and code that reads hundreds of fields checks none of them, since `read` answers the
+first failure in place of the block's value. A zero is a number the data could have held in any case, so
+code that takes any data takes a failed reader too.
+
+The block runs to its end after a failure. A loop over a count the data gave is as long as the count
+says, and one that goes on `while r.hasRemaining` ends at once. `r.has(count, width)` says whether so
+many items are there before a program makes room for them. `r.check()?` in a function answering a
+`Result` stops there.
+
+**A `BinaryError`** has the `message` and the `offset` of the failure, which counts from the start of
+the array, in a section too. It shows as `4 bytes wanted, 0 left at byte 20`.
+
+| `BinaryReader` | Meaning |
+| --- | --- |
+| `BinaryReader(source, from = 0, until = source.length, order = BigEndian)` | A reader over the array, or a range of it, for use without a block: `check()` tells of its failure. The bytes are **not copied**. A range outside the array traps, as it is the program's own. |
+| `u8()`, `i8()`, `u16()`, `i16()`, `u24()`, `i24()`, `i32() -> int` | The next number of so many bits, `u` unsigned and `i` signed. |
+| `u32()`, `i64() -> long` | An unsigned 32-bit number is a `long`, as no `int` holds the greater half of them. |
+| `u64() -> long` | An unsigned 64-bit number. One past the greatest `long`, 2^63 - 1, fails the reader; `i64()` answers the same 64 bits whatever they are. |
+| `f32()`, `f64() -> real` | IEEE 754 binary32, held exactly, and binary64. |
+| `fixed()`, `f2dot14() -> real` | Signed fixed-point numbers, held exactly: 16 bits before the point and 16 after, and 2 before and 14 after. |
+| `u16At(at)`, and `At` on each of the others | The number at an offset, the position staying where it is. |
+| `bytes(count)`, `bytesAt(at, count) -> Array[byte]` | So many bytes, copied. |
+| `text(count) -> string` | So many bytes as UTF-8, what is not UTF-8 read as U+FFFD. |
+| `u16s(count)`, `i16s(count) -> Array[int]`, `u32s(count) -> Array[long]` | A table of numbers. Its length is checked before room is made for it. |
+| `position`, `length`, `remaining`, `hasRemaining` | Where the reader is, how many bytes it reads, and what is left. |
+| `seek(to)`, `skip(count)`, `align(width)` | Moves to an offset, on by a count (back by a negative one), and on to the next multiple of `width`. The end is a place to move to. |
+| `section(at, count)`, `section(at) -> BinaryReader` | A reader of a table: so many bytes from an offset, or all from there on. |
+| `nextSection(count) -> BinaryReader` | The same of the next bytes, which the reader moves past. |
+| `has(count, width = 1) -> bool` | Whether so many bytes, or items of `width` bytes, are left. It fails nothing. |
+| `reject(message)`, `error -> Option[BinaryError]`, `check() -> Result[unit, BinaryError]` | Fails the reader; its first failure; and that as a `Result`. |
+| `byteOrder`, `setByteOrder(order)` | The order numbers are read in, `BigEndian` or `LittleEndian`, for data that says itself which it is in. |
+
+Every offset, length and count may be an integer of any width, so `r.section(table.offset,
+table.length)` takes two `long`s as they were read.
+
+**A section** counts its offsets from its own first byte, reads nothing outside itself, and copies no
+bytes. It starts in its reader's byte order. Its failures are its reader's, and that one's other
+sections': `check` on any of them answers the first failure of them all, while those that did not fail
+read on. A section that does not fit fails the reader it was asked of, and is empty.
+
+`binary.read(bytes, LittleEndian)` and a block reads in the other order.
+
+**`BinaryWriter(order = BigEndian)`** writes into memory, and `toArray()` gives the bytes. Each method
+of a reader that reads a number, `bytes` and `text` has the one that writes it: `u16(v)`, `fixed(x)`,
+`bytes(data, from, count)`. **A number that does not fit its field traps**, `u16(70000)` with `70000
+does not fit u16`: what a program writes is its own, unlike what it reads. `f32`, `fixed` and `f2dot14`
+round to the nearest number they hold.
+
+| `BinaryWriter` | Meaning |
+| --- | --- |
+| `u32(v)`, `u64(v)`, `i64(v)` | Take an `int` or a `long`; the narrower ones take an `int`. |
+| `length` | How many bytes have been written, the offset of the next one. |
+| `u16At(at, v)`, and `At` on every other integer | Writes over bytes already written, for a length or an offset known later. An offset outside them traps. |
+| `zeros(count)`, `align(width)` | Zeros, so many or up to the next multiple of `width`. |
+| `clear()` | Takes back everything written, to use the writer again. |
 
 ## `avin.cbor`
 
@@ -3065,7 +3173,7 @@ default where it has one, `null` it is `Some(None)`, and a value `v` is `Some(So
 type of a patch's field. It is written the same way: `None` is left out, marked `@CborOmitNone` or
 not, and `Some(None)` is `null`. The map's length counts only the fields written.
 
-```text run
+```avin run
 import avin.cbor
 import avin.cbor.{CborDecoder, CborEncoder}
 
@@ -3076,8 +3184,8 @@ data TaskPatch(
 
 main()
   println(cbor.toTree(TaskPatch(None, Some(None))))
-  println(cbor.decode[TaskPatch](cbor.encode(TaskPatch(None, Some(None)))).ok.get)
-  println(cbor.decode[TaskPatch](cbor.encode(TaskPatch(Some(Some("tea")), None))).ok.get)
+  println(cbor.decode[TaskPatch](cbor.encode(TaskPatch(None, Some(None)))).get)
+  println(cbor.decode[TaskPatch](cbor.encode(TaskPatch(Some(Some("tea")), None))).get)
 ```
 
 ```text output
@@ -3095,8 +3203,9 @@ value or the whole document has only `null` to read: it is `None`, the outermost
 `Some(None)` are both written `null` there, and `Some(None)` reads back as `None`.
 
 **Limits.** `CborOptions` bounds what a reader accepts: `maxDepth` 128 (arrays, maps and tags nested),
-`maxItems` 1,048,576 (elements or entries in one array or map), `maxBytes` 16 MiB (one string, and the
-chunks of an indefinite one together) and `maxSize` 64 MiB (the whole document). A length that
+`maxItems` 1,048,576 (elements or entries in one array or map, of
+definite or indefinite length), `maxBytes` 16 MiB (one string, and the chunks of an indefinite one
+together) and `maxSize` 64 MiB (the whole document). A length that
 promises more than the input holds is an `Err` before anything is allocated for it, and a reader of a
 `Reader` holds only the bytes that have arrived. Text that is not UTF-8 is an `Err` naming its offset;
 in an indefinite-length text string each chunk must be UTF-8 on its own.
@@ -3154,7 +3263,7 @@ two), so the memory used is proportional to the sizes of the inputs and the time
 the number D of differences. The script is a shortest one; a run of changes lists its deletes before
 its inserts, as `diff -u` prints them.
 
-```text
+```avin
 import avin.diff.{diff, apply, unifiedDiff}
 
 main()
@@ -3184,7 +3293,7 @@ Bytes written as text and read back, as RFC 4648 defines them: hexadecimal, base
 padding, base64url, the URL- and filename-safe alphabet written without padding, and base32, written
 padded, unpadded or in lower case.
 
-```text
+```avin
 import avin.encoding.{toBase64, fromBase64, toBase64Url, fromHex}
 
 main()
@@ -3244,7 +3353,7 @@ expression's `\X` and `\b{g}` share. A program with a string wants
 - `graphemeEnd(text, i, to)` is where the cluster that starts at `i` ends, in `text` up to `to`.
 - `isGraphemeBoundary(text, i, to)` is whether `i` is between two clusters, or at either end.
 
-```text run
+```avin run
 import avin.unicode.{graphemeEnd, isGraphemeBoundary}
 
 main()
@@ -3260,13 +3369,78 @@ false
 true
 ```
 
+### Character properties
+
+What the Unicode Character Database, version 17.0.0, says of a character: for shaping text, laying it
+out in both directions and breaking it into lines.
+
+| Function | Answers | Its name in the database |
+| --- | --- | --- |
+| `generalCategory(c)` | a `GeneralCategory`: `UppercaseLetter`, `NonspacingMark`, `DecimalNumber` … | `General_Category` |
+| `script(c)` | a `Script`: `Latin`, `Arabic`, `Common`, `Inherited`, `Unknown` … | `Script` |
+| `scriptExtensions(c)` | a `Vector[Script]`: every script `c` is used in | `Script_Extensions` |
+| `bidiClass(c)` | a `BidiClass`: `LeftToRight`, `ArabicLetter`, `EuropeanNumber` … | `Bidi_Class` |
+| `mirrored(c)` | an `Option[char]`: the character whose glyph mirrors `c`'s | `Bidi_Mirroring_Glyph` |
+| `pairedBracket(c)` | an `Option[PairedBracket]`: `OpeningBracket(other)` or `ClosingBracket(other)` | `Bidi_Paired_Bracket`, `Bidi_Paired_Bracket_Type` |
+| `combiningClass(c)` | an `int` from 0 to 254 | `Canonical_Combining_Class` |
+| `lineBreakClass(c)` | a `LineBreakClass`: `Alphabetic`, `Glue`, `Ideographic` … | `Line_Break` |
+| `joiningType(c)` | a `JoiningType`: `DualJoining`, `RightJoining`, `Transparent` … | `Joining_Type` |
+
+```avin run
+import avin.unicode.{Script, bidiClass, generalCategory, mirrored, script, scriptExtensions}
+
+main()
+  println(script('ب'))
+  println(script('ب') == Script.Arabic)
+  println(scriptExtensions('ー'))
+  println(bidiClass('ب').shortName)
+  println(mirrored('('))
+  println(generalCategory('\u{301}').isMark)
+  println(Script.named("Grek").map(s -> s.longName))
+```
+
+```text output
+Arabic
+true
+[Hiragana, Katakana]
+AL
+Some())
+true
+Some(Greek)
+```
+
+- **Each takes a `char` or a code point as an `int`**, so code points kept in an array need no
+  conversion. Every number has an answer. A surrogate is a `Surrogate` of the script `Unknown`. An
+  unassigned code point has the values the database gives it, which for some ranges are not the
+  usual ones: one set aside for a script written right to left has that direction. A number that is
+  not a code point is answered as an unassigned one in no such range.
+- **`GeneralCategory`, `Script`, `BidiClass`, `LineBreakClass` and `JoiningType` are
+  [enumerations](/spec/derivation/#enumerations)**. A variant's name is the value's long name in the
+  database without its underscores: `Old_Italic` is `Script.OldItalic`.
+- **`shortName` and `longName` are the database's own names** of a value, `Ital` and `Old_Italic`,
+  and `Script.named(name)` is the value of either, ignoring case, or `None`; the other four
+  enumerations have the same three.
+- **A `GeneralCategory` says which group it is in**: exactly one of `isLetter`, `isMark`,
+  `isNumber`, `isPunctuation`, `isSymbol`, `isSeparator` and `isOther` is true of it, and
+  `isCasedLetter` is true of upper, lower and title case letters.
+- **`scriptExtensions(c)` is in the order of `Script.values`**, and is `script(c)` alone for a
+  character no scripts share.
+- **`mirrored(c)` is `None` for a character no other is the mirror image of**, which includes some
+  that text running right to left does mirror, such as `∛`: a font has to supply those.
+- **`lineBreakClass(c)` is the class alone**, not where a line may be broken. The algorithm of UAX
+  #14 starts by giving other classes to the characters of `Ambiguous`, `ComplexContext`,
+  `ConditionalJapaneseStarter`, `Surrogate` and `Unknown`; these are the classes before that.
+
+A property's table is decoded the first time the property is asked for, once for all the program's
+threads. A program that does not import `avin.unicode` carries none of this.
+
 ## `avin.html`
 
 Text made safe to stand in HTML, and markup built from templates that escape every value they are
 given. An `Html` is markup trusted as it stands; the `html"…"` interpolator builds one, reading its
 template as a browser will and writing each hole escaped for the place it stands in.
 
-```text
+```avin
 import avin.html.{Html, escapeHtml, escapeAttribute, jsString, safeUrl}
 
 data Link(title: string, url: string)
@@ -3361,7 +3535,7 @@ with the line and column of anything wrong in it; `render` writes a value back a
 `derives TomlEncoder, TomlDecoder` reads a document straight into a program's own type and writes
 one from it.
 
-```text run
+```avin run
 import avin.toml
 import avin.toml.{Toml, TomlDecoder, TomlEncoder, TomlKey}
 
@@ -3478,7 +3652,7 @@ HTTP's `gzip` content coding; **the zlib wrapper** (RFC 1950), HTTP's `deflate`;
 which macOS carries and a Linux machine installs as its zlib development package (Debian's
 `zlib1g-dev`); only a program that reaches `avin.compress`, or `avin.net.http`, builds against it.
 
-```text run
+```avin run
 import avin.compress.{Decoder, Encoder, Zlib, compress, decompress, gunzip, gzip}
 import avin.io.{ByteWriter, IoError, Reader}
 
@@ -3572,7 +3746,7 @@ key/value fields, written one line each as text for people or as JSON objects fo
 `using logger: Logger`, and a program declares one given, at its module's top level or in the block
 handling a request, rather than passing it down by hand.
 
-```text
+```avin
 import avin.log
 import avin.log.{Json, Level, Logger, info, warn}
 
@@ -3607,13 +3781,49 @@ handler declares a child of it as a given of its own block.
 **Fields.** A field is a `(string, Any)`. In a JSON line an `int`, `long`, `bool` and finite `real`
 are written as JSON values, and every other value, a not finite `real` too, as a string of its
 `Display`. In a text line each is `key=value` by its `Display`, quoted and escaped as a JSON string
-where it is empty or holds a space, a control character, `"`, `=` or `\`; a key likewise. A value not
+where it is empty or holds a space, `"`, `=`, `\` or a character written escaped (below); a key
+likewise. A value not
 known is left out of the fields: `None` is written as its `Display`, `None`, like any other value.
 Fields follow the message in order: the logger's own, each child's after its parent's, then the
-record's. A key written twice is written twice. JSON escapes `"`, `\` and every control character
-(`\b`, `\f`, `\n`, `\r`, `\t` short, the rest and DEL as `\u00XX`) and writes every other character,
-Unicode included, as it is. A text line escapes a message's control characters the same way, so a
-record is always one line and cannot move a terminal's cursor.
+record's.
+
+**A JSON line holds each key once.** A field whose key the line already has, `time`, `level` or
+`message` or a field before it, is written with a number after its key, the first of `_2`, `_3` and so
+on that makes a key the line has not got. So nothing logged is lost, and every reader of the line sees
+the same fields:
+
+```avin run
+import avin.log
+import avin.log.{Json, Logger}
+import avin.time.epochSeconds
+
+main()
+  val root = Logger(format = Json, sink = log.stdoutSink(), clock = () -> epochSeconds(0))
+  val request = root.child([("id", 17)])
+  request.info("m", [("time", 1), ("a", 2), ("a", 3), ("id", 4)])
+```
+
+```text output
+{"time":"1970-01-01T00:00:00Z","level":"info","message":"m","id":17,"time_2":1,"a":2,"a_2":3,"id_2":4}
+```
+
+A child's field does not replace its parent's, and a record's does not replace its logger's: the
+earlier keeps the key. A text line, which people read, writes each field under its own key however
+often it is given.
+
+**What is written escaped.** In both formats these characters never go out as they are:
+
+- every control character, U+0000 to U+001F and U+007F to U+009F (`char.isControl`), which includes
+  U+009B, a terminal's one-character escape sequence introducer, and U+0085, a line break;
+- the line and paragraph separators, U+2028 and U+2029;
+- the controls of text direction, U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069,
+  which reorder what a reader sees.
+
+Each is written `\uXXXX`, four upper-case hexadecimal digits, but for `\b`, `\f`, `\n`, `\r` and
+`\t`. JSON escapes `"` and `\` too. A text line escapes a message the same way, leaving `"` and `\`
+as they are, and quotes a key or value holding any of these. Every other character, letters, emoji
+and joiners such as U+200D included, is written as it is. So a record is always one line, and text
+from outside cannot move the reader's terminal or reorder what it shows.
 
 **Lines.** A text line is the time, the level's name in upper case padded to five columns, the
 message and the fields, separated by spaces. A JSON line is an object of `time`, `level` (its name
@@ -3659,7 +3869,7 @@ entry used least recently to make room, and a `TtlCache`, which does the same an
 entry expire a fixed time after it was stored. Both are `Sendable`, their keys and values sendable
 too, so one cache serves every thread of a server.
 
-```text
+```avin
 import avin.cache.{LruCache, TtlCache}
 import avin.time.seconds
 
@@ -3759,7 +3969,7 @@ after a growing, spread-out wait, inside the deadline the calling code runs unde
 time to recover; a `RateLimiter` holds any work to a rate. Work is a function answering a `Result`,
 and an `Err` is the failure each of them reacts to.
 
-```text run
+```avin run
 import avin.resilience.{BreakerOpen, CallFailed, CircuitBreaker, RateLimiter, RetryPolicy, retry}
 import avin.time.{millis, seconds}
 
@@ -3843,7 +4053,7 @@ Metrics a program keeps about itself for a scraper to read: counters, gauges and
 in the Prometheus text exposition format, version 0.0.4. Every type is `Sendable`: one registry
 serves every thread.
 
-```text
+```avin
 import avin.metrics.Registry
 import avin.time.millis
 
@@ -4231,7 +4441,7 @@ TCP connections, TLS over them, servers, URLs, and a small HTTP client and serve
 too. Every operation that can fail answers a `Result[T, IoError]`, and a connection that is reading
 or writing waits safe for the collector.
 
-```text
+```avin
 import avin.net.http
 
 main() -> int
@@ -4274,7 +4484,7 @@ uses it again.
 | `l.acceptReady() -> Result[Option[TcpStream], IoError]` | The next connection where one is already queued, given `options.connections`, and `None` where there is none; it never waits, and passes over an ended connection as `accept` does. |
 | `l.close() -> Result[unit, IoError]` | Stops listening and answers `Ok`; closing again does nothing. |
 
-```text
+```avin
 import avin.net.{TcpListener, TcpStream}
 import avin.threads.spawn
 
@@ -4328,14 +4538,14 @@ the system, so what a read answers is what the socket has.
 - Options no socket can be given trap before anything is looked up. A closed or split connection,
   and a closed listener, answers each option's read and change with an error.
 
-```text
+```avin
 import avin.net.{KeepAlive, ListenOptions, TcpListener, TcpOptions, TcpStream}
 import avin.time.seconds
 
 main()
   val fast = TcpOptions(noDelay = true, keepAlive = Some(KeepAlive(idle = seconds(30))))
-  val l = TcpListener.bind("127.0.0.1", 0, ListenOptions(reusePort = true, connections = fast)).ok.get
-  val c = TcpStream.connect("127.0.0.1", l.port(), options = fast).ok.get
+  val l = TcpListener.bind("127.0.0.1", 0, ListenOptions(reusePort = true, connections = fast)).get
+  val c = TcpStream.connect("127.0.0.1", l.port(), options = fast).get
   println(c.noDelay(), c.keepAlive().map(k -> k.map(a -> a.idle)))
   _ = c.close()
   _ = l.close()
@@ -4408,7 +4618,8 @@ included ([proposed](/spec/decisions/#proposed)); a listener's `port`, `accept` 
 checked the same way:
 
 ```text
-avin: trap: `TcpStream` belongs to another thread at main.avin:16:25
+avin: trap: `TcpStream` belongs to another thread
+  at main.avin:16:25
 ```
 
 **`ByteStream` is what the three connections share**: a trait with `read`, `readLine`, `readAll`,
@@ -4437,7 +4648,7 @@ than the buffers between them hold before they read would both wait for ever. Sp
 waits for room and the reader for bytes at the same time, each parking only its own lightweight
 thread on the poller, both on the connection's one descriptor.
 
-```text
+```avin
 import avin.io.IoError
 import avin.net.{StreamWriter, TcpStream}
 import avin.threads.spawn
@@ -4594,7 +4805,7 @@ parks a lightweight thread on the runtime's poller, ended by a cancellation like
 | `u.readable()`, `u.readinessDescriptor()`, `u.writable()`, `u.writabilityDescriptor()` | As a TCP connection's, for a [`select`](/spec/threads/#select)'s `u.readable()` and `u.writable()` arms. |
 | `u.close() -> Result[unit, IoError]` | Closes it and answers `Ok`; closing again does nothing, and every other operation afterwards answers an `Err`. |
 
-```text
+```avin
 import avin.io.IoError
 import avin.net.{IpAddress, UdpSocket}
 import avin.threads.spawn
@@ -4621,7 +4832,7 @@ connection, and the bytes that arrive there are handed to it. So a `TlsStream` w
 same [cancellation](/spec/threads/#cancellation). A program that reaches none of this builds and
 links no OpenSSL.
 
-```text
+```avin
 import avin.io.IoError
 import avin.net.tls.{TlsError, TlsStream}
 
@@ -4729,7 +4940,7 @@ to. RFC 9266 allows it under TLS 1.2 only where the handshake used the extended 
 1.2 connection answers an `Err` of kind `Other` beginning `TLS:`. A server that needs channel
 binding narrows its `versions` to TLS 1.3. The choices are [proposed](/spec/decisions/#proposed).
 
-```text
+```avin
 import avin.io.IoError
 import avin.net.tls.{TlsError, TlsStream}
 
@@ -4749,7 +4960,7 @@ keeps them, so the connections accepted after a reload present the new certifica
 connection already open goes on, unbroken. A certificate and key that do not go together are
 refused and the old settings kept:
 
-```text
+```avin
 import avin.fs
 import avin.io.IoError
 import avin.net.http
@@ -4778,9 +4989,9 @@ wants to reach (SNI) and which application protocols it speaks (ALPN) before the
 and a `TlsSource` may choose by them. A `ChoosingTlsServer` does it with one function; `http.serve` takes
 one as its `tls`, and `TlsStream.server` as its settings. This server has two sites, and answers the
 `acme-tls/1` challenge (RFC 8737) by which a certificate authority checks who holds a name, with a
-certificate [made for it](#avin-crypto-x509):
+certificate [made for it](#avincryptox509):
 
-```text
+```avin
 import avin.fs
 import avin.io.IoError
 import avin.net.http
@@ -4872,13 +5083,13 @@ at a time as a `TcpStream` does.
 [actor](/spec/actors/) of its own, so a connection that waits holds no operating system thread and
 a bug in the code serving one ends that connection alone:
 
-```text
+```avin
 import avin.net.TcpServer
 
 main()
   val server = TcpServer.start("0.0.0.0", 7000, (s, _) ->
     while s.readLine() is Ok(Some(line))
-      s.writeText(line + "\n")).ok.get
+      s.writeText(line + "\n")).get
   server.join()
 ```
 
@@ -4927,7 +5138,7 @@ main()
   cancelled, so it finishes. A trap in `wait` stops the program, as a trap in any thread does,
   rather than failing the connection's actor alone.
 
-```text
+```avin
 serveLines(s: TcpStream, server: TcpServer)
   while server.idle(() -> s.readLine()) is Some(Ok(Some(line)))
     s.writeText(handle(line) + "\n")
@@ -4938,7 +5149,7 @@ serveLines(s: TcpStream, server: TcpServer)
 `http.serve` is an HTTP/1.1 server on a `TcpServer`, each request answered by a handler from a
 `ServerRequest` to a `Response`:
 
-```text
+```avin
 import avin.net.http
 import avin.net.http.{Response, ServerRequest, plainError}
 
@@ -4948,7 +5159,7 @@ answer(r: ServerRequest) -> Response = r.path match
   _ -> plainError(404)
 
 main()
-  http.serve("0.0.0.0", 8080, answer).ok.get.join()
+  http.serve("0.0.0.0", 8080, answer).get.join()
 ```
 
 The system library holds the server and the vocabulary every HTTP program shares: requests,
@@ -5022,7 +5233,8 @@ offering `h2` and
 connection that settled on `acme-tls/1` was made to see the certificate that answers a challenge, so
 it is closed once its handshake is done, as RFC 8737 asks, and nothing is read from it.
 
-A `ServerRequest` has its `method`, its `target` as the request line gave it, its `version`
+A `ServerRequest` has its `method`, its `target` as the request line gave it (a character
+beyond ASCII as its percent-escapes), its `version`
 (`HTTP/1.1` or `HTTP/1.0`), its `headers` in order with `header(name)` looking one up without regard
 to case, its `body` with `text` reading it as UTF-8, and the `params` its route bound, with
 `param(name)` trapping where the route has none of that name. From the target come `path`, its
@@ -5087,7 +5299,7 @@ message; a program's own error type may too. `fromResult(answer)` makes a `Handl
 answering `Result[Response, ToResponse]`, an `Err` answered with its failure's response, so `?` ends a
 handler early:
 
-```text
+```avin
 half(r: ServerRequest) -> Result[Response, ToResponse]
   val n = r.paramAs[int]("n")?
   if n rem 2 != 0 then return Err(Response.text(422, "odd\n"))
@@ -5130,7 +5342,7 @@ ISO-8859-1 is preferred to `filename`, and one in another charset or malformed i
 and `multipart()` read a body whole; a large upload is read a part at a time by a `MultipartReader`
 on a streamed body, under the same rules, limits and errors (see *Streamed request bodies* below).
 
-```text
+```avin
 upload(r: ServerRequest) -> Result[Response, ToResponse]
   val form = r.multipart()?
   val title = form.field("title").getOrElse("untitled")
@@ -5155,7 +5367,7 @@ what an outer one handed on, if it hands on the same type) and the streamed and 
 handlers, whose `write` reads the request it was made from. An authenticating middleware hands its
 user to the handlers inside it:
 
-```text
+```avin
 import avin.net.http
 import avin.net.http.{Handler, Response, ServerRequest}
 
@@ -5172,20 +5384,33 @@ me(r: ServerRequest) -> Response = r.value[User]() match
 
 main()
   val secured = auth(me)
-  http.serve("0.0.0.0", 8080, r -> if r.path == "/api/me" then secured(r) else me(r)).ok.get.join()
+  http.serve("0.0.0.0", 8080, r -> if r.path == "/api/me" then secured(r) else me(r)).get.join()
 ```
 
 `GET /api/me` with an `Authorization` header is answered `hello` and the token; `/me`, outside
 `auth`, finds no `User`.
 
-**Error pages.** `type ErrorPage = @sendable (int) -> Response` renders the responses a server makes
-itself for an error status: `http.serve(…, errors)` every status of the table below, and a router a
-package provides its `404` and `405`. The status sent is the one given, whatever the page answered.
-`http.plainError`, the default, answers the status's reason phrase as plain text. A request may carry
-a page of its own, a `RequestErrorPage` given the request too, which renders in place of `errors` what
-the server answers for it once its handler runs (*A request's own error page*, below).
-`http.rendered(page, status)` is that rendering, the page's headers and body under `status` and its
-reason phrase, for code that answers an error status of its own as the server does.
+**Error pages.** `type ErrorPage = @sendable (int, string) -> Response` renders the responses a server
+makes itself for an error status: `http.serve(…, errors)` every status of the table below, and a router
+a package provides its `404` and `405`. It is given the status and a short reason, and the status sent
+is the one given, whatever the page answered. `http.plainError(status, reason = "")`, the default,
+answers the status's reason phrase as plain text, then `: ` and the reason where there is one. A
+request may carry a page of its own, a `RequestErrorPage` given the request too, which renders in place
+of `errors` what the server answers for it once its handler runs (*A request's own error page*, below).
+`http.rendered(page, status, reason = "")` is that rendering, the page's headers and body under
+`status` and its reason phrase, for code that answers an error status of its own as the server does.
+
+**Every refusal says why.** The reason is one the client's developer can act on: `GET /a?due<3` is
+answered
+
+```text
+Bad Request: the target's query holds '<', which must be percent-encoded
+```
+
+A reason is printable ASCII and repeats nothing the client sent but the one byte that was wrong,
+written `'\xFC'` where it is a control character or not ASCII. That byte may be a quote or a `<`, so a
+page writing HTML or JSON escapes the reason as it does any text. The reason is empty for the `500` of
+a trap, which tells the client nothing of the trap: its message is for the server's log.
 
 **What a middleware sees of a request.** `request.remote: Option[string]` is the client's IP address,
 written numerically without its port (`127.0.0.1`, `::1`), over TCP and over TLS alike; `None` for a
@@ -5215,7 +5440,7 @@ The response is sent as an error page's is, its status, reason, headers and body
 or an upgrade in it is not used, and one the server cannot write (a status outside 200 to 599, a
 header it cannot carry) is a trap in that observer.
 
-```text
+```avin
 counted(inside: Atomic[int], next: Handler) -> Handler = request ->
   inside.add(1)
   defer inside.add(-1)
@@ -5253,17 +5478,17 @@ answers a streamed body whose read failed while it ran. A framework gives each p
 error format of its own so: a part mounted with a JSON page answers through it whatever traps inside
 it, the middleware inside it included, which traps before any handler of its own runs.
 
-```text
+```avin
 api(next: Handler) -> Handler = request ->
   request.withErrorPage(
-    (status, r) -> Response.json(status, s"{\"status\": $status, \"path\": \"${r.path}\"}"),
+    (status, _, r) -> Response.json(status, s"{\"status\": $status, \"path\": \"${r.path}\"}"),
     () -> next(request)
   )
 ```
 
-`type RequestErrorPage = @sendable (int, ServerRequest) -> Response` is given the status and the
-request: the request as the server read it, as a failure observer is shown it, with its method,
-target, headers, version and `remote`, and without its body, its server or the values handed on with
+`type RequestErrorPage = @sendable (int, string, ServerRequest) -> Response` is given the status and the
+reason, as an `ErrorPage` is, and then the request: the request as the server read it, as
+a failure observer is shown it, with its method, target, headers, version and `remote`, and without its body, its server or the values handed on with
 it, so a page made from a copy (`routed`, `withValue`) sees no route, params or values. The page is
 given the request rather than capturing it, and is `@sendable` as `errors` is, because the `500` of a
 trap is rendered after the code serving the connection has ended, from what the server holds for the
@@ -5277,8 +5502,8 @@ traps, or answers a header the server cannot write, is reported as a handler's t
 way to the server's `errors`, and that to `plainError`. So a broken page never leaves a client
 unanswered, the failure observers begin from the response of the page that answered, and the metrics
 count the request as they would have. Like an observer, a page reaches only what it captured and what
-it is given. `rendered(page, status)` called in a program's own code runs the page where it is called,
-and a trap there is that code's.
+it is given. `rendered(page, status, reason)` called in a program's own code runs the page where
+it is called, and a trap there is that code's.
 
 The page is in effect for the extent of the call. Calls nest, the innermost running winning, and the
 page in effect before is back once `answer` returns, so a trap after it, in a middleware outside, is
@@ -5297,7 +5522,7 @@ held where the request's observers are, so a call takes the server's lock as ent
 leaving it, and the request's answer once more.
 
 **The server's own metrics.** The server's counts are families of an
-[`avin.metrics`](#avin-metrics) `Registry`, so a program's own counters are served beside them.
+[`avin.metrics`](#avinmetrics) `Registry`, so a program's own counters are served beside them.
 `ServerMetrics(buckets = …, clock = monotonic, registry = Registry())`, given to `serve` as
 `metrics = Some(…)`, counts every request the server reads, by method and status class (`2xx`), in
 `http_server_requests_total`; the time from the request read to its response written, a streamed
@@ -5318,7 +5543,7 @@ request served another way; an `InFlight`'s first `finish(status)` counts it and
 later one nothing. Buckets not in increasing order, or one not above zero, trap, and so does a
 second `ServerMetrics` in one registry. `type Clock = @sendable () -> Duration` names the clock.
 
-```text
+```avin
 val registry = Registry()
 val orders = registry.counter("shop_orders_total", "Orders placed, by payment.", ["payment"])
 val metrics = ServerMetrics(registry = registry)
@@ -5327,7 +5552,7 @@ val server = http.serve("0.0.0.0", 8080, handler, metrics = Some(metrics))
 ```
 
 **Decoded request bodies.** `request.withBodyDecoded(format)` is the request whose `bodyReader`
-decompresses its body from `format` ([`avin.compress`](#avin-compress)'s `Gzip`, `Zlib` or
+decompresses its body from `format` ([`avin.compress`](#avincompress)'s `Gzip`, `Zlib` or
 `RawDeflate`) as it reads it: `bodyReader(maxBytes)` reads it decompressed, its limit counting the
 decompressed bytes, and the compressed ones are read within that limit, a sixty-fourth of it and 64
 KiB more. A body that is corrupt, ends early or decompresses past the limit fails the read; of a
@@ -5373,7 +5598,7 @@ the whole. The code writing it calls `w.abort(reason)` (an `EventWriter` has `ab
 nothing more is sent, a write after it answers `Err`, and the server closes the connection without the
 body's end and reads no further request from it. A second `abort` does nothing.
 
-```text run
+```avin run
 import avin.io
 import avin.io.{ByteWriter, IoError, Reader}
 import avin.net.http
@@ -5389,7 +5614,7 @@ class Breaking(): Reader
 
 main()
   val server = http.serve("127.0.0.1", 0, _ -> Response.stream(200, "text/plain", w ->
-    if io.copy(Breaking(), w) is Err(e) then w.abort(e.message))).ok.get
+    if io.copy(Breaking(), w) is Err(e) then w.abort(e.message))).get
   Client().get(s"http://127.0.0.1:${server.port()}/") match
     Ok(r) -> println(s"${r.status} ${r.text}")
     Err(e) -> println(e.message)
@@ -5427,7 +5652,7 @@ already broken refuses, so a middleware need not ask whether it is. A compressin
 middleware, given a `ByteWriter` of its own (`Flushing`, writing each write through
 `Encoder.writeFlushed`), compresses a stream so:
 
-```text
+```avin
 Some(body) -> StreamedBody(None, out ->
   val encoder = Encoder(out, Gzip)
   body.write(out.through(Flushing(encoder)))
@@ -5478,6 +5703,14 @@ lost to a reset and a client that goes on trickling is closed all the same.
 | `501` | A transfer coding besides `chunked` |
 | `503` | A request read once the server is stopping |
 | `505` | A version other than 1.0 and 1.1 |
+
+**A target may be sent with characters beyond ASCII as they are**, as `curl` and other clients send
+one, and is read as if each were percent-encoded: `/café?q=é` is `/caf%C3%A9?q=%C3%A9`. `path`,
+`segments` and `queryParams` are the text it decodes to, and `target` and `query` hold the encoded
+form, so what a handler writes on in a `Location` header, a proxied request or a log line is ASCII. A
+`ServerRequest` a program makes reads its target the same way. The bytes must be UTF-8, or the request
+is refused with `400`. An ASCII character RFC 3986 does not let a target hold as it is, such as `<`,
+`"`, `|` or a control character, is refused with `400` too.
 
 **Streamed request bodies.** A request takes its body as a stream where the server is told so:
 `serve(…, streamsBody)`, a `@sendable (ServerRequest) -> bool` asked of each request once its head
@@ -5624,7 +5857,7 @@ middleware drops, or a trap loses, before it reaches the server runs neither.
 **Upgrades from a client.** `client.upgrade(request)` asks for the request's connection to be switched
 to a protocol its `Upgrade` header names, and answers which of two things the server did:
 
-```text
+```avin
 data UpgradeAnswer[R]
   Switched(protocol: string, response: Response, stream: ByteStream)
   Declined(answer: R)
@@ -5636,7 +5869,7 @@ as much as a `401`, a `426` or a `503`: the `Response` read whole, or, by `clien
 what `f` makes of the `StreamedResponse`, as with `stream`. `http.upgrade` does the same on a connection
 of its own. A reverse proxy passes the one on as a `101` and the other as it is:
 
-```text run
+```avin run
 import avin.net.{ByteStream, TcpServer}
 import avin.net.http
 import avin.net.http.{Client, Declined, Request, Response, ServerRequest, Switched}
@@ -5663,9 +5896,9 @@ main()
     if r.header("Upgrade") == Some("shout/1") then
       Response.upgrade("shout/1", u -> shout(u.stream)).withHeader("X-Volume", "11")
     else Response.text(426, "only shout/1 is spoken here")
-  ).ok.get
+  ).get
   val client = Client()
-  val proxy = http.serve("127.0.0.1", 0, r -> forward(client, s"http://127.0.0.1:${origin.port()}", r)).ok.get
+  val proxy = http.serve("127.0.0.1", 0, r -> forward(client, s"http://127.0.0.1:${origin.port()}", r)).get
   for protocol in ["whisper", "shout/1"]
     val asked = Request("GET", s"http://127.0.0.1:${proxy.port()}/").withHeader("Upgrade", protocol)
     http.upgrade(asked) match
@@ -5717,7 +5950,7 @@ Ok(Some(HELLO))
 `webSocket(request, session)` answers a WebSocket handshake (RFC 6455) from a handler, and
 `WebSocket.connect(url)` opens one as a client; each end holds a `WebSocket` and the two speak alike:
 
-```text
+```avin
 import avin.net.http
 import avin.net.http.{Binary, Text, WebSocket, webSocket}
 
@@ -5729,7 +5962,7 @@ echo(ws: WebSocket)
       Err(_) -> return
 
 main()
-  http.serve("0.0.0.0", 8080, r -> webSocket(r, echo)).ok.get.join()
+  http.serve("0.0.0.0", 8080, r -> webSocket(r, echo)).get.join()
 ```
 
 `webSocket(request, session, protocols = [], maxMessageBytes = 1048576, closeTimeout = seconds(5),
@@ -5784,7 +6017,7 @@ what arrives, or whose messages all come from senders, loops in `ws.serve(onMess
 WebSocketError`, which receives until the WebSocket closes, runs `onMessage` for every message and
 answers why it closed. A broadcast chat server puts each session's sender in a room:
 
-```text
+```avin
 import avin.net.http
 import avin.net.http.{Text, WebSocket, WebSocketSender, webSocket}
 import avin.threads.Mutex
@@ -5813,7 +6046,7 @@ chat(ws: WebSocket, room: Room)
 
 main()
   val room = Room()
-  http.serve("0.0.0.0", 8080, r -> webSocket(r, ws -> chat(ws, room))).ok.get.join()
+  http.serve("0.0.0.0", 8080, r -> webSocket(r, ws -> chat(ws, room))).get.join()
 ```
 
 A send answers `Ok` once its message is queued while the WebSocket is open; one the WebSocket closes
@@ -5902,7 +6135,7 @@ URL**, so `parse` refuses `http://h/%FF` with `InvalidUtf8(9)` and `queryParams`
 `bücher.example`, and the ASCII form DNS carries, `xn--bcher-kva.example`, in which each label beyond
 ASCII is `xn--` and its Punycode (RFC 3492).
 
-```text run
+```avin run
 import avin.net.Url
 import avin.net.idna
 
@@ -6036,8 +6269,9 @@ traps as it is made, whether the header came to `Request`'s constructor, to a ve
 `withTimeout(d)` (or the constructor) sets another**, so a server that takes the connection and says
 nothing does not hold its caller for ever. A wait that runs out fails with `Io` of kind `TimedOut`,
 the message saying which limit it was: `cannot read from 127.0.0.1:8080 within the request's timeout
-of 60s: timed out`. It bounds each wait and not the whole, so a long download is never cut while its
-bytes keep coming, for `stream` as for `send`. `withTimeout(Duration.Zero)`, or `timeout = None` in
+of 60s: timed out`. The waits of a TLS handshake, and of a proxy's tunnel, say it too, unless it was
+the `connectTimeout` that ran out. It bounds each wait and not the whole, so a long
+download is never cut while its bytes keep coming, for `stream` as for `send`. `withTimeout(Duration.Zero)`, or `timeout = None` in
 the constructor, takes the limit away, and a negative one traps as the request is made. **A long poll, or a
 stream of events that may rightly be silent for longer, sets a limit above the longest silence it
 expects, or none**: a server that sends a comment every 15 seconds, as `Response.events` does, keeps
@@ -6072,17 +6306,17 @@ origin, its scheme, host and port (and for `https` its `TlsClient`'s settings, t
 trusts, the protocols it offers and the versions it allows), so a connection, and its TLS
 handshake, is paid for once:
 
-```text run
+```avin run
 import avin.net.http
 import avin.net.http.{Client, Request, Response}
 
 main()
-  val server = http.serve("127.0.0.1", 0, r -> Response.text(200, "hello, world")).ok.get
+  val server = http.serve("127.0.0.1", 0, r -> Response.text(200, "hello, world")).get
   val base = s"http://127.0.0.1:${server.port()}"
   val client = Client()
   for _ in 1..3
-    println(client.get(s"$base/").ok.get.text)
-  val length = client.stream(Request("GET", s"$base/"), r -> r.body.readAll().ok.get.length).ok.get
+    println(client.get(s"$base/").get.text)
+  val length = client.stream(Request("GET", s"$base/"), r -> r.body.readAll().get.length).get
   println(s"$length bytes, streamed")
   println(client.stats())
   client.close()
@@ -6165,14 +6399,14 @@ headers copied from another request cannot contradict the body. `request.streame
 `RequestBody(reader, length)`, and `request.body` is then empty; a negative length traps, and so does a
 `Request` made with both bodies.
 
-```text run
+```avin run
 import avin.io.{ChannelReader, IoError}
 import avin.net.http
 import avin.net.http.{Client, Request, Response}
 import avin.threads.{Channel, spawn}
 
 main()
-  val server = http.serve("127.0.0.1", 0, r -> Response.text(200, s"${r.header("Transfer-Encoding")} ${r.text}")).ok.get
+  val server = http.serve("127.0.0.1", 0, r -> Response.text(200, s"${r.header("Transfer-Encoding")} ${r.text}")).get
   val client = Client()
   val pieces = Channel[Result[Vector[byte], IoError]](1)
   _ = spawn(() ->
@@ -6283,9 +6517,9 @@ passOn(uplink: Uplink, down: Channel[Piece], w: BodyWriter)
 
 main()
   val client = Client()
-  val upstream = http.serve("127.0.0.1", 0, r -> Response.text(200, r.text.toUpper)).ok.get
+  val upstream = http.serve("127.0.0.1", 0, r -> Response.text(200, r.text.toUpper)).get
   val base = s"http://127.0.0.1:${upstream.port()}"
-  val front = http.serve("127.0.0.1", 0, r -> forward(client, base, r), streamsBody = _ -> true).ok.get
+  val front = http.serve("127.0.0.1", 0, r -> forward(client, base, r), streamsBody = _ -> true).get
   println(http.post(s"http://127.0.0.1:${front.port()}/", "passed through", "text/plain").map(r -> r.text))
   front.shutdown()
   upstream.shutdown()
@@ -6293,7 +6527,7 @@ main()
 
 **Streamed responses.** `StreamedResponse` has the `status`, `reason`, `headers` and `header(name)`
 a `Response` has, and its `body`, a `ResponseBodyReader` (named apart from the server's
-`BodyReader`, which reads a request's body), is a [`Reader`](#avin-io): `read(max)` answers what has
+`BodyReader`, which reads a request's body), is a [`Reader`](#avinio): `read(max)` answers what has
 come of the body, up to `max` bytes, and an empty array at its end, so `io.copy(r.body, file)`
 saves it; `readAll()` reads the rest, `readAll(limit)` the rest or `TooLarge`, and `discard(limit)`
 reads and drops it, stopping past `limit` bytes, answering whether its end was reached;
@@ -6309,19 +6543,19 @@ each request, each redirect's included, the cookies `jar` holds for its URL in o
 after the cookies of any `Cookie` header the request gives. A jar is safe to share between threads
 and clients:
 
-```text run
+```avin run
 import avin.net.http
 import avin.net.http.{Client, CookieJar, Request, Response}
 
 main()
   val server = http.serve("127.0.0.1", 0, r -> r.target match
     "/login" -> Response.empty(302).withHeader("Location", "/home").withHeader("Set-Cookie", "sid=abc; Path=/; HttpOnly")
-    _ -> Response.text(200, s"cookie: ${r.header("Cookie").getOrElse("none")}")).ok.get
+    _ -> Response.text(200, s"cookie: ${r.header("Cookie").getOrElse("none")}")).get
   val base = s"http://127.0.0.1:${server.port()}"
   val jar = CookieJar()
   val client = Client(cookies = Some(jar))
-  println(client.get(s"$base/login").ok.get.text)
-  println(client.send(Request("GET", s"$base/").withBearer("t0ken")).ok.get.text)
+  println(client.get(s"$base/login").get.text)
+  println(client.send(Request("GET", s"$base/").withBearer("t0ken")).get.text)
   println(jar.header("http://127.0.0.1/"))
   println(jar.all().map(c -> s"${c.name} ${c.domain} ${c.path} hostOnly=${c.hostOnly} httpOnly=${c.httpOnly}"))
   server.stop()
@@ -6416,7 +6650,7 @@ the client's name in it, and speaks RESP2 where the server has no `HELLO`; `comm
 command and answers its reply as a `Value`, and the typed methods send the common commands and
 answer what their replies mean, the same over either protocol.
 
-```text
+```avin
 import avin.net.redis.{Redis, RedisError, RedisOptions}
 import avin.time.minutes
 
@@ -6506,14 +6740,14 @@ with its offset in the stream), which is final. Streamed strings and aggregates 
 | `RespLimits(…)` | Default | Bounds |
 | --- | --- | --- |
 | `maxBulkBytes` | 536870912 (512 MiB, a Redis string's most) | one blob string, blob error, verbatim string, or a streamed string's chunks together |
-| `maxDepth` | 64 | how deep aggregates nest; a top-level array's items are at depth one |
+| `maxDepth` | 64 | how deep aggregates nest; a top-level array's items are at depth one, and attributes directly after attributes are one deeper than those |
 | `maxAggregateLength` | 16777216 | the items of an array, set or push, or the pairs of a map or attributes |
 | `maxLineBytes` | 1048576 (1 MiB) | a simple string's or error's line, a number's, a length's |
 
 Each length is checked as its header is read, before the bytes it claims arrive; a limit below one
 traps.
 
-```text run
+```avin run
 import avin.net.redis.{ArrayValue, Number, RespLimits, RespParser, blobOf, encode}
 
 main()
@@ -6542,7 +6776,7 @@ Some(RESP aggregates nested deeper than 2 at byte 8)
 [SMTP](#smtp) to send. A `Message` is data: who it is from and to, a subject, a plain-text body, an
 HTML one or both, attachments and further headers; `render()` writes it, or says why it cannot.
 
-```text run
+```avin run
 import avin.net.mail.{Attachment, MailError, Mailbox, Message, decodeHeaderValue}
 
 main() -> Result[unit, MailError]
@@ -6605,7 +6839,7 @@ why)` or `BadHeader(header, why)` (a name that is not a field name or is one of 
 value with a word too long for 998 columns, a bad content type, ID or boundary); `message` says it in
 words.
 
-Quoted-printable itself is in [`avin.encoding`](#avin-encoding): `toQuotedPrintable(bytes)` and
+Quoted-printable itself is in [`avin.encoding`](#avinencoding): `toQuotedPrintable(bytes)` and
 `fromQuotedPrintable(text)`.
 
 ### SMTP
@@ -6614,7 +6848,7 @@ Quoted-printable itself is in [`avin.encoding`](#avin-encoding): `toQuotedPrinta
 `LOGIN` (RFC 4954), `SIZE`, `8BITMIME` and `SMTPUTF8`. An `SmtpClient` says how to reach the server;
 `send` opens a session, sends one message and quits, and `open` gives a session that sends several.
 
-```text
+```avin
 import avin.net.mail.{Mailbox, Message}
 import avin.net.smtp.{SmtpClient, SmtpError}
 import avin.process
@@ -6680,7 +6914,7 @@ SQLite databases ([settled](/spec/decisions/#settled)). `sqlite.open(path, optio
 or `":memory:"` for a private database in memory, and answers a `Connection`; every failure is a
 `SqliteError`.
 
-```text run
+```avin run
 import avin.sqlite
 import avin.sqlite.{FromRow, SqliteError}
 
@@ -6724,10 +6958,13 @@ the writer do not wait for one another), `busyTimeout` (5 seconds: how long a st
 lock another connection holds before failing with `Busy`), `foreignKeys` (`true`: the schema's
 foreign keys are enforced), `statementCacheSize` (64) and `uri` (`false`: read the path as a `file:`
 URI with its parameters). A negative cache size or busy timeout is a `Misuse`. `close()` closes the
-connection; closing again does nothing, and any other use after it is a `Misuse`.
+connection; closing again does nothing, and any other use after it that answers a `Result` is a
+`Misuse`. `changes`, `totalChanges` and `lastInsertRowid` answer plain numbers, so on a closed
+connection each traps.
 
 **Statements.** `execute(sql, params…)` runs one statement and answers `Changes(rows,
-lastInsertRowid)`: the rows it inserted, updated or deleted (0 for one that only reads) and the
+lastInsertRowid)`: the rows it inserted, updated or deleted (0 for any other statement, `create table`
+as much as `select`), without those its triggers and foreign keys changed, and the
 rowid of the last row inserted on the connection; a statement returning rows, `INSERT … RETURNING`
 among them, is run to its end. `query` answers every row, `queryOne` the first or `None`, `queryAs[T]`
 each row as a `T`, `queryValue[T]` the first column of the first row (no row is a `Mismatch`), and
