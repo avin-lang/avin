@@ -8,33 +8,71 @@ module avin
 // A value written with `@` before a type, a variant or a field, kept in the shape for a template to
 // read: `@JsonKey("full_name") name: string`. A shape is one value for the whole program, read by
 // whichever thread runs the code a template made, so an annotation is sendable.
+//
+// A program makes an annotation of its own by implementing this trait, which has no methods:
+//
+// ```
+// data Column(name: string)
+//
+// impl Annotation for Column
+//
+// trait Columns
+//   static columns() -> Vector[string]
+//
+// derive Columns for T
+//   static columns() -> Vector[string] =
+//     T.shape.variants(0).fields.map(f -> f.annotation[Column]().map(c -> c.name).getOrElse(f.name))
+//
+// data Person(@Column("full_name") name: string, age: int) derives Columns
+//
+// main()
+//   println(Person.columns())   // prints [full_name, age]
+// ```
 trait Annotation: Sendable
 
-// A type's shape: its name and the module declaring it (empty for a file with no module header), then
-// its variants. It is one for every instance of a generic type; `Shaped`'s `typeOf` tells instances
-// apart.
+// What a derive template knows of a data type or a class: its name, its variants and the annotations
+// written on it. `T.shape` is it. It is one for every instance of a generic type; `Shaped`'s `typeOf`
+// tells instances apart.
 data TypeShape(
-    name: string,
-    moduleName: string,
-    variantCount: int,
-    variants: Vector[VariantShape],
-    annotations: Vector[Annotation],
+  // The type's name as declared, without its type parameters.
+  name: string,
+  // The module declaring the type, empty for a file with no module header.
+  moduleName: string,
+  // How many variants there are: 1 for a class, and for a data type written with its fields alone.
+  variantCount: int,
+  // The variants, in declaration order.
+  variants: Vector[VariantShape],
+  // The annotations written on the type, in the order they are written.
+  annotations: Vector[Annotation],
 )
 
+// One variant of a type: its name, its place and its fields. A class, or a data type written with its
+// fields alone, has one, of the type's own name.
 data VariantShape(
-    name: string,
-    index: int,
-    fieldCount: int,
-    fields: Vector[FieldShape],
-    annotations: Vector[Annotation],
+  // The variant's name as declared.
+  name: string,
+  // The variant's position in the declaration, from 0.
+  index: int,
+  // How many fields there are.
+  fieldCount: int,
+  // The fields, in declaration order: a class's are its constructor parameters.
+  fields: Vector[FieldShape],
+  // The annotations written on the variant, in the order they are written.
+  annotations: Vector[Annotation],
 )
 
+// One field of a variant: its name, its place, its type and the annotations written on it.
 data FieldShape(
-    name: string,
-    index: int,
-    hasDefault: bool,
-    annotations: Vector[Annotation],
-    fieldType: FieldType,
+  // The field's name as declared.
+  name: string,
+  // The field's position in its variant, from 0.
+  index: int,
+  // Whether the declaration gives the field a default value.
+  hasDefault: bool,
+  // The annotations written on the field, in the order they are written.
+  annotations: Vector[Annotation],
+  // The type the field is declared with.
+  fieldType: FieldType,
 )
 
 // The type a field is declared with, as data: `name` is the type's name and `moduleName` the module that
@@ -83,18 +121,26 @@ private listed(items: Vector[FieldType], separator: string, qualify: bool) -> st
 @intrinsic("type_of")
 private typeOfType[A]() -> FieldType
 
-// Each shape answers `annotation[A]()`, the first of its annotations of type `A`, and `has(a)`,
-// whether `a` is among them by `==`.
 impl TypeShape
+  // The first annotation of type `A` written on the type, or `None` where there is none.
   annotation[A: Annotation]() -> Option[A] = firstAnnotation[A](annotations)
+
+  // Whether an annotation equal to `a` is written on the type.
   has(a: Annotation) -> bool = annotations.exists(b -> b == a)
 
 impl VariantShape
+  // The first annotation of type `A` written on the variant, or `None` where there is none.
   annotation[A: Annotation]() -> Option[A] = firstAnnotation[A](annotations)
+
+  // Whether an annotation equal to `a` is written on the variant.
   has(a: Annotation) -> bool = annotations.exists(b -> b == a)
 
 impl FieldShape
+  // The first annotation of type `A` written on the field, or `None` where there is none:
+  // `f.annotation[Column]()`.
   annotation[A: Annotation]() -> Option[A] = firstAnnotation[A](annotations)
+
+  // Whether an annotation equal to `a` is written on the field.
   has(a: Annotation) -> bool = annotations.exists(b -> b == a)
 
 private firstAnnotation[A: Annotation](items: Vector[Annotation]) -> Option[A]
@@ -107,29 +153,64 @@ private firstAnnotation[A: Annotation](items: Vector[Annotation]) -> Option[A]
 // What a derive template's `T` has besides the derived trait: its shape, and code written for its
 // own fields. Only a template names it, as the bound its `T` has.
 //
-// - `walk` calls `visitor.variant` with the value's variant, then the visitor's `field` once per field
-//   of that variant, in order, at the field's own type, then `finish` with the variant, each call
-//   taking the visitor the one before returned.
-// - `walkPair` calls `visitor.variants` with both values' variants, then, where they are the same
-//   variant, the visitor's `field` once per field with both values' fields.
-// - `build` makes a value from what `builder` supplies: the variant, then the fields in any order, a
-//   field never supplied taking its default or the builder's `missing`.
-// - `walkShape` takes no value: it calls `visitor.variant`, the visitor's `field` once per field at the
-//   field's own type, and `finish`, for every variant of the type in declaration order.
-// - `typeOf` is the instance itself as data: in `Box[int]` its name, its module and the argument
-//   `int`, where `shape` is the one for every `Box`. It is made at compile time, so it costs a read.
+// A template walks a value's fields with a visitor, whose `field` method is called at each field's own
+// type:
+//
+// ```
+// trait Describe
+//   describe -> string
+//
+// derive Describe for T
+//   describe -> string = T.walk(self, Lines("")).text
+//
+// data Lines(text: string)
+//
+// impl ShapeVisitor for Lines
+//   variant(v: VariantShape) -> Lines = Lines(v.name + ":")
+//
+// impl Lines
+//   field[F: Display](f: FieldShape, value: F) -> Lines = Lines(s"$text ${f.name}=$value")
+//
+// data Point(x: int, y: int) derives Describe
+//
+// main()
+//   println(Point(1, 2).describe)   // prints Point: x=1 y=2
+// ```
 trait Shaped
-  static shape() -> TypeShape
+  // The type's name, variants, fields and annotations, as data.
+  static shape -> TypeShape
+
+  // The instance itself as data: in `Box[int]` its name, its module and the argument `int`, where
+  // `shape` is the one for every `Box`. It is made at compile time, so it costs a read.
   static typeOf() -> FieldType
+
+  // The shape of the variant `value` is.
   static variantOf(value: Self) -> VariantShape
+
+  // Calls `visitor.variant` with the variant `value` is, then the visitor's `field` once for each
+  // field of that variant, in order, at the field's own type, then `finish` with the variant. Each
+  // call is made on the visitor the one before returned, and the last one returned is the answer.
   static walk[V: ShapeVisitor](value: Self, visitor: V) -> V
+
+  // Calls `visitor.variants` with the variants of `a` and `b`, then, where they are the same variant,
+  // the visitor's `field` once for each field, in order, with both values of it. The last visitor
+  // returned is the answer.
   static walkPair[V: ShapePairVisitor](a: Self, b: Self, visitor: V) -> V
+
+  // `Ok` of a value made from what `builder` supplies: the variant, then its fields in any order. A
+  // field never supplied takes its default, or without one what the builder's `missing` answers.
+  // `Err` of the first error the builder answers.
   static build[B: ShapeBuilder[E], E](builder: B) -> Result[Self, E]
+
+  // Walks the type where there is no value: for every variant, in declaration order, it calls
+  // `visitor.variant`, the visitor's `field` once for each field at the field's own type, and `finish`.
+  // The last visitor returned is the answer.
   static walkShape[V: ShapeTypeVisitor](visitor: V) -> V
 
 // A visitor of one value's fields. Its type also declares `field[F: Bound](f: FieldShape, value: F) ->
 // Self`, with one type parameter of its own, whose bound each field's type must meet.
 trait ShapeVisitor
+  // Called first, with the variant the value is. The visitor it returns takes the first field.
   variant(v: VariantShape) -> Self
 
   // Called after the variant's last field; a visitor that has nothing to end keeps this one.
@@ -139,6 +220,7 @@ trait ShapeVisitor
 // FieldShape) -> Self`: `F` is the field's type, whose static members the hook reaches through
 // `Bound`.
 trait ShapeTypeVisitor
+  // Called before the fields of each variant of the type, with the variant.
   variant(v: VariantShape) -> Self
 
   // Called after the variant's last field; a visitor that has nothing to end keeps this one.
@@ -147,14 +229,21 @@ trait ShapeTypeVisitor
 // A visitor of two values' fields side by side. Its type also declares `field[F: Bound](f:
 // FieldShape, a: F, b: F) -> Self`.
 trait ShapePairVisitor
+  // Called first, with the variant each value is. Where the two differ, no field is visited and the
+  // visitor it returns is the answer.
   variants(a: VariantShape, b: VariantShape) -> Self
 
-// What `build` reads a value from: the index of the variant to make, the index of the next field
-// supplied (`None` when there are no more), and the error for a field supplied twice. Its type also
+// What `build` reads a value from: a decoder's input, a command line, a row of a table. Its type also
 // declares `field[F: Bound](f: FieldShape) -> Result[F, E]`, reading that field's value, and
 // `missing[F: Bound](f: FieldShape) -> Result[F, E]`, deciding a field never supplied that has no
 // default.
 trait ShapeBuilder[E]
+  // `Ok` of the index of the variant to make, among those of `t`, or `Err` where the input names none.
   variant(t: TypeShape) -> Result[int, E]
+
+  // `Ok` of the index in `v` of the next field supplied, whose value `field` is then asked for;
+  // `Ok(None)` when there are no more.
   next(v: VariantShape) -> Result[Option[int], E]
+
+  // The error for a field supplied twice.
   duplicate(f: FieldShape) -> E

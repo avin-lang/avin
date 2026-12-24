@@ -1,3 +1,42 @@
+// TLS connections, as a client and as a server. Once made, a [`TlsStream`] reads and writes as a
+// `TcpStream` does.
+//
+// [`TlsStream.connect`](TlsStream) opens a connection and checks the server's certificate for the
+// host against the authorities the machine trusts; [`TlsClient`] adds others, and nothing turns the
+// check off. A server makes its settings once with [`TlsServer.of`](TlsServer), then
+// `TlsStream.server` for each connection accepted. A [`ReloadableTlsServer`] changes its
+// certificate while it runs, and a [`ChoosingTlsServer`] chooses one by the name the client asks
+// for. For HTTPS, use `avin.net.http`, which does all of this.
+//
+// ```
+// import avin.fs
+// import avin.net.tls.{TlsClient, TlsServer, TlsStream}
+// import avin.net.{TcpListener, TcpStream}
+// import avin.threads.spawn
+//
+// // Greets one client over TLS.
+// greet(tcp: TcpStream, settings: TlsServer)
+//   TlsStream.server(tcp, settings) match
+//     Ok(conn) ->
+//       _ = conn.writeText("hello\n")
+//       _ = conn.close()
+//     Err(e) -> println(e.message)
+//
+// main() -> Result[unit, Error]
+//   // A certificate for `localhost` and its private key, as PEM text.
+//   val certificate = fs.readText("cert.pem")?
+//   val settings = TlsServer.of(certificate, fs.readText("key.pem")?)?
+//   val listener = TcpListener.bind("127.0.0.1", 0)?
+//   val port = listener.port()
+//   spawn(() ->
+//     if listener.accept() is Ok(tcp) then greet(tcp, settings)
+//   )
+//   // The certificate signs itself, so the client is told to trust it.
+//   val conn = TlsStream.connect("localhost", port, TlsClient().trust(certificate))?
+//   println(conn.readLine()?) // prints Some(hello)
+//   _ = conn.close()
+//   Ok(())
+// ```
 module avin.net.tls
 
 // TLS over a TCP connection, at either end. OpenSSL does the protocol over two buffers in memory and
@@ -242,10 +281,10 @@ private handshakeError(f: TlsFailure, peer: string) -> TlsError
   if f.reason == 5 then return Transport(IoError(io.ConnectionReset, "connect to", peer))
   val verifyFailed = f.code rem 8388608 == 134
   val checkedAfter = 0 < f.code < 4096
-  if verifyFailed or checkedAfter then Certificate(
-    f.message,
-    refusalOf(f),
-  ) else Handshake(f.message)
+  if verifyFailed or checkedAfter
+    Certificate(f.message, refusalOf(f))
+  else
+    Handshake(f.message)
 
 // The `IoError` a TLS failure after the handshake is, for a connection's reads and writes.
 private streamError(f: TlsFailure, operation: string, peer: string) -> IoError =
@@ -272,7 +311,9 @@ private utf8Of(text: string) -> Array[byte] = Array.tabulate(text.byteLength, i 
 // A TLS protocol version a connection may speak, oldest first. TLS 1.2 is the oldest there is:
 // nothing older can be asked for.
 data TlsVersion
+  // TLS 1.2, of 2008.
   Tls12
+  // TLS 1.3, of 2018.
   Tls13
 
 impl TlsVersion
@@ -311,16 +352,14 @@ private checkProtocols(protocols: Vector[string])
         s"the application protocol name \"$p\" of ${p.byteLength} bytes: it is 1 to 255 bytes long"
       )
     wire += 1 + p.byteLength
-  if wire > 65535 then fail(
-    s"application protocol names of $wire bytes in all: ALPN carries at most 65535"
-  )
+  if wire > 65535
+    fail(s"application protocol names of $wire bytes in all: ALPN carries at most 65535")
 
 // Traps where an export of keying material is asked for with no label, a length below one, or a
 // context longer than the 65535 bytes RFC 5705 can carry.
 private checkExport(label: string, context: Option[Array[byte]], length: int)
-  if label.isEmpty then fail(
-    "keying material exported for an empty label: the label names what it is for"
-  )
+  if label.isEmpty
+    fail("keying material exported for an empty label: the label names what it is for")
   if length < 1 then fail(s"keying material of $length bytes: an export is at least one byte long")
   val bytes = context.map(c -> c.length).getOrElse(0)
   if bytes > 65535 then fail(s"an export context of $bytes bytes: it is at most 65535 bytes long")
@@ -330,9 +369,8 @@ private val ChannelBindingLabel = "EXPORTER-Channel-Binding"
 
 // Traps where `min` is newer than `max`, which leaves no version to speak.
 private checkVersions(min: TlsVersion, max: TlsVersion)
-  if rank(min) > rank(max) then fail(
-    s"TLS versions from $min to $max: the oldest is newer than the newest"
-  )
+  if rank(min) > rank(max)
+    fail(s"TLS versions from $min to $max: the oldest is newer than the newest")
 
 // The settings of a client's TLS connections: the machine's trusted authorities and the ones added
 // here, as PEM text; the application protocols offered, most preferred first, none by default; and
@@ -342,6 +380,13 @@ private checkVersions(min: TlsVersion, max: TlsVersion)
 // `Handshake`. A protocol name ALPN cannot carry, or a `minVersion` newer than `maxVersion`, traps,
 // in `offer` and `versions`, and at the first connection of a client made directly. `identity` is the
 // certificate the client presents to a server that asks for one, none by default.
+//
+// - `trusted`: The certificates of the authorities trusted beside the machine's, each as PEM text.
+// - `protocols`: The application protocols offered (ALPN), most preferred first; empty to offer
+//   none.
+// - `minVersion`: The oldest version of TLS spoken.
+// - `maxVersion`: The newest version of TLS spoken.
+// - `identity`: The certificate shown to a server that asks for one; `None` to show none.
 class TlsClient(
     val trusted: Vector[string] = Vector.empty[string](),
     val protocols: Vector[string] = Vector.empty[string](),
@@ -351,13 +396,8 @@ class TlsClient(
 ): Sendable
   // A client that also trusts the authorities in `pem`, which may hold several certificates.
   // Trust only grows: nothing here accepts a certificate the machine's store and these refuse.
-  trust(pem: string) -> TlsClient = TlsClient(
-    trusted :+ pem,
-    protocols,
-    minVersion,
-    maxVersion,
-    identity,
-  )
+  trust(pem: string) -> TlsClient =
+    TlsClient(trusted :+ pem, protocols, minVersion, maxVersion, identity)
 
   // A client offering the application protocols `names`, most preferred first, in place of those it
   // offered; an empty vector offers none. A name empty or over 255 bytes long, or names over 65535
@@ -381,10 +421,16 @@ class TlsClient(
 
 // A certificate, a chain leaf first, and its private key, as PEM text: what a client presents to a
 // server that asks for one.
+//
+// `certificate` is the certificate, then any others of its chain; `key` is the private key of the
+// first.
 data TlsIdentity(certificate: string, key: string)
 
 // What a server asks its clients for: a certificate issued by one of the authorities in `trusted`, PEM
 // text that may hold several, and whether a client with none is refused.
+//
+// `required` is whether a client that sends no certificate is refused. Where it is `false`, such a
+// client is let in, and `peerCertificates` tells the two apart.
 data ClientCertificates(trusted: string, required: bool)
 
 // A context for one of `client`'s connections; a PEM that cannot be read is `Credentials`.
@@ -483,6 +529,14 @@ trait TlsSource: Sendable
 // the certificate is not `required`, and otherwise fails it as `Handshake`. Under TLS 1.3 the client's
 // own handshake is over before the server reads its certificate, so a refused client learns of it at its
 // first read. The certificates a connection's client presented are its `peerCertificates`.
+//
+// - `certificate`: The certificate, then any others of its chain, as PEM text.
+// - `key`: The private key of the certificate, as PEM text. It is a secret: a program does not
+//   print it.
+// - `protocols`: The application protocols accepted (ALPN), most preferred first; empty for none.
+// - `minVersion`: The oldest version of TLS spoken.
+// - `maxVersion`: The newest version of TLS spoken.
+// - `clientCertificates`: The certificate asked of each client; `None` to ask for none.
 class TlsServer(
     val certificate: string,
     val key: string,
@@ -538,6 +592,7 @@ class TlsServer(
       Some(ClientCertificates(trusted, required)),
     )
 
+// Making a server's settings, its certificate checked at once.
 object TlsServer
   // A server with `certificate` and `key`, or `Credentials` where either is not PEM or the key does
   // not go with the certificate.
@@ -562,10 +617,8 @@ private contextOf(server: TlsServer) -> Result[ServerContext, TlsError]
 // A context with `server`'s settings. It keeps no sessions: a client resumes by the ticket it was given,
 // which is the session itself, so clients that come and go leave nothing here.
 private serverContext(server: TlsServer) -> Result[ServerContext, TlsError]
-  val c = newServerContext(
-    utf8Of(server.certificate),
-    utf8Of(server.key),
-  ).mapErr(f -> Credentials(f.message))?
+  val c = newServerContext(utf8Of(server.certificate), utf8Of(server.key))
+    .mapErr(f -> Credentials(f.message))?
   tuned(c, server.protocols, server.minVersion, server.maxVersion) match
     Ok(_) -> ()
     Err(f) ->
@@ -610,16 +663,14 @@ class ReloadableTlsServer(initial: TlsServer): TlsSource
   reload(certificate: string, key: string) -> Result[unit, TlsError]
     while true
       val now = held.load()
-      val next = checked(
-        TlsServer(
-          certificate,
-          key,
-          now.protocols,
-          now.minVersion,
-          now.maxVersion,
-          now.clientCertificates,
-        )
-      )?
+      val next = checked(TlsServer(
+        certificate,
+        key,
+        now.protocols,
+        now.minVersion,
+        now.maxVersion,
+        now.clientCertificates,
+      ))?
       if held.compareAndSet(now, next) then return Ok(())
     Ok(())
 
@@ -635,6 +686,8 @@ class ChoosingTlsServer(default: TlsSource, pick: @sendable (ClientHello) -> Tls
   // The default's current settings, asked for afresh.
   override current -> TlsServer = default.current
 
+  // What `pick` answers for the client, or, where that is `Default`, what the default source
+  // chooses.
   override choose(hello: ClientHello) -> TlsChoice = pick(hello) match
     Default -> default.choose(hello)
     chosen -> chosen
@@ -680,11 +733,10 @@ private neverChooses(source: TlsSource) -> bool = source match
 private chosenBy(source: TlsSource, hello: ClientHello) -> Result[TlsChoice, string]
   val outcome = Array.fill(1, "")
   var choice: TlsChoice = Default
-  if guarded(
-    () -> choice = source.choose(hello),
-    "a certificate chooser",
-    outcome,
-  ) then Err(outcome(0)) else Ok(choice)
+  if guarded(() -> choice = source.choose(hello), "a certificate chooser", outcome)
+    Err(outcome(0))
+  else
+    Ok(choice)
 
 // What a paused handshake asks: `source`, and the settings it had as the handshake began.
 private data Pending(source: TlsSource, current: ServerContext)
@@ -696,9 +748,7 @@ private data Pending(source: TlsSource, current: ServerContext)
 // failure of TLS itself after the handshake is an `IoError` of kind `Other` beginning `TLS:`, naming the peer. The connection
 // ends where the peer closes TLS or the TCP connection beneath. It may be handed to another thread
 // or actor, which takes it over, as a `TcpStream` is.
-@trusted_sendable(
-  "it belongs to one thread at a time: a send hands it over, and every operation first checks its owner, so the code that handed it over traps"
-)
+@trusted_sendable("it belongs to one thread at a time: a send hands it over, and every operation first checks its owner, so the code that handed it over traps")
 class TlsStream private (
     private val tcp: TcpStream,
     private val engine: Engine,
@@ -825,9 +875,8 @@ class TlsStream private (
     owner.held()
     checkExport(label, context, length)
     if closed or halved then return Err(unusable("export keying material from", peer))
-    engine.exportKeyingMaterial(label, context, long(length)).mapErr(
-      f -> streamError(f, "export keying material from", peer)
-    )
+    engine.exportKeyingMaterial(label, context, long(length)).mapErr(f ->
+      streamError(f, "export keying material from", peer))
 
   // The connection's RFC 9266 `tls-exporter` channel binding: the 32 bytes exported for the label
   // `EXPORTER-Channel-Binding` with no context, which an authentication run inside the connection
@@ -840,15 +889,13 @@ class TlsStream private (
     if closed or halved then return Err(unusable("take the channel binding of", peer))
     val speaks = spoken.get
     if speaks != TlsVersion.Tls13
-      return Err(
-        IoError(
-          io.Other(
-            s"TLS: tls-exporter channel binding needs TLS 1.3, and the connection speaks $speaks"
-          ),
-          "take the channel binding of",
-          peer,
-        )
-      )
+      return Err(IoError(
+        io.Other(
+          s"TLS: tls-exporter channel binding needs TLS 1.3, and the connection speaks $speaks"
+        ),
+        "take the channel binding of",
+        peer,
+      ))
     exportKeyingMaterial(ChannelBindingLabel, None, 32)
 
   // The certificates the peer presented, each as DER (`avin.crypto.x509.certificateFromDer` reads
@@ -998,11 +1045,12 @@ class TlsStream private (
 
   // What an operation on the connection answers once it is closed or split.
   private unusable(operation: string, subject: string) -> IoError =
-    if halved then IoError(
-      io.Other("the connection has been split into a reader and a writer"),
-      operation,
-      subject,
-    )
+    if halved
+      IoError(
+        io.Other("the connection has been split into a reader and a writer"),
+        operation,
+        subject,
+      )
     else closedError(operation, subject)
 
   // Drives the handshake: each step is asked for first and what it wrote sent after, since nothing
@@ -1065,11 +1113,7 @@ class TlsStream private (
   ) -> Result[unit, TlsError]
     if hello.protocols.length > MaxOffered
       refused(HandshakeFailureAlert)
-      return Err(
-        Handshake(
-          s"the client offered ${hello.protocols.length} application protocols: at most $MaxOffered are taken"
-        )
-      )
+      return Err(Handshake(s"the client offered ${hello.protocols.length} application protocols: at most $MaxOffered are taken"))
     val asked = asAsked(hello)
     val choice = if limit <= Duration.Zero then chosenBy(asking.source, asked)
     else
@@ -1104,12 +1148,11 @@ class TlsStream private (
   private cut(start: Duration, limit: Duration, own: Duration) -> Result[unit, TlsError]
     if limit <= Duration.Zero then return Ok(())
     val left = limit - (monotonic() - start)
-    if left <= Duration.Zero then return Err(
-      Transport(IoError(io.TimedOut, "handshake with", peer))
-    )
-    tcp.setTimeout(
-      if own <= Duration.Zero or left < own then left else own
-    ).mapErr(e -> Transport(e))
+    if left <= Duration.Zero
+      return Err(Transport(IoError(io.TimedOut, "handshake with", peer)))
+    tcp
+      .setTimeout(if own <= Duration.Zero or left < own then left else own)
+      .mapErr(e -> Transport(e))
 
   // Writes on the connection what an earlier `writeSome` left, then whatever ciphertext TLS has to
   // send, waiting for room as long as it takes.
@@ -1229,9 +1272,7 @@ private firstRecordOf(bytes: Array[byte]) -> Array[byte] =
 // beneath only holding `sending`, so the ciphertext either half has TLS make goes out whole and in
 // order. Each handle is in transit between uses, taken by the code holding its lock and handed back
 // before the lock goes, a cancellation of that code included.
-@trusted_sendable(
-  "its TLS state is reached only holding `state`, and its TCP writer only holding `sending`, each handed back to no owner before the lock goes"
-)
+@trusted_sendable("its TLS state is reached only holding `state`, and its TCP writer only holding `sending`, each handed back to no owner before the lock goes")
 @keeps_owners
 private class TlsShared(
   private val engine: Engine,
@@ -1439,9 +1480,7 @@ private class TlsShared(
     if open.sub(1) == 0 then _ = engaged(e -> e.close())
 
 // The reading half of a split `TlsStream`.
-@trusted_sendable(
-  "it belongs to one thread at a time: a send hands it over, and every operation first checks its owner, so the code that handed it over traps; what it shares with its writing half is reached under locks"
-)
+@trusted_sendable("it belongs to one thread at a time: a send hands it over, and every operation first checks its owner, so the code that handed it over traps; what it shares with its writing half is reached under locks")
 private class TlsReader(
     private val tcp: StreamReader,
     private val shared: TlsShared,
@@ -1546,9 +1585,7 @@ private class TlsReader(
 
 // The writing half of a split `TlsStream`. Where TLS must hear from the peer before it can send
 // more, which only a renegotiation asks, a write waits for the reading half to read.
-@trusted_sendable(
-  "it belongs to one thread at a time: a send hands it over, and every operation first checks its owner, so the code that handed it over traps; what it shares with its reading half is reached under locks"
-)
+@trusted_sendable("it belongs to one thread at a time: a send hands it over, and every operation first checks its owner, so the code that handed it over traps; what it shares with its reading half is reached under locks")
 private class TlsWriter(
     private val shared: TlsShared,
     private val peer: string,
@@ -1604,6 +1641,7 @@ private class TlsWriter(
     shared.left()
     closeAnswer(told)
 
+// Making a TLS connection: to a server, or over a TCP connection that is already open.
 object TlsStream
   // A TLS connection to `host` and `port`, its certificate checked for `host` against what
   // `client` trusts. Looking the host up, connecting and the handshake must all be done within

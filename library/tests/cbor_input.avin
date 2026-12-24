@@ -118,7 +118,6 @@ sizeLimits()
     inputFailure("a40102030405060708", items),
     "a collection of 4 items is longer than the limit of 3",
   )
-  assertEq(inputFailure("9f01020304ff", items), "ok")
   val bytes = CborOptions(maxBytes = 4)
   assertEq(inputFailure("4401020304", bytes), "ok")
   assertEq(inputFailure("450102030405", bytes), "a byte string of 5 is longer than the limit of 4")
@@ -140,6 +139,94 @@ sizeLimits()
     inputFailure("1b0000000000000001", size),
     "the document is longer than the limit of 5 bytes",
   )
+
+@test("a collection of indefinite length is held to maxItems as one of definite length is")
+indefiniteItemLimits()
+  val two = CborOptions(maxItems = 2)
+  val tooLong = "a collection is longer than the limit of 2 items"
+  assertEq(cbor.parse(hexArray("9f0102ff"), two), Ok(Arr([Num(1), Num(2)])))
+  assertEq(inputFailure("9f010203ff", two), tooLong)
+  assertEq(inputFailure("bf01020304ff", two), "ok")
+  assertEq(inputFailure("bf010203040506ff", two), tooLong)
+  // The error is at the first item too many, before that item is read.
+  assertEq(cbor.parse(hexArray("9f010203ff"), two).mapErr(e -> e.offset), Err(3))
+  assertEq(inputFailure("9f0102", two), "the input ends inside an item")
+  // Each collection counts its own items, whatever is inside it or around it.
+  assertEq(inputFailure("9f9f0102ff9f0304ffff", two), "ok")
+  assertEq(inputFailure("9f9f010203ffff", two), tooLong)
+  assertEq(inputFailure("819f010203ff", two), tooLong)
+  assertEq(inputFailure("c09f010203ff", two), tooLong)
+  assertEq(inputFailure("9f820102820304820506ff", two), tooLong)
+  val zero = CborOptions(maxItems = 0)
+  assertEq(inputFailure("9fff", zero), "ok")
+  assertEq(inputFailure("bfff", zero), "ok")
+  assertEq(inputFailure("9f00ff", zero), "a collection is longer than the limit of 0 items")
+  // The default limit, reached and passed.
+  def zeros(n: int) -> Array[byte] =
+    Array.tabulate(n + 2, i -> byte(if i == 0 then 0x9F elif i > n then 0xFF else 0))
+  assert(cbor.parse(zeros(1048576)).isOk)
+  assert(cbor.parse(zeros(1048577)).isErr)
+
+@test(
+  "decoding a type holds an indefinite length to maxItems, and a skipped or read-ahead value too"
+)
+indefiniteItemLimitsDecoding()
+  val two = CborOptions(maxItems = 2)
+  val tooLong = "a collection is longer than the limit of 2 items"
+  assertEq(cbor.decode[Vector[int]](hexArray("9f0102ff"), two), Ok([1, 2]))
+  assertEq(
+    cbor.decode[Vector[int]](hexArray("9f010203ff"), two).mapErr(e -> e.message),
+    Err(tooLong),
+  )
+  assertEq(
+    cbor.decode[Vector[int]](SlowReader(hexArray("9f010203ff"), 1), two).mapErr(e -> e.message),
+    Err(tooLong),
+  )
+  assertEq(
+    cbor.decode[HashMap[string, int]](hexArray("bf616101616202ff"), two).map(m -> m.get("b")),
+    Ok(Some(2)),
+  )
+  assertEq(
+    cbor
+      .decode[TreeMap[string, int]](hexArray("bf616101616202616303ff"), two)
+      .mapErr(e -> e.message),
+    Err(tooLong),
+  )
+  // {"street": "a", "city": "b"}, and with a third entry that `Address` does not know.
+  val fields = "6673747265657461616463697479" + "6162"
+  assertEq(cbor.decode[Address](hexArray(s"bf${fields}ff"), two), Ok(Address("a", "b")))
+  assertEq(
+    cbor.decode[Address](hexArray(s"bf${fields}617a00ff"), two).mapErr(e -> e.message),
+    Err(tooLong),
+  )
+  val three = CborOptions(maxItems = 3)
+  assert(cbor.decode[Address](hexArray(s"bf${fields}617a9f010203ffff"), three).isOk)
+  assert(cbor.decode[Address](hexArray(s"bf${fields}617a9f01020304ffff"), three).isErr)
+  // {"radius": 1, "x": 0, "kind": "circle"}: the variant is named last, so the map is read ahead for
+  // it and then from its start, and its entries count once.
+  val ahead = "66726164697573" + "01" + "6178" + "00" + "646b696e64" + "66636972636c65"
+  assertEq(cbor.decode[CbShape](hexArray(s"bf${ahead}ff"), three), Ok(CbCircle(1.0)))
+  assertEq(
+    cbor.decode[CbShape](hexArray(s"bf${ahead}ff"), two).mapErr(e -> e.message),
+    Err(tooLong),
+  )
+  val inside = "66726164697573" + "01" + "6178" + "9f01020304ff" + "646b696e64" + "66636972636c65"
+  assert(cbor.decode[CbShape](hexArray(s"bf${inside}ff"), three).isErr)
+
+@test("the chunks of a string are held to maxBytes together, decoded, skipped or read ahead")
+chunkLimitsDecoding()
+  val four = CborOptions(maxBytes = 4)
+  assertEq(cbor.decode[string](hexArray("7f626162626364ff"), four), Ok("abcd"))
+  assert(cbor.decode[string](hexArray("7f62616262636461" + "65ff"), four).isErr)
+  assertEq(inputFailure("5f420102420304ff", four), "ok")
+  assertEq(inputFailure("5f42010242030440ff", four), "ok")
+  assert(inputFailure("5f4201024203044105ff", four).startsWith("a byte string of 1 is longer"))
+  // {"radius": 1, "x": (chunks), "kind": "circle"}, under a limit the names themselves fit.
+  val six = CborOptions(maxBytes = 6)
+  def shape(x: string) -> Array[byte] =
+    hexArray("bf" + "66726164697573" + "01" + "6178" + x + "646b696e64" + "66636972636c65" + "ff")
+  assertEq(cbor.decode[CbShape](shape("5f430102034301" + "0203ff"), six), Ok(CbCircle(1.0)))
+  assert(cbor.decode[CbShape](shape("5f43010203430102034100ff"), six).isErr)
 
 @test(
   "text that is not UTF-8 is an error: a stray byte, an overlong form, a surrogate, a cut character"
@@ -168,9 +255,7 @@ badUtf8()
   assertEq(cbor.parse(hexArray("62c328")).mapErr(e -> e.offset), Err(1))
   assertEq(cbor.parse(hexArray("826161" + "62c328")).mapErr(e -> e.offset), Err(4))
 
-@test(
-  "malformed items: reserved additional information, a stray break, a wrong chunk, a short simple value"
-)
+@test("malformed items: reserved additional information, a stray break, a wrong chunk, a short simple value")
 malformed()
   for text in ["1c", "3d", "5e", "7c", "9d", "be", "dc", "fc", "fd", "fe"]
     assertEq(inputFailure(text).endsWith("is reserved"), true)
@@ -245,9 +330,7 @@ deterministicWriting()
   assertEq(hexOf(cbor.encodeTree(Half(2.98023223876953125e-8 * 1.5))), "f90001")
   assertEq(hexOf(cbor.encodeTree(Half(-0.0))), "f98000")
 
-@test(
-  "deterministic writing sorts map entries by their encoded keys, as RFC 8949 section 4.2.1 lists them"
-)
+@test("deterministic writing sorts map entries by their encoded keys, as RFC 8949 section 4.2.1 lists them")
 deterministicKeys()
   val keys = [
     Num(10),
@@ -297,12 +380,10 @@ deterministicKeys()
     "81a2010002" + "00",
   )
   assertEq(
-    hexOf(
-      cbor.encodeTree(
-        Dict([(Num(2), Dict([(Num(4), Num(0)), (Num(3), Num(0))])), (Num(1), Num(0))]),
-        true,
-      )
-    ),
+    hexOf(cbor.encodeTree(
+      Dict([(Num(2), Dict([(Num(4), Num(0)), (Num(3), Num(0))])), (Num(1), Num(0))]),
+      true,
+    )),
     "a2" + "0100" + "02a2030004" + "00",
   )
 

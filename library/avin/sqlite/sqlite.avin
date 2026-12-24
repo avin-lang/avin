@@ -1,111 +1,170 @@
+// SQLite databases: SQL run on a file or in memory, with typed parameters, rows read as the
+// program's own types, and transactions. Start with [`open`], which answers a [`Connection`]:
+// `execute` runs a statement that changes something, `query` and `queryAs` read rows, and
+// `transaction` makes several statements succeed or fail together. Every failure is an `Err` with a
+// [`SqliteError`].
+//
+// A connection belongs to one thread at a time. A program whose threads all use a database gives
+// each thread its own connection, or shares a `threads.Pool` of them. A call that waits for a lock
+// or for the disk holds up only the thread that made it.
+//
+// The SQLite library is the one installed on the machine, 3.37 or newer. macOS ships it; on Debian
+// and Ubuntu it is the package `libsqlite3-dev`.
+//
+// ```
+// import avin.sqlite
+// import avin.sqlite.{FromRow, SqliteError}
+//
+// data Note(id: long, body: string) derives FromRow
+//
+// main() -> Result[unit, SqliteError]
+//   val db = sqlite.open(":memory:")?
+//   db.execute("create table notes (id integer primary key, body text not null)")?
+//   db.execute("insert into notes (body) values (?)", "buy milk")?
+//   db.execute("insert into notes (body) values (:body)", {"body": "call Ann"})?
+//   for note in db.queryAs[Note]("select id, body from notes order by id")?
+//     println(s"${note.id}: ${note.body}") // prints 1: buy milk, then 2: call Ann
+//   println(db.queryValue[int]("select count(*) from notes")?) // prints 2
+//   db.close()
+//   Ok(())
+// ```
 module avin.sqlite
-
-// SQLite databases: a connection opened on a file (or `":memory:"`), statements run with typed
-// parameters, rows read as the program's types, transactions that commit when their body succeeds and
-// roll back when it fails, and SQLite's failures as a code to match on.
-//
-//     val db = sqlite.open(dir + "/app.db")?
-//     db.execute("create table if not exists notes (id integer primary key, body text not null)")?
-//     val added = db.execute("insert into notes (body) values (?)", "hello")?
-//     for row in db.query("select id, body from notes")?
-//       println(s"${row.get[long](0)?} ${row.get[string]("body")?}")
-//
-// The SQLite is the machine's: the one macOS ships, `libsqlite3-dev` on Debian and Ubuntu, 3.37 or
-// newer. A program that never imports this module never links it.
-//
-// A connection belongs to the thread that opened it, as any handle does, and moves with what is
-// handed to another thread; two threads never use one connection at once. A program whose threads all
-// use a database gives each its own connection, or shares a `threads.Pool` of them. A call that waits
-// for SQLite, on a lock another connection holds or on the disk, is a blocking call: the thread
-// waiting leaves its place to the others, and a collection does not wait for it.
 
 import avin.time.{Duration, seconds}
 
 // ---- Failures ----
 
-// Which constraint a `Constraint` failure broke.
+// Which constraint a statement broke, as the case `Constraint` of [`SqliteCode`] carries it and
+// [`SqliteError.constraint`] answers it.
 @sysl("avin.sqlite.ConstraintKind")
 data ConstraintKind
+  // A `CHECK` whose condition is false for the row.
   Check
+  // A commit hook, set through SQLite's C interface, refused the commit.
   CommitHook
+  // A foreign key: the row it names is not there, or a row that is removed is still named.
   ForeignKey
+  // An SQL function defined through SQLite's C interface reported a broken constraint.
   UserFunction
+  // A NULL in a `NOT NULL` column.
   NotNull
+  // A second row with the same `PRIMARY KEY`.
   PrimaryKey
+  // A trigger refused the change with `raise`.
   Trigger
+  // A second row with the same values in the columns of a `UNIQUE` constraint or index.
   Unique
+  // A virtual table refused the change.
   VirtualTable
+  // A second row with the same rowid, in a table without an `integer primary key`.
   RowId
+  // An `update` trigger deleted the row that the update was changing.
   Pinned
+  // A value of a type that a column of a `STRICT` table does not take.
   DataType
   // SQLite named no particular constraint.
   Unspecified
 
-// What kind of failure SQLite reported, by its primary result code.
+// What kind of failure a [`SqliteError`] is. Each case is one of SQLite's primary result codes,
+// whose name its description gives.
 @sysl("avin.sqlite.Code")
 data SqliteCode
   // `SQLITE_ERROR`: SQL that does not compile, a missing table, and most other mistakes in the SQL.
   Failed
+  // `SQLITE_INTERNAL`: a fault inside SQLite itself.
   Internal
+  // `SQLITE_PERM`: the access asked for could not be given to a new database.
   Permission
+  // `SQLITE_ABORT`: the operation was stopped before it finished. A transaction whose body succeeds
+  // after SQLite has rolled it back fails with it too.
   Abort
-  // Another connection holds a lock the statement needs, for longer than the busy timeout waited.
+  // `SQLITE_BUSY`: another connection holds a lock the statement needs, and held it for longer than
+  // the busy timeout.
   Busy
-  // A table this connection itself is using is locked.
+  // `SQLITE_LOCKED`: a table that this connection itself is using is locked.
   Locked
+  // `SQLITE_NOMEM`: SQLite could not get the memory it needs.
   NoMemory
-  // A write to a database opened read-only, or one the file system will not let the program write.
+  // `SQLITE_READONLY`: a write to a database opened read-only, or to one the file system does not
+  // let the program write.
   ReadOnly
+  // `SQLITE_INTERRUPT`: the statement was interrupted.
   Interrupted
+  // `SQLITE_IOERR`: the operating system reported an error reading or writing a file.
   IoFailure
+  // `SQLITE_CORRUPT`: the database file is damaged.
   Corrupt
+  // `SQLITE_NOTFOUND`: SQLite did not find something it looked for inside itself. SQL that names a
+  // missing table is `Failed`, not this.
   NotFound
+  // `SQLITE_FULL`: the disk, or the database at its greatest size, has no room for the write.
   Full
+  // `SQLITE_CANTOPEN`: the database file, or a file SQLite keeps beside it, cannot be opened.
   CantOpen
+  // `SQLITE_PROTOCOL`: SQLite could not take its locks in write-ahead logging, after many tries.
   Protocol
+  // `SQLITE_EMPTY`: SQLite does not report it now.
   Empty
+  // `SQLITE_SCHEMA`: the schema changed, again and again, while the statement was being compiled.
   Schema
+  // `SQLITE_TOOBIG`: a string, a blob or the SQL text is longer than SQLite takes.
   TooBig
-  // A constraint the schema declares was broken: a duplicate key, a NULL in a `NOT NULL` column, a
-  // `CHECK` or a foreign key.
+  // `SQLITE_CONSTRAINT`: a constraint the schema declares was broken, such as a duplicate key, a
+  // NULL in a `NOT NULL` column, a `CHECK` or a foreign key. `kind` says which.
   Constraint(kind: ConstraintKind)
-  // A value is not of the type asked for: a column read as another type, a datatype a `STRICT`
-  // table refuses.
+  // `SQLITE_MISMATCH`: a value is not of the type asked for. A column read as a type it does not
+  // hold is this, and so are a column the result does not have, a row that is not there, and text
+  // that is not UTF-8.
   Mismatch
-  // The library was used in a way its interface does not allow: a closed connection, SQL holding
-  // no statement or two.
+  // `SQLITE_MISUSE`: a use that is not allowed, such as a closed connection or statement, or SQL
+  // that holds no statement or more than one.
   Misuse
+  // `SQLITE_NOLFS`: the file is larger than the system lets SQLite handle.
   NoLfs
+  // `SQLITE_AUTH`: an authorizer, set through SQLite's C interface, refused the statement.
   Auth
+  // `SQLITE_FORMAT`: SQLite does not report it now.
   Format
-  // A parameter the statement does not have, or one it has that was given no value.
+  // `SQLITE_RANGE`: a parameter the statement does not have was given, or one it has was not.
   ParameterRange
+  // `SQLITE_NOTADB`: the file is not an SQLite database.
   NotADatabase
+  // `SQLITE_NOTICE`: a notice. No call of this module fails with it.
   Notice
+  // `SQLITE_WARNING`: a warning. No call of this module fails with it.
   Warning
-  // A result code this module does not name, as SQLite gave it.
+  // A result code this module does not name; `code` is SQLite's number for it.
   Other(code: int)
 
-// A failure: what kind it is, SQLite's extended result code for it, and SQLite's sentence about it.
+// Why a call on a database failed. `code` is the kind of failure, to match on. `extendedCode` is
+// SQLite's extended result code, a number that says more than `code` for some failures. `message`
+// is a sentence about it, SQLite's own where SQLite found the failure.
+//
+// ```
+// val told = db.execute("insert into accounts values ('ann', 1)") match
+//   Err(e) if e.isUniqueViolation -> "ann has an account already"
+//   Err(e) -> e.message
+//   Ok(_) -> "added"
+// ```
 @sysl("avin.sqlite.Failure")
 data SqliteError(code: SqliteCode, extendedCode: int, message: string)
 
 impl SqliteError
-  // The constraint the failure broke, or `None` where it is not a constraint's.
+  // The constraint that was broken, or `None` where the failure is of another kind.
   constraint -> Option[ConstraintKind] = code match
     Constraint(k) -> Some(k)
     _ -> None
 
-  // Whether a constraint was broken, of any kind.
+  // Whether a constraint of any kind was broken.
   isConstraint -> bool = constraint.isDefined
 
-  // Whether a `UNIQUE` or `PRIMARY KEY` constraint was broken: the row is already there.
+  // Whether a `UNIQUE` or `PRIMARY KEY` constraint was broken: a row with that key exists.
   isUniqueViolation -> bool = constraint match
     Some(Unique) | Some(PrimaryKey) -> true
     _ -> false
 
-  // Whether another connection held the database for longer than the busy timeout: running the
-  // statement again later may succeed.
+  // Whether a lock stopped the statement: the code is `Busy` or `Locked`. Running the statement
+  // again later may succeed.
   isBusy -> bool = code match
     Busy | Locked -> true
     _ -> false
@@ -167,19 +226,27 @@ private openDb(path: string, flags: int) -> Result[Db, SqliteError]
 @sysl("avin.sqlite.open_flags")
 private openFlags(mode: int, uri: bool) -> int
 
-// The version of the SQLite the program runs with, as `3.45.1`.
+// The version of the SQLite library the program runs with, such as `3.45.1`.
 @sysl("avin.sqlite.version")
 version() -> string
 
 // ---- Opening ----
 
-// How a connection is opened. `readOnly` opens an existing database to read; otherwise `create`
-// makes the file where it is not there. `wal` puts a database that is written into write-ahead
-// logging, where readers and a writer do not block one another. `busyTimeout` is how long a
-// statement waits for a lock another connection holds before failing with `Busy`. `foreignKeys`
-// enforces the schema's foreign keys. `statementCacheSize` is how many statements the connection
-// keeps prepared, by their text, for `execute` and `query` to run again without compiling them; 0
-// keeps none. `uri` reads the path as a `file:` URI, with its query parameters.
+// How [`open`] opens a database. Every option has a default, so a program names only those it
+// changes, as in `OpenOptions(readOnly = true)`.
+//
+// - `readOnly` (false) opens an existing database to read; a write then fails with `ReadOnly`.
+// - `create` (true) makes the file where it is not there. With false, a missing file is `CantOpen`.
+//   `readOnly` never makes one.
+// - `wal` (true) puts the database into write-ahead logging, where readers and a writer do not
+//   block one another. The file stays in that mode. It has no effect with `readOnly`, or in memory.
+// - `busyTimeout` (5 seconds) is how long a statement waits for a lock that another connection
+//   holds, before it fails with `Busy`. Zero does not wait. A negative one fails with `Misuse`.
+// - `foreignKeys` (true) makes SQLite enforce the schema's foreign keys.
+// - `statementCacheSize` (64) is how many statements the connection keeps prepared, by their text,
+//   so that running one again does not compile it again. 0 keeps none. A negative one fails with
+//   `Misuse`.
+// - `uri` (false) reads the path as a `file:` URI, with its query parameters.
 data OpenOptions(
     readOnly: bool = false,
     create: bool = true,
@@ -193,11 +260,16 @@ data OpenOptions(
 // The longest busy timeout SQLite takes, in milliseconds.
 private val MaxBusyMillis: long = 2147483647
 
-// Opens the database at `path`, `":memory:"` for a private database in memory, as `options` say.
+// Opens the database in the file `path`, as `options` say, making the file where it is not there.
+// The path `":memory:"` is a new database in memory, which only this connection sees and which is
+// gone when it closes. A file that cannot be opened is `CantOpen`; its directory is not made. A
+// file that is not a database is `NotADatabase`, here or, with `readOnly` or without `wal`, at the
+// first statement that reads it.
 open(path: string, options: OpenOptions = OpenOptions()) -> Result[Connection, SqliteError]
-  if options.statementCacheSize < 0 then return Err(
-    misuse(s"the statement cache's size is ${options.statementCacheSize}: give 0 or more")
-  )
+  if options.statementCacheSize < 0
+    return Err(
+      misuse(s"the statement cache's size is ${options.statementCacheSize}: give 0 or more")
+    )
   if options.busyTimeout.isNegative then return Err(misuse("the busy timeout is negative"))
   val mode = if options.readOnly then 0 else if options.create then 2 else 1
   val db = openDb(path, openFlags(mode, options.uri))?
@@ -217,16 +289,23 @@ private configure(db: Db, options: OpenOptions) -> Result[unit, SqliteError]
 
 // ---- Running statements ----
 
-// What a statement that changes rows did: how many rows it inserted, updated or deleted (0 for a
-// statement that only reads), and the rowid of the last row inserted on the connection.
+// What a statement run by `execute` did. `rows` is how many rows it inserted, updated or deleted: 0
+// for a statement that only reads, and for one such as `create table`. Rows that a trigger or a
+// foreign key's action changed are not counted. `lastInsertRowid` is the rowid of the last row
+// inserted on the connection, by this statement or an earlier one, and 0 before any; for a table
+// with an `integer primary key` it is that key.
 data Changes(rows: long, lastInsertRowid: long)
 
-// A transaction's way of taking its locks: `Deferred` when the first statement needs them,
-// `Immediate` takes the write lock at once (so a transaction that will write never fails part way
-// with `Busy` for want of upgrading its lock), `Exclusive` keeps readers out too, outside WAL.
+// When a transaction takes its locks on the database.
 data TransactionMode
+  // Each lock when a statement first needs it. A transaction that reads and then writes may fail
+  // part way with `Busy`, where another connection writes in between.
   Deferred
+  // The write lock at once, waiting for it up to the busy timeout. Use it for a transaction that is
+  // going to write. Other connections can still read.
   Immediate
+  // The write lock at once, and no other connection can read either. In write-ahead logging it is
+  // the same as `Immediate`.
   Exclusive
 
 // The parameters a statement is run with: by position, `?` and `?NNN`, or by name, `:name`, `@name`
@@ -240,8 +319,24 @@ private class Cached(val stmt: Stmt)
   var used: long = 0
   var busy = false
 
-// A connection to one database. Statements run through `execute` and `query` are prepared once and
-// kept, up to the cache's size, the least recently used given up first.
+// An open database, which [`open`] answers. `path` is the path it was opened with.
+//
+// Each method that runs SQL takes one statement, and values for its parameters. A parameter is
+// written `?` and given by position, or written `:name`, `@name` or `$name` and given in a map by
+// its name, with or without the sign. Every parameter needs a value, and a value too many or too
+// few is `ParameterRange`. Give values as parameters and never paste them into the SQL: a parameter
+// needs no quoting, and text from outside the program cannot change the statement.
+//
+// ```
+// db.queryValue[int]("select ? + ?", 1, 2) // Ok(3)
+// db.queryValue[int]("select :a + :b", {"a": 1, "b": 2}) // Ok(3)
+// ```
+//
+// The connection keeps the statements it runs prepared, by their text, up to
+// `OpenOptions.statementCacheSize` of them, and gives up the least recently used first. So running
+// the same text again is quick, and values given as parameters keep the text the same.
+//
+// Every use of a closed connection that answers a `Result` fails with `Misuse`.
 class Connection private (private val db: Db, val path: string, private val cacheSize: int)
   private var cache = HashMap.empty[string, Cached]()
   private var clock: long = 0
@@ -250,14 +345,20 @@ class Connection private (private val db: Db, val path: string, private val cach
 
   // ---- One statement ----
 
-  // Runs `sql`, its parameters bound to `params` in order, and answers what it changed. A
-  // statement that returns rows, `insert … returning` among them, is run to its end.
+  // Runs `sql` with `params` as its parameters, in order, and answers what it changed. Rows that
+  // the statement returns are dropped; use `query` for an `insert … returning`.
+  //
+  // ```
+  // val added = db.execute("insert into notes (body) values (?)", "buy milk")?
+  // println(added.rows) // prints 1
+  // ```
   execute(
       sql: string,
       params: ToSql*,
   ) -> Result[Changes, SqliteError] = execute(sql, Positional(params))
 
-  // Runs `sql` with its parameters bound by name: `{":id": 7}`. A name may leave out its `:`.
+  // Runs `sql` with its parameters given by name, as in `{"id": 7}` for a parameter `:id`, and
+  // answers what it changed.
   execute(
       sql: string,
       named: Map[string, ToSql],
@@ -266,66 +367,82 @@ class Connection private (private val db: Db, val path: string, private val cach
   private execute(sql: string, params: Params) -> Result[Changes, SqliteError] =
     run(sql, params, s -> changesOf(self, s))
 
-  // The rows `sql` returns, its parameters bound to `params` in order.
-  query(sql: string, params: ToSql*) -> Result[Vector[Row], SqliteError] = run(
-    sql,
-    Positional(params),
-    rowsOf,
-  )
+  // Every row that `sql` returns, with `params` as its parameters, in order. The rows are all held
+  // in memory; `each` reads a large result one row at a time.
+  query(sql: string, params: ToSql*) -> Result[Vector[Row], SqliteError] =
+    run(sql, Positional(params), rowsOf)
 
-  // The rows `sql` returns, its parameters bound by name.
+  // Every row that `sql` returns, with its parameters given by name.
   query(
       sql: string,
       named: Map[string, ToSql],
   ) -> Result[Vector[Row], SqliteError] = run(sql, Named(named), rowsOf)
 
-  // The first row `sql` returns, or `None` where it returns none.
-  queryOne(sql: string, params: ToSql*) -> Result[Option[Row], SqliteError] = run(
-    sql,
-    Positional(params),
-    firstRow,
-  )
+  // The first row that `sql` returns, with `params` as its parameters, in order, or `None` where it
+  // returns none. The rows after the first are not read.
+  queryOne(sql: string, params: ToSql*) -> Result[Option[Row], SqliteError] =
+    run(sql, Positional(params), firstRow)
 
+  // The first row that `sql` returns, with its parameters given by name, or `None` where it returns
+  // none.
   queryOne(
       sql: string,
       named: Map[string, ToSql],
   ) -> Result[Option[Row], SqliteError] = run(sql, Named(named), firstRow)
 
-  // The rows `sql` returns, each read as a `T`.
+  // Every row that `sql` returns, each read as a `T`, with `params` as the statement's parameters,
+  // in order. The first row that cannot be read as a `T` makes the whole call an `Err`. See
+  // [`FromRow`] for the types a row can be read as.
   queryAs[T: FromRow](
       sql: string,
       params: ToSql*,
   ) -> Result[Vector[T], SqliteError] = decodeAll[T](query(sql, params*)?)
 
+  // Every row that `sql` returns, each read as a `T`, with its parameters given by name.
   queryAs[T: FromRow](
       sql: string,
       named: Map[string, ToSql],
   ) -> Result[Vector[T], SqliteError] = decodeAll[T](query(sql, named)?)
 
-  // The first column of the first row `sql` returns, read as a `T`; a statement that returns no
-  // row is a `Mismatch`.
+  // The first column of the first row that `sql` returns, read as a `T`, with `params` as the
+  // statement's parameters, in order: a count, a sum, or one column of one row. A statement that
+  // returns no row is a `Mismatch`; so is a NULL, unless `T` is an `Option`.
   queryValue[T: FromSql](
       sql: string,
       params: ToSql*,
   ) -> Result[T, SqliteError] = valueOf[T](queryOne(sql, params*)?)
 
+  // The first column of the first row that `sql` returns, read as a `T`, with the statement's
+  // parameters given by name. A statement that returns no row is a `Mismatch`.
   queryValue[T: FromSql](
       sql: string,
       named: Map[string, ToSql],
   ) -> Result[T, SqliteError] = valueOf[T](queryOne(sql, named)?)
 
-  // Hands each row `sql` returns to `f` as it is read, without holding them all, and answers how
-  // many there were.
+  // Calls `f` with each row that `sql` returns, as it is read, and answers how many there were.
+  // `params` are the statement's parameters, in order, `[]` where it has none. Only one row is held
+  // at a time, so the result may be of any size. `f` may run other statements on the connection.
   each(sql: string, params: Vector[ToSql], f: (Row) -> unit) -> Result[long, SqliteError] =
     run(sql, Positional(params), s -> eachRow(s, f))
 
-  // Runs every statement `sql` holds, in order, without parameters, stopping at the first that
-  // fails: a schema, or a migration.
+  // Runs every statement that `sql` holds, in order: a schema, or a migration. The statements are
+  // separated by `;` and take no parameters, and the rows they return are dropped. It stops at the
+  // first statement that fails, and what the ones before it did stays; run it inside `transaction`
+  // to undo them too.
   executeScript(sql: string) -> Result[unit, SqliteError]
     usable()?
     db.exec(sql)
 
-  // A statement of the program's own, prepared once to run many times, and kept until it is closed.
+  // Compiles `sql`, one statement, to run many times. It stays prepared until it is closed or
+  // collected, outside the statements that the connection keeps by itself, so it is for a statement
+  // that a loop runs over and over.
+  //
+  // ```
+  // val add = db.prepare("insert into notes (body) values (?)")?
+  // for body in ["one", "two", "three"]
+  //   add.execute(body)?
+  // add.close()
+  // ```
   prepare(sql: string) -> Result[Statement, SqliteError]
     usable()?
     Ok(Statement(self, db.prepare(sql, true)?))
@@ -391,24 +508,37 @@ class Connection private (private val db: Db, val path: string, private val cach
 
   // ---- Transactions ----
 
-  // Runs `f` in a transaction: `BEGIN` first, then `COMMIT` where `f` answers `Ok`, and `ROLLBACK`
-  // where it answers `Err`, or where the thread running it is cancelled. Inside another transaction
-  // it is a savepoint, released or rolled back to in the same way, so transactions nest.
+  // Runs `f` in a transaction and answers what `f` does. Where `f` answers `Ok`, everything it
+  // changed is committed; where it answers `Err`, or the thread is cancelled, none of it is kept.
+  // `f` is given this connection. An `Err` of the commit itself undoes the changes too.
+  //
+  // A transaction inside another is a savepoint: its `Err` undoes only its own changes, and the
+  // outer one goes on. After a `begin` that the program ran itself, use `savepoint`, since a second
+  // `begin` fails.
+  //
+  // ```
+  // transfer(db: Connection, amount: int) -> Result[unit, SqliteError] = db.transaction(c ->
+  //   c.execute("update accounts set balance = balance - ? where name = 'ann'", amount)?
+  //   c.execute("update accounts set balance = balance + ? where name = 'bob'", amount)?
+  //   Ok(()))
+  // ```
   transaction[T](
       f: (Connection) -> Result[T, SqliteError]
   ) -> Result[T, SqliteError] = transaction(Deferred, f)
 
-  // Runs `f` in a transaction that takes its locks as `mode` says; inside another, `mode` is the
-  // outer transaction's.
+  // Runs `f` in a transaction that takes its locks when `mode` says. The form without a mode is
+  // `Deferred`; one that is going to write is better `Immediate`. Inside another transaction,
+  // `mode` has no effect.
   transaction[T](
       mode: TransactionMode,
       f: (Connection) -> Result[T, SqliteError],
   ) -> Result[T, SqliteError] =
     within(if depth == 0 then Some(mode) else None, f)
 
-  // Runs `f` under a savepoint, which a transaction or savepoint inside it may roll back to without
-  // ending the whole: released where `f` answers `Ok`, rolled back to where it answers `Err`.
-  // Outside a transaction a savepoint begins one, as `transaction` does.
+  // Runs `f` under a savepoint and answers what `f` does. Inside a transaction, an `Err` undoes
+  // what `f` changed and nothing before it, and the transaction goes on; it also works after a
+  // `begin` that the program ran itself. Outside a transaction it begins one and commits it, as
+  // `transaction` does.
   savepoint[T](
       f: (Connection) -> Result[T, SqliteError]
   ) -> Result[T, SqliteError] = within(None, f)
@@ -459,30 +589,39 @@ class Connection private (private val db: Db, val path: string, private val cach
 
   // ---- The connection ----
 
-  // Whether a transaction is open, by `transaction` or by the program's own `BEGIN`.
+  // Whether a transaction is open, begun by `transaction`, by `savepoint` or by the program's own
+  // `begin`. A closed connection has none.
   inTransaction -> bool = not closed and not db.autocommit()
 
-  // How many rows the last statement inserted, updated or deleted, and how many every statement has
-  // since the connection opened.
+  // How many rows the last `insert`, `update` or `delete` to finish on the connection changed, 0
+  // before any. A statement of another kind leaves it as it was. Traps on a closed connection,
+  // naming it as closed.
   changes -> long = db.changes()
 
+  // How many rows every `insert`, `update` and `delete` has changed since the connection opened,
+  // with those that triggers and foreign keys' actions changed. Traps on a closed connection,
+  // naming it as closed.
   totalChanges -> long = db.totalChanges()
 
-  // The rowid of the last row inserted on the connection, 0 before any.
+  // The rowid of the last row inserted on the connection, 0 before any; for a table with an
+  // `integer primary key` it is that key. Traps on a closed connection, naming it as closed.
   lastInsertRowid -> long = db.lastInsertRowid()
 
-  // How many statements are prepared on the connection and not yet finalized: those the cache keeps,
-  // those of the program's own not closed, and those a run is using.
+  // How many prepared statements the connection has open: those it keeps by itself, those from
+  // `prepare` that are not closed, and those running now. 0 for a closed connection.
   openStatements -> long = if closed then 0 else db.openStatements()
 
-  // How many statements the cache keeps.
+  // How many statements the connection keeps prepared by itself, at most
+  // `OpenOptions.statementCacheSize`. 0 for a closed connection.
   cachedStatements -> int = cache.size
 
+  // Whether `close` has been called.
   isClosed -> bool = closed
 
-  // Closes the connection: the statements the cache keeps are finalized, and the database is closed
-  // once the program's own statements are closed or collected too. Closing again does nothing; any
-  // other use after it fails with `Misuse`.
+  // Closes the connection. A statement from `prepare` cannot run after it, and the file itself is
+  // let go of once each of those is closed or collected too. Closing again does nothing. After it,
+  // every method that answers a `Result` fails with `Misuse`, and `changes`, `totalChanges` and
+  // `lastInsertRowid`, which have no error to answer, trap.
   close()
     if closed then return
     closed = true
@@ -499,66 +638,89 @@ private beginOf(mode: TransactionMode) -> string = mode match
 
 // ---- Statements of the program's own ----
 
-// A statement prepared by `Connection.prepare`, run as often as needed with new parameters each time.
+// A statement compiled once by [`Connection.prepare`], to run as often as needed with new
+// parameters each time. Its methods are the connection's without the SQL. It cannot run again while
+// it is still running, which only a call inside its own `each` can ask for; that call fails with
+// `Misuse`, and so does one on a closed statement or connection. Asking a closed statement for its
+// `sql`, `parameterCount`, `columnNames` or `isReadOnly` traps.
 class Statement private (private val conn: Connection, private val stmt: Stmt)
   private var closed = false
   private var busy = false
 
-  // The statement's text.
+  // The statement's text, without anything written after it.
   sql -> string = stmt.sql()
 
-  // How many parameters it takes: the largest index, for `?NNN`.
+  // How many values the statement needs for its parameters. A name used twice counts once, and a
+  // numbered parameter such as `?3` makes the count at least its number.
   parameterCount -> int = stmt.parameterCount()
 
-  // The names of its result's columns.
+  // The names of the columns of the rows the statement returns, empty for one that returns none.
   columnNames -> Vector[string] = stmt.columnNames()
 
-  // Whether it changes nothing in the database.
+  // Whether running the statement changes nothing in the database file, as SQLite judges it: true
+  // for a `select`.
   isReadOnly -> bool = stmt.readonly()
 
-  execute(params: ToSql*) -> Result[Changes, SqliteError] = run(
-    Positional(params),
-    s -> changesOf(conn, s),
-  )
+  // Runs the statement with `params` as its parameters, in order, and answers what it changed.
+  execute(params: ToSql*) -> Result[Changes, SqliteError] =
+    run(Positional(params), s -> changesOf(conn, s))
 
-  execute(named: Map[string, ToSql]) -> Result[Changes, SqliteError] = run(
-    Named(named),
-    s -> changesOf(conn, s),
-  )
+  // Runs the statement with its parameters given by name, and answers what it changed.
+  execute(named: Map[string, ToSql]) -> Result[Changes, SqliteError] =
+    run(Named(named), s -> changesOf(conn, s))
 
+  // Every row the statement returns, with `params` as its parameters, in order.
   query(params: ToSql*) -> Result[Vector[Row], SqliteError] = run(Positional(params), rowsOf)
 
+  // Every row the statement returns, with its parameters given by name.
   query(named: Map[string, ToSql]) -> Result[Vector[Row], SqliteError] = run(Named(named), rowsOf)
 
+  // The first row the statement returns, with `params` as its parameters, in order, or `None` where
+  // it returns none.
   queryOne(params: ToSql*) -> Result[Option[Row], SqliteError] = run(Positional(params), firstRow)
 
+  // The first row the statement returns, with its parameters given by name, or `None` where it
+  // returns none.
   queryOne(
       named: Map[string, ToSql]
   ) -> Result[Option[Row], SqliteError] = run(Named(named), firstRow)
 
+  // Every row the statement returns, each read as a `T`, with `params` as its parameters, in order.
+  // The first row that cannot be read as a `T` makes the whole call an `Err`.
   queryAs[T: FromRow](params: ToSql*) -> Result[
     Vector[T],
     SqliteError,
   ] = decodeAll[T](query(params*)?)
 
+  // Every row the statement returns, each read as a `T`, with its parameters given by name.
   queryAs[T: FromRow](
       named: Map[string, ToSql]
   ) -> Result[Vector[T], SqliteError] = decodeAll[T](query(named)?)
 
+  // The first column of the first row the statement returns, read as a `T`, with `params` as its
+  // parameters, in order. A statement that returns no row is a `Mismatch`; so is a NULL, unless `T`
+  // is an `Option`.
   queryValue[T: FromSql](params: ToSql*) -> Result[T, SqliteError] = valueOf[T](queryOne(params*)?)
 
+  // The first column of the first row the statement returns, read as a `T`, with its parameters
+  // given by name. A statement that returns no row is a `Mismatch`.
   queryValue[T: FromSql](
       named: Map[string, ToSql]
   ) -> Result[T, SqliteError] = valueOf[T](queryOne(named)?)
 
+  // Calls `f` with each row the statement returns, as it is read, and answers how many rows there
+  // were. `params` are its parameters, in order, `[]` where it has none. `f` may run other
+  // statements, but running this one again inside it fails with `Misuse`.
   each(
       params: Vector[ToSql],
       f: (Row) -> unit,
   ) -> Result[long, SqliteError] = run(Positional(params), s -> eachRow(s, f))
 
+  // Whether `close` has been called on the statement. Closing its connection does not change it.
   isClosed -> bool = closed
 
-  // Finalizes the statement. Closing again does nothing; running it after fails with `Misuse`.
+  // Closes the statement and frees what SQLite holds for it. Closing again does nothing; running it
+  // afterwards fails with `Misuse`.
   close()
     if closed then return
     closed = true
@@ -567,9 +729,8 @@ class Statement private (private val conn: Connection, private val stmt: Stmt)
   private run[R](params: Params, f: (Stmt) -> Result[R, SqliteError]) -> Result[R, SqliteError]
     if closed then return Err(misuse("the statement is closed"))
     if conn.isClosed then return Err(misuse("the connection is closed"))
-    if busy then return Err(
-      misuse("the statement is already running: a row's `each` cannot run it again")
-    )
+    if busy
+      return Err(misuse("the statement is already running: a row's `each` cannot run it again"))
     busy = true
     defer
       busy = false
@@ -584,11 +745,10 @@ class Statement private (private val conn: Connection, private val stmt: Stmt)
 private bindParams(s: Stmt, params: Params) -> Result[unit, SqliteError] = params match
   Positional(values) ->
     val n = s.parameterCount()
-    if values.length != n then return Err(
-      parameterRange(
+    if values.length != n
+      return Err(parameterRange(
         s"the statement takes ${counted(n, "parameter")} and was given ${values.length}"
-      )
-    )
+      ))
     for i in 0..<n
       bindValue(s, i + 1, values(i).toSql)?
     Ok(())
@@ -600,22 +760,19 @@ private bindParams(s: Stmt, params: Params) -> Result[unit, SqliteError] = param
       if index == 0 then return Err(parameterRange(s"the statement has no parameter `$name`"))
       given(index) = true
       bindValue(s, index, v.toSql)?
-    for i in 1 ..< n + 1
+    for i in 1..<n + 1
       if not given(i)
         val name = s.parameterName(i)
-        return Err(
-          parameterRange(
-            if name == "" then s"parameter $i has no name, so it cannot be given by name" else s"the parameter `$name` was given no value"
-          )
-        )
+        return Err(parameterRange(if name
+            == "" then s"parameter $i has no name, so it cannot be given by name"
+          else s"the parameter `$name` was given no value"))
     Ok(())
 
 // The index of the parameter `name` names, written with its `:`, `@` or `$` or without, or 0.
 private indexOfName(s: Stmt, name: string) -> int
   if name.isEmpty then return 0
-  if name.startsWith(
-    ":"
-  ) or name.startsWith("@") or name.startsWith("$") then return s.parameterIndex(name)
+  if name.startsWith(":") or name.startsWith("@") or name.startsWith("$")
+    return s.parameterIndex(name)
   for prefix in [":", "@", "$"]
     val i = s.parameterIndex(prefix + name)
     if i != 0 then return i
@@ -630,11 +787,13 @@ private bindValue(s: Stmt, index: int, v: SqlValue) -> Result[unit, SqliteError]
 
 private counted(n: int, noun: string) -> string = if n == 1 then s"1 $noun" else s"$n ${noun}s"
 
-// Runs `s`, a statement of `c`, to its end and answers what it changed.
+// Runs `s`, a statement of `c`, to its end and answers what it changed. `c.changes` is the count of the
+// last statement that changed rows, which is `s` only where the connection's total grew.
 private changesOf(c: Connection, s: Stmt) -> Result[Changes, SqliteError]
+  val before = c.totalChanges
   while s.step()?
     ()
-  Ok(Changes(if s.readonly() then 0 else c.changes, c.lastInsertRowid))
+  Ok(Changes(if c.totalChanges == before then 0 else c.changes, c.lastInsertRowid))
 
 private rowsOf(s: Stmt) -> Result[Vector[Row], SqliteError]
   val names = s.columnNames()

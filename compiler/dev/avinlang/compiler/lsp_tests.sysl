@@ -525,6 +525,24 @@ lsp_hover()
     assert_eq(lsp_one(&o.server, lsp_request(8, "textDocument/hover", lsp_test_at(uri, 4, 0))), lsp_reply(8, "null"))
     remove_dir_all(o.dir).unwrap_or(())
 
+@test("lsp: hover on a member with no comment shows that of the member it implements, with a link to it, for a data type's and a built-in type's impl; a rename there follows the trait")
+lsp_hover_inherited()
+    var o = lsp_renaming()
+    val text = "trait Greet\n  // Says hello.\n  hello() -> string\n\ndata Pair(a: int, b: int)\n\nimpl Greet for Pair\n  hello() -> string = \"hi\"\n\nimpl Greet for int\n  hello() -> string = \"one\"\n\nmain()\n  println(Pair(1, 2).hello())\n  println(3.hello())\n"
+    assert_eq(lsp_one(&o.server, lsp_change(o.uri, text)), lsp_publish_of(o.uri, ""))
+    val doc = s"Says hello.\n\nFrom [`Greet.hello`](${o.uri}#L3)"
+    assert_eq(lsp_one(&o.server, lsp_request(2, "textDocument/hover", lsp_test_at(o.uri, 7, 3))),
+        lsp_hover_of(2, "Pair.hello() -> string", doc, 7, 2, 7, 7))
+    assert_eq(lsp_one(&o.server, lsp_request(3, "textDocument/hover", lsp_test_at(o.uri, 13, 22))),
+        lsp_hover_of(3, "Pair.hello() -> string", doc, 13, 21, 13, 26))
+    assert_eq(lsp_one(&o.server, lsp_request(4, "textDocument/hover", lsp_test_at(o.uri, 10, 3))),
+        lsp_hover_of(4, "int.hello() -> string", doc, 10, 2, 10, 7))
+    assert_eq(lsp_one(&o.server, lsp_request(5, "textDocument/hover", lsp_test_at(o.uri, 2, 3))),
+        lsp_hover_of(5, "Greet.hello() -> string", "Says hello.", 2, 2, 2, 7))
+    assert_eq(lsp_rename_at(&o, 6, 10, 3, "greet"),
+        lsp_changes(6, o.uri, s"${lsp_edit(2, 2, 2, 7, "greet")},${lsp_edit(7, 2, 7, 7, "greet")},${lsp_edit(10, 2, 10, 7, "greet")},${lsp_edit(13, 21, 13, 26, "greet")},${lsp_edit(14, 12, 14, 17, "greet")}"))
+    remove_dir_all(o.dir).unwrap_or(())
+
 @test("lsp: hover reads a comment line `/// text` as `// text`, and finds the comment above a `def` and above a method with modifiers")
 lsp_hover_slashes_and_modifiers()
     val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
@@ -539,6 +557,22 @@ lsp_hover_slashes_and_modifiers()
     assert_eq(lsp_one(&server, lsp_request(4, "textDocument/hover", lsp_test_at(uri, 15, 44))),
         lsp_hover_of(4, "B.size() -> int", "Always one.", 15, 43, 15, 47))
     remove_dir_all(dir).unwrap_or(())
+
+@test("lsp: hover and completion show an indented block of a comment, and one fenced with no language, as fenced blocks of Avin, an inherited comment's too, and a text fence as written")
+lsp_hover_indented_code()
+    var o = lsp_renaming()
+    val text = "trait Greet\n  // Says:\n  //\n  //     hello()\n  hello() -> string\n\ndata Pair(a: int, b: int)\n\nimpl Greet for Pair\n  hello() -> string = \"hi\"\n\n// - Use:\n//\n//       twice(2)\n//\n// ```\n// twice(3)\n// ```\n//\n// ```text\n// 4\n// ```\ntwice(n: int) -> int = n * 2\n\nmain() = println(twice(1))\n"
+    assert_eq(lsp_one(&o.server, lsp_change(o.uri, text)), lsp_publish_of(o.uri, ""))
+    assert_eq(lsp_one(&o.server, lsp_request(2, "textDocument/hover", lsp_test_at(o.uri, 9, 3))),
+        lsp_hover_of(2, "Pair.hello() -> string", s"Says:\n\n```avin\nhello()\n```\n\nFrom [`Greet.hello`](${o.uri}#L5)", 9, 2, 9, 7))
+    assert_eq(lsp_one(&o.server, lsp_request(3, "textDocument/hover", lsp_test_at(o.uri, 4, 3))),
+        lsp_hover_of(3, "Greet.hello() -> string", "Says:\n\n```avin\nhello()\n```", 4, 2, 4, 7))
+    val shown = "- Use:\n\n  ```avin\n  twice(2)\n  ```\n\n```avin\ntwice(3)\n```\n\n```text\n4\n```"
+    assert_eq(lsp_one(&o.server, lsp_request(4, "textDocument/hover", lsp_test_at(o.uri, 24, 18))),
+        lsp_hover_of(4, "twice(n: int) -> int", shown, 24, 17, 24, 22))
+    val offered = lsp_one(&o.server, lsp_request(5, "textDocument/completion", lsp_test_at(o.uri, 24, 20)))
+    assert(offered.contains(json_quote(shown)), offered)
+    remove_dir_all(o.dir).unwrap_or(())
 
 @test("lsp: a local `lazy val` is shown with its value's type, where it is read and declared, and its definition is its name")
 lsp_hover_lazy_local()
@@ -683,6 +717,22 @@ lsp_definition_across_modules()
         lsp_location_of(3, geo_uri, 3, 0, 3, 4))
     assert_eq(lsp_one(&server, lsp_request(4, "textDocument/hover", lsp_test_at(uri, 3, 11))),
         lsp_hover_of(4, "area(w: int, h: int) -> int", "The area of a rectangle.", 3, 10, 3, 14))
+    remove_dir_all(dir).unwrap_or(())
+
+@test("lsp: an import of what a `@tests` file declares is no diagnostic and leads to it, and an ordinary use of the name is one at the use")
+lsp_import_from_a_tests_file()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    make_dir_all(dir + "/geo").unwrap()
+    write_text(dir + "/geo/fixtures.avin", "module geo\n\n@tests\n\nthree() -> int = 3\n").unwrap()
+    val text = "import geo.three\n\n@test\nt() = assertEq(three(), 3)\n\nmain() = println(1)\n"
+    write_text(dir + "/main.avin", text).unwrap()
+    val uri = lsp_file_uri(dir + "/main.avin")
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    assert_eq(lsp_one(&server, lsp_request(2, "textDocument/definition", lsp_test_at(uri, 0, 12))),
+        lsp_location_of(2, lsp_file_uri(dir + "/geo/fixtures.avin"), 4, 0, 4, 5))
+    assert_eq(lsp_one(&server, lsp_change(uri, "import geo.three\n\nmain() = println(three())\n")),
+        lsp_publish_of(uri, lsp_error_of(2, 17, 2, 22, "`three` is declared in a `@tests` file, so only `avin test` builds it: a `@test` function, a test hook or another `@tests` file may name it, and nothing else")))
     remove_dir_all(dir).unwrap_or(())
 
 @test("lsp: definition through an export goes to the declaration, from a use, the import and the export")
@@ -861,14 +911,14 @@ private lsp_kinds_text() -> string =
     "data Pair(a: int, b: int)\n" +
     "impl Add for Pair\n" +
     "    add(other: Pair) -> Pair = Pair(a + other.a, b + other.b)\n" +
-    "    static zero() -> Pair = Pair(0, 0)\n" +
+    "    static zero -> Pair = Pair(0, 0)\n" +
     "data Light\n" +
     "    Red\n" +
     "    Green\n" +
     "val limit: int = 1\n" +
     "main()\n" +
     "    var k = geo.area(2, limit)\n" +
-    "    val t = (\"é😀\", Red, k, Pair.zero())\n" +
+    "    val t = (\"é😀\", Red, k, Pair.zero)\n" +
     "    k = Box(t, 1).size()\n" +
     "    print(k)\n"
 
@@ -938,7 +988,7 @@ lsp_references_of_types()
     var o = lsp_kinds()
     val uri = o.uri
     assert_eq(lsp_one(&o.server, lsp_request(2, "textDocument/references", lsp_references_at(uri, 8, 16, false))),
-        lsp_reply(2, s"[${lsp_location(uri, 7, 13, 7, 17)},${lsp_location(uri, 8, 15, 8, 19)},${lsp_location(uri, 8, 24, 8, 28)},${lsp_location(uri, 8, 31, 8, 35)},${lsp_location(uri, 9, 21, 9, 25)},${lsp_location(uri, 9, 28, 9, 32)},${lsp_location(uri, 16, 28, 16, 32)}]"))
+        lsp_reply(2, s"[${lsp_location(uri, 7, 13, 7, 17)},${lsp_location(uri, 8, 15, 8, 19)},${lsp_location(uri, 8, 24, 8, 28)},${lsp_location(uri, 8, 31, 8, 35)},${lsp_location(uri, 9, 19, 9, 23)},${lsp_location(uri, 9, 26, 9, 30)},${lsp_location(uri, 16, 28, 16, 32)}]"))
     // A trait, named after `:` in a class header.
     assert_eq(lsp_one(&o.server, lsp_request(4, "textDocument/references", lsp_references_at(uri, 2, 8, false))),
         lsp_reply(4, s"[${lsp_location(uri, 4, 39, 4, 44)}]"))
@@ -1005,7 +1055,7 @@ lsp_semantic_tokens_of_kinds()
         "8:4:3:method:declaration 8:8:5:parameter:declaration 8:15:4:struct:- 8:24:4:struct:- 8:31:4:struct:- " +
         "8:36:1:property:readonly 8:40:5:parameter:- 8:46:1:property:readonly 8:49:1:property:readonly " +
         "8:53:5:parameter:- 8:59:1:property:readonly " +
-        "9:11:4:method:declaration+static 9:21:4:struct:- 9:28:4:struct:- " +
+        "9:11:4:method:declaration+static 9:19:4:struct:- 9:26:4:struct:- " +
         "10:5:5:enum:declaration " +
         "11:4:3:enumMember:declaration " +
         "12:4:5:enumMember:declaration " +
@@ -1127,7 +1177,7 @@ lsp_completion_members()
 
 @test("lsp: completion after a dot offers the fields of a type that derives a template and the methods the template provides")
 lsp_completion_derived()
-    val text = "trait Kind\n    kind() -> string\n\nderive Kind for T\n    kind() -> string = T.shape().name\n\n" +
+    val text = "trait Kind\n    kind() -> string\n\nderive Kind for T\n    kind() -> string = T.shape.name\n\n" +
         "data Pair(a: int, b: string) derives Kind\n\nmain()\n    val p = Pair(1, \"x\")\n    p.\n"
     val items = lsp_complete_in("t.avin", text, 10, 6, false)
     assert_eq(lsp_item(items, "a").kind, 5)
@@ -1157,6 +1207,27 @@ lsp_completion_parameterless()
     assert_eq(lsp_item(items, "legs").detail, "Dog.legs -> int")
     assert_eq(lsp_item(items, "bark").kind, 2)
     assert_eq(lsp_item(items, "bark").detail, "Dog.bark() -> string")
+
+@test("lsp: the core traits' members complete by their names and are shown without parentheses, on a value, on a type and through a bound")
+lsp_core_members()
+    val on_value = lsp_complete_in("t.avin", "main()\n  val n = 3\n  n.\n", 2, 4, true)
+    for name in ["toString", "negate"]
+        assert_eq(lsp_item(on_value, name).insert, name)
+        assert(!lsp_item(on_value, name).detail.contains("("), lsp_item(on_value, name).detail)
+    val on_type = lsp_complete_in("t.avin", "main()\n  int.\n", 1, 6, true)
+    for name in ["zero", "one"]
+        assert_eq(lsp_item(on_type, name).insert, name)
+        assert(!lsp_item(on_type, name).detail.contains("("), lsp_item(on_type, name).detail)
+    val on_bound = lsp_complete_in("t.avin", "f[T: Numeric](x: T) -> T\n  T.\n", 1, 4, true)
+    assert_eq(lsp_item(on_bound, "zero").insert, "zero")
+    assert(!lsp_item(on_bound, "zero").detail.contains("("), lsp_item(on_bound, "zero").detail)
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    val uri = lsp_file_uri(dir + "/t.avin")
+    var server = lsp_ready()
+    val text = "data P(x: int)\n\nimpl Add for P\n  add(other: P) -> P = other\n  static zero -> P = P(0)\n\nmain() = println(P.zero)\n"
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    lsp_hovers(&server, uri, 2, 6, 20, "P.zero -> P", 19, 23)
+    remove_dir_all(dir).unwrap_or(())
 
 @test("lsp: completion on a Vector offers its own methods and those impls add to its traits")
 lsp_completion_vector()
@@ -1336,6 +1407,30 @@ lsp_completion_half_written()
     assert_eq(lsp_complete_in("t.avin", lsp_animals() + "    // d.\n", 12, 9, false).len(), 0)
     assert_eq(lsp_complete_in("t.avin", lsp_animals() + "    print(\"d.\")\n", 12, 13, false).len(), 0)
 
+// What completion offers in the arm `arm` of a `match` on a `Status[int]`, at column `character`.
+private lsp_field_offers(arm: string, character: int) -> string
+    val text = s"data Status[T]\n  Placed\n  Shipped(carrier: string, id: T, paid: bool)\n\nf(s: Status[int]) -> int = s match\n  $arm\n  _ -> 0\n\nmain() = ()\n"
+    var shown = ""
+    for it in lsp_complete_in("t.avin", text, 5, character, false)
+        shown = shown + (if shown == "" then "" else "; ") + (if it.detail == "" then it.label else it.detail)
+    shown
+
+@test("lsp: completion among a variant's patterns offers the fields not matched yet, by name or by position, at the types the value gives them")
+lsp_completion_field_patterns()
+    assert_eq(lsp_field_offers("Shipped() -> 1", 10), "val carrier: string; val id: int; val paid: bool")
+    assert_eq(lsp_field_offers("Shipped(c, ) -> 1", 13), "val id: int; val paid: bool")
+    assert_eq(lsp_field_offers("Shipped(id = n, ) -> 1", 18), "val carrier: string; val paid: bool")
+    // A name begun, before its `=` and with it, and a line not closed yet.
+    assert_eq(lsp_field_offers("Shipped(id = n, pa) -> 1", 20), "val carrier: string; val paid: bool")
+    assert_eq(lsp_field_offers("Shipped(id = n, pa = p) -> 1", 20), "val carrier: string; val paid: bool")
+    assert_eq(lsp_field_offers("Shipped(id = n, pa", 20), "val carrier: string; val paid: bool")
+    assert_eq(lsp_field_offers("Shipped(id = n, )", 18), "val carrier: string; val paid: bool")
+    // A clause's head, its body not written yet, and an `is` test.
+    val clause = "data Pair(a: int, b: int)\n\nf(p: Pair) -> int\nf(Pair(a = 0)) = 0\nf(Pair(a = x, \nf(_) = 1\n\nmain() = ()\n"
+    assert_eq(lsp_item(lsp_complete_in("t.avin", clause, 4, 14, false), "b").detail, "val b: int")
+    val test = "data Pair(a: int, b: int)\n\nf(p: Pair) -> bool = p is Pair(\n\nmain() = ()\n"
+    assert_eq(lsp_item(lsp_complete_in("t.avin", test, 2, 31, false), "a").detail, "val a: int")
+
 @test("lsp: a completion request publishes nothing and leaves the document's diagnostics and references as they were")
 lsp_completion_leaves_the_document()
     val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
@@ -1433,6 +1528,23 @@ lsp_rename_values()
     assert_eq(lsp_rename_at(&o, 4, 11, 30, "w"), lsp_changes(4, o.uri, width))
     remove_dir_all(o.dir).unwrap_or(())
 
+@test("lsp: rename reaches the places of a multiple assignment: a local, a field, and an element's sequence and index")
+lsp_rename_multiple_assignment()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    val text = "class Pt(var x: int)\nmain()\n    val a = Array(1, 2)\n    var i = 0\n    val p = Pt(3)\n    a(i), p.x, i = p.x, a(i), 1\n"
+    write_text(dir + "/main.avin", text).unwrap()
+    val uri = lsp_file_uri(dir + "/main.avin")
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    var o = Kinds(dir, uri, uri, server)
+    assert_eq(lsp_rename_at(&o, 2, 3, 8, "at"),
+        lsp_changes(2, uri, s"${lsp_edit(3, 8, 3, 9, "at")},${lsp_edit(5, 6, 5, 7, "at")},${lsp_edit(5, 15, 5, 16, "at")},${lsp_edit(5, 26, 5, 27, "at")}"))
+    assert_eq(lsp_rename_at(&o, 3, 5, 12, "left"),
+        lsp_changes(3, uri, s"${lsp_edit(0, 13, 0, 14, "left")},${lsp_edit(5, 12, 5, 13, "left")},${lsp_edit(5, 21, 5, 22, "left")}"))
+    assert_eq(lsp_rename_at(&o, 4, 2, 8, "xs"),
+        lsp_changes(4, uri, s"${lsp_edit(2, 8, 2, 9, "xs")},${lsp_edit(5, 4, 5, 5, "xs")},${lsp_edit(5, 24, 5, 25, "xs")}"))
+    remove_dir_all(dir).unwrap_or(())
+
 @test("lsp: rename changes a record's field with its named arguments and reads, and a type with its uses")
 lsp_rename_data()
     var o = lsp_renaming()
@@ -1444,6 +1556,20 @@ lsp_rename_data()
     assert_eq(lsp_rename_at(&o, 4, 4, 14, "value"),
         lsp_changes(4, o.uri, s"${lsp_edit(4, 14, 4, 18, "value")},${lsp_edit(5, 29, 5, 33, "value")},${lsp_edit(12, 14, 12, 18, "value")}"))
     remove_dir_all(o.dir).unwrap_or(())
+
+@test("lsp: a record's field named in a pattern shows its type, and is renamed with the field, the name it binds left alone")
+lsp_rename_field_pattern()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    val uri = lsp_file_uri(dir + "/main.avin")
+    val text = "data Pair[T](a: T, b: T)\n\nmain()\n  val Pair(b = b) = Pair(a = 1, b = 2)\n  println(b)\n"
+    write_text(dir + "/main.avin", text).unwrap()
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    assert_eq(lsp_one(&server, lsp_request(2, "textDocument/hover", lsp_test_at(uri, 3, 11))),
+        lsp_hover_of(2, "val b: int", "", 3, 11, 3, 12))
+    assert_eq(lsp_one(&server, lsp_request(3, "textDocument/rename", s"{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":3,\"character\":11},\"newName\":\"last\"}")),
+        lsp_changes(3, uri, s"${lsp_edit(0, 19, 0, 20, "last")},${lsp_edit(3, 11, 3, 12, "last")},${lsp_edit(3, 32, 3, 33, "last")}"))
+    remove_dir_all(dir).unwrap_or(())
 
 @test("lsp: rename of a method renames what it overrides and what overrides it, from either")
 lsp_rename_methods()
@@ -1595,7 +1721,7 @@ lsp_prepare_rename_answers()
 @test("lsp: rename of an impl's method follows the trait it implements, and stops at a library trait")
 lsp_rename_impls()
     var o = lsp_renaming()
-    val text = "trait Greet\n    hello() -> string\ndata Pair(a: int, b: int)\nimpl Greet for Pair\n    hello() -> string = \"hi\"\nimpl Add for Pair\n    add(other: Pair) -> Pair = Pair(a + other.a, b + other.b)\n    static zero() -> Pair = Pair(0, 0)\nmain()\n    print(Pair(1, 2).hello())\n    print(Pair(1, 2).add(Pair(3, 4)).a)\n"
+    val text = "trait Greet\n    hello() -> string\ndata Pair(a: int, b: int)\nimpl Greet for Pair\n    hello() -> string = \"hi\"\nimpl Add for Pair\n    add(other: Pair) -> Pair = Pair(a + other.a, b + other.b)\n    static zero -> Pair = Pair(0, 0)\nmain()\n    print(Pair(1, 2).hello())\n    print(Pair(1, 2).add(Pair(3, 4)).a)\n"
     assert_eq(lsp_one(&o.server, lsp_change(o.uri, text)), lsp_publish_of(o.uri, ""))
     assert_eq(lsp_rename_at(&o, 2, 4, 4, "greet"),
         lsp_changes(2, o.uri, s"${lsp_edit(1, 4, 1, 9, "greet")},${lsp_edit(4, 4, 4, 9, "greet")},${lsp_edit(9, 21, 9, 26, "greet")}"))
@@ -2136,6 +2262,40 @@ lsp_ranged_type()
     assert_eq(lsp_one(&server, lsp_request(5, "textDocument/hover", lsp_test_at(uri, 12, 6))),
         lsp_hover_of(5, "type Small = int within 0..10 where self != 5", "Both.", 12, 5, 12, 10))
     remove_dir_all(dir).unwrap_or(())
+
+@test("lsp: hover over a literal type shows its values, on its alias, a parameter and a value")
+lsp_literal_type()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    val uri = lsp_file_uri(dir + "/t.avin")
+    val text = "// A method.\ntype Method = \"GET\" | \"POST\"\n\nsend(m: Method, n: -1 | 1) -> string = m\n\nmain()\n  val m: Method = \"GET\"\n  println(send(m, -1))\n  println(Method.values)\n"
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    assert_eq(lsp_one(&server, lsp_request(2, "textDocument/hover", lsp_test_at(uri, 6, 10))),
+        lsp_hover_of(2, "type Method = \"GET\" | \"POST\"", "A method.", 6, 9, 6, 15))
+    assert_eq(lsp_one(&server, lsp_request(3, "textDocument/hover", lsp_test_at(uri, 6, 6))),
+        lsp_hover_of(3, "val m: \"GET\" | \"POST\"", "", 6, 6, 6, 7))
+    assert_eq(lsp_one(&server, lsp_request(4, "textDocument/hover", lsp_test_at(uri, 3, 16))),
+        lsp_hover_of(4, "n: -1 | 1", "", 3, 16, 3, 17))
+    assert_eq(lsp_one(&server, lsp_request(5, "textDocument/hover", lsp_test_at(uri, 8, 12))),
+        lsp_hover_of(5, "type Method = \"GET\" | \"POST\"", "A method.", 8, 10, 8, 16))
+    remove_dir_all(dir).unwrap_or(())
+
+@test("lsp: completion offers the literals a value may be where a literal type is expected, and none elsewhere")
+lsp_completion_literals()
+    val base = "type Method = \"GET\" | \"POST\"\n\nsend(m: Method, n: int | \"all\") -> string = m\n\nmain()\n  val other = 1\n"
+    val argument = lsp_complete_in("t.avin", base + "  println(send(, 1))\n", 6, 15, false)
+    assert(lsp_offers(argument, "\"GET\""))
+    assert(lsp_offers(argument, "\"POST\""))
+    assert(!lsp_offers(argument, "\"all\""))
+    assert(lsp_offers(argument, "other"))
+    assert_eq(lsp_item(argument, "\"GET\"").detail, "\"GET\": \"GET\" | \"POST\"")
+    val member = lsp_complete_in("t.avin", base + "  println(send(\"GET\", ))\n", 6, 22, false)
+    assert(lsp_offers(member, "\"all\""))
+    assert(!lsp_offers(member, "\"GET\""))
+    val typed = lsp_complete_in("t.avin", base + "  val m: Method = x\n", 6, 19, false)
+    assert(lsp_offers(typed, "\"POST\""))
+    val plain = lsp_complete_in("t.avin", base + "  val s: string = x\n", 6, 19, false)
+    assert(!lsp_offers(plain, "\"GET\""))
 
 @test("lsp: a type alias of another module is reached through its import and use, and is offered where a type is written")
 lsp_type_alias_across_modules()

@@ -1,0 +1,96 @@
+// A derived decoder of each format builds a type with fields of literal types: a value the type holds is
+// read, and any other is the decoder's error, naming the field, the value and the ones allowed, never a
+// trap. The value round-trips through the type's encoder, which writes the field as its root.
+import avin.toml
+import avin.toml.{TomlDecoder, TomlEncoder}
+import avin.msgpack
+import avin.msgpack.{MsgpackDecoder, MsgpackEncoder}
+import avin.cbor
+import avin.cbor.{CborDecoder, CborEncoder}
+import avin.sqlite
+import avin.sqlite.{FromRow, SqliteError}
+
+type LfMethod = "GET" | "POST"
+
+data LfRequest(
+    method: LfMethod,
+    version: 1 | 2 = 1,
+    level: -1 | 0 | 7 = 0,
+) derives Eq, TomlEncoder, TomlDecoder, MsgpackEncoder, MsgpackDecoder, CborEncoder, CborDecoder, FromRow
+
+// The same shape with the fields at their roots, which writes what the literal types refuse.
+data LfWire(method: string, version: int, level: int) derives TomlEncoder, MsgpackEncoder, CborEncoder
+
+// Literal types inside other types, which an encoder writes as their roots there too.
+data LfNested(methods: Vector[LfMethod], last: Option[LfMethod], counts: Map[string, 1 | 2])
+  derives TomlEncoder, MsgpackEncoder, CborEncoder
+
+data LfNestedWire(methods: Vector[string], last: Option[string], counts: Map[string, int])
+  derives TomlEncoder, MsgpackEncoder, CborEncoder
+
+private shown(r: LfRequest) -> string = s"${r.method} ${r.version} ${r.level}"
+
+private tomlRead(text: string) -> string = toml.decode[LfRequest](text) match
+  Ok(r) -> shown(r)
+  Err(e) -> s"$e"
+
+@test("a TOML table decodes into a type with literal-typed fields, and any other value is an error naming the ones allowed")
+literalToml()
+  assertEq(tomlRead("method = 'GET'\n"), "GET 1 0")
+  assertEq(tomlRead("method = 'POST'\nversion = 2\nlevel = -1\n"), "POST 2 -1")
+  assertEq(tomlRead("method = 'PUT'\n"), "method: PUT is not \"GET\" | \"POST\"")
+  assertEq(tomlRead("method = 'get'\n"), "method: get is not \"GET\" | \"POST\"")
+  assertEq(tomlRead("method = ''\n"), "method:  is not \"GET\" | \"POST\"")
+  assertEq(tomlRead("method = 'GET'\nversion = 3\n"), "version: 3 is not 1 | 2")
+  assertEq(tomlRead("method = 'GET'\nlevel = 1\n"), "level: 1 is not -1 | 0 | 7")
+  // A value the root refuses is the root's own error.
+  assertEq(tomlRead("method = 4\n").contains("method"), true)
+  val r = LfRequest("POST", 2, 7)
+  assertEq(toml.decode[LfRequest](toml.encode(r).ok.get), Ok(r))
+
+@test("a MessagePack map decodes into a type with literal-typed fields, and any other value is an error naming the ones allowed")
+literalMsgpack()
+  val r = LfRequest("GET", 2, -1)
+  assertEq(msgpack.decode[LfRequest](msgpack.encode(r)), Ok(r))
+  assertEq(msgpack.encode(r), msgpack.encode(LfWire("GET", 2, -1)))
+  val method = msgpack.decode[LfRequest](msgpack.encode(LfWire("PUT", 1, 0))).mapErr(e -> s"$e")
+  assertEq(method.err.get.contains("PUT is not \"GET\" | \"POST\""), true)
+  assertEq(method.err.get.contains("method"), true)
+  val version = msgpack.decode[LfRequest](msgpack.encode(LfWire("GET", 0, 0))).mapErr(e -> s"$e")
+  assertEq(version.err.get.contains("0 is not 1 | 2"), true)
+
+@test("a CBOR map decodes into a type with literal-typed fields, and any other value is an error naming the ones allowed")
+literalCbor()
+  val r = LfRequest("POST", 1, 7)
+  assertEq(cbor.decode[LfRequest](cbor.encode(r)), Ok(r))
+  assertEq(cbor.encode(r), cbor.encode(LfWire("POST", 1, 7)))
+  val method = cbor.decode[LfRequest](cbor.encode(LfWire("PUT", 1, 0))).mapErr(e -> s"$e")
+  assertEq(method.err.get.contains("PUT is not \"GET\" | \"POST\""), true)
+  assertEq(method.err.get.contains("method"), true)
+  val level = cbor.decode[LfRequest](cbor.encode(LfWire("GET", 1, 2))).mapErr(e -> s"$e")
+  assertEq(level.err.get.contains("2 is not -1 | 0 | 7"), true)
+
+@test("an encoder writes literal types inside a collection, an option and a map as their roots")
+literalNested()
+  val nested = LfNested(["GET", "POST"], Some("GET"), {"a": 1, "b": 2})
+  val wire = LfNestedWire(["GET", "POST"], Some("GET"), {"a": 1, "b": 2})
+  assertEq(toml.encode(nested), toml.encode(wire))
+  assertEq(msgpack.encode(nested), msgpack.encode(wire))
+  assertEq(cbor.encode(nested), cbor.encode(wire))
+
+private rows(sql: string) -> string
+  val db = sqlite.open(":memory:") match
+    Ok(db) -> db
+    Err(e) -> fail(s"$e")
+  db.queryAs[LfRequest](sql) match
+    Ok(rs) -> rs.map(shown).mkString(", ")
+    Err(e) -> e.message
+
+@test("a row reads as a type with literal-typed fields, and any other column value is an error naming the ones allowed")
+literalRows()
+  assertEq(rows("select 'GET' as method union all select 'POST'"), "GET 1 0, POST 1 0")
+  assertEq(rows("select 'GET' as method, 2 as version, -1 as level"), "GET 2 -1")
+  val put = rows("select 'PUT' as method")
+  assertEq(put.contains("PUT is not \"GET\" | \"POST\""), true)
+  assertEq(put.contains("method"), true)
+  assertEq(rows("select 'GET' as method, 9 as version").contains("9 is not 1 | 2"), true)

@@ -7,7 +7,7 @@ weight: 5
 The built-in types are numbers, text and truth values. A program about shapes, cards or orders wants
 types of its own, and `data` declares one.
 
-```text run
+```avin run
 data Point(x: int, y: int)
 
 main()
@@ -33,7 +33,7 @@ whole story.
 A data value is **immutable**: its fields keep the values it was made with. To get a point with a
 different `y`, make a new one; `with` copies a value with the fields you name replaced:
 
-```text run
+```avin run
 data Point(x: int, y: int)
 
 data Player(name: string, at: Point, score: int)
@@ -58,7 +58,7 @@ change, which is what makes immutable values safe to share.
 A data type can have several **variants**, each with its own fields. A shape is a circle or a
 rectangle or a triangle:
 
-```text run
+```avin run
 import avin.math
 
 data Shape
@@ -88,13 +88,14 @@ Triangle(3, 4, 5) has area 6.000
 The patterns `Circle(r)` and `Rect(w, h)` test which variant a shape is and name its fields at the
 same time. A `match` takes data apart the same way. The compiler knows every variant of `Shape`, so
 it checks that every one is handled: add a `Square` variant, and each function that forgets it is an
-error until it learns how.
+error until it learns how. A pattern may also name the fields it wants and leave out the rest:
+`Rect(height = h)` matches any `Rect` and names its second field.
 
 A variant may hold values of its own type, which makes a **recursive** type. A binary search tree is
 either empty or a node with a value and two smaller trees, every value on its left less than its own
 and every one on its right greater:
 
-```text run
+```avin run
 data Tree
   Leaf
   Node(left: Tree, value: int, right: Tree)
@@ -142,7 +143,7 @@ that shares every branch it did not touch with the old.
 Avin has no null. A value that might not be there has the type `Option[T]`: either `Some(value)` or
 `None`. The type says so, so a caller cannot forget to ask.
 
-```text run
+```avin run
 safeDivide(a: int, b: int) -> Option[int] = if b == 0 then None else Some(a / b)
 
 main()
@@ -174,7 +175,7 @@ the answer or `Err` of what went wrong. Here a failure is a `ParseError`, a data
 number and a reason. `impl Display for ParseError` says how one is written as text; chapter 8 explains
 `impl`.
 
-```text run
+```avin run
 data ParseError(line: int, reason: string)
 
 impl Display for ParseError
@@ -203,7 +204,7 @@ Checking every `Result` by hand would be tiring, so `?` does it: `expr?` is the 
 and on an `Err` it returns that `Err` from the function at once. A sum of ages either adds them all up
 or stops at the first that fails:
 
-```text run
+```avin run
 data ParseError(line: int, reason: string)
 
 impl Display for ParseError
@@ -235,7 +236,7 @@ calling a function that returns one and dropping the answer is an error, so a fa
 unseen. `main` itself may return a `Result`, so `?` works there too; an `Err` that reaches the end of
 `main` is written to standard error, and the program exits with status 1.
 
-```text run
+```avin run
 main() -> Result[unit, string]
   val n = "12".toIntOption.okOr("not a number")?
   println(n * 2)

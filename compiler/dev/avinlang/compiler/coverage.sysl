@@ -8,7 +8,8 @@ import sysl.buf.{Buf, buf}
 // row. A column is decided by splitting it on the cases its type enumerates: `true` and `false` for
 // `bool`, and the variants of a data type, whose fields become columns of their own. An integer,
 // byte or char column is split into the stretches of values that no pattern's bounds divide, so
-// literals, ranges, comparisons and `n + k` together cover it when every stretch is matched. A
+// literals, ranges, comparisons and `n + k` together cover it when every stretch is matched. No
+// literals or comparisons cover a string or a real, whose gap is named by a value none of them takes. A
 // column of sequence patterns is split on the sequence's length. Rows with a guard are left out,
 // since a guard may always fail, and an extractor pattern matches no case, since it may answer that
 // it does not match.
@@ -630,6 +631,7 @@ private witness(rows: Buf[Row], types: Buf[&Type], data: CoverageTypes, views: b
     if defaults.len() < rows.len()
         val domain = domain_of(types[0], data)
         if domain.len() > 0 then return witness_ordered(rows, domain, types[0], rest, data, views)
+        if compared_column(rows, views) then return witness_compared(rows, defaults, rest, data, views)
     val cases = cases_of(types[0], rest, data)
     if empty_column(types[0], cases, data) then return None
     if defaults.len() == rows.len() || cases.len() == 0 then return in_front("_", witness(defaults, rest, data, views))
@@ -640,6 +642,114 @@ private witness(rows: Buf[Row], types: Buf[&Type], data: CoverageTypes, views: b
             if unconstrained(head, views) || matches_case(head, case) then specialized.push(specialize(row, case))
         if witness(specialized, case_columns(case, rest), data, views) is Some(parts) then return Some(spell_case(types[0], case, parts, data))
     None
+
+// Whether every pattern that constrains the first column compares it with string or real constants.
+private compared_column(rows: Buf[Row], views: bool) -> bool
+    for row in rows
+        val head = row.items[0]
+        if unconstrained(head, views) then continue
+        val compares = head.kind match
+            PLiteral(value) -> value.kind is StrConst(_) || value.kind is RealConst(_)
+            PBounds(_, _, _) -> true
+            _ -> false
+        if !compares then return false
+    true
+
+// A column of strings or reals that some row compares with constants. Constants never cover such a
+// type, so the column is covered only by the rows that match any value of it, `defaults`; where they
+// leave a gap, it is written with a value the other rows leave out too: a string no row names, or a
+// real no row matches. It is `_` where every number is taken, which leaves out only `NaN`, a value no
+// pattern writes.
+private witness_compared(rows: Buf[Row], defaults: Buf[Row], rest: Buf[&Type], data: CoverageTypes, views: bool) -> Option[Buf[string]]
+    val gap = witness(defaults, rest, data, views)?
+    var strings: Buf[string] = buf()
+    var reals: Buf[real] = buf()
+    for row in rows
+        row.items[0].kind match
+            PLiteral(value) -> value.kind match
+                StrConst(text) -> strings.push(text)
+                RealConst(x) -> add_real(reals, x)
+                _ -> ()
+            PBounds(_, lower, upper) ->
+                if lower is Some(b) then add_real(reals, real_value(b.value))
+                if upper is Some(b) then add_real(reals, real_value(b.value))
+            _ -> ()
+    if strings.len() > 0 then return in_front("\"" + string_unlike(strings) + "\"", Some(gap))
+    for x in real_examples(reals)
+        val shown = spell_real(x)
+        if shown == "" then continue
+        var specialized: Buf[Row] = buf()
+        for row in rows
+            if unconstrained(row.items[0], views) || takes_real(row.items[0], x) then specialized.push(tail_of(row))
+        if witness(specialized, rest, data, views) is Some(parts) then return in_front(shown, Some(parts))
+    in_front("_", Some(gap))
+
+// A string that is none of `taken`, to name as an example: `other`, or `other2` and so on.
+private string_unlike(taken: Buf[string]) -> string
+    var name = "other"
+    var n = 2
+    loop
+        var found = false
+        for t in taken
+            if t == name then found = true
+        if !found then return name
+        name = s"other$n"
+        n += 1
+
+private real_value(e: &TExpr) -> real = e.kind match
+    RealConst(x) -> x
+    _ -> 0.0
+
+// Inserts a real into a sorted list of distinct values.
+private add_real(xs: Buf[real], x: real)
+    var at = 0usize
+    while at < xs.len() && xs[at] < x
+        at += 1
+    if at < xs.len() && xs[at] == x then return
+    xs.push(x)
+    var i = xs.len() - 1
+    while i > at
+        xs[i] = xs[i - 1]
+        i -= 1
+    xs[at] = x
+
+// Reals to try as examples in a column compared with the constants `cuts`, in increasing order: the
+// plain ones first, then one in every stretch the constants divide the numbers into, and the
+// constants themselves.
+private real_examples(cuts: Buf[real]) -> Buf[real]
+    var out: Buf[real] = buf()
+    out.push(0.0)
+    out.push(1.0)
+    out.push(-1.0)
+    if cuts.len() == 0 then return out
+    out.push(cuts[cuts.len() - 1] + 1.0)
+    out.push(cuts[0] - 1.0)
+    for i in 1..<cuts.len()
+        out.push(cuts[i - 1] + (cuts[i] - cuts[i - 1]) / 2.0)
+    for x in cuts
+        out.push(x)
+    out
+
+// Whether a literal or a comparison pattern matches `x`.
+private takes_real(p: &TPattern, x: real) -> bool = p.kind match
+    PLiteral(value) -> real_value(value) == x
+    PBounds(_, lower, upper) ->
+        if lower is Some(b)
+            val low = real_value(b.value)
+            if !(low < x || b.inclusive && low == x) then return false
+        if upper is Some(b)
+            val high = real_value(b.value)
+            if !(x < high || b.inclusive && x == high) then return false
+        true
+    _ -> false
+
+// A real written as a literal pattern, or "" for one with no short decimal spelling.
+private spell_real(x: real) -> string
+    val text = x.to_string()
+    if text.bytes.len > 20 then return ""
+    for b in text.bytes
+        if !(b >= u8('0') && b <= u8('9') || b == u8('.') || b == u8('-')) then return ""
+    if text.contains(".") then text else text + ".0"
 
 // A column of a sequence other than a list, split on its length. With `longest` the most elements
 // any sequence pattern names, every length up to it is a case of its own, and every longer length is

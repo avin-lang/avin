@@ -3,7 +3,7 @@ module avin.crypto
 // SHA-224 and SHA-384 (FIPS 180-4), HMAC over SHA-1, SHA-224 and SHA-384 (RFC 2104), and HKDF (RFC
 // 5869) over SHA-256, SHA-384 and SHA-512, beside the digests at the top of the module.
 
-// SHA-224 of `bytes`, 28 bytes.
+// SHA-224 of `bytes`, 28 bytes, for a format that names it; `sha256` is the usual choice.
 @sysl("avin.rt.digest_sha224")
 sha224(bytes: Vector[byte]) -> Vector[byte]
 
@@ -88,27 +88,40 @@ private rawHkdfExpand512(
 // Traps unless `length` bytes is a length HKDF can make: from one byte up to 255 digests' worth.
 private checkHkdfLength(name: string, length: int, digestSize: int)
   if length < 1 then fail(s"$name: length must be at least 1, was $length")
-  if length > 255 * digestSize then fail(
-    s"$name: length must be at most ${255 * digestSize}, was $length"
-  )
+  if length > 255 * digestSize
+    fail(s"$name: length must be at most ${255 * digestSize}, was $length")
 
 // Traps unless `prk` is at least a digest long, as RFC 5869 asks of a pseudorandom key.
 private checkPrk(name: string, prk: Vector[byte], digestSize: int)
-  if prk.length < digestSize then fail(
-    s"$name: the pseudorandom key must be at least $digestSize bytes, was ${prk.length}"
-  )
+  if prk.length < digestSize
+    fail(s"$name: the pseudorandom key must be at least $digestSize bytes, was ${prk.length}")
 
 // What HKDF wrote into `out`, as the key.
 private derived(result: Result[unit, Fault], out: Array[byte]) -> Vector[byte] = result match
   Ok(_) -> out.toVector
   Err(_) -> fail("HKDF's length is checked before it runs")
 
-// HKDF (RFC 5869) over HMAC-SHA-256: `length` bytes of key from `secret`, which must already be
-// unguessable (a Diffie-Hellman result, a random master key: a password goes to `pbkdf2HmacSha256`),
-// with `salt` (empty is the standard's default) and `info`, the label that keeps keys derived from one
-// secret apart. A `length` below 1 or over 8160 (255 digests) traps.
+// HKDF (RFC 5869) over HMAC-SHA-256: `length` bytes of key from `secret`, with `salt` (empty is the
+// standard's default) and `info`, the label that keeps the keys derived from one secret apart: give
+// each purpose its own. This is the HKDF to choose unless a protocol names another. A `length`
+// below 1 or over 8160 (255 digests) traps.
 //
-//     val encryptionKey = hkdfSha256(master, salt, "app v1 encryption".bytes, 32)
+// The secret must already be unguessable, as a random master key or a Diffie-Hellman result is.
+// Never give it a password: it is fast, so it adds no cost to guessing one. A password goes to
+// `pbkdf2HmacSha256`, or to `avin.crypto.password` to be stored.
+//
+// ```
+// import avin.crypto.hkdfSha256
+// import avin.random.SecureRandom
+//
+// main()
+//   val master = SecureRandom.nextBytes(32).toVector
+//   val salt = SecureRandom.nextBytes(32).toVector
+//   val encryption = hkdfSha256(master, salt, "app v1 encryption".bytes, 32)
+//   val signing = hkdfSha256(master, salt, "app v1 signing".bytes, 32)
+//   println(encryption.length)  // prints 32
+//   println(encryption == signing)  // prints false
+// ```
 hkdfSha256(
     secret: Vector[byte],
     salt: Vector[byte],
@@ -119,7 +132,7 @@ hkdfSha256(
   val out = Array.fill(length, byte(0))
   derived(rawHkdf256(salt, secret, info, out), out)
 
-// HKDF over HMAC-SHA-384; a `length` of at most 12240.
+// HKDF over HMAC-SHA-384. It works as `hkdfSha256` does, with a `length` of at most 12240.
 hkdfSha384(
     secret: Vector[byte],
     salt: Vector[byte],
@@ -130,7 +143,7 @@ hkdfSha384(
   val out = Array.fill(length, byte(0))
   derived(rawHkdf384(salt, secret, info, out), out)
 
-// HKDF over HMAC-SHA-512; a `length` of at most 16320.
+// HKDF over HMAC-SHA-512. It works as `hkdfSha256` does, with a `length` of at most 16320.
 hkdfSha512(
     secret: Vector[byte],
     salt: Vector[byte],
@@ -141,8 +154,9 @@ hkdfSha512(
   val out = Array.fill(length, byte(0))
   derived(rawHkdf512(salt, secret, info, out), out)
 
-// HKDF-Extract over HMAC-SHA-256: the 32-byte pseudorandom key `secret` and `salt` condense to, which
-// is `hmacSha256(salt, secret)`.
+// HKDF-Extract over HMAC-SHA-256 (RFC 5869 § 2.2): the 32-byte pseudorandom key `secret` and
+// `salt` condense to, which is `hmacSha256(salt, secret)`. It is the first half of `hkdfSha256`,
+// for a protocol that keeps this key and expands it several times. The salt comes first here.
 hkdfExtractSha256(
     salt: Vector[byte],
     secret: Vector[byte],
@@ -216,24 +230,33 @@ class Sha224()
   private val raw = newRawSha224()
   private var done: Option[Vector[byte]] = None
 
+  // Adds `bytes` to the input. Every `update` traps once `finish` has been called.
   update(bytes: Vector[byte])
     if done is Some(_) then fail("Sha224.update: the hasher is finished")
     raw.update(bytes)
 
+  // Adds the UTF-8 bytes of `text` to the input.
   update(text: string) = update(text.bytes)
 
+  // Adds the bytes of an array, read in place and not copied.
   update(bytes: Array[byte]) = update(bytes, 0, bytes.length)
 
+  // Adds the bytes at `from ..< until`. A range outside `0 ..< bytes.length`, or with
+  // `from > until`, traps.
   update(bytes: Vector[byte], from: int, until: int)
     if done is Some(_) then fail("Sha224.update: the hasher is finished")
     checkRange("Sha224.update", bytes.length, from, until)
     rawUpdate(raw, bytes, from, until)
 
+  // Adds the bytes of an array at `from ..< until`, read in place and not copied. A range outside
+  // `0 ..< bytes.length`, or with `from > until`, traps.
   update(bytes: Array[byte], from: int, until: int)
     if done is Some(_) then fail("Sha224.update: the hasher is finished")
     checkRange("Sha224.update", bytes.length, from, until)
     rawUpdate(raw, bytes, from, until)
 
+  // The digest of everything added, 28 bytes. Asked again, it gives the same digest. No input can
+  // be added after it.
   finish() -> Vector[byte] = done match
     Some(d) -> d
     None ->
@@ -247,24 +270,33 @@ class Sha384()
   private val raw = newRawSha384()
   private var done: Option[Vector[byte]] = None
 
+  // Adds `bytes` to the input. Every `update` traps once `finish` has been called.
   update(bytes: Vector[byte])
     if done is Some(_) then fail("Sha384.update: the hasher is finished")
     raw.update(bytes)
 
+  // Adds the UTF-8 bytes of `text` to the input.
   update(text: string) = update(text.bytes)
 
+  // Adds the bytes of an array, read in place and not copied.
   update(bytes: Array[byte]) = update(bytes, 0, bytes.length)
 
+  // Adds the bytes at `from ..< until`. A range outside `0 ..< bytes.length`, or with
+  // `from > until`, traps.
   update(bytes: Vector[byte], from: int, until: int)
     if done is Some(_) then fail("Sha384.update: the hasher is finished")
     checkRange("Sha384.update", bytes.length, from, until)
     rawUpdate(raw, bytes, from, until)
 
+  // Adds the bytes of an array at `from ..< until`, read in place and not copied. A range outside
+  // `0 ..< bytes.length`, or with `from > until`, traps.
   update(bytes: Array[byte], from: int, until: int)
     if done is Some(_) then fail("Sha384.update: the hasher is finished")
     checkRange("Sha384.update", bytes.length, from, until)
     rawUpdate(raw, bytes, from, until)
 
+  // The digest of everything added, 48 bytes. Asked again, it gives the same digest. No input can
+  // be added after it.
   finish() -> Vector[byte] = done match
     Some(d) -> d
     None ->

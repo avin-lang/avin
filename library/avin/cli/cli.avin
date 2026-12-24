@@ -1,31 +1,30 @@
+// Command-line arguments. A [`Parser`] declares what a program takes: flags, options with a value
+// of a type, and positional arguments, each with a line of help. Its `parseOrExit` reads the
+// arguments of `main` into [`Args`], whose values are asked for by name and come back as their
+// types. It answers `--help` itself, and tells the user of a mistake.
+//
+// ```
+// import avin.cli
+//
+// val parser = cli.Parser("wc", "Count lines, words and characters.")
+//   .flag("lines", short = 'l', help = "count lines")
+//   .int("top", help = "list the N commonest words", value = "N", default = 10)
+//   .positionals("file", help = "the files to count")
+//
+// main()
+//   val opts = parser.parseOrExit(["-l", "--top=5", "a.txt", "b.txt"])
+//   println(opts.flag("lines"))  // prints true
+//   println(opts.int("top"))  // prints 5
+//   println(opts.strings("file"))  // prints [a.txt, b.txt]
+// ```
+//
+// A program passes `main`'s own `args: Vector[string]` where this one writes its arguments out.
+//
+// A program of several commands, each with options of its own, gives its parser a parser for each
+// with [`command`](Parser.command). One that also takes its settings from the environment and a
+// TOML file reads them with [`parseLayered`](Parser.parseLayered).
 module avin.cli
 
-// Command-line arguments. A `Parser` declares what a program takes: flags, options with a value of a
-// type, and positional arguments, each with a line of help. `parse` reads `main`'s `args` against it
-// into `Args`, whose values are asked for by name and come back as their types; the help text and the
-// usage line are written from the same declarations.
-//
-//     val parser = cli.Parser("wc", "Count lines, words and characters.")
-//         .flag("lines", short = 'l', help = "count lines")
-//         .int("top", help = "list the N commonest words", value = "N")
-//         .positionals("file", help = "the files to count")
-//
-//     main(args: Vector[string]) -> int
-//         val opts = parser.parseOrExit(args)
-//         if opts.flag("lines") then …
-//
-// A program of several commands, each with options of its own, gives its parser a parser for each:
-//
-//     val parser = cli.Parser("todo", "Keep a to-do list.")
-//         .string("file", help = "the list", default = "todo.txt")
-//         .command(cli.Parser("add", "Add a task.").positionals("words", required = true))
-//         .command(cli.Parser("list", "List the tasks.").flag("all"))
-//
-//     val opts = parser.parseOrExit(args)
-//     opts.command match
-//       "add" -> add(opts.string("file"), opts.commandArgs.strings("words"))
-//       …
-//
 // A mistake in the declarations themselves, two options of one name or a default that is not one of
 // the choices, is the program's mistake and traps where it is declared. A mistake on the command line
 // is the user's, and `parse` answers it as an `ArgsError` saying what was wrong.
@@ -35,6 +34,10 @@ import avin.io.NotFound
 import avin.process
 import avin.toml
 import avin.toml.Toml
+
+// `text` as a trap's report shows it, with no character that moves a terminal.
+@intrinsic("terminal_text")
+private terminalText(text: string) -> string
 
 // The character an option without a one-letter form has for its `short`.
 private val noShort = '\u{0}'
@@ -67,12 +70,18 @@ private data Pos(name: string, help: string, required: bool, many: bool)
 // Where an option's value came from, as `Args.origin` answers: the command line, an environment
 // variable, a configuration file, or none of them, so it took its default.
 data Origin
+  // The command line gave it.
   CommandLine
+  // The environment variable `variable` gave it.
   Environment(variable: string)
+  // The configuration file `path` gave it.
   ConfigFile(path: string)
+  // Nothing gave it, so it has its default.
   Default
 
 impl Display for Origin
+  // Writes the place in words, to follow "from" in a message: the command line, the environment
+  // variable by its name, the file's path, or its default.
   display(out: Writer, spec: FormatSpec) = out.writeField(originText(self), spec)
 
 private originText(origin: Origin) -> string
@@ -85,15 +94,24 @@ originText(Default) = "its default"
 // to false.
 private data Layered(values: Vector[string], source: Origin)
 
-// Why `parse` gave no `Args`: the user asked for the help or the version, which `text` holds, or the
-// arguments were not what the program takes. `reason` says what was wrong, `unknown option
-// `--x``; `usage` is the usage line of the parser that found it, `program` that parser's name,
-// `todo add` for a command's, and `hint` the line saying where its help is, empty where it has
-// none. Its `message` is the text or the reason; its `report` is all of it, as `parseOrExit`
-// writes it.
+// Why `parse` gave no `Args`: the user asked for the help or the version, or the arguments were not
+// what the program takes. A program that calls `parse` itself writes the error's `report` and ends
+// with its `exitCode`, which is what `parseOrExit` does.
+//
+// ```
+// val parser = Parser("greet").string("name")
+// val error = parser.parse(["--nmae", "Ann"]).err.get
+// println(error.message)  // prints unknown option `--nmae`
+// println(error.exitCode)  // prints 2
+// ```
 data ArgsError
+  // The user asked for the help, with `--help`, `-h` or the command `help`; `text` is the help.
   HelpRequested(text: string)
+  // The user asked for the version, with `--version`; `text` is the program's name and version.
   VersionRequested(text: string)
+  // The arguments are not what the program takes. `reason` says what was wrong; `usage` is the
+  // usage line of the parser that found it, `program` that parser's name, `todo add` for a
+  // command's, and `hint` the line saying where its help is, empty where it has none.
   Invalid(reason: string, usage: string, program: string, hint: string)
 
 impl Error for ArgsError
@@ -107,31 +125,57 @@ impl ArgsError
   // The whole text to show for this error, each line ending in a newline: the help, or the version;
   // or the program's name and the reason, the usage line, and the hint where there is one. A
   // program that reads command lines without ending, a shell or a script runner, writes it and
-  // carries on.
+  // carries on. A mistake may quote what the user typed, so no character of its report moves a
+  // terminal: one that would is written as a trap's report writes it, `\u{1b}`.
   report -> string = self match
     HelpRequested(text) -> if text.endsWith("\n") then text else text + "\n"
     VersionRequested(text) -> text + "\n"
     Invalid(reason, usage, program, hint) ->
       val head = s"$program: $reason\n$usage\n"
-      if hint == "" then head else s"$head$hint\n"
+      terminalText(if hint == "" then head else s"$head$hint\n")
 
   // The status a program ending on this error exits with: 0 for the help or the version the user
   // asked for, 2 for a mistake.
   exitCode -> int = if self is Invalid(_, _, _, _) then 2 else 0
 
-// What a program takes on its command line. Each method that declares something answers a new parser
-// and leaves this one as it was. `name` is the program's name in the usage line and the messages,
-// `about` a sentence for the help, and a `version` that is not empty gives the program `--version`.
-// Every parser has `--help`, and `-h` for it, unless the program declares an option of that name or
-// that letter itself. A program makes one with `Parser(name, about, version)`, the companion's
-// `apply`: the constructor also takes what was declared, which is the module's own.
+// Makes parsers: `Parser("wc", "Count words.")` is one that declares nothing yet.
 object Parser
+  // The constructor also takes what was declared, which is the module's own.
+
+  // A parser for the program `name`, with `about`, a sentence for its help, and its `version`,
+  // which gives the program `--version` where it is not empty.
   apply(
       name: string,
       about: string = "",
       version: string = "",
   ) -> Parser = Parser(name, about, version, [], [], [])
 
+// What a program takes on its command line. Make one with `Parser(name, about, version)`, declare
+// each option and argument by a call of its own, and read the arguments with `parseOrExit`, or with
+// `parse` to handle a mistake in the program. A parser never changes: each method that declares
+// something answers a new parser and leaves this one as it was. Every parser has `--help`, and `-h`
+// for it, unless the program declares an option of that name or that letter itself.
+//
+// Options may stand before, between and after the positional arguments, and `--` ends them. A
+// mistake in the declarations, such as two options of one name, is the program's own and traps
+// where it is declared.
+//
+// - `name` is the program's name, in the usage line and the messages; for a command, the word that
+//   names it.
+// - `about` is the sentence the help says about the program, or empty for none.
+// - `version` is what `--version` answers with, or empty for a program without that option.
+//
+// ```
+// val parser = Parser("resize", "Change the size of a picture.")
+//   .int("width", short = 'w', help = "the new width", required = true)
+//   .choice("format", ["png", "jpeg"], help = "the output's format", default = "png")
+//   .positional("file")
+// println(parser.usage)  // prints Usage: resize --width <width> [options] <file>
+// val opts = parser.parse(["cat.png", "-w", "640"]).ok.get
+// println(opts.int("width"))  // prints 640
+// println(opts.string("format"))  // prints png
+// println(opts.string("file"))  // prints cat.png
+// ```
 class Parser private (
     val name: string,
     val about: string = "",
@@ -148,7 +192,10 @@ class Parser private (
   // The same parser, with the option `--name` taking a text value. Where it is not given its value
   // is `default`. A `required` option must be given; a `repeated` one may be given any number of
   // times, each value kept, where a second value of another option replaces the first. `value`
-  // names the value in the help: `--out <file>`; it is the option's name when it is empty.
+  // names the value in the help: `--out <file>`; it is the option's name when it is empty. `short`
+  // is a letter for it, `-o`. Read the value with `Args.string`, or `Args.strings` for a repeated
+  // one. A name or a letter declared already traps, as does a name that begins with `-` or holds
+  // `=`.
   string(
       name: string,
       short: char = noShort,
@@ -157,11 +204,20 @@ class Parser private (
       required: bool = false,
       repeated: bool = false,
       value: string = "",
-  ) -> Parser = withOption(
-    Opt(name, short, help, Text, default, default != "", required, repeated, value)
-  )
+  ) -> Parser = withOption(Opt(
+    name,
+    short,
+    help,
+    Text,
+    default,
+    default != "",
+    required,
+    repeated,
+    value,
+  ))
 
-  // As `string`, for an option whose value is an `int`: `--top 5`, `--top=-1`.
+  // As `string`, for an option whose value is an `int`: `--top 5`, `--top=-1`. Read it with
+  // `Args.int` or `Args.ints`. The help shows a default other than 0.
   int(
       name: string,
       short: char = noShort,
@@ -170,11 +226,20 @@ class Parser private (
       required: bool = false,
       repeated: bool = false,
       value: string = "",
-  ) -> Parser = withOption(
-    Opt(name, short, help, Whole, s"$default", default != 0, required, repeated, value)
-  )
+  ) -> Parser = withOption(Opt(
+    name,
+    short,
+    help,
+    Whole,
+    s"$default",
+    default != 0,
+    required,
+    repeated,
+    value,
+  ))
 
-  // As `string`, for an option whose value is a `real`: `--scale 1.5`.
+  // As `string`, for an option whose value is a `real`: `--scale 1.5`. Read it with `Args.real` or
+  // `Args.reals`. The help shows a default other than 0.
   real(
       name: string,
       short: char = noShort,
@@ -183,9 +248,17 @@ class Parser private (
       required: bool = false,
       repeated: bool = false,
       value: string = "",
-  ) -> Parser = withOption(
-    Opt(name, short, help, Fraction, s"$default", default != 0.0, required, repeated, value)
-  )
+  ) -> Parser = withOption(Opt(
+    name,
+    short,
+    help,
+    Fraction,
+    s"$default",
+    default != 0.0,
+    required,
+    repeated,
+    value,
+  ))
 
   // As `string`, for an option whose value is one of `choices`, exactly as written: `--format
   // json`. Its value is read with `Args.string`. A `default` that is not empty must be one of the
@@ -202,28 +275,27 @@ class Parser private (
     if choices.isEmpty then fail(s"cli: the choice `--$name` has no choices")
     if default != "" and not choices.contains(default)
       fail(s"cli: the default `$default` of `--$name` is not one of its choices")
-    withOption(
-      Opt(
-        name,
-        short,
-        help,
-        OneOf(choices),
-        default,
-        default != "",
-        required,
-        repeated,
-        choices.mkString("|"),
-      )
-    )
+    withOption(Opt(
+      name,
+      short,
+      help,
+      OneOf(choices),
+      default,
+      default != "",
+      required,
+      repeated,
+      choices.mkString("|"),
+    ))
 
   // The same parser, taking one more positional argument, after those declared before it. A
   // `required` one must be given; one that is not may be left off, and every argument after it
-  // must then be optional too.
+  // must then be optional too. Read it with `Args.string`, which is empty where it was left off.
   positional(name: string, help: string = "", required: bool = true) -> Parser =
     withArgument(Pos(name, help, required, false))
 
   // The same parser, taking every argument left after the positional ones before it, none or more,
-  // or one or more where it is `required`. It is the last argument declared.
+  // or one or more where it is `required`. It is the last argument declared. Read them with
+  // `Args.strings`.
   positionals(name: string, help: string = "", required: bool = false) -> Parser =
     withArgument(Pos(name, help, required, true))
 
@@ -232,13 +304,26 @@ class Parser private (
   // arguments: the first argument that is not an option, or one of its values, names the command,
   // and every argument after it is the command's, read by `sub`, which may have commands of its own.
   // Every parser with commands also has the command `help`, `prog help add`, unless the program
-  // declares one of that name itself.
+  // declares one of that name itself. `Args.command` says which command was given, and
+  // `Args.commandArgs` holds its arguments.
+  //
+  // ```
+  // val parser = Parser("todo", "Keep a to-do list.")
+  //   .string("file", help = "the list", default = "todo.txt")
+  //   .command(Parser("add", "Add a task.").positionals("words", required = true))
+  //   .command(Parser("list", "List the tasks.").flag("all"))
+  // val opts = parser.parse(["--file", "home.txt", "add", "buy", "milk"]).ok.get
+  // opts.command match
+  //   "add" -> println(opts.commandArgs.strings("words").mkString(" "))  // prints buy milk
+  //   "list" -> println("everything")
+  //   _ -> ()
+  // println(opts.string("file"))  // prints home.txt
+  // ```
   command(sub: Parser) -> Parser
     if sub.name == "" or sub.name.startsWith("-") or sub.name.contains(" ")
       fail(s"cli: `${sub.name}` is not a command name; it is one word, not starting with `-`")
-    if commands.exists(_.name == sub.name) then fail(
-      s"cli: the command `${sub.name}` is declared twice"
-    )
+    if commands.exists(_.name == sub.name)
+      fail(s"cli: the command `${sub.name}` is declared twice")
     if arguments.nonEmpty
       fail(s"cli: `$name` takes positional arguments, so it cannot take the command `${sub.name}`")
     Parser(name, about, version, options, arguments, commands :+ sub)
@@ -251,10 +336,8 @@ class Parser private (
   // its value, `-n5` or `-n 5`. An option's value is the next argument whatever it starts with, so
   // `--top -1` is -1. Every argument after `--` is positional. Where the parser has commands, the
   // first positional argument names one, and the arguments after it are that command's.
-  parse(args: Vector[string]) -> Result[Args, ArgsError] = parseOver(
-    args,
-    HashMap.empty[string, Layered](),
-  )
+  parse(args: Vector[string]) -> Result[Args, ArgsError] =
+    parseOver(args, HashMap.empty[string, Layered]())
 
   // As `parse`, with each option the command line does not give taken from the environment, else from
   // the TOML file `file`, else its default: the command line wins over the environment, the
@@ -276,6 +359,17 @@ class Parser private (
   // not a string ``, `` the environment variable `APP_PORT` needs an int, not `eighty` ``, or a TOML
   // error with its line and column, `app.toml: '=' where a value was expected at line 2, column 8`.
   // `--help` and `--version` are answered whatever the file and the environment hold.
+  //
+  // `env` is the process's environment unless a test gives another.
+  //
+  // ```
+  // val parser = Parser("serve").int("port", default = 80).string("host", default = "localhost")
+  // val env = {"APP_PORT": "8080"}
+  // val opts = parser.parseLayered([], envPrefix = "APP_", env = env).ok.get
+  // println(opts.int("port"))  // prints 8080
+  // println(opts.origin("port"))  // prints the environment variable `APP_PORT`
+  // println(opts.origin("host"))  // prints its default
+  // ```
   parseLayered(
       args: Vector[string],
       file: string = "",
@@ -290,7 +384,8 @@ class Parser private (
           toml.parse(bytes) match
             Ok(table) -> config = Some(table)
             Err(e) -> return askedOr(args, wrong(s"$file: $e"))
-        Err(e) -> if not (e.kind == NotFound and not fileRequired) then return askedOr(args, wrong(s"$e"))
+        Err(e) ->
+          if not (e.kind == NotFound and not fileRequired) then return askedOr(args, wrong(s"$e"))
     layeredOver(args, config, file, envPrefix, env)
 
   // As `parseLayered`, with the configuration already read: `config`, a TOML table, named `source` in
@@ -361,9 +456,8 @@ class Parser private (
         )
         None ->
           val nested = v match
-            Toml.Table(inner) -> if options.exists(
-              _.name.startsWith(key + ".")
-            ) then Some(inner) else None
+            Toml.Table(inner) ->
+              if options.exists(_.name.startsWith(key + ".")) then Some(inner) else None
             _ -> None
           acc = nested match
             Some(inner) -> fromFile(inner, key, source, acc)?
@@ -377,9 +471,8 @@ class Parser private (
   // The values a configuration gives `o`, at `place`: each element of an array for a repeated option.
   private fileValues(o: Opt, place: string, v: Toml) -> Result[Vector[string], ArgsError] = v match
     Toml.Arr(items) ->
-      if not o.repeated or o.kind is Switch then return Err(
-        wrong(s"$place takes one value, not an array")
-      )
+      if not o.repeated or o.kind is Switch
+        return Err(wrong(s"$place takes one value, not an array"))
       var out = Vector.empty[string]()
       for item in items
         out = out ++ fileValue(o, place, item)?
@@ -398,15 +491,16 @@ class Parser private (
       Toml.Str(s) -> Ok([s])
       _ -> Err(wrong(s"$place needs a string, not ${v.kind}"))
     Whole -> v match
-      Toml.Integer(n) -> if v.asInt.isDefined then Ok([s"$n"]) else Err(
-        wrong(s"$place needs an int, and $n does not fit one")
-      )
+      Toml.Integer(n) ->
+        if v.asInt.isDefined
+          Ok([s"$n"])
+        else
+          Err(wrong(s"$place needs an int, and $n does not fit one"))
       _ -> Err(wrong(s"$place needs an int, not ${v.kind}"))
     Fraction -> v match
       Toml.Integer(n) -> Ok([s"$n"])
-      Toml.Float(x) -> if x.isFinite then Ok([s"$x"]) else Err(
-        wrong(s"$place needs a finite number, not $x")
-      )
+      Toml.Float(x) ->
+        if x.isFinite then Ok([s"$x"]) else Err(wrong(s"$place needs a finite number, not $x"))
       _ -> Err(wrong(s"$place needs a number, not ${v.kind}"))
     OneOf(choices) -> v match
       Toml.Str(s) ->
@@ -493,9 +587,8 @@ class Parser private (
             checked(opt, s"`$spelled`", text)?
             seen = recorded(seen, opt, text)
             j = letters.length
-    if commands.nonEmpty then return invalid(
-      s"missing command; the commands are ${listed(commandNames)}"
-    )
+    if commands.nonEmpty
+      return invalid(s"missing command; the commands are ${listed(commandNames)}")
     var k = 0
     for p in arguments
       if p.many
@@ -548,9 +641,8 @@ class Parser private (
     var line = s"Usage: $name"
     for o in options
       if o.required then line = s"$line ${spelling(o)}"
-    if options.exists(
-      o -> not o.required
-    ) or helpByName or versionByName then line = s"$line [options]"
+    if options.exists(o -> not o.required) or helpByName or versionByName
+      line = s"$line [options]"
     for p in arguments
       val shape = if p.many then s"<${p.name}>..." else s"<${p.name}>"
       line = if p.required then s"$line $shape" else s"$line [$shape]"
@@ -574,10 +666,11 @@ class Parser private (
     for o in options
       val letter = if o.short == noShort then "    " else s"-${o.short}, "
       rows = rows :+ (letter + spelling(o), described(o))
-    if helpByName then rows = rows :+ (
-      (if helpByLetter then "-h, " else "    ") + "--help",
-      "show this help and exit",
-    )
+    if helpByName
+      rows = rows :+ (
+        (if helpByLetter then "-h, " else "    ") + "--help",
+        "show this help and exit",
+      )
     if versionByName then rows = rows :+ ("    --version", "show the version and exit")
     var width = 0
     for (left, _) in rows
@@ -628,14 +721,8 @@ class Parser private (
 
   // The parser of a command, as it reads that command's arguments: named after the program and the
   // command, `todo add`, in its usage line, its help and its messages.
-  private within(program: string) -> Parser = Parser(
-    s"$program $name",
-    about,
-    version,
-    options,
-    arguments,
-    commands,
-  )
+  private within(program: string) -> Parser =
+    Parser(s"$program $name", about, version, options, arguments, commands)
 
   // The command `word` read from `rest`, the arguments after it, once the options before it were
   // read into `seen`.
@@ -680,9 +767,8 @@ class Parser private (
   private withOption(o: Opt) -> Parser
     if o.name == "" or o.name.startsWith("-") or o.name.contains("=")
       fail(s"cli: `${o.name}` is not an option name; it is written without dashes, `verbose`")
-    if o.short == '-' or o.short == ' ' then fail(
-      s"cli: `${o.short}` cannot be the letter of `--${o.name}`"
-    )
+    if o.short == '-' or o.short == ' '
+      fail(s"cli: `${o.short}` cannot be the letter of `--${o.name}`")
     if options.exists(_.name == o.name) or arguments.exists(_.name == o.name)
       fail(s"cli: `${o.name}` is declared twice")
     if o.short != noShort and options.exists(_.short == o.short)
@@ -694,14 +780,12 @@ class Parser private (
     if p.name == "" then fail("cli: an argument needs a name")
     if options.exists(_.name == p.name) or arguments.exists(_.name == p.name)
       fail(s"cli: `${p.name}` is declared twice")
-    if arguments.exists(_.many) then fail(
-      s"cli: `<${p.name}>` follows an argument that takes the rest"
-    )
+    if arguments.exists(_.many)
+      fail(s"cli: `<${p.name}>` follows an argument that takes the rest")
     if p.required and arguments.exists(not _.required)
       fail(s"cli: the required `<${p.name}>` follows an optional argument")
-    if commands.nonEmpty then fail(
-      s"cli: `$name` takes commands, so it cannot take the argument `<${p.name}>`"
-    )
+    if commands.nonEmpty
+      fail(s"cli: `$name` takes commands, so it cannot take the argument `<${p.name}>`")
     Parser(name, about, version, options, arguments :+ p, commands)
 
   // An `Invalid` error of `message`, from this parser.
@@ -713,13 +797,15 @@ class Parser private (
   // ``, or the variable or the file's key it came from.
   private checked(o: Opt, place: string, text: string) -> Result[unit, ArgsError] = o.kind match
     Whole ->
-      if text.toIntOption is Some(_) then Ok(()) else Err(
-        wrong(s"$place needs an int, not `$text`")
-      )
+      if text.toIntOption is Some(_)
+        Ok(())
+      else
+        Err(wrong(s"$place needs an int, not `$text`"))
     Fraction ->
-      if text.toRealOption is Some(_) then Ok(()) else Err(
-        wrong(s"$place needs a number, not `$text`")
-      )
+      if text.toRealOption is Some(_)
+        Ok(())
+      else
+        Err(wrong(s"$place needs a number, not `$text`"))
     OneOf(choices) ->
       if choices.contains(text) then Ok(())
       else Err(wrong(s"$place must be one of ${listed(choices)}, not `$text`"))
@@ -812,7 +898,7 @@ class Args private (
     Some(a) -> a
     None -> fail("cli: no command was read; the parser declares none")
 
-  // Whether the flag `name` was given.
+  // Whether the flag `name` was given, or set to true by the environment or the configuration file.
   flag(name: string) -> bool = count(name) > 0
 
   // How many times the flag `name` was given: 3 for `-vvv` or `-v -v -v`.
@@ -837,7 +923,7 @@ class Args private (
   string(name: string) -> string = last(name, textual(name))
 
   // Every text given for a repeated option, in order, or the default alone where none was and it
-  // has one; or every argument a positional argument that takes the rest took.
+  // has one that is not empty; or every argument a positional argument that takes the rest took.
   strings(name: string) -> Vector[string] = every(name, textual(name))
 
   // The value of the int option `name`: the last given, else its default.
@@ -845,7 +931,8 @@ class Args private (
     expect(name, "an int", k -> k is Whole)
     last(name, true).toIntOption.get
 
-  // Every value given for the repeated int option `name`, or its default alone where none was.
+  // Every value given for the repeated int option `name`, in order, or its default alone where none
+  // was. A default of 0 counts as no default, and gives an empty vector.
   ints(name: string) -> Vector[int]
     expect(name, "an int", k -> k is Whole)
     every(name, true).map(_.toIntOption.get)
@@ -855,14 +942,14 @@ class Args private (
     expect(name, "a real", k -> k is Fraction)
     last(name, true).toRealOption.get
 
-  // Every value given for the repeated real option `name`, or its default alone where none was.
+  // Every value given for the repeated real option `name`, in order, or its default alone where
+  // none was. A default of 0 counts as no default, and gives an empty vector.
   reals(name: string) -> Vector[real]
     expect(name, "a real", k -> k is Fraction)
     every(name, true).map(_.toRealOption.get)
 
-  private declared(name: string) -> bool = options.exists(
-    _.name == name
-  ) or arguments.exists(_.name == name)
+  private declared(name: string) -> bool =
+    options.exists(_.name == name) or arguments.exists(_.name == name)
 
   // Whether `name` is a text option, a choice or a positional argument, trapping where it is none.
   private textual(name: string) -> bool
@@ -873,13 +960,12 @@ class Args private (
   // Traps unless `name` is an option whose kind `fits`.
   private expect(name: string, wanted: string, fits: (Kind) -> bool)
     options.find(_.name == name) match
-      Some(o) -> if not fits(o.kind) then fail(
-        s"cli: `--$name` is ${kindName(o.kind)} option, asked for as $wanted"
-      )
+      Some(o) ->
+        if not fits(o.kind)
+          fail(s"cli: `--$name` is ${kindName(o.kind)} option, asked for as $wanted")
       None ->
-        if arguments.exists(_.name == name) then fail(
-          s"cli: the argument `<$name>` is a string, asked for as $wanted"
-        )
+        if arguments.exists(_.name == name)
+          fail(s"cli: the argument `<$name>` is a string, asked for as $wanted")
         fail(s"cli: no option is declared as `--$name`")
 
   // The last value of `name`, or its default. `isOption` is false for a positional argument, whose

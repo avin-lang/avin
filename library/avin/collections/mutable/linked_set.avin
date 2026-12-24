@@ -2,13 +2,29 @@ module avin.collections.mutable
 
 import avin.{Set as ImmutableSet}
 
-// A mutable set that remembers the order its elements were first added in: iteration and the display
-// visit them oldest first. Adding an element that is present leaves it where it was; `addLast` and
-// `moveToEnd` make it the newest. An element that is removed and added again is new. `removeFirst()`
-// and `removeLast()` take the oldest and the newest element. Its elements are the keys of a
-// `LinkedMap` whose values are `()`, so removing during an iteration is safe as it is there. A set is
-// the predicate of membership, `(A) -> bool`.
+// A mutable set whose elements stand in a line, oldest first, which the program can take from and
+// reorder. It is best for a list of waiting work where each piece may wait only once.
+//
+// It has everything [Set] has. Beyond that, `removeFirst()` and `removeLast()` take the oldest and
+// the newest element, `headOption` and `lastOption` look at them, and `addLast` and `moveToEnd`
+// make an element the newest. Adding an element that is present leaves it where it was; one that is
+// removed and added again is new. Finding, adding, moving and removing an element each take
+// constant time on average.
+//
+// Iteration and the display visit the elements oldest first. The set may be changed while a loop
+// goes through it: an element removed before it is reached is not given, one that stays in its
+// place is given exactly once, and one added or moved to the end may be given or not. A set is the
+// predicate of membership, `(A) -> bool`.
+//
+// ```
+// val waiting = LinkedSet("a", "b", "a", "c")
+// println(waiting)               // prints {a, b, c}
+// println(waiting.removeFirst()) // prints a
+// waiting.addLast("b")
+// println(waiting)               // prints {c, b}
+// ```
 class LinkedSet[A: Eq & Hash]: Iterable[A], (A) -> bool, ErasedSet
+  // The elements are the keys of a linked map whose values are `()`.
   private val table = LinkedMap[A, unit]()
 
   // The number of elements.
@@ -17,10 +33,15 @@ class LinkedSet[A: Eq & Hash]: Iterable[A], (A) -> bool, ErasedSet
   // The number of elements, which the set holds: the same as `size`.
   override knownSize -> int = size
 
+  override holdsElements -> bool = true
+
+  // Whether the set holds no elements.
   isEmpty -> bool = table.isEmpty
 
+  // Whether the set holds at least one element.
   nonEmpty -> bool = table.nonEmpty
 
+  // Whether an element equal to `element` is in the set.
   contains(element: A) -> bool = table.contains(element)
 
   // Whether `element` is in the set: `s(x)` is `s.contains(x)`.
@@ -68,9 +89,9 @@ class LinkedSet[A: Eq & Hash]: Iterable[A], (A) -> bool, ErasedSet
   // Removes every element.
   clear() = table.clear()
 
-  // Adds every element of `elements`, in order.
+  // Adds every element of `elements`, in order, those it had when the call began.
   addAll(elements: Iterable[A])
-    for x in elements do table(x) = ()
+    for x in settled(elements, elements === self) do table(x) = ()
 
   // Adds `element`: `s += x`, which needs no `var`.
   +=(element: A)
@@ -84,11 +105,11 @@ class LinkedSet[A: Eq & Hash]: Iterable[A], (A) -> bool, ErasedSet
   // Adds every element of `elements`: `s ++= xs`.
   ++=(elements: Iterable[A]) = addAll(elements)
 
-  // Removes every element of `elements` that is present: `s --= xs`. A set with itself removed is
-  // empty.
+  // Removes every element of `elements` that is present: `s --= xs`. The elements are those it had
+  // when the call began, so a set with itself, or a view of itself, removed is empty.
   --=(elements: Iterable[A])
     if elements === self then return clear()
-    for x in elements do table.remove(x)
+    for x in settled(elements, false) do table.remove(x)
 
   // Removes every element that does not satisfy `p`.
   filterInPlace(p: (A) -> bool)
@@ -167,6 +188,7 @@ class LinkedSet[A: Eq & Hash]: Iterable[A], (A) -> bool, ErasedSet
     for x in table.keysIterator() do result = result.incl(x)
     result
 
+  // The elements, oldest first.
   override iterator() -> Iterator[A] = table.keysIterator()
 
 // A linked set seen through a test, which a guard of a `for` with `yield` makes: each element is
@@ -219,9 +241,9 @@ impl[A] Eq for LinkedSet[A]
 
 // A sum over the elements, so that the hash does not depend on the order.
 impl[A] Hash for LinkedSet[A]
-  hash() -> long
+  hash -> long
     var h: long = 0
-    for x in self do h = h +% spreadHash(x.hash())
+    for x in self do h = h +% spreadHash(x.hash)
     h
 
 // Displays as `{1, 2, 3}`, oldest element first.
@@ -239,6 +261,7 @@ impl[A: Debug] Debug for LinkedSet[A]
 impl[A: Eq & Hash] Buildable[A] for LinkedSet[A]
   static newBuilder() -> Builder[A, LinkedSet[A]] = LinkedSet.newBuilder[A]()
 
+// Makes linked sets: empty, or of the elements given.
 object LinkedSet
   // A new, empty linked set.
   empty[A: Eq & Hash]() -> LinkedSet[A] = LinkedSet[A]()
@@ -255,7 +278,8 @@ object LinkedSet
   // A builder of a linked set: the elements it is given in order, each held once.
   newBuilder[A]() -> Builder[A, LinkedSet[A]] = LinkedSetBuilder[A]()
 
-// Builds a linked set by adding to it.
+// The builder `LinkedSet.newBuilder` makes: `addOne` and `addAll` take elements, and `result()`
+// hands over the set once. Adding to it after that traps, until `clear()` starts a new set.
 class LinkedSetBuilder[A: Eq & Hash]: Builder[A, LinkedSet[A]]
   private var set = LinkedSet[A]()
   private var spent = false

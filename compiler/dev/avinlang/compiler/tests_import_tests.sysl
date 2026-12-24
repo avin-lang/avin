@@ -1,0 +1,76 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.path.parent
+import sysl.process.Stdio
+
+// An import of what a `@tests` file declares: the file's tests use it under every command, and
+// ordinary code that names it is refused at the use. The uses refused are in the corpus,
+// `tests/programs/reject/tests_file_import` and `tests_file_export`.
+
+private struct Told
+    status: int
+    said: string
+    noted: string
+    out: string
+
+private drive(dir: string, args: []const string) -> Told
+    var said = ""
+    var noted = ""
+    val out = dir + "/run.out"
+    val status = run_cli_with(args, Some(repository_toolchain()), s -> said = said + s + "\n", s -> noted = noted + s + "\n", Stdio.ToPath(out), Stdio.Inherit)
+    Told(status, said, unwrapped(noted), read_text(out).unwrap_or(""))
+
+// The program at `root`: `main.avin`, and a module `shapes` whose helpers are in a `@tests` file.
+private lay_program(root: string, main: string)
+    make_dir_all(root + "/shapes").unwrap()
+    write_text(root + "/shapes/shapes.avin", "module shapes\n\none() -> int = 1\n").unwrap()
+    write_text(root + "/shapes/fixtures.avin", "module shapes\n\n@tests\n\nthree() -> int = 3\n\nfour() -> int = 4\n").unwrap()
+    write_text(root + "/main.avin", main).unwrap()
+
+@test("a test imports a helper from another module's `@tests` file, and check, build and run say nothing of the import")
+imports_a_helper()
+    val dir = make_temp_dir("avin-tests-import").unwrap()
+    defer _ = remove_dir_all(dir)
+    for form in ["import shapes.three\n", "import shapes.{one, three}\n", "import shapes.{three, four}\n", "import shapes.{four as three}\n"]
+        val root = dir + "/tree"
+        val expected = if form.contains("four as") then "4" else "3"
+        lay_program(root, form + "\n@test(\"t\")\nt() = assertEq(three(), " + expected + ")\n\nmain() = println(1)\n")
+        val tested = drive(dir, ["avin", "test", root])
+        assert_eq(tested.noted, "", form)
+        assert_eq(tested.status, 0, form)
+        assert(tested.said.contains("1 passed, 0 failed"), tested.said)
+        val checked = drive(dir, ["avin", "check", root])
+        assert_eq(checked.noted, "", form)
+        assert_eq(checked.status, 0, form)
+        val built = drive(dir, ["avin", "build", root, "-o", dir + "/built"])
+        assert_eq(built.noted, "", form)
+        assert_eq(built.status, 0, form)
+        val run = drive(dir, ["avin", "run", root])
+        assert_eq(run.noted, "", form)
+        assert_eq(run.out, "1\n", form)
+
+@test("an import of a helper that nothing uses is no error, as any unused import is none")
+import_nothing_uses()
+    val dir = make_temp_dir("avin-tests-import").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = dir + "/tree"
+    lay_program(root, "import shapes.three\nimport shapes.one\n\nmain() = println(1)\n")
+    for command in ["check", "test", "run"]
+        val told = drive(dir, ["avin", command, root])
+        assert_eq(told.noted, "", command)
+        assert_eq(told.status, 0, command)
+
+@test("ordinary code using an imported helper is refused by check, build, run and test alike, once, at the use")
+ordinary_use_refused()
+    val dir = make_temp_dir("avin-tests-import").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = dir + "/tree"
+    lay_program(root, "import shapes.{three as drei}\n\nmain() = println(drei())\n")
+    for command in ["check", "build", "run", "test"]
+        val told = drive(dir, ["avin", command, root])
+        assert(told.status != 0, command)
+        assert(told.noted.contains("error: `three` is declared in a `@tests` file, so only `avin test` builds it: a `@test` function, a test hook or another `@tests` file may name it, and nothing else\n"), told.noted)
+        assert(told.noted.contains("main.avin:3:18\n"), told.noted)
+        assert_eq(told.noted.split("error: ").len, 2, told.noted)

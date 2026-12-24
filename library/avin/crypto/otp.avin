@@ -23,8 +23,11 @@ import avin.time.{Instant, now}
 // The hash a code is made with. SHA-1 is what every authenticator app understands; HMAC does not
 // weaken with it as a plain hash does, but SHA-256 and SHA-512 are there for an app that reads them.
 data OtpAlgorithm
+  // HMAC-SHA-1, the default, and the one to choose unless the app is known to read another.
   OtpSha1
+  // HMAC-SHA-256.
   OtpSha256
+  // HMAC-SHA-512.
   OtpSha512
 
 impl OtpAlgorithm
@@ -35,6 +38,7 @@ impl OtpAlgorithm
     OtpSha512 -> "SHA512"
 
 impl Display for OtpAlgorithm
+  // Writes `name`.
   display(out: Writer, spec: FormatSpec) = out.writeField(name, spec)
 
 // The two kinds of one-time password and what each needs besides the secret.
@@ -44,8 +48,23 @@ data OtpKind
   // A code for the `counter`th use, which both sides count.
   CounterBased(counter: long)
 
-// The things an `otpauth://` URI says: what the code is for (`issuer` and `account`), the `secret`
-// and how a code is made from it. `digits` is 6, 7 or 8.
+// What an `otpauth://` URI says: whose the code is, the secret, and how a code is made from it.
+// `uri` writes it, and shown as a QR code it is what an authenticator app scans; `parseOtpUri`
+// reads one. Its text is the whole URI, **with the secret in it**: do not log one.
+//
+// - `kind` is whether the code changes with time or with each use.
+// - `secret` is what the server and the app share, as bytes.
+// - `issuer` is the service the code is for, which an app shows beside the account.
+// - `account` is the user's account at the issuer, such as an e-mail address; not empty.
+// - `algorithm` is the hash a code is made with.
+// - `digits` is how many digits a code has: 6, 7 or 8.
+//
+// ```
+// val secret = "12345678901234567890".bytes
+// val setup = OtpUri(TimeBased(30), secret, Some("Example"), "ann@example.com", OtpSha1, 6)
+// println(setup.uri.slice(0, 47))  // prints otpauth://totp/Example:ann%40example.com?secret
+// println(parseOtpUri(setup.uri) == Ok(setup))  // prints true
+// ```
 data OtpUri(
     kind: OtpKind,
     secret: Vector[byte],
@@ -116,13 +135,17 @@ private codeAt(
   val mac = macOf(algorithm, secret, counterBytes(counter))
   val offset = int(mac(mac.length - 1)) & 15
   val binary =
-    ((int(mac(offset)) & 127) << 24) | (
-      (int(mac(offset + 1)) & 255) << 16
-    ) | ((int(mac(offset + 2)) & 255) << 8) | (int(mac(offset + 3)) & 255)
-  (binary rem powerOfTen(digits)).toString().padStart(digits, '0')
+    ((int(mac(offset)) & 127) << 24) | ((int(mac(offset + 1)) & 255) << 16) | ((int(mac(offset + 2)) & 255) << 8) | (int(mac(offset + 3)) & 255)
+  (binary rem powerOfTen(digits)).toString.padStart(digits, '0')
 
-// The HOTP code of `secret` for `counter`, `digits` digits long (6, 7 or 8). An empty secret, a
-// negative counter or other `digits` traps: these are the program's own settings.
+// The HOTP code (RFC 4226) of `secret` for `counter`, `digits` digits long (6, 7 or 8), zeros on
+// the left kept. An empty secret, a negative counter or other `digits` traps: these are the
+// program's own settings. A server checks a code with `verifyHotp` rather than by comparing this
+// one.
+//
+// ```
+// println(hotp("12345678901234567890".bytes, 1))  // prints 287082
+// ```
 hotp(
     secret: Vector[byte],
     counter: long,
@@ -143,8 +166,10 @@ totpStep(at: Instant = now(), period: int = Seconds30, t0: long = 0) -> long
   val whole = long(period)
   if elapsed rem whole < 0 then elapsed / whole - 1 else elapsed / whole
 
-// The TOTP code of `secret` at `at` (now unless given): the HOTP code for the step `at` is in. A
-// time before `t0` traps, as do the settings `hotp` and `totpStep` refuse.
+// The TOTP code (RFC 6238) of `secret` at `at` (now unless given), what an authenticator app shows
+// at that moment: the HOTP code for the step `at` is in. A time before `t0` traps, as do the
+// settings `hotp` and `totpStep` refuse. A server checks a code with `verifyTotp` rather than by
+// comparing this one.
 totp(
     secret: Vector[byte],
     at: Instant = now(),
@@ -193,7 +218,17 @@ verifyHotp(
 // been accepted is never accepted again, nor is any older one. Without it a code can be used as
 // often as it stays in the window. Every step of the window is computed and compared whatever the
 // first answer, so the time taken does not say where a match lies. Where several steps match, the
-// greatest is answered.
+// greatest is answered. An empty secret, a negative `window`, or a setting `totp` refuses traps.
+//
+// A code has few digits, so a server also limits how many a client may try.
+//
+// ```
+// val secret = generateOtpSecret()
+// val code = totp(secret)
+// val step = verifyTotp(secret, code)
+// println(step.isDefined)  // prints true
+// println(verifyTotp(secret, code, lastStep = step))  // prints None
+// ```
 verifyTotp(
     secret: Vector[byte],
     code: string,
@@ -217,21 +252,25 @@ verifyTotp(
       if sameCode(codeAt(algorithm, secret, candidate, digits), code) then matched = candidate
   if matched < 0 then None else Some(matched)
 
-// A new secret of `length` random bytes from the system's source of randomness, 20 unless asked. A
-// length under 16 bytes (128 bits) traps.
+// A new secret of `length` random bytes from the system's source of randomness, 20 unless asked:
+// one for each account, stored by the server and given to the user's app once, as an `OtpUri` or as
+// `otpSecretText`. A length under 16 bytes (128 bits) traps.
 generateOtpSecret(length: int = OtpSecretBytes) -> Vector[byte]
   if length < OtpMinimumGeneratedBytes then
-    fail(
-      s"generateOtpSecret: the secret must be at least ${OtpMinimumGeneratedBytes} bytes, was ${length}"
-    )
+    fail(s"generateOtpSecret: the secret must be at least ${OtpMinimumGeneratedBytes} bytes, was ${length}")
   SecureRandom.nextBytes(length).toVector
 
-// The secret as an authenticator app reads it: base32, upper case, with no padding.
+// The secret as an authenticator app reads it, for a user who types it in: base32, upper case, with
+// no padding.
+//
+// ```
+// println(otpSecretText("12345678901234567890".bytes))  // prints GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ
+// ```
 otpSecretText(secret: Vector[byte]) -> string = toBase32Unpadded(secret)
 
 // The secret a person or an app wrote as base32: either case, with or without padding, and with the
 // spaces and hyphens apps group it by left in. A character that is not base32, or no secret at all,
-// is an error.
+// is `BadSecret`.
 otpSecretFromText(text: string) -> Result[Vector[byte], OtpError]
   val bare = text.filter(c -> c != ' ' and c != '-')
   if bare.isEmpty then return Err(BadSecret("the secret is empty"))
@@ -269,6 +308,7 @@ impl OtpUri
     CounterBased(_) -> "hotp"
 
 impl Display for OtpUri
+  // Writes `uri`, the secret included, and traps where `uri` does.
   display(out: Writer, spec: FormatSpec) = out.writeField(uri, spec)
 
 private val UriScheme: string = "otpauth://"
@@ -347,9 +387,8 @@ private labelParts(raw: string) -> Result[(Option[string], string), OtpError]
 // label's; a label written `Issuer%3Aaccount` whose `issuer` parameter is that issuer is read as
 // that issuer and account. A `+` stays a `+`: only `%XX` is an escape.
 parseOtpUri(text: string) -> Result[OtpUri, OtpError]
-  if not text.toLower.startsWith(UriScheme) then return Err(
-    BadUri("it does not begin with otpauth://")
-  )
+  if not text.toLower.startsWith(UriScheme)
+    return Err(BadUri("it does not begin with otpauth://"))
   val rest = text.slice(UriScheme.byteLength, text.byteLength)
   val slash = rest.indexOf('/')
   if slash < 0 then return Err(BadUri("it has no type and label"))
