@@ -1,27 +1,34 @@
-module avin.compress
-
-// Deflate compression, in its three framings: gzip (RFC 1952), the zlib wrapper (RFC 1950), which
-// HTTP calls `deflate`, and raw deflate (RFC 1951), with no framing at all. A whole array is
-// compressed or decompressed at once, or a stream a piece at a time: an `Encoder` is a `ByteWriter`
-// that compresses what is written into another, and a `Decoder` a `Reader` that decompresses what
+// Deflate compression in its three framings, a [`Format`] each: gzip (RFC 1952), the zlib wrapper
+// (RFC 1950), which HTTP calls `deflate`, and raw deflate (RFC 1951), with no framing at all. Start
+// with `gzip` and `gunzip`, or `compress` and `decompress` for the other formats: they take a whole
+// array and answer a whole array. A stream goes a piece at a time: an [`Encoder`] is a `ByteWriter`
+// that compresses what is written into another, and a [`Decoder`] a `Reader` that decompresses what
 // it reads from another.
 //
-//     val packed = gzip("hello, hello, hello".utf8)
-//     println(string.fromUtf8Lossy(gunzip(packed)?))
+// Decompression is bounded. It answers `TooLarge` once its output would pass `maxBytes`, so a few
+// hundred bytes of hostile input that stand for gigabytes cost no more than the limit. Input that
+// ends before its stream does is `Truncated`, and input that is not a stream of its format, or
+// whose checksum or length is wrong, is `Corrupt`. A gzip stream of several members, as `cat a.gz
+// b.gz` makes, decompresses to their outputs joined. Anything after the end of a zlib or raw
+// stream, or after a gzip member that does not begin another, is `Corrupt`.
 //
-// Decompression is bounded: it answers `TooLarge` once its output would pass `maxBytes`, so a few
-// hundred bytes of hostile input that stand for gigabytes cost no more than the limit, and its
-// memory never more than one piece of output. Input that ends before its stream does is
-// `Truncated`, and input that is not a stream of its format, or whose checksum or length is wrong,
-// is `Corrupt`. A gzip stream of several members, as `cat a.gz b.gz` makes, decompresses to their
-// outputs joined; anything after the end of a zlib or raw stream, or after a gzip member that does
-// not begin another, is `Corrupt`.
+// ```
+// import avin.compress.{gunzip, gzip}
 //
-// The codec is the system's zlib.
+// main()
+//   val text = "hello, " repeat 100
+//   val packed = gzip(text.utf8)
+//   println(packed.length < text.byteLength) // prints true
+//   println(gunzip(packed).map(bytes -> bytes.length)) // prints Ok(700)
+//   println(gunzip(packed, maxBytes = 10))
+//   // prints Err(the decompressed data is longer than its limit of 10 bytes)
+// ```
+module avin.compress
 
 import avin.io.{ByteWriter, Close, IoError, Other, Reader}
 
-// The framing around deflate data.
+// The framing around deflate data. The two sides must agree on it: nothing here finds out which one
+// a stream has.
 data Format
   // A gzip header, the data, and a CRC-32 and length of what it decompresses to: what `gzip`
   // writes and HTTP's `gzip` content coding.
@@ -33,7 +40,7 @@ data Format
   // it itself.
   RawDeflate
 
-// Why compressed bytes could not be decompressed.
+// Why compressed bytes could not be decompressed. It displays as a sentence for a person.
 data CompressError
   // The bytes are not a stream of the format, or its checksum or length does not match what it
   // decompressed to. `text` is the codec's account.
@@ -54,11 +61,12 @@ impl Error for CompressError
 // smallest output for a fraction of the time the smallest takes.
 val defaultLevel = 6
 
-// The most a decompression produces unless it is given a limit: 100 MiB.
+// The most bytes a decompression produces unless it is given a limit: 104857600, which is 100 MiB.
 val defaultMaxBytes: long = 104857600
 
 // `bytes` compressed into `format` at `level`, from 0 (stored, not compressed) to 9 (the smallest,
-// and the slowest). A level outside them traps.
+// and the slowest). A level outside them traps. No bytes compress to a stream too, of its framing
+// alone.
 compress(bytes: Array[byte], format: Format = Gzip, level: int = defaultLevel) -> Array[byte]
   val out = ArraySink()
   val encoder = Encoder(out, format, level)
@@ -67,7 +75,9 @@ compress(bytes: Array[byte], format: Format = Gzip, level: int = defaultLevel) -
   _ = encoder.finish()
   out.bytes()
 
-// `bytes` decompressed from `format`, within `maxBytes` of output; a limit below zero traps.
+// The bytes that `bytes`, a whole stream in `format`, decompresses to, or why it cannot be: it is
+// corrupt, it ends early, or its output is longer than `maxBytes`. No bytes at all are `Truncated`.
+// A limit below zero traps.
 decompress(
     bytes: Array[byte],
     format: Format = Gzip,
@@ -83,20 +93,33 @@ decompress(
       Err(e) -> return Err(decoder.failure.getOrElse(Corrupt(e.message)))
   Ok(out.toArray())
 
-// `bytes` compressed as gzip at `level`.
+// `bytes` compressed as gzip at `level`, 0 to 9, as `compress` does.
 gzip(bytes: Array[byte], level: int = defaultLevel) -> Array[byte] = compress(bytes, Gzip, level)
 
-// `bytes` decompressed from gzip within `maxBytes`.
+// The bytes that the gzip stream `bytes` decompresses to, at most `maxBytes` of them, as
+// `decompress` answers them.
 gunzip(bytes: Array[byte], maxBytes: long = defaultMaxBytes) -> Result[Array[byte], CompressError] =
   decompress(bytes, Gzip, maxBytes)
 
 // A writer that compresses what is written to it into `format` at `level` and writes the result to
-// `out`. A write hands on whatever output the codec has ready, which may be nothing: the codec holds
-// input back to compress it better. `flush` hands on everything written so far, so the reader at the
-// other end can decompress all of it now, and the stream goes on; `finish` ends the stream and hands
-// on the rest of it with its trailer, and `close` finishes it. Neither closes `out`. A write or flush
-// after the stream has finished, or after one that failed, answers `Err`; a finish after one that
-// went through does nothing. A level outside 0 to 9 traps.
+// `out`. A write hands on whatever output is ready, which may be nothing: input is held back to
+// compress it better. `flush` hands on everything written so far, so the reader at the other end
+// can decompress all of it now, and the stream goes on. `finish` ends the stream and hands on the
+// rest of it with its trailer, and `close` finishes it: without one of them the stream is cut
+// short. Neither closes `out`. A write or flush after the stream has finished, or after one that
+// failed, answers `Err`; a finish after one that went through does nothing. A level outside 0 to 9
+// traps. An encoder belongs to the thread that writes it. Here `out` is a file of `avin.fs`:
+//
+// ```
+// val file = fs.create("greeting.gz")?
+// val packed = Encoder(file)
+// packed.write("hello, ".utf8)?
+// packed.write("world".utf8)?
+// packed.finish()?
+// file.close()?
+// println(gunzip(fs.readBytes("greeting.gz")?).map(b -> string.fromUtf8Lossy(b)))
+// // prints Ok(hello, world)
+// ```
 class Encoder(
     private val out: ByteWriter,
     val format: Format = Gzip,
@@ -110,13 +133,15 @@ class Encoder(
   // How large a piece of output the next step may write, grown while steps fill it.
   private var room = 256
 
-  // Compresses `bytes`, handing on what output is ready.
+  // Compresses `bytes`, handing on what output is ready. The `Err` is a failure of `out`, or of a
+  // write to a finished stream.
   override write(bytes: Array[byte]) -> Result[unit, IoError]
     usable()?
     if bytes.length == 0 then return Ok(())
     run(bytes, ZFlush.Keep)
 
-  // Hands on everything written so far, ending on a byte boundary.
+  // Hands on everything written so far, for a reader that waits for it. Each flush costs a few
+  // bytes of output, so flush where a message ends and not after every write.
   flush() -> Result[unit, IoError]
     usable()?
     run(Array.empty[byte](), ZFlush.Sync)
@@ -127,7 +152,8 @@ class Encoder(
     usable()?
     run(bytes, ZFlush.Sync)
 
-  // Ends the stream, handing on the rest of it and its trailer.
+  // Ends the stream, handing on the rest of it and its trailer; the first failure of any write is
+  // the `Err`.
   finish() -> Result[unit, IoError]
     if fault is Some(e) then return Err(e)
     if finished then return Ok(())
@@ -189,12 +215,21 @@ class Encoder(
       if not more then return Ok(())
     Ok(())
 
-// A reader that decompresses what it reads from `input`, a stream in `format`, within `maxBytes`
-// of output in all. `read(max)` answers up to `max` bytes of the decompressed data, reading as much
-// of `input` as that takes, and an empty array once the stream has ended with `input`. A stream
-// that is corrupt, that `input` ends before it does, or whose output passes `maxBytes` fails the
-// read, `failure` saying why, and every read after it fails the same way; so does a read of `input`
-// that fails. A limit below zero traps.
+// A reader that decompresses what it reads from `input`, a stream in `format`, within `maxBytes` of
+// output in all. `read(max)` answers up to `max` bytes of the decompressed data, reading as much of
+// `input` as that takes, and an empty array once the stream has ended with `input`. A stream that
+// is corrupt, that `input` ends before it does, or whose output passes `maxBytes` fails the read,
+// `failure` saying why, and every read after it fails the same way; so does a read of `input` that
+// fails. A limit below zero traps. A decoder belongs to the thread that reads it.
+//
+// ```
+// fs.writeBytes("numbers.gz", gzip("1 2 3".utf8))?
+// val file = fs.open("numbers.gz")?
+// val numbers = Decoder(file)
+// println(string.fromUtf8Lossy(numbers.read(100)?)) // prints 1 2 3
+// println(numbers.read(100)?.length) // prints 0
+// file.close()?
+// ```
 class Decoder(
     private val input: Reader,
     val format: Format = Gzip,
@@ -214,7 +249,8 @@ class Decoder(
   private var total: long = 0
   private var fault: Option[IoError] = None
 
-  // Why the stream could not be decompressed, where a read failed for that.
+  // Why the stream could not be decompressed, where a read failed for that; `None` where no read
+  // has failed, and where it was a read of `input` that failed.
   var failure: Option[CompressError] = None
 
   // Up to `max` bytes of the decompressed data, `max` being at least one; an empty array at its end.
@@ -351,6 +387,7 @@ private data ZStep(consumed: long, produced: long, ended: bool)
 
 // One compression or decompression in zlib.
 @sysl("avin.zcodec.Stream")
+// One compression or decompression in the system's zlib.
 private class ZStream
   step(src: Array[byte], dst: Array[byte], flush: ZFlush) -> Result[ZStep, ZError]
   reset() -> Result[unit, ZError]

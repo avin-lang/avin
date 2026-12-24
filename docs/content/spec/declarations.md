@@ -1582,9 +1582,13 @@ main()
   the data type itself is direct.
 - **A generic impl names the type's parameters**, in order: `impl[T] Show for Box[T]`,
   `impl[K, V] Map[K, V]`. The names are the impl's own and need not be the declaration's. An impl
-  of a trait always does: a conformance holds for every instance of a type, so an impl of a trait
-  for particular type arguments (`impl Show for Box[int]`) or for a type built from its parameters
-  (`impl[T] Show for Box[List[T]]`) is an error, and no two conformances of one type can overlap.
+  of a trait may instead be for particular type arguments (`impl Show for Box[int]`) or for a type
+  built from its parameters (`impl[T] Show for Box[List[T]]`), and then only those instances
+  conform: beside `impl Show for Box[int]` alone, a `Box[string]` is no `Show`. Several may stand
+  side by side, `impl Show for Box[int]` and `impl Show for Box[string]`, as long as no instance
+  matches two: an impl for `Box[int]` beside `impl[T] Show for Box[T]` is an error, and beside
+  `impl[T: Show] Show for Box[T]` it is one unless `int` is no `Show`.
+  [Generics](/spec/generics/#bounds) has the whole rule, and the traits it leaves out.
   An impl of a [constructor trait](/spec/generics/#implementing-a-constructor-trait) names them too,
   and gives the trait the ones it leaves open (`impl[T, E] Monad[T] for Result[T, E]`), or leaves
   both off where they are all open, in order (`impl Monad for Option`).
@@ -2300,6 +2304,24 @@ data Shape
   Rect(width: real, height: real)
 ````
 
+- **A comment above a constructor parameter documents the field it declares**, in a class's list, a
+  data type's and a variant's:
+
+  ```avin
+  // A point on the plane.
+  class Point(
+      // How far across.
+      val x: int,
+      // How far up.
+      val y: int,
+  )
+  ```
+
+  The parameter begins its own line; one written after another on a line, or on the declaration's
+  line, has no comment of its own, and a comment after a parameter on its line documents nothing. The
+  pages show the comments of a class's public `val` and `var` parameters, of a data type's fields
+  and of a variant's fields that have one. A private or plain parameter, a `using` one and a
+  function's are on no page; hover shows the comment above each.
 - **It is Markdown**, with GitHub's extensions. Each line loses its `//` and one space after it;
   what is left keeps its indentation, so a code block indented in the comment stays one.
 - **A block that is indented, or fenced with no language or `avin`, is Avin code**, coloured as Avin

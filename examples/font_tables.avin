@@ -1,0 +1,74 @@
+// The tables of a TrueType or OpenType font, read from the directory at the head of the file with
+// `avin.binary`. No read is checked where it stands: `binary.read` answers the error of the first one the
+// file was too short for. Without a file's name it reads two fonts of its own making, the second one
+// cut short.
+//
+//     avin run font_tables.avin -- Font.ttf
+//
+// expect: exit 0
+
+import avin.binary
+import avin.binary.{BinaryError, BinaryReader, BinaryWriter}
+import avin.fs
+
+data Table(tag: string, checksum: long, offset: long, length: long)
+
+data Font(tables: Vector[Table], unitsPerEm: int, revision: real)
+
+// A record of the directory: four letters, then three unsigned 32-bit numbers.
+readTable(r: BinaryReader) -> Table = Table(r.text(4), r.u32(), r.u32(), r.u32())
+
+readFont(data: Array[byte]) -> Result[Font, BinaryError] = binary.read(data) r ->
+  val version = r.u32()
+  if version != 0x00010000 and version != 0x4F54544F then r.reject("not a font")
+  val count = r.u16()
+  // the search range, the entry selector and the range shift, which a reader works out for itself
+  r.skip(6)
+  val tables = Vector.tabulate(count, _ -> readTable(r))
+  tables.find(t -> t.tag == "head") match
+    None ->
+      r.reject("a font with no head table")
+      Font(tables, 0, 0.0)
+    Some(t) ->
+      // offsets in a section count from the table's own first byte
+      val head = r.section(t.offset, t.length)
+      Font(tables, head.u16At(18), head.fixedAt(4))
+
+// A font of two tables, `head` cut to its first 20 bytes and an empty `glyf`, enough to be read here.
+// Each table's offset is written over its record once the table's place is known.
+makeFont() -> Array[byte]
+  val w = BinaryWriter()
+  w.u32(0x00010000)
+  for v in [2, 32, 1, 0] do w.u16(v)
+  val records = w.length
+  for tag in ["glyf", "head"]
+    w.text(tag)
+    w.zeros(12)
+  w.u32At(records + 8, w.length)
+  w.u32At(records + 24, w.length)
+  w.u32At(records + 28, 20)
+  w.u32(0x00010000)
+  w.fixed(2.5)
+  w.u32(0)
+  w.u32(0x5F0F3CF5)
+  w.u16(0)
+  w.u16(1000)
+  w.toArray()
+
+show(data: Array[byte])
+  readFont(data) match
+    Ok(font) ->
+      println(s"${font.tables.length} tables, ${font.unitsPerEm} units per em, revision ${font.revision}")
+      for t in font.tables
+        println(f"  ${t.tag}%-4s ${t.offset}%8d ${t.length}%8d")
+    Err(e) -> println(s"cannot be read: $e")
+
+main(args: Vector[string])
+  for path in args
+    fs.readBytes(path) match
+      Ok(data) -> show(data)
+      Err(e) -> println(e)
+  if args.isEmpty
+    val font = makeFont()
+    show(font)
+    show(font.slice(0, 40))
