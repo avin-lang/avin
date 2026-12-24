@@ -6,10 +6,12 @@
 // as missed.
 import avin.io.IoError
 import avin.net.{TcpListener, TcpStream}
+
 import avin.threads.{
-  Atomic, Channel, Future, Mutex, after, clearMainWaker, isMainThread, isPinnedToMain, mainThreadsReady, runMainThreads,
-  scope, setMainWaker, sleep, spawn, spawnOnMain, withTimeout
+  Atomic, Channel, Future, Mutex, after, clearMainWaker, isMainThread, isPinnedToMain,
+  mainThreadsReady, runMainThreads, scope, setMainWaker, sleep, spawn, spawnOnMain, withTimeout
 }
+
 import avin.time.millis
 
 @sysl("avintest.naps.wake")
@@ -30,6 +32,11 @@ held() -> long
 ok[T](r: Result[T, IoError]) -> T = r match
   Ok(v) -> v
   Err(e) -> fail(e.message)
+
+// `n`, after a while.
+slowly(n: int) -> int
+  sleep(millis(5))
+  n
 
 // Runs the loop until `body`, on a pinned thread, has ended, and prints its answer, or how many sleeps
 // nothing ended.
@@ -54,9 +61,7 @@ everyWake()
       c.send(7))
     s"${c.receive()}")
   looped("a future", () ->
-    val f = Future(() ->
-      sleep(millis(5))
-      8)
+    val f = Future(slowly(8))
     s"${f.await()}")
   looped("a time on a channel", () -> s"${after(millis(5)).receive().isDefined}")
   looped("a time limit", () -> s"${withTimeout(millis(5), s -> Channel[int]().receive())}")
@@ -79,9 +84,10 @@ everyWake()
     _ = taken.receive()
     s"${m.update(n -> n + 1)}")
   looped("a blocking call", () ->
-    s"${spawn(() ->
+    val t = spawn(() ->
       linger(5)
-      9).join()}")
+      9)
+    s"${t.join()}")
   looped("a socket", () ->
     val l = ok(TcpListener.bind("127.0.0.1", 0))
     val port = l.port()
@@ -138,18 +144,21 @@ main()
       last = c.receive().getOrElse(-1)
     s"$last")
   println(seen.get().nonEmpty)
-  println(onMain.get())
+  println(onMain.load())
 
   // A thread ready before the waker is set has it called; one set in another's place is the one called.
-  // (A sleep of no time takes a wake left over.)
-  doze(0)
+  // (The waker before may have left a wake, so a second sleep may be needed.)
   val early = spawnOnMain(() -> 2)
   val told = Channel[string](8)
   setMainWaker(() ->
     _ = told.trySend("the second")
     wake())
-  println(doze(5000))
-  println(told.tryReceive())
+  var heard = told.tryReceive()
+  for _ in 0..<2 do
+    if heard.isEmpty
+      _ = doze(5000)
+      heard = told.tryReceive()
+  println(heard)
   println(early.join())
 
   // The main thread waits for what the waker does: a call under way is no deadlock.
@@ -158,6 +167,7 @@ main()
     wake()
     linger(20)
     late.send(3))
+  // A sleep of no time takes a wake left over.
   doze(0)
   val brief = spawnOnMain(() -> 4)
   println(doze(5000))
