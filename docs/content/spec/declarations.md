@@ -1582,9 +1582,13 @@ main()
   the data type itself is direct.
 - **A generic impl names the type's parameters**, in order: `impl[T] Show for Box[T]`,
   `impl[K, V] Map[K, V]`. The names are the impl's own and need not be the declaration's. An impl
-  of a trait always does: a conformance holds for every instance of a type, so an impl of a trait
-  for particular type arguments (`impl Show for Box[int]`) or for a type built from its parameters
-  (`impl[T] Show for Box[List[T]]`) is an error, and no two conformances of one type can overlap.
+  of a trait may instead be for particular type arguments (`impl Show for Box[int]`) or for a type
+  built from its parameters (`impl[T] Show for Box[List[T]]`), and then only those instances
+  conform: beside `impl Show for Box[int]` alone, a `Box[string]` is no `Show`. Several may stand
+  side by side, `impl Show for Box[int]` and `impl Show for Box[string]`, as long as no instance
+  matches two: an impl for `Box[int]` beside `impl[T] Show for Box[T]` is an error, and beside
+  `impl[T: Show] Show for Box[T]` it is one unless `int` is no `Show`.
+  [Generics](/spec/generics/#bounds) has the whole rule, and the traits it leaves out.
   An impl of a [constructor trait](/spec/generics/#implementing-a-constructor-trait) names them too,
   and gives the trait the ones it leaves open (`impl[T, E] Monad[T] for Result[T, E]`), or leaves
   both off where they are all open, in order (`impl Monad for Option`).
