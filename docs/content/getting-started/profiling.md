@@ -62,6 +62,17 @@ distinct(count: int) -> int = (0..<count).map(word).toSet.size
 main() = println(distinct(20000))
 ```
 
+```text
+4000
+avin: profile: 3 functions called, 8.58ms
+ calls    self   total  memory  function
+     1  6.43ms  8.40ms  13.5MB  distinct words.avin:3
+20,000  1.97ms  1.97ms  1.61MB  word words.avin:1
+     1  78.5us  8.48ms    233B  main words.avin:5
+```
+
+The same answer comes seventy times sooner, for more memory.
+
 ## What a row is
 
 A row is a function the program or one of its packages declares, with the file and line of its name.
